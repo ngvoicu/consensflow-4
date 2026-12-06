@@ -115,6 +115,7 @@ export function App({
     return () => window.clearTimeout(timer);
   }, [said]);
   const [closing, setClosing] = useState(false);
+  const [sidebarBusy, setSidebarBusy] = useState<string | null>(null);
   const [folds, setFolds] = useState<Folds>(keptFolds);
   const [focusedColumn, setFocusedColumn] = useState<WorkspaceColumn | null>("board");
   const [sharesByKey, setSharesByKey] = useState<Record<string, Record<WorkspaceColumn, number>>>({});
@@ -417,11 +418,12 @@ export function App({
     }
   };
 
-  const closeProject = async () => {
-    if (!project) return;
-    setClosing(true);
-    const answer = await ask(link, project, { call: "projectClose" });
+  const closeProjectFor = async (slug: string) => {
+    setClosing(slug === project);
+    setSidebarBusy(slug);
+    const answer = await ask(link, slug, { call: "projectClose" });
     setClosing(false);
+    setSidebarBusy(null);
     if (!answer.ok) {
       setSaid(answer.why);
     } else if (answer.reply.reply === "projectClosed") {
@@ -432,6 +434,22 @@ export function App({
       );
     }
     refresh();
+  };
+  const resumeProjectFor = async (slug: string) => {
+    setSidebarBusy(slug);
+    const answer = await ask(link, slug, { call: "projectResume" });
+    setSidebarBusy(null);
+    if (!answer.ok) {
+      setSaid(answer.why);
+    } else if (answer.reply.reply === "projectResumed" && answer.reply.not_started.length > 0) {
+      setSaid(`Not started: ${answer.reply.not_started.map((one) => `@${one.member} (${one.why})`).join("; ")}`);
+    }
+    refresh();
+  };
+  const closeProject = () => {
+    if (project) {
+      void closeProjectFor(project);
+    }
   };
   const openStack =
     dialog?.kind === "stack" && board
@@ -603,6 +621,40 @@ export function App({
                 <span className="project-name">{one.name}</span>
                 {one.description ? <span className="project-description">{one.description}</span> : null}
               </button>
+              <div className="project-tools">
+                {one.paused ? (
+                  <>
+                    <button
+                      type="button"
+                      className="quiet-button"
+                      aria-label={`Delete ${one.name}`}
+                      disabled={sidebarBusy === one.slug}
+                      onClick={() => setDialog({ kind: "remove", slug: one.slug, fromMenu: false })}
+                    >
+                      Delete
+                    </button>
+                    <button
+                      type="button"
+                      className="quiet-button"
+                      aria-label={`Resume ${one.name}`}
+                      disabled={sidebarBusy === one.slug}
+                      onClick={() => void resumeProjectFor(one.slug)}
+                    >
+                      {sidebarBusy === one.slug ? "Resuming…" : "Resume"}
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="quiet-button"
+                    aria-label={`Close ${one.name}`}
+                    disabled={sidebarBusy === one.slug}
+                    onClick={() => void closeProjectFor(one.slug)}
+                  >
+                    {sidebarBusy === one.slug ? "Closing…" : "Close"}
+                  </button>
+                )}
+              </div>
             </li>
           ))}
           {projects?.length === 0 ? (
@@ -614,16 +666,11 @@ export function App({
             </li>
           ) : null}
         </ul>
-        {state.kind === "connected" ? (
+        {state.kind === "connected" && connectedHost?.capabilities.includes("cf3-import") ? (
           <div className="sidebar-footer">
-            <button type="button" className="quiet-button sidebar-import-btn" onClick={() => setDialog({ kind: "specsSettings" })}>
-              Specs settings…
+            <button type="button" className="quiet-button sidebar-import-btn" onClick={() => setDialog({ kind: "importCf3" })}>
+              Import from CF3…
             </button>
-            {connectedHost?.capabilities.includes("cf3-import") ? (
-              <button type="button" className="quiet-button sidebar-import-btn" onClick={() => setDialog({ kind: "importCf3" })}>
-                Import from CF3…
-              </button>
-            ) : null}
           </div>
         ) : null}
       </nav>
@@ -714,7 +761,7 @@ export function App({
                       Board
                     </button>
                   ) : null}
-                  <div className="col-body board">
+                  <div className="col-body board" tabIndex={0} role="region" aria-label="Task board">
                     {boardProblem ? (
                       <Problem>{boardProblem}</Problem>
                     ) : board ? (
@@ -785,6 +832,14 @@ export function App({
           onChanged={refresh}
           onRemove={() => setDialog({ kind: "remove", slug: board.project.slug, fromMenu: false })}
           onOpenSpecsDefaults={() => setDialog({ kind: "specsSettings" })}
+          onRenamed={(from, to) => {
+            const slug = board.project.slug;
+            setShownIn((was) => {
+              const list = was[slug];
+              if (!list || !list.includes(from)) return was;
+              return { ...was, [slug]: list.map((item) => (item === from ? to : item)) };
+            });
+          }}
           onClose={closeDialog}
         />
       ) : null}

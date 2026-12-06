@@ -1,7 +1,23 @@
 import { type CSSProperties, Fragment, type KeyboardEvent, type PointerEvent, useEffect, useRef, useState } from "react";
 import type { MemberView } from "../bindings/MemberView";
 import type { Bridge } from "../host/bridge";
-import { dragLeadSplit, keepLeadSplits, keptLeadSplits, LEAD_DIVIDER } from "./layout";
+import { dragLeadSplit, keep, keepLeadSplits, kept, keptLeadSplits, LEAD_DIVIDER } from "./layout";
+
+const foldedKey = (project: string) => `leads.folded.${project}`;
+
+function readFoldedPanes(project: string): Set<string> {
+  const raw = kept(foldedKey(project));
+  if (!raw) return new Set();
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return new Set(parsed.filter((item): item is string => typeof item === "string"));
+    }
+  } catch {
+    // Ignore corrupt storage values.
+  }
+  return new Set();
+}
 import { FoldButton } from "./parts";
 import { TerminalCard } from "./TerminalCard";
 
@@ -47,6 +63,7 @@ export function LeadsColumn({
 }) {
   const stackRef = useRef<HTMLDivElement>(null);
   const [splits, setSplits] = useState<number[]>(() => keptLeadSplits(leads.length));
+  const [foldedPanes, setFoldedPanes] = useState<Set<string>>(() => readFoldedPanes(project));
   const dragRef = useRef<{ index: number; startY: number; startSplits: number[] } | null>(null);
   const [dragging, setDragging] = useState(false);
 
@@ -55,10 +72,32 @@ export function LeadsColumn({
     setSplits(keptLeadSplits(leads.length));
   }, [leads.length]);
 
-  // Focus a revealed lead terminal (coordinators take keyboard focus on explicit reveal).
+  // Reload folded individual panes when switching projects.
+  useEffect(() => {
+    setFoldedPanes(readFoldedPanes(project));
+  }, [project]);
+
+  const togglePane = (name: string) => {
+    setFoldedPanes((was) => {
+      const next = new Set(was);
+      if (next.has(name)) next.delete(name);
+      else next.add(name);
+      keep(foldedKey(project), JSON.stringify([...next]));
+      return next;
+    });
+  };
+
+  // Focus a revealed lead terminal (auto-unfolding it if collapsed into a horizontal bar).
   useEffect(() => {
     if (!reveal || collapsed) return;
     if (!leads.some((lead) => lead.name === reveal.member)) return;
+    setFoldedPanes((was) => {
+      if (!was.has(reveal.member)) return was;
+      const next = new Set(was);
+      next.delete(reveal.member);
+      keep(foldedKey(project), JSON.stringify([...next]));
+      return next;
+    });
     const frame = requestAnimationFrame(() => {
       const card = stackRef.current?.querySelector<HTMLElement>(`.terminal-card[data-member="${CSS.escape(reveal.member)}"]`);
       card?.querySelector<HTMLElement>(".xterm-helper-textarea")?.focus({ preventScroll: true });
@@ -68,9 +107,18 @@ export function LeadsColumn({
   }, [reveal?.n, collapsed]);
 
   const effectiveSplits = splits.length === leads.length ? splits : keptLeadSplits(leads.length);
-  const rowsTemplate = leads
-    .map((_, idx) => `minmax(0, ${(effectiveSplits[idx] ?? 1 / leads.length).toFixed(4)}fr)`)
-    .join(` ${LEAD_DIVIDER}px `);
+  const allCollapsed = leads.length > 0 && leads.every((lead) => foldedPanes.has(lead.name));
+  const rowTracks: string[] = [];
+  leads.forEach((lead, idx) => {
+    const isFolded = foldedPanes.has(lead.name);
+    rowTracks.push(isFolded ? "auto" : `minmax(0, ${(effectiveSplits[idx] ?? 1 / leads.length).toFixed(4)}fr)`);
+    if (idx < leads.length - 1) {
+      const nextLead = leads[idx + 1];
+      const bothOpen = !isFolded && nextLead !== undefined && !foldedPanes.has(nextLead.name);
+      rowTracks.push(bothOpen ? `${LEAD_DIVIDER}px` : "6px");
+    }
+  });
+  const rowsTemplate = rowTracks.join(" ");
 
   const startDrag = (index: number) => ({
     onPointerDown: (event: PointerEvent<HTMLDivElement>) => {
@@ -146,9 +194,17 @@ export function LeadsColumn({
           {railLabel}
         </button>
       ) : null}
-      <div className="col-body lead-stack" ref={stackRef} style={{ gridTemplateRows: rowsTemplate } as CSSProperties}>
+      <div
+        className="col-body lead-stack"
+        data-all-collapsed={allCollapsed ? "true" : undefined}
+        ref={stackRef}
+        style={{ gridTemplateRows: rowsTemplate } as CSSProperties}
+      >
         {leads.map((lead, idx) => {
           const seatIdx = lead.role === "lead" ? leadCounter++ : undefined;
+          const isFolded = foldedPanes.has(lead.name);
+          const nextLead = leads[idx + 1];
+          const dividerEnabled = !isFolded && nextLead !== undefined && !foldedPanes.has(nextLead.name);
           return (
             <Fragment key={lead.name}>
               <TerminalCard
@@ -163,6 +219,8 @@ export function LeadsColumn({
                 isRemote={isRemote}
                 lit={lit === lead.name}
                 leadIndex={seatIdx}
+                collapsed={isFolded}
+                onToggleCollapse={() => togglePane(lead.name)}
                 onKeys={() => {
                   onFocusColumn();
                   onLit(lead.name);
@@ -172,11 +230,12 @@ export function LeadsColumn({
               {idx < leads.length - 1 ? (
                 <div
                   className="lead-divider"
+                  data-disabled={dividerEnabled ? undefined : "true"}
                   role="separator"
                   aria-orientation="horizontal"
-                  aria-label={`Resize @${lead.name} and @${leads[idx + 1]?.name ?? "member"}`}
-                  tabIndex={0}
-                  {...startDrag(idx)}
+                  aria-label={`Resize @${lead.name} and @${nextLead?.name ?? "member"}`}
+                  tabIndex={dividerEnabled ? 0 : -1}
+                  {...(dividerEnabled ? startDrag(idx) : {})}
                 />
               ) : null}
             </Fragment>

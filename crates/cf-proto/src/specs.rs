@@ -280,6 +280,15 @@ pub struct SpecsFileView {
     #[ts(optional)]
     pub rendered_html: Option<String>,
     pub is_html: bool,
+    /// When the file is a supported image (`png`, `jpg`, `jpeg`, `gif`, `webp`, `svg`) within
+    /// the host size cap, holds its base64-encoded bytes for safe inline `<img>` rendering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub image_base64: Option<String>,
+    /// MIME type pairing with `image_base64` (e.g. `image/png`, `image/svg+xml`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub image_mime: Option<String>,
     #[ts(type = "number")]
     pub size: u64,
     pub truncated: bool,

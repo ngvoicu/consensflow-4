@@ -122,8 +122,7 @@
   padding: 0;
   border-top: 1px solid var(--line-soft);
   border-bottom: 1px solid var(--line-soft);
-  border-left: 3px solid var(--group-accent);
-  background: linear-gradient(90deg, color-mix(in srgb, var(--group-accent) 14%, transparent), transparent 55%), var(--deep);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--group-accent) 12%, transparent), transparent 55%), var(--deep);
   text-align: left;
 }
 .kanban tbody.role-group + tbody.role-group tr.group-head > th { border-top: 0; }
@@ -202,10 +201,8 @@ tr[data-role="lead"] .row-name { font: 700 11px/1.35 var(--mono); letter-spacing
 tr[data-role="lead"][data-lead-index="0"] { --lead-seat: #34d399; }
 tr[data-role="lead"][data-lead-index="1"] { --lead-seat: #38bdf8; }
 tr[data-role="lead"][data-lead-index="2"] { --lead-seat: #fbbf24; }
-tr[data-role="lead"] > th.row-head { border-left: 3px solid var(--lead-seat, #34d399); }
 tr[data-role="counsel"] .row-name { font: 700 11px/1.35 var(--mono); letter-spacing: .14em; text-transform: uppercase; color: #e879f9; }
-tr[data-role="counsel"] > th.row-head { border-left: 3px solid #e879f9; }
-tr[data-backup="true"] > th.row-head { padding-left: 16px; border-left: 3px solid var(--line); }
+tr[data-backup="true"] > th.row-head { padding-left: 16px; }
 .team-kind {
   flex: none;
   padding: 2px 6px 1px;
@@ -366,6 +363,124 @@ tr.chief-lane > th, tr.chief-lane > td { background: linear-gradient(90deg, rgba
   .card-number { padding: 3px 6px; }
   .card-title, .card-route, .card-result { padding-left: 6px; padding-right: 6px; }
   .card-title { padding-top: 4px; -webkit-line-clamp: 4; }
+}
+
+/* Medium board (680px–860px): tighten column tracks so all 6 Kanban columns stay visible
+   side-by-side without horizontal scrolling. */
+@container (max-width: 860px) and (min-width: 680px) {
+  .board-scroll { overflow-x: visible; }
+  .kanban { min-width: 0; }
+  .kanban .kanban-staff { width: 156px; }
+  .kanban thead th { padding: 5px 5px; font-size: 9px; letter-spacing: .08em; }
+  .kanban tbody td, .kanban tbody th { padding: 6px 5px; }
+  .row-meta, .row-status { font-size: 10px; }
+}
+
+/* Narrow / 1/3-width board (< 680px): transform the table into compact stacked member cards
+   using container queries so every task state fits inside 1/3 screen width with zero sideways
+   scroll. Empty state cells collapse cleanly; non-empty cells show their state label above
+   the task card(s). */
+@container (max-width: 679px) {
+  .kanban, .kanban thead, .kanban tbody, .kanban tr, .kanban th, .kanban td {
+    display: block;
+    width: auto;
+    min-width: 0;
+  }
+  .kanban {
+    min-width: 0;
+    border-collapse: collapse;
+  }
+  /* Keep the single Delete-finished icon button reachable when finished tasks exist. */
+  .kanban thead:not(:has(.delete-finished)) { display: none; }
+  .kanban thead tr {
+    display: flex;
+    justify-content: flex-end;
+    padding: 0 0 6px;
+  }
+  .kanban thead th {
+    position: static;
+    padding: 0;
+    border: 0;
+    background: transparent;
+  }
+  .kanban thead th:not(:has(.delete-finished)) { display: none; }
+  .kanban thead th[data-state="finished"] {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 10px;
+    letter-spacing: .12em;
+  }
+  .kanban thead .icon-button.delete-finished { margin: 0; }
+  .kanban tr.group-head > th {
+    border-radius: 7px 7px 0 0;
+    border-right: 1px solid var(--line-soft);
+  }
+  .kanban tbody.role-group {
+    margin-bottom: 10px;
+    border: 1px solid var(--line-soft);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+  .kanban tbody.role-group tr.group-head > th {
+    border-top: 0;
+    border-right: 0;
+    border-radius: 0;
+  }
+  .kanban tbody.role-group[data-open="false"] tr.group-head > th { border-bottom: 0; }
+  .kanban tr.chief-lane {
+    margin-bottom: 10px;
+    border: 1px solid var(--line-soft);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+  .kanban tbody tr:not(.group-head) {
+    border-bottom: 1px solid var(--line-soft);
+  }
+  .kanban tbody tr:last-child { border-bottom: 0; }
+  .kanban tbody th.row-head {
+    position: relative;
+    padding: 8px 10px;
+    border-bottom: 0;
+    border-left: 0;
+  }
+  .kanban tbody th.row-head:has(.row-tools):not(:has(.row-tools .quiet-button)) { padding-right: 44px; }
+  .kanban tbody th.row-head:not(:has(.row-tools .quiet-button)) .row-tools {
+    position: absolute;
+    top: 6px;
+    right: 8px;
+    margin-top: 0;
+    gap: 4px;
+  }
+  .kanban tbody th.row-head .row-tools { margin-top: 5px; gap: 6px; }
+  .kanban tbody tr[data-backup="true"] > th.row-head { padding-left: 18px; }
+  .row-meta { margin-top: 3px; font-size: 10.5px; line-height: 1.35; }
+  .row-status { margin-top: 3px; font-size: 10.5px; }
+  .kanban tbody td {
+    padding: 4px 10px 8px;
+    border: 0;
+    border-top: 1px dashed rgba(63, 63, 70, .55);
+  }
+  .kanban tbody td:empty { display: none; }
+  .kanban tbody td::before {
+    content: attr(data-label);
+    display: block;
+    margin-bottom: 4px;
+    font: 700 9px/1 var(--mono);
+    letter-spacing: .14em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .kanban tbody td[data-state="working"]::before { color: var(--violet); }
+  .kanban tbody td[data-state="waiting"]::before { color: var(--amber); }
+  .kanban tbody td[data-state="done"]::before { color: var(--ok); }
+  .kanban tbody td[data-state="finished"] { background: rgba(0, 0, 0, .18); }
+  .group-line { position: static; padding: 0 8px 0 4px; min-height: 32px; gap: 4px 10px; }
+  .cards { gap: 5px; }
+  .card-title { font-size: 12px; -webkit-line-clamp: 2; }
+  .stack { padding: 5px 8px; margin-bottom: 4px; }
+  .foryou { padding: 8px 10px 10px; }
+  .paused { padding: 8px 10px; }
 }
 
 /* A crowded cell: one tile, a stack of cards and how many, the edges of two more under it;

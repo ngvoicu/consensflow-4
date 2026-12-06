@@ -4065,3 +4065,53 @@ fn counsel_is_read_only_and_gates_messages_to_chief_and_leads_for_approval() {
     assert_eq!(l.board.ledger().pending_approvals(l.project.id).unwrap().len(), 0);
     assert_eq!(l.board.ledger().message(leftover.id).unwrap().unwrap().withheld, Some(cf_proto::Withheld::Declined));
 }
+
+#[test]
+fn member_change_can_rename_while_preserving_tasks_and_enforcing_uniqueness() {
+    let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
+    let you = Caller::Person;
+    let project = board.project_add(&you, "/work/rename", None).unwrap();
+    let w1 = board
+        .member_add(
+            &you,
+            &project,
+            "gpt-6-1-terra-max",
+            MemberRole::Worker,
+            "codex",
+            Some("gpt-6-1-terra"),
+            &[],
+            "p-w1",
+        )
+        .unwrap();
+    let _w2 =
+        board.member_add(&you, &project, "reviewer-one", MemberRole::Reviewer, "claude", None, &[], "p-w2").unwrap();
+    let task = board.task_new(&you, &project, "Fix login", "Details").unwrap();
+    board.assigned(&you, &task, &w1).unwrap();
+
+    // Rename alongside harness/model change preserves member.id and assigned task FK.
+    let runs = Runs {
+        harness: "claude",
+        model: Some("claude-opus-5-5"),
+        effort: Some("high"),
+        model_name: Some("claude-opus-5-5"),
+        args: &[],
+    };
+    let renamed = board
+        .member_change_runs_named(&you, &project, "gpt-6-1-terra-max", Some("claude-opus-5-5-high"), &runs)
+        .unwrap();
+    assert_eq!(renamed.id, w1.id);
+    assert_eq!(renamed.name, "claude-opus-5-5-high");
+    assert_eq!(renamed.harness, "claude");
+    assert_eq!(board.ledger().task(task.id).unwrap().unwrap().assignee, Some(w1.id));
+
+    // Reject duplicate active names and invalid handles without mutating the member.
+    assert!(matches!(
+        board.member_change_runs_named(&you, &project, "claude-opus-5-5-high", Some("reviewer-one"), &runs),
+        Err(BoardError::Refused(_))
+    ));
+    assert!(matches!(
+        board.member_change_runs_named(&you, &project, "claude-opus-5-5-high", Some("Bad Name!"), &runs),
+        Err(BoardError::Refused(_))
+    ));
+    assert_eq!(board.ledger().member(w1.id).unwrap().unwrap().name, "claude-opus-5-5-high");
+}

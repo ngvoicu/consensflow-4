@@ -5,6 +5,10 @@ import { Fragment, type MouseEvent, type ReactNode } from "react";
 import { insideTheShell, openExternalLink } from "../host/tauriShell";
 import { cleanPlainUrl } from "../terminal/links";
 
+import { splitTableCells } from "./specsFolder";
+
+type InternalLinkResolver = (href: string) => (() => void) | null;
+
 function handleExternalClick(href: string) {
   return (event: MouseEvent<HTMLAnchorElement>) => {
     if (!insideTheShell()) {
@@ -65,7 +69,7 @@ export function safeHttpUrl(raw: string): string | null {
 }
 
 /** Parses inline Markdown (code spans, images rendered as text, links, bold, italic, strike, bare URLs). */
-function renderInline(source: string, keyPrefix: string): ReactNode[] {
+function renderInline(source: string, keyPrefix: string, resolveLink?: InternalLinkResolver): ReactNode[] {
   const out: ReactNode[] = [];
   let rest = source;
   let idx = 0;
@@ -96,19 +100,29 @@ function renderInline(source: string, keyPrefix: string): ReactNode[] {
       continue;
     }
 
-    // 3. Markdown link [label](url) -> allow ONLY http:/https:
-    const linkMatch = /^\[([^\]]+)\]\(([^)\s]+)\)/.exec(rest);
+    // 3. Markdown link [label](url) -> allow http:/https:, or caller-verified in-folder links
+    const linkMatch = /^\[([^\]]+)\]\((?:<([^<>()\s]+)>|([^)\s]+))\)/.exec(rest);
     if (linkMatch) {
       const label = linkMatch[1] ?? "";
-      const safe = safeHttpUrl(linkMatch[2] ?? "");
+      const rawHref = linkMatch[2] ?? linkMatch[3] ?? "";
+      const safe = safeHttpUrl(rawHref);
       if (safe) {
         out.push(
           <a key={`${keyPrefix}-a${idx++}`} className="md-link" href={safe} target="_blank" rel="noopener noreferrer" onClick={handleExternalClick(safe)}>
-            {renderInline(label, `${keyPrefix}-al${idx}`)}
+            {renderInline(label, `${keyPrefix}-al${idx}`, resolveLink)}
           </a>,
         );
       } else {
-        out.push(<Fragment key={`${keyPrefix}-badlink${idx++}`}>{label}</Fragment>);
+        const internal = resolveLink?.(rawHref) ?? null;
+        if (internal) {
+          out.push(
+            <button key={`${keyPrefix}-il${idx++}`} type="button" className="md-link" onClick={internal}>
+              {renderInline(label, `${keyPrefix}-ili${idx}`, resolveLink)}
+            </button>,
+          );
+        } else {
+          out.push(<Fragment key={`${keyPrefix}-badlink${idx++}`}>{label}</Fragment>);
+        }
       }
       rest = rest.slice(linkMatch[0].length);
       continue;
@@ -118,7 +132,7 @@ function renderInline(source: string, keyPrefix: string): ReactNode[] {
     const boldMatch = /^(?:\*\*([^*\n]+)\*\*|__([^_\n]+)__)/.exec(rest);
     if (boldMatch) {
       const inner = boldMatch[1] ?? boldMatch[2] ?? "";
-      out.push(<strong key={`${keyPrefix}-b${idx++}`}>{renderInline(inner, `${keyPrefix}-bi${idx}`)}</strong>);
+      out.push(<strong key={`${keyPrefix}-b${idx++}`}>{renderInline(inner, `${keyPrefix}-bi${idx}`, resolveLink)}</strong>);
       rest = rest.slice(boldMatch[0].length);
       continue;
     }
@@ -126,7 +140,7 @@ function renderInline(source: string, keyPrefix: string): ReactNode[] {
     // 5. Strikethrough ~~...~~
     const strikeMatch = /^~~([^~\n]+)~~/.exec(rest);
     if (strikeMatch) {
-      out.push(<del key={`${keyPrefix}-s${idx++}`}>{renderInline(strikeMatch[1] ?? "", `${keyPrefix}-si${idx}`)}</del>);
+      out.push(<del key={`${keyPrefix}-s${idx++}`}>{renderInline(strikeMatch[1] ?? "", `${keyPrefix}-si${idx}`, resolveLink)}</del>);
       rest = rest.slice(strikeMatch[0].length);
       continue;
     }
@@ -134,7 +148,7 @@ function renderInline(source: string, keyPrefix: string): ReactNode[] {
     // 6. Italic *...* (avoid breaking snake_case words)
     const italicMatch = /^\*([^*\n]+)\*/.exec(rest);
     if (italicMatch) {
-      out.push(<em key={`${keyPrefix}-i${idx++}`}>{renderInline(italicMatch[1] ?? "", `${keyPrefix}-ii${idx}`)}</em>);
+      out.push(<em key={`${keyPrefix}-i${idx++}`}>{renderInline(italicMatch[1] ?? "", `${keyPrefix}-ii${idx}`, resolveLink)}</em>);
       rest = rest.slice(italicMatch[0].length);
       continue;
     }
@@ -169,28 +183,51 @@ function renderInline(source: string, keyPrefix: string): ReactNode[] {
 }
 
 /** Renders paragraph lines with explicit `<br />` between wrapped lines. */
-function renderLines(lines: string[], keyPrefix: string): ReactNode[] {
+function renderLines(lines: string[], keyPrefix: string, resolveLink?: InternalLinkResolver): ReactNode[] {
   return lines.map((line, i) => (
     <Fragment key={`${keyPrefix}-ln${i}`}>
       {i > 0 ? <br /> : null}
-      {renderInline(line, `${keyPrefix}-in${i}`)}
+      {renderInline(line, `${keyPrefix}-in${i}`, resolveLink)}
     </Fragment>
   ));
 }
 
-function isBlockStart(line: string): boolean {
+const TABLE_SEP_CELL = /^:?-{1,}:?$/;
+
+function isTableStart(lines: readonly string[], at: number): boolean {
+  const head = lines[at] ?? "";
+  const sep = lines[at + 1] ?? "";
+  if (!head.includes("|") || !sep.includes("|") || !sep.includes("-")) {
+    return false;
+  }
+  const headCells = splitTableCells(head);
+  const sepCells = splitTableCells(sep);
+  return headCells.length > 0 && headCells.length === sepCells.length && sepCells.every((cell) => TABLE_SEP_CELL.test(cell));
+}
+
+function isBlockStart(lines: readonly string[], at: number): boolean {
+  const line = lines[at] ?? "";
   return (
     /^\s*```/.test(line) ||
     /^#{1,6}\s+/.test(line) ||
     /^\s*>\s?/.test(line) ||
     /^\s*(?:---+|\*\*\*+|___+)\s*$/.test(line) ||
     /^\s*[-*+]\s+/.test(line) ||
-    /^\s*\d+\.\s+/.test(line)
+    /^\s*\d+\.\s+/.test(line) ||
+    isTableStart(lines, at)
   );
 }
 
-/** Safe Markdown renderer for assistant prose and compaction summaries (`A2-17`). */
-export function SafeMarkdown({ text }: { text: string }) {
+/** Safe Markdown renderer for assistant prose, compaction summaries, and spec documents (`A2-17`). */
+export function SafeMarkdown({
+  text,
+  headingLevels = "subordinate",
+  resolveLink,
+}: {
+  text: string;
+  headingLevels?: "subordinate" | "document";
+  resolveLink?: InternalLinkResolver | undefined;
+}) {
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   const blocks: ReactNode[] = [];
   let i = 0;
@@ -231,38 +268,66 @@ export function SafeMarkdown({ text }: { text: string }) {
       continue;
     }
 
-    // Heading (#..######) -> subordinate h3..h6 inside dialogs
+    // Heading (#..######) -> subordinate h3..h6 in History, or document h1..h6 in Specs viewer
     const heading = /^(#{1,6})\s+(.*)$/.exec(line);
     if (heading) {
       const level = heading[1]?.length ?? 1;
-      const content = renderInline((heading[2] ?? "").trim(), `h-${blockId}`);
-      const cls = `md-h md-h${level}`;
-      if (level === 1) {
-        blocks.push(
-          <h3 key={`b-${blockId++}`} className={cls}>
-            {content}
-          </h3>,
-        );
-      } else if (level === 2) {
-        blocks.push(
-          <h4 key={`b-${blockId++}`} className={cls}>
-            {content}
-          </h4>,
-        );
-      } else if (level === 3) {
-        blocks.push(
-          <h5 key={`b-${blockId++}`} className={cls}>
-            {content}
-          </h5>,
-        );
+      const content = renderInline((heading[2] ?? "").trim(), `h-${blockId}`, resolveLink);
+      const cls = `md-h md-h${level} md-heading`;
+      const effective = headingLevels === "document" ? level : Math.min(6, level + 2);
+      if (effective === 1) {
+        blocks.push(<h1 key={`b-${blockId++}`} className={cls}>{content}</h1>);
+      } else if (effective === 2) {
+        blocks.push(<h2 key={`b-${blockId++}`} className={cls}>{content}</h2>);
+      } else if (effective === 3) {
+        blocks.push(<h3 key={`b-${blockId++}`} className={cls}>{content}</h3>);
+      } else if (effective === 4) {
+        blocks.push(<h4 key={`b-${blockId++}`} className={cls}>{content}</h4>);
+      } else if (effective === 5) {
+        blocks.push(<h5 key={`b-${blockId++}`} className={cls}>{content}</h5>);
       } else {
-        blocks.push(
-          <h6 key={`b-${blockId++}`} className={cls}>
-            {content}
-          </h6>,
-        );
+        blocks.push(<h6 key={`b-${blockId++}`} className={cls}>{content}</h6>);
       }
       i += 1;
+      continue;
+    }
+
+    // GFM pipe table
+    if (isTableStart(lines, i)) {
+      const headCells = splitTableCells(lines[i] ?? "");
+      i += 2;
+      const bodyRows: string[][] = [];
+      while (i < lines.length && (lines[i] ?? "").trim() !== "" && (lines[i] ?? "").includes("|")) {
+        bodyRows.push(splitTableCells(lines[i] ?? ""));
+        i += 1;
+      }
+      const key = `tbl-${blockId++}`;
+      blocks.push(
+        <div key={key} className="md-table">
+          <table>
+            <thead>
+              <tr>
+                {headCells.map((cell, colIdx) => (
+                  <th key={`${key}-h${colIdx}`}>{renderInline(cell, `${key}-hi${colIdx}`, resolveLink)}</th>
+                ))}
+              </tr>
+            </thead>
+            {bodyRows.length > 0 ? (
+              <tbody>
+                {bodyRows.map((row, rowIdx) => (
+                  <tr key={`${key}-r${rowIdx}`}>
+                    {headCells.map((_, colIdx) => (
+                      <td key={`${key}-r${rowIdx}-c${colIdx}`}>
+                        {renderInline(row[colIdx] ?? "", `${key}-r${rowIdx}-ci${colIdx}`, resolveLink)}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            ) : null}
+          </table>
+        </div>,
+      );
       continue;
     }
 
@@ -275,13 +340,13 @@ export function SafeMarkdown({ text }: { text: string }) {
       }
       blocks.push(
         <blockquote key={`b-${blockId++}`} className="md-quote">
-          {renderLines(quoteLines, `q-${blockId}`)}
+          {renderLines(quoteLines, `q-${blockId}`, resolveLink)}
         </blockquote>,
       );
       continue;
     }
 
-    // Unordered list
+    // Unordered list (with GFM task-list checkboxes)
     if (/^\s*[-*+]\s+/.test(line)) {
       const items: string[] = [];
       while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i] ?? "")) {
@@ -291,9 +356,19 @@ export function SafeMarkdown({ text }: { text: string }) {
       const key = `ul-${blockId++}`;
       blocks.push(
         <ul key={key} className="md-list">
-          {items.map((item, idx) => (
-            <li key={`${key}-${idx}`}>{renderInline(item, `${key}-i${idx}`)}</li>
-          ))}
+          {items.map((item, idx) => {
+            const taskMatch = /^\[([ xX])\]\s+(.*)$/.exec(item);
+            if (taskMatch) {
+              const checked = (taskMatch[1] ?? "").toLowerCase() === "x";
+              return (
+                <li key={`${key}-${idx}`} className="md-task">
+                  <input type="checkbox" checked={checked} readOnly tabIndex={-1} aria-label={checked ? "Done" : "Not done"} />
+                  <span>{renderInline(taskMatch[2] ?? "", `${key}-i${idx}`, resolveLink)}</span>
+                </li>
+              );
+            }
+            return <li key={`${key}-${idx}`}>{renderInline(item, `${key}-i${idx}`, resolveLink)}</li>;
+          })}
         </ul>,
       );
       continue;
@@ -310,7 +385,7 @@ export function SafeMarkdown({ text }: { text: string }) {
       blocks.push(
         <ol key={key} className="md-list">
           {items.map((item, idx) => (
-            <li key={`${key}-${idx}`}>{renderInline(item, `${key}-i${idx}`)}</li>
+            <li key={`${key}-${idx}`}>{renderInline(item, `${key}-i${idx}`, resolveLink)}</li>
           ))}
         </ol>,
       );
@@ -320,14 +395,14 @@ export function SafeMarkdown({ text }: { text: string }) {
     // Paragraph: collect contiguous non-blank, non-block-start lines
     const paraLines: string[] = [line];
     i += 1;
-    while (i < lines.length && (lines[i] ?? "").trim() !== "" && !isBlockStart(lines[i] ?? "")) {
+    while (i < lines.length && (lines[i] ?? "").trim() !== "" && !isBlockStart(lines, i)) {
       paraLines.push(lines[i] ?? "");
       i += 1;
     }
     const key = `p-${blockId++}`;
     blocks.push(
       <p key={key} className="md-p">
-        {renderLines(paraLines, key)}
+        {renderLines(paraLines, key, resolveLink)}
       </p>,
     );
   }

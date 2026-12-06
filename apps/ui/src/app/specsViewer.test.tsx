@@ -1,0 +1,376 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import type { BoardCall } from "../bindings/BoardCall";
+import type { BoardView } from "../bindings/BoardView";
+import type { HostResponse } from "../bindings/HostResponse";
+import type { MemberView } from "../bindings/MemberView";
+import type { Bridge } from "../host/bridge";
+import { ProjectSettingsDialog } from "./dialogs/ProjectSettingsDialog";
+import { SpecsDialog } from "./dialogs/SpecsDialog";
+import { looksModelDerivedName, suggestedModelName } from "./projectForms";
+import { arrange, frontmatter, linkTarget, readRegistry } from "./specsFolder";
+
+beforeAll(() => {
+  if (!HTMLDialogElement.prototype.showModal) {
+    HTMLDialogElement.prototype.showModal = function showModal() {
+      this.setAttribute("open", "");
+    };
+  }
+  if (!HTMLDialogElement.prototype.close) {
+    HTMLDialogElement.prototype.close = function close() {
+      this.removeAttribute("open");
+    };
+  }
+});
+
+let root: Root | null = null;
+afterEach(() => {
+  act(() => root?.unmount());
+  root = null;
+  document.body.replaceChildren();
+});
+
+async function flush(turns = 4): Promise<void> {
+  for (let i = 0; i < turns; i += 1) {
+    await act(async () => {
+      await Promise.resolve();
+    });
+  }
+}
+
+async function mount(element: React.ReactElement): Promise<HTMLElement> {
+  const page = document.createElement("div");
+  document.body.append(page);
+  root = createRoot(page);
+  await act(async () => {
+    root?.render(element);
+  });
+  await flush();
+  return page;
+}
+
+function makeSpecsBridge(): { bridge: Bridge; calls: BoardCall[] } {
+  const calls: BoardCall[] = [];
+  const registryText = [
+    "# Spec Registry",
+    "",
+    "| ID | Title | Status | Priority | Progress | Updated |",
+    "| --- | --- | --- | --- | --- | --- |",
+    "| [auth-flow](./auth-flow/SPEC.md) | Authentication Flow | active | P0 | 3/5 | 2026-12-06 |",
+    "| billing | Billing Engine | completed | P1 | 4/4 | 2026-12-01 |",
+  ].join("\n");
+  const authSpec = [
+    "---",
+    "id: auth-flow",
+    "status: active",
+    "owner: chief",
+    "---",
+    "",
+    "# Authentication Flow",
+    "",
+    "| Phase | Goal |",
+    "| --- | --- |",
+    "| 1 | Token validation |",
+    "",
+    "- [x] Add login route",
+    "- [ ] Add refresh token rotation",
+    "",
+    "See [research notes](./research-01.md) for benchmarks.",
+  ].join("\n");
+  const research = "# Research 01\n\nBenchmarks look solid.";
+
+  const bridge: Bridge = {
+    onEvent: () => () => undefined,
+    request: async (req): Promise<HostResponse> => {
+      if (req.op !== "board") return { kind: "ok" };
+      calls.push(req.call);
+      if (req.call.call === "specsTree") {
+        return {
+          kind: "board",
+          reply: {
+            reply: "specsTree",
+            tree: {
+              folder: ".specs",
+              effective: { on: true, folder: ".specs", variant: "core" },
+              exists: true,
+              truncated: false,
+              entries: [
+                { name: "assets", path: "assets", kind: "dir", size: null, entries: [{ name: "spec.css", path: "assets/spec.css", kind: "file", size: 120, entries: [] }] },
+                { name: "billing", path: "billing", kind: "dir", size: null, entries: [{ name: "SPEC.md", path: "billing/SPEC.md", kind: "file", size: 42, entries: [] }] },
+                {
+                  name: "auth-flow",
+                  path: "auth-flow",
+                  kind: "dir",
+                  size: null,
+                  entries: [
+                    { name: "research-01.md", path: "auth-flow/research-01.md", kind: "file", size: research.length, entries: [] },
+                    { name: "SPEC.md", path: "auth-flow/SPEC.md", kind: "file", size: authSpec.length, entries: [] },
+                    { name: "diagram.png", path: "auth-flow/diagram.png", kind: "file", size: 8, entries: [] },
+                  ],
+                },
+                { name: "registry.md", path: "registry.md", kind: "file", size: registryText.length, entries: [] },
+              ],
+            },
+          },
+        };
+      }
+      if (req.call.call === "specsFile") {
+        const p = req.call.path;
+        if (p === "registry.md") {
+          return { kind: "board", reply: { reply: "specsFile", file: { folder: ".specs", path: p, content: registryText, isHtml: false, size: registryText.length, truncated: false } } };
+        }
+        if (p === "auth-flow/SPEC.md") {
+          return { kind: "board", reply: { reply: "specsFile", file: { folder: ".specs", path: p, content: authSpec, isHtml: false, size: authSpec.length, truncated: false } } };
+        }
+        if (p === "auth-flow/research-01.md") {
+          return { kind: "board", reply: { reply: "specsFile", file: { folder: ".specs", path: p, content: research, isHtml: false, size: research.length, truncated: false } } };
+        }
+        if (p === "auth-flow/diagram.png") {
+          return {
+            kind: "board",
+            reply: {
+              reply: "specsFile",
+              file: { folder: ".specs", path: p, content: "", isHtml: false, imageBase64: "iVBORw0KGgo=", imageMime: "image/png", size: 8, truncated: false },
+            },
+          };
+        }
+      }
+      return { kind: "ok" };
+    },
+  };
+  return { bridge, calls };
+}
+
+describe("CF3-style Specs viewer & helpers", () => {
+  it("parses registry rows, arranges folders by registry title, extracts frontmatter, and resolves safe relative links", () => {
+    const reg = readRegistry("| Title | ID | Progress | Priority | Status | Updated |\n| - | - | - | - | - | - |\n| One | [s1](./s1/SPEC.md) | 2/4 | P0 | active | 2026-12-06 |");
+    expect(reg?.rows[0]).toMatchObject({ id: "s1", title: "One", done: 2, total: 4, status: "active", href: "./s1/SPEC.md" });
+
+    const tree = arrange(
+      [
+        { name: "assets", path: "assets", kind: "dir", size: null, entries: [] },
+        { name: "s1", path: "s1", kind: "dir", size: null, entries: [{ name: "research-2.md", path: "s1/research-2.md", kind: "file", size: 1, entries: [] }, { name: "SPEC.md", path: "s1/SPEC.md", kind: "file", size: 1, entries: [] }] },
+        { name: "registry.md", path: "registry.md", kind: "file", size: 1, entries: [] },
+      ],
+      reg?.rows ?? [],
+    );
+    expect(tree.map((e) => e.label)).toEqual(["registry.md", "One", "assets"]);
+    expect(tree[1]?.kind === "dir" && tree[1].entries.map((e) => e.name)).toEqual(["SPEC.md", "research-2.md"]);
+    expect(tree[2]?.kind === "dir" && tree[2].open).toBe(false);
+
+    const fm = frontmatter("---\nid: s1\nstatus: active\n---\n# Hi");
+    expect(fm).toEqual({ fields: [["id", "s1"], ["status", "active"]], body: "# Hi" });
+
+    const files = new Set(["registry.md", "s1/SPEC.md", "s1/research-2.md"]);
+    expect(linkTarget("s1/SPEC.md", "./research-2.md", ".specs", files)).toBe("s1/research-2.md");
+    expect(linkTarget("s1/SPEC.md", "../../etc/passwd", ".specs", files)).toBeNull();
+    expect(linkTarget("s1/SPEC.md", "https://example.com", ".specs", files)).toBeNull();
+  });
+
+  it("renders registry progress rows, navigates into frontmatter + GFM table + checkboxes + relative links + inline images", async () => {
+    const { bridge } = makeSpecsBridge();
+    const page = await mount(
+      <SpecsDialog
+        bridge={bridge}
+        projectSlug="iym"
+        projectName="IYM"
+        onOpenProjectSettings={() => undefined}
+        onOpenAppDefaults={() => undefined}
+        onClose={() => undefined}
+      />,
+    );
+
+    const authRow = page.querySelector<HTMLButtonElement>('button.registry-row[data-spec="auth-flow"]');
+    expect(authRow).not.toBeNull();
+    expect(page.textContent).toContain("3/5");
+    expect(page.querySelector('[role="progressbar"]')).not.toBeNull();
+    const summaries = [...page.querySelectorAll(".tree-folder > summary")].map((el) => el.textContent);
+    expect(summaries).toEqual(["Authentication Flow", "Billing Engine", "assets"]);
+
+    await act(async () => {
+      authRow?.click();
+    });
+    await flush();
+    expect(page.textContent).toContain("Token validation");
+    expect(page.querySelector(".spec-fields")?.textContent).toContain("owner");
+    expect(page.querySelectorAll('input[type="checkbox"]').length).toBe(2);
+
+    const researchLink = [...page.querySelectorAll<HTMLButtonElement>("button.md-link")].find((b) => b.textContent === "research notes");
+    expect(researchLink).toBeDefined();
+    await act(async () => {
+      researchLink?.click();
+    });
+    await flush();
+    expect(page.textContent).toContain("Benchmarks look solid.");
+
+    const imgBtn = page.querySelector<HTMLButtonElement>('button.tree-file[data-path="auth-flow/diagram.png"]');
+    await act(async () => {
+      imgBtn?.click();
+    });
+    await flush();
+    const img = page.querySelector<HTMLImageElement>("img.specs-image");
+    expect(img?.src).toBe("data:image/png;base64,iVBORw0KGgo=");
+  });
+});
+
+describe("Model-derived member auto-rename", () => {
+  it("detects model-derived handles without touching short custom handles", () => {
+    expect(looksModelDerivedName("gpt-6-1-terra-max", "codex", "gpt-6-1-terra", "max")).toBe(true);
+    expect(looksModelDerivedName("codex-gpt-6-2-astra-xhigh", "claude", "claude-fable-5-2", "high")).toBe(true);
+    expect(looksModelDerivedName("w1", "codex", "gpt-6-1-terra", "max")).toBe(false);
+    expect(looksModelDerivedName("alice", "claude", "claude-opus-5-5", "high")).toBe(false);
+
+    expect(suggestedModelName("claude", "claude-opus-5-5", "high", [])).toBe("claude-opus-5-5-high");
+    expect(suggestedModelName("claude", "claude-opus-5-5", "high", ["claude-opus-5-5-high"])).toBe("claude-opus-5-5-high-2");
+    expect(suggestedModelName("agy", "gemini-4-neon-xhigh", "xhigh", [])).toBe("gemini-4-neon-xhigh");
+    expect(suggestedModelName("codex", "", "", [], { backup: true })).toBe("codex-default-backup");
+  });
+
+  it("auto-updates a model-derived worker name when changing harness/model in ProjectSettingsDialog", async () => {
+    const calls: BoardCall[] = [];
+    const onRenamed = vi.fn();
+    const worker: MemberView = {
+      name: "gpt-6-1-terra-max",
+      role: "worker",
+      tier: "standard",
+      backupOf: null,
+      harness: "codex",
+      model: "gpt-6-1-terra",
+      modelName: "gpt-6-1-terra",
+      effort: "max",
+      args: [],
+      ownHands: false,
+      running: false,
+      stopped: false,
+      status: null,
+      paneId: null,
+      startedOn: null,
+      restartsAtRest: false,
+      switchingTo: null,
+      unread: 0,
+      held: null,
+      note: null,
+      terminals: [],
+    };
+    const chief: MemberView = {
+      ...worker,
+      name: "chief",
+      role: "chief",
+      tier: null,
+      harness: "agy",
+      model: "gemini-4-neon-xhigh",
+      modelName: "gemini-4-neon-xhigh",
+      effort: null,
+      running: true,
+    };
+    const board: BoardView = {
+      project: { slug: "iym", name: "IYM", dir: "/work/iym", description: null, paused: false },
+      members: [chief, worker],
+      tasks: [],
+      unreadForYou: 0,
+      change: 1,
+    };
+    const bridge: Bridge = {
+      onEvent: () => () => undefined,
+      request: async (req): Promise<HostResponse> => {
+        if (req.op !== "board") return { kind: "ok" };
+        calls.push(req.call);
+        if (req.call.call === "harnesses") {
+          return {
+            kind: "board",
+            reply: {
+              reply: "harnesses",
+              harnesses: [
+                { id: "codex", displayName: "Codex", installed: true, canGenerateImages: true, supportsMcp: true, version: "1.0" },
+                { id: "claude", displayName: "Claude Code", installed: true, canGenerateImages: false, supportsMcp: true, version: "2.1" },
+              ],
+            },
+          };
+        }
+        if (req.call.call === "models") {
+          const isClaude = req.call.harness === "claude";
+          return {
+            kind: "board",
+            reply: {
+              reply: "models",
+              harness: req.call.harness,
+              read: isClaude ? "tok-claude" : "tok-codex",
+              listing: {
+                models: isClaude
+                  ? [{ id: "claude-opus-5-5", label: "Claude Opus 5.5", efforts: ["high"], defaultEffort: "high", markedDefault: true }]
+                  : [{ id: "gpt-6-1-terra", label: "GPT 6.1 Terra", efforts: ["max"], defaultEffort: "max", markedDefault: true }],
+                readAt: 1,
+                freshness: { state: "fresh" },
+                how: "mock",
+              },
+            },
+          };
+        }
+        if (req.call.call === "memberChange") {
+          return {
+            kind: "board",
+            reply: {
+              reply: "memberChanged",
+              member: {
+                ...worker,
+                name: req.call.new_name ?? req.call.name,
+                harness: req.call.harness,
+                model: req.call.model,
+                modelName: req.call.model,
+                effort: req.call.effort ?? null,
+              },
+            },
+          };
+        }
+        if (req.call.call === "specsGet") {
+          return {
+            kind: "board",
+            reply: {
+              reply: "specsSettings",
+              settings: { app: { on: false, folder: null, variant: null }, applied: { on: false, folder: ".specs", variant: "core" }, specmint: { version: "3.0.1", variants: [] } },
+            },
+          };
+        }
+        return { kind: "ok" };
+      },
+    };
+
+    const page = await mount(
+      <ProjectSettingsDialog bridge={bridge} board={board} onChanged={() => undefined} onRenamed={onRenamed} onClose={() => undefined} />,
+    );
+    const editBtn = page.querySelector<HTMLButtonElement>('button[aria-label="Edit gpt-6-1-terra-max"]');
+    await act(async () => {
+      editBtn?.click();
+    });
+    await flush();
+
+    const harnessSelect = page.querySelector<HTMLSelectElement>('select[aria-label="Harness for gpt-6-1-terra-max"]');
+    expect(harnessSelect).not.toBeNull();
+    const setSelect = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+    await act(async () => {
+      setSelect?.call(harnessSelect, "claude");
+      harnessSelect?.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await flush(6);
+
+    const nameInput = page.querySelector<HTMLInputElement>('input[aria-label="Name for gpt-6-1-terra-max"]');
+    expect(nameInput?.value).toBe("claude-opus-5-5-high");
+
+    const form = page.querySelector<HTMLFormElement>("form.staff-add");
+    await act(async () => {
+      form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    expect(calls.find((c) => c.call === "memberChange")).toMatchObject({
+      call: "memberChange",
+      name: "gpt-6-1-terra-max",
+      new_name: "claude-opus-5-5-high",
+      harness: "claude",
+      model: "claude-opus-5-5",
+      effort: "high",
+    });
+    expect(onRenamed).toHaveBeenCalledWith("gpt-6-1-terra-max", "claude-opus-5-5-high");
+  });
+});

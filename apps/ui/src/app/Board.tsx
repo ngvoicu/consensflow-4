@@ -714,7 +714,7 @@ function CellsOf({ cells, who, holder, actions }: { cells: Cells; who: string; h
       {COLUMNS.map((column) => {
         const cell = cellOf(cells[column.state]);
         return (
-          <td key={column.state} data-state={column.state}>
+          <td key={column.state} data-state={column.state} data-label={column.title}>
             {cell.kind === "stack" ? (
               <button type="button" className="stack" onClick={() => actions.onOpenStack(`${column.title} · ${who}`, cell.tasks)}>
                 <Icon paths={ICONS.stack} />

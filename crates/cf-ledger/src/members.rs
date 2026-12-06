@@ -141,6 +141,12 @@ impl Ledger {
         )
     }
 
+    /// Renames a member in place; every task, message, conversation, and transcript row keeps
+    /// pointing at its immutable `members.id`.
+    pub fn member_rename(&self, id: i64, new_name: &str) -> Result<(), LedgerError> {
+        self.exec("UPDATE members SET name = ?2 WHERE id = ?1", params![id, new_name])
+    }
+
     /// Writes down that the person stopped a member, or started it again.
     pub fn member_set_stopped(&self, id: i64, stopped: bool) -> Result<(), LedgerError> {
         self.exec("UPDATE members SET stopped = ?2 WHERE id = ?1", params![id, i64::from(stopped)])

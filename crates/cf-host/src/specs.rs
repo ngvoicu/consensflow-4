@@ -10,12 +10,26 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use base64::Engine as _;
 use cf_proto::{check_specs_folder, EffectiveSpecs, SpecEntry, SpecsFileView, SpecsTreeView};
 
 const MAX_DEPTH: usize = 6;
 const MAX_ENTRIES: usize = 400;
 const MAX_FILE_BYTES: usize = 512 * 1024;
+const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ASSET_BYTES: usize = 512 * 1024;
+
+fn image_mime_for(path: &str) -> Option<&'static str> {
+    let ext = path.rsplit('.').next()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "svg" => Some("image/svg+xml"),
+        _ => None,
+    }
+}
 
 const SPECS_HTML_CSP: &str = r#"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;">"#;
 
@@ -136,6 +150,29 @@ pub fn read_specs_file(project_dir: &Path, folder: &str, rel_path: &str) -> Resu
         return Err(format!("`{safe_rel}` is not a file."));
     }
     let size = meta.len();
+    if let Some(mime) = image_mime_for(&safe_rel) {
+        if size as usize > MAX_IMAGE_BYTES {
+            return Err(format!("`{safe_rel}` is too large to display ({size} bytes; limit is 2 MB)."));
+        }
+        let raw = fs::read(&canon).map_err(|why| format!("Could not read `{safe_rel}`: {why}"))?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&raw);
+        let text_content = if mime == "image/svg+xml" && raw.len() <= MAX_FILE_BYTES {
+            String::from_utf8(raw).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        return Ok(SpecsFileView {
+            folder: folder.to_owned(),
+            path: safe_rel,
+            content: text_content,
+            rendered_html: None,
+            is_html: false,
+            image_base64: Some(encoded),
+            image_mime: Some(mime.to_owned()),
+            size,
+            truncated: false,
+        });
+    }
     let mut buf = Vec::new();
     File::open(&canon)
         .map_err(|why| format!("Could not open `{safe_rel}`: {why}"))?
@@ -158,7 +195,17 @@ pub fn read_specs_file(project_dir: &Path, folder: &str, rel_path: &str) -> Resu
     } else {
         None
     };
-    Ok(SpecsFileView { folder: folder.to_owned(), path: safe_rel, content, rendered_html, is_html, size, truncated })
+    Ok(SpecsFileView {
+        folder: folder.to_owned(),
+        path: safe_rel,
+        content,
+        rendered_html,
+        is_html,
+        image_base64: None,
+        image_mime: None,
+        size,
+        truncated,
+    })
 }
 
 fn read_bounded_asset(root: &Path, base_dir: &Path, href: &str) -> Option<String> {
@@ -257,5 +304,11 @@ mod tests {
         assert!(rendered.contains("window.__ok = true;"));
 
         assert!(read_specs_file(&proj, ".specs", "../secret.txt").is_err());
+
+        fs::write(specs.join("auth/wireframe.png"), [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]).unwrap();
+        let img = read_specs_file(&proj, ".specs", "auth/wireframe.png").unwrap();
+        assert_eq!(img.image_mime.as_deref(), Some("image/png"));
+        assert!(img.image_base64.is_some());
+        assert_eq!(img.size, 8);
     }
 }

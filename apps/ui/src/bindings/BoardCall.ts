@@ -24,7 +24,12 @@ read: string | null, args: Array<string>,
 /**
  * For a Chief or a lead hired post-creation: whether it does work with its own hands (`A2-03`).
  */
-own_hands?: boolean, } | { "call": "memberChange", name: string, harness: string, model: string | null, 
+own_hands?: boolean, } | { "call": "memberChange", name: string, 
+/**
+ * Optional replacement handle when renaming a team member alongside (or without) a
+ * harness/model change. Omitted / `None` leaves `name` unchanged.
+ */
+new_name?: string, harness: string, model: string | null, 
 /**
  * The effort it runs at, one its model lists.
  */

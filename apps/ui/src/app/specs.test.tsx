@@ -220,10 +220,11 @@ describe("SpecsDialog", () => {
         onClose={() => undefined}
       />,
     );
-    expect(page.textContent).toContain("On · core-html · .specs");
-    expect(page.querySelector(".specs-md-body a.md-link")?.getAttribute("href")).toBe("https://example.com/");
+    expect(page.querySelector(".specs-folder")?.textContent).toBe(".specs");
+    expect(page.querySelector(".specs-status-badge")?.textContent).toBe("On · core-html");
+    expect(page.querySelector(".spec-markdown a.md-link")?.getAttribute("href")).toBe("https://example.com/");
 
-    const htmlBtn = [...page.querySelectorAll<HTMLButtonElement>(".specs-tree-file button")].find((b) =>
+    const htmlBtn = [...page.querySelectorAll<HTMLButtonElement>("button.tree-file")].find((b) =>
       b.textContent?.includes("SPEC.html"),
     );
     await act(async () => {
@@ -237,6 +238,6 @@ describe("SpecsDialog", () => {
     await act(async () => {
       page.querySelector<HTMLButtonElement>(".specs-mode-btn")?.click();
     });
-    expect(page.querySelector("pre.specs-source")?.textContent).toContain("Raw Auth");
+    expect(page.querySelector("pre.specs-plain")?.textContent).toContain("Raw Auth");
   });
 });

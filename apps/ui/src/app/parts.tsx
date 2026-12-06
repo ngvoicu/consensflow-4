@@ -73,7 +73,7 @@ export function FoldButton({ pressed, what, to, onClick }: { pressed: boolean; w
  * A dialog over the window, the browser's own: it holds the keyboard while it is open, and
  * Esc closes it. Closed too by a press on what is behind it.
  */
-export function Dialog({ kind, labelledBy, onClose, children }: { kind?: "settings" | "wide" | "history"; labelledBy: string; onClose: () => void; children: ReactNode }) {
+export function Dialog({ kind, labelledBy, onClose, children }: { kind?: "settings" | "wide" | "history" | "specs"; labelledBy: string; onClose: () => void; children: ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const dialog = ref.current;
@@ -83,7 +83,7 @@ export function Dialog({ kind, labelledBy, onClose, children }: { kind?: "settin
     // Not closed here when it goes: it goes with the page that drew it, and closing it would
     // say "closed" to that page a second time.
   }, []);
-  const className = kind === "wide" ? "dialog-wide" : kind === "history" ? "history-viewer" : kind;
+  const className = kind === "wide" ? "dialog-wide" : kind === "history" ? "history-viewer" : kind === "specs" ? "specs-viewer" : kind;
   return (
     <dialog
       ref={ref}

@@ -48,12 +48,47 @@ impl Board {
         name: &str,
         runs: &Runs<'_>,
     ) -> Result<Member, BoardError> {
+        self.member_change_runs_named(caller, project, name, None, runs)
+    }
+
+    /// As [`Board::member_change_runs`], optionally renaming the member atomically in the same
+    /// transaction when `new_name` differs from `name`.
+    pub fn member_change_runs_named(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        name: &str,
+        new_name: Option<&str>,
+        runs: &Runs<'_>,
+    ) -> Result<Member, BoardError> {
         Self::person_only(caller, "change a team member")?;
+        let trimmed_rename = new_name.map(str::trim).filter(|candidate| !candidate.is_empty());
         self.ledger.atomic(|| {
             let member = self
                 .ledger
                 .member_by_name(project.id, name)?
                 .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
+            if let Some(next) = trimmed_rename.filter(|next| *next != member.name) {
+                if !member_name_is_plain(next) {
+                    return refused(
+                        "a team member's name is lowercase letters, digits and hyphens, up to 32 characters, \
+                         not starting with a hyphen, and not person or board",
+                    );
+                }
+                if let Some(clash) = self
+                    .ledger
+                    .all_members_in_project(project.id)?
+                    .into_iter()
+                    .find(|other| other.id != member.id && other.name == next)
+                {
+                    return if !clash.left {
+                        refused(format!("a team member is already named {next}"))
+                    } else {
+                        refused(format!("a former team member was already named {next}; pick another name"))
+                    };
+                }
+                self.ledger.member_rename(member.id, next)?;
+            }
             if member.role == MemberRole::Designer {
                 image_designer_runs(runs.harness, runs.model, runs.effort)?;
             }

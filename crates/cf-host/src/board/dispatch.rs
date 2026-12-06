@@ -503,7 +503,7 @@ impl BoardRuntime {
                 }
                 Ok(BoardReply::ProjectRemoved { project: shown, ended, all_ended })
             }
-            BoardCall::MemberChange { name, harness, model, effort, read, args } => {
+            BoardCall::MemberChange { name, new_name, harness, model, effort, read, args } => {
                 self.known_harness(&harness)?;
                 let was = board.ledger().member_by_name(project.id, &name)?;
                 if was.as_ref().is_some_and(|was| was.role == MemberRole::Designer) {
@@ -534,14 +534,18 @@ impl BoardRuntime {
                     args: &args,
                 };
                 let before = was.as_ref().map(|was| (was.harness.clone(), self.runs_on(was)));
-                let member = board.member_change_runs(caller, project, &name, &runs)?;
+                let member = board.member_change_runs_named(caller, project, &name, new_name.as_deref(), &runs)?;
                 // The later of the two acts stands: a Switch that waited is not done, where
                 // what the member runs on was changed (a Save of its own hands alone is no
                 // such change). Changing harness/model/effort also clears any active cooldown
                 // (`TEAM-34`).
-                if before != Some((member.harness.clone(), self.runs_on(&member))) {
+                let runs_changed = before != Some((member.harness.clone(), self.runs_on(&member)));
+                let renamed = member.name != name;
+                if runs_changed {
                     board.ledger().switch_clear(member.id)?;
                     warn_err("clear_cooldown_change", board.clear_cooldown(member.id));
+                }
+                if runs_changed || renamed {
                     self.schedule_team_notice(project.id);
                 }
                 self.change_when_at_rest(&member);

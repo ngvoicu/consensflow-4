@@ -715,6 +715,11 @@ pub enum BoardCall {
     /// person's alone.
     MemberChange {
         name: String,
+        /// Optional replacement handle when renaming a team member alongside (or without) a
+        /// harness/model change. Omitted / `None` leaves `name` unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        new_name: Option<String>,
         harness: String,
         model: Option<String>,
         /// The effort it runs at, one its model lists.

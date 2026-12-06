@@ -21,11 +21,11 @@
 }
 .fold-icon:hover { color: var(--text); border-color: var(--line); }
 .shell[data-projects="hidden"] { grid-template-columns: 34px minmax(0, 1fr); }
-.shell[data-projects="hidden"] .sidebar { padding: 8px 4px; overflow: hidden; background: rgba(14, 14, 17, .55); }
+.shell[data-projects="hidden"] .sidebar { padding: 0; overflow: hidden; background: rgba(14, 14, 17, .55); }
 .shell[data-projects="hidden"] .sidebar-title,
 .shell[data-projects="hidden"] .projects,
 .shell[data-projects="hidden"] .sidebar-footer { display: none; }
-.shell[data-projects="hidden"] .sidebar .panel-head { justify-content: center; }
+.shell[data-projects="hidden"] .sidebar .panel-head { justify-content: center; padding: 8px 4px 4px; min-height: 34px; }
 .shell[data-projects="hidden"] .sidebar .fold-icon svg { transform: rotate(180deg); }
 
 /* Buttons: one quiet style, one primary, one for what cannot be undone. */
@@ -225,6 +225,15 @@ button:disabled { opacity: .45; cursor: default; }
    as it takes, a word too long for the list broken where it must be rather than widening it. */
 .project-description { overflow-wrap: anywhere; font-size: 11px; color: var(--muted); }
 .project-name + .project-description { margin-top: -3px; }
+/* CF3-style card action footer: Close on active projects, Delete + Resume on paused ones. */
+.project-tools {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  padding: 6px 8px;
+  border-top: 1px solid var(--line-soft);
+}
+.project-tools .quiet-button { padding: 3px 9px; font-size: 12px; }
 /* A project's menu, opened where it was asked for and over whatever the page draws: it sits
    outside the list, which would clip it. */
 .project-menu {
@@ -308,6 +317,7 @@ button:disabled { opacity: .45; cursor: default; }
   text-overflow: ellipsis;
 }
 .col-rail-label {
+  align-self: start;
   border: 0;
   background: transparent;
   color: var(--muted);
@@ -317,8 +327,8 @@ button:disabled { opacity: .45; cursor: default; }
   writing-mode: vertical-rl;
   transform: rotate(180deg);
   cursor: pointer;
-  padding: 12px 6px;
-  margin: 0 auto;
+  padding: 10px 6px;
+  margin: 4px auto 0;
   white-space: nowrap;
 }
 .col-rail-label:hover { color: var(--text); }
@@ -366,6 +376,7 @@ button:disabled { opacity: .45; cursor: default; }
   padding: 8px;
   overflow: hidden;
 }
+.lead-stack[data-all-collapsed="true"] { align-content: start; overflow-y: auto; }
 .leads-col[data-resizing="true"] { cursor: row-resize; user-select: none; }
 .leads-col[data-resizing="true"] .terminal-card { pointer-events: none; }
 .lead-divider {
@@ -375,6 +386,8 @@ button:disabled { opacity: .45; cursor: default; }
   cursor: row-resize;
   touch-action: none;
 }
+.lead-divider[data-disabled="true"] { cursor: default; }
+.lead-divider[data-disabled="true"]::after { display: none; }
 .lead-divider::after {
   content: "";
   height: 2px;
@@ -382,7 +395,8 @@ button:disabled { opacity: .45; cursor: default; }
   border-radius: 2px;
   background: var(--line);
 }
-.lead-divider:hover::after, .lead-divider:focus-visible::after {
+.lead-divider:not([data-disabled="true"]):hover::after,
+.lead-divider:not([data-disabled="true"]):focus-visible::after {
   background: var(--violet);
   box-shadow: 0 0 10px var(--glow);
 }

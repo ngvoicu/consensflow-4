@@ -1,43 +1,134 @@
-import { useCallback, useEffect, useState } from "react";
-import type { SpecEntry } from "../../bindings/SpecEntry";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { SpecsFileView } from "../../bindings/SpecsFileView";
 import type { SpecsTreeView } from "../../bindings/SpecsTreeView";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
 import { SafeMarkdown } from "../markdown";
-import { Dialog, Icon, ICONS, Problem } from "../parts";
+import { Dialog, Problem } from "../parts";
+import {
+  arrange,
+  type ArrangedEntry,
+  filesOf,
+  firstFile,
+  frontmatter,
+  imageType,
+  kindOf,
+  linkTarget,
+  measure,
+  type ParsedRegistry,
+  readRegistry,
+  REGISTRY,
+  type RegistryRow,
+  rowFile,
+} from "../specsFolder";
 
-function formatBytes(bytes: number | null): string {
-  if (bytes === null) return "";
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+const STATUSES = new Set(["active", "paused", "completed", "archived"]);
+const MAX_ROWS = 500;
+
+function ancestorFolders(path: string): string[] {
+  const parts = path.split("/");
+  const parents: string[] = [];
+  for (let i = 1; i < parts.length; i += 1) {
+    parents.push(parts.slice(0, i).join("/"));
+  }
+  return parents;
 }
 
-function firstPreferredFile(entries: readonly SpecEntry[]): string | null {
-  const registry = entries.find((e) => e.kind === "file" && e.name.toLowerCase() === "registry.md");
-  if (registry) return registry.path;
-  for (const entry of entries) {
-    if (entry.kind === "dir" && entry.name !== "assets") {
-      const spec = entry.entries.find((c) => c.kind === "file" && (c.name === "SPEC.html" || c.name === "SPEC.md"));
-      if (spec) return spec.path;
-    }
+function ProgressCell({ row }: { row: RegistryRow }) {
+  if (row.total === null || row.done === null) {
+    return (
+      <span className="registry-progress">
+        <span className="progress-words">{row.progress}</span>
+      </span>
+    );
   }
-  const walk = (list: readonly SpecEntry[]): string | null => {
-    for (const entry of list) {
-      if (entry.kind === "file") return entry.path;
-      const nested = walk(entry.entries);
-      if (nested) return nested;
-    }
-    return null;
-  };
-  return walk(entries);
+  const done = Math.min(row.done, row.total);
+  const pct = row.total === 0 ? 0 : Math.round((done / row.total) * 100);
+  return (
+    <span className="registry-progress">
+      <span className="progress-bar" role="progressbar" aria-valuemin={0} aria-valuemax={row.total} aria-valuenow={done}>
+        <span className="progress-fill" style={{ width: `${pct}%` }} />
+      </span>
+      <span className="progress-words">
+        {row.done}/{row.total}
+      </span>
+    </span>
+  );
+}
+
+function RegistryView({
+  registry,
+  arranged,
+  folder,
+  files,
+  onOpen,
+}: {
+  registry: ParsedRegistry;
+  arranged: readonly ArrangedEntry[];
+  folder: string;
+  files: ReadonlySet<string>;
+  onOpen: (path: string) => void;
+}) {
+  const shownRows = registry.rows.slice(0, MAX_ROWS);
+  return (
+    <section className="spec-registry">
+      <h1 className="registry-heading">{registry.heading ?? "Spec Registry"}</h1>
+      <div className="registry-row registry-head" aria-hidden="true">
+        <span>Spec</span>
+        <span>Status</span>
+        <span>Priority</span>
+        <span>Progress</span>
+        <span>Updated</span>
+      </div>
+      <ol className="registry-rows" aria-label="Specs">
+        {shownRows.map((row, idx) => {
+          const opens = rowFile(row, arranged, folder, files);
+          const normStatus = row.status.toLowerCase();
+          return (
+            <li key={`${row.id}-${idx}`}>
+              <button
+                type="button"
+                className="registry-row"
+                data-spec={row.id}
+                disabled={opens === null}
+                title={opens === null ? `${row.id} has no folder here` : `Open ${opens}`}
+                onClick={() => {
+                  if (opens !== null) {
+                    onOpen(opens);
+                  }
+                }}
+              >
+                <span className="registry-title">
+                  <strong>{row.title || row.id}</strong>
+                  <small className={row.href === null ? undefined : "registry-link"}>{row.id}</small>
+                </span>
+                <span className="status-chip" data-status={STATUSES.has(normStatus) ? normStatus : "other"}>
+                  {row.status || "—"}
+                </span>
+                <span className="registry-priority">{row.priority || "—"}</span>
+                <ProgressCell row={row} />
+                <span className="registry-updated">{row.updated || "—"}</span>
+              </button>
+            </li>
+          );
+        })}
+      </ol>
+      {registry.rows.length > MAX_ROWS ? (
+        <p className="registry-more">
+          The registry lists {registry.rows.length} specs: the first {MAX_ROWS} are shown here. Every spec&apos;s folder is in the tree.
+        </p>
+      ) : null}
+    </section>
+  );
 }
 
 /**
- * Project Specs viewer dialog: reads the project's effective specs folder on the active host
- * (works identically over local and remote SSH connections), rendering Markdown with safe
- * clickable links and Specmint HTML pages inside a sandboxed offline iframe.
+ * Project Specs viewer dialog (CF3-inspired layout & richness):
+ * - Arranges the folder tree from `registry.md` with human titles and numeric ordering
+ * - Renders `registry.md` as interactive card rows with status chips and progress bars
+ * - Renders Markdown with frontmatter metadata pills, GFM tables, task checkboxes, and clickable in-folder links
+ * - Renders images inline (safe base64 data URIs) and Specmint HTML specs in an offline sandboxed iframe
+ * - Works over both local and remote SSH host connections.
  */
 export function SpecsDialog({
   bridge,
@@ -55,6 +146,7 @@ export function SpecsDialog({
   onClose: () => void;
 }) {
   const [tree, setTree] = useState<SpecsTreeView | null>(null);
+  const [registryRows, setRegistryRows] = useState<RegistryRow[]>([]);
   const [treeLoading, setTreeLoading] = useState(true);
   const [treeProblem, setTreeProblem] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
@@ -62,94 +154,163 @@ export function SpecsDialog({
   const [fileLoading, setFileLoading] = useState(false);
   const [fileProblem, setFileProblem] = useState<string | null>(null);
   const [rawMode, setRawMode] = useState(false);
-  const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(() => new Set(["assets"]));
+  const [folds, setFolds] = useState<Record<string, boolean>>({});
+  const readSeq = useRef(0);
+  const filePaneRef = useRef<HTMLElement>(null);
 
-  const loadFile = useCallback(
-    async (relPath: string) => {
+  const arranged = useMemo(() => (tree ? arrange(tree.entries, registryRows) : []), [tree, registryRows]);
+  const allFiles = useMemo(() => new Set(filesOf(arranged)), [arranged]);
+
+  const unfoldAncestors = useCallback((relPath: string) => {
+    const parents = ancestorFolders(relPath);
+    if (parents.length === 0) {
+      return;
+    }
+    setFolds((was) => {
+      let changed = false;
+      const next = { ...was };
+      for (const dir of parents) {
+        if (next[dir] === false) {
+          next[dir] = true;
+          changed = true;
+        }
+      }
+      return changed ? next : was;
+    });
+  }, []);
+
+  const chooseFile = useCallback(
+    async (relPath: string, preloaded: SpecsFileView | null = null) => {
+      const seq = ++readSeq.current;
       setSelected(relPath);
-      setFileLoading(true);
-      setFileProblem(null);
       setRawMode(false);
+      setFileProblem(null);
+      unfoldAncestors(relPath);
+      if (preloaded) {
+        setFileLoading(false);
+        setFile(preloaded);
+        if (filePaneRef.current) {
+          filePaneRef.current.scrollTop = 0;
+        }
+        return;
+      }
+      setFileLoading(true);
       const answer = await ask(bridge, projectSlug, { call: "specsFile", path: relPath });
+      if (seq !== readSeq.current) {
+        return;
+      }
       setFileLoading(false);
       if (answer.ok && answer.reply.reply === "specsFile") {
         setFile(answer.reply.file);
+        if (filePaneRef.current) {
+          filePaneRef.current.scrollTop = 0;
+        }
       } else if (!answer.ok) {
         setFile(null);
         setFileProblem(answer.why);
       }
     },
-    [bridge, projectSlug],
+    [bridge, projectSlug, unfoldAncestors],
   );
 
   const loadTree = useCallback(
     async (keepPath: string | null) => {
+      const seq = ++readSeq.current;
       setTreeLoading(true);
       setTreeProblem(null);
       const answer = await ask(bridge, projectSlug, { call: "specsTree" });
-      setTreeLoading(false);
+      if (seq !== readSeq.current) {
+        return;
+      }
       if (!answer.ok) {
+        setTreeLoading(false);
         setTree(null);
+        setRegistryRows([]);
         setTreeProblem(answer.why);
         return;
       }
       if (answer.reply.reply !== "specsTree") {
+        setTreeLoading(false);
         return;
       }
       const next = answer.reply.tree;
+      const registryEntry = next.entries.find((entry) => entry.kind === "file" && entry.name.toLowerCase() === REGISTRY);
+      let preloadedRegistry: SpecsFileView | null = null;
+      if (registryEntry) {
+        const regAnswer = await ask(bridge, projectSlug, { call: "specsFile", path: registryEntry.path });
+        if (seq !== readSeq.current) {
+          return;
+        }
+        if (regAnswer.ok && regAnswer.reply.reply === "specsFile") {
+          preloadedRegistry = regAnswer.reply.file;
+        }
+      }
+      setTreeLoading(false);
       setTree(next);
+      const parsedReg = preloadedRegistry ? readRegistry(preloadedRegistry.content) : null;
+      const rows = parsedReg?.rows ?? [];
+      setRegistryRows(rows);
       if (!next.exists || next.entries.length === 0) {
         setSelected(null);
         setFile(null);
         return;
       }
-      const target = keepPath ?? firstPreferredFile(next.entries);
+      const nextArranged = arrange(next.entries, rows);
+      const nextFiles = new Set(filesOf(nextArranged));
+      const target = keepPath !== null && nextFiles.has(keepPath) ? keepPath : firstFile(nextArranged);
       if (target) {
-        void loadFile(target);
+        const matchingRegistry = preloadedRegistry && target === preloadedRegistry.path ? preloadedRegistry : null;
+        void chooseFile(target, matchingRegistry);
+      } else {
+        setSelected(null);
+        setFile(null);
       }
     },
-    [bridge, projectSlug, loadFile],
+    [bridge, projectSlug, chooseFile],
   );
 
   useEffect(() => {
     void loadTree(null);
+    return () => {
+      readSeq.current += 1;
+    };
   }, [loadTree]);
 
-  const toggleDir = (path: string) => {
-    setCollapsedDirs((was) => {
-      const next = new Set(was);
-      if (next.has(path)) next.delete(path);
-      else next.add(path);
-      return next;
-    });
-  };
-
-  const renderTree = (entries: readonly SpecEntry[], depth = 0) => (
-    <ul className="specs-tree-list" data-depth={depth}>
+  const renderTree = (entries: readonly ArrangedEntry[]) => (
+    <ul className="tree-level">
       {entries.map((entry) => {
         if (entry.kind === "dir") {
-          const isOpen = !collapsedDirs.has(entry.path);
+          const isOpen = folds[entry.path] ?? entry.open;
           return (
-            <li key={entry.path} className="specs-tree-dir" data-open={String(isOpen)}>
-              <button type="button" className="specs-tree-btn" aria-expanded={isOpen} onClick={() => toggleDir(entry.path)}>
-                <Icon paths={ICONS.fold} />
-                <span className="specs-tree-name">{entry.name}/</span>
-              </button>
-              {isOpen && entry.entries.length > 0 ? renderTree(entry.entries, depth + 1) : null}
+            <li key={entry.path}>
+              <details
+                className="tree-folder"
+                data-path={entry.path}
+                open={isOpen}
+                onToggle={(event) => {
+                  const openNow = event.currentTarget.open;
+                  setFolds((was) => (was[entry.path] === openNow ? was : { ...was, [entry.path]: openNow }));
+                }}
+              >
+                <summary title={entry.path}>{entry.label}</summary>
+                {entry.entries.length > 0 ? renderTree(entry.entries) : null}
+              </details>
             </li>
           );
         }
         const isSelected = selected === entry.path;
         return (
-          <li key={entry.path} className="specs-tree-file">
+          <li key={entry.path}>
             <button
               type="button"
-              className="specs-tree-btn"
+              className="tree-file"
+              data-path={entry.path}
               data-selected={isSelected ? "true" : undefined}
-              onClick={() => void loadFile(entry.path)}
+              aria-current={isSelected ? "true" : undefined}
+              title={entry.path}
+              onClick={() => void chooseFile(entry.path)}
             >
-              <span className="specs-tree-name">{entry.name}</span>
-              <span className="specs-tree-size">{formatBytes(entry.size)}</span>
+              {entry.label}
             </button>
           </li>
         );
@@ -157,18 +318,47 @@ export function SpecsDialog({
     </ul>
   );
 
-  const isMarkdown = file !== null && /\.(md|markdown)$/i.test(file.path);
-  const canToggleRendered = file !== null && (isMarkdown || (file.isHtml && !file.truncated));
+  const fileKind = file ? kindOf(file.path) : null;
+  const parsedRegistry = useMemo(
+    () => (file && fileKind === "registry" ? readRegistry(file.content) : null),
+    [file, fileKind],
+  );
+  const parsedFrontmatter = useMemo(
+    () => (file && (fileKind === "markdown" || (fileKind === "registry" && !parsedRegistry)) ? frontmatter(file.content) : null),
+    [file, fileKind, parsedRegistry],
+  );
+  const resolveRelativeLink = useCallback(
+    (href: string) => {
+      if (!file || !tree) {
+        return null;
+      }
+      const target = linkTarget(file.path, href, tree.folder, allFiles);
+      return target === null ? null : () => void chooseFile(target);
+    },
+    [file, tree, allFiles, chooseFile],
+  );
+
+  const hasImage = Boolean(file?.imageBase64);
+  const isSvgWithSource = hasImage && file?.imageMime === "image/svg+xml" && Boolean(file.content);
+  const canToggleSource =
+    file !== null &&
+    (fileKind === "registry" ||
+      fileKind === "markdown" ||
+      (file.isHtml && !file.truncated) ||
+      isSvgWithSource);
 
   return (
-    <Dialog kind="history" labelledBy="specs-viewer-title" onClose={onClose}>
+    <Dialog kind="specs" labelledBy="specs-viewer-title" onClose={onClose}>
       <div className="specs-viewer">
-        <header className="specs-viewer-head">
+        <header className="specs-head">
           <div className="specs-viewer-title-group">
-            <h2 id="specs-viewer-title">Specs — {projectName}</h2>
+            <h2 className="specs-title" id="specs-viewer-title">
+              Specs of {projectName}
+            </h2>
+            {tree ? <span className="specs-folder">{tree.folder}</span> : null}
             {tree ? (
               <span className="specs-status-badge" data-on={tree.effective.on ? "true" : "false"}>
-                {tree.effective.on ? `On · ${tree.effective.variant}` : "Off"} · {tree.folder}
+                {tree.effective.on ? `On · ${tree.effective.variant}` : "Off"}
               </span>
             ) : null}
           </div>
@@ -187,68 +377,101 @@ export function SpecsDialog({
             </button>
           </div>
         </header>
+        {tree?.truncated ? <p className="specs-cut">Listing truncated at 400 entries.</p> : null}
 
         {treeProblem ? (
           <div className="specs-empty">
             <Problem>{treeProblem}</Problem>
           </div>
         ) : treeLoading && !tree ? (
-          <p className="specs-empty">Reading specs folder…</p>
-        ) : tree && (!tree.exists || tree.entries.length === 0) ? (
+          <p className="specs-empty">Reading the specs folder…</p>
+        ) : tree && (!tree.exists || arranged.length === 0) ? (
           <div className="specs-empty">
-            <p>
-              No specs found in <code>{tree.folder}</code> yet.
+            <p className="specs-note">
+              {tree.exists
+                ? `The specs folder ${tree.folder} holds no files yet.`
+                : `No specs folder yet: ${tree.folder} is not in the project's folder. The Chief creates it when it writes its first spec.`}
             </p>
             <p className="dialog-help">
               {tree.effective.on
-                ? `Specmint (${tree.effective.variant}) is enabled for this project. Ask your Chief to "forge a spec for <feature>" to create your first phased plan.`
+                ? `Specmint (${tree.effective.variant}) is enabled for this project. Ask your Chief to forge a spec for a feature to create your first phased plan.`
                 : "Specmint is currently off for this project. Turn it on in Project specs or App defaults, then ask your Chief to forge a spec."}
             </p>
           </div>
         ) : tree ? (
-          <div className="specs-split">
+          <div className="specs-body">
             <nav className="specs-tree" aria-label="Spec files">
-              {renderTree(tree.entries)}
-              {tree.truncated ? <p className="specs-truncated">Listing truncated at 400 entries.</p> : null}
+              {renderTree(arranged)}
             </nav>
-            <section className="specs-pane" aria-label="Spec content">
+            <section
+              ref={filePaneRef}
+              className={file?.isHtml && !rawMode && !file.truncated ? "specs-file specs-file-html" : "specs-file"}
+              aria-label="Spec content"
+            >
               {fileLoading ? (
-                <p className="specs-empty">Reading {selected}…</p>
+                <p className="specs-note">Reading {selected}…</p>
               ) : fileProblem ? (
-                <div className="specs-empty">
-                  <Problem>{fileProblem}</Problem>
-                </div>
+                <Problem>{fileProblem}</Problem>
               ) : file ? (
                 <>
-                  <div className="specs-pane-bar">
-                    <code className="specs-pane-path">
-                      {file.folder}/{file.path}
-                    </code>
-                    <span className="specs-tree-size">{formatBytes(file.size)}</span>
+                  <div className="specs-caption-bar">
+                    <p className="specs-caption">
+                      <span className="specs-path">{file.path}</span> · {measure(file.size)}
+                    </p>
                     {file.truncated ? <span className="specs-pill">Truncated to 512 KB</span> : null}
-                    {canToggleRendered ? (
+                    {canToggleSource ? (
                       <button type="button" className="quiet-button specs-mode-btn" onClick={() => setRawMode((was) => !was)}>
                         {rawMode ? "Rendered" : "Source"}
                       </button>
                     ) : null}
                   </div>
-                  {file.isHtml && !rawMode && !file.truncated ? (
+                  {hasImage && !rawMode ? (
+                    <img
+                      className="specs-image"
+                      alt={file.path}
+                      src={`data:${file.imageMime ?? imageType(file.path)};base64,${file.imageBase64}`}
+                    />
+                  ) : file.isHtml && !rawMode && !file.truncated ? (
                     <iframe
                       className="specs-html-frame"
                       sandbox="allow-scripts"
                       title={`${file.folder}/${file.path}`}
                       srcDoc={file.renderedHtml ?? file.content}
                     />
-                  ) : isMarkdown && !rawMode ? (
-                    <div className="specs-md-body">
-                      <SafeMarkdown text={file.content} />
-                    </div>
+                  ) : fileKind === "registry" && parsedRegistry && !rawMode ? (
+                    <RegistryView
+                      registry={parsedRegistry}
+                      arranged={arranged}
+                      folder={tree.folder}
+                      files={allFiles}
+                      onOpen={(path) => void chooseFile(path)}
+                    />
+                  ) : (fileKind === "markdown" || fileKind === "registry") && !rawMode ? (
+                    <article className="spec-markdown">
+                      {parsedFrontmatter && parsedFrontmatter.fields.length > 0 ? (
+                        <dl className="spec-fields">
+                          {parsedFrontmatter.fields.map(([key, value], idx) => (
+                            <div key={`${key}-${idx}`}>
+                              <dt>{key}</dt>
+                              <dd>{value}</dd>
+                            </div>
+                          ))}
+                        </dl>
+                      ) : null}
+                      <SafeMarkdown
+                        text={parsedFrontmatter ? parsedFrontmatter.body : file.content}
+                        headingLevels="document"
+                        resolveLink={resolveRelativeLink}
+                      />
+                    </article>
                   ) : (
-                    <pre className="specs-source">{file.content}</pre>
+                    <pre className="specs-plain">
+                      <code>{file.content}</code>
+                    </pre>
                   )}
                 </>
               ) : (
-                <p className="specs-empty">Choose a file on the left to view it.</p>
+                <p className="specs-note">Choose a file on the left to view it.</p>
               )}
             </section>
           </div>

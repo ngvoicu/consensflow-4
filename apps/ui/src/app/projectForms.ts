@@ -132,6 +132,110 @@ export function rolesOf(member: Pick<MemberView, "role" | "backupOf">): MemberRo
 /** How a new member of a role is named first: its letters, and the next free number. */
 export const NAME_PREFIX: Record<TakingRole, string> = { worker: "w", frontend: "fe", architect: "ar", researcher: "rs", advisor: "ad", reviewer: "r", tester: "t", integrator: "i", designer: "d" };
 
+const MEMBER_NAME_MAX = 32;
+const MODEL_NAME_PREFIXES = [
+  "gpt-",
+  "claude-",
+  "gemini-",
+  "codex-",
+  "agy-",
+  "pi-",
+  "devin-",
+  "muse-",
+  "opus-",
+  "sonnet-",
+  "haiku-",
+  "o1-",
+  "o3-",
+  "o4-",
+  "deepseek-",
+  "qwen-",
+  "llama-",
+  "mistral-",
+  "grok-",
+];
+
+/** Normalizes arbitrary harness/model words into a valid plain member handle (`[a-z0-9-]`, <= 32). */
+export function sanitizeMemberHandle(raw: string, maxLen = MEMBER_NAME_MAX): string {
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return cleaned.slice(0, maxLen).replace(/-+$/g, "");
+}
+
+function baseModelHandle(harness: string, model: string, effort: string): string {
+  const trimmedModel = model.trim();
+  const tailModel = trimmedModel.includes("/") ? (trimmedModel.split("/").at(-1) ?? trimmedModel) : trimmedModel;
+  const modelSlug = sanitizeMemberHandle(tailModel);
+  const effortSlug = sanitizeMemberHandle(effort);
+  if (modelSlug) {
+    if (effortSlug && !modelSlug.endsWith(`-${effortSlug}`)) {
+      return sanitizeMemberHandle(`${modelSlug}-${effortSlug}`);
+    }
+    return modelSlug;
+  }
+  const harnessSlug = sanitizeMemberHandle(harness);
+  return harnessSlug ? sanitizeMemberHandle(`${harnessSlug}-default`) : "";
+}
+
+/**
+ * Whether `currentName` looks auto-derived from a harness/model (e.g. CF3-imported handles like
+ * `gpt-6-1-terra-max`, `codex-gpt-6-2-astra-xhigh`, or `claude-opus-5-5-high`) rather than a
+ * short seat/custom name (`w1`, `r1`, `alice`, `chief`, `lead1`, `counsel`).
+ */
+export function looksModelDerivedName(currentName: string, oldHarness: string, oldModel: string, oldEffort: string): boolean {
+  const normalized = currentName.trim().toLowerCase().replace(/-backup$/, "").replace(/-\d+$/, "");
+  if (!normalized) {
+    return false;
+  }
+  const oldBase = baseModelHandle(oldHarness, oldModel, oldEffort);
+  const oldWithoutEffort = baseModelHandle(oldHarness, oldModel, "");
+  const oldHarnessSlug = sanitizeMemberHandle(oldHarness);
+  if (
+    (oldBase && normalized === oldBase) ||
+    (oldWithoutEffort && normalized === oldWithoutEffort) ||
+    (oldHarnessSlug && oldBase && normalized === sanitizeMemberHandle(`${oldHarnessSlug}-${oldBase}`)) ||
+    (oldHarnessSlug && normalized === sanitizeMemberHandle(`${oldHarnessSlug}-default`))
+  ) {
+    return true;
+  }
+  return MODEL_NAME_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+}
+
+/**
+ * Builds a unique, valid handle derived from `(harness, model, effort)` (adding `-backup` for
+ * backups and `-2`, `-3`, ... when already taken by another member in the project).
+ */
+export function suggestedModelName(
+  harness: string,
+  model: string,
+  effort: string,
+  taken: readonly string[],
+  options?: { backup?: boolean },
+): string {
+  const suffix = options?.backup ? "-backup" : "";
+  const rawBase = baseModelHandle(harness, model, effort);
+  if (!rawBase) {
+    return "";
+  }
+  const takenSet = new Set(taken.map((name) => name.toLowerCase()));
+  const baseCap = MEMBER_NAME_MAX - suffix.length;
+  const stem = rawBase.slice(0, baseCap).replace(/-+$/g, "") || "m";
+  const first = `${stem}${suffix}`;
+  if (first !== "person" && first !== "board" && !takenSet.has(first)) {
+    return first;
+  }
+  for (let n = 2; n < 1000; n += 1) {
+    const num = `-${n}`;
+    const candidate = `${stem.slice(0, baseCap - num.length).replace(/-+$/g, "") || "m"}${num}${suffix}`;
+    if (!takenSet.has(candidate)) {
+      return candidate;
+    }
+  }
+  return first;
+}
+
 /**
  * "standard reviewer": a member's role, with its tier when it takes tasks;
  * "backup of w1 (standard worker)" for a backup.

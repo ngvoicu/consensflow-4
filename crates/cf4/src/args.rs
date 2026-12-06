@@ -231,7 +231,7 @@ fn shape_of(verb: &[&str]) -> Shape {
             switches: &["--own-hands"],
             ..Shape::default()
         },
-        ["team", "change"] => Shape { values: &["--harness", "--model", "--effort"], ..Shape::default() },
+        ["team", "change"] => Shape { values: &["--harness", "--model", "--effort", "--name"], ..Shape::default() },
         ["team", "backup"] => Shape { values: &["--harness", "--model", "--effort", "--name"], ..Shape::default() },
         ["team", "remove"] => Shape { values: &["--handover"], ..Shape::default() },
         ["history", ..] => Shape { values: &["--page", "--find", "--of"], switches: &["--tools"], ..Shape::default() },
@@ -851,9 +851,11 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 line.option("--harness").ok_or("say which harness the team member runs: --harness <harness>")?;
             let model = line.option("--model");
             let effort = line.option("--effort");
+            let new_name = line.option("--name");
             no_more(&words, 3, &written)?;
             Command::Call(BoardCall::MemberChange {
                 name: one(&words, 2, "the team member's name")?.to_owned(),
+                new_name,
                 harness,
                 model,
                 effort,

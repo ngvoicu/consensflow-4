@@ -9,4 +9,13 @@ export type SpecsFileView = { folder: string, path: string, content: string,
  * exist inside the specs folder, `rendered_html` holds a self-contained copy with those
  * local relative `<link>`/`<script>` references inlined for sandboxed `srcDoc` viewing.
  */
-renderedHtml?: string, isHtml: boolean, size: number, truncated: boolean, };
+renderedHtml?: string, isHtml: boolean, 
+/**
+ * When the file is a supported image (`png`, `jpg`, `jpeg`, `gif`, `webp`, `svg`) within
+ * the host size cap, holds its base64-encoded bytes for safe inline `<img>` rendering.
+ */
+imageBase64?: string, 
+/**
+ * MIME type pairing with `image_base64` (e.g. `image/png`, `image/svg+xml`).
+ */
+imageMime?: string, size: number, truncated: boolean, };

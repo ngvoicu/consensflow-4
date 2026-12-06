@@ -161,6 +161,21 @@ describe("Counsel in LeadsColumn", () => {
     expect(counselCard?.querySelector(".hands-switch")).toBeNull();
     expect([...(counselCard?.querySelectorAll("button") ?? [])].map((b) => b.textContent)).toContain("Switch");
     expect([...(counselCard?.querySelectorAll("button") ?? [])].map((b) => b.textContent)).toContain("New session");
+
+    // Individual Leads and Counsel panes collapse into horizontal title bars while staying mounted.
+    const foldCounsel = counselCard?.querySelector<HTMLButtonElement>('button[aria-label="Collapse @counsel"]');
+    expect(foldCounsel).not.toBeNull();
+    await act(async () => {
+      foldCounsel?.click();
+    });
+    expect(counselCard?.getAttribute("data-collapsed")).toBe("true");
+    expect(lead1Card?.getAttribute("data-collapsed")).toBeNull();
+    const expandCounsel = counselCard?.querySelector<HTMLButtonElement>('button[aria-label="Expand @counsel"]');
+    expect(expandCounsel).not.toBeNull();
+    await act(async () => {
+      expandCounsel?.click();
+    });
+    expect(counselCard?.getAttribute("data-collapsed")).toBeNull();
   });
 });
 

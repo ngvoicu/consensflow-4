@@ -13,11 +13,6 @@
   border-radius: 8px;
   overflow: hidden;
 }
-.terminal-card[data-role="chief"] { border-left: 3px solid var(--violet); }
-.terminal-card[data-lead-index="0"] { border-left: 3px solid #34d399; }
-.terminal-card[data-lead-index="1"] { border-left: 3px solid #38bdf8; }
-.terminal-card[data-lead-index="2"] { border-left: 3px solid #fbbf24; }
-.terminal-card[data-role="counsel"] { border-left: 3px solid #e879f9; }
 .terminal-card[data-role="counsel"] .terminal-name { color: #f0abfc; }
 /* The terminal typed into is lit. */
 .terminal-card[data-focused="true"] {
@@ -34,6 +29,43 @@
   border-bottom: 1px solid var(--line-soft);
   font: 11px var(--mono);
 }
+/* Per-pane horizontal fold (Leads & Counsel stack): keeps mounted PTY alive inside hidden wrap. */
+.terminal-fold {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin-left: -4px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.terminal-fold:hover { color: var(--text); border-color: var(--line); }
+.terminal-fold .icon { width: 13px; height: 13px; transition: transform .14s; }
+.terminal-fold[aria-expanded="true"] .icon { transform: rotate(90deg); }
+.terminal-collapsed-status {
+  display: none;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.terminal-collapsed-status[data-state="working"] { color: var(--violet); }
+.terminal-collapsed-status[data-state="waiting"] { color: var(--amber); }
+.terminal-collapsed-status[data-state="out"] { color: var(--danger); }
+.terminal-card[data-collapsed="true"] { grid-template-rows: auto; }
+.terminal-card[data-collapsed="true"] .terminal-head { flex-wrap: nowrap; border-bottom: 0; padding: 5px 10px; }
+.terminal-card[data-collapsed="true"] .terminal-collapsed-status { display: inline; }
+.terminal-card[data-collapsed="true"] .terminal-tools > button,
+.terminal-card[data-collapsed="true"] .terminal-about,
+.terminal-card[data-collapsed="true"] .terminal-wrap,
+.terminal-card[data-collapsed="true"] .terminal-off { display: none; }
 .terminal-name { font-weight: 700; letter-spacing: .08em; }
 .terminal-meta { color: var(--muted); }
 .terminal-name, .terminal-meta { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

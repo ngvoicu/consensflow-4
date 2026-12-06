@@ -7,7 +7,22 @@ import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
 import { type Own, pickWaits, useModels } from "../models";
 import { Dialog } from "../parts";
-import { draftOf, isCoordinator, LEADS_MOST, type MemberDraft, NAME_PREFIX, roleName, rolesOf, specOf, TAKING_ROLES, type TakingRole, takesTasks, TIERS } from "../projectForms";
+import {
+  draftOf,
+  isCoordinator,
+  LEADS_MOST,
+  looksModelDerivedName,
+  type MemberDraft,
+  NAME_PREFIX,
+  roleName,
+  rolesOf,
+  specOf,
+  suggestedModelName,
+  TAKING_ROLES,
+  type TakingRole,
+  takesTasks,
+  TIERS,
+} from "../projectForms";
 import { type SlotCard, SlotGrid, slotWords } from "../SlotGrid";
 import { harnessName } from "../words";
 import { emptyDraft, MemberFields, nextName, OwnHands, RoleAndTier, useHarnesses } from "./MemberFields";
@@ -54,6 +69,7 @@ export function ProjectSettingsDialog({
   onChanged,
   onRemove,
   onOpenSpecsDefaults,
+  onRenamed,
   onClose,
 }: {
   bridge: Bridge;
@@ -61,6 +77,7 @@ export function ProjectSettingsDialog({
   onChanged: () => void;
   onRemove?: (() => void) | undefined;
   onOpenSpecsDefaults?: (() => void) | undefined;
+  onRenamed?: ((from: string, to: string) => void) | undefined;
   onClose: () => void;
 }) {
   const { harnesses, problem: harnessProblem } = useHarnesses(bridge);
@@ -129,6 +146,8 @@ export function ProjectSettingsDialog({
     backupOf?: string;
     slotRole?: TakingRole;
     slotTier?: Tier | null;
+    nameTouched?: boolean;
+    initialRuns?: { harness: string; model: string; effort: string };
   } | null>(null);
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
@@ -155,9 +174,40 @@ export function ProjectSettingsDialog({
     setFiringCoord(null);
     setRefusal(null);
     setSaid(null);
-    setOpen(next);
+    setOpen(
+      next
+        ? {
+            ...next,
+            nameTouched: false,
+            initialRuns: { harness: next.draft.harness, model: next.draft.model, effort: next.draft.effort },
+          }
+        : null,
+    );
   };
-  const setDraft = (draft: MemberDraft) => setOpen((was) => (was ? { ...was, draft } : null));
+  const setDraft = (draft: MemberDraft) =>
+    setOpen((was) => {
+      if (!was) {
+        return null;
+      }
+      const editingTaking = was.member !== null && takesTasks(was.role);
+      const runsChanged =
+        draft.harness !== was.draft.harness || draft.model !== was.draft.model || draft.effort !== was.draft.effort;
+      const baseRuns = was.initialRuns ?? { harness: was.draft.harness, model: was.draft.model, effort: was.draft.effort };
+      if (
+        editingTaking &&
+        !was.nameTouched &&
+        runsChanged &&
+        looksModelDerivedName(was.draft.name, baseRuns.harness, baseRuns.model, baseRuns.effort)
+      ) {
+        const editingBackup = board.members.some((member) => member.name === was.member && member.backupOf !== null);
+        const otherTaken = board.members.filter((member) => member.name !== was.member).map((member) => member.name);
+        const autoName = suggestedModelName(draft.harness, draft.model, draft.effort, otherTaken, { backup: editingBackup });
+        if (autoName) {
+          return { ...was, draft: { ...draft, name: autoName } };
+        }
+      }
+      return { ...was, draft };
+    });
 
   const ownOf = (name: string | null): Own => {
     const member = board.members.find((one) => one.name === name);
@@ -248,6 +298,7 @@ export function ProjectSettingsDialog({
           : await ask(bridge, project.slug, {
               call: "memberChange",
               name: open.member,
+              ...(spec.name !== "" && spec.name !== open.member ? { new_name: spec.name } : {}),
               harness: spec.harness,
               model: spec.model,
               effort: spec.effort,
@@ -261,6 +312,13 @@ export function ProjectSettingsDialog({
     }
     const where: "leadership" | "slots" = open.slotRole ? "slots" : "leadership";
     const was = board.members.find((member) => member.name === open.member);
+    const effectiveName =
+      open.member !== null && answer.reply.reply === "memberChanged" ? answer.reply.member.name : open.member;
+    const renamedFrom = open.member !== null && effectiveName !== null && effectiveName !== open.member ? open.member : null;
+    if (renamedFrom !== null && effectiveName !== null) {
+      onRenamed?.(renamedFrom, effectiveName);
+      teamMutated.current = true;
+    }
     if (
       open.backupOf !== undefined ||
       open.member === null ||
@@ -272,8 +330,8 @@ export function ProjectSettingsDialog({
       teamMutated.current = true;
     }
     // A member's tier, when edited to another tier.
-    if (open.member !== null && was?.backupOf === null && spec.tier !== null && spec.tier !== (was.tier ?? null)) {
-      const tier = await ask(bridge, project.slug, { call: "memberTier", name: open.member, tier: spec.tier });
+    if (effectiveName !== null && was?.backupOf === null && spec.tier !== null && spec.tier !== (was.tier ?? null)) {
+      const tier = await ask(bridge, project.slug, { call: "memberTier", name: effectiveName, tier: spec.tier });
       if (!tier.ok) {
         setBusy(false);
         setRefusal(tier.why);
@@ -284,8 +342,8 @@ export function ProjectSettingsDialog({
       teamMutated.current = true;
     }
     // A Chief's or lead's own_hands when edited on an existing coordinator.
-    if (open.member !== null && isCoordinator(open.role) && spec.ownHands !== (was?.ownHands ?? false)) {
-      const hands = await ask(bridge, project.slug, { call: "memberHands", name: open.member, own_hands: spec.ownHands });
+    if (effectiveName !== null && isCoordinator(open.role) && spec.ownHands !== (was?.ownHands ?? false)) {
+      const hands = await ask(bridge, project.slug, { call: "memberHands", name: effectiveName, own_hands: spec.ownHands });
       if (!hands.ok) {
         setBusy(false);
         setRefusal(hands.why);
@@ -298,11 +356,12 @@ export function ProjectSettingsDialog({
     if (answer.reply.reply === "memberChanged") {
       const now = answer.reply.member;
       const on = [harnessName(now.harness), now.modelName ?? now.model, now.effort].filter(Boolean).join(" · ");
+      const renameNote = renamedFrom ? ` (renamed from @${renamedFrom})` : "";
       setSaid({
         where,
         text: now.restartsAtRest
-          ? `${now.name} runs on ${on}: its terminal is started again on its own conversation as soon as it is at rest (between turns, nothing being told to it, nobody typing in it).`
-          : `${now.name} runs on ${on} from its next start.${now.running ? " The terminal it has now goes on as it was started: Stop it and Start it to change it now." : ""}`,
+          ? `${now.name}${renameNote} runs on ${on}: its terminal is started again on its own conversation as soon as it is at rest (between turns, nothing being told to it, nobody typing in it).`
+          : `${now.name}${renameNote} runs on ${on} from its next start.${now.running ? " The terminal it has now goes on as it was started: Stop it and Start it to change it now." : ""}`,
       });
     } else if (answer.reply.reply === "member") {
       const now = answer.reply.member;
@@ -395,13 +454,51 @@ export function ProjectSettingsDialog({
           <input
             aria-label={open.backupOf !== undefined ? `Name of the backup of ${open.backupOf}` : "Name of the team member"}
             value={open.draft.name}
-            onChange={(event) => setOpen((was) => (was ? { ...was, draft: { ...was.draft, name: event.target.value } } : null))}
+            onChange={(event) =>
+              setOpen((was) => (was ? { ...was, nameTouched: true, draft: { ...was.draft, name: event.target.value } } : null))
+            }
             required
             autoComplete="off"
             spellCheck={false}
             autoFocus
           />
         </label>
+      ) : takesTasks(open.role) ? (
+        (() => {
+          const otherTaken = board.members.filter((member) => member.name !== open.member).map((member) => member.name);
+          const modelSuggestion = suggestedModelName(open.draft.harness, open.draft.model, open.draft.effort, otherTaken, {
+            backup: isBackup,
+          });
+          return (
+            <label>
+              Name
+              <span className="name-edit-row">
+                <input
+                  aria-label={`Name for ${about}`}
+                  value={open.draft.name}
+                  onChange={(event) =>
+                    setOpen((was) => (was ? { ...was, nameTouched: true, draft: { ...was.draft, name: event.target.value } } : null))
+                  }
+                  required
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+                {modelSuggestion && open.draft.name !== modelSuggestion ? (
+                  <button
+                    type="button"
+                    className="quiet-button name-suggest-btn"
+                    title={`Rename to @${modelSuggestion}`}
+                    onClick={() =>
+                      setOpen((was) => (was ? { ...was, nameTouched: false, draft: { ...was.draft, name: modelSuggestion } } : null))
+                    }
+                  >
+                    Use model name
+                  </button>
+                ) : null}
+              </span>
+            </label>
+          );
+        })()
       ) : null}
       {open.member !== null && takesTasks(open.role) && !isBackup ? (
         <RoleAndTier draft={open.draft} onChange={setDraft} about={about} tierOnly />

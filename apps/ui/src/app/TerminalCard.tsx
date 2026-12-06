@@ -5,7 +5,7 @@ import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { TerminalPane } from "../terminal/TerminalPane";
 import { useStopStart } from "./hooks";
-import { ICONS, IconButton, Lamp } from "./parts";
+import { Icon, ICONS, IconButton, Lamp } from "./parts";
 import { takesTasks } from "./projectForms";
 import { HistoryDialog, SwitchDialog } from "./ProjectDialogs";
 import { asTerminal, memberLine, memberNow, notRunningWords, runsNow, taskTerminals, terminalTitle, unsaid } from "./words";
@@ -56,6 +56,8 @@ export function TerminalCard({
   isRemote,
   lit,
   leadIndex,
+  collapsed = false,
+  onToggleCollapse,
   onKeys,
   onHide,
   onChanged,
@@ -74,8 +76,11 @@ export function TerminalCard({
   bootId?: string | undefined;
   isRemote?: boolean | undefined;
   lit: boolean;
-  /** Optional 0..2 index styling color-striped Lead cards to match Leadership settings. */
+  /** Optional 0..2 index styling Lead cards to match Leadership settings. */
   leadIndex?: number | undefined;
+  /** Horizontally collapses the card into a single title bar while keeping the PTY mounted. */
+  collapsed?: boolean | undefined;
+  onToggleCollapse?: (() => void) | undefined;
   /** The keyboard went into this card. */
   onKeys: () => void;
   onHide?: (() => void) | undefined;
@@ -144,15 +149,43 @@ export function TerminalCard({
       data-task={task ?? undefined}
       data-lead-index={leadIndex !== undefined ? String(leadIndex) : undefined}
       data-focused={lit ? "true" : undefined}
+      data-collapsed={collapsed ? "true" : undefined}
       aria-label={`${title}'s terminal`}
       onFocusCapture={onKeys}
     >
-      <header className="terminal-head">
+      <header
+        className="terminal-head"
+        onDoubleClick={
+          onToggleCollapse
+            ? (event) => {
+                if ((event.target as HTMLElement).closest("button")) return;
+                onToggleCollapse();
+              }
+            : undefined
+        }
+      >
+        {onToggleCollapse ? (
+          <button
+            type="button"
+            className="terminal-fold"
+            aria-expanded={!collapsed}
+            aria-label={collapsed ? `Expand ${title}` : `Collapse ${title}`}
+            title={collapsed ? `Expand ${title}` : `Collapse ${title}`}
+            onClick={onToggleCollapse}
+          >
+            <Icon paths={ICONS.fold} />
+          </button>
+        ) : null}
         <Lamp state={now.lamp} />
         <span className="terminal-name">{title}</span>
         {isCounsel ? (
           <span className="terminal-chip" data-tone="counsel" title="Your read-only advisor. Messages to Chief or leads wait for your approval.">
             Counsel
+          </span>
+        ) : null}
+        {onToggleCollapse ? (
+          <span className="terminal-collapsed-status" data-state={now.lamp}>
+            {now.text}
           </span>
         ) : null}
         <span className="terminal-tools">
