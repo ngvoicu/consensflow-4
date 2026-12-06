@@ -8,6 +8,7 @@ import { cleanPlainUrl } from "../terminal/links";
 import { splitTableCells } from "./specsFolder";
 
 type InternalLinkResolver = (href: string) => (() => void) | null;
+type FenceRenderer = (lang: string, code: string) => ReactNode | null;
 
 function handleExternalClick(href: string) {
   return (event: MouseEvent<HTMLAnchorElement>) => {
@@ -223,10 +224,12 @@ export function SafeMarkdown({
   text,
   headingLevels = "subordinate",
   resolveLink,
+  renderFence,
 }: {
   text: string;
   headingLevels?: "subordinate" | "document";
   resolveLink?: InternalLinkResolver | undefined;
+  renderFence?: FenceRenderer | undefined;
 }) {
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   const blocks: ReactNode[] = [];
@@ -253,9 +256,15 @@ export function SafeMarkdown({
       if (i < lines.length) {
         i += 1;
       }
+      const code = codeLines.join("\n");
+      const custom = renderFence?.(lang, code) ?? null;
+      if (custom !== null) {
+        blocks.push(<Fragment key={`b-${blockId++}`}>{custom}</Fragment>);
+        continue;
+      }
       blocks.push(
         <pre key={`b-${blockId++}`} className="md-code" data-lang={lang || undefined}>
-          <code>{codeLines.join("\n")}</code>
+          <code>{code}</code>
         </pre>,
       );
       continue;

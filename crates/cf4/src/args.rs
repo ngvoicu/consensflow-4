@@ -155,6 +155,8 @@ pub enum Command {
     /// own. Never an error.
     SessionRole {
         role: Option<PathBuf>,
+        quiet: bool,
+        payload: Option<String>,
     },
     Board {
         watch: bool,
@@ -223,6 +225,7 @@ struct Shape {
 fn shape_of(verb: &[&str]) -> Shape {
     match verb {
         ["board" | "status", ..] => Shape { switches: &["--watch"], ..Shape::default() },
+        ["session-role", ..] => Shape { switches: &["--quiet", "--notify"], ..Shape::default() },
         ["messages", ..] => Shape { switches: &["--all"], ..Shape::default() },
         ["models", ..] => Shape { switches: &["--refresh"], ..Shape::default() },
         ["project", "add"] => Shape { values: &["--name"], ..Shape::default() },
@@ -562,14 +565,21 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         [] | ["help" | "--help" | "-h", ..] => Command::Help,
         // A harness's hook is never an error, whatever it is handed.
         ["session-role", ..] => {
+            let notify = line.switch("--notify");
+            let quiet = notify || line.switch("--quiet");
+            let first = words.get(1).cloned().or_else(|| after.first().cloned());
             return Ok(Invocation {
                 socket,
                 project,
                 machine,
                 json,
-                command: Command::SessionRole { role: words.get(1).map(PathBuf::from) },
+                command: Command::SessionRole {
+                    role: (!notify).then(|| first.as_ref().map(PathBuf::from)).flatten(),
+                    quiet,
+                    payload: notify.then_some(first).flatten(),
+                },
                 text_source: None,
-            })
+            });
         }
         ["mcp", ..] => {
             no_more(&all, 1, "mcp")?;

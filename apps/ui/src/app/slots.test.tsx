@@ -14,7 +14,6 @@ import type { MemberView } from "../bindings/MemberView";
 import type { TaskView } from "../bindings/TaskView";
 import type { Bridge } from "../host/bridge";
 import { NewProjectDialog, ProjectSettingsDialog } from "./ProjectDialogs";
-import { NewTaskDialog } from "./Dialogs";
 import { roleWords, rolesOf, takesTasks } from "./projectForms";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -430,13 +429,5 @@ describe("a backup and a member's slot, beyond the team's slots", () => {
     expect(roleWords(team[0]!)).toBe("standard worker");
     expect(roleWords(team[1]!)).toBe("backup of w1 (standard worker)");
     expect(roleWords(team[2]!)).toBe("complex reviewer");
-  });
-
-  it("give a new task by each role and tier held, and by name to no backup", async () => {
-    const page = await drawn(<NewTaskDialog bridge={bridge} board={board(team)} onClose={() => undefined} onChanged={() => undefined} />);
-    const group = (label: string) => [...page.querySelectorAll(`optgroup[label^='${label}'] option`)].map(words);
-    expect(group("By role and tier")).toEqual(["a standard worker", "a complex reviewer"]);
-    expect(group("By name").map((one) => one.split(" · ")[0])).toEqual(["@w1", "@r2"]);
-    expect(page.querySelector("optgroup[label^='By role and tier']")?.getAttribute("label")).not.toContain("free");
   });
 });

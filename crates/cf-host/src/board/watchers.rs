@@ -197,6 +197,9 @@ impl BoardRuntime {
         let mut named_in_record = None;
         // A turn of such a harness began: the same, for the name its log gives.
         let mut named_in_log = None;
+        // Fallback read-only rollout discovery for a Codex pane on turn start/end when no
+        // session has been reported yet via MCP, CLI, or `-c notify`.
+        let mut codex_discover = None;
         // Actions that touch SQLite/board state collected under `self.slots()` and executed AFTER
         // dropping `slots` so lock order is strictly `ledger -> slots()` everywhere (never AB-BA).
         let mut to_keep_record = None;
@@ -236,6 +239,16 @@ impl BoardRuntime {
                 named_in_log = live.named_by_its_record.clone().map(|(of_task, harness)| {
                     (of_task, harness, live.started_on.1.model.clone(), live.started_on.1.effort.clone())
                 });
+                if let Some((of_task, harness)) = &live.named_by_the_agent {
+                    if harness == "codex" {
+                        codex_discover = Some((
+                            *of_task,
+                            live.launched_at_ms,
+                            live.started_on.1.model.clone(),
+                            live.started_on.1.effort.clone(),
+                        ));
+                    }
+                }
             }
             // A turn that ended (not as the host itself ends): a harness that names its
             // conversation in its record has written it there by now.
@@ -243,6 +256,18 @@ impl BoardRuntime {
                 named_in_record = live.named_by_its_record.clone().map(|(of_task, harness)| {
                     (of_task, harness, live.started_on.1.model.clone(), live.started_on.1.effort.clone())
                 });
+                if codex_discover.is_none() {
+                    if let Some((of_task, harness)) = &live.named_by_the_agent {
+                        if harness == "codex" {
+                            codex_discover = Some((
+                                *of_task,
+                                live.launched_at_ms,
+                                live.started_on.1.model.clone(),
+                                live.started_on.1.effort.clone(),
+                            ));
+                        }
+                    }
+                }
             }
             // A Chief's or a lead's turn transitions are persisted after dropping `slots`.
             if key.task.is_none() {
@@ -357,6 +382,9 @@ impl BoardRuntime {
         }
         if let Some((of_task, harness, model, effort)) = named_in_record {
             self.name_from_its_record_soon(key, of_task, harness, (model, effort), NamedIn::Record);
+        }
+        if let Some((of_task, launched_at_ms, model, effort)) = codex_discover {
+            self.discover_codex_thread_soon(key, of_task, launched_at_ms, (model, effort));
         }
         if let Some((last_reply, began, refusal_seq, prev)) = refusal_first {
             self.rt.spawn(Arc::clone(self).turn_ended_unless_refused(

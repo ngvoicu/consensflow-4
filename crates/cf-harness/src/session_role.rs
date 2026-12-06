@@ -37,22 +37,96 @@ pub fn answer(role: &str) -> String {
     .to_string()
 }
 
+/// Whether a hook payload field holds a meaningful (non-null, non-false, non-empty) value.
+fn field_given(object: &Value, key: &str) -> bool {
+    match object.get(key) {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// Keys that may hold a root session/conversation/thread identifier in harness hook payloads,
+/// ordered from most specific (`agy`) to general (`muse`/`devin`/`codex`).
+const SESSION_ID_KEYS: &[&str] =
+    &["conversation_id", "conversationId", "session_id", "sessionId", "thread_id", "threadId", "thread-id"];
+
+/// Maximum length of a captured session identifier.
+const SESSION_ID_MAX_LEN: usize = 200;
+
+/// Whether `id` is a safe, plain harness session/thread identifier.
+fn valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= SESSION_ID_MAX_LEN
+        && !id.contains("..")
+        && !id.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\'))
+}
+
+fn object_is_helper(object: &Value) -> bool {
+    if field_given(object, "agent_id") || field_given(object, "parent_session_id") {
+        return true;
+    }
+    let root = object
+        .get("rootConversationId")
+        .or_else(|| object.get("root_conversation_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(root) = root {
+        let id = SESSION_ID_KEYS
+            .iter()
+            .find_map(|key| object.get(*key).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()));
+        if id.is_some_and(|id| id != root) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `event` belongs to a helper/sub-agent spawned inside the terminal rather than the
+/// terminal's own root session. Such events must never inject role text or overwrite the pane's
+/// stored conversation ID.
+pub fn is_helper_event(event: &[u8]) -> bool {
+    if event.len() as u64 > EVENT_MOST {
+        return false;
+    }
+    let Ok(parsed) = serde_json::from_slice::<Value>(event) else {
+        return false;
+    };
+    object_is_helper(&parsed) || parsed.get("payload").is_some_and(object_is_helper)
+}
+
+/// Extracts the terminal's own root session/conversation/thread ID from a harness hook JSON
+/// payload (`SessionStart`, Codex `notify`, etc.), ignoring malformed payloads, oversized input,
+/// invalid IDs, and helper/sub-agent events.
+pub fn session_id_of(event: &[u8]) -> Option<String> {
+    if event.len() as u64 > EVENT_MOST {
+        return None;
+    }
+    let parsed: Value = serde_json::from_slice(event).ok()?;
+    if object_is_helper(&parsed) || parsed.get("payload").is_some_and(object_is_helper) {
+        return None;
+    }
+    let read = |object: &Value| {
+        SESSION_ID_KEYS.iter().find_map(|key| {
+            let id = object.get(*key).and_then(Value::as_str)?.trim();
+            valid_session_id(id).then(|| id.to_owned())
+        })
+    };
+    read(&parsed).or_else(|| read(parsed.get("payload")?))
+}
+
 /// What the hook prints for the event it was handed: the role's answer for a session of the
 /// terminal's own, as it starts, comes back, is cleared or compacted; nothing for any other
-/// event, for a helper agent's session (an `agent_id` or a `parent_session_id`), for an event
-/// that is no JSON, or for an empty role.
+/// event, for a helper agent's session (an `agent_id`, a `parent_session_id`, or a child
+/// `root_conversation_id`), for an event that is no JSON, or for an empty role.
 pub fn answer_to(event: &[u8], role: &str) -> Option<String> {
     if role.trim().is_empty() || event.len() as u64 > EVENT_MOST {
         return None;
     }
     let event: Value = serde_json::from_slice(event).ok()?;
-    let given = |key: &str| match event.get(key) {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
-        Some(Value::String(text)) => !text.is_empty(),
-        Some(_) => true,
-    };
     let starts = event.get("hook_event_name").and_then(Value::as_str) == Some("SessionStart");
-    (starts && !given("agent_id") && !given("parent_session_id")).then(|| answer(role))
+    (starts && !object_is_helper(&event) && !event.get("payload").is_some_and(object_is_helper)).then(|| answer(role))
 }
 
 /// The hook's command, as a shell reads it: this launch's `cf4`, and the role's file.
@@ -64,11 +138,34 @@ pub fn command(cf4: &Path, role_file: &Path) -> String {
     )
 }
 
+/// Quiet session-ID capture command (`cf4 session-role --quiet`), single-quoted for POSIX shells
+/// or double-quoted for Windows `cmd /s /c` (refusing `"` or `%`, which `cmd.exe` interprets even
+/// inside double quotes).
+pub fn capture_command(cf4: &Path, windows: bool) -> Option<String> {
+    let raw = cf4.to_string_lossy();
+    if windows {
+        if raw.contains(['"', '%']) {
+            return None;
+        }
+        Some(format!("\"{raw}\" session-role --quiet"))
+    } else {
+        Some(format!("{} session-role --quiet", crate::sh_quoted(&raw)))
+    }
+}
+
 /// The hook's group, as both harnesses read a SessionStart hook.
 pub fn group(cf4: &Path, role_file: &Path) -> Value {
     serde_json::json!({
         "matcher": "",
         "hooks": [{ "type": "command", "command": command(cf4, role_file), "timeout": HOOK_SECONDS }],
+    })
+}
+
+/// Quiet SessionStart hook group (captures the session ID without printing a role brief).
+pub fn quiet_group(cf4: &Path) -> Value {
+    serde_json::json!({
+        "matcher": "",
+        "hooks": [{ "type": "command", "command": format!("{} session-role --quiet", crate::sh_quoted(&cf4.to_string_lossy())), "timeout": HOOK_SECONDS }],
     })
 }
 
@@ -310,5 +407,63 @@ mod tests {
         let made = with_hook(OwnSettings::Read(text), ours.clone(), false, true).unwrap();
         assert_eq!(made["model"], "a//b /* c */");
         assert_eq!(made["hooks"]["SessionStart"], json!([ours]));
+    }
+
+    #[test]
+    fn session_id_of_extracts_root_ids_and_ignores_helper_and_invalid_events() {
+        for (raw, expected) in [
+            (json!({ "conversation_id": "agy-1" }).to_string(), Some("agy-1")),
+            (json!({ "conversationId": "agy-2", "rootConversationId": "agy-2" }).to_string(), Some("agy-2")),
+            (
+                json!({ "payload": { "conversation_id": "agy-3", "root_conversation_id": "agy-3" } }).to_string(),
+                Some("agy-3"),
+            ),
+            (json!({ "hook_event_name": "SessionStart", "session_id": "muse-1" }).to_string(), Some("muse-1")),
+            (json!({ "type": "agent-turn-complete", "thread-id": "codex-1" }).to_string(), Some("codex-1")),
+            (json!({ "threadId": "codex-2" }).to_string(), Some("codex-2")),
+            (json!({ "thread_id": "codex-3" }).to_string(), Some("codex-3")),
+            // Child/helper agents must be ignored so they never clobber the pane's root conversation.
+            (json!({ "conversation_id": "child-1", "root_conversation_id": "root-1" }).to_string(), None),
+            (json!({ "payload": { "conversationId": "child-2", "rootConversationId": "root-1" } }).to_string(), None),
+            (json!({ "hook_event_name": "SessionStart", "session_id": "s-2", "agent_id": "a-1" }).to_string(), None),
+            (
+                json!({ "hook_event_name": "SessionStart", "session_id": "s-2", "parent_session_id": "s-1" })
+                    .to_string(),
+                None,
+            ),
+            // Empty, path-traversal, whitespace, control, oversized, and non-JSON values are refused.
+            (json!({ "session_id": "   " }).to_string(), None),
+            (json!({ "session_id": "../escape" }).to_string(), None),
+            (json!({ "session_id": "a/b" }).to_string(), None),
+            (json!({ "session_id": "a b" }).to_string(), None),
+            (json!({ "session_id": "x".repeat(201) }).to_string(), None),
+            ("not json".to_owned(), None),
+        ] {
+            assert_eq!(session_id_of(raw.as_bytes()).as_deref(), expected, "{raw}");
+        }
+        assert!(is_helper_event(br#"{"conversation_id":"child","root_conversation_id":"root"}"#));
+        assert!(is_helper_event(br#"{"payload":{"agent_id":"sub-1"}}"#));
+        assert!(!is_helper_event(br#"{"conversation_id":"root","root_conversation_id":"root"}"#));
+        assert_eq!(
+            answer_to(
+                br#"{"hook_event_name":"SessionStart","conversation_id":"child","root_conversation_id":"root"}"#,
+                ROLE
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn capture_command_quotes_posix_and_windows_paths_safely() {
+        assert_eq!(
+            capture_command(Path::new("/Applications/ConsensFlow 4.app/it's/cf4"), false).as_deref(),
+            Some(r"'/Applications/ConsensFlow 4.app/it'\''s/cf4' session-role --quiet")
+        );
+        assert_eq!(
+            capture_command(Path::new(r"C:\Program Files\ConsensFlow 4\cf4.exe"), true).as_deref(),
+            Some(r#""C:\Program Files\ConsensFlow 4\cf4.exe" session-role --quiet"#)
+        );
+        assert_eq!(capture_command(Path::new(r"C:\bad%PATH%\cf4.exe"), true), None);
+        assert_eq!(capture_command(Path::new("C:\\bad\"quote\\cf4.exe"), true), None);
     }
 }

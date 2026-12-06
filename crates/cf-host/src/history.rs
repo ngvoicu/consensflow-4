@@ -244,6 +244,105 @@ pub(crate) fn name_in_log(harness: &dyn Harness, launch_dir: &Path) -> Option<St
     harness.session_in_log(&text)
 }
 
+/// Reads at most the first line (bounded to `SESSION_META_MAX_BYTES`) of a rollout JSONL file.
+const SESSION_META_MAX_BYTES: u64 = 64 * 1024;
+
+fn read_first_line(path: &Path) -> Option<String> {
+    use std::io::BufRead as _;
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = std::io::BufReader::new(file.take(SESSION_META_MAX_BYTES));
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).ok()?;
+    (n > 0).then_some(line)
+}
+
+fn same_folder(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| cf_base::paths::canonical(p).unwrap_or_else(|_| p.to_path_buf());
+    let (na, nb) = (norm(a), norm(b));
+    if cfg!(windows) {
+        na.to_string_lossy().eq_ignore_ascii_case(&nb.to_string_lossy())
+    } else {
+        na == nb
+    }
+}
+
+/// Fallback read-only Codex thread discovery for when a terminal still has no recorded thread ID
+/// (e.g. closed mid-turn before `notify` fires, or user kept their own `notify` in `config.toml`).
+///
+/// Scans `sessions_dir` (up to `cf_harness::record::DEPTH` levels deep, bounded at `LOOK_MOST`
+/// entries) for unclaimed root `rollout-YYYY-MM-DDTHH-MM-SS-<id>.jsonl` files whose `session_meta`
+/// `cwd` matches `cwd` and whose creation/mtime is at or after `since_ms` (with a small clock
+/// slack). Returns `Some(id)` **only** when **exactly one** candidate matches, refusing to guess
+/// when two or more rollouts are ambiguous.
+pub(crate) fn unclaimed_codex_thread(
+    sessions_dir: &Path,
+    cwd: &Path,
+    since_ms: u64,
+    known: &std::collections::HashSet<String>,
+) -> Option<String> {
+    if !sessions_dir.is_dir() {
+        return None;
+    }
+    let slack_ms = since_ms.saturating_sub(5_000);
+    let slack_i64 = i64::try_from(slack_ms).unwrap_or(i64::MAX);
+    let mut looked = 0usize;
+    let mut folders = vec![(sessions_dir.to_path_buf(), 0usize)];
+    let mut found: Option<String> = None;
+    while let Some((folder, down)) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else { continue };
+        for entry in entries.flatten() {
+            looked += 1;
+            if looked > LOOK_MOST {
+                return None;
+            }
+            let path = entry.path();
+            if down < cf_harness::record::DEPTH && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                folders.push((path, down + 1));
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(std::ffi::OsStr::to_str) else {
+                continue;
+            };
+            let Some(file_id) = cf_harness::codex::record::rollout_thread_id(file_name) else {
+                continue;
+            };
+            if known.contains(file_id) {
+                continue;
+            }
+            let modified_ms = entry
+                .metadata()
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            if modified_ms.is_some_and(|m| m < slack_ms) {
+                continue;
+            }
+            let Some(first_line) = read_first_line(&path) else {
+                continue;
+            };
+            let Some((meta_id, meta_cwd, meta_ts)) = cf_harness::codex::record::session_meta(&first_line) else {
+                continue;
+            };
+            if meta_id != file_id || known.contains(&meta_id) {
+                continue;
+            }
+            if meta_ts.is_some_and(|ts| ts < slack_i64) {
+                continue;
+            }
+            if !same_folder(Path::new(&meta_cwd), cwd) {
+                continue;
+            }
+            match &found {
+                None => found = Some(meta_id),
+                Some(prev) if prev == &meta_id => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    found
+}
+
 /// One assembled entry: carries BOTH the structured UI view and the plain CLI/MCP text line
 /// from a single unified pass (`A2-16`, `#29`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1185,5 +1284,58 @@ mod tests {
         let (capped, cap_cursor) = slice_items(&updated_sections, None, None, Some(100), 260);
         assert!(capped.len() < 6 && !capped.is_empty(), "len={}", capped.len());
         assert!(cap_cursor.is_some());
+    }
+
+    #[test]
+    fn unclaimed_codex_thread_matches_only_when_unique_and_excludes_known_wrong_cwd_old_and_subagents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project-a");
+        let other = tmp.path().join("project-b");
+        let day = tmp.path().join("sessions/2026/12/06");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(&day).unwrap();
+        let sessions = tmp.path().join("sessions");
+
+        let now_ms = cf_base::time::Clock::now_ms(&cf_base::time::SystemClock);
+        let fresh_ts = "2099-01-01T00:00:00Z";
+        let old_ts = "2020-01-01T00:00:00Z";
+
+        let write_rollout = |id: &str, cwd: &Path, ts: &str, extra: &str| {
+            let path = day.join(format!("rollout-2026-12-06T20-00-00-{id}.jsonl"));
+            let line = serde_json::json!({
+                "timestamp": ts,
+                "type": "session_meta",
+                "payload": { "id": id, "cwd": cwd.to_string_lossy() }
+            });
+            let text = if extra.is_empty() {
+                format!("{line}\n")
+            } else {
+                format!(
+                    "{{\"timestamp\":\"{ts}\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"cwd\":{},{extra}}}}}\n",
+                    serde_json::to_string(&cwd.to_string_lossy().as_ref()).unwrap()
+                )
+            };
+            std::fs::write(path, text).unwrap();
+        };
+
+        // Noise: wrong cwd, old session, and sub-agent rollout are all ignored.
+        write_rollout("t-other", &other, fresh_ts, "");
+        write_rollout("t-old", &project, old_ts, "");
+        write_rollout("t-sub", &project, fresh_ts, r#""source":"subagent""#);
+        let mut known = std::collections::HashSet::new();
+        assert_eq!(unclaimed_codex_thread(&sessions, &project, now_ms, &known), None);
+
+        // Single matching root rollout -> captured cleanly.
+        write_rollout("t-one", &project, fresh_ts, "");
+        assert_eq!(unclaimed_codex_thread(&sessions, &project, now_ms, &known).as_deref(), Some("t-one"));
+
+        // Second matching unclaimed rollout -> ambiguous, refuses to guess!
+        write_rollout("t-two", &project, fresh_ts, "");
+        assert_eq!(unclaimed_codex_thread(&sessions, &project, now_ms, &known), None);
+
+        // Once t-one is claimed by another pane/history row, t-two resolves uniquely.
+        known.insert("t-one".to_owned());
+        assert_eq!(unclaimed_codex_thread(&sessions, &project, now_ms, &known).as_deref(), Some("t-two"));
     }
 }

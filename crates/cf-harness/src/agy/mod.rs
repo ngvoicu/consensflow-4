@@ -31,7 +31,8 @@ const FLAGS: &[Flag] = &[
     Flag {
         flag: "--add-dir <the project's folder> --add-dir <launch folder>/role",
         why: "the member's role text, as an always-on rule (`.agents/rules/consensflow-role.md`) \
-              of a folder of the launch's own that agy reads as one more workspace folder: in \
+              and, when keeping a conversation, a SessionStart capture hook (`.agents/hooks.json`) \
+              in a folder of the launch's own that agy reads as one more workspace folder: in \
               agy's own instructions for this terminal, and nothing written in the project or in \
               agy's own folder. The project's folder is handed first, so that it stays the \
               terminal's own (ConsensFlow 3, T-2495)",
@@ -222,12 +223,19 @@ impl Harness for Agy {
         args.extend(["--settings".to_owned(), trusted.to_string()]);
         args.extend(member.args.iter().cloned());
 
+        let mut files = vec![crate::LaunchFile { path: rule, contents: rule_text(member.role_brief) }];
+        if member.conversation.is_some() {
+            if let Some(contents) = hooks_json(member.cf4, cfg!(windows)) {
+                files.push(crate::LaunchFile { path: role.join(".agents").join("hooks.json"), contents });
+            }
+        }
+
         LaunchSpec {
             conversation,
             program: "agy".to_owned(),
             args,
             env,
-            files: vec![crate::LaunchFile { path: rule, contents: rule_text(member.role_brief) }],
+            files,
             door: DeliveryDoor::TypedLine { enter_after_ms: 300 },
             // Starting, `agy` asks to sign in for a moment before it reports idle.
             status: StatusSource { settle_ms: 500 },
@@ -244,6 +252,29 @@ fn rule_text(role_brief: &str) -> String {
     format!(
         "---\ntrigger: always_on\ndescription: \"This team member's role on the ConsensFlow board\"\n---\n\n{role_brief}\n"
     )
+}
+
+/// How long agy lets its SessionStart capture hook run, in seconds (matches ConsensFlow 3).
+const HOOK_SECONDS: u32 = 10;
+
+/// Per-launch `.agents/hooks.json` in `<launch>/role`: runs `cf4 session-role --quiet` on
+/// `SessionStart` so the board learns agy's `conversation_id` as soon as the window opens (and
+/// again on `/new`), before any board command is called. Never writes to `~/.gemini` or the
+/// project's own `.agents`.
+pub(crate) fn hooks_json(cf4: &std::path::Path, windows: bool) -> Option<String> {
+    let command = crate::session_role::capture_command(cf4, windows)?;
+    let value = serde_json::json!({
+        "consensflow": {
+            "SessionStart": [
+                {
+                    "type": "command",
+                    "command": command,
+                    "timeout": HOOK_SECONDS,
+                }
+            ]
+        }
+    });
+    serde_json::to_string_pretty(&value).ok()
 }
 
 #[cfg(test)]
@@ -591,5 +622,31 @@ gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
             }]
         );
         assert_eq!(spec.env, [("CF4_MEMBER".to_owned(), "pass".to_owned())]);
+    }
+
+    #[test]
+    fn session_start_hook_is_written_in_role_folder_only_when_keeping_conversation() {
+        let new = launched(Some(crate::Conversation::New { name: "ignored" }), &[]);
+        let hook_file = new
+            .files
+            .iter()
+            .find(|f| f.path == Path::new("/launch/w1/role/.agents/hooks.json"))
+            .expect("hooks.json must be written when conversation is kept");
+        let parsed: serde_json::Value = serde_json::from_str(&hook_file.contents).unwrap();
+        let entry = &parsed["consensflow"]["SessionStart"][0];
+        assert_eq!(entry["type"], "command");
+        assert_eq!(entry["timeout"], 10);
+        assert!(entry["command"].as_str().unwrap().contains("session-role --quiet"), "{entry}");
+
+        let none = launched(None, &[]);
+        assert!(!none.files.iter().any(|f| f.path.ends_with("hooks.json")), "{:?}", none.files);
+
+        // Explicit Unix and Windows formatting (same binary logic on every OS).
+        let unix: serde_json::Value = serde_json::from_str(&hooks_json(Path::new("/a b/cf4"), false).unwrap()).unwrap();
+        assert_eq!(unix["consensflow"]["SessionStart"][0]["command"], "'/a b/cf4' session-role --quiet");
+        let win: serde_json::Value =
+            serde_json::from_str(&hooks_json(Path::new(r"C:\a b\cf4.exe"), true).unwrap()).unwrap();
+        assert_eq!(win["consensflow"]["SessionStart"][0]["command"], r#""C:\a b\cf4.exe" session-role --quiet"#);
+        assert_eq!(hooks_json(Path::new(r"C:\bad%dir\cf4.exe"), true), None);
     }
 }

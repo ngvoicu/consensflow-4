@@ -428,12 +428,20 @@ impl Harness for Muse {
             args.push("-c".to_owned());
             args.push(format!("mcpServers.{}={server}", mcp.name));
         }
-        // The member's role, by the run's hooks.
+        // The member's role (and startup session-id capture), by the run's hooks. When the role
+        // brief exceeds Muse's 16 KB hook ceiling, fall back to a quiet capture-only hook so the
+        // session ID is still recorded on `SessionStart` while the brief arrives on first inbox.
         let role_file = member.launch_dir.join("role.md");
         let mut files = Vec::new();
+        let mut briefed = false;
         if let Some(hooks) = role_hooks(member, &role_file) {
             args.extend(["-c".to_owned(), format!("hooks={hooks}")]);
             files.push(crate::LaunchFile { path: role_file, contents: member.role_brief.to_owned() });
+            briefed = true;
+        } else if kept {
+            if let Some(hooks) = quiet_capture_hooks(member) {
+                args.extend(["-c".to_owned(), format!("hooks={hooks}")]);
+            }
         }
         // Without asking first (and so with the folder trusted), always: a member's own mode
         // is dropped before the launch (`pick_flags`).
@@ -465,7 +473,7 @@ impl Harness for Muse {
             program: "muse".to_owned(),
             args,
             env,
-            briefed: !files.is_empty(),
+            briefed,
             files,
             door: DeliveryDoor::TypedLine { enter_after_ms: 300 },
             status: StatusSource { settle_ms: 500 },
@@ -483,6 +491,16 @@ fn role_hooks(member: &MemberLaunch<'_>, role_file: &std::path::Path) -> Option<
         return None;
     }
     let group = crate::session_role::group(member.cf4, role_file);
+    crate::session_role::hooks_only_with(member.own_settings, group, true, false)
+}
+
+/// Quiet SessionStart hook used when the role brief is past Muse's hook output ceiling so
+/// `session_id` is still captured at startup without touching the user's settings file.
+fn quiet_capture_hooks(member: &MemberLaunch<'_>) -> Option<serde_json::Value> {
+    if cfg!(windows) {
+        return None;
+    }
+    let group = crate::session_role::quiet_group(member.cf4);
     crate::session_role::hooks_only_with(member.own_settings, group, true, false)
 }
 
@@ -786,6 +804,35 @@ mod tests {
         let spec = launch_own(crate::OwnSettings::None, &long);
         assert_eq!(hooks_of(&spec), None);
         assert!(!spec.briefed);
+        // When keeping a conversation, an oversized role brief still attaches the quiet
+        // SessionStart capture hook on Unix while deferring the brief to the first inbox read.
+        let kept_long = Muse.launch(&MemberLaunch {
+            conversation: Some(crate::Conversation::New { name: "ignored" }),
+            model: None,
+            effort: None,
+            args: &[],
+            cwd: Path::new("/copies/demo/T-1"),
+            launch_dir: Path::new("/launch/w1"),
+            cf4: Path::new("/bin/cf4"),
+            agent_env: &[],
+            mcp: None,
+            role_brief: &long,
+            own_settings: crate::OwnSettings::None,
+            via_batch_shim: false,
+            specmint: None,
+        });
+        assert!(!kept_long.briefed);
+        assert!(kept_long.files.is_empty());
+        if cfg!(unix) {
+            assert_eq!(
+                hooks_of(&kept_long),
+                Some(serde_json::json!({
+                    "SessionStart": [
+                        { "matcher": "", "hooks": [{ "type": "command", "command": "'/bin/cf4' session-role --quiet", "timeout": 5 }] },
+                    ],
+                }))
+            );
+        }
     }
 
     #[test]

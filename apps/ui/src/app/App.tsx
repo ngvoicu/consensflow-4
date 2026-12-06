@@ -18,7 +18,7 @@ import { PROTOCOL_VERSION } from "../host/protocol";
 import { InboxRead, type InboxShown } from "../state/inboxRead";
 import { BoardPage } from "./Board";
 import { ChiefColumn } from "./ChiefColumn";
-import { InboxDialog, NewTaskDialog, StackDialog } from "./Dialogs";
+import { InboxDialog, StackDialog } from "./Dialogs";
 import { AddMachineDialog } from "./dialogs/AddMachineDialog";
 import { ImportCf3Dialog } from "./dialogs/ImportCf3Dialog";
 import { MachineSettingsDialog } from "./dialogs/MachineSettingsDialog";
@@ -94,7 +94,6 @@ export function App({
   const [lit, setLit] = useState<string | null>(null);
   const [openTask, setOpenTask] = useState<string | null>(null);
   const [dialog, setDialog] = useState<
-    | { kind: "new" }
     | { kind: "stack"; title: string; tasks: string[] }
     | { kind: "newProject" }
     | { kind: "importCf3" }
@@ -515,9 +514,6 @@ export function App({
         </button>
         <button type="button" className="quiet-button" disabled={!board} onClick={() => setDialog({ kind: "specs" })}>
           Specs
-        </button>
-        <button type="button" className="quiet-button" disabled={!board} onClick={() => setDialog({ kind: "new" })}>
-          New task
         </button>
         <button type="button" className="quiet-button" disabled={!board || !project} onClick={() => project && setDialog({ kind: "settings", slug: project, fromMenu: false })}>
           Project settings
@@ -947,14 +943,13 @@ export function App({
           onChanged={refresh}
         />
       ) : null}
-      {board && dialog?.kind === "new" ? <NewTaskDialog bridge={link} board={board} onClose={() => setDialog(null)} onChanged={refresh} /> : null}
       {board && dialog?.kind === "specs" ? (
         <SpecsDialog
           bridge={link}
           projectSlug={board.project.slug}
           projectName={board.project.name}
           onOpenProjectSettings={() => setDialog({ kind: "settings", slug: board.project.slug, fromMenu: false })}
-          onOpenAppDefaults={() => setDialog({ kind: "specsSettings" })}
+          onOpenSpecsSettings={() => setDialog({ kind: "specsSettings" })}
           onClose={() => setDialog(null)}
         />
       ) : null}

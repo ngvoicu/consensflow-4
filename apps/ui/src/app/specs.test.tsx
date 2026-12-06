@@ -216,7 +216,7 @@ describe("SpecsDialog", () => {
         projectSlug="p"
         projectName="Proj"
         onOpenProjectSettings={() => undefined}
-        onOpenAppDefaults={() => undefined}
+        onOpenSpecsSettings={() => undefined}
         onClose={() => undefined}
       />,
     );

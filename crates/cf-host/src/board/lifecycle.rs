@@ -1044,6 +1044,7 @@ impl BoardRuntime {
                     .then(|| (of_task, member.harness.clone())),
                 named_by_its_record: (spec.conversation == Named::FromItsRecord && conversation.is_some())
                     .then(|| (of_task, member.harness.clone())),
+                launched_at_ms: SystemClock.now_ms(),
                 took_up: (spec.conversation != Named::NotKept
                     && matches!(conversation, Some(Conversation::TakeUp { .. })))
                 .then_some(of_task),

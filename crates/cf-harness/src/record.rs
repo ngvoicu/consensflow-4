@@ -146,7 +146,7 @@ pub enum RecordAt {
 
 /// How deep under its folder ConsensFlow 3 looks for a record of Claude Code's, Codex's or Pi's
 /// (its `find::DEPTH`).
-pub(crate) const DEPTH: usize = 6;
+pub const DEPTH: usize = 6;
 
 /// Why `name` cannot be the name of a conversation of `harness`'s, where it cannot: it is to
 /// be the end of a path, so it is not empty, not `.` or `..`, and has no folder in it.

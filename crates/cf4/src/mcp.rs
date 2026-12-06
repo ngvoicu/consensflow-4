@@ -82,7 +82,10 @@ pub fn serve_as(
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
-                let session = session_key.and_then(|key| params.get("_meta")?.get(key)?.as_str()).map(str::to_owned);
+                let session = session_key
+                    .and_then(|key| params.get("_meta")?.get(key)?.as_str())
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned);
                 let outcome = match catalog::call_for(role, name, &arguments) {
                     Ok(call) => board(call, session).map_err(|why| CatalogError::new(CatalogError::BOARD_REFUSED, why)),
                     Err(err) => Err(err),

@@ -80,7 +80,7 @@ export function SpecsSettingsDialog({
         }}
       >
         <h2 id="specs-settings-title">
-          Specs defaults
+          Specs settings
           {settings?.specmint.version ? <span className="specs-head-ver">Specmint v{settings.specmint.version}</span> : null}
         </h2>
         <p className="dialog-help">

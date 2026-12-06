@@ -186,6 +186,8 @@ struct LivePane {
     /// export), and the board reads the name there as each turn ends: whose conversation it
     /// is, and the harness, for writing the name down then.
     named_by_its_record: Option<(Option<i64>, String)>,
+    /// Epoch milliseconds when this terminal was spawned (bounds read-only Codex rollout fallback).
+    launched_at_ms: u64,
     /// When the turn it is in, or was last in, began, by the time of day: what the agent
     /// said counts for a turn only when it was left since that turn began. Whether a turn
     /// is under way is the telling's to know (`Telling::in_turn`): it begins when work is
@@ -840,6 +842,105 @@ impl BoardRuntime {
                 task_id: None,
             }]);
         }
+    }
+
+    /// Best-effort read-only rollout fallback for an unnamed Codex pane (e.g. paused mid-turn
+    /// before `-c notify` fires, or user kept their own `notify` in `config.toml`). Refuses to
+    /// claim any rollout when another live Codex pane in the same project is also unnamed or when
+    /// more than one new unclaimed rollout matches the project's folder.
+    fn discover_codex_thread_soon(
+        self: &Arc<Self>,
+        key: PaneKey,
+        of_task: Option<i64>,
+        launched_at_ms: u64,
+        runs: (Option<String>, Option<String>),
+    ) {
+        let runtime = Arc::clone(self);
+        self.rt.spawn(async move {
+            for wait in [Duration::from_millis(400), SAID_COPY_AGAIN] {
+                tokio::time::sleep(wait).await;
+                let (rt, runs) = (Arc::clone(&runtime), runs.clone());
+                let captured =
+                    tokio::task::spawn_blocking(move || rt.discover_codex_thread(key, of_task, launched_at_ms, &runs))
+                        .await
+                        .unwrap_or(false);
+                if captured {
+                    break;
+                }
+            }
+        });
+    }
+
+    fn discover_codex_thread(
+        &self,
+        key: PaneKey,
+        of_task: Option<i64>,
+        launched_at_ms: u64,
+        (model, effort): &(Option<String>, Option<String>),
+    ) -> bool {
+        let ledger = self.board.ledger();
+        let Ok(Some(member)) = ledger.member(key.member) else { return true };
+        if member.harness != "codex" {
+            return true;
+        }
+        if ledger.conversation_of(member.id, of_task).ok().flatten().is_some() {
+            return true;
+        }
+        let Ok(Some(project)) = ledger.project(member.project_id) else { return true };
+        let project_members = ledger.members(project.id).unwrap_or_default();
+        let member_ids: std::collections::HashSet<i64> = project_members.iter().map(|m| m.id).collect();
+        // Collect sibling live Codex panes in the same project before querying SQLite (`slots` dropped first).
+        let sibling_codex_keys: Vec<(PaneKey, Option<i64>)> = {
+            let slots = self.slots();
+            let Some(live) = slots.get(&key).and_then(|s| s.live.as_ref()) else {
+                return true;
+            };
+            if live.launched_at_ms != launched_at_ms {
+                return true;
+            }
+            slots
+                .iter()
+                .filter(|(other_key, _)| **other_key != key && member_ids.contains(&other_key.member))
+                .filter_map(|(other_key, slot)| {
+                    let live = slot.live.as_ref()?;
+                    let (task_id, harness) = live.named_by_the_agent.as_ref()?;
+                    (harness == "codex").then_some((*other_key, *task_id))
+                })
+                .collect()
+        };
+        if sibling_codex_keys
+            .iter()
+            .any(|(other, task_id)| ledger.conversation_of(other.member, *task_id).ok().flatten().is_none())
+        {
+            return false;
+        }
+        let Some(folders) = crate::history::Folders::of(&self.cfg.env) else { return false };
+        let sessions_dir = cf_harness::codex::record::sessions_dir(&folders.host_env());
+        let Ok(known) = ledger.known_conversation_names("codex") else { return false };
+        let cwd = cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
+        let Some(thread_id) = crate::history::unclaimed_codex_thread(&sessions_dir, &cwd, launched_at_ms, &known)
+        else {
+            return false;
+        };
+        // Re-check under the transaction so an authoritative MCP/CLI/`notify` call always wins.
+        let now = SystemClock.now_ms();
+        let saved = ledger.atomic(|| -> Result<bool, cf_ledger::LedgerError> {
+            if ledger.conversation_of(member.id, of_task)?.is_some() {
+                return Ok(false);
+            }
+            ledger.conversation_set(member.id, of_task, "codex", &thread_id, now)?;
+            ledger.conversation_launched(member.id, of_task, model.as_deref(), effort.as_deref(), now)?;
+            Ok(true)
+        });
+        if matches!(saved, Ok(true)) {
+            if let Some(live) =
+                self.slots().get_mut(&key).and_then(|s| s.live.as_mut()).filter(|l| l.launched_at_ms == launched_at_ms)
+            {
+                live.telling.session(&thread_id);
+            }
+            return true;
+        }
+        ledger.conversation_of(member.id, of_task).ok().flatten().is_some()
     }
 
     fn is_paused(&self, project_id: i64) -> bool {

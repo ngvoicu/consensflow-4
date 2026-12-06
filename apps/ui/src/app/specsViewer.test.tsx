@@ -10,9 +10,17 @@ import type { Bridge } from "../host/bridge";
 import { ProjectSettingsDialog } from "./dialogs/ProjectSettingsDialog";
 import { SpecsDialog } from "./dialogs/SpecsDialog";
 import { looksModelDerivedName, suggestedModelName } from "./projectForms";
+import {
+  MAX_SPEC_DIAGRAMS,
+  quietCss,
+  quietDiagramCode,
+  sanitizeMermaidSvg,
+  setMermaidLoaderForTests,
+} from "./specDiagrams";
 import { arrange, frontmatter, linkTarget, readRegistry } from "./specsFolder";
 
 beforeAll(() => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   if (!HTMLDialogElement.prototype.showModal) {
     HTMLDialogElement.prototype.showModal = function showModal() {
       this.setAttribute("open", "");
@@ -30,6 +38,7 @@ afterEach(() => {
   act(() => root?.unmount());
   root = null;
   document.body.replaceChildren();
+  setMermaidLoaderForTests(null);
 });
 
 async function flush(turns = 4): Promise<void> {
@@ -177,13 +186,15 @@ describe("CF3-style Specs viewer & helpers", () => {
         projectSlug="iym"
         projectName="IYM"
         onOpenProjectSettings={() => undefined}
-        onOpenAppDefaults={() => undefined}
+        onOpenSpecsSettings={() => undefined}
         onClose={() => undefined}
       />,
     );
 
     const authRow = page.querySelector<HTMLButtonElement>('button.registry-row[data-spec="auth-flow"]');
     expect(authRow).not.toBeNull();
+    expect(page.textContent).toContain("Specs settings…");
+    expect(page.textContent).not.toContain("App defaults");
     expect(page.textContent).toContain("3/5");
     expect(page.querySelector('[role="progressbar"]')).not.toBeNull();
     const summaries = [...page.querySelectorAll(".tree-folder > summary")].map((el) => el.textContent);
@@ -372,5 +383,157 @@ describe("Model-derived member auto-rename", () => {
       effort: "high",
     });
     expect(onRenamed).toHaveBeenCalledWith("gpt-6-1-terra-max", "claude-opus-5-5-high");
+  });
+});
+
+async function flushMacrotasks(count = 4): Promise<void> {
+  for (let i = 0; i < count; i += 1) {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+}
+
+describe("Offline Mermaid rendering & SVG sanitization", () => {
+  it("strips dangerous CSS directives, hex-escaped urls, node images, scripts, handlers, links, and external refs", () => {
+    expect(quietCss("@import url('https://evil.test/a.css'); .x { fill: url(#grad); bg: u\\72l(https://evil.test/b.png); }"))
+      .not.toMatch(/evil\.test|@import/i);
+    expect(quietCss(".x { fill: url(#grad); }")).toContain("url(#grad)");
+    expect(quietCss("@font-face { font-family: X; src: url(https://evil.test/f.woff2); } .ok { color: red; }"))
+      .toContain(".ok { color: red; }");
+    expect(quietCss(".x { background: -webkit-image-set(url(https://evil.test/x.png) 1x); }")).toContain("none");
+
+    expect(quietDiagramCode('A@{ img: "https://evil.test/p.png", label: "Node" }')).toBe('A@{ img: "", label: "Node" }');
+    expect(quietDiagramCode("B@{ 'img': 'https://evil.test/q.png' }")).toBe('B@{ \'img\': "" }');
+
+    const dirty = [
+      '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)">',
+      '<style>@import "https://evil.test/x.css"; .a { fill: url(#ok); background: u\\72l(https://evil.test/y); }</style>',
+      "<script>alert(2)</script>",
+      '<foreignObject><iframe src="https://evil.test"></iframe><img src="https://evil.test/pixel.png" /></foreignObject>',
+      '<image href="https://evil.test/pic.png" />',
+      '<animate attributeName="x" from="0" to="10" />',
+      '<a href="javascript:alert(3)"><text onclick="alert(4)">Safe label</text></a>',
+      '<use href="#local-def" />',
+      '<use xlink:href="https://evil.test/ext.svg#id" style="background: url(https://evil.test/s)" />',
+      "</svg>",
+    ].join("");
+
+    const clean = sanitizeMermaidSvg(dirty);
+    expect(clean.getAttribute("onload")).toBeNull();
+    expect(clean.querySelector("script, iframe, img, image, animate, a")).toBeNull();
+    const text = clean.querySelector("text");
+    expect(text?.textContent).toBe("Safe label");
+    expect(text?.getAttribute("onclick")).toBeNull();
+    const styleText = clean.querySelector("style")?.textContent ?? "";
+    expect(styleText).toContain("url(#ok)");
+    expect(styleText).not.toContain("evil.test");
+    expect(styleText).not.toContain("@import");
+    const uses = [...clean.querySelectorAll("use")];
+    expect(uses[0]?.getAttribute("href")).toBe("#local-def");
+    expect(uses[1]?.getAttribute("xlink:href")).toBeNull();
+    expect(uses[1]?.getAttribute("style")).not.toContain("evil.test");
+
+    expect(() => sanitizeMermaidSvg("<div>no svg here</div>")).toThrow("Mermaid drew nothing.");
+  });
+
+  it("draws ```mermaid fences with strict config, reports errors cleanly, and enforces the 50-diagram cap", async () => {
+    const initialized: unknown[] = [];
+    const renderedInputs: string[] = [];
+    setMermaidLoaderForTests(async () => ({
+      initialize(cfg) {
+        initialized.push(cfg);
+      },
+      async render(id, text) {
+        renderedInputs.push(text);
+        if (text.includes("BROKEN")) {
+          const orphan = document.createElement("div");
+          orphan.id = `d${id}`;
+          document.body.append(orphan);
+          throw new Error("Syntax error in diagram");
+        }
+        return {
+          svg: '<svg xmlns="http://www.w3.org/2000/svg"><script>evil()</script><g onclick="x()"><text>Flow OK</text></g></svg>',
+        };
+      },
+    }));
+
+    const mdDoc = [
+      "# Architecture",
+      "",
+      "```mermaid",
+      'flowchart LR\n  A@{ img: "https://evil.test/a.png" } --> B',
+      "```",
+      "",
+      "```mermaid",
+      "BROKEN",
+      "```",
+      "",
+      ...Array.from({ length: MAX_SPEC_DIAGRAMS - 1 }, (_, i) => `\`\`\`mermaid\ngraph TD\n  N${i} --> M${i}\n\`\`\``),
+    ].join("\n");
+
+    const bridge: Bridge = {
+      onEvent: () => () => undefined,
+      request: async (req): Promise<HostResponse> => {
+        if (req.op !== "board") return { kind: "ok" };
+        if (req.call.call === "specsTree") {
+          return {
+            kind: "board",
+            reply: {
+              reply: "specsTree",
+              tree: {
+                folder: ".specs",
+                effective: { on: true, folder: ".specs", variant: "core" },
+                exists: true,
+                truncated: false,
+                entries: [{ name: "arch.md", path: "arch.md", kind: "file", size: mdDoc.length, entries: [] }],
+              },
+            },
+          };
+        }
+        if (req.call.call === "specsFile") {
+          return {
+            kind: "board",
+            reply: {
+              reply: "specsFile",
+              file: { folder: ".specs", path: "arch.md", content: mdDoc, isHtml: false, size: mdDoc.length, truncated: false },
+            },
+          };
+        }
+        return { kind: "ok" };
+      },
+    };
+
+    const page = await mount(
+      <SpecsDialog
+        bridge={bridge}
+        projectSlug="iym"
+        projectName="IYM"
+        onOpenProjectSettings={() => undefined}
+        onOpenSpecsSettings={() => undefined}
+        onClose={() => undefined}
+      />,
+    );
+    await flushMacrotasks(MAX_SPEC_DIAGRAMS + 6);
+
+    const figures = [...page.querySelectorAll<HTMLElement>("figure.spec-diagram")];
+    expect(figures.length).toBe(MAX_SPEC_DIAGRAMS + 1);
+    expect(figures[0]?.dataset.state).toBe("drawn");
+    expect(figures[0]?.querySelector("svg text")?.textContent).toBe("Flow OK");
+    expect(figures[0]?.querySelector("script")).toBeNull();
+    expect(figures[0]?.querySelector("g")?.getAttribute("onclick")).toBeNull();
+    expect(renderedInputs[0]).toContain('img: ""');
+    expect(initialized[0]).toMatchObject({ securityLevel: "strict", startOnLoad: false, suppressErrorRendering: true });
+
+    expect(figures[1]?.dataset.state).toBe("failed");
+    expect(figures[1]?.textContent).toContain("Syntax error in diagram");
+    expect(figures[1]?.querySelector(".spec-diagram-source code")?.textContent).toBe("BROKEN");
+    expect(document.querySelector('[id^="dspec-diagram-"]')).toBeNull();
+
+    // The 51st diagram (index 50) exceeds MAX_SPEC_DIAGRAMS and shows source without invoking Mermaid.
+    const capped = figures[MAX_SPEC_DIAGRAMS];
+    expect(capped?.dataset.state).toBe("undrawn");
+    expect(capped?.textContent).toContain(`first ${MAX_SPEC_DIAGRAMS} diagrams`);
+    expect(renderedInputs.length).toBe(MAX_SPEC_DIAGRAMS);
   });
 });

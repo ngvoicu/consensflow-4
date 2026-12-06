@@ -38,6 +38,60 @@ pub(super) fn at(place: &RecordPlace<'_>, name: &str) -> Result<RecordAt, String
     Ok(RecordAt::Under { dir: home.join("sessions"), depth: DEPTH, path_ends_with: format!("-{name}.jsonl") })
 }
 
+/// Codex's `sessions` root folder (`$CODEX_HOME/sessions`, else `~/.codex/sessions`).
+pub fn sessions_dir(env: &crate::HostEnv<'_>) -> std::path::PathBuf {
+    env.path("CODEX_HOME").unwrap_or_else(|| env.home.join(".codex")).join("sessions")
+}
+
+/// Parses a rollout filename (`rollout-YYYY-MM-DDTHH-MM-SS-<thread>.jsonl`, ignoring `.zst`
+/// backups/other files) and returns `<thread>` when valid.
+pub fn rollout_thread_id(file_name: &str) -> Option<&str> {
+    let rest = file_name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
+    const TS_SHAPE: &[u8] = b"dddd-dd-ddTdd-dd-dd-";
+    if rest.len() <= TS_SHAPE.len() {
+        return None;
+    }
+    let (ts, id) = rest.split_at(TS_SHAPE.len());
+    let valid_ts = ts.bytes().zip(TS_SHAPE).all(|(found, &expected)| match expected {
+        b'd' => found.is_ascii_digit(),
+        literal => found == literal,
+    });
+    (valid_ts && plain_name("Codex", id).is_ok()).then_some(id)
+}
+
+/// Metadata extracted from line 1 (`type == "session_meta"`) of a Codex rollout JSONL file.
+/// Returns `(thread_id, cwd, timestamp_ms)` for a root session, ignoring sub-agent rollouts.
+pub fn session_meta(first_line: &str) -> Option<(String, String, Option<i64>)> {
+    let parsed: Value = serde_json::from_str(first_line.trim()).ok()?;
+    if parsed.get("type").and_then(Value::as_str) != Some("session_meta") {
+        return None;
+    }
+    let payload = parsed.get("payload")?;
+    // Ignore sub-agent threads (`payload.source.subagent` or `payload.parent_thread_id`).
+    if payload.get("parent_thread_id").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+        return None;
+    }
+    if let Some(source) = payload.get("source") {
+        if source.as_str().is_some_and(|s| s.eq_ignore_ascii_case("subagent"))
+            || source.get("subagent").is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
+        {
+            return None;
+        }
+    }
+    let id = payload.get("id").and_then(Value::as_str)?.trim();
+    plain_name("Codex", id).ok()?;
+    let cwd = payload.get("cwd").and_then(Value::as_str)?.trim();
+    if cwd.is_empty() {
+        return None;
+    }
+    let ts = parsed
+        .get("timestamp")
+        .or_else(|| payload.get("timestamp"))
+        .and_then(Value::as_str)
+        .and_then(crate::record::rfc3339_ms);
+    Some((id.to_owned(), cwd.to_owned(), ts))
+}
+
 /// How the user's messages that Codex writes itself begin, and those that record what the
 /// person did rather than say it (ConsensFlow 3's `WRITTEN_BY_CODEX` and `is_a_prompt`).
 const NOT_THE_PERSONS_WORDS: [&str; 5] = [

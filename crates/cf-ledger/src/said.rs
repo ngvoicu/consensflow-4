@@ -158,6 +158,20 @@ impl Ledger {
         )
     }
 
+    /// Every conversation name currently or previously recorded for `harness` across all members.
+    /// Used when unambiguously matching an unnamed Codex rollout file so a pane never steals
+    /// another member's active or archived thread.
+    pub fn known_conversation_names(&self, harness: &str) -> Result<std::collections::HashSet<String>, LedgerError> {
+        let names = self.many(
+            "SELECT name FROM conversations WHERE harness = ?1
+             UNION
+             SELECT name FROM earlier_conversations WHERE harness = ?1",
+            [harness],
+            |row| Ok(Ok(row.get::<_, String>(0)?)),
+        )?;
+        Ok(names.into_iter().collect())
+    }
+
     /// Forgets one conversation of a member: its own, or a task's.
     pub fn conversation_forget(&self, member_id: i64, task: Option<i64>) -> Result<(), LedgerError> {
         self.exec(

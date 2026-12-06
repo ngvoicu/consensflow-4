@@ -581,6 +581,115 @@ fn session_role_hook_fetches_live_role_brief_from_host_when_reachable() {
 }
 
 #[test]
+fn session_role_hooks_capture_and_resume_conversations_before_any_inbox_call() {
+    let scene = Scene::new(Door::Command);
+    let agy_event = scene.o("agy-start.json");
+    let agy_child = scene.o("agy-child.json");
+    let muse_event = scene.o("muse-start.json");
+    let stale_role = scene.o("muse-role.md");
+    std::fs::write(&agy_event, r#"{"conversation_id":"agy-root-1","root_conversation_id":"agy-root-1"}"#).unwrap();
+    std::fs::write(&agy_child, r#"{"conversation_id":"agy-child-2","root_conversation_id":"agy-root-1"}"#).unwrap();
+    std::fs::write(&muse_event, r#"{"hook_event_name":"SessionStart","source":"startup","session_id":"muse-sess-7"}"#)
+        .unwrap();
+    std::fs::write(&stale_role, "STALE ROLE").unwrap();
+
+    let agy_out = scene.o("agy.out");
+    let agy_err = scene.o("agy.err");
+    let agy_done = scene.o("agy.done");
+    let codex_out = scene.o("codex.out");
+    let codex_err = scene.o("codex.err");
+    let codex_done = scene.o("codex.done");
+    let muse_out = scene.o("muse.out");
+    let muse_err = scene.o("muse.err");
+    let muse_done = scene.o("muse.done");
+
+    scene.member(
+        "chief",
+        "chief",
+        &[&format!(
+            "unset STANDIN_SESSION; cf4 session-role --quiet < '{agy_event}' > '{agy_out}' 2> '{agy_err}'; \
+             cf4 session-role --quiet < '{agy_child}' >> '{agy_out}' 2>> '{agy_err}'; \
+             echo ok > '{agy_done}'"
+        )],
+    );
+    scene.member(
+        "lead1",
+        "lead",
+        &[&format!(
+            "unset STANDIN_SESSION; cf4 session-role --notify '{{\"type\":\"agent-turn-complete\",\"thread-id\":\"codex-thread-9\"}}' < /dev/null > '{codex_out}' 2> '{codex_err}'; \
+             echo ok > '{codex_done}'"
+        )],
+    );
+    scene.member(
+        "lead2",
+        "lead",
+        &[&format!(
+            "unset STANDIN_SESSION; cf4 session-role '{stale_role}' < '{muse_event}' > '{muse_out}' 2> '{muse_err}'; \
+             echo ok > '{muse_done}'"
+        )],
+    );
+
+    scene.cf4(&["say", "chief", "Trigger agy hook."]);
+    scene.cf4(&["say", "lead1", "Trigger codex notify hook."]);
+    scene.cf4(&["say", "lead2", "Trigger muse hook."]);
+
+    wait(20, "all three hooks to finish", || {
+        Path::new(&agy_done).is_file() && Path::new(&codex_done).is_file() && Path::new(&muse_done).is_file()
+    });
+
+    assert_eq!(std::fs::read_to_string(&agy_out).unwrap(), "");
+    assert_eq!(std::fs::read_to_string(&agy_err).unwrap(), "");
+    assert_eq!(std::fs::read_to_string(&codex_out).unwrap(), "");
+    assert_eq!(std::fs::read_to_string(&codex_err).unwrap(), "");
+    assert_eq!(std::fs::read_to_string(&muse_err).unwrap(), "");
+    let muse_said: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&muse_out).unwrap()).unwrap();
+    assert_eq!(muse_said["hookSpecificOutput"]["hookEventName"], "SessionStart");
+    assert!(
+        muse_said["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or("").contains("lead"),
+        "{muse_said}"
+    );
+
+    // None of the members read their inbox: `RoleBrief` must persist the session without clearing unread mail.
+    for name in ["chief", "lead1", "lead2"] {
+        assert!(member_shown(&scene, name).unread >= 1, "{name} unread must stay non-zero");
+    }
+
+    let store = store_of(&scene);
+    let members = store.members(1).unwrap();
+    let id_of = |name: &str| members.iter().find(|m| m.name == name).unwrap().id;
+    assert_eq!(
+        store.conversation_of(id_of("chief"), None).unwrap(),
+        Some(("scripted".to_owned(), "agy-root-1".to_owned()))
+    );
+    assert_eq!(
+        store.conversation_of(id_of("lead1"), None).unwrap(),
+        Some(("scripted".to_owned(), "codex-thread-9".to_owned()))
+    );
+    assert_eq!(
+        store.conversation_of(id_of("lead2"), None).unwrap(),
+        Some(("scripted".to_owned(), "muse-sess-7".to_owned()))
+    );
+
+    // Pause and resume: all three standing panes take up the hook-captured conversations.
+    scene.cf4(&["project", "close"]);
+    scene.cf4(&["project", "resume"]);
+    wait(20, "all three resumed conversations logged", || {
+        ["chief", "lead1", "lead2"].iter().all(|name| {
+            std::fs::read_to_string(scene.root.join(format!("{name}.steps.conversations")))
+                .unwrap_or_default()
+                .lines()
+                .count()
+                >= 2
+        })
+    });
+    for (name, expected) in [("chief", "agy-root-1"), ("lead1", "codex-thread-9"), ("lead2", "muse-sess-7")] {
+        let log = std::fs::read_to_string(scene.root.join(format!("{name}.steps.conversations"))).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.last().copied(), Some(format!("taken up {expected}").as_str()), "{name}: {log}");
+    }
+}
+
+#[test]
 fn what_a_members_agent_reads_of_another_member_names_nothing_it_may_not_run() {
     let scene = Scene::new(Door::TypedLine);
     let board = scene.o("chief-board.txt");

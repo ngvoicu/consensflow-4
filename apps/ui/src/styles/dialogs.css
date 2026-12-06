@@ -692,6 +692,24 @@ button.md-link:hover { color: var(--text); }
 }
 .spec-fields dt { color: var(--muted); }
 .spec-fields dd { margin: 0; color: var(--text); font-weight: 500; }
+.spec-diagram {
+  margin: 12px 0;
+  padding: 14px;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  background: var(--deep);
+  overflow-x: auto;
+}
+.spec-diagram-canvas svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+}
+.spec-diagram-note { margin: 0; color: var(--muted); font-size: 12px; }
+.spec-diagram-error { margin: 0 0 8px; color: var(--danger); font-size: 12px; }
+.spec-diagram .spec-diagram-source { margin: 8px 0 0; }
+.spec-diagram[data-state="failed"] .spec-diagram-source { margin-top: 0; }
 .spec-registry { max-width: 980px; }
 .registry-heading { margin: 0 0 14px; font-size: 22px; font-weight: 650; }
 .registry-rows { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }

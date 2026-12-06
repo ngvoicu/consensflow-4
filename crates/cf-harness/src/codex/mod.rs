@@ -13,7 +13,7 @@ use crate::{
     LastReply, LaunchSpec, MemberLaunch, Named, StatusSource,
 };
 
-mod record;
+pub mod record;
 
 const FLAGS: &[Flag] = &[
     Flag {
@@ -68,6 +68,12 @@ const FLAGS: &[Flag] = &[
     Flag {
         flag: "-c model_reasoning_effort=<effort>",
         why: "only when the team member's model was picked at an effort: one setting for this run",
+    },
+    Flag {
+        flag: "-c notify=[<cf4>,\"session-role\",\"--notify\"]",
+        why: "captures Codex's thread id on turn completion even when the person only talks in the \
+              terminal before any board tool is called; added only when keeping the conversation \
+              and when the person's config.toml and own arguments define no notify command",
     },
     Flag {
         flag: "-c shell_environment_policy.set.CF4_SESSION_FROM=\"CODEX_THREAD_ID\"",
@@ -263,6 +269,59 @@ impl crate::models::Exchange for ModelsAsked {
     }
 }
 
+/// Whether the user already defined a top-level `notify` command in `~/.codex/config.toml`
+/// (or it could not be read safely) or passed `notify=...` in their own arguments. Read-only:
+/// never writes to Codex's config and never copies config content onto command-line arguments.
+pub(crate) fn has_user_notify(own: crate::OwnSettings<'_>, args: &[String]) -> bool {
+    let from_args = {
+        let mut iter = args.iter();
+        let mut found = false;
+        while let Some(arg) = iter.next() {
+            if arg == "--" {
+                break;
+            }
+            let setting = if arg == "-c" || arg == "--config" {
+                iter.next().map(String::as_str)
+            } else {
+                arg.strip_prefix("--config=").or_else(|| arg.strip_prefix("-c="))
+            };
+            if let Some(setting) = setting {
+                let key = setting.split('=').next().map(str::trim).unwrap_or("");
+                if key == "notify" {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        found
+    };
+    if from_args {
+        return true;
+    }
+    match own {
+        crate::OwnSettings::None => false,
+        crate::OwnSettings::Unread => true,
+        crate::OwnSettings::Read(text) => {
+            for raw in text.lines() {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                if trimmed.starts_with('[') {
+                    break;
+                }
+                if let Some((key, _)) = trimmed.split_once('=') {
+                    let key = key.trim().trim_matches('"').trim_matches('\'');
+                    if key == "notify" {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
 pub struct Codex;
 
 impl Harness for Codex {
@@ -352,6 +411,10 @@ impl Harness for Codex {
         })
     }
 
+    fn own_settings(&self, env: &crate::HostEnv<'_>) -> Option<std::path::PathBuf> {
+        Some(env.path("CODEX_HOME").unwrap_or_else(|| env.home.join(".codex")).join("config.toml"))
+    }
+
     /// The rollout of the thread the agent's calls named, as ConsensFlow 3 finds and reads it
     /// ([`record`]).
     fn record_at(&self, place: &crate::record::RecordPlace<'_>, name: &str) -> Result<crate::record::RecordAt, String> {
@@ -416,6 +479,14 @@ impl Harness for Codex {
         for_commands.push(("CF4_SESSION_FROM".to_owned(), THREAD_IN_ENV.to_owned()));
         for (name, value) in &for_commands {
             set(format!("shell_environment_policy.set.{name}"), toml_string(value));
+        }
+        // Capture Codex's thread id when a turn completes, without writing `~/.codex/config.toml`
+        // and without replacing a user-defined `notify` command.
+        if member.conversation.is_some() && !has_user_notify(member.own_settings, member.args) {
+            set(
+                "notify".to_owned(),
+                format!("[{},\"session-role\",\"--notify\"]", toml_string(&member.cf4.to_string_lossy())),
+            );
         }
         if let Some(model) = member.model {
             args.push("-m".to_owned());
@@ -686,6 +757,83 @@ mod tests {
         assert_eq!(toml_string("plain"), "\"plain\"");
         assert_eq!(toml_string("a \"b\" \\ c\nd"), "\"a \\\"b\\\" \\\\ c\\nd\"");
         assert_eq!(toml_string("bell\u{7}"), "\"bell\\u0007\"");
+    }
+
+    #[test]
+    fn notify_captures_thread_id_without_overwriting_user_notify() {
+        let with_conv = |own: crate::OwnSettings<'_>, args: &[String]| {
+            Codex.launch(&MemberLaunch {
+                conversation: Some(Conversation::New { name: "ignored" }),
+                model: None,
+                effort: None,
+                args,
+                cwd: Path::new("/work/demo"),
+                launch_dir: Path::new("/launch/w1"),
+                cf4: Path::new("/Applications/ConsensFlow 4/cf4"),
+                agent_env: &[],
+                mcp: None,
+                role_brief: "You are Counsel.",
+                own_settings: own,
+                via_batch_shim: false,
+                specmint: None,
+            })
+        };
+        let added = with_conv(crate::OwnSettings::None, &[]);
+        assert_eq!(config(&added, "notify"), Some(r#"["/Applications/ConsensFlow 4/cf4","session-role","--notify"]"#));
+        // Commented notify or nested table notify does NOT block adding top-level notify.
+        let benign = "# notify = [\"say\", \"hi\"]\nmodel = \"gpt-6\"\n[tools]\nnotify = true\n";
+        assert!(config(&with_conv(crate::OwnSettings::Read(benign), &[]), "notify").is_some());
+        // Top-level user notify, unreadable config.toml, or user `-c notify=...` leaves notify untouched.
+        for own in [
+            crate::OwnSettings::Read("notify = [\"say\", \"done\"]\n"),
+            crate::OwnSettings::Read("\"notify\" = [\"afplay\"]\n"),
+            crate::OwnSettings::Unread,
+        ] {
+            assert_eq!(config(&with_conv(own, &[]), "notify"), None, "{own:?}");
+        }
+        for own_args in
+            [vec!["-c".to_owned(), "notify=[\"echo\"]".to_owned()], vec!["--config=notify=[\"echo\"]".to_owned()]]
+        {
+            let spec = with_conv(crate::OwnSettings::None, &own_args);
+            assert!(
+                !spec.args.iter().any(|a| a.contains("session-role")),
+                "must not inject notify when user passed {own_args:?}: {:?}",
+                spec.args
+            );
+        }
+        // Conversation not kept -> no notify added.
+        assert_eq!(config(&launch(None, &[], None), "notify"), None);
+        // own_settings resolves CODEX_HOME/config.toml else ~/.codex/config.toml.
+        assert_eq!(
+            Codex.own_settings(&crate::HostEnv::empty(Path::new("/home/me"))),
+            Some(Path::new("/home/me/.codex/config.toml").to_path_buf())
+        );
+        let lookup = |k: &str| (k == "CODEX_HOME").then(|| Path::new("/custom/codex").to_path_buf());
+        assert_eq!(
+            Codex.own_settings(&crate::HostEnv::new(Path::new("/home/me"), &lookup)),
+            Some(Path::new("/custom/codex/config.toml").to_path_buf())
+        );
+    }
+
+    #[test]
+    fn rollout_filename_and_session_meta_parse_root_threads_and_reject_subagents() {
+        assert_eq!(record::rollout_thread_id("rollout-2026-12-06T20-15-00-019b1234-abcd.jsonl"), Some("019b1234-abcd"));
+        assert_eq!(record::rollout_thread_id("rollout-2026-12-06T20-15-00-019b1234.jsonl.zst"), None);
+        assert_eq!(record::rollout_thread_id("other-2026-12-06T20-15-00-019b1234.jsonl"), None);
+
+        let root = r#"{"timestamp":"2026-12-06T20:15:00.000Z","type":"session_meta","payload":{"id":"t-1","cwd":"/work/demo","source":"cli"}}"#;
+        let (id, cwd, ts) = record::session_meta(root).expect("root session_meta");
+        assert_eq!((id.as_str(), cwd.as_str()), ("t-1", "/work/demo"));
+        assert!(ts.is_some());
+
+        for sub in [
+            r#"{"timestamp":"2026-12-06T20:15:00Z","type":"session_meta","payload":{"id":"t-2","cwd":"/work/demo","source":"subagent"}}"#,
+            r#"{"timestamp":"2026-12-06T20:15:00Z","type":"session_meta","payload":{"id":"t-2","cwd":"/work/demo","source":{"subagent":{"parent":"t-1"}}}}"#,
+            r#"{"timestamp":"2026-12-06T20:15:00Z","type":"session_meta","payload":{"id":"t-2","cwd":"/work/demo","parent_thread_id":"t-1"}}"#,
+            r#"{"timestamp":"2026-12-06T20:15:00Z","type":"event_msg","payload":{"id":"t-2","cwd":"/work/demo"}}"#,
+        ] {
+            assert_eq!(record::session_meta(sub), None, "{sub}");
+        }
     }
 
     mod models {

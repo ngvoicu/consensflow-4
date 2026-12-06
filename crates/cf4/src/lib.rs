@@ -231,24 +231,54 @@ fn project_named(named: Option<&str>, cwd: &Path, home: Option<&Path>) -> String
     }
 }
 
-/// What a harness's own hook is handed as a session starts, answered with the member's live
-/// role brief from the host socket when reachable (falling back to the cached `role` file if
-/// offline, `ARCH-16`) for a session of the terminal's own (`cf_harness::session_role`).
+/// Reads the harness-assigned session/conversation/thread ID from the environment variable named
+/// by `CF4_SESSION_FROM` when present and non-empty.
+fn session_from_env(env: &Env) -> Option<String> {
+    env.text("CF4_SESSION_FROM")
+        .and_then(|name| env.text(name))
+        .map(str::trim)
+        .filter(|session| !session.is_empty())
+        .map(str::to_owned)
+}
+
+/// What a harness's own hook is handed as a session starts (or completes a turn via Codex
+/// `--notify`), recording the root session ID on the host and, unless `quiet`, answering with the
+/// member's live role brief from the host socket when reachable (falling back to the cached `role`
+/// file if offline, `ARCH-16`) for a session of the terminal's own (`cf_harness::session_role`).
 /// Never fails or writes to stderr so a hook never blocks its harness.
-fn say_the_role(
-    input: &mut dyn BufRead,
-    out: &mut dyn Write,
-    role: Option<&Path>,
-    env: &Env,
-    invocation: &Invocation,
-    cwd: &Path,
-) {
-    let mut event = Vec::new();
-    let mut input = input;
-    if std::io::Read::take(&mut input, cf_harness::session_role::EVENT_MOST + 1).read_to_end(&mut event).is_err() {
+fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocation: &Invocation, cwd: &Path) {
+    let Command::SessionRole { role, quiet, payload } = &invocation.command else {
+        return;
+    };
+    let (role, quiet, payload) = (role.as_deref(), *quiet, payload.as_deref());
+    let event = match payload {
+        Some(raw) => {
+            if raw.len() as u64 > cf_harness::session_role::EVENT_MOST {
+                return;
+            }
+            raw.as_bytes().to_vec()
+        }
+        None => {
+            let mut buf = Vec::new();
+            let mut reader = input;
+            if std::io::Read::take(&mut reader, cf_harness::session_role::EVENT_MOST + 1).read_to_end(&mut buf).is_err()
+            {
+                return;
+            }
+            buf
+        }
+    };
+    if cf_harness::session_role::is_helper_event(&event) {
         return;
     }
-    let live = live_role_brief(env, invocation, cwd);
+    let session = cf_harness::session_role::session_id_of(&event).or_else(|| session_from_env(env));
+    if quiet {
+        if session.is_some() {
+            let _ = live_role_brief(env, invocation, cwd, session);
+        }
+        return;
+    }
+    let live = live_role_brief(env, invocation, cwd, session);
     let text = match live {
         Some(brief) => brief,
         None => {
@@ -268,8 +298,10 @@ fn say_the_role(
 }
 
 /// Fetches the calling member's live role brief from the host over `CF4_SOCKET` + `CF4_MEMBER`
-/// with a short bounded timeout (`ARCH-16`). Returns `None` if offline, unauthenticated, or slow.
-fn live_role_brief(env: &Env, invocation: &Invocation, cwd: &Path) -> Option<String> {
+/// with a short bounded timeout (`ARCH-16`), carrying any hook-reported `session` so the host
+/// persists `conversations` immediately before the agent makes its first board call. Returns
+/// `None` if offline, unauthenticated, or slow.
+fn live_role_brief(env: &Env, invocation: &Invocation, cwd: &Path, session: Option<String>) -> Option<String> {
     let member = env.text("CF4_MEMBER")?.to_owned();
     let socket = socket_of(invocation, env).ok()?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
@@ -277,7 +309,7 @@ fn live_role_brief(env: &Env, invocation: &Invocation, cwd: &Path) -> Option<Str
     runtime.block_on(async move {
         let work = async {
             let (client, _hello) = HostClient::connect(&socket, "cf4-session-role").await.ok()?;
-            let line = Line { client, member: Some(member), session: None, project: Some(project) };
+            let line = Line { client, member: Some(member), session, project: Some(project) };
             match line.call(BoardCall::RoleBrief).await.ok()? {
                 BoardReply::RoleBrief { brief, .. } if !brief.trim().is_empty() => Some(brief),
                 _ => None,
@@ -421,8 +453,8 @@ pub fn run(
             return 2;
         }
     };
-    if let Command::SessionRole { role } = &invocation.command {
-        say_the_role(input, out, role.as_deref(), env, &invocation, cwd);
+    if matches!(invocation.command, Command::SessionRole { .. }) {
+        say_the_role(input, out, env, &invocation, cwd);
         return 0;
     }
     let remote_machine = invocation.machine.clone().or_else(|| env.text("CF4_MACHINE").map(str::to_owned));
@@ -519,11 +551,7 @@ pub fn run(
             client,
             member: env.text("CF4_MEMBER").map(str::to_owned),
             // A harness that names the agent's session in a variable of its own says which.
-            session: env
-                .text("CF4_SESSION_FROM")
-                .and_then(|name| env.text(name))
-                .filter(|session| !session.is_empty())
-                .map(str::to_owned),
+            session: session_from_env(env),
             project: if remote_machine.is_some() {
                 invocation.project.clone()
             } else {

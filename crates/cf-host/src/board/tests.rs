@@ -103,6 +103,7 @@ fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> LivePane {
         to_keep: None,
         named_by_the_agent: None,
         named_by_its_record: None,
+        launched_at_ms: 0,
         turn_began_ms: None,
         left: None,
         ended_at_start: Vec::new(),

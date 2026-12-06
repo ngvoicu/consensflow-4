@@ -217,7 +217,7 @@ export function SpecsSection({
         Give the Chief (or leads, when no Chief is staffed) a bundled Specmint skill to plan phased specs inside this project.{" "}
         {onOpenAppDefaults ? (
           <button type="button" className="link-button" onClick={onOpenAppDefaults}>
-            Edit app defaults…
+            Edit specs settings…
           </button>
         ) : null}
       </p>
