@@ -1285,6 +1285,7 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
                                     &preview.name,
                                     preview.description.as_deref(),
                                     &planned.specs,
+                                    planned.project_specs.as_ref(),
                                 ) {
                                     Ok((proj, members_imported)) => {
                                         imported.push(cf_proto::Cf3ImportedProject {

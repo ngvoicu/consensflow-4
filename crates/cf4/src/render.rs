@@ -734,6 +734,68 @@ pub fn reply_for(channel: Channel, reply: &BoardReply) -> String {
                 format!("Notified {} of the team change.\n", names.join(", "))
             }
         }
+        BoardReply::SpecsSettings { settings } => {
+            let mut out = String::new();
+            let state = if settings.app.on { "on" } else { "off" };
+            let _ = writeln!(
+                out,
+                "App default specs: {state} (folder: {}, variant: {})",
+                settings.applied.folder,
+                settings.applied.variant.as_str()
+            );
+            if let Some(version) = &settings.specmint.version {
+                let _ = writeln!(out, "Bundled Specmint: v{version}");
+            }
+            for v in &settings.specmint.variants {
+                let ver = v.version.as_deref().unwrap_or("unknown");
+                let commit = v.commit.as_deref().unwrap_or("unknown");
+                let _ = writeln!(out, "  {:10} v{ver} ({commit}) — {}", v.name.as_str(), v.about);
+            }
+            out
+        }
+        BoardReply::ProjectSpecs { project, effective } => {
+            let state = if effective.on { "on" } else { "off" };
+            format!(
+                "{}: specs {state} (folder: {}, variant: {}).\n",
+                project.slug,
+                effective.folder,
+                effective.variant.as_str()
+            )
+        }
+        BoardReply::SpecsTree { tree } => {
+            if !tree.exists {
+                return format!("Specs folder `{}` does not exist yet.\n", tree.folder);
+            }
+            let mut out = format!(
+                "{}/ ({}, {})\n",
+                tree.folder,
+                if tree.effective.on { "on" } else { "off" },
+                tree.effective.variant.as_str()
+            );
+            fn walk(out: &mut String, entries: &[cf_proto::SpecEntry], indent: usize) {
+                for entry in entries {
+                    let pad = "  ".repeat(indent);
+                    if entry.kind == "dir" {
+                        let _ = writeln!(out, "{pad}{}/", entry.name);
+                        walk(out, &entry.entries, indent + 1);
+                    } else {
+                        let _ = writeln!(out, "{pad}{}", entry.name);
+                    }
+                }
+            }
+            walk(&mut out, &tree.entries, 1);
+            if tree.truncated {
+                out.push_str("  … (truncated)\n");
+            }
+            out
+        }
+        BoardReply::SpecsFile { file } => {
+            if file.truncated {
+                format!("{}\n… (truncated; {} bytes total)\n", file.content.trim_end(), file.size)
+            } else {
+                format!("{}\n", file.content.trim_end())
+            }
+        }
     }
 }
 
@@ -922,6 +984,7 @@ mod tests {
                 dir: "/work/demo".to_owned(),
                 description: None,
                 paused: false,
+                specs: None,
             },
             members: vec![
                 member("chief", MemberRole::Chief, None),
@@ -971,6 +1034,7 @@ mod tests {
                 dir: "/work/demo".to_owned(),
                 description: None,
                 paused: false,
+                specs: None,
             },
             members: vec![free_w, paused_w, cool_w],
             tasks: Vec::new(),
@@ -1017,6 +1081,7 @@ mod tests {
                 dir: "/work/demo".to_owned(),
                 description: None,
                 paused: false,
+                specs: None,
             },
             members: vec![w1],
             tasks: vec![task("T-1", TaskState::Working), task("T-2", TaskState::Done)],

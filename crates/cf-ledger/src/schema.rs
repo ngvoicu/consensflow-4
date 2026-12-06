@@ -6,7 +6,7 @@ use rusqlite::Row;
 use crate::{Check, LedgerError, Member, Message, Party, Project, Route, Task};
 
 /// The store's layout as this code reads and writes it, made whole when the store is new.
-pub const SCHEMA_VERSION: i64 = 32;
+pub const SCHEMA_VERSION: i64 = 33;
 
 /// The first layout a store is brought up from (the owner, 2026-12-01: "preserve the previous
 /// board layout before asking me to put a real project on it"). A store of it or of a later
@@ -28,6 +28,7 @@ pub(crate) const UPGRADES: &[&str] = &[
     include_str!("../upgrades/30.sql"),
     include_str!("../upgrades/31.sql"),
     include_str!("../upgrades/32.sql"),
+    include_str!("../upgrades/33.sql"),
 ];
 
 pub(crate) const SCHEMA: &str = "
@@ -39,7 +40,10 @@ CREATE TABLE projects (
     name          TEXT NOT NULL,
     dir           TEXT NOT NULL UNIQUE,
     created_at_ms INTEGER NOT NULL,
-    description   TEXT
+    description   TEXT,
+    specs_on      INTEGER CHECK (specs_on IS NULL OR specs_on IN (0, 1)),
+    specs_folder  TEXT,
+    specs_variant TEXT CHECK (specs_variant IS NULL OR specs_variant IN ('core', 'core-html', 'tdd', 'tdd-html'))
 );
 -- A team member: its role, the harness it runs on, and the pass its terminal is handed.
 -- One the person stopped stays stopped when the host is started again. own_hands: a Chief's
@@ -273,6 +277,10 @@ CREATE TABLE run_grants (
     revoked_at_ms INTEGER
 );
 CREATE INDEX run_grants_by_member_task ON run_grants (member_id, task_id);
+CREATE TABLE app_settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 ";
 
 /// In `conversations.task_id`: the member's own conversation, not a task's. Tasks are numbered
@@ -282,7 +290,7 @@ pub(crate) const NO_TASK: i64 = 0;
 /// In `tasks.given_by`: the person, who is not a member. Members are numbered from 1.
 pub(crate) const THE_PERSON: i64 = 0;
 
-pub(crate) const PROJECT_COLS: &str = "id, slug, name, dir, description";
+pub(crate) const PROJECT_COLS: &str = "id, slug, name, dir, description, specs_on, specs_folder, specs_variant";
 pub(crate) const MEMBER_COLS: &str =
     "id, project_id, name, role, harness, model, args, pass, stopped, own_hands, tier, effort, \
      model_name, roles, backup_of, left_at_ms";
@@ -392,7 +400,19 @@ pub(crate) fn list_text(items: &[String]) -> String {
 }
 
 pub(crate) fn project_row(row: &Row<'_>) -> rusqlite::Result<Project> {
-    Ok(Project { id: row.get(0)?, slug: row.get(1)?, name: row.get(2)?, dir: row.get(3)?, description: row.get(4)? })
+    let specs_on = row.get::<_, Option<i64>>(5)?.map(|v| v != 0);
+    let specs_folder: Option<String> = row.get(6)?;
+    let specs_variant = row.get::<_, Option<String>>(7)?.and_then(|s| cf_proto::SpecVariant::from_name(&s));
+    Ok(Project {
+        id: row.get(0)?,
+        slug: row.get(1)?,
+        name: row.get(2)?,
+        dir: row.get(3)?,
+        description: row.get(4)?,
+        specs_on,
+        specs_folder,
+        specs_variant,
+    })
 }
 
 pub(crate) fn member_row(row: &Row<'_>) -> Raw<Member> {

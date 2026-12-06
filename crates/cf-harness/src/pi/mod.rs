@@ -165,6 +165,9 @@ impl Harness for Pi {
             }
             None => Named::NotKept,
         };
+        if let Some(placed) = member.specmint.filter(|s| s.own_root.is_some()) {
+            args.extend(["--skill".to_owned(), placed.skill_file.to_string_lossy().into_owned()]);
+        }
         args.extend(member.args.iter().cloned());
 
         let mut env = vec![
@@ -227,6 +230,7 @@ mod tests {
             role_brief: "You are a worker.",
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
+            specmint: None,
         })
     }
 
@@ -383,6 +387,7 @@ console.log(JSON.stringify({ received, leftover: existsSync(door), taking: exist
             role_brief: "",
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
+            specmint: None,
         });
         let listed = |what: &str| Pi.flags().iter().any(|flag| flag.flag.starts_with(what));
         for arg in spec.args.iter().filter(|arg| arg.starts_with("--")) {

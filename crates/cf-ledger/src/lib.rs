@@ -101,6 +101,32 @@ pub struct Project {
     pub dir: String,
     /// What the person wrote of it, for themselves. No member is told it.
     pub description: Option<String>,
+    /// Per-project Specmint override (`None` when all three columns are NULL / follow app defaults).
+    pub specs_on: Option<bool>,
+    pub specs_folder: Option<String>,
+    pub specs_variant: Option<cf_proto::SpecVariant>,
+}
+
+impl Project {
+    /// Per-project Specmint override, or `None` when every field follows the app-wide setting.
+    pub fn specs_override(&self) -> Option<cf_proto::SpecsOverride> {
+        cf_proto::SpecsOverride {
+            on: self.specs_on,
+            folder: self.specs_folder.clone(),
+            variant: self.specs_variant,
+        }
+        .into_option()
+    }
+
+    /// Effective Specmint setting resolved against `app`.
+    pub fn effective_specs(&self, app: &cf_proto::AppSpecs) -> cf_proto::EffectiveSpecs {
+        cf_proto::SpecsOverride {
+            on: self.specs_on,
+            folder: self.specs_folder.clone(),
+            variant: self.specs_variant,
+        }
+        .resolve(app)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

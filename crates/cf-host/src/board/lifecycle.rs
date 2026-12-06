@@ -829,7 +829,7 @@ impl BoardRuntime {
                 ("CF4_ROLES".to_owned(), held.iter().map(|role| role.word()).collect::<Vec<_>>().join(",")),
             ],
         };
-        let brief = text::role_brief(&member.name, role_in, member.own_hands, &held);
+        let (brief, placed_specs) = self.role_brief_for(&project, member, role_in, &held, true);
         let brief_revision = fnv1a_64(brief.as_bytes());
         let roster_revision = self.roster_revision(project.id);
         // As the harness itself will resolve it: a folder trusted for the launch is named so.
@@ -904,6 +904,7 @@ impl BoardRuntime {
             role_brief: &brief,
             own_settings: own.as_own(),
             via_batch_shim,
+            specmint: placed_specs.as_ref(),
         });
         let resolved = if spec.program == meta_program {
             pre_resolved.or_else(|| find_program(&self.cfg.env, &spec.program))

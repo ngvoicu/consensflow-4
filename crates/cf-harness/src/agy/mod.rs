@@ -209,11 +209,16 @@ impl Harness for Agy {
             "--add-dir".to_owned(),
             role.to_string_lossy().into_owned(),
         ]);
+        let mut trusted_dirs = vec![member.cwd.to_string_lossy().into_owned(), role.to_string_lossy().into_owned()];
+        if let Some(root) = member.specmint.and_then(|s| s.own_root.as_deref()) {
+            let root_str = root.to_string_lossy().into_owned();
+            args.extend(["--add-dir".to_owned(), root_str.clone()]);
+            trusted_dirs.push(root_str);
+        }
         // Without asking first, in the project's folder trusted for this launch, always: a
         // member's own mode or settings are dropped before the launch (`pick_flags`).
         args.push("--dangerously-skip-permissions".to_owned());
-        let trusted =
-            serde_json::json!({ "trustedWorkspaces": [member.cwd.to_string_lossy(), role.to_string_lossy()] });
+        let trusted = serde_json::json!({ "trustedWorkspaces": trusted_dirs });
         args.extend(["--settings".to_owned(), trusted.to_string()]);
         args.extend(member.args.iter().cloned());
 
@@ -363,6 +368,7 @@ mod tests {
             role_brief: "You are a worker.",
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
+            specmint: None,
         })
     }
 
@@ -394,6 +400,7 @@ mod tests {
             role_brief: "You are a worker.",
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
+            specmint: None,
         })
     }
 
@@ -475,6 +482,7 @@ mod tests {
             role_brief: "You are a worker.",
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
+            specmint: None,
         })
     }
 

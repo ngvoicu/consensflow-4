@@ -141,6 +141,7 @@ mod tests {
                     own_settings: OwnSettings::None,
                     conversation: None,
                     via_batch_shim: false,
+                    specmint: None,
                 };
                 for harness in [&Codex as &dyn cf_harness::Harness, &Claude as &dyn cf_harness::Harness] {
                     let spec = harness.launch(&launch);

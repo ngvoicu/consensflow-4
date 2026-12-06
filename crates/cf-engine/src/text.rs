@@ -77,6 +77,39 @@ pub fn role_brief(name: &str, role: MemberRole, own_hands: bool, held: &[MemberR
     }
 }
 
+/// Appends the `## This project's specs` rule section to a coordinator's role brief when Specmint
+/// is enabled for the project (Chief when staffed; Leads in a leads-only project with no Chief).
+pub fn with_project_specs(
+    mut brief: String,
+    variant: cf_proto::SpecVariant,
+    folder: &str,
+    skill_path: &str,
+) -> String {
+    if !brief.ends_with('\n') {
+        brief.push('\n');
+    }
+    brief.push_str(&format!(
+        "\n## This project's specs\n\n\
+         Specs are on in this project. Plan big work as specs with the Specmint skill `{}` ({}): \
+         its SKILL.md is at {skill_path}, and the files it names are beside it; read it before you plan. \
+         Your specs and their registry are in `{folder}`: use this copy of the skill and no other; \
+         its paths name it.\n",
+        variant.skill_name(),
+        variant.about(),
+    ));
+    brief
+}
+
+/// Whether `role` receives the project's Specmint skill and `## This project's specs` section.
+/// Given to the Chief when staffed, or to Leads in a leads-only project with no Chief.
+pub fn receives_project_specs(role: MemberRole, held: &[MemberRole]) -> bool {
+    match role {
+        MemberRole::Chief => true,
+        MemberRole::Lead => !held.contains(&MemberRole::Chief),
+        _ => false,
+    }
+}
+
 /// Where a note of a member that takes tasks goes, as the board sends it
 /// ([`crate::Board::say`]): in its brief, and in its `say` tool.
 pub const NOTES_GO: &str = "Your notes go to whoever gave you your task (the Chief, a lead or the person), whatever \

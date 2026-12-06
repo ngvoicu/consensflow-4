@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use cf_proto::board::MemberSpec;
-use cf_proto::{Cf3MemberPreview, Cf3ProjectPreview, MemberRole, Tier};
+use cf_proto::{check_specs_folder, Cf3MemberPreview, Cf3ProjectPreview, MemberRole, SpecVariant, SpecsOverride, Tier};
 use rusqlite::{Connection, OpenFlags};
 use thiserror::Error;
 
@@ -47,6 +47,8 @@ pub struct ImportPlan {
 pub struct PlannedProject {
     pub preview: Cf3ProjectPreview,
     pub specs: Vec<MemberSpec>,
+    /// Per-project Specmint override imported from CF3 (`project.specs`, `specs_folder`, `specs_variant`), if any.
+    pub project_specs: Option<SpecsOverride>,
 }
 
 /// Default CF3 database path under a user's home folder: `~/.consensflow/consensflow.db`.
@@ -101,6 +103,9 @@ struct RawProject {
     name: String,
     description: Option<String>,
     own_hands: bool,
+    specs_on: Option<bool>,
+    specs_folder: Option<String>,
+    specs_variant: Option<String>,
 }
 
 #[derive(Debug)]
@@ -240,8 +245,12 @@ pub fn plan_import(db_path: &Path, existing_cf4_dirs: &[String]) -> Result<Impor
 
     let proj_desc_expr = if proj_cols.contains("description") { "description" } else { "NULL" };
     let proj_hands_expr = if proj_cols.contains("own_hands") { "COALESCE(own_hands, 0)" } else { "0" };
-    let proj_sql =
-        format!("SELECT id, directory, name, {proj_desc_expr}, {proj_hands_expr} FROM project ORDER BY id ASC");
+    let proj_specs_expr = if proj_cols.contains("specs") { "specs" } else { "NULL" };
+    let proj_specs_folder_expr = if proj_cols.contains("specs_folder") { "specs_folder" } else { "NULL" };
+    let proj_specs_variant_expr = if proj_cols.contains("specs_variant") { "specs_variant" } else { "NULL" };
+    let proj_sql = format!(
+        "SELECT id, directory, name, {proj_desc_expr}, {proj_hands_expr}, {proj_specs_expr}, {proj_specs_folder_expr}, {proj_specs_variant_expr} FROM project ORDER BY id ASC"
+    );
     let mut proj_stmt = conn.prepare(&proj_sql)?;
     let raw_projects: Vec<RawProject> = proj_stmt
         .query_map([], |row| {
@@ -251,6 +260,9 @@ pub fn plan_import(db_path: &Path, existing_cf4_dirs: &[String]) -> Result<Impor
                 name: row.get(2)?,
                 description: row.get::<_, Option<String>>(3)?.filter(|s| !s.trim().is_empty()),
                 own_hands: row.get::<_, i64>(4)? != 0,
+                specs_on: row.get::<_, Option<i64>>(5)?.map(|v| v != 0),
+                specs_folder: row.get::<_, Option<String>>(6)?.filter(|s| !s.trim().is_empty()),
+                specs_variant: row.get::<_, Option<String>>(7)?.filter(|s| !s.trim().is_empty()),
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -529,6 +541,13 @@ pub fn plan_import(db_path: &Path, existing_cf4_dirs: &[String]) -> Result<Impor
         }
         let importable = has_coordinator && !already_exists && dir_exists;
 
+        let project_specs = SpecsOverride {
+            on: raw_proj.specs_on,
+            folder: raw_proj.specs_folder.as_deref().and_then(|f| check_specs_folder(f).ok()),
+            variant: raw_proj.specs_variant.as_deref().and_then(SpecVariant::from_name),
+        }
+        .into_option();
+
         projects.push(PlannedProject {
             preview: Cf3ProjectPreview {
                 cf3_id: raw_proj.id,
@@ -542,6 +561,7 @@ pub fn plan_import(db_path: &Path, existing_cf4_dirs: &[String]) -> Result<Impor
                 warnings,
             },
             specs,
+            project_specs,
         });
     }
 

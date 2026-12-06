@@ -218,6 +218,7 @@ fn a_project_is_started_with_its_staff_and_its_chief_at_once_or_not_at_all() {
                 dir: dir.to_string_lossy().into_owned(),
                 name: Some("Fresh start".to_owned()),
                 members,
+                specs: None,
             },
         )
     };
@@ -710,6 +711,7 @@ fn a_project_with_one_lead_and_no_chief_starts_its_lead_and_brings_you_its_resul
                 spec("lead1", cf_proto::MemberRole::Lead, &lead_steps, true),
                 spec("w1", cf_proto::MemberRole::Worker, &worker_steps, false),
             ],
+            specs: None,
         },
     );
     let HostResponse::Board { reply } = started else { panic!("{started:?}") };

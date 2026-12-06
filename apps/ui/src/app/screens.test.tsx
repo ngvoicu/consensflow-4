@@ -527,7 +527,7 @@ describe("a project's menu and its dialogs", () => {
     const page = drawn(<ProjectSettingsDialog bridge={bridge} board={board(members)} onChanged={nothing} onClose={nothing} />);
     expect(page.querySelector("dialog.dialog-wide")).not.toBeNull();
     expect(text(page.querySelector("h2"))).toBe("Project settings");
-    expect(texts(page, "legend")).toEqual(["Leadership", "Team slots"]);
+    expect(texts(page, "legend")).toEqual(["Leadership", "Team slots", "Specs (Specmint)"]);
     expect([...page.querySelectorAll(".leader-card")].map((one) => one.getAttribute("data-member"))).toEqual(["chief", "lead1"]);
     expect([...page.querySelectorAll(".leader-card .slot-fire")].map((one) => [one.textContent, one.getAttribute("aria-label"), one.hasAttribute("disabled")])).toEqual([
       ["Fire Chief", "Fire chief", false],
@@ -558,7 +558,7 @@ describe("a project's menu and its dialogs", () => {
     expect(folder?.hasAttribute("required")).toBe(true);
     // In a plain browser there is no dialog of the system's to choose with: the path is typed.
     expect(page.querySelector(".folder-pick button")).toBeNull();
-    expect(texts(page, "legend")).toEqual(["Leadership", "The team that takes tasks"]);
+    expect(texts(page, "legend")).toEqual(["Leadership", "The team that takes tasks", "Specs (Specmint)"]);
     // The Chief starts hired by default with top-right Fire Chief and own hands off; Lead empty well offers Hire Lead.
     expect(page.querySelector(".leader-card[data-role='chief'] .slot-fire")?.textContent).toBe("Fire Chief");
     expect(page.querySelector("input[aria-label='Do with its own hands: the Chief']")?.hasAttribute("checked")).toBe(false);

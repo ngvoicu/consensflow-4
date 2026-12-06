@@ -9,4 +9,7 @@ export { NewProjectDialog } from "./dialogs/NewProjectDialog";
 export { ProjectSettingsDialog } from "./dialogs/ProjectSettingsDialog";
 export { RemoveProjectDialog } from "./dialogs/RemoveProjectDialog";
 export { RenameDialog } from "./dialogs/RenameDialog";
+export { SpecsDialog } from "./dialogs/SpecsDialog";
+export { SpecsSection } from "./dialogs/SpecsSection";
+export { SpecsSettingsDialog } from "./dialogs/SpecsSettingsDialog";
 export { SwitchDialog } from "./dialogs/SwitchDialog";

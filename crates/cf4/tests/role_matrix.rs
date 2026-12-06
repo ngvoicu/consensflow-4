@@ -138,6 +138,7 @@ fn matrix_6_harnesses_x_11_roles_x_own_hands_x_batch_shim() {
                         own_settings: OwnSettings::None,
                         conversation: Some(Conversation::New { name: "conv-1" }),
                         via_batch_shim,
+                        specmint: None,
                     };
                     let spec = harness.launch(&req);
                     total_launches += 1;

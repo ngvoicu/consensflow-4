@@ -418,6 +418,7 @@ mod tests {
             role_brief: "You are a lead.",
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
+            specmint: None,
         })
     }
 
@@ -507,6 +508,7 @@ mod tests {
             role_brief: "You are a worker.",
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
+            specmint: None,
         })
     }
 
@@ -561,6 +563,7 @@ mod tests {
             role_brief: "You are a worker.",
             own_settings,
             via_batch_shim: false,
+            specmint: None,
         })
     }
 

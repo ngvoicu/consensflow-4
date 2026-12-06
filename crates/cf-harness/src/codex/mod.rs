@@ -500,6 +500,7 @@ mod tests {
             role_brief: "You are a worker.",
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
+            specmint: None,
         })
     }
 
@@ -539,6 +540,7 @@ mod tests {
             role_brief: "",
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
+            specmint: None,
         });
         let at = taken_up.args.iter().position(|arg| arg == bypass).unwrap();
         assert!(at < taken_up.args.len() - 2, "an option of Codex's, before its resume: {:?}", taken_up.args);
@@ -575,6 +577,7 @@ mod tests {
             role_brief: "You are a worker.",
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
+            specmint: None,
         })
     }
 
@@ -635,6 +638,7 @@ mod tests {
             role_brief: "You are a worker with <angle> | pipe.",
             own_settings: crate::OwnSettings::None,
             via_batch_shim: true,
+            specmint: None,
         });
         assert!(!shim.briefed);
         assert_eq!(config(&shim, "developer_instructions"), None);

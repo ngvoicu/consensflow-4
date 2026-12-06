@@ -43,7 +43,7 @@ import {
 import { LeadsColumn } from "./LeadsColumn";
 import { MachineSwitcher } from "./MachineSwitcher";
 import { FoldButton, Problem } from "./parts";
-import { DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RemoveProjectDialog, RenameDialog } from "./ProjectDialogs";
+import { DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RemoveProjectDialog, RenameDialog, SpecsDialog, SpecsSettingsDialog } from "./ProjectDialogs";
 import { isMenuKey, projectToShow, takesTasks } from "./projectForms";
 import { type Back, type ProjectAction, ProjectMenu } from "./ProjectMenu";
 import { TaskDrawer } from "./TaskDrawer";
@@ -98,6 +98,8 @@ export function App({
     | { kind: "stack"; title: string; tasks: string[] }
     | { kind: "newProject" }
     | { kind: "importCf3" }
+    | { kind: "specs" }
+    | { kind: "specsSettings" }
     | { kind: "addMachine" }
     | { kind: "machineSettings" }
     | { kind: "rename" | "describe" | "settings" | "remove"; slug: string; fromMenu: boolean }
@@ -487,6 +489,9 @@ export function App({
         <button type="button" className="quiet-button" data-waiting={waiting > 0 ? "true" : undefined} disabled={!board} onClick={openInbox}>
           Inbox{waiting > 0 ? ` (${waiting})` : ""}
         </button>
+        <button type="button" className="quiet-button" disabled={!board} onClick={() => setDialog({ kind: "specs" })}>
+          Specs
+        </button>
         <button type="button" className="quiet-button" disabled={!board} onClick={() => setDialog({ kind: "new" })}>
           New task
         </button>
@@ -603,11 +608,16 @@ export function App({
             </li>
           ) : null}
         </ul>
-        {connectedHost?.capabilities.includes("cf3-import") ? (
+        {state.kind === "connected" ? (
           <div className="sidebar-footer">
-            <button type="button" className="quiet-button sidebar-import-btn" onClick={() => setDialog({ kind: "importCf3" })}>
-              Import from CF3…
+            <button type="button" className="quiet-button sidebar-import-btn" onClick={() => setDialog({ kind: "specsSettings" })}>
+              Specs settings…
             </button>
+            {connectedHost?.capabilities.includes("cf3-import") ? (
+              <button type="button" className="quiet-button sidebar-import-btn" onClick={() => setDialog({ kind: "importCf3" })}>
+                Import from CF3…
+              </button>
+            ) : null}
           </div>
         ) : null}
       </nav>
@@ -768,6 +778,7 @@ export function App({
           board={board}
           onChanged={refresh}
           onRemove={() => setDialog({ kind: "remove", slug: board.project.slug, fromMenu: false })}
+          onOpenSpecsDefaults={() => setDialog({ kind: "specsSettings" })}
           onClose={closeDialog}
         />
       ) : null}
@@ -867,6 +878,26 @@ export function App({
 
       {inboxShown ? <InboxDialog bridge={link} shown={inboxShown} onClose={() => inboxRead.current?.shut()} onChanged={refresh} /> : null}
       {board && dialog?.kind === "new" ? <NewTaskDialog bridge={link} board={board} onClose={() => setDialog(null)} onChanged={refresh} /> : null}
+      {board && dialog?.kind === "specs" ? (
+        <SpecsDialog
+          bridge={link}
+          projectSlug={board.project.slug}
+          projectName={board.project.name}
+          onOpenProjectSettings={() => setDialog({ kind: "settings", slug: board.project.slug, fromMenu: false })}
+          onOpenAppDefaults={() => setDialog({ kind: "specsSettings" })}
+          onClose={() => setDialog(null)}
+        />
+      ) : null}
+      {dialog?.kind === "specsSettings" ? (
+        <SpecsSettingsDialog
+          bridge={link}
+          onSaid={setSaid}
+          onClose={() => {
+            setDialog(null);
+            refresh();
+          }}
+        />
+      ) : null}
       {board && dialog?.kind === "stack" ? (
         <StackDialog
           title={dialog.title}

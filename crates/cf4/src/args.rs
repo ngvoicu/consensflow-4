@@ -79,6 +79,11 @@ You only, from a terminal of your own
   cf4 project rename \"<name>\"         another name to show it by; its short name stays
   cf4 project describe \"<text>\"       one line of your own about it; empty takes it away
   cf4 project remove                  remove the project from ConsensFlow (keeps folder on disk)
+  cf4 specs                           show app-wide Specmint defaults and bundled v3.0.1 variants
+  cf4 specs set (--on|--off) [--folder <path>] [--variant <core|core-html|tdd|tdd-html>]
+  cf4 specs tree                      list files inside this project's specs folder
+  cf4 project specs [--on|--off|--follow] [--folder <path>] [--variant <name>]
+                                      set per-project Specmint overrides (omit to follow app defaults)
   cf4 task delete <T-n>               delete one finished, checked, or cancelled task from the board
   cf4 task delete-finished            delete all finished, checked, or cancelled tasks from the board
   cf4 harnesses                       the harnesses this host runs, and which are installed
@@ -243,6 +248,14 @@ fn shape_of(verb: &[&str]) -> Shape {
             Shape { values: &["--file"], text_from: Some(3), ..Shape::default() }
         }
         ["migrate", "cf3"] => Shape { values: &["--db"], switches: &["--apply"], ..Shape::default() },
+        ["specs", "set"] => {
+            Shape { values: &["--folder", "--variant"], switches: &["--on", "--off"], ..Shape::default() }
+        }
+        ["project", "specs"] => Shape {
+            values: &["--folder", "--variant"],
+            switches: &["--on", "--off", "--follow"],
+            ..Shape::default()
+        },
         _ => Shape::default(),
     }
 }
@@ -683,6 +696,54 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         ["project", "remove"] => {
             no_more(&all, 2, &written)?;
             Command::Call(BoardCall::ProjectRemove)
+        }
+        ["project", "specs"] => {
+            no_more(&all, 2, &written)?;
+            let on_flag = line.switch("--on");
+            let off_flag = line.switch("--off");
+            let follow_flag = line.switch("--follow");
+            if [on_flag, off_flag, follow_flag].into_iter().filter(|b| *b).count() > 1 {
+                return Err("choose at most one of --on, --off, or --follow".to_owned());
+            }
+            let on = if on_flag {
+                Some(true)
+            } else if off_flag {
+                Some(false)
+            } else {
+                None
+            };
+            let folder = line.option("--folder").filter(|s| !s.trim().is_empty());
+            let variant = match line.option("--variant") {
+                None => None,
+                Some(raw) => Some(cf_proto::SpecVariant::from_name(&raw).ok_or_else(|| {
+                    format!("spec variant must be core, core-html, tdd, or tdd-html, not {raw}")
+                })?),
+            };
+            Command::Call(BoardCall::ProjectSpecsSet { on, folder, variant })
+        }
+        ["specs", "set"] => {
+            no_more(&all, 2, &written)?;
+            let on_flag = line.switch("--on");
+            let off_flag = line.switch("--off");
+            if on_flag == off_flag {
+                return Err("pass either --on or --off to `cf4 specs set`".to_owned());
+            }
+            let folder = line.option("--folder").filter(|s| !s.trim().is_empty());
+            let variant = match line.option("--variant") {
+                None => None,
+                Some(raw) => Some(cf_proto::SpecVariant::from_name(&raw).ok_or_else(|| {
+                    format!("spec variant must be core, core-html, tdd, or tdd-html, not {raw}")
+                })?),
+            };
+            Command::Call(BoardCall::SpecsSet { on: on_flag, folder, variant })
+        }
+        ["specs", "tree"] => {
+            no_more(&all, 2, &written)?;
+            Command::Call(BoardCall::SpecsTree)
+        }
+        ["specs"] => {
+            no_more(&all, 1, "specs")?;
+            Command::Call(BoardCall::SpecsGet)
         }
         ["project", "add"] => {
             let name = line.option("--name");

@@ -24,6 +24,7 @@ pub mod pick;
 pub mod record;
 pub mod redact;
 pub mod session_role;
+pub mod specmint;
 
 pub use agy::Agy;
 pub use claude::Claude;
@@ -230,6 +231,8 @@ pub struct MemberLaunch<'a> {
     /// 8,191-char limit and `<`/`|` metacharacter hazard) and return `briefed: false` so the
     /// board delivers `role_brief` safely on first inbox read.
     pub via_batch_shim: bool,
+    /// Resolved Specmint skill for this launch (present only for a coordinator when specs are on).
+    pub specmint: Option<&'a specmint::PlacedSpecmint>,
 }
 
 /// Whether `program` resolves to a Windows batch shim (`.cmd` or `.bat`, case-insensitive).
@@ -526,6 +529,7 @@ mod tests {
                 role_brief: "You are the Chief.",
                 own_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
+                specmint: None,
             })
         };
         let with = |spec: &LaunchSpec, option: &str| {
@@ -648,6 +652,7 @@ mod tests {
                     role_brief: "You are a worker.",
                     own_settings: crate::OwnSettings::None,
                     via_batch_shim: false,
+                    specmint: None,
                 });
                 for addition in added(&spec, &agent_env) {
                     if !additions.contains(&addition) {
@@ -692,6 +697,7 @@ mod tests {
                     role_brief: "",
                     own_settings: crate::OwnSettings::None,
                     via_batch_shim: false,
+                    specmint: None,
                 })
                 .args
         };
@@ -779,6 +785,7 @@ mod tests {
                 role_brief: "",
                 own_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
+                specmint: None,
             });
             let once = |option: &str| spec.args.iter().filter(|arg| arg.as_str() == option).count() <= 1;
             assert!(once("--model") && once("--effort") && once("--thinking"), "{}: {:?}", harness.id(), spec.args);
@@ -879,6 +886,7 @@ mod tests {
                 role_brief: "You are a worker.",
                 own_settings: OwnSettings::None,
                 via_batch_shim: false,
+                specmint: None,
             });
             assert_eq!(
                 spec.last_reply,

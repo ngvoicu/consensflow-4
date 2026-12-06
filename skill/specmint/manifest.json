@@ -1,0 +1,66 @@
+{
+  "core": {
+    "repo": "https://github.com/ngvoicu/specmint-core",
+    "tag": "v3.0.1",
+    "commit": "f2738c311fab98d435f0ae378632f3b86434ff0d",
+    "files": {
+      "LICENSE": "e27ed64c5f68f71a9f2a6c22b7db664c55a343411f3b984e498381c65c8710b2",
+      "SKILL.md": "c93afd220c7ccd9c18bbb557f5e0786d7614a83635e7c773eaaef8d186a35ca4",
+      "references/command-contracts.md": "7443fa8abaf10b7e9e84915577201e77358a2e42bb59267894ba46b2740cddf3",
+      "references/researcher.md": "d337c7cba7189e828abf1fc595ae304acb47c56115c391e9443f2cbbf76496b7",
+      "references/spec-format.md": "2aa606d871353576f8e46761f4fb2d4ad2cb22947f871af913c2faec5c6e17bf"
+    }
+  },
+  "core-html": {
+    "repo": "https://github.com/ngvoicu/specmint-core-html",
+    "tag": "v3.0.1",
+    "commit": "c6b599216e6798f2ddf29a67fab6471bb31d40b0",
+    "files": {
+      "LICENSE": "e27ed64c5f68f71a9f2a6c22b7db664c55a343411f3b984e498381c65c8710b2",
+      "SKILL.md": "019171af8f230394dfa90e6018e6ca8c21b138c24ff772e4e96ff1916870f129",
+      "assets/spec-runtime.js": "c350df269cfca0ea95660a59e195d3ccb16487acd5937527ae111b20e5b9c07c",
+      "assets/spec-styles.css": "3701bf72392b069a7185abc141bec7bf9624424b6921b42635cfdc34886f4af0",
+      "references/command-contracts.md": "d9ffd4b61ad59dd72babbac26e6b1ad649753a29dae4718520e31512714f0c5c",
+      "references/edit-recipes.md": "ab402cc46ea6612c014b65013e8113b389383f01550e4f6bb1ef573376838b11",
+      "references/html-template.html": "a778e52f65f9cc44b1adcbc11430c49ee97e8a1f05405cc79c7530fc0c7b8297",
+      "references/mockup-library.md": "4545108162912f37e8f67f034a4f09a0582f032075b5be8d76670b4d86c32f62",
+      "references/researcher.md": "6e928c2c8c178e2bec147d52fa590cb9db12c8bad81cf585cb909847d03e701c",
+      "references/spec-format.md": "83d817cc16c2adaac9122ddefb2cffa1a47b6a23f345a121a520720975a41a55",
+      "references/validate.md": "a8c9ee97a2024012fc39875f9fc8dc063df5b157bbfb5b44f3dcde3519b52a86",
+      "references/wireframe-library.md": "499a95f19322e246f9b488c472b72c97b1dbe9f06e26d5e454694f4946740660"
+    }
+  },
+  "tdd": {
+    "repo": "https://github.com/ngvoicu/specmint-tdd",
+    "tag": "v3.0.1",
+    "commit": "d90a0a4812ca2179f08b487ad9b2e8bf127d4776",
+    "files": {
+      "LICENSE": "e27ed64c5f68f71a9f2a6c22b7db664c55a343411f3b984e498381c65c8710b2",
+      "SKILL.md": "941da68bbeca047ba7f23b8166204535d52f725a359431c0fcc2856cf4a1c7af",
+      "references/command-contracts.md": "56c0cda25032c600c36051c6051ed9aab5f55a8aeda74ca0aaacd8221adb6ce8",
+      "references/researcher.md": "7bcdc80f2410943acde4def3bb1222dd02ad157a7529ab9f75c1cebec1c7a5b9",
+      "references/spec-format.md": "bd4bdb662c6b06e384c65b3425ba8e3837bbf96bf33b304c6fd2ff4cc71082a7",
+      "references/testing-knowledge.md": "c38bf591c6b86265caa6c7fa2bba28fded3cfb2d928dc1179d591312efec3b86"
+    }
+  },
+  "tdd-html": {
+    "repo": "https://github.com/ngvoicu/specmint-tdd-html",
+    "tag": "v3.0.1",
+    "commit": "54080185ff527ccfaa6396eaa2510b9affff9a6e",
+    "files": {
+      "LICENSE": "e27ed64c5f68f71a9f2a6c22b7db664c55a343411f3b984e498381c65c8710b2",
+      "SKILL.md": "e9e2105bfa239c80cbaf7561140e1787bbdd8196fe84fddaef504d183b30b727",
+      "assets/spec-runtime.js": "c350df269cfca0ea95660a59e195d3ccb16487acd5937527ae111b20e5b9c07c",
+      "assets/spec-styles.css": "3701bf72392b069a7185abc141bec7bf9624424b6921b42635cfdc34886f4af0",
+      "references/command-contracts.md": "34f076116bfff2d820ef9d53bc847f1926b7b3d0092a4670db945f33107bba6a",
+      "references/edit-recipes.md": "01c115f80402b446f8f1bd9a98ed6b2b5c91a4e62b411717a4c88d523e00b078",
+      "references/html-template.html": "379062e4ca0774c89ebfa41687532ce46f6dabfedf9e3b754cc2e8836b70511f",
+      "references/mockup-library.md": "4545108162912f37e8f67f034a4f09a0582f032075b5be8d76670b4d86c32f62",
+      "references/researcher.md": "49de309fc77e5710f896db71c30c0749a815ce0451fcf65ec7b76461229af65d",
+      "references/spec-format.md": "9c10d03df4ce29841346a84f8628d9c2fa3c2e561c885d758c3575535f95fa96",
+      "references/testing-knowledge.md": "8d41c3844f0cbc925f427d8e746cd8b66ab9f50076d5a92e1776475bc5da1078",
+      "references/validate.md": "e4860db8b2d60f14a3924ec21bbf65895b1fff118b52234fada9baf524787015",
+      "references/wireframe-library.md": "499a95f19322e246f9b488c472b72c97b1dbe9f06e26d5e454694f4946740660"
+    }
+  }
+}

@@ -363,6 +363,7 @@ version = "4.0.0-alpha.2"
 dependencies = [
  "cf-proto",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

@@ -374,6 +374,9 @@ impl Harness for Claude {
             }
             None => Named::NotKept,
         };
+        if let Some(root) = member.specmint.and_then(|s| s.own_root.as_deref()) {
+            args.extend(["--add-dir".to_owned(), root.to_string_lossy().into_owned()]);
+        }
         args.extend(member.args.iter().cloned());
 
         LaunchSpec {
@@ -413,6 +416,7 @@ mod tests {
             role_brief: "You are a worker.",
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
+            specmint: None,
         })
     }
 
@@ -431,6 +435,7 @@ mod tests {
             role_brief: "You are a worker with <angle> | pipe.",
             own_settings: crate::OwnSettings::None,
             via_batch_shim: true,
+            specmint: None,
         });
         assert!(!shim.briefed);
         assert!(!shim.args.iter().any(|a| a == "--append-system-prompt"), "{:?}", shim.args);

@@ -1,5 +1,6 @@
 import { Fragment, useRef, useState } from "react";
 import type { ProjectView } from "../../bindings/ProjectView";
+import type { SpecsOverride } from "../../bindings/SpecsOverride";
 import type { Tier } from "../../bindings/Tier";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
@@ -11,6 +12,7 @@ import { type SlotCard, SlotGrid, type SlotOpenForm, slotWords } from "../SlotGr
 import { harnessName } from "../words";
 import { FolderPickerDialog } from "./FolderPickerDialog";
 import { emptyDraft, MemberFields, nextName, OwnHands, useHarnesses } from "./MemberFields";
+import { SpecsSection } from "./SpecsSection";
 
 interface KeyedLead {
   id: number;
@@ -65,6 +67,7 @@ export function NewProjectDialog({
   };
   const [dir, setDir] = useState("");
   const [name, setName] = useState("");
+  const [specsOverride, setSpecsOverride] = useState<SpecsOverride | undefined>(undefined);
   const [hasChief, setHasChief] = useState(true);
   const [chief, setChief] = useState<MemberDraft>(emptyDraft("chief"));
   // Stable client IDs prevent React index-key state corruption when items are removed (`ARCH-27`).
@@ -203,6 +206,7 @@ export function NewProjectDialog({
           ...(backup ? [{ ...specOf({ ...backup, role: draft.role, tier: "" }, "taking"), backupOf: draft.name.trim() }] : []),
         ]),
       ],
+      ...(specsOverride ? { specs: specsOverride } : {}),
     });
     setBusy(false);
     if (!answer.ok) {
@@ -377,6 +381,7 @@ export function NewProjectDialog({
             }
           />
         </fieldset>
+        <SpecsSection bridge={bridge} onDraftChange={setSpecsOverride} />
         {harnessProblem ? (
           <p className="dialog-refusal" role="alert">
             {harnessProblem}

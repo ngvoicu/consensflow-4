@@ -135,6 +135,7 @@ dependencies = [
  "cf-process",
  "cf-proto",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 

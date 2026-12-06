@@ -487,6 +487,7 @@ mod tests {
                 dir: "/demo".to_owned(),
                 description: None,
                 paused: false,
+                specs: None,
             },
             members: vec![member("boss", MemberRole::Chief), member("w1", MemberRole::Worker)],
             tasks: vec![TaskView {

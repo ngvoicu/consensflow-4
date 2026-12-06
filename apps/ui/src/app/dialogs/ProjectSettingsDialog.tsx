@@ -11,6 +11,7 @@ import { draftOf, LEADS_MOST, type MemberDraft, NAME_PREFIX, roleName, rolesOf, 
 import { type SlotCard, SlotGrid, slotWords } from "../SlotGrid";
 import { harnessName } from "../words";
 import { emptyDraft, MemberFields, nextName, OwnHands, RoleAndTier, useHarnesses } from "./MemberFields";
+import { SpecsSection } from "./SpecsSection";
 import { SwitchDialog } from "./SwitchDialog";
 
 /** What a member runs on, as its leadership card and slot card say it. */
@@ -52,12 +53,14 @@ export function ProjectSettingsDialog({
   board,
   onChanged,
   onRemove,
+  onOpenSpecsDefaults,
   onClose,
 }: {
   bridge: Bridge;
   board: BoardView;
   onChanged: () => void;
   onRemove?: (() => void) | undefined;
+  onOpenSpecsDefaults?: (() => void) | undefined;
   onClose: () => void;
 }) {
   const { harnesses, problem: harnessProblem } = useHarnesses(bridge);
@@ -645,6 +648,14 @@ export function ProjectSettingsDialog({
             </p>
           ) : null}
         </fieldset>
+        <SpecsSection
+          bridge={bridge}
+          initial={project.specs}
+          projectSlug={project.slug}
+          hasRunningCoordinator={board.members.some((m) => (m.role === "chief" || m.role === "lead") && m.running)}
+          onSaved={onChanged}
+          onOpenAppDefaults={onOpenSpecsDefaults}
+        />
         <div className="dialog-actions">
           {onRemove ? (
             <button

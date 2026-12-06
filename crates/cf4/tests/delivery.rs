@@ -389,6 +389,7 @@ fn a_chief_whose_harness_ends_as_it_starts_says_so_with_nothing_to_read() {
                 read: None,
                 args: vec![steps.to_string_lossy().into_owned()],
             }],
+            specs: None,
         },
     );
     assert!(matches!(started, HostResponse::Board { .. }), "{started:?}");

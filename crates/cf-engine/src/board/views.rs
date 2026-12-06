@@ -79,6 +79,10 @@ impl Board {
             },
             // Whether it is paused is the host's to say: it is so for one run of the host.
             paused: false,
+            specs: match caller {
+                Caller::Person => project.specs_override(),
+                Caller::Member(_) => None,
+            },
         }
     }
 

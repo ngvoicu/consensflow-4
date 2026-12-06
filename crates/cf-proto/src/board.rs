@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::osc7501::Osc7501Record;
+use crate::specs::{EffectiveSpecs, SpecVariant, SpecsFileView, SpecsOverride, SpecsSettingsView, SpecsTreeView};
 
 /// The name a message carries when it comes from, or goes to, the person.
 pub const PERSON: &str = "you";
@@ -305,6 +306,10 @@ pub struct ProjectView {
     /// last at work, or the person closed it. One Resume brings them back.
     #[serde(default)]
     pub paused: bool,
+    /// Per-project Specmint override; `None` when the project follows the app-wide setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub specs: Option<SpecsOverride>,
 }
 
 /// A member to be added: who it is and what it runs on.
@@ -636,6 +641,9 @@ pub enum BoardCall {
         dir: String,
         name: Option<String>,
         members: Vec<MemberSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        specs: Option<SpecsOverride>,
     },
     /// Another name for the project to be shown by. Its short name and its folder stay.
     /// The person's alone.
@@ -904,6 +912,34 @@ pub enum BoardCall {
     /// (the Chief and active leads) once after a batch of edits (e.g. closing Project settings).
     /// The person's alone.
     TeamNotify,
+    /// Reads the host-wide default Specmint settings and embedded bundle metadata. Project-less.
+    /// The person's alone.
+    SpecsGet,
+    /// Updates the host-wide default Specmint settings and notifies running coordinators of any
+    /// project whose effective setting changed. Project-less. The person's alone.
+    SpecsSet {
+        on: bool,
+        #[serde(default)]
+        folder: Option<String>,
+        #[serde(default)]
+        variant: Option<SpecVariant>,
+    },
+    /// Updates this project's Specmint overrides (`None` inherits the app-wide setting) and
+    /// notifies running coordinators if the effective setting changed. The person's alone.
+    ProjectSpecsSet {
+        #[serde(default)]
+        on: Option<bool>,
+        #[serde(default)]
+        folder: Option<String>,
+        #[serde(default)]
+        variant: Option<SpecVariant>,
+    },
+    /// Lists files inside this project's effective specs folder on the host. The person's alone.
+    SpecsTree,
+    /// Reads one UTF-8 file inside this project's effective specs folder on the host. The person's alone.
+    SpecsFile {
+        path: String,
+    },
 }
 
 fn default_one_page() -> u32 {
@@ -1093,6 +1129,23 @@ pub enum BoardReply {
     /// Coordinators notified once for a completed batch of team changes.
     TeamNotified {
         notified: Vec<String>,
+    },
+    /// Host-wide Specmint settings and embedded Specmint bundle metadata.
+    SpecsSettings {
+        settings: SpecsSettingsView,
+    },
+    /// Updated project record and its effective resolved Specmint setting.
+    ProjectSpecs {
+        project: ProjectView,
+        effective: EffectiveSpecs,
+    },
+    /// Directory listing of a project's effective specs folder.
+    SpecsTree {
+        tree: SpecsTreeView,
+    },
+    /// Contents of one file inside a project's effective specs folder.
+    SpecsFile {
+        file: SpecsFileView,
     },
 }
 

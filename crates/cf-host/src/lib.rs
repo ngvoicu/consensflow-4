@@ -20,6 +20,7 @@ mod said;
 pub mod server;
 pub mod service;
 pub mod session;
+pub mod specs;
 pub mod ssh;
 pub mod updater;
 pub mod wire;

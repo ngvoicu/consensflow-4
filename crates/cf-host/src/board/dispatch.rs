@@ -15,6 +15,9 @@ fn only_looks(call: &BoardCall) -> bool {
             | BoardCall::Log
             | BoardCall::History { .. }
             | BoardCall::RoleBrief
+            | BoardCall::SpecsGet
+            | BoardCall::SpecsTree
+            | BoardCall::SpecsFile { .. }
     )
 }
 
@@ -26,6 +29,8 @@ fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
         BoardCall::ProjectAdd { .. }
             | BoardCall::ProjectRename { .. }
             | BoardCall::ProjectDescribe { .. }
+            | BoardCall::SpecsSet { .. }
+            | BoardCall::ProjectSpecsSet { .. }
             | BoardCall::MemberChange { .. }
             | BoardCall::MemberTier { .. }
             | BoardCall::MemberBackup { .. }
@@ -205,7 +210,10 @@ impl BoardRuntime {
                     self.touched_in_the_list(&project);
                     Ok(BoardReply::Project { project: self.project_shown(&project, &caller) })
                 }
-                BoardCall::ProjectStart { dir, name, members } => {
+                BoardCall::ProjectStart { dir, name, members, specs } => {
+                    if let Some(folder) = specs.as_ref().and_then(|s| s.folder.as_deref()).map(str::trim).filter(|s| !s.is_empty()) {
+                        cf_proto::check_specs_folder(folder).map_err(refused)?;
+                    }
                     let dir = self.project_folder(&dir)?;
                     let mut checked = Vec::with_capacity(members.len());
                     let mut model_names = Vec::with_capacity(members.len());
@@ -229,7 +237,7 @@ impl BoardRuntime {
                     }
                     let members = checked;
                     let passes: Vec<String> = members.iter().map(|_| format!("s-{}", Uuid::new_v4())).collect();
-                    let (project, added) = self.board.project_start_named(
+                    let (mut project, added) = self.board.project_start_named(
                         &caller,
                         &dir,
                         name.as_deref(),
@@ -237,6 +245,16 @@ impl BoardRuntime {
                         &passes,
                         &model_names,
                     )?;
+                    if let Some(override_specs) = specs.filter(|s| !s.is_empty()) {
+                        let (updated, _) = self.board.project_specs_set(
+                            &caller,
+                            &project,
+                            override_specs.on,
+                            override_specs.folder.as_deref(),
+                            override_specs.variant,
+                        )?;
+                        project = updated;
+                    }
                     self.touched_in_the_list(&project);
                     // Its Chief's and its leads' terminals are started now, for the person to
                     // brief them there: nothing has been written to them yet, and a terminal is
@@ -302,6 +320,25 @@ impl BoardRuntime {
                     let (listing, read) = self.models_of(&harness, refresh);
                     Ok(BoardReply::Models { harness, listing, read })
                 }
+                BoardCall::SpecsGet => {
+                    let app = self.board.app_specs(&caller)?;
+                    Ok(BoardReply::SpecsSettings { settings: self.specs_settings_view(app) })
+                }
+                BoardCall::SpecsSet { on, folder, variant } => {
+                    let before_app = self.board.app_specs(&caller)?;
+                    let projects = self.board.ledger().projects()?;
+                    let before_eff: HashMap<i64, cf_proto::EffectiveSpecs> =
+                        projects.iter().map(|p| (p.id, p.effective_specs(&before_app))).collect();
+                    let next_app = self.board.app_specs_set(&caller, on, folder.as_deref(), variant)?;
+                    for proj in &projects {
+                        let after = proj.effective_specs(&next_app);
+                        if before_eff.get(&proj.id) != Some(&after) {
+                            let _ = self.notify_specs_changed(proj, &after);
+                            self.touched(proj);
+                        }
+                    }
+                    Ok(BoardReply::SpecsSettings { settings: self.specs_settings_view(next_app) })
+                }
                 other => {
                     let named = project.map(str::to_owned);
                     let project = self.project_for(&caller, named.as_deref())?;
@@ -319,6 +356,7 @@ impl BoardRuntime {
                         other,
                         BoardCall::ProjectRename { .. }
                             | BoardCall::ProjectDescribe { .. }
+                            | BoardCall::ProjectSpecsSet { .. }
                             | BoardCall::ProjectRemove
                             | BoardCall::ProjectResume
                             | BoardCall::ProjectClose
@@ -416,7 +454,9 @@ impl BoardRuntime {
             | BoardCall::ProjectStart { .. }
             | BoardCall::ProjectList
             | BoardCall::Harnesses
-            | BoardCall::Models { .. } => Err(refused("this call is not about one project")),
+            | BoardCall::Models { .. }
+            | BoardCall::SpecsGet
+            | BoardCall::SpecsSet { .. } => Err(refused("this call is not about one project")),
             BoardCall::ProjectRename { name } => Ok(BoardReply::ProjectRenamed {
                 project: self.project_shown(&board.project_rename(caller, project, &name)?, caller),
                 was: project.name.clone(),
@@ -1099,7 +1139,7 @@ impl BoardRuntime {
                                 live.telling.read();
                                 (!live.briefed).then(|| {
                                     live.briefed = true;
-                                    let brief = text::role_brief(&member.name, role, member.own_hands, &held);
+                                    let (brief, _) = self.role_brief_for(project, member, role, &held, true);
                                     live.brief_revision = fnv1a_64(brief.as_bytes());
                                     live.roster_revision = inbox_roster_rev;
                                     brief
@@ -1176,12 +1216,9 @@ impl BoardRuntime {
             BoardCall::RoleBrief => match caller {
                 Caller::Member(member) => {
                     let key = self.key_of_caller(member);
-                    let brief = text::role_brief(
-                        &member.name,
-                        self.role_in(member, Some(key)),
-                        member.own_hands,
-                        &self.roles_held(member.project_id),
-                    );
+                    let role = self.role_in(member, Some(key));
+                    let held = self.roles_held(member.project_id);
+                    let (brief, _) = self.role_brief_for(project, member, role, &held, true);
                     let revision = fnv1a_64(brief.as_bytes());
                     if let Some(live) = self.slots().get_mut(&key).and_then(|s| s.live.as_mut()) {
                         live.brief_revision = revision;
@@ -1194,6 +1231,32 @@ impl BoardRuntime {
                 Caller::Person => Ok(BoardReply::TeamNotified { notified: self.flush_team_notice(project) }),
                 Caller::Member(_) => Err(refused("only the person can flush team change notices")),
             },
+            BoardCall::ProjectSpecsSet { on, folder, variant } => {
+                let app = board.app_specs(caller)?;
+                let before = project.effective_specs(&app);
+                let (updated, effective) =
+                    board.project_specs_set(caller, project, on, folder.as_deref(), variant)?;
+                if before != effective {
+                    let _ = self.notify_specs_changed(&updated, &effective);
+                }
+                Ok(BoardReply::ProjectSpecs {
+                    project: self.project_shown(&updated, caller),
+                    effective,
+                })
+            }
+            BoardCall::SpecsTree => {
+                let app = board.app_specs(caller)?;
+                let effective = project.effective_specs(&app);
+                let tree = crate::specs::read_specs_tree(Path::new(&project.dir), effective).map_err(refused)?;
+                Ok(BoardReply::SpecsTree { tree })
+            }
+            BoardCall::SpecsFile { path } => {
+                let app = board.app_specs(caller)?;
+                let effective = project.effective_specs(&app);
+                let file =
+                    crate::specs::read_specs_file(Path::new(&project.dir), &effective.folder, &path).map_err(refused)?;
+                Ok(BoardReply::SpecsFile { file })
+            }
         }
     }
 

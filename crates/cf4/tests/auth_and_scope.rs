@@ -416,6 +416,7 @@ fn a_projects_folder_is_never_read_from_where_the_host_runs() {
                     read: None,
                     args: vec![steps.to_string_lossy().into_owned()],
                 }],
+                specs: None,
             },
         )
     };

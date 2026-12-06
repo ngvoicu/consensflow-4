@@ -3,6 +3,7 @@ pub mod host;
 pub mod lease;
 pub mod models;
 pub mod osc7501;
+pub mod specs;
 
 pub use board::{
     BoardCall, BoardReply, BoardView, CheckView, HarnessReadiness, HistoryItemKind, HistoryItemMeta, HistoryItemView,
@@ -17,3 +18,7 @@ pub use host::{
 pub use lease::{DesktopLeaseHolder, DesktopLeaseSnapshot, DesktopLeaseWaiter};
 pub use models::{Freshness, ModelChoice, ModelListing};
 pub use osc7501::{BlockedKind, Osc7501Record, ProgramState};
+pub use specs::{
+    check_specs_folder, AppSpecs, BundledSpecVariant, BundledSpecmint, EffectiveSpecs, SpecEntry, SpecVariant,
+    SpecsFileView, SpecsOverride, SpecsSettingsView, SpecsTreeView, DEFAULT_SPECS_FOLDER,
+};

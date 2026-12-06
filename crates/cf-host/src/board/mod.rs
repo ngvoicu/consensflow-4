@@ -869,6 +869,7 @@ impl BoardRuntime {
         name: &str,
         description: Option<&str>,
         specs: &[cf_proto::board::MemberSpec],
+        project_specs: Option<&cf_proto::SpecsOverride>,
     ) -> Result<(Project, u32), BoardError> {
         let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = self.project_folder(dir)?;
@@ -883,6 +884,17 @@ impl BoardRuntime {
                 if let Ok(updated) = self.board.project_describe(&Caller::Person, &project, &trimmed) {
                     project = updated;
                 }
+            }
+        }
+        if let Some(override_specs) = project_specs.filter(|s| !s.is_empty()) {
+            if let Ok((updated, _)) = self.board.project_specs_set(
+                &Caller::Person,
+                &project,
+                override_specs.on,
+                override_specs.folder.as_deref(),
+                override_specs.variant,
+            ) {
+                project = updated;
             }
         }
         self.set_paused(project.id, true);
@@ -1131,7 +1143,7 @@ impl BoardRuntime {
                 let Some(live) = slots.get_mut(&PaneKey::own(coord.id)).and_then(|s| s.live.as_mut()) else {
                     continue;
                 };
-                let brief = text::role_brief(&coord.name, coord.role, coord.own_hands, &held);
+                let (brief, _) = self.role_brief_for(project, coord, coord.role, &held, false);
                 let brief_rev = fnv1a_64(brief.as_bytes());
                 let brief_changed = live.brief_revision != brief_rev;
                 let roster_changed = live.roster_revision != roster_rev;
@@ -1176,6 +1188,172 @@ impl BoardRuntime {
                 task_id: None,
                 kind: cf_proto::MessageKind::Note,
                 body,
+                reply_to: None,
+            };
+            if self.board.ledger().message_add(&note, now).is_ok() {
+                notified.push(coord_name);
+            }
+        }
+        if !notified.is_empty() {
+            self.wake.notify_one();
+            self.touched(project);
+        }
+        notified
+    }
+
+    /// Root folder under which ConsensFlow writes shared `integrations/specmint/<harness>/...`
+    /// copies: the parent of `launches_root` (which is `<cf_home>` in production and the test's
+    /// temp dir in unit tests, never touching `~/.consensflow4` during tests).
+    fn specmint_home(&self) -> PathBuf {
+        self.cfg.launches_root.parent().map_or_else(|| self.cfg.launches_root.clone(), Path::to_path_buf)
+    }
+
+    pub(super) fn specs_settings_view(&self, app: cf_proto::AppSpecs) -> cf_proto::SpecsSettingsView {
+        let applied = app.effective();
+        cf_proto::SpecsSettingsView { app, applied, specmint: cf_harness::specmint::bundled_specmint() }
+    }
+
+    /// Resolves (and when `place` is true, atomically materializes) the Specmint skill for one
+    /// member if the project has specs enabled and `role` is a coordinator receiving specs.
+    pub(super) fn resolve_member_specs(
+        &self,
+        project: &Project,
+        member: &Member,
+        role: MemberRole,
+        held: &[MemberRole],
+        place: bool,
+    ) -> Option<cf_harness::specmint::PlacedSpecmint> {
+        if !text::receives_project_specs(role, held) {
+            return None;
+        }
+        let app = self.board.ledger().app_specs().ok()?;
+        let effective = project.effective_specs(&app);
+        if !effective.on {
+            return None;
+        }
+        let home = self.specmint_home();
+        let folders = crate::history::Folders::of(&self.cfg.env);
+        let host_env = folders.as_ref().map(crate::history::Folders::host_env);
+        let result = if place {
+            cf_harness::specmint::resolve_and_place(
+                &home,
+                host_env.as_ref(),
+                &member.harness,
+                effective.variant,
+                &effective.folder,
+            )
+        } else {
+            cf_harness::specmint::resolve(
+                &home,
+                host_env.as_ref(),
+                &member.harness,
+                effective.variant,
+                &effective.folder,
+            )
+        };
+        match result {
+            Ok(placed) => Some(placed),
+            Err(why) => {
+                warn_err("specmint", Err::<(), _>(why));
+                None
+            }
+        }
+    }
+
+    /// Builds a member's full standing role brief, appending `## This project's specs` when
+    /// Specmint is enabled for this coordinator.
+    pub(super) fn role_brief_for(
+        &self,
+        project: &Project,
+        member: &Member,
+        role: MemberRole,
+        held: &[MemberRole],
+        place: bool,
+    ) -> (String, Option<cf_harness::specmint::PlacedSpecmint>) {
+        let base = text::role_brief(&member.name, role, member.own_hands, held);
+        let placed = self.resolve_member_specs(project, member, role, held, place);
+        let brief = match &placed {
+            Some(specs) => {
+                let skill_path = specs.skill_file.to_string_lossy();
+                text::with_project_specs(base, specs.variant, &specs.folder, &skill_path)
+            }
+            None => base,
+        };
+        (brief, placed)
+    }
+
+    /// Materializes any newly enabled Specmint skill files and tells running coordinators whose
+    /// effective specs setting changed (deduplicating unread specs notes).
+    pub(super) fn notify_specs_changed(&self, project: &Project, effective: &cf_proto::EffectiveSpecs) -> Vec<String> {
+        let Ok(members) = self.board.ledger().members(project.id) else {
+            return Vec::new();
+        };
+        let held = self.roles_held(project.id);
+        let mut to_notify: Vec<(i64, String, String)> = Vec::new();
+        for coord in members.iter().filter(|m| !m.stopped && text::receives_project_specs(m.role, &held)) {
+            let (brief, placed) = self.role_brief_for(project, coord, coord.role, &held, true);
+            let brief_rev = fnv1a_64(brief.as_bytes());
+            let should_send = {
+                let mut slots = self.slots();
+                let Some(live) = slots.get_mut(&PaneKey::own(coord.id)).and_then(|s| s.live.as_mut()) else {
+                    continue;
+                };
+                if live.brief_revision == brief_rev {
+                    continue;
+                }
+                live.brief_revision = brief_rev;
+                if live.has_read || live.had_person_input {
+                    true
+                } else {
+                    live.briefed = false;
+                    false
+                }
+            };
+            if should_send {
+                let body = if effective.on {
+                    let skill_note = placed
+                        .as_ref()
+                        .map(|p| format!(" Its SKILL.md is at {}.", p.skill_file.display()))
+                        .unwrap_or_default();
+                    format!(
+                        "Project specs setting updated: Specmint is now ON using `{}` ({}) in `{}`.{skill_note} Call `role_brief` (or `cf4 role brief`) to see your updated brief.",
+                        effective.variant.skill_name(),
+                        effective.variant.about(),
+                        effective.folder,
+                    )
+                } else {
+                    "Project specs setting updated: Specmint is now OFF for this project. Call `role_brief` (or `cf4 role brief`) to see your updated brief.".to_owned()
+                };
+                to_notify.push((coord.id, coord.name.clone(), body));
+            }
+        }
+        if to_notify.is_empty() {
+            return Vec::new();
+        }
+        let now = SystemClock.now_ms();
+        let mut notified = Vec::new();
+        for (coord_id, coord_name, body) in to_notify {
+            let already_waiting = self
+                .board
+                .ledger()
+                .unread_for_member(coord_id)
+                .unwrap_or_default()
+                .iter()
+                .any(|m| {
+                    m.from == Party::Board
+                        && m.kind == cf_proto::MessageKind::Note
+                        && m.body == body
+                });
+            if already_waiting {
+                continue;
+            }
+            let note = cf_ledger::NewMessage {
+                project_id: project.id,
+                to: Party::Member(coord_id),
+                from: Party::Board,
+                task_id: None,
+                kind: cf_proto::MessageKind::Note,
+                body: &body,
                 reply_to: None,
             };
             if self.board.ledger().message_add(&note, now).is_ok() {
