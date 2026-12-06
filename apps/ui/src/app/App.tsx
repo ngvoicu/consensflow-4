@@ -541,6 +541,16 @@ export function App({
           <h2 className="sidebar-title">Projects</h2>
           <FoldButton pressed={!folds.projects} what="projects" to="left" onClick={() => foldPanel("projects")} />
         </div>
+        {folds.projects ? (
+          <button
+            type="button"
+            className="col-rail-label"
+            onClick={() => foldPanel("projects")}
+            title="Expand Projects"
+          >
+            Projects
+          </button>
+        ) : null}
         <ul className="projects">
           {projects?.map((one) => (
             <li

@@ -341,7 +341,17 @@ describe("zero unmount / exactly 1 paneAttach per pane across workspace changes 
     expect(detaches["pane-chief"] ?? 0).toBe(0);
     expect(detaches["pane-lead1"] ?? 0).toBe(0);
 
-    // 1. Collapse and expand Chief and Leads columns: CSS display:none ONLY, zero unmount/remount!
+    // 1. Collapse and expand Projects, Chief, and Leads: vertical rail label appears & CSS display:none ONLY, zero unmount/remount!
+    press(page, "Hide projects");
+    await flush();
+    expect(page.querySelector(".shell")?.getAttribute("data-projects")).toBe("hidden");
+    const projectsRail = page.querySelector<HTMLButtonElement>(".sidebar .col-rail-label");
+    expect(projectsRail?.textContent).toBe("Projects");
+    act(() => projectsRail?.click());
+    await flush();
+    expect(page.querySelector(".shell")?.getAttribute("data-projects")).toBe("shown");
+    expect(page.querySelector(".sidebar .col-rail-label")).toBeNull();
+
     press(page, "Hide Chief");
     await flush();
     expect(page.querySelector(".workspace-col[data-column='chief']")?.getAttribute("data-collapsed")).toBe("true");
