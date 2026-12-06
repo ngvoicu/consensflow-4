@@ -22,37 +22,37 @@ const open: Folds = { projects: false, leads: false, chief: false, board: false,
 describe("adaptive workspace columns and default shares", () => {
   it("computes visible columns in canonical order driven by leads, chief, and shown workers", () => {
     expect(presentColumns({ hasLeads: false, hasChief: false, hasShownWorkers: false })).toEqual(["board"]);
-    expect(presentColumns({ hasLeads: false, hasChief: true, hasShownWorkers: false })).toEqual(["board", "chief"]);
-    expect(presentColumns({ hasLeads: true, hasChief: true, hasShownWorkers: false })).toEqual(["board", "leads", "chief"]);
-    expect(presentColumns({ hasLeads: true, hasChief: true, hasShownWorkers: true })).toEqual(["board", "leads", "chief", "workers"]);
-    expect(presentColumns({ hasLeads: true, hasChief: false, hasShownWorkers: true })).toEqual(["board", "leads", "workers"]);
+    expect(presentColumns({ hasLeads: false, hasChief: true, hasShownWorkers: false })).toEqual(["chief", "board"]);
+    expect(presentColumns({ hasLeads: true, hasChief: true, hasShownWorkers: false })).toEqual(["leads", "chief", "board"]);
+    expect(presentColumns({ hasLeads: true, hasChief: true, hasShownWorkers: true })).toEqual(["leads", "chief", "board", "workers"]);
+    expect(presentColumns({ hasLeads: true, hasChief: false, hasShownWorkers: true })).toEqual(["leads", "board", "workers"]);
   });
 
   it("assigns 1/3|1/3|1/3 for 3 columns, 1/2|1/2 for 2 columns, and 28% proportional share for Workers", () => {
-    const three = defaultShares(["board", "leads", "chief"]);
+    const three = defaultShares(["leads", "chief", "board"]);
     expect(three.leads).toBeCloseTo(1 / 3, 5);
     expect(three.chief).toBeCloseTo(1 / 3, 5);
     expect(three.board).toBeCloseTo(1 / 3, 5);
 
-    const two = defaultShares(["board", "chief"]);
+    const two = defaultShares(["chief", "board"]);
     expect(two.chief).toBeCloseTo(0.5, 5);
     expect(two.board).toBeCloseTo(0.5, 5);
 
-    const four = defaultShares(["board", "leads", "chief", "workers"]);
+    const four = defaultShares(["leads", "chief", "board", "workers"]);
     expect(four.workers).toBeCloseTo(0.28, 5);
     expect(four.leads).toBeCloseTo(0.24, 5);
     expect(four.chief).toBeCloseTo(0.24, 5);
     expect(four.board).toBeCloseTo(0.24, 5);
 
-    const withWorkers = defaultShares(["board", "chief", "workers"]);
+    const withWorkers = defaultShares(["chief", "board", "workers"]);
     expect(withWorkers.workers).toBeCloseTo(0.28, 5);
     expect(withWorkers.chief).toBeCloseTo(0.36, 5);
     expect(withWorkers.board).toBeCloseTo(0.36, 5);
   });
 
   it("keys persisted shares per visible column set", () => {
-    expect(shareStorageKey(["board", "chief"])).toBe("shares.board+chief");
-    expect(shareStorageKey(["board", "leads", "chief", "workers"])).toBe("shares.board+leads+chief+workers");
+    expect(shareStorageKey(["chief", "board"])).toBe("shares.chief+board");
+    expect(shareStorageKey(["leads", "chief", "board", "workers"])).toBe("shares.leads+chief+board+workers");
   });
 });
 
@@ -108,13 +108,13 @@ describe("collapsing panels and realistic minimum widths", () => {
   });
 
   it("clamps adjacent column drag to minimums without altering unrelated columns", () => {
-    const present = ["board", "leads", "chief"] as const;
+    const present = ["leads", "chief", "board"] as const;
     const cols = resolveColumns(present, open, defaultShares(present), 1500, null);
     const dragged = dragAdjacentShares(cols, "leads", "chief", -400);
     // Leads clamped to 320px, board share unchanged.
     const totalExpanded = cols.reduce((s, c) => s + c.widthPx, 0);
     expect(dragged.leads * totalExpanded).toBeCloseTo(TERMINAL_LEAST, 1);
-    expect(dragged.board * totalExpanded).toBeCloseTo(cols[0]!.widthPx, 1);
+    expect(dragged.board * totalExpanded).toBeCloseTo(cols[2]!.widthPx, 1);
   });
 });
 

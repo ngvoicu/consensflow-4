@@ -66,7 +66,7 @@ export function ChiefColumn({
     >
       <div className="panel-head col-head">
         <h2 className="col-title">Chief</h2>
-        <FoldButton pressed={!collapsed} what="Chief" to="right" onClick={onToggle} />
+        <FoldButton pressed={!collapsed} what="Chief" to="left" onClick={onToggle} />
       </div>
       {collapsed ? (
         <button type="button" className="col-rail-label" onClick={onToggle} title="Expand Chief">

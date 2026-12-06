@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { BoardView } from "../../bindings/BoardView";
 import type { MemberRole } from "../../bindings/MemberRole";
 import type { MemberView } from "../../bindings/MemberView";
@@ -122,6 +122,23 @@ export function ProjectSettingsDialog({
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
   const [said, setSaid] = useState<{ where: "leadership" | "slots"; text: string } | null>(null);
+  // Tracks whether any team-composition edit succeeded while settings were open so coordinators
+  // (Chief + active leads) receive one coalesced notice when the dialog closes, not per move.
+  const teamMutated = useRef(false);
+  const flushRef = useRef({ bridge, slug: project.slug });
+  flushRef.current = { bridge, slug: project.slug };
+  const flushTeamNotice = () => {
+    if (!teamMutated.current) {
+      return;
+    }
+    teamMutated.current = false;
+    void ask(flushRef.current.bridge, flushRef.current.slug, { call: "teamNotify" });
+  };
+  const closeAndNotify = () => {
+    flushTeamNotice();
+    onClose();
+  };
+  useEffect(() => () => flushTeamNotice(), []);
 
   const openForm = (next: typeof open) => {
     setFiringCoord(null);
@@ -169,6 +186,7 @@ export function ProjectSettingsDialog({
     } else {
       setSaid({ where: "leadership", text: `${firingCoord.name} is fired.` });
     }
+    teamMutated.current = true;
     setFiringCoord(null);
     onChanged();
   };
@@ -222,8 +240,18 @@ export function ProjectSettingsDialog({
       return;
     }
     const where: "leadership" | "slots" = open.slotRole ? "slots" : "leadership";
-    // A member's tier, when edited to another tier.
     const was = board.members.find((member) => member.name === open.member);
+    if (
+      open.backupOf !== undefined ||
+      open.member === null ||
+      (was !== undefined &&
+        (was.harness !== spec.harness ||
+          (was.modelName ?? was.model ?? null) !== spec.model ||
+          (was.effort ?? null) !== spec.effort))
+    ) {
+      teamMutated.current = true;
+    }
+    // A member's tier, when edited to another tier.
     if (open.member !== null && was?.backupOf === null && spec.tier !== null && spec.tier !== (was.tier ?? null)) {
       const tier = await ask(bridge, project.slug, { call: "memberTier", name: open.member, tier: spec.tier });
       if (!tier.ok) {
@@ -233,6 +261,7 @@ export function ProjectSettingsDialog({
         onChanged();
         return;
       }
+      teamMutated.current = true;
     }
     // A Chief's or lead's own_hands when edited on an existing coordinator.
     if (open.member !== null && !takesTasks(open.role) && spec.ownHands !== (was?.ownHands ?? false)) {
@@ -274,6 +303,9 @@ export function ProjectSettingsDialog({
     if (!answer.ok) {
       setRefusal(answer.why);
       return;
+    }
+    if (call.call === "memberRemove") {
+      teamMutated.current = true;
     }
     setSaid({ where: "slots", text: done });
     onChanged();
@@ -408,7 +440,7 @@ export function ProjectSettingsDialog({
   };
 
   return (
-    <Dialog kind="wide" labelledBy="project-settings-title" onClose={onClose}>
+    <Dialog kind="wide" labelledBy="project-settings-title" onClose={closeAndNotify}>
       <div className="dialog-form">
         <h2 id="project-settings-title">Project settings</h2>
         <p className="dialog-help">
@@ -619,12 +651,15 @@ export function ProjectSettingsDialog({
               type="button"
               className="danger-button"
               style={{ marginRight: "auto" }}
-              onClick={onRemove}
+              onClick={() => {
+                teamMutated.current = false;
+                onRemove();
+              }}
             >
               Remove project…
             </button>
           ) : null}
-          <button type="button" className="quiet-button" onClick={onClose}>
+          <button type="button" className="quiet-button" onClick={closeAndNotify}>
             Close
           </button>
         </div>

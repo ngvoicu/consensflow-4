@@ -923,8 +923,14 @@ fn work_given_by_role_and_tier_goes_to_a_member_of_them_or_waits_in_their_line_w
     assert!(beside.starts_with("T-2  in line  the complex reviewers  Review B"), "{beside}");
     assert!(
         beside.contains("No reviewer is critical: it went to the nearest tier held, complex.")
-            && beside.contains("It waits for the complex reviewer slot: no team member there is free to take it"),
+            && beside.contains("waits for r1 holding T-1")
+            && !beside.contains("empty complex reviewer slot"),
         "{beside}"
+    );
+    let shown = scene.cf4(&["task", "show", "T-2"]);
+    assert!(
+        shown.contains("waits for r1 holding T-1") && !shown.contains("empty complex reviewer slot"),
+        "{shown}"
     );
     // The light worker is not given a reviewer's task.
     assert!(waiting_for(&scene, "w1").is_empty());
@@ -949,7 +955,7 @@ fn work_given_by_role_and_tier_goes_to_a_member_of_them_or_waits_in_their_line_w
         scene.cf4(&["task", "new", "Review C", "--brief", "Review C.", "--tier", "complex", "--role", "reviewer"]);
     assert!(lined.starts_with("T-3  in line  the complex reviewers  Review C"), "{lined}");
     assert!(
-        lined.contains("It waits for the complex reviewer slot: no team member there is free to take it"),
+        lined.contains("r1 holds the slot, and is stopped") && lined.contains("r1 is paused"),
         "{lined}"
     );
     scene.cf4(&["team", "start", "r1"]);
@@ -1002,7 +1008,11 @@ fn a_slot_holds_one_team_member_and_a_task_for_an_empty_slot_waits_for_the_membe
     // No tester at all: a tester's task is not refused, it waits for the slot.
     let test = scene.cf4(&["task", "new", "Test it", "--brief", "Test it.", "--tier", "light", "--role", "tester"]);
     assert!(test.starts_with("T-2  in line  the light testers  Test it"), "{test}");
-    assert!(test.contains("It waits for the light tester slot: no team member there is free to take it"), "{test}");
+    assert!(
+        test.contains("It waits for the light tester slot: no team member holds this slot yet.")
+            && test.contains("empty light tester slot"),
+        "{test}"
+    );
     // A tester added to that slot takes it at once.
     scene.member_tiered("t1", "tester", "light", &["cf4 inbox > /dev/null && cf4 task finish 'tested' > /dev/null"]);
     scene.wait_task("T-2", TaskState::Done);

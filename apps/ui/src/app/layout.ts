@@ -1,7 +1,7 @@
 // Multi-column resizable and collapsible workspace layout (`A2-14`, `#18`, `#30`).
 //
 // Adaptive left-to-right columns (to the right of the Projects sidebar):
-//   [Board (always)] | [Leads (when >= 1 lead)] | [Chief (when Chief staffed)] | [Workers (when >= 1 shown)]
+//   [Leads (when >= 1 lead)] | [Chief (when Chief staffed)] | [Board (always)] | [Workers (when >= 1 shown)]
 //
 // Horizontal shares are persisted per visible column set (`shares.<cols>`) only on explicit
 // user drags. Minimum widths (320px per terminal column, 280px for board) are always enforced;
@@ -21,8 +21,8 @@ export const LEAD_MIN_HEIGHT = 190;
 /** Height of the horizontal resize handle between stacked Lead panes. */
 export const LEAD_DIVIDER = 10;
 
-export type WorkspaceColumn = "board" | "leads" | "chief" | "workers";
-export const COLUMN_ORDER: readonly WorkspaceColumn[] = ["board", "leads", "chief", "workers"];
+export type WorkspaceColumn = "leads" | "chief" | "board" | "workers";
+export const COLUMN_ORDER: readonly WorkspaceColumn[] = ["leads", "chief", "board", "workers"];
 
 export type Panel = "projects" | WorkspaceColumn;
 
@@ -60,17 +60,18 @@ export function minWidthOf(column: WorkspaceColumn): number {
 
 /** Visible workspace columns in canonical left-to-right order. */
 export function presentColumns({ hasLeads, hasChief, hasShownWorkers }: ColumnPresence): WorkspaceColumn[] {
-  const cols: WorkspaceColumn[] = ["board"];
+  const cols: WorkspaceColumn[] = [];
   if (hasLeads) cols.push("leads");
   if (hasChief) cols.push("chief");
+  cols.push("board");
   if (hasShownWorkers) cols.push("workers");
   return cols;
 }
 
 /**
  * Default horizontal width shares for a set of present columns:
- * - Board + Leads + Chief => 1/3 | 1/3 | 1/3
- * - Board + Chief or Board + Leads => 1/2 | 1/2
+ * - Leads + Chief + Board => 1/3 | 1/3 | 1/3
+ * - Chief + Board or Leads + Board => 1/2 | 1/2
  * - Board alone => 1
  * - With Workers open => Workers gets 28%, base columns share the remaining 72% proportionally.
  */

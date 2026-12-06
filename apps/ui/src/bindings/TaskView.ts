@@ -2,6 +2,7 @@
 import type { CheckView } from "./CheckView";
 import type { MemberRole } from "./MemberRole";
 import type { RouteView } from "./RouteView";
+import type { SlotWait } from "./SlotWait";
 import type { TaskState } from "./TaskState";
 
 export type TaskView = { 
@@ -40,4 +41,9 @@ needs?: Array<string>,
 /**
  * Earlier task (`T-<n>`) whose archived worker conversation this task continues (`A2-04`).
  */
-continueFrom?: string, };
+continueFrom?: string, 
+/**
+ * Why a `Lined` task has not started yet (busy holder, stopped holder, or empty slot), so
+ * standalone `task_show` / `task_new` match `board_show` accurately without the full team list.
+ */
+slotWait?: SlotWait, };

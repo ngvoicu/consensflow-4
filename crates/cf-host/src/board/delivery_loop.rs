@@ -76,6 +76,10 @@ impl BoardRuntime {
             let last = *self.written_down.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             consider(last + recovery::WRITE_DOWN_EVERY);
         }
+        if let Some(notice_ms) = self.earliest_team_notice_ms() {
+            let delta = notice_ms.saturating_sub(pass_now);
+            consider(pass_instant + Duration::from_millis(delta));
+        }
         if self.turn_contended.swap(false, std::sync::atomic::Ordering::AcqRel) {
             consider(Instant::now() + Duration::from_millis(25));
         }
@@ -172,6 +176,7 @@ impl BoardRuntime {
     /// is. What to do is the telling's to say; this only does it.
     pub(super) fn deliver(self: &Arc<Self>) {
         self.write_down_those_in_a_turn();
+        self.flush_due_team_notices();
         // A terminal of a task its member no longer holds (accepted, or given to another by a
         // path that did not end it) is ended, and forgotten.
         self.end_what_is_held_no_more();

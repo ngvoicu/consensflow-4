@@ -369,6 +369,22 @@ describe("Project settings: Leadership & team slots", () => {
     await press(editForm, "Cancel");
     expect(page.querySelector("[role=alert]")).toBeNull();
   });
+
+  it("flushes teamNotify once when closing Project settings after multiple team edits", async () => {
+    let closed = 0;
+    const page = await drawn(<ProjectSettingsDialog bridge={bridge} board={board(team)} onChanged={() => undefined} onClose={() => (closed += 1)} />);
+    await press(page, "Hire light tester");
+    set(field(page, "Harness for the new team member"), "pi");
+    await press(page.querySelector("tr.slot-open-row form")!, "Hire");
+    await press(page, "Edit w1");
+    set(field(page, "Tier of w1"), "complex");
+    await press(page.querySelector("tr.slot-open-row form")!, "Save");
+    // No teamNotify sent mid-edit.
+    expect(calls.filter((call) => call.call === "teamNotify")).toEqual([]);
+    await press(page, "Close");
+    expect(closed).toBe(1);
+    expect(calls.filter((call) => call.call === "teamNotify")).toEqual([{ call: "teamNotify" }]);
+  });
 });
 
 describe("the dev window's made-up board", () => {

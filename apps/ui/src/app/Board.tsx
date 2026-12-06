@@ -5,11 +5,11 @@ import type { TaskView } from "../bindings/TaskView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { useStopStart } from "./hooks";
-import { type Cells, type ChiefLane, cellOf, groupMarks, holdsTask, type Lane, lanesOf, waitingForYou } from "./lanes";
+import { type Cells, type ChiefLane, cellOf, type GroupRole, groupMarks, holdsTask, type Lane, laneGroupsOf, lanesOf, waitingForYou } from "./lanes";
 import { keep, kept } from "./layout";
 import { Icon, ICONS, IconButton, Lamp, Problem } from "./parts";
 import { asTerminal, COLUMNS, inHand, runsNow, memberLine, memberNow, stateWords, taskTerminals, terminalTitle, unsaid } from "./words";
-import { roleWords, takesTasks } from "./projectForms";
+import { roleName, takesTasks } from "./projectForms";
 
 /** What the board lets the person do from it. */
 export interface BoardActions {
@@ -125,18 +125,45 @@ export function ForYou({ board, actions }: { board: BoardView; actions: Pick<Boa
 
 const groupKey = (project: string) => `board.groups.${project}`;
 
+/** Reads per-role folded groups for a project (`"folded"` legacy sentinel folds all groups). */
+function readFoldedGroups(project: string, roles: readonly GroupRole[]): Set<GroupRole> {
+  const raw = kept(groupKey(project));
+  if (!raw || raw === "open") {
+    return new Set();
+  }
+  if (raw === "folded") {
+    return new Set(roles);
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return new Set(parsed.filter((item): item is GroupRole => typeof item === "string" && roles.includes(item as GroupRole)));
+    }
+  } catch {
+    // Corrupt value: start with all groups open.
+  }
+  return new Set();
+}
+
 function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; actions: BoardActions }) {
   const lanes = lanesOf(board);
-  // Whether the workers' group is folded, kept for the project in this browser. Open at
-  // first: the workers are this board's one group, and folded it would show no work at all.
-  const [folded, setFolded] = useState(() => kept(groupKey(board.project.slug)) === "folded");
-  const fold = () => {
+  const groups = laneGroupsOf(lanes.workers);
+  const roleKeys = groups.map((group) => group.role);
+  // Folded role groups kept per project in this browser. Open at first so work stays in view;
+  // each role band folds independently and shows live state marks when folded (CF3 style).
+  const [folded, setFolded] = useState<Set<GroupRole>>(() => readFoldedGroups(board.project.slug, roleKeys));
+  const toggleGroup = (role: GroupRole) => {
     setFolded((was) => {
-      keep(groupKey(board.project.slug), was ? "open" : "folded");
-      return !was;
+      const next = new Set(was);
+      if (next.has(role)) {
+        next.delete(role);
+      } else {
+        next.add(role);
+      }
+      keep(groupKey(board.project.slug), JSON.stringify([...next]));
+      return next;
     });
   };
-  const marks = folded ? groupMarks(board, lanes.workers) : [];
   return (
     <table className="kanban">
       <thead>
@@ -156,33 +183,50 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
           <ChiefRow lane={lanes.chief} actions={actions} />
         </tbody>
       ) : null}
-      {lanes.workers.length > 0 ? (
-        <tbody className="role-group">
-          <tr className="group-head">
-            <th colSpan={COLUMNS.length + 1} scope="rowgroup">
-              <div className="group-line">
-                <button type="button" className="fold-group" aria-expanded={!folded} onClick={fold}>
-                  <Icon paths={ICONS.fold} />
-                  <span className="group-name">{lanes.workers.some((lane) => lane.member.role === "lead") ? "Leads and team" : "Team"}</span>
-                  <span className="group-count">
-                    {lanes.workers.length} {lanes.workers.length === 1 ? "team member" : "team members"}
-                  </span>
-                </button>
-                {marks.length > 0 ? (
-                  <ul className="group-marks">
-                    {marks.map((one) => (
-                      <li key={one.mark} className="group-mark" data-mark={one.mark}>
-                        {one.text}
-                      </li>
-                    ))}
-                  </ul>
-                ) : null}
-              </div>
-            </th>
-          </tr>
-          {folded ? null : lanes.workers.map((lane) => <WorkerRow key={lane.member.name} bridge={bridge} board={board} lane={lane} actions={actions} />)}
-        </tbody>
-      ) : null}
+      {groups.map((group) => {
+        const isFolded = folded.has(group.role);
+        const marks = isFolded ? groupMarks(board, group.lanes) : [];
+        const count = group.lanes.length;
+        return (
+          <tbody key={group.role} className="role-group" data-group={group.role} data-open={String(!isFolded)}>
+            <tr className="group-head">
+              <th colSpan={COLUMNS.length + 1} scope="rowgroup">
+                <div className="group-line">
+                  <button type="button" className="fold-group" aria-expanded={!isFolded} onClick={() => toggleGroup(group.role)}>
+                    <Icon paths={ICONS.fold} />
+                    <span className="group-dot" aria-hidden="true" />
+                    <span className="group-name">{group.label}</span>
+                    <span className="group-count">
+                      {count} {count === 1 ? "member" : "members"}
+                    </span>
+                  </button>
+                  {marks.length > 0 ? (
+                    <ul className="group-marks" aria-label={`In ${group.label}`}>
+                      {marks.map((one) => (
+                        <li key={one.mark} className="group-mark" data-mark={one.mark}>
+                          {one.text}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </div>
+              </th>
+            </tr>
+            {isFolded
+              ? null
+              : group.lanes.map((lane, idx) => (
+                  <WorkerRow
+                    key={lane.member.name}
+                    bridge={bridge}
+                    board={board}
+                    lane={lane}
+                    leadIndex={group.role === "lead" ? idx : undefined}
+                    actions={actions}
+                  />
+                ))}
+          </tbody>
+        );
+      })}
     </table>
   );
 }
@@ -203,7 +247,19 @@ function ChiefRow({ lane, actions }: { lane: ChiefLane; actions: BoardActions })
   );
 }
 
-function WorkerRow({ bridge, board, lane, actions }: { bridge: Bridge; board: BoardView; lane: Lane; actions: BoardActions }) {
+function WorkerRow({
+  bridge,
+  board,
+  lane,
+  leadIndex,
+  actions,
+}: {
+  bridge: Bridge;
+  board: BoardView;
+  lane: Lane;
+  leadIndex?: number | undefined;
+  actions: BoardActions;
+}) {
   const { member } = lane;
   const inHand = holdsTask(board, member);
   const now = memberNow(member, inHand);
@@ -214,11 +270,20 @@ function WorkerRow({ bridge, board, lane, actions }: { bridge: Bridge; board: Bo
   const coordinates = !takesTasks(member.role);
   const startable =
     !board.project.paused && !member.running && (coordinates ? member.stopped || member.held !== null : member.stopped || inHand);
+  const isBackup = member.backupOf !== null;
+  const label = roleName(member.role);
   return (
-    <tr data-shade={lane.shade} data-role={member.role} data-member={member.name}>
+    <tr
+      data-shade={lane.shade}
+      data-role={member.role}
+      data-member={member.name}
+      data-lead-index={leadIndex}
+      data-backup={isBackup ? "true" : undefined}
+    >
       <th className="row-head" scope="row">
         <div className="row-title">
           <Lamp state={now.lamp} />
+          {isBackup ? <span className="team-kind">backup</span> : null}
           <span className="row-name">@{member.name}</span>
           {member.unread > 0 ? (
             <span className="row-unread" title="Messages it has not read">
@@ -227,7 +292,29 @@ function WorkerRow({ bridge, board, lane, actions }: { bridge: Bridge; board: Bo
           ) : null}
         </div>
         <span className="row-meta">
-          <span className="meta-role">{roleWords(member)}</span> · {memberLine(member)}
+          {isBackup ? (
+            <>
+              backup of @{member.backupOf} (
+              {member.tier ? (
+                <>
+                  <span className="meta-tier" data-tier={member.tier}>
+                    {member.tier}
+                  </span>{" "}
+                </>
+              ) : null}
+              <span className="meta-role">{label}</span>)
+            </>
+          ) : member.tier ? (
+            <>
+              <span className="meta-tier" data-tier={member.tier}>
+                {member.tier}
+              </span>{" "}
+              <span className="meta-role">{label}</span>
+            </>
+          ) : (
+            <span className="meta-role">{label}</span>
+          )}{" "}
+          · {memberLine(member)}
         </span>
         {runsNow(member) ? <span className="row-runs">{runsNow(member)}</span> : null}
         <span className="row-status" data-state={now.lamp}>

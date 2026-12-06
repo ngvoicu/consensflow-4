@@ -91,6 +91,7 @@ fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> LivePane {
         error_seq: 0,
         briefed: true,
         brief_revision: 0,
+        roster_revision: 0,
         has_read: false,
         had_person_input: false,
         started_on: ("mock".to_owned(), RunsOn { model: None, model_name: None, effort: None, args: Vec::new() }),
@@ -526,9 +527,37 @@ async fn a2_03_post_creation_coordinator_own_hands_auto_start_and_brief_revision
     let mut live = dummy_live_pane("p-chief", "rg-chief", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
     live.has_read = true;
     live.brief_revision = fnv1a_64(initial_brief.as_bytes());
+    live.roster_revision = rt.roster_revision(1);
     rt.slots().insert(PaneKey::own(chief.id), TerminalSlot { live: Some(live), ..Default::default() });
 
-    // Adding a Reviewer changes Chief's role_brief revision -> Chief receives ONE concise notice!
+    // Also hire lead1 and mark it as actively conversing to verify BOTH Chief and Leads get notified once.
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        None,
+        BoardCall::MemberAdd {
+            name: "lead1".into(),
+            role: MemberRole::Lead,
+            tier: None,
+            harness: "mock".into(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+            own_hands: Some(false),
+        },
+    )
+    .unwrap();
+    let lead = rt.board.ledger().member_by_name(1, "lead1").unwrap().unwrap();
+    let lead_brief = text::role_brief("lead1", MemberRole::Lead, false, &rt.roles_held(1));
+    let mut lead_live = dummy_live_pane("p-lead1", "rg-lead1", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
+    lead_live.has_read = true;
+    lead_live.brief_revision = fnv1a_64(lead_brief.as_bytes());
+    lead_live.roster_revision = rt.roster_revision(1);
+    rt.slots().insert(PaneKey::own(lead.id), TerminalSlot { live: Some(lead_live), ..Default::default() });
+
+    // A burst of team edits does NOT interrupt Chief or Lead mid-edit.
     rt.handle(
         None,
         Some("p"),
@@ -547,11 +576,6 @@ async fn a2_03_post_creation_coordinator_own_hands_auto_start_and_brief_revision
         },
     )
     .unwrap();
-    let unread = rt.board.ledger().unread_for_member(chief.id).unwrap();
-    assert_eq!(unread.len(), 1, "{unread:?}");
-    assert!(unread[0].body.contains("The team changed on this board"), "{}", unread[0].body);
-
-    // Adding another Reviewer at Complex tier does NOT change distinct roles_held -> NO extra notice!
     rt.handle(
         None,
         Some("p"),
@@ -570,7 +594,82 @@ async fn a2_03_post_creation_coordinator_own_hands_auto_start_and_brief_revision
         },
     )
     .unwrap();
+    rt.handle(None, Some("p"), None, None, BoardCall::MemberTier { name: "r1".into(), tier: Tier::Light }).unwrap();
+    // Nothing written yet before close/debounce!
+    assert!(rt.board.ledger().unread_for_member(chief.id).unwrap().is_empty());
+    assert!(rt.board.ledger().unread_for_member(lead.id).unwrap().is_empty());
+
+    // Closing Project settings (`TeamNotify`) sends ONE coalesced notice to BOTH Chief and Lead.
+    let reply = rt.handle(None, Some("p"), None, None, BoardCall::TeamNotify).unwrap();
+    assert!(matches!(reply, BoardReply::TeamNotified { ref notified } if notified.len() == 2), "{reply:?}");
+    let chief_unread = rt.board.ledger().unread_for_member(chief.id).unwrap();
+    let lead_unread = rt.board.ledger().unread_for_member(lead.id).unwrap();
+    assert_eq!(chief_unread.len(), 1, "{chief_unread:?}");
+    assert_eq!(lead_unread.len(), 1, "{lead_unread:?}");
+    assert!(chief_unread[0].body.contains("The team changed on this board"), "{}", chief_unread[0].body);
+    assert!(chief_unread[0].body.contains("cf4 role"), "{}", chief_unread[0].body);
+
+    // A follow-up edit while the previous team-change note is still unread never stacks duplicates.
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        None,
+        BoardCall::MemberAdd {
+            name: "t1".into(),
+            role: MemberRole::Tester,
+            tier: Some(Tier::Standard),
+            harness: "mock".into(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+            own_hands: None,
+        },
+    )
+    .unwrap();
+    // Debounce registers an exact wakeup deadline, and flushing while unread never stacks duplicates.
+    let now_before = rt.now_ms();
+    assert!(rt.next_delivery_deadline(now_before, Instant::now()).is_some());
+    rt.flush_due_team_notices_at(now_before + TEAM_CHANGE_DEBOUNCE_MS + 1);
     assert_eq!(rt.board.ledger().unread_for_member(chief.id).unwrap().len(), 1);
+    assert_eq!(rt.board.ledger().unread_for_member(lead.id).unwrap().len(), 1);
+
+    // Reverting a change before the debounce elapses produces zero notices even after reading inbox.
+    let _ = rt.board.inbox(&Caller::Member(chief.clone()), &rt.board.ledger().project(1).unwrap().unwrap()).unwrap();
+    let _ = rt.board.inbox(&Caller::Member(lead.clone()), &rt.board.ledger().project(1).unwrap().unwrap()).unwrap();
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        None,
+        BoardCall::MemberAdd {
+            name: "tmp".into(),
+            role: MemberRole::Advisor,
+            tier: Some(Tier::Light),
+            harness: "mock".into(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+            own_hands: None,
+        },
+    )
+    .unwrap();
+    rt.handle(None, Some("p"), None, None, BoardCall::MemberRemove { name: "tmp".into(), handover_to: None }).unwrap();
+    rt.handle(None, Some("p"), None, None, BoardCall::TeamNotify).unwrap();
+    assert!(rt.board.ledger().unread_for_member(chief.id).unwrap().is_empty());
+    assert!(rt.board.ledger().unread_for_member(lead.id).unwrap().is_empty());
+
+    // After reading, a non-role roster change (tier move) notifies once via debounce timer alone.
+    rt.handle(None, Some("p"), None, None, BoardCall::MemberTier { name: "t1".into(), tier: Tier::Complex }).unwrap();
+    rt.flush_due_team_notices();
+    assert!(rt.board.ledger().unread_for_member(chief.id).unwrap().is_empty());
+    let after_tier = rt.now_ms();
+    rt.flush_due_team_notices_at(after_tier + TEAM_CHANGE_DEBOUNCE_MS + 1);
+    assert_eq!(rt.board.ledger().unread_for_member(chief.id).unwrap().len(), 1);
+    assert_eq!(rt.board.ledger().unread_for_member(lead.id).unwrap().len(), 1);
+    assert!(rt.board.ledger().unread_for_member(chief.id).unwrap()[0].body.contains("cf4 board"));
 }
 
 #[tokio::test]

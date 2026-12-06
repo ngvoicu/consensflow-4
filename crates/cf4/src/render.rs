@@ -155,33 +155,51 @@ fn task_line(task: &TaskView, members: &[MemberView], tasks: &[TaskView]) -> Str
             }
         }
         if waits.is_empty() {
-            let slot_holder = match (&task.assignee, &task.routed) {
-                (Some(name), _) => members.iter().find(|m| m.name == *name),
-                (None, Some(route)) => members.iter().find(|m| {
-                    m.backup_of.is_none()
-                        && m.role == route.role
-                        && (!route.role.has_tier() || m.tier == Some(route.tier))
-                }),
-                (None, None) => None,
-            };
-            if let Some(m) = slot_holder {
-                if m.stopped {
-                    waits.push(format!("{} is paused", m.name));
-                } else {
-                    let active: Vec<&str> = tasks
-                        .iter()
-                        .filter(|t| {
-                            t.assignee.as_deref() == Some(m.name.as_str())
-                                && matches!(
-                                    t.state,
-                                    TaskState::Queued | TaskState::Working | TaskState::Waiting | TaskState::Done
-                                )
-                        })
-                        .map(|t| t.id.as_str())
-                        .collect();
-                    if !active.is_empty() {
-                        waits.push(format!("waits for {} holding {}", m.name, active.join(", ")));
+            if let Some(reason) = &task.slot_wait {
+                match reason {
+                    cf_proto::SlotWait::Busy { member, holding } => {
+                        waits.push(format!("waits for {member} holding {}", holding.join(", ")));
                     }
+                    cf_proto::SlotWait::Stopped { member } => {
+                        waits.push(format!("{member} is paused"));
+                    }
+                    cf_proto::SlotWait::Empty => {
+                        if let Some(route) = &task.routed {
+                            waits.push(format!("empty {} {} slot", route.tier.word(), route.role.word()));
+                        }
+                    }
+                }
+            } else if !members.is_empty() {
+                let slot_holder = match (&task.assignee, &task.routed) {
+                    (Some(name), _) => members.iter().find(|m| m.name == *name),
+                    (None, Some(route)) => members.iter().find(|m| {
+                        m.backup_of.is_none()
+                            && m.role == route.role
+                            && (!route.role.has_tier() || m.tier == Some(route.tier))
+                    }),
+                    (None, None) => None,
+                };
+                if let Some(m) = slot_holder {
+                    if m.stopped {
+                        waits.push(format!("{} is paused", m.name));
+                    } else {
+                        let active: Vec<&str> = tasks
+                            .iter()
+                            .filter(|t| {
+                                t.assignee.as_deref() == Some(m.name.as_str())
+                                    && matches!(
+                                        t.state,
+                                        TaskState::Queued | TaskState::Working | TaskState::Waiting | TaskState::Done
+                                    )
+                            })
+                            .map(|t| t.id.as_str())
+                            .collect();
+                        if !active.is_empty() {
+                            waits.push(format!("waits for {} holding {}", m.name, active.join(", ")));
+                        }
+                    }
+                } else if let Some(route) = &task.routed {
+                    waits.push(format!("empty {} {} slot", route.tier.word(), route.role.word()));
                 }
             } else if let Some(route) = &task.routed {
                 waits.push(format!("empty {} {} slot", route.tier.word(), route.role.word()));
@@ -199,13 +217,39 @@ fn task_line(task: &TaskView, members: &[MemberView], tasks: &[TaskView]) -> Str
 fn route_line(task: &TaskView) -> Option<String> {
     let route = task.routed.as_ref()?;
     let went = match (&task.assignee, task.state) {
-        (None, _) => format!(
-            "It waits for the {} {} slot: no team member there is free to take it (none holds the \
-             slot, or its member is stopped). It goes to the slot's member as soon as there is one.",
-            route.tier.word(),
-            route.role.word()
-        ),
-        (Some(name), TaskState::Lined) => format!("It waits in line for {name}."),
+        (None, _) => match &task.slot_wait {
+            Some(cf_proto::SlotWait::Busy { member, holding }) => format!(
+                "It waits for the {} {} slot: waits for {member} holding {}. It goes to {member} as soon as it is free.",
+                route.tier.word(),
+                route.role.word(),
+                holding.join(", ")
+            ),
+            Some(cf_proto::SlotWait::Stopped { member }) => format!(
+                "It waits for the {} {} slot: {member} holds the slot, and is stopped. It goes to {member} once started again.",
+                route.tier.word(),
+                route.role.word()
+            ),
+            Some(cf_proto::SlotWait::Empty) => format!(
+                "It waits for the {} {} slot: no team member holds this slot yet. It goes to the slot's member as soon as one is added.",
+                route.tier.word(),
+                route.role.word()
+            ),
+            None => format!(
+                "It waits for the {} {} slot: no team member there is free to take it (none holds the \
+                 slot, or its member is stopped). It goes to the slot's member as soon as there is one.",
+                route.tier.word(),
+                route.role.word()
+            ),
+        },
+        (Some(name), TaskState::Lined) => match &task.slot_wait {
+            Some(cf_proto::SlotWait::Busy { member, holding }) => {
+                format!("It waits in line for {member} holding {}.", holding.join(", "))
+            }
+            Some(cf_proto::SlotWait::Stopped { member }) => {
+                format!("It waits in line for {member} ({member} is stopped).")
+            }
+            _ => format!("It waits in line for {name}."),
+        },
         (Some(name), _) => format!("Given by role and tier to {name}, a {} {}.", route.tier.word(), route.role.word()),
     };
     Some(match route.asked {
@@ -671,6 +715,14 @@ pub fn reply_for(channel: Channel, reply: &BoardReply) -> String {
             task.id
         ),
         BoardReply::RoleBrief { brief, .. } => format!("{}\n", brief.trim_end()),
+        BoardReply::TeamNotified { notified } => {
+            if notified.is_empty() {
+                "No coordinator needed notifying.\n".to_owned()
+            } else {
+                let names: Vec<String> = notified.iter().map(|n| format!("@{n}")).collect();
+                format!("Notified {} of the team change.\n", names.join(", "))
+            }
+        }
     }
 }
 
@@ -875,6 +927,7 @@ mod tests {
                 parent_feature_id: None,
                 needs: None,
                 continue_from: None,
+                slot_wait: None,
                 result: None,
                 changed_at_ms: 0,
                 checked: None,
@@ -930,6 +983,7 @@ mod tests {
             parent_feature_id: None,
             needs: None,
             continue_from: None,
+            slot_wait: None,
             result: None,
             changed_at_ms: 0,
             checked: None,
@@ -981,15 +1035,44 @@ mod tests {
             parent_feature_id: None,
             needs: None,
             continue_from: None,
+            slot_wait: None,
             result: None,
             changed_at_ms: 0,
             checked: None,
         };
-        let said = reply(&BoardReply::Task { task });
+        let said = reply(&BoardReply::Task { task: task.clone() });
         assert!(
             said.contains("It waits for the complex reviewer slot: no team member there is free to take it"),
             "{said}"
         );
+
+        let busy = reply(&BoardReply::Task {
+            task: TaskView {
+                slot_wait: Some(cf_proto::SlotWait::Busy {
+                    member: "gpt-6-1-terra-max".to_owned(),
+                    holding: vec!["T-4".to_owned()],
+                }),
+                ..task.clone()
+            },
+        });
+        assert!(busy.contains("(waits for gpt-6-1-terra-max holding T-4)"), "{busy}");
+        assert!(busy.contains("waits for gpt-6-1-terra-max holding T-4. It goes to gpt-6-1-terra-max as soon as it is free."), "{busy}");
+        assert!(!busy.contains("empty complex reviewer slot"), "{busy}");
+
+        let stopped = reply(&BoardReply::Task {
+            task: TaskView {
+                slot_wait: Some(cf_proto::SlotWait::Stopped { member: "r1".to_owned() }),
+                ..task.clone()
+            },
+        });
+        assert!(stopped.contains("(r1 is paused)"), "{stopped}");
+        assert!(stopped.contains("r1 holds the slot, and is stopped"), "{stopped}");
+
+        let empty = reply(&BoardReply::Task {
+            task: TaskView { slot_wait: Some(cf_proto::SlotWait::Empty), ..task },
+        });
+        assert!(empty.contains("(empty complex reviewer slot)"), "{empty}");
+        assert!(empty.contains("no team member holds this slot yet"), "{empty}");
     }
 
     #[test]

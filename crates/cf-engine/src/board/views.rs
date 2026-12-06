@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use cf_ledger::{Check, Member, Message, Party, Project, Task};
 use cf_proto::board::{message_label, task_label, BOARD, PERSON};
-use cf_proto::{CheckView, MessageView, ProjectView, RouteView, TaskView};
+use cf_proto::{CheckView, MessageView, ProjectView, RouteView, SlotWait, TaskState, TaskView};
 
 use super::{Board, BoardError, Caller};
 
@@ -12,6 +12,47 @@ fn party_name_from_map(party: Party, members: &HashMap<i64, Member>) -> String {
         Party::Board => BOARD.to_owned(),
         Party::Member(id) => members.get(&id).map_or_else(|| format!("member-{id}"), |member| member.name.clone()),
     }
+}
+
+fn is_in_hand_task(state: TaskState) -> bool {
+    matches!(state, TaskState::Queued | TaskState::Working | TaskState::Waiting | TaskState::Done)
+}
+
+fn slot_wait_from(task: &Task, active_members: &[&Member], all_tasks: &[Task]) -> Option<SlotWait> {
+    if task.state != TaskState::Lined {
+        return None;
+    }
+    let holder = match (task.assignee, task.route) {
+        (Some(id), _) => active_members.iter().copied().find(|m| m.id == id),
+        (None, Some(route)) => active_members.iter().copied().find(|m| {
+            m.backup_of.is_none() && m.role == route.role && (!route.role.has_tier() || m.tier == Some(route.tier))
+        }),
+        (None, None) => None,
+    };
+    let Some(holder) = holder else {
+        return task.route.map(|_| SlotWait::Empty);
+    };
+    if holder.stopped {
+        return Some(SlotWait::Stopped { member: holder.name.clone() });
+    }
+    let active_of = |member_id: i64| -> Vec<String> {
+        all_tasks
+            .iter()
+            .filter(|t| t.id != task.id && t.assignee == Some(member_id) && is_in_hand_task(t.state))
+            .map(|t| task_label(t.id))
+            .collect()
+    };
+    let holding = active_of(holder.id);
+    if !holding.is_empty() {
+        return Some(SlotWait::Busy { member: holder.name.clone(), holding });
+    }
+    if let Some(backup) = active_members.iter().copied().find(|m| m.backup_of == Some(holder.id)) {
+        let backup_holding = active_of(backup.id);
+        if !backup_holding.is_empty() {
+            return Some(SlotWait::Busy { member: backup.name.clone(), holding: backup_holding });
+        }
+    }
+    None
 }
 
 impl Board {
@@ -51,6 +92,14 @@ impl Board {
         };
         let needs_ids = self.ledger.task_dependencies_of(task.id)?;
         let needs = (!needs_ids.is_empty()).then(|| needs_ids.into_iter().map(task_label).collect());
+        let slot_wait = if task.state == TaskState::Lined {
+            let active = self.ledger.members(task.project_id)?;
+            let active_refs: Vec<&Member> = active.iter().collect();
+            let all_tasks = self.ledger.tasks(task.project_id)?;
+            slot_wait_from(task, &active_refs, &all_tasks)
+        } else {
+            None
+        };
         Ok(TaskView {
             id: task_label(task.id),
             title: task.title.clone(),
@@ -68,6 +117,7 @@ impl Board {
             parent_feature_id: task.parent_feature_id.map(task_label),
             needs,
             continue_from: task.continue_from_task_id.map(task_label),
+            slot_wait,
         })
     }
 
@@ -83,6 +133,8 @@ impl Board {
         for (task_id, needs_id) in self.ledger.task_dependencies_in_project(project_id)? {
             deps_by_task.entry(task_id).or_default().push(task_label(needs_id));
         }
+        let mut active_sorted: Vec<&Member> = members.values().filter(|m| !m.left).collect();
+        active_sorted.sort_by_key(|m| m.id);
         let mut out = Vec::with_capacity(tasks.len());
         for task in tasks {
             let (assignee, assignee_role) = match task.assignee {
@@ -93,6 +145,7 @@ impl Board {
                 None => (None, None),
             };
             let needs = deps_by_task.remove(&task.id).filter(|list| !list.is_empty());
+            let slot_wait = slot_wait_from(task, &active_sorted, tasks);
             out.push(TaskView {
                 id: task_label(task.id),
                 title: task.title.clone(),
@@ -110,6 +163,7 @@ impl Board {
                 parent_feature_id: task.parent_feature_id.map(task_label),
                 needs,
                 continue_from: task.continue_from_task_id.map(task_label),
+                slot_wait,
             });
         }
         Ok(out)

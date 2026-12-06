@@ -2,9 +2,11 @@
 // plus a row for each lead and taking member, and a column for each task state.
 
 import type { BoardView } from "../bindings/BoardView";
+import type { MemberRole } from "../bindings/MemberRole";
 import type { MemberView } from "../bindings/MemberView";
 import type { TaskState } from "../bindings/TaskState";
 import type { TaskView } from "../bindings/TaskView";
+import { roleName, TAKING_ROLES, TIERS } from "./projectForms";
 import { asTerminal, columnOf, inHand, taskTerminals } from "./words";
 
 /** A row's tasks, by the column they are in. */
@@ -30,6 +32,93 @@ export interface ChiefLane {
 export interface Lanes {
   chief: ChiefLane | null;
   workers: Lane[];
+}
+
+export type GroupRole = Exclude<MemberRole, "chief">;
+
+/** One role's collapsible section on the board (Leads first, then each active taking role). */
+export interface LaneGroup {
+  role: GroupRole;
+  label: string;
+  lanes: Lane[];
+}
+
+const GROUP_ORDER: readonly GroupRole[] = ["lead", ...TAKING_ROLES.map((one) => one.role)];
+
+/** Plural display heading for a board role band: "Leads", "Workers", "Frontend designers". */
+export function groupLabel(role: GroupRole): string {
+  if (role === "lead") {
+    return "Leads";
+  }
+  const base = roleName(role);
+  return `${base[0]?.toUpperCase() ?? ""}${base.slice(1)}s`;
+}
+
+/**
+ * Groups non-Chief board lanes by role in canonical order (Leads first, then `TAKING_ROLES`),
+ * sorts primaries inside each group by tier weight (`critical` → `light`) with each backup placed
+ * right under its primary, and resets odd/even row shading at the top of each group (CF3 style).
+ */
+export function laneGroupsOf(lanes: Lane[]): LaneGroup[] {
+  const byRole = new Map<GroupRole, Lane[]>();
+  for (const lane of lanes) {
+    if (lane.member.role === "chief") {
+      continue;
+    }
+    const role = lane.member.role;
+    const list = byRole.get(role) ?? [];
+    list.push(lane);
+    byRole.set(role, list);
+  }
+  const tierRank = (tier: MemberView["tier"]) => {
+    if (tier === null) {
+      return TIERS.length;
+    }
+    const idx = TIERS.indexOf(tier);
+    return idx === -1 ? TIERS.length : idx;
+  };
+  const groups: LaneGroup[] = [];
+  for (const role of GROUP_ORDER) {
+    const raw = byRole.get(role);
+    if (!raw || raw.length === 0) {
+      continue;
+    }
+    const primaries = raw
+      .filter((lane) => lane.member.backupOf === null)
+      .map((lane, idx) => ({ lane, idx }))
+      .sort((a, b) => tierRank(a.lane.member.tier) - tierRank(b.lane.member.tier) || a.idx - b.idx)
+      .map((entry) => entry.lane);
+    const backupsByOwner = new Map<string, Lane[]>();
+    const orphanBackups: Lane[] = [];
+    const primaryNames = new Set(primaries.map((lane) => lane.member.name));
+    for (const lane of raw) {
+      if (lane.member.backupOf === null) {
+        continue;
+      }
+      if (primaryNames.has(lane.member.backupOf)) {
+        const list = backupsByOwner.get(lane.member.backupOf) ?? [];
+        list.push(lane);
+        backupsByOwner.set(lane.member.backupOf, list);
+      } else {
+        orphanBackups.push(lane);
+      }
+    }
+    const ordered: Lane[] = [];
+    for (const primary of primaries) {
+      ordered.push(primary);
+      const backups = backupsByOwner.get(primary.member.name);
+      if (backups) {
+        ordered.push(...backups);
+      }
+    }
+    ordered.push(...orphanBackups);
+    groups.push({
+      role,
+      label: groupLabel(role),
+      lanes: ordered.map((lane, at) => ({ ...lane, shade: at % 2 === 0 ? "odd" : "even" })),
+    });
+  }
+  return groups;
 }
 
 const empty = (): Cells => ({ backlog: [], queued: [], lined: [], working: [], waiting: [], done: [], finished: [], checked: [], reopened: [], cancelled: [] });

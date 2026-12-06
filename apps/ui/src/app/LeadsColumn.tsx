@@ -6,7 +6,7 @@ import { FoldButton } from "./parts";
 import { TerminalCard } from "./TerminalCard";
 
 /**
- * Stacked Leads column (1..3 Leads with vertical resize dividers, right of Board).
+ * Far-left stacked Leads column (1..3 Leads with vertical resize dividers).
  * When collapsed or auto-railed, hides `.col-body` via CSS `display: none` so mounted
  * Lead PTY panes never unmount or replay (`#17`, `#30`).
  */
@@ -130,7 +130,7 @@ export function LeadsColumn({
         <h2 className="col-title">
           Leads{leads.length > 1 ? ` (${leads.length})` : ""}
         </h2>
-        <FoldButton pressed={!collapsed} what="leads" to="right" onClick={onToggle} />
+        <FoldButton pressed={!collapsed} what="leads" to="left" onClick={onToggle} />
       </div>
       {collapsed ? (
         <button type="button" className="col-rail-label" onClick={onToggle} title="Expand Leads">

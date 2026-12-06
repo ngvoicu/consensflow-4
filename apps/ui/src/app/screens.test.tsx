@@ -72,19 +72,44 @@ describe("the board", () => {
     expect(texts(page, ".kanban thead th")).toEqual(["Team", "Backlog", "Queued", "Working", "Waiting", "Done", "Finished"]);
   });
 
-  it("has a permanent top Chief lane when a Chief is staffed, and a row for each worker under the team band", () => {
+  it("has a permanent top Chief lane when a Chief is staffed, and a row for each worker under its role band", () => {
     const page = drawn(<BoardPage bridge={bridge} board={board([chief(), member("w1"), member("w2", { harness: "pi", model: null })])} actions={actions()} />);
-    expect(text(page.querySelector(".group-name"))).toBe("Team");
-    expect(text(page.querySelector(".group-count"))).toBe("2 team members");
+    expect(text(page.querySelector(".group-name"))).toBe("Workers");
+    expect(text(page.querySelector(".group-count"))).toBe("2 members");
     expect(texts(page, "tr[data-role='worker'] .row-name")).toEqual(["@w1", "@w2"]);
     expect(texts(page, "tr[data-role='worker'] .row-meta")).toEqual(["standard worker · Codex · small", "standard worker · Pi"]);
+    expect(page.querySelector("tr[data-role='worker'] .meta-tier")?.getAttribute("data-tier")).toBe("standard");
     expect(text(page.querySelector("tr[data-role='chief'] .row-name"))).toBe("Chief of Staff");
     expect([...page.querySelectorAll("tr[data-role='worker']")].map((row) => row.getAttribute("data-shade"))).toEqual(["odd", "even"]);
   });
 
-  it("says one team member of one", () => {
+  it("says one member of one", () => {
     const page = drawn(<BoardPage bridge={bridge} board={board([member("w1")])} actions={actions()} />);
-    expect(text(page.querySelector(".group-count"))).toBe("1 team member");
+    expect(text(page.querySelector(".group-count"))).toBe("1 member");
+  });
+
+  it("groups distinct roles into separate bands (Leads first) with independent folding, tier dots, and backup badges", () => {
+    const team = [
+      member("d1", { role: "designer", tier: null }),
+      member("w-light", { role: "worker", tier: "light" }),
+      member("w-crit-bk", { role: "worker", tier: "critical", backupOf: "w-crit" }),
+      member("w-crit", { role: "worker", tier: "critical" }),
+      member("lead1", { role: "lead", tier: null }),
+      member("r1", { role: "reviewer", tier: "complex" }),
+    ];
+    const page = drawn(<BoardPage bridge={bridge} board={board([chief(), ...team])} actions={actions()} />);
+    expect(texts(page, ".group-name")).toEqual(["Leads", "Workers", "Reviewers", "Image designers"]);
+    // Workers ordered critical, then its backup paired right under it, then light.
+    expect(texts(page, "tbody[data-group='worker'] tr[data-member] .row-name")).toEqual(["@w-crit", "@w-crit-bk", "@w-light"]);
+    expect(text(page.querySelector("tr[data-member='w-crit-bk'] .team-kind"))).toBe("backup");
+    expect(page.querySelector("tr[data-member='lead1']")?.getAttribute("data-lead-index")).toBe("0");
+    // Folding only the Workers band keeps Leads/Reviewers/Image designers open.
+    localStorage.setItem("cf4.layout.board.groups.p", JSON.stringify(["worker"]));
+    const foldedPage = drawn(<BoardPage bridge={bridge} board={board([chief(), ...team])} actions={actions()} />);
+    expect(foldedPage.querySelector("tbody[data-group='worker'] .fold-group")?.getAttribute("aria-expanded")).toBe("false");
+    expect(foldedPage.querySelectorAll("tbody[data-group='worker'] tr[data-member]")).toHaveLength(0);
+    expect(foldedPage.querySelectorAll("tbody[data-group='reviewer'] tr[data-member]")).toHaveLength(1);
+    expect(foldedPage.querySelector("tbody[data-group='reviewer'] .fold-group")?.getAttribute("aria-expanded")).toBe("true");
   });
 
   it("puts a task nobody holds on the Chief's row, and each worker's tasks in its own row's columns", () => {

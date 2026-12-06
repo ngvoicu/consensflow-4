@@ -105,6 +105,13 @@ export function App({
   >(null);
   const [menu, setMenu] = useState<{ slug: string; x: number; y: number } | null>(null);
   const [said, setSaid] = useState<string | null>(null);
+  useEffect(() => {
+    if (said === null) {
+      return;
+    }
+    const timer = window.setTimeout(() => setSaid(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [said]);
   const [closing, setClosing] = useState(false);
   const [folds, setFolds] = useState<Folds>(keptFolds);
   const [focusedColumn, setFocusedColumn] = useState<WorkspaceColumn | null>("board");
@@ -742,9 +749,12 @@ export function App({
           <TaskDrawer key={task.id} bridge={link} board={board} task={task} onShowTerminal={showTerminal} onClose={() => setOpenTask(null)} onChanged={refresh} />
         ) : null}
         {said ? (
-          <p className="status" role="status" aria-live="polite">
-            {said}
-          </p>
+          <div className="status" role="status" aria-live="polite">
+            <span className="status-text">{said}</span>
+            <button type="button" className="status-dismiss" aria-label="Dismiss status message" onClick={() => setSaid(null)}>
+              ×
+            </button>
+          </div>
         ) : null}
       </main>
 

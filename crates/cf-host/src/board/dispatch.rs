@@ -323,7 +323,10 @@ impl BoardRuntime {
                     );
                     let is_team_mutation = matches!(
                         other,
-                        BoardCall::MemberAdd { .. } | BoardCall::MemberRemove { .. } | BoardCall::MemberTier { .. }
+                        BoardCall::MemberAdd { .. }
+                            | BoardCall::MemberRemove { .. }
+                            | BoardCall::MemberTier { .. }
+                            | BoardCall::MemberBackup { .. }
                     );
                     let added_coord = match &other {
                         BoardCall::MemberAdd { name, role, .. } if role.coordinates() => Some(name.clone()),
@@ -377,7 +380,7 @@ impl BoardRuntime {
             }
         }
         if let Some(proj) = team_mutated {
-            self.notify_coordinator_brief_changes(&proj);
+            self.schedule_team_notice(proj.id);
         }
         if task_given_step {
             self.board.step("a task given, not yet answered");
@@ -445,6 +448,7 @@ impl BoardRuntime {
                 let shown = self.project_shown(project, caller);
                 board.project_remove(caller, project)?;
                 self.set_paused(project.id, false);
+                self.clear_team_notice(project.id);
                 // Clean up only the host's per-project launch directory — never `project.dir`.
                 let project_launches = self.cfg.launches_root.join(&project.slug);
                 if project_launches.exists() {
@@ -491,6 +495,7 @@ impl BoardRuntime {
                 if before != Some((member.harness.clone(), self.runs_on(&member))) {
                     board.ledger().switch_clear(member.id)?;
                     warn_err("clear_cooldown_change", board.clear_cooldown(member.id));
+                    self.schedule_team_notice(project.id);
                 }
                 self.change_when_at_rest(&member);
                 Ok(BoardReply::MemberChanged { member: self.member_view(&member, true)? })
@@ -836,7 +841,19 @@ impl BoardRuntime {
                 self.wake.notify_one();
                 Ok(BoardReply::MemberHands { member: self.member_view(&member, true)? })
             }
-            BoardCall::Show => Ok(BoardReply::Board { board: self.view(project, caller)? }),
+            BoardCall::Show => {
+                let board_view = self.view(project, caller)?;
+                if let Caller::Member(member) = caller {
+                    if member.role.coordinates() {
+                        let roster_rev = self.roster_revision(project.id);
+                        let key = self.key_of_caller(member);
+                        if let Some(live) = self.slots().get_mut(&key).and_then(|s| s.live.as_mut()) {
+                            live.roster_revision = roster_rev;
+                        }
+                    }
+                }
+                Ok(BoardReply::Board { board: board_view })
+            }
             // The session it names was heard above, with the call.
             BoardCall::Started => Ok(BoardReply::Heard),
             BoardCall::Say { to, body, task_id } => {
@@ -1034,6 +1051,7 @@ impl BoardRuntime {
                     (Caller::Member(member), Some(key)) => {
                         let role = self.role_in(member, Some(key));
                         let held = self.roles_held(member.project_id);
+                        let inbox_roster_rev = self.roster_revision(member.project_id);
                         self.slots()
                             .get_mut(&key)
                             .and_then(|slot| {
@@ -1050,6 +1068,7 @@ impl BoardRuntime {
                                     live.briefed = true;
                                     let brief = text::role_brief(&member.name, role, member.own_hands, &held);
                                     live.brief_revision = fnv1a_64(brief.as_bytes());
+                                    live.roster_revision = inbox_roster_rev;
                                     brief
                                 })
                             })
@@ -1137,6 +1156,10 @@ impl BoardRuntime {
                     Ok(BoardReply::RoleBrief { brief, revision })
                 }
                 Caller::Person => Err(refused("role brief is for a team member")),
+            },
+            BoardCall::TeamNotify => match caller {
+                Caller::Person => Ok(BoardReply::TeamNotified { notified: self.flush_team_notice(project) }),
+                Caller::Member(_) => Err(refused("only the person can flush team change notices")),
             },
         }
     }

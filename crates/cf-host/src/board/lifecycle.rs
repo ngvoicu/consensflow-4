@@ -831,6 +831,7 @@ impl BoardRuntime {
         };
         let brief = text::role_brief(&member.name, role_in, member.own_hands, &held);
         let brief_revision = fnv1a_64(brief.as_bytes());
+        let roster_revision = self.roster_revision(project.id);
         // As the harness itself will resolve it: a folder trusted for the launch is named so.
         let cwd = cf_base::paths::canonical(&place).unwrap_or_else(|_| place.clone());
         // The conversation it comes back to: its own for a member that outlives its tasks (the
@@ -1029,6 +1030,7 @@ impl BoardRuntime {
                 error_seq: 0,
                 briefed: spec.briefed,
                 brief_revision,
+                roster_revision,
                 has_read: false,
                 had_person_input: false,
                 started_on: (member.harness.clone(), runs),

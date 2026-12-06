@@ -6,7 +6,7 @@ pub mod osc7501;
 
 pub use board::{
     BoardCall, BoardReply, BoardView, CheckView, HarnessReadiness, HistoryItemKind, HistoryItemMeta, HistoryItemView,
-    MemberRole, MemberView, MessageKind, MessageView, ProjectView, RouteView, TaskState, TaskView, TerminalView, Tier,
+    MemberRole, MemberView, MessageKind, MessageView, ProjectView, RouteView, SlotWait, TaskState, TaskView, TerminalView, Tier,
     Withheld,
 };
 pub use host::{

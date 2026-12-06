@@ -146,6 +146,8 @@ struct LivePane {
     briefed: bool,
     /// FNV-1a revision of the last role brief delivered or synced for this pane (`A2-03`).
     brief_revision: u64,
+    /// FNV-1a revision of the active project team roster last delivered or synced for this pane.
+    roster_revision: u64,
     /// Whether the agent has read its inbox in this pane. With its first read it is told
     /// the task its member holds, as it stands; and a pane that ends with nothing read did not
     /// do what it was started for.
@@ -202,6 +204,16 @@ struct LivePane {
     /// permission prompt on this terminal (`TEAM-35`).
     told_trust: bool,
 }
+
+/// Quiet window after the last team mutation before automatically flushing one coalesced
+/// team-change notice to running coordinators (Chief + active leads). Project settings also
+/// flushes immediately on Close via `BoardCall::TeamNotify`.
+pub(super) const TEAM_CHANGE_DEBOUNCE_MS: u64 = 20_000;
+
+const TEAM_CHANGED_ROLES_NOTE: &str =
+    "The team changed on this board: run cf4 role (or role_read) and cf4 board to see the updated roles and slots.";
+const TEAM_CHANGED_ROSTER_NOTE: &str =
+    "The team changed on this board: run cf4 board to see the updated team roster.";
 
 /// Single brief retry window when a harness flushes its transcript record slightly after
 /// reporting OSC 7501 turn-end (`ARCH-14`), replacing the old 15×100ms polling loop.
@@ -488,6 +500,9 @@ pub struct BoardRuntime {
     rt: tokio::runtime::Handle,
     /// Each harness's model lists, as read when asked.
     models: crate::models::ModelReads,
+    /// Per-project deadline (`now_ms`) to flush a single coalesced team-change notice to running
+    /// coordinators (Chief and leads) after a quiet window following edits.
+    pending_team_notice: Mutex<HashMap<i64, u64>>,
 }
 
 /// A member's model as its launch passes it, its effort, and the model as its harness's list
@@ -606,6 +621,7 @@ impl BoardRuntime {
             turn_contended: std::sync::atomic::AtomicBool::new(false),
             began: Instant::now(),
             models: crate::models::ModelReads::new(),
+            pending_team_notice: Mutex::new(HashMap::new()),
             closing: std::sync::atomic::AtomicBool::new(false),
             changed,
             changes: std::sync::atomic::AtomicU64::new(0),
@@ -1026,17 +1042,89 @@ impl BoardRuntime {
         held
     }
 
-    /// After a team mutation (`MemberAdd`, `MemberRemove`, `MemberTier`, `MemberRole`), checks
-    /// every running coordinator's role-brief revision (`A2-03`). If a coordinator has already
-    /// read or begun a turn and its brief revision changed, sends one concise board notice so it
-    /// picks up the new team roster; if it has not yet started conversing, marks `briefed = false`
-    /// so its very first inbox read delivers the updated brief inline without burning a setup turn.
-    pub(super) fn notify_coordinator_brief_changes(&self, project: &Project) {
+    /// Deterministic FNV-1a fingerprint of a project's active team roster (names, roles, tiers,
+    /// backups, harnesses, and configured models/efforts), so coalesced notifications skip no-op
+    /// round-trips (e.g. hiring and immediately firing the same member before closing settings).
+    fn roster_revision_of(&self, members: &[Member]) -> u64 {
+        let mut buf = String::new();
+        for member in members {
+            let runs = self.runs_on(member);
+            let model = runs.model_name.as_deref().or(runs.model.as_deref()).unwrap_or("");
+            let effort = runs.effort.as_deref().unwrap_or("");
+            let tier = member.tier.map_or("", cf_proto::Tier::word);
+            let backup = member.backup_of.unwrap_or(0);
+            use std::fmt::Write as _;
+            let _ = writeln!(buf, "{}|{}|{}|{}|{}|{}|{}", member.name, member.role.word(), tier, backup, member.harness, model, effort);
+        }
+        fnv1a_64(buf.as_bytes())
+    }
+
+    pub(super) fn roster_revision(&self, project_id: i64) -> u64 {
+        let members = self.board.ledger().members(project_id).unwrap_or_default();
+        self.roster_revision_of(&members)
+    }
+
+    /// Schedules (or extends) a single debounced team-change notification for `project_id` so a
+    /// burst of edits notifies the Chief and running leads only once after the changes finish.
+    pub(super) fn schedule_team_notice(&self, project_id: i64) {
+        let due = self.now_ms().saturating_add(TEAM_CHANGE_DEBOUNCE_MS);
+        self.pending_team_notice
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(project_id, due);
+        self.wake.notify_one();
+    }
+
+    /// Drops any pending debounced team-change notification for `project_id` (e.g. project removed).
+    pub(super) fn clear_team_notice(&self, project_id: i64) {
+        self.pending_team_notice
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&project_id);
+    }
+
+    /// Earliest pending debounced team-change notification timestamp across all projects.
+    pub(super) fn earliest_team_notice_ms(&self) -> Option<u64> {
+        self.pending_team_notice
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .copied()
+            .min()
+    }
+
+    /// Flushes every project whose debounced team-change quiet window has elapsed.
+    pub(super) fn flush_due_team_notices(&self) {
+        self.flush_due_team_notices_at(self.now_ms());
+    }
+
+    pub(super) fn flush_due_team_notices_at(&self, now: u64) {
+        let due: Vec<i64> = {
+            let pending = self.pending_team_notice.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.iter().filter_map(|(&pid, &at)| (at <= now).then_some(pid)).collect()
+        };
+        for project_id in due {
+            if let Ok(Some(project)) = self.board.ledger().project(project_id) {
+                self.flush_team_notice(&project);
+            } else {
+                self.clear_team_notice(project_id);
+            }
+        }
+    }
+
+    /// Notifies every running, unstopped coordinator (the Chief and every active lead) at most
+    /// once for all team changes since its last synced brief/roster revision. Coordinators that
+    /// have not read or begun conversing yet simply have `briefed` cleared so their first inbox
+    /// read picks up the updated brief inline without an extra turn. Unread team-change notes are
+    /// deduplicated so a coordinator never accumulates stacked reminders.
+    pub(super) fn flush_team_notice(&self, project: &Project) -> Vec<String> {
+        self.clear_team_notice(project.id);
         let Ok(members) = self.board.ledger().members(project.id) else {
-            return;
+            return Vec::new();
         };
         let held = self.roles_held(project.id);
-        let mut to_notify = Vec::new();
+        let roster_rev = self.roster_revision_of(&members);
+        let mut to_notify: Vec<(i64, String, bool)> = Vec::new();
         {
             let mut slots = self.slots();
             for coord in members.iter().filter(|m| m.role.coordinates() && !m.stopped) {
@@ -1044,36 +1132,61 @@ impl BoardRuntime {
                     continue;
                 };
                 let brief = text::role_brief(&coord.name, coord.role, coord.own_hands, &held);
-                let rev = fnv1a_64(brief.as_bytes());
-                if live.brief_revision == rev {
+                let brief_rev = fnv1a_64(brief.as_bytes());
+                let brief_changed = live.brief_revision != brief_rev;
+                let roster_changed = live.roster_revision != roster_rev;
+                if !brief_changed && !roster_changed {
                     continue;
                 }
-                live.brief_revision = rev;
+                live.brief_revision = brief_rev;
+                live.roster_revision = roster_rev;
                 if live.has_read || live.had_person_input {
-                    to_notify.push(coord.id);
+                    to_notify.push((coord.id, coord.name.clone(), brief_changed));
                 } else {
                     live.briefed = false;
                 }
             }
         }
         if to_notify.is_empty() {
-            return;
+            return Vec::new();
         }
         let now = SystemClock.now_ms();
-        for coord_id in to_notify {
+        let mut notified = Vec::new();
+        for (coord_id, coord_name, brief_changed) in to_notify {
+            let body = if brief_changed { TEAM_CHANGED_ROLES_NOTE } else { TEAM_CHANGED_ROSTER_NOTE };
+            // Deduplicate against any unread team-change note already waiting in this coordinator's inbox.
+            let already_waiting = self
+                .board
+                .ledger()
+                .unread_for_member(coord_id)
+                .unwrap_or_default()
+                .iter()
+                .any(|m| {
+                    m.from == Party::Board
+                        && m.kind == cf_proto::MessageKind::Note
+                        && (m.body == body || m.body == TEAM_CHANGED_ROLES_NOTE)
+                });
+            if already_waiting {
+                continue;
+            }
             let note = cf_ledger::NewMessage {
                 project_id: project.id,
                 to: Party::Member(coord_id),
                 from: Party::Board,
                 task_id: None,
                 kind: cf_proto::MessageKind::Note,
-                body: "The team changed on this board: run cf4 role (or role_read) and cf4 board to see the updated roles and slots.",
+                body,
                 reply_to: None,
             };
-            warn_err("coordinator_brief_notice", self.board.ledger().message_add(&note, now));
+            if self.board.ledger().message_add(&note, now).is_ok() {
+                notified.push(coord_name);
+            }
         }
-        self.wake.notify_one();
-        self.touched(project);
+        if !notified.is_empty() {
+            self.wake.notify_one();
+            self.touched(project);
+        }
+        notified
     }
 
     /// The role a terminal of `member`'s works in: a task's terminal uses the role the task was

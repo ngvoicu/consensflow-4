@@ -514,6 +514,24 @@ pub struct TaskView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub continue_from: Option<String>,
+    /// Why a `Lined` task has not started yet (busy holder, stopped holder, or empty slot), so
+    /// standalone `task_show` / `task_new` match `board_show` accurately without the full team list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub slot_wait: Option<SlotWait>,
+}
+
+/// Why a `Lined` task waiting on a role/tier slot (or assigned member) has not started yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "reason", rename_all = "camelCase")]
+#[ts(export)]
+pub enum SlotWait {
+    /// No active primary team member holds the slot.
+    Empty,
+    /// The slot's member is stopped/paused by the person.
+    Stopped { member: String },
+    /// The slot's member is actively busy holding one or more in-hand tasks.
+    Busy { member: String, holding: Vec<String> },
 }
 
 /// The role and tier a task was given by.
@@ -864,6 +882,10 @@ pub enum BoardCall {
     },
     /// Asks the host for the calling member's live role brief and its content revision (`ARCH-15`/`ARCH-16`/`ARCH-18`).
     RoleBrief,
+    /// Flushes any coalesced team-change notice for this project to running coordinators
+    /// (the Chief and active leads) once after a batch of edits (e.g. closing Project settings).
+    /// The person's alone.
+    TeamNotify,
 }
 
 fn default_one_page() -> u32 {
@@ -1042,6 +1064,10 @@ pub enum BoardReply {
         brief: String,
         #[ts(type = "number")]
         revision: u64,
+    },
+    /// Coordinators notified once for a completed batch of team changes.
+    TeamNotified {
+        notified: Vec<String>,
     },
 }
 

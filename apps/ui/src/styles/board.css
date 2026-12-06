@@ -79,14 +79,34 @@
   white-space: nowrap;
 }
 .kanban .kanban-staff { width: 216px; }
-/* A group of members: a band across the board, its name and how many, a button that folds it;
-   folded, what of it needs the person beside it, each in its state's colour. */
+/* A role's group: a tinted band across the board with its role accent, name, count, and fold
+   button; folded, what of it needs the person beside it, each in its state's colour (CF3 style). */
+.kanban tbody.role-group { --group-accent: var(--violet); }
+.kanban tbody.role-group[data-group="lead"] { --group-accent: #34d399; }
+.kanban tbody.role-group[data-group="worker"] { --group-accent: #a78bfa; }
+.kanban tbody.role-group[data-group="frontend"] { --group-accent: #f472b6; }
+.kanban tbody.role-group[data-group="architect"] { --group-accent: #38bdf8; }
+.kanban tbody.role-group[data-group="researcher"] { --group-accent: #2dd4bf; }
+.kanban tbody.role-group[data-group="advisor"] { --group-accent: #c084fc; }
+.kanban tbody.role-group[data-group="reviewer"] { --group-accent: #fbbf24; }
+.kanban tbody.role-group[data-group="tester"] { --group-accent: #4ade80; }
+.kanban tbody.role-group[data-group="integrator"] { --group-accent: #818cf8; }
+.kanban tbody.role-group[data-group="designer"] { --group-accent: #fb923c; }
 .kanban tr.group-head > th {
   padding: 0;
   border-top: 1px solid var(--line-soft);
   border-bottom: 1px solid var(--line-soft);
-  background: linear-gradient(90deg, rgba(124, 58, 237, .1), transparent 55%), var(--deep);
+  border-left: 3px solid var(--group-accent);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--group-accent) 14%, transparent), transparent 55%), var(--deep);
   text-align: left;
+}
+.kanban tbody.role-group + tbody.role-group tr.group-head > th { border-top: 0; }
+.group-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--group-accent);
+  flex: none;
 }
 .group-line {
   position: sticky;
@@ -111,10 +131,10 @@
   color: var(--text);
   cursor: pointer;
 }
-.fold-group:hover { background: rgba(167, 139, 250, .08); }
+.fold-group:hover { background: color-mix(in srgb, var(--group-accent) 12%, transparent); }
 .fold-group .icon { width: 14px; height: 14px; color: var(--muted); transition: transform .15s; }
-.fold-group[aria-expanded="true"] .icon { transform: rotate(90deg); color: var(--violet); }
-.group-name { font: 700 11px/1 var(--mono); letter-spacing: .16em; text-transform: uppercase; }
+.fold-group[aria-expanded="true"] .icon { transform: rotate(90deg); color: var(--group-accent); }
+.group-name { font: 700 11px/1 var(--mono); letter-spacing: .16em; text-transform: uppercase; color: var(--text); }
 .group-count { font: 11px/1 var(--mono); color: var(--muted); }
 .group-marks { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .group-mark {
@@ -152,10 +172,41 @@
 /* A worker is named as it is, in lower case; the Chief is a label, and stays capitals. */
 .row-name { min-width: 0; font: 600 12px/1.35 var(--mono); letter-spacing: 0; overflow-wrap: anywhere; }
 tr[data-role="chief"] .row-name { font: 700 11px/1.35 var(--mono); letter-spacing: .16em; text-transform: uppercase; }
+tr[data-role="lead"] .row-name { font: 700 11px/1.35 var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--lead-seat, #34d399); }
+tr[data-role="lead"][data-lead-index="0"] { --lead-seat: #34d399; }
+tr[data-role="lead"][data-lead-index="1"] { --lead-seat: #38bdf8; }
+tr[data-role="lead"][data-lead-index="2"] { --lead-seat: #fbbf24; }
+tr[data-role="lead"] > th.row-head { border-left: 3px solid var(--lead-seat, #34d399); }
+tr[data-backup="true"] > th.row-head { padding-left: 16px; border-left: 3px solid var(--line); }
+.team-kind {
+  flex: none;
+  padding: 2px 6px 1px;
+  border: 1px solid rgba(167, 139, 250, .45);
+  border-radius: 999px;
+  font: 600 9px/1.2 var(--mono);
+  letter-spacing: .14em;
+  text-transform: uppercase;
+  color: var(--violet);
+}
 tr.chief-lane > th, tr.chief-lane > td { background: linear-gradient(90deg, rgba(124, 58, 237, .07), transparent 45%); }
-/* Under the name: the role first, then the harness and what it runs on. */
+/* Under the name: the tier with a mark of its weight (CF3 style), the role, then harness & model. */
 .row-meta { display: block; margin-top: 5px; font: 11px/1.45 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
 .row-meta .meta-role { color: var(--text); font-weight: 600; }
+.row-meta .meta-tier { color: var(--text); font-weight: 600; white-space: nowrap; }
+.row-meta .meta-tier::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 5px;
+  border-radius: 50%;
+  vertical-align: 1px;
+  background: var(--tier, var(--slate));
+}
+.row-meta .meta-tier[data-tier="critical"] { --tier: var(--danger); }
+.row-meta .meta-tier[data-tier="complex"] { --tier: var(--amber); }
+.row-meta .meta-tier[data-tier="standard"] { --tier: var(--accent); }
+.row-meta .meta-tier[data-tier="light"] { --tier: var(--sky); }
 /* A member changed while its terminal runs: what that terminal runs, over what it reports. */
 .row-runs { display: block; margin-top: 4px; font: 11px/1.45 var(--mono); color: var(--sky); overflow-wrap: anywhere; }
 .row-status { display: block; margin-top: 6px; font: 600 11px var(--mono); color: var(--muted); overflow-wrap: anywhere; }
