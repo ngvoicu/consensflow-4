@@ -80,8 +80,6 @@ export interface MemberDraft {
   /** For a member that takes tasks: its role, and its tier, which the person chooses. */
   role: TakingRole;
   tier: Tier | "";
-  /** Where it holds more than one role at its tier (the suggested team's): each, its role first. */
-  roles?: TakingRole[] | undefined;
 }
 
 export function draftOf(member: MemberView): MemberDraft {
@@ -112,30 +110,24 @@ export function specOf(draft: MemberDraft, kind: "chief" | "lead" | "taking"): M
     args: draft.args,
     ownHands: !takesTasks(role) && draft.ownHands,
     tier: kind === "taking" && !designer && draft.tier !== "" ? draft.tier : null,
-    roles: kind === "taking" && draft.roles && draft.roles.length > 1 && draft.roles[0] === draft.role ? draft.roles : [],
     backupOf: null,
   };
 }
 
-/** Every role a member holds, its first its role; a backup holds none of its own. */
-export function rolesOf(member: Pick<MemberView, "role" | "roles" | "backupOf">): MemberRole[] {
-  if (member.backupOf !== null) {
-    return [];
-  }
-  return member.roles.length > 0 ? member.roles : [member.role];
+/** The role a member holds as a slot; a backup holds none of its own. */
+export function rolesOf(member: Pick<MemberView, "role" | "backupOf">): MemberRole[] {
+  return member.backupOf !== null ? [] : [member.role];
 }
 
 /** How a new member of a role is named first: its letters, and the next free number. */
 export const NAME_PREFIX: Record<TakingRole, string> = { worker: "w", frontend: "fe", architect: "ar", researcher: "rs", advisor: "ad", reviewer: "r", tester: "t", integrator: "i", designer: "d" };
 
 /**
- * "standard reviewer": a member's role, with its tier when it takes tasks; "standard worker
- * and tester" where it holds more; "backup of w1 (standard worker)" for a backup.
+ * "standard reviewer": a member's role, with its tier when it takes tasks;
+ * "backup of w1 (standard worker)" for a backup.
  */
-export function roleWords(member: { role: MemberRole; tier: Tier | null; roles?: MemberRole[]; backupOf?: string | null }): string {
-  const roles = member.roles && member.roles.length > 1 ? member.roles : [member.role];
-  const names = roles.map(roleName);
-  const said = names.length < 2 ? (names[0] ?? "") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+export function roleWords(member: { role: MemberRole; tier: Tier | null; backupOf?: string | null }): string {
+  const said = roleName(member.role);
   const words = member.tier ? `${member.tier} ${said}` : said;
   return member.backupOf ? `backup of ${member.backupOf} (${words})` : words;
 }

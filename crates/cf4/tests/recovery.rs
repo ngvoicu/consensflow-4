@@ -2087,11 +2087,11 @@ fn a_project_with_leads_and_no_chief_comes_back_whole_after_a_host_that_was_kill
     assert_eq!(scene.cf4(&["messages"]).matches("result from lead1 · T-1").count(), 1);
 }
 
-/// A host killed while a worker holds two tasks, each in the middle of a turn in its own
-/// terminal: started again and resumed, it brings each terminal back on that task's own
-/// conversation, and each is finished and accepted.
+/// A host killed while two worker slots each hold a task in the middle of a turn (and a third task
+/// waits in line behind the first): started again and resumed, it brings each active terminal back
+/// on that task's own conversation, and accepting the first dispatches the lined task.
 #[test]
-fn a_host_killed_while_a_worker_holds_two_tasks_brings_each_back_on_its_own_conversation() {
+fn a_host_killed_while_workers_hold_tasks_brings_each_back_on_its_own_conversation_and_dispatches_lined() {
     let mut scene = Scene::apart();
     // A terminal's first turn reads its task and works on; one started again finishes it.
     let then = format!(
@@ -2100,27 +2100,35 @@ fn a_host_killed_while_a_worker_holds_two_tasks_brings_each_back_on_its_own_conv
         out = scene.out.display()
     );
     let steps = steps_of_each_task(&scene, &then);
-    scene.member_tiered("w1", "worker", "standard", &steps.iter().map(String::as_str).collect::<Vec<_>>());
+    let step_refs: Vec<&str> = steps.iter().map(String::as_str).collect();
+    scene.member_tiered("w1", "worker", "standard", &step_refs);
+    scene.member_tiered("w2", "worker", "light", &step_refs);
     scene.cf4(&["task", "new", "A", "--brief", "Do A.", "--tier", "standard"]);
-    scene.cf4(&["task", "new", "B", "--brief", "Do B.", "--to", "w1"]);
-    wait(20, "both terminals to read their tasks", || {
+    scene.cf4(&["task", "new", "B", "--brief", "Do B.", "--tier", "light"]);
+    scene.cf4(&["task", "new", "C", "--brief", "Do C.", "--to", "w1"]);
+    assert_eq!(scene.task_state("T-3"), Some(TaskState::Lined));
+    wait(20, "both active terminals to read their tasks", || {
         scene.out.join("went-1").exists() && scene.out.join("went-2").exists()
     });
     scene.wait_task("T-1", TaskState::Working);
     scene.wait_task("T-2", TaskState::Working);
     let store = store_of(&scene);
-    let w1 = store.member_by_name(store.projects().unwrap()[0].id, "w1").unwrap().unwrap();
+    let proj_id = store.projects().unwrap()[0].id;
+    let w1 = store.member_by_name(proj_id, "w1").unwrap().unwrap();
+    let w2 = store.member_by_name(proj_id, "w2").unwrap().unwrap();
     wait(20, "each task's conversation to be written down", || {
-        [1, 2].iter().all(|task| store.conversation_of(w1.id, Some(*task)).unwrap().is_some())
+        store.conversation_of(w1.id, Some(1)).unwrap().is_some()
+            && store.conversation_of(w2.id, Some(2)).unwrap().is_some()
     });
     drop(store);
 
     scene.kill_host();
     scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
     let resumed = scene.cf4(&["project", "resume"]);
-    assert!(resumed.contains("Started: w1"), "{resumed}");
+    assert!(resumed.contains("w1") && resumed.contains("w2"), "{resumed}");
     scene.wait_task("T-1", TaskState::Done);
     scene.wait_task("T-2", TaskState::Done);
+    assert_eq!(scene.task_state("T-3"), Some(TaskState::Lined));
     // Each terminal took its own task's conversation up, by its name, and was told its own
     // task as it stands.
     let conversations = conversations_of_each_task(&scene);
@@ -2132,12 +2140,12 @@ fn a_host_killed_while_a_worker_holds_two_tasks_brings_each_back_on_its_own_conv
         let other = if task == "1" { "T-2" } else { "T-1" };
         assert!(again.contains(&format!("You hold T-{task}")) && !again.contains(other), "T-{task}: {again}");
     }
-    let started = std::fs::read_to_string(scene.root.join("w1.steps.conversations")).unwrap();
-    assert_eq!(started.lines().filter(|line| line.starts_with("taken up ")).count(), 2, "{started}");
     scene.accept("T-1");
-    assert_eq!(scene.task_state("T-2"), Some(TaskState::Done));
     scene.accept("T-2");
-    assert!(member_shown(&scene, "w1").terminals.is_empty());
+    // Accepting T-1 auto-dispatched T-3 to w1!
+    wait(20, "T-3 to start after T-1 accepted", || scene.out.join("went-3").exists());
+    assert_eq!(scene.task_state("T-3"), Some(TaskState::Working));
+    assert!(member_shown(&scene, "w2").terminals.is_empty());
 }
 
 /// A lead's own hands is the project's, kept across a host that was killed.

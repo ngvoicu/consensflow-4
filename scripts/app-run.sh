@@ -33,7 +33,7 @@
 #                   accepted apart
 #   BROWSER=1       with SCENARIO=tasks: the first task also reads a word from a page this run
 #                   serves, with the browser tool of the person's own Playwright plugin
-#   SCENARIO=slots  the team's slots instead (scripts/app-run-slots.sh): Suggest a team in the
+#   SCENARIO=slots  the team's slots instead (scripts/app-run-slots.sh): hire/fire/backup/edit-tier in the
 #                   New project form, checked against cf4 team suggested and on the board; in
 #                   Project settings a second role from the grid, a held slot refused, a backup
 #                   added, changed and removed, a role removed and a member edited. No task is
@@ -438,10 +438,18 @@ fi
 # 1. The team, from the New project form.
 window_up
 door "window.__t.btn('New project'); return 1" > /dev/null || fail "no New project"
-door "const t = window.__t; t.set('input[name=directory]', $(printf '%s' "$PROJECT" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')); t.check('input[aria-label=\"This project has a Chief\"]', false); t.btn('Add a lead', 'dialog'); t.btn('Add a worker', 'dialog'); return 1" > /dev/null \
+role_slot_words() {
+  case "$1" in
+    frontend) echo "standard frontend designer" ;;
+    designer) echo "image designer" ;;
+    *) echo "standard $1" ;;
+  esac
+}
+OWN_SLOT=$(role_slot_words "$ROLE")
+door "const t = window.__t; t.set('input[name=directory]', $(printf '%s' "$PROJECT" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')); t.btn('Fire Chief', 'dialog'); t.btn('Hire Lead', 'dialog'); document.querySelector('dialog button[aria-label=\"Hire $OWN_SLOT\"]').click(); return 1" > /dev/null \
   || fail "the form could not be filled"
 sleep 0.5
-door "const t = window.__t; t.set('select[aria-label=\"Harness for lead 1\"]', '$HARNESS'); t.set('select[aria-label=\"Role of worker 1\"]', '$ROLE'); t.set('select[aria-label=\"Tier of worker 1\"]', 'standard'); t.set('select[aria-label=\"Harness for worker 1\"]', '$HARNESS'); return 1" > /dev/null \
+door "const t = window.__t; t.set('select[aria-label=\"Harness for lead 1\"]', '$HARNESS'); t.set('select[aria-label=\"Harness for worker 1\"]', '$HARNESS'); return 1" > /dev/null \
   || fail "the harnesses could not be chosen"
 # Each member's model, from the list the harness gave the form as it opened: no arguments.
 n=0
@@ -457,7 +465,7 @@ PICKED=$(door "const t = window.__t; const listed = [...document.querySelector('
 log "picked from $HARNESS's list: $PICKED"
 if [ "${SCENARIO:-}" = slots ]; then
   . "$ROOT/scripts/app-run-slots.sh"
-  slots_suggested_in_the_form
+  slots_checked_in_the_form
 fi
 door "window.__t.btn('Start project', 'dialog'); return 1" > /dev/null || fail "Start project was not pressed"
 wait_for 60 "lead1 to start with the project" "M('lead1') and M('lead1')['running'] and not any(m['role']=='chief' for m in b['members'])"

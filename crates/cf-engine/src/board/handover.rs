@@ -31,6 +31,7 @@ impl Board {
                     began_at_ms,
                     ended_at_ms: now,
                     cut: switching.cut,
+                    task_id: None,
                 },
             )?;
             let to = switching.to;
@@ -277,7 +278,10 @@ impl Board {
         else {
             return Ok(None);
         };
-        Ok(self.ledger.backup_of(member.id)?.filter(|backup| !backup.stopped))
+        Ok(self
+            .ledger
+            .backup_of(member.id)?
+            .filter(|backup| !backup.stopped && self.ledger.open_task_of(backup.id).ok().flatten().is_none()))
     }
 
     /// Durable notice when failover to a backup was held because the previous terminal's process
@@ -358,6 +362,9 @@ impl Board {
             let Some(backup) = self.ledger.backup_of(member.id)?.filter(|backup| !backup.stopped) else {
                 return Ok(None);
             };
+            if self.ledger.open_task_of(backup.id)?.is_some() {
+                return Ok(None);
+            }
             let now = self.now();
             // Nothing of it is the member's any more: what it had not read, and its conversation.
             let unread: Vec<Message> = self
@@ -384,7 +391,7 @@ impl Board {
                 })
                 .collect();
             self.ledger.mark_read(&unread.iter().map(|message| message.id).collect::<Vec<_>>(), now)?;
-            self.ledger.conversation_forget(member.id, Some(task.id))?;
+            self.ledger.conversation_archive_one(member.id, task.id, now, true)?;
             self.ledger.task_set_assignee(task.id, Some(backup.id), now)?;
             self.new_round(task.id)?;
             self.ledger.task_set_state(task.id, TaskState::Queued, now)?;

@@ -1,31 +1,4 @@
-/* The terminals: a row of cards that scrolls sideways, a card at a time. */
-.stage {
-  display: flex;
-  gap: 8px;
-  padding: 8px;
-  min-height: 0;
-  min-width: 0;
-  overflow-x: scroll;
-  overflow-y: hidden;
-  scroll-snap-type: x proximity;
-  scroll-padding-inline: 8px;
-}
-.stage .terminal-card { scroll-snap-align: start; }
-/* While the person's swipe or a glide moves the row, the page's script snaps it, at the end. */
-.stage[data-moving="true"] { scroll-snap-type: none; }
-.stage::-webkit-scrollbar { height: 0; }
-/* Nothing already in the dock changes size or place when a terminal comes in. Beside the
-   board the Chief's card is the whole dock and each other card two-thirds of it; with the
-   board folded a lone Chief's card is the whole row, and three-quarters of it once another
-   card joins. */
-.stage > .terminal-card { flex: 0 0 max(min(100%, 320px), calc((100% - 8px) * 2 / 3)); }
-.stage > .terminal-card[data-role="chief"] { flex-basis: 100%; }
-.main[data-board="hidden"] .stage > .terminal-card { flex-basis: max(min(100%, 320px), calc((100% - 8px) / 4)); }
-.main[data-board="hidden"] .stage > .terminal-card[data-role="chief"] { flex-basis: max(min(100%, 320px), calc((100% - 8px) * 3 / 4)); }
-.main[data-board="hidden"] .stage > .terminal-card[data-role="chief"]:only-child { flex-basis: 100%; }
-.stage-empty { color: var(--muted); margin: 40px auto; text-align: center; }
-/* With no card, the dock's one line is centred across it, not in a column. */
-.stage:has(> .stage-empty) { display: block; }
+/* Terminal cards inside Leads, Chief, and Workers workspace columns. */
 .terminal-card {
   min-width: 0;
   min-height: 0;
@@ -40,14 +13,15 @@
   border-radius: 8px;
   overflow: hidden;
 }
+.terminal-card[data-role="chief"] { border-left: 3px solid var(--violet); }
+.terminal-card[data-lead-index="0"] { border-left: 3px solid #34d399; }
+.terminal-card[data-lead-index="1"] { border-left: 3px solid #38bdf8; }
+.terminal-card[data-lead-index="2"] { border-left: 3px solid #fbbf24; }
 /* The terminal typed into is lit. */
 .terminal-card[data-focused="true"] {
   border-color: rgba(167, 139, 250, .7);
   box-shadow: 0 0 0 1px rgba(139, 92, 246, .3), 0 0 26px -6px var(--glow);
 }
-/* A worker's terminal that takes the person's keys for now: edged in amber until it is read
-   only again. */
-.terminal-card[data-typing="open"] { border-color: rgba(252, 211, 77, .6); box-shadow: 0 0 0 1px rgba(252, 211, 77, .2); }
 .terminal-head {
   display: flex;
   flex-wrap: wrap;
@@ -69,8 +43,6 @@
 .terminal-card[data-role="chief"] .terminal-head { padding: 6px 10px; }
 .terminal-tools { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 3px 8px; margin-left: auto; }
 .terminal-tools > :is(.quiet-button, .danger-button) { padding: 2px 9px; font: 12px var(--ui); }
-/* The switch that lets a worker's terminal take the person's keys: lit while it does. */
-.terminal-tools > .typing-switch[aria-checked="true"] { background: var(--amber); border-color: var(--amber); color: var(--ink); font-weight: 650; }
 /* A Chief's or a lead's "do with your own hands": on, it does the work itself. */
 .terminal-tools > .hands-switch[aria-checked="true"] { background: var(--violet); border-color: var(--violet); color: var(--ink); font-weight: 650; }
 /* The same, asked for in a form, with what it means under it. */

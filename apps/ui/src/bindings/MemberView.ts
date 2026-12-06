@@ -14,11 +14,6 @@ ownHands: boolean,
  */
 tier: Tier | null, 
 /**
- * Every role it holds, its first `role`: a member that takes tasks holds each at its one
- * tier, a slot each (a role and tier holds one member). A backup holds none.
- */
-roles: Array<MemberRole>, 
-/**
  * A backup: the name of the member whose tasks it takes when they are moved to it.
  */
 backupOf: string | null, harness: string, model: string | null, 

@@ -268,7 +268,7 @@ impl BoardRuntime {
                     // One named in its record is copied once its name is read there.
                     if named_in_record.is_none() {
                         if let Ok(Some((harness, name))) = self.board.ledger().conversation_of(member_id, None) {
-                            self.copy_said_soon(vec![said::Conversation { member_id, harness, name }]);
+                            self.copy_said_soon(vec![said::Conversation { member_id, harness, name, task_id: None }]);
                         }
                     }
                 }
@@ -459,7 +459,12 @@ impl BoardRuntime {
                                     if let Ok(Some((harness, name))) =
                                         me.board.ledger().conversation_of(key.member, None)
                                     {
-                                        copy_now = Some(said::Conversation { member_id: key.member, harness, name });
+                                        copy_now = Some(said::Conversation {
+                                            member_id: key.member,
+                                            harness,
+                                            name,
+                                            task_id: None,
+                                        });
                                     }
                                 }
                                 if refused.is_none() {
@@ -581,7 +586,7 @@ impl BoardRuntime {
     /// turn's end.
     #[allow(clippy::too_many_arguments, reason = "turn-end refusal check parameters")]
     pub(super) fn turn_ended_as_known(
-        &self,
+        self: &Arc<Self>,
         key: PaneKey,
         pane_id: &str,
         refusal: Option<cf_harness::record::Refusal>,
@@ -846,7 +851,7 @@ impl BoardRuntime {
         this_turns.then_some(refusal)
     }
 
-    pub(super) fn pane_ended(&self, key: PaneKey, pane_id: &str) {
+    pub(super) fn pane_ended(self: &Arc<Self>, key: PaneKey, pane_id: &str) {
         let member_id = key.member;
         // Given up on: the board starts it no more.
         let gave_up: Option<String>;

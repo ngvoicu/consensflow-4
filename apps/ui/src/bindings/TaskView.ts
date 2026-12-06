@@ -36,4 +36,8 @@ parentFeatureId?: string,
 /**
  * Prerequisite tasks (`T-<n>`) that must finish before this task runs (`ARCH-21`).
  */
-needs?: Array<string>, };
+needs?: Array<string>, 
+/**
+ * Earlier task (`T-<n>`) whose archived worker conversation this task continues (`A2-04`).
+ */
+continueFrom?: string, };

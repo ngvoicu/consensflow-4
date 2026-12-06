@@ -98,31 +98,29 @@ const press = (page: HTMLElement, words: string) => {
   act(() => button.click());
 };
 
-describe("the New project form and a worker's tier", () => {
-  it("is not sent with the tier unchosen, and is sent with it once chosen", async () => {
+describe("the New project form and hiring from a slot", () => {
+  it("locks role and tier when hiring from an empty slot and submits them with the project", async () => {
     const page = document.createElement("div");
     document.body.append(page);
     root = createRoot(page);
     await act(async () => root?.render(<NewProjectDialog bridge={bridge} onStarted={() => undefined} onClose={() => undefined} />));
+    expect(page.querySelector("dialog.dialog-wide")).not.toBeNull();
     set(field(page, "directory"), "/work/p");
     set(field(page, "Harness for the Chief"), "pi");
-    press(page, "Add a worker");
+    const hireTester = page.querySelector<HTMLButtonElement>("button[aria-label='Hire complex tester']");
+    expect(hireTester).not.toBeNull();
+    act(() => hireTester!.click());
+    // Role and tier are locked by the clicked slot: no dropdowns, badge shown.
+    expect(page.querySelector("select[aria-label='Role of worker 1']")).toBeNull();
+    expect(page.querySelector("select[aria-label='Tier of worker 1']")).toBeNull();
+    expect(page.querySelector(".slot-open-row .slot-badge")?.textContent).toBe("Slot: complex tester");
     set(field(page, "Harness for worker 1"), "pi");
-    const tier = field(page, "Tier of worker 1") as HTMLSelectElement;
-    expect(tier.value).toBe("");
-    expect(tier.validity.valueMissing).toBe(true);
-    press(page, "Start project");
-    await act(async () => undefined);
-    expect(calls.filter((call) => call.call === "projectStart")).toEqual([]);
-
-    set(tier, "complex");
-    set(field(page, "Role of worker 1"), "tester");
     press(page, "Start project");
     await act(async () => undefined);
     const started = calls.find((call) => call.call === "projectStart");
     expect(started && started.call === "projectStart" ? started.members.map((one) => [one.name, one.role, one.tier]) : null).toEqual([
       ["chief", "chief", null],
-      ["w1", "tester", "complex"],
+      ["t1", "tester", "complex"],
     ]);
   });
 });
@@ -191,7 +189,7 @@ describe("the New project form and each harness's models", () => {
 });
 
 describe("Project settings and a member's model", () => {
-  const member = (over: Partial<MemberView>): MemberView => ({ name: "w1", role: "worker", harness: "pi", model: null, effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, roles: [], backupOf: null, terminals: [], tier: "standard", ...over });
+  const member = (over: Partial<MemberView>): MemberView => ({ name: "w1", role: "worker", harness: "pi", model: null, effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, backupOf: null, terminals: [], tier: "standard", ...over });
   const board = (members: MemberView[]): BoardView => ({ project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members, tasks: [], unreadForYou: 0, change: 0 });
 
   it("keeps a member on the harness's own model as it is, and sends it so", async () => {

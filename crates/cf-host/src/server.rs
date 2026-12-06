@@ -86,6 +86,17 @@ impl HostIdentity {
         let hostname = detect_hostname(env);
         let home_dir = env.user_home().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         let path_sep = if cfg!(windows) { "\\" } else { "/" }.to_owned();
+        #[allow(unused_mut)]
+        let mut capabilities = vec![
+            "range-negotiation".to_owned(),
+            "chunked-replay".to_owned(),
+            "control-priority".to_owned(),
+            "op-id".to_owned(),
+            "fs-browse".to_owned(),
+            "login-pane".to_owned(),
+        ];
+        #[cfg(feature = "cf3-migration")]
+        capabilities.push("cf3-import".to_owned());
         Self {
             host_id,
             boot_id,
@@ -94,14 +105,7 @@ impl HostIdentity {
             hostname,
             home_dir,
             path_sep,
-            capabilities: vec![
-                "range-negotiation".to_owned(),
-                "chunked-replay".to_owned(),
-                "control-priority".to_owned(),
-                "op-id".to_owned(),
-                "fs-browse".to_owned(),
-                "login-pane".to_owned(),
-            ],
+            capabilities,
             max_frame_bytes: MAX_FRAME_BYTES as u64,
         }
     }
@@ -426,6 +430,8 @@ pub(crate) fn persons_alone(req: &HostRequest) -> bool {
         | HostRequest::FsList { .. }
         | HostRequest::FsCheck { .. }
         | HostRequest::LoginPaneSpawn { .. }
+        | HostRequest::MigrationPreviewCf3 { .. }
+        | HostRequest::MigrationImportCf3 { .. }
         | HostRequest::Shutdown => true,
     }
 }
@@ -1148,6 +1154,178 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
                     },
                 }
             }
+            HostRequest::MigrationPreviewCf3 { db_path } => {
+                #[cfg(feature = "cf3-migration")]
+                {
+                    let env = Arc::clone(&host_env);
+                    let board_opt = board.clone();
+                    let tx_clone = ctrl_tx.clone();
+                    tokio::spawn(async move {
+                        let res = tokio::task::spawn_blocking(move || {
+                            let resolved = match resolve_cf3_db_path(&env, db_path.as_deref()) {
+                                Ok(p) => p,
+                                Err(msg) => {
+                                    return HostResponse::Error {
+                                        code: HostErrorCode::FsError.as_str().to_owned(),
+                                        message: msg,
+                                    };
+                                }
+                            };
+                            let existing_dirs =
+                                board_opt.as_ref().and_then(|b| b.existing_project_dirs().ok()).unwrap_or_default();
+                            match cf3_import::plan_import(&resolved, &existing_dirs) {
+                                Ok(plan) => HostResponse::MigrationPreviewCf3 {
+                                    db_path: plan.db_path.to_string_lossy().into_owned(),
+                                    projects: plan.projects.into_iter().map(|p| p.preview).collect(),
+                                },
+                                Err(e) => HostResponse::Error {
+                                    code: HostErrorCode::FsError.as_str().to_owned(),
+                                    message: e.to_string(),
+                                },
+                            }
+                        })
+                        .await
+                        .unwrap_or_else(|e| HostResponse::Error {
+                            code: HostErrorCode::BoardFailed.as_str().to_owned(),
+                            message: e.to_string(),
+                        });
+                        let _ = tx_clone.send(WireFrame::Response { id, res }).await;
+                    });
+                    continue;
+                }
+                #[cfg(not(feature = "cf3-migration"))]
+                {
+                    let _ = db_path;
+                    HostResponse::Error {
+                        code: HostErrorCode::NotAllowed.as_str().to_owned(),
+                        message: "CF3 migration is not enabled in this host build".to_owned(),
+                    }
+                }
+            }
+            HostRequest::MigrationImportCf3 { db_path, project_dirs } => {
+                #[cfg(feature = "cf3-migration")]
+                {
+                    let Some(board_rt) = board.clone() else {
+                        let res = HostResponse::Error {
+                            code: HostErrorCode::NoBoard.as_str().to_owned(),
+                            message: "this host runs no board".to_owned(),
+                        };
+                        if ctrl_tx.send(WireFrame::Response { id, res }).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    };
+                    let env = Arc::clone(&host_env);
+                    let tx_clone = ctrl_tx.clone();
+                    tokio::spawn(async move {
+                        let res = tokio::task::spawn_blocking(move || {
+                            let resolved = match resolve_cf3_db_path(&env, db_path.as_deref()) {
+                                Ok(p) => p,
+                                Err(msg) => {
+                                    return HostResponse::Error {
+                                        code: HostErrorCode::FsError.as_str().to_owned(),
+                                        message: msg,
+                                    };
+                                }
+                            };
+                            let existing_dirs = board_rt.existing_project_dirs().unwrap_or_default();
+                            let plan = match cf3_import::plan_import(&resolved, &existing_dirs) {
+                                Ok(plan) => plan,
+                                Err(e) => {
+                                    return HostResponse::Error {
+                                        code: HostErrorCode::FsError.as_str().to_owned(),
+                                        message: e.to_string(),
+                                    };
+                                }
+                            };
+                            let filter_keys: std::collections::HashSet<String> = project_dirs
+                                .iter()
+                                .map(|d| {
+                                    cf_base::paths::canonical(Path::new(d))
+                                        .unwrap_or_else(|_| PathBuf::from(d))
+                                        .to_string_lossy()
+                                        .into_owned()
+                                })
+                                .collect();
+                            let mut imported = Vec::new();
+                            let mut skipped = Vec::new();
+                            for planned in plan.projects {
+                                let preview = planned.preview;
+                                if !filter_keys.is_empty() {
+                                    let key = cf_base::paths::canonical(Path::new(&preview.dir))
+                                        .unwrap_or_else(|_| PathBuf::from(&preview.dir))
+                                        .to_string_lossy()
+                                        .into_owned();
+                                    if !filter_keys.contains(&key) && !filter_keys.contains(&preview.dir) {
+                                        continue;
+                                    }
+                                }
+                                if !preview.importable {
+                                    let reason = if preview.already_exists {
+                                        "already exists in CF4".to_owned()
+                                    } else if !preview.dir_exists {
+                                        "project folder does not exist on disk".to_owned()
+                                    } else {
+                                        preview
+                                            .warnings
+                                            .last()
+                                            .cloned()
+                                            .unwrap_or_else(|| "project is not importable".to_owned())
+                                    };
+                                    skipped.push(cf_proto::Cf3SkippedProject {
+                                        cf3_id: preview.cf3_id,
+                                        name: preview.name,
+                                        dir: preview.dir,
+                                        reason,
+                                    });
+                                    continue;
+                                }
+                                match board_rt.import_paused_project(
+                                    &preview.dir,
+                                    &preview.name,
+                                    preview.description.as_deref(),
+                                    &planned.specs,
+                                ) {
+                                    Ok((proj, members_imported)) => {
+                                        imported.push(cf_proto::Cf3ImportedProject {
+                                            cf3_id: preview.cf3_id,
+                                            slug: proj.slug,
+                                            name: proj.name,
+                                            dir: proj.dir,
+                                            members_imported,
+                                            warnings: preview.warnings,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        skipped.push(cf_proto::Cf3SkippedProject {
+                                            cf3_id: preview.cf3_id,
+                                            name: preview.name,
+                                            dir: preview.dir,
+                                            reason: e.to_string(),
+                                        });
+                                    }
+                                }
+                            }
+                            HostResponse::MigrationImportCf3 { imported, skipped }
+                        })
+                        .await
+                        .unwrap_or_else(|e| HostResponse::Error {
+                            code: HostErrorCode::BoardFailed.as_str().to_owned(),
+                            message: e.to_string(),
+                        });
+                        let _ = tx_clone.send(WireFrame::Response { id, res }).await;
+                    });
+                    continue;
+                }
+                #[cfg(not(feature = "cf3-migration"))]
+                {
+                    let _ = (db_path, project_dirs);
+                    HostResponse::Error {
+                        code: HostErrorCode::NotAllowed.as_str().to_owned(),
+                        message: "CF3 migration is not enabled in this host build".to_owned(),
+                    }
+                }
+            }
             HostRequest::Shutdown => {
                 let _ = shutdown_tx.send(true);
                 let _ = ctrl_tx.send(WireFrame::Response { id, res: HostResponse::Ok }).await;
@@ -1175,4 +1353,17 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
     drop(ctrl_tx);
     drop(disp_tx);
     let _ = writer_task.await;
+}
+
+#[cfg(feature = "cf3-migration")]
+fn resolve_cf3_db_path(env: &cf_base::env::Env, raw: Option<&str>) -> Result<PathBuf, String> {
+    let home = env.user_home();
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(given) => Ok(cf_base::paths::from_home(given, home.as_deref()).unwrap_or_else(|| PathBuf::from(given))),
+        None => {
+            let home = home
+                .ok_or_else(|| "cannot locate home directory for default ~/.consensflow/consensflow.db".to_owned())?;
+            Ok(cf3_import::default_db_path(&home))
+        }
+    }
 }

@@ -32,12 +32,33 @@ impl Ledger {
             route: None,
             named_role: None,
             parent_feature_id: None,
+            lined_seq: None,
+            continue_from_task_id: None,
         })
     }
 
     /// Writes down who gave a task: the member that wrote it, or `None` for the person.
     pub fn task_set_given_by(&self, id: i64, member: Option<i64>) -> Result<(), LedgerError> {
         self.exec("UPDATE tasks SET given_by = ?2 WHERE id = ?1", params![id, member.unwrap_or(THE_PERSON)])
+    }
+
+    /// Links a task to an earlier task whose archived worker session it continues (`--after`, `A2-04`).
+    pub fn task_set_continue_from(&self, id: i64, prev_task_id: Option<i64>) -> Result<(), LedgerError> {
+        self.exec("UPDATE tasks SET continue_from_task_id = ?2 WHERE id = ?1", params![id, prev_task_id])
+    }
+
+    /// Unfinished tasks in a project that continue from `prev_task_id`, oldest first (`A2-04`).
+    pub fn tasks_continuing_from(&self, project_id: i64, prev_task_id: i64) -> Result<Vec<Task>, LedgerError> {
+        self.many(
+            &format!(
+                "SELECT {TASK_COLS} FROM tasks
+                 WHERE project_id = ?1 AND continue_from_task_id = ?2
+                   AND state NOT IN ('finished', 'checked', 'cancelled')
+                 ORDER BY id"
+            ),
+            params![project_id, prev_task_id],
+            task_row,
+        )
     }
 
     pub fn task(&self, id: i64) -> Result<Option<Task>, LedgerError> {

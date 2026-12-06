@@ -46,14 +46,18 @@ export function useProjects(link: Link, since: number | null, scopeKey = "local"
   return { projects, problem };
 }
 
-/** One project's board, kept as the host has it. */
+/** One project's board, kept as the host has it without unmounting mounted terminals across transient reconnects (`#30`). */
 export function useBoard(link: Link, project: string | null, since: number | null, scopeKey = "local") {
   const [board, setBoard] = useState<BoardView | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const watch = useRef<BoardWatch | null>(null);
+  // Only clear the rendered board when switching project, link, or host scope — never when `since`
+  // increments on a transient reconnect for the same project.
   useEffect(() => {
     setBoard(null);
     setProblem(null);
+  }, [link, project, scopeKey]);
+  useEffect(() => {
     if (project === null || since === null) {
       return;
     }

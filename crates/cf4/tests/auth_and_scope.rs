@@ -406,7 +406,6 @@ fn a_projects_folder_is_never_read_from_where_the_host_runs() {
                 name: None,
                 members: vec![cf_proto::board::MemberSpec {
                     tier: None,
-                    roles: Vec::new(),
                     backup_of: None,
                     own_hands: false,
                     name: "chief".to_owned(),
@@ -724,6 +723,8 @@ fn a_lead_and_the_chief_each_decide_only_on_what_they_own() {
 fn a_chief_is_never_started_anywhere_but_in_its_projects_folder() {
     let scene = Scene::new(Door::TypedLine);
     let where_it_ran = scene.o("where.txt");
+    // Close the project first so adding the Chief does not auto-start it before the folder moves.
+    scene.cf4(&["project", "close"]);
     scene.member("chief", "chief", &[&format!("pwd > {where_it_ran}; cf4 inbox > /dev/null")]);
     // The project's folder is moved before anything was started for it.
     let away = scene.root.join("demo-moved");
@@ -748,6 +749,9 @@ fn a_chief_is_never_started_anywhere_but_in_its_projects_folder() {
         let BoardReply::Board { board } = reply else { panic!("{out}") };
         board.members.into_iter().find(|member| member.name == "chief").unwrap()
     };
+
+    // Unpause while the folder is gone: the Chief is not started, and says why.
+    let _ = cf4(&["project", "resume"]);
 
     // A message for the Chief would start its terminal: it is not started, and says why.
     let (ok, _, why) = cf4(&["say", "chief", "Hello."]);

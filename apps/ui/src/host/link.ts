@@ -62,6 +62,7 @@ const DURABLE_BOARD_MUTATIONS = new Set([
   "projectResume",
   "memberAdd",
   "memberSwitch",
+  "memberNewSession",
   "memberRemove",
   "taskNew",
   "taskAssign",

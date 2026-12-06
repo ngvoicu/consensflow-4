@@ -140,22 +140,21 @@ pub struct Member {
 }
 
 impl Member {
-    /// The slots it holds: each of its roles at its tier (the image designer's at none). A
-    /// backup, and a member that left, hold none.
+    /// The slot it holds: its single `role` at its `tier` (the image designer's at none).
+    /// A backup, a coordinator, and a member that left hold none (`A2-12`).
     pub fn slots(&self) -> Vec<(MemberRole, Option<Tier>)> {
-        if self.backup_of.is_some() || self.left {
+        if self.backup_of.is_some() || self.left || !self.role.takes_tasks() {
             return Vec::new();
         }
-        self.roles
-            .iter()
-            .filter(|role| role.takes_tasks())
-            .map(|role| (*role, role.has_tier().then(|| self.tier.unwrap_or_default())))
-            .collect()
+        vec![(self.role, self.role.has_tier().then(|| self.tier.unwrap_or_default()))]
     }
 
     /// Whether it holds the slot of `role` at `tier` (the image designer's at any).
     pub fn holds(&self, role: MemberRole, tier: Option<Tier>) -> bool {
-        self.slots().into_iter().any(|(held, at)| held == role && (!role.has_tier() || at == tier))
+        if self.backup_of.is_some() || self.left || !self.role.takes_tasks() {
+            return false;
+        }
+        self.role == role && (!role.has_tier() || self.tier.unwrap_or_default() == tier.unwrap_or_default())
     }
 }
 
@@ -176,6 +175,8 @@ pub struct NewMember<'a> {
     pub roles: &'a [MemberRole],
     /// The member it is the backup of.
     pub backup_of: Option<i64>,
+    /// For a Chief or a lead: whether it starts with "do with your own hands" enabled (`A2-03`).
+    pub own_hands: bool,
 }
 
 impl NewMember<'_> {
@@ -225,6 +226,10 @@ pub struct Task {
     pub named_role: Option<MemberRole>,
     /// The lead's feature that spawned this subtask, when given by a lead holding a feature.
     pub parent_feature_id: Option<i64>,
+    /// Global FIFO position assigned when this task entered `Lined`.
+    pub lined_seq: Option<i64>,
+    /// Earlier task whose archived worker conversation this task continues (`--after`, `A2-04`).
+    pub continue_from_task_id: Option<i64>,
 }
 
 /// An opaque, revocable board pass issued for one terminal launch.
@@ -310,7 +315,8 @@ pub struct Message {
     pub withheld: Option<Withheld>,
 }
 
-/// A Chief's or a lead's conversation that a Switch ended: kept for its history.
+/// A Chief's or a lead's conversation that a Switch ended (or a worker's archived task
+/// conversation): kept for its history and `--after` reuse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EarlierConversation {
     pub harness: String,
@@ -323,6 +329,18 @@ pub struct EarlierConversation {
     pub ended_at_ms: u64,
     /// A turn of it was under way when it was ended.
     pub cut: bool,
+    /// Task id for an archived worker task conversation (`None` for coordinator conversations, `A2-04`).
+    pub task_id: Option<i64>,
+}
+
+/// An active conversation row held by a member (`task_id = None` for coordinators, `Some(id)` for
+/// task-taking workers, `A2-16`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveConversation {
+    pub task_id: Option<i64>,
+    pub harness: String,
+    pub name: String,
+    pub began_at_ms: Option<u64>,
 }
 
 /// Who said a line of a conversation, as its harness's record has it.
@@ -368,6 +386,8 @@ impl Sayer {
 /// A line of a conversation, as it is kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SaidLine {
+    /// Durable SQLite row id (`0` before persistence).
+    pub id: i64,
     pub who: Sayer,
     pub text: String,
     pub at_ms: Option<u64>,

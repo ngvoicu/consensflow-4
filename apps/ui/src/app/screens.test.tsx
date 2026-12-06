@@ -16,7 +16,8 @@ import { type BoardActions, BoardPage } from "./Board";
 import { Messages, StackDialog } from "./Dialogs";
 import { DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RenameDialog, MemberFields, RoleAndTier } from "./ProjectDialogs";
 import { ProjectMenu } from "./ProjectMenu";
-import { Dock, TerminalCard } from "./Dock";
+import { LeadsColumn } from "./LeadsColumn";
+import { TerminalCard } from "./TerminalCard";
 import { TaskDrawer } from "./TaskDrawer";
 
 const bridge: Bridge = { request: async () => ({ kind: "ok" }), onEvent: () => () => undefined };
@@ -32,7 +33,7 @@ const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
   status: null,
   unread: 0,
   held: null,
-  stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, roles: [], backupOf: null, terminals: [],
+  stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, backupOf: null, terminals: [],
   tier: over.role === "chief" || over.role === "lead" ? null : "standard",
   ...over,
 });
@@ -71,13 +72,13 @@ describe("the board", () => {
     expect(texts(page, ".kanban thead th")).toEqual(["Team", "Backlog", "Queued", "Working", "Waiting", "Done", "Finished"]);
   });
 
-  it("has a row for each worker under the workers' band, and none for the Chief while no task is on it", () => {
+  it("has a permanent top Chief lane when a Chief is staffed, and a row for each worker under the team band", () => {
     const page = drawn(<BoardPage bridge={bridge} board={board([chief(), member("w1"), member("w2", { harness: "pi", model: null })])} actions={actions()} />);
     expect(text(page.querySelector(".group-name"))).toBe("Team");
     expect(text(page.querySelector(".group-count"))).toBe("2 team members");
     expect(texts(page, "tr[data-role='worker'] .row-name")).toEqual(["@w1", "@w2"]);
     expect(texts(page, "tr[data-role='worker'] .row-meta")).toEqual(["standard worker · Codex · small", "standard worker · Pi"]);
-    expect(page.querySelector("tr[data-role='chief']")).toBeNull();
+    expect(text(page.querySelector("tr[data-role='chief'] .row-name"))).toBe("Chief of Staff");
     expect([...page.querySelectorAll("tr[data-role='worker']")].map((row) => row.getAttribute("data-shade"))).toEqual(["odd", "even"]);
   });
 
@@ -265,23 +266,22 @@ describe("a terminal's card", () => {
     expect(page.querySelector(".terminal-card")?.getAttribute("data-role")).toBe("lead");
   });
 
-  it("shows a project's leads in the dock from the start, with no Chief: the person briefs them there", () => {
+  it("shows a project's leads stacked in the Leads column from the start, with no Chief", () => {
     const page = drawn(
-      <Dock bridge={bridge} board={board([member("lead1", { role: "lead" }), member("lead2", { role: "lead" }), member("w1")])} since={1} shown={[]} reveal={null} folded={false} onFold={nothing} onHide={nothing} onChanged={nothing} />,
+      <LeadsColumn bridge={bridge} project="p" leads={[member("lead1", { role: "lead" }), member("lead2", { role: "lead" })]} since={1} lit={null} collapsed={false} autoRailed={false} reveal={null} onToggle={nothing} onFocusColumn={nothing} onLit={nothing} onChanged={nothing} />,
     );
     expect([...page.querySelectorAll(".terminal-card")].map((one) => one.getAttribute("data-member"))).toEqual(["lead1", "lead2"]);
-    expect(page.querySelector(".stage-empty")).toBeNull();
+    expect(page.querySelectorAll(".lead-divider")).toHaveLength(1);
   });
 
   it("has no own hands switch for a worker: it does the tasks it is given", () => {
     expect(card(member("w1")).querySelector(".hands-switch")).toBeNull();
   });
 
-  it("is read only for a worker until the person switches typing on, and can be hidden", () => {
+  it("takes direct input immediately for a worker without a read-only switch, and can be hidden", () => {
     const page = card(member("w1"));
-    const typing = page.querySelector("[role='switch']");
-    expect(typing?.getAttribute("aria-checked")).toBe("false");
-    expect(text(typing)).toBe("Read only");
+    expect(page.querySelector(".typing-switch")).toBeNull();
+    expect(page.querySelector("[role='switch']")).toBeNull();
     expect(page.querySelector(".terminal-card")?.hasAttribute("data-typing")).toBe(false);
     expect(page.querySelector(".terminal-head .icon-button")?.getAttribute("aria-label")).toBe("Hide @w1's terminal");
   });
@@ -302,8 +302,8 @@ describe("a terminal's card", () => {
     const free = card(member("w1"), false);
     expect(text(free.querySelector(".terminal-off-what"))).toBe("It holds no task.");
     expect(texts(free, ".terminal-off button")).toEqual([]);
-    // No terminal, so nothing to stop.
-    expect(texts(free, ".terminal-tools .quiet-button")).toEqual(["Read only"]);
+    // No terminal, so nothing to stop — only History remains available.
+    expect(texts(free, ".terminal-tools .quiet-button")).toEqual(["History"]);
   });
 
   it("is lit when it is the one typed into", () => {
@@ -437,35 +437,48 @@ describe("a project's menu and its dialogs", () => {
     expect(empty.querySelector("input")?.getAttribute("value")).toBe("");
   });
 
-  it("lists the Chief and the leads in Project settings, the Chief first, and the members that take tasks in their slots, each with what it runs on and a way to change it", () => {
+  it("shows Leadership at the top and role × tier slots below in Project settings, with top-right Fire and no Suggest or Add a worker", () => {
     const members = [member("w1", { args: ["-a", "never"] }), chief(), member("lead1", { role: "lead" }), member("w2", { harness: "pi", model: null, tier: "complex" })];
     const page = drawn(<ProjectSettingsDialog bridge={bridge} board={board(members)} onChanged={nothing} onClose={nothing} />);
+    expect(page.querySelector("dialog.dialog-wide")).not.toBeNull();
     expect(text(page.querySelector("h2"))).toBe("Project settings");
-    expect(texts(page, ".staff tbody tr")).toEqual(["Chief of Staff chiefClaude Code · opusChangeRemove", "@lead1 leadCodex · smallChangeRemove"]);
-    expect([...page.querySelectorAll(".staff button")].map((button) => button.getAttribute("aria-label"))).toEqual(["Change chief", "Remove chief", "Change lead1", "Remove lead1"]);
-    expect(texts(page, "td[aria-label='the standard worker slot'] .slot-card .member-meta")).toEqual(["Codex · small · its own arguments: -a never", "not running"]);
-    expect(texts(page, "td[aria-label='the complex worker slot'] .slot-card .member-meta")).toEqual(["Pi · its own model", "not running"]);
+    expect(texts(page, "legend")).toEqual(["Leadership", "Team slots"]);
+    expect([...page.querySelectorAll(".leader-card")].map((one) => one.getAttribute("data-member"))).toEqual(["chief", "lead1"]);
+    expect([...page.querySelectorAll(".leader-card .slot-fire")].map((one) => [one.textContent, one.getAttribute("aria-label"), one.hasAttribute("disabled")])).toEqual([
+      ["Fire Chief", "Fire chief", false],
+      ["Fire Lead", "Fire lead1", false],
+    ]);
+    expect(texts(page, "td[aria-label='the standard worker slot'] .slot-card .member-meta")).toEqual(["Codex · small · its own arguments: -a never", "available"]);
+    expect(texts(page, "td[aria-label='the complex worker slot'] .slot-card .member-meta")).toEqual(["Pi · its own model", "available"]);
     expect(page.querySelector("button[aria-label='Edit w1']")).not.toBeNull();
-    // A worker can be added, a lead up to three, the Chief only where there is none.
-    expect(texts(page, ".staff-tools button")).toEqual(["Add a worker", "Add a lead"]);
+    // Leadership empty wells offer Hire Chief / Hire Lead up to 3 leads; no bottom Add a worker or Suggest a team.
+    expect(texts(page, ".leader-empty button")).toEqual(["Hire Lead"]);
+    expect([...page.querySelectorAll("button")].some((one) => one.textContent === "Add a worker" || one.textContent === "Suggest a team")).toBe(false);
     const none = drawn(<ProjectSettingsDialog bridge={bridge} board={board([member("w1")])} onChanged={nothing} onClose={nothing} />);
-    expect(texts(none, ".staff-tools button")).toEqual(["Add a worker", "Add a lead", "Add the Chief"]);
+    expect(texts(none, ".leader-empty button")).toEqual(["Hire Chief", "Hire Lead"]);
     const three = drawn(<ProjectSettingsDialog bridge={bridge} board={board(["lead1", "lead2", "lead3"].map((name) => member(name, { role: "lead" })))} onChanged={nothing} onClose={nothing} />);
-    expect(texts(three, ".staff-tools button")).toEqual(["Add a worker", "Add the Chief"]);
+    expect(texts(three, ".leader-empty button")).toEqual(["Hire Chief"]);
+    // Sole remaining coordinator has Fire disabled with the exact board refusal reason.
+    const sole = drawn(<ProjectSettingsDialog bridge={bridge} board={board([chief(), member("w1")])} onChanged={nothing} onClose={nothing} />);
+    const soleFire = sole.querySelector(".leader-card .slot-fire");
+    expect(soleFire?.hasAttribute("disabled")).toBe(true);
+    expect(soleFire?.getAttribute("title")).toContain("a project must keep at least one coordinator");
   });
 
-  it("asks for a new project's folder, its name, its Chief and its workers, and starts them together", () => {
+  it("asks for a new project's folder, Leadership at the top, and team slots below", () => {
     const page = drawn(<NewProjectDialog bridge={bridge} onStarted={nothing} onClose={nothing} />);
+    expect(page.querySelector("dialog.dialog-wide")).not.toBeNull();
     expect(text(page.querySelector("h2"))).toBe("New project");
     const folder = page.querySelector("input[name='directory']");
     expect(folder?.hasAttribute("required")).toBe(true);
     // In a plain browser there is no dialog of the system's to choose with: the path is typed.
     expect(page.querySelector(".folder-pick button")).toBeNull();
-    expect(texts(page, "legend")).toEqual(["The Chief", "Leads", "The team that takes tasks"]);
-    // A Chief by default, which can be left out for leads alone; each with its own hands.
-    expect(page.querySelector("input[aria-label='This project has a Chief']")?.hasAttribute("checked")).toBe(true);
+    expect(texts(page, "legend")).toEqual(["Leadership", "The team that takes tasks"]);
+    // The Chief starts hired by default with top-right Fire Chief and own hands off; Lead empty well offers Hire Lead.
+    expect(page.querySelector(".leader-card[data-role='chief'] .slot-fire")?.textContent).toBe("Fire Chief");
     expect(page.querySelector("input[aria-label='Do with its own hands: the Chief']")?.hasAttribute("checked")).toBe(false);
-    expect(texts(page, ".project-section > div > button")).toEqual(["Add a lead", "Add a worker"]);
+    expect(texts(page, ".leader-empty button")).toEqual(["Hire Lead"]);
+    expect([...page.querySelectorAll("button")].some((one) => one.textContent === "Add a worker" || one.textContent === "Suggest a team")).toBe(false);
     // No word of a copy: everyone works in the project's own folder.
     expect(text(page.querySelector("form"))).not.toContain("copy of the project");
     expect(texts(page, ".dialog-actions button")).toEqual(["Cancel", "Start project"]);

@@ -14,7 +14,7 @@ const member = (over: Partial<MemberView>): MemberView => ({
   status: null,
   unread: 0,
   held: null,
-  stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, roles: [], backupOf: null, terminals: [],
+  stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, backupOf: null, terminals: [],
   tier: "standard",
   ...over,
 });

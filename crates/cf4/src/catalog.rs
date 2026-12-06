@@ -148,7 +148,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         }),
         "task_new" => json!({
             "name": "task_new",
-            "description": "Write a task and give it: by `tier` (and `role`, a worker when none is named), where a role and tier holds one team member and the task goes to it (to the nearest tier of the role held where that one is not, never into critical unless asked), or waits for it while there is none or it is stopped; or with `to` (optionally with `role` for multi-role members), to one member by name. Use `needs` to hold the task until prerequisite tasks finish. A task its member cannot run goes to that member's backup. A member is given each task at once, beside what it holds, in a terminal of its own. Members work in the project's folder.",
+            "description": "Write a task and give it: by `tier` (and `role`, a worker when none is named), where a role and tier holds one team member and the task goes to it (to the nearest non-critical tier held, falling back to critical only when no lower tier holds that role), or waits for it in FIFO line while the slot is busy, empty, or paused; or with `to`, to one member by name. Use `needs` to hold the task until prerequisite tasks finish. Each (role, tier) slot runs one active task at a time (different roles and tiers run in parallel), and takes its next queued task when you accept or cancel the one it holds. A task its member cannot run goes to that member's backup. Members work in the project's folder.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -157,7 +157,8 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                     "tier": { "type": "string", "enum": ["critical", "complex", "standard", "light"], "description": "The work tier it needs" },
                     "role": { "type": "string", "enum": ["worker", "frontend", "architect", "researcher", "advisor", "reviewer", "tester", "integrator", "designer"], "description": "Who does it: worker changes files; frontend builds UI; architect designs before building; researcher investigates; advisor answers questions; reviewer reviews and reports; tester tests; integrator merges work; designer generates images (no tier). Defaults to worker." },
                     "to": text_prop("A member's name, to give it to that member instead"),
-                    "needs": { "type": "array", "items": { "type": "string" }, "description": "Optional prerequisite tasks (e.g. [\"T-1\", \"T-2\"]) that must finish before this task starts" }
+                    "needs": { "type": "array", "items": { "type": "string" }, "description": "Optional prerequisite tasks (e.g. [\"T-1\", \"T-2\"]) that must finish before this task starts" },
+                    "after": text_prop("Optional earlier task (e.g. \"T-1\") whose active taking member and archived conversation this task continues")
                 },
                 "required": ["title", "brief"]
             }
@@ -421,9 +422,14 @@ pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<Board
         "inbox_read" => BoardCall::Inbox,
         "role_read" => BoardCall::RoleBrief,
         "board_show" => BoardCall::Show,
-        "history" => {
-            BoardCall::History { of: None, page: may_page("page")?, find: may("find")?, tools: may_bool("tools")? }
-        }
+        "history" => BoardCall::History {
+            of: None,
+            page: may_page("page")?,
+            find: may("find")?,
+            tools: may_bool("tools")?,
+            before: None,
+            limit: None,
+        },
         "feature_open" => BoardCall::FeatureOpen { title: need("title")?, brief: need("brief")? },
         "task_new" => BoardCall::TaskNew {
             title: need("title")?,
@@ -450,6 +456,7 @@ pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<Board
                 })
                 .transpose()?,
             needs: may_string_list("needs")?,
+            after: may("after")?,
         },
         "task_assign" => BoardCall::TaskAssign { task_id: need("task_id")?, member: need("member")? },
         "task_show" => {

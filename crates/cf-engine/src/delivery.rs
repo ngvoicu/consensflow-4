@@ -66,7 +66,7 @@ impl Hold {
     /// The reason, as the person reads it beside the member.
     pub fn reason(self) -> &'static str {
         match self {
-            Hold::NoPane => "its terminal is not running",
+            Hold::NoPane => "its terminal has not started yet",
             Hold::Starting => "its harness has not reported idle yet",
             Hold::Silent => "its harness reports nothing now",
             Hold::Working => "it is working",

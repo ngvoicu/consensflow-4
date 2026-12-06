@@ -46,7 +46,6 @@ const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
   switchingTo: null,
   note: null,
   ownHands: false,
-  roles: [],
   backupOf: null,
   tier: over.role === "chief" || over.role === "lead" ? null : "standard",
   terminals: [],
@@ -141,10 +140,12 @@ describe("ARCH-27 UI hardening", () => {
     await act(async () => {
       root?.render(<NewProjectDialog bridge={bridge} onStarted={() => undefined} onClose={() => undefined} />);
     });
-    const addWorker = [...at.querySelectorAll("button")].find((b) => b.textContent === "Add a worker");
-    expect(addWorker).toBeTruthy();
-    await act(async () => addWorker?.click());
-    await act(async () => addWorker?.click());
+    const hireStd = at.querySelector<HTMLButtonElement>("button[aria-label='Hire standard worker']");
+    const hireLight = at.querySelector<HTMLButtonElement>("button[aria-label='Hire light worker']");
+    expect(hireStd).toBeTruthy();
+    expect(hireLight).toBeTruthy();
+    await act(async () => hireStd?.click());
+    await act(async () => hireLight?.click());
 
     // Rename worker 2 to "second-custom" and remove worker 1.
     const nameInput2 = at.querySelector<HTMLInputElement>("input[aria-label='Name of worker 2']");
@@ -155,9 +156,9 @@ describe("ARCH-27 UI hardening", () => {
         nameInput2.dispatchEvent(new Event("input", { bubbles: true }));
       }
     });
-    const removeButtons = [...at.querySelectorAll("button")].filter((b) => b.textContent === "Take out");
-    expect(removeButtons.length).toBe(2);
-    await act(async () => removeButtons[0]?.click());
+    const fireButtons = [...at.querySelectorAll<HTMLButtonElement>(".slot-open-row fieldset button")].filter((b) => b.textContent === "Fire");
+    expect(fireButtons.length).toBe(2);
+    await act(async () => fireButtons[0]?.click());
 
     // Remaining worker keeps "second-custom" cleanly.
     const remaining = at.querySelector<HTMLInputElement>("input[aria-label='Name of worker 1']");

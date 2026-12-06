@@ -2,10 +2,13 @@
 # Builds a macOS ConsensFlow 4 release bundle (.app + .dmg) for darwin-arm64 or darwin-x64.
 #
 #   scripts/package-macos-release.sh [--arch arm64|x64] [--out target/release-packages]
+#                                    [--unsigned-only] [--adhoc]
 #
-# Uses ad-hoc signing by default. When APPLE_CERTIFICATE + APPLE_CERTIFICATE_PASSWORD are set,
-# signs with Developer ID; when APPLE_API_KEY + APPLE_API_KEY_ID + APPLE_API_ISSUER are also set,
-# notarizes and staples the DMG.
+# --unsigned-only: Builds binaries and assembles the unsigned .app (zero Apple secrets needed),
+#                  leaving signing/notarization/DMG creation to `scripts/sign-macos.sh`.
+# --adhoc:         Runs `scripts/sign-macos.sh --adhoc` (inside-out ad-hoc signing + DMG, no notarization).
+# Default:         Runs `scripts/sign-macos.sh` with Developer ID signing + Apple notarization
+#                  (fails loudly if any of the 5 APPLE_* secrets is missing).
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -16,11 +19,15 @@ OUT_DIR="$ROOT/target/release-packages"
 HOME_FOLDER="${CF4_HOME_FOLDER:-.consensflow4}"
 NAME="${CF4_PRODUCT_NAME:-ConsensFlow 4}"
 ID="${CF4_BUNDLE_ID:-dev.ngvoicu.consensflow4}"
+UNSIGNED_ONLY=0
+ADHOC=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --arch) ARCH="$2"; shift 2 ;;
         --out) OUT_DIR="$2"; shift 2 ;;
+        --unsigned-only) UNSIGNED_ONLY=1; shift ;;
+        --adhoc) ADHOC=1; shift ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -98,42 +105,35 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>A program running in ConsensFlow would like to use your microphone.</string>
+  <key>NSAppleEventsUsageDescription</key><string>A program running in ConsensFlow would like to control another app.</string>
+  <key>NSLocalNetworkUsageDescription</key><string>ConsensFlow's agents connect to model providers and tools on your local network.</string>
 </dict>
 </plist>
 EOF
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 
-# Sign (Developer ID if APPLE_SIGNING_IDENTITY is set, otherwise ad-hoc).
-if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
-    codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP"
-else
-    codesign --force --deep --sign - "$APP"
-fi
-codesign --verify --deep --strict "$APP"
-
 for program in cf-desktop cf-host cf4; do
     strings "$APP/Contents/MacOS/$program" | grep -q "$HOME_FOLDER" || { echo "$program missing $HOME_FOLDER" >&2; exit 1; }
 done
 
-# Smoke-test the packaged host + CLI on native arch in an isolated temp home.
-NATIVE_ARCH=$(uname -m)
-if [ "$ARCH" = "arm64" ] && [ "$NATIVE_ARCH" = "arm64" ] || [ "$ARCH" = "x64" ] && [ "$NATIVE_ARCH" = "x86_64" ]; then
-    SMOKE=$(mktemp -d)
-    CONSENSFLOW4_HOME="$SMOKE/home" "$APP/Contents/MacOS/cf-host" --socket "$SMOKE/host.sock" &
-    HPID=$!
-    i=0; while [ ! -S "$SMOKE/host.sock" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
-    CONSENSFLOW4_HOME="$SMOKE/home" CF4_SOCKET="$SMOKE/host.sock" "$APP/Contents/MacOS/cf4" project list >/dev/null
-    CONSENSFLOW4_HOME="$SMOKE/home" CF4_SOCKET="$SMOKE/host.sock" "$APP/Contents/MacOS/cf4" host stop >/dev/null
-    wait "$HPID" || true
-    rm -rf "$SMOKE"
-    echo "macOS $ARCH packaged smoke test: PASSED"
+if [ "$UNSIGNED_ONLY" -eq 1 ]; then
+    echo "Assembled unsigned bundle: $APP"
+    exit 0
 fi
 
-STAGE_DMG=$(mktemp -d)
-trap 'rm -rf "$STAGE_DMG"' EXIT
-ditto "$APP" "$STAGE_DMG/$NAME.app"
-ln -s /Applications "$STAGE_DMG/Applications"
-rm -f "$DMG" "$DMG.sha256"
-hdiutil create -volname "$NAME" -srcfolder "$STAGE_DMG" -ov -format UDZO "$DMG" >/dev/null
-shasum -a 256 "$DMG" | awk -v f="$(basename "$DMG")" '{print $1 "  " f}' > "$DMG.sha256"
-echo "Built: $DMG ($(du -h "$DMG" | awk '{print $1}'))"
+NATIVE_ARCH=$(uname -m)
+if [ "$ARCH" = "arm64" ] && [ "$NATIVE_ARCH" = "arm64" ] || [ "$ARCH" = "x64" ] && [ "$NATIVE_ARCH" = "x86_64" ]; then
+    set -- --smoke-native
+else
+    set --
+fi
+if [ "$ADHOC" -eq 1 ]; then
+    set -- "$@" --adhoc
+fi
+
+exec sh "$ROOT/scripts/sign-macos.sh" \
+    --app "$APP" \
+    --dmg "$DMG" \
+    --entitlements "$ROOT/apps/desktop/Entitlements.plist" \
+    "$@"

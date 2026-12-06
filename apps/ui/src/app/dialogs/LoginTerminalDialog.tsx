@@ -85,7 +85,6 @@ export function LoginTerminalDialog({
               paneId={paneId}
               since={1}
               isRemote={isRemote}
-              readOnly={false}
               onExited={(code) => setExitCode(code)}
             />
           </div>

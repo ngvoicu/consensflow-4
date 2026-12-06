@@ -225,6 +225,19 @@ pub struct MemberLaunch<'a> {
     /// The conversation this launch is to be in. `None` when the host adds none: the member's
     /// own arguments name one.
     pub conversation: Option<Conversation<'a>>,
+    /// Whether the resolved harness executable is a Windows `.cmd`/`.bat` batch shim (`A2-05`).
+    /// Under a batch shim, `Codex` and `Claude` omit multi-KB CLI briefs (avoiding `cmd.exe`'s
+    /// 8,191-char limit and `<`/`|` metacharacter hazard) and return `briefed: false` so the
+    /// board delivers `role_brief` safely on first inbox read.
+    pub via_batch_shim: bool,
+}
+
+/// Whether `program` resolves to a Windows batch shim (`.cmd` or `.bat`, case-insensitive).
+pub fn is_batch_shim(program: &Path) -> bool {
+    program
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
 }
 
 /// The conversation a launch is to be in, so that a member comes back to its own: the Chief
@@ -512,6 +525,7 @@ mod tests {
                 mcp: None,
                 role_brief: "You are the Chief.",
                 own_settings: crate::OwnSettings::None,
+                via_batch_shim: false,
             })
         };
         let with = |spec: &LaunchSpec, option: &str| {
@@ -633,6 +647,7 @@ mod tests {
                     mcp: Some(&mcp),
                     role_brief: "You are a worker.",
                     own_settings: crate::OwnSettings::None,
+                    via_batch_shim: false,
                 });
                 for addition in added(&spec, &agent_env) {
                     if !additions.contains(&addition) {
@@ -676,6 +691,7 @@ mod tests {
                     mcp: None,
                     role_brief: "",
                     own_settings: crate::OwnSettings::None,
+                    via_batch_shim: false,
                 })
                 .args
         };
@@ -762,6 +778,7 @@ mod tests {
                 mcp: None,
                 role_brief: "",
                 own_settings: crate::OwnSettings::None,
+                via_batch_shim: false,
             });
             let once = |option: &str| spec.args.iter().filter(|arg| arg.as_str() == option).count() <= 1;
             assert!(once("--model") && once("--effort") && once("--thinking"), "{}: {:?}", harness.id(), spec.args);
@@ -861,6 +878,7 @@ mod tests {
                 mcp: None,
                 role_brief: "You are a worker.",
                 own_settings: OwnSettings::None,
+                via_batch_shim: false,
             });
             assert_eq!(
                 spec.last_reply,

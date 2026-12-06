@@ -289,18 +289,12 @@ async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
                 effort: None,
                 read: None,
                 args: Vec::new(),
+                own_hands: None,
             },
         )
         .await;
         assert!(matches!(resp, HostResponse::Board { .. }), "{name}: {resp:?}");
     }
-    let _ = board_call(
-        &client,
-        None,
-        Some(&slug),
-        BoardCall::MemberRole { name: "w1".to_owned(), role: MemberRole::Reviewer, add: true },
-    )
-    .await;
     let _ = board_call(
         &client,
         None,
@@ -347,8 +341,9 @@ async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
     assert_eq!(code, 0, "stderr: {err}");
     let inbox_reply: Value = serde_json::from_str(mcp_inbox.trim()).unwrap();
     let inbox_text = inbox_reply["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(inbox_text.contains("call `say` with `to: \"person\"`"), "{inbox_text}");
-    assert!(!inbox_text.contains("cf4 say"), "{inbox_text}");
+    let msg_section = inbox_text.rsplit("\n---\n").next().unwrap_or(inbox_text);
+    assert!(msg_section.contains("call `say` with `to: \"person\"`"), "{inbox_text}");
+    assert!(!msg_section.contains("cf4 say"), "{inbox_text}");
 
     // 1. Feature open via `--file` + `parent_feature_id` provenance + `--to w1 --role reviewer`!
     let feature_file = host.project_dir.join("feature-brief.txt");
@@ -363,10 +358,21 @@ async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
     assert_eq!(code, 0, "stderr: {err}");
     assert!(out.contains("T-1"), "{out}");
 
-    // Lead creates T-2 assigned to w1 explicitly as `reviewer` via stdin `--brief -`!
+    // Passing a mismatched `--role` for w1 is cleanly refused (`A2-12`).
+    let (code, _, err) = host
+        .run_cf4(
+            &["task", "new", "Wrong role", "--brief", "nope", "--to", "w1", "--role", "reviewer"],
+            &[("CF4_MEMBER", &lead_grant), ("CF4_ROLE", "lead")],
+            "",
+        )
+        .await;
+    assert_ne!(code, 0);
+    assert!(err.contains("does not hold the reviewer role"), "{err}");
+
+    // Lead creates T-2 assigned to w1 explicitly as `worker` via stdin `--brief -`!
     let (code, out, err) = host
         .run_cf4(
-            &["task", "new", "Review auth", "--brief", "-", "--to", "w1", "--role", "reviewer"],
+            &["task", "new", "Review auth", "--brief", "-", "--to", "w1", "--role", "worker"],
             &[("CF4_MEMBER", &lead_grant), ("CF4_ROLE", "lead")],
             "Check every edge case with `backticks`.",
         )
@@ -374,16 +380,15 @@ async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
     assert_eq!(code, 0, "stderr: {err}");
     assert!(out.contains("T-2") && out.contains("Feature: T-1"), "{out}");
 
-    // Grant issued for w1's T-2 terminal receives Reviewer role brief via `cf4 role`!
+    // Grant issued for w1's T-2 terminal receives Worker role brief via `cf4 role`!
     let w1_t2_grant = wait_live_grant(&host.home, &slug, "w1", Some(2)).await;
     let (code, role_out, err) =
-        host.run_cf4(&["role"], &[("CF4_MEMBER", &w1_t2_grant), ("CF4_ROLE", "reviewer")], "").await;
+        host.run_cf4(&["role"], &[("CF4_MEMBER", &w1_t2_grant), ("CF4_ROLE", "worker")], "").await;
     assert_eq!(code, 0, "stderr: {err}");
-    assert!(role_out.contains("You are a reviewer on a ConsensFlow board."), "{role_out}");
-    assert!(role_out.contains("numbered"), "{role_out}");
+    assert!(role_out.contains("You are a worker on a ConsensFlow board."), "{role_out}");
 
-    // 2. Second concurrent task T-3 on w1: `say w1` without `--task` must refuse as ambiguous,
-    //    while `say w1 --task T-3 --file ...` succeeds and targets T-3!
+    // 2. Second task T-3 on busy w1 queues in `lined` (1 active task per slot); cancelling T-2
+    //    revokes `w1_t2_grant` and auto-dispatches T-3 to w1!
     let (code, out, err) = host
         .run_cf4(
             &["task", "new", "Build login", "--brief", "Write login.", "--to", "w1"],
@@ -392,12 +397,18 @@ async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
         )
         .await;
     assert_eq!(code, 0, "stderr: {err}");
-    assert!(out.contains("T-3"), "{out}");
-    let w1_t3_grant = wait_live_grant(&host.home, &slug, "w1", Some(3)).await;
+    assert!(out.contains("T-3") && out.contains("in line"), "{out}");
 
-    let (code, _, err) = host.run_cf4(&["say", "w1", "Ambiguous note"], &[("CF4_MEMBER", &lead_grant)], "").await;
-    assert_eq!(code, 1);
-    assert!(err.contains("--task"), "{err}");
+    // `task cancel` cancels T-2, stops its terminal, revokes `w1_t2_grant`, and dispatches T-3!
+    let (code, out, err) =
+        host.run_cf4(&["task", "cancel", "T-2", "-"], &[("CF4_MEMBER", &lead_grant)], "No longer needed").await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("T-2 is cancelled"), "{out}");
+    let (code, _, err) = host.run_cf4(&["task", "show"], &[("CF4_MEMBER", &w1_t2_grant)], "").await;
+    assert_eq!(code, 1, "cancelled task grant must be revoked");
+    assert!(err.contains("revoked"), "{err}");
+
+    let w1_t3_grant = wait_live_grant(&host.home, &slug, "w1", Some(3)).await;
 
     let note_file = host.project_dir.join("note.txt");
     std::fs::write(&note_file, "Specific guidance for T-3").unwrap();
@@ -448,16 +459,7 @@ async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
     assert_eq!(code, 0, "stderr: {err}");
     assert!(show_t4.contains("T-4  queued  w1"), "{show_t4}");
 
-    // 4. `task cancel` cancels T-2, stops its terminal, and revokes `w1_t2_grant` immediately!
-    let (code, out, err) =
-        host.run_cf4(&["task", "cancel", "T-2", "-"], &[("CF4_MEMBER", &lead_grant)], "No longer needed").await;
-    assert_eq!(code, 0, "stderr: {err}");
-    assert!(out.contains("T-2 is cancelled"), "{out}");
-    let (code, _, err) = host.run_cf4(&["task", "show"], &[("CF4_MEMBER", &w1_t2_grant)], "").await;
-    assert_eq!(code, 1, "cancelled task grant must be revoked");
-    assert!(err.contains("revoked"), "{err}");
-
-    // Cancelling Lead's own feature T-1 frees Lead's feature slot so Lead can open a new feature!
+    // 4. Cancelling Lead's own feature T-1 frees Lead's feature slot so Lead can open a new feature!
     let (code, _, err) =
         host.run_cf4(&["task", "cancel", "T-1", "Scope changed"], &[("CF4_MEMBER", &lead_grant)], "").await;
     assert_eq!(code, 0, "stderr: {err}");
@@ -467,38 +469,8 @@ async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
     assert_eq!(code, 0, "stderr: {err}");
     assert!(out.contains("T-5"), "{out}");
 
-    // 5. Quota cooldown routes new standard worker tasks straight to w1-backup; manual `team start w1`
-    //    clears the cooldown early so subsequent tasks route back to w1!
-    {
-        let ledger = Ledger::open(&host.ledger_path).unwrap();
-        let proj = ledger.project_by_slug(&slug).unwrap().unwrap();
-        let w1 = ledger.member_by_name(proj.id, "w1").unwrap().unwrap();
-        ledger.member_cooldown_set(w1.id, u64::MAX / 2, "quota exhausted").unwrap();
-    }
-    let (code, out, err) = host
-        .run_cf4(
-            &["task", "new", "During cooldown", "--brief", "Do it.", "--tier", "standard"],
-            &[("CF4_MEMBER", &chief_grant)],
-            "",
-        )
-        .await;
-    assert_eq!(code, 0, "stderr: {err}");
-    assert!(out.contains("w1-backup"), "expected backup during cooldown, got: {out}");
-
-    let (code, _, err) = host.run_cf4(&["team", "start", "w1"], &[], "").await;
-    assert_eq!(code, 0, "stderr: {err}");
-
-    let (code, out, err) = host
-        .run_cf4(
-            &["task", "new", "After manual start", "--brief", "Do it.", "--tier", "standard"],
-            &[("CF4_MEMBER", &chief_grant)],
-            "",
-        )
-        .await;
-    assert_eq!(code, 0, "stderr: {err}");
-    assert!(out.contains("  w1  ") && !out.contains("w1-backup"), "expected primary after cooldown clear: {out}");
-
-    // 6. MCP server parity (`cf4 mcp`) live over host socket: `role_read`, `task_show`, `task_cancel`.
+    // 5. MCP server parity (`cf4 mcp`) live over host socket: `role_read`, `task_show`, `task_cancel`.
+    //    Cancelling T-4 also frees the standard worker slot for the cooldown routing check below.
     let mcp_requests = [
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"role_read","arguments":{}}}),
@@ -519,6 +491,53 @@ async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
     assert!(replies[2]["result"]["content"][0]["text"].as_str().unwrap().contains("T-5"));
     assert_eq!(replies[3]["result"]["isError"], false);
     assert!(replies[3]["result"]["content"][0]["text"].as_str().unwrap().contains("T-4 is cancelled"));
+
+    // 6. Quota cooldown routes a new standard worker task straight to w1-backup when the slot is free;
+    //    once w1-backup's task clears, manual `team start w1` clears cooldown so tasks return to w1!
+    {
+        let ledger = Ledger::open(&host.ledger_path).unwrap();
+        let proj = ledger.project_by_slug(&slug).unwrap().unwrap();
+        let w1 = ledger.member_by_name(proj.id, "w1").unwrap().unwrap();
+        ledger.member_cooldown_set(w1.id, u64::MAX / 2, "quota exhausted").unwrap();
+    }
+    let (code, out, err) = host
+        .run_cf4(
+            &["task", "new", "During cooldown", "--brief", "Do it.", "--tier", "standard"],
+            &[("CF4_MEMBER", &chief_grant)],
+            "",
+        )
+        .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("w1-backup"), "expected backup during cooldown, got: {out}");
+
+    // While w1-backup holds T-6, the slot is busy so another standard task lines up rather than launching concurrently!
+    let (code, out_lined, err) = host
+        .run_cf4(
+            &["task", "new", "Queued while backup works", "--brief", "Wait.", "--tier", "standard"],
+            &[("CF4_MEMBER", &chief_grant)],
+            "",
+        )
+        .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out_lined.contains("in line"), "expected lined while backup holds slot, got: {out_lined}");
+
+    // Clear w1's cooldown, then cancel T-6 and T-7 so the slot is free for a fresh task routed to w1.
+    let (code, _, err) = host.run_cf4(&["team", "start", "w1"], &[], "").await;
+    assert_eq!(code, 0, "stderr: {err}");
+    let (code, _, err) = host.run_cf4(&["task", "cancel", "T-7", "Cleanup"], &[("CF4_MEMBER", &chief_grant)], "").await;
+    assert_eq!(code, 0, "stderr: {err}");
+    let (code, _, err) = host.run_cf4(&["task", "cancel", "T-6", "Done"], &[("CF4_MEMBER", &chief_grant)], "").await;
+    assert_eq!(code, 0, "stderr: {err}");
+
+    let (code, out, err) = host
+        .run_cf4(
+            &["task", "new", "After manual start", "--brief", "Do it.", "--tier", "standard"],
+            &[("CF4_MEMBER", &chief_grant)],
+            "",
+        )
+        .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("  w1  ") && !out.contains("w1-backup"), "expected primary after cooldown clear: {out}");
 
     host.stop().await;
 }
@@ -597,6 +616,7 @@ async fn coordinator_removal_handover_and_offline_chief_recovery_over_real_host(
                 effort: None,
                 read: None,
                 args: Vec::new(),
+                own_hands: None,
             },
         )
         .await;

@@ -18,12 +18,14 @@ use cf_ledger::{Ledger, LedgerError, SaidCopy, SaidLine, Sayer};
 /// The most of a record a copy reads: its end. Past it, the record's front is not copied.
 pub(crate) const COPY_MOST: u64 = 64 * 1024 * 1024;
 
-/// One conversation of a coordinator's, by its harness and the harness's own name for it.
+/// One conversation of a member's (coordinator or task-taking worker), by its harness, name,
+/// and optional task id (used to locate per-task launch directories for Devin exports, `A2-16`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Conversation {
     pub member_id: i64,
     pub harness: String,
     pub name: String,
+    pub task_id: Option<i64>,
 }
 
 /// Copies what the record of `of` says into the store; where it cannot be read, keeps why.
@@ -84,6 +86,7 @@ fn kept_lines(entries: &[Entry]) -> Vec<SaidLine> {
             !(unreadable && std::mem::replace(&mut unreadable_kept, true))
         })
         .map(|entry| SaidLine {
+            id: 0,
             who: match entry.who {
                 Who::Person => Sayer::Person,
                 Who::Agent => Sayer::Agent,

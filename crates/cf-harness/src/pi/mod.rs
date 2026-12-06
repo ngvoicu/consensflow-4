@@ -226,6 +226,7 @@ mod tests {
             mcp,
             role_brief: "You are a worker.",
             own_settings: crate::OwnSettings::None,
+            via_batch_shim: false,
         })
     }
 
@@ -381,6 +382,7 @@ console.log(JSON.stringify({ received, leftover: existsSync(door), taking: exist
             mcp: Some(&mcp),
             role_brief: "",
             own_settings: crate::OwnSettings::None,
+            via_batch_shim: false,
         });
         let listed = |what: &str| Pi.flags().iter().any(|flag| flag.flag.starts_with(what));
         for arg in spec.args.iter().filter(|arg| arg.starts_with("--")) {

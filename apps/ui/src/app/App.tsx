@@ -1,28 +1,59 @@
-import { type CSSProperties, type KeyboardEvent, type PointerEvent, useCallback, useEffect, useRef, useState } from "react";
+import {
+  type CSSProperties,
+  Fragment,
+  type KeyboardEvent,
+  type PointerEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import type { MemberView } from "../bindings/MemberView";
 import type { TaskView } from "../bindings/TaskView";
+import { ask } from "../host/board";
 import type { Link } from "../host/link";
 import type { MachinesApi, MachinesState } from "../host/machines";
+import { PROTOCOL_VERSION } from "../host/protocol";
+import { InboxRead, type InboxShown } from "../state/inboxRead";
 import { BoardPage } from "./Board";
-import { ask } from "../host/board";
+import { ChiefColumn } from "./ChiefColumn";
 import { InboxDialog, NewTaskDialog, StackDialog } from "./Dialogs";
 import { AddMachineDialog } from "./dialogs/AddMachineDialog";
+import { ImportCf3Dialog } from "./dialogs/ImportCf3Dialog";
 import { MachineSettingsDialog } from "./dialogs/MachineSettingsDialog";
-import { Dock } from "./Dock";
 import { useBoard, useLinkState, useProjects } from "./hooks";
 import { waitingForYou } from "./lanes";
-import { boardWithin, type Folds, keep, keepFolds, kept, keptFolds, keptShare, type Panel, SHARE, shareFor, toggled } from "./layout";
+import {
+  DIVIDER,
+  dragAdjacentShares,
+  type Folds,
+  keepFolds,
+  keepShares,
+  keptFolds,
+  keptShares,
+  type Panel,
+  presentColumns,
+  resolveColumns,
+  type ResolvedColumn,
+  shareStorageKey,
+  toggled,
+  type WorkspaceColumn,
+} from "./layout";
+import { LeadsColumn } from "./LeadsColumn";
 import { MachineSwitcher } from "./MachineSwitcher";
 import { FoldButton, Problem } from "./parts";
 import { DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RenameDialog } from "./ProjectDialogs";
 import { isMenuKey, projectToShow, takesTasks } from "./projectForms";
 import { type Back, type ProjectAction, ProjectMenu } from "./ProjectMenu";
-import { InboxRead, type InboxShown } from "../state/inboxRead";
 import { TaskDrawer } from "./TaskDrawer";
+import { cardAsked, cardsOf } from "./TerminalCard";
+import { WorkersColumn } from "./WorkersColumn";
 
 /**
- * The window: the projects on the left, one project's board, and its terminals on the
- * right. Either side folds away to a rail; the divider between the board and the terminals
- * sets how they share the width.
+ * The window: projects sidebar on the left and a 2/3/4-column resizable, collapsible workspace:
+ *   [Leads (when >= 1)] | [Chief (when staffed)] | [Board (always)] | [Workers (when shown)]
+ * Columns collapse via CSS `display: none` so mounted terminals never unmount or replay (`#17`).
  */
 export function App({
   link,
@@ -40,8 +71,8 @@ export function App({
     activeMachineId: "local",
     connectionGen: 1,
     appVersion: "",
-    minProtocol: 15,
-    maxProtocol: 15,
+    minProtocol: PROTOCOL_VERSION,
+    maxProtocol: PROTOCOL_VERSION,
     machines: [],
   });
   const [switchingMachine, setSwitchingMachine] = useState(false);
@@ -57,31 +88,38 @@ export function App({
   const { projects, problem: projectsProblem } = useProjects(link, since, sessionScope);
   const [project, setProject] = useState<string | null>(null);
   const { board, problem: boardProblem, refresh } = useBoard(link, project, since, sessionScope);
-  // The workers' terminals the person asked to see, for each project: a terminal shown
-  // stays shown across a switch of project and back.
+  // Shown worker terminals per project: persists across project switching.
   const [shownIn, setShownIn] = useState<Record<string, string[]>>({});
-  // The terminal to bring into view: a member's, or one task's of a member that takes tasks.
   const [reveal, setReveal] = useState<{ member: string; task: string | null; n: number } | null>(null);
+  const [lit, setLit] = useState<string | null>(null);
   const [openTask, setOpenTask] = useState<string | null>(null);
   const [dialog, setDialog] = useState<
     | { kind: "new" }
     | { kind: "stack"; title: string; tasks: string[] }
     | { kind: "newProject" }
+    | { kind: "importCf3" }
     | { kind: "addMachine" }
     | { kind: "machineSettings" }
-    /** A project's own dialog; `fromMenu` when its menu opened it, and the keyboard goes back to the project. */
     | { kind: "rename" | "describe" | "settings"; slug: string; fromMenu: boolean }
     | null
   >(null);
-  // The menu of a project in the list, open at a place in the window.
   const [menu, setMenu] = useState<{ slug: string; x: number; y: number } | null>(null);
-  // What came of the last thing the person did to a project, said at the foot of the board.
   const [said, setSaid] = useState<string | null>(null);
   const [closing, setClosing] = useState(false);
   const [folds, setFolds] = useState<Folds>(keptFolds);
-  const [share, setShare] = useState<number | null>(() => keptShare(kept(SHARE)));
+  const [focusedColumn, setFocusedColumn] = useState<WorkspaceColumn | null>("board");
+  const [sharesByKey, setSharesByKey] = useState<Record<string, Record<WorkspaceColumn, number>>>({});
+  const [roomWidth, setRoomWidth] = useState<number>(() =>
+    typeof window !== "undefined" && window.innerWidth > 0 ? Math.max(960, window.innerWidth - 224) : 1280,
+  );
   const [resizing, setResizing] = useState(false);
-  // The person's inbox is read once, where its answer is never dropped, and shown as read.
+  const dragRef = useRef<{
+    leftId: WorkspaceColumn;
+    rightId: WorkspaceColumn;
+    startX: number;
+    startResolved: ResolvedColumn[];
+  } | null>(null);
+
   const [inboxShown, setInboxShown] = useState<InboxShown>(null);
   const refreshNow = useRef(refresh);
   refreshNow.current = refresh;
@@ -93,12 +131,25 @@ export function App({
     }
   };
   const main = useRef<HTMLElement>(null);
-  const boardBox = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    const el = main.current;
+    if (!el) return;
+    const measure = () => {
+      const w = Math.round(el.getBoundingClientRect().width);
+      if (w > 0) {
+        setRoomWidth(w);
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const obs = new ResizeObserver(measure);
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, []);
 
   const refreshMachines = useCallback(async () => {
-    if (!machines) {
-      return;
-    }
+    if (!machines) return;
     try {
       const next = await machines.list();
       setMachinesState(next);
@@ -125,9 +176,7 @@ export function App({
   };
 
   const selectMachine = async (machineId: string) => {
-    if (!machines) {
-      return;
-    }
+    if (!machines) return;
     setSwitchingMachine(true);
     try {
       const next = await machines.select(machineId);
@@ -141,7 +190,6 @@ export function App({
     }
   };
 
-  // A project just started is shown at once, before the list of projects has heard of it.
   const justStarted = useRef<string | null>(null);
   useEffect(() => {
     const listed = projects?.map((one) => one.slug) ?? null;
@@ -154,77 +202,144 @@ export function App({
     }
   }, [projects, project]);
 
-  const fold = (panel: Panel) => {
+  const chief = useMemo(() => board?.members.find((m) => m.role === "chief") ?? null, [board]);
+  const leads = useMemo(() => board?.members.filter((m) => m.role === "lead") ?? [], [board]);
+  const shown = (project && shownIn[project]) || [];
+  const shownWorkers = useMemo<MemberView[]>(
+    () =>
+      board
+        ? shown
+            .map((name) => board.members.find((m) => m.name === name && takesTasks(m.role)))
+            .filter((m): m is MemberView => m !== undefined)
+        : [],
+    [board, shown],
+  );
+
+  const present = useMemo(
+    () =>
+      presentColumns({
+        hasLeads: leads.length > 0,
+        hasChief: chief !== null,
+        hasShownWorkers: shownWorkers.length > 0,
+      }),
+    [leads.length, chief, shownWorkers.length],
+  );
+  const presentKey = shareStorageKey(present);
+  const activeShares = sharesByKey[presentKey] ?? keptShares(present);
+  const resolved = useMemo(
+    () => resolveColumns(present, folds, activeShares, roomWidth, focusedColumn),
+    [present, folds, activeShares, roomWidth, focusedColumn],
+  );
+
+  const gridTemplateColumns = useMemo(() => {
+    if (resolved.length === 0) return "minmax(0, 1fr)";
+    const expandedCount = resolved.filter((c) => !c.collapsed).length;
+    return resolved
+      .map((col, idx) => {
+        const track = col.collapsed
+          ? `${col.widthPx}px`
+          : expandedCount === 1
+            ? "minmax(0, 1fr)"
+            : `minmax(${col.minPx}px, ${col.widthPx}fr)`;
+        return idx === 0 ? track : `${DIVIDER}px ${track}`;
+      })
+      .join(" ");
+  }, [resolved]);
+
+  const foldPanel = (panel: Panel) => {
     setFolds((was) => {
-      const now = toggled(was, panel);
-      keepFolds(now);
-      return now;
-    });
-  };
-  const unfold = (panel: Panel) => {
-    setFolds((was) => {
-      if (!was[panel]) {
-        return was;
-      }
-      const now = toggled(was, panel);
+      const now = toggled(was, panel, present);
       keepFolds(now);
       return now;
     });
   };
 
-  // The divider, dragged or moved with the arrow keys, sets the board's width; what is kept
-  // is the terminals' share of the whole window.
-  const boardAt = (pixels: number, save: boolean) => {
-    const room = main.current?.getBoundingClientRect().width ?? 0;
-    const next = shareFor(boardWithin(pixels, room), room, window.innerWidth);
-    setShare(next);
-    if (save) {
-      keep(SHARE, String(next));
+  const toggleWorkspaceColumn = (col: ResolvedColumn) => {
+    if (col.autoRailed && !col.userCollapsed) {
+      // Expanding an auto-railed column focuses it without persisting a derived fold.
+      setFocusedColumn(col.id);
+      return;
+    }
+    const expanding = col.collapsed;
+    foldPanel(col.id);
+    if (expanding) {
+      setFocusedColumn(col.id);
     }
   };
-  const boardLeft = () => boardBox.current?.getBoundingClientRect().left ?? 0;
-  const grip = {
-    onPointerDown: (event: PointerEvent<HTMLDivElement>) => {
-      event.preventDefault();
-      try {
-        // So that the pointer is the divider's while it moves, over the terminals too.
-        event.currentTarget.setPointerCapture(event.pointerId);
-      } catch {
-        // A pointer that cannot be held is followed while it stays over the divider.
-      }
-      setResizing(true);
-    },
-    onPointerMove: (event: PointerEvent<HTMLDivElement>) => {
-      if (resizing) {
-        boardAt(event.clientX - boardLeft(), false);
-      }
-    },
-    onPointerUp: (event: PointerEvent<HTMLDivElement>) => {
-      if (resizing) {
-        setResizing(false);
-        boardAt(event.clientX - boardLeft(), true);
-      }
-    },
-    onPointerCancel: () => setResizing(false),
-    onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => {
-      const step = event.key === "ArrowLeft" ? -32 : event.key === "ArrowRight" ? 32 : null;
-      if (step !== null) {
+
+  const unfoldColumn = (colId: WorkspaceColumn) => {
+    setFocusedColumn(colId);
+    setFolds((was) => {
+      if (!was[colId]) return was;
+      const now = { ...was, [colId]: false };
+      keepFolds(now);
+      return now;
+    });
+  };
+
+  const dividerHandlers = (dividerIndex: number) => {
+    // Find nearest expanded column on each side of this divider.
+    const leftExpanded = [...resolved.slice(0, dividerIndex)].reverse().find((c) => !c.collapsed);
+    const rightExpanded = resolved.slice(dividerIndex).find((c) => !c.collapsed);
+    const disabled = !leftExpanded || !rightExpanded;
+    return {
+      disabled,
+      leftId: leftExpanded?.id,
+      rightId: rightExpanded?.id,
+      onPointerDown: (event: PointerEvent<HTMLDivElement>) => {
+        if (disabled || !leftExpanded || !rightExpanded) return;
         event.preventDefault();
-        boardAt((boardBox.current?.getBoundingClientRect().width ?? 0) + step, true);
-      }
-    },
+        try {
+          event.currentTarget.setPointerCapture(event.pointerId);
+        } catch {
+          // Fallback without pointer capture.
+        }
+        dragRef.current = {
+          leftId: leftExpanded.id,
+          rightId: rightExpanded.id,
+          startX: event.clientX,
+          startResolved: resolved,
+        };
+        setResizing(true);
+      },
+      onPointerMove: (event: PointerEvent<HTMLDivElement>) => {
+        const drag = dragRef.current;
+        if (!drag) return;
+        const next = dragAdjacentShares(drag.startResolved, drag.leftId, drag.rightId, event.clientX - drag.startX);
+        setSharesByKey((prev) => ({ ...prev, [presentKey]: next }));
+      },
+      onPointerUp: (event: PointerEvent<HTMLDivElement>) => {
+        const drag = dragRef.current;
+        if (!drag) return;
+        dragRef.current = null;
+        setResizing(false);
+        const next = dragAdjacentShares(drag.startResolved, drag.leftId, drag.rightId, event.clientX - drag.startX);
+        setSharesByKey((prev) => ({ ...prev, [presentKey]: next }));
+        keepShares(present, next);
+      },
+      onPointerCancel: () => {
+        dragRef.current = null;
+        setResizing(false);
+      },
+      onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => {
+        if (disabled || !leftExpanded || !rightExpanded) return;
+        const step = event.key === "ArrowLeft" ? -32 : event.key === "ArrowRight" ? 32 : null;
+        if (step === null) return;
+        event.preventDefault();
+        const next = dragAdjacentShares(resolved, leftExpanded.id, rightExpanded.id, step);
+        setSharesByKey((prev) => ({ ...prev, [presentKey]: next }));
+        keepShares(present, next);
+      },
+    };
   };
 
   const current = projects?.find((one) => one.slug === project);
-  const focusProject = (slug: string) => document.querySelector<HTMLElement>(`.project[data-slug="${CSS.escape(slug)}"] .project-select`)?.focus();
-  // The menu shuts, and the keyboard goes back to its project: at once, or unless the press
-  // that shut it put the keyboard somewhere.
+  const focusProject = (slug: string) =>
+    document.querySelector<HTMLElement>(`.project[data-slug="${CSS.escape(slug)}"] .project-select`)?.focus();
   const closeMenu = (back: Back) => {
     const slug = menu?.slug;
     setMenu(null);
-    if (!slug) {
-      return;
-    }
+    if (!slug) return;
     if (back === "now") {
       focusProject(slug);
     } else {
@@ -239,11 +354,8 @@ export function App({
   const chosen = (action: ProjectAction) => {
     const slug = menu?.slug;
     setMenu(null);
-    if (!slug) {
-      return;
-    }
+    if (!slug) return;
     if (action === "settings") {
-      // The page shows the project first, if the board shows another.
       setProject(slug);
       setOpenTask(null);
     }
@@ -253,54 +365,99 @@ export function App({
     const was = dialog;
     setDialog(null);
     if (was && "fromMenu" in was && was.fromMenu) {
-      // After the dialog has gone from the page, the keyboard is the project's again.
       setTimeout(() => focusProject(was.slug));
     }
   };
   const ofDialog = dialog && "slug" in dialog ? projects?.find((one) => one.slug === dialog.slug) : undefined;
   const task: TaskView | undefined = board?.tasks.find((one) => one.id === openTask);
-  const shown = (project && shownIn[project]) || [];
   const waiting = board ? waitingForYou(board).unread : 0;
 
-  const showTerminal = (member: string, task: string | null = null) => {
-    if (!board) {
-      return;
+  const showTerminal = (member: string, taskId: string | null = null) => {
+    if (!board) return;
+    const found = board.members.find((one) => one.name === member);
+    const role = found?.role;
+    if (role === "chief") {
+      unfoldColumn("chief");
+      setLit(member);
+    } else if (role === "lead") {
+      unfoldColumn("leads");
+      setLit(member);
+    } else if (role !== undefined && takesTasks(role)) {
+      if (!shown.includes(member)) {
+        setShownIn((was) => ({ ...was, [board.project.slug]: [...(was[board.project.slug] ?? []), member] }));
+      }
+      unfoldColumn("workers");
+      const nextCards = cardsOf(found ? [found] : []);
+      setLit(cardAsked(nextCards, member, taskId));
     }
-    // The Chief's and the leads' terminals are always in the dock: they are only brought into view.
-    const role = board.members.find((one) => one.name === member)?.role;
-    const isWorker = role !== undefined && takesTasks(role);
-    if (isWorker && !shown.includes(member)) {
-      setShownIn((was) => ({ ...was, [board.project.slug]: [...(was[board.project.slug] ?? []), member] }));
-    }
-    unfold("dock");
-    setReveal((was) => ({ member, task, n: (was?.n ?? 0) + 1 }));
+    setReveal((was) => ({ member, task: taskId, n: (was?.n ?? 0) + 1 }));
   };
+
   const hideTerminal = (member: string) => {
     if (board) {
-      setShownIn((was) => ({ ...was, [board.project.slug]: (was[board.project.slug] ?? []).filter((one) => one !== member) }));
+      setShownIn((was) => ({
+        ...was,
+        [board.project.slug]: (was[board.project.slug] ?? []).filter((one) => one !== member),
+      }));
     }
   };
-  // Close: the project's terminals are ended and it is paused, until the person resumes it.
+
   const closeProject = async () => {
-    if (!project) {
-      return;
-    }
+    if (!project) return;
     setClosing(true);
     const answer = await ask(link, project, { call: "projectClose" });
     setClosing(false);
     if (!answer.ok) {
       setSaid(answer.why);
     } else if (answer.reply.reply === "projectClosed") {
-      setSaid(answer.reply.all_ended ? null : "Closed, and something a terminal started could not be ended: look at that team member's line.");
+      setSaid(
+        answer.reply.all_ended
+          ? null
+          : "Closed, and something a terminal started could not be ended: look at that team member's line.",
+      );
     }
     refresh();
   };
-  const openStack = dialog?.kind === "stack" && board ? dialog.tasks.map((id) => board.tasks.find((one) => one.id === id)).filter((one): one is TaskView => one !== undefined) : [];
+  const openStack =
+    dialog?.kind === "stack" && board
+      ? dialog.tasks
+          .map((id) => board.tasks.find((one) => one.id === id))
+          .filter((one): one is TaskView => one !== undefined)
+      : [];
+
+  const boardCol = resolved.find((c) => c.id === "board");
 
   return (
     <div className="shell" data-projects={folds.projects ? "hidden" : "shown"}>
       <header className="command-bar">
-        <span className="brand">ConsensFlow</span>
+        <span className="brand">
+          <svg className="brand-mark" viewBox="0 0 32 32" width="18" height="18" aria-hidden="true">
+            <defs>
+              <linearGradient id="cf4BrandL" x1="2" y1="16" x2="15" y2="16" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stopColor="#6EE7C8" />
+                <stop offset="100%" stopColor="#0F766E" />
+              </linearGradient>
+              <linearGradient id="cf4BrandR" x1="17" y1="16" x2="30" y2="16" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stopColor="#38BDF8" />
+                <stop offset="100%" stopColor="#6366F1" />
+              </linearGradient>
+            </defs>
+            <g fill="url(#cf4BrandL)">
+              <path d="M5 7C9 8 11 13 15 15.2V16C11 14 8 10 3.5 9.5Z" />
+              <path d="M2.6 12C7.5 12.2 10.5 14.5 15 15.6V16.4C10.5 15.5 7.5 14.4 2.2 14.8Z" />
+              <path d="M2.2 17.2C7.5 17.6 10.5 16.5 15 15.6V16.4C10.5 17.5 7.5 19.8 2.6 20Z" />
+              <path d="M3.5 22.5C8 22 11 18 15 16V16.8C11 19 9 24 5 25Z" />
+            </g>
+            <g fill="url(#cf4BrandR)">
+              <path d="M27 7C23 8 21 13 17 15.2V16C21 14 24 10 28.5 9.5Z" />
+              <path d="M29.4 12C24.5 12.2 21.5 14.5 17 15.6V16.4C21.5 15.5 24.5 14.4 29.8 14.8Z" />
+              <path d="M29.8 17.2C24.5 17.6 21.5 16.5 17 15.6V16.4C21.5 17.5 24.5 19.8 29.4 20Z" />
+              <path d="M28.5 22.5C24 22 21 18 17 16V16.8C21 19 23 24 27 25Z" />
+            </g>
+            <circle cx="16" cy="16" r="2.7" fill="#FFFFFF" />
+          </svg>
+          ConsensFlow
+        </span>
         {machines ? (
           <MachineSwitcher
             activeMachineId={activeMachineId}
@@ -382,7 +539,7 @@ export function App({
       <nav className="sidebar" aria-label="Projects">
         <div className="panel-head">
           <h2 className="sidebar-title">Projects</h2>
-          <FoldButton pressed={!folds.projects} what="projects" to="left" onClick={() => fold("projects")} />
+          <FoldButton pressed={!folds.projects} what="projects" to="left" onClick={() => foldPanel("projects")} />
         </div>
         <ul className="projects">
           {projects?.map((one) => (
@@ -391,7 +548,6 @@ export function App({
               className="project"
               data-slug={one.slug}
               data-current={one.slug === project ? "true" : undefined}
-              // Its menu, where the pointer is; the browser's own is kept away.
               onContextMenu={(event) => {
                 event.preventDefault();
                 setMenu({ slug: one.slug, x: event.clientX, y: event.clientY });
@@ -408,7 +564,6 @@ export function App({
                   setOpenTask(null);
                   setDialog(null);
                 }}
-                // And from the keyboard, under the project.
                 onKeyDown={(event) => {
                   if (isMenuKey(event)) {
                     event.preventDefault();
@@ -431,67 +586,149 @@ export function App({
             </li>
           ) : null}
         </ul>
+        {connectedHost?.capabilities.includes("cf3-import") ? (
+          <div className="sidebar-footer">
+            <button type="button" className="quiet-button sidebar-import-btn" onClick={() => setDialog({ kind: "importCf3" })}>
+              Import from CF3…
+            </button>
+          </div>
+        ) : null}
       </nav>
 
       <main
         className="main"
         ref={main}
-        data-board={folds.board ? "hidden" : "shown"}
-        data-dock={folds.dock ? "hidden" : "shown"}
         data-resizing={resizing ? "true" : undefined}
-        style={share === null ? undefined : ({ "--dock-share": String(share) } as CSSProperties)}
+        style={{ gridTemplateColumns } as CSSProperties}
       >
-        <section className="board" ref={boardBox} aria-label="Board">
-          {boardProblem ? (
-            <Problem>{boardProblem}</Problem>
-          ) : board ? (
-            <BoardPage
-              bridge={link}
-              board={board}
-              actions={{
-                shown,
-                onShowTerminal: showTerminal,
-                onHideTerminal: hideTerminal,
-                onOpenTask: (one) => setOpenTask(one.id),
-                onOpenStack: (title, tasks) => setDialog({ kind: "stack", title, tasks: tasks.map((one) => one.id) }),
-                onInbox: openInbox,
-                onChanged: refresh,
-              }}
-            />
-          ) : (
-            <p className="board-empty">{project && state.kind === "connected" ? "Reading the board…" : ""}</p>
-          )}
-        </section>
-        <div className="divider">
-          <FoldButton pressed={!folds.board} what="board" to="left" onClick={() => fold("board")} />
-          <div className="divider-grip" role="separator" aria-orientation="vertical" aria-label="Board width" tabIndex={0} {...grip} />
-        </div>
-        {board ? (
-          <Dock
-            key={`${sessionScope}:${board.project.slug}`}
-            bridge={link}
-            board={board}
-            since={since ?? 0}
-            hostId={connectedHost?.hostId}
-            bootId={connectedHost?.bootId}
-            isRemote={isRemote}
-            shown={shown}
-            reveal={reveal}
-            folded={folds.dock}
-            onFold={() => fold("dock")}
-            onHide={hideTerminal}
-            onChanged={refresh}
-          />
-        ) : (
-          <aside className="dock" aria-label="Terminal dock">
-            <div className="panel-head dock-head">
-              <h2 className="dock-title">Terminals</h2>
-              <FoldButton pressed={!folds.dock} what="terminals" to="right" onClick={() => fold("dock")} />
-            </div>
-            <section className="stage" aria-label="Terminals" />
-          </aside>
-        )}
-        {board && task ? <TaskDrawer key={task.id} bridge={link} board={board} task={task} onShowTerminal={showTerminal} onClose={() => setOpenTask(null)} onChanged={refresh} /> : null}
+        {resolved.map((col, idx) => {
+          const divider = idx > 0 ? dividerHandlers(idx) : null;
+          return (
+            <Fragment key={col.id}>
+              {divider ? (
+                <div
+                  className="col-divider"
+                  data-disabled={divider.disabled ? "true" : undefined}
+                  role="separator"
+                  aria-orientation="vertical"
+                  aria-label={`Resize ${divider.leftId ?? "left"} and ${divider.rightId ?? "right"}`}
+                  tabIndex={divider.disabled ? -1 : 0}
+                  onPointerDown={divider.onPointerDown}
+                  onPointerMove={divider.onPointerMove}
+                  onPointerUp={divider.onPointerUp}
+                  onPointerCancel={divider.onPointerCancel}
+                  onKeyDown={divider.onKeyDown}
+                />
+              ) : null}
+              {col.id === "leads" && board ? (
+                <LeadsColumn
+                  key={`${sessionScope}:${board.project.slug}:leads`}
+                  bridge={link}
+                  project={board.project.slug}
+                  leads={leads}
+                  since={since ?? 0}
+                  hostId={connectedHost?.hostId}
+                  bootId={connectedHost?.bootId}
+                  isRemote={isRemote}
+                  lit={lit}
+                  collapsed={col.collapsed}
+                  autoRailed={col.autoRailed}
+                  reveal={reveal}
+                  onToggle={() => toggleWorkspaceColumn(col)}
+                  onFocusColumn={() => setFocusedColumn("leads")}
+                  onLit={setLit}
+                  onChanged={refresh}
+                />
+              ) : col.id === "chief" && board && chief ? (
+                <ChiefColumn
+                  key={`${sessionScope}:${board.project.slug}:chief`}
+                  bridge={link}
+                  project={board.project.slug}
+                  chief={chief}
+                  since={since ?? 0}
+                  hostId={connectedHost?.hostId}
+                  bootId={connectedHost?.bootId}
+                  isRemote={isRemote}
+                  lit={lit === chief.name}
+                  collapsed={col.collapsed}
+                  autoRailed={col.autoRailed}
+                  reveal={reveal}
+                  onToggle={() => toggleWorkspaceColumn(col)}
+                  onFocusColumn={() => setFocusedColumn("chief")}
+                  onLit={() => setLit(chief.name)}
+                  onChanged={refresh}
+                />
+              ) : col.id === "board" ? (
+                <section
+                  key="board"
+                  className="workspace-col board-col"
+                  data-column="board"
+                  data-collapsed={boardCol?.collapsed ? "true" : undefined}
+                  data-autorailed={boardCol?.autoRailed ? "true" : undefined}
+                  aria-label="Board"
+                  onFocusCapture={() => setFocusedColumn("board")}
+                >
+                  <div className="panel-head col-head">
+                    <h2 className="col-title">Board</h2>
+                    {present.length > 1 && boardCol ? (
+                      <FoldButton pressed={!boardCol.collapsed} what="board" to="left" onClick={() => toggleWorkspaceColumn(boardCol)} />
+                    ) : null}
+                  </div>
+                  {boardCol?.collapsed ? (
+                    <button type="button" className="col-rail-label" onClick={() => toggleWorkspaceColumn(boardCol)} title="Expand Board">
+                      Board
+                    </button>
+                  ) : null}
+                  <div className="col-body board">
+                    {boardProblem ? (
+                      <Problem>{boardProblem}</Problem>
+                    ) : board ? (
+                      <BoardPage
+                        bridge={link}
+                        board={board}
+                        actions={{
+                          shown,
+                          onShowTerminal: showTerminal,
+                          onHideTerminal: hideTerminal,
+                          onOpenTask: (one) => setOpenTask(one.id),
+                          onOpenStack: (title, tasks) => setDialog({ kind: "stack", title, tasks: tasks.map((one) => one.id) }),
+                          onInbox: openInbox,
+                          onChanged: refresh,
+                        }}
+                      />
+                    ) : (
+                      <p className="board-empty">{project && state.kind === "connected" ? "Reading the board…" : ""}</p>
+                    )}
+                  </div>
+                </section>
+              ) : col.id === "workers" && board ? (
+                <WorkersColumn
+                  key={`${sessionScope}:${board.project.slug}:workers`}
+                  bridge={link}
+                  board={board}
+                  workers={shownWorkers}
+                  since={since ?? 0}
+                  hostId={connectedHost?.hostId}
+                  bootId={connectedHost?.bootId}
+                  isRemote={isRemote}
+                  lit={lit}
+                  collapsed={col.collapsed}
+                  autoRailed={col.autoRailed}
+                  reveal={reveal}
+                  onToggle={() => toggleWorkspaceColumn(col)}
+                  onFocusColumn={() => setFocusedColumn("workers")}
+                  onLit={setLit}
+                  onHide={hideTerminal}
+                  onChanged={refresh}
+                />
+              ) : null}
+            </Fragment>
+          );
+        })}
+
+        {board && task ? (
+          <TaskDrawer key={task.id} bridge={link} board={board} task={task} onShowTerminal={showTerminal} onClose={() => setOpenTask(null)} onChanged={refresh} />
+        ) : null}
         {said ? (
           <p className="status" role="status" aria-live="polite">
             {said}
@@ -515,6 +752,20 @@ export function App({
             setProject(started.slug);
             setOpenTask(null);
             setSaid(words);
+          }}
+          onClose={closeDialog}
+        />
+      ) : null}
+      {dialog?.kind === "importCf3" ? (
+        <ImportCf3Dialog
+          bridge={link}
+          onImported={(imported, words) => {
+            setSaid(words);
+            const first = imported[0];
+            if (first && !project) {
+              setProject(first.slug);
+            }
+            refresh();
           }}
           onClose={closeDialog}
         />

@@ -510,6 +510,7 @@ mod tests {
             mcp,
             role_brief: "You are a worker.",
             own_settings: crate::OwnSettings::None,
+            via_batch_shim: false,
         })
     }
 
@@ -575,6 +576,7 @@ mod tests {
                 mcp: None,
                 role_brief: "You are a worker.",
                 own_settings: crate::OwnSettings::None,
+                via_batch_shim: false,
             })
             .args;
         but_hooks(&args)
@@ -671,6 +673,7 @@ mod tests {
                 mcp: Some(&mcp),
                 role_brief: "You are a worker.",
                 own_settings: crate::OwnSettings::None,
+                via_batch_shim: false,
             })
         };
         let from = ("CF4_SESSION_FROM".to_owned(), "MUSE_SESSION_ID".to_owned());
@@ -711,6 +714,7 @@ mod tests {
             mcp: None,
             role_brief,
             own_settings,
+            via_batch_shim: false,
         })
     }
 

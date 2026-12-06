@@ -222,7 +222,11 @@ fn a_member_the_person_stopped_is_not_started_until_they_start_it_again() {
     let now = member(&scene);
     assert!(!now.running, "a stopped team member was started for a message");
     assert_eq!(now.held.as_deref(), Some("you stopped it; start it again with: cf4 team start w1"));
-    assert!(scene.cf4(&["board"]).contains("  w1  standard worker  scripted  stopped"), "{}", scene.cf4(&["board"]));
+    assert!(
+        scene.cf4(&["board"]).contains("  w1  standard worker  scripted  busy on T-1 (paused by person)"),
+        "{}",
+        scene.cf4(&["board"])
+    );
 
     // It stays stopped when the host is started again on the same store.
     scene.host.stop();
@@ -375,7 +379,6 @@ fn a_chief_whose_harness_ends_as_it_starts_says_so_with_nothing_to_read() {
             name: None,
             members: vec![cf_proto::board::MemberSpec {
                 tier: None,
-                roles: Vec::new(),
                 backup_of: None,
                 own_hands: false,
                 name: "chief".to_owned(),
@@ -954,7 +957,6 @@ fn a_harness_error_on_an_open_task_tells_the_chief_once_and_an_approval_waits_fo
     // worker and task, and leave the task open. This is the case I've seen leave work
     // queued with nobody told."
     let scene = Scene::new(Door::TypedLine);
-    scene.member("chief", "chief", &[&format!("cf4 inbox > {}", scene.o("chief-read.txt"))]);
     let report = |state: &str| format!("printf '\\033]7501;state={state}:app=standin\\007' > /dev/tty");
     // w1's harness reports an error in the middle of its task, twice, and stays there.
     scene.member(
@@ -969,6 +971,7 @@ fn a_harness_error_on_an_open_task_tells_the_chief_once_and_an_approval_waits_fo
         "complex",
         &[&format!("cf4 inbox > /dev/null; {}; sleep 600", report("blocked"))],
     );
+    scene.member("chief", "chief", &[&format!("cf4 inbox > {}", scene.o("chief-read.txt"))]);
     scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
     scene.cf4(&["task", "new", "Say hi too", "--brief", "Write hi.", "--to", "w2"]);
     scene.wait_task("T-1", TaskState::Working);
@@ -1093,9 +1096,10 @@ fn a_question_inside_a_turn_does_not_begin_another_turn() {
 #[test]
 fn what_the_person_writes_to_the_chief_is_brought_ahead_of_what_waited() {
     let scene = Scene::new(Door::TypedLine);
+    // Staff w1 before starting the Chief's busy turn so adding w1 does not emit a mid-session brief-change notice.
+    scene.member("w1", "worker", &["cf4 inbox > /dev/null; cf4 task finish 'the result of the worker'"]);
     three_things_wait_for_a_busy_chief(&scene, "cf4 inbox");
     // A worker's result waits; then the person writes.
-    scene.member("w1", "worker", &["cf4 inbox > /dev/null; cf4 task finish 'the result of the worker'"]);
     scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
     scene.wait_task("T-1", TaskState::Done);
     scene.cf4(&["say", "chief", "A word from the person."]);

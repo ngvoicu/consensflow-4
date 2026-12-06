@@ -50,8 +50,13 @@ const FLAGS: &[Flag] = &[
         flag: "-c mcp_servers.cf-board={command, args, env, default_tools_approval_mode=\"approve\"}",
         why: "the board's MCP server, beside the person's own. Its tools are approved for this \
               launch: Codex's sandbox keeps the cf4 command from the host, so the tools are \
-              how the agent reaches the board. The server's own instructions carry the team member's \
-              role text",
+              how the agent reaches the board",
+    },
+    Flag {
+        flag: "-c developer_instructions=<role brief>",
+        why: "injects the team member's named role brief directly into Codex's developer prompt \
+              for this launch (replaces any user developer_instructions for a team run; omitted \
+              under Windows .cmd/.bat shims where the brief is delivered on first inbox read)",
     },
     Flag {
         flag: "-c shell_environment_policy.set.<NAME>=<value>",
@@ -319,7 +324,7 @@ impl Harness for Codex {
             effort_setting: Some("model_reasoning_effort"),
             fixed: &["-a", "--ask-for-approval", "-s", "--sandbox"],
             fixed_flags: &["--full-auto", "--dangerously-bypass-approvals-and-sandbox"],
-            fixed_settings: &["approval_policy", "sandbox_mode", "projects"],
+            fixed_settings: &["approval_policy", "sandbox_mode", "projects", "developer_instructions"],
             ..Default::default()
         }
     }
@@ -383,7 +388,6 @@ impl Harness for Codex {
         );
         if let Some(mcp) = member.mcp {
             let mut env = mcp.env.clone();
-            env.push(("CF4_BRIEF".to_owned(), "1".to_owned()));
             env.push(("CF4_SESSION_META".to_owned(), THREAD_IN_META.to_owned()));
             let list: Vec<String> = mcp.args.iter().map(|arg| toml_string(arg)).collect();
             set(
@@ -395,6 +399,15 @@ impl Harness for Codex {
                     toml_table(&env)
                 ),
             );
+        }
+        // Inject the named ConsensFlow role brief directly via Codex's native
+        // `developer_instructions` config key (`A2-05`). Owned via `fixed_settings` so user flags
+        // cannot clobber it; omitted under Windows `.cmd`/`.bat` shims (`via_batch_shim`) so
+        // `cmd.exe` never breaks on 7 KB briefs containing `<` or `|` (board delivers on first
+        // inbox read instead).
+        let briefed = !member.via_batch_shim && !member.role_brief.is_empty();
+        if briefed {
+            set("developer_instructions".to_owned(), toml_string(member.role_brief));
         }
         // What must reach the agent's commands. PATH is left to the pane's own environment:
         // Codex passes that one on, and adds to it itself.
@@ -442,13 +455,11 @@ impl Harness for Codex {
             },
             // Starting, Codex reports idle, works for about a second, and reports idle again.
             status: StatusSource { settle_ms: 1500 },
-            briefed: member.mcp.is_some(),
+            briefed,
             // Unified last reply from Codex's rollout transcript (`ARCH-14`).
-            // Note on Codex 0.173.0 `SessionStart` hooks (`ARCH-15`): although
-            // `--dangerously-bypass-hook-trust` is available, Codex loads hook definitions from
-            // `hooks.json` in `CODEX_HOME` or `.codex/` rather than an additive per-launch CLI flag.
-            // To preserve zero user-config mutation, thread_id capture remains `Named::FromTheAgent`
-            // via `cf-board` MCP `_meta.openai/session` plus live role refresh on MCP `initialize`.
+            // Role identity is injected directly via `-c developer_instructions=...` (`A2-05`);
+            // thread_id capture remains `Named::FromTheAgent` via `cf-board` MCP `_meta.openai/session`
+            // and `CODEX_THREAD_ID`.
             last_reply: Some(LastReply::FromRecord),
         }
     }
@@ -488,6 +499,7 @@ mod tests {
             mcp,
             role_brief: "You are a worker.",
             own_settings: crate::OwnSettings::None,
+            via_batch_shim: false,
         })
     }
 
@@ -526,6 +538,7 @@ mod tests {
             mcp: None,
             role_brief: "",
             own_settings: crate::OwnSettings::None,
+            via_batch_shim: false,
         });
         let at = taken_up.args.iter().position(|arg| arg == bypass).unwrap();
         assert!(at < taken_up.args.len() - 2, "an option of Codex's, before its resume: {:?}", taken_up.args);
@@ -561,6 +574,7 @@ mod tests {
             mcp: None,
             role_brief: "You are a worker.",
             own_settings: crate::OwnSettings::None,
+            via_batch_shim: false,
         })
     }
 
@@ -588,23 +602,42 @@ mod tests {
     }
 
     #[test]
-    fn the_board_comes_as_tools_approved_for_the_launch_that_carry_the_role_text() {
+    fn the_board_comes_as_tools_approved_and_developer_instructions_carries_the_role_text() {
         let mcp = board();
         let spec = launch(None, &[], Some(&mcp));
         assert_eq!(
             config(&spec, "mcp_servers.cf-board"),
             Some(
                 "{command=\"/app/cf4\",args=[\"mcp\"],env={\"CF4_MEMBER\"=\"pass\",\
-                 \"CF4_BRIEF\"=\"1\",\"CF4_SESSION_META\"=\"threadId\"},\
+                 \"CF4_SESSION_META\"=\"threadId\"},\
                  default_tools_approval_mode=\"approve\"}"
             )
         );
         assert!(spec.briefed);
-        // Without the board's server nothing carries the role text: it is read with the
-        // first inbox.
-        assert!(!launch(None, &[], None).briefed);
-        // The person's own `developer_instructions` are not replaced.
-        assert_eq!(config(&spec, "developer_instructions"), None);
+        // Role brief is injected directly via `-c developer_instructions=<toml_string(brief)>` (`A2-05`).
+        assert_eq!(config(&spec, "developer_instructions"), Some("\"You are a worker.\""));
+        assert!(spec.args.windows(2).any(|w| w == ["-c", "developer_instructions=\"You are a worker.\""]));
+        // Even without MCP, Codex receives `developer_instructions`.
+        assert!(launch(None, &[], None).briefed);
+        // `developer_instructions` is owned by CF4 via `fixed_settings` so user args cannot override it.
+        assert!(Codex.pick_flags().fixed_settings.contains(&"developer_instructions"));
+        // Windows `.cmd`/`.bat` batch shims omit CLI brief and fall back to first-inbox delivery (`#14`).
+        let shim = Codex.launch(&MemberLaunch {
+            conversation: None,
+            model: None,
+            effort: None,
+            args: &[],
+            cwd: Path::new("C:\\work\\demo"),
+            launch_dir: Path::new("C:\\launch\\w1"),
+            cf4: Path::new("C:\\bin\\cf4.exe"),
+            agent_env: &[],
+            mcp: Some(&mcp),
+            role_brief: "You are a worker with <angle> | pipe.",
+            own_settings: crate::OwnSettings::None,
+            via_batch_shim: true,
+        });
+        assert!(!shim.briefed);
+        assert_eq!(config(&shim, "developer_instructions"), None);
     }
 
     #[test]

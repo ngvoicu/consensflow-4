@@ -16,7 +16,7 @@ const member = (name: string, role: MemberView["role"]): MemberView => ({
   status: null,
   unread: 0,
   held: null,
-  stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, roles: [], backupOf: null, terminals: [],
+  stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, backupOf: null, terminals: [],
   tier: role === "chief" || role === "lead" ? null : "standard",
 });
 
@@ -50,9 +50,28 @@ describe("the board's rows", () => {
     ]);
   });
 
-  it("has no row for the Chief while no task is on it: the Chief lives in its terminal's card", () => {
+  it("always shows the Chief's lane at the top when the project has a Chief, even when empty", () => {
     const rows = lanesOf(board([member("chief", "chief"), member("w1", "worker")], [task(1, "working", "w1")]));
-    expect(rows.chief).toBeNull();
+    expect(rows.chief?.member?.name).toBe("chief");
+    expect(rows.chief?.cells.backlog).toEqual([]);
+    expect(rows.chief?.cells.queued).toEqual([]);
+    expect(rows.chief?.cells.working).toEqual([]);
+  });
+
+  it("places a busy-slot routed Lined task (assignee null, routed non-null) in the slot holder's lane", () => {
+    const busyRouted: TaskView = {
+      ...task(2, "lined", null),
+      routed: { role: "worker", tier: "standard", asked: null },
+    };
+    const emptySlotRouted: TaskView = {
+      ...task(3, "lined", null),
+      routed: { role: "tester", tier: "light", asked: null },
+    };
+    const rows = lanesOf(board([member("chief", "chief"), member("w1", "worker")], [task(1, "working", "w1"), busyRouted, emptySlotRouted]));
+    expect(rows.workers[0]?.cells.working.map((t) => t.id)).toEqual(["T-1"]);
+    expect(rows.workers[0]?.cells.queued.map((t) => t.id)).toEqual(["T-2"]);
+    // Empty-slot routed task stays on the top Chief lane until a holder is hired.
+    expect(rows.chief?.cells.queued.map((t) => t.id)).toEqual(["T-3"]);
   });
 
   it("puts a task nobody holds yet on the Chief's row, which asked for it", () => {

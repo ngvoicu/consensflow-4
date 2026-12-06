@@ -7,7 +7,9 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use rusqlite::{params, Connection};
 
 use crate::schema::{from_ms, ms, NO_TASK};
-use crate::{EarlierConversation, Launched, Ledger, LedgerError, SaidConversation, SaidCopy, SaidLine, Sayer};
+use crate::{
+    ActiveConversation, EarlierConversation, Launched, Ledger, LedgerError, SaidConversation, SaidCopy, SaidLine, Sayer,
+};
 
 /// Keeps a line of a conversation as copied.
 fn said_add(
@@ -135,6 +137,27 @@ impl Ledger {
         )
     }
 
+    /// All active conversations of `member_id` (coordinator `task_id = None` and any active worker
+    /// task conversations `task_id = Some(id)`), oldest first (`A2-16`).
+    pub fn conversations_of_member(&self, member_id: i64) -> Result<Vec<ActiveConversation>, LedgerError> {
+        self.many(
+            "SELECT task_id, harness, name, began_at_ms FROM conversations
+              WHERE member_id = ?1
+              ORDER BY COALESCE(began_at_ms, 0) ASC, task_id ASC",
+            [member_id],
+            |row| {
+                let raw_task: i64 = row.get(0)?;
+                let task_id = (raw_task != NO_TASK).then_some(raw_task);
+                Ok(Ok(ActiveConversation {
+                    task_id,
+                    harness: row.get(1)?,
+                    name: row.get(2)?,
+                    began_at_ms: row.get::<_, Option<i64>>(3)?.map(from_ms),
+                }))
+            },
+        )
+    }
+
     /// Forgets one conversation of a member: its own, or a task's.
     pub fn conversation_forget(&self, member_id: i64, task: Option<i64>) -> Result<(), LedgerError> {
         self.exec(
@@ -149,17 +172,80 @@ impl Ledger {
         self.exec("DELETE FROM conversations WHERE task_id = ?1", [task_id])
     }
 
+    /// Archives one member's active task conversation into `earlier_conversations` (with `task_id`)
+    /// and removes the active pointer from `conversations` (`A2-04`).
+    pub fn conversation_archive_one(
+        &self,
+        member_id: i64,
+        task_id: i64,
+        ended_at_ms: u64,
+        cut: bool,
+    ) -> Result<(), LedgerError> {
+        self.atomic(|| {
+            let conn = self.conn();
+            conn.prepare_cached(
+                "INSERT INTO earlier_conversations (member_id, harness, name, model, effort, began_at_ms, ended_at_ms, cut, task_id)
+                 SELECT c.member_id, c.harness, c.name, COALESCE(c.launched_model, m.model_name, m.model),
+                        COALESCE(c.launched_effort, m.effort), c.began_at_ms, ?3, ?4, c.task_id
+                   FROM conversations c
+                   JOIN members m ON m.id = c.member_id
+                  WHERE c.member_id = ?1 AND c.task_id = ?2",
+            )?
+            .execute(params![member_id, task_id, ms(ended_at_ms), i64::from(cut)])?;
+            conn.prepare_cached("DELETE FROM conversations WHERE member_id = ?1 AND task_id = ?2")?
+                .execute(params![member_id, task_id])?;
+            Ok(())
+        })
+    }
+
+    /// Archives every active conversation of a task into `earlier_conversations` (with `task_id`)
+    /// and removes its active rows from `conversations` (`A2-04`).
+    pub fn conversation_archive_for_task(&self, task_id: i64, ended_at_ms: u64, cut: bool) -> Result<(), LedgerError> {
+        self.atomic(|| {
+            let conn = self.conn();
+            conn.prepare_cached(
+                "INSERT INTO earlier_conversations (member_id, harness, name, model, effort, began_at_ms, ended_at_ms, cut, task_id)
+                 SELECT c.member_id, c.harness, c.name, COALESCE(c.launched_model, m.model_name, m.model),
+                        COALESCE(c.launched_effort, m.effort), c.began_at_ms, ?2, ?3, c.task_id
+                   FROM conversations c
+                   JOIN members m ON m.id = c.member_id
+                  WHERE c.task_id = ?1",
+            )?
+            .execute(params![task_id, ms(ended_at_ms), i64::from(cut)])?;
+            conn.prepare_cached("DELETE FROM conversations WHERE task_id = ?1")?.execute([task_id])?;
+            Ok(())
+        })
+    }
+
+    /// Most recently archived conversation name for `(member_id, task_id, harness)`, used by
+    /// `--after <T-n>` to resume the previous task's worker session (`A2-04`).
+    pub fn earlier_conversation_for_task(
+        &self,
+        member_id: i64,
+        task_id: i64,
+        harness: &str,
+    ) -> Result<Option<String>, LedgerError> {
+        self.one(
+            "SELECT name FROM earlier_conversations
+              WHERE member_id = ?1 AND task_id = ?2 AND harness = ?3 AND name IS NOT NULL
+              ORDER BY id DESC LIMIT 1",
+            params![member_id, task_id, harness],
+            |row| Ok(Ok(row.get(0)?)),
+        )
+    }
+
     /// Forgets every conversation of a member: it is changed to another harness or model, and
     /// starts afresh.
     pub fn conversations_forget_for_member(&self, member_id: i64) -> Result<(), LedgerError> {
         self.exec("DELETE FROM conversations WHERE member_id = ?1", [member_id])
     }
 
-    /// Keeps a Chief's or a lead's conversation that a Switch ended, for its history.
+    /// Keeps a conversation that ended (by a Switch, task accept/cancel, or failover), for History
+    /// and `--after` session reuse (`A2-04`).
     pub fn earlier_conversation_add(&self, member_id: i64, earlier: &EarlierConversation) -> Result<(), LedgerError> {
         self.exec(
-            "INSERT INTO earlier_conversations (member_id, harness, name, model, effort, began_at_ms, ended_at_ms, cut)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO earlier_conversations (member_id, harness, name, model, effort, began_at_ms, ended_at_ms, cut, task_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 member_id,
                 earlier.harness,
@@ -168,15 +254,16 @@ impl Ledger {
                 earlier.effort,
                 earlier.began_at_ms.map(ms),
                 ms(earlier.ended_at_ms),
-                earlier.cut
+                earlier.cut,
+                earlier.task_id
             ],
         )
     }
 
-    /// A Chief's or a lead's earlier conversations, the most recently ended first.
+    /// A member's earlier conversations, the most recently ended first.
     pub fn earlier_conversations(&self, member_id: i64) -> Result<Vec<EarlierConversation>, LedgerError> {
         self.many(
-            "SELECT harness, name, model, effort, began_at_ms, ended_at_ms, cut FROM earlier_conversations
+            "SELECT harness, name, model, effort, began_at_ms, ended_at_ms, cut, task_id FROM earlier_conversations
              WHERE member_id = ?1 ORDER BY ended_at_ms DESC, id DESC",
             [member_id],
             |row| {
@@ -188,6 +275,7 @@ impl Ledger {
                     began_at_ms: row.get::<_, Option<i64>>(4)?.map(from_ms),
                     ended_at_ms: from_ms(row.get(5)?),
                     cut: row.get(6)?,
+                    task_id: row.get(7)?,
                 }))
             },
         )
@@ -317,16 +405,18 @@ impl Ledger {
             })?
             .collect::<Result<_, _>>()?;
         let mut lines = conn.prepare_cached(
-            "SELECT who, text, at_ms FROM said WHERE member_id = ?1 AND harness = ?2 AND conversation = ?3 ORDER BY id",
+            "SELECT id, who, text, at_ms FROM said WHERE member_id = ?1 AND harness = ?2 AND conversation = ?3 ORDER BY id",
         )?;
         for one in &mut conversations {
             one.lines = lines
                 .query_map(params![member_id, one.harness, one.conversation], |row| {
-                    let who: String = row.get(0)?;
+                    let id: i64 = row.get(0)?;
+                    let who: String = row.get(1)?;
                     Ok(Sayer::of_code(&who).map(|who| SaidLine {
+                        id,
                         who,
-                        text: row.get(1).unwrap_or_default(),
-                        at_ms: row.get::<_, Option<i64>>(2).ok().flatten().map(from_ms),
+                        text: row.get(2).unwrap_or_default(),
+                        at_ms: row.get::<_, Option<i64>>(3).ok().flatten().map(from_ms),
                     }))
                 })?
                 .filter_map(|line| line.transpose())

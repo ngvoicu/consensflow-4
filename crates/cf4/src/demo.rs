@@ -455,7 +455,6 @@ mod tests {
         MemberView {
             own_hands: false,
             tier: None,
-            roles: vec![role],
             backup_of: None,
             name: name.to_owned(),
             role,
@@ -500,6 +499,7 @@ mod tests {
                 assignee_role: Some(MemberRole::Worker),
                 parent_feature_id: None,
                 needs: None,
+                continue_from: None,
                 result: Some("hello.txt holds hi".to_owned()),
                 changed_at_ms,
                 checked: None,
@@ -580,6 +580,7 @@ mod tests {
                 assignee_role: Some(MemberRole::Lead),
                 parent_feature_id: None,
                 needs: None,
+                continue_from: None,
                 result: None,
                 changed_at_ms: 0,
                 checked: checked.then(|| CheckView { by: "chief".to_owned(), what: format!("read {id}") }),

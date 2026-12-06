@@ -74,7 +74,9 @@ fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> LivePane {
         error_check: false,
         error_seq: 0,
         briefed: true,
+        brief_revision: 0,
         has_read: false,
+        had_person_input: false,
         started_on: ("mock".to_owned(), RunsOn { model: None, model_name: None, effort: None, args: Vec::new() }),
         supports_mcp: false,
         last_reply: None,
@@ -165,6 +167,7 @@ async fn stop_confirmed_failover_moves_task_to_backup_and_revokes_old_grant() {
             effort: None,
             read: None,
             args: Vec::new(),
+            own_hands: None,
         },
     )
     .unwrap();
@@ -182,6 +185,7 @@ async fn stop_confirmed_failover_moves_task_to_backup_and_revokes_old_grant() {
             effort: None,
             read: None,
             args: Vec::new(),
+            own_hands: None,
         },
     )
     .unwrap();
@@ -233,6 +237,7 @@ async fn stop_confirmed_failover_moves_task_to_backup_and_revokes_old_grant() {
                 tier: Some(Tier::Standard),
                 assignee: None,
                 needs: None,
+                after: None,
             },
         )
         .unwrap()
@@ -341,6 +346,7 @@ async fn unavailable_model_refusal_records_cooldown_shown_in_member_view_and_cle
             effort: None,
             read: None,
             args: Vec::new(),
+            own_hands: None,
         },
     )
     .unwrap();
@@ -405,6 +411,7 @@ async fn claude_folder_trust_osc_notifies_person_once_without_screen_scraping() 
             effort: None,
             read: None,
             args: Vec::new(),
+            own_hands: None,
         },
     )
     .unwrap();
@@ -443,4 +450,448 @@ async fn claude_folder_trust_osc_notifies_person_once_without_screen_scraping() 
     assert!(for_you[0].body.contains("one-time folder trust"), "{}", for_you[0].body);
     assert!(for_you[0].body.contains("claude-proj"), "{}", for_you[0].body);
     assert!(for_you[0].body.contains("cf4 screen chief"), "{}", for_you[0].body);
+}
+
+#[tokio::test]
+async fn a2_03_post_creation_coordinator_own_hands_auto_start_and_brief_revision_notice() {
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::at(10_000));
+    let rt = make_runtime(tmp.path(), Arc::clone(&clock));
+
+    let project_dir = tmp.path().join("a203-proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    rt.handle(
+        None,
+        None,
+        None,
+        None,
+        BoardCall::ProjectAdd { dir: project_dir.to_string_lossy().into_owned(), name: Some("p".into()) },
+    )
+    .unwrap();
+
+    // Hiring a Chief with `own_hands: Some(true)` and an `op_id` commits `own_hands = true` with
+    // zero extra notes, and attempts post-commit auto-start outside `ledger.atomic` (mock fails
+    // with start_error, proving `start_pane` ran after commit).
+    let reply = rt
+        .handle(
+            None,
+            Some("p"),
+            None,
+            Some("op-hire-chief"),
+            BoardCall::MemberAdd {
+                name: "chief".into(),
+                role: MemberRole::Chief,
+                tier: None,
+                harness: "mock".into(),
+                model: None,
+                effort: None,
+                read: None,
+                args: Vec::new(),
+                own_hands: Some(true),
+            },
+        )
+        .unwrap();
+    let BoardReply::Member { member: chief_view } = reply else {
+        panic!("expected Member");
+    };
+    assert!(chief_view.own_hands);
+    let chief = rt.board.ledger().member_by_name(1, "chief").unwrap().unwrap();
+    assert!(chief.own_hands);
+    assert!(rt.board.ledger().unread_for_member(chief.id).unwrap().is_empty());
+    // Post-commit `start_pane` automatically launched the hired coordinator's pane!
+    assert!(
+        rt.slots().get(&PaneKey::own(chief.id)).and_then(|s| s.live.as_ref()).is_some(),
+        "hired Chief terminal should auto-start after SQLite commit"
+    );
+
+    // Simulate Chief already conversing (`has_read = true`, `own_hands = false` so role_brief lists roles).
+    rt.board.ledger().member_set_own_hands(chief.id, false).unwrap();
+    let initial_brief = text::role_brief("chief", MemberRole::Chief, false, &rt.roles_held(1));
+    let mut live = dummy_live_pane("p-chief", "rg-chief", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
+    live.has_read = true;
+    live.brief_revision = fnv1a_64(initial_brief.as_bytes());
+    rt.slots().insert(PaneKey::own(chief.id), TerminalSlot { live: Some(live), ..Default::default() });
+
+    // Adding a Reviewer changes Chief's role_brief revision -> Chief receives ONE concise notice!
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        None,
+        BoardCall::MemberAdd {
+            name: "r1".into(),
+            role: MemberRole::Reviewer,
+            tier: Some(Tier::Standard),
+            harness: "mock".into(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+            own_hands: None,
+        },
+    )
+    .unwrap();
+    let unread = rt.board.ledger().unread_for_member(chief.id).unwrap();
+    assert_eq!(unread.len(), 1, "{unread:?}");
+    assert!(unread[0].body.contains("The team changed on this board"), "{}", unread[0].body);
+
+    // Adding another Reviewer at Complex tier does NOT change distinct roles_held -> NO extra notice!
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        None,
+        BoardCall::MemberAdd {
+            name: "r2".into(),
+            role: MemberRole::Reviewer,
+            tier: Some(Tier::Complex),
+            harness: "mock".into(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+            own_hands: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(rt.board.ledger().unread_for_member(chief.id).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a2_04_member_new_session_reuses_switch_and_preserves_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::at(10_000));
+    let rt = make_runtime(tmp.path(), Arc::clone(&clock));
+
+    let project_dir = tmp.path().join("a204-proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    rt.handle(
+        None,
+        None,
+        None,
+        None,
+        BoardCall::ProjectAdd { dir: project_dir.to_string_lossy().into_owned(), name: Some("p".into()) },
+    )
+    .unwrap();
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        None,
+        BoardCall::MemberAdd {
+            name: "chief".into(),
+            role: MemberRole::Chief,
+            tier: None,
+            harness: "mock".into(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+            own_hands: None,
+        },
+    )
+    .unwrap();
+    let chief = rt.board.ledger().member_by_name(1, "chief").unwrap().unwrap();
+    rt.board.ledger().conversation_set(chief.id, None, "mock", "sess-old", 1_000).unwrap();
+
+    // `MemberNewSession` archives `sess-old` into `earlier_conversations` and clears the active pointer
+    // on the same harness/model/effort (no same-runs refusal!).
+    let reply = rt.handle(None, Some("p"), None, None, BoardCall::MemberNewSession { name: "chief".into() }).unwrap();
+    assert!(matches!(reply, BoardReply::MemberSwitched { .. }), "{reply:?}");
+    assert_eq!(rt.board.ledger().conversation_of(chief.id, None).unwrap(), None);
+    let earlier = rt.board.ledger().earlier_conversations(chief.id).unwrap();
+    assert_eq!(earlier.len(), 1);
+    assert_eq!(earlier[0].name.as_deref(), Some("sess-old"));
+    assert_eq!(earlier[0].task_id, None);
+}
+
+#[tokio::test]
+async fn a2_04_after_task_launch_takes_up_archived_conversation_and_persists_it_for_chaining() {
+    use std::sync::Mutex as StdMutex;
+
+    struct RecordingHarness {
+        seen: Arc<StdMutex<Vec<String>>>,
+    }
+    impl Harness for RecordingHarness {
+        fn id(&self) -> &'static str {
+            "rec"
+        }
+        fn flags(&self) -> &'static [Flag] {
+            &[]
+        }
+        fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
+            let tag = match member.conversation {
+                Some(Conversation::TakeUp { name }) => format!("takeup:{name}"),
+                Some(Conversation::New { name }) => format!("new:{name}"),
+                None => "none".to_owned(),
+            };
+            self.seen.lock().unwrap().push(tag);
+            LaunchSpec {
+                program: "/usr/bin/true".to_owned(),
+                args: Vec::new(),
+                env: Vec::new(),
+                files: Vec::new(),
+                door: DeliveryDoor::TypedLine { enter_after_ms: 250 },
+                status: StatusSource { settle_ms: 400 },
+                briefed: true,
+                last_reply: None,
+                conversation: Named::AsAsked,
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let seen = Arc::new(StdMutex::new(Vec::new()));
+    let cfg = BoardConfig {
+        ledger_path: tmp.path().join("unused.sqlite3"),
+        launches_root: tmp.path().join("launches"),
+        cf4: PathBuf::from("/usr/bin/true"),
+        env: Env::from_pairs([("HOME", tmp.path().as_os_str().to_os_string())]),
+        harnesses: vec![Arc::new(RecordingHarness { seen: Arc::clone(&seen) })],
+        leftovers: Leftovers::End,
+        #[cfg(feature = "fault-inject")]
+        crash_at: None,
+    };
+    let rt = BoardRuntime::open_with(
+        Ledger::in_memory().unwrap(),
+        Arc::new(ManualClock::at(10_000)),
+        cfg,
+        &tmp.path().join("host.sock"),
+        Arc::new(PaneRegistry::new()),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+
+    let project_dir = tmp.path().join("after-proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    rt.handle(
+        None,
+        None,
+        None,
+        None,
+        BoardCall::ProjectAdd { dir: project_dir.to_string_lossy().into_owned(), name: Some("p".into()) },
+    )
+    .unwrap();
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        None,
+        BoardCall::MemberAdd {
+            name: "w1".into(),
+            role: MemberRole::Worker,
+            tier: Some(Tier::Standard),
+            harness: "rec".into(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+            own_hands: None,
+        },
+    )
+    .unwrap();
+    let w1 = rt.board.ledger().member_by_name(1, "w1").unwrap().unwrap();
+    // Create T-1, record its conversation `sess-t1`, finish and accept T-1 -> archives into `earlier_conversations`.
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        None,
+        BoardCall::TaskNew {
+            title: "Round 1".into(),
+            brief: "First".into(),
+            assignee: Some("w1".into()),
+            tier: None,
+            role: None,
+            needs: None,
+            after: None,
+        },
+    )
+    .unwrap();
+    rt.board.ledger().conversation_set(w1.id, Some(1), "rec", "sess-t1", 10_000).unwrap();
+    rt.board.task_finish(&Caller::Member(w1.clone()), Some(1), "done 1").unwrap();
+    rt.board.accepted(1).unwrap();
+
+    // Create T-2 with `--after T-1` and start its pane -> must TakeUp `sess-t1` and persist it onto T-2!
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        None,
+        BoardCall::TaskNew {
+            title: "Round 2".into(),
+            brief: "Continue".into(),
+            assignee: None,
+            tier: None,
+            role: None,
+            needs: None,
+            after: Some("T-1".into()),
+        },
+    )
+    .unwrap();
+    rt.start_pane(&w1, PaneKey { member: w1.id, task: Some(2) });
+    assert_eq!(seen.lock().unwrap().as_slice(), ["takeup:sess-t1"]);
+    assert_eq!(
+        rt.board.ledger().conversation_of(w1.id, Some(2)).unwrap(),
+        Some(("rec".to_owned(), "sess-t1".to_owned())),
+        "persisted onto T-2 before launch so chained --after T-2 works with zero chain walk"
+    );
+
+    // Accept T-2 -> archives `sess-t1` under task_id=2; T-3 with `--after T-2` takes up `sess-t1` in O(1)!
+    rt.board.task_finish(&Caller::Member(w1.clone()), Some(2), "done 2").unwrap();
+    rt.board.accepted(2).unwrap();
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        None,
+        BoardCall::TaskNew {
+            title: "Round 3".into(),
+            brief: "Continue again".into(),
+            assignee: None,
+            tier: None,
+            role: None,
+            needs: None,
+            after: Some("T-2".into()),
+        },
+    )
+    .unwrap();
+    rt.start_pane(&w1, PaneKey { member: w1.id, task: Some(3) });
+    assert_eq!(seen.lock().unwrap().as_slice(), ["takeup:sess-t1", "takeup:sess-t1"]);
+}
+
+#[tokio::test]
+async fn a2_16_worker_history_reads_archived_and_active_tasks_with_cursor_pagination() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let project_dir = tmp.path().join("hist-proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    rt.handle(
+        None,
+        None,
+        None,
+        None,
+        BoardCall::ProjectAdd { dir: project_dir.to_string_lossy().into_owned(), name: Some("p".into()) },
+    )
+    .unwrap();
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        None,
+        BoardCall::MemberAdd {
+            name: "w1".into(),
+            role: MemberRole::Worker,
+            tier: Some(Tier::Standard),
+            harness: "mock".into(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+            own_hands: None,
+        },
+    )
+    .unwrap();
+    let w1 = rt.board.ledger().member_by_name(1, "w1").unwrap().unwrap();
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        None,
+        BoardCall::TaskNew {
+            title: "First task".into(),
+            brief: "Do first.".into(),
+            assignee: Some("w1".into()),
+            tier: None,
+            role: None,
+            needs: None,
+            after: None,
+        },
+    )
+    .unwrap();
+    let t1 = rt.board.ledger().task(1).unwrap().unwrap();
+    rt.board.ledger().conversation_set(w1.id, Some(t1.id), "mock", "sess-w1-t1", 100).unwrap();
+    let lines = [
+        cf_ledger::SaidLine {
+            id: 0,
+            who: cf_ledger::Sayer::Person,
+            text: "Check api_key=sk-live-secret1234567890".into(),
+            at_ms: Some(110),
+        },
+        cf_ledger::SaidLine {
+            id: 0,
+            who: cf_ledger::Sayer::Tool,
+            text: "Read file_path: src/app.rs".into(),
+            at_ms: Some(120),
+        },
+        cf_ledger::SaidLine { id: 0, who: cf_ledger::Sayer::Agent, text: "Done inspecting.".into(), at_ms: Some(130) },
+    ];
+    rt.board
+        .ledger()
+        .said_copy(
+            &cf_ledger::SaidCopy {
+                member_id: w1.id,
+                harness: "mock",
+                conversation: "sess-w1-t1",
+                lines: Some(&lines),
+                from_start: true,
+                missing: None,
+            },
+            140,
+        )
+        .unwrap();
+    rt.board.task_finish(&Caller::Member(w1.clone()), Some(t1.id), "all good").unwrap();
+    rt.board.accepted(t1.id).unwrap();
+
+    // Person reads Worker history with tools enabled and cursor limit = 2.
+    let BoardReply::History { items, earlier, text, .. } = rt
+        .handle(
+            None,
+            Some("p"),
+            None,
+            None,
+            BoardCall::History {
+                of: Some("w1".into()),
+                page: None,
+                find: None,
+                tools: true,
+                before: None,
+                limit: Some(2),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected History reply");
+    };
+    assert!(text.contains("(T-1)"), "{text}");
+    assert_eq!(items.len(), 2);
+    assert!(earlier.is_some());
+
+    // Fetch older cursor window using `before = earlier`: strictly older items, zero overlap, masked secret!
+    let BoardReply::History { items: older, .. } = rt
+        .handle(
+            None,
+            Some("p"),
+            None,
+            None,
+            BoardCall::History {
+                of: Some("w1".into()),
+                page: None,
+                find: None,
+                tools: true,
+                before: earlier.clone(),
+                limit: Some(20),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected History reply");
+    };
+    assert!(!older.is_empty());
+    let newer_ids: std::collections::HashSet<&str> = items.iter().map(|i| i.id.as_str()).collect();
+    assert!(older.iter().all(|i| !newer_ids.contains(i.id.as_str())), "zero duplicates across cursor pages");
+    let combined: Vec<_> = older.into_iter().chain(items).collect();
+    assert!(combined.iter().any(|i| i.kind == cf_proto::HistoryItemKind::Tool
+        && i.meta.as_ref().and_then(|m| m.tool.as_deref()) == Some("Read")));
+    assert!(combined.iter().all(|i| !i.text.contains("sk-live-secret")));
 }

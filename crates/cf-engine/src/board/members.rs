@@ -121,7 +121,7 @@ impl Board {
             if member.backup_of.is_some() {
                 return refused(format!("{name} is a backup: its tier is its member's"));
             }
-            self.require_free(project.id, Some(member.id), &member.roles, Some(tier))?;
+            self.require_free(project.id, Some(member.id), member.role, Some(tier))?;
             self.ledger.member_set_tier(member.id, tier)?;
             self.give_next_in_line(member.id)?;
             self.ledger
@@ -179,31 +179,31 @@ impl Board {
         runs: &Runs<'_>,
         pass: &str,
     ) -> Result<Member, BoardError> {
-        self.member_add_roles(caller, project, name, &[role], tier, runs, pass)
+        self.member_add_runs_with_hands(caller, project, name, role, tier, runs, pass, false)
     }
 
-    /// Adds a member that holds `roles` (its first its role): a member that takes tasks holds
-    /// each at its one tier, a slot each, and is refused a slot another member holds, naming
-    /// whose (Add never merges: another role for a member on the team is
-    /// [`Board::member_roles`]). A task waiting for a slot it takes goes to it at once.
+    /// Adds a member holding its single `role` (and `tier` when it takes tiered tasks),
+    /// writing `own_hands` atomically on row insert with no extra board note (`A2-03`, `A2-12`).
+    /// Refused where another member already holds that `(role, tier)` slot.
     #[allow(clippy::too_many_arguments)]
-    pub fn member_add_roles(
+    pub fn member_add_runs_with_hands(
         &self,
         caller: &Caller,
         project: &Project,
         name: &str,
-        roles: &[MemberRole],
+        role: MemberRole,
         tier: Option<Tier>,
         runs: &Runs<'_>,
         pass: &str,
+        own_hands: bool,
     ) -> Result<Member, BoardError> {
         let Runs { harness, model, effort, model_name, args } = *runs;
         Self::person_only(caller, "add a team member")?;
-        let Some(&role) = roles.first() else {
-            return refused("a team member holds a role");
-        };
-        if roles.len() > 1 {
-            Self::roles_held_together(roles)?;
+        if own_hands && !role.coordinates() {
+            return refused(format!(
+                "only the Chief or a lead can have \"do with your own hands\"; {name} is a {}",
+                role.name()
+            ));
         }
         if !role.has_tier() && tier.is_some() {
             return refused(format!(
@@ -222,6 +222,7 @@ impl Board {
                  {BOARD:?}: {name:?}"
             ));
         }
+        let roles = [role];
         let member = NewMember {
             project_id: project.id,
             name,
@@ -233,8 +234,9 @@ impl Board {
             args,
             pass,
             tier,
-            roles,
+            roles: &roles,
             backup_of: None,
+            own_hands,
         };
         self.ledger.atomic(|| {
             if self.ledger.member_by_name(project.id, name)?.is_some() {
@@ -248,28 +250,11 @@ impl Board {
             if role == MemberRole::Lead && leads >= MOST_LEADS {
                 return refused(format!("a project has at most three leads; this one has {leads}"));
             }
-            self.require_free(project.id, None, roles, tier)?;
+            self.require_free(project.id, None, role, tier)?;
             let member = self.ledger.member_add(&member, self.now())?;
             self.give_next_in_line(member.id)?;
             Ok(member)
         })
-    }
-
-    /// Several roles held by one member: each takes tasks at a tier, and none twice. The Chief,
-    /// a lead and the image designer hold their one role.
-    fn roles_held_together(roles: &[MemberRole]) -> Result<(), BoardError> {
-        if let Some(one) = roles.iter().find(|role| !role.has_tier()) {
-            return refused(format!(
-                "a {} holds its one role: a member holds several only of those that take tasks at a tier",
-                one.name()
-            ));
-        }
-        for (at, role) in roles.iter().enumerate() {
-            if roles[..at].contains(role) {
-                return refused(format!("a team member holds a role once: {} is named twice", role.name()));
-            }
-        }
-        Ok(())
     }
 
     /// The members that hold `role` at `tier` (the image designer's slot at any), the earliest
@@ -285,16 +270,16 @@ impl Board {
         Ok(self.ledger.members(project_id)?.into_iter().filter(|member| member.holds(role, tier)).collect())
     }
 
-    /// Refuses a slot another member holds, naming whose: each of `roles` at `tier` (the image
+    /// Refuses a slot another member holds, naming whose: `role` at `tier` (the image
     /// designer's at none). `except`: the member itself.
     fn require_free(
         &self,
         project_id: i64,
         except: Option<i64>,
-        roles: &[MemberRole],
+        role: MemberRole,
         tier: Option<Tier>,
     ) -> Result<(), BoardError> {
-        for role in roles.iter().copied().filter(|role| role.takes_tasks()) {
+        if role.takes_tasks() {
             let at = role.has_tier().then(|| tier.unwrap_or_default());
             if let Some(there) =
                 self.holders(project_id, role, at)?.into_iter().find(|holder| Some(holder.id) != except)
@@ -303,60 +288,6 @@ impl Board {
             }
         }
         Ok(())
-    }
-
-    /// Gives a member that takes tasks another role at its tier (refused where another member
-    /// holds that slot), or takes one of its roles away. Its only role is not taken: the member
-    /// is removed instead. A task waiting for the slot it takes goes to it at once; a task it
-    /// holds stays in its hand. The person's alone.
-    pub fn member_roles(
-        &self,
-        caller: &Caller,
-        project: &Project,
-        name: &str,
-        role: MemberRole,
-        give: bool,
-    ) -> Result<Member, BoardError> {
-        Self::person_only(caller, "give a team member a role or take one away")?;
-        self.ledger.atomic(|| {
-            let member = self
-                .ledger
-                .member_by_name(project.id, name)?
-                .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
-            if member.backup_of.is_some() {
-                return refused(format!(
-                    "{name} is a backup: it holds no role of its own, and takes its member's tasks only when they are moved to it"
-                ));
-            }
-            if !member.role.has_tier() {
-                return refused(format!("a {} holds its one role", member.role.name()));
-            }
-            let mut roles = member.roles.clone();
-            if give {
-                if roles.contains(&role) {
-                    return refused(format!("{name} is a {} already", role.name()));
-                }
-                roles.push(role);
-                Self::roles_held_together(&roles)?;
-                self.require_free(project.id, Some(member.id), &[role], member.tier)?;
-            } else {
-                if !roles.contains(&role) {
-                    return refused(format!("{name} is no {}", role.name()));
-                }
-                if roles.len() == 1 {
-                    return refused(format!(
-                        "{} is {name}'s only role: remove the team member (cf4 team remove {name})",
-                        role.name()
-                    ));
-                }
-                roles.retain(|held| *held != role);
-            }
-            self.ledger.member_set_roles(member.id, &roles)?;
-            self.place_waiting(project.id)?;
-            self.ledger
-                .member(member.id)?
-                .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))
-        })
     }
 
     /// A backup for a member that takes tasks: a member of its own, on any harness and model,
@@ -438,6 +369,7 @@ impl Board {
             tier: member.tier,
             roles: &[],
             backup_of: Some(member.id),
+            own_hands: false,
         };
         Ok(self.ledger.member_add(&new, self.now())?)
     }

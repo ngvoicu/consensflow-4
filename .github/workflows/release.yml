@@ -54,7 +54,7 @@ jobs:
     name: macOS (${{ matrix.arch }}) desktop DMG & host archive
     needs: verify-tag
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -86,8 +86,33 @@ jobs:
           node-version: "22"
       - name: Setup pnpm
         run: npm install -g pnpm@12
-      - name: Build macOS DMG (${{ matrix.arch }})
-        run: sh scripts/package-macos-release.sh --arch "${{ matrix.arch }}" --out "$RUNNER_TEMP/out"
+      - name: Build unsigned macOS .app (${{ matrix.arch }}, zero signing secrets)
+        run: sh scripts/package-macos-release.sh --arch "${{ matrix.arch }}" --out "$RUNNER_TEMP/out" --unsigned-only
+      - name: Sign, smoke-test & notarize macOS .app + .dmg (${{ matrix.arch }})
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -eu
+          APP="target/macos-release-build-${{ matrix.arch }}/ConsensFlow 4.app"
+          DMG="$RUNNER_TEMP/out/ConsensFlow4-${{ needs.verify-tag.outputs.version }}-macos-${{ matrix.arch }}.dmg"
+          EXTRA=""
+          NATIVE_ARCH=$(uname -m)
+          if [ "${{ matrix.arch }}" = "arm64" ] && [ "$NATIVE_ARCH" = "arm64" ] || [ "${{ matrix.arch }}" = "x64" ] && [ "$NATIVE_ARCH" = "x86_64" ]; then
+            EXTRA="--smoke-native"
+          fi
+          # Publishing tag pushes NEVER fall back to ad-hoc signing (`#20`).
+          if [ "${{ github.event_name }}" != "push" ] && [ -z "${APPLE_CERTIFICATE:-}" ]; then
+            EXTRA="$EXTRA --adhoc"
+          fi
+          sh scripts/sign-macos.sh \
+            --app "$APP" \
+            --dmg "$DMG" \
+            --entitlements apps/desktop/Entitlements.plist \
+            $EXTRA
       - name: Build & sign host-only archive (${{ matrix.host_target }})
         env:
           CF4_RELEASE_SIGNING_KEY_B64: ${{ secrets.CF4_RELEASE_SIGNING_KEY }}
@@ -266,8 +291,8 @@ jobs:
 
           ## Desktop Downloads
 
-          - **macOS (Apple Silicon):** \`ConsensFlow4-$VERSION-macos-arm64.dmg\` *(ad-hoc signed for alpha)*
-          - **macOS (Intel):** \`ConsensFlow4-$VERSION-macos-x64.dmg\` *(ad-hoc signed for alpha)*
+          - **macOS (Apple Silicon):** \`ConsensFlow4-$VERSION-macos-arm64.dmg\` *(Developer ID signed & Apple notarized)*
+          - **macOS (Intel):** \`ConsensFlow4-$VERSION-macos-x64.dmg\` *(Developer ID signed & Apple notarized)*
           - **Windows x64 — Setup Installer:** \`ConsensFlow4-$VERSION-x64-setup.exe\` *(per-user NSIS installer, Start Menu & Desktop shortcuts)*
           - **Windows x64 — Single-File Portable:** \`ConsensFlow4-$VERSION-x64-portable.exe\` *(self-extracting launcher, no installer)*
           - **Windows x64 — Portable ZIP:** \`ConsensFlow4-$VERSION-x64-portable.zip\` *(unpacked portable folder)*

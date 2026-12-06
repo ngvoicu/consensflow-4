@@ -16,6 +16,7 @@ fn member<'a>(project_id: i64, name: &'a str, role: MemberRole, pass: &'a str) -
         tier: None,
         roles: &[],
         backup_of: None,
+        own_hands: false,
     }
 }
 
@@ -210,6 +211,7 @@ fn the_store_itself_takes_a_second_open_task_of_a_worker_beside_the_first() {
                 tier: None,
                 roles: &[],
                 backup_of: None,
+                own_hands: false,
             },
             1,
         )
@@ -273,6 +275,7 @@ fn a_member_that_is_changed_keeps_its_name_its_role_and_its_pass() {
                 tier: None,
                 roles: &[],
                 backup_of: None,
+                own_hands: false,
             },
             1,
         )
@@ -593,7 +596,7 @@ fn a_store_from_a_newer_consensflow_is_not_opened() {
 }
 
 fn said(who: Sayer, text: &str, at_ms: Option<u64>) -> SaidLine {
-    SaidLine { who, text: text.to_owned(), at_ms }
+    SaidLine { id: 0, who, text: text.to_owned(), at_ms }
 }
 
 /// A store with a lead, and a copy of its conversation `c1` on pi.
@@ -669,7 +672,10 @@ fn a_tool_call_and_reasoning_are_kept_as_such_and_a_kind_unknown_here_is_read_pa
         said(Sayer::Agent, "Read.", Some(5)),
     ];
     assert_eq!(ledger.said_copy(&copy(lead, Some(&lines), true, None), 10).unwrap(), 5);
-    assert_eq!(ledger.said_of(lead).unwrap()[0].lines, lines);
+    let stored = ledger.said_of(lead).unwrap();
+    assert!(stored[0].lines.iter().all(|l| l.id > 0), "durable SQLite row ids populated");
+    let stripped: Vec<SaidLine> = stored[0].lines.iter().map(|l| SaidLine { id: 0, ..l.clone() }).collect();
+    assert_eq!(stripped, lines);
     assert_eq!(ledger.said_copy(&copy(lead, Some(&lines), true, None), 11).unwrap(), 0);
     ledger
         .conn()
@@ -679,7 +685,9 @@ fn a_tool_call_and_reasoning_are_kept_as_such_and_a_kind_unknown_here_is_read_pa
             [lead],
         )
         .unwrap();
-    assert_eq!(ledger.said_of(lead).unwrap()[0].lines, lines);
+    let after: Vec<SaidLine> =
+        ledger.said_of(lead).unwrap()[0].lines.iter().map(|l| SaidLine { id: 0, ..l.clone() }).collect();
+    assert_eq!(after, lines);
 }
 
 /// A harness that rewrites one reply in place (Muse Code keeps a message's latest words at
@@ -832,4 +840,61 @@ fn layout_31_tables_and_pragmas_work() {
     assert_eq!(health.schema_version, SCHEMA_VERSION);
     assert!(health.integrity_ok);
     assert_eq!(health.projects_count, 1);
+}
+
+#[test]
+fn layout_31_upgrades_to_32_flattening_multi_role_members_and_archiving_task_conversations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    a_store_of_layout(&path, 31);
+    {
+        let conn = Connection::open(&path).unwrap();
+        // Legacy two-role member holding a task under its second role (`reviewer`), plus a backup.
+        conn.execute_batch(
+            "UPDATE members SET tier = 'standard', roles = '[\"worker\",\"reviewer\"]' WHERE id = 1;
+             INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, tier, roles, backup_of)
+               VALUES (2, 1, 'w1-backup', 'worker', 'pi', '[]', 'p-2', 2, 'standard', '[]', 1);
+             UPDATE tasks SET route_role = 'reviewer', route_tier = 'standard' WHERE id = 1;",
+        )
+        .unwrap();
+    }
+    let store = Ledger::open(&path).unwrap();
+    assert!(tmp.path().join("board.sqlite3.layout-31").exists());
+    let w1 = store.member(1).unwrap().unwrap();
+    assert_eq!(w1.role, MemberRole::Worker);
+    assert_eq!(w1.roles, vec![MemberRole::Worker], "multi-role flattened to primary role");
+    assert_eq!(w1.slots(), vec![(MemberRole::Worker, Some(Tier::Standard))]);
+    assert!(w1.holds(MemberRole::Worker, Some(Tier::Standard)));
+    assert!(!w1.holds(MemberRole::Reviewer, Some(Tier::Standard)));
+    // Task held under its former second role stays intact and assigned to w1.
+    let t1 = store.task(1).unwrap().unwrap();
+    assert_eq!(t1.assignee, Some(1));
+    assert_eq!(t1.route.map(|r| r.role), Some(MemberRole::Reviewer));
+    let backup = store.member(2).unwrap().unwrap();
+    assert!(backup.roles.is_empty(), "backup keeps empty roles");
+    assert!(backup.slots().is_empty());
+
+    // Task conversation archiving & lookup for `--after` and Worker History (`A2-04`).
+    store.conversation_set(1, Some(1), "codex", "sess-t1", 100).unwrap();
+    store.conversation_launched(1, Some(1), Some("gpt-5.4"), Some("high"), 100).unwrap();
+    store.conversation_archive_for_task(1, 250, false).unwrap();
+    assert_eq!(store.conversation_of(1, Some(1)).unwrap(), None);
+    assert_eq!(store.earlier_conversation_for_task(1, 1, "codex").unwrap().as_deref(), Some("sess-t1"));
+    assert_eq!(store.earlier_conversation_for_task(1, 1, "claude").unwrap(), None);
+    let earlier = store.earlier_conversations(1).unwrap();
+    assert_eq!(earlier.len(), 1);
+    assert_eq!(earlier[0].task_id, Some(1));
+    assert_eq!(earlier[0].model.as_deref(), Some("gpt-5.4"));
+    assert_eq!(earlier[0].effort.as_deref(), Some("high"));
+
+    // Task `continue_from_task_id` round-trips cleanly.
+    store.task_set_continue_from(2, Some(1)).unwrap();
+    assert_eq!(store.task(2).unwrap().unwrap().continue_from_task_id, Some(1));
+    assert_eq!(store.tasks_continuing_from(1, 1).unwrap().iter().map(|t| t.id).collect::<Vec<_>>(), vec![2]);
+
+    // `NewMember.own_hands` writes directly onto the inserted coordinator row.
+    let chief = store
+        .member_add(&NewMember { own_hands: true, ..member(1, "chief", MemberRole::Chief, "p-chief") }, 300)
+        .unwrap();
+    assert!(chief.own_hands);
 }

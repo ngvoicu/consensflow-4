@@ -67,6 +67,7 @@ impl Board {
             assignee_role,
             parent_feature_id: task.parent_feature_id.map(task_label),
             needs,
+            continue_from: task.continue_from_task_id.map(task_label),
         })
     }
 
@@ -108,6 +109,7 @@ impl Board {
                 assignee_role,
                 parent_feature_id: task.parent_feature_id.map(task_label),
                 needs,
+                continue_from: task.continue_from_task_id.map(task_label),
             });
         }
         Ok(out)

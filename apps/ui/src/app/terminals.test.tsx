@@ -1,65 +1,132 @@
 // @vitest-environment jsdom
-// A member that takes tasks has a terminal for each task it holds (TEAM-24): the dock shows a
-// card for each, read only until the person switches it; a task's card, its drawer and its
-// member's row each bring that task's terminal into view.
+// Multi-column terminal workspace: task terminals, Coordinator "New session", focus-safe worker
+// reveal, and zero unmount / exactly 1 paneAttach per pane across collapses, expands, worker
+// show/hide, hires, fires, and transient reconnects (`A2-15`, `#17`, `#30`).
 
 import { act, type ReactElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vitest";
+import type { BoardCall } from "../bindings/BoardCall";
 import type { BoardView } from "../bindings/BoardView";
+import type { HostEvent } from "../bindings/HostEvent";
+import type { HostRequest } from "../bindings/HostRequest";
+import type { HostResponse } from "../bindings/HostResponse";
 import type { MemberView } from "../bindings/MemberView";
 import type { TaskState } from "../bindings/TaskState";
 import type { TaskView } from "../bindings/TaskView";
 import type { TerminalView } from "../bindings/TerminalView";
 import type { Bridge } from "../host/bridge";
+import type { Link, LinkState } from "../host/link";
+import { App } from "./App";
 import { type BoardActions, BoardPage } from "./Board";
-import { cardAsked, cardsOf, Dock } from "./Dock";
-import { TaskDrawer } from "./TaskDrawer";
+import { ChiefColumn } from "./ChiefColumn";
+import { cardAsked, cardsOf, TerminalCard } from "./TerminalCard";
+import { WorkersColumn } from "./WorkersColumn";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+// jsdom lacks ResizeObserver; provide a harmless stub for App and TerminalPane.
+if (typeof globalThis.ResizeObserver === "undefined") {
+  globalThis.ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+}
+if (typeof window !== "undefined" && typeof window.matchMedia === "undefined") {
+  window.matchMedia = () =>
+    ({
+      matches: false,
+      media: "",
+      onchange: null,
+      addListener: () => undefined,
+      removeListener: () => undefined,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      dispatchEvent: () => false,
+    }) as MediaQueryList;
+}
 
-const bridge: Bridge = { request: async () => ({ kind: "ok" }), onEvent: () => () => undefined };
+const bridge: Bridge = {
+  request: async () => ({ kind: "ok" }),
+  onEvent: () => () => undefined,
+};
 
-const terminal = (task: string | null, over: Partial<TerminalView> = {}): TerminalView => ({
+const terminal = (task: string | null, paneId: string, over: Partial<TerminalView> = {}): TerminalView => ({
   task,
-  paneId: `pane-${task ?? "own"}`,
+  paneId,
   running: true,
-  status: { state: "working", kind: null, msg: null },
+  status: { state: "working" },
   held: null,
   ...over,
 });
-
 const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
   name,
   role: "worker",
   harness: "codex",
-  model: null, effort: null, modelName: null,
+  model: "small",
+  effort: null,
+  modelName: null,
   args: [],
   paneId: null,
   running: false,
   status: null,
   unread: 0,
   held: null,
-  stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, roles: [], backupOf: null,
-  tier: over.role === "chief" || over.role === "lead" ? null : "standard",
+  stopped: false,
+  startedOn: null,
+  restartsAtRest: false,
+  switchingTo: null,
+  note: null,
+  ownHands: false,
+  backupOf: null,
+  tier: "standard",
   terminals: [],
   ...over,
 });
-
-/** w1 holds T-1 and T-2, each in a terminal of its own; T-2's waits for the person. */
-const w1 = member("w1", {
-  paneId: "pane-T-1",
+const chief: MemberView = member("chief", {
+  role: "chief",
+  tier: null,
+  paneId: "pane-chief",
   running: true,
-  status: { state: "working", kind: null, msg: null },
-  terminals: [terminal("T-1"), terminal("T-2", { status: { state: "blocked", kind: "permission", msg: "Allow writing b.txt?" } })],
+  status: { state: "idle" },
+  terminals: [terminal(null, "pane-chief", { status: { state: "idle" } })],
 });
-const chief = member("chief", { role: "chief", harness: "claude", paneId: "pane-own", running: true, terminals: [terminal(null)] });
-
+const lead1: MemberView = member("lead1", {
+  role: "lead",
+  tier: null,
+  paneId: "pane-lead1",
+  running: true,
+  status: { state: "idle" },
+  terminals: [terminal(null, "pane-lead1", { status: { state: "idle" } })],
+});
+const w1: MemberView = member("w1", {
+  paneId: "pane-1",
+  running: true,
+  status: { state: "working", msg: "on T-1" },
+  terminals: [
+    terminal("T-1", "pane-1"),
+    terminal("T-2", "pane-2", { status: { state: "blocked", kind: "permission", msg: "Allow writing b.txt?" } }),
+  ],
+});
 const task = (n: number, state: TaskState, assignee: string | null): TaskView => ({
-  id: `T-${n}`, title: `task ${n}`, brief: `brief ${n}`, state, assignee, result: null, changedAtMs: 0, checked: null, routed: null,
+  id: `T-${n}`,
+  title: `task ${n}`,
+  brief: `brief ${n}`,
+  state,
+  assignee,
+  result: null,
+  changedAtMs: 0,
+  checked: null,
+  routed: null,
 });
-const board = (members: MemberView[], tasks: TaskView[]): BoardView => ({ project: { slug: "p", name: "p", dir: "/p", description: null, paused: false }, members, tasks, unreadForYou: 0, change: 1 });
+const board = (members: MemberView[], tasks: TaskView[]): BoardView => ({
+  project: { slug: "p", name: "p", dir: "/p", description: null, paused: false },
+  members,
+  tasks,
+  unreadForYou: 0,
+  change: 1,
+});
 const nothing = () => undefined;
 
 function drawn(element: ReactElement): Document {
@@ -76,7 +143,9 @@ function live(element: ReactElement): HTMLElement {
   return page;
 }
 const press = (page: HTMLElement, label: string) => {
-  const button = [...page.querySelectorAll("button")].find((one) => one.getAttribute("aria-label") === label || one.textContent === label || one.title === label);
+  const button = [...page.querySelectorAll("button")].find(
+    (one) => one.getAttribute("aria-label") === label || one.textContent === label || one.title === label,
+  );
   if (!button) throw new Error(`no button ${label}`);
   act(() => button.click());
 };
@@ -85,23 +154,27 @@ afterEach(() => {
   act(() => root?.unmount());
   root = null;
   document.body.replaceChildren();
+  localStorage.clear();
 });
 
-describe("the dock, with a member that holds two tasks", () => {
-  it("shows a card for each task's terminal, each with its own terminal, read only until switched", () => {
-    const page = drawn(<Dock bridge={bridge} board={board([chief, w1, member("w2")], [])} since={1} shown={["w1", "w2"]} reveal={null} folded={false} onFold={nothing} onHide={nothing} onChanged={nothing} />);
+describe("the workspace columns with Chief and task terminals", () => {
+  it("renders Chief in ChiefColumn and each worker task terminal as directly interactive in WorkersColumn", () => {
+    const view = board([chief, w1, member("w2")], []);
+    const page = drawn(
+      <>
+        <ChiefColumn bridge={bridge} project="p" chief={chief} since={1} lit={false} collapsed={false} autoRailed={false} reveal={null} onToggle={nothing} onFocusColumn={nothing} onLit={nothing} onChanged={nothing} />
+        <WorkersColumn bridge={bridge} board={view} workers={[w1, member("w2")]} since={1} lit={null} collapsed={false} autoRailed={false} reveal={null} onToggle={nothing} onFocusColumn={nothing} onLit={nothing} onHide={nothing} onChanged={nothing} />
+      </>,
+    );
     const cards = [...page.querySelectorAll(".terminal-card")];
-    // The Chief's one terminal as it was; w1's two by their tasks; w2, with none, as it was.
     expect(cards.map((card) => text(card.querySelector(".terminal-name")))).toEqual(["Chief of Staff", "@w1 · T-1", "@w1 · T-2", "@w2"]);
     expect(cards.map((card) => card.getAttribute("data-task"))).toEqual([null, "T-1", "T-2", null]);
     for (const card of cards.slice(1, 3)) {
       expect(card.getAttribute("data-member")).toBe("w1");
       expect(card.querySelectorAll(".terminal-host")).toHaveLength(1);
-      const typing = card.querySelector(".typing-switch");
-      expect([text(typing), typing?.getAttribute("aria-checked")]).toEqual(["Read only", "false"]);
+      expect(card.querySelector(".typing-switch")).toBeNull();
       expect(card.querySelector(".terminal-head .icon-button")?.getAttribute("aria-label")).toBe("Hide @w1's terminals");
     }
-    // Each says what its own terminal does.
     expect(text(cards[1]?.querySelector(".terminal-status"))).toBe("Working");
     expect(text(cards[2]?.querySelector(".terminal-status"))).toBe("Waiting for you: Allow writing b.txt?");
     expect(cards[3]?.querySelector(".terminal-host")).toBeNull();
@@ -115,13 +188,39 @@ describe("the dock, with a member that holds two tasks", () => {
     expect(cardAsked(cards, "w1", "T-9")).toBe("w1 · T-1");
     expect(cardAsked(cards, "chief", null)).toBe("chief");
   });
+
+  it("offers New session with confirmation on Chief and Lead cards, calling MemberNewSession", async () => {
+    const sent: BoardCall[] = [];
+    const mockBridge: Bridge = {
+      onEvent: () => () => undefined,
+      request: async (req): Promise<HostResponse> => {
+        if (req.op === "board") {
+          sent.push(req.call);
+          if (req.call.call === "memberNewSession") {
+            return { kind: "board", reply: { reply: "memberSwitched", member: chief } };
+          }
+        }
+        return { kind: "ok" };
+      },
+    };
+    const page = live(<TerminalCard bridge={mockBridge} project="p" member={chief} inHand since={1} lit={false} onKeys={nothing} onChanged={nothing} />);
+    press(page, "New session");
+    expect(sent).toEqual([]);
+    await act(async () => {
+      press(page, "Confirm new session for chief");
+    });
+    expect(sent).toEqual([{ call: "memberNewSession", name: "chief" }]);
+    // Workers have no New session button.
+    const workerDoc = drawn(<TerminalCard bridge={bridge} project="p" member={w1} inHand since={1} lit={false} onKeys={nothing} onChanged={nothing} />);
+    expect([...workerDoc.querySelectorAll("button")].some((b) => b.textContent === "New session")).toBe(false);
+  });
 });
 
 describe("a task's terminal, from the board", () => {
   const shown: Array<[string, string | null | undefined]> = [];
   const actions: BoardActions = {
     shown: [],
-    onShowTerminal: (name, task) => shown.push([name, task]),
+    onShowTerminal: (name, taskId) => shown.push([name, taskId]),
     onHideTerminal: nothing,
     onOpenTask: nothing,
     onOpenStack: nothing,
@@ -138,7 +237,6 @@ describe("a task's terminal, from the board", () => {
     const button = page.querySelector("button[aria-label=\"Show T-2's terminal\"]");
     expect(button?.closest(".card")).toBeNull();
     expect(button?.closest("li")?.querySelector(".card-number")?.textContent).toBe("T-2");
-    // A task whose holder has no terminal of it has none.
     expect(page.querySelector("button[aria-label=\"Show T-3's terminal\"]")).toBeNull();
     press(page, "Show T-2's terminal");
     expect(shown).toEqual([["w1", "T-2"]]);
@@ -159,19 +257,138 @@ describe("a task's terminal, from the board", () => {
     const page = live(<BoardPage bridge={bridge} board={view} actions={actions} />);
     const strip = page.querySelector(".strip[data-kind='terminal']");
     expect(text(strip?.querySelector(".strip-number"))).toBe("T-2");
-    expect(text(strip?.querySelector(".strip-title"))).toBe("@w1 · T-2 waits for you in its terminal: Allow writing b.txt?");
-    act(() => (strip?.querySelector("button") as HTMLButtonElement).click());
+    expect(text(strip?.querySelector(".strip-title"))).toContain("@w1 · T-2 waits for you in its terminal: Allow writing b.txt?");
+    press(page, "Show terminal");
     expect(shown).toEqual([["w1", "T-2"]]);
   });
+});
 
-  it("is shown from its task's drawer; a task with no terminal of its own offers none", () => {
-    const view = board([chief, w1, member("w2")], [task(2, "working", "w1"), task(3, "queued", "w2")]);
-    const asked: Array<[string, string]> = [];
-    const page = live(<TaskDrawer bridge={bridge} board={view} task={view.tasks[0] as TaskView} onShowTerminal={(name, one) => asked.push([name, one])} onClose={nothing} onChanged={nothing} />);
-    press(page, "Show terminal");
-    expect(asked).toEqual([["w1", "T-2"]]);
-    act(() => root?.unmount());
-    const none = live(<TaskDrawer bridge={bridge} board={view} task={view.tasks[1] as TaskView} onShowTerminal={nothing} onClose={nothing} onChanged={nothing} />);
-    expect([...none.querySelectorAll("button")].map((one) => one.textContent)).not.toContain("Show terminal");
+describe("zero unmount / exactly 1 paneAttach per pane across workspace changes (#17, #30)", () => {
+  it("keeps Lead and Chief panes mounted (1 attach each) across collapse/expand, worker show/hide, hire/fire, and transient reconnect", async () => {
+    let currentBoard: BoardView = board([chief, lead1, w1], [task(1, "working", "w1")]);
+    const hostInfo = { hostId: "h1", bootId: "b1", os: "macos", arch: "aarch64", hostname: "local", homeDir: "/Users/test", pathSep: "/", capabilities: [] as string[] };
+    let linkState: LinkState = { kind: "connected", hostVersion: "4.0.0-alpha.2", since: 1, host: hostInfo };
+    const stateListeners = new Set<() => void>();
+    const eventListeners = new Set<(event: HostEvent) => void>();
+    const attaches: Record<string, number> = {};
+    const detaches: Record<string, number> = {};
+
+    const fakeLink: Link = {
+      state: () => linkState,
+      onState: (fn) => {
+        stateListeners.add(fn);
+        return () => stateListeners.delete(fn);
+      },
+      onEvent: (fn) => {
+        eventListeners.add(fn);
+        return () => eventListeners.delete(fn);
+      },
+      request: async (req: HostRequest): Promise<HostResponse> => {
+        if (req.op === "paneAttach") {
+          // Only count fresh mounts (`since_seq === null`), not incremental resyncs (`since_seq !== null`).
+          if (req.since_seq === null) {
+            attaches[req.pane_id] = (attaches[req.pane_id] ?? 0) + 1;
+          }
+          return {
+            kind: "paneAttached",
+            attach: 1,
+            pane: {
+              paneId: req.pane_id,
+              cols: 80,
+              rows: 24,
+              seq: 1,
+              alive: true,
+              exitCode: null,
+              rootStatus: null,
+              subStatuses: [],
+            },
+            replay_base64: "",
+            replay_end_seq: 1,
+            truncated: false,
+            replay_chunked: false,
+          };
+        }
+        if (req.op === "paneDetach") {
+          detaches[req.pane_id] = (detaches[req.pane_id] ?? 0) + 1;
+          return { kind: "ok" };
+        }
+        if (req.op === "board") {
+          if (req.call.call === "projectList") {
+            return { kind: "board", reply: { reply: "projects", projects: [currentBoard.project] } };
+          }
+          if (req.call.call === "show") {
+            return { kind: "board", reply: { reply: "board", board: currentBoard } };
+          }
+        }
+        return { kind: "ok" };
+      },
+    };
+
+    const flush = async () => {
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 10));
+      });
+    };
+
+    const page = live(<App link={fakeLink} />);
+    await flush();
+    await flush();
+
+    // Initial mount: Leads + Chief + Board visible; 1 fresh attach for pane-chief and pane-lead1.
+    expect(attaches["pane-chief"]).toBe(1);
+    expect(attaches["pane-lead1"]).toBe(1);
+    expect(detaches["pane-chief"] ?? 0).toBe(0);
+    expect(detaches["pane-lead1"] ?? 0).toBe(0);
+
+    // 1. Collapse and expand Chief and Leads columns: CSS display:none ONLY, zero unmount/remount!
+    press(page, "Hide Chief");
+    await flush();
+    expect(page.querySelector(".workspace-col[data-column='chief']")?.getAttribute("data-collapsed")).toBe("true");
+    press(page, "Show Chief");
+    await flush();
+    press(page, "Hide leads");
+    await flush();
+    press(page, "Show leads");
+    await flush();
+
+    // 2. Show worker terminal (opens 4th column Workers), collapse/expand it, then hide it!
+    press(page, "Show @w1's terminal");
+    await flush();
+    expect(page.querySelector(".workspace-col[data-column='workers']")).not.toBeNull();
+    expect(attaches["pane-1"]).toBe(1);
+    press(page, "Hide workers");
+    await flush();
+    press(page, "Show workers");
+    await flush();
+    press(page, "Hide @w1's terminals");
+    await flush();
+
+    // 3. Hire a second lead and fire it via live board updates: existing Chief & lead1 stay mounted!
+    const lead2 = member("lead2", { role: "lead", tier: null, paneId: "pane-lead2", running: true, terminals: [terminal(null, "pane-lead2")] });
+    currentBoard = { ...board([chief, lead1, lead2, w1], [task(1, "working", "w1")]), change: 2 };
+    act(() => {
+      for (const fn of eventListeners) fn({ event: "boardChanged", project: "p", change: 2, listed: false });
+    });
+    await flush();
+    expect(attaches["pane-lead2"]).toBe(1);
+
+    currentBoard = { ...board([chief, lead1, w1], [task(1, "working", "w1")]), change: 3 };
+    act(() => {
+      for (const fn of eventListeners) fn({ event: "boardChanged", project: "p", change: 3, listed: false });
+    });
+    await flush();
+
+    // 4. Transient reconnect (`since` increments with same hostId/bootId): board stays mounted, zero fresh remount!
+    linkState = { kind: "connected", hostVersion: "4.0.0-alpha.2", since: 2, host: hostInfo };
+    act(() => {
+      for (const fn of stateListeners) fn();
+    });
+    await flush();
+
+    // Verify exact stability invariant: 1 fresh paneAttach & 0 detaches for both Chief and Lead 1!
+    expect(attaches["pane-chief"]).toBe(1);
+    expect(attaches["pane-lead1"]).toBe(1);
+    expect(detaches["pane-chief"] ?? 0).toBe(0);
+    expect(detaches["pane-lead1"] ?? 0).toBe(0);
   });
 });

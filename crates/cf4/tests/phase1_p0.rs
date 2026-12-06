@@ -129,6 +129,7 @@ async fn op_id_replays_after_reconnect_and_refuses_digest_mismatch() {
             tier: None,
             role: None,
             needs: None,
+            after: None,
         },
     )
     .await;
@@ -156,6 +157,7 @@ async fn op_id_replays_after_reconnect_and_refuses_digest_mismatch() {
             tier: None,
             role: None,
             needs: None,
+            after: None,
         },
     )
     .await;
@@ -180,6 +182,7 @@ async fn op_id_replays_after_reconnect_and_refuses_digest_mismatch() {
             tier: None,
             role: None,
             needs: None,
+            after: None,
         },
     )
     .await;
@@ -237,6 +240,7 @@ async fn task_scoped_grant_blocks_sibling_mutation_and_rejects_after_revocation(
             effort: None,
             read: None,
             args: Vec::new(),
+            own_hands: None,
         },
     )
     .await;
@@ -255,6 +259,7 @@ async fn task_scoped_grant_blocks_sibling_mutation_and_rejects_after_revocation(
             tier: None,
             role: None,
             needs: None,
+            after: None,
         },
     )
     .await;
@@ -271,6 +276,7 @@ async fn task_scoped_grant_blocks_sibling_mutation_and_rejects_after_revocation(
             tier: None,
             role: None,
             needs: None,
+            after: None,
         },
     )
     .await;
@@ -339,6 +345,7 @@ async fn cf4_doctor_is_content_free_and_works_with_host_up_or_down() {
             tier: None,
             role: None,
             needs: None,
+            after: None,
         },
     )
     .await;

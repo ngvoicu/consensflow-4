@@ -131,7 +131,7 @@ const output = (seq: number, data: string, pane_id = "p1"): HostEvent => ({
 /** Lets everything that is ready to run, run. */
 const settle = () => new Promise((done) => setTimeout(done, 0));
 
-async function attached(options: { readOnly?: boolean } = {}) {
+async function attached() {
   const host = new FakeHost();
   const screen = new Shown();
   const notSent: string[] = [];
@@ -139,7 +139,6 @@ async function attached(options: { readOnly?: boolean } = {}) {
     bridge: host,
     paneId: "p1",
     screen,
-    readOnly: options.readOnly ?? false,
     onNotSent: (why) => notSent.push(why),
   });
   const attaching = session.attach();
@@ -371,13 +370,8 @@ describe("what the person types", () => {
     expect(host.inputs()).toHaveLength(1);
   });
 
-  it("does not go into a pane that is only looked at", async () => {
-    const { host, session } = await attached({ readOnly: true });
-    session.typed(text("y"));
-    await session.sent();
-    expect(host.inputs()).toEqual([]);
-    // Opened for typing by the person, it does.
-    session.readOnly = false;
+  it("sends input immediately once attached without any read-only gate", async () => {
+    const { host, session } = await attached();
     session.typed(text("y"));
     await settle();
     expect(host.inputs()).toEqual(["y"]);

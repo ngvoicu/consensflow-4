@@ -300,7 +300,7 @@ impl BoardRuntime {
             },
         )?;
         if let Some((harness, name)) = ended {
-            self.copy_said_soon(vec![said::Conversation { member_id, harness, name }]);
+            self.copy_said_soon(vec![said::Conversation { member_id, harness, name, task_id: None }]);
         }
         if let Some(slot) = self.slots().get_mut(&key) {
             // A new harness, and a new start: what was said of the last ones is over.
@@ -607,7 +607,7 @@ impl BoardRuntime {
     ///   `MemberStop`, or `ProjectClose`. If exit was NOT confirmed, keep `pending_handoffs` and
     ///   emit a durable `failover_blocked_notice` to the person & owner. Only when exit IS
     ///   confirmed, commit `moved_to_backup` + clear `pending_handoffs` atomically.
-    pub(super) fn moved_to_backup(&self, key: PaneKey, why: &str) -> FailoverOutcome {
+    pub(super) fn moved_to_backup(self: &Arc<Self>, key: PaneKey, why: &str) -> FailoverOutcome {
         let outcome = self.move_to_backup_two_phase(key, why, false);
         self.finish_failover_slot(key, outcome);
         outcome
@@ -615,7 +615,7 @@ impl BoardRuntime {
 
     /// Same two-phase stop-confirmed failover for callers that already hold `self.turn`
     /// (`start_pane` when `try_start` failed `START_TRIES` times).
-    pub(super) fn moved_to_backup_under_turn(&self, key: PaneKey, why: &str) -> FailoverOutcome {
+    pub(super) fn moved_to_backup_under_turn(self: &Arc<Self>, key: PaneKey, why: &str) -> FailoverOutcome {
         let outcome = self.move_to_backup_two_phase(key, why, true);
         self.finish_failover_slot(key, outcome);
         outcome
@@ -630,7 +630,12 @@ impl BoardRuntime {
         }
     }
 
-    pub(super) fn move_to_backup_two_phase(&self, key: PaneKey, why: &str, holds_turn: bool) -> FailoverOutcome {
+    pub(super) fn move_to_backup_two_phase(
+        self: &Arc<Self>,
+        key: PaneKey,
+        why: &str,
+        holds_turn: bool,
+    ) -> FailoverOutcome {
         let Some(task) = key.task else {
             return FailoverOutcome::NotEligible;
         };
@@ -714,6 +719,8 @@ impl BoardRuntime {
             self.announce(key.member);
             return FailoverOutcome::Blocked;
         }
+        // Capture active worker task conversation before archiving so we copy its record off-turn (`A2-16`).
+        let ended_conv = ledger.conversation_of(key.member, Some(task)).ok().flatten();
         let committed = ledger.atomic(|| -> Result<Option<Member>, BoardError> {
             let moved = self.board.moved_to_backup(key.member, task, why)?;
             ledger.pending_handoff_clear(task)?;
@@ -723,6 +730,9 @@ impl BoardRuntime {
             let _ = ledger.pending_handoff_clear(task);
             return FailoverOutcome::NotEligible;
         };
+        if let Some((harness, name)) = ended_conv {
+            self.copy_said_soon(vec![said::Conversation { member_id: key.member, harness, name, task_id: Some(task) }]);
+        }
         self.forget_slot(key);
         tracing::info!(
             from_member = key.member,
@@ -803,20 +813,44 @@ impl BoardRuntime {
                 ("CF4_ROLES".to_owned(), held.iter().map(|role| role.word()).collect::<Vec<_>>().join(",")),
             ],
         };
-        let brief = text::role_brief(role_in, member.own_hands, &held);
+        let brief = text::role_brief(&member.name, role_in, member.own_hands, &held);
+        let brief_revision = fnv1a_64(brief.as_bytes());
         // As the harness itself will resolve it: a folder trusted for the launch is named so.
         let cwd = cf_base::paths::canonical(&place).unwrap_or_else(|_| place.clone());
         // The conversation it comes back to: its own for a member that outlives its tasks (the
         // Chief, a lead across its features), its task's for a worker's terminal of that task.
-        // One that was kept under this harness is taken up; with none, a new one is named. None
-        // is added when the member's own arguments already say which conversation it is to be
-        // in.
+        // For `--after <T-prev>` (`A2-04`), if T-k has no pointer yet, look up T-prev's archived
+        // row in `earlier_conversations` for the same `(member, harness)` and persist it onto T-k
+        // before launching so chained `--after` tasks need no chain walk.
         let of_task = key.task;
-        let kept = ledger
+        let mut kept = ledger
             .conversation_of(member.id, of_task)
             .map_err(|e| e.to_string())?
             .filter(|(on, _)| *on == member.harness)
             .map(|(_, name)| name);
+        if kept.is_none() {
+            if let Some(task_id) = of_task {
+                if let Some(prev_id) =
+                    ledger.task(task_id).map_err(|e| e.to_string())?.and_then(|t| t.continue_from_task_id)
+                {
+                    if let Some(prev_name) = ledger
+                        .earlier_conversation_for_task(member.id, prev_id, &member.harness)
+                        .map_err(|e| e.to_string())?
+                    {
+                        ledger
+                            .conversation_set(
+                                member.id,
+                                Some(task_id),
+                                &member.harness,
+                                &prev_name,
+                                SystemClock.now_ms(),
+                            )
+                            .map_err(|e| e.to_string())?;
+                        kept = Some(prev_name);
+                    }
+                }
+            }
+        }
         let fresh = Uuid::new_v4().to_string();
         let conversation = if harness.names_a_conversation(&member.args) {
             None
@@ -834,6 +868,12 @@ impl BoardRuntime {
                 .and_then(|folders| harness.own_settings(&folders.host_env()))
                 .as_deref(),
         );
+        // Resolve the harness executable BEFORE calling `harness.launch` so Windows `.cmd`/`.bat`
+        // batch shims are detected up front (`A2-05`, `#14`): Codex and Claude omit multi-KB CLI
+        // briefs under a batch shim and return `briefed: false` for safe first-inbox delivery.
+        let meta_program = harness.meta().program;
+        let pre_resolved = (!meta_program.is_empty()).then(|| find_program(&self.cfg.env, meta_program)).flatten();
+        let via_batch_shim = pre_resolved.as_deref().is_some_and(cf_harness::is_batch_shim);
         let spec = harness.launch(&MemberLaunch {
             conversation,
             model: runs.model.as_deref(),
@@ -846,8 +886,14 @@ impl BoardRuntime {
             mcp: Some(&mcp),
             role_brief: &brief,
             own_settings: own.as_own(),
+            via_batch_shim,
         });
-        let Some(program) = find_program(&self.cfg.env, &spec.program) else {
+        let resolved = if spec.program == meta_program {
+            pre_resolved.or_else(|| find_program(&self.cfg.env, &spec.program))
+        } else {
+            find_program(&self.cfg.env, &spec.program)
+        };
+        let Some(program) = resolved else {
             let _ = ledger.run_grant_revoke_token(&grant, SystemClock.now_ms());
             return Err(format!("{} is not installed", spec.program));
         };
@@ -966,7 +1012,9 @@ impl BoardRuntime {
                 error_check: false,
                 error_seq: 0,
                 briefed: spec.briefed,
+                brief_revision,
                 has_read: false,
+                had_person_input: false,
                 started_on: (member.harness.clone(), runs),
                 supports_mcp: harness.meta().capabilities.supports_mcp,
                 last_reply: spec.last_reply,

@@ -153,8 +153,8 @@ impl Tier {
     }
 
     /// The tiers to try for a task asked for this one, nearest first: itself, then one up (more
-    /// critical) before one down, then two up before two down. Never Critical but where it is
-    /// asked: a task goes to Critical only when it is asked there (ConsensFlow 3's rule).
+    /// critical) before one down, then two up before two down among non-Critical tiers, falling
+    /// back to `Critical` only as a last resort when no non-Critical tier holds the role (`A2-02`).
     pub fn nearest_first(self) -> Vec<Tier> {
         let at = self as i32;
         let mut order = vec![self];
@@ -166,6 +166,9 @@ impl Tier {
                     }
                 }
             }
+        }
+        if self != Self::Critical {
+            order.push(Self::Critical);
         }
         order
     }
@@ -227,6 +230,63 @@ pub enum MessageKind {
     Handover,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum HistoryItemKind {
+    Prompt,
+    Text,
+    Thinking,
+    Tool,
+    Compaction,
+    Notice,
+}
+
+/// Typed structured metadata for a history item (call-only tool blocks: never outputs/diffs, `#11`, `#37`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HistoryItemMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub runs_on: Option<String>,
+}
+
+/// One structured item in a member's continuous history stream (`A2-16`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HistoryItemView {
+    /// Durable identifier used for cursor pagination (`before`/`earlier`) and stable UI keys.
+    pub id: String,
+    pub kind: HistoryItemKind,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub meta: Option<HistoryItemMeta>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -273,43 +333,10 @@ pub struct MemberSpec {
     /// a lead have none.
     #[serde(default)]
     pub tier: Option<Tier>,
-    /// Every role it holds, its first `role`: a member that takes tasks holds each at its one
-    /// tier, a slot each (a role and tier holds one member). Empty: `role` alone.
-    #[serde(default)]
-    pub roles: Vec<MemberRole>,
     /// A backup, of the member of this name earlier in the list: it holds no slot, and takes
     /// that member's tasks only when they are moved to it. Its name is its own.
     #[serde(default)]
     pub backup_of: Option<String>,
-}
-
-/// The team ConsensFlow suggests, as it is shipped (ConsensFlow 3's): what it is, and its
-/// members. The window fills a team's empty slots from it, at models and efforts a fresh read
-/// lists, and the person saves it; it replaces nobody.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct SuggestedTeam {
-    pub about: String,
-    pub members: Vec<SuggestedMember>,
-}
-
-/// One member of the suggested team: its harness, model, effort and tier, and the roles it
-/// holds at that tier, its first its role. The image designer names no model, effort or tier.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct SuggestedMember {
-    pub harness: String,
-    #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default)]
-    pub effort: Option<String>,
-    #[serde(default)]
-    pub tier: Option<Tier>,
-    pub roles: Vec<MemberRole>,
-    #[serde(default)]
-    pub designer: bool,
 }
 
 /// Auth/login readiness of a harness on this host, probed without reading credentials (`RM-08`).
@@ -367,10 +394,6 @@ pub struct MemberView {
     pub own_hands: bool,
     /// A member that takes tasks: its work tier. A Chief and a lead have none.
     pub tier: Option<Tier>,
-    /// Every role it holds, its first `role`: a member that takes tasks holds each at its one
-    /// tier, a slot each (a role and tier holds one member). A backup holds none.
-    #[serde(default)]
-    pub roles: Vec<MemberRole>,
     /// A backup: the name of the member whose tasks it takes when they are moved to it.
     #[serde(default)]
     pub backup_of: Option<String>,
@@ -487,6 +510,10 @@ pub struct TaskView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub needs: Option<Vec<String>>,
+    /// Earlier task (`T-<n>`) whose archived worker conversation this task continues (`A2-04`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub continue_from: Option<String>,
 }
 
 /// The role and tier a task was given by.
@@ -595,8 +622,6 @@ pub enum BoardCall {
     },
     /// The harnesses this host can run a member on.
     Harnesses,
-    /// The team ConsensFlow suggests, as it is shipped. Only looks.
-    SuggestedTeam,
     /// The models a harness lists, read from it now: one read per harness at a time, which an
     /// ask made before it began shares; `refresh` reads anew whatever is reading (Pi's first
     /// updates its own catalog).
@@ -620,6 +645,10 @@ pub enum BoardCall {
         #[serde(default)]
         read: Option<String>,
         args: Vec<String>,
+        /// For a Chief or a lead hired post-creation: whether it does work with its own hands (`A2-03`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        own_hands: Option<bool>,
     },
     /// What a member runs on from its next start: its harness, its model and effort, and the
     /// person's own arguments. A terminal that is running keeps what it was started with. The
@@ -653,6 +682,12 @@ pub enum BoardCall {
         #[serde(default)]
         now: bool,
     },
+    /// Starts a fresh conversation for a Chief or lead on its current harness/model/effort,
+    /// archiving the ended conversation for History and waiting for any in-flight turn to finish
+    /// (`A2-04`). The person's alone.
+    MemberNewSession {
+        name: String,
+    },
     /// A Chief's or a lead's conversations, the earlier ones (each ended by a Switch) and the one
     /// it is in: what the person and it said, from the board's copy of each harness's own record,
     /// with what was written on the board meanwhile: a page of them, the newest first, or what of
@@ -661,28 +696,28 @@ pub enum BoardCall {
     History {
         #[serde(default)]
         of: Option<String>,
-        /// 1 for the most recent.
+        /// 1 for the most recent (CLI/MCP plain-text pagination).
         #[serde(default)]
         page: Option<u32>,
         #[serde(default)]
         find: Option<String>,
-        /// Its tool calls told too (each its name and what was asked of it).
+        /// Its tool calls told too (each its name and call arguments only).
         #[serde(default)]
         tools: bool,
+        /// Cursor: return structured items strictly older than this durable item id (`A2-16`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        before: Option<String>,
+        /// Maximum structured items to return per cursor window (also bounded under 1 MiB frame limit).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        limit: Option<u32>,
     },
     /// A member's work tier, changed at once: what it is given from now. Refused where another
     /// member holds one of its roles at that tier (`slot-taken`). The person's alone.
     MemberTier {
         name: String,
         tier: Tier,
-    },
-    /// Gives a member that takes tasks another role at its one tier (`add`), a slot of its
-    /// own, or takes one of its roles away. Refused where another member holds that slot
-    /// (`slot-taken`). The person's alone.
-    MemberRole {
-        name: String,
-        role: MemberRole,
-        add: bool,
     },
     /// A backup for a member that takes tasks: a member of its own, on any harness and model,
     /// that holds no slot and takes the member's tasks only when the board moves one to it,
@@ -754,6 +789,11 @@ pub enum BoardCall {
         #[serde(default)]
         #[ts(optional)]
         needs: Option<Vec<String>>,
+        /// Optional earlier task (`T-<n>`) whose active taking member and archived conversation this
+        /// task continues (`A2-04`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        after: Option<String>,
     },
     TaskAssign {
         task_id: String,
@@ -846,13 +886,21 @@ pub enum BoardReply {
     ProjectDescribed {
         project: ProjectView,
     },
-    /// A page of a history, whole, as it is printed, with structured page metadata (`ARCH-27`).
+    /// A member's history: plain-text CLI/MCP page plus structured cursor-paginated items
+    /// generated from one unified assembler (`A2-16`).
     History {
         text: String,
         #[serde(default = "default_one_page")]
         page: u32,
         #[serde(default = "default_one_page")]
         pages: u32,
+        /// Structured oldest-first items for the requested cursor window.
+        #[serde(default)]
+        items: Vec<HistoryItemView>,
+        /// Durable cursor to pass as `before` to load earlier items; `None` when at the oldest item.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        earlier: Option<String>,
     },
     /// A Chief or a lead switched: done (`member` runs on what it was switched to), or waiting
     /// for its turn to end (`member.switching_to` says to what).
@@ -894,9 +942,6 @@ pub enum BoardReply {
     },
     Harnesses {
         harnesses: Vec<HarnessView>,
-    },
-    SuggestedTeam {
-        team: SuggestedTeam,
     },
     /// A harness's models as one read listed them, or no model and why. `read` names that read,
     /// for a pick to be checked against; none where nothing was listed.

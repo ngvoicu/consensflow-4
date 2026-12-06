@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { HarnessView } from "../../bindings/HarnessView";
 import type { MemberView } from "../../bindings/MemberView";
 import type { Tier } from "../../bindings/Tier";
@@ -281,33 +281,5 @@ export function OwnHands({ draft, onChange, about }: { draft: MemberDraft; onCha
       Do with its own hands
       <span className="dialog-help">On: it does the work itself. Off: it gives the work to workers, as tasks. You can change it at any time on its terminal; it is told.</span>
     </label>
-  );
-}
-
-/**
- * The suggested team's button, and what it said: what the team is, and each member it could
- * not fill. In Project settings, the suggestion waiting to be saved has its own buttons.
- */
-export function SuggestLine({ suggestion, onSuggest, children }: { suggestion: { about: string; said: string[] } | null; onSuggest: () => void; children?: ReactNode }) {
-  return (
-    <div className="slot-suggest">
-      {suggestion ? (
-        <>
-          <p className="dialog-help">{suggestion.about}</p>
-          {suggestion.said.map((line) => (
-            <p key={line} className="dialog-note" role="status">
-              {line}
-            </p>
-          ))}
-        </>
-      ) : null}
-      <p className="slot-suggest-tools">
-        {children ?? (
-          <button type="button" className="quiet-button" onClick={onSuggest}>
-            Suggest a team
-          </button>
-        )}
-      </p>
-    </div>
   );
 }

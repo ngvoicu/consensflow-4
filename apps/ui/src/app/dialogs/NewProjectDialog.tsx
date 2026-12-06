@@ -1,4 +1,4 @@
-import { Fragment, type ReactNode, useRef, useState } from "react";
+import { Fragment, useRef, useState } from "react";
 import type { ProjectView } from "../../bindings/ProjectView";
 import type { Tier } from "../../bindings/Tier";
 import { ask } from "../../host/board";
@@ -7,11 +7,10 @@ import type { HostIdentityInfo } from "../../host/link";
 import { pickWaits, useModels } from "../models";
 import { Dialog } from "../parts";
 import { DESIGNER_HARNESS, LEADS_MOST, NAME_MOST, NAME_PREFIX, nameFromFolder, type MemberDraft, specOf, TAKING_ROLES, type TakingRole } from "../projectForms";
-import { type SlotCard, SlotGrid } from "../SlotGrid";
-import { fillSuggested } from "../suggested";
+import { type SlotCard, SlotGrid, type SlotOpenForm, slotWords } from "../SlotGrid";
 import { harnessName } from "../words";
 import { FolderPickerDialog } from "./FolderPickerDialog";
-import { emptyDraft, MemberFields, nextName, OwnHands, RoleAndTier, SuggestLine, useHarnesses } from "./MemberFields";
+import { emptyDraft, MemberFields, nextName, OwnHands, useHarnesses } from "./MemberFields";
 
 interface KeyedLead {
   id: number;
@@ -25,9 +24,9 @@ interface KeyedWorker {
 }
 
 /**
- * A new project: its folder, its name, who the person briefs (a Chief, one to three leads,
- * or both) and its workers, started together. The Chief's and the leads' terminals are
- * started with it, for the person to brief them there.
+ * A new project: its folder, its name, Leadership (the Chief and up to three leads) at the top,
+ * and the team's role × tier slots below. The Chief's and the leads' terminals are started with
+ * the project, for the person to brief them there.
  */
 export function NewProjectDialog({
   bridge,
@@ -70,13 +69,13 @@ export function NewProjectDialog({
   const [chief, setChief] = useState<MemberDraft>(emptyDraft("chief"));
   // Stable client IDs prevent React index-key state corruption when items are removed (`ARCH-27`).
   const [leads, setLeads] = useState<KeyedLead[]>([]);
-  // Each member that takes tasks, with its backup when it is given one.
+  // Each member that takes tasks, with its optional backup.
   const [workers, setWorkers] = useState<KeyedWorker[]>([]);
   const setWorkerById = (id: number, change: (was: KeyedWorker) => KeyedWorker) =>
     setWorkers((was) => was.map((one) => (one.id === id ? change(one) : one)));
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
-  // Somebody to brief: a Chief, or a lead.
+  // Somebody to brief: the Chief, or a lead.
   const nobody = !hasChief && leads.length === 0;
   // Every member waits for a model picked from a usable list of its harness's.
   const waits =
@@ -94,105 +93,95 @@ export function NewProjectDialog({
       })
       .find((why) => why !== null) ?? null;
 
-  // Each member placed in its slots once its tier is chosen, its own part where it holds its
-  // role; each form drawn in its role's row.
-  const draftRoles = (draft: MemberDraft): TakingRole[] => (draft.roles && draft.roles.length > 1 ? draft.roles : [draft.role]);
   const newCards: SlotCard[] = workers.flatMap(({ draft, backup }) =>
     draft.role !== "designer" && draft.tier === ""
       ? []
-      : draftRoles(draft).map((role) => ({
-          name: draft.name,
-          role,
-          tier: role === "designer" ? null : (draft.tier as Tier),
-          own: role === draft.role,
-          runsOn: [harnessName(draft.role === "designer" ? DESIGNER_HARNESS : draft.harness), draft.role === "designer" ? null : draft.model, draft.role === "designer" ? null : draft.effort].filter(Boolean).join(" · "),
-          state: "starts with the project",
-          backup: backup?.name ?? null,
-        })),
+      : [
+          {
+            name: draft.name,
+            role: draft.role,
+            tier: draft.role === "designer" ? null : (draft.tier as Tier),
+            own: true,
+            runsOn: [harnessName(draft.role === "designer" ? DESIGNER_HARNESS : draft.harness), draft.role === "designer" ? null : draft.model, draft.role === "designer" ? null : draft.effort]
+              .filter(Boolean)
+              .join(" · "),
+            state: "starts with the project",
+            backup: backup?.name ?? null,
+          },
+        ],
   );
-  // The role's Remove: that role taken away where it holds more, else the member taken out.
-  const removeNew = (card: SlotCard) =>
-    setWorkers((was) =>
-      was.flatMap((one) => {
-        if (one.draft.name !== card.name) {
-          return [one];
-        }
-        const roles = draftRoles(one.draft).filter((role) => role !== card.role);
-        const first = roles[0];
-        return first === undefined ? [] : [{ ...one, draft: { ...one.draft, role: first, roles: roles.length > 1 ? roles : undefined }, backup: one.backup && { ...one.backup, role: first } }];
-      }),
-    );
-  // The suggested team, into the slots still empty: added as members to start, said.
-  const [suggestion, setSuggestion] = useState<{ about: string; said: string[] } | null>(null);
-  const suggest = async () => {
-    setRefusal(null);
-    const answer = await ask(bridge, null, { call: "suggestedTeam" });
-    if (!answer.ok) {
-      setRefusal(answer.why);
-      return;
-    }
-    if (answer.reply.reply !== "suggestedTeam") {
-      return;
-    }
-    const held = workers.flatMap(({ draft }) => (draft.role !== "designer" && draft.tier === "" ? [] : draftRoles(draft).map((role) => ({ role, tier: role === "designer" ? null : (draft.tier as Tier) }))));
-    const names = [chief.name, ...leads.map((one) => one.draft.name), ...workers.flatMap((one) => [one.draft.name, one.backup?.name ?? ""])];
-    const installed = (harnesses ?? []).filter((one) => one.installed).map((one) => one.id);
-    const { fills, said } = fillSuggested(answer.reply.team, held, names, installed, models.reads);
-    setWorkers((was) => [
-      ...was,
-      ...fills.map((fill) => {
-        const draft: MemberDraft = { ...emptyDraft(fill.name), harness: fill.harness, model: fill.model ?? "", effort: fill.effort ?? "", read: fill.read, role: fill.roles[0] ?? "worker", tier: fill.tier ?? "", roles: fill.roles.length > 1 ? fill.roles : undefined };
-        return { id: allocId(), draft, backup: null };
-      }),
-    ]);
-    setSuggestion({ about: answer.reply.team.about, said: fills.length === 0 ? [...said, "No slot of the suggested team is empty and can be filled here."] : said });
-  };
-  const newForms: Partial<Record<TakingRole, ReactNode>> = {};
+  const fireNew = (card: SlotCard) =>
+    setWorkers((was) => was.filter((one) => one.draft.name !== card.name));
+
+  const newForms: Partial<Record<TakingRole, SlotOpenForm>> = {};
   for (const { role } of TAKING_ROLES) {
     const here = workers.flatMap((worker, at) => (worker.draft.role === role ? [{ ...worker, at }] : []));
     if (here.length === 0) {
       continue;
     }
-    newForms[role] = here.map(({ id, draft, backup, at }) => (
-      <Fragment key={id}>
-        <fieldset className="staff-add">
-          <legend>Worker {at + 1}</legend>
-          <label>
-            Name
-            <input aria-label={`Name of worker ${at + 1}`} value={draft.name} onChange={(event) => setWorkerById(id, (one) => ({ ...one, draft: { ...one.draft, name: event.target.value } }))} required autoComplete="off" spellCheck={false} />
-          </label>
-          <RoleAndTier
-            draft={draft}
-            onChange={(now) =>
-              setWorkerById(id, (one) => ({
-                // Another role is its one role now.
-                ...one,
-                draft: now.role === one.draft.role ? now : { ...now, roles: undefined },
-                backup: now.role === "designer" ? null : one.backup && { ...one.backup, role: now.role },
-              }))
-            }
-            about={`worker ${at + 1}`}
-          />
-          <MemberFields draft={draft} harnesses={harnesses} models={models} onChange={(now) => setWorkerById(id, (one) => ({ ...one, draft: now }))} about={`worker ${at + 1}`} designer={draft.role === "designer"} />
-          <button type="button" className="quiet-button" onClick={() => setWorkers((was) => was.filter((one) => one.id !== id))}>
-            Take out
-          </button>
-        </fieldset>
-        {backup ? (
-          <fieldset className="staff-add">
-            <legend>The backup of {draft.name}</legend>
-            <label>
-              Name
-              <input aria-label={`Name of the backup of ${draft.name}`} value={backup.name} onChange={(event) => setWorkerById(id, (one) => ({ ...one, backup: one.backup && { ...one.backup, name: event.target.value } }))} required autoComplete="off" spellCheck={false} />
-            </label>
-            <MemberFields draft={backup} harnesses={harnesses} models={models} onChange={(now) => setWorkerById(id, (one) => ({ ...one, backup: now }))} about={`the backup of ${draft.name}`} />
-            <button type="button" className="quiet-button" onClick={() => setWorkerById(id, (one) => ({ ...one, backup: null }))}>
-              Take out
-            </button>
-          </fieldset>
-        ) : null}
-      </Fragment>
-    ));
+    const last = here[here.length - 1];
+    newForms[role] = {
+      tier: last && last.draft.role !== "designer" && last.draft.tier !== "" ? (last.draft.tier as Tier) : null,
+      content: here.map(({ id, draft, backup, at }) => {
+        const slot = slotWords(draft.role, draft.role === "designer" || draft.tier === "" ? null : (draft.tier as Tier));
+        return (
+          <Fragment key={id}>
+            <fieldset className="staff-add">
+              <legend>Hire {slot}</legend>
+              <span className="slot-badge">Slot: {slot}</span>
+              <label>
+                Name
+                <input
+                  aria-label={`Name of worker ${at + 1}`}
+                  value={draft.name}
+                  onChange={(event) => setWorkerById(id, (one) => ({ ...one, draft: { ...one.draft, name: event.target.value } }))}
+                  required
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              </label>
+              <MemberFields
+                draft={draft}
+                harnesses={harnesses}
+                models={models}
+                onChange={(now) => setWorkerById(id, (one) => ({ ...one, draft: now }))}
+                about={`worker ${at + 1}`}
+                designer={draft.role === "designer"}
+              />
+              <button type="button" className="quiet-button" onClick={() => setWorkers((was) => was.filter((one) => one.id !== id))}>
+                Fire
+              </button>
+            </fieldset>
+            {backup ? (
+              <fieldset className="staff-add">
+                <legend>The backup of {draft.name}</legend>
+                <label>
+                  Name
+                  <input
+                    aria-label={`Name of the backup of ${draft.name}`}
+                    value={backup.name}
+                    onChange={(event) => setWorkerById(id, (one) => ({ ...one, backup: one.backup && { ...one.backup, name: event.target.value } }))}
+                    required
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                </label>
+                <MemberFields
+                  draft={backup}
+                  harnesses={harnesses}
+                  models={models}
+                  onChange={(now) => setWorkerById(id, (one) => ({ ...one, backup: now }))}
+                  about={`the backup of ${draft.name}`}
+                />
+                <button type="button" className="quiet-button" onClick={() => setWorkerById(id, (one) => ({ ...one, backup: null }))}>
+                  Fire backup
+                </button>
+              </fieldset>
+            ) : null}
+          </Fragment>
+        );
+      }),
+    };
   }
 
   const start = async () => {
@@ -229,7 +218,7 @@ export function NewProjectDialog({
   };
 
   return (
-    <Dialog labelledBy="new-project-title" onClose={onClose}>
+    <Dialog kind="wide" labelledBy="new-project-title" onClose={onClose}>
       <form
         className="dialog-form"
         onSubmit={(event) => {
@@ -277,77 +266,116 @@ export function NewProjectDialog({
           Name
           <input name="name" value={name} onChange={(event) => setName(event.target.value)} maxLength={NAME_MOST} placeholder={nameFromFolder(dir.trim()) || "the folder's name, when left empty"} autoComplete="off" spellCheck={false} />
         </label>
-        <fieldset className="chief-pick">
-          <legend>The Chief</legend>
-          <label className="own-hands">
-            <input type="checkbox" aria-label="This project has a Chief" checked={hasChief} onChange={(event) => setHasChief(event.target.checked)} />
-            This project has a Chief
-          </label>
-          <p className="dialog-help">The Chief runs the whole project: you talk to it, it gives work to workers and to leads, and it checks what the leads finish. Its terminal is started with the project.</p>
-          {hasChief ? (
-            <>
-              <MemberFields draft={chief} harnesses={harnesses} models={models} onChange={setChief} about="the Chief" />
-              <OwnHands draft={chief} onChange={setChief} about="the Chief" />
-            </>
-          ) : null}
-        </fieldset>
         <fieldset className="project-section">
-          <legend>Leads</legend>
+          <legend>Leadership</legend>
           <p className="dialog-help">
-            A lead owns its features, from your brief to its finish. You brief it in its terminal, started with the project. With no Chief, what each lead finishes comes to you. Up to {LEADS_MOST} leads, sharing the workers.
+            The Chief runs the whole project; up to {LEADS_MOST} leads each own their features and share the workers. Their terminals start with the project.
           </p>
-          {leads.map(({ id, draft: lead }, at) => (
-            <fieldset key={id} className="staff-add">
-              <legend>Lead {at + 1}</legend>
-              <label>
-                Name
-                <input aria-label={`Name of lead ${at + 1}`} value={lead.name} onChange={(event) => setLeads((was) => was.map((one) => (one.id === id ? { ...one, draft: { ...one.draft, name: event.target.value } } : one)))} required autoComplete="off" spellCheck={false} />
-              </label>
-              <MemberFields draft={lead} harnesses={harnesses} models={models} onChange={(now) => setLeads((was) => was.map((one) => (one.id === id ? { ...one, draft: now } : one)))} about={`lead ${at + 1}`} />
-              <OwnHands draft={lead} onChange={(now) => setLeads((was) => was.map((one) => (one.id === id ? { ...one, draft: now } : one)))} about={`lead ${at + 1}`} />
-              <button type="button" className="quiet-button" onClick={() => setLeads((was) => was.filter((one) => one.id !== id))}>
-                Take out
-              </button>
-            </fieldset>
-          ))}
-          <div>
-            <button
-              type="button"
-              className="quiet-button"
-              disabled={leads.length >= LEADS_MOST}
-              onClick={() => setLeads((was) => [...was, { id: allocId(), draft: emptyDraft(nextName("lead", was.map((one) => one.draft.name))) }])}
-            >
-              Add a lead
-            </button>
+          <div className="leadership-grid">
+            {hasChief ? (
+              <div className="leader-card" data-role="chief">
+                <button type="button" className="slot-fire" aria-label="Fire Chief" onClick={() => setHasChief(false)}>
+                  Fire Chief
+                </button>
+                <div className="leader-card-head">
+                  <span className="member-name">Chief of Staff</span>
+                  <span className="leader-badge">the Chief</span>
+                </div>
+                <div className="leader-fields">
+                  <MemberFields draft={chief} harnesses={harnesses} models={models} onChange={setChief} about="the Chief" />
+                  <OwnHands draft={chief} onChange={setChief} about="the Chief" />
+                </div>
+              </div>
+            ) : (
+              <div className="leader-empty" data-role="chief">
+                <span className="leader-empty-label">the Chief</span>
+                <button type="button" className="quiet-button" onClick={() => setHasChief(true)}>
+                  Hire Chief
+                </button>
+              </div>
+            )}
+            {leads.map(({ id, draft: lead }, at) => (
+              <div key={id} className="leader-card" data-role="lead" data-lead-index={at}>
+                <button type="button" className="slot-fire" aria-label={`Fire lead ${at + 1}`} onClick={() => setLeads((was) => was.filter((one) => one.id !== id))}>
+                  Fire Lead
+                </button>
+                <div className="leader-card-head">
+                  <span className="member-name">Lead {at + 1}</span>
+                </div>
+                <div className="leader-fields">
+                  <label>
+                    Name
+                    <input
+                      aria-label={`Name of lead ${at + 1}`}
+                      value={lead.name}
+                      onChange={(event) => setLeads((was) => was.map((one) => (one.id === id ? { ...one, draft: { ...one.draft, name: event.target.value } } : one)))}
+                      required
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                  </label>
+                  <MemberFields
+                    draft={lead}
+                    harnesses={harnesses}
+                    models={models}
+                    onChange={(now) => setLeads((was) => was.map((one) => (one.id === id ? { ...one, draft: now } : one)))}
+                    about={`lead ${at + 1}`}
+                  />
+                  <OwnHands
+                    draft={lead}
+                    onChange={(now) => setLeads((was) => was.map((one) => (one.id === id ? { ...one, draft: now } : one)))}
+                    about={`lead ${at + 1}`}
+                  />
+                </div>
+              </div>
+            ))}
+            {leads.length < LEADS_MOST ? (
+              <div className="leader-empty" data-role="lead">
+                <span className="leader-empty-label">Lead</span>
+                <button
+                  type="button"
+                  className="quiet-button"
+                  onClick={() => setLeads((was) => [...was, { id: allocId(), draft: emptyDraft(nextName("lead", was.map((one) => one.draft.name))) }])}
+                >
+                  Hire Lead
+                </button>
+              </div>
+            ) : null}
           </div>
         </fieldset>
         <fieldset className="project-section">
           <legend>The team that takes tasks</legend>
           <p className="dialog-help">
-            Each takes one task at a time, in the project&apos;s own folder. Its role is what it does; its tier (critical, complex, standard, light) is which tasks it takes. A role and tier is a slot, and holds one team member: the Chief or a lead names the role and tier a task needs, and the board gives it to the slot&apos;s member. A backup takes its member&apos;s task only when the member cannot run it. More can be added later, in Project settings.
+            Each slot holds one team member and runs one active task at a time in the project&apos;s folder; extra tasks wait in FIFO line. A backup takes its member&apos;s task only when the member cannot run it. More can be hired later in Project settings.
           </p>
           <SlotGrid
             cards={newCards}
             forms={newForms}
-            onAdd={(role, tier) =>
+            onHire={(role, tier) =>
               setWorkers((was) => [
                 ...was,
-                { id: allocId(), draft: { ...emptyDraft(nextName(NAME_PREFIX[role], was.flatMap((one) => [one.draft.name, one.backup?.name ?? ""]))), role, tier: tier ?? "" }, backup: null },
+                {
+                  id: allocId(),
+                  draft: {
+                    ...emptyDraft(nextName(NAME_PREFIX[role], was.flatMap((one) => [one.draft.name, one.backup?.name ?? ""]))),
+                    role,
+                    tier: tier ?? "",
+                  },
+                  backup: null,
+                },
               ])
             }
-            onRemove={removeNew}
-            onBackup={(name, what) =>
+            onFire={fireNew}
+            onBackup={(memberName, what) =>
               setWorkers((was) =>
-                was.map((one) => (one.draft.name !== name ? one : { ...one, backup: what === "remove" ? null : (one.backup ?? { ...emptyDraft(`${name}-backup`.slice(0, 32)), role: one.draft.role }) })),
+                was.map((one) =>
+                  one.draft.name !== memberName
+                    ? one
+                    : { ...one, backup: what === "remove" ? null : (one.backup ?? { ...emptyDraft(`${memberName}-backup`.slice(0, 32)), role: one.draft.role }) },
+                ),
               )
             }
           />
-          <SuggestLine suggestion={suggestion} onSuggest={() => void suggest()} />
-          <div>
-            <button type="button" className="quiet-button" onClick={() => setWorkers((was) => [...was, { id: allocId(), draft: emptyDraft(nextName("w", was.map((one) => one.draft.name))), backup: null }])}>
-              Add a worker
-            </button>
-          </div>
         </fieldset>
         {harnessProblem ? (
           <p className="dialog-refusal" role="alert">
@@ -361,7 +389,7 @@ export function NewProjectDialog({
         ) : null}
         {nobody ? (
           <p className="dialog-note" role="status">
-            Add a Chief or a lead: someone for you to brief.
+            Hire the Chief or a lead: someone for you to brief.
           </p>
         ) : null}
         {waits ? (

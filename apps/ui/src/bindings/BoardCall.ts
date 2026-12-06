@@ -6,7 +6,7 @@ import type { Tier } from "./Tier";
 /**
  * One call on the board. Who may make it is the board's rule, not the caller's claim.
  */
-export type BoardCall = { "call": "projectAdd", dir: string, name: string | null, } | { "call": "projectList" } | { "call": "projectResume" } | { "call": "projectClose" } | { "call": "projectStart", dir: string, name: string | null, members: Array<MemberSpec>, } | { "call": "projectRename", name: string, } | { "call": "projectDescribe", description: string, } | { "call": "harnesses" } | { "call": "suggestedTeam" } | { "call": "models", harness: string, refresh: boolean, } | { "call": "memberAdd", name: string, role: MemberRole, 
+export type BoardCall = { "call": "projectAdd", dir: string, name: string | null, } | { "call": "projectList" } | { "call": "projectResume" } | { "call": "projectClose" } | { "call": "projectStart", dir: string, name: string | null, members: Array<MemberSpec>, } | { "call": "projectRename", name: string, } | { "call": "projectDescribe", description: string, } | { "call": "harnesses" } | { "call": "models", harness: string, refresh: boolean, } | { "call": "memberAdd", name: string, role: MemberRole, 
 /**
  * For a member that takes tasks: its work tier; standard when none is named.
  */
@@ -18,7 +18,11 @@ effort: string | null,
 /**
  * The read of the harness's models the model was picked from.
  */
-read: string | null, args: Array<string>, } | { "call": "memberChange", name: string, harness: string, model: string | null, 
+read: string | null, args: Array<string>, 
+/**
+ * For a Chief or a lead hired post-creation: whether it does work with its own hands (`A2-03`).
+ */
+own_hands?: boolean, } | { "call": "memberChange", name: string, harness: string, model: string | null, 
 /**
  * The effort it runs at, one its model lists.
  */
@@ -34,15 +38,23 @@ read: string | null,
 /**
  * At once, cutting off a turn under way; else after its turn.
  */
-now: boolean, } | { "call": "history", of: string | null, 
+now: boolean, } | { "call": "memberNewSession", name: string, } | { "call": "history", of: string | null, 
 /**
- * 1 for the most recent.
+ * 1 for the most recent (CLI/MCP plain-text pagination).
  */
 page: number | null, find: string | null, 
 /**
- * Its tool calls told too (each its name and what was asked of it).
+ * Its tool calls told too (each its name and call arguments only).
  */
-tools: boolean, } | { "call": "memberTier", name: string, tier: Tier, } | { "call": "memberRole", name: string, role: MemberRole, add: boolean, } | { "call": "memberBackup", of: string, name: string | null, harness: string, model: string | null, effort: string | null, 
+tools: boolean, 
+/**
+ * Cursor: return structured items strictly older than this durable item id (`A2-16`).
+ */
+before?: string, 
+/**
+ * Maximum structured items to return per cursor window (also bounded under 1 MiB frame limit).
+ */
+limit?: number, } | { "call": "memberTier", name: string, tier: Tier, } | { "call": "memberBackup", of: string, name: string | null, harness: string, model: string | null, effort: string | null, 
 /**
  * The read of the harness's models the model was picked from.
  */
@@ -61,4 +73,9 @@ task_id?: string, } | { "call": "taskNew", title: string, brief: string, assigne
  * Optional prerequisite tasks (`T-<n>`) that must reach Finished/Checked before this task
  * is released from `lined` (`ARCH-21`).
  */
-needs?: Array<string>, } | { "call": "taskAssign", task_id: string, member: string, } | { "call": "featureOpen", title: string, brief: string, } | { "call": "taskShow", task_id: string | null, } | { "call": "taskAccept", task_id: string, } | { "call": "taskRework", task_id: string, note: string, } | { "call": "taskCheck", task_id: string, what: string, } | { "call": "taskFinish", task_id: string | null, result: string, } | { "call": "taskCancel", task_id: string, reason?: string, } | { "call": "inbox" } | { "call": "forYou" } | { "call": "started" } | { "call": "log" } | { "call": "ask", question: string, task_id: string | null, } | { "call": "answer", message_id: string, body: string, } | { "call": "roleBrief" };
+needs?: Array<string>, 
+/**
+ * Optional earlier task (`T-<n>`) whose active taking member and archived conversation this
+ * task continues (`A2-04`).
+ */
+after?: string, } | { "call": "taskAssign", task_id: string, member: string, } | { "call": "featureOpen", title: string, brief: string, } | { "call": "taskShow", task_id: string | null, } | { "call": "taskAccept", task_id: string, } | { "call": "taskRework", task_id: string, note: string, } | { "call": "taskCheck", task_id: string, what: string, } | { "call": "taskFinish", task_id: string | null, result: string, } | { "call": "taskCancel", task_id: string, reason?: string, } | { "call": "inbox" } | { "call": "forYou" } | { "call": "started" } | { "call": "log" } | { "call": "ask", question: string, task_id: string | null, } | { "call": "answer", message_id: string, body: string, } | { "call": "roleBrief" };

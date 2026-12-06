@@ -432,9 +432,12 @@ fn history_tells_a_switched_leads_earlier_conversation_from_its_record_and_the_b
     assert!(person.starts_with(history.as_str()), "{person}");
     assert!(history.contains("── lead1 on other (m-2), now, since "), "{history}");
     scene.member("w1", "worker", &["cf4 inbox > /dev/null"]);
-    assert!(scene.cf4_fails(&["history", "--of", "w1"]).contains("only the Chief and the leads are switched"));
+    // Worker history is readable by the person (`A2-16`, `#9`).
+    let worker_hist = scene.cf4(&["history", "--of", "w1"]);
+    assert!(worker_hist.contains("w1"), "{worker_hist}");
     assert!(scene.cf4_fails(&["history"]).contains("say whose history"));
-    // A lead switched before its harness named any conversation: its heading says why.
+    // A lead switched before its harness named any conversation (added while project is paused): its heading says why.
+    scene.cf4(&["project", "close"]);
     scene.cf4(&["team", "add", "lead2", "--role", "lead", "--harness", "scripted", "--model", "m-1"]);
     scene.cf4(&["team", "switch", "lead2", "--harness", "other", "--model", "m-2"]);
     let none = scene.cf4(&["history", "--of", "lead2"]);

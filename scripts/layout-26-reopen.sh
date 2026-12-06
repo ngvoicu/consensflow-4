@@ -33,7 +33,7 @@ cd "$RUN/project"
 OLD_CF4="$OLD_BIN/cf4"
 NEW_CF4="$NEW_BIN/cf4"
 pass_of() { sqlite3 -readonly "$RUN/home/board.sqlite3" "SELECT pass FROM members WHERE name = '$1'"; }
-running() { "$1" board | grep -E "^  $2 " | grep -qv "not running"; }
+running() { "$1" board | grep -E "^  $2 " | grep -Eqv "not running|not started|available|paused by person"; }
 
 # The old build's board.
 PATH="$RUN/bin:$PATH" "$OLD_BIN/cf-host" --socket "$CF4_SOCKET" > "$RUN/old-host.log" 2>&1 &

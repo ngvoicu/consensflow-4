@@ -26,7 +26,7 @@ impl Ledger {
             Some(id) => {
                 conn.prepare_cached(
                     "UPDATE members SET role = ?2, harness = ?3, model = ?4, args = ?5, pass = ?6, tier = ?7, effort = ?8,
-                         model_name = ?9, roles = ?10, backup_of = ?11, stopped = 0, own_hands = 0, left_at_ms = NULL
+                         model_name = ?9, roles = ?10, backup_of = ?11, stopped = 0, own_hands = ?12, left_at_ms = NULL
                      WHERE id = ?1",
                 )?
                 .execute(params![
@@ -40,14 +40,15 @@ impl Ledger {
                     member.effort,
                     member.model_name,
                     roles_text(&roles),
-                    member.backup_of
+                    member.backup_of,
+                    i64::from(member.own_hands && role.coordinates())
                 ])?;
                 id
             }
             None => {
                 conn.prepare_cached(
-                    "INSERT INTO members (project_id, name, role, harness, model, args, pass, created_at_ms, tier, effort, model_name, roles, backup_of)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    "INSERT INTO members (project_id, name, role, harness, model, args, pass, created_at_ms, own_hands, tier, effort, model_name, roles, backup_of)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 )?
                 .execute(params![
                     member.project_id,
@@ -58,6 +59,7 @@ impl Ledger {
                     list_text(member.args),
                     member.pass,
                     ms(now_ms),
+                    i64::from(member.own_hands && role.coordinates()),
                     member.tier.map(Tier::word),
                     member.effort,
                     member.model_name,

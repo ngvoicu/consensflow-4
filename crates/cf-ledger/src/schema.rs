@@ -6,7 +6,7 @@ use rusqlite::Row;
 use crate::{Check, LedgerError, Member, Message, Party, Project, Route, Task};
 
 /// The store's layout as this code reads and writes it, made whole when the store is new.
-pub const SCHEMA_VERSION: i64 = 31;
+pub const SCHEMA_VERSION: i64 = 32;
 
 /// The first layout a store is brought up from (the owner, 2026-12-01: "preserve the previous
 /// board layout before asking me to put a real project on it"). A store of it or of a later
@@ -27,6 +27,7 @@ pub(crate) const UPGRADES: &[&str] = &[
     include_str!("../upgrades/29.sql"),
     include_str!("../upgrades/30.sql"),
     include_str!("../upgrades/31.sql"),
+    include_str!("../upgrades/32.sql"),
 ];
 
 pub(crate) const SCHEMA: &str = "
@@ -103,7 +104,8 @@ CREATE TABLE tasks (
     route_role    TEXT,
     route_tier    TEXT,
     route_asked   TEXT,
-    parent_feature_id INTEGER REFERENCES tasks(id)
+    parent_feature_id INTEGER REFERENCES tasks(id),
+    continue_from_task_id INTEGER REFERENCES tasks(id)
 );
 -- A message. To and from a member, or the person where none is named; from the board where
 -- from_board is set. read_at_ms is the receipt: the member's own read. said_unreached:
@@ -157,7 +159,8 @@ CREATE TABLE earlier_conversations (
     effort      TEXT,
     began_at_ms INTEGER,
     ended_at_ms INTEGER NOT NULL,
-    cut         INTEGER NOT NULL DEFAULT 0
+    cut         INTEGER NOT NULL DEFAULT 0,
+    task_id     INTEGER REFERENCES tasks(id)
 );
 -- A member's turn under way, as its terminal last reported it: when it began, and the message
 -- it read in it. A host started again knows by it that its turn was cut off as the host ended.
@@ -234,6 +237,7 @@ CREATE INDEX messages_from_kind ON messages (from_member, kind, id);
 CREATE INDEX messages_by_reply_to ON messages (reply_to);
 CREATE INDEX members_by_backup_of ON members (backup_of);
 CREATE INDEX earlier_conversations_of_member ON earlier_conversations (member_id, id);
+CREATE INDEX earlier_conversations_by_task ON earlier_conversations (member_id, task_id, id);
 CREATE TABLE task_dependencies (
     task_id       INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
     needs_task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -284,7 +288,8 @@ pub(crate) const MEMBER_COLS: &str =
      model_name, roles, backup_of, left_at_ms";
 pub(crate) const TASK_COLS: &str =
     "id, project_id, title, brief, state, assignee, result, nudged, told, said, given_by, updated_at_ms, \
-     checked, checked_by, first_given_to, route_role, route_tier, route_asked, parent_feature_id";
+     checked, checked_by, first_given_to, route_role, route_tier, route_asked, parent_feature_id, lined_seq, \
+     continue_from_task_id";
 pub(crate) const MESSAGE_COLS: &str = "id, project_id, to_member, from_member, from_board, task_id, kind, body, \
                                        reply_to, created_at_ms, read_at_ms, said_unreached, withheld";
 
@@ -440,6 +445,8 @@ pub(crate) fn task_row(row: &Row<'_>) -> Raw<Task> {
     let (route_role, route_tier, route_asked): (Option<String>, Option<String>, Option<String>) =
         (row.get(15)?, row.get(16)?, row.get(17)?);
     let parent_feature_id: Option<i64> = row.get(18)?;
+    let lined_seq: Option<i64> = row.get(19)?;
+    let continue_from_task_id: Option<i64> = row.get(20)?;
     let parsed_role = match route_role.as_deref() {
         Some(role) => match role_from(role) {
             Ok(role) => Some(role),
@@ -477,6 +484,8 @@ pub(crate) fn task_row(row: &Row<'_>) -> Raw<Task> {
         route,
         named_role,
         parent_feature_id,
+        lined_seq,
+        continue_from_task_id,
     }))
 }
 

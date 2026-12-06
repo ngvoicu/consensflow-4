@@ -158,7 +158,7 @@ impl Board {
             let target = self.ledger.member_by_name(project.id, member)?;
             let to = target.as_ref().map(|to| to.id);
             if let (Some(target_member), Some(wanted_role)) = (&target, role) {
-                if target_member.role != wanted_role && !target_member.roles.contains(&wanted_role) {
+                if target_member.role != wanted_role {
                     return refused(format!("{} does not hold the {} role", target_member.name, wanted_role.word()));
                 }
             }
@@ -202,6 +202,77 @@ impl Board {
             }
             let task = self.reread(task.id)?;
             self.assigned(caller, &task, &member)
+        })
+    }
+
+    /// A task written to continue an earlier task's archived worker session (`--after <T-n>`, `A2-04`).
+    /// Validates `after_task_id` is in this project, not cancelled, and assigned to an active taking
+    /// member matching any requested `role`; auto-serializes via `needs` (adding `after_task_id` plus
+    /// any unfinished task already continuing from it) and dispatches through the unified slot scheduler.
+    #[allow(clippy::too_many_arguments, reason = "follow-up task creation parameters")]
+    pub fn task_new_after(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        title: &str,
+        brief: &str,
+        after_task_id: i64,
+        role: Option<MemberRole>,
+        needs: &[i64],
+    ) -> Result<Task, BoardError> {
+        self.lead(caller, project, "give out a task")?;
+        self.ledger.atomic(|| {
+            let prev = self.task_in(project, after_task_id)?;
+            let prev_label = task_label(prev.id);
+            if prev.state == TaskState::Cancelled {
+                return refused(format!(
+                    "{prev_label} was cancelled; start a fresh task instead of --after {prev_label}"
+                ));
+            }
+            let Some(assignee_id) = prev.assignee else {
+                return refused(format!(
+                    "{prev_label} has no team member assigned; --after requires a task assigned to a taking member"
+                ));
+            };
+            let member = self
+                .ledger
+                .member(assignee_id)?
+                .ok_or_else(|| BoardError::NotFound(format!("the team member for {prev_label} is gone")))?;
+            if member.left {
+                return refused(format!(
+                    "{} (from {prev_label}) is no longer on this team; start a fresh task instead",
+                    member.name
+                ));
+            }
+            if member.role.coordinates() {
+                return refused(format!(
+                    "{prev_label} belongs to {}, a {}; --after continues a task-taking member's session",
+                    member.name,
+                    member.role.name()
+                ));
+            }
+            if let Some(wanted) = role {
+                if member.role != wanted {
+                    return refused(format!(
+                        "{} (from {prev_label}) is a {}, not a {}",
+                        member.name,
+                        member.role.name(),
+                        wanted.name()
+                    ));
+                }
+            }
+            let mut all_needs: Vec<i64> = needs.to_vec();
+            if !all_needs.contains(&prev.id) {
+                all_needs.push(prev.id);
+            }
+            for earlier_followup in self.ledger.tasks_continuing_from(project.id, prev.id)? {
+                if !all_needs.contains(&earlier_followup.id) {
+                    all_needs.push(earlier_followup.id);
+                }
+            }
+            let task = self.task_new_given_as(caller, project, title, brief, &member.name, role, &all_needs)?;
+            self.ledger.task_set_continue_from(task.id, Some(prev.id))?;
+            self.reread(task.id)
         })
     }
 
@@ -294,9 +365,9 @@ impl Board {
     }
 
     /// The slot a task asked of a role and tier goes to: that slot when a member holds it, or
-    /// the nearest held one (never Critical but where it is asked). Where none of the role is
-    /// held near it, the slot asked: the task waits there, never refused, and goes to a member
-    /// added to it.
+    /// the nearest held non-Critical tier, falling back to `Critical` only when no non-Critical
+    /// tier holds the role (`A2-02`). Where nobody holds the role, the slot asked: the task waits
+    /// there, never refused, and goes to a member added to it.
     fn route_for(&self, project_id: i64, role: MemberRole, asked: Tier) -> Result<Route, BoardError> {
         let held: Vec<Tier> = self
             .ledger
@@ -312,48 +383,182 @@ impl Board {
         })
     }
 
-    /// Who takes a task of a role and tier now: the slot's member unless stopped; if the primary
-    /// is in an active quota cooldown (`member_cooldowns`) and has a non-stopped backup, routes
-    /// directly to that backup (`ARCH-21`).
-    fn free_member_for(&self, project_id: i64, route: &Route) -> Result<Option<Member>, BoardError> {
-        let Some(primary) =
-            self.holders(project_id, route.role, Some(route.tier))?.into_iter().next().filter(|member| !member.stopped)
-        else {
+    /// Resolves the primary slot-holding member for `member` (either `member` itself or the
+    /// primary whose backup it is).
+    pub(super) fn slot_primary_of(&self, member: &Member) -> Result<Member, BoardError> {
+        match member.backup_of {
+            Some(primary_id) => Ok(self.ledger.member(primary_id)?.unwrap_or_else(|| member.clone())),
+            None => Ok(member.clone()),
+        }
+    }
+
+    /// Single source of truth for whether a slot (primary + backup combined) is free to take
+    /// a new active task (`A2-01`). Upgraded stores with >1 active task in a slot keep them
+    /// running and stay busy until every active task in the slot is accepted or cancelled.
+    pub(super) fn slot_is_free(&self, member: &Member) -> Result<bool, BoardError> {
+        if !member.role.takes_tasks() {
+            return Ok(self.ledger.open_task_of(member.id)?.is_none());
+        }
+        let primary = self.slot_primary_of(member)?;
+        if self.ledger.open_task_of(primary.id)?.is_some() {
+            return Ok(false);
+        }
+        if let Some(backup) = self.ledger.backup_of(primary.id)? {
+            if self.ledger.open_task_of(backup.id)?.is_some() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Who executes the next routed task for `primary`'s slot right now: `None` when the primary
+    /// is stopped/left or the slot (primary or backup) already holds an active task; otherwise
+    /// the backup if the primary is in an active quota cooldown and the backup is unstopped,
+    /// else the primary (`A2-01`, `ARCH-21`).
+    fn slot_runner(&self, primary: &Member) -> Result<Option<Member>, BoardError> {
+        if primary.left || primary.stopped || !self.slot_is_free(primary)? {
             return Ok(None);
-        };
+        }
         if self.ledger.member_cooldown_active(primary.id, self.now())?.is_some() {
-            if let Some(backup) = self.ledger.backup_of(primary.id)?.filter(|b| !b.stopped) {
+            if let Some(backup) = self.ledger.backup_of(primary.id)?.filter(|b| !b.stopped && !b.left) {
                 return Ok(Some(backup));
             }
         }
-        Ok(Some(primary))
+        Ok(Some(primary.clone()))
     }
 
-    /// Every task waiting for a slot, placed again, in the order they went in: skips tasks still
-    /// blocked on unfinished `--needs` prerequisites (`ARCH-21`).
-    pub(super) fn place_waiting(&self, project_id: i64) -> Result<(), BoardError> {
-        for task in self.ledger.waiting_for_a_slot(project_id)? {
-            if !self.ledger.task_dependencies_unfinished(task.id)?.is_empty() {
-                continue;
+    /// Who takes a task of a role and tier now: the slot's primary (or its unstopped backup
+    /// during an active cooldown) ONLY when the slot (primary + backup) is free (`A2-01`).
+    fn free_member_for(&self, project_id: i64, route: &Route) -> Result<Option<Member>, BoardError> {
+        let Some(primary) = self.holders(project_id, route.role, Some(route.tier))?.into_iter().next() else {
+            return Ok(None);
+        };
+        self.slot_runner(&primary)
+    }
+
+    /// Unified FIFO dispatcher for one slot (`A2-01`): if the slot (primary + backup) is free,
+    /// picks the single unblocked `Lined` task with the lowest `(lined_seq, id)` across BOTH
+    /// named tasks for the slot and routed waiting tasks targeting the slot, and gives it.
+    pub(super) fn dispatch_next_for_slot(&self, member_id: i64) -> Result<(), BoardError> {
+        let Some(member) = self.ledger.member(member_id)?.filter(|m| !m.left && m.role.takes_tasks()) else {
+            return Ok(());
+        };
+        let primary = self.slot_primary_of(&member)?;
+        if primary.left || !self.slot_is_free(&primary)? {
+            return Ok(());
+        }
+        let backup = self.ledger.backup_of(primary.id)?;
+
+        enum Candidate {
+            Named { task: Task, target: Member },
+            Routed { task: Task, route: Route, was: Route, runner: Member },
+        }
+        impl Candidate {
+            fn fifo_key(&self) -> (i64, i64) {
+                let task = match self {
+                    Self::Named { task, .. } | Self::Routed { task, .. } => task,
+                };
+                (task.lined_seq.unwrap_or(i64::MAX), task.id)
             }
+        }
+
+        let mut best: Option<Candidate> = None;
+        let mut consider = |cand: Candidate| {
+            let take = match &best {
+                None => true,
+                Some(current) => cand.fifo_key() < current.fifo_key(),
+            };
+            if take {
+                best = Some(cand);
+            }
+        };
+
+        // 1. Named tasks lined for this slot's primary (or legacy backup line).
+        if !primary.stopped {
+            for task in self.ledger.lined_for(primary.id)? {
+                if self.ledger.task_dependencies_unfinished(task.id)?.is_empty() {
+                    consider(Candidate::Named { task, target: primary.clone() });
+                    break;
+                }
+            }
+        }
+        if let Some(backup) = backup.as_ref().filter(|b| !b.stopped && !b.left) {
+            for task in self.ledger.lined_for(backup.id)? {
+                if self.ledger.task_dependencies_unfinished(task.id)?.is_empty() {
+                    consider(Candidate::Named { task, target: backup.clone() });
+                    break;
+                }
+            }
+        }
+
+        // 2. Routed tasks waiting for a slot that currently resolves to `primary`.
+        if let Some(runner) = self.slot_runner(&primary)? {
+            for task in self.ledger.waiting_for_a_slot(primary.project_id)? {
+                if !self.ledger.task_dependencies_unfinished(task.id)?.is_empty() {
+                    continue;
+                }
+                let Some(was) = task.route else { continue };
+                let route = self.route_for(primary.project_id, was.role, was.asked.unwrap_or(was.tier))?;
+                let holds_route = self
+                    .holders(primary.project_id, route.role, Some(route.tier))?
+                    .first()
+                    .is_some_and(|holder| holder.id == primary.id);
+                if holds_route {
+                    consider(Candidate::Routed { task, route, was, runner: runner.clone() });
+                    break;
+                }
+            }
+        }
+
+        match best {
+            Some(Candidate::Named { task, target }) => {
+                let from = task.given_by.map_or(Party::Person, Party::Member);
+                let task = self.reread(task.id)?;
+                self.given_now(&task, &target, from)?;
+            }
+            Some(Candidate::Routed { task, route, was, runner }) => {
+                if route != was {
+                    self.ledger.task_set_route(task.id, Some(route))?;
+                }
+                self.ledger.task_set_assignee(task.id, Some(runner.id), self.now())?;
+                let from = task.given_by.map_or(Party::Person, Party::Member);
+                let task = self.reread(task.id)?;
+                self.given_now(&task, &runner, from)?;
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// Re-evaluates routes on all waiting routed tasks and dispatches at most one FIFO task
+    /// to every free taking slot in `project_id` (`A2-01`).
+    pub(super) fn dispatch_all_free_slots(&self, project_id: i64) -> Result<(), BoardError> {
+        for task in self.ledger.waiting_for_a_slot(project_id)? {
             let Some(was) = task.route else { continue };
             let route = self.route_for(project_id, was.role, was.asked.unwrap_or(was.tier))?;
             if route != was {
                 self.ledger.task_set_route(task.id, Some(route))?;
             }
-            if let Some(member) = self.free_member_for(project_id, &route)? {
-                self.ledger.task_set_assignee(task.id, Some(member.id), self.now())?;
-                let from = task.given_by.map_or(Party::Person, Party::Member);
-                let task = self.reread(task.id)?;
-                self.given_now(&task, &member, from)?;
+        }
+        for member in self.ledger.members(project_id)? {
+            if member.backup_of.is_none() && member.role.takes_tasks() {
+                self.dispatch_next_for_slot(member.id)?;
             }
         }
         Ok(())
     }
 
+    /// Every task waiting for a slot, placed again, in FIFO order through the unified slot
+    /// dispatcher (`A2-01`).
+    pub(super) fn place_waiting(&self, project_id: i64) -> Result<(), BoardError> {
+        self.dispatch_all_free_slots(project_id)
+    }
+
     /// Releases any `Lined` tasks that depended on `finished_task_id` once all their prerequisites
-    /// have reached `Finished` or `Checked` (`ARCH-21`).
+    /// have reached `Finished` or `Checked`, strictly respecting `slot_is_free` and FIFO order
+    /// (`ARCH-21`, `A2-01`).
     fn release_unblocked_dependents(&self, finished_task_id: i64) -> Result<(), BoardError> {
+        let mut sweep_project: Option<i64> = None;
         for dep_id in self.ledger.task_dependents_of(finished_task_id)? {
             let Some(dep) = self.ledger.task(dep_id)? else { continue };
             if dep.state != TaskState::Lined {
@@ -362,28 +567,23 @@ impl Board {
             if !self.ledger.task_dependencies_unfinished(dep.id)?.is_empty() {
                 continue;
             }
-            let from = dep.given_by.map_or(Party::Person, Party::Member);
             if let Some(member_id) = dep.assignee {
                 let Some(member) = self.ledger.member(member_id)?.filter(|m| !m.stopped && !m.left) else {
                     continue;
                 };
-                if !member.role.takes_tasks()
-                    && self.ledger.open_task_of(member.id)?.is_some_and(|open| open.id != dep.id)
-                {
+                if !member.role.takes_tasks() {
+                    if self.ledger.open_task_of(member.id)?.is_some_and(|open| open.id != dep.id) {
+                        continue;
+                    }
+                    let from = dep.given_by.map_or(Party::Person, Party::Member);
+                    self.given_now(&dep, &member, from)?;
                     continue;
                 }
-                self.given_now(&dep, &member, from)?;
-            } else if let Some(was) = dep.route {
-                let route = self.route_for(dep.project_id, was.role, was.asked.unwrap_or(was.tier))?;
-                if route != was {
-                    self.ledger.task_set_route(dep.id, Some(route))?;
-                }
-                if let Some(member) = self.free_member_for(dep.project_id, &route)? {
-                    self.ledger.task_set_assignee(dep.id, Some(member.id), self.now())?;
-                    let dep = self.reread(dep.id)?;
-                    self.given_now(&dep, &member, from)?;
-                }
             }
+            sweep_project = Some(dep.project_id);
+        }
+        if let Some(project_id) = sweep_project {
+            self.dispatch_all_free_slots(project_id)?;
         }
         Ok(())
     }
@@ -568,9 +768,7 @@ impl Board {
     }
 
     fn assigned_as_one(&self, caller: &Caller, task: &Task, member: &Member) -> Result<Task, BoardError> {
-        // A member that takes tasks is never busy: it is given this one now, beside what it
-        // holds, and reads it in a terminal of its own. A lead holds one feature at a time
-        // ([`Board::may_assign`] says so first).
+        // A lead holds one feature at a time ([`Board::may_assign`] says so first).
         if !member.role.takes_tasks() {
             if let Some(open) = self.ledger.open_task_of(member.id)?.filter(|open| open.id != task.id) {
                 return refused(format!(
@@ -579,9 +777,19 @@ impl Board {
                     task_label(open.id)
                 ));
             }
+            self.ledger.task_set_assignee(task.id, Some(member.id), self.now())?;
+            return self.given_now(task, member, caller.party());
         }
-        self.ledger.task_set_assignee(task.id, Some(member.id), self.now())?;
-        self.given_now(task, member, caller.party())
+        // Each taking slot (primary + backup) runs one active task at a time (`A2-01`).
+        // If busy, park the new task in FIFO `Lined` order; otherwise give it immediately.
+        let now = self.now();
+        self.ledger.task_set_assignee(task.id, Some(member.id), now)?;
+        if !self.slot_is_free(member)? {
+            self.ledger.task_line_up(task.id, now)?;
+            return self.reread(task.id);
+        }
+        let task = self.reread(task.id)?;
+        self.given_now(&task, member, caller.party())
     }
 
     /// A task goes to its member now: given, and written into the member's inbox, from
@@ -604,24 +812,13 @@ impl Board {
         self.reread(task.id)
     }
 
-    /// A member that takes tasks is given every task waiting in line for it, in the order they
-    /// went in, each from whoever gave it: those in a line of its own, kept from a store of the
-    /// time a member held one task at a time; and, unless it is stopped, those waiting for a
-    /// slot it holds (its slot was empty, or it was stopped). It is never busy: each goes to it
-    /// at once, beside what it holds.
+    /// Dispatches at most one next unblocked FIFO task for `member_id`'s slot (and sweeps any
+    /// newly eligible waiting slots in the project) strictly honoring `slot_is_free` (`A2-01`).
     pub(super) fn give_next_in_line(&self, member_id: i64) -> Result<(), BoardError> {
         let Some(member) = self.ledger.member(member_id)?.filter(|member| member.role.takes_tasks()) else {
             return Ok(());
         };
-        for next in self.ledger.lined_for(member.id)? {
-            if !self.ledger.task_dependencies_unfinished(next.id)?.is_empty() {
-                continue;
-            }
-            let from = next.given_by.map_or(Party::Person, Party::Member);
-            let next = self.reread(next.id)?;
-            self.given_now(&next, &member, from)?;
-        }
-        self.place_waiting(member.project_id)
+        self.dispatch_all_free_slots(member.project_id)
     }
 
     /// A member reports its task's result. The result goes to the Chief, or to the person when
@@ -835,15 +1032,12 @@ impl Board {
     fn accepted_as_one(&self, task_id: i64) -> Result<Task, BoardError> {
         let now = self.now();
         self.ledger.task_set_state(task_id, TaskState::Finished, now)?;
-        // And the task's conversation is over: nobody comes back to it.
-        self.ledger.conversations_forget_for_task(task_id)?;
+        // Archive the task's conversation in `earlier_conversations` for `--after` reuse and Worker History (`A2-04`).
+        self.ledger.conversation_archive_for_task(task_id, now, false)?;
         let task = self.reread(task_id)?;
-        // Its worker is free: release tasks waiting in line for it, while preserving any
-        // unread notes so no message written just before accept is silently lost.
-        if let Some(holder) = task.assignee {
-            self.give_next_in_line(holder)?;
-        }
+        // Unblock any dependents first, then sweep free slots once in global FIFO order (`A2-01`).
         self.release_unblocked_dependents(task_id)?;
+        self.dispatch_all_free_slots(task.project_id)?;
         Ok(task)
     }
 
@@ -888,7 +1082,13 @@ impl Board {
                 self.ledger.task_set_state(task.id, TaskState::Reopened, now)?;
                 self.ledger.task_set_check(task.id, None, now)?;
                 let in_hand = self.ledger.open_task_of(lead.id)?.map(|task| task_label(task.id));
-                text::feature_rework_body(&label, &self.party_name(caller.party())?, note.trim(), in_hand.as_deref())
+                text::feature_rework_body(
+                    &label,
+                    &self.party_name(caller.party())?,
+                    note.trim(),
+                    in_hand.as_deref(),
+                    lead.own_hands,
+                )
             }
             None => {
                 self.ledger.task_set_state(task.id, TaskState::Queued, now)?;
@@ -957,7 +1157,7 @@ impl Board {
             self.ledger.task_set_result(task.id, &format!("Cancelled: {why}"), now)?;
         }
         self.ledger.task_set_state(task.id, TaskState::Cancelled, now)?;
-        self.ledger.conversations_forget_for_task(task.id)?;
+        self.ledger.conversation_archive_for_task(task.id, now, true)?;
         if let Some(assignee) = task.assignee {
             self.ledger.mark_task_messages_read(assignee, task.id, now)?;
             if let Some(lead) = self.a_leads(&task)? {
@@ -980,8 +1180,36 @@ impl Board {
                     )?;
                 }
             } else {
-                self.give_next_in_line(assignee)?;
+                self.dispatch_all_free_slots(project.id)?;
             }
+        }
+        // Tell the giver (or caller if different) when cancelled task still blocks `--needs` dependents (`A2-01`).
+        let mut waiting_deps = Vec::new();
+        for dep_id in self.ledger.task_dependents_of(task.id)? {
+            if let Some(dep) = self.ledger.task(dep_id)? {
+                if !matches!(dep.state, TaskState::Finished | TaskState::Checked | TaskState::Cancelled) {
+                    waiting_deps.push(task_label(dep.id));
+                }
+            }
+        }
+        if !waiting_deps.is_empty() {
+            let owner = self.owner_of(&task)?;
+            let note = format!(
+                "{label} was cancelled, but {} still lists it in --needs and will wait until cancelled or reassigned.",
+                text::and_list(&waiting_deps)
+            );
+            self.send(
+                &NewMessage {
+                    project_id: project.id,
+                    to: owner,
+                    from: Party::Board,
+                    task_id: Some(task.id),
+                    kind: MessageKind::Note,
+                    body: &note,
+                    reply_to: None,
+                },
+                now,
+            )?;
         }
         self.reread(task.id)
     }

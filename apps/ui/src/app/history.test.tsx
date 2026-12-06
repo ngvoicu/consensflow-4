@@ -1,7 +1,5 @@
 // @vitest-environment jsdom
-// A Chief's or a lead's history, read from its card (CAND-04): what you and it said in each of
-// its conversations, kept by the board, with what was written on the board; a page at a time,
-// the newest first, or what of it holds some words. A member that takes tasks has none.
+// CF3-style single-stream History viewer for Chief, Leads, and Workers (`A2-17`).
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -9,11 +7,15 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vitest";
 import type { BoardCall } from "../bindings/BoardCall";
 import type { BoardView } from "../bindings/BoardView";
+import type { HistoryItemView } from "../bindings/HistoryItemView";
 import type { HostResponse } from "../bindings/HostResponse";
 import type { MemberView } from "../bindings/MemberView";
 import type { Bridge } from "../host/bridge";
-import { Dock } from "./Dock";
+import { ChiefColumn } from "./ChiefColumn";
+import { LeadsColumn } from "./LeadsColumn";
+import { SafeMarkdown } from "./markdown";
 import { HistoryDialog } from "./ProjectDialogs";
+import { WorkersColumn } from "./WorkersColumn";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
@@ -42,7 +44,6 @@ const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
   switchingTo: null,
   note: null,
   ownHands: false,
-  roles: [],
   backupOf: null,
   tier: over.role === "chief" || over.role === "lead" ? null : "standard",
   terminals: [],
@@ -51,9 +52,37 @@ const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
 const chief = member("chief", { role: "chief", running: true, paneId: "pane-chief" });
 const lead = member("lead1", { role: "lead", running: true, paneId: "pane-lead1" });
 const worker = member("w1");
-const board = (members: MemberView[]): BoardView => ({ project: { slug: "p", name: "p", dir: "/p", description: null, paused: false }, members, tasks: [], unreadForYou: 0, change: 1 });
+const board = (members: MemberView[]): BoardView => ({
+  project: { slug: "p", name: "p", dir: "/p", description: null, paused: false },
+  members,
+  tasks: [],
+  unreadForYou: 0,
+  change: 1,
+});
 
-/** A host whose lead1 has two pages of history, and one page of what holds "quill". */
+const OLDER_ITEMS: HistoryItemView[] = [
+  { id: "notice:0", kind: "notice", text: "Conversation started", meta: { taskId: "T-1", runsOn: "pi" } },
+  { id: "said:1", kind: "prompt", text: "Initial task prompt", atMs: 1_700_000_000_000, meta: { from: "the person" } },
+];
+
+const NEWEST_ITEMS: HistoryItemView[] = [
+  { id: "said:2", kind: "thinking", text: "Inspecting layout files carefully.", atMs: 1_700_000_060_000 },
+  {
+    id: "said:3",
+    kind: "tool",
+    text: "Read file_path: src/app.rs",
+    atMs: 1_700_000_120_000,
+    meta: { tool: "Read", detail: "file_path: src/app.rs" },
+  },
+  { id: "said:4", kind: "compaction", text: "**Summary:** kept core decisions.", atMs: 1_700_000_180_000 },
+  {
+    id: "said:5",
+    kind: "text",
+    text: "All **done** — see [docs](https://example.com/guide).",
+    atMs: 1_700_000_240_000,
+  },
+];
+
 function host() {
   const calls: BoardCall[] = [];
   const bridge: Bridge = {
@@ -64,15 +93,44 @@ function host() {
       }
       calls.push(request.call);
       if (request.call.call === "history") {
-        const { page, find } = request.call;
+        const { find, tools, before } = request.call;
         if (find) {
-          return { kind: "board", reply: { reply: "history", text: `What lead1's history says of "${find}", page 1 of 1.\n\nThe person: call it quill.\n`, page: 1, pages: 1 } };
+          return {
+            kind: "board",
+            reply: {
+              reply: "history",
+              text: "",
+              page: 1,
+              pages: 1,
+              items: [{ id: "said:99", kind: "prompt", text: `call it ${find}.`, meta: { from: "the person" } }],
+            },
+          };
         }
-        if ((page ?? 1) > 2) {
-          return { kind: "error", code: "refused", message: "lead1's history has 2 pages" };
+        if (before === "said:2") {
+          return {
+            kind: "board",
+            reply: {
+              reply: "history",
+              text: "",
+              page: 1,
+              pages: 1,
+              // Include one duplicate id (`said:2`) intentionally to verify client deduplication.
+              items: [...OLDER_ITEMS, NEWEST_ITEMS[0]!],
+            },
+          };
         }
-        const which = page === 2 ? "older" : "the most recent";
-        return { kind: "board", reply: { reply: "history", text: `The history of lead1, page ${page ?? 1} of 2: ${which}.\n\nlead1: page ${page ?? 1} words\n`, page: page ?? 1, pages: 2 } };
+        const filtered = tools ? NEWEST_ITEMS : NEWEST_ITEMS.filter((item) => item.kind !== "tool");
+        return {
+          kind: "board",
+          reply: {
+            reply: "history",
+            text: "",
+            page: 1,
+            pages: 1,
+            items: filtered,
+            earlier: "said:2",
+          },
+        };
       }
       return { kind: "error", code: "refused", message: "not here" };
     },
@@ -94,67 +152,188 @@ const page = async (draw: () => React.ReactNode) => {
   await act(async () => root?.render(draw()));
   return at;
 };
+
 const button = (at: ParentNode, words: string) => {
-  const found = [...at.querySelectorAll("button")].find((one) => one.textContent === words || one.getAttribute("aria-label") === words);
+  const found = [...at.querySelectorAll("button")].find(
+    (one) => one.textContent === words || one.getAttribute("aria-label") === words,
+  );
   if (!found) throw new Error(`no button ${words}`);
   return found;
 };
-const shown = (at: HTMLElement) => at.querySelector(".history-text")?.textContent ?? "";
+
 const histories = (calls: BoardCall[]) => calls.filter((call) => call.call === "history");
 
-describe("a coordinator's history, from its card", () => {
-  it("is on the Chief's card and each lead's, and on no card of a member that takes tasks", () => {
+describe("CF3-style History viewer (A2-17)", () => {
+  it("shows a History button on the Chief, Lead, AND Worker cards", () => {
     const bridge: Bridge = { request: async () => ({ kind: "ok" }), onEvent: () => () => undefined };
     const drawn = new DOMParser().parseFromString(
-      renderToStaticMarkup(<Dock bridge={bridge} board={board([chief, lead, worker])} since={1} shown={["w1"]} reveal={null} folded={false} onFold={() => undefined} onHide={() => undefined} onChanged={() => undefined} />),
+      renderToStaticMarkup(
+        <>
+          <LeadsColumn
+            bridge={bridge}
+            project="p"
+            leads={[lead]}
+            since={1}
+            lit={null}
+            collapsed={false}
+            autoRailed={false}
+            reveal={null}
+            onToggle={() => undefined}
+            onFocusColumn={() => undefined}
+            onLit={() => undefined}
+            onChanged={() => undefined}
+          />
+          <ChiefColumn
+            bridge={bridge}
+            project="p"
+            chief={chief}
+            since={1}
+            lit={false}
+            collapsed={false}
+            autoRailed={false}
+            reveal={null}
+            onToggle={() => undefined}
+            onFocusColumn={() => undefined}
+            onLit={() => undefined}
+            onChanged={() => undefined}
+          />
+          <WorkersColumn
+            bridge={bridge}
+            board={board([chief, lead, worker])}
+            workers={[worker]}
+            since={1}
+            lit={null}
+            collapsed={false}
+            autoRailed={false}
+            reveal={null}
+            onToggle={() => undefined}
+            onFocusColumn={() => undefined}
+            onLit={() => undefined}
+            onHide={() => undefined}
+            onChanged={() => undefined}
+          />
+        </>,
+      ),
       "text/html",
     );
-    const has = (name: string) => [...(drawn.querySelector(`.terminal-card[data-member='${name}']`)?.querySelectorAll("button") ?? [])].some((one) => one.textContent === "History");
-    expect([has("chief"), has("lead1"), has("w1")]).toEqual([true, true, false]);
+    const has = (name: string) =>
+      [...(drawn.querySelector(`.terminal-card[data-member='${name}']`)?.querySelectorAll("button") ?? [])].some(
+        (one) => one.textContent === "History",
+      );
+    expect([has("chief"), has("lead1"), has("w1")]).toEqual([true, true, true]);
   });
 
-  it("reads the newest page first, goes to the older and back, and finds words", async () => {
+  it("renders a single continuous stream, prepends earlier cursor pages without duplicates, and searches", async () => {
     const { bridge, calls } = host();
     const at = await page(() => <HistoryDialog bridge={bridge} project="p" member={lead} onClose={() => undefined} />);
-    expect(at.querySelector("#history-title")?.textContent).toBe("History of lead1");
-    expect(histories(calls)).toEqual([{ call: "history", of: "lead1", page: 1, find: null, tools: false }]);
-    expect(shown(at)).toContain("page 1 of 2: the most recent");
-    expect(button(at, "Newer").disabled).toBe(true);
-    await act(async () => button(at, "Older").click());
-    expect(histories(calls).at(-1)).toEqual({ call: "history", of: "lead1", page: 2, find: null, tools: false });
-    expect(shown(at)).toContain("lead1: page 2 words");
-    expect(button(at, "Older").disabled).toBe(true);
-    await act(async () => button(at, "Newer").click());
-    expect(shown(at)).toContain("page 1 of 2");
-    const words = at.querySelector<HTMLInputElement>("[aria-label='Find in lead1\\'s history']");
-    if (!words) throw new Error("no find field");
-    act(() => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(words, "quill");
-      words.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(at.querySelector("dialog.history-viewer")).not.toBeNull();
+    expect(at.querySelector("#history-title")?.textContent).toBe("History");
+    expect(at.querySelector(".history-member-badge")?.textContent).toBe("@lead1");
+    expect(histories(calls)).toEqual([
+      { call: "history", of: "lead1", page: null, find: null, tools: false, limit: 120 },
+    ]);
+
+    // Initial newest items (without tools) + earlier button at top
+    const initialIds = [...at.querySelectorAll(".history-item")].map((el) => el.getAttribute("data-id"));
+    expect(initialIds).toEqual(["said:2", "said:4", "said:5"]);
+    expect(at.querySelector("details.history-thinking")).not.toBeNull();
+    expect(at.querySelector("details.history-compaction")).not.toBeNull();
+
+    // Load earlier history -> prepends notice:0 and said:1, deduplicating said:2
+    await act(async () => button(at, "… earlier history, click to load").click());
+    expect(histories(calls).at(-1)).toEqual({
+      call: "history",
+      of: "lead1",
+      page: null,
+      find: null,
+      tools: false,
+      before: "said:2",
+      limit: 120,
     });
-    await act(async () => at.querySelector<HTMLFormElement>("form.history-find")?.requestSubmit());
-    expect(histories(calls).at(-1)).toEqual({ call: "history", of: "lead1", page: 1, find: "quill", tools: false });
-    expect(shown(at)).toContain("The person: call it quill.");
+    const combinedIds = [...at.querySelectorAll(".history-item")].map((el) => el.getAttribute("data-id"));
+    expect(combinedIds).toEqual(["notice:0", "said:1", "said:2", "said:4", "said:5"]);
+    expect(at.querySelector(".history-earlier")).toBeNull();
+
+    // Search + clear
+    const input = at.querySelector<HTMLInputElement>("[aria-label=\"Search lead1's history\"]");
+    if (!input) throw new Error("no search input");
+    expect(input.maxLength).toBe(1000);
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, "quill");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => at.querySelector<HTMLFormElement>("form.history-search")?.requestSubmit());
+    expect(histories(calls).at(-1)).toEqual({
+      call: "history",
+      of: "lead1",
+      page: null,
+      find: "quill",
+      tools: false,
+      limit: 120,
+    });
+    expect(at.querySelector(".history-prompt-body")?.textContent).toBe("call it quill.");
+
+    await act(async () => button(at, "Clear search").click());
+    expect(histories(calls).at(-1)?.find).toBeNull();
   });
 
-  it("tells its tool calls when you ask for them, from the newest page", async () => {
+  it("toggles call-only Tool calls pill and renders parsed tool badge + detail", async () => {
     const { bridge, calls } = host();
-    const at = await page(() => <HistoryDialog bridge={bridge} project="p" member={lead} onClose={() => undefined} />);
-    await act(async () => button(at, "Older").click());
-    const tools = at.querySelector<HTMLInputElement>("input[type=checkbox][aria-label='Tool calls too']");
-    if (!tools) throw new Error("no tool calls box");
-    expect(tools.checked).toBe(false);
-    await act(async () => tools.click());
-    expect(histories(calls).at(-1)).toEqual({ call: "history", of: "lead1", page: 1, find: null, tools: true });
-    expect(tools.checked).toBe(true);
-    await act(async () => tools.click());
-    expect(histories(calls).at(-1)).toEqual({ call: "history", of: "lead1", page: 1, find: null, tools: false });
+    const at = await page(() => <HistoryDialog bridge={bridge} project="p" member={worker} onClose={() => undefined} />);
+    const toggle = button(at, "Tool calls");
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    expect(at.querySelector(".history-item[data-kind='tool']")).toBeNull();
+
+    await act(async () => toggle.click());
+    expect(histories(calls).at(-1)).toEqual({
+      call: "history",
+      of: "w1",
+      page: null,
+      find: null,
+      tools: true,
+      limit: 120,
+    });
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    expect(at.querySelector(".history-tool-name")?.textContent).toBe("Read");
+    expect(at.querySelector(".history-tool-detail")?.textContent).toBe("file_path: src/app.rs");
   });
 
-  it("says why when the board does not tell it", async () => {
-    const refusing: Bridge = { onEvent: () => () => undefined, request: async () => ({ kind: "error", code: "refused", message: "no home folder is known to this host" }) };
+  it("shows refusal alert when the board refuses", async () => {
+    const refusing: Bridge = {
+      onEvent: () => () => undefined,
+      request: async () => ({ kind: "error", code: "refused", message: "no home folder is known to this host" }),
+    };
     const at = await page(() => <HistoryDialog bridge={refusing} project="p" member={chief} onClose={() => undefined} />);
-    expect(at.querySelector("#history-title")?.textContent).toBe("History of the Chief");
+    expect(at.querySelector(".history-member-badge")?.textContent).toBe("@the Chief");
     expect(at.querySelector("[role=alert]")?.textContent).toBe("no home folder is known to this host");
+  });
+
+  it("SafeMarkdown renders safe http/https links, strips javascript:/data: links, and emits zero <img> or raw HTML", () => {
+    const html = renderToStaticMarkup(
+      <SafeMarkdown
+        text={[
+          "# Heading",
+          "",
+          "Safe [link](https://example.com/a) and bad [xss](javascript:alert(1)) and [data](data:text/html,hi).",
+          "",
+          "Image ![diagram](https://evil.example/track.png) and raw <script>alert(1)</script><img src=x onerror=alert(1)>.",
+          "",
+          "```ts",
+          "const x = 1;",
+          "```",
+        ].join("\n")}
+      />,
+    );
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    expect(doc.querySelectorAll("img").length).toBe(0);
+    expect(doc.querySelectorAll("script").length).toBe(0);
+    const links = [...doc.querySelectorAll("a")];
+    expect(links.length).toBe(1);
+    expect(links[0]?.getAttribute("href")).toBe("https://example.com/a");
+    expect(links[0]?.getAttribute("rel")).toBe("noopener noreferrer");
+    expect(links[0]?.getAttribute("target")).toBe("_blank");
+    expect(doc.body.textContent).toContain("[image: diagram]");
+    expect(doc.body.textContent).toContain("<script>alert(1)</script>");
+    expect(doc.querySelector("pre.md-code code")?.textContent).toBe("const x = 1;");
   });
 });

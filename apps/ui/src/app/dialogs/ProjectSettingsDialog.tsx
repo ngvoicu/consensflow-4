@@ -2,18 +2,18 @@ import { useState } from "react";
 import type { BoardView } from "../../bindings/BoardView";
 import type { MemberRole } from "../../bindings/MemberRole";
 import type { MemberView } from "../../bindings/MemberView";
+import type { Tier } from "../../bindings/Tier";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
 import { type Own, pickWaits, useModels } from "../models";
 import { Dialog } from "../parts";
-import { draftOf, LEADS_MOST, type MemberDraft, NAME_PREFIX, roleName, roleWords, rolesOf, specOf, TAKING_ROLES, type TakingRole, takesTasks, TIERS } from "../projectForms";
-import { type SlotCard, SlotGrid } from "../SlotGrid";
-import { fillSuggested, type SuggestedFill } from "../suggested";
+import { draftOf, LEADS_MOST, type MemberDraft, NAME_PREFIX, roleName, rolesOf, specOf, TAKING_ROLES, type TakingRole, takesTasks, TIERS } from "../projectForms";
+import { type SlotCard, SlotGrid, slotWords } from "../SlotGrid";
 import { harnessName } from "../words";
-import { emptyDraft, MemberFields, nextName, OwnHands, RoleAndTier, SuggestLine, useHarnesses } from "./MemberFields";
+import { emptyDraft, MemberFields, nextName, OwnHands, RoleAndTier, useHarnesses } from "./MemberFields";
 import { SwitchDialog } from "./SwitchDialog";
 
-/** What a member runs on, as its line and its slot's card say it. */
+/** What a member runs on, as its leadership card and slot card say it. */
 const runsOnLine = (member: MemberView) => {
   const model = member.modelName ?? member.model;
   return [
@@ -25,154 +25,114 @@ const runsOnLine = (member: MemberView) => {
   ].join("");
 };
 
-function MemberLine({ member, onEdit, onRemove }: { member: MemberView; onEdit: () => void; onRemove?: (() => void) | undefined }) {
-  return (
-    <tr>
-      <td>
-        <span className="member-name">{member.role === "chief" ? "Chief of Staff" : `@${member.name}`}</span>
-        <span className="member-meta">
-          {member.role === "chief" ? ` ${member.name}` : ` ${roleWords(member)}`}
-          {member.ownHands ? " · own hands" : ""}
-        </span>
-      </td>
-      <td className="member-meta">{runsOnLine(member)}</td>
-      <td>
-        <button type="button" className="quiet-button" onClick={onEdit} aria-label={`Change ${member.name}`}>
-          Change
-        </button>
-        {onRemove ? (
-          <button type="button" className="quiet-button" onClick={onRemove} aria-label={`Remove ${member.name}`}>
-            Remove
-          </button>
-        ) : null}
-      </td>
-    </tr>
-  );
+/** Exact board refusal reason when firing a taking member whose primary or backup still holds an open task (`members.rs:539-547`). */
+function takingFireRefusal(board: BoardView, member: MemberView, backup: MemberView | null): string | null {
+  const checked = backup ? [member, backup] : [member];
+  for (const who of checked) {
+    const held = board.tasks.find(
+      (t) =>
+        t.assignee === who.name &&
+        (t.state === "queued" || t.state === "working" || t.state === "waiting" || t.state === "lined" || t.state === "done"),
+    );
+    if (held) {
+      return `${who.name} holds ${held.id} still: a team member is taken off once what it holds is accepted`;
+    }
+  }
+  return null;
 }
 
-/** A project's settings: its staff. Its name and description are in its menu. */
+/** Exact board refusal reason when firing the project's sole remaining coordinator (`members.rs:562-567`). */
+function soleCoordinatorRefusal(member: MemberView): string {
+  return `cannot remove ${member.name}: a project must keep at least one coordinator (add another lead or Chief first, or stop it with: cf4 team stop ${member.name})`;
+}
+
+/** A project's settings: Leadership (the Chief + Leads) at the top and role × tier slots below. */
 export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { bridge: Bridge; board: BoardView; onChanged: () => void; onClose: () => void }) {
   const { harnesses, problem: harnessProblem } = useHarnesses(bridge);
   const models = useModels(bridge, harnesses);
   const project = board.project;
-  // The Chief, the leads, then by role and tier, the most critical first, as ConsensFlow 3 lists them.
+  // The Chief, the leads, then by role and tier, the most critical first.
   const order = (member: MemberView) =>
     member.role === "chief" ? 0 : member.role === "lead" ? 1 : 2 + TAKING_ROLES.findIndex((one) => one.role === member.role) * 4 + TIERS.indexOf(member.tier ?? "standard");
   const members = [...board.members].sort((a, b) => order(a) - order(b));
-  const hasChief = members.some((member) => member.role === "chief");
-  const leadCount = members.filter((member) => member.role === "lead").length;
-  // The Chief and the leads are listed; the members that take tasks are in their slots.
+  const chief = members.find((member) => member.role === "chief") ?? null;
+  const leads = members.filter((member) => member.role === "lead");
   const coordinators = members.filter((member) => !takesTasks(member.role));
   const backupOf = (name: string) => board.members.find((member) => member.backupOf === name) ?? null;
-  const held: SlotCard[] = members
+
+  const cards: SlotCard[] = members
     .filter((member) => takesTasks(member.role) && member.backupOf === null)
     .flatMap((member) => {
       const roles = rolesOf(member).filter(takesTasks) as TakingRole[];
+      const backup = backupOf(member.name);
+      const fireDisabledReason = takingFireRefusal(board, member, backup);
+      const activeTask = board.tasks.find(
+        (t) =>
+          t.assignee === member.name &&
+          t.state !== "backlog" &&
+          t.state !== "lined" &&
+          t.state !== "finished" &&
+          t.state !== "checked" &&
+          t.state !== "reopened" &&
+          t.state !== "cancelled",
+      );
+      const state = activeTask
+        ? member.held
+          ? `busy on ${activeTask.id} (${member.held})`
+          : `busy on ${activeTask.id}`
+        : member.stopped
+          ? "paused by person"
+          : member.cooldownReason
+            ? `cooling down (${member.cooldownReason})`
+            : "available";
       return roles.map((role) => ({
         name: member.name,
         role,
         tier: role === "designer" ? null : member.tier,
         own: role === roles[0],
         runsOn: runsOnLine(member),
-        state: member.stopped ? "stopped" : (member.held ?? (member.running ? "running" : "not running")),
-        backup: backupOf(member.name)?.name ?? null,
+        state,
+        backup: backup?.name ?? null,
         cooldown: member.cooldownReason ?? null,
+        fireDisabledReason,
       }));
     });
-  // The suggested team, filled into the empty slots: shown in them until the person saves it.
-  const [suggestion, setSuggestion] = useState<{ about: string; said: string[]; fills: SuggestedFill[] } | null>(null);
-  const cards: SlotCard[] = [
-    ...held,
-    ...(suggestion?.fills ?? []).flatMap((fill) =>
-      fill.roles.map((role) => ({
-        name: fill.name,
-        role,
-        tier: fill.tier,
-        own: false,
-        runsOn: [harnessName(fill.harness), fill.model, fill.effort].filter(Boolean).join(" · "),
-        state: "suggested: not saved yet",
-        backup: null,
-        suggested: true,
-      })),
-    ),
-  ];
-  // The member whose form is open, or "new" for the one being added; a backup being added
-  // names whose; one opened from a slot is drawn in its role's row.
-  const [open, setOpen] = useState<{ member: string | null; draft: MemberDraft; role: MemberRole; backupOf?: string; slotRole?: TakingRole } | null>(null);
+
+  // The member whose form is open (`member === null` when hiring); one opened from a slot expands in its role's row.
+  const [open, setOpen] = useState<{
+    member: string | null;
+    draft: MemberDraft;
+    role: MemberRole;
+    backupOf?: string;
+    slotRole?: TakingRole;
+    slotTier?: Tier | null;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
-  const suggest = async () => {
-    setRefusal(null);
-    const answer = await ask(bridge, null, { call: "suggestedTeam" });
-    if (!answer.ok) {
-      setRefusal(answer.why);
-      return;
-    }
-    if (answer.reply.reply !== "suggestedTeam") {
-      return;
-    }
-    const installed = (harnesses ?? []).filter((one) => one.installed).map((one) => one.id);
-    const { fills, said } = fillSuggested(answer.reply.team, held, board.members.map((one) => one.name), installed, models.reads);
-    setSuggestion({ about: answer.reply.team.about, said: fills.length === 0 ? [...said, "No slot of the suggested team is empty and can be filled here."] : said, fills });
-  };
-  // Each suggested member added, its other roles after it; the first refusal stops it, and
-  // what is left stays suggested.
-  const saveSuggested = async () => {
-    if (!suggestion) {
-      return;
-    }
-    setBusy(true);
-    setRefusal(null);
-    let left = [...suggestion.fills];
-    for (const fill of suggestion.fills) {
-      const [role, ...more] = fill.roles;
-      if (role === undefined) {
-        continue;
-      }
-      const calls: Parameters<typeof ask>[2][] = [
-        { call: "memberAdd", name: fill.name, role, tier: fill.tier, harness: fill.harness, model: fill.model, effort: fill.effort, read: fill.read, args: [] },
-        ...more.map((other) => ({ call: "memberRole" as const, name: fill.name, role: other, add: true })),
-      ];
-      for (const call of calls) {
-        const answer = await ask(bridge, project.slug, call);
-        if (!answer.ok) {
-          setBusy(false);
-          setRefusal(`${fill.name}: ${answer.why}`);
-          setSuggestion({ ...suggestion, fills: left });
-          onChanged();
-          return;
-        }
-      }
-      left = left.filter((one) => one !== fill);
-    }
-    setBusy(false);
-    setSuggestion(null);
-    setSaid(`${suggestion.fills.length} team members are added from the suggested team.`);
-    onChanged();
-  };
   const [said, setSaid] = useState<string | null>(null);
-  // The member being added, or given another model, waits for one picked from a usable list.
+
   const ownOf = (name: string | null): Own => {
     const member = board.members.find((one) => one.name === name);
     return member ? { harness: member.harness, model: member.modelName ?? member.model ?? "", effort: member.effort ?? "", read: null } : null;
   };
   const waits = open && !(takesTasks(open.role) && open.draft.role === "designer") ? pickWaits(open.draft, models.reads[open.draft.harness], ownOf(open.member)) : null;
+
   // The Chief or a lead whose Switch is being asked for.
   const [switching, setSwitching] = useState<string | null>(null);
   const switchingMember = board.members.find((member) => member.name === switching);
-  // Coordinator being removed with explicit handover target (`LEAD-15`).
-  const [removingCoord, setRemovingCoord] = useState<{ name: string; handoverTo: string } | null>(null);
+  // Coordinator being fired with explicit handover target (`LEAD-15`).
+  const [firingCoord, setFiringCoord] = useState<{ name: string; handoverTo: string } | null>(null);
 
-  const confirmRemoveCoordinator = async () => {
-    if (!removingCoord) {
+  const confirmFireCoordinator = async () => {
+    if (!firingCoord) {
       return;
     }
     setBusy(true);
     setRefusal(null);
     setSaid(null);
-    const call: Parameters<typeof ask>[2] = removingCoord.handoverTo
-      ? { call: "memberRemove", name: removingCoord.name, handover_to: removingCoord.handoverTo }
-      : { call: "memberRemove", name: removingCoord.name };
+    const call: Parameters<typeof ask>[2] = firingCoord.handoverTo
+      ? { call: "memberRemove", name: firingCoord.name, handover_to: firingCoord.handoverTo }
+      : { call: "memberRemove", name: firingCoord.name };
     const answer = await ask(bridge, project.slug, call);
     setBusy(false);
     if (!answer.ok) {
@@ -183,12 +143,12 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
       const tasks = answer.reply.handed_over_tasks;
       const msgs = answer.reply.handed_over_messages;
       setSaid(
-        `${removingCoord.name} is taken off the team; open work handed over to @${answer.reply.handed_over_to} (${tasks} task${tasks === 1 ? "" : "s"}, ${msgs} message${msgs === 1 ? "" : "s"}).`,
+        `${firingCoord.name} is fired; open work handed over to @${answer.reply.handed_over_to} (${tasks} task${tasks === 1 ? "" : "s"}, ${msgs} message${msgs === 1 ? "" : "s"}).`,
       );
     } else {
-      setSaid(`${removingCoord.name} is taken off the team.`);
+      setSaid(`${firingCoord.name} is fired.`);
     }
-    setRemovingCoord(null);
+    setFiringCoord(null);
     onChanged();
   };
 
@@ -202,17 +162,45 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
     const spec = specOf(open.draft, takesTasks(open.role) ? "taking" : open.role === "chief" ? "chief" : "lead");
     const answer =
       open.backupOf !== undefined
-        ? await ask(bridge, project.slug, { call: "memberBackup", of: open.backupOf, name: spec.name, harness: spec.harness, model: spec.model, effort: spec.effort, read: spec.read, args: spec.args })
+        ? await ask(bridge, project.slug, {
+            call: "memberBackup",
+            of: open.backupOf,
+            name: spec.name,
+            harness: spec.harness,
+            model: spec.model,
+            effort: spec.effort,
+            read: spec.read,
+            args: spec.args,
+          })
         : open.member === null
-          ? await ask(bridge, project.slug, { call: "memberAdd", name: spec.name, role: spec.role, tier: spec.tier, harness: spec.harness, model: spec.model, effort: spec.effort, read: spec.read, args: spec.args })
-          : await ask(bridge, project.slug, { call: "memberChange", name: open.member, harness: spec.harness, model: spec.model, effort: spec.effort, read: spec.read, args: spec.args });
+          ? await ask(bridge, project.slug, {
+              call: "memberAdd",
+              name: spec.name,
+              role: spec.role,
+              tier: spec.tier,
+              harness: spec.harness,
+              model: spec.model,
+              effort: spec.effort,
+              read: spec.read,
+              args: spec.args,
+              // Pass own_hands atomically on coordinator hire so its auto-started terminal receives it immediately.
+              ...(!takesTasks(open.role) ? { own_hands: spec.ownHands } : {}),
+            })
+          : await ask(bridge, project.slug, {
+              call: "memberChange",
+              name: open.member,
+              harness: spec.harness,
+              model: spec.model,
+              effort: spec.effort,
+              read: spec.read,
+              args: spec.args,
+            });
     if (!answer.ok) {
       setBusy(false);
       setRefusal(answer.why);
       return;
     }
-    // A member's tier, where it is not what it was: what it is given from now. A backup's is
-    // its member's.
+    // A member's tier, when edited to another tier.
     const was = board.members.find((member) => member.name === open.member);
     if (open.member !== null && was?.backupOf === null && spec.tier !== null && spec.tier !== (was.tier ?? null)) {
       const tier = await ask(bridge, project.slug, { call: "memberTier", name: open.member, tier: spec.tier });
@@ -222,10 +210,9 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
         return;
       }
     }
-    // A Chief's or a lead's own hands, where it is not what it was: told to it, once.
-    const handsWere = board.members.find((member) => member.name === (open.member ?? spec.name))?.ownHands ?? false;
-    if (!takesTasks(open.role) && spec.ownHands !== handsWere) {
-      const hands = await ask(bridge, project.slug, { call: "memberHands", name: spec.name, own_hands: spec.ownHands });
+    // A Chief's or lead's own_hands when edited on an existing coordinator.
+    if (open.member !== null && !takesTasks(open.role) && spec.ownHands !== (was?.ownHands ?? false)) {
+      const hands = await ask(bridge, project.slug, { call: "memberHands", name: open.member, own_hands: spec.ownHands });
       if (!hands.ok) {
         setBusy(false);
         setRefusal(hands.why);
@@ -261,31 +248,20 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
     setSaid(done);
     onChanged();
   };
-  // The role's Remove: that role taken away, or the member taken off the team where it is its only one.
-  const removeFromSlot = (card: SlotCard) => {
-    if (card.suggested) {
-      setSuggestion(
-        (was) =>
-          was && {
-            ...was,
-            fills: was.fills.flatMap((fill) => (fill.name !== card.name ? [fill] : fill.roles.length > 1 ? [{ ...fill, roles: fill.roles.filter((role) => role !== card.role) }] : [])),
-          },
-      );
-      return;
-    }
-    const member = board.members.find((one) => one.name === card.name);
-    if (member && rolesOf(member).length > 1) {
-      void actOn({ call: "memberRole", name: card.name, role: card.role, add: false }, `${card.name} is no ${roleName(card.role)} now.`);
-    } else {
-      void actOn({ call: "memberRemove", name: card.name }, `${card.name} is taken off the team.`);
-    }
+
+  const fireFromSlot = (card: SlotCard) => {
+    void actOn({ call: "memberRemove", name: card.name }, `${card.name} is fired.`);
   };
+
   const editFromSlot = (name: string) => {
     const member = board.members.find((one) => one.name === name);
     if (member) {
-      setOpen({ member: name, draft: draftOf(member), role: member.role, slotRole: rolesOf(member)[0] as TakingRole });
+      const slotRole = rolesOf(member)[0] as TakingRole;
+      setFiringCoord(null);
+      setOpen({ member: name, draft: draftOf(member), role: member.role, slotRole, slotTier: member.tier });
     }
   };
+
   const backupFromSlot = (name: string, what: "add" | "change" | "remove") => {
     const member = board.members.find((one) => one.name === name);
     const backup = backupOf(name);
@@ -294,16 +270,23 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
     }
     const slotRole = rolesOf(member)[0] as TakingRole;
     if (what === "add") {
-      setOpen({ member: null, draft: { ...emptyDraft(`${name}-backup`.slice(0, 32)), role: slotRole }, role: member.role, backupOf: name, slotRole });
+      setFiringCoord(null);
+      setOpen({ member: null, draft: { ...emptyDraft(`${name}-backup`.slice(0, 32)), role: slotRole }, role: member.role, backupOf: name, slotRole, slotTier: member.tier });
     } else if (backup && what === "change") {
-      setOpen({ member: backup.name, draft: draftOf(backup), role: backup.role, slotRole });
+      setFiringCoord(null);
+      setOpen({ member: backup.name, draft: draftOf(backup), role: backup.role, slotRole, slotTier: member.tier });
     } else if (backup) {
-      void actOn({ call: "memberRemove", name: backup.name }, `${backup.name} is taken off the team.`);
+      void actOn({ call: "memberRemove", name: backup.name }, `${backup.name} is fired.`);
     }
   };
-  // A backup's role and tier are its member's: its form asks for what it runs on alone.
+
   const isBackup = open !== null && (open.backupOf !== undefined || board.members.some((member) => member.name === open.member && member.backupOf !== null));
   const about = open === null ? "" : open.backupOf !== undefined ? `the backup of ${open.backupOf}` : (open.member ?? "the new team member");
+  const openSlotLabel =
+    open !== null && takesTasks(open.role) && !isBackup
+      ? slotWords(open.draft.role, open.draft.role === "designer" || open.draft.tier === "" ? null : (open.draft.tier as Tier))
+      : null;
+
   const form = open ? (
     <form
       className="staff-add"
@@ -314,22 +297,34 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
     >
       <span className="staff-add-title">
         {open.backupOf !== undefined
-          ? `A backup for ${open.backupOf}`
+          ? `Backup for ${open.backupOf}`
           : open.member === null
             ? open.role === "chief"
-              ? "Add the Chief"
+              ? "Hire Chief"
               : open.role === "lead"
-                ? "Add a lead"
-                : "Add a worker"
-            : `Change ${open.member}`}
+                ? "Hire Lead"
+                : `Hire ${openSlotLabel ?? roleName(open.draft.role)}`
+            : `Edit ${open.member}`}
       </span>
+      {open.member === null && openSlotLabel ? <span className="slot-badge">Slot: {openSlotLabel}</span> : null}
+      {open.member !== null && takesTasks(open.role) && !isBackup ? <span className="slot-badge">Role: {roleName(open.draft.role)}</span> : null}
       {open.member === null ? (
         <label>
           Name
-          <input aria-label={open.backupOf !== undefined ? `Name of the backup of ${open.backupOf}` : "Name of the team member"} value={open.draft.name} onChange={(event) => setOpen({ ...open, draft: { ...open.draft, name: event.target.value } })} required autoComplete="off" spellCheck={false} autoFocus />
+          <input
+            aria-label={open.backupOf !== undefined ? `Name of the backup of ${open.backupOf}` : "Name of the team member"}
+            value={open.draft.name}
+            onChange={(event) => setOpen({ ...open, draft: { ...open.draft, name: event.target.value } })}
+            required
+            autoComplete="off"
+            spellCheck={false}
+            autoFocus
+          />
         </label>
       ) : null}
-      {takesTasks(open.role) && !isBackup ? <RoleAndTier draft={open.draft} onChange={(draft) => setOpen({ ...open, draft })} about={about} tierOnly={open.member !== null} /> : null}
+      {open.member !== null && takesTasks(open.role) && !isBackup ? (
+        <RoleAndTier draft={open.draft} onChange={(draft) => setOpen({ ...open, draft })} about={about} tierOnly />
+      ) : null}
       <MemberFields
         draft={open.draft}
         harnesses={harnesses}
@@ -339,7 +334,7 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
         fresh={open.member === null}
         harnessLocked={open.member !== null && !takesTasks(open.role)}
         designer={takesTasks(open.role) && open.draft.role === "designer" && !isBackup}
-        key={open.member ?? open.backupOf ?? "new"}
+        key={open.member ?? open.backupOf ?? `${open.role}:${open.slotTier ?? ""}`}
       />
       {open.member !== null && !takesTasks(open.role) ? (
         <p className="dialog-note">
@@ -357,7 +352,7 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
         </p>
       ) : null}
       <button type="submit" className="primary-button" disabled={busy || waits !== null}>
-        {open.member === null ? "Add" : "Save"}
+        {open.member === null ? "Hire" : "Save"}
       </button>
       <button type="button" className="quiet-button" onClick={() => setOpen(null)}>
         Cancel
@@ -365,73 +360,158 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
     </form>
   ) : null;
 
+  const coordStatus = (member: MemberView) => (member.running ? "running" : member.stopped ? "paused by person" : "not started");
+  const startFireCoord = (member: MemberView) => {
+    const fallback = coordinators.find((c) => c.name !== member.name)?.name ?? "";
+    setOpen(null);
+    setRefusal(null);
+    setFiringCoord({ name: member.name, handoverTo: fallback });
+  };
+
   return (
-    <Dialog labelledBy="project-settings-title" onClose={onClose}>
+    <Dialog kind="wide" labelledBy="project-settings-title" onClose={onClose}>
       <div className="dialog-form">
         <h2 id="project-settings-title">Project settings</h2>
         <p className="dialog-help">
           {project.name}, in {project.dir}. Its name and its description are changed from its menu in the list of projects: right-click it there.
         </p>
         <fieldset className="project-section">
-          <legend>Team</legend>
-          <p className="dialog-help">Everyone on the project&apos;s team: who it is and what it runs on. A change is what a team member runs on from its next start; a terminal that is running goes on as it was started.</p>
-          {members.length === 0 ? <p className="dialog-note">No team members yet.</p> : null}
-          {coordinators.length > 0 ? (
-            <table className="staff">
-              <thead>
-                <tr>
-                  <th scope="col">Team member</th>
-                  <th scope="col">Runs on</th>
-                  <th scope="col">
-                    <span className="visually-hidden">Change</span>
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {coordinators.map((member) => (
-                  <MemberLine
-                    key={member.name}
-                    member={member}
-                    onEdit={() => {
-                      setRemovingCoord(null);
-                      setOpen({ member: member.name, draft: draftOf(member), role: member.role });
+          <legend>Leadership</legend>
+          <p className="dialog-help">
+            The Chief and up to {LEADS_MOST} leads coordinate the project. Hiring a Chief or lead starts its terminal immediately unless the project is paused.
+          </p>
+          <div className="leadership-grid">
+            {chief ? (
+              <div className="leader-card" data-role="chief" data-member={chief.name}>
+                <button
+                  type="button"
+                  className="slot-fire"
+                  aria-label={`Fire ${chief.name}`}
+                  disabled={coordinators.length <= 1}
+                  title={coordinators.length <= 1 ? soleCoordinatorRefusal(chief) : `Fire ${chief.name}`}
+                  onClick={() => startFireCoord(chief)}
+                >
+                  Fire Chief
+                </button>
+                <div className="leader-card-head">
+                  <span className="member-name">Chief of Staff</span>
+                  <span className="leader-badge">the Chief</span>
+                </div>
+                <span className="member-meta">
+                  @{chief.name}
+                  {chief.ownHands ? " · own hands" : ""}
+                </span>
+                <span className="member-meta">{runsOnLine(chief)}</span>
+                <span className="member-meta">{coordStatus(chief)}</span>
+                <span className="slot-tools">
+                  <button
+                    type="button"
+                    className="quiet-button"
+                    aria-label={`Edit ${chief.name}`}
+                    onClick={() => {
+                      setFiringCoord(null);
+                      setOpen({ member: chief.name, draft: draftOf(chief), role: chief.role });
                     }}
-                    onRemove={
-                      coordinators.length > 1
-                        ? () => {
-                            const fallback = coordinators.find((c) => c.name !== member.name)?.name ?? "";
-                            setOpen(null);
-                            setRefusal(null);
-                            setRemovingCoord({ name: member.name, handoverTo: fallback });
-                          }
-                        : undefined
-                    }
-                  />
-                ))}
-              </tbody>
-            </table>
-          ) : null}
-          {removingCoord ? (
+                  >
+                    Edit
+                  </button>
+                  <button type="button" className="quiet-button" aria-label={`Switch ${chief.name}`} onClick={() => setSwitching(chief.name)}>
+                    Switch
+                  </button>
+                </span>
+              </div>
+            ) : (
+              <div className="leader-empty" data-role="chief">
+                <span className="leader-empty-label">the Chief</span>
+                <button
+                  type="button"
+                  className="quiet-button"
+                  onClick={() => {
+                    setFiringCoord(null);
+                    setOpen({ member: null, draft: emptyDraft("chief"), role: "chief" });
+                  }}
+                >
+                  Hire Chief
+                </button>
+              </div>
+            )}
+            {leads.map((lead, idx) => (
+              <div key={lead.name} className="leader-card" data-role="lead" data-lead-index={idx} data-member={lead.name}>
+                <button
+                  type="button"
+                  className="slot-fire"
+                  aria-label={`Fire ${lead.name}`}
+                  disabled={coordinators.length <= 1}
+                  title={coordinators.length <= 1 ? soleCoordinatorRefusal(lead) : `Fire @${lead.name}`}
+                  onClick={() => startFireCoord(lead)}
+                >
+                  Fire Lead
+                </button>
+                <div className="leader-card-head">
+                  <span className="member-name">@{lead.name}</span>
+                  <span className="leader-badge">Lead {idx + 1}</span>
+                </div>
+                <span className="member-meta">
+                  lead{lead.ownHands ? " · own hands" : ""}
+                </span>
+                <span className="member-meta">{runsOnLine(lead)}</span>
+                <span className="member-meta">{coordStatus(lead)}</span>
+                <span className="slot-tools">
+                  <button
+                    type="button"
+                    className="quiet-button"
+                    aria-label={`Edit ${lead.name}`}
+                    onClick={() => {
+                      setFiringCoord(null);
+                      setOpen({ member: lead.name, draft: draftOf(lead), role: lead.role });
+                    }}
+                  >
+                    Edit
+                  </button>
+                  <button type="button" className="quiet-button" aria-label={`Switch ${lead.name}`} onClick={() => setSwitching(lead.name)}>
+                    Switch
+                  </button>
+                </span>
+              </div>
+            ))}
+            {leads.length < LEADS_MOST ? (
+              <div className="leader-empty" data-role="lead">
+                <span className="leader-empty-label">Lead</span>
+                <button
+                  type="button"
+                  className="quiet-button"
+                  onClick={() => {
+                    setFiringCoord(null);
+                    setOpen({ member: null, draft: emptyDraft(nextName("lead", members.map((member) => member.name))), role: "lead" });
+                  }}
+                >
+                  Hire Lead
+                </button>
+              </div>
+            ) : null}
+          </div>
+          {open && !open.slotRole ? form : null}
+          {firingCoord ? (
             <form
               className="staff-add"
               onSubmit={(event) => {
                 event.preventDefault();
-                void confirmRemoveCoordinator();
+                void confirmFireCoordinator();
               }}
             >
-              <span className="staff-add-title">Remove {removingCoord.name}</span>
+              <span className="staff-add-title">Fire {firingCoord.name}</span>
               <p className="dialog-help">
                 Any open or reopened features, delegated tasks, unread messages, and unanswered questions move atomically to the coordinator you pick.
               </p>
               <label>
                 Hand over open work to
                 <select
-                  aria-label={`Hand over work from ${removingCoord.name} to`}
-                  value={removingCoord.handoverTo}
-                  onChange={(event) => setRemovingCoord({ ...removingCoord, handoverTo: event.target.value })}
+                  aria-label={`Hand over work from ${firingCoord.name} to`}
+                  value={firingCoord.handoverTo}
+                  onChange={(event) => setFiringCoord({ ...firingCoord, handoverTo: event.target.value })}
                 >
                   {coordinators
-                    .filter((c) => c.name !== removingCoord.name)
+                    .filter((c) => c.name !== firingCoord.name)
                     .map((c) => (
                       <option key={c.name} value={c.name}>
                         @{c.name} ({c.role})
@@ -439,59 +519,39 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
                     ))}
                 </select>
               </label>
-              <button type="submit" className="primary-button" disabled={busy} aria-label={`Confirm removing ${removingCoord.name}`}>
-                Confirm remove
+              <button type="submit" className="danger-button" disabled={busy} aria-label={`Confirm firing ${firingCoord.name}`}>
+                Confirm fire
               </button>
-              <button type="button" className="quiet-button" onClick={() => setRemovingCoord(null)}>
+              <button type="button" className="quiet-button" onClick={() => setFiringCoord(null)}>
                 Cancel
               </button>
             </form>
           ) : null}
+        </fieldset>
+        <fieldset className="project-section">
+          <legend>Team slots</legend>
           <p className="dialog-help">
-            The members that take tasks, by slot: a role and tier holds one team member, and a task given by role and tier goes to its slot&apos;s. A backup takes its member&apos;s task only when the member cannot run it.
+            Each role and tier slot holds one team member and runs one active task at a time; extra tasks wait in FIFO line. A backup takes its member&apos;s task only when the member cannot run it.
           </p>
           <SlotGrid
             cards={cards}
-            forms={open?.slotRole ? { [open.slotRole]: form } : {}}
-            onAdd={(role, tier) =>
-              setOpen({ member: null, draft: { ...emptyDraft(nextName(NAME_PREFIX[role], board.members.map((member) => member.name))), role, tier: tier ?? "" }, role: "worker", slotRole: role })
-            }
-            onRemove={removeFromSlot}
+            forms={open?.slotRole ? { [open.slotRole]: { content: form, tier: open.slotTier } } : {}}
+            confirmFire
+            onHire={(role, tier) => {
+              setFiringCoord(null);
+              setOpen({
+                member: null,
+                draft: { ...emptyDraft(nextName(NAME_PREFIX[role], board.members.map((member) => member.name))), role, tier: tier ?? "" },
+                role,
+                slotRole: role,
+                slotTier: tier,
+              });
+            }}
+            onFire={fireFromSlot}
             onEdit={editFromSlot}
             onBackup={backupFromSlot}
-            onGive={(role, tier, name) => void actOn({ call: "memberRole", name, role, add: true }, `${name} holds the ${tier} ${roleName(role)} slot too now.`)}
             onTryAgain={(name) => void actOn({ call: "memberStart", name }, `${name} is ready to take tasks again.`)}
           />
-          <SuggestLine suggestion={suggestion} onSuggest={() => void suggest()}>
-            {suggestion && suggestion.fills.length > 0 ? (
-              <>
-                <button type="button" className="primary-button" disabled={busy} onClick={() => void saveSuggested()}>
-                  Save the suggested team
-                </button>
-                <button type="button" className="quiet-button" onClick={() => setSuggestion(null)}>
-                  Drop the suggestion
-                </button>
-              </>
-            ) : undefined}
-          </SuggestLine>
-          {open && !open.slotRole ? form : null}
-          {open ? null : (
-            <div className="staff-tools">
-              <button type="button" className="quiet-button" onClick={() => setOpen({ member: null, draft: emptyDraft(nextName("w", members.map((member) => member.name))), role: "worker" })}>
-                Add a worker
-              </button>
-              {leadCount < LEADS_MOST ? (
-                <button type="button" className="quiet-button" onClick={() => setOpen({ member: null, draft: emptyDraft(nextName("lead", members.map((member) => member.name))), role: "lead" })}>
-                  Add a lead
-                </button>
-              ) : null}
-              {hasChief ? null : (
-                <button type="button" className="quiet-button" onClick={() => setOpen({ member: null, draft: emptyDraft("chief"), role: "chief" })}>
-                  Add the Chief
-                </button>
-              )}
-            </div>
-          )}
           {said ? (
             <p className="dialog-note" role="status">
               {said}

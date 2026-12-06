@@ -152,6 +152,7 @@
 /* A worker is named as it is, in lower case; the Chief is a label, and stays capitals. */
 .row-name { min-width: 0; font: 600 12px/1.35 var(--mono); letter-spacing: 0; overflow-wrap: anywhere; }
 tr[data-role="chief"] .row-name { font: 700 11px/1.35 var(--mono); letter-spacing: .16em; text-transform: uppercase; }
+tr.chief-lane > th, tr.chief-lane > td { background: linear-gradient(90deg, rgba(124, 58, 237, .07), transparent 45%); }
 /* Under the name: the role first, then the harness and what it runs on. */
 .row-meta { display: block; margin-top: 5px; font: 11px/1.45 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
 .row-meta .meta-role { color: var(--text); font-weight: 600; }

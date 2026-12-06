@@ -144,10 +144,15 @@ struct LivePane {
     error_seq: u64,
     /// Whether the agent has been given the member's role text.
     briefed: bool,
+    /// FNV-1a revision of the last role brief delivered or synced for this pane (`A2-03`).
+    brief_revision: u64,
     /// Whether the agent has read its inbox in this pane. With its first read it is told
     /// the task its member holds, as it stands; and a pane that ends with nothing read did not
     /// do what it was started for.
     has_read: bool,
+    /// Whether the person has typed real input into this pane (distinguishing active user
+    /// conversation from harness startup blips when deciding whether to send a brief-change notice).
+    had_person_input: bool,
     /// What it was started on: the member's harness, and what that runs on, at that moment.
     /// A member changed since runs this until its next start.
     started_on: (String, RunsOn),
@@ -244,6 +249,7 @@ fn keep_the_conversation_left(
             began_at_ms,
             ended_at_ms: now,
             cut: false,
+            task_id: None,
         },
     )
 }
@@ -627,19 +633,26 @@ impl BoardRuntime {
         Ok(runtime)
     }
 
-    /// A coordinator's conversations whose said lines the board copies: the earlier ones and
-    /// the one it is in, each by its harness's own name for it (one never named has no record
-    /// to copy).
+    /// All conversations of `member_id` (coordinators and task-taking workers) whose said lines
+    /// the board copies: every earlier conversation (preserving `task_id`) plus every active
+    /// conversation (`task_id = None` for coordinators, `Some(task_id)` for workers, `A2-16`).
     fn said_conversations(&self, member_id: i64) -> Vec<said::Conversation> {
         let ledger = self.board.ledger();
         let mut all: Vec<said::Conversation> = ledger
             .earlier_conversations(member_id)
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|one| Some(said::Conversation { member_id, harness: one.harness, name: one.name? }))
+            .filter_map(|one| {
+                Some(said::Conversation { member_id, harness: one.harness, name: one.name?, task_id: one.task_id })
+            })
             .collect();
-        if let Ok(Some((harness, name))) = ledger.conversation_of(member_id, None) {
-            all.push(said::Conversation { member_id, harness, name });
+        for active in ledger.conversations_of_member(member_id).unwrap_or_default() {
+            all.push(said::Conversation {
+                member_id,
+                harness: active.harness,
+                name: active.name,
+                task_id: active.task_id,
+            });
         }
         all.dedup();
         all
@@ -647,23 +660,21 @@ impl BoardRuntime {
 
     /// Copies what was said in each of `conversations` into the store, from each harness's own
     /// record ([`said::copy`]). It reads files, so never with the board's turn held: a history
-    /// told (a call that only looks) copies first, and so do a turn's end and a Switch, after.
+    /// told (a call that only looks) copies first, and so do coordinator turn ends, Switches,
+    /// and worker task accept/cancel/failover off-turn (`A2-16`, `#9`).
     fn copy_said(&self, conversations: &[said::Conversation]) {
         let Some(folders) = crate::history::Folders::of(&self.cfg.env) else {
             return;
         };
         let ledger = self.board.ledger();
         for one in conversations {
-            // Only a Chief's or a lead's: a member that takes tasks has no history.
             let Ok(Some(member)) = ledger.member(one.member_id) else { continue };
-            if !member.role.coordinates() {
-                continue;
-            }
             let Ok(Some(project)) = ledger.project(member.project_id) else { continue };
             let cwd =
                 cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
             let harness = self.harnesses.get(one.harness.as_str()).cloned();
-            let launch_dir = self.launch_dir(&project, &member, PaneKey::own(member.id));
+            let key = PaneKey { member: member.id, task: one.task_id };
+            let launch_dir = self.launch_dir(&project, &member, key);
             warn_err(
                 "said_copy",
                 said::copy(
@@ -679,15 +690,37 @@ impl BoardRuntime {
 
     /// [`BoardRuntime::copy_said`] off the board's own work: now, and once more a little later.
     fn copy_said_soon(self: &Arc<Self>, conversations: Vec<said::Conversation>) {
+        self.copy_said_soon_with_cleanup(conversations, None);
+    }
+
+    /// [`BoardRuntime::copy_said`] off the board's own work, optionally deleting a finished task's
+    /// launch folder ONLY after the final copy completes so harnesses storing exports beside
+    /// `launch_dir` (Devin) are captured first (`A2-16`, `#9`).
+    pub(super) fn copy_said_soon_with_cleanup(
+        self: &Arc<Self>,
+        conversations: Vec<said::Conversation>,
+        cleanup_dir: Option<PathBuf>,
+    ) {
         if conversations.is_empty() {
+            if let Some(dir) = cleanup_dir {
+                let _ = std::fs::remove_dir_all(dir);
+            }
             return;
         }
         let runtime = Arc::clone(self);
         self.rt.spawn(async move {
             for wait in [Duration::ZERO, SAID_COPY_AGAIN] {
-                tokio::time::sleep(wait).await;
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
                 let (runtime, conversations) = (Arc::clone(&runtime), conversations.clone());
                 let _ = tokio::task::spawn_blocking(move || runtime.copy_said(&conversations)).await;
+            }
+            if let Some(dir) = cleanup_dir {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = std::fs::remove_dir_all(dir);
+                })
+                .await;
             }
         });
     }
@@ -777,7 +810,12 @@ impl BoardRuntime {
             );
         }
         if key.task.is_none() && named_in == NamedIn::Record {
-            self.copy_said(&[said::Conversation { member_id: member.id, harness: harness_id.to_owned(), name }]);
+            self.copy_said(&[said::Conversation {
+                member_id: member.id,
+                harness: harness_id.to_owned(),
+                name,
+                task_id: None,
+            }]);
         }
     }
 
@@ -792,6 +830,40 @@ impl BoardRuntime {
         } else {
             all.remove(&project_id);
         }
+    }
+
+    /// Directories of all projects currently registered in this board (`A2-19`).
+    pub fn existing_project_dirs(&self) -> Result<Vec<String>, BoardError> {
+        Ok(self.board.ledger().projects()?.into_iter().map(|p| p.dir).collect())
+    }
+
+    /// Creates a project with its initial team via [`Board::project_start`] and leaves it paused
+    /// with zero terminals started (used by optional CF3 migration, `A2-18`/`A2-19`).
+    pub fn import_paused_project(
+        &self,
+        dir: &str,
+        name: &str,
+        description: Option<&str>,
+        specs: &[cf_proto::board::MemberSpec],
+    ) -> Result<(Project, u32), BoardError> {
+        let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = self.project_folder(dir)?;
+        for member in specs {
+            self.known_harness(&member.harness)?;
+        }
+        let passes: Vec<String> = specs.iter().map(|_| format!("s-{}", Uuid::new_v4())).collect();
+        let (mut project, added) = self.board.project_start(&Caller::Person, &dir, Some(name), specs, &passes)?;
+        if let Some(desc) = description.map(str::trim).filter(|s| !s.is_empty()) {
+            let trimmed: String = desc.lines().next().unwrap_or("").chars().take(200).collect();
+            if !trimmed.is_empty() {
+                if let Ok(updated) = self.board.project_describe(&Caller::Person, &project, &trimmed) {
+                    project = updated;
+                }
+            }
+        }
+        self.set_paused(project.id, true);
+        self.touched_in_the_list(&project);
+        Ok((project, u32::try_from(added.len()).unwrap_or(u32::MAX)))
     }
 
     /// The host is ending every terminal: none of them ends by itself from here on. Which
@@ -932,28 +1004,77 @@ impl BoardRuntime {
 
     /// The roles a project's team members hold, each once.
     fn roles_held(&self, project_id: i64) -> Vec<MemberRole> {
-        // Each role a member holds: one of several roles counts as the role of a member alone.
         let mut held: Vec<MemberRole> = self
             .board
             .ledger()
             .members(project_id)
             .unwrap_or_default()
             .iter()
-            .flat_map(|member| if member.roles.is_empty() { vec![member.role] } else { member.roles.clone() })
+            .filter(|member| member.backup_of.is_none())
+            .map(|member| member.role)
             .collect();
         held.sort_by_key(|role| role.word());
         held.dedup();
         held
     }
 
-    /// The role a terminal of `member`'s works in: a task's terminal, the role the task was
-    /// given by (routed or explicit `--to <name> --role <role>`, `ARCH-21`), where the member
-    /// holds it or is a backup, which works a task moved to it as its member would; else its role.
+    /// After a team mutation (`MemberAdd`, `MemberRemove`, `MemberTier`, `MemberRole`), checks
+    /// every running coordinator's role-brief revision (`A2-03`). If a coordinator has already
+    /// read or begun a turn and its brief revision changed, sends one concise board notice so it
+    /// picks up the new team roster; if it has not yet started conversing, marks `briefed = false`
+    /// so its very first inbox read delivers the updated brief inline without burning a setup turn.
+    pub(super) fn notify_coordinator_brief_changes(&self, project: &Project) {
+        let Ok(members) = self.board.ledger().members(project.id) else {
+            return;
+        };
+        let held = self.roles_held(project.id);
+        let mut to_notify = Vec::new();
+        {
+            let mut slots = self.slots();
+            for coord in members.iter().filter(|m| m.role.coordinates() && !m.stopped) {
+                let Some(live) = slots.get_mut(&PaneKey::own(coord.id)).and_then(|s| s.live.as_mut()) else {
+                    continue;
+                };
+                let brief = text::role_brief(&coord.name, coord.role, coord.own_hands, &held);
+                let rev = fnv1a_64(brief.as_bytes());
+                if live.brief_revision == rev {
+                    continue;
+                }
+                live.brief_revision = rev;
+                if live.has_read || live.had_person_input {
+                    to_notify.push(coord.id);
+                } else {
+                    live.briefed = false;
+                }
+            }
+        }
+        if to_notify.is_empty() {
+            return;
+        }
+        let now = SystemClock.now_ms();
+        for coord_id in to_notify {
+            let note = cf_ledger::NewMessage {
+                project_id: project.id,
+                to: Party::Member(coord_id),
+                from: Party::Board,
+                task_id: None,
+                kind: cf_proto::MessageKind::Note,
+                body: "The team changed on this board: run cf4 role (or role_read) and cf4 board to see the updated roles and slots.",
+                reply_to: None,
+            };
+            warn_err("coordinator_brief_notice", self.board.ledger().message_add(&note, now));
+        }
+        self.wake.notify_one();
+        self.touched(project);
+    }
+
+    /// The role a terminal of `member`'s works in: a task's terminal uses the role the task was
+    /// given by when it matches `member.role` or when `member` is a backup; else `member.role`.
     fn role_in(&self, member: &Member, key: Option<PaneKey>) -> MemberRole {
         key.and_then(|key| key.task)
             .and_then(|task| self.board.ledger().task(task).ok().flatten())
             .and_then(|task| task.route.map(|route| route.role).or(task.named_role))
-            .filter(|role| member.roles.contains(role) || member.backup_of.is_some())
+            .filter(|role| *role == member.role || member.backup_of.is_some())
             .unwrap_or(member.role)
     }
 

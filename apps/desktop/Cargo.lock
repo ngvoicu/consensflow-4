@@ -330,11 +330,11 @@ checksum = "6d43a04d8753f35258c91f8ec639f792891f748a1edbd759cf1dcea3382ad83c"
 
 [[package]]
 name = "cf-base"
-version = "4.0.0-alpha.1"
+version = "4.0.0-alpha.2"
 
 [[package]]
 name = "cf-desktop"
-version = "4.0.0-alpha.1"
+version = "4.0.0-alpha.2"
 dependencies = [
  "cf-base",
  "cf-host",
@@ -349,7 +349,7 @@ dependencies = [
 
 [[package]]
 name = "cf-engine"
-version = "4.0.0-alpha.1"
+version = "4.0.0-alpha.2"
 dependencies = [
  "cf-base",
  "cf-ledger",
@@ -359,7 +359,7 @@ dependencies = [
 
 [[package]]
 name = "cf-harness"
-version = "4.0.0-alpha.1"
+version = "4.0.0-alpha.2"
 dependencies = [
  "cf-proto",
  "serde_json",
@@ -367,7 +367,7 @@ dependencies = [
 
 [[package]]
 name = "cf-host"
-version = "4.0.0-alpha.1"
+version = "4.0.0-alpha.2"
 dependencies = [
  "base64 0.22.1",
  "cf-base",
@@ -377,6 +377,7 @@ dependencies = [
  "cf-panes",
  "cf-process",
  "cf-proto",
+ "cf3-import",
  "flate2",
  "reqwest 0.12.28",
  "ring",
@@ -398,7 +399,7 @@ dependencies = [
 
 [[package]]
 name = "cf-ledger"
-version = "4.0.0-alpha.1"
+version = "4.0.0-alpha.2"
 dependencies = [
  "cf-proto",
  "parking_lot",
@@ -409,7 +410,7 @@ dependencies = [
 
 [[package]]
 name = "cf-panes"
-version = "4.0.0-alpha.1"
+version = "4.0.0-alpha.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -425,7 +426,7 @@ dependencies = [
 
 [[package]]
 name = "cf-process"
-version = "4.0.0-alpha.1"
+version = "4.0.0-alpha.2"
 dependencies = [
  "rustix",
  "windows-sys 0.61.2",
@@ -433,11 +434,23 @@ dependencies = [
 
 [[package]]
 name = "cf-proto"
-version = "4.0.0-alpha.1"
+version = "4.0.0-alpha.2"
 dependencies = [
  "serde",
  "serde_json",
  "ts-rs",
+]
+
+[[package]]
+name = "cf3-import"
+version = "4.0.0-alpha.2"
+dependencies = [
+ "cf-base",
+ "cf-proto",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4109,6 +4122,19 @@ dependencies = [
  "dunce",
  "embed-resource",
  "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
+name = "tempfile"
+version = "3.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+dependencies = [
+ "fastrand",
+ "getrandom 0.3.4",
+ "once_cell",
+ "rustix",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

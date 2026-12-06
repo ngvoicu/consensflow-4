@@ -43,10 +43,10 @@ For the Chief, a lead, and for you
                                       light) and role (worker, frontend, architect, researcher,
                                       advisor, reviewer, tester, integrator, designer; a worker
                                       with none): a role and tier holds one team member, and
-                                      the task goes to it, or waits for it while there is none
-                                      or it is stopped. --needs holds the task until
-                                      prerequisites finish. Each task a member holds has a
-                                      terminal of its own
+                                      the task goes to it, or waits for it in FIFO line while
+                                      the slot is busy, empty, or paused. --needs holds the task
+                                      until prerequisites finish. Each (role, tier) slot runs one
+                                      active task at a time (distinct roles/tiers run in parallel)
   cf4 task assign <T-n> <name>        give a task to a worker
   cf4 task show [T-n]
   cf4 task accept <T-n>               accept a done task's result: it is finished. The work is
@@ -68,6 +68,9 @@ You only, from a terminal of your own
                                       takes tasks has one for each task it holds
   cf4 host stop                       end the host and every terminal it runs
   cf4 doctor                          content-free diagnostic report of host, store, logs & harnesses
+  cf4 migrate cf3 [--db <path>] [--apply]
+                                      preview (or with --apply, import paused) projects & teams
+                                      from a ConsensFlow 3 SQLite database without modifying it
   cf4 project add [<folder>] [--name <name>]
   cf4 project list                    each project's short name, its name, its folder
   cf4 project resume                  bring a paused project's team back, each in its own
@@ -90,17 +93,12 @@ You only, from a terminal of your own
                                       the Chief and a lead has a tier (standard unless named)
   cf4 team tier <name> <tier>         a member's work tier, from now; a role and tier holds
                                       one team member (its slot)
-  cf4 team role <name> add|remove <role>
-                                      another role for a member that takes tasks, at its one
-                                      tier, or one of its roles taken away
   cf4 team backup <name> --harness <harness> [--model <model>] [--effort <effort>]
                [--name <backup's name>] [-- <your own arguments>]
                                       a backup for a member that takes tasks, on any harness:
                                       it takes the member's tasks only when the member cannot
                                       run them (named <name>-backup unless --name says);
                                       changed with team change, taken off with team remove
-  cf4 team suggested                  the team ConsensFlow suggests, as it is shipped; the
-                                      window fills a team's empty slots from it
   cf4 team remove <name>              take a member that takes tasks off the team, its backup
                                       with it, or a backup alone, once what it holds is accepted
   cf4 team change <name> --harness <harness> [--model <model>] [--effort <effort>]
@@ -171,6 +169,11 @@ pub enum Command {
     RemoteStart {
         machine: String,
     },
+    /// Preview or import projects & teams from a ConsensFlow 3 SQLite store (`A2-19`).
+    MigrateCf3 {
+        db_path: Option<String>,
+        apply: bool,
+    },
     Call(BoardCall),
 }
 
@@ -211,9 +214,11 @@ fn shape_of(verb: &[&str]) -> Shape {
         ["messages", ..] => Shape { switches: &["--all"], ..Shape::default() },
         ["models", ..] => Shape { switches: &["--refresh"], ..Shape::default() },
         ["project", "add"] => Shape { values: &["--name"], ..Shape::default() },
-        ["team", "add"] => {
-            Shape { values: &["--role", "--tier", "--harness", "--model", "--effort"], ..Shape::default() }
-        }
+        ["team", "add"] => Shape {
+            values: &["--role", "--tier", "--harness", "--model", "--effort"],
+            switches: &["--own-hands"],
+            ..Shape::default()
+        },
         ["team", "change"] => Shape { values: &["--harness", "--model", "--effort"], ..Shape::default() },
         ["team", "backup"] => Shape { values: &["--harness", "--model", "--effort", "--name"], ..Shape::default() },
         ["team", "remove"] => Shape { values: &["--handover"], ..Shape::default() },
@@ -222,7 +227,7 @@ fn shape_of(verb: &[&str]) -> Shape {
             Shape { values: &["--harness", "--model", "--effort"], switches: &["--now"], ..Shape::default() }
         }
         ["task", "new"] => Shape {
-            values: &["--brief", "--file", "--to", "--tier", "--role", "--needs"],
+            values: &["--brief", "--file", "--to", "--tier", "--role", "--needs", "--after"],
             text_from: Some(2),
             ..Shape::default()
         },
@@ -234,6 +239,7 @@ fn shape_of(verb: &[&str]) -> Shape {
         ["task", "rework" | "check" | "cancel"] => {
             Shape { values: &["--file"], text_from: Some(3), ..Shape::default() }
         }
+        ["migrate", "cf3"] => Shape { values: &["--db"], switches: &["--apply"], ..Shape::default() },
         _ => Shape::default(),
     }
 }
@@ -415,7 +421,7 @@ impl Line {
     /// the command's name. Never run as the command with "--help" for its text.
     fn asks_for_help(&self) -> bool {
         let named = match self.words.first().map(String::as_str) {
-            Some("project" | "team" | "task" | "host") => 2,
+            Some("project" | "team" | "task" | "host" | "migrate") => 2,
             _ => 1,
         };
         self.help
@@ -557,6 +563,18 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             no_more(&all, 1, "doctor")?;
             Command::Doctor
         }
+        ["migrate", "cf3"] => {
+            no_more(&all, 2, &written)?;
+            let db_path = line.option("--db").map(|raw| {
+                let p = Path::new(&raw);
+                if p.is_absolute() || raw.starts_with('~') {
+                    raw
+                } else {
+                    cwd.join(p).to_string_lossy().into_owned()
+                }
+            });
+            Command::MigrateCf3 { db_path, apply: line.switch("--apply") }
+        }
         ["relay", ..] => {
             no_more(&all, 1, "relay")?;
             Command::Relay
@@ -694,6 +712,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 line.option("--harness").ok_or("say which harness the team member runs: --harness <harness>")?;
             let model = line.option("--model");
             let effort = line.option("--effort");
+            let own_hands = line.switch("--own-hands").then_some(true);
             // What comes after `--` is the harness's own arguments for this member.
             no_more(&words, 3, &written)?;
             Command::Call(BoardCall::MemberAdd {
@@ -706,6 +725,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 // Checked against a read of the harness's models the host makes for it.
                 read: None,
                 args: after,
+                own_hands,
             })
         }
         ["project", "rename"] => {
@@ -753,7 +773,14 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 None => None,
             };
             let tools = line.switch("--tools");
-            Command::Call(BoardCall::History { of: line.option("--of"), page, find: line.option("--find"), tools })
+            Command::Call(BoardCall::History {
+                of: line.option("--of"),
+                page,
+                find: line.option("--find"),
+                tools,
+                before: None,
+                limit: None,
+            })
         }
         ["team", "switch"] => {
             let harness = line.option("--harness").ok_or("say which harness it is switched to: --harness <harness>")?;
@@ -784,23 +811,6 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 .ok_or("say the tier: critical, complex, standard or light")?;
             Command::Call(BoardCall::MemberTier { name: one(&all, 2, "the team member's name")?.to_owned(), tier })
         }
-        ["team", "role"] => {
-            no_more(&all, 5, &written)?;
-            let add = match one(&all, 3, "add or remove")? {
-                "add" => true,
-                "remove" => false,
-                other => {
-                    return Err(format!(
-                        "a role is added or removed, not {other}: cf4 team role <name> add|remove <role>"
-                    ))
-                }
-            };
-            Command::Call(BoardCall::MemberRole {
-                name: one(&all, 2, "the team member's name")?.to_owned(),
-                role: role_of(Some(one(&all, 4, "the role")?.to_owned()))?,
-                add,
-            })
-        }
         ["team", "backup"] => {
             let harness = line.option("--harness").ok_or("say which harness the backup runs: --harness <harness>")?;
             let model = line.option("--model");
@@ -816,15 +826,17 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 args: after,
             })
         }
-        ["team", "suggested"] => {
-            no_more(&all, 2, &written)?;
-            Command::Call(BoardCall::SuggestedTeam)
-        }
         ["team", "remove"] => {
             no_more(&all, 3, &written)?;
             Command::Call(BoardCall::MemberRemove {
                 name: one(&all, 2, "the team member's name")?.to_owned(),
                 handover_to: line.option("--handover"),
+            })
+        }
+        ["team", "new-session"] => {
+            no_more(&all, 3, &written)?;
+            Command::Call(BoardCall::MemberNewSession {
+                name: one(&all, 2, "the Chief's or the lead's name")?.to_owned(),
             })
         }
         ["team", "hands"] => {
@@ -846,6 +858,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             let tier = tier_of(line.option("--tier"))?;
             let role = line.option("--role").map(|word| role_of(Some(word))).transpose()?;
             let needs = parse_needs(line.option("--needs"))?;
+            let after = line.option("--after");
             Command::Call(BoardCall::TaskNew {
                 title: text_of(all.get(2..).unwrap_or(&[]), "the title")?,
                 brief,
@@ -853,6 +866,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 tier,
                 role,
                 needs,
+                after,
             })
         }
         ["feature", "open"] => {
@@ -1065,6 +1079,7 @@ mod tests {
                 tier: None,
                 role: None,
                 needs: None,
+                after: None,
             })
         );
         assert_eq!(
@@ -1076,6 +1091,7 @@ mod tests {
                 tier: None,
                 role: None,
                 needs: None,
+                after: None,
             }
         );
         assert_eq!(
@@ -1087,6 +1103,7 @@ mod tests {
                 tier: None,
                 role: None,
                 needs: None,
+                after: None,
             }
         );
         assert_eq!(
@@ -1098,6 +1115,7 @@ mod tests {
                 tier: None,
                 role: None,
                 needs: None,
+                after: None,
             }
         );
 
@@ -1272,6 +1290,7 @@ mod tests {
                 effort: None,
                 read: None,
                 args: vec!["--no-session".to_owned(), "--thinking".to_owned(), "off".to_owned()],
+                own_hands: None,
             }
         );
         assert!(matches!(
@@ -1308,15 +1327,23 @@ mod tests {
             BoardCall::MemberSwitch { now: false, model: None, .. }
         ));
         assert!(parsed(&["team", "switch", "chief"]).is_err());
-        assert_eq!(call(&["history"]), BoardCall::History { of: None, page: None, find: None, tools: false });
-        assert_eq!(call(&["history", "--tools"]), BoardCall::History { of: None, page: None, find: None, tools: true });
+        assert_eq!(
+            call(&["history"]),
+            BoardCall::History { of: None, page: None, find: None, tools: false, before: None, limit: None }
+        );
+        assert_eq!(
+            call(&["history", "--tools"]),
+            BoardCall::History { of: None, page: None, find: None, tools: true, before: None, limit: None }
+        );
         assert_eq!(
             call(&["history", "--page", "2", "--find", "hi there", "--of", "lead1"]),
             BoardCall::History {
                 of: Some("lead1".to_owned()),
                 page: Some(2),
                 find: Some("hi there".to_owned()),
-                tools: false
+                tools: false,
+                before: None,
+                limit: None,
             }
         );
         assert!(parsed(&["history", "--page", "0"]).is_err());
@@ -1337,6 +1364,7 @@ mod tests {
                 tier: None,
                 role: None,
                 needs: None,
+                after: None,
             }
         );
         assert_eq!(
@@ -1357,13 +1385,6 @@ mod tests {
             call(&["team", "tier", "w1", "complex"]),
             BoardCall::MemberTier { name: "w1".to_owned(), tier: Tier::Complex }
         );
-        assert_eq!(
-            call(&["team", "role", "w1", "add", "reviewer"]),
-            BoardCall::MemberRole { name: "w1".to_owned(), role: MemberRole::Reviewer, add: true }
-        );
-        assert!(matches!(call(&["team", "role", "w1", "remove", "tester"]), BoardCall::MemberRole { add: false, .. }));
-        assert!(parsed(&["team", "role", "w1", "give", "tester"]).is_err());
-        assert!(parsed(&["team", "role", "w1", "add", "boss"]).is_err());
         assert_eq!(
             call(&["team", "backup", "w1", "--harness", "codex", "--model", "gpt-6", "--", "-x"]),
             BoardCall::MemberBackup {
@@ -1398,6 +1419,7 @@ mod tests {
                 tier: Some(Tier::Light),
                 role: Some(MemberRole::Reviewer),
                 needs: None,
+                after: None,
             }
         );
         assert!(parsed(&["task", "new", "Look", "--tier", "hard"]).is_err());

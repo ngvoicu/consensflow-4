@@ -34,8 +34,6 @@ export interface PaneSessionOptions {
   bootId?: string | undefined;
   /** Bounded ordered input pipeline depth (1 for local, up to 8 for WAN remote typing, `RM-06`). */
   maxInFlight?: number | undefined;
-  /** A pane that is only looked at: nothing typed in the window goes into it. */
-  readOnly?: boolean;
   onStatus?: (root: Osc7501Record | null, subs: Osc7501Record[]) => void;
   onExited?: (exitCode: number | null) => void;
   /** Input that did not go into the pane, and why. */
@@ -78,14 +76,12 @@ export class PaneSession {
   /** Buffered chunks while a `paneReplayChunk` stream is being reassembled (`RM-02`/`RM-06`). */
   private replayChunks: Uint8Array[] = [];
   private waitingReplayChunks = false;
-  readOnly: boolean;
 
   constructor(options: PaneSessionOptions) {
     this.options = options;
     this.bridge = options.bridge;
     this.paneId = options.paneId;
     this.screen = options.screen;
-    this.readOnly = options.readOnly ?? false;
     this.maxInFlight = Math.max(1, Math.min(8, options.maxInFlight ?? 1));
     this.attachedHostId = options.hostId;
     this.attachedBootId = options.bootId;
@@ -299,7 +295,7 @@ export class PaneSession {
    * (`maxInFlight` up to 8 for WAN remote sessions, `RM-06`) while keeping exact chunk boundaries.
    */
   typed(data: Uint8Array): void {
-    if (!this.taking || this.readOnly || data.length === 0) {
+    if (!this.taking || data.length === 0) {
       return;
     }
     if (data.length > MAX_INPUT_BYTES) {

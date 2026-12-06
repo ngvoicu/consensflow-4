@@ -152,18 +152,18 @@ impl Board {
                     added.push(backup);
                     continue;
                 }
-                // Each slot it holds is checked against those added before it: a team that names
-                // one slot twice is refused whole.
-                let roles = if member.roles.is_empty() { vec![member.role] } else { member.roles.clone() };
-                if roles[0] != member.role {
-                    return refused(format!("{}'s first role is its role ({})", member.name, member.role.word()));
-                }
-                let mut new =
-                    self.member_add_roles(caller, &project, &member.name, &roles, member.tier, &runs, pass)?;
-                if member.own_hands && member.role.coordinates() {
-                    self.ledger.member_set_own_hands(new.id, true)?;
-                    new.own_hands = true;
-                }
+                // Each slot is checked against those added before it: a team that names one
+                // slot twice is refused whole.
+                let new = self.member_add_runs_with_hands(
+                    caller,
+                    &project,
+                    &member.name,
+                    member.role,
+                    member.tier,
+                    &runs,
+                    pass,
+                    member.own_hands && member.role.coordinates(),
+                )?;
                 added.push(new);
             }
             Ok((project, added))

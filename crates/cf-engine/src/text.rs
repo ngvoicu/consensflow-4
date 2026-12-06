@@ -33,9 +33,10 @@ pub enum Channel {
 }
 
 /// What a team member's agent is told about its place on the board, once, when it is
-/// started: one file for each role in `roles/`, deduplicated via `shared-taking.md` for all
-/// taking roles, and `one-folder.md` after it (`ARCH-20`).
-pub fn role_brief(role: MemberRole, own_hands: bool, held: &[MemberRole]) -> String {
+/// started: one file for each role in `roles/`, named with the member's handle (`@{name}`),
+/// deduplicated via `shared-taking.md` for all taking roles, and `one-folder.md` after it
+/// (`ARCH-20`, `A2-05`, `A2-06`).
+pub fn role_brief(name: &str, role: MemberRole, own_hands: bool, held: &[MemberRole]) -> String {
     let (text, folder) = (
         match role {
             MemberRole::Chief => include_str!("../roles/chief.md"),
@@ -58,13 +59,19 @@ pub fn role_brief(role: MemberRole, own_hands: bool, held: &[MemberRole]) -> Str
         let delegation = coordinator_delegation(role, own_hands, held, has_leads);
         let lead_check = if role == MemberRole::Chief && has_leads { LEAD_CHECK } else { "" };
         let chief_or_person = if has_chief { "the Chief" } else { "the person" };
+        let own_hands_rule = own_hands_brief(role, own_hands);
+        let rework_fix = lead_rework_fix(own_hands);
         let text = text
+            .replace("{name}", name)
+            .replace("{own_hands_rule}", &own_hands_rule)
+            .replace("{rework_fix}", rework_fix)
             .replace("{delegation}", &delegation)
             .replace("{lead_check}", lead_check)
             .replace("{chief_or_person}", chief_or_person)
             .replace("{notes}", NOTES_GO);
-        format!("{text}- {}\n{folder}", own_hands_brief(role, own_hands))
+        format!("{text}{folder}")
     } else {
+        let text = text.replace("{name}", name);
         let shared = include_str!("../roles/shared-taking.md").replace("{notes}", NOTES_GO);
         format!("{text}{shared}{folder}")
     }
@@ -103,19 +110,21 @@ fn coordinator_delegation(role: MemberRole, own_hands: bool, held: &[MemberRole]
         );
     }
     let shared_note = if role == MemberRole::Lead {
-        "Team members are shared with the other leads; each task runs in its own concurrent terminal, and a task waits in line only when its slot is empty, its member is stopped, or prerequisites named with --needs are unfinished."
+        "Team members are shared with the other leads; each (role, tier) slot runs a single active task at a time (different roles and tiers run in parallel), and a slot takes its next queued task in FIFO order when you accept or cancel the one it holds."
     } else {
-        "Each task runs in its own concurrent terminal on the slot's member; a task waits in line only when its slot is empty, its member is stopped, or prerequisites named with --needs are unfinished."
+        "Each (role, tier) slot runs a single active task at a time (different roles and tiers run in parallel), and a slot takes its next queued task in FIFO order when you accept or cancel the one it holds."
     };
     let uses = role_uses(held);
     format!(
         "- To have work done, name the role and the tier it needs: cf4 task new \"<title>\" --brief \"<what to do, \
          complete enough to be done alone>\" --tier <critical|complex|standard|light> --role <{roles}>. With no \
-         --role it is a worker's. A task goes to critical only when you ask for critical: keep it for a critical \
-         review, architecture, a hard problem, or an important question; another tier nobody holds goes to the \
-         nearest one held below critical. cf4 board shows each member's role and tier. To give a task to one member \
-         by name instead: --to <name> [--role <role>]. To wait on prerequisite tasks before starting: --needs \
-         <T-1,T-2>. {shared_note} To assign a backlog or waiting task manually: cf4 task assign <T-n> <name>{uses}{leads}\n"
+         --role it is a worker's. A task goes to the nearest held tier below critical first, falling back to \
+         critical only when no lower tier holds that role (ask for critical directly for critical review, \
+         architecture, a hard problem, or an important question). cf4 board shows each member's role and tier. To \
+         give a task to one member by name instead: --to <name> [--role <role>]. To wait on prerequisite tasks \
+         before starting: --needs <T-1,T-2>. To continue a tightly related follow-up in the same worker's \
+         archived session: --after <T-n> (start fresh after ~3 rounds or when switching areas). {shared_note} To assign a backlog or waiting task manually: cf4 task \
+         assign <T-n> <name>{uses}{leads}\n"
     )
 }
 
@@ -164,26 +173,44 @@ fn role_use(role: MemberRole) -> &'static str {
     }
 }
 
-/// What a Chief or a lead is told of "do with your own hands" at its start.
+/// Dynamic rework action wording for a lead so `own_hands = false` never says `"yourself or with"` (`A2-06`).
+fn lead_rework_fix(own_hands: bool) -> &'static str {
+    if own_hands {
+        "Fix the defect yourself (or with a team member if asked)"
+    } else {
+        "Delegate the defect fix to a team member on this board"
+    }
+}
+
+/// What a Chief or a lead is told of "do with your own hands" at the very top of its brief (`A2-06`).
 fn own_hands_brief(role: MemberRole, on: bool) -> String {
     let finish = if role == MemberRole::Lead {
         " You still put each feature on the board and finish it there: cf4 feature open, then cf4 task finish."
     } else {
         ""
     };
+    let live_override = " This setting can be toggled live during the session: a later note from \
+        board announcing that the person turned \"do with your own hands\" on or off immediately \
+        supersedes this initial rule.";
     if on {
         format!(
-            "Do with your own hands is on: do the work yourself, in this folder. Give a task to \
-             a worker only when the person asks you to.{finish}"
+            "OPERATING RULE — Do with your own hands is on: do the work yourself in this project \
+             folder. Give a task to a team member on this board only when the person asks you \
+             to.{finish}{live_override}"
         )
     } else {
-        "Do with your own hands is off: have the work done by workers, as tasks. Do not do a \
-         worker's task yourself unless the person asks you to."
-            .to_owned()
+        format!(
+            "OPERATING RULE — Do with your own hands is off: you MUST NOT edit project files, write \
+             code, commit, push, release, or deploy directly, and MUST NOT delegate project work to \
+             your harness's own sub-agents unless the person explicitly asks you to. Every change to \
+             the project MUST be delegated as a task on this ConsensFlow board (cf4 task new / \
+             task_new). Reading files and running tests or checks to verify a team member's result \
+             remains your duty.{live_override}"
+        )
     }
 }
 
-/// Written to a Chief or a lead when the person turns its "do with your own hands" on or off (`ARCH-20`).
+/// Written to a Chief or a lead when the person turns its "do with your own hands" on or off (`ARCH-20`, `A2-06`).
 pub fn own_hands_note(role: MemberRole, on: bool) -> String {
     let finish = if role == MemberRole::Lead && on {
         " You still put each feature on the board and finish it there: cf4 feature open, then cf4 task finish."
@@ -192,12 +219,16 @@ pub fn own_hands_note(role: MemberRole, on: bool) -> String {
     };
     if on {
         format!(
-            "The person turned \"do with your own hands\" on: from now on, do the work yourself, \
-             in this folder. Give a task to a worker only when the person asks you to.{finish}"
+            "The person turned \"do with your own hands\" on: from now on, do the work yourself \
+             in this project folder. Give a task to a team member on this board only when the \
+             person asks you to.{finish}"
         )
     } else {
-        "The person turned \"do with your own hands\" off: from now on, have the work done by \
-         workers, as tasks. Do not do a worker's task yourself unless the person asks you to."
+        "The person turned \"do with your own hands\" off: from now on, you MUST NOT edit project \
+         files directly or delegate project work to your harness's own sub-agents unless the \
+         person explicitly asks you to. Delegate every project change as a task on this \
+         ConsensFlow board (cf4 task new / task_new); reading files and running verification \
+         checks remains your duty."
             .to_owned()
     }
 }
@@ -242,13 +273,14 @@ pub fn checked_body(task: &str, lead: &str, what: &str) -> String {
 }
 
 /// A lead's finished feature, sent back with a defect. Whatever feature it holds now stays
-/// in its hand (`in_hand`).
-pub fn feature_rework_body(task: &str, by: &str, defect: &str, in_hand: Option<&str>) -> String {
+/// in its hand (`in_hand`). Respects `own_hands` so `own_hands == false` never contradicts the
+/// delegation rule (`A2-06`).
+pub fn feature_rework_body(task: &str, by: &str, defect: &str, in_hand: Option<&str>, own_hands: bool) -> String {
+    let fix = lead_rework_fix(own_hands);
     let mut text = format!(
-        "{task}, which you finished, is sent back by {by}: {defect}\n\nFix it, yourself or with a \
-         worker, and check it yourself. Then finish it again, naming it: cf4 task finish {task} \
-         \"<what you changed, and what you checked>\". To ask about it: cf4 ask {task} \
-         \"<your question>\"."
+        "{task}, which you finished, is sent back by {by}: {defect}\n\n{fix}, and check it \
+         yourself. Then finish it again, naming it: cf4 task finish {task} \"<what you changed, \
+         and what you checked>\". To ask about it: cf4 ask {task} \"<your question>\"."
     );
     if let Some(in_hand) = in_hand {
         text.push_str(&format!(
@@ -1031,13 +1063,29 @@ mod tests {
         for role in all_roles {
             for own_hands in [false, true] {
                 for &(shape, held) in team_shapes {
-                    let rendered = role_brief(role, own_hands, held);
+                    let handle = match role {
+                        MemberRole::Chief => "chief",
+                        MemberRole::Lead => "lead1",
+                        other => other.word(),
+                    };
+                    let rendered = role_brief(handle, role, own_hands, held);
                     assert!(!rendered.is_empty(), "{role:?} / {own_hands} / {shape}");
+                    assert!(rendered.contains(&format!("@{handle}")), "{role:?} missing handle @{handle}:\n{rendered}");
                     for bad in ["{", "}", "in one line", "one task at a time", "cf4 say you"] {
                         assert!(
                             !rendered.contains(bad),
                             "{role:?} (own_hands={own_hands}, {shape}) contained forbidden {bad:?}:\n{rendered}"
                         );
+                    }
+                    if role.coordinates() && !own_hands {
+                        assert!(
+                            !rendered.contains("yourself or with"),
+                            "{role:?} (own_hands=false) must never say 'yourself or with':\n{rendered}"
+                        );
+                        let rule_pos = rendered.find("OPERATING RULE").expect("missing top OPERATING RULE");
+                        let bullet_pos = rendered.find("\n- When you are told").expect("missing first bullet");
+                        assert!(rule_pos < bullet_pos, "OPERATING RULE must appear above bullets:\n{rendered}");
+                        assert!(rendered.contains("No worktrees, branches, or merges"), "{rendered}");
                     }
                     // Designer must NEVER appear inside `--tier ... --role <...>`!
                     if let Some(after) = rendered.split("--role <").nth(1) {
@@ -1107,6 +1155,11 @@ mod tests {
         assert!(lead_note.contains("cf4 feature open") && lead_note.contains("cf4 task finish"), "{lead_note}");
         let chief_note = own_hands_note(MemberRole::Chief, true);
         assert!(!chief_note.contains("feature open"), "{chief_note}");
+
+        let rework_off = feature_rework_body("T-1", "chief", "bug", None, false);
+        assert!(!rework_off.contains("yourself or with") && rework_off.contains("Delegate"), "{rework_off}");
+        let rework_on = feature_rework_body("T-1", "chief", "bug", Some("T-2"), true);
+        assert!(rework_on.contains("Fix the defect yourself") && rework_on.contains("T-2"), "{rework_on}");
 
         let unread = unread_body("lead1", MemberRole::Lead, "stopped", GaveUp::Stopped, true);
         assert!(unread.starts_with("Lead lead1 has not read") && !unread.contains("Worker lead1"), "{unread}");

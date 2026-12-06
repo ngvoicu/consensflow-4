@@ -187,18 +187,18 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
   );
 }
 
-/** The row of what no worker holds: there only while a task is on it. */
+/** Permanent top Chief lane when a Chief is staffed (or unassigned/departed tasks when no Chief exists). */
 function ChiefRow({ lane, actions }: { lane: ChiefLane; actions: BoardActions }) {
   return (
-    <tr data-role="chief">
+    <tr className="chief-lane" data-role="chief">
       <th className="row-head" scope="row">
         <div className="row-title">
           {lane.member ? <Lamp state={memberNow(lane.member).lamp} /> : null}
           <span className="row-name">{lane.member ? "Chief of Staff" : "Nobody yet"}</span>
         </div>
-        <span className="row-meta">not given to a worker yet</span>
+        <span className="row-meta">{lane.member ? "unassigned backlog & departed tasks" : "not given to a worker yet"}</span>
       </th>
-      <CellsOf cells={lane.cells} who="nobody yet" actions={actions} />
+      <CellsOf cells={lane.cells} who={lane.member ? "Chief of Staff" : "nobody yet"} actions={actions} />
     </tr>
   );
 }

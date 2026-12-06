@@ -88,7 +88,6 @@ impl BoardRuntime {
             role: member.role,
             own_hands: member.own_hands,
             tier: member.tier,
-            roles: member.roles.clone(),
             backup_of,
             harness: member.harness.clone(),
             model: runs.model,

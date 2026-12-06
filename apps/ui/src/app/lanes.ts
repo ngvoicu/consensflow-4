@@ -1,5 +1,5 @@
-// The board as rows and columns: a row for each member, a column for each state a task can be
-// in. Nothing here decides anything: it places what the board says.
+// The board as rows and columns: a permanent top Chief lane (when the project has a Chief),
+// plus a row for each lead and taking member, and a column for each task state.
 
 import type { BoardView } from "../bindings/BoardView";
 import type { MemberView } from "../bindings/MemberView";
@@ -18,9 +18,9 @@ export interface Lane {
 }
 
 /**
- * The row of what no worker holds: a task not yet given to anyone, which the Chief asked
- * for, and a task whose member is no longer on the board. `member` is the Chief, when the
- * project has one.
+ * The permanent top Chief lane (always shown when the project has a Chief, even when empty),
+ * holding unassigned backlog tasks, empty-slot routed tasks, and departed-member tasks.
+ * When a project has no Chief, this lane appears only while unassigned/departed tasks exist.
  */
 export interface ChiefLane {
   member: MemberView | null;
@@ -28,7 +28,6 @@ export interface ChiefLane {
 }
 
 export interface Lanes {
-  /** Only while a task is on it: the Chief itself is in its terminal's card. */
   chief: ChiefLane | null;
   workers: Lane[];
 }
@@ -40,10 +39,22 @@ export function lanesOf(board: BoardView): Lanes {
     .filter((member) => member.role !== "chief")
     .map((member, at) => ({ member, cells: empty(), shade: at % 2 === 0 ? "odd" : "even" }));
   const byName = new Map(workers.map((lane) => [lane.member.name, lane]));
+  const slotHolder = (role: MemberView["role"], tier: MemberView["tier"]) =>
+    workers.find(
+      (lane) =>
+        lane.member.backupOf === null &&
+        lane.member.role === role &&
+        (role === "designer" || lane.member.tier === tier),
+    );
   const others = empty();
   let any = false;
   for (const task of board.tasks) {
-    const lane = task.assignee === null ? undefined : byName.get(task.assignee);
+    const lane =
+      task.assignee !== null
+        ? byName.get(task.assignee)
+        : task.routed !== null
+          ? slotHolder(task.routed.role, task.routed.tier)
+          : undefined;
     if (lane) {
       lane.cells[columnOf(task.state)].push(task);
     } else {
@@ -52,7 +63,7 @@ export function lanesOf(board: BoardView): Lanes {
     }
   }
   const chief = board.members.find((member) => member.role === "chief") ?? null;
-  return { chief: any ? { member: chief, cells: others } : null, workers };
+  return { chief: chief !== null || any ? { member: chief, cells: others } : null, workers };
 }
 
 /** How many cards a cell shows: more are one tile with their number, opened as a list. */

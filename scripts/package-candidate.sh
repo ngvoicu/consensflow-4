@@ -103,12 +103,18 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>A program running in ConsensFlow would like to use your microphone.</string>
+  <key>NSAppleEventsUsageDescription</key><string>A program running in ConsensFlow would like to control another app.</string>
+  <key>NSLocalNetworkUsageDescription</key><string>ConsensFlow's agents connect to model providers and tools on your local network.</string>
 </dict>
 </plist>
 EOF
 plutil -lint "$APP/Contents/Info.plist" > /dev/null
-codesign --force --deep --sign - "$APP" 2> /dev/null
-codesign --verify --deep "$APP"
+for bin in cf-host cf4; do
+  codesign --force --timestamp=none --identifier "${ID}.${bin}" --sign - "$APP/Contents/MacOS/$bin" 2> /dev/null
+done
+codesign --force --timestamp=none --entitlements "$ROOT/apps/desktop/Entitlements.plist" --sign - "$APP" 2> /dev/null
+codesign --verify --deep --strict "$APP"
 
 # Each program knows the board's folder, and the window its name and ID.
 for program in cf-desktop cf-host cf4; do

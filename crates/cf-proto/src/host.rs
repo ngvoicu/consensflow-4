@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::board::{BoardCall, BoardReply};
+use crate::board::{BoardCall, BoardReply, MemberRole, Tier};
 use crate::lease::DesktopLeaseSnapshot;
 use crate::osc7501::Osc7501Record;
 
@@ -29,8 +29,12 @@ use crate::osc7501::Osc7501Record;
 // 15: atomic `PaneAttached::replay_end_seq` watermark; private `DesktopLease` renewal token
 // removed from public `DesktopLeaseHolder` snapshots; negotiated `[min_protocol, max_protocol]`
 // handshake with host identity/capabilities; prioritized control/display lanes & chunked replays.
-pub const PROTOCOL_VERSION: u32 = 15;
-pub const MIN_PROTOCOL_VERSION: u32 = 15;
+// 16: Alpha 2 contract: `MemberAdd::own_hands`, `TaskNew::after` & `TaskView::continue_from`,
+// `BoardCall::MemberNewSession`, structured cursor-paginated `History` (Chief/Lead/Worker),
+// unconditional `MigrationPreviewCf3`/`MigrationImportCf3` + `"cf3-import"` host capability,
+// and removal of `"Suggest a team"` (`SuggestedTeam`) and multi-role sharing (`MemberRole`/`roles`).
+pub const PROTOCOL_VERSION: u32 = 16;
+pub const MIN_PROTOCOL_VERSION: u32 = 16;
 /// Hard ceiling on a single client request or chunked replay wire frame (1 MiB, `RM-01`/`RM-02`).
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// Maximum raw byte payload inside a single `PaneAttached` / `PaneReplayChunk` replay frame (256 KiB).
@@ -135,6 +139,64 @@ pub struct FsEntry {
 pub struct FsRoot {
     pub label: String,
     pub path: String,
+}
+
+/// Preview of one team member mapped from a ConsensFlow 3 database (`A2-19`, unconditional wire type).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Cf3MemberPreview {
+    pub name: String,
+    pub role: MemberRole,
+    pub tier: Option<Tier>,
+    pub harness: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub own_hands: bool,
+    pub backup_of: Option<String>,
+}
+
+/// Preview of one project discovered in a ConsensFlow 3 database (`A2-19`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Cf3ProjectPreview {
+    #[ts(type = "number")]
+    pub cf3_id: i64,
+    pub name: String,
+    pub dir: String,
+    pub description: Option<String>,
+    pub dir_exists: bool,
+    pub already_exists: bool,
+    pub importable: bool,
+    pub members: Vec<Cf3MemberPreview>,
+    pub warnings: Vec<String>,
+}
+
+/// One project imported into CF4 (in paused state, zero terminals started, `A2-19`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Cf3ImportedProject {
+    #[ts(type = "number")]
+    pub cf3_id: i64,
+    pub slug: String,
+    pub name: String,
+    pub dir: String,
+    pub members_imported: u32,
+    pub warnings: Vec<String>,
+}
+
+/// One CF3 project skipped during import and why (`A2-19`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Cf3SkippedProject {
+    #[ts(type = "number")]
+    pub cf3_id: i64,
+    pub name: String,
+    pub dir: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -264,6 +326,22 @@ pub enum HostRequest {
         cols: u16,
         rows: u16,
     },
+    /// Read-only preview of projects & active members in a ConsensFlow 3 database (`A2-19`).
+    /// Unconditional wire variant; supported when host advertises `"cf3-import"`.
+    MigrationPreviewCf3 {
+        #[serde(default)]
+        #[ts(optional)]
+        db_path: Option<String>,
+    },
+    /// Imports selected CF3 projects into CF4 in paused state with zero terminals started (`A2-19`).
+    /// Empty `project_dirs` imports every eligible project not already present in CF4.
+    MigrationImportCf3 {
+        #[serde(default)]
+        #[ts(optional)]
+        db_path: Option<String>,
+        #[serde(default)]
+        project_dirs: Vec<String>,
+    },
     Shutdown,
 }
 
@@ -353,6 +431,14 @@ pub enum HostResponse {
         readable: bool,
         writable: bool,
         error: Option<String>,
+    },
+    MigrationPreviewCf3 {
+        db_path: String,
+        projects: Vec<Cf3ProjectPreview>,
+    },
+    MigrationImportCf3 {
+        imported: Vec<Cf3ImportedProject>,
+        skipped: Vec<Cf3SkippedProject>,
     },
     Ok,
     Error {

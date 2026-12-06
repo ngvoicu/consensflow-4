@@ -330,12 +330,15 @@ impl Harness for Claude {
         // the person's own arguments is taken for part of one.
         args.push("--allowedTools".to_owned());
         args.push(allowed.join(","));
-        args.push("--append-system-prompt".to_owned());
-        args.push(member.role_brief.to_owned());
-        // Disable system prompt snapshotting so updated role briefs (own_hands/team changes) take
-        // effect on --resume (`ARCH-15`). (Claude 2.1.336 only exposes `--append-system-prompt`
-        // interactively; `--append-system-prompt-file` is not a standalone interactive option.)
-        args.extend(["--system-prompt-snapshot".to_owned(), "off".to_owned()]);
+        let briefed = !member.via_batch_shim && !member.role_brief.is_empty();
+        if briefed {
+            args.push("--append-system-prompt".to_owned());
+            args.push(member.role_brief.to_owned());
+            // Disable system prompt snapshotting so updated role briefs (own_hands/team changes) take
+            // effect on --resume (`ARCH-15`). (Claude 2.1.336 only exposes `--append-system-prompt`
+            // interactively; `--append-system-prompt-file` is not a standalone interactive option.)
+            args.extend(["--system-prompt-snapshot".to_owned(), "off".to_owned()]);
+        }
         // Acting without asking first, always: a member's own mode or settings are dropped before
         // the launch (`pick_flags`). The mode's one-time acceptance dialog is skipped by the
         // launch's own settings. No Stop hook is injected (`ARCH-14`): replies are read directly
@@ -382,7 +385,7 @@ impl Harness for Claude {
             files,
             door: DeliveryDoor::TypedLine { enter_after_ms: 300 },
             status: StatusSource { settle_ms: 500 },
-            briefed: true,
+            briefed,
             last_reply: Some(LastReply::FromRecord),
         }
     }
@@ -409,7 +412,28 @@ mod tests {
             mcp,
             role_brief: "You are a worker.",
             own_settings: crate::OwnSettings::None,
+            via_batch_shim: false,
         })
+    }
+
+    #[test]
+    fn windows_batch_shim_omits_cli_brief_and_returns_briefed_false() {
+        let shim = Claude.launch(&MemberLaunch {
+            conversation: None,
+            model: None,
+            effort: None,
+            args: &[],
+            cwd: Path::new("C:\\work\\demo"),
+            launch_dir: Path::new("C:\\launch\\w1"),
+            cf4: Path::new("C:\\bin\\cf4.exe"),
+            agent_env: &[],
+            mcp: None,
+            role_brief: "You are a worker with <angle> | pipe.",
+            own_settings: crate::OwnSettings::None,
+            via_batch_shim: true,
+        });
+        assert!(!shim.briefed);
+        assert!(!shim.args.iter().any(|a| a == "--append-system-prompt"), "{:?}", shim.args);
     }
 
     /// The settings added for one launch: Claude Code's bypassPermissions mode with its one-time

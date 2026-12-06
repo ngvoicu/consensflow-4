@@ -21,7 +21,6 @@ pub mod server;
 pub mod service;
 pub mod session;
 pub mod ssh;
-pub mod suggested;
 pub mod updater;
 pub mod wire;
 

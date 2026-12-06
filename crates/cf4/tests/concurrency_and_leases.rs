@@ -161,22 +161,32 @@ fn at_once(scene: &Scene, calls: Vec<Vec<String>>) -> Vec<(bool, String)> {
 }
 
 #[test]
-fn calls_made_at_the_same_moment_give_a_worker_each_task_once_in_a_terminal_of_its_own() {
+fn calls_made_at_the_same_moment_give_a_worker_one_active_task_and_line_the_rest() {
     // An agent's harness makes tool calls side by side; so can two people's hands.
     let scene = Scene::new(Door::TypedLine);
-    // The same step for each turn: four terminals share the steps file.
-    scene.member("w1", "worker", &["cf4 inbox > /dev/null"; 8]);
+    // Each active task finishes once it reads its inbox.
+    scene.member("w1", "worker", &["cf4 inbox > /dev/null && cf4 task finish done > /dev/null"; 8]);
     let calls = (1..=4)
         .map(|n| ["task", "new", &format!("Job {n}"), "--brief", "Do it.", "--to", "w1"].map(str::to_owned).to_vec())
         .collect();
     let ended = at_once(&scene, calls);
     assert!(ended.iter().all(|(ok, _)| *ok), "{ended:?}");
-    // Four tasks, each in the worker's hand and its brief written to it once: none in a line,
-    // none twice and none lost.
+    // Four tasks created once: exactly 1 active in w1's hand (1 terminal started), and 3 in line.
     let board = scene.board();
     assert_eq!(board.tasks.len(), 4, "{:?}", board.tasks);
     assert!(board.tasks.iter().all(|task| task.assignee.as_deref() == Some("w1")));
-    assert!(board.tasks.iter().all(|task| task.state != TaskState::Lined), "{:?}", board.tasks);
+    let active: Vec<_> = board.tasks.iter().filter(|task| task.state != TaskState::Lined).collect();
+    let lined: Vec<_> = board.tasks.iter().filter(|task| task.state == TaskState::Lined).collect();
+    assert_eq!((active.len(), lined.len()), (1, 3), "{:?}", board.tasks);
+    wait(20, "one terminal of w1's running", || {
+        let shown = member_shown(&scene, "w1");
+        shown.terminals.len() == 1 && shown.terminals[0].running
+    });
+    // Accepting each active task dispatches the next lined task in FIFO order until all 4 finish.
+    for id in ["T-1", "T-2", "T-3", "T-4"] {
+        scene.wait_task(id, TaskState::Done);
+        scene.accept(id);
+    }
     let store = store_of(&scene);
     let briefs: Vec<Option<i64>> = store
         .messages_of(store.projects().unwrap()[0].id)
@@ -189,11 +199,6 @@ fn calls_made_at_the_same_moment_give_a_worker_each_task_once_in_a_terminal_of_i
     each.sort_unstable();
     each.dedup();
     assert_eq!((briefs.len(), each.len()), (4, 4), "{briefs:?}");
-    // Each in a terminal of its own, started once.
-    wait(20, "four terminals of w1's, each running", || {
-        let shown = member_shown(&scene, "w1");
-        shown.terminals.len() == 4 && shown.terminals.iter().all(|terminal| terminal.running)
-    });
     let starts = std::fs::read_to_string(scene.root.join("w1.steps.starts")).unwrap();
     assert_eq!(starts.lines().count(), 4, "{starts}");
 }

@@ -36,8 +36,52 @@ fn kind_word(kind: MessageKind) -> &'static str {
     }
 }
 
-fn member_status(member: &MemberView) -> String {
+fn member_status(member: &MemberView, held_tasks: &[&str]) -> String {
+    if member.role.takes_tasks() {
+        // Strict worker status precedence (`A2-07`):
+        // 1. active task held -> busy on <T-n> (live status or starting/held)
+        // 2. member.stopped -> paused by person
+        // 3. active cooldown -> cooling down (<reason>)
+        // 4. otherwise -> available (never "not running")
+        if !held_tasks.is_empty() {
+            let tasks = held_tasks.join(", ");
+            let detail = if member.stopped {
+                "paused by person".to_owned()
+            } else if let Some(status) = member.status.as_ref() {
+                osc_status_words(status)
+            } else if member.running {
+                format!("reports nothing; see: cf4 screen {}", member.name)
+            } else if member.held.is_some() {
+                "held".to_owned()
+            } else {
+                "starting".to_owned()
+            };
+            return format!("busy on {tasks} ({detail})");
+        }
+        if member.stopped {
+            return "paused by person".to_owned();
+        }
+        if let Some(reason) = &member.cooldown_reason {
+            return format!("cooling down ({reason})");
+        }
+        return "available".to_owned();
+    }
     terminal_status(member, member.running, member.status.as_ref(), None)
+}
+
+fn osc_status_words(status: &cf_proto::Osc7501Record) -> String {
+    let mut word = match status.state {
+        ProgramState::Idle => "idle",
+        ProgramState::Working => "working",
+        ProgramState::Done => "idle (turn ended)",
+        ProgramState::Blocked => "blocked",
+        ProgramState::Error => "error",
+    }
+    .to_owned();
+    if let Some(msg) = status.msg.as_deref().filter(|msg| !msg.is_empty()) {
+        let _ = write!(word, ": {msg}");
+    }
+    word
 }
 
 /// What a terminal of a member's reports: its oldest task's, or `task`'s.
@@ -54,23 +98,14 @@ fn terminal_status(
                 None => format!("reports nothing; see: cf4 screen {}", member.name),
             }
         } else if member.stopped {
-            "stopped".to_owned()
+            "paused by person".to_owned()
+        } else if task.is_some() {
+            "starting".to_owned()
         } else {
-            "not running".to_owned()
+            "not started".to_owned()
         };
     };
-    let mut word = match status.state {
-        ProgramState::Idle => "idle",
-        ProgramState::Working => "working",
-        ProgramState::Done => "idle (turn ended)",
-        ProgramState::Blocked => "blocked",
-        ProgramState::Error => "error",
-    }
-    .to_owned();
-    if let Some(msg) = status.msg.as_deref().filter(|msg| !msg.is_empty()) {
-        let _ = write!(word, ": {msg}");
-    }
-    word
+    osc_status_words(status)
 }
 
 /// A task's state as the board says it: a lead's feature is finished by its lead, and
@@ -94,14 +129,69 @@ fn route_words(route: &RouteView) -> String {
     format!("{} {}s", route.tier.word(), route.role.word())
 }
 
-fn task_line(task: &TaskView, members: &[MemberView]) -> String {
+fn task_line(task: &TaskView, members: &[MemberView], tasks: &[TaskView]) -> String {
     // One waiting in the line of a role and tier is nobody's yet: it is theirs.
     let holder = match (&task.assignee, &task.routed) {
         (Some(name), _) => name.clone(),
         (None, Some(route)) => format!("the {}", route_words(route)),
         (None, None) => "nobody".to_owned(),
     };
-    format!("{}  {}  {}  {}", task.id, task_state(task, members), holder, task.title)
+    let mut line = format!("{}  {}  {}  {}", task.id, task_state(task, members), holder, task.title);
+    if task.state == TaskState::Lined {
+        let mut waits = Vec::new();
+        if let Some(needs) = &task.needs {
+            let open_needs: Vec<&str> = needs
+                .iter()
+                .filter(|id| {
+                    tasks
+                        .iter()
+                        .find(|t| &t.id == *id)
+                        .is_none_or(|t| !matches!(t.state, TaskState::Finished | TaskState::Checked))
+                })
+                .map(String::as_str)
+                .collect();
+            if !open_needs.is_empty() {
+                waits.push(format!("needs {}", open_needs.join(", ")));
+            }
+        }
+        if waits.is_empty() {
+            let slot_holder = match (&task.assignee, &task.routed) {
+                (Some(name), _) => members.iter().find(|m| m.name == *name),
+                (None, Some(route)) => members.iter().find(|m| {
+                    m.backup_of.is_none()
+                        && m.role == route.role
+                        && (!route.role.has_tier() || m.tier == Some(route.tier))
+                }),
+                (None, None) => None,
+            };
+            if let Some(m) = slot_holder {
+                if m.stopped {
+                    waits.push(format!("{} is paused", m.name));
+                } else {
+                    let active: Vec<&str> = tasks
+                        .iter()
+                        .filter(|t| {
+                            t.assignee.as_deref() == Some(m.name.as_str())
+                                && matches!(
+                                    t.state,
+                                    TaskState::Queued | TaskState::Working | TaskState::Waiting | TaskState::Done
+                                )
+                        })
+                        .map(|t| t.id.as_str())
+                        .collect();
+                    if !active.is_empty() {
+                        waits.push(format!("waits for {} holding {}", m.name, active.join(", ")));
+                    }
+                }
+            } else if let Some(route) = &task.routed {
+                waits.push(format!("empty {} {} slot", route.tier.word(), route.role.word()));
+            }
+        }
+        if !waits.is_empty() {
+            let _ = write!(line, "  ({})", waits.join("; "));
+        }
+    }
+    line
 }
 
 /// How a task given by role and tier went: to whom, or into whose line; and the tier asked,
@@ -142,14 +232,8 @@ pub fn board(view: &BoardView) -> String {
         out.push_str("  none yet; add one with: cf4 team add <name> --harness <harness>\n");
     }
     for member in &view.members {
-        // "standard worker": a member that takes tasks with its tier.
-        // A member of several roles at its tier: "standard worker and reviewer". A backup is
-        // said as whose.
-        let roles = if member.roles.len() > 1 {
-            member.roles.iter().map(|role| role.word()).collect::<Vec<_>>().join(" and ")
-        } else {
-            member.role.word().to_owned()
-        };
+        // "standard worker": a member that takes tasks with its tier. A backup is said as whose.
+        let roles = member.role.word().to_owned();
         let role = match member.tier {
             Some(tier) => format!("{} {roles}", tier.word()),
             None => roles,
@@ -176,7 +260,11 @@ pub fn board(view: &BoardView) -> String {
             })
             .map(|task| task.id.as_str())
             .collect();
-        let holds = if held.is_empty() { String::new() } else { format!("  holds {}", held.join(", ")) };
+        let holds = if held.is_empty() || member.role.takes_tasks() {
+            String::new()
+        } else {
+            format!("  holds {}", held.join(", "))
+        };
         // A member changed while its terminal runs: what is reported is that terminal's, and
         // it runs what it was started on.
         let runs_on = match &member.started_on {
@@ -196,7 +284,8 @@ pub fn board(view: &BoardView) -> String {
             None => runs_on,
         };
         let hands = if member.own_hands { " (own hands)" } else { "" };
-        let _ = write!(out, "  {}  {}{hands}  {}  {}{}", member.name, role, runs_on, member_status(member), holds);
+        let _ =
+            write!(out, "  {}  {}{hands}  {}  {}{}", member.name, role, runs_on, member_status(member, &held), holds);
         if member.unread > 0 {
             let _ = write!(out, "  {} unread", member.unread);
         }
@@ -204,7 +293,11 @@ pub fn board(view: &BoardView) -> String {
             let _ = write!(out, "  held: {why}");
         }
         if let Some(why) = &member.cooldown_reason {
-            let _ = write!(out, "  cooldown: {why} (clear with: cf4 team start {})", member.name);
+            if member.role.takes_tasks() && held.is_empty() && !member.stopped {
+                let _ = write!(out, "  (clear with: cf4 team start {})", member.name);
+            } else {
+                let _ = write!(out, "  cooldown: {why} (clear with: cf4 team start {})", member.name);
+            }
         }
         if let Some(note) = &member.note {
             let _ = write!(out, "  note: {note}");
@@ -229,7 +322,7 @@ pub fn board(view: &BoardView) -> String {
         out.push_str("  none yet\n");
     }
     for task in &view.tasks {
-        let _ = writeln!(out, "  {}", task_line(task, &view.members));
+        let _ = writeln!(out, "  {}", task_line(task, &view.members, &view.tasks));
     }
     if view.unread_for_you > 0 {
         let _ = writeln!(out, "For you: {} unread; read with: cf4 inbox", view.unread_for_you);
@@ -424,14 +517,6 @@ pub fn reply_for(channel: Channel, reply: &BoardReply) -> String {
             out
         }),
         BoardReply::Models { harness, listing, .. } => models(harness, listing),
-        BoardReply::SuggestedTeam { team } => team.members.iter().fold(format!("{}\n", team.about), |mut out, one| {
-            let roles: Vec<&str> = one.roles.iter().map(|role| role.word()).collect();
-            let runs: Vec<&str> = [one.model.as_deref(), one.effort.as_deref()].into_iter().flatten().collect();
-            let tier = one.tier.map(|tier| format!("{} ", tier.word())).unwrap_or_default();
-            let runs = if runs.is_empty() { String::new() } else { format!(" · {}", runs.join(" · ")) };
-            let _ = writeln!(out, "  {tier}{} on {}{runs}", roles.join(", "), one.harness);
-            out
-        }),
         BoardReply::Member { member } => match &member.backup_of {
             Some(of) => format!(
                 "{} ({}) is {of}'s backup: it takes {of}'s tasks only when {of} cannot run them.\n",
@@ -503,10 +588,13 @@ pub fn reply_for(channel: Channel, reply: &BoardReply) -> String {
         BoardReply::Board { board: view } => board(view),
         BoardReply::Task { task } => {
             // Shown alone, without the team: `task.assignee_role` still preserves Lead labels.
-            let mut out = task_line(task, &[]);
+            let mut out = task_line(task, &[], &[]);
             out.push('\n');
             if let Some(parent) = &task.parent_feature_id {
                 let _ = writeln!(out, "Feature: {parent}");
+            }
+            if let Some(prev) = &task.continue_from {
+                let _ = writeln!(out, "Continues: {prev}");
             }
             if let Some(needs) = &task.needs {
                 if !needs.is_empty() {
@@ -687,7 +775,6 @@ mod tests {
         let member = |running: bool| MemberView {
             own_hands: false,
             tier: None,
-            roles: Vec::new(),
             backup_of: None,
             stopped: false,
             note: None,
@@ -730,7 +817,6 @@ mod tests {
         let member = |name: &str, role: MemberRole, held: Option<&str>| MemberView {
             own_hands: false,
             tier: role.takes_tasks().then_some(cf_proto::Tier::Standard),
-            roles: vec![role],
             backup_of: None,
             stopped: false,
             note: None,
@@ -775,6 +861,7 @@ mod tests {
                 assignee_role: Some(MemberRole::Worker),
                 parent_feature_id: None,
                 needs: None,
+                continue_from: None,
                 result: None,
                 changed_at_ms: 0,
                 checked: None,
@@ -782,13 +869,41 @@ mod tests {
             unread_for_you: 2,
             change: 0,
         });
-        assert!(text.contains("  chief  chief  pi  not running\n"), "{text}");
+        assert!(text.contains("  chief  chief  pi  not started\n"), "{text}");
         assert!(
-            text.contains("  w1  standard worker  pi  not running  holds T-1  1 unread  held: you have unsent text in its terminal\n"),
+            text.contains(
+                "  w1  standard worker  pi  busy on T-1 (held)  1 unread  held: you have unsent text in its terminal\n"
+            ),
             "{text}"
         );
+        assert!(!text.contains("not running"), "{text}");
         assert!(text.contains("  T-1  queued  w1  Say hi\n"), "{text}");
         assert!(text.contains("For you: 2 unread"), "{text}");
+
+        // Strict worker precedence: available when free, paused by person when stopped, cooling down on cooldown.
+        let mut free_w = member("w2", MemberRole::Worker, None);
+        let mut paused_w = member("w3", MemberRole::Worker, None);
+        paused_w.stopped = true;
+        let mut cool_w = member("w4", MemberRole::Worker, None);
+        cool_w.cooldown_reason = Some("quota exhausted".to_owned());
+        free_w.unread = 0;
+        let statuses = board(&BoardView {
+            project: ProjectView {
+                slug: "demo".to_owned(),
+                name: "Demo".to_owned(),
+                dir: "/work/demo".to_owned(),
+                description: None,
+                paused: false,
+            },
+            members: vec![free_w, paused_w, cool_w],
+            tasks: Vec::new(),
+            unread_for_you: 0,
+            change: 0,
+        });
+        assert!(statuses.contains("  w2  standard worker  pi  available\n"), "{statuses}");
+        assert!(statuses.contains("  w3  standard worker  pi  paused by person\n"), "{statuses}");
+        assert!(statuses.contains("  w4  standard worker  pi  cooling down (quota exhausted)"), "{statuses}");
+        assert!(!statuses.contains("not running"), "{statuses}");
 
         // A worker that holds two tasks: both on its line, and each task's terminal under it.
         let task = |id: &str, state: TaskState| TaskView {
@@ -801,6 +916,7 @@ mod tests {
             assignee_role: Some(MemberRole::Worker),
             parent_feature_id: None,
             needs: None,
+            continue_from: None,
             result: None,
             changed_at_ms: 0,
             checked: None,
@@ -830,11 +946,12 @@ mod tests {
             change: 0,
         });
         assert!(
-            text.contains("  w1  standard worker  pi  reports nothing; see: cf4 screen w1  holds T-1, T-2\n"),
+            text.contains("  w1  standard worker  pi  busy on T-1, T-2 (reports nothing; see: cf4 screen w1)\n"),
             "{text}"
         );
         assert!(text.contains("\n    T-1's terminal: reports nothing; see: cf4 screen w1 T-1\n"), "{text}");
-        assert!(text.contains("\n    T-2's terminal: not running  held: its harness ended as it started\n"), "{text}");
+        assert!(text.contains("\n    T-2's terminal: starting  held: its harness ended as it started\n"), "{text}");
+        assert!(!text.contains("not running"), "{text}");
     }
 
     #[test]
@@ -850,6 +967,7 @@ mod tests {
             assignee_role: None,
             parent_feature_id: None,
             needs: None,
+            continue_from: None,
             result: None,
             changed_at_ms: 0,
             checked: None,
@@ -866,7 +984,6 @@ mod tests {
         let member = |model: Option<&str>, model_name: Option<&str>, effort: Option<&str>| MemberView {
             own_hands: false,
             tier: None,
-            roles: Vec::new(),
             backup_of: None,
             stopped: false,
             note: None,

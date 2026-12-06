@@ -14,12 +14,16 @@ path = "src/main.rs"
 name = "cf4-demo-verdict"
 path = "src/bin/demo_verdict.rs"
 
+[features]
+default = ["cf3-migration"]
+cf3-migration = ["cf-host/cf3-migration"]
+
 [dependencies]
 base64.workspace = true
 cf-base.workspace = true
 cf-engine.workspace = true
 cf-harness.workspace = true
-cf-host.workspace = true
+cf-host = { path = "../cf-host", default-features = false }
 cf-ledger.workspace = true
 # ssh, for a host on another computer (cf4 remote).
 cf-process.workspace = true

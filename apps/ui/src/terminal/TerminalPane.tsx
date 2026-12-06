@@ -16,8 +16,6 @@ export interface TerminalPaneProps {
   bootId?: string | undefined;
   /** Enables bounded ordered input pipelining (`maxInFlight = 8`) for WAN remote panes (`RM-06`). */
   isRemote?: boolean | undefined;
-  /** A pane that is only looked at: nothing typed here goes into it. */
-  readOnly: boolean;
   /** Input that did not go into the pane, and why. */
   onNotSent?: ((why: string) => void) | undefined;
   /** Called when the pane exits (used by ephemeral login terminals, `RM-08`). */
@@ -28,7 +26,7 @@ export interface TerminalPaneProps {
  * One of the host's panes as a terminal in the window. The terminal shows what the pane
  * writes and sends what the person types; it answers none of the program's questions.
  */
-export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, readOnly, onNotSent, onExited }: TerminalPaneProps) {
+export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, onNotSent, onExited }: TerminalPaneProps) {
   const holder = useRef<HTMLDivElement>(null);
   const session = useRef<PaneSession | null>(null);
   const mountedSince = useRef<number>(since);
@@ -36,8 +34,6 @@ export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, 
   notSent.current = onNotSent;
   const exitedRef = useRef(onExited);
   exitedRef.current = onExited;
-  const lookOnly = useRef(readOnly);
-  lookOnly.current = readOnly;
   const [partialRestored, setPartialRestored] = useState(false);
 
   useEffect(() => {
@@ -79,7 +75,6 @@ export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, 
         write: (data) => terminal.write(data),
         reset: () => terminal.reset(),
       },
-      readOnly: lookOnly.current,
       onNotSent: (why) => notSent.current?.(why),
       onExited: (code) => exitedRef.current?.(code),
       onTruncated: () => setPartialRestored(true),
@@ -116,6 +111,10 @@ export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, 
     };
     const sendSize = () => {
       if (ended || element.clientWidth === 0 || element.clientHeight === 0) {
+        return;
+      }
+      // Never send degenerate PTY sizes below 20 × 4 (`A2-14`, `#18`).
+      if (terminal.cols < 20 || terminal.rows < 4) {
         return;
       }
       const size = `${terminal.cols}x${terminal.rows}`;
@@ -168,12 +167,6 @@ export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, 
     mountedSince.current = since;
     void session.current?.resyncFor(hostId, bootId).catch(() => undefined);
   }, [since, hostId, bootId]);
-
-  useEffect(() => {
-    if (session.current) {
-      session.current.readOnly = readOnly;
-    }
-  }, [readOnly]);
 
   return (
     <div className="terminal-wrap">

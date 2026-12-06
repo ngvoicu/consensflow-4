@@ -95,6 +95,7 @@ impl BoardRuntime {
             if let Some(live) =
                 slots.values_mut().filter_map(|slot| slot.live.as_mut()).find(|live| live.pane_id == pane_id)
             {
+                live.had_person_input = true;
                 live.telling.keys(self.now_ms(), bytes);
             }
             drop(slots);
