@@ -320,7 +320,7 @@ fn a_chief_or_a_lead_goes_to_another_harness_by_a_switch_alone_and_a_worker_is_n
     assert!(refused.contains("another harness is a Switch") && refused.contains("cf4 team switch lead1"), "{refused}");
     scene.member("w1", "worker", &["cf4 inbox > /dev/null"]);
     let refused = scene.cf4_fails(&["team", "switch", "w1", "--harness", "other"]);
-    assert!(refused.contains("only the Chief or a lead is switched"), "{refused}");
+    assert!(refused.contains("only the Chief, a lead, or Counsel is switched"), "{refused}");
     // A change within its harness while a Switch waits for the turn: the later act stands.
     scene.cf4(&["say", "lead1", "Think about it."]);
     wait(20, "lead1 to be in its turn", || scene.out.join("busy").exists());
