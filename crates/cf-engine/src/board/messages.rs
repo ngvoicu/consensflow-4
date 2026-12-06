@@ -491,11 +491,9 @@ impl Board {
             None => None,
         };
         self.ledger.atomic(|| {
-            let msg = self
-                .ledger
-                .message(message_id)?
-                .filter(|m| m.project_id == project.id)
-                .ok_or_else(|| BoardError::NotFound(format!("{} does not exist in this project", message_label(message_id))))?;
+            let msg = self.ledger.message(message_id)?.filter(|m| m.project_id == project.id).ok_or_else(|| {
+                BoardError::NotFound(format!("{} does not exist in this project", message_label(message_id)))
+            })?;
             if msg.withheld != Some(cf_proto::Withheld::Pending) {
                 return refused(format!("{} is not waiting for approval", message_label(msg.id)));
             }
@@ -509,11 +507,7 @@ impl Board {
                 }
             }
             self.ledger.message_approve(msg.id, edited.as_deref())?;
-            Ok(Message {
-                body: edited.unwrap_or(msg.body),
-                withheld: None,
-                ..msg
-            })
+            Ok(Message { body: edited.unwrap_or(msg.body), withheld: None, ..msg })
         })
     }
 
@@ -529,11 +523,9 @@ impl Board {
         Self::person_only(caller, "decline a pending message")?;
         let reason = reason.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
         self.ledger.atomic(|| {
-            let msg = self
-                .ledger
-                .message(message_id)?
-                .filter(|m| m.project_id == project.id)
-                .ok_or_else(|| BoardError::NotFound(format!("{} does not exist in this project", message_label(message_id))))?;
+            let msg = self.ledger.message(message_id)?.filter(|m| m.project_id == project.id).ok_or_else(|| {
+                BoardError::NotFound(format!("{} does not exist in this project", message_label(message_id)))
+            })?;
             if msg.withheld != Some(cf_proto::Withheld::Pending) {
                 return refused(format!("{} is not waiting for approval", message_label(msg.id)));
             }
@@ -578,7 +570,9 @@ impl Board {
             Caller::Member(m) => m.role.is_counsel() && m.project_id == project.id,
         };
         if !allowed {
-            return Err(BoardError::NotAllowed("only the person or Counsel may read every message of the project".to_owned()));
+            return Err(BoardError::NotAllowed(
+                "only the person or Counsel may read every message of the project".to_owned(),
+            ));
         }
         Ok(self.ledger.messages_of(project.id)?)
     }

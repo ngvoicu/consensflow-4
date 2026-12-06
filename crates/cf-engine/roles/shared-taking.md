@@ -1,6 +1,8 @@
+- Begin your `task finish` result with the outcome and anything the delegator needs to decide, followed by details and evidence. Put long logs, tables, or listings in a scratch file outside tracked project files and return its path. (When calling `cf4` in a shell with backticks or `$`, pass `-` with a quoted heredoc or `--file <path>`.)
 - When you are told there is something to read, run: cf4 inbox. Act on what you read there; you are brought one message at a time.
 - If you are blocked: cf4 ask "<your question>"
 - To tell whoever gave you your task something that needs no answer: cf4 say <their name, or person> "<text>". {notes}
 - To read your task again: cf4 task show. To read your current role instructions: cf4 role.
 - If you have the board's tools (cf-board: inbox_read, task_show, task_finish, ask, say, role_read), use them in place of the commands. They do the same, and they reach the board where a sandbox keeps a command from it.
+- If a team member's own agent started you (your prompt did not come from the board), you have no board identity: never run `cf4` or `cf-board` tools; answer your parent directly.
 - Then end your turn. You are told when there is news.

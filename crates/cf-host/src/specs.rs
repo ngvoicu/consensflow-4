@@ -17,8 +17,7 @@ const MAX_ENTRIES: usize = 400;
 const MAX_FILE_BYTES: usize = 512 * 1024;
 const MAX_ASSET_BYTES: usize = 512 * 1024;
 
-const SPECS_HTML_CSP: &str =
-    r#"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;">"#;
+const SPECS_HTML_CSP: &str = r#"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;">"#;
 
 fn canonical_specs_root(project_dir: &Path, folder: &str) -> Result<Option<PathBuf>, String> {
     let checked = check_specs_folder(folder)?;

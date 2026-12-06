@@ -251,18 +251,14 @@ fn shape_of(verb: &[&str]) -> Shape {
         ["task", "rework" | "check" | "cancel"] => {
             Shape { values: &["--file"], text_from: Some(3), ..Shape::default() }
         }
-        ["message", "approve" | "decline"] => {
-            Shape { values: &["--file"], text_from: Some(3), ..Shape::default() }
-        }
+        ["message", "approve" | "decline"] => Shape { values: &["--file"], text_from: Some(3), ..Shape::default() },
         ["migrate", "cf3"] => Shape { values: &["--db"], switches: &["--apply"], ..Shape::default() },
         ["specs", "set"] => {
             Shape { values: &["--folder", "--variant"], switches: &["--on", "--off"], ..Shape::default() }
         }
-        ["project", "specs"] => Shape {
-            values: &["--folder", "--variant"],
-            switches: &["--on", "--off", "--follow"],
-            ..Shape::default()
-        },
+        ["project", "specs"] => {
+            Shape { values: &["--folder", "--variant"], switches: &["--on", "--off", "--follow"], ..Shape::default() }
+        }
         _ => Shape::default(),
     }
 }
@@ -271,8 +267,9 @@ fn shape_of(verb: &[&str]) -> Shape {
 fn role_of(word: Option<String>) -> Result<MemberRole, String> {
     match word {
         None => Ok(MemberRole::Worker),
-        Some(word) => MemberRole::from_word(&word)
-            .ok_or_else(|| format!("a team member's role is chief, lead, counsel, {}, not {word}", MemberRole::taking_words())),
+        Some(word) => MemberRole::from_word(&word).ok_or_else(|| {
+            format!("a team member's role is chief, lead, counsel, {}, not {word}", MemberRole::taking_words())
+        }),
     }
 }
 
@@ -748,9 +745,10 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             let folder = line.option("--folder").filter(|s| !s.trim().is_empty());
             let variant = match line.option("--variant") {
                 None => None,
-                Some(raw) => Some(cf_proto::SpecVariant::from_name(&raw).ok_or_else(|| {
-                    format!("spec variant must be core, core-html, tdd, or tdd-html, not {raw}")
-                })?),
+                Some(raw) => Some(
+                    cf_proto::SpecVariant::from_name(&raw)
+                        .ok_or_else(|| format!("spec variant must be core, core-html, tdd, or tdd-html, not {raw}"))?,
+                ),
             };
             Command::Call(BoardCall::ProjectSpecsSet { on, folder, variant })
         }
@@ -764,9 +762,10 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             let folder = line.option("--folder").filter(|s| !s.trim().is_empty());
             let variant = match line.option("--variant") {
                 None => None,
-                Some(raw) => Some(cf_proto::SpecVariant::from_name(&raw).ok_or_else(|| {
-                    format!("spec variant must be core, core-html, tdd, or tdd-html, not {raw}")
-                })?),
+                Some(raw) => Some(
+                    cf_proto::SpecVariant::from_name(&raw)
+                        .ok_or_else(|| format!("spec variant must be core, core-html, tdd, or tdd-html, not {raw}"))?,
+                ),
             };
             Command::Call(BoardCall::SpecsSet { on: on_flag, folder, variant })
         }

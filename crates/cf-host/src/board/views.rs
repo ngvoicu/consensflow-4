@@ -247,8 +247,8 @@ impl BoardRuntime {
         let change = self.changes.load(std::sync::atomic::Ordering::SeqCst);
         let ledger = self.board.ledger();
         let mut members = Vec::new();
-        let sees_details = matches!(caller, Caller::Person)
-            || matches!(caller, Caller::Member(m) if m.role.is_counsel());
+        let sees_details =
+            matches!(caller, Caller::Person) || matches!(caller, Caller::Member(m) if m.role.is_counsel());
         for member in ledger.members(project.id)? {
             members.push(self.member_view(&member, sees_details)?);
         }

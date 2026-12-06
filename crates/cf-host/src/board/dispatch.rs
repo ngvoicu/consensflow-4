@@ -214,7 +214,9 @@ impl BoardRuntime {
                     Ok(BoardReply::Project { project: self.project_shown(&project, &caller) })
                 }
                 BoardCall::ProjectStart { dir, name, members, specs } => {
-                    if let Some(folder) = specs.as_ref().and_then(|s| s.folder.as_deref()).map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(folder) =
+                        specs.as_ref().and_then(|s| s.folder.as_deref()).map(str::trim).filter(|s| !s.is_empty())
+                    {
                         cf_proto::check_specs_folder(folder).map_err(refused)?;
                     }
                     let dir = self.project_folder(&dir)?;
@@ -1241,15 +1243,11 @@ impl BoardRuntime {
             BoardCall::ProjectSpecsSet { on, folder, variant } => {
                 let app = board.app_specs(caller)?;
                 let before = project.effective_specs(&app);
-                let (updated, effective) =
-                    board.project_specs_set(caller, project, on, folder.as_deref(), variant)?;
+                let (updated, effective) = board.project_specs_set(caller, project, on, folder.as_deref(), variant)?;
                 if before != effective {
                     let _ = self.notify_specs_changed(&updated, &effective);
                 }
-                Ok(BoardReply::ProjectSpecs {
-                    project: self.project_shown(&updated, caller),
-                    effective,
-                })
+                Ok(BoardReply::ProjectSpecs { project: self.project_shown(&updated, caller), effective })
             }
             BoardCall::SpecsTree => {
                 let app = board.app_specs(caller)?;
@@ -1260,8 +1258,8 @@ impl BoardRuntime {
             BoardCall::SpecsFile { path } => {
                 let app = board.app_specs(caller)?;
                 let effective = project.effective_specs(&app);
-                let file =
-                    crate::specs::read_specs_file(Path::new(&project.dir), &effective.folder, &path).map_err(refused)?;
+                let file = crate::specs::read_specs_file(Path::new(&project.dir), &effective.folder, &path)
+                    .map_err(refused)?;
                 Ok(BoardReply::SpecsFile { file })
             }
             BoardCall::MessageApprove { message_id, body } => {
@@ -1334,11 +1332,7 @@ impl BoardRuntime {
                     text = cf_harness::models::masked(&text);
                     text.push('\n');
                 }
-                Ok(BoardReply::Screen {
-                    member: target.name,
-                    task: tid.map(cf_proto::board::task_label),
-                    text,
-                })
+                Ok(BoardReply::Screen { member: target.name, task: tid.map(cf_proto::board::task_label), text })
             }
         }
     }

@@ -222,10 +222,8 @@ impl Ledger {
     /// Updates a pending message's body and releases it for delivery (`withheld = 0`).
     pub fn message_approve(&self, id: i64, body: Option<&str>) -> Result<(), LedgerError> {
         match body {
-            Some(text) => self.exec(
-                "UPDATE messages SET body = ?2, withheld = 0 WHERE id = ?1 AND withheld = 3",
-                params![id, text],
-            ),
+            Some(text) => self
+                .exec("UPDATE messages SET body = ?2, withheld = 0 WHERE id = ?1 AND withheld = 3", params![id, text]),
             None => self.exec("UPDATE messages SET withheld = 0 WHERE id = ?1 AND withheld = 3", [id]),
         }
     }

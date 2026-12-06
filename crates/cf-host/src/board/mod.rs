@@ -212,8 +212,7 @@ pub(super) const TEAM_CHANGE_DEBOUNCE_MS: u64 = 20_000;
 
 const TEAM_CHANGED_ROLES_NOTE: &str =
     "The team changed on this board: run cf4 role (or role_read) and cf4 board to see the updated roles and slots.";
-const TEAM_CHANGED_ROSTER_NOTE: &str =
-    "The team changed on this board: run cf4 board to see the updated team roster.";
+const TEAM_CHANGED_ROSTER_NOTE: &str = "The team changed on this board: run cf4 board to see the updated team roster.";
 
 /// Single brief retry window when a harness flushes its transcript record slightly after
 /// reporting OSC 7501 turn-end (`ARCH-14`), replacing the old 15×100ms polling loop.
@@ -1066,7 +1065,17 @@ impl BoardRuntime {
             let tier = member.tier.map_or("", cf_proto::Tier::word);
             let backup = member.backup_of.unwrap_or(0);
             use std::fmt::Write as _;
-            let _ = writeln!(buf, "{}|{}|{}|{}|{}|{}|{}", member.name, member.role.word(), tier, backup, member.harness, model, effort);
+            let _ = writeln!(
+                buf,
+                "{}|{}|{}|{}|{}|{}|{}",
+                member.name,
+                member.role.word(),
+                tier,
+                backup,
+                member.harness,
+                model,
+                effort
+            );
         }
         fnv1a_64(buf.as_bytes())
     }
@@ -1080,29 +1089,18 @@ impl BoardRuntime {
     /// burst of edits notifies the Chief and running leads only once after the changes finish.
     pub(super) fn schedule_team_notice(&self, project_id: i64) {
         let due = self.now_ms().saturating_add(TEAM_CHANGE_DEBOUNCE_MS);
-        self.pending_team_notice
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(project_id, due);
+        self.pending_team_notice.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(project_id, due);
         self.wake.notify_one();
     }
 
     /// Drops any pending debounced team-change notification for `project_id` (e.g. project removed).
     pub(super) fn clear_team_notice(&self, project_id: i64) {
-        self.pending_team_notice
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&project_id);
+        self.pending_team_notice.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&project_id);
     }
 
     /// Earliest pending debounced team-change notification timestamp across all projects.
     pub(super) fn earliest_team_notice_ms(&self) -> Option<u64> {
-        self.pending_team_notice
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .copied()
-            .min()
+        self.pending_team_notice.lock().unwrap_or_else(std::sync::PoisonError::into_inner).values().copied().min()
     }
 
     /// Flushes every project whose debounced team-change quiet window has elapsed.
@@ -1167,17 +1165,11 @@ impl BoardRuntime {
         for (coord_id, coord_name, brief_changed) in to_notify {
             let body = if brief_changed { TEAM_CHANGED_ROLES_NOTE } else { TEAM_CHANGED_ROSTER_NOTE };
             // Deduplicate against any unread team-change note already waiting in this coordinator's inbox.
-            let already_waiting = self
-                .board
-                .ledger()
-                .unread_for_member(coord_id)
-                .unwrap_or_default()
-                .iter()
-                .any(|m| {
-                    m.from == Party::Board
-                        && m.kind == cf_proto::MessageKind::Note
-                        && (m.body == body || m.body == TEAM_CHANGED_ROLES_NOTE)
-                });
+            let already_waiting = self.board.ledger().unread_for_member(coord_id).unwrap_or_default().iter().any(|m| {
+                m.from == Party::Board
+                    && m.kind == cf_proto::MessageKind::Note
+                    && (m.body == body || m.body == TEAM_CHANGED_ROLES_NOTE)
+            });
             if already_waiting {
                 continue;
             }
@@ -1316,13 +1308,13 @@ impl BoardRuntime {
                         .map(|p| format!(" Its SKILL.md is at {}.", p.skill_file.display()))
                         .unwrap_or_default();
                     format!(
-                        "Project specs setting updated: Specmint is now ON using `{}` ({}) in `{}`.{skill_note} Call `role_brief` (or `cf4 role brief`) to see your updated brief.",
+                        "Project specs setting updated: Specmint is now ON using `{}` ({}) in `{}`.{skill_note} Call `role_read` (or `cf4 role`) to see your updated brief.",
                         effective.variant.skill_name(),
                         effective.variant.about(),
                         effective.folder,
                     )
                 } else {
-                    "Project specs setting updated: Specmint is now OFF for this project. Call `role_brief` (or `cf4 role brief`) to see your updated brief.".to_owned()
+                    "Project specs setting updated: Specmint is now OFF for this project. Call `role_read` (or `cf4 role`) to see your updated brief.".to_owned()
                 };
                 to_notify.push((coord.id, coord.name.clone(), body));
             }
@@ -1339,11 +1331,7 @@ impl BoardRuntime {
                 .unread_for_member(coord_id)
                 .unwrap_or_default()
                 .iter()
-                .any(|m| {
-                    m.from == Party::Board
-                        && m.kind == cf_proto::MessageKind::Note
-                        && m.body == body
-                });
+                .any(|m| m.from == Party::Board && m.kind == cf_proto::MessageKind::Note && m.body == body);
             if already_waiting {
                 continue;
             }

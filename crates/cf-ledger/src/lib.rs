@@ -110,22 +110,14 @@ pub struct Project {
 impl Project {
     /// Per-project Specmint override, or `None` when every field follows the app-wide setting.
     pub fn specs_override(&self) -> Option<cf_proto::SpecsOverride> {
-        cf_proto::SpecsOverride {
-            on: self.specs_on,
-            folder: self.specs_folder.clone(),
-            variant: self.specs_variant,
-        }
-        .into_option()
+        cf_proto::SpecsOverride { on: self.specs_on, folder: self.specs_folder.clone(), variant: self.specs_variant }
+            .into_option()
     }
 
     /// Effective Specmint setting resolved against `app`.
     pub fn effective_specs(&self, app: &cf_proto::AppSpecs) -> cf_proto::EffectiveSpecs {
-        cf_proto::SpecsOverride {
-            on: self.specs_on,
-            folder: self.specs_folder.clone(),
-            variant: self.specs_variant,
-        }
-        .resolve(app)
+        cf_proto::SpecsOverride { on: self.specs_on, folder: self.specs_folder.clone(), variant: self.specs_variant }
+            .resolve(app)
     }
 }
 

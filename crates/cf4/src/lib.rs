@@ -602,10 +602,7 @@ pub fn run(
         Command::Screen { ref member, ref task } => {
             let result = if line.member.is_some() {
                 runtime.block_on(async {
-                    match line
-                        .call(BoardCall::Screen { member: member.clone(), task_id: task.clone() })
-                        .await?
-                    {
+                    match line.call(BoardCall::Screen { member: member.clone(), task_id: task.clone() }).await? {
                         BoardReply::Screen { text, .. } => Ok(text),
                         other => Err(format!("the host answered something else: {other:?}")),
                     }

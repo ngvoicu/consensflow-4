@@ -132,10 +132,7 @@ impl MemberRole {
 
     /// The role a word names.
     pub fn from_word(word: &str) -> Option<Self> {
-        [Self::Chief, Self::Lead, Self::Counsel]
-            .into_iter()
-            .chain(Self::TAKING)
-            .find(|role| role.word() == word)
+        [Self::Chief, Self::Lead, Self::Counsel].into_iter().chain(Self::TAKING).find(|role| role.word() == word)
     }
 }
 

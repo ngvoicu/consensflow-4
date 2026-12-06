@@ -1716,7 +1716,9 @@ fn with_no_chief_a_leads_result_goes_to_the_person_who_checks_it() {
     assert_eq!((told[0].kind, told[0].task_id), (MessageKind::Result, Some(a.id)));
     // Said to the person as the person's: no word of telling the person.
     assert!(
-        told[0].body.contains("open T-1 on the board") && !told[0].body.contains("tells the person"),
+        told[0].body.contains("cf4 task check T-1")
+            && !told[0].body.contains("open T-1 on the board")
+            && !told[0].body.contains("tells the person"),
         "{}",
         told[0].body
     );
@@ -3923,30 +3925,24 @@ fn tasks_delete_finished_clears_terminal_states_and_keeps_referenced_ones() {
 
     // Cancelled prerequisite needed by an unfinished task — MUST be kept so waiting task stays blocked.
     let cancelled_needed = l.board.task_new(l.chief(), &l.project, "Cancelled dep", "Dep").unwrap();
-    let blocked = l
-        .board
-        .task_new_with_needs(l.chief(), &l.project, "Blocked", "Needs dep", &[cancelled_needed.id])
-        .unwrap();
+    let blocked =
+        l.board.task_new_with_needs(l.chief(), &l.project, "Blocked", "Needs dep", &[cancelled_needed.id]).unwrap();
     l.board.task_cancel(l.chief(), &l.project, cancelled_needed.id, Some("halted")).unwrap();
 
     // Finished prerequisite needed by an unfinished task — safe to delete (already satisfied).
     let finished_dep = l.board.task_new_given(l.chief(), &l.project, "Done dep", "Do", "w1").unwrap();
     l.board.task_finish(&l.w1, Some(finished_dep.id), "done").unwrap();
     l.board.accepted(l.board.may_accept(l.chief(), &l.project, finished_dep.id).unwrap().id).unwrap();
-    let after_done_dep = l
-        .board
-        .task_new_with_needs(l.chief(), &l.project, "Ready", "Needs done dep", &[finished_dep.id])
-        .unwrap();
+    let after_done_dep =
+        l.board.task_new_with_needs(l.chief(), &l.project, "Ready", "Needs done dep", &[finished_dep.id]).unwrap();
 
     // Finished task pending `--after` continuation by an unstarted task — MUST be kept.
     let finished_cont = l.board.task_new_given(l.chief(), &l.project, "Cont source", "Part 1", "w1").unwrap();
     l.board.ledger().conversation_set(w1, Some(finished_cont.id), "codex", "sess-cont", 500).unwrap();
     l.board.task_finish(&l.w1, Some(finished_cont.id), "part 1").unwrap();
     l.board.accepted(l.board.may_accept(l.chief(), &l.project, finished_cont.id).unwrap().id).unwrap();
-    let continuer = l
-        .board
-        .task_new_after(l.chief(), &l.project, "Cont follow-up", "Part 2", finished_cont.id, None, &[])
-        .unwrap();
+    let continuer =
+        l.board.task_new_after(l.chief(), &l.project, "Cont follow-up", "Part 2", finished_cont.id, None, &[]).unwrap();
 
     // Individual deletes on the two kept tasks are refused with the keep reason.
     let err_dep = l.board.task_delete(&you, &l.project, cancelled_needed.id).unwrap_err();
@@ -3963,8 +3959,14 @@ fn tasks_delete_finished_clears_terminal_states_and_keeps_referenced_ones() {
     assert!(!deleted.contains(&finished_cont.id), "{deleted:?}");
 
     assert_eq!(kept.len(), 2, "{kept:?}");
-    assert!(kept.iter().any(|k| k.id == format!("T-{}", cancelled_needed.id) && k.why == format!("needed by unfinished T-{}", blocked.id)));
-    assert!(kept.iter().any(|k| k.id == format!("T-{}", finished_cont.id) && k.why == format!("pending continuation by T-{}", continuer.id)));
+    assert!(kept
+        .iter()
+        .any(|k| k.id == format!("T-{}", cancelled_needed.id)
+            && k.why == format!("needed by unfinished T-{}", blocked.id)));
+    assert!(kept
+        .iter()
+        .any(|k| k.id == format!("T-{}", finished_cont.id)
+            && k.why == format!("pending continuation by T-{}", continuer.id)));
 
     let remaining: Vec<i64> = l.board.ledger().tasks(l.project.id).unwrap().into_iter().map(|t| t.id).collect();
     for id in [cancelled_needed.id, blocked.id, after_done_dep.id, finished_cont.id, continuer.id] {
@@ -3977,17 +3979,18 @@ fn tasks_delete_finished_clears_terminal_states_and_keeps_referenced_ones() {
 fn counsel_is_read_only_and_gates_messages_to_chief_and_leads_for_approval() {
     let l = leads(true);
     let you = Caller::Person;
-    let c_member = l
-        .board
-        .member_add(&you, &l.project, "counsel", MemberRole::Counsel, "claude", None, &[], "p-counsel")
-        .unwrap();
+    let c_member =
+        l.board.member_add(&you, &l.project, "counsel", MemberRole::Counsel, "claude", None, &[], "p-counsel").unwrap();
     let counsel = l.board.caller(Some("p-counsel")).unwrap();
 
     // Counsel cannot have own_hands, cannot create tasks, cannot open features, cannot take tasks.
     assert!(matches!(l.board.member_hands(&you, &l.project, "counsel", true), Err(BoardError::Refused(_))));
     assert!(matches!(l.board.task_new(&counsel, &l.project, "No", "No"), Err(BoardError::NotAllowed(_))));
     assert!(matches!(l.board.feature_open(&counsel, &l.project, "No", "No"), Err(BoardError::NotAllowed(_))));
-    assert!(matches!(l.board.task_new_given(l.chief(), &l.project, "No", "No", "counsel"), Err(BoardError::Refused(_))));
+    assert!(matches!(
+        l.board.task_new_given(l.chief(), &l.project, "No", "No", "counsel"),
+        Err(BoardError::Refused(_))
+    ));
 
     // Counsel can switch harnesses/models like Chief and leads.
     assert_eq!(l.board.member_to_switch(&you, &l.project, "counsel").unwrap().id, c_member.id);
@@ -4021,8 +4024,14 @@ fn counsel_is_read_only_and_gates_messages_to_chief_and_leads_for_approval() {
     assert_eq!(pending.len(), 2);
 
     // Non-person callers cannot approve or decline.
-    assert!(matches!(l.board.message_approve(&counsel, &l.project, draft_chief.id, None), Err(BoardError::NotAllowed(_))));
-    assert!(matches!(l.board.message_decline(l.chief(), &l.project, draft_lead.id, None), Err(BoardError::NotAllowed(_))));
+    assert!(matches!(
+        l.board.message_approve(&counsel, &l.project, draft_chief.id, None),
+        Err(BoardError::NotAllowed(_))
+    ));
+    assert!(matches!(
+        l.board.message_decline(l.chief(), &l.project, draft_lead.id, None),
+        Err(BoardError::NotAllowed(_))
+    ));
 
     // Approving with edited body releases immediately to Chief's inbox!
     let approved = l

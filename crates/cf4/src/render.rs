@@ -1155,21 +1155,21 @@ mod tests {
             },
         });
         assert!(busy.contains("(waits for gpt-6-1-terra-max holding T-4)"), "{busy}");
-        assert!(busy.contains("waits for gpt-6-1-terra-max holding T-4. It goes to gpt-6-1-terra-max as soon as it is free."), "{busy}");
+        assert!(
+            busy.contains(
+                "waits for gpt-6-1-terra-max holding T-4. It goes to gpt-6-1-terra-max as soon as it is free."
+            ),
+            "{busy}"
+        );
         assert!(!busy.contains("empty complex reviewer slot"), "{busy}");
 
         let stopped = reply(&BoardReply::Task {
-            task: TaskView {
-                slot_wait: Some(cf_proto::SlotWait::Stopped { member: "r1".to_owned() }),
-                ..task.clone()
-            },
+            task: TaskView { slot_wait: Some(cf_proto::SlotWait::Stopped { member: "r1".to_owned() }), ..task.clone() },
         });
         assert!(stopped.contains("(r1 is paused)"), "{stopped}");
         assert!(stopped.contains("r1 holds the slot, and is stopped"), "{stopped}");
 
-        let empty = reply(&BoardReply::Task {
-            task: TaskView { slot_wait: Some(cf_proto::SlotWait::Empty), ..task },
-        });
+        let empty = reply(&BoardReply::Task { task: TaskView { slot_wait: Some(cf_proto::SlotWait::Empty), ..task } });
         assert!(empty.contains("(empty complex reviewer slot)"), "{empty}");
         assert!(empty.contains("no team member holds this slot yet"), "{empty}");
     }

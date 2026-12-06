@@ -1,0 +1,3 @@
+# Keep vendored Specmint files byte-identical (LF) across Windows/macOS/Linux checkouts
+# so embedded SHA-256 verification matches upstream manifest hashes.
+skill/specmint/** -text

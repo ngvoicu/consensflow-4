@@ -675,7 +675,17 @@ mod tests {
             if role.is_counsel() {
                 assert_eq!(
                     tool_names_for(role),
-                    vec!["inbox_read", "role_read", "board_show", "history", "messages_log", "screen_read", "task_show", "ask", "say"]
+                    vec![
+                        "inbox_read",
+                        "role_read",
+                        "board_show",
+                        "history",
+                        "messages_log",
+                        "screen_read",
+                        "task_show",
+                        "ask",
+                        "say"
+                    ]
                 );
             } else {
                 assert!(!list.iter().any(|t| t["name"] == "messages_log"), "{role:?} must not expose messages_log");

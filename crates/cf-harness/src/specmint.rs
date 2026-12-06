@@ -288,10 +288,8 @@ fn global_skill_roots(harness_id: &str, env: &HostEnv<'_>) -> Vec<PathBuf> {
 fn find_installed(roots: &[PathBuf], variant: SpecVariant) -> Option<PathBuf> {
     let expected = variant.skill_name();
     roots.iter().find_map(|root| {
-        let mut entries: Vec<String> = fs::read_dir(root)
-            .ok()?
-            .filter_map(|e| Some(e.ok()?.file_name().to_string_lossy().into_owned()))
-            .collect();
+        let mut entries: Vec<String> =
+            fs::read_dir(root).ok()?.filter_map(|e| Some(e.ok()?.file_name().to_string_lossy().into_owned())).collect();
         entries.sort();
         entries.into_iter().find_map(|name| {
             let file = root.join(name).join("SKILL.md");
@@ -494,9 +492,10 @@ mod tests {
         assert!(settings_val.contains("/cf4/integrations/specmint/x"), "{settings_val}");
 
         let pi_own = Pi.launch(&base(Some(&own)));
-        assert!(pi_own.args.windows(2).any(|w| {
-            w == ["--skill", "/cf4/integrations/specmint/x/.claude/skills/specmint-core-html/SKILL.md"]
-        }));
+        assert!(pi_own
+            .args
+            .windows(2)
+            .any(|w| { w == ["--skill", "/cf4/integrations/specmint/x/.claude/skills/specmint-core-html/SKILL.md"] }));
         let pi_global = Pi.launch(&base(Some(&global)));
         assert!(!pi_global.args.iter().any(|a| a == "--skill"));
     }

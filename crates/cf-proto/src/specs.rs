@@ -105,7 +105,9 @@ pub fn check_specs_folder(raw: &str) -> Result<String, String> {
         return Err("Use forward slashes (`/`) in the specs folder path, not backslashes.".to_owned());
     }
     if trimmed.starts_with('/') || trimmed.starts_with('~') {
-        return Err("Specs folder must be relative to the project folder (for example `.specs` or `docs/specs`).".to_owned());
+        return Err(
+            "Specs folder must be relative to the project folder (for example `.specs` or `docs/specs`).".to_owned()
+        );
     }
     if trimmed.as_bytes().get(1) == Some(&b':') {
         return Err("Specs folder must be relative to the project folder, with no drive letter.".to_owned());
@@ -187,11 +189,7 @@ impl AppSpecs {
     }
 
     pub fn effective(&self) -> EffectiveSpecs {
-        EffectiveSpecs {
-            on: self.on,
-            folder: self.folder_or_default().to_owned(),
-            variant: self.variant_or_default(),
-        }
+        EffectiveSpecs { on: self.on, folder: self.folder_or_default().to_owned(), variant: self.variant_or_default() }
     }
 }
 
@@ -297,7 +295,22 @@ mod tests {
         assert_eq!(check_specs_folder("  docs/specs/ "), Ok("docs/specs".to_owned()));
         assert_eq!(check_specs_folder("planning/.specs"), Ok("planning/.specs".to_owned()));
 
-        for bad in ["", "   ", "/", "/etc/specs", "~/specs", "C:specs", "C:/specs", "docs\\specs", ".", "..", "a/../b", "a/./b", "a//b", "a\nb"] {
+        for bad in [
+            "",
+            "   ",
+            "/",
+            "/etc/specs",
+            "~/specs",
+            "C:specs",
+            "C:/specs",
+            "docs\\specs",
+            ".",
+            "..",
+            "a/../b",
+            "a/./b",
+            "a//b",
+            "a\nb",
+        ] {
             assert!(check_specs_folder(bad).is_err(), "expected error for {bad:?}");
         }
         assert!(check_specs_folder(&"a".repeat(MAX_SPECS_FOLDER_CHARS + 1)).is_err());
@@ -307,9 +320,15 @@ mod tests {
     fn resolves_project_override_over_app_defaults() {
         let app = AppSpecs { on: true, folder: Some("docs/specs".to_owned()), variant: Some(SpecVariant::Tdd) };
         let empty = SpecsOverride::default();
-        assert_eq!(empty.resolve(&app), EffectiveSpecs { on: true, folder: "docs/specs".to_owned(), variant: SpecVariant::Tdd });
+        assert_eq!(
+            empty.resolve(&app),
+            EffectiveSpecs { on: true, folder: "docs/specs".to_owned(), variant: SpecVariant::Tdd }
+        );
 
         let custom = SpecsOverride { on: Some(false), folder: None, variant: Some(SpecVariant::CoreHtml) };
-        assert_eq!(custom.resolve(&app), EffectiveSpecs { on: false, folder: "docs/specs".to_owned(), variant: SpecVariant::CoreHtml });
+        assert_eq!(
+            custom.resolve(&app),
+            EffectiveSpecs { on: false, folder: "docs/specs".to_owned(), variant: SpecVariant::CoreHtml }
+        );
     }
 }

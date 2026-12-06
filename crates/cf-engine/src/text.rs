@@ -82,12 +82,7 @@ pub fn role_brief(name: &str, role: MemberRole, own_hands: bool, held: &[MemberR
 
 /// Appends the `## This project's specs` rule section to a coordinator's role brief when Specmint
 /// is enabled for the project (Chief when staffed; Leads in a leads-only project with no Chief).
-pub fn with_project_specs(
-    mut brief: String,
-    variant: cf_proto::SpecVariant,
-    folder: &str,
-    skill_path: &str,
-) -> String {
+pub fn with_project_specs(mut brief: String, variant: cf_proto::SpecVariant, folder: &str, skill_path: &str) -> String {
     if !brief.ends_with('\n') {
         brief.push('\n');
     }
@@ -159,7 +154,7 @@ fn coordinator_delegation(role: MemberRole, own_hands: bool, held: &[MemberRole]
          architecture, a hard problem, or an important question). cf4 board shows each member's role and tier. To \
          give a task to one member by name instead: --to <name> [--role <role>]. To wait on prerequisite tasks \
          before starting: --needs <T-1,T-2>. To continue a tightly related follow-up in the same worker's \
-         archived session: --after <T-n> (start fresh after ~3 rounds or when switching areas). {shared_note} To assign a backlog or waiting task manually: cf4 task \
+         archived session: --after <T-n> (start fresh after ~3 rounds or when switching areas). Write each brief for a member with no memory of this conversation: give context, constraints, allowed files, and what to return; for facts it will act on (versions, commits, state), note what you read or ran — if unchecked, ask it to verify first. (In a shell, pass `-` with a quoted heredoc or `--file <path>` when text holds backticks or `$`.) {shared_note} To assign a backlog or waiting task manually: cf4 task \
          assign <T-n> <name>{uses}{leads}\n"
     )
 }
@@ -201,7 +196,7 @@ fn role_use(role: MemberRole) -> &'static str {
         MemberRole::Architect => "work big enough to need a design first (a new module, a new API, a change of structure) goes to the architect: design documents, contracts and the code's frame, which stay, and the builders' briefs point to them. Not every task needs one. It also reviews a change against its design.",
         MemberRole::Researcher => "a question of fact you need answered before you plan or decide (how the code does something today, what a library or another product does, every place something is used), when it takes more than a few lookups. Its findings come back with where each was found.",
         MemberRole::Advisor => "a decision with more than one defensible answer that costs much if it is wrong (a choice between approaches, a plan before its tasks go out, a fault two tries have not fixed): it sets out the options, what each costs and buys, and the one it recommends; you decide.",
-        MemberRole::Reviewer => "finished work your own check cannot cover, reviewed by a member that did not write it, before you accept it: say where the work is. Nothing is reviewed unless you ask. A second review checks the fixes: give it the earlier findings by number.",
+        MemberRole::Reviewer => "finished work your own check cannot cover, reviewed by a member that did not write it, before you accept it: say where the work is. Nothing is reviewed unless you ask. A second review checks the fixes: give it the earlier findings by number. Reopen for blockers only (wrong result, lost data, break in normal use); accept minor nits or gather them into one later task. If two reviews of the same work both find blockers, stop sending it back as-is: simplify, split, start fresh with a checked handoff, or ask the person.",
         MemberRole::Tester => "a change that can be run, where the evidence of the member who did it does not decide it (a change a person sees or uses, a platform it was not run on, a fault nobody has reproduced): each check comes back with its command and what it printed.",
         MemberRole::Integrator => "accepted work brought together in the project's folder and the project's checks run, changing no behaviour; a choice about what the product does comes back to you as a question with both sides. It publishes or deploys only where its brief says so.",
         MemberRole::Designer => "an image, drawn by Codex's image tool to a precise drawing order: the subject and composition, the style, the exact colours and size, transparency where needed, each reference file by its path and what it is for, and the path to save it to. It draws exactly that, and neither researches nor chooses. Its task has no tier: cf4 task new \"<title>\" --brief \"<the drawing order>\" --role designer. A member that needs images asks you with a drawing order for each.",
@@ -288,9 +283,9 @@ pub fn feature_result_body(task: &str, lead: &str, result: &str, for_person: boo
         return format!(
             "{task} is finished by its lead, {lead}: {result}\n\nThis is the feature's one result; \
              {lead} is free for its next feature. What you check of it is yours to decide. To record \
-             what you verified, open {task} on the board, or run: cf4 task check {task} \"<what you \
-             verified>\". To send a defect back, open {task}, or run: cf4 task rework {task} \"<the \
-             defect>\". It goes to {lead}, beside whatever it is doing now."
+             what you verified, run: cf4 task check {task} \"<what you verified>\". To send a defect \
+             back, run: cf4 task rework {task} \"<the defect>\". It goes to {lead}, beside whatever \
+             it is doing now."
         );
     }
     format!(
@@ -1095,6 +1090,7 @@ mod tests {
         ];
         let all_roles = std::iter::once(MemberRole::Chief)
             .chain(std::iter::once(MemberRole::Lead))
+            .chain(std::iter::once(MemberRole::Counsel))
             .chain(MemberRole::TAKING.iter().copied());
         for role in all_roles {
             for own_hands in [false, true] {
@@ -1107,7 +1103,7 @@ mod tests {
                     let rendered = role_brief(handle, role, own_hands, held);
                     assert!(!rendered.is_empty(), "{role:?} / {own_hands} / {shape}");
                     assert!(rendered.contains(&format!("@{handle}")), "{role:?} missing handle @{handle}:\n{rendered}");
-                    for bad in ["{", "}", "in one line", "one task at a time", "cf4 say you"] {
+                    for bad in ["{", "}", "in one line", "one task at a time", "cf4 say you", "cf4 role brief"] {
                         assert!(
                             !rendered.contains(bad),
                             "{role:?} (own_hands={own_hands}, {shape}) contained forbidden {bad:?}:\n{rendered}"

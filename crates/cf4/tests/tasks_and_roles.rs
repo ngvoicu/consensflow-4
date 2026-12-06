@@ -930,10 +930,7 @@ fn work_given_by_role_and_tier_goes_to_a_member_of_them_or_waits_in_their_line_w
         "{beside}"
     );
     let shown = scene.cf4(&["task", "show", "T-2"]);
-    assert!(
-        shown.contains("waits for r1 holding T-1") && !shown.contains("empty complex reviewer slot"),
-        "{shown}"
-    );
+    assert!(shown.contains("waits for r1 holding T-1") && !shown.contains("empty complex reviewer slot"), "{shown}");
     // The light worker is not given a reviewer's task.
     assert!(waiting_for(&scene, "w1").is_empty());
     // Made again: nothing new.
@@ -956,10 +953,7 @@ fn work_given_by_role_and_tier_goes_to_a_member_of_them_or_waits_in_their_line_w
     let lined =
         scene.cf4(&["task", "new", "Review C", "--brief", "Review C.", "--tier", "complex", "--role", "reviewer"]);
     assert!(lined.starts_with("T-3  in line  the complex reviewers  Review C"), "{lined}");
-    assert!(
-        lined.contains("r1 holds the slot, and is stopped") && lined.contains("r1 is paused"),
-        "{lined}"
-    );
+    assert!(lined.contains("r1 holds the slot, and is stopped") && lined.contains("r1 is paused"), "{lined}");
     scene.cf4(&["team", "start", "r1"]);
     scene.wait_task("T-3", TaskState::Done);
     assert!(scene.out("r1-3.txt").contains("T-3: Review C"), "{}", scene.out("r1-3.txt"));

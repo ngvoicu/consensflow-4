@@ -51,7 +51,10 @@ fn system_open(address: &str) -> Result<(), String> {
     if status.success() {
         Ok(())
     } else {
-        Err(format!("Could not open web address (exit {}).", status.code().map_or_else(|| "signal".to_owned(), |c| c.to_string())))
+        Err(format!(
+            "Could not open web address (exit {}).",
+            status.code().map_or_else(|| "signal".to_owned(), |c| c.to_string())
+        ))
     }
 }
 
