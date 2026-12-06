@@ -9,6 +9,7 @@ import { type Own, pickWaits, useModels } from "../models";
 import { Dialog } from "../parts";
 import {
   draftOf,
+  expandInstanceNames,
   isCoordinator,
   LEADS_MOST,
   looksModelDerivedName,
@@ -16,6 +17,7 @@ import {
   NAME_PREFIX,
   roleName,
   rolesOf,
+  SLOT_INSTANCES_MOST,
   specOf,
   suggestedModelName,
   TAKING_ROLES,
@@ -146,6 +148,7 @@ export function ProjectSettingsDialog({
     backupOf?: string;
     slotRole?: TakingRole;
     slotTier?: Tier | null;
+    count?: number;
     nameTouched?: boolean;
     initialRuns?: { harness: string; model: string; effort: string };
   } | null>(null);
@@ -269,6 +272,44 @@ export function ProjectSettingsDialog({
             ? "counsel"
             : "lead",
     );
+    if (open.member === null && open.backupOf === undefined && hireCount > 1) {
+      const targetNames = expandInstanceNames(spec.name, hireCount, board.members.map((member) => member.name));
+      const hired: string[] = [];
+      for (const targetName of targetNames) {
+        const step = await ask(bridge, project.slug, {
+          call: "memberAdd",
+          name: targetName,
+          role: spec.role,
+          tier: spec.tier,
+          harness: spec.harness,
+          model: spec.model,
+          effort: spec.effort,
+          read: spec.read,
+          args: spec.args,
+        });
+        if (!step.ok) {
+          setBusy(false);
+          if (hired.length > 0) {
+            teamMutated.current = true;
+            onChanged();
+            setRefusal(`Hired ${hired.map((n) => `@${n}`).join(", ")}, then stopped at @${targetName}: ${step.why}`);
+          } else {
+            setRefusal(step.why);
+          }
+          return;
+        }
+        hired.push(targetName);
+      }
+      teamMutated.current = true;
+      setBusy(false);
+      setSaid({
+        where: open.slotRole ? "slots" : "leadership",
+        text: `Hired ${hired.length} instances: ${hired.map((n) => `@${n}`).join(", ")}.`,
+      });
+      setOpen(null);
+      onChanged();
+      return;
+    }
     const answer =
       open.backupOf !== undefined
         ? await ask(bridge, project.slug, {
@@ -419,6 +460,17 @@ export function ProjectSettingsDialog({
   };
 
   const isBackup = open !== null && (open.backupOf !== undefined || board.members.some((member) => member.name === open.member && member.backupOf !== null));
+  const isHiringTieredSlot =
+    open !== null && open.member === null && open.backupOf === undefined && open.slotRole !== undefined && open.slotRole !== "designer";
+  const existingInOpenSlot = isHiringTieredSlot
+    ? board.members.filter((member) => member.backupOf === null && member.role === open.slotRole && member.tier === (open.slotTier ?? null)).length
+    : 0;
+  const maxHireCount = isHiringTieredSlot ? Math.max(1, SLOT_INSTANCES_MOST - existingInOpenSlot) : 1;
+  const hireCount = isHiringTieredSlot ? Math.max(1, Math.min(maxHireCount, open.count ?? 1)) : 1;
+  const hirePreviewNames =
+    isHiringTieredSlot && hireCount > 1
+      ? expandInstanceNames(open.draft.name, hireCount, board.members.map((member) => member.name))
+      : [];
   const about = open === null ? "" : open.backupOf !== undefined ? `the backup of ${open.backupOf}` : (open.member ?? "the new team member");
   const openSlotLabel =
     open !== null && takesTasks(open.role) && !isBackup
@@ -449,20 +501,43 @@ export function ProjectSettingsDialog({
       {open.member === null && openSlotLabel ? <span className="slot-badge">Slot: {openSlotLabel}</span> : null}
       {open.member !== null && takesTasks(open.role) && !isBackup ? <span className="slot-badge">Role: {roleName(open.draft.role)}</span> : null}
       {open.member === null ? (
-        <label>
-          Name
-          <input
-            aria-label={open.backupOf !== undefined ? `Name of the backup of ${open.backupOf}` : "Name of the team member"}
-            value={open.draft.name}
-            onChange={(event) =>
-              setOpen((was) => (was ? { ...was, nameTouched: true, draft: { ...was.draft, name: event.target.value } } : null))
-            }
-            required
-            autoComplete="off"
-            spellCheck={false}
-            autoFocus
-          />
-        </label>
+        <>
+          <label>
+            Name
+            <input
+              aria-label={open.backupOf !== undefined ? `Name of the backup of ${open.backupOf}` : "Name of the team member"}
+              value={open.draft.name}
+              onChange={(event) =>
+                setOpen((was) => (was ? { ...was, nameTouched: true, draft: { ...was.draft, name: event.target.value } } : null))
+              }
+              required
+              autoComplete="off"
+              spellCheck={false}
+              autoFocus
+            />
+          </label>
+          {isHiringTieredSlot && maxHireCount > 1 ? (
+            <div className="slot-count-field">
+              <span>Instances</span>
+              <div className="slot-count-picker" role="group" aria-label="Instances to hire">
+                {Array.from({ length: maxHireCount }, (_, idx) => idx + 1).map((n) => (
+                  <button
+                    key={n}
+                    type="button"
+                    className="slot-count-btn"
+                    aria-pressed={hireCount === n}
+                    onClick={() => setOpen((was) => (was ? { ...was, count: n } : null))}
+                  >
+                    {n}×
+                  </button>
+                ))}
+              </div>
+              {hirePreviewNames.length > 1 ? (
+                <p className="slot-names-preview">Creates: {hirePreviewNames.map((n) => `@${n}`).join(", ")}</p>
+              ) : null}
+            </div>
+          ) : null}
+        </>
       ) : takesTasks(open.role) ? (
         (() => {
           const otherTaken = board.members.filter((member) => member.name !== open.member).map((member) => member.name);
@@ -538,7 +613,7 @@ export function ProjectSettingsDialog({
         </p>
       ) : null}
       <button type="submit" className="primary-button" disabled={busy || waits !== null}>
-        {busy ? (open.member === null ? "Hiring…" : "Saving…") : open.member === null ? "Hire" : "Save"}
+        {busy ? (open.member === null ? "Hiring…" : "Saving…") : open.member === null ? (hireCount > 1 ? `Hire ${hireCount}×` : "Hire") : "Save"}
       </button>
       <button
         type="button"
@@ -805,7 +880,7 @@ export function ProjectSettingsDialog({
         <fieldset className="project-section">
           <legend>Team slots</legend>
           <p className="dialog-help">
-            Each role and tier slot holds one team member and runs one active task at a time; extra tasks wait in FIFO line. A backup takes its member&apos;s task only when the member cannot run it.
+            Each role and tier slot holds up to {SLOT_INSTANCES_MOST} parallel instances (1 for image designer). Each instance runs one active task at a time; routed tasks fan out across free instances automatically and wait in FIFO line when all are busy. A backup takes its member&apos;s task only when the member cannot run it.
           </p>
           <SlotGrid
             cards={cards}
@@ -818,6 +893,7 @@ export function ProjectSettingsDialog({
                 role,
                 slotRole: role,
                 slotTier: tier,
+                count: 1,
               })
             }
             onFire={fireFromSlot}

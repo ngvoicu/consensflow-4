@@ -22,18 +22,24 @@ fn slot_wait_from(task: &Task, active_members: &[&Member], all_tasks: &[Task]) -
     if task.state != TaskState::Lined {
         return None;
     }
-    let holder = match (task.assignee, task.route) {
-        (Some(id), _) => active_members.iter().copied().find(|m| m.id == id),
-        (None, Some(route)) => active_members.iter().copied().find(|m| {
-            m.backup_of.is_none() && m.role == route.role && (!route.role.has_tier() || m.tier == Some(route.tier))
-        }),
-        (None, None) => None,
+    let holders: Vec<&Member> = match (task.assignee, task.route) {
+        (Some(id), _) => active_members.iter().copied().filter(|m| m.id == id).collect(),
+        (None, Some(route)) => active_members
+            .iter()
+            .copied()
+            .filter(|m| {
+                m.backup_of.is_none() && m.role == route.role && (!route.role.has_tier() || m.tier == Some(route.tier))
+            })
+            .collect(),
+        (None, None) => Vec::new(),
     };
-    let Some(holder) = holder else {
+    if holders.is_empty() {
         return task.route.map(|_| SlotWait::Empty);
-    };
-    if holder.stopped {
-        return Some(SlotWait::Stopped { member: holder.name.clone() });
+    }
+    let unstopped: Vec<&Member> = holders.iter().copied().filter(|m| !m.stopped).collect();
+    if unstopped.is_empty() {
+        let member = holders.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", ");
+        return Some(SlotWait::Stopped { member });
     }
     let active_of = |member_id: i64| -> Vec<String> {
         all_tasks
@@ -42,17 +48,27 @@ fn slot_wait_from(task: &Task, active_members: &[&Member], all_tasks: &[Task]) -
             .map(|t| task_label(t.id))
             .collect()
     };
-    let holding = active_of(holder.id);
-    if !holding.is_empty() {
-        return Some(SlotWait::Busy { member: holder.name.clone(), holding });
-    }
-    if let Some(backup) = active_members.iter().copied().find(|m| m.backup_of == Some(holder.id)) {
-        let backup_holding = active_of(backup.id);
-        if !backup_holding.is_empty() {
-            return Some(SlotWait::Busy { member: backup.name.clone(), holding: backup_holding });
+    let mut busy_names: Vec<String> = Vec::new();
+    let mut holding: Vec<String> = Vec::new();
+    for holder in &unstopped {
+        let direct = active_of(holder.id);
+        if !direct.is_empty() {
+            busy_names.push(holder.name.clone());
+            holding.extend(direct);
+            continue;
         }
+        if let Some(backup) = active_members.iter().copied().find(|m| m.backup_of == Some(holder.id)) {
+            let backup_holding = active_of(backup.id);
+            if !backup_holding.is_empty() {
+                busy_names.push(backup.name.clone());
+                holding.extend(backup_holding);
+                continue;
+            }
+        }
+        // At least one unstopped instance is free (e.g. task is waiting on `--needs` dependencies).
+        return None;
     }
-    None
+    (!holding.is_empty()).then(|| SlotWait::Busy { member: busy_names.join(", "), holding })
 }
 
 impl Board {

@@ -19,6 +19,7 @@ use thiserror::Error;
 const KNOWN_HARNESSES: &[&str] = &["claude", "codex", "pi", "devin", "muse", "agy"];
 const MAX_HANDLE_LEN: usize = 32;
 const MAX_LEADS: usize = 2;
+const MAX_PER_SLOT: usize = 5;
 
 #[derive(Debug, Error)]
 pub enum ImportError {
@@ -329,7 +330,7 @@ pub fn plan_import(db_path: &Path, existing_cf4_dirs: &[String]) -> Result<Impor
         let (primaries, backups): (Vec<_>, Vec<_>) = raw_parts.into_iter().partition(|p| p.backup_of.is_none());
         let mut used_handles = HashSet::new();
         let mut cf3_id_to_primary: HashMap<i64, (String, MemberRole)> = HashMap::new();
-        let mut occupied_slots: HashMap<(&'static str, Option<&'static str>), String> = HashMap::new();
+        let mut occupied_slots: HashMap<(&'static str, Option<&'static str>), Vec<String>> = HashMap::new();
         let mut has_chief = false;
         let mut lead_count = 0usize;
         let mut backup_for_primary: HashSet<i64> = HashSet::new();
@@ -406,22 +407,27 @@ pub fn plan_import(db_path: &Path, existing_cf4_dirs: &[String]) -> Result<Impor
                 (harness, model, effort, tier)
             };
 
-            // Enforce 1 primary member per (role, tier) slot for task-taking roles.
+            // Enforce up to MAX_PER_SLOT (5) primary instances per tiered (role, tier) slot,
+            // and 1 for the tier-less image designer.
             if !role.coordinates() {
                 let slot = (role.word(), tier.map(Tier::word));
-                if let Some(existing) = occupied_slots.get(&slot) {
+                let limit = if role.has_tier() { MAX_PER_SLOT } else { 1 };
+                let existing = occupied_slots.entry(slot).or_default();
+                if existing.len() >= limit {
                     let slot_label = match tier {
                         Some(t) => format!("{} {}", t.word(), role.word()),
                         None => role.word().to_owned(),
                     };
+                    let names = existing.iter().map(|h| format!("@{h}")).collect::<Vec<_>>().join(", ");
                     warnings.push(format!(
-                        "Skipped duplicate {slot_label} @{}; slot already held by @{existing}.",
-                        part.handle
+                        "Skipped extra {slot_label} @{}; slot already full ({}/{limit}: {names}).",
+                        part.handle,
+                        existing.len()
                     ));
                     continue;
                 }
                 let handle = sanitize_handle(&part.handle, &mut used_handles);
-                occupied_slots.insert(slot, handle.clone());
+                existing.push(handle.clone());
                 cf3_id_to_primary.insert(part.id, (handle.clone(), role));
                 let spec = MemberSpec {
                     name: handle.clone(),
@@ -654,7 +660,11 @@ mod tests {
                  (3, 1, 'lead-api', 'lead', '[]', 'codex', NULL, NULL, NULL, 0, 'gpt-5', 'medium', NULL),
                  (4, 1, 'Worker One', 'worker', '[]', 'claude-code', 'standard', NULL, NULL, 0, 'claude-sonnet-4-6', NULL, NULL),
                  (5, 1, 'worker-one-bak', 'worker', '[]', 'pi', 'standard', NULL, NULL, 0, NULL, NULL, 4),
-                 (6, 1, 'Worker_Dup', 'worker', '[]', 'codex', 'standard', NULL, NULL, 0, NULL, NULL, NULL),
+                 (6, 1, 'Worker_Two', 'worker', '[]', 'codex', 'standard', NULL, NULL, 0, NULL, NULL, NULL),
+                 (13, 1, 'Worker_Three', 'worker', '[]', 'codex', 'standard', NULL, NULL, 0, NULL, NULL, NULL),
+                 (14, 1, 'Worker_Four', 'worker', '[]', 'codex', 'standard', NULL, NULL, 0, NULL, NULL, NULL),
+                 (15, 1, 'Worker_Five', 'worker', '[]', 'codex', 'standard', NULL, NULL, 0, NULL, NULL, NULL),
+                 (16, 1, 'Worker_Six', 'worker', '[]', 'codex', 'standard', NULL, NULL, 0, NULL, NULL, NULL),
                  (7, 1, 'rev-multi', 'reviewer', '[\"reviewer\",\"tester\"]', 'claude-code', 'complex', NULL, NULL, 0, NULL, NULL, NULL),
                  (8, 1, 'img-art', 'designer', '[]', 'claude-code', 'light', NULL, NULL, 1, 'ignored-model', 'high', NULL),
                  (9, 1, 'gone-worker', 'worker', '[]', 'codex', 'light', NULL, '2026-01-01T00:00:00Z', 0, NULL, NULL, NULL),
@@ -695,7 +705,19 @@ mod tests {
             let names: Vec<&str> = p1.specs.iter().map(|s| s.name.as_str()).collect();
             assert_eq!(
                 names,
-                vec!["chief-main", "lead-api", "worker-one", "rev-multi", "img-art", "arch-crit", "worker-one-bak"]
+                vec![
+                    "chief-main",
+                    "lead-api",
+                    "worker-one",
+                    "worker-two",
+                    "rev-multi",
+                    "img-art",
+                    "arch-crit",
+                    "worker-three",
+                    "worker-four",
+                    "worker-five",
+                    "worker-one-bak"
+                ]
             );
 
             // Verify Chief & Lead `own_hands`, `claude-code -> claude`, Designer -> codex untiered, backup_of!
@@ -703,15 +725,15 @@ mod tests {
             assert!(p1.specs[0].own_hands, "Chief inherits project.own_hands");
             assert!(p1.specs[1].own_hands, "Lead inherits lead.own_hands");
             assert_eq!(p1.specs[2].harness, "claude");
-            assert_eq!(p1.specs[4].role, MemberRole::Designer);
-            assert_eq!(p1.specs[4].harness, "codex");
-            assert_eq!(p1.specs[4].tier, None);
-            assert_eq!(p1.specs[4].model, None);
-            assert_eq!(p1.specs[6].backup_of.as_deref(), Some("worker-one"));
+            assert_eq!(p1.specs[5].role, MemberRole::Designer);
+            assert_eq!(p1.specs[5].harness, "codex");
+            assert_eq!(p1.specs[5].tier, None);
+            assert_eq!(p1.specs[5].model, None);
+            assert_eq!(p1.specs[10].backup_of.as_deref(), Some("worker-one"));
 
-            // Warnings capture duplicate slot & flattened multi-role
+            // Warnings capture >5 slot overflow & flattened multi-role
             assert!(p1.preview.warnings.iter().any(|w| w.contains("Flattened multi-role @rev-multi")));
-            assert!(p1.preview.warnings.iter().any(|w| w.contains("Skipped duplicate standard worker @Worker_Dup")));
+            assert!(p1.preview.warnings.iter().any(|w| w.contains("Skipped extra standard worker @Worker_Six")));
 
             // Existing CF4 project dir is flagged already_exists & not importable
             let p2 = &plan.projects[1];

@@ -263,15 +263,15 @@ const HOOK_SECONDS: u32 = 10;
 /// project's own `.agents`.
 pub(crate) fn hooks_json(cf4: &std::path::Path, windows: bool) -> Option<String> {
     let command = crate::session_role::capture_command(cf4, windows)?;
+    let handler = serde_json::json!([{
+        "type": "command",
+        "command": command,
+        "timeout": HOOK_SECONDS,
+    }]);
     let value = serde_json::json!({
         "consensflow": {
-            "SessionStart": [
-                {
-                    "type": "command",
-                    "command": command,
-                    "timeout": HOOK_SECONDS,
-                }
-            ]
+            "SessionStart": handler,
+            "PreInvocation": handler,
         }
     });
     serde_json::to_string_pretty(&value).ok()
@@ -637,6 +637,7 @@ gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
         assert_eq!(entry["type"], "command");
         assert_eq!(entry["timeout"], 10);
         assert!(entry["command"].as_str().unwrap().contains("session-role --quiet"), "{entry}");
+        assert_eq!(parsed["consensflow"]["PreInvocation"][0], *entry);
 
         let none = launched(None, &[]);
         assert!(!none.files.iter().any(|f| f.path.ends_with("hooks.json")), "{:?}", none.files);

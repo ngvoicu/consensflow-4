@@ -979,11 +979,19 @@ fn a_slot_holds_one_team_member_and_a_task_for_an_empty_slot_waits_for_the_membe
         "standard",
         &["cf4 inbox > /dev/null && cf4 task finish 'reviewed' > /dev/null"],
     );
-    // Another in w1's slot is refused, naming whose, with its code on the wire.
-    let refused = scene.cf4_fails(&["team", "add", "w2", "--harness", "scripted"]);
-    assert!(refused.contains("the standard worker slot is @w1's: a role and tier holds one member"), "{refused}");
+    // Up to 5 parallel instances are allowed in a tiered slot; the 6th is refused with `slot-taken`.
+    for n in 2..=5 {
+        scene.member_tiered(
+            &format!("w{n}"),
+            "worker",
+            "standard",
+            &["cf4 inbox > /dev/null && cf4 task finish 'reviewed' > /dev/null"],
+        );
+    }
+    let refused = scene.cf4_fails(&["team", "add", "w6", "--harness", "scripted"]);
+    assert!(refused.contains("the standard worker slot is full (5/5 instances:"), "{refused}");
     let add = cf_proto::BoardCall::MemberAdd {
-        name: "w2".to_owned(),
+        name: "w6".to_owned(),
         role: cf_proto::MemberRole::Worker,
         tier: None,
         harness: "scripted".to_owned(),
@@ -994,16 +1002,18 @@ fn a_slot_holds_one_team_member_and_a_task_for_an_empty_slot_waits_for_the_membe
         own_hands: None,
     };
     let HostResponse::Error { code, .. } = asked_of(&scene, Some("demo".to_owned()), add) else {
-        panic!("w2 was added")
+        panic!("w6 was added")
     };
     assert_eq!(code, "slot-taken");
-    // w1 holds its single standard worker slot and takes a standard worker task.
+    // Routed work fans out across the free instances (w1, w2).
     assert!(scene.cf4(&["board"]).contains("  w1  standard worker  scripted"), "{}", scene.cf4(&["board"]));
     let work = scene.cf4(&["task", "new", "Build", "--brief", "Build it.", "--tier", "standard", "--role", "worker"]);
     assert!(work.contains("Given by role and tier to w1, a standard worker."), "{work}");
+    let work2 = scene.cf4(&["task", "new", "Build 2", "--brief", "Build 2.", "--tier", "standard", "--role", "worker"]);
+    assert!(work2.contains("Given by role and tier to w2, a standard worker."), "{work2}");
     // No tester at all: a tester's task is not refused, it waits for the slot.
     let test = scene.cf4(&["task", "new", "Test it", "--brief", "Test it.", "--tier", "light", "--role", "tester"]);
-    assert!(test.starts_with("T-2  in line  the light testers  Test it"), "{test}");
+    assert!(test.starts_with("T-3  in line  the light testers  Test it"), "{test}");
     assert!(
         test.contains("It waits for the light tester slot: no team member holds this slot yet.")
             && test.contains("empty light tester slot"),
@@ -1011,9 +1021,9 @@ fn a_slot_holds_one_team_member_and_a_task_for_an_empty_slot_waits_for_the_membe
     );
     // A tester added to that slot takes it at once.
     scene.member_tiered("t1", "tester", "light", &["cf4 inbox > /dev/null && cf4 task finish 'tested' > /dev/null"]);
-    scene.wait_task("T-2", TaskState::Done);
+    scene.wait_task("T-3", TaskState::Done);
     assert_eq!(
-        scene.board().tasks.iter().find(|t| t.id == "T-2").and_then(|t| t.assignee.clone()).as_deref(),
+        scene.board().tasks.iter().find(|t| t.id == "T-3").and_then(|t| t.assignee.clone()).as_deref(),
         Some("t1")
     );
     // A backup: a member of its own, one a member, never given a task by name.
@@ -1040,7 +1050,7 @@ fn a_slot_holds_one_team_member_and_a_task_for_an_empty_slot_waits_for_the_membe
     assert_eq!(scene.cf4(&["team", "remove", "w1"]), "w1 is taken off the team, and its backup w1-backup with it.\n");
     let names: Vec<String> = scene.board().members.iter().map(|m| m.name.clone()).collect();
     assert!(!names.iter().any(|name| name.starts_with("w1")), "{names:?}");
-    scene.member_tiered("w2", "worker", "standard", &[]);
+    scene.member_tiered("w6", "worker", "standard", &[]);
 }
 
 /// A worker whose harness ends as it starts, each time, cannot run its task: the task is

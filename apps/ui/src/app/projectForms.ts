@@ -264,6 +264,56 @@ export function projectToShow(listed: string[] | null, shown: string | null, jus
 /** The most leads a new project or new hire allows; existing 3-lead projects stay grandfathered. */
 export const LEADS_MOST = 2;
 
+/** The most parallel primary instances allowed inside one tiered `(role, tier)` slot. */
+export const SLOT_INSTANCES_MOST = 5;
+
+/**
+ * Generates `count` unique valid plain member handles (`<= 32` chars) starting from `baseName`,
+ * avoiding all names in `taken`. Numbered handles like `w1` advance naturally (`w1, w2, w3`);
+ * word/model handles like `gpt-6-2-astra` append `-2, -3, ...`.
+ */
+export function expandInstanceNames(baseName: string, count: number, taken: readonly string[]): string[] {
+  const cleanBase = baseName.trim() || "m";
+  const wanted = Math.max(1, Math.min(SLOT_INSTANCES_MOST, Math.floor(count)));
+  if (wanted === 1) {
+    return [cleanBase];
+  }
+  const used = new Set(taken);
+  const out: string[] = [];
+  const numbered = /^([a-z][a-z0-9-]*?[a-z-])(\d+)$/.exec(cleanBase) ?? /^([a-z]+)(\d+)$/.exec(cleanBase);
+  if (numbered) {
+    const prefix = numbered[1] ?? "w";
+    let n = Math.max(1, Number.parseInt(numbered[2] ?? "1", 10));
+    while (out.length < wanted && n < 10_000) {
+      const num = String(n);
+      const stem = prefix.slice(0, Math.max(1, MEMBER_NAME_MAX - num.length));
+      const candidate = `${stem}${num}`;
+      n += 1;
+      if (!used.has(candidate)) {
+        used.add(candidate);
+        out.push(candidate);
+      }
+    }
+    return out;
+  }
+  const stem = cleanBase.slice(0, MEMBER_NAME_MAX).replace(/-+$/g, "") || "m";
+  if (!used.has(stem)) {
+    used.add(stem);
+    out.push(stem);
+  }
+  let n = 2;
+  while (out.length < wanted && n < 10_000) {
+    const suffix = `-${n}`;
+    const candidate = `${stem.slice(0, Math.max(1, MEMBER_NAME_MAX - suffix.length)).replace(/-+$/g, "") || "m"}${suffix}`;
+    n += 1;
+    if (!used.has(candidate)) {
+      used.add(candidate);
+      out.push(candidate);
+    }
+  }
+  return out;
+}
+
 /** Whether the menu key was pressed: the context-menu key, or Shift+F10 where there is none. */
 export function isMenuKey(event: { key: string; shiftKey: boolean }): boolean {
   return event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey);

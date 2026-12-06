@@ -427,13 +427,24 @@ impl Board {
         Ok(Some(primary.clone()))
     }
 
-    /// Who takes a task of a role and tier now: the slot's primary (or its unstopped backup
-    /// during an active cooldown) ONLY when the slot (primary + backup) is free (`A2-01`).
+    /// Who takes a task of a role and tier now: checks every instance holding `(role, tier)` in
+    /// order, preferring the first free primary (not on cooldown), else the first free unstopped
+    /// backup of an instance currently on cooldown. Returns `None` when every instance is stopped
+    /// or busy so the task lines up in FIFO order.
     fn free_member_for(&self, project_id: i64, route: &Route) -> Result<Option<Member>, BoardError> {
-        let Some(primary) = self.holders(project_id, route.role, Some(route.tier))?.into_iter().next() else {
-            return Ok(None);
-        };
-        self.slot_runner(&primary)
+        let holders = self.holders(project_id, route.role, Some(route.tier))?;
+        let mut fallback_backup = None;
+        for primary in &holders {
+            if let Some(runner) = self.slot_runner(primary)? {
+                if runner.id == primary.id {
+                    return Ok(Some(runner));
+                }
+                if fallback_backup.is_none() {
+                    fallback_backup = Some(runner);
+                }
+            }
+        }
+        Ok(fallback_backup)
     }
 
     /// Unified FIFO dispatcher for one slot (`A2-01`): if the slot (primary + backup) is free,
@@ -501,8 +512,8 @@ impl Board {
                 let route = self.route_for(primary.project_id, was.role, was.asked.unwrap_or(was.tier))?;
                 let holds_route = self
                     .holders(primary.project_id, route.role, Some(route.tier))?
-                    .first()
-                    .is_some_and(|holder| holder.id == primary.id);
+                    .iter()
+                    .any(|holder| holder.id == primary.id);
                 if holds_route {
                     consider(Candidate::Routed { task, route, was, runner: runner.clone() });
                     break;

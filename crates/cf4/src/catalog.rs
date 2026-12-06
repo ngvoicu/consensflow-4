@@ -191,7 +191,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         }),
         "task_new" => json!({
             "name": "task_new",
-            "description": "Write a task and give it: by `tier` (and `role`, a worker when none is named), where a role and tier holds one team member and the task goes to it (to the nearest non-critical tier held, falling back to critical only when no lower tier holds that role), or waits for it in FIFO line while the slot is busy, empty, or paused; or with `to`, to one member by name. Use `needs` to hold the task until prerequisite tasks finish. Each (role, tier) slot runs one active task at a time (different roles and tiers run in parallel), and takes its next queued task when you accept or cancel the one it holds. A task its member cannot run goes to that member's backup. Members work in the project's folder.",
+            "description": "Write a task and give it: by `tier` (and `role`, a worker when none is named), where a tiered (role, tier) slot holds up to 5 parallel instances and the task fans out to the first free instance (falling back to the nearest non-critical tier held, or critical only when no lower tier holds that role), or waits in FIFO line while every instance in the slot is busy, empty, or paused; or with `to`, to one member by name. Use `needs` to hold the task until prerequisite tasks finish. Each instance runs one active task at a time (multiple instances in the same slot, and distinct roles/tiers, run in parallel), and takes its next queued task when you accept or cancel the one it holds. A task its member cannot run goes to that member's backup. Members work in the project's folder.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

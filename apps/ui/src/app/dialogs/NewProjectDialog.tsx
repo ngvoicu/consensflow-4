@@ -7,7 +7,7 @@ import type { Bridge } from "../../host/bridge";
 import type { HostIdentityInfo } from "../../host/link";
 import { pickWaits, useModels } from "../models";
 import { Dialog } from "../parts";
-import { DESIGNER_HARNESS, LEADS_MOST, NAME_MOST, NAME_PREFIX, nameFromFolder, type MemberDraft, specOf, TAKING_ROLES, type TakingRole } from "../projectForms";
+import { DESIGNER_HARNESS, expandInstanceNames, LEADS_MOST, NAME_MOST, NAME_PREFIX, nameFromFolder, type MemberDraft, SLOT_INSTANCES_MOST, specOf, TAKING_ROLES, type TakingRole } from "../projectForms";
 import { type SlotCard, SlotGrid, type SlotOpenForm, slotWords } from "../SlotGrid";
 import { harnessName } from "../words";
 import { FolderPickerDialog } from "./FolderPickerDialog";
@@ -22,6 +22,7 @@ interface KeyedLead {
 interface KeyedWorker {
   id: number;
   draft: MemberDraft;
+  count: number;
   backup: MemberDraft | null;
 }
 
@@ -98,37 +99,66 @@ export function NewProjectDialog({
       })
       .find((why) => why !== null) ?? null;
 
-  const newCards: SlotCard[] = workers.flatMap(({ draft, backup }) =>
+  const usedNamesSoFar: string[] = [
+    ...(hasChief ? [chief.name.trim()] : []),
+    ...leads.map(({ draft }) => draft.name.trim()),
+    ...(hasCounsel ? [counsel.name.trim()] : []),
+  ].filter(Boolean);
+  const expandedWorkers = workers.map((entry) => {
+    const count = entry.draft.role === "designer" ? 1 : Math.max(1, Math.min(SLOT_INSTANCES_MOST, entry.count));
+    const names = expandInstanceNames(entry.draft.name, count, usedNamesSoFar);
+    usedNamesSoFar.push(...names);
+    if (entry.backup?.name.trim()) {
+      usedNamesSoFar.push(entry.backup.name.trim());
+    }
+    return { ...entry, count, names };
+  });
+
+  const newCards: SlotCard[] = expandedWorkers.flatMap(({ draft, backup, names }) =>
     draft.role !== "designer" && draft.tier === ""
       ? []
-      : [
-          {
-            name: draft.name,
-            role: draft.role,
-            tier: draft.role === "designer" ? null : (draft.tier as Tier),
-            own: true,
-            runsOn: [harnessName(draft.role === "designer" ? DESIGNER_HARNESS : draft.harness), draft.role === "designer" ? null : draft.model, draft.role === "designer" ? null : draft.effort]
-              .filter(Boolean)
-              .join(" · "),
-            state: "starts with the project",
-            backup: backup?.name ?? null,
-          },
-        ],
+      : names.map((instanceName, idx) => ({
+          name: instanceName,
+          role: draft.role,
+          tier: draft.role === "designer" ? null : (draft.tier as Tier),
+          own: idx === 0,
+          runsOn: [harnessName(draft.role === "designer" ? DESIGNER_HARNESS : draft.harness), draft.role === "designer" ? null : draft.model, draft.role === "designer" ? null : draft.effort]
+            .filter(Boolean)
+            .join(" · "),
+          state: "starts with the project",
+          backup: idx === 0 ? (backup?.name ?? null) : null,
+        })),
   );
-  const fireNew = (card: SlotCard) =>
-    setWorkers((was) => was.filter((one) => one.draft.name !== card.name));
+  const fireNew = (card: SlotCard) => {
+    const match = expandedWorkers.find((entry) => entry.names.includes(card.name));
+    if (!match) {
+      return;
+    }
+    setWorkers((was) =>
+      match.count > 1
+        ? was.map((one) => (one.id === match.id ? { ...one, count: Math.max(1, one.count - 1) } : one))
+        : was.filter((one) => one.id !== match.id),
+    );
+  };
 
   const newForms: Partial<Record<TakingRole, SlotOpenForm>> = {};
   for (const { role } of TAKING_ROLES) {
-    const here = workers.flatMap((worker, at) => (worker.draft.role === role ? [{ ...worker, at }] : []));
+    const here = expandedWorkers.flatMap((worker, at) => (worker.draft.role === role ? [{ ...worker, at }] : []));
     if (here.length === 0) {
       continue;
     }
     const last = here[here.length - 1];
     newForms[role] = {
       tier: last && last.draft.role !== "designer" && last.draft.tier !== "" ? (last.draft.tier as Tier) : null,
-      content: here.map(({ id, draft, backup, at }) => {
+      content: here.map(({ id, draft, backup, count, names, at }) => {
         const slot = slotWords(draft.role, draft.role === "designer" || draft.tier === "" ? null : (draft.tier as Tier));
+        const otherInSlot =
+          draft.role === "designer"
+            ? 0
+            : expandedWorkers
+                .filter((w) => w.id !== id && w.draft.role === draft.role && w.draft.tier === draft.tier)
+                .reduce((sum, w) => sum + w.count, 0);
+        const maxCount = draft.role === "designer" ? 1 : Math.max(1, SLOT_INSTANCES_MOST - otherInSlot);
         return (
           <Fragment key={id}>
             <fieldset className="staff-add">
@@ -145,6 +175,25 @@ export function NewProjectDialog({
                   spellCheck={false}
                 />
               </label>
+              {draft.role !== "designer" && maxCount > 1 ? (
+                <div className="slot-count-field">
+                  <span>Instances</span>
+                  <div className="slot-count-picker" role="group" aria-label={`Instances for worker ${at + 1}`}>
+                    {Array.from({ length: maxCount }, (_, idx) => idx + 1).map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        className="slot-count-btn"
+                        aria-pressed={count === n}
+                        onClick={() => setWorkerById(id, (one) => ({ ...one, count: n }))}
+                      >
+                        {n}×
+                      </button>
+                    ))}
+                  </div>
+                  {names.length > 1 ? <p className="slot-names-preview">Creates: {names.map((n) => `@${n}`).join(", ")}</p> : null}
+                </div>
+              ) : null}
               <MemberFields
                 draft={draft}
                 harnesses={harnesses}
@@ -204,9 +253,9 @@ export function NewProjectDialog({
         ...leads.map(({ draft }) => specOf(draft, "lead")),
         ...(hasCounsel ? [specOf(counsel, "counsel")] : []),
         // A backup comes after its member: its role is its member's, and its tier.
-        ...workers.flatMap(({ draft, backup }) => [
-          specOf(draft, "taking"),
-          ...(backup ? [{ ...specOf({ ...backup, role: draft.role, tier: "" }, "taking"), backupOf: draft.name.trim() }] : []),
+        ...expandedWorkers.flatMap(({ draft, backup, names }) => [
+          ...names.map((instanceName) => ({ ...specOf(draft, "taking"), name: instanceName })),
+          ...(backup && names[0] ? [{ ...specOf({ ...backup, role: draft.role, tier: "" }, "taking"), backupOf: names[0] }] : []),
         ]),
       ],
       ...(specsOverride ? { specs: specsOverride } : {}),
@@ -393,24 +442,34 @@ export function NewProjectDialog({
         <fieldset className="project-section">
           <legend>The team that takes tasks</legend>
           <p className="dialog-help">
-            Each slot holds one team member and runs one active task at a time in the project&apos;s folder; extra tasks wait in FIFO line. A backup takes its member&apos;s task only when the member cannot run it. More can be hired later in Project settings.
+            Each slot holds up to {SLOT_INSTANCES_MOST} parallel instances (1 for image designer). Each instance runs one active task at a time in the project&apos;s folder; routed tasks fan out across free instances and wait in FIFO line when all are busy. More can be hired later in Project settings.
           </p>
           <SlotGrid
             cards={newCards}
             forms={newForms}
             onHire={(role, tier) =>
-              setWorkers((was) => [
-                ...was,
-                {
-                  id: allocId(),
-                  draft: {
-                    ...emptyDraft(nextName(NAME_PREFIX[role], was.flatMap((one) => [one.draft.name, one.backup?.name ?? ""]))),
-                    role,
-                    tier: tier ?? "",
+              setWorkers((was) => {
+                const slotLimit = role === "designer" ? 1 : SLOT_INSTANCES_MOST;
+                const currentInSlot = was
+                  .filter((one) => one.draft.role === role && (role === "designer" || one.draft.tier === (tier ?? "")))
+                  .reduce((sum, one) => sum + (role === "designer" ? 1 : one.count), 0);
+                if (currentInSlot >= slotLimit) {
+                  return was;
+                }
+                return [
+                  ...was,
+                  {
+                    id: allocId(),
+                    draft: {
+                      ...emptyDraft(nextName(NAME_PREFIX[role], usedNamesSoFar)),
+                      role,
+                      tier: tier ?? "",
+                    },
+                    count: 1,
+                    backup: null,
                   },
-                  backup: null,
-                },
-              ])
+                ];
+              })
             }
             onFire={fireNew}
             onBackup={(memberName, what) =>

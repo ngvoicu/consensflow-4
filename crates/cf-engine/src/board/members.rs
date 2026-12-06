@@ -4,7 +4,7 @@ use cf_proto::{MemberRole, MessageKind, TaskState, Tier};
 
 use super::{
     image_designer_runs, member_name_is_plain, refused, slot_taken, Board, BoardError, Caller, MemberRemoval, Runs,
-    MOST_LEADS,
+    MOST_LEADS, MOST_PER_SLOT,
 };
 use crate::text;
 
@@ -308,8 +308,8 @@ impl Board {
         Ok(self.ledger.members(project_id)?.into_iter().filter(|member| member.holds(role, tier)).collect())
     }
 
-    /// Refuses a slot another member holds, naming whose: `role` at `tier` (the image
-    /// designer's at none). `except`: the member itself.
+    /// Refuses a slot that is already at capacity (up to [`MOST_PER_SLOT`] for tiered roles,
+    /// `1` for the tier-less image designer). `except`: the member itself.
     fn require_free(
         &self,
         project_id: i64,
@@ -319,10 +319,11 @@ impl Board {
     ) -> Result<(), BoardError> {
         if role.takes_tasks() {
             let at = role.has_tier().then(|| tier.unwrap_or_default());
-            if let Some(there) =
-                self.holders(project_id, role, at)?.into_iter().find(|holder| Some(holder.id) != except)
-            {
-                return Err(slot_taken(role, at, &there.name));
+            let limit = if role.has_tier() { MOST_PER_SLOT } else { 1 };
+            let others: Vec<Member> =
+                self.holders(project_id, role, at)?.into_iter().filter(|holder| Some(holder.id) != except).collect();
+            if others.len() >= limit {
+                return Err(slot_taken(role, at, &others));
             }
         }
         Ok(())

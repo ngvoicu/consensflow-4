@@ -185,6 +185,69 @@ dialog.specs-viewer { width: min(1260px, calc(100vw - 48px)); overflow: hidden; 
 .slot-card:last-child, .slot-holder:last-child { margin-bottom: 0; }
 .slot-card .member-name { font: 600 12px var(--mono); padding-right: 46px; }
 .slot-card .member-meta { color: var(--muted); font: 11px/1.5 var(--mono); overflow-wrap: anywhere; }
+.slot-count {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 7px;
+  margin-bottom: 5px;
+  border-radius: 5px;
+  border: 1px solid rgba(167, 139, 250, .35);
+  background: rgba(124, 58, 237, .12);
+  color: var(--violet);
+  font: 700 10.5px/1.2 var(--mono);
+  letter-spacing: .04em;
+}
+.slot-count-cap { color: var(--muted); font-weight: 500; }
+.slot-add-more {
+  width: 100%;
+  justify-content: center;
+  margin-top: 6px;
+  padding: 4px 8px;
+  border-style: dashed;
+  font: 500 11px/1.3 var(--mono);
+  color: var(--muted);
+}
+.slot-add-more:hover {
+  border-color: rgba(167, 139, 250, .55);
+  color: var(--text);
+  background: rgba(124, 58, 237, .06);
+}
+.slot-count-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.slot-count-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.slot-count-btn {
+  min-width: 34px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--deep);
+  color: var(--muted);
+  font: 600 11.5px/1.2 var(--mono);
+  cursor: pointer;
+}
+.slot-count-btn:hover { border-color: rgba(167, 139, 250, .55); color: var(--text); }
+.slot-count-btn[aria-pressed="true"] {
+  border-color: var(--violet);
+  background: rgba(124, 58, 237, .24);
+  color: var(--text);
+}
+.slot-names-preview {
+  margin: 0;
+  font: 11px/1.4 var(--mono);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
 .slot-fire {
   position: absolute;
   top: 6px;

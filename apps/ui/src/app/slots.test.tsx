@@ -14,7 +14,7 @@ import type { MemberView } from "../bindings/MemberView";
 import type { TaskView } from "../bindings/TaskView";
 import type { Bridge } from "../host/bridge";
 import { NewProjectDialog, ProjectSettingsDialog } from "./ProjectDialogs";
-import { roleWords, rolesOf, takesTasks } from "./projectForms";
+import { expandInstanceNames, roleWords, rolesOf, takesTasks } from "./projectForms";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
@@ -239,7 +239,8 @@ describe("Project settings: Leadership & team slots", () => {
     const page = await drawn(<ProjectSettingsDialog bridge={bridge} board={board(team, busyTasks)} onChanged={() => undefined} onClose={() => undefined} />);
     const worker = cell(page, "standard worker");
     expect([...worker.querySelectorAll(".slot-holder .member-name")].map(words)).toEqual(["@w1", "@w2"]);
-    expect(words(worker)).toContain("This slot is held by more than one team member: fire the others.");
+    expect(words(worker.querySelector(".slot-count"))).toBe("2× 2/5");
+    expect(worker.querySelector('button[aria-label="Hire another standard worker"]')).not.toBeNull();
     const w1 = worker.querySelector(".slot-holder");
     expect(words(w1)).toContain("Pi · openai/luna · low");
     expect(words(w1)).toContain("busy on T-4");
@@ -429,5 +430,140 @@ describe("a backup and a member's slot, beyond the team's slots", () => {
     expect(roleWords(team[0]!)).toBe("standard worker");
     expect(roleWords(team[1]!)).toBe("backup of w1 (standard worker)");
     expect(roleWords(team[2]!)).toBe("complex reviewer");
+  });
+});
+
+describe("multi-instance role × tier slots (1×–5×)", () => {
+  const flush = async (turns = 4) => {
+    for (let i = 0; i < turns; i += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+  };
+  const click = async (el: HTMLElement) => {
+    await act(async () => {
+      el.click();
+    });
+    await flush();
+  };
+
+  it("expands numbered and model-derived handles uniquely within 32 chars and caps at 5", () => {
+    expect(expandInstanceNames("w1", 4, ["w2"])).toEqual(["w1", "w3", "w4", "w5"]);
+    expect(expandInstanceNames("gpt-6-2-astra", 3, [])).toEqual(["gpt-6-2-astra", "gpt-6-2-astra-2", "gpt-6-2-astra-3"]);
+    expect(expandInstanceNames("w1", 9, [])).toHaveLength(5);
+    const longBase = "a".repeat(32);
+    const expanded = expandInstanceNames(longBase, 3, []);
+    expect(expanded.every((name) => name.length <= 32)).toBe(true);
+    expect(new Set(expanded).size).toBe(3);
+  });
+
+  it("hires 3× instances at once in ProjectSettingsDialog, caps remaining choices, and hides + Hire at 5/5", async () => {
+    const sent: BoardCall[] = [];
+    const customBridge: Bridge = {
+      onEvent: () => () => undefined,
+      request: async (req): Promise<HostResponse> => {
+        if (req.op === "board") {
+          sent.push(req.call);
+          if (req.call.call === "memberAdd") {
+            return {
+              kind: "board",
+              reply: {
+                reply: "member",
+                member: member(req.call.name, {
+                  role: req.call.role,
+                  tier: req.call.tier,
+                  harness: req.call.harness,
+                  model: req.call.model,
+                }),
+              },
+            };
+          }
+        }
+        return bridge.request(req);
+      },
+    };
+    const twoWorkers = [member("chief", { role: "chief", tier: null }), member("w1", {}), member("w2", {})];
+    const page = await drawn(
+      <ProjectSettingsDialog bridge={customBridge} board={board(twoWorkers)} onChanged={() => undefined} onClose={() => undefined} />,
+    );
+    // Occupied slot with 2/5 offers + Hire (2/5), capped at 1×..3× (5 - 2 = 3 remaining).
+    await click(button(page, "Hire another standard worker"));
+    const choices = [...page.querySelectorAll(".slot-count-btn")].map(words);
+    expect(choices).toEqual(["1×", "2×", "3×"]);
+    await click(page.querySelectorAll<HTMLButtonElement>(".slot-count-btn")[2]!);
+    expect(words(page.querySelector(".slot-names-preview"))).toContain("@w3, @w4, @w5");
+    const submit = page.querySelector<HTMLButtonElement>('form.staff-add button[type="submit"]')!;
+    expect(words(submit)).toBe("Hire 3×");
+    await act(async () => {
+      submit.form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    const added = sent.filter((c): c is Extract<BoardCall, { call: "memberAdd" }> => c.call === "memberAdd");
+    expect(added.map((c) => c.name)).toEqual(["w3", "w4", "w5"]);
+    expect(added.every((c) => c.role === "worker" && c.tier === "standard")).toBe(true);
+    expect(words(page)).toContain("Hired 3 instances: @w3, @w4, @w5.");
+
+    // Full slot (5/5) hides + Hire button.
+    const fiveWorkers = [
+      member("chief", { role: "chief", tier: null }),
+      ...["w1", "w2", "w3", "w4", "w5"].map((name) => member(name, {})),
+    ];
+    const fullPage = await drawn(
+      <ProjectSettingsDialog bridge={customBridge} board={board(fiveWorkers)} onChanged={() => undefined} onClose={() => undefined} />,
+    );
+    const fullCell = cell(fullPage, "standard worker");
+    expect(words(fullCell.querySelector(".slot-count"))).toBe("5× 5/5");
+    expect(fullCell.querySelector('button[aria-label="Hire another standard worker"]')).toBeNull();
+  });
+
+  it("previews and submits 4× instances in NewProjectDialog and decrements when firing one preview card", async () => {
+    const sent: BoardCall[] = [];
+    const customBridge: Bridge = {
+      onEvent: () => () => undefined,
+      request: async (req): Promise<HostResponse> => {
+        if (req.op === "board") {
+          sent.push(req.call);
+          if (req.call.call === "projectStart") {
+            return {
+              kind: "board",
+              reply: {
+                reply: "projectStarted",
+                project: { slug: "demo", name: "Demo", dir: "/tmp/demo", description: null, paused: false },
+                chief_failed: null,
+                not_started: [],
+              },
+            };
+          }
+        }
+        return bridge.request(req);
+      },
+    };
+    const page = await drawn(<NewProjectDialog bridge={customBridge} onStarted={() => undefined} onClose={() => undefined} />);
+    await click(button(page, "Hire standard worker"));
+    const pickerBtns = page.querySelectorAll<HTMLButtonElement>('[aria-label="Instances for worker 1"] .slot-count-btn');
+    expect([...pickerBtns].map(words)).toEqual(["1×", "2×", "3×", "4×", "5×"]);
+    await click(pickerBtns[3]!);
+    const workerCell = cell(page, "standard worker");
+    expect([...workerCell.querySelectorAll(".slot-holder .member-name")].map(words)).toEqual(["@w1", "@w2", "@w3", "@w4"]);
+    expect(words(workerCell.querySelector(".slot-count"))).toBe("4× 4/5");
+
+    // Firing one preview card decrements from 4× to 3×.
+    await click(button(workerCell, "Fire w4"));
+    expect([...workerCell.querySelectorAll(".slot-holder .member-name")].map(words)).toEqual(["@w1", "@w2", "@w3"]);
+
+    const dirInput = page.querySelector<HTMLInputElement>('input[name="directory"]')!;
+    const setVal = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    await act(async () => {
+      setVal?.call(dirInput, "/tmp/demo");
+      dirInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const form = page.querySelector<HTMLFormElement>("form.dialog-form")!;
+    await act(async () => {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    const startCall = sent.find((c): c is Extract<BoardCall, { call: "projectStart" }> => c.call === "projectStart");
+    expect(startCall?.members.filter((m) => m.role === "worker").map((m) => m.name)).toEqual(["w1", "w2", "w3"]);
   });
 });

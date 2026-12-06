@@ -209,9 +209,12 @@ mod tests {
         let told = task_new["description"].as_str().unwrap();
         for said in [told, crate::args::USAGE] {
             assert!(!said.contains("fewest"), "the old rule: {said}");
-            assert!(said.contains("holds one team member"), "the slot rule is not said: {said}");
+            assert!(
+                said.contains("up to 5") && said.contains("parallel instances"),
+                "the multi-instance slot rule is not said: {said}"
+            );
         }
-        assert!(told.contains("waits for it"), "{told}");
+        assert!(told.contains("waits in FIFO line"), "{told}");
     }
 
     #[test]

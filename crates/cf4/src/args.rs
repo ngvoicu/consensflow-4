@@ -42,11 +42,12 @@ For the Chief, a lead, and for you
                                       its roles), or by tier (critical, complex, standard,
                                       light) and role (worker, frontend, architect, researcher,
                                       advisor, reviewer, tester, integrator, designer; a worker
-                                      with none): a role and tier holds one team member, and
-                                      the task goes to it, or waits for it in FIFO line while
-                                      the slot is busy, empty, or paused. --needs holds the task
-                                      until prerequisites finish. Each (role, tier) slot runs one
-                                      active task at a time (distinct roles/tiers run in parallel)
+                                      with none): each tiered (role, tier) slot holds up to 5
+                                      parallel instances, so routed tasks fan out across free
+                                      instances automatically and wait in FIFO line when all are
+                                      busy, empty, or paused. --needs holds the task until
+                                      prerequisites finish. Each instance runs one active task at
+                                      a time (distinct instances, roles, and tiers run in parallel)
   cf4 task assign <T-n> <name>        give a task to a worker
   cf4 task show [T-n]
   cf4 task accept <T-n>               accept a done task's result: it is finished. The work is
@@ -103,8 +104,8 @@ You only, from a terminal of your own
                                       integrator, designer (the image designer: on Codex, with
                                       no model, effort or tier; one a project); each other but
                                       the Chief and a lead has a tier (standard unless named)
-  cf4 team tier <name> <tier>         a member's work tier, from now; a role and tier holds
-                                      one team member (its slot)
+  cf4 team tier <name> <tier>         a member's work tier, from now; a tiered (role, tier) slot
+                                      holds up to 5 parallel instances
   cf4 team backup <name> --harness <harness> [--model <model>] [--effort <effort>]
                [--name <backup's name>] [-- <your own arguments>]
                                       a backup for a member that takes tasks, on any harness:

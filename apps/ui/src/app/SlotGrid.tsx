@@ -1,6 +1,6 @@
 import { type CSSProperties, Fragment, type ReactNode, useState } from "react";
 import type { Tier } from "../bindings/Tier";
-import { roleName, TAKING_ROLES, type TakingRole, TIERS } from "./projectForms";
+import { roleName, SLOT_INSTANCES_MOST, TAKING_ROLES, type TakingRole, TIERS } from "./projectForms";
 
 /** One member in one slot, as its card shows it. */
 export interface SlotCard {
@@ -73,8 +73,17 @@ export function SlotGrid({
   const cell = (role: TakingRole, tier: Tier | null) => {
     const here = cards.filter((card) => card.role === role && (role === "designer" || card.tier === tier));
     const slot = slotWords(role, tier);
+    const limit = role === "designer" ? 1 : SLOT_INSTANCES_MOST;
     return (
       <td key={tier ?? "one"} aria-label={`the ${slot} slot`} colSpan={role === "designer" ? TIERS.length : undefined}>
+        {here.length > 1 && limit > 1 ? (
+          <div className="slot-count" title={`${here.length} of ${limit} parallel instances in this slot`}>
+            <span>{here.length}×</span>{" "}
+            <span className="slot-count-cap">
+              {here.length}/{limit}
+            </span>
+          </div>
+        ) : null}
         {here.map((card) => {
           const cardKey = `${role}:${tier ?? "one"}:${card.name}`;
           const isConfirming = confirmFire && confirming === cardKey;
@@ -153,13 +162,26 @@ export function SlotGrid({
             </div>
           );
         })}
-        {here.length > 1 ? <p className="dialog-note">This slot is held by more than one team member: fire the others.</p> : null}
+        {here.length > limit ? (
+          <p className="dialog-note">
+            This slot holds more than {limit} team {limit === 1 ? "member" : "members"}: fire the extras.
+          </p>
+        ) : null}
         {here.length === 0 ? (
           <div className="slot-empty">
             <button type="button" className="quiet-button" aria-label={`Hire ${slot}`} onClick={() => onHire(role, role === "designer" ? null : tier)}>
               Hire
             </button>
           </div>
+        ) : here.length < limit ? (
+          <button
+            type="button"
+            className="quiet-button slot-add-more"
+            aria-label={`Hire another ${slot}`}
+            onClick={() => onHire(role, tier)}
+          >
+            + Hire ({here.length}/{limit})
+          </button>
         ) : null}
       </td>
     );

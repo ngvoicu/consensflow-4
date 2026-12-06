@@ -34,7 +34,8 @@ pub enum BoardError {
     /// The thing named is there, and this cannot be done to it as it stands.
     #[error("{0}")]
     Refused(String),
-    /// A role and tier another member holds: a slot holds one member. Says whose.
+    /// A role and tier slot that is already at capacity (up to [`MOST_PER_SLOT`] for tiered roles,
+    /// or `1` for the image designer).
     #[error("{0}")]
     SlotTaken(String),
 }
@@ -61,15 +62,21 @@ pub struct MemberRemoval {
     pub handed_over_messages: usize,
 }
 
-/// The refusal of a slot `name` holds: `role` at `tier` (the image designer's at none).
-fn slot_taken(role: MemberRole, tier: Option<Tier>, name: &str) -> BoardError {
+/// Maximum parallel primary instances allowed in a single tiered `(role, tier)` slot.
+/// The tier-less image designer remains limited to `1` per project.
+pub const MOST_PER_SLOT: usize = 5;
+
+/// The refusal of a slot at capacity: `role` at `tier` (the image designer's at none).
+fn slot_taken(role: MemberRole, tier: Option<Tier>, holders: &[cf_ledger::Member]) -> BoardError {
+    let names = holders.iter().map(|h| format!("@{}", h.name)).collect::<Vec<_>>().join(", ");
     BoardError::SlotTaken(match tier {
         Some(tier) => format!(
-            "the {} {} slot is @{name}'s: a role and tier holds one member. Pick another tier",
+            "the {} {} slot is full ({}/{MOST_PER_SLOT} instances: {names}). Pick another tier or fire one first",
             tier.word(),
-            role.name()
+            role.name(),
+            holders.len()
         ),
-        None => format!("a project has one {}: @{name} holds its slot", role.name()),
+        None => format!("a project has one {}: {names} holds its slot", role.name()),
     })
 }
 

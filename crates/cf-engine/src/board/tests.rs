@@ -677,26 +677,38 @@ fn a_role_held_only_at_critical_falls_back_to_critical_for_lower_tiers_and_re_ro
 }
 
 #[test]
-fn a_role_and_tier_holds_one_member_and_another_added_there_is_refused_naming_whose() {
+fn a_role_and_tier_holds_up_to_five_instances_and_a_sixth_is_refused_with_slot_taken() {
     let (board, project, _lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
     let you = Caller::Person;
+    for n in 2..=MOST_PER_SLOT {
+        board
+            .member_add_tiered(
+                &you,
+                &project,
+                &format!("w{n}"),
+                MemberRole::Worker,
+                Some(Tier::Standard),
+                "codex",
+                None,
+                &[],
+                &format!("p-w{n}"),
+            )
+            .unwrap();
+    }
     let refused = board
-        .member_add_tiered(&you, &project, "w2", MemberRole::Worker, Some(Tier::Standard), "codex", None, &[], "p-w2")
+        .member_add_tiered(&you, &project, "w6", MemberRole::Worker, Some(Tier::Standard), "codex", None, &[], "p-w6")
         .unwrap_err();
     assert_eq!(refused.code(), "slot-taken");
-    assert!(
-        refused.to_string().contains("the standard worker slot is @w1's: a role and tier holds one member"),
-        "{refused}"
-    );
-    assert!(board.ledger().member_by_name(project.id, "w2").unwrap().is_none(), "nothing added");
+    assert!(refused.to_string().contains("the standard worker slot is full (5/5 instances:"), "{refused}");
+    assert!(board.ledger().member_by_name(project.id, "w6").unwrap().is_none(), "nothing added");
     // Another tier of the role, or another role at the tier, is another slot.
     board
-        .member_add_tiered(&you, &project, "w2", MemberRole::Worker, Some(Tier::Complex), "codex", None, &[], "p-w2")
+        .member_add_tiered(&you, &project, "w6", MemberRole::Worker, Some(Tier::Complex), "codex", None, &[], "p-w6")
         .unwrap();
     board
         .member_add_tiered(&you, &project, "r1", MemberRole::Reviewer, Some(Tier::Standard), "pi", None, &[], "p-r1")
         .unwrap();
-    // The image designer's one slot has no tier.
+    // The image designer's one slot has no tier and stays limited to 1.
     let runs = Runs { harness: "codex", model: None, effort: None, model_name: None, args: &[] };
     board.member_add_runs(&you, &project, "d1", MemberRole::Designer, None, &runs, "p-d1").unwrap();
     let second = board.member_add_runs(&you, &project, "d2", MemberRole::Designer, None, &runs, "p-d2").unwrap_err();
@@ -705,7 +717,7 @@ fn a_role_and_tier_holds_one_member_and_another_added_there_is_refused_naming_wh
 }
 
 #[test]
-fn a_new_projects_team_that_names_one_slot_twice_is_refused_whole() {
+fn a_new_projects_team_allows_up_to_five_in_one_slot_and_refuses_a_sixth_whole() {
     let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
     let spec = |name: &str, role: MemberRole, tier: Option<Tier>| MemberSpec {
         name: name.to_owned(),
@@ -719,21 +731,72 @@ fn a_new_projects_team_that_names_one_slot_twice_is_refused_whole() {
         tier,
         backup_of: None,
     };
-    let team = [
-        spec("chief", MemberRole::Chief, None),
-        spec("w1", MemberRole::Worker, Some(Tier::Standard)),
-        spec("w2", MemberRole::Worker, Some(Tier::Standard)),
-    ];
-    let passes = ["p1", "p2", "p3"].map(str::to_owned);
-    let refused = board.project_start(&Caller::Person, "/work/twice", None, &team, &passes).unwrap_err();
+    let mut team = vec![spec("chief", MemberRole::Chief, None)];
+    for n in 1..=6 {
+        team.push(spec(&format!("w{n}"), MemberRole::Worker, Some(Tier::Standard)));
+    }
+    let passes: Vec<String> = (0..team.len()).map(|i| format!("p{i}")).collect();
+    let refused = board.project_start(&Caller::Person, "/work/six", None, &team, &passes).unwrap_err();
     assert_eq!(refused.code(), "slot-taken");
-    assert!(refused.to_string().contains("the standard worker slot is @w1's"), "{refused}");
+    assert!(refused.to_string().contains("the standard worker slot is full (5/5 instances:"), "{refused}");
     assert!(board.ledger().projects().unwrap().is_empty(), "nothing of it is kept");
-    // At another tier, it starts cleanly.
-    let team = [team[0].clone(), team[1].clone(), MemberSpec { tier: Some(Tier::Complex), ..team[2].clone() }];
-    let (_, added) = board.project_start(&Caller::Person, "/work/twice", None, &team, &passes).unwrap();
-    assert_eq!(added[1].role, MemberRole::Worker);
-    assert_eq!(added[2].tier, Some(Tier::Complex));
+    // 5 in standard + 1 in complex starts cleanly.
+    team[6].tier = Some(Tier::Complex);
+    let (_, added) = board.project_start(&Caller::Person, "/work/six", None, &team, &passes).unwrap();
+    assert_eq!(added.len(), 7);
+    assert_eq!(added[5].tier, Some(Tier::Standard));
+    assert_eq!(added[6].tier, Some(Tier::Complex));
+}
+
+#[test]
+fn five_parallel_instances_fan_out_queue_fifo_and_prefer_healthy_primary_over_cooldown_backup() {
+    let (board, project, lead) = tiered(&[
+        ("w1", MemberRole::Worker, Tier::Standard, "pi"),
+        ("w2", MemberRole::Worker, Tier::Standard, "pi"),
+        ("w3", MemberRole::Worker, Tier::Standard, "pi"),
+        ("w4", MemberRole::Worker, Tier::Standard, "pi"),
+        ("w5", MemberRole::Worker, Tier::Standard, "pi"),
+    ]);
+    // 5 routed tasks fan out across w1..w5 in parallel; 6th queues FIFO with all 5 busy holders.
+    let mut active = Vec::new();
+    for i in 1..=5 {
+        let t = board
+            .task_new_routed(&lead, &project, &format!("Task {i}"), "", MemberRole::Worker, Tier::Standard)
+            .unwrap();
+        assert_eq!(holder(&board, &t).as_deref(), Some(format!("w{i}").as_str()));
+        active.push(t);
+    }
+    let queued = board.task_new_routed(&lead, &project, "Task 6", "", MemberRole::Worker, Tier::Standard).unwrap();
+    assert_eq!((queued.state, queued.assignee), (TaskState::Lined, None));
+    let view = board.task_view(&queued).unwrap();
+    assert_eq!(
+        view.slot_wait,
+        Some(cf_proto::SlotWait::Busy {
+            member: "w1, w2, w3, w4, w5".to_owned(),
+            holding: vec!["T-2".into(), "T-3".into(), "T-4".into(), "T-5".into(), "T-6".into()],
+        })
+    );
+    // Freeing w4 immediately pulls Task 6 onto w4.
+    let w4 = Caller::Member(board.ledger().member_by_name(project.id, "w4").unwrap().unwrap());
+    board.task_finish(&w4, Some(active[3].id), "done").unwrap();
+    board.accepted(active[3].id).unwrap();
+    assert_eq!(holder(&board, &board.reread(queued.id).unwrap()).as_deref(), Some("w4"));
+
+    // Put w1 on cooldown with a backup, free w1 and w2: next routed task prefers healthy primary w2.
+    let you = Caller::Person;
+    let w1_row = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+    board.member_backup(&you, &project, "w1", None, &runs_on("codex"), "p-bak").unwrap();
+    board.ledger().member_cooldown_set(w1_row.id, 60_000, "quota").unwrap();
+    for (idx, name) in [(0, "w1"), (1, "w2")] {
+        let caller = Caller::Member(board.ledger().member_by_name(project.id, name).unwrap().unwrap());
+        board.task_finish(&caller, Some(active[idx].id), "done").unwrap();
+        board.accepted(active[idx].id).unwrap();
+    }
+    let t7 = board.task_new_routed(&lead, &project, "Task 7", "", MemberRole::Worker, Tier::Standard).unwrap();
+    assert_eq!(holder(&board, &t7).as_deref(), Some("w2"));
+    // Once w2 is busy again, next routed task uses w1-backup.
+    let t8 = board.task_new_routed(&lead, &project, "Task 8", "", MemberRole::Worker, Tier::Standard).unwrap();
+    assert_eq!(holder(&board, &t8).as_deref(), Some("w1-backup"));
 }
 
 #[test]
@@ -792,21 +855,51 @@ fn a_slot_held_by_two_from_a_store_of_before_gives_its_tasks_to_the_earliest_add
             2,
         )
         .unwrap();
-    // First task goes to w1 (earliest added); second lines up rather than spilling to w2 (`A2-01`).
+    // Routed tasks fan out across both parallel instances (w1, then w2), queuing FIFO once all
+    // instances in the slot are busy!
     let t0 = board.task_new_routed(&lead, &project, "T0", "", MemberRole::Worker, Tier::Standard).unwrap();
     assert_eq!(holder(&board, &t0).as_deref(), Some("w1"));
     let t1 = board.task_new_routed(&lead, &project, "T1", "", MemberRole::Worker, Tier::Standard).unwrap();
-    assert_eq!((t1.state, t1.assignee), (TaskState::Lined, None));
-    // w1 stopped by the person: the next waits for it, and is not given to w2.
-    let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
-    board.ledger().member_set_stopped(w1.id, true).unwrap();
+    assert_eq!(holder(&board, &t1).as_deref(), Some("w2"));
+    let t2 = board.task_new_routed(&lead, &project, "T2", "", MemberRole::Worker, Tier::Standard).unwrap();
+    assert_eq!((t2.state, t2.assignee), (TaskState::Lined, None));
+    // Accepting t1 frees w2, which immediately pulls t2 from the FIFO queue (not only w1!).
+    let w2_caller = Caller::Member(board.ledger().member_by_name(project.id, "w2").unwrap().unwrap());
+    board.task_finish(&w2_caller, Some(t1.id), "done").unwrap();
+    board.accepted(t1.id).unwrap();
+    let pulled = board.reread(t2.id).unwrap();
+    assert_eq!((pulled.state, holder(&board, &pulled).as_deref()), (TaskState::Queued, Some("w2")));
+    // When all instances are stopped, a newly routed task lines up with aggregated Stopped wait.
+    for name in ["w1", "w2"] {
+        let m = board.ledger().member_by_name(project.id, name).unwrap().unwrap();
+        board.ledger().member_set_stopped(m.id, true).unwrap();
+    }
     let waits = board.task_new_routed(&lead, &project, "T3", "", MemberRole::Worker, Tier::Standard).unwrap();
     assert_eq!((waits.state, waits.assignee), (TaskState::Lined, None));
-    // Neither is moved into the other's slot, nor a third added to it.
+    let view = board.task_view(&waits).unwrap();
+    assert_eq!(view.slot_wait, Some(cf_proto::SlotWait::Stopped { member: "w1, w2".to_owned() }));
+    // Up to 5 instances can be added; the 6th is refused with `slot-taken`.
     let you = Caller::Person;
+    for n in 3..=MOST_PER_SLOT {
+        board
+            .member_add_tiered(
+                &you,
+                &project,
+                &format!("w{n}"),
+                MemberRole::Worker,
+                Some(Tier::Standard),
+                "pi",
+                None,
+                &[],
+                &format!("p-w{n}"),
+            )
+            .unwrap();
+    }
+    // Adding w3 also immediately picked up the waiting T3!
+    assert_eq!(holder(&board, &board.reread(waits.id).unwrap()).as_deref(), Some("w3"));
     assert_eq!(
         board
-            .member_add_tiered(&you, &project, "w3", MemberRole::Worker, Some(Tier::Standard), "pi", None, &[], "p-w3")
+            .member_add_tiered(&you, &project, "w6", MemberRole::Worker, Some(Tier::Standard), "pi", None, &[], "p-w6")
             .unwrap_err()
             .code(),
         "slot-taken"
@@ -829,10 +922,29 @@ fn a_backup_is_a_member_of_its_own_one_a_member_and_none_for_a_coordinator_the_i
     // It holds no slot: the slot stays w1's, and a task by role and tier goes to w1.
     let task = board.task_new_routed(&lead, &project, "One", "", MemberRole::Worker, Tier::Standard).unwrap();
     assert_eq!(holder(&board, &task).as_deref(), Some("w1"));
+    // A backup does not occupy one of the 5 primary slot instances: w2..w5 still fit alongside w1 + w1-backup.
+    for n in 2..=MOST_PER_SLOT {
+        board
+            .member_add_tiered(
+                &you,
+                &project,
+                &format!("w{n}"),
+                MemberRole::Worker,
+                Some(Tier::Standard),
+                "pi",
+                None,
+                &[],
+                &format!("p-w{n}"),
+            )
+            .unwrap();
+    }
     let taken = board
-        .member_add_tiered(&you, &project, "w2", MemberRole::Worker, Some(Tier::Standard), "pi", None, &[], "p-w2")
+        .member_add_tiered(&you, &project, "w6", MemberRole::Worker, Some(Tier::Standard), "pi", None, &[], "p-w6")
         .unwrap_err();
-    assert!(taken.to_string().contains("slot is @w1's"), "{taken}");
+    assert!(taken.to_string().contains("the standard worker slot is full (5/5 instances:"), "{taken}");
+    for n in 2..=MOST_PER_SLOT {
+        board.member_remove(&you, &project, &format!("w{n}")).unwrap();
+    }
     // Its tier is its member's, moved with it; it has no role of its own to give.
     assert!(board
         .member_tier(&you, &project, "w1-backup", Tier::Light)
@@ -1244,21 +1356,40 @@ fn a_member_whose_tier_the_person_changes_is_given_by_its_new_tier_at_once() {
         ("w3", MemberRole::Worker, Tier::Standard, "pi"),
     ]);
     board.task_new_routed(&lead, &project, "One", "", MemberRole::Worker, Tier::Complex).unwrap();
-    // The complex and standard workers stopped by the person: the next waits in the complex
-    // workers' line.
+    let you = Caller::Person;
+    // The complex and standard workers stopped by the person; fill complex to 5/5 (all stopped)
+    // so moving w2 into complex is refused (`slot-taken`).
     for name in ["w1", "w3"] {
         let member = board.ledger().member_by_name(project.id, name).unwrap().unwrap();
         board.ledger().member_set_stopped(member.id, true).unwrap();
     }
+    for n in 4..=7 {
+        board
+            .member_add_tiered(
+                &you,
+                &project,
+                &format!("wc{n}"),
+                MemberRole::Worker,
+                Some(Tier::Complex),
+                "pi",
+                None,
+                &[],
+                &format!("p-wc{n}"),
+            )
+            .unwrap();
+        let added = board.ledger().member_by_name(project.id, &format!("wc{n}")).unwrap().unwrap();
+        board.ledger().member_set_stopped(added.id, true).unwrap();
+    }
     let waits = board.task_new_routed(&lead, &project, "Two", "", MemberRole::Worker, Tier::Complex).unwrap();
     assert_eq!((waits.state, waits.assignee), (TaskState::Lined, None));
-    let you = Caller::Person;
-    // The complex slot is w1's, stopped or not: w2 is not moved into it.
     let taken = board.member_tier(&you, &project, "w2", Tier::Complex).unwrap_err();
     assert_eq!(taken.code(), "slot-taken");
-    assert!(taken.to_string().contains("the complex worker slot is @w1's"), "{taken}");
-    // w1 moved to critical, the slot is free. The task waits on for standard, the nearest
-    // held (w3's, stopped), not for w2's light.
+    assert!(taken.to_string().contains("the complex worker slot is full (5/5 instances:"), "{taken}");
+    // Remove extra complex placeholders and move w1 to critical, freeing the complex slot.
+    // The waiting task still waits on standard (w3, stopped), not w2's light.
+    for n in 4..=7 {
+        board.member_remove(&you, &project, &format!("wc{n}")).unwrap();
+    }
     assert_eq!(board.member_tier(&you, &project, "w1", Tier::Critical).unwrap().tier, Some(Tier::Critical));
     let still = board.reread(waits.id).unwrap();
     assert_eq!((still.state, still.assignee), (TaskState::Lined, None));

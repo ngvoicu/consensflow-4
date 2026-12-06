@@ -141,9 +141,9 @@ fn coordinator_delegation(role: MemberRole, own_hands: bool, held: &[MemberRole]
         );
     }
     let shared_note = if role == MemberRole::Lead {
-        "Team members are shared with the other leads; each (role, tier) slot runs a single active task at a time (different roles and tiers run in parallel), and a slot takes its next queued task in FIFO order when you accept or cancel the one it holds."
+        "Team members are shared with the other leads; each (role, tier) slot can hold up to 5 parallel instances (each running one active task at a time), routed tasks fan out across all free instances automatically, and any freed instance takes the next queued task in FIFO order when you accept or cancel the one it holds."
     } else {
-        "Each (role, tier) slot runs a single active task at a time (different roles and tiers run in parallel), and a slot takes its next queued task in FIFO order when you accept or cancel the one it holds."
+        "Each (role, tier) slot can hold up to 5 parallel instances (each running one active task at a time), routed tasks fan out across all free instances automatically, and any freed instance takes the next queued task in FIFO order when you accept or cancel the one it holds."
     };
     let uses = role_uses(held);
     format!(
