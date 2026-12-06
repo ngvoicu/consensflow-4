@@ -4,7 +4,7 @@
 //! - **One read per harness at a time.** An ask shares a read only when that read began after the
 //!   ask was made, so no one is answered with a list older than their asking; a Refresh always
 //!   reads for itself.
-//! - **Each read has a name** (`<this host's nonce>.<count>`), and the last eight of each harness
+//! - **Each read has a name** (`<this host's nonce>.<harness>.<count>`), and the last eight of each harness
 //!   are kept: a pick names the read it was made from, and is checked against it, or against a
 //!   new read when that one is no longer kept. Nothing is accepted unchecked: a pick no read
 //!   lists is refused, and says why.
@@ -82,7 +82,7 @@ impl ModelReads {
             let mut state = reads.state.lock().unwrap_or_else(PoisonError::into_inner);
             if let (false, Some((number, listing))) = (refresh, &state.last) {
                 if *number > asked {
-                    let named = (!listing.models.is_empty()).then(|| self.name(*number));
+                    let named = (!listing.models.is_empty()).then(|| self.name(harness, *number));
                     return (listing.clone(), named);
                 }
             }
@@ -95,7 +95,7 @@ impl ModelReads {
         if listing.models.is_empty() {
             return (listing, None);
         }
-        let name = self.name(number);
+        let name = self.name(harness, number);
         state.kept.push_back((name.clone(), listing.clone()));
         while state.kept.len() > KEPT_READS {
             state.kept.pop_front();
@@ -103,8 +103,8 @@ impl ModelReads {
         (listing, Some(name))
     }
 
-    fn name(&self, number: u64) -> String {
-        format!("{}.{number}", self.nonce)
+    fn name(&self, harness: &str, number: u64) -> String {
+        format!("{}.{harness}.{number}", self.nonce)
     }
 
     /// The read named `name` of `harness`, while it is kept.
@@ -300,7 +300,9 @@ mod tests {
         assert_ne!(second, third);
         drop(read);
         assert_eq!(count, 3);
-        // Each is kept by its name, the last eight.
+        // Each is kept by its name, the last eight, and names differ across harnesses.
+        let (_, codex_first) = reads.read("codex", false, || listed(&["a"]));
+        assert_ne!(first, codex_first);
         assert!(reads.kept("pi", first.as_deref().unwrap()).is_some());
         assert!(reads.kept("codex", first.as_deref().unwrap()).is_none());
     }

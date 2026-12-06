@@ -121,7 +121,15 @@ export function ProjectSettingsDialog({
   } | null>(null);
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
-  const [said, setSaid] = useState<string | null>(null);
+  const [said, setSaid] = useState<{ where: "leadership" | "slots"; text: string } | null>(null);
+
+  const openForm = (next: typeof open) => {
+    setFiringCoord(null);
+    setRefusal(null);
+    setSaid(null);
+    setOpen(next);
+  };
+  const setDraft = (draft: MemberDraft) => setOpen((was) => (was ? { ...was, draft } : null));
 
   const ownOf = (name: string | null): Own => {
     const member = board.members.find((one) => one.name === name);
@@ -154,11 +162,12 @@ export function ProjectSettingsDialog({
     if (answer.reply.reply === "memberRemoved" && answer.reply.handed_over_to) {
       const tasks = answer.reply.handed_over_tasks;
       const msgs = answer.reply.handed_over_messages;
-      setSaid(
-        `${firingCoord.name} is fired; open work handed over to @${answer.reply.handed_over_to} (${tasks} task${tasks === 1 ? "" : "s"}, ${msgs} message${msgs === 1 ? "" : "s"}).`,
-      );
+      setSaid({
+        where: "leadership",
+        text: `${firingCoord.name} is fired; open work handed over to @${answer.reply.handed_over_to} (${tasks} task${tasks === 1 ? "" : "s"}, ${msgs} message${msgs === 1 ? "" : "s"}).`,
+      });
     } else {
-      setSaid(`${firingCoord.name} is fired.`);
+      setSaid({ where: "leadership", text: `${firingCoord.name} is fired.` });
     }
     setFiringCoord(null);
     onChanged();
@@ -212,6 +221,7 @@ export function ProjectSettingsDialog({
       setRefusal(answer.why);
       return;
     }
+    const where: "leadership" | "slots" = open.slotRole ? "slots" : "leadership";
     // A member's tier, when edited to another tier.
     const was = board.members.find((member) => member.name === open.member);
     if (open.member !== null && was?.backupOf === null && spec.tier !== null && spec.tier !== (was.tier ?? null)) {
@@ -219,6 +229,8 @@ export function ProjectSettingsDialog({
       if (!tier.ok) {
         setBusy(false);
         setRefusal(tier.why);
+        // `memberChange` already committed above; refresh so the UI shows what saved.
+        onChanged();
         return;
       }
     }
@@ -228,6 +240,8 @@ export function ProjectSettingsDialog({
       if (!hands.ok) {
         setBusy(false);
         setRefusal(hands.why);
+        // `memberChange` already committed above; refresh so the UI shows what saved.
+        onChanged();
         return;
       }
     }
@@ -235,14 +249,18 @@ export function ProjectSettingsDialog({
     if (answer.reply.reply === "memberChanged") {
       const now = answer.reply.member;
       const on = [harnessName(now.harness), now.modelName ?? now.model, now.effort].filter(Boolean).join(" · ");
-      setSaid(
-        now.restartsAtRest
+      setSaid({
+        where,
+        text: now.restartsAtRest
           ? `${now.name} runs on ${on}: its terminal is started again on its own conversation as soon as it is at rest (between turns, nothing being told to it, nobody typing in it).`
           : `${now.name} runs on ${on} from its next start.${now.running ? " The terminal it has now goes on as it was started: Stop it and Start it to change it now." : ""}`,
-      );
+      });
     } else if (answer.reply.reply === "member") {
       const now = answer.reply.member;
-      setSaid(now.backupOf ? `${now.name} is ${now.backupOf}'s backup: it takes ${now.backupOf}'s tasks only when ${now.backupOf} cannot run them.` : `${now.name} is on the board.`);
+      setSaid({
+        where,
+        text: now.backupOf ? `${now.name} is ${now.backupOf}'s backup: it takes ${now.backupOf}'s tasks only when ${now.backupOf} cannot run them.` : `${now.name} is on the board.`,
+      });
     }
     setOpen(null);
     onChanged();
@@ -257,7 +275,7 @@ export function ProjectSettingsDialog({
       setRefusal(answer.why);
       return;
     }
-    setSaid(done);
+    setSaid({ where: "slots", text: done });
     onChanged();
   };
 
@@ -269,8 +287,7 @@ export function ProjectSettingsDialog({
     const member = board.members.find((one) => one.name === name);
     if (member) {
       const slotRole = rolesOf(member)[0] as TakingRole;
-      setFiringCoord(null);
-      setOpen({ member: name, draft: draftOf(member), role: member.role, slotRole, slotTier: member.tier });
+      openForm({ member: name, draft: draftOf(member), role: member.role, slotRole, slotTier: member.tier });
     }
   };
 
@@ -282,11 +299,9 @@ export function ProjectSettingsDialog({
     }
     const slotRole = rolesOf(member)[0] as TakingRole;
     if (what === "add") {
-      setFiringCoord(null);
-      setOpen({ member: null, draft: { ...emptyDraft(`${name}-backup`.slice(0, 32)), role: slotRole }, role: member.role, backupOf: name, slotRole, slotTier: member.tier });
+      openForm({ member: null, draft: { ...emptyDraft(`${name}-backup`.slice(0, 32)), role: slotRole }, role: member.role, backupOf: name, slotRole, slotTier: member.tier });
     } else if (backup && what === "change") {
-      setFiringCoord(null);
-      setOpen({ member: backup.name, draft: draftOf(backup), role: backup.role, slotRole, slotTier: member.tier });
+      openForm({ member: backup.name, draft: draftOf(backup), role: backup.role, slotRole, slotTier: member.tier });
     } else if (backup) {
       void actOn({ call: "memberRemove", name: backup.name }, `${backup.name} is fired.`);
     }
@@ -326,7 +341,7 @@ export function ProjectSettingsDialog({
           <input
             aria-label={open.backupOf !== undefined ? `Name of the backup of ${open.backupOf}` : "Name of the team member"}
             value={open.draft.name}
-            onChange={(event) => setOpen({ ...open, draft: { ...open.draft, name: event.target.value } })}
+            onChange={(event) => setOpen((was) => (was ? { ...was, draft: { ...was.draft, name: event.target.value } } : null))}
             required
             autoComplete="off"
             spellCheck={false}
@@ -335,13 +350,13 @@ export function ProjectSettingsDialog({
         </label>
       ) : null}
       {open.member !== null && takesTasks(open.role) && !isBackup ? (
-        <RoleAndTier draft={open.draft} onChange={(draft) => setOpen({ ...open, draft })} about={about} tierOnly />
+        <RoleAndTier draft={open.draft} onChange={setDraft} about={about} tierOnly />
       ) : null}
       <MemberFields
         draft={open.draft}
         harnesses={harnesses}
         models={models}
-        onChange={(draft) => setOpen({ ...open, draft })}
+        onChange={setDraft}
         about={about}
         fresh={open.member === null}
         harnessLocked={open.member !== null && !takesTasks(open.role)}
@@ -356,17 +371,29 @@ export function ProjectSettingsDialog({
           </button>
         </p>
       ) : null}
-      {takesTasks(open.role) ? null : <OwnHands draft={open.draft} onChange={(draft) => setOpen({ ...open, draft })} about={about} />}
+      {takesTasks(open.role) ? null : <OwnHands draft={open.draft} onChange={setDraft} about={about} />}
       {waits ? (
         <p className="dialog-note model-wait" role="status">
           {waits[0]?.toUpperCase()}
           {waits.slice(1)}
         </p>
       ) : null}
+      {refusal ? (
+        <p className="dialog-refusal" role="alert">
+          {refusal}
+        </p>
+      ) : null}
       <button type="submit" className="primary-button" disabled={busy || waits !== null}>
-        {open.member === null ? "Hire" : "Save"}
+        {busy ? (open.member === null ? "Hiring…" : "Saving…") : open.member === null ? "Hire" : "Save"}
       </button>
-      <button type="button" className="quiet-button" onClick={() => setOpen(null)}>
+      <button
+        type="button"
+        className="quiet-button"
+        onClick={() => {
+          setRefusal(null);
+          setOpen(null);
+        }}
+      >
         Cancel
       </button>
     </form>
@@ -420,10 +447,7 @@ export function ProjectSettingsDialog({
                     type="button"
                     className="quiet-button"
                     aria-label={`Edit ${chief.name}`}
-                    onClick={() => {
-                      setFiringCoord(null);
-                      setOpen({ member: chief.name, draft: draftOf(chief), role: chief.role });
-                    }}
+                    onClick={() => openForm({ member: chief.name, draft: draftOf(chief), role: chief.role })}
                   >
                     Edit
                   </button>
@@ -438,10 +462,7 @@ export function ProjectSettingsDialog({
                 <button
                   type="button"
                   className="quiet-button"
-                  onClick={() => {
-                    setFiringCoord(null);
-                    setOpen({ member: null, draft: emptyDraft("chief"), role: "chief" });
-                  }}
+                  onClick={() => openForm({ member: null, draft: emptyDraft("chief"), role: "chief" })}
                 >
                   Hire Chief
                 </button>
@@ -473,10 +494,7 @@ export function ProjectSettingsDialog({
                     type="button"
                     className="quiet-button"
                     aria-label={`Edit ${lead.name}`}
-                    onClick={() => {
-                      setFiringCoord(null);
-                      setOpen({ member: lead.name, draft: draftOf(lead), role: lead.role });
-                    }}
+                    onClick={() => openForm({ member: lead.name, draft: draftOf(lead), role: lead.role })}
                   >
                     Edit
                   </button>
@@ -492,10 +510,9 @@ export function ProjectSettingsDialog({
                 <button
                   type="button"
                   className="quiet-button"
-                  onClick={() => {
-                    setFiringCoord(null);
-                    setOpen({ member: null, draft: emptyDraft(nextName("lead", members.map((member) => member.name))), role: "lead" });
-                  }}
+                  onClick={() =>
+                    openForm({ member: null, draft: emptyDraft(nextName("lead", members.map((member) => member.name))), role: "lead" })
+                  }
                 >
                   Hire Lead
                 </button>
@@ -531,13 +548,30 @@ export function ProjectSettingsDialog({
                     ))}
                 </select>
               </label>
+              {refusal ? (
+                <p className="dialog-refusal" role="alert">
+                  {refusal}
+                </p>
+              ) : null}
               <button type="submit" className="danger-button" disabled={busy} aria-label={`Confirm firing ${firingCoord.name}`}>
                 Confirm fire
               </button>
-              <button type="button" className="quiet-button" onClick={() => setFiringCoord(null)}>
+              <button
+                type="button"
+                className="quiet-button"
+                onClick={() => {
+                  setRefusal(null);
+                  setFiringCoord(null);
+                }}
+              >
                 Cancel
               </button>
             </form>
+          ) : null}
+          {said?.where === "leadership" ? (
+            <p className="dialog-note" role="status">
+              {said.text}
+            </p>
           ) : null}
         </fieldset>
         <fieldset className="project-section">
@@ -549,27 +583,26 @@ export function ProjectSettingsDialog({
             cards={cards}
             forms={open?.slotRole ? { [open.slotRole]: { content: form, tier: open.slotTier } } : {}}
             confirmFire
-            onHire={(role, tier) => {
-              setFiringCoord(null);
-              setOpen({
+            onHire={(role, tier) =>
+              openForm({
                 member: null,
                 draft: { ...emptyDraft(nextName(NAME_PREFIX[role], board.members.map((member) => member.name))), role, tier: tier ?? "" },
                 role,
                 slotRole: role,
                 slotTier: tier,
-              });
-            }}
+              })
+            }
             onFire={fireFromSlot}
             onEdit={editFromSlot}
             onBackup={backupFromSlot}
             onTryAgain={(name) => void actOn({ call: "memberStart", name }, `${name} is ready to take tasks again.`)}
           />
-          {said ? (
+          {said?.where === "slots" ? (
             <p className="dialog-note" role="status">
-              {said}
+              {said.text}
             </p>
           ) : null}
-          {refusal ? (
+          {refusal && !open && !firingCoord ? (
             <p className="dialog-refusal" role="alert">
               {refusal}
             </p>
@@ -602,7 +635,7 @@ export function ProjectSettingsDialog({
           project={project.slug}
           member={switchingMember}
           onSaid={(words) => {
-            setSaid(words);
+            setSaid({ where: "leadership", text: words });
             setOpen(null);
             onChanged();
           }}

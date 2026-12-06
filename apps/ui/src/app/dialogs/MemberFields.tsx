@@ -88,7 +88,9 @@ export function MemberFields({
   useEffect(() => {
     const cur = latest.current.draft;
     if (designer && (cur.harness !== designerId || cur.model !== "" || cur.effort !== "")) {
-      latest.current.onChange({ ...cur, harness: designerId, model: "", effort: "", read: null, args: [] });
+      const next = { ...cur, harness: designerId, model: "", effort: "", read: null, args: [] };
+      latest.current.draft = next;
+      latest.current.onChange(next);
     }
   }, [designer, designerId]);
 
@@ -113,22 +115,29 @@ export function MemberFields({
   // A member with no model picked is given the harness's own default once its list is read.
   useEffect(() => {
     const cur = latest.current.draft;
-    if (!ownKept && cur.harness !== "" && cur.model === "" && fallbackModel !== null) {
-      latest.current.onChange({ ...cur, model: fallbackModel, effort: fallbackEffort, read: token });
+    if (!designer && !ownKept && cur.harness !== "" && cur.model === "" && fallbackModel !== null) {
+      const next = { ...cur, model: fallbackModel, effort: fallbackEffort, read: token };
+      latest.current.draft = next;
+      latest.current.onChange(next);
     }
-  }, [ownKept, draft.harness, draft.model, fallbackModel, fallbackEffort, token]);
+  }, [designer, ownKept, draft.harness, draft.model, fallbackModel, fallbackEffort, token]);
 
-  // A pick checked against each new read: on Refresh, and the list the dialog opened on.
+  // A pick checked against each new read: on Refresh, when re-opening Edit, and on dialog open.
   const readRef = useRef(read);
   readRef.current = read;
   useEffect(() => {
+    if (designer) {
+      return;
+    }
     const cur = latest.current.draft;
     const now = revalidated(cur, readRef.current);
     if (now) {
       setChanged(now.said);
-      latest.current.onChange({ ...cur, ...now.pick });
+      const next = { ...cur, ...now.pick };
+      latest.current.draft = next;
+      latest.current.onChange(next);
     }
-  }, [token, draft.model]);
+  }, [designer, token, draft.harness, draft.model, draft.read]);
 
   const chosen = listing?.models.find((one) => modelOf(one) === draft.model) ?? null;
   // A model not in the list now (or the list could not be read): its own is kept as it is;
@@ -213,7 +222,7 @@ export function MemberFields({
           disabled={!chosen || chosen.efforts.length === 0}
           onChange={(event) => {
             setChanged(null);
-            onChange({ ...draft, effort: event.target.value });
+            onChange({ ...draft, effort: event.target.value, read: token });
           }}
         >
           <option value="">{!chosen ? (unlisted && draft.effort ? draft.effort : "pick a model first") : chosen.efforts.length === 0 ? "no effort to pick" : "the harness's own"}</option>

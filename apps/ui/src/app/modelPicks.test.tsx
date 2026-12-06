@@ -170,6 +170,51 @@ describe("a new member waits for a usable list of its harness's models", () => {
     await send(at);
     expect(sent(pi.calls, "memberChange")).toMatchObject([{ name: "w1", model: null, effort: null }]);
   });
+
+  it("saves effort-only edit on an imported member (modelName null) even after re-clicking Edit", async () => {
+    const board: BoardView = {
+      project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false },
+      members: [
+        {
+          name: "gpt-6-2-sol-xhigh",
+          role: "tester",
+          harness: "pi",
+          model: "openai/gpt-5.6-luna",
+          effort: "low",
+          modelName: null,
+          args: [],
+          paneId: null,
+          running: false,
+          status: null,
+          unread: 0,
+          held: null,
+          stopped: false,
+          startedOn: null,
+          restartsAtRest: false,
+          switchingTo: null,
+          note: null,
+          ownHands: false,
+          backupOf: null,
+          terminals: [],
+          tier: "complex",
+        },
+      ],
+      tasks: [],
+      unreadForYou: 0,
+      change: 0,
+    };
+    const pi = host([[luna, fable]]);
+    const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board} onChanged={() => undefined} onClose={() => undefined} />);
+    await act(async () => button(at, "Edit gpt-6-2-sol-xhigh").click());
+    // Re-click Edit while the same member's form is already mounted (resets draft.read to null).
+    await act(async () => button(at, "Edit gpt-6-2-sol-xhigh").click());
+    set(field(at, "Effort for gpt-6-2-sol-xhigh"), "high");
+    expect(button(at, "Save").disabled).toBe(false);
+    await send(at);
+    expect(sent(pi.calls, "memberChange")).toMatchObject([
+      { name: "gpt-6-2-sol-xhigh", harness: "pi", model: "openai/gpt-5.6-luna", effort: "high", read: "r.1" },
+    ]);
+  });
 });
 
 describe("a Refresh checks every pick on that harness against the new list", () => {

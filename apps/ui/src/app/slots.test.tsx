@@ -338,6 +338,36 @@ describe("Project settings: Leadership & team slots", () => {
     set(select, "lead2");
     await press(page, "Confirm firing lead1");
     expect(calls.filter((call) => call.call === "memberRemove")).toEqual([{ call: "memberRemove", name: "lead1", handover_to: "lead2" }]);
+    const leadership = [...page.querySelectorAll("fieldset.project-section")][0]!;
+    expect(words(leadership.querySelector("[role=status]"))).toContain("lead1 is fired");
+  });
+
+  it("shows refusal inline inside the open Edit form and refreshes after partial save", async () => {
+    const refusingBridge: Bridge = {
+      onEvent: () => () => undefined,
+      request: async (request): Promise<HostResponse> => {
+        if (request.op === "board" && request.call.call === "memberTier") {
+          return { kind: "error", code: "refused", message: "critical worker is already held by @w2" };
+        }
+        return bridge.request(request);
+      },
+    };
+    let refreshes = 0;
+    const page = await drawn(
+      <ProjectSettingsDialog bridge={refusingBridge} board={board(team)} onChanged={() => (refreshes += 1)} onClose={() => undefined} />,
+    );
+    await press(page, "Edit w1");
+    const editForm = page.querySelector("tr[data-role='worker'] + tr.slot-open-row form.staff-add")!;
+    set(field(page, "Tier of w1"), "critical");
+    await press(editForm, "Save");
+    // Alert sits directly inside the open inline form (not duplicated or hidden at modal bottom).
+    expect(words(editForm.querySelector("[role=alert]"))).toBe("critical worker is already held by @w2");
+    expect(page.querySelectorAll("[role=alert]").length).toBe(1);
+    // `memberChange` succeeded before `memberTier` refused, so onChanged() still fires.
+    expect(refreshes).toBe(1);
+    // Cancelling clears the stale refusal.
+    await press(editForm, "Cancel");
+    expect(page.querySelector("[role=alert]")).toBeNull();
   });
 });
 

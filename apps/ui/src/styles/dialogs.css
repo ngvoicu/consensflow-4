@@ -40,7 +40,7 @@ dialog.history-viewer { width: min(1100px, calc(100vw - 48px)); }
 .model-pick select { flex: 1; min-width: 0; max-width: 32em; }
 .dialog-note.model-read[role="status"] { color: var(--muted); flex-basis: 100%; overflow-wrap: anywhere; }
 .dialog-note.model-wait[role="status"] { color: var(--muted); flex-basis: 100%; overflow-wrap: anywhere; }
-.staff-add .dialog-note, .chief-pick .dialog-note { flex-basis: 100%; }
+.staff-add .dialog-note, .staff-add .dialog-refusal, .chief-pick .dialog-note, .chief-pick .dialog-refusal { flex-basis: 100%; }
 .dialog-form input[name="directory"] { font: 12px var(--mono); }
 /* A section of a project's settings, and of a new project: each a group of its own. */
 .chief-pick, .project-section { display: grid; gap: 12px; min-width: 0; margin: 0; border: 1px solid var(--line-soft); border-radius: 8px; padding: 10px 12px; }
