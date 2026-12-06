@@ -26,6 +26,7 @@ use tauri::Manager as _;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{watch, Mutex};
 
+mod link;
 mod machines;
 #[cfg(feature = "test-door")]
 mod test_door;
@@ -576,6 +577,7 @@ fn main() -> ExitCode {
                 host_connect,
                 host_request,
                 choose_folder,
+                link::open_link,
                 machines_list,
                 machine_select,
                 machine_add_probe,
@@ -603,6 +605,7 @@ fn main() -> ExitCode {
             host_connect,
             host_request,
             choose_folder,
+            link::open_link,
             machines_list,
             machine_select,
             machine_add_probe,

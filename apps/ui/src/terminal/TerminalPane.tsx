@@ -2,7 +2,9 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import { useEffect, useRef, useState } from "react";
 import type { Bridge } from "../host/bridge";
+import { openExternalLink } from "../host/tauriShell";
 import { PaneSession } from "./paneSession";
+import { plainWebLinks, terminalLinkHandler } from "./links";
 import { drawDimWords, pageTheme, TERMINAL_FONT } from "./look";
 import { sendOnlyThePersonsInput, sentInstead } from "./personsInput";
 
@@ -42,11 +44,23 @@ export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, 
       return;
     }
     const colours = pageTheme(element.ownerDocument);
+    let terminalRef: Terminal | undefined;
+    const link = terminalLinkHandler(
+      () => terminalRef?.element,
+      (url) => {
+        void openExternalLink(url).then((why) => {
+          if (why) {
+            notSent.current?.(why);
+          }
+        });
+      },
+    );
     const terminal = new Terminal({
       // The system's own monospace: a program's drawing needs its cell widths and box glyphs.
       fontFamily: TERMINAL_FONT,
       fontSize: 12,
       lineHeight: 1.16,
+      linkHandler: link,
       theme: colours,
       // A program's words, in any colour on any background it asks for, are drawn at 4.5 to 1
       // at least: the palette is bright for words on the well, which no colour can be and
@@ -57,6 +71,8 @@ export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, 
       scrollback: 10000,
       macOptionIsMeta: true,
     });
+    terminalRef = terminal;
+    const webLinks = terminal.registerLinkProvider(plainWebLinks(terminal, link));
     // Before anything is written into it: a pane's history is full of old questions.
     sendOnlyThePersonsInput(terminal);
     const fit = new FitAddon();
@@ -152,6 +168,7 @@ export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, 
       observer.disconnect();
       typed.dispose();
       typedBytes.dispose();
+      webLinks.dispose();
       session.current = null;
       void shown.detach().catch(() => undefined);
       terminal.dispose();

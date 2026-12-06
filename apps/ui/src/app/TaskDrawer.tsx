@@ -4,6 +4,7 @@ import type { TaskView } from "../bindings/TaskView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { finishedTaskKeepReason } from "./Board";
+import { LinkifiedText } from "./markdown";
 import { Problem } from "./parts";
 import { acceptedAs, columnOf, harnessName, stateWords, taskTerminals } from "./words";
 
@@ -174,20 +175,26 @@ export function TaskDrawer({
       <div className="drawer-body">
         <section className="drawer-section" data-section="brief">
           <h3 className="drawer-section-head">Brief</h3>
-          <p className="drawer-text">{task.brief || task.title}</p>
+          <p className="drawer-text">
+            <LinkifiedText text={task.brief || task.title} />
+          </p>
         </section>
 
         {task.result ? (
           <section className="drawer-section" data-section="result">
             <h3 className="drawer-section-head">Result</h3>
-            <p className="drawer-text">{task.result}</p>
+            <p className="drawer-text">
+              <LinkifiedText text={task.result} />
+            </p>
           </section>
         ) : null}
 
         {task.checked ? (
           <section className="drawer-section" data-section="checked">
             <h3 className="drawer-section-head">{stateWords(task, holder)}: what was verified</h3>
-            <p className="drawer-text">{task.checked.what}</p>
+            <p className="drawer-text">
+              <LinkifiedText text={task.checked.what} />
+            </p>
           </section>
         ) : null}
 

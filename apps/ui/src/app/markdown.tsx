@@ -1,7 +1,51 @@
 // Zero-dependency XSS-safe React Markdown renderer for the History viewer (`A2-17`, `#37`).
 // Never uses `dangerouslySetInnerHTML`, never emits `<img>` elements, and allows only `http:` / `https:` links.
 
-import { Fragment, type ReactNode } from "react";
+import { Fragment, type MouseEvent, type ReactNode } from "react";
+import { insideTheShell, openExternalLink } from "../host/tauriShell";
+import { cleanPlainUrl } from "../terminal/links";
+
+function handleExternalClick(href: string) {
+  return (event: MouseEvent<HTMLAnchorElement>) => {
+    if (!insideTheShell()) {
+      return;
+    }
+    event.preventDefault();
+    void openExternalLink(href);
+  };
+}
+
+/** Renders plain text with bare `http://` and `https://` URLs turned into safe external links. */
+export function LinkifiedText({ text }: { text: string }) {
+  const parts: ReactNode[] = [];
+  let cursor = 0;
+  let idx = 0;
+  for (const match of text.matchAll(/https?:\/\/[^\s<>"`]+/gi)) {
+    const start = match.index;
+    const before = start > 0 ? text[start - 1] : undefined;
+    const cleaned = cleanPlainUrl(match[0], before);
+    const safe = cleaned ? safeHttpUrl(cleaned) : null;
+    if (!cleaned || !safe) {
+      continue;
+    }
+    if (start > cursor) {
+      parts.push(<Fragment key={`t-${idx++}`}>{text.slice(cursor, start)}</Fragment>);
+    }
+    parts.push(
+      <a key={`u-${idx++}`} className="md-link" href={safe} target="_blank" rel="noopener noreferrer" onClick={handleExternalClick(safe)}>
+        {cleaned}
+      </a>,
+    );
+    cursor = start + cleaned.length;
+  }
+  if (parts.length === 0) {
+    return <>{text}</>;
+  }
+  if (cursor < text.length) {
+    parts.push(<Fragment key={`t-${idx++}`}>{text.slice(cursor)}</Fragment>);
+  }
+  return <>{parts}</>;
+}
 
 /** Validates an href and returns it only when it parses as an `http:` or `https:` URL. */
 export function safeHttpUrl(raw: string): string | null {
@@ -59,7 +103,7 @@ function renderInline(source: string, keyPrefix: string): ReactNode[] {
       const safe = safeHttpUrl(linkMatch[2] ?? "");
       if (safe) {
         out.push(
-          <a key={`${keyPrefix}-a${idx++}`} className="md-link" href={safe} target="_blank" rel="noopener noreferrer">
+          <a key={`${keyPrefix}-a${idx++}`} className="md-link" href={safe} target="_blank" rel="noopener noreferrer" onClick={handleExternalClick(safe)}>
             {renderInline(label, `${keyPrefix}-al${idx}`)}
           </a>,
         );
@@ -102,7 +146,7 @@ function renderInline(source: string, keyPrefix: string): ReactNode[] {
       const safe = safeHttpUrl(rawUrl);
       if (safe) {
         out.push(
-          <a key={`${keyPrefix}-u${idx++}`} className="md-link" href={safe} target="_blank" rel="noopener noreferrer">
+          <a key={`${keyPrefix}-u${idx++}`} className="md-link" href={safe} target="_blank" rel="noopener noreferrer" onClick={handleExternalClick(safe)}>
             {rawUrl}
           </a>,
         );

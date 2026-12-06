@@ -8,6 +8,7 @@ import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import type { InboxShown } from "../state/inboxRead";
 import { TaskCard } from "./Board";
+import { LinkifiedText } from "./markdown";
 import { Dialog } from "./parts";
 import { roleWords, rolesOf, TAKING_ROLES, takesTasks, TIERS } from "./projectForms";
 import { harnessName } from "./words";
@@ -83,7 +84,9 @@ export function Messages({
         <li key={message.id} className="strip" data-kind={message.kind}>
           <div className="strip-line">
             <span className="strip-number">{message.id}</span>
-            <span className="strip-title">{message.body}</span>
+            <span className="strip-title">
+              <LinkifiedText text={message.body} />
+            </span>
             <span className="strip-route">
               {message.kind} from {message.from}
               {message.taskId ? ` · ${message.taskId}` : ""}

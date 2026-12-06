@@ -101,3 +101,35 @@ export function insideTheShell(): boolean {
 export function chooseFolder(): Promise<string | null> {
   return invoke<string | null>("choose_folder").catch(() => null);
 }
+
+/**
+ * Opens a validated `http:` or `https:` URL in the person's default browser.
+ * In the desktop shell, asks the Tauri `open_link` command (since WKWebView/WebView2 ignore
+ * `target="_blank"` by default); in a plain browser, opens a new tab with `noopener,noreferrer`.
+ * Returns `null` on success, or an error message if refused.
+ */
+export async function openExternalLink(url: string): Promise<string | null> {
+  const trimmed = url.trim();
+  if (trimmed.length > 2048 || [...trimmed].some((char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127)) {
+    return "That web address cannot be opened.";
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return "That is not a valid web address.";
+  }
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+    return `Only http and https addresses can be opened, not ${parsed.protocol}`;
+  }
+  if (insideTheShell()) {
+    try {
+      await invoke<void>("open_link", { url: parsed.href });
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  }
+  window.open(parsed.href, "_blank", "noopener,noreferrer");
+  return null;
+}
