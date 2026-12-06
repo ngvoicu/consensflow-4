@@ -472,6 +472,9 @@ pub struct BoardRuntime {
     /// again opens every project paused. A project added in this run is not in it.
     paused: Mutex<HashSet<i64>>,
     wake: Notify,
+    /// Set whenever a delivery pass deferred a `try_lock()` on `self.turn` so `run()` schedules a
+    /// short retry instead of sleeping indefinitely with pending starts/switches.
+    turn_contended: std::sync::atomic::AtomicBool,
     /// What the telling of panes counts its time from.
     began: Instant,
     /// The host is ending, and its terminals with it: a terminal that ends now did not end
@@ -600,6 +603,7 @@ impl BoardRuntime {
             turn: Mutex::new(()),
             paused: Mutex::new(paused),
             wake: Notify::new(),
+            turn_contended: std::sync::atomic::AtomicBool::new(false),
             began: Instant::now(),
             models: crate::models::ModelReads::new(),
             closing: std::sync::atomic::AtomicBool::new(false),

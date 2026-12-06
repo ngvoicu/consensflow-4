@@ -76,6 +76,9 @@ impl BoardRuntime {
             let last = *self.written_down.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             consider(last + recovery::WRITE_DOWN_EVERY);
         }
+        if self.turn_contended.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            consider(Instant::now() + Duration::from_millis(25));
+        }
         earliest
     }
 

@@ -380,6 +380,12 @@ impl BoardRuntime {
         if task_given_step {
             self.board.step("a task given, not yet answered");
         }
+        // Release `self.turn` BEFORE notifying the delivery loop so any `try_lock()` in `deliver()`
+        // that raced with this mutation is guaranteed a fresh pass after `_turn` is free.
+        if _turn.is_some() {
+            drop(_turn);
+            self.wake.notify_one();
+        }
         Ok(reply)
     }
 

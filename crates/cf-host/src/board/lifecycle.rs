@@ -214,7 +214,10 @@ impl BoardRuntime {
         let _turn = match self.turn.try_lock() {
             Ok(turn) => turn,
             Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.turn_contended.store(true, std::sync::atomic::Ordering::Release);
+                return;
+            }
         };
         for key in held_no_more {
             let still = self
@@ -321,7 +324,10 @@ impl BoardRuntime {
         let _turn = match self.turn.try_lock() {
             Ok(turn) => turn,
             Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.turn_contended.store(true, std::sync::atomic::Ordering::Release);
+                return;
+            }
         };
         let now = self.now_ms();
         let waits = self
@@ -384,7 +390,10 @@ impl BoardRuntime {
         let _turn = match self.turn.try_lock() {
             Ok(turn) => turn,
             Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.turn_contended.store(true, std::sync::atomic::Ordering::Release);
+                return;
+            }
         };
         let now = self.now_ms();
         let Ok(Some(member)) = self.board.ledger().member(member_id) else {
@@ -427,7 +436,10 @@ impl BoardRuntime {
         let _turn = match self.turn.try_lock() {
             Ok(turn) => turn,
             Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.turn_contended.store(true, std::sync::atomic::Ordering::Release);
+                return;
+            }
         };
         let wanted = self
             .slots()
@@ -471,7 +483,10 @@ impl BoardRuntime {
             let _turn = match self.turn.try_lock() {
                 Ok(turn) => turn,
                 Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => return,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    self.turn_contended.store(true, std::sync::atomic::Ordering::Release);
+                    return;
+                }
             };
             if can_start().is_none() {
                 return;
