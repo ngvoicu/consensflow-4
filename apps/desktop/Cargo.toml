@@ -1,6 +1,6 @@
 [package]
 name = "cf-desktop"
-version = "4.0.0-alpha.4"
+version = "4.0.0-alpha.5"
 edition = "2021"
 publish = false
 description = "The ConsensFlow 4 window: a thin shell between the pages and the host."
