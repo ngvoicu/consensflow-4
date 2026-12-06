@@ -317,6 +317,7 @@ impl BoardRuntime {
                         other,
                         BoardCall::ProjectRename { .. }
                             | BoardCall::ProjectDescribe { .. }
+                            | BoardCall::ProjectRemove
                             | BoardCall::ProjectResume
                             | BoardCall::ProjectClose
                     );
@@ -418,6 +419,39 @@ impl BoardRuntime {
             BoardCall::ProjectDescribe { description } => Ok(BoardReply::ProjectDescribed {
                 project: self.project_shown(&board.project_describe(caller, project, &description)?, caller),
             }),
+            BoardCall::ProjectRemove => {
+                Board::may_resume_or_close(caller, "remove a project")?;
+                // Pause first so the delivery loop starts nothing while terminals are being ended.
+                self.set_paused(project.id, true);
+                let now = SystemClock.now_ms();
+                let (mut ended, mut all_ended) = (Vec::new(), true);
+                let members = board.ledger().members(project.id)?;
+                for member in &members {
+                    warn_err(
+                        "revoke_member_grants_remove_project",
+                        board.ledger().run_grant_revoke_all_for_member(member.id, now),
+                    );
+                    let (had_pane, gone) = self.end_panes_of(member.id);
+                    all_ended &= gone;
+                    if had_pane {
+                        ended.push(member.name.clone());
+                    }
+                    let keys: Vec<PaneKey> =
+                        self.slots().keys().filter(|key| key.member == member.id).copied().collect();
+                    for key in keys {
+                        self.forget_slot(key);
+                    }
+                }
+                let shown = self.project_shown(project, caller);
+                board.project_remove(caller, project)?;
+                self.set_paused(project.id, false);
+                // Clean up only the host's per-project launch directory — never `project.dir`.
+                let project_launches = self.cfg.launches_root.join(&project.slug);
+                if project_launches.exists() {
+                    warn_err("remove_project_launches", std::fs::remove_dir_all(&project_launches));
+                }
+                Ok(BoardReply::ProjectRemoved { project: shown, ended, all_ended })
+            }
             BoardCall::MemberChange { name, harness, model, effort, read, args } => {
                 self.known_harness(&harness)?;
                 let was = board.ledger().member_by_name(project.id, &name)?;

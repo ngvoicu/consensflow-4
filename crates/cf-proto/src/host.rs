@@ -33,8 +33,9 @@ use crate::osc7501::Osc7501Record;
 // `BoardCall::MemberNewSession`, structured cursor-paginated `History` (Chief/Lead/Worker),
 // unconditional `MigrationPreviewCf3`/`MigrationImportCf3` + `"cf3-import"` host capability,
 // and removal of `"Suggest a team"` (`SuggestedTeam`) and multi-role sharing (`MemberRole`/`roles`).
-pub const PROTOCOL_VERSION: u32 = 16;
-pub const MIN_PROTOCOL_VERSION: u32 = 16;
+// 17: `BoardCall::ProjectRemove` and `BoardReply::ProjectRemoved`.
+pub const PROTOCOL_VERSION: u32 = 17;
+pub const MIN_PROTOCOL_VERSION: u32 = 17;
 /// Hard ceiling on a single client request or chunked replay wire frame (1 MiB, `RM-01`/`RM-02`).
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// Maximum raw byte payload inside a single `PaneAttached` / `PaneReplayChunk` replay frame (256 KiB).

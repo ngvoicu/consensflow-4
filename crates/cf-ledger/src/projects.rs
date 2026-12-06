@@ -29,6 +29,29 @@ impl Ledger {
         self.exec("UPDATE projects SET description = ?2 WHERE id = ?1", params![id, description])
     }
 
+    /// Removes a project and all of its board rows (messages, earlier conversations, tasks,
+    /// members, and cascading per-member/per-task tables) atomically. Never touches disk folders.
+    pub fn project_remove(&self, id: i64) -> Result<(), LedgerError> {
+        self.atomic(|| {
+            let conn = self.conn();
+            conn.prepare_cached("UPDATE messages SET reply_to = NULL WHERE project_id = ?1")?.execute([id])?;
+            conn.prepare_cached("DELETE FROM messages WHERE project_id = ?1")?.execute([id])?;
+            conn.prepare_cached(
+                "DELETE FROM earlier_conversations WHERE member_id IN (SELECT id FROM members WHERE project_id = ?1)",
+            )?
+            .execute([id])?;
+            conn.prepare_cached(
+                "UPDATE tasks SET parent_feature_id = NULL, continue_from_task_id = NULL WHERE project_id = ?1",
+            )?
+            .execute([id])?;
+            conn.prepare_cached("DELETE FROM tasks WHERE project_id = ?1")?.execute([id])?;
+            conn.prepare_cached("UPDATE members SET backup_of = NULL WHERE project_id = ?1")?.execute([id])?;
+            conn.prepare_cached("DELETE FROM members WHERE project_id = ?1")?.execute([id])?;
+            conn.prepare_cached("DELETE FROM projects WHERE id = ?1")?.execute([id])?;
+            Ok(())
+        })
+    }
+
     pub fn projects(&self) -> Result<Vec<Project>, LedgerError> {
         self.many(&format!("SELECT {PROJECT_COLS} FROM projects ORDER BY id"), [], |row| project_row(row).map(Ok))
     }

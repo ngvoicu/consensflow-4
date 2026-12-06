@@ -47,7 +47,19 @@ function soleCoordinatorRefusal(member: MemberView): string {
 }
 
 /** A project's settings: Leadership (the Chief + Leads) at the top and role × tier slots below. */
-export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { bridge: Bridge; board: BoardView; onChanged: () => void; onClose: () => void }) {
+export function ProjectSettingsDialog({
+  bridge,
+  board,
+  onChanged,
+  onRemove,
+  onClose,
+}: {
+  bridge: Bridge;
+  board: BoardView;
+  onChanged: () => void;
+  onRemove?: (() => void) | undefined;
+  onClose: () => void;
+}) {
   const { harnesses, problem: harnessProblem } = useHarnesses(bridge);
   const models = useModels(bridge, harnesses);
   const project = board.project;
@@ -569,6 +581,16 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
           ) : null}
         </fieldset>
         <div className="dialog-actions">
+          {onRemove ? (
+            <button
+              type="button"
+              className="danger-button"
+              style={{ marginRight: "auto" }}
+              onClick={onRemove}
+            >
+              Remove project…
+            </button>
+          ) : null}
           <button type="button" className="quiet-button" onClick={onClose}>
             Close
           </button>

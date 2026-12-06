@@ -1340,3 +1340,148 @@ async fn member_start_refuses_chief_and_lead_while_project_is_paused() {
     assert!(rt.board.ledger().member(lead.id).unwrap().unwrap().stopped);
     assert!(rt.slots().values().all(|slot| slot.live.is_none()));
 }
+
+#[tokio::test]
+async fn project_remove_clears_all_rows_and_launches_without_touching_project_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(20_000)));
+    let dir_a = tmp.path().join("proj-a");
+    let dir_b = tmp.path().join("proj-b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let keep_file = dir_a.join("keep.txt");
+    std::fs::write(&keep_file, "important code").unwrap();
+
+    rt.handle(
+        None,
+        None,
+        None,
+        None,
+        BoardCall::ProjectAdd { dir: dir_a.to_string_lossy().into_owned(), name: Some("alpha".into()) },
+    )
+    .unwrap();
+    rt.handle(
+        None,
+        None,
+        None,
+        None,
+        BoardCall::ProjectAdd { dir: dir_b.to_string_lossy().into_owned(), name: Some("beta".into()) },
+    )
+    .unwrap();
+    for (name, role, tier) in [("chief", MemberRole::Chief, None), ("w1", MemberRole::Worker, Some(Tier::Standard))] {
+        rt.handle(
+            None,
+            Some("alpha"),
+            None,
+            None,
+            BoardCall::MemberAdd {
+                name: name.into(),
+                role,
+                tier,
+                harness: "mock".into(),
+                model: None,
+                effort: None,
+                read: None,
+                args: Vec::new(),
+                own_hands: None,
+            },
+        )
+        .unwrap();
+    }
+    rt.handle(
+        None,
+        Some("alpha"),
+        None,
+        None,
+        BoardCall::MemberBackup {
+            of: "w1".into(),
+            name: Some("w1-bak".into()),
+            harness: "mock".into(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+        },
+    )
+    .unwrap();
+    let w1 = rt.board.ledger().member_by_name(1, "w1").unwrap().unwrap();
+    // Create T-1, archive conversation + said line, create continued T-2 (--after T-1), plus a threaded message.
+    rt.handle(
+        None,
+        Some("alpha"),
+        None,
+        None,
+        BoardCall::TaskNew {
+            title: "First".into(),
+            brief: "Do first".into(),
+            assignee: Some("w1".into()),
+            tier: None,
+            role: None,
+            needs: None,
+            after: None,
+        },
+    )
+    .unwrap();
+    rt.board.ledger().conversation_set(w1.id, Some(1), "mock", "sess-a1", 20_100).unwrap();
+    rt.board
+        .ledger()
+        .said_copy(
+            &cf_ledger::SaidCopy {
+                member_id: w1.id,
+                harness: "mock",
+                conversation: "sess-a1",
+                lines: Some(&[cf_ledger::SaidLine {
+                    id: 0,
+                    who: cf_ledger::Sayer::Agent,
+                    text: "hello".into(),
+                    at_ms: Some(20_150),
+                }]),
+                from_start: true,
+                missing: None,
+            },
+            20_160,
+        )
+        .unwrap();
+    rt.board.task_finish(&Caller::Member(w1.clone()), Some(1), "done 1").unwrap();
+    rt.board.accepted(1).unwrap();
+    rt.handle(
+        None,
+        Some("alpha"),
+        None,
+        None,
+        BoardCall::TaskNew {
+            title: "Second".into(),
+            brief: "Continue".into(),
+            assignee: None,
+            tier: None,
+            role: None,
+            needs: None,
+            after: Some("T-1".into()),
+        },
+    )
+    .unwrap();
+    let q = rt.board.ask(&Caller::Member(w1.clone()), Some(2), "Question?").unwrap();
+    let alpha = rt.board.ledger().project_by_slug("alpha").unwrap().unwrap();
+    rt.board.answer(&Caller::Person, &alpha, q.id, "Answer.").unwrap();
+
+    // Seed per-project launches folder to confirm host cleans it up.
+    let launch_alpha = tmp.path().join("launches").join("alpha").join("w1.T-2");
+    std::fs::create_dir_all(&launch_alpha).unwrap();
+    std::fs::write(launch_alpha.join("role.md"), "brief").unwrap();
+
+    // A team member (non-person) cannot remove a project.
+    let denied = rt.board.project_remove(&Caller::Member(w1.clone()), &alpha);
+    assert!(denied.is_err(), "members must not be allowed to remove projects");
+
+    // Person removes `alpha`: succeeds, removes launch dir & all ledger rows, leaves `dir_a` and `beta` intact.
+    let reply = rt.handle(None, Some("alpha"), None, None, BoardCall::ProjectRemove).unwrap();
+    let BoardReply::ProjectRemoved { project, all_ended, .. } = reply else {
+        panic!("expected ProjectRemoved, got {reply:?}");
+    };
+    assert_eq!(project.slug, "alpha");
+    assert!(all_ended);
+    let remaining: Vec<String> = rt.board.ledger().projects().unwrap().into_iter().map(|p| p.slug).collect();
+    assert_eq!(remaining, vec!["beta"]);
+    assert!(!tmp.path().join("launches").join("alpha").exists(), "host launch folder should be removed");
+    assert_eq!(std::fs::read_to_string(&keep_file).unwrap(), "important code", "project folder on disk untouched");
+}

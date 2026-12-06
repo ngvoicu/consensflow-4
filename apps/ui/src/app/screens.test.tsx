@@ -14,7 +14,7 @@ import type { TaskView } from "../bindings/TaskView";
 import type { Bridge } from "../host/bridge";
 import { type BoardActions, BoardPage } from "./Board";
 import { Messages, StackDialog } from "./Dialogs";
-import { DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RenameDialog, MemberFields, RoleAndTier } from "./ProjectDialogs";
+import { DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RemoveProjectDialog, RenameDialog, MemberFields, RoleAndTier } from "./ProjectDialogs";
 import { ProjectMenu } from "./ProjectMenu";
 import { LeadsColumn } from "./LeadsColumn";
 import { TerminalCard } from "./TerminalCard";
@@ -471,7 +471,7 @@ describe("a project's menu and its dialogs", () => {
     const page = drawn(<ProjectMenu name="The demo" at={{ x: 10, y: 20 }} onChoose={nothing} onClose={nothing} />);
     const menu = page.querySelector("[role='menu']");
     expect(menu?.getAttribute("aria-label")).toBe("The demo");
-    expect(texts(page, "[role='menuitem']")).toEqual(["Rename…", "Description…", "Project settings…"]);
+    expect(texts(page, "[role='menuitem']")).toEqual(["Rename…", "Description…", "Project settings…", "Remove project…"]);
   });
 
   it("opens Rename on the name the project has, which may not be left empty", () => {
@@ -579,5 +579,25 @@ describe("a project's menu and its dialogs", () => {
     expect(texts(page, "select[aria-label='Harness for w1'] option")).toEqual(["Claude Code", "Devin (not found on this computer)", "gone (not found on this computer)"]);
     // No field for the harness's own arguments.
     expect(page.querySelector("textarea")).toBeNull();
+  });
+
+  it("confirms removing a project without touching its folder on disk and offers Remove project in settings", () => {
+    const page = drawn(
+      <RemoveProjectDialog
+        bridge={bridge}
+        project={{ slug: "demo", name: "The demo", dir: "/work/demo", description: null, paused: true }}
+        onRemoved={nothing}
+        onClose={nothing}
+      />,
+    );
+    expect(text(page.querySelector("h2"))).toBe("Remove project");
+    expect(text(page.querySelector(".dialog-form"))).toContain("/work/demo");
+    expect(text(page.querySelector(".dialog-form"))).toContain("will not be touched");
+    expect(texts(page, ".dialog-actions button")).toEqual(["Cancel", "Remove project"]);
+
+    const settings = drawn(
+      <ProjectSettingsDialog bridge={bridge} board={board([chief()])} onChanged={nothing} onRemove={nothing} onClose={nothing} />,
+    );
+    expect(texts(settings, ".dialog-actions button")).toEqual(["Remove project…", "Close"]);
   });
 });

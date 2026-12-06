@@ -472,6 +472,19 @@ pub fn reply_for(channel: Channel, reply: &BoardReply) -> String {
             Some(_) => format!("The description of {} is saved.\n", project.name),
             None => format!("{} has no description.\n", project.name),
         },
+        BoardReply::ProjectRemoved { project, ended, all_ended } => {
+            let mut out = format!(
+                "Removed {} ({}) from ConsensFlow. Its folder at {} was not touched.\n",
+                project.name, project.slug, project.dir
+            );
+            if !ended.is_empty() {
+                let _ = writeln!(out, "Ended terminals: {}.", ended.join(", "));
+            }
+            if !all_ended {
+                out.push_str("Some processes started inside its terminals could not be confirmed ended.\n");
+            }
+            out
+        }
         BoardReply::ProjectStarted { project, chief_failed, not_started } => {
             let mut out = match chief_failed {
                 None => format!("Project {} ({}) is started at {}\n", project.name, project.slug, project.dir),

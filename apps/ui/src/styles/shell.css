@@ -249,6 +249,8 @@ button:disabled { opacity: .45; cursor: default; }
 }
 .project-menu button:hover, .project-menu button:focus-visible { background: var(--panel); }
 .project-menu button:focus-visible { outline-offset: -2px; }
+.project-menu-danger { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--line); }
+.project-menu-danger button { color: var(--danger); }
 .projects-empty { color: var(--muted); padding: 6px 9px; overflow-wrap: anywhere; }
 .projects-empty code, .board-empty code { font: 12px var(--mono); color: var(--text); }
 

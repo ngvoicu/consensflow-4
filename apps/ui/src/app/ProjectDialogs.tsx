@@ -7,5 +7,6 @@ export { LoginTerminalDialog } from "./dialogs/LoginTerminalDialog";
 export { MemberFields, OwnHands, RoleAndTier } from "./dialogs/MemberFields";
 export { NewProjectDialog } from "./dialogs/NewProjectDialog";
 export { ProjectSettingsDialog } from "./dialogs/ProjectSettingsDialog";
+export { RemoveProjectDialog } from "./dialogs/RemoveProjectDialog";
 export { RenameDialog } from "./dialogs/RenameDialog";
 export { SwitchDialog } from "./dialogs/SwitchDialog";

@@ -9,7 +9,15 @@ import type { NotStarted } from "./NotStarted";
 import type { ProjectView } from "./ProjectView";
 import type { TaskView } from "./TaskView";
 
-export type BoardReply = { "reply": "projects", projects: Array<ProjectView>, } | { "reply": "project", project: ProjectView, } | { "reply": "projectRenamed", project: ProjectView, was: string, } | { "reply": "projectDescribed", project: ProjectView, } | { "reply": "history", text: string, page: number, pages: number, 
+export type BoardReply = { "reply": "projects", projects: Array<ProjectView>, } | { "reply": "project", project: ProjectView, } | { "reply": "projectRenamed", project: ProjectView, was: string, } | { "reply": "projectDescribed", project: ProjectView, } | { "reply": "projectRemoved", project: ProjectView, 
+/**
+ * Team members whose running terminals were ended as it was removed.
+ */
+ended: Array<string>, 
+/**
+ * Whether every running process recorded under those terminals was confirmed ended.
+ */
+all_ended: boolean, } | { "reply": "history", text: string, page: number, pages: number, 
 /**
  * Structured oldest-first items for the requested cursor window.
  */

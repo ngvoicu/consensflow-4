@@ -620,6 +620,9 @@ pub enum BoardCall {
     ProjectDescribe {
         description: String,
     },
+    /// Remove the project from ConsensFlow: ends its running terminals and deletes its board
+    /// rows and launch files. Its folder and files on disk are never touched. The person's alone.
+    ProjectRemove,
     /// The harnesses this host can run a member on.
     Harnesses,
     /// The models a harness lists, read from it now: one read per harness at a time, which an
@@ -885,6 +888,14 @@ pub enum BoardReply {
     /// What the person wrote of a project is saved, or taken away.
     ProjectDescribed {
         project: ProjectView,
+    },
+    /// A project was removed from ConsensFlow; its folder on disk was not touched.
+    ProjectRemoved {
+        project: ProjectView,
+        /// Team members whose running terminals were ended as it was removed.
+        ended: Vec<String>,
+        /// Whether every running process recorded under those terminals was confirmed ended.
+        all_ended: bool,
     },
     /// A member's history: plain-text CLI/MCP page plus structured cursor-paginated items
     /// generated from one unified assembler (`A2-16`).

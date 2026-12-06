@@ -212,6 +212,13 @@ impl Board {
         })
     }
 
+    /// Removes a project from the board store. The person's alone; never touches `project.dir`.
+    pub fn project_remove(&self, caller: &Caller, project: &Project) -> Result<(), BoardError> {
+        Self::person_only(caller, "remove a project")?;
+        self.ledger.project_remove(project.id)?;
+        Ok(())
+    }
+
     fn project_again(&self, project: &Project) -> Result<Project, BoardError> {
         self.ledger.project(project.id)?.ok_or_else(|| BoardError::NotFound("the project is gone".to_owned()))
     }

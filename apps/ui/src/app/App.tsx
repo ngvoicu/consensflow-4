@@ -43,7 +43,7 @@ import {
 import { LeadsColumn } from "./LeadsColumn";
 import { MachineSwitcher } from "./MachineSwitcher";
 import { FoldButton, Problem } from "./parts";
-import { DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RenameDialog } from "./ProjectDialogs";
+import { DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RemoveProjectDialog, RenameDialog } from "./ProjectDialogs";
 import { isMenuKey, projectToShow, takesTasks } from "./projectForms";
 import { type Back, type ProjectAction, ProjectMenu } from "./ProjectMenu";
 import { TaskDrawer } from "./TaskDrawer";
@@ -100,7 +100,7 @@ export function App({
     | { kind: "importCf3" }
     | { kind: "addMachine" }
     | { kind: "machineSettings" }
-    | { kind: "rename" | "describe" | "settings"; slug: string; fromMenu: boolean }
+    | { kind: "rename" | "describe" | "settings" | "remove"; slug: string; fromMenu: boolean }
     | null
   >(null);
   const [menu, setMenu] = useState<{ slug: string; x: number; y: number } | null>(null);
@@ -741,7 +741,37 @@ export function App({
       {menu ? <ProjectMenu name={projects?.find((one) => one.slug === menu.slug)?.name ?? menu.slug} at={menu} onChoose={chosen} onClose={closeMenu} /> : null}
       {dialog?.kind === "rename" && ofDialog ? <RenameDialog bridge={link} project={ofDialog} onSaid={setSaid} onClose={closeDialog} /> : null}
       {dialog?.kind === "describe" && ofDialog ? <DescribeDialog bridge={link} project={ofDialog} onSaid={setSaid} onClose={closeDialog} /> : null}
-      {dialog?.kind === "settings" && board && board.project.slug === dialog.slug ? <ProjectSettingsDialog bridge={link} board={board} onChanged={refresh} onClose={closeDialog} /> : null}
+      {dialog?.kind === "settings" && board && board.project.slug === dialog.slug ? (
+        <ProjectSettingsDialog
+          bridge={link}
+          board={board}
+          onChanged={refresh}
+          onRemove={() => setDialog({ kind: "remove", slug: board.project.slug, fromMenu: false })}
+          onClose={closeDialog}
+        />
+      ) : null}
+      {dialog?.kind === "remove" && ofDialog ? (
+        <RemoveProjectDialog
+          bridge={link}
+          project={ofDialog}
+          onRemoved={(words) => {
+            const removedSlug = ofDialog.slug;
+            setShownIn((was) => {
+              if (!(removedSlug in was)) return was;
+              const next = { ...was };
+              delete next[removedSlug];
+              return next;
+            });
+            if (project === removedSlug) {
+              setProject(null);
+              setOpenTask(null);
+            }
+            setSaid(words);
+            refresh();
+          }}
+          onClose={closeDialog}
+        />
+      ) : null}
       {dialog?.kind === "newProject" ? (
         <NewProjectDialog
           bridge={link}

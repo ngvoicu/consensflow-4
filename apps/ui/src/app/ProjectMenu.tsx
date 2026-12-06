@@ -2,15 +2,16 @@ import { type KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from
 import { isMenuKey, menuItemAfter, placedWithin } from "./projectForms";
 
 /** What a project's menu offers. */
-export type ProjectAction = "rename" | "describe" | "settings";
+export type ProjectAction = "rename" | "describe" | "settings" | "remove";
 
 /** Where the keyboard goes when the menu shuts: to the project at once, or unless the press that shut it put it somewhere. */
 export type Back = "now" | "unlessMoved";
 
-const ITEMS: Array<{ action: ProjectAction; label: string }> = [
+const ITEMS: Array<{ action: ProjectAction; label: string; danger?: boolean }> = [
   { action: "rename", label: "Rename…" },
   { action: "describe", label: "Description…" },
   { action: "settings", label: "Project settings…" },
+  { action: "remove", label: "Remove project…", danger: true },
 ];
 
 /**
@@ -86,7 +87,7 @@ export function ProjectMenu({ name, at, onChoose, onClose }: { name: string; at:
       onContextMenu={(event) => event.preventDefault()}
     >
       {ITEMS.map((item) => (
-        <li key={item.action} role="none">
+        <li key={item.action} role="none" className={item.danger ? "project-menu-danger" : undefined}>
           <button type="button" role="menuitem" onClick={() => onChoose(item.action)}>
             {item.label}
           </button>
