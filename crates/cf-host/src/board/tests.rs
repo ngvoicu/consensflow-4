@@ -14,6 +14,22 @@ use cf_proto::{BoardCall, BoardReply, MemberRole, ProgramState, Tier};
 
 use super::*;
 
+fn noop_program() -> String {
+    if cfg!(windows) {
+        Env::from_process().text("COMSPEC").unwrap_or(r"C:\Windows\System32\cmd.exe").to_owned()
+    } else {
+        "/usr/bin/true".to_owned()
+    }
+}
+
+fn noop_args() -> Vec<String> {
+    if cfg!(windows) {
+        vec!["/C".to_owned(), "exit".to_owned(), "0".to_owned()]
+    } else {
+        Vec::new()
+    }
+}
+
 struct MockHarness(&'static str);
 
 impl Harness for MockHarness {
@@ -27,8 +43,8 @@ impl Harness for MockHarness {
 
     fn launch(&self, _member: &MemberLaunch<'_>) -> LaunchSpec {
         LaunchSpec {
-            program: "/usr/bin/true".to_owned(),
-            args: Vec::new(),
+            program: noop_program(),
+            args: noop_args(),
             env: Vec::new(),
             files: Vec::new(),
             door: DeliveryDoor::TypedLine { enter_after_ms: 250 },
@@ -500,7 +516,7 @@ async fn a2_03_post_creation_coordinator_own_hands_auto_start_and_brief_revision
     assert!(rt.board.ledger().unread_for_member(chief.id).unwrap().is_empty());
     // Post-commit `start_pane` automatically launched the hired coordinator's pane!
     assert!(
-        rt.slots().get(&PaneKey::own(chief.id)).and_then(|s| s.live.as_ref()).is_some(),
+        rt.slots().get(&PaneKey::own(chief.id)).is_some_and(|s| s.live.is_some() || s.ended_pane.is_some()),
         "hired Chief terminal should auto-start after SQLite commit"
     );
 
@@ -627,8 +643,8 @@ async fn a2_04_after_task_launch_takes_up_archived_conversation_and_persists_it_
             };
             self.seen.lock().unwrap().push(tag);
             LaunchSpec {
-                program: "/usr/bin/true".to_owned(),
-                args: Vec::new(),
+                program: noop_program(),
+                args: noop_args(),
                 env: Vec::new(),
                 files: Vec::new(),
                 door: DeliveryDoor::TypedLine { enter_after_ms: 250 },

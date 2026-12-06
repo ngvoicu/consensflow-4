@@ -189,8 +189,8 @@ fn own_hands_brief(role: MemberRole, on: bool) -> String {
     } else {
         ""
     };
-    let live_override = " This setting can be toggled live during the session: a later note from \
-        board announcing that the person turned \"do with your own hands\" on or off immediately \
+    let live_override = " This setting can be toggled live during the session: a later board \
+        notice announcing that the person turned \"do with your own hands\" on or off immediately \
         supersedes this initial rule.";
     if on {
         format!(
