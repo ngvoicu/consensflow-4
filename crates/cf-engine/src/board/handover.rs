@@ -728,7 +728,7 @@ impl Board {
             let Some(member) = self.ledger.member(member_id)? else {
                 return Ok(false);
             };
-            if !member.role.coordinates() {
+            if !member.role.outlives_tasks() {
                 return Ok(false);
             }
             self.send(

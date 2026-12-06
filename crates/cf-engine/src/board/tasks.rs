@@ -672,7 +672,7 @@ impl Board {
     /// with none the task it holds ([`Board::held_task`]), or with none of that the project's
     /// coordinator); a coordinator to the person.
     pub fn answers_to(&self, member: &Member, task: Option<&Task>) -> Result<Party, BoardError> {
-        if member.role == MemberRole::Chief {
+        if matches!(member.role, MemberRole::Chief | MemberRole::Counsel) {
             return Ok(Party::Person);
         }
         let held;
@@ -727,6 +727,9 @@ impl Board {
                 )
             }
             MemberRole::Chief => return refused("a task is given to a worker or to a lead; the Chief gives tasks out"),
+            MemberRole::Counsel => {
+                return refused("a task cannot be given to Counsel: Counsel is the person's read-only advisor")
+            }
             // A worker, a reviewer, an advisor or a tester.
             _ => {}
         }

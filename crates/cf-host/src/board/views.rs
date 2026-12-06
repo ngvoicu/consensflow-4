@@ -133,7 +133,7 @@ impl BoardRuntime {
         };
         // The command that shows its last screen: a task's names the task.
         let screen = match key.task {
-            Some(task) if !member.role.coordinates() => {
+            Some(task) if !member.role.outlives_tasks() => {
                 format!("cf4 screen {} {}", member.name, cf_proto::board::task_label(task))
             }
             _ => format!("cf4 screen {}", member.name),
@@ -247,17 +247,30 @@ impl BoardRuntime {
         let change = self.changes.load(std::sync::atomic::Ordering::SeqCst);
         let ledger = self.board.ledger();
         let mut members = Vec::new();
+        let sees_details = matches!(caller, Caller::Person)
+            || matches!(caller, Caller::Member(m) if m.role.is_counsel());
         for member in ledger.members(project.id)? {
-            members.push(self.member_view(&member, matches!(caller, Caller::Person))?);
+            members.push(self.member_view(&member, sees_details)?);
         }
         let raw_tasks = ledger.tasks(project.id)?;
         let tasks = self.board.task_views(project.id, &raw_tasks)?;
+        let pending_approvals = if matches!(caller, Caller::Person) {
+            let pending = ledger.pending_approvals(project.id)?;
+            if pending.is_empty() {
+                None
+            } else {
+                Some(self.board.message_views(project.id, &pending)?)
+            }
+        } else {
+            None
+        };
         Ok(BoardView {
             project: self.project_shown(project, caller),
             members,
             tasks,
             unread_for_you: u32::try_from(ledger.unread_for_person(project.id)?.len()).unwrap_or(u32::MAX),
             change,
+            pending_approvals,
         })
     }
 }

@@ -368,7 +368,7 @@ impl BoardRuntime {
         let Some(slot) = slots.get_mut(&PaneKey::own(member.id)) else {
             return;
         };
-        slot.change_at_rest = member.role.coordinates()
+        slot.change_at_rest = member.role.outlives_tasks()
             && slot.live.as_ref().is_some_and(|live| {
                 let (harness, was) = &live.started_on;
                 *harness == member.harness
@@ -507,13 +507,13 @@ impl BoardRuntime {
     /// Whether a member has work to be started for: a coordinator (the Chief, a lead) always,
     /// a worker while it holds a task. Each is started in the project's folder.
     pub(super) fn has_place(&self, member: &Member) -> bool {
-        member.role.coordinates() || self.board.ledger().open_task_of(member.id).is_ok_and(|task| task.is_some())
+        member.role.outlives_tasks() || self.board.ledger().open_task_of(member.id).is_ok_and(|task| task.is_some())
     }
 
-    /// Whether this terminal of a member's has work to be started for: the Chief's or a lead's
-    /// own always; a task's while its member holds the task.
+    /// Whether this terminal of a member's has work to be started for: the Chief's, a lead's,
+    /// or Counsel's own always; a task's while its member holds the task.
     pub(super) fn has_place_for(&self, member: &Member, key: PaneKey) -> bool {
-        if member.role.coordinates() {
+        if member.role.outlives_tasks() {
             return key.task.is_none();
         }
         key.task.is_some_and(|task| {

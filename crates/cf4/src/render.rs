@@ -371,6 +371,17 @@ pub fn board(view: &BoardView) -> String {
     if view.unread_for_you > 0 {
         let _ = writeln!(out, "For you: {} unread; read with: cf4 inbox", view.unread_for_you);
     }
+    if let Some(pending) = view.pending_approvals.as_deref().filter(|list| !list.is_empty()) {
+        let _ = writeln!(out, "Pending approval ({}):", pending.len());
+        for msg in pending {
+            let preview = msg.body.lines().next().unwrap_or("").trim();
+            let _ = writeln!(
+                out,
+                "  {} ({} -> {}): {}  [cf4 message approve {} | cf4 message decline {}]",
+                msg.id, msg.from, msg.to, preview, msg.id, msg.id
+            );
+        }
+    }
     out
 }
 
@@ -684,7 +695,15 @@ pub fn reply_for(channel: Channel, reply: &BoardReply) -> String {
             }
             out
         }
-        BoardReply::Message { message } => format!("{} is sent to {}.\n", message.id, message.to),
+        BoardReply::Message { message } => match message.withheld {
+            Some(cf_proto::Withheld::Pending) => {
+                format!("{} is queued for the person's approval before delivery to {}.\n", message.id, message.to)
+            }
+            Some(cf_proto::Withheld::Declined) => {
+                format!("{} to {} is declined (not delivered).\n", message.id, message.to)
+            }
+            _ => format!("{} is sent to {}.\n", message.id, message.to),
+        },
         BoardReply::Inbox { messages, brief, standing, more, again } => {
             // A member is brought one message a turn: what waits is said, so that it ends
             // its turn to be brought the next, and does not read on for it.
@@ -796,6 +815,7 @@ pub fn reply_for(channel: Channel, reply: &BoardReply) -> String {
                 format!("{}\n", file.content.trim_end())
             }
         }
+        BoardReply::Screen { text, .. } => text.clone(),
     }
 }
 
@@ -1008,6 +1028,7 @@ mod tests {
             }],
             unread_for_you: 2,
             change: 0,
+            pending_approvals: None,
         });
         assert!(text.contains("  chief  chief  pi  not started\n"), "{text}");
         assert!(
@@ -1040,6 +1061,7 @@ mod tests {
             tasks: Vec::new(),
             unread_for_you: 0,
             change: 0,
+            pending_approvals: None,
         });
         assert!(statuses.contains("  w2  standard worker  pi  available\n"), "{statuses}");
         assert!(statuses.contains("  w3  standard worker  pi  paused by person\n"), "{statuses}");
@@ -1087,6 +1109,7 @@ mod tests {
             tasks: vec![task("T-1", TaskState::Working), task("T-2", TaskState::Done)],
             unread_for_you: 0,
             change: 0,
+            pending_approvals: None,
         });
         assert!(
             text.contains("  w1  standard worker  pi  busy on T-1, T-2 (reports nothing; see: cf4 screen w1)\n"),

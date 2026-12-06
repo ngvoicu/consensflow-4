@@ -41,6 +41,7 @@ pub fn role_brief(name: &str, role: MemberRole, own_hands: bool, held: &[MemberR
         match role {
             MemberRole::Chief => include_str!("../roles/chief.md"),
             MemberRole::Lead => include_str!("../roles/lead.md"),
+            MemberRole::Counsel => include_str!("../roles/counsel.md"),
             MemberRole::Worker => include_str!("../roles/worker.md"),
             MemberRole::Frontend => include_str!("../roles/frontend.md"),
             MemberRole::Architect => include_str!("../roles/architect.md"),
@@ -70,6 +71,8 @@ pub fn role_brief(name: &str, role: MemberRole, own_hands: bool, held: &[MemberR
             .replace("{chief_or_person}", chief_or_person)
             .replace("{notes}", NOTES_GO);
         format!("{text}{folder}")
+    } else if role.is_counsel() {
+        text.replace("{name}", name)
     } else {
         let text = text.replace("{name}", name);
         let shared = include_str!("../roles/shared-taking.md").replace("{notes}", NOTES_GO);
@@ -202,7 +205,7 @@ fn role_use(role: MemberRole) -> &'static str {
         MemberRole::Tester => "a change that can be run, where the evidence of the member who did it does not decide it (a change a person sees or uses, a platform it was not run on, a fault nobody has reproduced): each check comes back with its command and what it printed.",
         MemberRole::Integrator => "accepted work brought together in the project's folder and the project's checks run, changing no behaviour; a choice about what the product does comes back to you as a question with both sides. It publishes or deploys only where its brief says so.",
         MemberRole::Designer => "an image, drawn by Codex's image tool to a precise drawing order: the subject and composition, the style, the exact colours and size, transparency where needed, each reference file by its path and what it is for, and the path to save it to. It draws exactly that, and neither researches nor chooses. Its task has no tier: cf4 task new \"<title>\" --brief \"<the drawing order>\" --role designer. A member that needs images asks you with a drawing order for each.",
-        MemberRole::Chief | MemberRole::Lead => "",
+        MemberRole::Chief | MemberRole::Lead | MemberRole::Counsel => "",
     }
 }
 

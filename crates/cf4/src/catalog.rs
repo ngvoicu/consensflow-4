@@ -41,6 +41,10 @@ pub enum Visibility {
     ChiefOnly,
     /// Lead only.
     LeadOnly,
+    /// Standing persistent seats (Chief, Lead, and Counsel).
+    Standing,
+    /// Counsel only (read-only advisor superpowers: full message log & live teammate screens).
+    CounselOnly,
     /// Members that hold a task or feature (Lead and all taking roles).
     Holders,
 }
@@ -52,6 +56,8 @@ impl Visibility {
             Self::Coordinators => role.coordinates(),
             Self::ChiefOnly => role == MemberRole::Chief,
             Self::LeadOnly => role == MemberRole::Lead,
+            Self::Standing => role.outlives_tasks(),
+            Self::CounselOnly => role.is_counsel(),
             Self::Holders => role == MemberRole::Lead || role.takes_tasks(),
         }
     }
@@ -69,8 +75,10 @@ pub struct Operation {
 pub const OPERATIONS: &[Operation] = &[
     Operation { mcp_name: "inbox_read", cli_verb: &["inbox"], visibility: Visibility::All },
     Operation { mcp_name: "role_read", cli_verb: &["role"], visibility: Visibility::All },
-    Operation { mcp_name: "board_show", cli_verb: &["board"], visibility: Visibility::Coordinators },
-    Operation { mcp_name: "history", cli_verb: &["history"], visibility: Visibility::Coordinators },
+    Operation { mcp_name: "board_show", cli_verb: &["board"], visibility: Visibility::Standing },
+    Operation { mcp_name: "history", cli_verb: &["history"], visibility: Visibility::Standing },
+    Operation { mcp_name: "messages_log", cli_verb: &["messages", "--all"], visibility: Visibility::CounselOnly },
+    Operation { mcp_name: "screen_read", cli_verb: &["screen"], visibility: Visibility::CounselOnly },
     Operation { mcp_name: "feature_open", cli_verb: &["feature", "open"], visibility: Visibility::LeadOnly },
     Operation { mcp_name: "task_new", cli_verb: &["task", "new"], visibility: Visibility::Coordinators },
     Operation { mcp_name: "task_assign", cli_verb: &["task", "assign"], visibility: Visibility::Coordinators },
@@ -122,16 +130,51 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
             "description": "See the team members, their live status, and the tasks. It does what `cf4 board` does.",
             "inputSchema": nothing
         }),
-        "history" => json!({
-            "name": "history",
-            "description": "Read your past and current conversations (newest page first), search them with `find`, or include tool calls with `tools`. It does what `cf4 history` does.",
+        "history" => {
+            if role.is_counsel() {
+                json!({
+                    "name": "history",
+                    "description": "Read your own or any teammate's saved conversations (newest page first). Pass `of` with a teammate's handle to inspect their transcript, `find` to search, or `tools` to include tool calls.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "of": text_prop("Optional team member handle whose conversation transcript to read; omit for your own"),
+                            "page": { "type": "integer", "minimum": 1, "description": "Page number (1 is the most recent)" },
+                            "find": text_prop("Search words to filter matching conversation entries"),
+                            "tools": { "type": "boolean", "description": "Include tool calls alongside conversation text" }
+                        }
+                    }
+                })
+            } else {
+                json!({
+                    "name": "history",
+                    "description": "Read your past and current conversations (newest page first), search them with `find`, or include tool calls with `tools`. It does what `cf4 history` does.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "page": { "type": "integer", "minimum": 1, "description": "Page number (1 is the most recent)" },
+                            "find": text_prop("Search words to filter matching conversation entries"),
+                            "tools": { "type": "boolean", "description": "Include tool calls alongside conversation text" }
+                        }
+                    }
+                })
+            }
+        }
+        "messages_log" => json!({
+            "name": "messages_log",
+            "description": "Read every message on the project's board (read-only). It does what `cf4 messages --all` does.",
+            "inputSchema": nothing
+        }),
+        "screen_read" => json!({
+            "name": "screen_read",
+            "description": "Read the rendered plain-text snapshot of a running teammate's live terminal screen (credentials masked). It does what `cf4 screen <member> [<T-n>]` does.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "page": { "type": "integer", "minimum": 1, "description": "Page number (1 is the most recent)" },
-                    "find": text_prop("Search words to filter matching conversation entries"),
-                    "tools": { "type": "boolean", "description": "Include tool calls alongside conversation text" }
-                }
+                    "member": text_prop("The team member's handle (e.g. chief, lead1, w1)"),
+                    "task_id": text_prop("Optional task (T-<n>) when inspecting a worker running a task terminal")
+                },
+                "required": ["member"]
             }
         }),
         "feature_open" => json!({
@@ -176,7 +219,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
             }
         }),
         "task_show" => match role {
-            MemberRole::Chief => json!({
+            MemberRole::Chief | MemberRole::Counsel => json!({
                 "name": "task_show",
                 "description": "Read a task's brief, state, dependencies, and result. It does what `cf4 task show <T-n>` does.",
                 "inputSchema": {
@@ -313,6 +356,8 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         "say" => {
             let description = if role.coordinates() {
                 "Write to a team member by its name (pass `task_id` when a taking member holds multiple open tasks), or to the person as \"person\" (\"you\" and \"human\" are accepted aliases).".to_owned()
+            } else if role.is_counsel() {
+                "Write directly to the person (\"person\" / \"you\"), or draft a note to the Chief or a lead — held pending the person's approval before delivery. Cannot message task-taking workers directly.".to_owned()
             } else {
                 format!(
                     "Write to whoever gave you your task something that needs no answer. {}",
@@ -423,13 +468,15 @@ pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<Board
         "role_read" => BoardCall::RoleBrief,
         "board_show" => BoardCall::Show,
         "history" => BoardCall::History {
-            of: None,
+            of: if role.is_counsel() { may("of")? } else { None },
             page: may_page("page")?,
             find: may("find")?,
             tools: may_bool("tools")?,
             before: None,
             limit: None,
         },
+        "messages_log" => BoardCall::Log,
+        "screen_read" => BoardCall::Screen { member: need("member")?, task_id: may("task_id")? },
         "feature_open" => BoardCall::FeatureOpen { title: need("title")?, brief: need("brief")? },
         "task_new" => BoardCall::TaskNew {
             title: need("title")?,
@@ -571,6 +618,13 @@ mod tests {
                 json!({ "message_id": "m-3", "body": "Use SQLite" }),
             ),
             ("ask", MemberRole::Worker, vec!["ask", "Which port?"], json!({ "question": "Which port?" })),
+            ("messages_log", MemberRole::Counsel, vec!["messages", "--all"], json!({})),
+            (
+                "screen_read",
+                MemberRole::Counsel,
+                vec!["screen", "w1", "T-1"],
+                json!({ "member": "w1", "task_id": "T-1" }),
+            ),
             (
                 "say",
                 MemberRole::Chief,
@@ -595,6 +649,7 @@ mod tests {
             let cli_call = match cli_inv.command {
                 crate::args::Command::Call(call) => call,
                 crate::args::Command::Board { watch: false } => BoardCall::Show,
+                crate::args::Command::Screen { member, task } => BoardCall::Screen { member, task_id: task },
                 other => panic!("unexpected command for {mcp_name}: {other:?}"),
             };
             let mcp_call = call_for(role, mcp_name, &mcp_args)
@@ -605,8 +660,8 @@ mod tests {
 
     #[test]
     fn every_role_has_accurate_descriptions_without_stale_wording() {
-        let all_roles = std::iter::once(MemberRole::Chief)
-            .chain(std::iter::once(MemberRole::Lead))
+        let all_roles = [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel]
+            .into_iter()
             .chain(MemberRole::TAKING.iter().copied());
         for role in all_roles {
             let tools = tools_for(role);
@@ -616,6 +671,15 @@ mod tests {
             if role.coordinates() {
                 assert!(list.iter().any(|t| t["name"] == "history"), "{role:?} missing history");
                 assert!(list.iter().any(|t| t["name"] == "task_cancel"), "{role:?} missing task_cancel");
+            }
+            if role.is_counsel() {
+                assert_eq!(
+                    tool_names_for(role),
+                    vec!["inbox_read", "role_read", "board_show", "history", "messages_log", "screen_read", "task_show", "ask", "say"]
+                );
+            } else {
+                assert!(!list.iter().any(|t| t["name"] == "messages_log"), "{role:?} must not expose messages_log");
+                assert!(!list.iter().any(|t| t["name"] == "screen_read"), "{role:?} must not expose screen_read");
             }
             for tool in list {
                 let desc = tool["description"].as_str().unwrap();

@@ -508,6 +508,7 @@ mod tests {
             }],
             unread_for_you: 1,
             change: 1,
+            pending_approvals: None,
         }
     }
 

@@ -108,6 +108,7 @@
    button; folded, what of it needs the person beside it, each in its state's colour (CF3 style). */
 .kanban tbody.role-group { --group-accent: var(--violet); }
 .kanban tbody.role-group[data-group="lead"] { --group-accent: #34d399; }
+.kanban tbody.role-group[data-group="counsel"] { --group-accent: #e879f9; }
 .kanban tbody.role-group[data-group="worker"] { --group-accent: #a78bfa; }
 .kanban tbody.role-group[data-group="frontend"] { --group-accent: #f472b6; }
 .kanban tbody.role-group[data-group="architect"] { --group-accent: #38bdf8; }
@@ -202,6 +203,8 @@ tr[data-role="lead"][data-lead-index="0"] { --lead-seat: #34d399; }
 tr[data-role="lead"][data-lead-index="1"] { --lead-seat: #38bdf8; }
 tr[data-role="lead"][data-lead-index="2"] { --lead-seat: #fbbf24; }
 tr[data-role="lead"] > th.row-head { border-left: 3px solid var(--lead-seat, #34d399); }
+tr[data-role="counsel"] .row-name { font: 700 11px/1.35 var(--mono); letter-spacing: .14em; text-transform: uppercase; color: #e879f9; }
+tr[data-role="counsel"] > th.row-head { border-left: 3px solid #e879f9; }
 tr[data-backup="true"] > th.row-head { padding-left: 16px; border-left: 3px solid var(--line); }
 .team-kind {
   flex: none;
@@ -434,6 +437,26 @@ tr.chief-lane > th, tr.chief-lane > td { background: linear-gradient(90deg, rgba
 .strip-line > .strip-number, .strip-line > .strip-route { align-items: flex-start; padding-top: 10px; }
 .strip-route { font: 11px var(--mono); color: var(--muted); }
 .strip[data-kind="question"] { --state: var(--amber); --state-ink: var(--ink); }
+.strip[data-kind="approval"] {
+  --state: #e879f9;
+  --state-ink: var(--ink);
+  border-color: rgba(232, 121, 249, .42);
+  background: linear-gradient(90deg, rgba(232, 121, 249, .09), transparent 55%), var(--strip);
+}
+.approval-body { color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
+.approval-edit {
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 6px;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--ink);
+  color: var(--text);
+  font: 12px/1.5 var(--ui);
+  resize: vertical;
+}
+.inbox-approvals { display: grid; gap: 8px; }
 .strip[data-kind="result"] { --state: var(--ok); --state-ink: var(--ink); }
 .strip[data-kind="answer"] { --state: var(--accent-dim); }
 /* A member waits for the person in its terminal: the way there, in a question's amber. */

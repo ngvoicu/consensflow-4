@@ -18,6 +18,7 @@ fn only_looks(call: &BoardCall) -> bool {
             | BoardCall::SpecsGet
             | BoardCall::SpecsTree
             | BoardCall::SpecsFile { .. }
+            | BoardCall::Screen { .. }
     )
 }
 
@@ -48,6 +49,8 @@ fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
             | BoardCall::Inbox
             | BoardCall::Ask { .. }
             | BoardCall::Answer { .. }
+            | BoardCall::MessageApprove { .. }
+            | BoardCall::MessageDecline { .. }
     )
 }
 
@@ -261,7 +264,7 @@ impl BoardRuntime {
                     // otherwise started only for something to read.
                     let mut chief_failed = None;
                     let mut not_started = Vec::new();
-                    for coordinator in added.iter().filter(|member| member.role.coordinates()) {
+                    for coordinator in added.iter().filter(|member| member.role.outlives_tasks()) {
                         self.start_pane(coordinator, PaneKey::own(coordinator.id));
                         let failed = self
                             .slots()
@@ -369,7 +372,7 @@ impl BoardRuntime {
                             | BoardCall::MemberBackup { .. }
                     );
                     let added_coord = match &other {
-                        BoardCall::MemberAdd { name, role, .. } if role.coordinates() => Some(name.clone()),
+                        BoardCall::MemberAdd { name, role, .. } if role.outlives_tasks() => Some(name.clone()),
                         _ => None,
                     };
                     let reply = self.in_project(&caller, &project, other, &prefetched)?;
@@ -506,7 +509,7 @@ impl BoardRuntime {
                 }
                 // A Chief or a lead goes to another harness by a Switch alone, which hands its
                 // work over to the new conversation; a change would leave it with none.
-                if let Some(was) = was.as_ref().filter(|was| was.role.coordinates() && was.harness != harness) {
+                if let Some(was) = was.as_ref().filter(|was| was.role.outlives_tasks() && was.harness != harness) {
                     return Err(refused(format!(
                         "{} runs on {}: another harness is a Switch, which hands its work over to the new \
                          conversation (cf4 team switch {} --harness {harness} --model …; in the window, Switch)",
@@ -545,6 +548,10 @@ impl BoardRuntime {
             BoardCall::History { of, page, find, tools, before, limit } => {
                 let member = match (caller, of) {
                     (Caller::Member(member), None) => member.clone(),
+                    (Caller::Member(caller_m), Some(name)) if caller_m.role.is_counsel() => board
+                        .ledger()
+                        .member_by_name(project.id, &name)?
+                        .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?,
                     (Caller::Member(_), Some(_)) => {
                         return Err(refused("a team member reads its own history: cf4 history"))
                     }
@@ -562,7 +569,7 @@ impl BoardRuntime {
                 let model = runs.model_name.as_deref().or(runs.model.as_deref());
                 let effort = runs.effort.as_deref();
                 let currents: Vec<crate::history::Current<'_>> = if active_convs.is_empty() {
-                    if member.role.coordinates() {
+                    if member.role.outlives_tasks() {
                         vec![crate::history::Current {
                             harness: member.harness.as_str(),
                             name: None,
@@ -849,7 +856,7 @@ impl BoardRuntime {
             }
             BoardCall::MemberStart { name } => {
                 let member = board.member_to_stop_or_start(caller, project, &name, "start a team member")?;
-                if self.is_paused(project.id) && member.role.coordinates() {
+                if self.is_paused(project.id) && member.role.outlives_tasks() {
                     return Err(refused(format!(
                         "{} is paused; resume the project to start {} (cf4 project resume)",
                         project.name, member.name
@@ -886,7 +893,7 @@ impl BoardRuntime {
             BoardCall::Show => {
                 let board_view = self.view(project, caller)?;
                 if let Caller::Member(member) = caller {
-                    if member.role.coordinates() {
+                    if member.role.outlives_tasks() {
                         let roster_rev = self.roster_revision(project.id);
                         let key = self.key_of_caller(member);
                         if let Some(live) = self.slots().get_mut(&key).and_then(|s| s.live.as_mut()) {
@@ -1256,6 +1263,82 @@ impl BoardRuntime {
                 let file =
                     crate::specs::read_specs_file(Path::new(&project.dir), &effective.folder, &path).map_err(refused)?;
                 Ok(BoardReply::SpecsFile { file })
+            }
+            BoardCall::MessageApprove { message_id, body } => {
+                let id = parse_label('m', &message_id)
+                    .ok_or_else(|| BoardError::NotFound(format!("{message_id:?} does not name a message (m-<n>)")))?;
+                let approved = board.message_approve(caller, project, id, body.as_deref())?;
+                self.wake.notify_one();
+                message(approved)
+            }
+            BoardCall::MessageDecline { message_id, reason } => {
+                let id = parse_label('m', &message_id)
+                    .ok_or_else(|| BoardError::NotFound(format!("{message_id:?} does not name a message (m-<n>)")))?;
+                let declined = board.message_decline(caller, project, id, reason.as_deref())?;
+                self.wake.notify_one();
+                message(declined)
+            }
+            BoardCall::Screen { member: target_name, task_id } => {
+                let allowed = match caller {
+                    Caller::Person => true,
+                    Caller::Member(m) => m.role.is_counsel() && m.project_id == project.id,
+                };
+                if !allowed {
+                    return Err(BoardError::NotAllowed(
+                        "only the person or Counsel may inspect another team member's terminal screen (not allowed from inside a team member's terminal)".to_owned(),
+                    ));
+                }
+                let target = board
+                    .ledger()
+                    .member_by_name(project.id, &target_name)?
+                    .ok_or_else(|| BoardError::NotFound(format!("no team member is named {target_name}")))?;
+                let tid = task_id.as_deref().map(Self::task_id).transpose()?;
+                let key = match tid {
+                    Some(id) if !target.role.outlives_tasks() => PaneKey { member: target.id, task: Some(id) },
+                    _ => PaneKey::own(target.id),
+                };
+                let pane_id = self
+                    .slots()
+                    .get(&key)
+                    .and_then(|slot| slot.live.as_ref())
+                    .map(|live| live.pane_id.clone())
+                    .or_else(|| {
+                        if tid.is_none() && target.role.takes_tasks() {
+                            self.slots()
+                                .iter()
+                                .find(|(k, slot)| k.member == target.id && slot.live.is_some())
+                                .and_then(|(_, slot)| slot.live.as_ref().map(|live| live.pane_id.clone()))
+                        } else {
+                            None
+                        }
+                    })
+                    .ok_or_else(|| {
+                        refused(match tid {
+                            Some(id) => format!("{} has no terminal running for T-{id}", target.name),
+                            None => format!("{} has no terminal running", target.name),
+                        })
+                    })?;
+                let pane = self
+                    .panes
+                    .get(&pane_id)
+                    .ok_or_else(|| refused(format!("{}'s terminal is no longer running", target.name)))?;
+                let snap = pane.snapshot();
+                let replay = pane.replay_since(None);
+                let mut parser = vt100::Parser::new(snap.rows.max(1), snap.cols.max(1), 0);
+                parser.process(&replay.bytes);
+                let mut text = parser.screen().contents();
+                while text.ends_with('\n') {
+                    text.pop();
+                }
+                if !text.is_empty() {
+                    text = cf_harness::models::masked(&text);
+                    text.push('\n');
+                }
+                Ok(BoardReply::Screen {
+                    member: target.name,
+                    task: tid.map(cf_proto::board::task_label),
+                    text,
+                })
             }
         }
     }

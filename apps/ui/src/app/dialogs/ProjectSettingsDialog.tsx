@@ -7,7 +7,7 @@ import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
 import { type Own, pickWaits, useModels } from "../models";
 import { Dialog } from "../parts";
-import { draftOf, LEADS_MOST, type MemberDraft, NAME_PREFIX, roleName, rolesOf, specOf, TAKING_ROLES, type TakingRole, takesTasks, TIERS } from "../projectForms";
+import { draftOf, isCoordinator, LEADS_MOST, type MemberDraft, NAME_PREFIX, roleName, rolesOf, specOf, TAKING_ROLES, type TakingRole, takesTasks, TIERS } from "../projectForms";
 import { type SlotCard, SlotGrid, slotWords } from "../SlotGrid";
 import { harnessName } from "../words";
 import { emptyDraft, MemberFields, nextName, OwnHands, RoleAndTier, useHarnesses } from "./MemberFields";
@@ -66,13 +66,21 @@ export function ProjectSettingsDialog({
   const { harnesses, problem: harnessProblem } = useHarnesses(bridge);
   const models = useModels(bridge, harnesses);
   const project = board.project;
-  // The Chief, the leads, then by role and tier, the most critical first.
+  // The Chief, the leads, Counsel, then by role and tier, the most critical first.
   const order = (member: MemberView) =>
-    member.role === "chief" ? 0 : member.role === "lead" ? 1 : 2 + TAKING_ROLES.findIndex((one) => one.role === member.role) * 4 + TIERS.indexOf(member.tier ?? "standard");
+    member.role === "chief"
+      ? 0
+      : member.role === "lead"
+        ? 1
+        : member.role === "counsel"
+          ? 2
+          : 3 + TAKING_ROLES.findIndex((one) => one.role === member.role) * 4 + TIERS.indexOf(member.tier ?? "standard");
   const members = [...board.members].sort((a, b) => order(a) - order(b));
   const chief = members.find((member) => member.role === "chief") ?? null;
   const leads = members.filter((member) => member.role === "lead");
-  const coordinators = members.filter((member) => !takesTasks(member.role));
+  const counsel = members.find((member) => member.role === "counsel") ?? null;
+  const coordinators = members.filter((member) => isCoordinator(member.role));
+  const [confirmFireCounsel, setConfirmFireCounsel] = useState(false);
   const backupOf = (name: string) => board.members.find((member) => member.backupOf === name) ?? null;
 
   const cards: SlotCard[] = members
@@ -201,7 +209,16 @@ export function ProjectSettingsDialog({
     setBusy(true);
     setRefusal(null);
     setSaid(null);
-    const spec = specOf(open.draft, takesTasks(open.role) ? "taking" : open.role === "chief" ? "chief" : "lead");
+    const spec = specOf(
+      open.draft,
+      takesTasks(open.role)
+        ? "taking"
+        : open.role === "chief"
+          ? "chief"
+          : open.role === "counsel"
+            ? "counsel"
+            : "lead",
+    );
     const answer =
       open.backupOf !== undefined
         ? await ask(bridge, project.slug, {
@@ -226,7 +243,7 @@ export function ProjectSettingsDialog({
               read: spec.read,
               args: spec.args,
               // Pass own_hands atomically on coordinator hire so its auto-started terminal receives it immediately.
-              ...(!takesTasks(open.role) ? { own_hands: spec.ownHands } : {}),
+              ...(isCoordinator(open.role) ? { own_hands: spec.ownHands } : {}),
             })
           : await ask(bridge, project.slug, {
               call: "memberChange",
@@ -267,7 +284,7 @@ export function ProjectSettingsDialog({
       teamMutated.current = true;
     }
     // A Chief's or lead's own_hands when edited on an existing coordinator.
-    if (open.member !== null && !takesTasks(open.role) && spec.ownHands !== (was?.ownHands ?? false)) {
+    if (open.member !== null && isCoordinator(open.role) && spec.ownHands !== (was?.ownHands ?? false)) {
       const hands = await ask(bridge, project.slug, { call: "memberHands", name: open.member, own_hands: spec.ownHands });
       if (!hands.ok) {
         setBusy(false);
@@ -365,7 +382,9 @@ export function ProjectSettingsDialog({
               ? "Hire Chief"
               : open.role === "lead"
                 ? "Hire Lead"
-                : `Hire ${openSlotLabel ?? roleName(open.draft.role)}`
+                : open.role === "counsel"
+                  ? "Hire Counsel"
+                  : `Hire ${openSlotLabel ?? roleName(open.draft.role)}`
             : `Edit ${open.member}`}
       </span>
       {open.member === null && openSlotLabel ? <span className="slot-badge">Slot: {openSlotLabel}</span> : null}
@@ -406,7 +425,10 @@ export function ProjectSettingsDialog({
           </button>
         </p>
       ) : null}
-      {takesTasks(open.role) ? null : <OwnHands draft={open.draft} onChange={setDraft} about={about} />}
+      {isCoordinator(open.role) ? <OwnHands draft={open.draft} onChange={setDraft} about={about} /> : null}
+      {open.role === "counsel" ? (
+        <p className="dialog-help">Read-only advisor: inspects board, history, and live terminals; messages to Chief or leads wait for your approval.</p>
+      ) : null}
       {waits ? (
         <p className="dialog-note model-wait" role="status">
           {waits[0]?.toUpperCase()}
@@ -452,8 +474,13 @@ export function ProjectSettingsDialog({
         <fieldset className="project-section">
           <legend>Leadership</legend>
           <p className="dialog-help">
-            The Chief and up to {LEADS_MOST} leads coordinate the project. Hiring a Chief or lead starts its terminal immediately unless the project is paused.
+            The Chief and up to {LEADS_MOST} leads coordinate the project; one optional Counsel advises only you (read-only, approval-gated messages to Chief or leads). Hiring starts its terminal immediately unless the project is paused.
           </p>
+          {leads.length > LEADS_MOST ? (
+            <p className="dialog-note" role="status">
+              This project keeps {leads.length} grandfathered leads from an earlier version. New hires are capped at {LEADS_MOST} leads plus 1 Counsel.
+            </p>
+          ) : null}
           <div className="leadership-grid">
             {chief ? (
               <div className="leader-card" data-role="chief" data-member={chief.name}>
@@ -553,6 +580,75 @@ export function ProjectSettingsDialog({
                 </button>
               </div>
             ) : null}
+            {counsel ? (
+              <div className="leader-card" data-role="counsel" data-member={counsel.name}>
+                <button
+                  type="button"
+                  className="slot-fire"
+                  aria-label={`Fire ${counsel.name}`}
+                  onClick={() => setConfirmFireCounsel(true)}
+                >
+                  Fire Counsel
+                </button>
+                <div className="leader-card-head">
+                  <span className="member-name">@{counsel.name}</span>
+                  <span className="leader-badge">Counsel</span>
+                </div>
+                <span className="member-meta">your advisor · read-only · approval-gated</span>
+                <span className="member-meta">{runsOnLine(counsel)}</span>
+                <span className="member-meta">{coordStatus(counsel)}</span>
+                {confirmFireCounsel ? (
+                  <div className="slot-fire-confirm" role="group" aria-label={`Confirm firing ${counsel.name}`}>
+                    <span>Fire @{counsel.name}? Any pending drafts will be declined.</span>
+                    <button
+                      type="button"
+                      className="danger-button"
+                      aria-label={`Confirm fire ${counsel.name}`}
+                      onClick={() => {
+                        setConfirmFireCounsel(false);
+                        void actOn({ call: "memberRemove", name: counsel.name }, `Removed @${counsel.name} (Counsel).`);
+                      }}
+                    >
+                      Yes, fire
+                    </button>
+                    <button type="button" className="quiet-button" onClick={() => setConfirmFireCounsel(false)}>
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <span className="slot-tools">
+                    <button
+                      type="button"
+                      className="quiet-button"
+                      aria-label={`Edit ${counsel.name}`}
+                      onClick={() => openForm({ member: counsel.name, draft: draftOf(counsel), role: counsel.role })}
+                    >
+                      Edit
+                    </button>
+                    <button type="button" className="quiet-button" aria-label={`Switch ${counsel.name}`} onClick={() => setSwitching(counsel.name)}>
+                      Switch
+                    </button>
+                  </span>
+                )}
+              </div>
+            ) : (
+              <div className="leader-empty" data-role="counsel">
+                <span className="leader-empty-label">Counsel (your advisor)</span>
+                <button
+                  type="button"
+                  className="quiet-button"
+                  onClick={() =>
+                    openForm({
+                      member: null,
+                      draft: emptyDraft(members.some((m) => m.name === "counsel") ? nextName("counsel", members.map((m) => m.name)) : "counsel"),
+                      role: "counsel",
+                    })
+                  }
+                >
+                  Hire Counsel
+                </button>
+              </div>
+            )}
           </div>
           {open && !open.slotRole ? form : null}
           {firingCoord ? (

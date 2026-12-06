@@ -17,6 +17,8 @@
 .terminal-card[data-lead-index="0"] { border-left: 3px solid #34d399; }
 .terminal-card[data-lead-index="1"] { border-left: 3px solid #38bdf8; }
 .terminal-card[data-lead-index="2"] { border-left: 3px solid #fbbf24; }
+.terminal-card[data-role="counsel"] { border-left: 3px solid #e879f9; }
+.terminal-card[data-role="counsel"] .terminal-name { color: #f0abfc; }
 /* The terminal typed into is lit. */
 .terminal-card[data-focused="true"] {
   border-color: rgba(167, 139, 250, .7);
@@ -55,6 +57,7 @@
 .terminal-note[data-tone="bad"] { color: var(--danger); }
 .terminal-chip { padding: 0 7px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); white-space: nowrap; }
 .terminal-chip[data-tone="unread"] { border-color: rgba(165, 180, 252, .45); color: var(--accent); }
+.terminal-chip[data-tone="counsel"] { border-color: rgba(232, 121, 249, .45); color: #f0abfc; background: rgba(232, 121, 249, .1); text-transform: uppercase; letter-spacing: .08em; font-size: 9.5px; }
 /* The terminal's room is the host's content box: xterm's fit reads its parent's `height`
    and `width`, which under border-box take in the padding, and so would the rows: the last
    row would go under the card's edge, the live prompt with it. */

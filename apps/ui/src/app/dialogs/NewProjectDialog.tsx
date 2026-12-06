@@ -70,6 +70,8 @@ export function NewProjectDialog({
   const [specsOverride, setSpecsOverride] = useState<SpecsOverride | undefined>(undefined);
   const [hasChief, setHasChief] = useState(true);
   const [chief, setChief] = useState<MemberDraft>(emptyDraft("chief"));
+  const [hasCounsel, setHasCounsel] = useState(false);
+  const [counsel, setCounsel] = useState<MemberDraft>(emptyDraft("counsel"));
   // Stable client IDs prevent React index-key state corruption when items are removed (`ARCH-27`).
   const [leads, setLeads] = useState<KeyedLead[]>([]);
   // Each member that takes tasks, with its optional backup.
@@ -200,6 +202,7 @@ export function NewProjectDialog({
       members: [
         ...(hasChief ? [specOf(chief, "chief")] : []),
         ...leads.map(({ draft }) => specOf(draft, "lead")),
+        ...(hasCounsel ? [specOf(counsel, "counsel")] : []),
         // A backup comes after its member: its role is its member's, and its tier.
         ...workers.flatMap(({ draft, backup }) => [
           specOf(draft, "taking"),
@@ -273,7 +276,7 @@ export function NewProjectDialog({
         <fieldset className="project-section">
           <legend>Leadership</legend>
           <p className="dialog-help">
-            The Chief runs the whole project; up to {LEADS_MOST} leads each own their features and share the workers. Their terminals start with the project.
+            The Chief runs the whole project; up to {LEADS_MOST} leads each own their features and share the workers; an optional Counsel advises only you (read-only, approval-gated messages to Chief or leads). Their terminals start with the project.
           </p>
           <div className="leadership-grid">
             {hasChief ? (
@@ -345,6 +348,46 @@ export function NewProjectDialog({
                 </button>
               </div>
             ) : null}
+            {hasCounsel ? (
+              <div className="leader-card" data-role="counsel">
+                <button type="button" className="slot-fire" aria-label="Fire Counsel" onClick={() => setHasCounsel(false)}>
+                  Fire Counsel
+                </button>
+                <div className="leader-card-head">
+                  <span className="member-name">Counsel</span>
+                  <span className="leader-badge">your advisor</span>
+                </div>
+                <div className="leader-card-fields">
+                  <label>
+                    Name
+                    <input
+                      aria-label="Name of Counsel"
+                      value={counsel.name}
+                      onChange={(event) => setCounsel((was) => ({ ...was, name: event.target.value }))}
+                      required
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                  </label>
+                  <MemberFields draft={counsel} harnesses={harnesses} models={models} onChange={setCounsel} about="Counsel" />
+                  <p className="dialog-help">Read-only advisor. Messages to Chief or leads wait for your approval.</p>
+                </div>
+              </div>
+            ) : (
+              <div className="leader-empty" data-role="counsel">
+                <span className="leader-empty-label">Counsel (your advisor)</span>
+                <button
+                  type="button"
+                  className="quiet-button"
+                  onClick={() => {
+                    setCounsel(emptyDraft("counsel"));
+                    setHasCounsel(true);
+                  }}
+                >
+                  Hire Counsel
+                </button>
+              </div>
+            )}
           </div>
         </fieldset>
         <fieldset className="project-section">

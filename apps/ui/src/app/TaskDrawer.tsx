@@ -36,14 +36,11 @@ export function TaskDrawer({
   const [said, setSaid] = useState<string[] | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [note, setNote] = useState("");
-  const [verified, setVerified] = useState("");
-  // Who a task may be given to: a worker (never a backup), or a lead for a feature of its own (`ARCH-27`).
-  const workers = board.members.filter((m) => m.role !== "chief" && m.backupOf === null);
+  // Who a task may be given to: a worker (never a backup), or a lead for a feature of its own (`ARCH-27`); never Chief or Counsel.
+  const workers = board.members.filter((m) => m.role !== "chief" && m.role !== "counsel" && m.backupOf === null);
   const [pickedMember, setMember] = useState(workers[0]?.name ?? "");
   const member = workers.some((w) => w.name === pickedMember) ? pickedMember : (workers[0]?.name ?? "");
   const holder = board.members.find((one) => one.name === task.assignee);
-  // A lead's feature, finished by it: checked by you (or the Chief), or sent back to it.
-  const leadsFinished = holder?.role === "lead" && (task.state === "finished" || task.state === "checked");
   const isTerminal = columnOf(task.state) === "finished";
   const keepReason = isTerminal ? finishedTaskKeepReason(task, board.tasks) : null;
   const run = async (call: Parameters<typeof ask>[2], after?: (reply: Extract<Awaited<ReturnType<typeof ask>>, { ok: true }>["reply"]) => void) => {
@@ -195,37 +192,6 @@ export function TaskDrawer({
             <p className="drawer-text">
               <LinkifiedText text={task.checked.what} />
             </p>
-          </section>
-        ) : null}
-
-        {leadsFinished ? (
-          <section className="drawer-section" data-section="check">
-            <h3 className="drawer-section-head">Record what you verified</h3>
-            <textarea aria-label="What you verified yourself, and how" value={verified} onChange={(event) => setVerified(event.target.value)} placeholder="What you verified yourself, and how" rows={2} />
-            <div className="drawer-actions">
-              <button
-                type="button"
-                className="primary-button"
-                disabled={busy || verified.trim() === ""}
-                onClick={() => void run({ call: "taskCheck", task_id: task.id, what: verified.trim() }, () => setVerified(""))}
-              >
-                Record the check
-              </button>
-              <span className="drawer-hint">The feature is shown as checked by you, with what you wrote.</span>
-            </div>
-          </section>
-        ) : null}
-
-        {leadsFinished ? (
-          <section className="drawer-section" data-section="rework">
-            <h3 className="drawer-section-head">Send it back to @{holder.name}</h3>
-            <textarea aria-label="The defect, and how to see it" value={note} onChange={(event) => setNote(event.target.value)} placeholder="The defect, and how to see it" rows={2} />
-            <div className="drawer-actions">
-              <button type="button" className="quiet-button" disabled={busy || note.trim() === ""} onClick={() => void run({ call: "taskRework", task_id: task.id, note: note.trim() }, () => setNote(""))}>
-                Send it back
-              </button>
-              <span className="drawer-hint">It goes to the lead beside whatever it holds now, and its new finish comes to you.</span>
-            </div>
           </section>
         ) : null}
 

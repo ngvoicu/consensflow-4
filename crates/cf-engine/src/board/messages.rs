@@ -56,6 +56,28 @@ impl Board {
                 return refused("a team member does not write to itself");
             }
         }
+        let counsel_gated = match caller {
+            Caller::Member(member) if member.role.is_counsel() => match to {
+                Party::Person => false,
+                Party::Member(id) => {
+                    let reader = self
+                        .ledger
+                        .member(id)?
+                        .filter(|m| !m.left)
+                        .ok_or_else(|| BoardError::NotFound(format!("no active team member is named {to:?}")))?;
+                    if !reader.role.coordinates() {
+                        return refused(format!(
+                            "Counsel can write only to you, the Chief, or a lead (not @{}, who is a {})",
+                            reader.name,
+                            reader.role.name()
+                        ));
+                    }
+                    true
+                }
+                Party::Board => return refused("cannot write to the board"),
+            },
+            _ => false,
+        };
         if let Party::Member(id) = to {
             let reader = self.ledger.member(id)?;
             if let Some(worker) = reader.as_ref().filter(|member| member.role.takes_tasks()) {
@@ -106,12 +128,14 @@ impl Board {
                     let task = self.task_in(project, tid)?;
                     about = Some(task.id);
                 }
-                if let Some(task) = self.ledger.open_task_of(id)? {
-                    self.new_round(task.id)?;
+                if !counsel_gated {
+                    if let Some(task) = self.ledger.open_task_of(id)? {
+                        self.new_round(task.id)?;
+                    }
                 }
             }
         }
-        self.send(
+        let mut msg = self.send(
             &NewMessage {
                 project_id: project.id,
                 to,
@@ -122,7 +146,12 @@ impl Board {
                 reply_to: None,
             },
             self.now(),
-        )
+        )?;
+        if counsel_gated {
+            self.ledger.message_set_withheld(msg.id, Some(cf_proto::Withheld::Pending))?;
+            msg.withheld = Some(cf_proto::Withheld::Pending);
+        }
+        Ok(msg)
     }
 
     /// Where a note of a member that takes tasks goes, and the task it is about: whoever gave
@@ -441,10 +470,116 @@ impl Board {
         )
     }
 
+    /// Approves a pending Counsel draft message and releases it for delivery to the Chief or lead.
+    /// Optional `body_override` replaces the draft text before sending. The person's alone.
+    pub fn message_approve(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        message_id: i64,
+        body_override: Option<&str>,
+    ) -> Result<Message, BoardError> {
+        Self::person_only(caller, "approve a pending message")?;
+        let edited = match body_override {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return refused("an approved message cannot be empty");
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+        self.ledger.atomic(|| {
+            let msg = self
+                .ledger
+                .message(message_id)?
+                .filter(|m| m.project_id == project.id)
+                .ok_or_else(|| BoardError::NotFound(format!("{} does not exist in this project", message_label(message_id))))?;
+            if msg.withheld != Some(cf_proto::Withheld::Pending) {
+                return refused(format!("{} is not waiting for approval", message_label(msg.id)));
+            }
+            if let Party::Member(to_id) = msg.to {
+                let recipient = self.ledger.member(to_id)?;
+                if !recipient.as_ref().is_some_and(|m| !m.left) {
+                    return refused(format!("the recipient of {} is no longer on the team", message_label(msg.id)));
+                }
+                if let Some(task) = self.ledger.open_task_of(to_id)? {
+                    self.new_round(task.id)?;
+                }
+            }
+            self.ledger.message_approve(msg.id, edited.as_deref())?;
+            Ok(Message {
+                body: edited.unwrap_or(msg.body),
+                withheld: None,
+                ..msg
+            })
+        })
+    }
+
+    /// Declines a pending Counsel draft message so it is never delivered, and writes a brief
+    /// board note back to Counsel. The person's alone.
+    pub fn message_decline(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        message_id: i64,
+        reason: Option<&str>,
+    ) -> Result<Message, BoardError> {
+        Self::person_only(caller, "decline a pending message")?;
+        let reason = reason.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        self.ledger.atomic(|| {
+            let msg = self
+                .ledger
+                .message(message_id)?
+                .filter(|m| m.project_id == project.id)
+                .ok_or_else(|| BoardError::NotFound(format!("{} does not exist in this project", message_label(message_id))))?;
+            if msg.withheld != Some(cf_proto::Withheld::Pending) {
+                return refused(format!("{} is not waiting for approval", message_label(msg.id)));
+            }
+            self.ledger.message_set_withheld(msg.id, Some(cf_proto::Withheld::Declined))?;
+            if let Party::Member(from_id) = msg.from {
+                if self.ledger.member(from_id)?.is_some_and(|m| !m.left) {
+                    let target_name = self.party_name(msg.to).unwrap_or_else(|_| "its recipient".to_owned());
+                    let suffix = reason.as_deref().map_or_else(String::new, |r| format!(" ({r})"));
+                    let note = format!(
+                        "The person declined your draft message {} to @{target_name}{suffix}. It was not delivered.",
+                        message_label(msg.id),
+                    );
+                    let _ = self.send(
+                        &NewMessage {
+                            project_id: project.id,
+                            to: Party::Member(from_id),
+                            from: Party::Board,
+                            task_id: None,
+                            kind: MessageKind::Note,
+                            body: &note,
+                            reply_to: Some(msg.id),
+                        },
+                        self.now(),
+                    );
+                }
+            }
+            Ok(Message { withheld: Some(cf_proto::Withheld::Declined), ..msg })
+        })
+    }
+
+    /// Every draft message waiting for the person's approval in `project`, oldest first.
+    pub fn pending_approvals(&self, caller: &Caller, project: &Project) -> Result<Vec<Message>, BoardError> {
+        Self::person_only(caller, "read messages awaiting approval")?;
+        Ok(self.ledger.pending_approvals(project.id)?)
+    }
+
     /// Every message of a project, to anyone, read or not, oldest first. Nothing is marked
-    /// read. The person's alone.
+    /// read. Allowed for the person and for Counsel (read-only advisor).
     pub fn log(&self, caller: &Caller, project: &Project) -> Result<Vec<Message>, BoardError> {
-        Self::person_only(caller, "read every message of the project")?;
+        let allowed = match caller {
+            Caller::Person => true,
+            Caller::Member(m) => m.role.is_counsel() && m.project_id == project.id,
+        };
+        if !allowed {
+            return Err(BoardError::NotAllowed("only the person or Counsel may read every message of the project".to_owned()));
+        }
         Ok(self.ledger.messages_of(project.id)?)
     }
 

@@ -74,14 +74,14 @@ impl Board {
     /// The Chief or a lead the person asks to switch: by its name. A member that takes tasks
     /// is not switched: what it runs on is changed in Project settings.
     pub fn member_to_switch(&self, caller: &Caller, project: &Project, name: &str) -> Result<Member, BoardError> {
-        Self::person_only(caller, "switch a Chief or a lead")?;
+        Self::person_only(caller, "switch a Chief, lead, or Counsel")?;
         let member = self
             .ledger
             .member_by_name(project.id, name)?
             .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
-        if !member.role.coordinates() {
+        if !member.role.outlives_tasks() {
             return Err(BoardError::Refused(format!(
-                "only the Chief or a lead is switched; {name} takes tasks: change what it runs on in Project settings \
+                "only the Chief, a lead, or Counsel is switched; {name} takes tasks: change what it runs on in Project settings \
                  (cf4 team change {name} …)"
             )));
         }
@@ -245,10 +245,13 @@ impl Board {
             if role == MemberRole::Chief && self.ledger.chief(project.id)?.is_some() {
                 return refused("this project already has a Chief");
             }
-            let leads =
-                self.ledger.members(project.id)?.iter().filter(|member| member.role == MemberRole::Lead).count();
+            let members_now = self.ledger.members(project.id)?;
+            if role == MemberRole::Counsel && members_now.iter().any(|m| m.role == MemberRole::Counsel) {
+                return refused("this project already has a Counsel");
+            }
+            let leads = members_now.iter().filter(|member| member.role == MemberRole::Lead).count();
             if role == MemberRole::Lead && leads >= MOST_LEADS {
-                return refused(format!("a project has at most three leads; this one has {leads}"));
+                return refused(format!("a project has at most two leads; this one has {leads}"));
             }
             self.require_free(project.id, None, role, tier)?;
             let member = self.ledger.member_add(&member, self.now())?;
@@ -436,6 +439,9 @@ impl Board {
                     ));
                 }
             }
+            if member.role.is_counsel() {
+                self.ledger.pending_messages_decline_from(member.id)?;
+            }
             self.ledger.member_leave(member.id, self.now())?;
             self.place_waiting(project.id)?;
             Ok(MemberRemoval { member, handed_over_to: None, handed_over_tasks: 0, handed_over_messages: 0 })
@@ -596,9 +602,11 @@ impl Board {
                 .member_by_name(project.id, name)?
                 .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
             if !member.role.coordinates() {
-                return refused(format!(
-                    "{name} is a worker: it does the tasks it is given. Own hands is a Chief's or a lead's"
-                ));
+                return refused(if member.role.is_counsel() {
+                    format!("{name} is Counsel (read-only advisor): own hands is only for the Chief or a lead")
+                } else {
+                    format!("{name} is a worker: it does the tasks it is given. Own hands is a Chief's or a lead's")
+                });
             }
             if member.own_hands == on {
                 return Ok(member);

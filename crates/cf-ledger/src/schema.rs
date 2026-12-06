@@ -539,6 +539,7 @@ pub(crate) fn message_row(row: &Row<'_>) -> Raw<Message> {
         withheld: match withheld {
             1 => Some(Withheld::Replaced),
             2 => Some(Withheld::Declined),
+            3 => Some(Withheld::Pending),
             _ => None,
         },
     }))

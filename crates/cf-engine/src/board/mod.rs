@@ -74,7 +74,7 @@ fn slot_taken(role: MemberRole, tier: Option<Tier>, name: &str) -> BoardError {
 }
 
 /// The most leads a project has.
-const MOST_LEADS: usize = 3;
+const MOST_LEADS: usize = 2;
 
 /// Who is making a call: the person at the command line or the window, or a member's agent.
 #[derive(Debug, Clone, PartialEq, Eq)]

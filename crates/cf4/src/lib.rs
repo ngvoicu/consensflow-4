@@ -599,16 +599,31 @@ pub fn run(
                 1
             }
         },
-        Command::Screen { ref member, ref task } => match runtime.block_on(line.screen(member, task.as_deref())) {
-            Ok(shown) => {
-                let _ = write!(out, "{shown}");
-                0
+        Command::Screen { ref member, ref task } => {
+            let result = if line.member.is_some() {
+                runtime.block_on(async {
+                    match line
+                        .call(BoardCall::Screen { member: member.clone(), task_id: task.clone() })
+                        .await?
+                    {
+                        BoardReply::Screen { text, .. } => Ok(text),
+                        other => Err(format!("the host answered something else: {other:?}")),
+                    }
+                })
+            } else {
+                runtime.block_on(line.screen(member, task.as_deref()))
+            };
+            match result {
+                Ok(shown) => {
+                    let _ = write!(out, "{shown}");
+                    0
+                }
+                Err(why) => {
+                    let _ = writeln!(err, "cf4: {why}");
+                    1
+                }
             }
-            Err(why) => {
-                let _ = writeln!(err, "cf4: {why}");
-                1
-            }
-        },
+        }
         Command::MigrateCf3 { ref db_path, apply } => {
             if env.text("CF4_MEMBER").is_some() {
                 let _ = writeln!(err, "cf4: migrate is for the person alone, from outside a team member's terminal");

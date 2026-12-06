@@ -212,7 +212,13 @@ export function App({
   }, [projects, project]);
 
   const chief = useMemo(() => board?.members.find((m) => m.role === "chief") ?? null, [board]);
-  const leads = useMemo(() => board?.members.filter((m) => m.role === "lead") ?? [], [board]);
+  const leads = useMemo(
+    () => [
+      ...(board?.members.filter((m) => m.role === "lead") ?? []),
+      ...(board?.members.filter((m) => m.role === "counsel") ?? []),
+    ],
+    [board],
+  );
   const shown = (project && shownIn[project]) || [];
   const shownWorkers = useMemo<MemberView[]>(
     () =>
@@ -379,7 +385,7 @@ export function App({
   };
   const ofDialog = dialog && "slug" in dialog ? projects?.find((one) => one.slug === dialog.slug) : undefined;
   const task: TaskView | undefined = board?.tasks.find((one) => one.id === openTask);
-  const waiting = board ? waitingForYou(board).unread : 0;
+  const waiting = board ? waitingForYou(board).unread + waitingForYou(board).pendingApprovals.length : 0;
 
   const showTerminal = (member: string, taskId: string | null = null) => {
     if (!board) return;
@@ -388,7 +394,7 @@ export function App({
     if (role === "chief") {
       unfoldColumn("chief");
       setLit(member);
-    } else if (role === "lead") {
+    } else if (role === "lead" || role === "counsel") {
       unfoldColumn("leads");
       setLit(member);
     } else if (role !== undefined && takesTasks(role)) {
@@ -876,7 +882,16 @@ export function App({
         />
       ) : null}
 
-      {inboxShown ? <InboxDialog bridge={link} shown={inboxShown} onClose={() => inboxRead.current?.shut()} onChanged={refresh} /> : null}
+      {inboxShown ? (
+        <InboxDialog
+          bridge={link}
+          shown={inboxShown}
+          pendingApprovals={board?.pendingApprovals ?? []}
+          onSaid={setSaid}
+          onClose={() => inboxRead.current?.shut()}
+          onChanged={refresh}
+        />
+      ) : null}
       {board && dialog?.kind === "new" ? <NewTaskDialog bridge={link} board={board} onClose={() => setDialog(null)} onChanged={refresh} /> : null}
       {board && dialog?.kind === "specs" ? (
         <SpecsDialog

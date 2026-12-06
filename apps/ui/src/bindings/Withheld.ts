@@ -3,4 +3,4 @@
 /**
  * Why a message on the board was kept and never brought to its member.
  */
-export type Withheld = "replaced" | "declined";
+export type Withheld = "replaced" | "declined" | "pending";

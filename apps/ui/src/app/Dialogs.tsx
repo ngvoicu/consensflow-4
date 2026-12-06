@@ -7,7 +7,7 @@ import type { Tier } from "../bindings/Tier";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import type { InboxShown } from "../state/inboxRead";
-import { TaskCard } from "./Board";
+import { PendingApprovalStrip, TaskCard } from "./Board";
 import { LinkifiedText } from "./markdown";
 import { Dialog } from "./parts";
 import { roleWords, rolesOf, TAKING_ROLES, takesTasks, TIERS } from "./projectForms";
@@ -18,7 +18,21 @@ import { harnessName } from "./words";
  * marks it read, as `cf4 inbox` does, so the read is done once, where its answer is never
  * dropped, and this only shows it.
  */
-export function InboxDialog({ bridge, shown, onClose, onChanged }: { bridge: Bridge; shown: NonNullable<InboxShown>; onClose: () => void; onChanged: () => void }) {
+export function InboxDialog({
+  bridge,
+  shown,
+  pendingApprovals = [],
+  onSaid,
+  onClose,
+  onChanged,
+}: {
+  bridge: Bridge;
+  shown: NonNullable<InboxShown>;
+  pendingApprovals?: MessageView[] | undefined;
+  onSaid?: ((words: string) => void) | undefined;
+  onClose: () => void;
+  onChanged: () => void;
+}) {
   const project = shown.project;
   const messages = shown.reading ? null : shown.messages;
   const [problem, setProblem] = useState<string | null>(null);
@@ -46,8 +60,27 @@ export function InboxDialog({ bridge, shown, onClose, onChanged }: { bridge: Bri
       <div className="dialog-form">
         <h2 id="inbox-title">Inbox</h2>
         <p className="dialog-help">What was written to you on the board. Opening this reads it, as cf4 inbox does.</p>
+        {pendingApprovals.length > 0 ? (
+          <div className="inbox-approvals">
+            <p className="dialog-help">
+              <strong>Awaiting your approval ({pendingApprovals.length}):</strong> Counsel drafts to Chief or leads are held until you approve them.
+            </p>
+            <ul className="strips">
+              {pendingApprovals.map((pending) => (
+                <PendingApprovalStrip
+                  key={pending.id}
+                  bridge={bridge}
+                  project={project}
+                  message={pending}
+                  onChanged={onChanged}
+                  onSaid={onSaid}
+                />
+              ))}
+            </ul>
+          </div>
+        ) : null}
         {shown.reading ? <p className="dialog-note">Reading…</p> : null}
-        {messages?.length === 0 ? <p className="dialog-note">Nothing new for you.</p> : null}
+        {messages?.length === 0 && pendingApprovals.length === 0 ? <p className="dialog-note">Nothing new for you.</p> : null}
         {messages && messages.length > 0 ? <Messages messages={messages} answers={answers} sent={sent} onType={(id, text) => setAnswers((was) => ({ ...was, [id]: text }))} onAnswer={(message) => void reply(message)} /> : null}
         {(problem ?? couldNotRead) ? (
           <p className="dialog-refusal" role="alert">

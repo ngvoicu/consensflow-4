@@ -65,7 +65,7 @@ export function memberNow(member: MemberView, holdsTask = true): { text: string;
     if (member.stopped) {
       return { text: "Stopped by you", lamp: "closed" };
     }
-    return { text: member.role !== "chief" && member.role !== "lead" && !holdsTask ? "Ready for a task" : "Terminal closed", lamp: "closed" };
+    return { text: member.role !== "chief" && member.role !== "lead" && member.role !== "counsel" && !holdsTask ? "Ready for a task" : "Terminal closed", lamp: "closed" };
   }
   const status = member.status;
   if (!status) {

@@ -642,7 +642,7 @@ impl BoardRuntime {
         let mut all = Vec::new();
         for project in runtime.board.ledger().projects()? {
             for member in runtime.board.ledger().members(project.id)? {
-                if member.role.coordinates() {
+                if member.role.outlives_tasks() {
                     all.extend(runtime.said_conversations(member.id));
                 }
             }
@@ -962,7 +962,7 @@ impl BoardRuntime {
     /// board's own model was changed since that terminal started (the later act stands), nor a
     /// model the harness moved to by itself (a fallback), nor where the record cannot be read.
     fn own_model_at_reopen(&self, member: &Member) -> Option<Member> {
-        if !member.role.coordinates() {
+        if !member.role.outlives_tasks() {
             return None;
         }
         let ledger = self.board.ledger();
@@ -1139,7 +1139,7 @@ impl BoardRuntime {
         let mut to_notify: Vec<(i64, String, bool)> = Vec::new();
         {
             let mut slots = self.slots();
-            for coord in members.iter().filter(|m| m.role.coordinates() && !m.stopped) {
+            for coord in members.iter().filter(|m| m.role.outlives_tasks() && !m.stopped) {
                 let Some(live) = slots.get_mut(&PaneKey::own(coord.id)).and_then(|s| s.live.as_mut()) else {
                     continue;
                 };
@@ -1610,7 +1610,7 @@ impl BoardRuntime {
     /// takes tasks, the task's it names ([`cf_ledger::Member::scope`]), or with none its oldest
     /// task's.
     fn key_of_caller(&self, member: &Member) -> PaneKey {
-        if member.role.coordinates() {
+        if member.role.outlives_tasks() {
             return PaneKey::own(member.id);
         }
         let task =
@@ -1622,19 +1622,19 @@ impl BoardRuntime {
     /// tasks. None for a task nobody holds.
     fn key_of_task(&self, task: &cf_ledger::Task) -> Option<PaneKey> {
         let member = self.board.ledger().member(task.assignee?).ok().flatten()?;
-        Some(if member.role.coordinates() {
+        Some(if member.role.outlives_tasks() {
             PaneKey::own(member.id)
         } else {
             PaneKey { member: member.id, task: Some(task.id) }
         })
     }
 
-    /// A member's terminals as the board has them now, oldest task first: the Chief's or a
-    /// lead's own; one for each open task of a member that takes tasks. A member that takes
+    /// A member's terminals as the board has them now, oldest task first: the Chief's, a lead's,
+    /// or Counsel's own; one for each open task of a member that takes tasks. A member that takes
     /// tasks and holds none has one with no task, which is never started: what waits for it is
     /// read with its next task.
     fn keys_of(&self, member: &Member) -> Vec<PaneKey> {
-        if member.role.coordinates() {
+        if member.role.outlives_tasks() {
             return vec![PaneKey::own(member.id)];
         }
         let open = self.board.ledger().open_tasks_of(member.id).unwrap_or_default();

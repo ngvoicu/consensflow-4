@@ -2,12 +2,14 @@ import { useState } from "react";
 import type { BoardView } from "../bindings/BoardView";
 import type { KeptTask } from "../bindings/KeptTask";
 import type { MemberView } from "../bindings/MemberView";
+import type { MessageView } from "../bindings/MessageView";
 import type { TaskView } from "../bindings/TaskView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { useStopStart } from "./hooks";
 import { type Cells, type ChiefLane, cellOf, type GroupRole, groupMarks, holdsTask, type Lane, laneGroupsOf, lanesOf, waitingForYou } from "./lanes";
 import { keep, kept } from "./layout";
+import { LinkifiedText } from "./markdown";
 import { Dialog, Icon, ICONS, IconButton, Lamp, Problem } from "./parts";
 import { asTerminal, columnOf, COLUMNS, inHand, runsNow, memberLine, memberNow, stateWords, taskTerminals, terminalTitle, unsaid } from "./words";
 import { roleName, takesTasks } from "./projectForms";
@@ -79,7 +81,7 @@ export function BoardPage({ bridge, board, actions }: { bridge: Bridge; board: B
   return (
     <>
       {board.project.paused ? <Paused bridge={bridge} board={board} onChanged={actions.onChanged} /> : null}
-      <ForYou board={board} actions={actions} />
+      <ForYou bridge={bridge} board={board} actions={actions} />
       {board.members.length === 0 ? (
         <p className="board-empty">No team yet. Add team members in Project settings.</p>
       ) : (
@@ -124,8 +126,124 @@ export function Paused({ bridge, board, onChanged }: { bridge: Bridge; board: Bo
   );
 }
 
-/** What waits for the person: what was written to them, and each member that waits in its terminal. */
-export function ForYou({ board, actions }: { board: BoardView; actions: Pick<BoardActions, "onShowTerminal" | "onInbox"> }) {
+/** One Counsel draft message held pending the person's approval before delivery to Chief/leads. */
+export function PendingApprovalStrip({
+  bridge,
+  project,
+  message,
+  onChanged,
+  onSaid,
+}: {
+  bridge?: Bridge | undefined;
+  project: string;
+  message: MessageView;
+  onChanged?: (() => void) | undefined;
+  onSaid?: ((words: string) => void) | undefined;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(message.body);
+  const [problem, setProblem] = useState<string | null>(null);
+
+  const approve = async () => {
+    if (!bridge) return;
+    setBusy(true);
+    setProblem(null);
+    const trimmed = draft.trim();
+    const answer = await ask(bridge, project, {
+      call: "messageApprove",
+      message_id: message.id,
+      ...(editing && trimmed !== message.body.trim() ? { body: trimmed } : {}),
+    });
+    setBusy(false);
+    if (!answer.ok) {
+      setProblem(answer.why);
+      return;
+    }
+    setEditing(false);
+    onSaid?.(`Approved and sent ${message.id} to @${message.to}.`);
+    onChanged?.();
+  };
+
+  const decline = async () => {
+    if (!bridge) return;
+    setBusy(true);
+    setProblem(null);
+    const answer = await ask(bridge, project, { call: "messageDecline", message_id: message.id });
+    setBusy(false);
+    if (!answer.ok) {
+      setProblem(answer.why);
+      return;
+    }
+    onSaid?.(`Declined ${message.id} to @${message.to}.`);
+    onChanged?.();
+  };
+
+  return (
+    <li className="strip" data-kind="approval" data-message={message.id}>
+      <div className="strip-line">
+        <span className="strip-number">{message.id}</span>
+        <span className="strip-title">
+          <strong>@{message.from}</strong> → <strong>@{message.to}</strong>
+          {editing ? null : (
+            <span className="approval-body">
+              : <LinkifiedText text={message.body} />
+            </span>
+          )}
+        </span>
+        <span className="strip-route">awaiting your approval</span>
+      </div>
+      {editing ? (
+        <textarea
+          className="approval-edit"
+          aria-label={`Edit ${message.id} before sending`}
+          value={draft}
+          rows={3}
+          disabled={busy}
+          onChange={(event) => setDraft(event.target.value)}
+        />
+      ) : null}
+      {bridge ? (
+        <div className="strip-actions">
+          <button
+            type="button"
+            className="primary-button"
+            disabled={busy || (editing && draft.trim() === "")}
+            onClick={() => void approve()}
+          >
+            {busy ? "Sending…" : "Approve & send"}
+          </button>
+          <button
+            type="button"
+            className="quiet-button"
+            disabled={busy}
+            onClick={() => {
+              setDraft(message.body);
+              setEditing((was) => !was);
+            }}
+          >
+            {editing ? "Cancel edit" : "Edit"}
+          </button>
+          <button type="button" className="danger-button" disabled={busy} onClick={() => void decline()}>
+            Decline
+          </button>
+        </div>
+      ) : null}
+      {problem ? <Problem>{problem}</Problem> : null}
+    </li>
+  );
+}
+
+/** What waits for the person: pending Counsel drafts, what was written to them, and blocked terminals. */
+export function ForYou({
+  bridge,
+  board,
+  actions,
+}: {
+  bridge?: Bridge | undefined;
+  board: BoardView;
+  actions: Pick<BoardActions, "onShowTerminal" | "onInbox"> & Partial<Pick<BoardActions, "onChanged" | "onSaid">>;
+}) {
   const waits = waitingForYou(board);
   return (
     <section className="foryou" aria-label="For you">
@@ -135,6 +253,16 @@ export function ForYou({ board, actions }: { board: BoardView; actions: Pick<Boa
       </div>
       {waits.count > 0 ? (
         <ul className="strips">
+          {waits.pendingApprovals.map((pending) => (
+            <PendingApprovalStrip
+              key={pending.id}
+              bridge={bridge}
+              project={board.project.slug}
+              message={pending}
+              onChanged={actions.onChanged}
+              onSaid={actions.onSaid}
+            />
+          ))}
           {waits.inTerminal.map(({ member, task }) => (
             <li key={`${member.name} ${task ?? ""}`} className="strip" data-kind="terminal">
               <div className="strip-line">

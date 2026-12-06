@@ -116,6 +116,17 @@ export function LeadsColumn({
     },
   });
 
+  const hasLead = leads.some((m) => m.role === "lead");
+  const hasCounsel = leads.some((m) => m.role === "counsel");
+  const heading =
+    hasLead && hasCounsel
+      ? `Leads & Counsel (${leads.length})`
+      : hasCounsel
+        ? "Counsel"
+        : `Leads${leads.length > 1 ? ` (${leads.length})` : ""}`;
+  const railLabel = hasLead && hasCounsel ? "Leads & Counsel" : hasCounsel ? "Counsel" : "Leads";
+  let leadCounter = 0;
+
   return (
     <section
       className="workspace-col leads-col"
@@ -123,53 +134,54 @@ export function LeadsColumn({
       data-collapsed={collapsed ? "true" : undefined}
       data-autorailed={autoRailed ? "true" : undefined}
       data-resizing={dragging ? "true" : undefined}
-      aria-label="Leads terminals"
+      aria-label={hasCounsel && !hasLead ? "Counsel terminal" : "Leads terminals"}
       onFocusCapture={onFocusColumn}
     >
       <div className="panel-head col-head">
-        <h2 className="col-title">
-          Leads{leads.length > 1 ? ` (${leads.length})` : ""}
-        </h2>
+        <h2 className="col-title">{heading}</h2>
         <FoldButton pressed={!collapsed} what="leads" to="left" onClick={onToggle} />
       </div>
       {collapsed ? (
-        <button type="button" className="col-rail-label" onClick={onToggle} title="Expand Leads">
-          Leads
+        <button type="button" className="col-rail-label" onClick={onToggle} title={`Expand ${railLabel}`}>
+          {railLabel}
         </button>
       ) : null}
       <div className="col-body lead-stack" ref={stackRef} style={{ gridTemplateRows: rowsTemplate } as CSSProperties}>
-        {leads.map((lead, idx) => (
-          <Fragment key={lead.name}>
-            <TerminalCard
-              bridge={bridge}
-              project={project}
-              paused={paused}
-              member={lead}
-              inHand
-              since={since}
-              hostId={hostId}
-              bootId={bootId}
-              isRemote={isRemote}
-              lit={lit === lead.name}
-              leadIndex={idx}
-              onKeys={() => {
-                onFocusColumn();
-                onLit(lead.name);
-              }}
-              onChanged={onChanged}
-            />
-            {idx < leads.length - 1 ? (
-              <div
-                className="lead-divider"
-                role="separator"
-                aria-orientation="horizontal"
-                aria-label={`Resize @${lead.name} and @${leads[idx + 1]?.name ?? "lead"}`}
-                tabIndex={0}
-                {...startDrag(idx)}
+        {leads.map((lead, idx) => {
+          const seatIdx = lead.role === "lead" ? leadCounter++ : undefined;
+          return (
+            <Fragment key={lead.name}>
+              <TerminalCard
+                bridge={bridge}
+                project={project}
+                paused={paused}
+                member={lead}
+                inHand
+                since={since}
+                hostId={hostId}
+                bootId={bootId}
+                isRemote={isRemote}
+                lit={lit === lead.name}
+                leadIndex={seatIdx}
+                onKeys={() => {
+                  onFocusColumn();
+                  onLit(lead.name);
+                }}
+                onChanged={onChanged}
               />
-            ) : null}
-          </Fragment>
-        ))}
+              {idx < leads.length - 1 ? (
+                <div
+                  className="lead-divider"
+                  role="separator"
+                  aria-orientation="horizontal"
+                  aria-label={`Resize @${lead.name} and @${leads[idx + 1]?.name ?? "member"}`}
+                  tabIndex={0}
+                  {...startDrag(idx)}
+                />
+              ) : null}
+            </Fragment>
+          );
+        })}
       </div>
     </section>
   );

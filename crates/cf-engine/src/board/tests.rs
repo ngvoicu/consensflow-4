@@ -243,12 +243,33 @@ fn three_leads_share_two_workers_and_each_hears_only_of_the_work_it_gave() {
     for (name, role, tier) in [
         ("lead1", MemberRole::Lead, None),
         ("lead2", MemberRole::Lead, None),
-        ("lead3", MemberRole::Lead, None),
         ("w1", MemberRole::Worker, None),
         ("w2", MemberRole::Worker, Some(Tier::Complex)),
     ] {
         board.member_add_tiered(&you, &project, name, role, tier, "pi", None, &[], &format!("p-{name}")).unwrap();
     }
+    // Insert a grandfathered 3rd lead directly via the ledger to verify pre-existing 3-lead projects keep working.
+    board
+        .ledger()
+        .member_add(
+            &cf_ledger::NewMember {
+                project_id: project.id,
+                name: "lead3",
+                role: MemberRole::Lead,
+                harness: "pi",
+                model: None,
+                effort: None,
+                model_name: None,
+                args: &[],
+                pass: "p-lead3",
+                tier: None,
+                roles: &[MemberRole::Lead],
+                backup_of: None,
+                own_hands: false,
+            },
+            1_000,
+        )
+        .unwrap();
     let who = |name: &str| board.caller(Some(&format!("p-{name}"))).unwrap();
     let (l1, l2, l3, w1, w2) = (who("lead1"), who("lead2"), who("lead3"), who("w1"), who("w2"));
     let id = |caller: &Caller| member_of(caller).id;
@@ -1399,9 +1420,14 @@ fn a_project_starts_with_a_chief_or_one_to_three_leads() {
         panic!("a project with nobody to lead it")
     };
     assert!(why.contains("a Chief or a lead"), "{why}");
-    let four: Vec<MemberSpec> = (1..=4).map(|n| member(&format!("lead{n}"), MemberRole::Lead)).collect();
-    assert!(matches!(board.project_start(&you, "/work/a", None, &four, &passes(4)), Err(BoardError::Refused(_))));
+    let three: Vec<MemberSpec> = (1..=3).map(|n| member(&format!("lead{n}"), MemberRole::Lead)).collect();
+    assert!(matches!(board.project_start(&you, "/work/a", None, &three, &passes(3)), Err(BoardError::Refused(_))));
     assert!(board.ledger().projects().unwrap().is_empty());
+    // Counsel alone does not satisfy the "at least one Chief or lead" requirement.
+    assert!(matches!(
+        board.project_start(&you, "/work/a", None, &[member("counsel", MemberRole::Counsel)], &passes(1)),
+        Err(BoardError::Refused(_))
+    ));
 
     // One lead and no Chief, with its own hands on.
     let mut lead = member("lead1", MemberRole::Lead);
@@ -1410,16 +1436,19 @@ fn a_project_starts_with_a_chief_or_one_to_three_leads() {
         board.project_start(&you, "/work/a", None, &[lead, member("w1", MemberRole::Worker)], &passes(2)).unwrap();
     assert!(members[0].own_hands && !members[1].own_hands);
     assert!(board.ledger().chief(project.id).unwrap().is_none());
-    // Three leads at most, added later too.
-    for name in ["lead2", "lead3"] {
-        board.member_add(&you, &project, name, MemberRole::Lead, "pi", None, &[], &format!("p-{name}")).unwrap();
-    }
+    // Two leads at most, added later too; plus one optional Counsel seat.
+    board.member_add(&you, &project, "lead2", MemberRole::Lead, "pi", None, &[], "p-lead2").unwrap();
     let Err(BoardError::Refused(why)) =
-        board.member_add(&you, &project, "lead4", MemberRole::Lead, "pi", None, &[], "p-4")
+        board.member_add(&you, &project, "lead3", MemberRole::Lead, "pi", None, &[], "p-3")
     else {
-        panic!("a fourth lead")
+        panic!("a third lead")
     };
-    assert!(why.contains("three leads"), "{why}");
+    assert!(why.contains("two leads"), "{why}");
+    board.member_add(&you, &project, "counsel", MemberRole::Counsel, "pi", None, &[], "p-counsel").unwrap();
+    assert!(matches!(
+        board.member_add(&you, &project, "counsel2", MemberRole::Counsel, "pi", None, &[], "p-c2"),
+        Err(BoardError::Refused(_))
+    ));
 }
 
 #[test]
@@ -3942,4 +3971,88 @@ fn tasks_delete_finished_clears_terminal_states_and_keeps_referenced_ones() {
         assert!(remaining.contains(&id), "expected T-{id} in {remaining:?}");
     }
     assert_eq!(remaining.len(), 5, "{remaining:?}");
+}
+
+#[test]
+fn counsel_is_read_only_and_gates_messages_to_chief_and_leads_for_approval() {
+    let l = leads(true);
+    let you = Caller::Person;
+    let c_member = l
+        .board
+        .member_add(&you, &l.project, "counsel", MemberRole::Counsel, "claude", None, &[], "p-counsel")
+        .unwrap();
+    let counsel = l.board.caller(Some("p-counsel")).unwrap();
+
+    // Counsel cannot have own_hands, cannot create tasks, cannot open features, cannot take tasks.
+    assert!(matches!(l.board.member_hands(&you, &l.project, "counsel", true), Err(BoardError::Refused(_))));
+    assert!(matches!(l.board.task_new(&counsel, &l.project, "No", "No"), Err(BoardError::NotAllowed(_))));
+    assert!(matches!(l.board.feature_open(&counsel, &l.project, "No", "No"), Err(BoardError::NotAllowed(_))));
+    assert!(matches!(l.board.task_new_given(l.chief(), &l.project, "No", "No", "counsel"), Err(BoardError::Refused(_))));
+
+    // Counsel can switch harnesses/models like Chief and leads.
+    assert_eq!(l.board.member_to_switch(&you, &l.project, "counsel").unwrap().id, c_member.id);
+
+    // Counsel can read the full project message log (unlike workers/Chief/leads).
+    assert!(l.board.log(&counsel, &l.project).is_ok());
+    assert!(matches!(l.board.log(l.chief(), &l.project), Err(BoardError::NotAllowed(_))));
+    assert!(matches!(l.board.log(&l.w1, &l.project), Err(BoardError::NotAllowed(_))));
+
+    // Counsel can talk directly to the person (un-gated) via `ask` and `say you`.
+    let q = l.board.ask(&counsel, None, "Should we split this PR?").unwrap();
+    assert_eq!(q.to, Party::Person);
+    assert_eq!(q.withheld, None);
+    let direct = l.board.say(&counsel, &l.project, "you", "Heads up on auth diff.").unwrap();
+    assert_eq!(direct.to, Party::Person);
+    assert_eq!(direct.withheld, None);
+
+    // Counsel cannot message task-taking workers directly.
+    assert!(matches!(l.board.say(&counsel, &l.project, "w1", "Hey worker"), Err(BoardError::Refused(_))));
+
+    // Messages from Counsel to Chief or a Lead are held as `Withheld::Pending` until the person approves!
+    let draft_chief = l.board.say(&counsel, &l.project, "chief", "Consider reviewing auth.rs first.").unwrap();
+    assert_eq!(draft_chief.withheld, Some(cf_proto::Withheld::Pending));
+    assert!(l.unread_for(l.chief()).is_empty(), "pending draft must NOT appear in Chief inbox");
+
+    let draft_lead = l.board.say(&counsel, &l.project, "lead1", "Add regression test for logout.").unwrap();
+    assert_eq!(draft_lead.withheld, Some(cf_proto::Withheld::Pending));
+    assert!(l.unread_for(&l.lead).is_empty(), "pending draft must NOT appear in Lead inbox");
+
+    let pending = l.board.pending_approvals(&you, &l.project).unwrap();
+    assert_eq!(pending.len(), 2);
+
+    // Non-person callers cannot approve or decline.
+    assert!(matches!(l.board.message_approve(&counsel, &l.project, draft_chief.id, None), Err(BoardError::NotAllowed(_))));
+    assert!(matches!(l.board.message_decline(l.chief(), &l.project, draft_lead.id, None), Err(BoardError::NotAllowed(_))));
+
+    // Approving with edited body releases immediately to Chief's inbox!
+    let approved = l
+        .board
+        .message_approve(&you, &l.project, draft_chief.id, Some("Please review auth.rs before merging."))
+        .unwrap();
+    assert_eq!(approved.withheld, None);
+    assert_eq!(approved.body, "Please review auth.rs before merging.");
+    let chief_unread = l.unread_for(l.chief());
+    assert_eq!(chief_unread.len(), 1);
+    assert_eq!(chief_unread[0].body, "Please review auth.rs before merging.");
+
+    // Declining marks Declined, keeps Lead's inbox empty, and writes a board note to Counsel!
+    let declined = l.board.message_decline(&you, &l.project, draft_lead.id, Some("Already covered")).unwrap();
+    assert_eq!(declined.withheld, Some(cf_proto::Withheld::Declined));
+    assert!(l.unread_for(&l.lead).is_empty());
+    let counsel_unread = l.board.ledger().unread_for_member(c_member.id).unwrap();
+    assert_eq!(counsel_unread.len(), 1);
+    assert!(counsel_unread[0].body.contains("declined"));
+    assert!(counsel_unread[0].body.contains("Already covered"));
+
+    // Chief can reply back to Counsel directly once engaged.
+    let reply = l.board.say(l.chief(), &l.project, "counsel", "Checked auth.rs — looks good.").unwrap();
+    assert_eq!(reply.withheld, None);
+    assert_eq!(l.board.pending_approvals(&you, &l.project).unwrap().len(), 0);
+
+    // Removing Counsel succeeds freely without handover and auto-declines any leftover pending draft.
+    let leftover = l.board.say(&counsel, &l.project, "chief", "Last note").unwrap();
+    assert_eq!(leftover.withheld, Some(cf_proto::Withheld::Pending));
+    l.board.member_remove(&you, &l.project, "counsel").unwrap();
+    assert_eq!(l.board.ledger().pending_approvals(l.project.id).unwrap().len(), 0);
+    assert_eq!(l.board.ledger().message(leftover.id).unwrap().unwrap().withheld, Some(cf_proto::Withheld::Declined));
 }

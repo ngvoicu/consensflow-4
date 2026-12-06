@@ -19,6 +19,10 @@ pub enum MemberRole {
     /// A coordinator that owns one feature at a time: it gives tasks to workers, decides on
     /// their results, and finishes the feature; its result goes to the Chief.
     Lead,
+    /// The person's private read-only advisor (`@counsel`): persistent terminal talking directly
+    /// with the person, full read-only board/history/screen visibility, and approval-gated `say`
+    /// messages to the Chief or leads. Takes no tasks and never coordinates tasks.
+    Counsel,
     /// Takes tasks and does them in the project's folder.
     #[default]
     Worker,
@@ -67,18 +71,29 @@ impl MemberRole {
         matches!(self, Self::Chief | Self::Lead)
     }
 
-    /// Whether it takes tasks from a coordinator: every role but the Chief and a lead. Each
-    /// has a work tier.
-    pub fn takes_tasks(self) -> bool {
-        !self.coordinates()
+    /// Whether this member is the person's read-only advisor (`@counsel`).
+    pub fn is_counsel(self) -> bool {
+        matches!(self, Self::Counsel)
     }
 
-    /// The role as it is written: `chief`, `lead`, `worker`, `frontend`, `architect`,
-    /// `researcher`, `advisor`, `reviewer`, `tester`, `integrator` (ConsensFlow 3's ids).
+    /// Whether this member holds a single persistent standing terminal that outlives tasks
+    /// (the Chief, a lead, or Counsel).
+    pub fn outlives_tasks(self) -> bool {
+        matches!(self, Self::Chief | Self::Lead | Self::Counsel)
+    }
+
+    /// Whether it takes tasks from a coordinator: every role except Chief, lead, and Counsel.
+    pub fn takes_tasks(self) -> bool {
+        !self.outlives_tasks()
+    }
+
+    /// The role as it is written: `chief`, `lead`, `counsel`, `worker`, `frontend`, `architect`,
+    /// `researcher`, `advisor`, `reviewer`, `tester`, `integrator`, `designer`.
     pub fn word(self) -> &'static str {
         match self {
             Self::Chief => "chief",
             Self::Lead => "lead",
+            Self::Counsel => "counsel",
             Self::Worker => "worker",
             Self::Frontend => "frontend",
             Self::Architect => "architect",
@@ -117,7 +132,10 @@ impl MemberRole {
 
     /// The role a word names.
     pub fn from_word(word: &str) -> Option<Self> {
-        [Self::Chief, Self::Lead].into_iter().chain(Self::TAKING).find(|role| role.word() == word)
+        [Self::Chief, Self::Lead, Self::Counsel]
+            .into_iter()
+            .chain(Self::TAKING)
+            .find(|role| role.word() == word)
     }
 }
 
@@ -212,8 +230,10 @@ pub enum TaskState {
 pub enum Withheld {
     /// A Switch's hand-over that a later Switch replaced before it was read.
     Replaced,
-    /// Declined by the person, when the board still had human approval (removed 2026-12-02).
+    /// Declined by the person (either legacy approval gate or a declined Counsel draft).
     Declined,
+    /// Draft message from Counsel to the Chief or a lead awaiting the person's approval.
+    Pending,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -608,6 +628,11 @@ pub struct BoardView {
     /// than one announced since is out of date.
     #[ts(type = "number")]
     pub change: u64,
+    /// Counsel draft messages awaiting the person's approval before delivery to Chief/leads.
+    /// Populated for the person only; omitted when empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pending_approvals: Option<Vec<MessageView>>,
 }
 
 /// A member that a Resume did not bring back, and why.
@@ -940,6 +965,30 @@ pub enum BoardCall {
     SpecsFile {
         path: String,
     },
+    /// Approves a pending draft message from Counsel and releases it for delivery to the Chief
+    /// or lead. Optional `body` replaces the draft text before sending. The person's alone.
+    MessageApprove {
+        message_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        body: Option<String>,
+    },
+    /// Declines a pending draft message from Counsel so it is never delivered, and notifies
+    /// Counsel with an optional reason. The person's alone.
+    MessageDecline {
+        message_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        reason: Option<String>,
+    },
+    /// Reads the rendered plain-text snapshot of a teammate's live terminal screen (with
+    /// credentials redacted). Allowed for the person and for Counsel.
+    Screen {
+        member: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        task_id: Option<String>,
+    },
 }
 
 fn default_one_page() -> u32 {
@@ -1146,6 +1195,14 @@ pub enum BoardReply {
     /// Contents of one file inside a project's effective specs folder.
     SpecsFile {
         file: SpecsFileView,
+    },
+    /// Rendered plain-text screen of a member's running terminal (redacted).
+    Screen {
+        member: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        task: Option<String>,
+        text: String,
     },
 }
 

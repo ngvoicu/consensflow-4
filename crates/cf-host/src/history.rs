@@ -365,9 +365,13 @@ fn assemble_board_message(member_id: i64, message: &Message, name_of: &dyn Fn(Pa
     let (plain, kind, view_text) = if message.withheld == Some(Withheld::Declined) && to_it {
         let s = format!("{head}: the person declined it, and it was never brought");
         (s.clone(), HistoryItemKind::Notice, s)
+    } else if message.withheld == Some(Withheld::Pending) && to_it {
+        let s = format!("{head}: awaiting the person's approval (not delivered yet)");
+        (s.clone(), HistoryItemKind::Notice, s)
     } else {
         let note = match message.withheld {
             Some(Withheld::Declined) => " (the person declined it: never brought)",
+            Some(Withheld::Pending) => " (awaiting the person's approval: not delivered yet)",
             Some(Withheld::Replaced) => " (a later Switch replaced this hand-over before it was read: never brought)",
             None => "",
         };

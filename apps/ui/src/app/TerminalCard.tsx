@@ -84,7 +84,9 @@ export function TerminalCard({
   const member = terminal ? asTerminal(whole, terminal) : whole;
   const task = terminal?.task ?? null;
   const isChief = member.role === "chief";
-  const coordinates = !takesTasks(member.role);
+  const isCounsel = member.role === "counsel";
+  const coordinates = member.role === "chief" || member.role === "lead";
+  const standing = !takesTasks(member.role);
   const [handsProblem, setHandsProblem] = useState<string | null>(null);
   const [switching, setSwitching] = useState(false);
   const [switchSaid, setSwitchSaid] = useState<string | null>(null);
@@ -130,7 +132,7 @@ export function TerminalCard({
 
   const now = memberNow(member, inHand);
   const [what, why] = notRunningWords(member, inHand, paused);
-  const canStart = !paused && (coordinates ? member.stopped || member.held !== null : member.stopped || inHand);
+  const canStart = !paused && (standing ? member.stopped || member.held !== null : member.stopped || inHand);
   const title = isChief ? "Chief of Staff" : task !== null ? terminalTitle(member, task) : `@${member.name}`;
   const all = task !== null && taskTerminals(whole).length > 1;
 
@@ -148,6 +150,11 @@ export function TerminalCard({
       <header className="terminal-head">
         <Lamp state={now.lamp} />
         <span className="terminal-name">{title}</span>
+        {isCounsel ? (
+          <span className="terminal-chip" data-tone="counsel" title="Your read-only advisor. Messages to Chief or leads wait for your approval.">
+            Counsel
+          </span>
+        ) : null}
         <span className="terminal-tools">
           {member.unread > 0 ? (
             <span className="terminal-chip" data-tone="unread" title="Messages it has not read">
@@ -166,7 +173,7 @@ export function TerminalCard({
               {member.ownHands ? "Own hands: on" : "Own hands: off"}
             </button>
           ) : null}
-          {coordinates ? (
+          {standing ? (
             <button
               type="button"
               className="quiet-button"
@@ -176,7 +183,7 @@ export function TerminalCard({
               Switch
             </button>
           ) : null}
-          {coordinates ? (
+          {standing ? (
             confirmNewSession ? (
               <>
                 <button

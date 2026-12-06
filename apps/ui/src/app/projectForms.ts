@@ -37,9 +37,19 @@ export function roleName(role: MemberRole): string {
 /** The four work tiers, the most critical first. */
 export const TIERS: Tier[] = ["critical", "complex", "standard", "light"];
 
-/** Whether a member takes tasks: every role but the Chief and a lead. Each has a tier. */
+/** Whether a member coordinates tasks (Chief or lead; Counsel is read-only). */
+export function isCoordinator(role: MemberRole): boolean {
+  return role === "chief" || role === "lead";
+}
+
+/** Whether a member holds a standing persistent terminal that outlives tasks (Chief, lead, or Counsel). */
+export function outlivesTasks(role: MemberRole): boolean {
+  return role === "chief" || role === "lead" || role === "counsel";
+}
+
+/** Whether a member takes tasks: every role except Chief, lead, and Counsel. */
 export function takesTasks(role: MemberRole): boolean {
-  return role !== "chief" && role !== "lead";
+  return !outlivesTasks(role);
 }
 
 /** The most a project's name and description hold; the board refuses more. */
@@ -96,8 +106,8 @@ export function draftOf(member: MemberView): MemberDraft {
   };
 }
 
-/** A member as it is asked for: the Chief, a lead, or one that takes tasks (of its draft's role and tier). */
-export function specOf(draft: MemberDraft, kind: "chief" | "lead" | "taking"): MemberSpec {
+/** A member as it is asked for: the Chief, a lead, Counsel, or one that takes tasks. */
+export function specOf(draft: MemberDraft, kind: "chief" | "lead" | "counsel" | "taking"): MemberSpec {
   const role: MemberRole = kind === "taking" ? draft.role : kind;
   const designer = role === "designer";
   return {
@@ -108,7 +118,7 @@ export function specOf(draft: MemberDraft, kind: "chief" | "lead" | "taking"): M
     effort: designer || draft.model === "" || draft.effort === "" ? null : draft.effort,
     read: designer ? null : draft.read,
     args: draft.args,
-    ownHands: !takesTasks(role) && draft.ownHands,
+    ownHands: isCoordinator(role) && draft.ownHands,
     tier: kind === "taking" && !designer && draft.tier !== "" ? draft.tier : null,
     backupOf: null,
   };
@@ -147,8 +157,8 @@ export function projectToShow(listed: string[] | null, shown: string | null, jus
   return listed[0] ?? null;
 }
 
-/** The most leads a project has; the board refuses more. */
-export const LEADS_MOST = 3;
+/** The most leads a new project or new hire allows; existing 3-lead projects stay grandfathered. */
+export const LEADS_MOST = 2;
 
 /** Whether the menu key was pressed: the context-menu key, or Shift+F10 where there is none. */
 export function isMenuKey(event: { key: string; shiftKey: boolean }): boolean {

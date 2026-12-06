@@ -82,6 +82,8 @@ dialog.history-viewer { width: min(1100px, calc(100vw - 48px)); }
 .leader-card[data-lead-index="0"] { border-left-color: #34d399; }
 .leader-card[data-lead-index="1"] { border-left-color: #38bdf8; }
 .leader-card[data-lead-index="2"] { border-left-color: #fbbf24; }
+.leader-card[data-role="counsel"] { border-left-color: #e879f9; }
+.leader-card[data-role="counsel"] .leader-badge { color: #e879f9; border-color: rgba(232, 121, 249, .45); }
 .leader-card-head {
   display: flex;
   flex-wrap: wrap;

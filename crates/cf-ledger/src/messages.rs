@@ -208,6 +208,45 @@ impl Ledger {
         self.exec("UPDATE messages SET read_at_ms = NULL WHERE id = ?1", [id])
     }
 
+    /// Sets `withheld` (0 = delivered, 1 = replaced, 2 = declined, 3 = pending approval) on one message.
+    pub fn message_set_withheld(&self, id: i64, withheld: Option<cf_proto::Withheld>) -> Result<(), LedgerError> {
+        let code: i64 = match withheld {
+            None => 0,
+            Some(cf_proto::Withheld::Replaced) => 1,
+            Some(cf_proto::Withheld::Declined) => 2,
+            Some(cf_proto::Withheld::Pending) => 3,
+        };
+        self.exec("UPDATE messages SET withheld = ?2 WHERE id = ?1", params![id, code])
+    }
+
+    /// Updates a pending message's body and releases it for delivery (`withheld = 0`).
+    pub fn message_approve(&self, id: i64, body: Option<&str>) -> Result<(), LedgerError> {
+        match body {
+            Some(text) => self.exec(
+                "UPDATE messages SET body = ?2, withheld = 0 WHERE id = ?1 AND withheld = 3",
+                params![id, text],
+            ),
+            None => self.exec("UPDATE messages SET withheld = 0 WHERE id = ?1 AND withheld = 3", [id]),
+        }
+    }
+
+    /// Declines all still-pending draft messages authored by `member_id` (used when removing Counsel).
+    pub fn pending_messages_decline_from(&self, member_id: i64) -> Result<(), LedgerError> {
+        self.exec("UPDATE messages SET withheld = 2 WHERE from_member = ?1 AND withheld = 3", [member_id])
+    }
+
+    /// Every draft message awaiting the person's approval in `project_id`, oldest first.
+    pub fn pending_approvals(&self, project_id: i64) -> Result<Vec<Message>, LedgerError> {
+        self.many(
+            &format!(
+                "SELECT {MESSAGE_COLS} FROM messages
+                 WHERE project_id = ?1 AND withheld = 3 ORDER BY id"
+            ),
+            [project_id],
+            message_row,
+        )
+    }
+
     pub fn mark_read(&self, ids: &[i64], now_ms: u64) -> Result<(), LedgerError> {
         if ids.is_empty() {
             return Ok(());

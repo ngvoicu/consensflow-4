@@ -18,7 +18,7 @@ use thiserror::Error;
 
 const KNOWN_HARNESSES: &[&str] = &["claude", "codex", "pi", "devin", "muse", "agy"];
 const MAX_HANDLE_LEN: usize = 32;
-const MAX_LEADS: usize = 3;
+const MAX_LEADS: usize = 2;
 
 #[derive(Debug, Error)]
 pub enum ImportError {

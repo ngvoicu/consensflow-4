@@ -4,6 +4,7 @@
 import type { BoardView } from "../bindings/BoardView";
 import type { MemberRole } from "../bindings/MemberRole";
 import type { MemberView } from "../bindings/MemberView";
+import type { MessageView } from "../bindings/MessageView";
 import type { TaskState } from "../bindings/TaskState";
 import type { TaskView } from "../bindings/TaskView";
 import { roleName, TAKING_ROLES, TIERS } from "./projectForms";
@@ -43,12 +44,15 @@ export interface LaneGroup {
   lanes: Lane[];
 }
 
-const GROUP_ORDER: readonly GroupRole[] = ["lead", ...TAKING_ROLES.map((one) => one.role)];
+const GROUP_ORDER: readonly GroupRole[] = ["lead", "counsel", ...TAKING_ROLES.map((one) => one.role)];
 
-/** Plural display heading for a board role band: "Leads", "Workers", "Frontend designers". */
+/** Display heading for a board role band: "Leads", "Counsel", "Workers", "Frontend designers". */
 export function groupLabel(role: GroupRole): string {
   if (role === "lead") {
     return "Leads";
+  }
+  if (role === "counsel") {
+    return "Counsel";
   }
   const base = roleName(role);
   return `${base[0]?.toUpperCase() ?? ""}${base.slice(1)}s`;
@@ -225,7 +229,7 @@ export interface InTerminal {
  * (its permission prompts, answered there), and what was written to them on the board. A
  * member that takes tasks may wait in each of its tasks' terminals.
  */
-export function waitingForYou(board: BoardView): { inTerminal: InTerminal[]; unread: number; count: number } {
+export function waitingForYou(board: BoardView): { inTerminal: InTerminal[]; unread: number; pendingApprovals: MessageView[]; count: number } {
   const inTerminal = board.members
     .flatMap((member): InTerminal[] => {
       const terminals = taskTerminals(member);
@@ -235,5 +239,11 @@ export function waitingForYou(board: BoardView): { inTerminal: InTerminal[]; unr
       return terminals.map((terminal) => ({ member: asTerminal(member, terminal), task: terminal.task }));
     })
     .filter(({ member }) => member.running && member.status?.state === "blocked");
-  return { inTerminal, unread: board.unreadForYou, count: inTerminal.length + board.unreadForYou };
+  const pendingApprovals = board.pendingApprovals ?? [];
+  return {
+    inTerminal,
+    unread: board.unreadForYou,
+    pendingApprovals,
+    count: inTerminal.length + board.unreadForYou + pendingApprovals.length,
+  };
 }

@@ -409,11 +409,12 @@ describe("a task's drawer", () => {
     expect(text(finished.querySelector(".drawer-meta"))).toContain("Finished by Lead");
   });
 
-  it("offers, for a lead's finished feature, to record what you verified and to send it back to the lead", () => {
+  it("omits Record what you verified and Send it back to @lead forms on a lead's finished feature", () => {
     const finished = drawer(task(1, "finished", "lead1", { result: "hello.txt holds hi" }), [member("lead1", { role: "lead" }), member("w1")]);
-    expect(texts(finished, ".drawer-section-head")).toEqual(["Brief", "Result", "Record what you verified", "Send it back to @lead1"]);
-    expect(texts(finished, "[data-section='check'] button")).toEqual(["Record the check"]);
-    // A worker's accepted task offers neither.
+    expect(texts(finished, ".drawer-section-head")).toEqual(["Brief", "Result"]);
+    expect(finished.querySelector("[data-section='check']")).toBeNull();
+    expect(finished.querySelector("[data-section='rework']")).toBeNull();
+    // A worker's accepted task offers neither as well.
     const accepted = drawer(task(2, "finished", "w1"), [member("lead1", { role: "lead" }), member("w1")]);
     expect(accepted.querySelector("[data-section='check']")).toBeNull();
     expect(accepted.querySelector("[data-section='rework']")).toBeNull();
@@ -536,13 +537,16 @@ describe("a project's menu and its dialogs", () => {
     expect(texts(page, "td[aria-label='the standard worker slot'] .slot-card .member-meta")).toEqual(["Codex · small · its own arguments: -a never", "available"]);
     expect(texts(page, "td[aria-label='the complex worker slot'] .slot-card .member-meta")).toEqual(["Pi · its own model", "available"]);
     expect(page.querySelector("button[aria-label='Edit w1']")).not.toBeNull();
-    // Leadership empty wells offer Hire Chief / Hire Lead up to 3 leads; no bottom Add a worker or Suggest a team.
-    expect(texts(page, ".leader-empty button")).toEqual(["Hire Lead"]);
+    // Leadership empty wells offer Hire Chief / Hire Lead (up to 2 leads) / Hire Counsel; no bottom Add a worker or Suggest a team.
+    expect(texts(page, ".leader-empty button")).toEqual(["Hire Lead", "Hire Counsel"]);
     expect([...page.querySelectorAll("button")].some((one) => one.textContent === "Add a worker" || one.textContent === "Suggest a team")).toBe(false);
     const none = drawn(<ProjectSettingsDialog bridge={bridge} board={board([member("w1")])} onChanged={nothing} onClose={nothing} />);
-    expect(texts(none, ".leader-empty button")).toEqual(["Hire Chief", "Hire Lead"]);
+    expect(texts(none, ".leader-empty button")).toEqual(["Hire Chief", "Hire Lead", "Hire Counsel"]);
+    const two = drawn(<ProjectSettingsDialog bridge={bridge} board={board(["lead1", "lead2"].map((name) => member(name, { role: "lead" })))} onChanged={nothing} onClose={nothing} />);
+    expect(texts(two, ".leader-empty button")).toEqual(["Hire Chief", "Hire Counsel"]);
     const three = drawn(<ProjectSettingsDialog bridge={bridge} board={board(["lead1", "lead2", "lead3"].map((name) => member(name, { role: "lead" })))} onChanged={nothing} onClose={nothing} />);
-    expect(texts(three, ".leader-empty button")).toEqual(["Hire Chief"]);
+    expect(texts(three, ".leader-empty button")).toEqual(["Hire Chief", "Hire Counsel"]);
+    expect(three.body.textContent).toContain("3 grandfathered leads");
     // Sole remaining coordinator has Fire disabled with the exact board refusal reason.
     const sole = drawn(<ProjectSettingsDialog bridge={bridge} board={board([chief(), member("w1")])} onChanged={nothing} onClose={nothing} />);
     const soleFire = sole.querySelector(".leader-card .slot-fire");
@@ -562,7 +566,7 @@ describe("a project's menu and its dialogs", () => {
     // The Chief starts hired by default with top-right Fire Chief and own hands off; Lead empty well offers Hire Lead.
     expect(page.querySelector(".leader-card[data-role='chief'] .slot-fire")?.textContent).toBe("Fire Chief");
     expect(page.querySelector("input[aria-label='Do with its own hands: the Chief']")?.hasAttribute("checked")).toBe(false);
-    expect(texts(page, ".leader-empty button")).toEqual(["Hire Lead"]);
+    expect(texts(page, ".leader-empty button")).toEqual(["Hire Lead", "Hire Counsel"]);
     expect([...page.querySelectorAll("button")].some((one) => one.textContent === "Add a worker" || one.textContent === "Suggest a team")).toBe(false);
     // No word of a copy: everyone works in the project's own folder.
     expect(text(page.querySelector("form"))).not.toContain("copy of the project");

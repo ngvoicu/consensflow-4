@@ -86,6 +86,10 @@ You only, from a terminal of your own
                                       set per-project Specmint overrides (omit to follow app defaults)
   cf4 task delete <T-n>               delete one finished, checked, or cancelled task from the board
   cf4 task delete-finished            delete all finished, checked, or cancelled tasks from the board
+  cf4 message approve <m-n> [\"<edited text>\"|-|--file <path>]
+                                      approve and deliver a pending draft message from Counsel
+  cf4 message decline <m-n> [\"<reason>\"|-|--file <path>]
+                                      decline a pending draft message from Counsel
   cf4 harnesses                       the harnesses this host runs, and which are installed
   cf4 models <harness> [--refresh]    the models and efforts the harness lists, read from it
                                       now; --refresh reads anew (Pi's updates its catalog)
@@ -94,7 +98,7 @@ You only, from a terminal of your own
   cf4 messages --all                  every message in this project, to anyone
   cf4 team add <name> --harness <harness> [--role <role>] [--tier <tier>] [--model <model>]
                [--effort <effort>] [-- <your own arguments for the harness>]
-                                      role: chief, lead, worker (the default), frontend,
+                                      role: chief, lead, counsel (your read-only advisor), worker (the default), frontend,
                                       architect, researcher, advisor, reviewer, tester,
                                       integrator, designer (the image designer: on Codex, with
                                       no model, effort or tier; one a project); each other but
@@ -247,6 +251,9 @@ fn shape_of(verb: &[&str]) -> Shape {
         ["task", "rework" | "check" | "cancel"] => {
             Shape { values: &["--file"], text_from: Some(3), ..Shape::default() }
         }
+        ["message", "approve" | "decline"] => {
+            Shape { values: &["--file"], text_from: Some(3), ..Shape::default() }
+        }
         ["migrate", "cf3"] => Shape { values: &["--db"], switches: &["--apply"], ..Shape::default() },
         ["specs", "set"] => {
             Shape { values: &["--folder", "--variant"], switches: &["--on", "--off"], ..Shape::default() }
@@ -265,7 +272,7 @@ fn role_of(word: Option<String>) -> Result<MemberRole, String> {
     match word {
         None => Ok(MemberRole::Worker),
         Some(word) => MemberRole::from_word(&word)
-            .ok_or_else(|| format!("a team member's role is chief, lead, {}, not {word}", MemberRole::taking_words())),
+            .ok_or_else(|| format!("a team member's role is chief, lead, counsel, {}, not {word}", MemberRole::taking_words())),
     }
 }
 
@@ -696,6 +703,32 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         ["project", "remove"] => {
             no_more(&all, 2, &written)?;
             Command::Call(BoardCall::ProjectRemove)
+        }
+        ["message", "approve"] => {
+            let file = line.option("--file");
+            let message_id = one(&all, 2, "which message (m-<n>)")?.to_owned();
+            let (before_body, after_body) = if line.words.len() >= 3 {
+                (&line.words[3..], after.as_slice())
+            } else {
+                (&[][..], after.get(3 - line.words.len()..).unwrap_or(&[]))
+            };
+            let (body_text, src) = parse_text_or_source(before_body, after_body, file, "the approved text", false)?;
+            text_source = src;
+            let body = (!body_text.trim().is_empty()).then_some(body_text);
+            Command::Call(BoardCall::MessageApprove { message_id, body })
+        }
+        ["message", "decline"] => {
+            let file = line.option("--file");
+            let message_id = one(&all, 2, "which message (m-<n>)")?.to_owned();
+            let (before_body, after_body) = if line.words.len() >= 3 {
+                (&line.words[3..], after.as_slice())
+            } else {
+                (&[][..], after.get(3 - line.words.len()..).unwrap_or(&[]))
+            };
+            let (reason_text, src) = parse_text_or_source(before_body, after_body, file, "the reason", false)?;
+            text_source = src;
+            let reason = (!reason_text.trim().is_empty()).then_some(reason_text);
+            Command::Call(BoardCall::MessageDecline { message_id, reason })
         }
         ["project", "specs"] => {
             no_more(&all, 2, &written)?;
