@@ -60,7 +60,7 @@
   border-collapse: separate;
   border-spacing: 0;
   width: 100%;
-  min-width: calc(216px + 6 * 96px);
+  min-width: calc(216px + 6 * 108px);
   table-layout: fixed;
 }
 .kanban thead th {
@@ -79,6 +79,31 @@
   white-space: nowrap;
 }
 .kanban .kanban-staff { width: 216px; }
+.kanban thead .icon-button.delete-finished {
+  display: inline-flex;
+  vertical-align: middle;
+  margin: -6px 0 -6px 6px;
+  width: 24px;
+  height: 22px;
+  border-radius: 6px;
+}
+.kanban thead .icon-button.delete-finished .icon { width: 13px; height: 13px; }
+.kanban thead .icon-button.delete-finished:hover:not(:disabled) {
+  color: var(--danger);
+  border-color: rgba(248, 113, 113, .45);
+  background: rgba(248, 113, 113, .08);
+}
+.kanban thead .icon-button[data-tip]:is(:hover, :focus-visible)::after { left: auto; right: 0; }
+.dialog-kept-block { display: grid; gap: 6px; }
+.dialog-kept {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.dialog-kept code { font: 600 11px var(--mono); color: var(--text); }
 /* A role's group: a tinted band across the board with its role accent, name, count, and fold
    button; folded, what of it needs the person beside it, each in its state's colour (CF3 style). */
 .kanban tbody.role-group { --group-accent: var(--violet); }

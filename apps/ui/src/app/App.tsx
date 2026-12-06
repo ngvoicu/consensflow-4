@@ -713,6 +713,7 @@ export function App({
                           onOpenStack: (title, tasks) => setDialog({ kind: "stack", title, tasks: tasks.map((one) => one.id) }),
                           onInbox: openInbox,
                           onChanged: refresh,
+                          onSaid: setSaid,
                         }}
                       />
                     ) : (
@@ -746,7 +747,7 @@ export function App({
         })}
 
         {board && task ? (
-          <TaskDrawer key={task.id} bridge={link} board={board} task={task} onShowTerminal={showTerminal} onClose={() => setOpenTask(null)} onChanged={refresh} />
+          <TaskDrawer key={task.id} bridge={link} board={board} task={task} onShowTerminal={showTerminal} onSaid={setSaid} onClose={() => setOpenTask(null)} onChanged={refresh} />
         ) : null}
         {said ? (
           <div className="status" role="status" aria-live="polite">

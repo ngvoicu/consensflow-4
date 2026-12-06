@@ -1214,6 +1214,103 @@ impl Board {
         self.reread(task.id)
     }
 
+    /// Whether a terminal task (`finished`, `checked`, or `cancelled`) must stay on the board
+    /// because an unfinished task still references it.
+    fn finished_task_keep_reason(
+        task: &Task,
+        all_tasks: &[Task],
+        deps_by_needed: &std::collections::HashMap<i64, Vec<i64>>,
+    ) -> Option<String> {
+        let is_terminal = |s: TaskState| matches!(s, TaskState::Finished | TaskState::Checked | TaskState::Cancelled);
+        if task.state == TaskState::Cancelled {
+            if let Some(dependents) = deps_by_needed.get(&task.id) {
+                let mut waiting_ids: Vec<i64> = dependents
+                    .iter()
+                    .copied()
+                    .filter(|dep_id| all_tasks.iter().any(|t| t.id == *dep_id && !is_terminal(t.state)))
+                    .collect();
+                waiting_ids.sort_unstable();
+                waiting_ids.dedup();
+                if !waiting_ids.is_empty() {
+                    let waiting: Vec<String> = waiting_ids.into_iter().map(task_label).collect();
+                    return Some(format!("needed by unfinished {}", waiting.join(", ")));
+                }
+            }
+        }
+        let continuers: Vec<String> = all_tasks
+            .iter()
+            .filter(|other| {
+                other.id != task.id
+                    && other.continue_from_task_id == Some(task.id)
+                    && matches!(other.state, TaskState::Backlog | TaskState::Lined | TaskState::Queued)
+            })
+            .map(|other| task_label(other.id))
+            .collect();
+        if !continuers.is_empty() {
+            return Some(format!("pending continuation by {}", continuers.join(", ")));
+        }
+        None
+    }
+
+    /// Deletes one finished, checked, or cancelled task from the board without touching project
+    /// files or archived conversation transcripts. The person's alone.
+    pub fn task_delete(&self, caller: &Caller, project: &Project, task_id: i64) -> Result<String, BoardError> {
+        Self::person_only(caller, "delete a finished task")?;
+        self.ledger.atomic(|| {
+            let task = self.task_in(project, task_id)?;
+            if !matches!(task.state, TaskState::Finished | TaskState::Checked | TaskState::Cancelled) {
+                return refused(format!(
+                    "{} is {}: only finished, checked, or cancelled tasks can be deleted (cancel it first if needed)",
+                    task_label(task.id),
+                    state_word(task.state)
+                ));
+            }
+            let all_tasks = self.ledger.tasks(project.id)?;
+            let mut deps_by_needed: std::collections::HashMap<i64, Vec<i64>> = std::collections::HashMap::new();
+            for (tid, needs_id) in self.ledger.task_dependencies_in_project(project.id)? {
+                deps_by_needed.entry(needs_id).or_default().push(tid);
+            }
+            if let Some(why) = Self::finished_task_keep_reason(&task, &all_tasks, &deps_by_needed) {
+                return refused(format!("cannot delete {}: {why}", task_label(task.id)));
+            }
+            self.ledger.task_delete(task.id)?;
+            Ok(task_label(task.id))
+        })
+    }
+
+    /// Deletes every deletable finished, checked, or cancelled task from the board atomically.
+    /// Keeps tasks still referenced by unfinished tasks (cancelled `--needs` prerequisites or
+    /// pending `--after` continuations), returning both deleted IDs and kept entries with reasons.
+    /// The person's alone.
+    pub fn tasks_delete_finished(
+        &self,
+        caller: &Caller,
+        project: &Project,
+    ) -> Result<(Vec<i64>, Vec<cf_proto::KeptTask>), BoardError> {
+        Self::person_only(caller, "delete finished tasks")?;
+        self.ledger.atomic(|| {
+            let all_tasks = self.ledger.tasks(project.id)?;
+            let mut deps_by_needed: std::collections::HashMap<i64, Vec<i64>> = std::collections::HashMap::new();
+            for (tid, needs_id) in self.ledger.task_dependencies_in_project(project.id)? {
+                deps_by_needed.entry(needs_id).or_default().push(tid);
+            }
+            let mut deleted = Vec::new();
+            let mut kept = Vec::new();
+            for task in all_tasks
+                .iter()
+                .filter(|t| matches!(t.state, TaskState::Finished | TaskState::Checked | TaskState::Cancelled))
+            {
+                if let Some(why) = Self::finished_task_keep_reason(task, &all_tasks, &deps_by_needed) {
+                    kept.push(cf_proto::KeptTask { id: task_label(task.id), why });
+                } else {
+                    self.ledger.task_delete(task.id)?;
+                    deleted.push(task.id);
+                }
+            }
+            Ok((deleted, kept))
+        })
+    }
+
     /// The task a member holds, whatever its state: its terminal's ([`Board::held_task`]).
     pub fn task_of(&self, member: &Member) -> Result<Task, BoardError> {
         self.held_task(member)?.ok_or_else(|| BoardError::NotFound(format!("{} holds no task", member.name)))

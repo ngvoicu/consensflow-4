@@ -673,6 +673,17 @@ pub fn reply_for(channel: Channel, reply: &BoardReply) -> String {
             out
         }
         BoardReply::TaskCancelled { task } => format!("{} is cancelled.\n", task.id),
+        BoardReply::TasksDeleted { deleted, kept } => {
+            let mut out = match deleted.len() {
+                0 => "No finished tasks were deleted.\n".to_owned(),
+                1 => format!("Deleted {}.\n", deleted[0]),
+                n => format!("Deleted {n} finished tasks ({}).\n", deleted.join(", ")),
+            };
+            for item in kept {
+                let _ = writeln!(out, "Kept {}: {}.", item.id, item.why);
+            }
+            out
+        }
         BoardReply::Message { message } => format!("{} is sent to {}.\n", message.id, message.to),
         BoardReply::Inbox { messages, brief, standing, more, again } => {
             // A member is brought one message a turn: what waits is said, so that it ends

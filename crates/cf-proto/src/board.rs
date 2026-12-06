@@ -547,6 +547,15 @@ pub struct RouteView {
     pub asked: Option<Tier>,
 }
 
+/// A finished task kept when clearing finished tasks, with why it stayed on the board.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct KeptTask {
+    pub id: String,
+    pub why: String,
+}
+
 /// A check of a lead's feature, as it was recorded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -882,6 +891,15 @@ pub enum BoardCall {
     },
     /// Asks the host for the calling member's live role brief and its content revision (`ARCH-15`/`ARCH-16`/`ARCH-18`).
     RoleBrief,
+    /// Deletes one finished, checked, or cancelled task from the board. Does not touch files on
+    /// disk or archived conversation transcripts. The person's alone.
+    TaskDelete {
+        task_id: String,
+    },
+    /// Deletes every deletable finished, checked, or cancelled task from the board. Keeps any
+    /// task still referenced by an unfinished task (cancelled `--needs` or pending `--after`).
+    /// Does not touch files on disk or archived conversation transcripts. The person's alone.
+    TasksDeleteFinished,
     /// Flushes any coalesced team-change notice for this project to running coordinators
     /// (the Chief and active leads) once after a batch of edits (e.g. closing Project settings).
     /// The person's alone.
@@ -1064,6 +1082,13 @@ pub enum BoardReply {
         brief: String,
         #[ts(type = "number")]
         revision: u64,
+    },
+    /// One or more finished/checked/cancelled tasks deleted from the board (with any kept tasks
+    /// and the reason each stayed).
+    TasksDeleted {
+        deleted: Vec<String>,
+        #[serde(default)]
+        kept: Vec<KeptTask>,
     },
     /// Coordinators notified once for a completed batch of team changes.
     TeamNotified {

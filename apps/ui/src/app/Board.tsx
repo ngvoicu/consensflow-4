@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { BoardView } from "../bindings/BoardView";
+import type { KeptTask } from "../bindings/KeptTask";
 import type { MemberView } from "../bindings/MemberView";
 import type { TaskView } from "../bindings/TaskView";
 import { ask } from "../host/board";
@@ -7,8 +8,8 @@ import type { Bridge } from "../host/bridge";
 import { useStopStart } from "./hooks";
 import { type Cells, type ChiefLane, cellOf, type GroupRole, groupMarks, holdsTask, type Lane, laneGroupsOf, lanesOf, waitingForYou } from "./lanes";
 import { keep, kept } from "./layout";
-import { Icon, ICONS, IconButton, Lamp, Problem } from "./parts";
-import { asTerminal, COLUMNS, inHand, runsNow, memberLine, memberNow, stateWords, taskTerminals, terminalTitle, unsaid } from "./words";
+import { Dialog, Icon, ICONS, IconButton, Lamp, Problem } from "./parts";
+import { asTerminal, columnOf, COLUMNS, inHand, runsNow, memberLine, memberNow, stateWords, taskTerminals, terminalTitle, unsaid } from "./words";
 import { roleName, takesTasks } from "./projectForms";
 
 /** What the board lets the person do from it. */
@@ -22,6 +23,55 @@ export interface BoardActions {
   onOpenStack: (title: string, tasks: TaskView[]) => void;
   onInbox: () => void;
   onChanged: () => void;
+  onSaid?: ((words: string) => void) | undefined;
+}
+
+const taskNumber = (id: string) => Number(id.replace(/^T-/i, "")) || 0;
+
+/**
+ * Mirrors the host's keep rule for deleting terminal (`finished`, `checked`, `cancelled`) tasks:
+ * previewed in the UI before calling the authoritative host mutation.
+ */
+export function finishedTaskKeepReason(task: TaskView, allTasks: readonly TaskView[]): string | null {
+  if (columnOf(task.state) !== "finished") {
+    return null;
+  }
+  if (task.state === "cancelled") {
+    const waiting = [...new Set(allTasks.filter((other) => columnOf(other.state) !== "finished" && other.needs?.includes(task.id)).map((other) => other.id))].sort(
+      (a, b) => taskNumber(a) - taskNumber(b),
+    );
+    if (waiting.length > 0) {
+      return `needed by unfinished ${waiting.join(", ")}`;
+    }
+  }
+  const continuers = allTasks
+    .filter(
+      (other) =>
+        other.id !== task.id &&
+        other.continueFrom === task.id &&
+        (other.state === "backlog" || other.state === "lined" || other.state === "queued"),
+    )
+    .map((other) => other.id)
+    .sort((a, b) => taskNumber(a) - taskNumber(b));
+  if (continuers.length > 0) {
+    return `pending continuation by ${continuers.join(", ")}`;
+  }
+  return null;
+}
+
+function partitionFinishedTasks(tasks: readonly TaskView[]): { finished: TaskView[]; deletable: TaskView[]; kept: KeptTask[] } {
+  const finished = tasks.filter((task) => columnOf(task.state) === "finished");
+  const deletable: TaskView[] = [];
+  const keptList: KeptTask[] = [];
+  for (const task of finished) {
+    const why = finishedTaskKeepReason(task, tasks);
+    if (why) {
+      keptList.push({ id: task.id, why });
+    } else {
+      deletable.push(task);
+    }
+  }
+  return { finished, deletable, kept: keptList };
 }
 
 /** The board: what waits for the person, then every task, a row for each member. */
@@ -152,6 +202,8 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
   // Folded role groups kept per project in this browser. Open at first so work stays in view;
   // each role band folds independently and shows live state marks when folded (CF3 style).
   const [folded, setFolded] = useState<Set<GroupRole>>(() => readFoldedGroups(board.project.slug, roleKeys));
+  const [confirmClear, setConfirmClear] = useState(false);
+  const { finished, deletable, kept: keptTasks } = partitionFinishedTasks(board.tasks);
   const toggleGroup = (role: GroupRole) => {
     setFolded((was) => {
       const next = new Set(was);
@@ -165,19 +217,29 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
     });
   };
   return (
-    <table className="kanban">
-      <thead>
-        <tr>
-          <th className="kanban-staff" scope="col">
-            Team
-          </th>
-          {COLUMNS.map((column) => (
-            <th key={column.state} scope="col" data-state={column.state}>
-              {column.title}
+    <>
+      <table className="kanban">
+        <thead>
+          <tr>
+            <th className="kanban-staff" scope="col">
+              Team
             </th>
-          ))}
-        </tr>
-      </thead>
+            {COLUMNS.map((column) => (
+              <th key={column.state} scope="col" data-state={column.state}>
+                {column.title}
+                {column.state === "finished" && finished.length > 0 ? (
+                  <IconButton
+                    className="delete-finished"
+                    paths={ICONS.remove}
+                    tip="Delete finished tasks"
+                    label="Delete finished tasks"
+                    onClick={() => setConfirmClear(true)}
+                  />
+                ) : null}
+              </th>
+            ))}
+          </tr>
+        </thead>
       {lanes.chief ? (
         <tbody>
           <ChiefRow lane={lanes.chief} actions={actions} />
@@ -227,7 +289,125 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
           </tbody>
         );
       })}
-    </table>
+      </table>
+      {confirmClear ? (
+        <DeleteFinishedDialog
+          bridge={bridge}
+          slug={board.project.slug}
+          finishedCount={finished.length}
+          deletable={deletable}
+          kept={keptTasks}
+          onSaid={actions.onSaid}
+          onChanged={actions.onChanged}
+          onClose={() => setConfirmClear(false)}
+        />
+      ) : null}
+    </>
+  );
+}
+
+function DeleteFinishedDialog({
+  bridge,
+  slug,
+  finishedCount,
+  deletable,
+  kept,
+  onSaid,
+  onChanged,
+  onClose,
+}: {
+  bridge: Bridge;
+  slug: string;
+  finishedCount: number;
+  deletable: TaskView[];
+  kept: KeptTask[];
+  onSaid?: ((words: string) => void) | undefined;
+  onChanged: () => void;
+  onClose: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [refusal, setRefusal] = useState<string | null>(null);
+
+  const confirm = async () => {
+    setBusy(true);
+    setRefusal(null);
+    const answer = await ask(bridge, slug, { call: "tasksDeleteFinished" });
+    setBusy(false);
+    if (!answer.ok) {
+      setRefusal(answer.why);
+      return;
+    }
+    if (answer.reply.reply === "tasksDeleted") {
+      const count = answer.reply.deleted.length;
+      const keptCount = answer.reply.kept.length;
+      const base =
+        count === 0
+          ? "No finished tasks were deleted."
+          : count === 1
+            ? `Deleted ${answer.reply.deleted[0]}.`
+            : `Deleted ${count} finished tasks.`;
+      onSaid?.(keptCount > 0 ? `${base} Kept ${keptCount} still referenced by unfinished tasks.` : base);
+    } else {
+      onSaid?.("Deleted finished tasks.");
+    }
+    onClose();
+    onChanged();
+  };
+
+  return (
+    <Dialog kind="settings" labelledBy="delete-finished-title" onClose={onClose}>
+      <div className="dialog-form">
+        <h2 id="delete-finished-title">Delete finished tasks</h2>
+        {deletable.length > 0 ? (
+          <>
+            <p className="dialog-help">
+              Delete{" "}
+              <strong>
+                {deletable.length === 1 ? `1 finished task (${deletable[0]?.id})` : `${deletable.length} finished tasks`}
+              </strong>{" "}
+              from the board? Includes finished, checked, and cancelled tasks in this column.
+            </p>
+            <p className="dialog-help">
+              Project files on disk and archived conversation history will <strong>not</strong> be touched.
+            </p>
+          </>
+        ) : finishedCount === 0 ? (
+          <p className="dialog-help">No finished tasks remain on the board.</p>
+        ) : (
+          <p className="dialog-help">
+            None of the {finishedCount === 1 ? "1 finished task" : `${finishedCount} finished tasks`} can be deleted yet
+            because unfinished tasks still reference {finishedCount === 1 ? "it" : "them"}.
+          </p>
+        )}
+        {kept.length > 0 ? (
+          <div className="dialog-kept-block">
+            <p className="dialog-help">Kept on the board ({kept.length}):</p>
+            <ul className="dialog-kept">
+              {kept.map((item) => (
+                <li key={item.id}>
+                  <code>{item.id}</code> — {item.why}
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+        {refusal ? (
+          <p className="dialog-refusal" role="alert">
+            {refusal}
+          </p>
+        ) : null}
+        <div className="dialog-actions">
+          <button type="button" className="quiet-button" disabled={busy} autoFocus onClick={onClose}>
+            {deletable.length === 0 ? "Close" : "Cancel"}
+          </button>
+          {deletable.length > 0 ? (
+            <button type="button" className="danger-button" disabled={busy} onClick={() => void confirm()}>
+              {busy ? "Deleting…" : "Delete finished"}
+            </button>
+          ) : null}
+        </div>
+      </div>
+    </Dialog>
   );
 }
 

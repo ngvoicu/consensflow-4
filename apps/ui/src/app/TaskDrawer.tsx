@@ -3,8 +3,9 @@ import type { BoardView } from "../bindings/BoardView";
 import type { TaskView } from "../bindings/TaskView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
+import { finishedTaskKeepReason } from "./Board";
 import { Problem } from "./parts";
-import { acceptedAs, harnessName, stateWords, taskTerminals } from "./words";
+import { acceptedAs, columnOf, harnessName, stateWords, taskTerminals } from "./words";
 
 /**
  * One task: what was asked, what came back, and what the person may do.
@@ -15,6 +16,7 @@ export function TaskDrawer({
   board,
   task,
   onShowTerminal,
+  onSaid,
   onClose,
   onChanged,
 }: {
@@ -23,11 +25,13 @@ export function TaskDrawer({
   task: TaskView;
   /** Brings this task's terminal into view in the dock. */
   onShowTerminal?: (member: string, task: string) => void;
+  onSaid?: ((words: string) => void) | undefined;
   onClose: () => void;
   onChanged: () => void;
 }) {
   const project = board.project.slug;
   const [busy, setBusy] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [said, setSaid] = useState<string[] | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [note, setNote] = useState("");
@@ -39,6 +43,8 @@ export function TaskDrawer({
   const holder = board.members.find((one) => one.name === task.assignee);
   // A lead's feature, finished by it: checked by you (or the Chief), or sent back to it.
   const leadsFinished = holder?.role === "lead" && (task.state === "finished" || task.state === "checked");
+  const isTerminal = columnOf(task.state) === "finished";
+  const keepReason = isTerminal ? finishedTaskKeepReason(task, board.tasks) : null;
   const run = async (call: Parameters<typeof ask>[2], after?: (reply: Extract<Awaited<ReturnType<typeof ask>>, { ok: true }>["reply"]) => void) => {
     setBusy(true);
     setProblem(null);
@@ -125,6 +131,39 @@ export function TaskDrawer({
               Accept its result
             </button>
             <span className="drawer-hint">The work is in the project's folder already. Accepting finishes the task and changes nothing there.</span>
+          </div>
+        ) : null}
+
+        {isTerminal ? (
+          <div className="drawer-actions" data-delete={confirmDelete ? "confirm" : "ready"}>
+            {confirmDelete ? (
+              <>
+                <span className="drawer-hint">Delete {task.id} from the board? Files on disk and conversation history stay untouched.</span>
+                <button
+                  type="button"
+                  className="danger-button"
+                  disabled={busy}
+                  onClick={() =>
+                    void run({ call: "taskDelete", task_id: task.id }, () => {
+                      onSaid?.(`Deleted ${task.id}.`);
+                      onClose();
+                    })
+                  }
+                >
+                  {busy ? "Deleting…" : "Confirm delete"}
+                </button>
+                <button type="button" className="quiet-button" disabled={busy} onClick={() => setConfirmDelete(false)}>
+                  Cancel
+                </button>
+              </>
+            ) : (
+              <>
+                {keepReason ? <span className="drawer-hint">Cannot delete yet: {keepReason}.</span> : null}
+                <button type="button" className="danger-button" disabled={busy || keepReason !== null} onClick={() => setConfirmDelete(true)}>
+                  Delete task
+                </button>
+              </>
+            )}
           </div>
         ) : null}
 

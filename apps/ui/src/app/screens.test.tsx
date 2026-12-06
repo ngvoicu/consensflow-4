@@ -445,9 +445,9 @@ describe("a task's drawer", () => {
     expect(text(page.querySelector(".drawer-meta"))).toBe("Backlog · held by nobody yet");
   });
 
-  it("offers nothing to do with a task under way or finished", () => {
+  it("offers nothing to do with a task under way, and only Delete task on a finished one", () => {
     expect(texts(drawer(task(2, "working", "w1")), ".drawer button")).toEqual(["Close"]);
-    expect(texts(drawer(task(2, "finished", "w1")), ".drawer button")).toEqual(["Close"]);
+    expect(texts(drawer(task(2, "finished", "w1")), ".drawer button")).toEqual(["Close", "Delete task"]);
   });
 });
 

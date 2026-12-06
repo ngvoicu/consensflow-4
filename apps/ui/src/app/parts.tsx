@@ -14,6 +14,7 @@ export const ICONS = {
   hide: ["M3 3l18 18", "M10.6 5.1A10.4 10.4 0 0 1 12 5c6.4 0 10 7 10 7a17.6 17.6 0 0 1-2.2 3.2", "M6.6 6.6C3.8 8.5 2 12 2 12s3.6 7 10 7a9.7 9.7 0 0 0 5.4-1.6", "M9.9 9.9a3 3 0 0 0 4.2 4.2"],
   stack: ["M4 11h16a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1Z", "M5 7.5h14", "M7 4h10"],
   fold: ["M9 6l6 6-6 6"],
+  remove: ["M4 7h16", "M9 7V4h6v3", "M6 7l1 13h10l1-13", "M10 11v6", "M14 11v6"],
 } as const;
 
 /** A line icon, hidden from assistive technology: the button it is on says what it is. */
@@ -28,9 +29,30 @@ export function Icon({ paths }: { paths: readonly string[] }) {
 }
 
 /** A button drawn as an icon: `tip` shows beside it on hover and keyboard focus. */
-export function IconButton({ paths, tip, label, onClick, disabled = false }: { paths: readonly string[]; tip: string; label: string; onClick: () => void; disabled?: boolean }) {
+export function IconButton({
+  paths,
+  tip,
+  label,
+  onClick,
+  disabled = false,
+  className,
+}: {
+  paths: readonly string[];
+  tip: string;
+  label: string;
+  onClick: () => void;
+  disabled?: boolean;
+  className?: string;
+}) {
   return (
-    <button type="button" className="icon-button" data-tip={tip} aria-label={label} disabled={disabled} onClick={onClick}>
+    <button
+      type="button"
+      className={className ? `icon-button ${className}` : "icon-button"}
+      data-tip={tip}
+      aria-label={label}
+      disabled={disabled}
+      onClick={onClick}
+    >
       <Icon paths={paths} />
     </button>
   );

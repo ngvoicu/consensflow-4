@@ -79,6 +79,8 @@ You only, from a terminal of your own
   cf4 project rename \"<name>\"         another name to show it by; its short name stays
   cf4 project describe \"<text>\"       one line of your own about it; empty takes it away
   cf4 project remove                  remove the project from ConsensFlow (keeps folder on disk)
+  cf4 task delete <T-n>               delete one finished, checked, or cancelled task from the board
+  cf4 task delete-finished            delete all finished, checked, or cancelled tasks from the board
   cf4 harnesses                       the harnesses this host runs, and which are installed
   cf4 models <harness> [--refresh]    the models and efforts the harness lists, read from it
                                       now; --refresh reads anew (Pi's updates its catalog)
@@ -932,6 +934,15 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             text_source = src;
             let reason = (!reason_text.trim().is_empty()).then_some(reason_text);
             Command::Call(BoardCall::TaskCancel { task_id, reason })
+        }
+        ["task", "delete"] => {
+            let task_id = one(&all, 2, "which task (T-<n>)")?.to_owned();
+            no_more(&all, 3, "task delete")?;
+            Command::Call(BoardCall::TaskDelete { task_id })
+        }
+        ["task", "delete-finished"] => {
+            no_more(&all, 2, "task delete-finished")?;
+            Command::Call(BoardCall::TasksDeleteFinished)
         }
         ["task", "finish"] => {
             let file = line.option("--file");

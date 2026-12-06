@@ -344,4 +344,24 @@ impl Ledger {
     pub fn pending_handoff_clear(&self, task_id: i64) -> Result<(), LedgerError> {
         self.exec("DELETE FROM pending_handoffs WHERE task_id = ?1", [task_id])
     }
+
+    /// Removes one task row in an FK-safe order while preserving board message history and
+    /// archived conversation transcripts (`task_id` detached to `NULL`). Cascades delete
+    /// `task_dependencies`, `pending_handoffs`, and `run_grants`. Caller must enforce terminal
+    /// state and dependency safety inside `atomic()`.
+    pub fn task_delete(&self, task_id: i64) -> Result<(), LedgerError> {
+        let conn = self.conn();
+        conn.prepare_cached("UPDATE tasks SET parent_feature_id = NULL WHERE parent_feature_id = ?1")?
+            .execute([task_id])?;
+        conn.prepare_cached("UPDATE tasks SET continue_from_task_id = NULL WHERE continue_from_task_id = ?1")?
+            .execute([task_id])?;
+        conn.prepare_cached("UPDATE messages SET task_id = NULL WHERE task_id = ?1")?.execute([task_id])?;
+        conn.prepare_cached("UPDATE earlier_conversations SET task_id = NULL WHERE task_id = ?1")?
+            .execute([task_id])?;
+        if task_id > 0 {
+            conn.prepare_cached("DELETE FROM conversations WHERE task_id = ?1")?.execute([task_id])?;
+        }
+        conn.prepare_cached("DELETE FROM tasks WHERE id = ?1")?.execute([task_id])?;
+        Ok(())
+    }
 }

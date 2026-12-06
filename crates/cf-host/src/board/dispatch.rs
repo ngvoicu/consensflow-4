@@ -38,6 +38,8 @@ fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
             | BoardCall::TaskRework { .. }
             | BoardCall::TaskCheck { .. }
             | BoardCall::TaskFinish { .. }
+            | BoardCall::TaskDelete { .. }
+            | BoardCall::TasksDeleteFinished
             | BoardCall::Inbox
             | BoardCall::Ask { .. }
             | BoardCall::Answer { .. }
@@ -984,6 +986,37 @@ impl BoardRuntime {
                 }
                 self.wake.notify_one();
                 Ok(BoardReply::TaskCancelled { task: board.task_view(&cancelled)? })
+            }
+            BoardCall::TaskDelete { task_id } => {
+                let id = Self::task_id(&task_id)?;
+                let deleted_label = board.task_delete(caller, project, id)?;
+                let stale_keys: Vec<PaneKey> = self
+                    .slots()
+                    .iter()
+                    .filter(|(key, slot)| key.task == Some(id) && slot.live.is_none())
+                    .map(|(key, _)| *key)
+                    .collect();
+                for key in stale_keys {
+                    self.forget_slot(key);
+                }
+                Ok(BoardReply::TasksDeleted { deleted: vec![deleted_label], kept: Vec::new() })
+            }
+            BoardCall::TasksDeleteFinished => {
+                let (deleted_ids, kept) = board.tasks_delete_finished(caller, project)?;
+                if !deleted_ids.is_empty() {
+                    let id_set: HashSet<i64> = deleted_ids.iter().copied().collect();
+                    let stale_keys: Vec<PaneKey> = self
+                        .slots()
+                        .iter()
+                        .filter(|(key, slot)| key.task.is_some_and(|t| id_set.contains(&t)) && slot.live.is_none())
+                        .map(|(key, _)| *key)
+                        .collect();
+                    for key in stale_keys {
+                        self.forget_slot(key);
+                    }
+                }
+                let deleted = deleted_ids.into_iter().map(cf_proto::board::task_label).collect();
+                Ok(BoardReply::TasksDeleted { deleted, kept })
             }
             BoardCall::TaskFinish { task_id, result } => {
                 let id = task_id.as_deref().map(Self::task_id).transpose()?;

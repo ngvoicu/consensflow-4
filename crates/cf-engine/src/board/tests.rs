@@ -3842,3 +3842,104 @@ fn a2_04_accept_cancel_and_failover_archive_conversations_and_task_new_after_ser
     assert!(moved.is_some());
     assert_eq!(demo.board.ledger().earlier_conversation_for_task(w1, t4.id, "pi").unwrap().as_deref(), Some("sess-t4"));
 }
+
+#[test]
+fn task_delete_removes_single_terminal_task_and_preserves_history() {
+    let demo = demo();
+    let you = Caller::Person;
+    let w1 = member_of(&demo.worker).id;
+
+    let t1 = given(&demo);
+    demo.board.ledger().conversation_set(w1, Some(t1.id), "codex", "sess-del-1", 100).unwrap();
+    let asked = demo.board.ask(&demo.worker, Some(t1.id), "Keep me?").unwrap();
+
+    // Non-person callers are refused.
+    assert!(matches!(demo.board.task_delete(&demo.chief, &demo.project, t1.id), Err(BoardError::NotAllowed(_))));
+    assert!(matches!(demo.board.task_delete(&demo.worker, &demo.project, t1.id), Err(BoardError::NotAllowed(_))));
+    assert!(matches!(demo.board.tasks_delete_finished(&demo.chief, &demo.project), Err(BoardError::NotAllowed(_))));
+
+    // Active/unfinished task cannot be deleted until finished or cancelled.
+    assert!(matches!(demo.board.task_delete(&you, &demo.project, t1.id), Err(BoardError::Refused(_))));
+
+    demo.board.task_finish(&demo.worker, Some(t1.id), "all done").unwrap();
+    assert!(matches!(demo.board.task_delete(&you, &demo.project, t1.id), Err(BoardError::Refused(_))));
+
+    demo.board.accepted(demo.board.may_accept(&demo.chief, &demo.project, t1.id).unwrap().id).unwrap();
+    let deleted = demo.board.task_delete(&you, &demo.project, t1.id).unwrap();
+    assert_eq!(deleted, format!("T-{}", t1.id));
+    assert!(demo.board.ledger().tasks(demo.project.id).unwrap().is_empty());
+
+    // Message log and archived conversation survive with `task_id` detached to `None`.
+    let msgs = demo.board.ledger().messages_of(demo.project.id).unwrap();
+    let preserved = msgs.iter().find(|m| m.id == asked.id).expect("message must survive task delete");
+    assert_eq!(preserved.task_id, None);
+    let archived = demo.board.ledger().earlier_conversations(w1).unwrap();
+    assert!(archived.iter().any(|c| c.name.as_deref() == Some("sess-del-1") && c.task_id.is_none()), "{archived:?}");
+}
+
+#[test]
+fn tasks_delete_finished_clears_terminal_states_and_keeps_referenced_ones() {
+    let l = leads(true);
+    let you = Caller::Person;
+    let w1 = member_of(&l.w1).id;
+
+    // Checked lead feature (a) + its finished worker subtask — both deletable.
+    let feat = l.feature_built_by("A", &l.w1);
+    l.board.task_finish(&l.lead, None, "verified").unwrap();
+    l.board.task_check(l.chief(), &l.project, feat.id, "checked").unwrap();
+
+    // Plain cancelled task — deletable.
+    let cancelled_free = l.board.task_new(l.chief(), &l.project, "Drop me", "Unused").unwrap();
+    l.board.task_cancel(l.chief(), &l.project, cancelled_free.id, Some("no longer needed")).unwrap();
+
+    // Cancelled prerequisite needed by an unfinished task — MUST be kept so waiting task stays blocked.
+    let cancelled_needed = l.board.task_new(l.chief(), &l.project, "Cancelled dep", "Dep").unwrap();
+    let blocked = l
+        .board
+        .task_new_with_needs(l.chief(), &l.project, "Blocked", "Needs dep", &[cancelled_needed.id])
+        .unwrap();
+    l.board.task_cancel(l.chief(), &l.project, cancelled_needed.id, Some("halted")).unwrap();
+
+    // Finished prerequisite needed by an unfinished task — safe to delete (already satisfied).
+    let finished_dep = l.board.task_new_given(l.chief(), &l.project, "Done dep", "Do", "w1").unwrap();
+    l.board.task_finish(&l.w1, Some(finished_dep.id), "done").unwrap();
+    l.board.accepted(l.board.may_accept(l.chief(), &l.project, finished_dep.id).unwrap().id).unwrap();
+    let after_done_dep = l
+        .board
+        .task_new_with_needs(l.chief(), &l.project, "Ready", "Needs done dep", &[finished_dep.id])
+        .unwrap();
+
+    // Finished task pending `--after` continuation by an unstarted task — MUST be kept.
+    let finished_cont = l.board.task_new_given(l.chief(), &l.project, "Cont source", "Part 1", "w1").unwrap();
+    l.board.ledger().conversation_set(w1, Some(finished_cont.id), "codex", "sess-cont", 500).unwrap();
+    l.board.task_finish(&l.w1, Some(finished_cont.id), "part 1").unwrap();
+    l.board.accepted(l.board.may_accept(l.chief(), &l.project, finished_cont.id).unwrap().id).unwrap();
+    let continuer = l
+        .board
+        .task_new_after(l.chief(), &l.project, "Cont follow-up", "Part 2", finished_cont.id, None, &[])
+        .unwrap();
+
+    // Individual deletes on the two kept tasks are refused with the keep reason.
+    let err_dep = l.board.task_delete(&you, &l.project, cancelled_needed.id).unwrap_err();
+    assert!(err_dep.to_string().contains(&format!("needed by unfinished T-{}", blocked.id)), "{err_dep}");
+    let err_cont = l.board.task_delete(&you, &l.project, finished_cont.id).unwrap_err();
+    assert!(err_cont.to_string().contains(&format!("pending continuation by T-{}", continuer.id)), "{err_cont}");
+
+    // Bulk delete clears all deletable terminal tasks and keeps the two referenced ones + all unfinished tasks.
+    let (deleted, kept) = l.board.tasks_delete_finished(&you, &l.project).unwrap();
+    assert!(deleted.contains(&feat.id), "{deleted:?}");
+    assert!(deleted.contains(&cancelled_free.id), "{deleted:?}");
+    assert!(deleted.contains(&finished_dep.id), "{deleted:?}");
+    assert!(!deleted.contains(&cancelled_needed.id), "{deleted:?}");
+    assert!(!deleted.contains(&finished_cont.id), "{deleted:?}");
+
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert!(kept.iter().any(|k| k.id == format!("T-{}", cancelled_needed.id) && k.why == format!("needed by unfinished T-{}", blocked.id)));
+    assert!(kept.iter().any(|k| k.id == format!("T-{}", finished_cont.id) && k.why == format!("pending continuation by T-{}", continuer.id)));
+
+    let remaining: Vec<i64> = l.board.ledger().tasks(l.project.id).unwrap().into_iter().map(|t| t.id).collect();
+    for id in [cancelled_needed.id, blocked.id, after_done_dep.id, finished_cont.id, continuer.id] {
+        assert!(remaining.contains(&id), "expected T-{id} in {remaining:?}");
+    }
+    assert_eq!(remaining.len(), 5, "{remaining:?}");
+}

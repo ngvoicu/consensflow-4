@@ -2,6 +2,7 @@
 import type { BoardView } from "./BoardView";
 import type { HarnessView } from "./HarnessView";
 import type { HistoryItemView } from "./HistoryItemView";
+import type { KeptTask } from "./KeptTask";
 import type { MemberView } from "./MemberView";
 import type { MessageView } from "./MessageView";
 import type { ModelListing } from "./ModelListing";
@@ -56,4 +57,4 @@ more: number,
  * again because it asked again: an answer that was lost on its way is not a
  * message lost. Nothing new is among them.
  */
-again: boolean, } | { "reply": "accept", task: TaskView, } | { "reply": "taskCancelled", task: TaskView, } | { "reply": "roleBrief", brief: string, revision: number, } | { "reply": "teamNotified", notified: Array<string>, };
+again: boolean, } | { "reply": "accept", task: TaskView, } | { "reply": "taskCancelled", task: TaskView, } | { "reply": "roleBrief", brief: string, revision: number, } | { "reply": "tasksDeleted", deleted: Array<string>, kept: Array<KeptTask>, } | { "reply": "teamNotified", notified: Array<string>, };
