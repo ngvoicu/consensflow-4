@@ -573,10 +573,6 @@ impl BoardRuntime {
                 slot.told_unread = false;
                 // Started on what the member runs on now: a change waiting for rest is in it.
                 slot.change_at_rest = false;
-                // A turn an earlier terminal or a Switch left cut is over: this one starts afresh.
-                if key.task.is_none() {
-                    let _ = self.board.ledger().turn_ended(member.id);
-                }
                 let mut live = live;
                 let mut ended = std::mem::take(&mut slot.ended_before);
                 if !ended.is_empty() {
@@ -586,6 +582,11 @@ impl BoardRuntime {
                 }
                 slot.live = Some(live);
                 drop(slots);
+                // A turn an earlier terminal or a Switch left cut is over: this one starts afresh.
+                // Persisted after `drop(slots)` to maintain strict `ledger -> slots()` lock order.
+                if key.task.is_none() {
+                    let _ = self.board.ledger().turn_ended(member.id);
+                }
                 self.drop_ended_pane(old);
                 self.rt.spawn(Arc::clone(self).watch(key, pane));
             }

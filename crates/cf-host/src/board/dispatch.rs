@@ -137,7 +137,8 @@ impl BoardRuntime {
             // for the board's turn while its terminal was ended (its task was accepted, the
             // person stopped it) is not carried out for a terminal that is gone: a read done
             // then marked as read what nobody read.
-            let has_terminal = self.slots().get(&self.key_of_caller(member)).is_some_and(|slot| slot.live.is_some());
+            let key = self.key_of_caller(member);
+            let has_terminal = self.slots().get(&key).is_some_and(|slot| slot.live.is_some());
             if !has_terminal {
                 return Err(BoardError::Refused(format!(
                     "{}'s terminal is gone: what was asked from it is not carried out",
@@ -987,33 +988,32 @@ impl BoardRuntime {
                 };
                 let messages = board.message_views(project.id, &read)?;
                 // An agent whose harness could not be handed its place at launch reads it
-                // with the first inbox of its pane.
+                // with the first inbox of its pane. Precompute role/held outside `self.slots()`
+                // to maintain strict `ledger -> slots()` lock order.
                 let brief = match (caller, key) {
-                    (Caller::Member(member), Some(key)) => self
-                        .slots()
-                        .get_mut(&key)
-                        .and_then(|slot| {
-                            // It read: whatever was said of it not being reached is over.
-                            // (Whoever was told hears of it from the board, when the
-                            // message that had not arrived is the one read.)
-                            slot.told_unread = false;
-                            slot.live.as_mut()
-                        })
-                        .and_then(|live| {
-                            // The agent's own read is the receipt of what its pane was told.
-                            live.telling.read();
-                            (!live.briefed).then(|| {
-                                live.briefed = true;
-                                let brief = text::role_brief(
-                                    &member.name,
-                                    self.role_in(member, Some(key)),
-                                    member.own_hands,
-                                    &self.roles_held(member.project_id),
-                                );
-                                live.brief_revision = fnv1a_64(brief.as_bytes());
-                                brief
+                    (Caller::Member(member), Some(key)) => {
+                        let role = self.role_in(member, Some(key));
+                        let held = self.roles_held(member.project_id);
+                        self.slots()
+                            .get_mut(&key)
+                            .and_then(|slot| {
+                                // It read: whatever was said of it not being reached is over.
+                                // (Whoever was told hears of it from the board, when the
+                                // message that had not arrived is the one read.)
+                                slot.told_unread = false;
+                                slot.live.as_mut()
                             })
-                        }),
+                            .and_then(|live| {
+                                // The agent's own read is the receipt of what its pane was told.
+                                live.telling.read();
+                                (!live.briefed).then(|| {
+                                    live.briefed = true;
+                                    let brief = text::role_brief(&member.name, role, member.own_hands, &held);
+                                    live.brief_revision = fnv1a_64(brief.as_bytes());
+                                    brief
+                                })
+                            })
+                    }
                     _ => None,
                 };
                 // A pane that was not there when its member's task was read is told the task
@@ -1053,14 +1053,21 @@ impl BoardRuntime {
                         standing: standing.clone(),
                     };
                     let something = brought.message.is_some() || brought.brief.is_some() || brought.standing.is_some();
-                    if let Some(live) =
-                        self.slots().get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|_| something)
-                    {
-                        // A Chief's or a lead's turn is kept in the store, for a Switch.
-                        if let (Some(read), None) = (brought.message, key.task) {
-                            warn_err("turn_read", self.board.ledger().turn_read(member.id, read));
+                    let recorded_read = {
+                        let mut slots = self.slots();
+                        if let Some(live) =
+                            slots.get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|_| something)
+                        {
+                            let coord_msg = key.task.is_none().then_some(brought.message).flatten();
+                            live.read_this_turn = Some(brought);
+                            coord_msg
+                        } else {
+                            None
                         }
-                        live.read_this_turn = Some(brought);
+                    };
+                    // A Chief's or a lead's turn is kept in the store, for a Switch (outside `slots`).
+                    if let Some(read) = recorded_read {
+                        warn_err("turn_read", self.board.ledger().turn_read(member.id, read));
                     }
                 }
                 Ok(BoardReply::Inbox { messages, brief, standing, more, again })

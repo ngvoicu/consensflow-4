@@ -638,27 +638,31 @@ impl BoardRuntime {
     }
 
     /// All conversations of `member_id` (coordinators and task-taking workers) whose said lines
-    /// the board copies: every earlier conversation (preserving `task_id`) plus every active
-    /// conversation (`task_id = None` for coordinators, `Some(task_id)` for workers, `A2-16`).
+    /// the board copies: every active conversation (`task_id = None` for coordinators, `Some(task_id)`
+    /// for workers) plus every earlier conversation, deduplicated by `(harness, name)` keeping the
+    /// most recent task's launch context so continued (`--after`) tasks are copied once from their
+    /// latest record (`A2-16`).
     fn said_conversations(&self, member_id: i64) -> Vec<said::Conversation> {
         let ledger = self.board.ledger();
-        let mut all: Vec<said::Conversation> = ledger
-            .earlier_conversations(member_id)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|one| {
-                Some(said::Conversation { member_id, harness: one.harness, name: one.name?, task_id: one.task_id })
-            })
-            .collect();
-        for active in ledger.conversations_of_member(member_id).unwrap_or_default() {
-            all.push(said::Conversation {
-                member_id,
-                harness: active.harness,
-                name: active.name,
-                task_id: active.task_id,
-            });
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut all: Vec<said::Conversation> = Vec::new();
+        // Active conversations first (newest first), then earlier conversations (already newest first).
+        for active in ledger.conversations_of_member(member_id).unwrap_or_default().into_iter().rev() {
+            if seen.insert((active.harness.clone(), active.name.clone())) {
+                all.push(said::Conversation {
+                    member_id,
+                    harness: active.harness,
+                    name: active.name,
+                    task_id: active.task_id,
+                });
+            }
         }
-        all.dedup();
+        for one in ledger.earlier_conversations(member_id).unwrap_or_default() {
+            let Some(name) = one.name else { continue };
+            if seen.insert((one.harness.clone(), name.clone())) {
+                all.push(said::Conversation { member_id, harness: one.harness, name, task_id: one.task_id });
+            }
+        }
         all
     }
 

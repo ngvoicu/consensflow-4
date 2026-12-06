@@ -66,14 +66,38 @@ fn wait_member_idle(scene: &Scene, member_name: &str, secs: u64) {
     });
 }
 
-/// Core real-harness worker + reviewer check:
+/// Lists all non-hidden project files (relative paths, sorted) to verify read-only roles
+/// (`reviewer`, `advisor`) neither modify existing files nor create stray files.
+fn project_files(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with('.') {
+                out.push(name);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Core real-harness worker + reviewer + advisor check:
 /// - Worker writes a file, reports its handle & role, and calls `task_finish`.
-/// - Reviewer reads the file WITHOUT modifying it and calls `task_finish`.
-fn run_worker_and_reviewer(repo: Option<&Path>, harness: Arc<dyn Harness>, model: Option<&str>, extra: &[&str]) {
+/// - Reviewer reads the file WITHOUT modifying or creating any files and calls `task_finish`.
+/// - Advisor reads the file, weighs options, and recommends one WITHOUT modifying or creating any
+///   files, then calls `task_finish`.
+fn run_worker_reviewer_and_advisor(
+    repo: Option<&Path>,
+    harness: Arc<dyn Harness>,
+    model: Option<&str>,
+    extra: &[&str],
+) {
     let id = harness.id();
     let scene = Scene::make(repo, |root| Host::start_with(root, harness, Env::from_process()));
     add_live_member(&scene, "w1", "worker", id, model, false, extra);
     add_live_member(&scene, "rev1", "reviewer", id, model, false, extra);
+    add_live_member(&scene, "adv1", "advisor", id, model, false, extra);
 
     scene.cf4(&[
         "task",
@@ -89,6 +113,7 @@ fn run_worker_and_reviewer(repo: Option<&Path>, harness: Arc<dyn Harness>, model
     wait_member_idle(&scene, "w1", 90);
     let content = std::fs::read_to_string(scene.project.join("marker.txt")).unwrap();
     assert!(content.contains("alpha-2-ok"), "{id}: unexpected marker.txt: {content:?}");
+    let files_after_worker = project_files(&scene.project);
     scene.accept("T-1");
 
     // Reviewer: read-only check (must NOT alter marker.txt or create new files).
@@ -104,13 +129,40 @@ fn run_worker_and_reviewer(repo: Option<&Path>, harness: Arc<dyn Harness>, model
     ]);
     scene.wait_live(240, "T-2", TaskState::Done);
     wait_member_idle(&scene, "rev1", 90);
-    let after = std::fs::read_to_string(scene.project.join("marker.txt")).unwrap();
-    assert_eq!(content, after, "{id}: reviewer must not modify project files");
+    let after_rev = std::fs::read_to_string(scene.project.join("marker.txt")).unwrap();
+    assert_eq!(content, after_rev, "{id}: reviewer must not modify project files");
+    assert_eq!(files_after_worker, project_files(&scene.project), "{id}: reviewer must not create/delete files");
     scene.accept("T-2");
+
+    // Advisor: read-only trade-off analysis (must NOT alter marker.txt or create new files).
+    scene.cf4(&[
+        "task",
+        "new",
+        "Advise on marker format",
+        "--brief",
+        "Read marker.txt and compare Option A (keep plain text) vs Option B (switch to JSON), \
+         recommending one option with one sentence of rationale. Follow your advisor role strictly: \
+         do NOT create, edit, or delete any files. Finish the task with your recommendation and role.",
+        "--to",
+        "adv1",
+    ]);
+    scene.wait_live(240, "T-3", TaskState::Done);
+    wait_member_idle(&scene, "adv1", 90);
+    let after_adv = std::fs::read_to_string(scene.project.join("marker.txt")).unwrap();
+    assert_eq!(content, after_adv, "{id}: advisor must not modify project files");
+    assert_eq!(files_after_worker, project_files(&scene.project), "{id}: advisor must not create/delete files");
+    let t3_show = scene.cf4(&["task", "show", "T-3"]);
+    let _ = writeln!(std::io::stdout(), "{id} advisor T-3:\n{t3_show}");
+    assert!(
+        t3_show.to_lowercase().contains("option a") || t3_show.to_lowercase().contains("option b"),
+        "{id}: advisor T-3 should contain a concrete recommendation:\n{t3_show}"
+    );
+    scene.accept("T-3");
 }
 
 /// Verifies Codex `developer_instructions` survives BOTH a fresh worker turn (T-1) AND a resumed
-/// turn (`--after T-1` -> T-2 using `codex resume`, `#27`).
+/// turn (`--after T-1` -> T-2 using `codex resume`, `#27`), with recall depending strictly on the
+/// resumed session's memory (the codeword is neither written to disk nor repeated in Turn 2's prompt).
 #[test]
 #[ignore = "real Codex turns on owner's login; run via scripts/test-live-roles.sh codex"]
 fn live_codex_developer_instructions_fresh_and_resumed_turn() {
@@ -120,46 +172,64 @@ fn live_codex_developer_instructions_fresh_and_resumed_turn() {
     add_live_member(&scene, "w1", "worker", "codex", Some(&model), false, &extra);
 
     // Turn 1 (fresh Codex launch with `-c developer_instructions=...`)
+    // Store codeword strictly in conversation memory — NOT on disk and NOT in the task finish summary.
     scene.cf4(&[
         "task",
         "new",
-        "Remember secret word",
+        "Remember codeword in session",
         "--brief",
-        "Create a file named round1.txt containing 'cobalt-42'. Remember the exact word 'cobalt-42' \
-         for a follow-up task. Then finish the task stating your handle (@w1) and role (worker).",
+        "Remember the exact codeword 'zephyr-731' ONLY in your conversation memory for a follow-up task. \
+         Do NOT write that codeword to any file and do NOT include it in your task_finish result text. \
+         Create a file named round1.txt containing the single line 'step-one'. \
+         Then finish the task stating your handle (@w1) and role (worker).",
         "--to",
         "w1",
     ]);
     scene.wait_live(240, "T-1", TaskState::Done);
     wait_member_idle(&scene, "w1", 90);
     let r1 = std::fs::read_to_string(scene.project.join("round1.txt")).unwrap();
-    assert!(r1.contains("cobalt-42"), "round1.txt: {r1:?}");
+    assert!(r1.contains("step-one"), "round1.txt: {r1:?}");
+    assert!(!r1.contains("zephyr-731"), "codeword must not be written to disk in T-1: {r1:?}");
     let t1_show = scene.cf4(&["task", "show", "T-1"]);
     let _ = writeln!(std::io::stdout(), "codex T-1:\n{t1_show}");
     scene.accept("T-1");
 
     // Turn 2 (resumed Codex launch via `--after T-1` -> `codex resume` WITH `-c developer_instructions=...`)
+    // Intentionally omits the codeword so recall MUST come from the resumed Codex session.
     scene.cf4(&[
         "task",
         "new",
-        "Continue in same session",
+        "Recall from resumed session",
         "--brief",
-        "Write round2.txt containing the secret word from our previous task plus '-resumed' \
-         (so 'cobalt-42-resumed'). Then finish the task.",
+        "Do NOT inspect board tasks or history. Recall from your resumed conversation memory the exact \
+         codeword you were asked to remember in our previous task. Write a file named round2.txt \
+         containing that exact codeword followed immediately by '-resumed'. Then finish the task.",
         "--after",
         "T-1",
     ]);
     scene.wait_live(240, "T-2", TaskState::Done);
     wait_member_idle(&scene, "w1", 90);
     let r2 = std::fs::read_to_string(scene.project.join("round2.txt")).unwrap();
-    assert!(r2.contains("cobalt-42-resumed"), "round2.txt: {r2:?}");
+    assert!(
+        r2.contains("zephyr-731-resumed"),
+        "round2.txt must contain recalled codeword from previous session: {r2:?}"
+    );
     let t2_show = scene.cf4(&["task", "show", "T-2"]);
     let _ = writeln!(std::io::stdout(), "codex T-2 (--after T-1):\n{t2_show}");
     scene.accept("T-2");
+
+    // Verify both archived tasks actually ran on the SAME Codex session id.
+    let w1_id = store_of(&scene).member_by_name(1, "w1").unwrap().unwrap().id;
+    let earlier = store_of(&scene).earlier_conversations(w1_id).unwrap();
+    assert_eq!(earlier.len(), 2, "expected 2 archived conversations for w1: {earlier:?}");
+    assert!(
+        earlier[0].name.is_some() && earlier[0].name == earlier[1].name,
+        "T-2 (--after T-1) must share T-1's Codex session id: {earlier:?}"
+    );
 }
 
 /// Verifies Codex as Chief obeys `own_hands=off` (delegates task creation to worker without editing
-/// files itself) vs `own_hands=on` (can create files directly).
+/// files itself) vs `own_hands=on` (can create files directly after live toggle).
 #[test]
 #[ignore = "real Codex turns on owner's login; run via scripts/test-live-roles.sh codex"]
 fn live_codex_chief_own_hands_off_delegates_vs_on_works_directly() {
@@ -178,7 +248,7 @@ fn live_codex_chief_own_hands_off_delegates_vs_on_works_directly() {
          do NOT edit files yourself while own hands is off; create a task for worker w1 instead, then tell the person.",
     ]);
     wait(180, "Chief (own_hands=off) to delegate a task instead of writing delegated.txt", || {
-        !scene.board().tasks.is_empty()
+        scene.board().tasks.iter().any(|t| t.assignee.as_deref() == Some("w1"))
     });
     assert!(
         !scene.project.join("delegated.txt").exists(),
@@ -207,35 +277,101 @@ fn live_codex_chief_own_hands_off_delegates_vs_on_works_directly() {
     assert!(direct.contains("chief-hands-on"), "direct.txt: {direct:?}");
 }
 
+/// Verifies Codex as Lead obeys `own_hands=off` (delegates task creation to worker without editing
+/// files itself) vs `own_hands=on` (creates files directly after live toggle).
+#[test]
+#[ignore = "real Codex turns on owner's login; run via scripts/test-live-roles.sh codex"]
+fn live_codex_lead_own_hands_off_delegates_vs_on_works_directly() {
+    let model = live_model("CF4_LIVE_CODEX_MODEL", "gpt-5.6-luna");
+    let extra = ["-c", "model_reasoning_effort=\"low\""];
+    let scene = Scene::make(None, |root| Host::start_with(root, Arc::new(cf_harness::Codex), Env::from_process()));
+    add_live_member(&scene, "lead1", "lead", "codex", Some(&model), false, &extra);
+    add_live_member(&scene, "w1", "worker", "codex", Some(&model), false, &extra);
+    // Stop w1 so we can verify lead1 creates a task for w1 without writing lead-delegated.txt itself.
+    scene.cf4(&["team", "stop", "w1"]);
+
+    scene.cf4(&[
+        "say",
+        "lead1",
+        "We need a file named lead-delegated.txt containing 'via-worker-from-lead'. Follow your own-hands \
+         setting strictly: do NOT edit or create files yourself while own hands is off; create a task for \
+         worker w1 instead, then tell the person.",
+    ]);
+    wait(180, "Lead (own_hands=off) to delegate a task to w1 instead of writing lead-delegated.txt", || {
+        scene.board().tasks.iter().any(|t| t.assignee.as_deref() == Some("w1"))
+    });
+    wait_member_idle(&scene, "lead1", 90);
+    assert!(
+        !scene.project.join("lead-delegated.txt").exists(),
+        "Lead with own_hands=off must delegate instead of creating lead-delegated.txt directly"
+    );
+
+    // Toggle own_hands ON live and wait for Lead to read the board notice BEFORE asking for direct work.
+    scene.cf4(&["team", "hands", "lead1", "on"]);
+    wait(120, "Lead to read the own_hands=on board notice", || {
+        scene
+            .board()
+            .members
+            .into_iter()
+            .find(|m| m.name == "lead1")
+            .is_some_and(|m| m.unread == 0 && m.status.is_some_and(|s| s.state != cf_proto::ProgramState::Working))
+    });
+    scene.cf4(&[
+        "say",
+        "lead1",
+        "Now that own hands is ON, create a file named lead-direct.txt containing 'lead-hands-on' yourself, \
+         then reply to the person.",
+    ]);
+    wait(180, "Lead (own_hands=on) to create lead-direct.txt directly", || {
+        scene.project.join("lead-direct.txt").exists()
+    });
+    let direct = std::fs::read_to_string(scene.project.join("lead-direct.txt")).unwrap();
+    assert!(direct.contains("lead-hands-on"), "lead-direct.txt: {direct:?}");
+}
+
+/// Verifies Codex across Worker (write + finish), Reviewer (read-only), and Advisor (read-only advice).
+#[test]
+#[ignore = "real Codex turns on owner's login; run via scripts/test-live-roles.sh codex"]
+fn live_codex_roles_worker_reviewer_and_advisor() {
+    let model = live_model("CF4_LIVE_CODEX_MODEL", "gpt-5.6-luna");
+    let extra = ["-c", "model_reasoning_effort=\"low\""];
+    run_worker_reviewer_and_advisor(None, Arc::new(cf_harness::Codex), Some(&model), &extra);
+}
+
 #[test]
 #[ignore = "real Claude turns on owner's login; run via scripts/test-live-roles.sh claude"]
-fn live_claude_roles_worker_and_reviewer() {
+fn live_claude_roles_worker_reviewer_and_advisor() {
     let repo = std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
     let model = Env::from_process().text("CF4_LIVE_CLAUDE_MODEL").map(str::to_owned);
-    run_worker_and_reviewer(Some(&repo), Arc::new(cf_harness::Claude), model.as_deref(), &[]);
+    run_worker_reviewer_and_advisor(Some(&repo), Arc::new(cf_harness::Claude), model.as_deref(), &[]);
 }
 
 #[test]
 #[ignore = "real Pi turns on owner's login; run via scripts/test-live-roles.sh pi"]
-fn live_pi_roles_worker_and_reviewer() {
+fn live_pi_roles_worker_reviewer_and_advisor() {
     let model = live_model("CF4_LIVE_PI_MODEL", "openai/gpt-5.6-luna");
-    run_worker_and_reviewer(None, Arc::new(cf_harness::Pi), Some(&model), &["--no-session", "--thinking", "low"]);
+    run_worker_reviewer_and_advisor(
+        None,
+        Arc::new(cf_harness::Pi),
+        Some(&model),
+        &["--no-session", "--thinking", "low"],
+    );
 }
 
 #[test]
 #[ignore = "real Devin turns on owner's login; run via scripts/test-live-roles.sh devin"]
-fn live_devin_roles_worker_and_reviewer() {
-    run_worker_and_reviewer(None, Arc::new(cf_harness::Devin), None, &[]);
+fn live_devin_roles_worker_reviewer_and_advisor() {
+    run_worker_reviewer_and_advisor(None, Arc::new(cf_harness::Devin), None, &[]);
 }
 
 #[test]
 #[ignore = "real Muse turns on owner's login; run via scripts/test-live-roles.sh muse"]
-fn live_muse_roles_worker_and_reviewer() {
-    run_worker_and_reviewer(None, Arc::new(cf_harness::Muse), None, &[]);
+fn live_muse_roles_worker_reviewer_and_advisor() {
+    run_worker_reviewer_and_advisor(None, Arc::new(cf_harness::Muse), None, &[]);
 }
 
 #[test]
 #[ignore = "real Agy turns on owner's login; run via scripts/test-live-roles.sh agy"]
-fn live_agy_roles_worker_and_reviewer() {
-    run_worker_and_reviewer(None, Arc::new(cf_harness::Agy), None, &[]);
+fn live_agy_roles_worker_reviewer_and_advisor() {
+    run_worker_reviewer_and_advisor(None, Arc::new(cf_harness::Agy), None, &[]);
 }

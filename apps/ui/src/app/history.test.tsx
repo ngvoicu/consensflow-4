@@ -298,6 +298,63 @@ describe("CF3-style History viewer (A2-17)", () => {
     expect(at.querySelector(".history-tool-detail")?.textContent).toBe("file_path: src/app.rs");
   });
 
+  it("renders a worker's continued (--after) tasks once per task section without duplicating replies", async () => {
+    const continuedBridge: Bridge = {
+      onEvent: () => () => undefined,
+      request: async (): Promise<HostResponse> => ({
+        kind: "board",
+        reply: {
+          reply: "history",
+          text: "",
+          page: 1,
+          pages: 1,
+          items: [
+            {
+              id: "h-e-2000-1",
+              kind: "notice",
+              text: "── w1 (T-1) on pi, 2026-12-06 08:00 to 2026-12-06 08:01 ──",
+              atMs: 1_700_000_001_000,
+              meta: { taskId: "T-1", runsOn: "pi" },
+            },
+            {
+              id: "s-10",
+              kind: "text",
+              text: "alpha-only-in-first-task",
+              atMs: 1_700_000_001_500,
+              meta: { from: "w1", taskId: "T-1" },
+            },
+            {
+              id: "h-e-4000-2",
+              kind: "notice",
+              text: "── w1 (T-2) on pi, 2026-12-06 08:02 to 2026-12-06 08:03 ──",
+              atMs: 1_700_000_003_000,
+              meta: { taskId: "T-2", runsOn: "pi" },
+            },
+            {
+              id: "s-20",
+              kind: "text",
+              text: "beta-only-in-second-task",
+              atMs: 1_700_000_003_500,
+              meta: { from: "w1", taskId: "T-2" },
+            },
+          ],
+        },
+      }),
+    };
+    const at = await page(() => (
+      <HistoryDialog bridge={continuedBridge} project="p" member={worker} onClose={() => undefined} />
+    ));
+    const rendered = [...at.querySelectorAll(".history-item")].map((el) => el.textContent ?? "");
+    expect(rendered).toHaveLength(4);
+    expect(rendered[0]).toContain("w1 (T-1)");
+    expect(rendered[1]).toContain("alpha-only-in-first-task");
+    expect(rendered[2]).toContain("w1 (T-2)");
+    expect(rendered[3]).toContain("beta-only-in-second-task");
+    const fullText = at.querySelector(".history-stream")?.textContent ?? "";
+    expect(fullText.split("alpha-only-in-first-task")).toHaveLength(2);
+    expect(fullText.split("beta-only-in-second-task")).toHaveLength(2);
+  });
+
   it("shows refusal alert when the board refuses", async () => {
     const refusing: Bridge = {
       onEvent: () => () => undefined,

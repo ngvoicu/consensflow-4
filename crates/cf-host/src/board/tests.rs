@@ -911,3 +911,383 @@ async fn a2_16_worker_history_reads_archived_and_active_tasks_with_cursor_pagina
         && i.meta.as_ref().and_then(|m| m.tool.as_deref()) == Some("Read")));
     assert!(combined.iter().all(|i| !i.text.contains("sk-live-secret")));
 }
+
+/// Regression test for the worker queue AB-BA freeze:
+/// `BoardCall::TaskNew` (with `op_id`) holds SQLite's `ledger.atomic()` lock and touches
+/// `self.slots()`, while terminal OSC 7501 status reports (`reported()`) used to hold
+/// `self.slots()` while calling `ledger`/`board` methods. Forces both paths to overlap
+/// across hundreds of iterations and fails loudly if any lock cycle stalls beyond 10s.
+#[tokio::test]
+async fn a2_no_abba_deadlock_between_task_new_and_pane_status_reports() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let project_dir = tmp.path().join("abba-proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    rt.handle(
+        None,
+        None,
+        None,
+        None,
+        BoardCall::ProjectAdd { dir: project_dir.to_string_lossy().into_owned(), name: Some("p".into()) },
+    )
+    .unwrap();
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        None,
+        BoardCall::MemberAdd {
+            name: "chief".into(),
+            role: MemberRole::Chief,
+            tier: None,
+            harness: "mock".into(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+            own_hands: None,
+        },
+    )
+    .unwrap();
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        None,
+        BoardCall::MemberAdd {
+            name: "w1".into(),
+            role: MemberRole::Worker,
+            tier: Some(Tier::Standard),
+            harness: "mock".into(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+            own_hands: None,
+        },
+    )
+    .unwrap();
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        None,
+        BoardCall::TaskNew {
+            title: "Seed task".into(),
+            brief: "Seed".into(),
+            assignee: Some("w1".into()),
+            tier: None,
+            role: None,
+            needs: None,
+            after: None,
+        },
+    )
+    .unwrap();
+
+    let chief = rt.board.ledger().member_by_name(1, "chief").unwrap().unwrap();
+    let w1 = rt.board.ledger().member_by_name(1, "w1").unwrap().unwrap();
+    let worker_key = PaneKey { member: w1.id, task: Some(1) };
+    let chief_key = PaneKey::own(chief.id);
+
+    {
+        let mut slots = rt.slots();
+        let mut w_pane =
+            dummy_live_pane("pane-w1-t1", "grant-w1-t1", Telling::new(Way::Typed { enter_after_ms: 250 }, 400, 10_000));
+        w_pane.to_keep = Some((Some(1), "mock".to_owned(), "sess-w1-t1".to_owned()));
+        slots.entry(worker_key).or_default().live = Some(w_pane);
+
+        let mut c_pane =
+            dummy_live_pane("pane-chief", "grant-chief", Telling::new(Way::Typed { enter_after_ms: 250 }, 400, 10_000));
+        c_pane.to_keep = Some((None, "mock".to_owned(), "sess-chief".to_owned()));
+        slots.entry(chief_key).or_default().live = Some(c_pane);
+    }
+
+    const ITERS: usize = 200;
+    let barrier = Arc::new(std::sync::Barrier::new(3));
+    let (tx, rx) = std::sync::mpsc::channel::<&'static str>();
+
+    let rt_a = Arc::clone(&rt);
+    let b_a = Arc::clone(&barrier);
+    let tx_a = tx.clone();
+    let handle_a = std::thread::spawn(move || {
+        b_a.wait();
+        for i in 0..ITERS {
+            rt_a.handle(
+                None,
+                Some("p"),
+                None,
+                Some(&format!("op-abba-{i}")),
+                BoardCall::TaskNew {
+                    title: format!("Concurrent task {i}"),
+                    brief: "Overlap ledger.atomic() with slots()".into(),
+                    assignee: Some("w1".into()),
+                    tier: None,
+                    role: None,
+                    needs: None,
+                    after: None,
+                },
+            )
+            .unwrap();
+        }
+        let _ = tx_a.send("task_new");
+    });
+
+    let rt_b = Arc::clone(&rt);
+    let b_b = Arc::clone(&barrier);
+    let tx_b = tx;
+    let handle_b = std::thread::spawn(move || {
+        b_b.wait();
+        for i in 0..ITERS {
+            // Re-arm `to_keep` so `conversation_set` + `conversation_launched` run on every pass.
+            {
+                let mut slots = rt_b.slots();
+                if let Some(live) = slots.get_mut(&worker_key).and_then(|s| s.live.as_mut()) {
+                    live.to_keep = Some((Some(1), "mock".to_owned(), format!("sess-w1-{i}")));
+                }
+                if let Some(live) = slots.get_mut(&chief_key).and_then(|s| s.live.as_mut()) {
+                    live.to_keep = Some((None, "mock".to_owned(), format!("sess-chief-{i}")));
+                }
+            }
+            rt_b.reported(worker_key, "pane-w1-t1", Some((ProgramState::Idle, None)));
+            rt_b.reported(worker_key, "pane-w1-t1", Some((ProgramState::Working, None)));
+            rt_b.reported(worker_key, "pane-w1-t1", Some((ProgramState::Done, None)));
+            rt_b.reported(chief_key, "pane-chief", Some((ProgramState::Idle, None)));
+            rt_b.reported(chief_key, "pane-chief", Some((ProgramState::Working, None)));
+            rt_b.reported(chief_key, "pane-chief", Some((ProgramState::Done, None)));
+        }
+        let _ = tx_b.send("reported");
+    });
+
+    barrier.wait();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut finished = Vec::new();
+    while finished.len() < 2 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let who = rx
+            .recv_timeout(remaining)
+            .expect("deadlock detected: TaskNew and reported() stalled waiting on ledger/slots locks");
+        finished.push(who);
+    }
+    handle_a.join().unwrap();
+    handle_b.join().unwrap();
+
+    let tasks = rt.board.ledger().tasks(1).unwrap();
+    assert_eq!(tasks.len(), ITERS + 1, "all concurrent tasks must be recorded");
+}
+
+/// Regression test: two archived worker tasks sharing one harness session via `--after` must place
+/// each task's replies ONCE under its own task heading in BOTH plain CLI text and structured
+/// desktop History items (including cursor pagination and whole-second timestamps).
+#[tokio::test]
+async fn a2_worker_history_continued_tasks_via_after_never_duplicate_replies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::at(1_700_000_001_000));
+    let rt = make_runtime(tmp.path(), Arc::clone(&clock));
+    let project_dir = tmp.path().join("after-hist-proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    rt.handle(
+        None,
+        None,
+        None,
+        None,
+        BoardCall::ProjectAdd { dir: project_dir.to_string_lossy().into_owned(), name: Some("p".into()) },
+    )
+    .unwrap();
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        None,
+        BoardCall::MemberAdd {
+            name: "w1".into(),
+            role: MemberRole::Worker,
+            tier: Some(Tier::Standard),
+            harness: "mock".into(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+            own_hands: None,
+        },
+    )
+    .unwrap();
+    let w1 = rt.board.ledger().member_by_name(1, "w1").unwrap().unwrap();
+
+    // T-1 runs from 1_700_000_001_000 to 1_700_000_002_800 on `sess-shared`.
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        None,
+        BoardCall::TaskNew {
+            title: "First task".into(),
+            brief: "Produce alpha".into(),
+            assignee: Some("w1".into()),
+            tier: None,
+            role: None,
+            needs: None,
+            after: None,
+        },
+    )
+    .unwrap();
+    rt.board.ledger().conversation_set(w1.id, Some(1), "mock", "sess-shared", 1_700_000_001_100).unwrap();
+    let t1_lines = [
+        cf_ledger::SaidLine {
+            id: 0,
+            who: cf_ledger::Sayer::Person,
+            text: "Prompt for task one".into(),
+            at_ms: Some(1_700_000_001_500),
+        },
+        cf_ledger::SaidLine {
+            id: 0,
+            who: cf_ledger::Sayer::Agent,
+            text: "Unique reply from T-1".into(),
+            at_ms: Some(1_700_000_002_000),
+        },
+    ];
+    rt.board
+        .ledger()
+        .said_copy(
+            &cf_ledger::SaidCopy {
+                member_id: w1.id,
+                harness: "mock",
+                conversation: "sess-shared",
+                lines: Some(&t1_lines),
+                from_start: true,
+                missing: None,
+            },
+            1_700_000_002_100,
+        )
+        .unwrap();
+    clock.advance(1_800); // now = 1_700_000_002_800
+    rt.board.task_finish(&Caller::Member(w1.clone()), Some(1), "done one").unwrap();
+    rt.board.accepted(1).unwrap();
+
+    // T-2 continues T-1 via `--after T-1` from 1_700_000_003_400 to 1_700_000_005_000 on `sess-shared`.
+    // Include a whole-second rounded timestamp (`1_700_000_003_000`, like Devin) to verify it stays in T-2!
+    clock.advance(600); // now = 1_700_000_003_400
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        None,
+        BoardCall::TaskNew {
+            title: "Second task".into(),
+            brief: "Produce beta".into(),
+            assignee: None,
+            tier: None,
+            role: None,
+            needs: None,
+            after: Some("T-1".into()),
+        },
+    )
+    .unwrap();
+    rt.board.ledger().conversation_set(w1.id, Some(2), "mock", "sess-shared", 1_700_000_003_400).unwrap();
+    let combined_lines = [
+        t1_lines[0].clone(),
+        t1_lines[1].clone(),
+        cf_ledger::SaidLine {
+            id: 0,
+            who: cf_ledger::Sayer::Person,
+            text: "Prompt for task two (whole-second ts)".into(),
+            at_ms: Some(1_700_000_003_000),
+        },
+        cf_ledger::SaidLine {
+            id: 0,
+            who: cf_ledger::Sayer::Agent,
+            text: "Unique reply from T-2".into(),
+            at_ms: Some(1_700_000_004_200),
+        },
+    ];
+    rt.board
+        .ledger()
+        .said_copy(
+            &cf_ledger::SaidCopy {
+                member_id: w1.id,
+                harness: "mock",
+                conversation: "sess-shared",
+                lines: Some(&combined_lines),
+                from_start: true,
+                missing: None,
+            },
+            1_700_000_004_500,
+        )
+        .unwrap();
+    clock.advance(1_600); // now = 1_700_000_005_000
+    rt.board.task_finish(&Caller::Member(w1.clone()), Some(2), "done two").unwrap();
+    rt.board.accepted(2).unwrap();
+
+    // Read full History (CLI text + desktop structured items).
+    let BoardReply::History { text, items, .. } = rt
+        .handle(
+            None,
+            Some("p"),
+            None,
+            None,
+            BoardCall::History {
+                of: Some("w1".into()),
+                page: None,
+                find: None,
+                tools: false,
+                before: None,
+                limit: Some(100),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected History reply");
+    };
+
+    // CLI plain text: each reply appears ONCE and strictly under its own task heading.
+    let (t1_block, t2_block) = text.split_once("── w1 (T-2)").unwrap_or_else(|| panic!("missing T-2 heading:\n{text}"));
+    assert!(t1_block.contains("── w1 (T-1)"), "missing T-1 heading:\n{text}");
+    assert_eq!(t1_block.matches("Unique reply from T-1").count(), 1, "{text}");
+    assert_eq!(t1_block.matches("Unique reply from T-2").count(), 0, "T-2 reply leaked into T-1:\n{text}");
+    assert_eq!(t1_block.matches("Prompt for task two").count(), 0, "T-2 whole-sec prompt leaked into T-1:\n{text}");
+    assert_eq!(t2_block.matches("Unique reply from T-2").count(), 1, "{text}");
+    assert_eq!(t2_block.matches("Prompt for task two").count(), 1, "{text}");
+    assert_eq!(t2_block.matches("Unique reply from T-1").count(), 0, "T-1 reply leaked into T-2:\n{text}");
+
+    // Desktop structured History: each reply appears ONCE with its owning taskId and unique item id.
+    let ids: std::collections::HashSet<&str> = items.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(ids.len(), items.len(), "every structured history item must have a unique id: {items:#?}");
+    let r1: Vec<_> = items.iter().filter(|i| i.text.contains("Unique reply from T-1")).collect();
+    let r2: Vec<_> = items.iter().filter(|i| i.text.contains("Unique reply from T-2")).collect();
+    assert_eq!(r1.len(), 1, "T-1 reply duplicated in structured items: {items:#?}");
+    assert_eq!(r2.len(), 1, "T-2 reply duplicated in structured items: {items:#?}");
+    assert_eq!(r1[0].meta.as_ref().and_then(|m| m.task_id.as_deref()), Some("T-1"));
+    assert_eq!(r2[0].meta.as_ref().and_then(|m| m.task_id.as_deref()), Some("T-2"));
+
+    // Cursor pagination across the two continued tasks visits every item ONCE without duplicates.
+    let mut walked: Vec<String> = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..20 {
+        let BoardReply::History { items: page_items, earlier, .. } = rt
+            .handle(
+                None,
+                Some("p"),
+                None,
+                None,
+                BoardCall::History {
+                    of: Some("w1".into()),
+                    page: None,
+                    find: None,
+                    tools: false,
+                    before: cursor,
+                    limit: Some(2),
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected History reply");
+        };
+        walked.extend(page_items.into_iter().rev().map(|i| i.id));
+        if earlier.is_none() {
+            break;
+        }
+        cursor = earlier;
+    }
+    walked.reverse();
+    let expected: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
+    assert_eq!(walked, expected, "cursor pagination across continued tasks must match full stream exactly");
+}

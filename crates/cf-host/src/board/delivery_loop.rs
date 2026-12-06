@@ -401,6 +401,7 @@ impl BoardRuntime {
             }
         }
         drop(slots);
+        drop(_held);
         self.announce(key.member);
     }
 

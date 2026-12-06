@@ -399,9 +399,25 @@ fn assemble_board_message(member_id: i64, message: &Message, name_of: &dyn Fn(Pa
     AssembledEntry { view, plain }
 }
 
+struct SectionSpec<'a> {
+    conv_tag: String,
+    title_line: String,
+    runs_on_label: String,
+    task_id: Option<i64>,
+    harness: &'a str,
+    name: Option<&'a str>,
+    began_at_ms: Option<u64>,
+    ended_at_ms: Option<u64>,
+    heading_at_ms: Option<u64>,
+    board_since: u64,
+    board_until: u64,
+}
+
 /// Unified history assembler (`A2-16`, `#29`): builds chronological (oldest-first) sections once
 /// for both structured cursor-paginated UI history and plain-text CLI/MCP pages. Supports both
-/// coordinators and task-taking workers (using archived + active task conversations).
+/// coordinators and task-taking workers (using archived + active task conversations). When
+/// multiple tasks share one harness session via `--after`, each `said` line is partitioned to its
+/// own task window so replies never duplicate across task headings.
 #[allow(clippy::too_many_arguments, reason = "what a history is assembled from, each from its own place")]
 pub fn assemble(
     who: &str,
@@ -413,62 +429,191 @@ pub fn assemble(
     name_of: &dyn Fn(Party) -> String,
     tools: bool,
 ) -> Vec<AssembledSection> {
-    let mut oldest_first: Vec<&EarlierConversation> = earlier.iter().collect();
+    // `earlier` arrives newest-first (`ended_at_ms DESC, id DESC`); reverse before stable-sorting
+    // by `ended_at_ms` so same-millisecond archives stay chronological (`id ASC`, e.g. T-1 before T-2).
+    let mut oldest_first: Vec<&EarlierConversation> = earlier.iter().rev().collect();
     oldest_first.sort_by_key(|one| one.ended_at_ms);
-    let mut since = 0;
-    let mut sections = Vec::new();
+    let mut since = 0u64;
     let mut section_seq = 0usize;
+    let mut specs: Vec<SectionSpec<'_>> = Vec::with_capacity(oldest_first.len() + currents.len());
 
-    let mut build_section = |conv_tag: String,
-                             title_line: String,
-                             runs_on_label: String,
-                             task_id: Option<i64>,
-                             harness: &str,
-                             name: Option<&str>,
-                             heading_at_ms: Option<u64>,
-                             until: u64,
-                             since: u64| {
-        let task_lbl = task_id.map(task_label);
+    for one in oldest_first {
+        section_seq += 1;
+        let on = runs_on(&one.harness, one.model.as_deref(), one.effort.as_deref());
+        let when = match one.began_at_ms {
+            Some(began) => format!("{} to {}", utc(began), utc(one.ended_at_ms)),
+            None => format!("ended {}", utc(one.ended_at_ms)),
+        };
+        let cut = if one.cut { "; its last turn was cut off" } else { "" };
+        let task_part = one.task_id.map(|t| format!(" ({})", task_label(t))).unwrap_or_default();
+        let title_line = format!("── {who}{task_part} on {on}, {when}{cut} ──");
+        let conv_tag = format!("e-{}-{section_seq}", one.ended_at_ms);
+        specs.push(SectionSpec {
+            conv_tag,
+            title_line,
+            runs_on_label: on,
+            task_id: one.task_id,
+            harness: &one.harness,
+            name: one.name.as_deref(),
+            began_at_ms: one.began_at_ms,
+            ended_at_ms: Some(one.ended_at_ms),
+            heading_at_ms: one.began_at_ms.or(Some(one.ended_at_ms)),
+            board_since: since,
+            board_until: one.ended_at_ms,
+        });
+        since = one.ended_at_ms;
+    }
+
+    if !currents.is_empty() {
+        let last_idx = currents.len() - 1;
+        for (i, now) in currents.iter().enumerate() {
+            let on = runs_on(now.harness, now.model, now.effort);
+            let when = now.began_at_ms.map(|began| format!(", since {}", utc(began))).unwrap_or_default();
+            let task_part = now.task_id.map(|t| format!(" ({})", task_label(t))).unwrap_or_default();
+            let title_line = format!("── {who}{task_part} on {on}, now{when} ──");
+            let conv_tag = match now.task_id {
+                Some(t) => format!("c-t{t}"),
+                None => format!("c-{i}"),
+            };
+            let (board_since, board_until) = if i == last_idx { (since, u64::MAX) } else { (since, since) };
+            specs.push(SectionSpec {
+                conv_tag,
+                title_line,
+                runs_on_label: on,
+                task_id: now.task_id,
+                harness: now.harness,
+                name: now.name,
+                began_at_ms: now.began_at_ms,
+                ended_at_ms: None,
+                heading_at_ms: now.began_at_ms,
+                board_since,
+                board_until,
+            });
+        }
+    }
+
+    // Partition `said` lines across sections sharing the same `(harness, conversation)` (e.g.
+    // continued tasks via `--after`) so each reply appears ONCE under its own task heading.
+    let mut conv_groups: std::collections::HashMap<(&str, &str), Vec<usize>> = std::collections::HashMap::new();
+    for (idx, spec) in specs.iter().enumerate() {
+        if let Some(name) = spec.name {
+            conv_groups.entry((spec.harness, name)).or_default().push(idx);
+        }
+    }
+    let mut section_lines: Vec<Option<(&SaidConversation, Vec<&SaidLine>, bool)>> = vec![None; specs.len()];
+    for ((harness, name), indices) in conv_groups {
+        let Some(copied) = said.iter().find(|one| one.harness == harness && one.conversation == name) else {
+            continue;
+        };
+        if indices.len() == 1 {
+            let idx = indices[0];
+            section_lines[idx] = Some((copied, copied.lines.iter().collect(), true));
+            continue;
+        }
+        let mut splits: Vec<(u64, u64)> = Vec::with_capacity(indices.len() - 1);
+        for pair in indices.windows(2) {
+            let prev_end = specs[pair[0]].ended_at_ms.unwrap_or(u64::MAX);
+            let next_began = specs[pair[1]].began_at_ms;
+            let split_ms = match next_began {
+                Some(began) if began > prev_end => began,
+                _ => prev_end.saturating_add(1),
+            };
+            // Some harnesses (e.g. Devin) store whole-second timestamps (`...T13:59:11Z` -> `at % 1000 == 0`).
+            // If `split_ms` is mid-second and its floor-second is still strictly after `prev_end`, use
+            // that floor-second for whole-second lines so a resumed task's reply is not pulled back into
+            // the earlier task.
+            let floor_sec = split_ms - (split_ms % 1000);
+            let split_sec = if floor_sec > prev_end { floor_sec } else { split_ms };
+            splits.push((split_ms, split_sec));
+        }
+        let mut buckets: Vec<Vec<&SaidLine>> = vec![Vec::new(); indices.len()];
+        let mut last_bucket = 0usize;
+        for line in &copied.lines {
+            let bucket = match line.at_ms {
+                Some(at) => {
+                    let whole_sec = at > 0 && at % 1000 == 0;
+                    let b = splits
+                        .iter()
+                        .position(|&(split_ms, split_sec)| at < if whole_sec { split_sec } else { split_ms })
+                        .unwrap_or(indices.len() - 1);
+                    last_bucket = b;
+                    b
+                }
+                None => last_bucket,
+            };
+            buckets[bucket].push(line);
+        }
+        let last_pos = indices.len() - 1;
+        for (pos, (sec_idx, lines)) in indices.into_iter().zip(buckets).enumerate() {
+            section_lines[sec_idx] = Some((copied, lines, pos == last_pos));
+        }
+    }
+
+    // Track task IDs owned by dedicated sections so task-scoped board messages attach to their
+    // own task section even when queued while an earlier task was active.
+    let mut task_owner_section: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
+    for (idx, spec) in specs.iter().enumerate() {
+        if let Some(tid) = spec.task_id {
+            // If the same task ever appears more than once (e.g. failover + active), latest wins.
+            task_owner_section.insert(tid, idx);
+        }
+    }
+
+    let mut sections = Vec::with_capacity(specs.len() + 1);
+    for (sec_idx, spec) in specs.iter().enumerate() {
+        let task_lbl = spec.task_id.map(task_label);
         let mut board: Vec<(u64, AssembledEntry)> = messages
             .iter()
             .filter(|message| {
-                (message.to == Party::Member(member_id) || message.from == Party::Member(member_id))
-                    && message.created_at_ms >= since
-                    && message.created_at_ms < until
+                if !(message.to == Party::Member(member_id) || message.from == Party::Member(member_id)) {
+                    return false;
+                }
+                if let Some(owner) = message.task_id.and_then(|tid| task_owner_section.get(&tid).copied()) {
+                    owner == sec_idx
+                } else {
+                    message.created_at_ms >= spec.board_since && message.created_at_ms < spec.board_until
+                }
             })
             .map(|message| (message.created_at_ms, assemble_board_message(member_id, message, name_of)))
             .collect();
-        let copied = name.and_then(|name| said.iter().find(|one| one.harness == harness && one.conversation == name));
-        let mut heading_text = title_line.clone();
+
+        let mut heading_text = spec.title_line.clone();
         let mut entries: Vec<(Option<u64>, AssembledEntry)> = Vec::new();
-        match (name, copied) {
-            (None, _) => heading_text
-                .push_str("\n(nothing of what was said in it is told: its harness had not named it: no record of it can be looked for)"),
+        match (spec.name, section_lines[sec_idx].as_ref()) {
+            (None, _) => heading_text.push_str(
+                "\n(nothing of what was said in it is told: its harness had not named it: no record of it can be looked for)",
+            ),
             (Some(_), None) => heading_text.push_str("\n(nothing of what was said in it was copied from its record)"),
-            (Some(_), Some(copied)) => {
-                match (&copied.missing, copied.lines.is_empty()) {
-                    (Some(why), true) => heading_text.push_str(&format!("\n(nothing of what was said in it is told: {why})")),
-                    (Some(why), false) => heading_text.push_str(&format!(
-                        "\n(when it was last copied, {why}: what is told is what was copied of it before)"
-                    )),
-                    (None, _) => {}
+            (Some(_), Some((copied, lines, is_last_of_conv))) => {
+                if *is_last_of_conv || lines.is_empty() {
+                    match (&copied.missing, lines.is_empty()) {
+                        (Some(why), true) => {
+                            heading_text.push_str(&format!("\n(nothing of what was said in it is told: {why})"))
+                        }
+                        (Some(why), false) => heading_text.push_str(&format!(
+                            "\n(when it was last copied, {why}: what is told is what was copied of it before)"
+                        )),
+                        (None, _) => {}
+                    }
                 }
-                let not_told = if tools { 0 } else { copied.lines.iter().filter(|line| line.who == Sayer::Tool).count() };
+                let not_told = if tools { 0 } else { lines.iter().filter(|line| line.who == Sayer::Tool).count() };
                 match not_told {
                     0 => {}
-                    1 => heading_text.push_str("\n(1 tool call of its is not told here: cf4 history --tools tells them)"),
-                    n => heading_text
-                        .push_str(&format!("\n({n} tool calls of its are not told here: cf4 history --tools tells them)")),
+                    1 => {
+                        heading_text.push_str("\n(1 tool call of its is not told here: cf4 history --tools tells them)")
+                    }
+                    n => heading_text.push_str(&format!(
+                        "\n({n} tool calls of its are not told here: cf4 history --tools tells them)"
+                    )),
                 }
-                if copied.lines.iter().any(|line| line.who == Sayer::Reasoning && line.text.trim().is_empty()) {
+                if lines.iter().any(|line| line.who == Sayer::Reasoning && line.text.trim().is_empty()) {
                     heading_text.push_str("\n(its reasoning is not told where its harness kept it unreadable)");
                 }
-                entries = copied
-                    .lines
+                entries = lines
                     .iter()
                     .enumerate()
                     .filter_map(|(idx, line)| {
-                        assemble_said_line(who, &conv_tag, idx, task_lbl.as_deref(), line, tools)
+                        assemble_said_line(who, &spec.conv_tag, idx, task_lbl.as_deref(), line, tools)
                             .map(|assembled| (line.at_ms, assembled))
                     })
                     .collect();
@@ -490,46 +635,28 @@ pub fn assemble(
         merged.extend(board.map(|(_, message)| message));
 
         let heading = HistoryItemView {
-            id: format!("h-{conv_tag}"),
+            id: format!("h-{}", spec.conv_tag),
             kind: HistoryItemKind::Notice,
-            text: title_line,
-            at_ms: heading_at_ms,
-            meta: Some(HistoryItemMeta { task_id: task_lbl, runs_on: Some(runs_on_label), ..Default::default() }),
+            text: spec.title_line.clone(),
+            at_ms: spec.heading_at_ms,
+            meta: Some(HistoryItemMeta {
+                task_id: task_lbl,
+                runs_on: Some(spec.runs_on_label.clone()),
+                ..Default::default()
+            }),
         };
         sections.push(AssembledSection { heading, heading_text, entries: merged });
-    };
-
-    for one in oldest_first {
-        section_seq += 1;
-        let on = runs_on(&one.harness, one.model.as_deref(), one.effort.as_deref());
-        let when = match one.began_at_ms {
-            Some(began) => format!("{} to {}", utc(began), utc(one.ended_at_ms)),
-            None => format!("ended {}", utc(one.ended_at_ms)),
-        };
-        let cut = if one.cut { "; its last turn was cut off" } else { "" };
-        let task_part = one.task_id.map(|t| format!(" ({})", task_label(t))).unwrap_or_default();
-        let title = format!("── {who}{task_part} on {on}, {when}{cut} ──");
-        let tag = format!("e-{}-{section_seq}", one.ended_at_ms);
-        build_section(
-            tag,
-            title,
-            on,
-            one.task_id,
-            &one.harness,
-            one.name.as_deref(),
-            one.began_at_ms.or(Some(one.ended_at_ms)),
-            one.ended_at_ms,
-            since,
-        );
-        since = one.ended_at_ms;
     }
 
     if currents.is_empty() {
-        // Worker with no active conversation and no earlier conversations yet: still surface any board messages!
+        // Worker with no active conversation: still surface any board messages not owned by an
+        // archived task section.
         let remaining_msgs: Vec<AssembledEntry> = messages
             .iter()
             .filter(|m| {
-                (m.to == Party::Member(member_id) || m.from == Party::Member(member_id)) && m.created_at_ms >= since
+                (m.to == Party::Member(member_id) || m.from == Party::Member(member_id))
+                    && m.task_id.is_none_or(|tid| !task_owner_section.contains_key(&tid))
+                    && m.created_at_ms >= since
             })
             .map(|m| assemble_board_message(member_id, m, name_of))
             .collect();
@@ -546,31 +673,6 @@ pub fn assemble(
                 heading_text,
                 entries: remaining_msgs,
             });
-        }
-    } else {
-        let last_idx = currents.len() - 1;
-        for (i, now) in currents.iter().enumerate() {
-            let on = runs_on(now.harness, now.model, now.effort);
-            let when = now.began_at_ms.map(|began| format!(", since {}", utc(began))).unwrap_or_default();
-            let task_part = now.task_id.map(|t| format!(" ({})", task_label(t))).unwrap_or_default();
-            let title = format!("── {who}{task_part} on {on}, now{when} ──");
-            let tag = match now.task_id {
-                Some(t) => format!("c-t{t}"),
-                None => format!("c-{i}"),
-            };
-            // Attach remaining board messages to the newest active conversation section.
-            let (window_since, window_until) = if i == last_idx { (since, u64::MAX) } else { (since, since) };
-            build_section(
-                tag,
-                title,
-                on,
-                now.task_id,
-                now.harness,
-                now.name,
-                now.began_at_ms,
-                window_until,
-                window_since,
-            );
         }
     }
 

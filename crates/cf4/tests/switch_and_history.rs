@@ -779,3 +779,68 @@ fn a_conversation_the_agent_left_for_a_new_one_is_kept_for_its_history() {
     assert!(left.contains("── the Chief on scripted, ") && left.contains("Hello."), "{history}");
     assert!(!now.contains("Hello."), "{history}");
 }
+
+/// Regression test for continued (`--after`) worker tasks sharing one harness session:
+/// both CLI (`cf4 history --of w1`) and desktop/structured History (`cf4 --json history --of w1`)
+/// must display each task's reply ONCE under its own task heading, never duplicated under both.
+#[test]
+fn worker_history_for_continued_tasks_places_each_reply_once_in_cli_and_desktop_views() {
+    let harness = Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::FromRecord };
+    let scene = Scene::on(|root| Host::apart(root, &harness));
+    scene.member(
+        "w1",
+        "worker",
+        &[
+            "cf4 inbox > /dev/null && printf 'alpha-only-in-first-task\\n' > \"$SAY\" && cf4 task finish 'finished first'",
+            "cf4 inbox > /dev/null && printf 'beta-only-in-second-task\\n' > \"$SAY\" && cf4 task finish 'finished second'",
+        ],
+    );
+
+    // Run T-1, wait for its turn to end, and accept it (archives its session into earlier_conversations).
+    scene.cf4(&["task", "new", "First", "--brief", "Do the first step.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    wait(20, "w1 to finish T-1 turn", || {
+        member_shown(&scene, "w1").status.as_ref().is_some_and(|s| s.state != cf_proto::ProgramState::Working)
+    });
+    scene.accept("T-1");
+
+    // Run T-2 continuing T-1's harness session via `--after T-1`, then accept it too.
+    scene.cf4(&["task", "new", "Second", "--brief", "Continue with the second step.", "--after", "T-1"]);
+    scene.wait_task("T-2", TaskState::Done);
+    wait(20, "w1 to finish T-2 turn", || {
+        member_shown(&scene, "w1").status.as_ref().is_some_and(|s| s.state != cf_proto::ProgramState::Working)
+    });
+    scene.accept("T-2");
+
+    // Verify both archived tasks actually share the SAME harness conversation name.
+    let w1_id = store_of(&scene).member_by_name(1, "w1").unwrap().unwrap().id;
+    let earlier = store_of(&scene).earlier_conversations(w1_id).unwrap();
+    assert_eq!(earlier.len(), 2, "expected 2 archived task conversations: {earlier:?}");
+    assert!(earlier[0].name.is_some() && earlier[0].name == earlier[1].name, "expected shared session: {earlier:?}");
+
+    // 1. CLI History (`cf4 history --of w1`)
+    let cli_history = scene.cf4(&["history", "--of", "w1"]);
+    let (t1_part, t2_part) = cli_history
+        .split_once("── w1 (T-2)")
+        .unwrap_or_else(|| panic!("expected T-2 heading in CLI history:\n{cli_history}"));
+    assert!(t1_part.contains("── w1 (T-1)"), "expected T-1 heading:\n{cli_history}");
+    assert_eq!(t1_part.matches("alpha-only-in-first-task").count(), 1, "{cli_history}");
+    assert_eq!(t1_part.matches("beta-only-in-second-task").count(), 0, "T-2 reply leaked into T-1:\n{cli_history}");
+    assert_eq!(t2_part.matches("beta-only-in-second-task").count(), 1, "{cli_history}");
+    assert_eq!(t2_part.matches("alpha-only-in-first-task").count(), 0, "T-1 reply leaked into T-2:\n{cli_history}");
+
+    // 2. Desktop / structured History (`cf4 --json history --of w1` -> `BoardReply::History.items`)
+    let json_raw = scene.cf4(&["--json", "history", "--of", "w1"]);
+    let reply: BoardReply = serde_json::from_str(&json_raw).unwrap_or_else(|e| panic!("bad json {e}: {json_raw}"));
+    let BoardReply::History { items, .. } = reply else {
+        panic!("expected BoardReply::History, got {reply:?}");
+    };
+    let unique_ids: std::collections::HashSet<&str> = items.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(unique_ids.len(), items.len(), "duplicate item ids in structured history: {items:#?}");
+    let alpha_items: Vec<_> = items.iter().filter(|i| i.text.contains("alpha-only-in-first-task")).collect();
+    let beta_items: Vec<_> = items.iter().filter(|i| i.text.contains("beta-only-in-second-task")).collect();
+    assert_eq!(alpha_items.len(), 1, "T-1 reply duplicated in desktop items: {items:#?}");
+    assert_eq!(beta_items.len(), 1, "T-2 reply duplicated in desktop items: {items:#?}");
+    assert_eq!(alpha_items[0].meta.as_ref().and_then(|m| m.task_id.as_deref()), Some("T-1"));
+    assert_eq!(beta_items[0].meta.as_ref().and_then(|m| m.task_id.as_deref()), Some("T-2"));
+}
