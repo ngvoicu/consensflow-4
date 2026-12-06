@@ -9,7 +9,7 @@ import { type Cells, type ChiefLane, cellOf, groupMarks, holdsTask, type Lane, l
 import { keep, kept } from "./layout";
 import { Icon, ICONS, IconButton, Lamp, Problem } from "./parts";
 import { asTerminal, COLUMNS, inHand, runsNow, memberLine, memberNow, stateWords, taskTerminals, terminalTitle, unsaid } from "./words";
-import { roleWords } from "./projectForms";
+import { roleWords, takesTasks } from "./projectForms";
 
 /** What the board lets the person do from it. */
 export interface BoardActions {
@@ -209,9 +209,11 @@ function WorkerRow({ bridge, board, lane, actions }: { bridge: Bridge; board: Bo
   const now = memberNow(member, inHand);
   const { problem, busy, stopOrStart } = useStopStart(bridge, board.project.slug, member.name, actions.onChanged);
   const isShown = actions.shown.includes(member.name);
-  // Started from its row when it has somewhere to work and no terminal: after the person
-  // stopped it, or when its terminal is gone in the middle of its task.
-  const startable = !member.running && (member.stopped || inHand);
+  // Started from its row when the project is active and it has somewhere to work with no terminal.
+  // While the project is paused, no member is individually startable — resume the project instead.
+  const coordinates = !takesTasks(member.role);
+  const startable =
+    !board.project.paused && !member.running && (coordinates ? member.stopped || member.held !== null : member.stopped || inHand);
   return (
     <tr data-shade={lane.shade} data-role={member.role} data-member={member.name}>
       <th className="row-head" scope="row">

@@ -1291,3 +1291,52 @@ async fn a2_worker_history_continued_tasks_via_after_never_duplicate_replies() {
     let expected: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
     assert_eq!(walked, expected, "cursor pagination across continued tasks must match full stream exactly");
 }
+
+#[tokio::test]
+async fn member_start_refuses_chief_and_lead_while_project_is_paused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let project_dir = tmp.path().join("paused-proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    rt.handle(
+        None,
+        None,
+        None,
+        None,
+        BoardCall::ProjectAdd { dir: project_dir.to_string_lossy().into_owned(), name: Some("p".into()) },
+    )
+    .unwrap();
+    rt.handle(None, Some("p"), None, None, BoardCall::ProjectClose).unwrap();
+    for (name, role) in [("chief", MemberRole::Chief), ("lead1", MemberRole::Lead)] {
+        rt.handle(
+            None,
+            Some("p"),
+            None,
+            None,
+            BoardCall::MemberAdd {
+                name: name.into(),
+                role,
+                tier: None,
+                harness: "mock".into(),
+                model: None,
+                effort: None,
+                read: None,
+                args: Vec::new(),
+                own_hands: None,
+            },
+        )
+        .unwrap();
+    }
+    let lead = rt.board.ledger().member_by_name(1, "lead1").unwrap().unwrap();
+    rt.board.ledger().member_set_stopped(lead.id, true).unwrap();
+
+    for name in ["chief", "lead1"] {
+        let err = rt
+            .handle(None, Some("p"), None, None, BoardCall::MemberStart { name: name.into() })
+            .expect_err("coordinators must not be individually startable while the project is paused");
+        assert!(err.to_string().contains("paused"), "{name}: {err}");
+    }
+    // Stopped flag on lead1 must remain untouched after refusal, and no panes spawned.
+    assert!(rt.board.ledger().member(lead.id).unwrap().unwrap().stopped);
+    assert!(rt.slots().values().all(|slot| slot.live.is_none()));
+}

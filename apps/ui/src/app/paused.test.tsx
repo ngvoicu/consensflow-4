@@ -90,4 +90,64 @@ describe("a paused project on the board", () => {
     await act(async () => page.querySelector<HTMLButtonElement>(".paused button")?.click());
     expect(page.querySelector(".paused")?.textContent).toContain("p is not paused");
   });
+
+  it("hides individual Start buttons on Lead and Worker rows while the project is paused", () => {
+    const withTeam: BoardView = {
+      ...board(true),
+      members: [
+        {
+          name: "lead1",
+          role: "lead",
+          ownHands: false,
+          tier: null,
+          backupOf: null,
+          harness: "codex",
+          model: null,
+          effort: null,
+          modelName: null,
+          args: [],
+          paneId: null,
+          running: false,
+          status: null,
+          unread: 0,
+          held: "the project is paused; resume it with: cf4 project resume",
+          stopped: false,
+          startedOn: null,
+          restartsAtRest: false,
+          switchingTo: null,
+          note: null,
+          terminals: [],
+        },
+        {
+          name: "w1",
+          role: "worker",
+          ownHands: false,
+          tier: "standard",
+          backupOf: null,
+          harness: "codex",
+          model: null,
+          effort: null,
+          modelName: null,
+          args: [],
+          paneId: null,
+          running: false,
+          status: null,
+          unread: 0,
+          held: null,
+          stopped: true,
+          startedOn: null,
+          restartsAtRest: false,
+          switchingTo: null,
+          note: null,
+          terminals: [],
+        },
+      ],
+    };
+    const page = document.createElement("div");
+    document.body.append(page);
+    root = createRoot(page);
+    act(() => root?.render(<BoardPage bridge={host([]).bridge} board={withTeam} actions={actions()} />));
+    const startButtons = [...page.querySelectorAll(".row-tools button")].filter((b) => b.textContent === "Start");
+    expect(startButtons).toEqual([]);
+  });
 });

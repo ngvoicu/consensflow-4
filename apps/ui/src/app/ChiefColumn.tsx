@@ -12,6 +12,7 @@ import { TerminalCard } from "./TerminalCard";
 export function ChiefColumn({
   bridge,
   project,
+  paused = false,
   chief,
   since,
   hostId,
@@ -28,6 +29,7 @@ export function ChiefColumn({
 }: {
   bridge: Bridge;
   project: string;
+  paused?: boolean | undefined;
   chief: MemberView;
   since: number;
   hostId?: string | undefined;
@@ -64,7 +66,7 @@ export function ChiefColumn({
     >
       <div className="panel-head col-head">
         <h2 className="col-title">Chief</h2>
-        <FoldButton pressed={!collapsed} what="Chief" to="left" onClick={onToggle} />
+        <FoldButton pressed={!collapsed} what="Chief" to="right" onClick={onToggle} />
       </div>
       {collapsed ? (
         <button type="button" className="col-rail-label" onClick={onToggle} title="Expand Chief">
@@ -75,6 +77,7 @@ export function ChiefColumn({
         <TerminalCard
           bridge={bridge}
           project={project}
+          paused={paused}
           member={chief}
           inHand
           since={since}

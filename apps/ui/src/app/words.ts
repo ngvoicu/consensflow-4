@@ -92,7 +92,13 @@ export function memberNow(member: MemberView, holdsTask = true): { text: string;
  * terminal is gone in the middle of its task, or could not be started, is not started "when
  * there is something for it to read". `holdsTask` is whether a worker has a task in hand.
  */
-export function notRunningWords(member: MemberView, holdsTask = true): [string, string] {
+export function notRunningWords(member: MemberView, holdsTask = true, paused = false): [string, string] {
+  if (paused) {
+    if (member.stopped) {
+      return ["You stopped it.", "Resume the project first; a team member you stopped stays stopped."];
+    }
+    return ["Project is paused.", "Resume the project to start this terminal."];
+  }
   if (member.stopped) {
     return ["You stopped it.", "It is not started for a message until you start it."];
   }

@@ -46,6 +46,7 @@ export function cardAsked(cards: Card[], member: string, task: string | null): s
 export function TerminalCard({
   bridge,
   project,
+  paused = false,
   member: whole,
   terminal = null,
   inHand,
@@ -61,6 +62,8 @@ export function TerminalCard({
 }: {
   bridge: Bridge;
   project: string;
+  /** When true, the whole project is paused and no terminal offers an individual Start button. */
+  paused?: boolean | undefined;
   member: MemberView;
   /** The task's terminal it shows, for a member that takes tasks; none for its one terminal. */
   terminal?: TerminalView | null;
@@ -126,7 +129,8 @@ export function TerminalCard({
   };
 
   const now = memberNow(member, inHand);
-  const [what, why] = notRunningWords(member, inHand);
+  const [what, why] = notRunningWords(member, inHand, paused);
+  const canStart = !paused && (coordinates ? member.stopped || member.held !== null : member.stopped || inHand);
   const title = isChief ? "Chief of Staff" : task !== null ? terminalTitle(member, task) : `@${member.name}`;
   const all = task !== null && taskTerminals(whole).length > 1;
 
@@ -293,7 +297,7 @@ export function TerminalCard({
         <div className="terminal-off">
           <div className="terminal-off-what">{what}</div>
           <div className="terminal-off-why">{why}</div>
-          {member.stopped || inHand ? (
+          {canStart ? (
             <button type="button" className="primary-button" disabled={busy} onClick={() => void stopOrStart("memberStart")}>
               Start it
             </button>

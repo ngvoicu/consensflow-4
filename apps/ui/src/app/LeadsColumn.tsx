@@ -6,13 +6,14 @@ import { FoldButton } from "./parts";
 import { TerminalCard } from "./TerminalCard";
 
 /**
- * Far-left stacked Leads column (1..3 Leads with vertical resize dividers).
+ * Stacked Leads column (1..3 Leads with vertical resize dividers, right of Board).
  * When collapsed or auto-railed, hides `.col-body` via CSS `display: none` so mounted
  * Lead PTY panes never unmount or replay (`#17`, `#30`).
  */
 export function LeadsColumn({
   bridge,
   project,
+  paused = false,
   leads,
   since,
   hostId,
@@ -29,6 +30,7 @@ export function LeadsColumn({
 }: {
   bridge: Bridge;
   project: string;
+  paused?: boolean | undefined;
   leads: MemberView[];
   since: number;
   hostId?: string | undefined;
@@ -128,7 +130,7 @@ export function LeadsColumn({
         <h2 className="col-title">
           Leads{leads.length > 1 ? ` (${leads.length})` : ""}
         </h2>
-        <FoldButton pressed={!collapsed} what="leads" to="left" onClick={onToggle} />
+        <FoldButton pressed={!collapsed} what="leads" to="right" onClick={onToggle} />
       </div>
       {collapsed ? (
         <button type="button" className="col-rail-label" onClick={onToggle} title="Expand Leads">
@@ -141,6 +143,7 @@ export function LeadsColumn({
             <TerminalCard
               bridge={bridge}
               project={project}
+              paused={paused}
               member={lead}
               inHand
               since={since}

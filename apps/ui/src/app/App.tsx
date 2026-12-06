@@ -52,7 +52,7 @@ import { WorkersColumn } from "./WorkersColumn";
 
 /**
  * The window: projects sidebar on the left and a 2/3/4-column resizable, collapsible workspace:
- *   [Leads (when >= 1)] | [Chief (when staffed)] | [Board (always)] | [Workers (when shown)]
+ *   [Board (always)] | [Leads (when >= 1)] | [Chief (when staffed)] | [Workers (when shown)]
  * Columns collapse via CSS `display: none` so mounted terminals never unmount or replay (`#17`).
  */
 export function App({
@@ -625,6 +625,7 @@ export function App({
                   key={`${sessionScope}:${board.project.slug}:leads`}
                   bridge={link}
                   project={board.project.slug}
+                  paused={board.project.paused}
                   leads={leads}
                   since={since ?? 0}
                   hostId={connectedHost?.hostId}
@@ -644,6 +645,7 @@ export function App({
                   key={`${sessionScope}:${board.project.slug}:chief`}
                   bridge={link}
                   project={board.project.slug}
+                  paused={board.project.paused}
                   chief={chief}
                   since={since ?? 0}
                   hostId={connectedHost?.hostId}

@@ -334,7 +334,8 @@ describe("zero unmount / exactly 1 paneAttach per pane across workspace changes 
     await flush();
     await flush();
 
-    // Initial mount: Leads + Chief + Board visible; 1 fresh attach for pane-chief and pane-lead1.
+    // Initial mount: Board | Leads | Chief left-to-right; 1 fresh attach for pane-chief and pane-lead1.
+    expect([...page.querySelectorAll(".workspace-col")].map((el) => el.getAttribute("data-column"))).toEqual(["board", "leads", "chief"]);
     expect(attaches["pane-chief"]).toBe(1);
     expect(attaches["pane-lead1"]).toBe(1);
     expect(detaches["pane-chief"] ?? 0).toBe(0);
@@ -355,6 +356,12 @@ describe("zero unmount / exactly 1 paneAttach per pane across workspace changes 
     press(page, "Show @w1's terminal");
     await flush();
     expect(page.querySelector(".workspace-col[data-column='workers']")).not.toBeNull();
+    expect([...page.querySelectorAll(".workspace-col")].map((el) => el.getAttribute("data-column"))).toEqual([
+      "board",
+      "leads",
+      "chief",
+      "workers",
+    ]);
     expect(attaches["pane-1"]).toBe(1);
     press(page, "Hide workers");
     await flush();

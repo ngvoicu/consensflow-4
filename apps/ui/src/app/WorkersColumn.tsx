@@ -94,6 +94,7 @@ export function WorkersColumn({
             key={key}
             bridge={bridge}
             project={board.project.slug}
+            paused={board.project.paused}
             member={member}
             terminal={terminal}
             inHand={terminal !== null || holdsTask(board, member)}

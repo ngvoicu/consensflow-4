@@ -306,6 +306,66 @@ describe("a terminal's card", () => {
     expect(texts(free, ".terminal-tools .quiet-button")).toEqual(["History"]);
   });
 
+  it("hides individual Start buttons on Chief, Lead, and Worker terminals while the project is paused", () => {
+    const pausedLead = drawn(
+      <LeadsColumn
+        bridge={bridge}
+        project="p"
+        paused
+        leads={[member("lead1", { role: "lead", held: "the project is paused; resume it with: cf4 project resume" })]}
+        since={1}
+        lit={null}
+        collapsed={false}
+        autoRailed={false}
+        reveal={null}
+        onToggle={nothing}
+        onFocusColumn={nothing}
+        onLit={nothing}
+        onChanged={nothing}
+      />,
+    );
+    expect(text(pausedLead.querySelector(".terminal-off-what"))).toBe("Project is paused.");
+    expect(texts(pausedLead, ".terminal-off button")).toEqual([]);
+
+    const pausedChief = drawn(
+      <TerminalCard
+        bridge={bridge}
+        project="p"
+        paused
+        member={chief({ held: "the project is paused; resume it with: cf4 project resume" })}
+        inHand
+        since={1}
+        lit={false}
+        onKeys={nothing}
+        onChanged={nothing}
+      />,
+    );
+    expect(text(pausedChief.querySelector(".terminal-off-what"))).toBe("Project is paused.");
+    expect(texts(pausedChief, ".terminal-off button")).toEqual([]);
+
+    // Unpaused coordinator without stop or error does not show a stray Start button either.
+    const startingChief = drawn(
+      <TerminalCard bridge={bridge} project="p" paused={false} member={chief()} inHand since={1} lit={false} onKeys={nothing} onChanged={nothing} />,
+    );
+    expect(texts(startingChief, ".terminal-off button")).toEqual([]);
+
+    // Unpaused coordinator that was explicitly stopped or failed to start still exposes recovery Start.
+    const stoppedChief = drawn(
+      <TerminalCard
+        bridge={bridge}
+        project="p"
+        paused={false}
+        member={chief({ stopped: true })}
+        inHand
+        since={1}
+        lit={false}
+        onKeys={nothing}
+        onChanged={nothing}
+      />,
+    );
+    expect(texts(stoppedChief, ".terminal-off button")).toEqual(["Start it"]);
+  });
+
   it("is lit when it is the one typed into", () => {
     const page = drawn(<TerminalCard bridge={bridge} project="p" member={chief()} inHand since={1} lit onKeys={nothing} onHide={nothing} onChanged={nothing} />);
     expect(page.querySelector(".terminal-card")?.getAttribute("data-focused")).toBe("true");

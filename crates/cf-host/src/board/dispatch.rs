@@ -768,6 +768,12 @@ impl BoardRuntime {
             }
             BoardCall::MemberStart { name } => {
                 let member = board.member_to_stop_or_start(caller, project, &name, "start a team member")?;
+                if self.is_paused(project.id) && member.role.coordinates() {
+                    return Err(refused(format!(
+                        "{} is paused; resume the project to start {} (cf4 project resume)",
+                        project.name, member.name
+                    )));
+                }
                 board.ledger().member_set_stopped(member.id, false)?;
                 // Manual start clears any active quota cooldown early (`ARCH-21`).
                 warn_err("clear_cooldown", board.clear_cooldown(member.id));
