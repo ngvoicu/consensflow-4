@@ -415,7 +415,7 @@ jobs:
         run: |
           set -eu
           if [ "$HAVE_TOKEN" != "true" ]; then
-            echo "::error::the SIGNPATH_ORG_ID and SIGNPATH_PROJECT_SLUG variables are set but the SIGNPATH_API_TOKEN secret is missing: add the secret (docs/windows-distribution.md), or unset both variables to release unsigned" >&2
+            echo "::error::the SIGNPATH_ORG_ID and SIGNPATH_PROJECT_SLUG variables are set but the SIGNPATH_API_TOKEN secret is missing: add the secret, or unset both variables to release unsigned" >&2
             exit 1
           fi
           if [ -z "$BINARIES_ARTIFACT_ID" ]; then

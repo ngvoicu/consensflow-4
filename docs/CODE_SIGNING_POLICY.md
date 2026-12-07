@@ -6,7 +6,7 @@ This document is the public **code signing policy** for ConsensFlow 4. It define
 
 **Status on 2026-12-07:**
 
-- **macOS:** Developer ID signing, Apple notarization, and stapling are active for official `.dmg` releases. See [macOS Developer ID Code Signing & Apple Notarization](macos-signing.md).
+- **macOS:** Developer ID signing, Apple notarization, and stapling are active for official `.dmg` and `.app.tar.gz` releases (performed in `.github/workflows/release.yml` via `scripts/sign-macos.sh`).
 - **Windows direct downloads:** currently published GitHub alpha `.exe` artifacts are **not Authenticode-signed**. They must not be described as SignPath-signed.
 - **Windows Authenticode target:** the intended arrangement is: “Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)”. SignPath Foundation application/onboarding is pending. This status must be updated before any release is represented as signed by SignPath Foundation.
 - **Microsoft Store MSIX:** Store distribution is planned but not yet active. If accepted, Microsoft signs the submitted MSIX package as part of Store distribution; that is separate from SignPath Authenticode signing of direct-download executables.
@@ -25,7 +25,7 @@ This policy does not cover:
 - private, local, experimental, or developer-machine builds;
 - pull-request artifacts or untagged builds;
 - Microsoft Store signing, which Microsoft performs for accepted MSIX packages;
-- macOS Developer ID signing, which is documented in [docs/macos-signing.md](macos-signing.md);
+- macOS Developer ID signing, which is executed via `scripts/sign-macos.sh` using Apple Developer ID Application certificates and `notarytool`;
 - upstream or operating-system components as ConsensFlow-authored software. Required third-party/runtime components may be included in packages under their own licenses, but they must not be misrepresented as project-authored binaries.
 
 ## Build Provenance Requirements

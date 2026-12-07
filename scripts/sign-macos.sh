@@ -211,7 +211,7 @@ for var in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_API_KEY APPLE_API_
 done
 if [ -n "$MISSING" ]; then
     echo "sign-macos.sh: missing required Apple signing/notarization environment variable(s):$MISSING" >&2
-    echo "Pass --adhoc explicitly for local unsigned testing; publishing builds require all 5 secrets (see docs/macos-signing.md)." >&2
+    echo "Pass --adhoc explicitly for local unsigned testing; publishing builds require all 5 Apple repository secrets." >&2
     exit 1
 fi
 
