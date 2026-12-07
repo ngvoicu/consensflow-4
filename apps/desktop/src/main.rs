@@ -189,7 +189,12 @@ fn start_host(program: &Path, socket: &Path, env: &Env, login: &cf_host::login::
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
-    command.spawn().map(|_| ()).map_err(|why| format!("the host ({}) could not be started: {why}", program.display()))
+    // The host outlives this window, and an update with a compatible protocol keeps it: it must
+    // hold none of this window's descriptors (UPD-21 found it holding one the window inherited).
+    cf_process::hold_only_the_streams(&mut command);
+    cf_process::while_starting(|| command.spawn())
+        .map(|_| ())
+        .map_err(|why| format!("the host ({}) could not be started: {why}", program.display()))
 }
 
 async fn connect_local_host(shell: &Shell) -> Result<(HostSession, cf_host::session::HostHelloInfo), String> {
