@@ -174,11 +174,17 @@ pub fn save_prefs(path: &Path, prefs: &UpdatePrefs) -> Result<(), String> {
     }
     let mut body = serde_json::to_vec_pretty(prefs).map_err(|e| format!("could not encode update preferences: {e}"))?;
     body.push(b'\n');
+    write_private_atomic(path, &body)
+}
 
+/// Writes `body` to `path` atomically and privately: the folder is made `0o700` and the file
+/// `0o600` on Unix; a sibling temporary file, flushed to disk, is then moved over `path`
+/// (`ReplaceFileW` / `MoveFileExW` on Windows). The temporary file never outlives a failure.
+pub(crate) fn write_private_atomic(path: &Path, body: &[u8]) -> Result<(), String> {
     let parent = path.parent().ok_or_else(|| format!("{} has no folder", path.display()))?;
     create_private_dir(parent)?;
     let tmp = temp_sibling(path)?;
-    let result = write_new_file(&tmp, &body).and_then(|()| replace_file(&tmp, path));
+    let result = write_new_file(&tmp, body).and_then(|()| replace_file(&tmp, path));
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }

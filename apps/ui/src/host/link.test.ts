@@ -234,4 +234,83 @@ describe("the window's connection to the host", () => {
     });
     link.dispose();
   });
+
+  it("holds off reconnecting while paused, and reconnects at once when resumed", async () => {
+    const fake = shell();
+    const link = new ShellLink(fake.calls, 5);
+    await settle();
+    expect(fake.connects()).toBe(1);
+
+    link.pauseReconnect();
+    fake.say({ kind: "gone" });
+    expect(link.state()).toEqual({ kind: "noHost", why: "the host has stopped", reason: "stopped" });
+    await settle(60);
+    expect(fake.connects()).toBe(1);
+    expect(link.state().kind).toBe("noHost");
+
+    link.resumeReconnect();
+    await settle();
+    expect(fake.connects()).toBe(2);
+    expect(link.state()).toEqual({ kind: "connected", hostVersion: "4.0.0-alpha.1", since: 2 });
+
+    // Resumed: a host that goes is connected to again by itself, as before.
+    fake.say({ kind: "gone" });
+    await settle(30);
+    expect(fake.connects()).toBe(3);
+    expect(link.state().kind).toBe("connected");
+    link.dispose();
+  });
+
+  it("stops a pending retry when paused; retryNow() connects and ends the pause", async () => {
+    const fake = shell();
+    fake.refuseWith("no host answers");
+    const link = new ShellLink(fake.calls, 20);
+    await settle();
+    expect(fake.connects()).toBe(1);
+    link.pauseReconnect();
+    await settle(80);
+    expect(fake.connects()).toBe(1);
+
+    // A failed connection while paused schedules nothing either.
+    link.retryNow();
+    await settle();
+    expect(fake.connects()).toBe(2);
+    link.pauseReconnect();
+    await settle(80);
+    expect(fake.connects()).toBe(2);
+
+    fake.refuseWith(null);
+    link.retryNow();
+    await settle();
+    expect(fake.connects()).toBe(3);
+    expect(link.state().kind).toBe("connected");
+    fake.say({ kind: "gone" });
+    await settle(60);
+    expect(fake.connects()).toBe(4);
+    link.dispose();
+  });
+
+  it("does nothing on resume when nothing went, and never reconnects to a terminal refusal", async () => {
+    const fake = shell();
+    const link = new ShellLink(fake.calls, 5);
+    await settle();
+    link.resumeReconnect();
+    link.pauseReconnect();
+    link.resumeReconnect();
+    await settle(20);
+    expect(fake.connects()).toBe(1);
+    expect(link.state().kind).toBe("connected");
+
+    fake.refuseWith("protocol-mismatch: speaks protocol 99");
+    link.pauseReconnect();
+    fake.say({ kind: "gone" });
+    link.retryNow();
+    await settle();
+    expect(link.state()).toMatchObject({ kind: "noHost", reason: "terminal" });
+    link.pauseReconnect();
+    link.resumeReconnect();
+    await settle(20);
+    expect(fake.connects()).toBe(2);
+    link.dispose();
+  });
 });

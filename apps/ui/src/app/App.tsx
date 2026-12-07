@@ -929,6 +929,8 @@ export function App({
               link.retryNow?.();
             });
           }}
+          onPauseReconnect={() => link.pauseReconnect?.()}
+          onResumeReconnect={() => link.resumeReconnect?.()}
           onClose={closeDialog}
         />
       ) : null}

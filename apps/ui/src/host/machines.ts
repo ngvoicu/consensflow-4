@@ -71,6 +71,15 @@ export interface LocalHostStatus {
   version: string | null;
 }
 
+/** What "Restart local host" did: whether a host was stopped, and the projects it paused. */
+export interface LocalHostRestartOutcome {
+  stopped: boolean;
+  /** Resumed, in their saved conversations, by the next local host the window connects to. */
+  pausedProjects: string[];
+  /** What the person should know, e.g. a host whose projects could not be listed. */
+  note?: string | null;
+}
+
 export interface MachinesApi {
   list(): Promise<MachinesState>;
   select(machineId: string): Promise<MachinesState>;
@@ -91,6 +100,11 @@ export interface MachinesApi {
   changeRunMode(machineId: string, runMode: MachineRunMode, askpassReply?: string): Promise<MachineProfile>;
   localHostStatus(): Promise<LocalHostStatus>;
   localHostStop(): Promise<boolean>;
+  /**
+   * Stops the local host so the window's next connection starts the version it ships. With
+   * `resumeProjects` (default `true`) its open projects are paused first and resumed by it.
+   */
+  localHostRestart?(resumeProjects?: boolean): Promise<LocalHostRestartOutcome>;
 }
 
 /** Formats a normalized host OS string into a clean user-facing badge label. */

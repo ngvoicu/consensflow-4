@@ -36,6 +36,14 @@ export interface Link extends Bridge {
   state(): LinkState;
   onState(listener: () => void): () => void;
   retryNow?(): void;
+  /**
+   * Holds off reconnecting while the host is stopped on purpose (a restart, an update): a host
+   * that goes meanwhile is shown as stopped and not asked for again until `resumeReconnect()`
+   * or `retryNow()`.
+   */
+  pauseReconnect?(): void;
+  /** Ends `pauseReconnect()`: a host that went meanwhile is connected to again at once. */
+  resumeReconnect?(): void;
   dispose?(): void;
 }
 
@@ -107,6 +115,7 @@ export class ShellLink implements Link {
   private tries = 0;
   private consecutiveFailures = 0;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectPaused = false;
   private disposed = false;
   private readonly stateListeners = new Set<() => void>();
   private readonly eventListeners = new Set<(event: HostEvent) => void>();
@@ -147,9 +156,33 @@ export class ShellLink implements Link {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
     }
+    this.reconnectPaused = false;
     this.consecutiveFailures = 0;
     this.set({ kind: "connecting" });
     void this.connect();
+  }
+
+  /** Holds off every reconnect until `resumeReconnect()` or `retryNow()`. */
+  pauseReconnect(): void {
+    this.reconnectPaused = true;
+    if (this.retryTimer !== null) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+  }
+
+  /** Reconnects as before; at once when the host went (or could not be reached) meanwhile. */
+  resumeReconnect(): void {
+    if (!this.reconnectPaused) {
+      return;
+    }
+    this.reconnectPaused = false;
+    if (this.disposed) {
+      return;
+    }
+    if (this.current.kind === "noHost" && this.current.reason !== "terminal") {
+      this.retryNow();
+    }
   }
 
   /** Stops all reconnect timers and drops listeners (`ARCH-27`). */
@@ -175,7 +208,7 @@ export class ShellLink implements Link {
   }
 
   private scheduleRetry(): void {
-    if (this.disposed) {
+    if (this.disposed || this.reconnectPaused) {
       return;
     }
     if (this.retryTimer !== null) {

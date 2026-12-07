@@ -33,6 +33,7 @@ mod machines;
 mod test_door;
 mod updates;
 
+use updates::handoff::{self, LocalHostReadinessView, LocalHostStopped, ResumeNotice, WantedRelease};
 use updates::manager::UpdateSnapshot;
 use updates::UpdatesState;
 
@@ -99,6 +100,17 @@ impl Shell {
             previous.abort();
         }
         self.stop_proxy().await;
+        if let Some(old) = self.session.lock().await.take() {
+            old.close();
+        }
+    }
+
+    /// Closes the window's connection to the local host, when that is the active one, before
+    /// the host is stopped on purpose. Its pump is left to tell the pages the host is gone.
+    async fn close_local_session(&self) {
+        if *self.active_machine_id.lock().await != "local" {
+            return;
+        }
         if let Some(old) = self.session.lock().await.take() {
             old.close();
         }
@@ -263,10 +275,18 @@ fn health_message(health: &ConnectionHealth) -> FromHost {
 /// Connects to the currently selected host (`local` or saved remote SSH machine), starting the
 /// local host ONLY when `"local"` is active and starting the local CLI proxy for remote machines.
 #[tauri::command]
-async fn host_connect(shell: tauri::State<'_, Shell>, events: Channel<FromHost>) -> Result<HostResponse, String> {
+async fn host_connect(
+    app: tauri::AppHandle,
+    shell: tauri::State<'_, Shell>,
+    updates: tauri::State<'_, UpdatesState>,
+    events: Channel<FromHost>,
+) -> Result<HostResponse, String> {
     let _connecting = shell.connect_lock.lock().await;
     shell.stop_proxy().await;
     let target = shell.active_machine_id.lock().await.clone();
+    if target == "local" && updates.is_handing_off() {
+        return Err("the local host is stopped while ConsensFlow 4 installs its update".to_owned());
+    }
 
     let (session, hello, remote_profile) = if target == "local" {
         let (session, hello) = connect_local_host(&shell).await?;
@@ -336,7 +356,54 @@ async fn host_connect(shell: tauri::State<'_, Shell>, events: Channel<FromHost>)
     if let Some(previous) = shell.pump.lock().await.replace(handle) {
         previous.abort();
     }
+    if target == "local" {
+        if let (Some(cf_home), Some(session)) = (&shell.cf_home, shell.session.lock().await.clone()) {
+            resume_after_update(&app, session, cf_home);
+        }
+    }
     Ok(hello.to_response())
+}
+
+/// What the pages are told of the projects resumed after an update: the notice and its line.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResumeNoticeView {
+    #[serde(flatten)]
+    notice: ResumeNotice,
+    text: String,
+}
+
+impl From<ResumeNotice> for ResumeNoticeView {
+    fn from(notice: ResumeNotice) -> Self {
+        let text = handoff::format_resume_notice(&notice);
+        Self { notice, text }
+    }
+}
+
+/// Resumes, once and in the background, the projects paused for an update, when the local
+/// host has just been connected to and some were saved. What it says is kept for
+/// `updates_take_resume_notice` (so pages that connect later still see it) and then emitted.
+fn resume_after_update(app: &tauri::AppHandle, session: Arc<HostSession>, cf_home: &Path) {
+    if !handoff::resume_marker_path(cf_home).exists() {
+        return;
+    }
+    if !app.state::<UpdatesState>().begin_resume() {
+        return;
+    }
+    let (app, cf_home) = (app.clone(), cf_home.to_path_buf());
+    tauri::async_runtime::spawn(async move {
+        let notice = handoff::consume_and_resume_projects(&session, &cf_home).await;
+        let view = notice.clone().map(ResumeNoticeView::from);
+        if let Some(view) = &view {
+            let _ = writeln!(std::io::stderr(), "consensflow4: updates: {}", view.text);
+        }
+        app.state::<UpdatesState>().finish_resume(notice);
+        if let Some(view) = view {
+            if let Err(why) = app.emit(handoff::RESUME_NOTICE_EVENT, &view) {
+                let _ = writeln!(std::io::stderr(), "consensflow4: {}: {why}", handoff::RESUME_NOTICE_EVENT);
+            }
+        }
+    });
 }
 
 /// One request to the active host, and its answer.
@@ -520,6 +587,35 @@ async fn local_host_stop(shell: tauri::State<'_, Shell>) -> Result<bool, String>
     stop_local_host(&shell.socket).await
 }
 
+/// Stops the local `cf-host` so the next connection starts the one this window ships
+/// (`UPD-18`). With `resume_projects` (the default) its open projects are paused first and
+/// resumed, in their saved conversations, by the next host this window connects to. The pages
+/// pause their reconnecting while this runs and reconnect when it answers.
+#[tauri::command]
+async fn local_host_restart(
+    shell: tauri::State<'_, Shell>,
+    updates: tauri::State<'_, UpdatesState>,
+    resume_projects: Option<bool>,
+) -> Result<LocalHostStopped, String> {
+    if updates.is_handing_off() {
+        return Err("ConsensFlow 4 is installing its update; the local host restarts with it.".to_owned());
+    }
+    let _connecting = shell.connect_lock.lock().await;
+    shell.close_local_session().await;
+    if resume_projects.unwrap_or(true) {
+        let Some(cf_home) = &shell.cf_home else {
+            return Err("no home folder is known (HOME or CONSENSFLOW4_HOME)".to_owned());
+        };
+        handoff::pause_and_stop_local_host(&shell.socket, cf_home, handoff::HOST_DOWN_TIMEOUT).await
+    } else {
+        let stopped = stop_local_host(&shell.socket).await?;
+        if stopped {
+            handoff::wait_until_local_host_down(&shell.socket, handoff::HOST_DOWN_TIMEOUT).await?;
+        }
+        Ok(LocalHostStopped { stopped, ..LocalHostStopped::default() })
+    }
+}
+
 /// Asks the person for a folder with the system's own dialog, for a local project.
 #[tauri::command]
 async fn choose_folder(app: tauri::AppHandle) -> Option<String> {
@@ -538,14 +634,17 @@ async fn choose_folder(app: tauri::AppHandle) -> Option<String> {
 // also emitted as `updates://changed`.
 // ---------------------------------------------------------------------------------------------
 
-/// The protocol range of the local host this window is connected to; `None` when a remote
-/// machine is active or nothing is connected.
+/// The protocol range of the local host: from this window's connection to it when the local
+/// machine is active, otherwise asked of whatever host answers on the local socket, without
+/// starting one. `None` when no local host answers.
 async fn local_host_protocol(shell: &Shell) -> Option<ProtocolRange> {
-    if *shell.active_machine_id.lock().await != "local" {
-        return None;
+    if *shell.active_machine_id.lock().await == "local" {
+        let session = shell.session.lock().await.clone();
+        if let Some(hello) = session.as_deref().filter(|s| !s.is_closed()).and_then(HostSession::hello_info) {
+            return Some(ProtocolRange { min: hello.min_protocol, max: hello.max_protocol });
+        }
     }
-    let session = shell.session.lock().await.clone()?;
-    session.hello_info().map(|hello| ProtocolRange { min: hello.min_protocol, max: hello.max_protocol })
+    handoff::probe_local_protocol(&shell.socket).await
 }
 
 /// Where the window's updates stand.
@@ -612,19 +711,7 @@ async fn updates_install(
         let snapshot = tauri::async_runtime::spawn_blocking(move || updates::install_mac_update(&manager, &env))
             .await
             .map_err(|why| format!("the install stopped unexpectedly: {why}"))??;
-        if snapshot.swapped && updates::macos_relaunch::is_armed() {
-            tauri::async_runtime::spawn(async move {
-                // Long enough for this command's answer to reach the pages before the exit.
-                tokio::time::sleep(Duration::from_millis(150)).await;
-                let on_main = app.clone();
-                let ran = app.run_on_main_thread(move || {
-                    updates::macos_relaunch::relaunch_once(|| close_before_exit(&on_main));
-                });
-                if ran.is_err() {
-                    updates::macos_relaunch::relaunch_once(|| close_before_exit(&app));
-                }
-            });
-        }
+        quit_for_installed_update(&app, &snapshot);
         Ok(snapshot)
     }
     #[cfg(windows)]
@@ -635,22 +722,7 @@ async fn updates_install(
             tauri::async_runtime::spawn_blocking(move || updates::install_windows_update(&manager, restart_host))
                 .await
                 .map_err(|why| format!("the install stopped unexpectedly: {why}"))??;
-        if snapshot.swapped {
-            tauri::async_runtime::spawn(async move {
-                // Long enough for this command's answer to reach the pages before the exit;
-                // the setup waits for this window to close before replacing cf-desktop.exe.
-                tokio::time::sleep(Duration::from_millis(150)).await;
-                let on_main = app.clone();
-                let ran = app.run_on_main_thread(move || {
-                    close_before_exit(&on_main);
-                    std::process::exit(0);
-                });
-                if ran.is_err() {
-                    close_before_exit(&app);
-                    std::process::exit(0);
-                }
-            });
-        }
+        quit_for_installed_update(&app, &snapshot);
         Ok(snapshot)
     }
     #[cfg(not(any(target_os = "macos", windows)))]
@@ -660,6 +732,155 @@ async fn updates_install(
             .await
             .map_err(|why| format!("the install stopped unexpectedly: {why}"))?
     }
+}
+
+/// Once the install's answer has had time to reach the pages, quits for the installed update:
+/// on a Mac the armed relaunch opens the new app (`UPD-14`); on Windows the setup waits for
+/// this window to close before replacing `cf-desktop.exe` and starting it again (`UPD-16b`).
+/// Returns whether the window is quitting.
+#[cfg(any(target_os = "macos", windows))]
+fn quit_for_installed_update(app: &tauri::AppHandle, snapshot: &UpdateSnapshot) -> bool {
+    #[cfg(target_os = "macos")]
+    let quitting = snapshot.swapped && updates::macos_relaunch::is_armed();
+    #[cfg(windows)]
+    let quitting = snapshot.swapped;
+    if !quitting {
+        return false;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // Long enough for the command's answer to reach the pages before the exit.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let on_main = app.clone();
+        #[cfg(target_os = "macos")]
+        {
+            let ran = app.run_on_main_thread(move || {
+                updates::macos_relaunch::relaunch_once(|| close_before_exit(&on_main));
+            });
+            if ran.is_err() {
+                updates::macos_relaunch::relaunch_once(|| close_before_exit(&app));
+            }
+        }
+        #[cfg(windows)]
+        {
+            let ran = app.run_on_main_thread(move || {
+                close_before_exit(&on_main);
+                std::process::exit(0);
+            });
+            if ran.is_err() {
+                close_before_exit(&app);
+                std::process::exit(0);
+            }
+        }
+    });
+    true
+}
+
+/// What a restart of the local host would cut now, weighed against the update on offer (or
+/// this window's own version): asked through the window's connection when the local machine
+/// is active, otherwise of the host on the local socket, never starting one (`UPD-18`).
+#[tauri::command]
+async fn updates_readiness(
+    updates: tauri::State<'_, UpdatesState>,
+    shell: tauri::State<'_, Shell>,
+) -> Result<LocalHostReadinessView, String> {
+    let own_version = env!("CARGO_PKG_VERSION");
+    let own_range = cf_host::updater::CLIENT_PROTOCOL_RANGE;
+    let wanted = match updates.manager() {
+        Ok(manager) => WantedRelease::from_phase(&manager.snapshot().phase, own_version, own_range),
+        Err(_) => {
+            WantedRelease { version: own_version.to_owned(), min_protocol: own_range.0, max_protocol: own_range.1 }
+        }
+    };
+    let active =
+        if *shell.active_machine_id.lock().await == "local" { shell.session.lock().await.clone() } else { None };
+    Ok(handoff::local_host_readiness(active.as_deref(), &shell.socket, &wanted).await)
+}
+
+/// "Pause projects, update & restart" (`UPD-18`): with a `Ready` update this window can
+/// install, pauses the local host's open projects (saving them to be resumed), stops it and
+/// waits until it is gone, then installs the update and quits for it as `updates_install`
+/// does. The relaunched window starts the new host and resumes the projects once. Nothing is
+/// stopped when the update cannot be installed; when the host cannot be stopped the update
+/// stays `Ready`; when the install fails after the stop, the window starts the host again on
+/// its next connection and resumes the projects then.
+#[tauri::command]
+async fn updates_pause_and_install(
+    app: tauri::AppHandle,
+    updates: tauri::State<'_, UpdatesState>,
+    shell: tauri::State<'_, Shell>,
+) -> Result<UpdateSnapshot, String> {
+    let manager = updates.manager()?.clone();
+    updates::check_installable(&manager)?;
+    let Some(cf_home) = shell.cf_home.clone() else {
+        return Err("no home folder is known (HOME or CONSENSFLOW4_HOME)".to_owned());
+    };
+    if !updates.begin_handoff() {
+        return Err("The update is already being installed.".to_owned());
+    }
+    let outcome = pause_and_install(&app, &manager, &shell, &cf_home).await;
+    if !matches!(outcome, Ok((_, true))) {
+        updates.end_handoff();
+    }
+    outcome.map(|(snapshot, _)| snapshot)
+}
+
+/// [`updates_pause_and_install`] once claimed: the snapshot, and whether the window quits.
+async fn pause_and_install(
+    app: &tauri::AppHandle,
+    manager: &updates::manager::UpdateManager,
+    shell: &Shell,
+    cf_home: &Path,
+) -> Result<(UpdateSnapshot, bool), String> {
+    // No connection of this window starts a host while this one is stopped for the install.
+    let _connecting = shell.connect_lock.lock().await;
+    shell.close_local_session().await;
+    let stopped = handoff::pause_and_stop_local_host(&shell.socket, cf_home, handoff::HOST_DOWN_TIMEOUT).await?;
+    let _ = writeln!(
+        std::io::stderr(),
+        "consensflow4: updates: local host stopped for the update ({}); projects paused: [{}]{}",
+        if stopped.stopped { "it was running" } else { "none was running" },
+        stopped.paused_projects.join(", "),
+        stopped.note.as_deref().map(|note| format!("; {note}")).unwrap_or_default()
+    );
+    #[cfg(target_os = "macos")]
+    {
+        let (manager, env) = (manager.clone(), shell.env.clone());
+        let snapshot = tauri::async_runtime::spawn_blocking(move || updates::install_mac_update(&manager, &env))
+            .await
+            .map_err(|why| format!("the install stopped unexpectedly: {why}"))??;
+        let quitting = quit_for_installed_update(app, &snapshot);
+        Ok((snapshot, quitting))
+    }
+    #[cfg(windows)]
+    {
+        // The host was just stopped: the setup starts the new one, never keeps the old.
+        let manager = manager.clone();
+        let snapshot = tauri::async_runtime::spawn_blocking(move || updates::install_windows_update(&manager, true))
+            .await
+            .map_err(|why| format!("the install stopped unexpectedly: {why}"))??;
+        let quitting = quit_for_installed_update(app, &snapshot);
+        Ok((snapshot, quitting))
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = app;
+        let manager = manager.clone();
+        let snapshot =
+            tauri::async_runtime::spawn_blocking(move || manager.install_with(true, updates::platform_install_stub))
+                .await
+                .map_err(|why| format!("the install stopped unexpectedly: {why}"))??;
+        Ok((snapshot, false))
+    }
+}
+
+/// What resuming the projects paused for an update said, once: the pages ask for it when they
+/// start (they may have missed `updates://resume-notice`); taking it leaves nothing.
+#[tauri::command]
+async fn updates_take_resume_notice(
+    updates: tauri::State<'_, UpdatesState>,
+) -> Result<Option<ResumeNoticeView>, String> {
+    Ok(updates.take_resume_notice().map(ResumeNoticeView::from))
 }
 
 /// Opens the release page of `version`, or of the version on offer. The address is built here
@@ -844,6 +1065,10 @@ fn main() -> ExitCode {
                 updates_open_page,
                 updates_open_local_network_settings,
                 updates_dismiss_local_network_notice,
+                updates_readiness,
+                updates_pause_and_install,
+                updates_take_resume_notice,
+                local_host_restart,
                 test_door::test_door_said
             ])
             .setup(move |app| {
@@ -882,6 +1107,10 @@ fn main() -> ExitCode {
             updates_open_page,
             updates_open_local_network_settings,
             updates_dismiss_local_network_notice,
+            updates_readiness,
+            updates_pause_and_install,
+            updates_take_resume_notice,
+            local_host_restart,
         ])
         .setup(|app| {
             let _ = attach_host_menu(app);

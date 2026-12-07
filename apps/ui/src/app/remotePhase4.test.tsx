@@ -347,6 +347,90 @@ describe("Remote Machines Phase 4 UI (RM-14)", () => {
     expect(removeSpy).toHaveBeenCalledWith("zeewin2");
   });
 
+  it("MachineSettingsDialog offers Restart local host when the local host runs another version, pausing reconnects around it", async () => {
+    const order: string[] = [];
+    const restartSpy = vi.fn(async (resume?: boolean) => {
+      order.push(`restart:${String(resume)}`);
+      return { stopped: true, pausedProjects: ["alpha", "beta"], note: null };
+    });
+    const api = stubMachines({
+      localHostStatus: async () => ({ running: true, pid: 42, version: "4.0.0-alpha.1" }),
+      localHostRestart: restartSpy,
+    });
+    const updated = vi.fn((note: string, stagedOnly?: boolean) => {
+      order.push(`updated:${String(stagedOnly)}`);
+      return note;
+    });
+    const bridge = { onEvent: () => () => undefined, request: async (): Promise<HostResponse> => ({ kind: "ok" }) };
+    const at = document.createElement("div");
+    document.body.append(at);
+    root = createRoot(at);
+    await act(async () => {
+      root?.render(
+        <MachineSettingsDialog
+          bridge={bridge}
+          machines={api}
+          activeMachineId="local"
+          profile={null}
+          linkState={{ kind: "connected", hostVersion: "4.0.0-alpha.1", since: 1 }}
+          appVersion="4.0.0-alpha.2"
+          hasActiveAgents={true}
+          onUpdated={updated}
+          onRemoved={() => undefined}
+          onClose={() => undefined}
+          onPauseReconnect={() => order.push("pause")}
+          onResumeReconnect={() => order.push("resume")}
+        />,
+      );
+    });
+    expect(at.textContent).toContain("Update available: local host runs 4.0.0-alpha.1; this window ships 4.0.0-alpha.2.");
+    const restartBtn = [...at.querySelectorAll("button")].find((b) => b.textContent === "Restart local host");
+    expect(restartBtn?.disabled).toBe(false);
+    await act(async () => restartBtn?.click());
+    expect(restartSpy).toHaveBeenCalledWith(true);
+    expect(order).toEqual(["pause", "restart:true", "updated:false", "resume"]);
+    expect(updated.mock.calls[0]?.[0]).toContain("2 paused projects resume in their saved conversations: alpha, beta.");
+  });
+
+  it("MachineSettingsDialog always resumes reconnecting when Restart local host fails, and offers it for an incompatible host", async () => {
+    const order: string[] = [];
+    const api = stubMachines({
+      localHostStatus: async () => ({ running: true, pid: null, version: null }),
+      localHostRestart: async () => {
+        order.push("restart");
+        throw new Error("Could not pause the project alpha (busy); the local host was left running.");
+      },
+    });
+    const bridge = { onEvent: () => () => undefined, request: async (): Promise<HostResponse> => ({ kind: "ok" }) };
+    const at = document.createElement("div");
+    document.body.append(at);
+    root = createRoot(at);
+    await act(async () => {
+      root?.render(
+        <MachineSettingsDialog
+          bridge={bridge}
+          machines={api}
+          activeMachineId="local"
+          profile={null}
+          linkState={{ kind: "noHost", why: "speaks protocol 99", reason: "terminal", terminalCode: "protocolIncompatible" }}
+          appVersion="4.0.0-alpha.2"
+          hasActiveAgents={false}
+          onUpdated={() => order.push("updated")}
+          onRemoved={() => undefined}
+          onClose={() => undefined}
+          onPauseReconnect={() => order.push("pause")}
+          onResumeReconnect={() => order.push("resume")}
+        />,
+      );
+    });
+    expect(at.textContent).toContain("it is Incompatible");
+    const restartBtn = [...at.querySelectorAll("button")].find((b) => b.textContent === "Restart local host");
+    await act(async () => restartBtn?.click());
+    expect(order).toEqual(["pause", "restart", "resume"]);
+    expect(at.querySelector('[role="alert"]')?.textContent).toContain("the local host was left running");
+    expect(restartBtn?.disabled).toBe(false);
+  });
+
   it("App resets projects and reconnects cleanly when switching from Local to a remote machine", async () => {
     let activeTarget = "local";
     let since = 1;

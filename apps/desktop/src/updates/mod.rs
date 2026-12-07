@@ -8,11 +8,14 @@
 //! of their own.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use cf_base::env::Env;
 use cf_host::desktop_feed::{release_tag_url, Channel};
 
 pub mod floor;
+pub mod handoff;
 pub mod install_kind;
 pub mod local_network;
 #[cfg(target_os = "macos")]
@@ -43,6 +46,12 @@ pub const INSTALL_NOT_WIRED: &str = "in-app install not yet wired on this platfo
 /// The window's updater, or why it has none. Managed as Tauri state.
 pub struct UpdatesState {
     manager: Result<UpdateManager, String>,
+    /// What resuming the projects paused for an update said, until the pages take it.
+    resume_notice: Mutex<Option<handoff::ResumeNotice>>,
+    /// Projects paused for an update are being resumed: never twice at once.
+    resuming: AtomicBool,
+    /// The local host is being stopped for an install: the window starts no host meanwhile.
+    handing_off: AtomicBool,
 }
 
 impl UpdatesState {
@@ -63,12 +72,80 @@ impl UpdatesState {
                 seen.as_deref(),
             ));
         }
-        Self { manager }
+        Self::with_manager(manager)
+    }
+
+    fn with_manager(manager: Result<UpdateManager, String>) -> Self {
+        Self {
+            manager,
+            resume_notice: Mutex::new(None),
+            resuming: AtomicBool::new(false),
+            handing_off: AtomicBool::new(false),
+        }
     }
 
     pub fn manager(&self) -> Result<&UpdateManager, String> {
         self.manager.as_ref().map_err(|why| format!("Updates are unavailable: {why}"))
     }
+
+    /// Claims the resume of projects paused for an update; `false` when one is under way.
+    pub fn begin_resume(&self) -> bool {
+        self.resuming.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    }
+
+    /// Ends the resume [`Self::begin_resume`] claimed, keeping what it said for the pages.
+    pub fn finish_resume(&self, notice: Option<handoff::ResumeNotice>) {
+        if let Some(notice) = notice {
+            *self.resume_notice.lock().unwrap_or_else(PoisonError::into_inner) = Some(notice);
+        }
+        self.resuming.store(false, Ordering::SeqCst);
+    }
+
+    /// What resuming said, once: taking it leaves nothing.
+    pub fn take_resume_notice(&self) -> Option<handoff::ResumeNotice> {
+        self.resume_notice.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    /// Claims the hand-over of the local host to an install; `false` when one is under way.
+    pub fn begin_handoff(&self) -> bool {
+        self.handing_off.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    }
+
+    /// The install did not happen: the window may start the local host again.
+    pub fn end_handoff(&self) {
+        self.handing_off.store(false, Ordering::SeqCst);
+    }
+
+    pub fn is_handing_off(&self) -> bool {
+        self.handing_off.load(Ordering::SeqCst)
+    }
+}
+
+/// Whether the `Ready` update can be installed by this window, said before the local host is
+/// stopped for it: nothing is stopped for an install that cannot start.
+pub fn check_installable(manager: &UpdateManager) -> Result<(), String> {
+    let snapshot = manager.snapshot();
+    if snapshot.swapped {
+        return Err("The update is already installed: restart ConsensFlow 4 to use it.".to_owned());
+    }
+    if !matches!(snapshot.phase, UpdatePhase::Ready { .. }) {
+        return Err("No verified update is ready to install: download it first.".to_owned());
+    }
+    #[cfg(target_os = "macos")]
+    let installable = matches!(manager.config().install_kind, install_kind::InstallKind::MacAppWritable { .. });
+    #[cfg(windows)]
+    let installable = matches!(manager.config().install_kind, install_kind::InstallKind::WinNsisInstalled { .. });
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let installable = false;
+    if !installable {
+        #[cfg(any(target_os = "macos", windows))]
+        return Err(
+            "This copy of ConsensFlow 4 cannot replace itself: install the update from its release page.".to_owned()
+        );
+        #[cfg(not(any(target_os = "macos", windows)))]
+        return Err(INSTALL_NOT_WIRED.to_owned());
+    }
+    Ok(())
 }
 
 /// The running window's updater configuration.
@@ -323,6 +400,7 @@ mod tests {
             ("updates/manager.rs", include_str!("manager.rs")),
             ("updates/prefs.rs", include_str!("prefs.rs")),
             ("updates/floor.rs", include_str!("floor.rs")),
+            ("updates/handoff.rs", include_str!("handoff.rs")),
         ];
         for (name, text) in sources {
             assert!(!text.contains("CF4_TEST_UPDATER"), "{name} names a CF4_TEST_UPDATER_* variable");

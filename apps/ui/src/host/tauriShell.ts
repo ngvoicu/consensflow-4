@@ -7,6 +7,7 @@ import type { ShellCalls } from "./link";
 import type {
   BootstrapProgress,
   InstallMachineOutcome,
+  LocalHostRestartOutcome,
   LocalHostStatus,
   MachineProfile,
   MachinesApi,
@@ -86,6 +87,9 @@ export const tauriMachines: MachinesApi = {
   },
   localHostStop() {
     return invoke<boolean>("local_host_stop");
+  },
+  localHostRestart(resumeProjects) {
+    return invoke<LocalHostRestartOutcome>("local_host_restart", { resumeProjects: resumeProjects ?? true });
   },
 };
 

@@ -1,6 +1,6 @@
-// Machine settings & diagnostics dialog: host identity, local host stop control,
+// Machine settings & diagnostics dialog: host identity, local host stop and restart controls,
 // remote run mode, staged host updates, per-harness readiness with private "Log in" terminal,
-// and safe machine removal (`RM-08`, `RM-12`, `RM-14`).
+// and safe machine removal (`RM-08`, `RM-12`, `RM-14`, `UPD-18`).
 
 import { useCallback, useEffect, useState } from "react";
 import type { HarnessView } from "../../bindings/HarnessView";
@@ -45,6 +45,8 @@ export function MachineSettingsDialog({
   onUpdated,
   onRemoved,
   onClose,
+  onPauseReconnect,
+  onResumeReconnect,
 }: {
   bridge: Bridge;
   machines: MachinesApi;
@@ -56,6 +58,10 @@ export function MachineSettingsDialog({
   onUpdated: (note: string, stagedOnly?: boolean) => void;
   onRemoved: () => void;
   onClose: () => void;
+  /** Holds off the window's reconnecting while the local host is restarted on purpose. */
+  onPauseReconnect?: () => void;
+  /** Ends `onPauseReconnect`; always called once a restart has ended, however it ended. */
+  onResumeReconnect?: () => void;
 }) {
   const isRemote = activeMachineId !== "local" && profile !== null;
   const label = profile ? profile.label : "Local";
@@ -64,6 +70,7 @@ export function MachineSettingsDialog({
   const isIncompatible =
     linkState.kind === "noHost" && linkState.reason === "terminal" && linkState.terminalCode === "protocolIncompatible";
   const needsUpdate = Boolean(isRemote && runningVersion && appVersion && runningVersion !== appVersion);
+  const connectedSince = linkState.kind === "connected" ? linkState.since : 0;
 
   const [localStatus, setLocalStatus] = useState<LocalHostStatus | null>(null);
   const [harnesses, setHarnesses] = useState<HarnessView[] | null>(null);
@@ -72,6 +79,12 @@ export function MachineSettingsDialog({
   const [note, setNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirmRemove, setConfirmRemove] = useState(false);
+
+  // The local host as the machine switcher shows it: "Update available" when it runs another
+  // version than this window, "Incompatible" when it speaks another protocol.
+  const localVersion = runningVersion ?? localStatus?.version ?? null;
+  const localNeedsRestart =
+    !isRemote && (Boolean(localVersion && appVersion && localVersion !== appVersion) || isIncompatible);
 
   const refreshHarnesses = useCallback(async () => {
     if (linkState.kind !== "connected") {
@@ -103,7 +116,7 @@ export function MachineSettingsDialog({
     return () => {
       active = false;
     };
-  }, [isRemote, machines]);
+  }, [isRemote, machines, connectedSince]);
 
   const stopLocalHost = async () => {
     setBusy("stopLocal");
@@ -116,6 +129,35 @@ export function MachineSettingsDialog({
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      setBusy(null);
+    }
+  };
+
+  const restartLocalHost = async () => {
+    if (!machines.localHostRestart) {
+      return;
+    }
+    setBusy("restartLocal");
+    setError(null);
+    setNote(null);
+    onPauseReconnect?.();
+    try {
+      const out = await machines.localHostRestart(true);
+      const paused = out.pausedProjects;
+      const said = !out.stopped
+        ? `Local host was not running; it starts with this window's version (${appVersion}).`
+        : paused.length === 0
+          ? `Local host restarting with this window's version (${appVersion}).`
+          : `Local host restarting with this window's version (${appVersion}); ${
+              paused.length === 1 ? "1 paused project resumes" : `${paused.length} paused projects resume`
+            } in their saved conversations: ${paused.join(", ")}.`;
+      const msg = out.note ? `${said} ${out.note}` : said;
+      setNote(msg);
+      onUpdated(msg, false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      onResumeReconnect?.();
       setBusy(null);
     }
   };
@@ -228,7 +270,24 @@ export function MachineSettingsDialog({
                 ? `Running (PID ${localStatus.pid ?? "?"}, version ${localStatus.version ?? "?"}). Stopping it ends any local agent terminals.`
                 : "Local host is not currently running."}
             </p>
-            <div>
+            {localNeedsRestart ? (
+              <p className="dialog-help">
+                {isIncompatible
+                  ? `${localVersion ? `Local host runs ${localVersion} and` : "Local host"} speaks another protocol than this window (${appVersion}): it is Incompatible. Restarting stops it and starts the one this window ships; projects it cannot list are resumed from the project list.`
+                  : `Update available: local host runs ${localVersion}; this window ships ${appVersion}. Restarting pauses open projects and resumes them in their saved conversations.`}
+              </p>
+            ) : null}
+            <div className="staff-tools">
+              {machines.localHostRestart ? (
+                <button
+                  type="button"
+                  className={localNeedsRestart ? "primary-button" : "quiet-button"}
+                  disabled={busy !== null || (localStatus?.running === false && !isIncompatible)}
+                  onClick={() => void restartLocalHost()}
+                >
+                  {busy === "restartLocal" ? "Restarting…" : "Restart local host"}
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="danger-button"
