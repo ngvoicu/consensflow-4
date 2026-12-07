@@ -30,9 +30,10 @@ cf-proto = { path = "../../crates/cf-proto" }
 libc = "0.2"
 
 # How the window was installed on Windows: the MSIX package identity (Appx) and the NSIS
-# installer's InstallDir (Registry).
+# installer's InstallDir (Registry). The update preferences replace their file atomically
+# (FileSystem: ReplaceFileW, MoveFileExW).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_Packaging_Appx", "Win32_System_Registry"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx", "Win32_System_Registry"] }
 
 [features]
 # The UI's pages are put inside the program (apps/ui/dist). Without it the program looks for
