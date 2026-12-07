@@ -378,6 +378,19 @@ fn muse_lock_pid(lock: &Path) -> Option<u64> {
     text.lines().find_map(|line| line.trim().strip_prefix("pid=")).and_then(|raw| raw.trim().parse().ok())
 }
 
+/// Locates the uncompressed `session.jsonl` file of Muse Code session `session_id` under
+/// `sessions_dir/YYYY/MM/DD/<session_id>/session.jsonl`, or `None` if invalid or absent.
+#[cfg_attr(not(windows), allow(dead_code, reason = "used by Windows Muse log-status fallback; tested everywhere"))]
+pub(crate) fn muse_session_log(sessions_dir: &Path, session_id: &str) -> Option<PathBuf> {
+    let valid_segment =
+        !session_id.is_empty() && session_id != "." && session_id != ".." && !session_id.contains(['/', '\\', '\0']);
+    if !valid_segment || !sessions_dir.is_dir() {
+        return None;
+    }
+    let found = find_under(sessions_dir, 4, &format!("/{session_id}/session.jsonl")).ok()?;
+    (found.extension().and_then(|ext| ext.to_str()) == Some("jsonl")).then_some(found)
+}
+
 /// Best-effort read-only session discovery for an unnamed Muse Code pane (especially on Windows,
 /// where Muse Code does not receive a `-c hooks=` `SessionStart` hook).
 ///

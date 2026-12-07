@@ -220,7 +220,14 @@ async fn devin_takes_a_typed_line() {
         Launch {
             label: "devin",
             program: "devin",
-            args: strings(&["--permission-mode", "dangerous", "--respect-workspace-trust", "false"]),
+            args: strings(&[
+                "--process-model",
+                "in-process",
+                "--permission-mode",
+                "dangerous",
+                "--respect-workspace-trust",
+                "false",
+            ]),
             env: plain_env(),
             cwd: work,
             door: Door::TypedLine,

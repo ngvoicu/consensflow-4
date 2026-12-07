@@ -65,6 +65,55 @@ pub fn route_facts_pid(head: &str) -> Option<u64> {
     None
 }
 
+/// Structured lifecycle status inferred from one line of Muse Code's durable `session.jsonl`.
+///
+/// Upstream Windows builds of Muse Code (`1.4.25` and earlier) omit the Unix startup terminal
+/// color/OSC 7501 probe and therefore emit no OSC 7501 sequences over ConPTY. When a Windows
+/// Muse pane has emitted no native OSC 7501 status yet, `cf-host` tails its `session.jsonl`
+/// through this pure parser (yielding permanently the moment native OSC 7501 arrives).
+pub fn log_status(line: &str) -> Option<(cf_proto::ProgramState, Option<String>)> {
+    use cf_proto::ProgramState;
+
+    let trimmed = line.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('{') {
+        return None;
+    }
+    let record: Value = serde_json::from_str(trimmed).ok()?;
+    let payload = field(Some(&record), "payload");
+    match text_of(Some(&record), "payload_type")? {
+        "session.startup_phases.observed" => {
+            let phases = field(payload, "record")?.get("phases")?.as_array()?;
+            let input_ready = phases.iter().any(|phase| text_of(Some(phase), "phase") == Some("input_ready"));
+            input_ready.then_some((ProgramState::Idle, None))
+        }
+        "runtime.user_intent.accepted" => {
+            let main_chat = text_of(field(payload, "semantic_kind"), "kind") == Some("chat")
+                && text_of(payload, "surface") == Some("main");
+            main_chat.then_some((ProgramState::Working, None))
+        }
+        "runtime.session" if text_of(payload, "kind") == Some("run") => {
+            let event = field(payload, "event");
+            match text_of(event, "kind")? {
+                "started" => Some((ProgramState::Working, None)),
+                "model_failure_terminal_intent" => {
+                    let msg = text_of(event, "reason").map(crate::record::one_line).filter(|text| !text.is_empty());
+                    Some((ProgramState::Error, msg))
+                }
+                "terminal" => match text_of(event, "terminal")? {
+                    "failed" => {
+                        let msg = text_of(event, "reason").map(crate::record::one_line).filter(|text| !text.is_empty());
+                        Some((ProgramState::Error, msg))
+                    }
+                    other if !other.is_empty() => Some((ProgramState::Done, None)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Where Muse Code keeps the log of the session `name`: `session.jsonl` in the folder named
 /// for the session, in a folder of the day it began (`YYYY/MM/DD`) under `muse/sessions` in
 /// its data folder. A child agent's log, further down (`subagent/<child>/`), is not it.
@@ -701,5 +750,68 @@ mod tests {
         );
         assert_eq!(route_facts_pid(head), Some(12345));
         assert_eq!(route_facts_pid("{\"payload\":{\"kind\":\"session_started\"}}\n"), None);
+    }
+
+    #[test]
+    fn log_status_maps_muse_session_lifecycle_events() {
+        use cf_proto::ProgramState;
+
+        let startup = json!({
+            "payload_type": "session.startup_phases.observed",
+            "payload": {
+                "kind": "startup_phases",
+                "record": {
+                    "phases": [
+                        {"phase": "session_open", "start_ms": 10, "duration_ms": 5},
+                        {"phase": "input_ready", "start_ms": 0, "duration_ms": 1205}
+                    ]
+                }
+            }
+        });
+        assert_eq!(log_status(&startup.to_string()), Some((ProgramState::Idle, None)));
+
+        let startup_without_input = json!({
+            "payload_type": "session.startup_phases.observed",
+            "payload": {"kind": "startup_phases", "record": {"phases": [{"phase": "session_open"}]}}
+        });
+        assert_eq!(log_status(&startup_without_input.to_string()), None);
+
+        let main_chat = json!({
+            "payload_type": "runtime.user_intent.accepted",
+            "payload": {"surface": "main", "semantic_kind": {"kind": "chat"}}
+        });
+        assert_eq!(log_status(&main_chat.to_string()), Some((ProgramState::Working, None)));
+
+        let side_intent = json!({
+            "payload_type": "runtime.user_intent.accepted",
+            "payload": {"surface": "overlay", "semantic_kind": {"kind": "chat"}}
+        });
+        assert_eq!(log_status(&side_intent.to_string()), None);
+
+        let run = |event: Value| {
+            json!({"payload_type": "runtime.session", "payload": {"kind": "run", "event": event}}).to_string()
+        };
+        assert_eq!(log_status(&run(json!({"kind": "started"}))), Some((ProgramState::Working, None)));
+        assert_eq!(
+            log_status(&run(json!({"kind": "terminal", "terminal": "completed", "reason": null}))),
+            Some((ProgramState::Done, None))
+        );
+        assert_eq!(
+            log_status(&run(
+                json!({"kind": "terminal", "terminal": "cancelled", "reason": "cancelled during model step"})
+            )),
+            Some((ProgramState::Done, None))
+        );
+        assert_eq!(
+            log_status(&run(json!({"kind": "terminal", "terminal": "failed", "reason": "API error 429:\nquota"}))),
+            Some((ProgramState::Error, Some("API error 429: quota".to_owned())))
+        );
+        assert_eq!(
+            log_status(&run(json!({"kind": "model_failure_terminal_intent", "reason": "rate limit"}))),
+            Some((ProgramState::Error, Some("rate limit".to_owned())))
+        );
+        assert_eq!(log_status(&run(json!({"kind": "model_completed"}))), None);
+        assert_eq!(log_status("not json"), None);
+        assert_eq!(log_status(""), None);
     }
 }

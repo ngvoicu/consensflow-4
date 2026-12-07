@@ -221,7 +221,11 @@ impl Harness for Devin {
                 has_refusal_detection: true,
             },
             timing: HarnessTiming { settle_ms: 500, enter_again: 2, sign_in_stands_ms: 4_000 },
-            install: InstallPaths { home_dirs: &[&[".local", "bin"]], windows_local_dir: None, managed_bin_env: None },
+            install: InstallPaths {
+                home_dirs: &[&[".local", "bin"]],
+                windows_local_dir: Some(&["devin", "cli", "bin"]),
+                managed_bin_env: None,
+            },
             session_env_exact: &[
                 "WINDSURF_CASCADE_TERMINAL",
                 "DEVIN_DISABLE_HISTEXPAND",

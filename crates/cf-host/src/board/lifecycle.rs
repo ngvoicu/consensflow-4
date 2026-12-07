@@ -556,6 +556,8 @@ impl BoardRuntime {
         if self.slots().get(&key).is_some_and(|slot| slot.failed_starts >= START_TRIES) {
             return;
         }
+        #[cfg(windows)]
+        let muse_seed = self.muse_log_seed(member, key);
         let started = self.try_start(member, key, pre_seen);
         let mut slots = self.slots();
         let slot = slots.entry(key).or_default();
@@ -580,6 +582,10 @@ impl BoardRuntime {
                     live.left = said_line(&ended, &live.others_at_start);
                     live.ended_at_start = ended;
                 }
+                #[cfg(windows)]
+                let muse_watch = (member.harness == "muse").then(|| {
+                    (live.launched_at_ms, (live.started_on.1.model.clone(), live.started_on.1.effort.clone()))
+                });
                 slot.live = Some(live);
                 drop(slots);
                 // A turn an earlier terminal or a Switch left cut is over: this one starts afresh.
@@ -588,7 +594,11 @@ impl BoardRuntime {
                     let _ = self.board.ledger().turn_ended(member.id);
                 }
                 self.drop_ended_pane(old);
-                self.rt.spawn(Arc::clone(self).watch(key, pane));
+                self.rt.spawn(Arc::clone(self).watch(key, Arc::clone(&pane)));
+                #[cfg(windows)]
+                if let Some((launched_at_ms, runs)) = muse_watch {
+                    self.rt.spawn(Arc::clone(self).watch_muse_session_log(key, pane, muse_seed, launched_at_ms, runs));
+                }
             }
             Err(why) => {
                 tracing::warn!(

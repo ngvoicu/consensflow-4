@@ -1036,4 +1036,270 @@ impl BoardRuntime {
         // What that pane was told went with it: the next one's telling starts with nothing.
         self.announce(member_id);
     }
+
+    /// Captures the resumed Muse session ID and current `session.jsonl` byte length right before
+    /// spawning `muse-bin` on Windows so fallback tailing never replays prior turns.
+    #[cfg(windows)]
+    pub(super) fn muse_log_seed(&self, member: &Member, key: PaneKey) -> (Option<String>, u64) {
+        if member.harness != "muse" {
+            return (None, 0);
+        }
+        if cf_harness::by_id("muse").is_some_and(|h| h.names_a_conversation(&member.args)) {
+            return (None, 0);
+        }
+        let Some((harness, name)) = self.board.ledger().conversation_of(member.id, key.task).ok().flatten() else {
+            return (None, 0);
+        };
+        if harness != "muse" {
+            return (None, 0);
+        }
+        let start_offset = crate::history::Folders::of(&self.cfg.env)
+            .and_then(|folders| {
+                let dir = cf_harness::muse::record::sessions_dir(&folders.host_env());
+                crate::history::muse_session_log(&dir, &name)
+            })
+            .and_then(|path| std::fs::metadata(path).ok())
+            .map_or(0, |meta| meta.len());
+        (Some(name), start_offset)
+    }
+
+    /// Fallback structured lifecycle watcher for Muse Code on Windows.
+    ///
+    /// Upstream Windows builds of Muse Code (`1.4.25` and earlier) omit the Unix startup terminal
+    /// color/OSC 7501 probe and emit no OSC 7501 sequences over ConPTY. Tails the pane's durable
+    /// `session.jsonl` read-only (zero screen-scraping, zero file handle held between polls) and
+    /// stops permanently the moment the pane exits or emits any native OSC 7501 status.
+    #[cfg(windows)]
+    pub(super) async fn watch_muse_session_log(
+        self: Arc<Self>,
+        key: PaneKey,
+        pane: Arc<PaneHandle>,
+        seed: (Option<String>, u64),
+        launched_at_ms: u64,
+        runs: (Option<String>, Option<String>),
+    ) {
+        const POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+        let pane_id = pane.pane_id().to_owned();
+        let Some(sessions_dir) = crate::history::Folders::of(&self.cfg.env)
+            .map(|folders| cf_harness::muse::record::sessions_dir(&folders.host_env()))
+        else {
+            return;
+        };
+        let (mut session_id, start_offset) = seed;
+        let mut log_path: Option<PathBuf> = None;
+        let mut tailer = MuseLogTailer::new(start_offset);
+
+        loop {
+            tokio::time::sleep(POLL_INTERVAL).await;
+            if pane.has_native_status() || !pane.snapshot().alive {
+                return;
+            }
+            let still_live = self.slots().get(&key).and_then(|s| s.live.as_ref()).is_some_and(|l| l.pane_id == pane_id);
+            if !still_live {
+                return;
+            }
+            if session_id.is_none() {
+                let me = Arc::clone(&self);
+                let runs_clone = runs.clone();
+                session_id = tokio::task::spawn_blocking(move || {
+                    if let Some((harness, id)) = me.board.ledger().conversation_of(key.member, key.task).ok().flatten()
+                    {
+                        if harness == "muse" {
+                            return Some(id);
+                        }
+                    }
+                    let _ = me.discover_muse_session(key, key.task, launched_at_ms, &runs_clone);
+                    me.board
+                        .ledger()
+                        .conversation_of(key.member, key.task)
+                        .ok()
+                        .flatten()
+                        .and_then(|(harness, id)| (harness == "muse").then_some(id))
+                })
+                .await
+                .ok()
+                .flatten();
+            }
+            if log_path.is_none() {
+                if let Some(ref id) = session_id {
+                    let dir = sessions_dir.clone();
+                    let id_clone = id.clone();
+                    log_path = tokio::task::spawn_blocking(move || crate::history::muse_session_log(&dir, &id_clone))
+                        .await
+                        .ok()
+                        .flatten();
+                }
+            }
+            let Some(path) = log_path.clone() else {
+                continue;
+            };
+            let Ok((next_tailer, updates)) = tokio::task::spawn_blocking(move || {
+                let mut t = tailer;
+                let updates = t.poll(&path);
+                (t, updates)
+            })
+            .await
+            else {
+                return;
+            };
+            tailer = next_tailer;
+            for (state, msg) in updates {
+                let record = cf_proto::Osc7501Record {
+                    state,
+                    kind: None,
+                    app: Some("muse".to_owned()),
+                    id: None,
+                    progress: None,
+                    msg,
+                };
+                if !pane.inject_fallback_status(record) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Bounded incremental reader of complete newline-terminated lines from a Muse `session.jsonl`.
+///
+/// Opens and closes the file on each `poll` so no handle is held open between ticks on Windows,
+/// holds partial trailing lines until `\n` arrives, skips lines exceeding [`MAX_LINE_BYTES`]
+/// without losing alignment, and resets if the file shrinks.
+#[cfg_attr(not(windows), allow(dead_code, reason = "used on Windows; tested on all targets"))]
+#[derive(Debug, Default)]
+pub(crate) struct MuseLogTailer {
+    offset: u64,
+    pending: Vec<u8>,
+    discarding: bool,
+}
+
+#[cfg_attr(not(windows), allow(dead_code, reason = "used on Windows; tested on all targets"))]
+impl MuseLogTailer {
+    const MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
+    const MAX_READ_PER_POLL: usize = 8 * 1024 * 1024;
+
+    pub(crate) fn new(start_offset: u64) -> Self {
+        Self { offset: start_offset, pending: Vec::new(), discarding: false }
+    }
+
+    pub(crate) fn poll(&mut self, path: &Path) -> Vec<(ProgramState, Option<String>)> {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+
+        let Ok(mut file) = std::fs::File::open(path) else {
+            return Vec::new();
+        };
+        let Ok(len) = file.metadata().map(|m| m.len()) else {
+            return Vec::new();
+        };
+        if len < self.offset {
+            self.offset = 0;
+            self.pending.clear();
+            self.discarding = false;
+        }
+        if len == self.offset || file.seek(SeekFrom::Start(self.offset)).is_err() {
+            return Vec::new();
+        }
+        let mut updates = Vec::new();
+        let mut chunk = [0u8; 16 * 1024];
+        let mut read_total = 0usize;
+        while read_total < Self::MAX_READ_PER_POLL {
+            let want = chunk.len().min(Self::MAX_READ_PER_POLL - read_total);
+            let Ok(n) = file.read(&mut chunk[..want]) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            self.offset = self.offset.saturating_add(n as u64);
+            read_total += n;
+            self.feed_bytes(&chunk[..n], &mut updates);
+        }
+        updates
+    }
+
+    fn feed_bytes(&mut self, mut slice: &[u8], updates: &mut Vec<(ProgramState, Option<String>)>) {
+        while !slice.is_empty() {
+            if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+                let part = &slice[..nl];
+                slice = &slice[nl + 1..];
+                if self.discarding {
+                    self.discarding = false;
+                    continue;
+                }
+                if self.pending.len().saturating_add(part.len()) > Self::MAX_LINE_BYTES {
+                    self.pending.clear();
+                    continue;
+                }
+                self.pending.extend_from_slice(part);
+                if let Ok(line) = std::str::from_utf8(&self.pending) {
+                    if let Some(status) = cf_harness::muse::record::log_status(line) {
+                        updates.push(status);
+                    }
+                }
+                self.pending.clear();
+            } else {
+                if !self.discarding {
+                    if self.pending.len().saturating_add(slice.len()) > Self::MAX_LINE_BYTES {
+                        self.pending.clear();
+                        self.discarding = true;
+                    } else {
+                        self.pending.extend_from_slice(slice);
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod muse_tailer_tests {
+    use std::io::Write as _;
+
+    use super::*;
+
+    #[test]
+    fn tails_partial_resumed_and_oversized_lines_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let idle = r#"{"payload_type":"session.startup_phases.observed","payload":{"kind":"startup_phases","record":{"phases":[{"phase":"input_ready"}]}}}"#;
+        let start = r#"{"payload_type":"runtime.session","payload":{"kind":"run","event":{"kind":"started"}}}"#;
+        let done = r#"{"payload_type":"runtime.session","payload":{"kind":"run","event":{"kind":"terminal","terminal":"completed","reason":null}}}"#;
+        let failed = r#"{"payload_type":"runtime.session","payload":{"kind":"run","event":{"kind":"terminal","terminal":"failed","reason":"quota hit"}}}"#;
+
+        // Prior turn already on disk before resume must be skipped when seeded at EOF.
+        let prior = format!("{idle}\n{start}\n{done}\n");
+        std::fs::write(&path, &prior).unwrap();
+        let mut tailer = MuseLogTailer::new(prior.len() as u64);
+        assert_eq!(tailer.poll(&path), Vec::new());
+
+        // Partial line written without trailing newline waits until completed.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let (head, tail) = idle.split_at(idle.len() / 2);
+        f.write_all(head.as_bytes()).unwrap();
+        f.flush().unwrap();
+        assert_eq!(tailer.poll(&path), Vec::new());
+
+        f.write_all(format!("{tail}\r\n{start}\n").as_bytes()).unwrap();
+        f.flush().unwrap();
+        assert_eq!(tailer.poll(&path), vec![(ProgramState::Idle, None), (ProgramState::Working, None)]);
+
+        // Oversized (> 2 MiB) line is dropped without breaking following lines.
+        let huge =
+            format!("{{\"payload_type\":\"noise\",\"blob\":\"{}\"}}\n", "x".repeat(MuseLogTailer::MAX_LINE_BYTES + 64));
+        f.write_all(huge.as_bytes()).unwrap();
+        f.write_all(format!("{done}\n{start}\n{failed}\n").as_bytes()).unwrap();
+        f.flush().unwrap();
+        assert_eq!(
+            tailer.poll(&path),
+            vec![
+                (ProgramState::Done, None),
+                (ProgramState::Working, None),
+                (ProgramState::Error, Some("quota hit".to_owned())),
+            ]
+        );
+        assert_eq!(tailer.poll(&path), Vec::new());
+    }
 }

@@ -12,7 +12,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::ring::{ReplayChunk, ScrollbackRing, DEFAULT_RING_CAPACITY};
-use crate::terminal_queries::{ProgramStatusTable, QueryScanner};
+use crate::terminal_queries::{Osc7501State, ProgramStatusTable, QueryScanner};
 
 /// Whether the host answers the terminal's queries (DA1, cursor position, colours) while a
 /// window is attached. `true`: the host answers every query itself, so a window that is hidden,
@@ -107,6 +107,7 @@ pub struct PaneSnapshot {
 struct SharedState {
     ring: ScrollbackRing,
     status: ProgramStatusTable,
+    native_osc7501_seen: bool,
     alive: bool,
     exit_code: Option<i32>,
     cols: u16,
@@ -206,6 +207,7 @@ impl PaneHandle {
         let state = Arc::new(Mutex::new(SharedState {
             ring: ScrollbackRing::new(config.ring_capacity),
             status: ProgramStatusTable::default(),
+            native_osc7501_seen: false,
             alive: true,
             exit_code: None,
             cols: size.cols,
@@ -293,6 +295,9 @@ impl PaneHandle {
                                 guard.dsr_queries_seen += scan.dsr_queries_seen;
                                 let seq = guard.ring.push(chunk);
                                 let mut emitted = Vec::new();
+                                if !scan.status_updates.is_empty() {
+                                    guard.native_osc7501_seen = true;
+                                }
                                 for upd in scan.status_updates {
                                     if guard.status.apply(upd) {
                                         emitted.push((guard.status.root(), guard.status.subs()));
@@ -385,6 +390,35 @@ impl PaneHandle {
                 Err(actual) => cur = actual,
             }
         }
+    }
+
+    /// Whether the pane's program has emitted at least one native OSC 7501 status update.
+    pub fn has_native_status(&self) -> bool {
+        self.state.lock().map(|guard| guard.native_osc7501_seen).unwrap_or(false)
+    }
+
+    /// Applies a structured fallback lifecycle status (e.g. tailed from Muse Code's `session.jsonl`
+    /// on Windows where upstream Muse omits the OSC 7501 startup probe). Returns `false` once the
+    /// pane has exited or emitted any native OSC 7501 status, so native OSC 7501 always wins.
+    pub fn inject_fallback_status(&self, record: Osc7501Record) -> bool {
+        let emitted = {
+            let Ok(mut guard) = self.state.lock() else {
+                return false;
+            };
+            if !guard.alive || guard.native_osc7501_seen {
+                return false;
+            }
+            guard.status.apply(Osc7501State::Record(record)).then(|| (guard.status.root(), guard.status.subs()))
+        };
+        if let Some((root, subs)) = emitted {
+            let _ = self.lifecycle_events.send(PaneLifecycleEvent::StatusChanged {
+                pane_id: self.pane_id.clone(),
+                root: root.clone(),
+                subs: subs.clone(),
+            });
+            let _ = self.events.send(PaneEvent::StatusChanged { pane_id: self.pane_id.clone(), root, subs });
+        }
+        true
     }
 
     pub fn snapshot(&self) -> PaneSnapshot {
@@ -1043,5 +1077,56 @@ esac
         pane.kill();
         assert!(exited, "child timed out waiting for DSR reply; output={text:?}");
         assert!(text.contains("CURSOR_POS_OK"), "expected tracked cursor [5;8R], got: {text:?}");
+    }
+
+    #[tokio::test]
+    async fn fallback_status_emits_until_native_osc7501_arrives() {
+        use cf_proto::ProgramState;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = sh_cfg(tmp.path().to_string_lossy().to_string());
+        cfg.args = vec![
+            "-c".to_owned(),
+            "read -r _line; printf '\\033]7501;state=working:app=muse\\033\\\\'; sleep 5".to_owned(),
+        ];
+        let pane = PaneHandle::spawn(cfg).unwrap();
+        let mut lifecycle = pane.subscribe_lifecycle();
+        assert!(!pane.has_native_status());
+
+        let idle = Osc7501Record {
+            state: ProgramState::Idle,
+            kind: None,
+            app: Some("muse".to_owned()),
+            id: None,
+            progress: None,
+            msg: None,
+        };
+        assert!(pane.inject_fallback_status(idle.clone()));
+        assert_eq!(pane.snapshot().root_status, Some(idle.clone()));
+        let ev = tokio::time::timeout(Duration::from_secs(2), lifecycle.recv()).await.unwrap().unwrap();
+        assert!(matches!(ev, PaneLifecycleEvent::StatusChanged { root: Some(r), .. } if r.state == ProgramState::Idle));
+
+        // Duplicate fallback record succeeds without firing a duplicate lifecycle event.
+        assert!(pane.inject_fallback_status(idle));
+        assert!(lifecycle.try_recv().is_err());
+
+        // Once the program emits native OSC 7501, fallback status yields permanently.
+        pane.write_input(b"go\n").unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !pane.has_native_status() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(pane.has_native_status());
+        let done = Osc7501Record {
+            state: ProgramState::Done,
+            kind: None,
+            app: Some("muse".to_owned()),
+            id: None,
+            progress: None,
+            msg: None,
+        };
+        assert!(!pane.inject_fallback_status(done));
+        assert_eq!(pane.snapshot().root_status.map(|r| r.state), Some(ProgramState::Working));
+        pane.kill();
     }
 }
