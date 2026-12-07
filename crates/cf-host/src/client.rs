@@ -98,7 +98,7 @@ mod tests {
 
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
-    use cf_proto::PROTOCOL_VERSION;
+    use cf_proto::{MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
     use tokio::net::UnixStream;
 
@@ -151,6 +151,58 @@ mod tests {
         assert!(matches!(client.request(HostRequest::Shutdown).await.unwrap(), HostResponse::Ok));
     }
 
+    /// `UPD-17`: the host advertises `"update-readiness"` and answers it (with no board, nothing
+    /// to cut); it is the person's alone; a client of no common protocol is told the host's
+    /// version and both ranges.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn update_readiness_is_advertised_answered_and_the_persons_alone() {
+        assert!(crate::server::persons_alone(&HostRequest::UpdateReadiness));
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("host.sock");
+        let server = Arc::new(HostServer::new(&sock));
+        let shutdown = server.shutdown_handle();
+        let srv_task = {
+            let srv = Arc::clone(&server);
+            tokio::spawn(async move { srv.run().await })
+        };
+        for _ in 0..50 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let (client, hello) = HostClient::connect(&sock, "updater").await.unwrap();
+        let HostResponse::Hello { capabilities, .. } = &hello else { panic!("{hello:?}") };
+        assert!(capabilities.iter().any(|c| c == "update-readiness"), "{capabilities:?}");
+        assert_eq!(
+            client.request(HostRequest::UpdateReadiness).await.unwrap(),
+            HostResponse::UpdateReadiness { active_turns: 0, blockers: Vec::new(), open_projects: Vec::new() }
+        );
+
+        let older = client
+            .request(HostRequest::Hello {
+                protocol_version: 16,
+                client_name: "an older window".into(),
+                min_protocol: Some(15),
+                max_protocol: Some(16),
+                client_version: None,
+                session_mode: None,
+            })
+            .await
+            .unwrap();
+        let HostResponse::Error { code, message } = older else { panic!("{older:?}") };
+        assert_eq!(code, "protocol-mismatch");
+        assert!(message.starts_with("expected protocol"), "{message}");
+        assert!(message.contains(&format!("{MIN_PROTOCOL_VERSION}..={PROTOCOL_VERSION}")), "{message}");
+        assert!(message.contains("got 15..=16"), "{message}");
+        assert!(message.contains(&format!("host_version {}", env!("CARGO_PKG_VERSION"))), "{message}");
+
+        let _ = shutdown.send(true);
+        let _ = srv_task.await;
+    }
+
     #[tokio::test]
     async fn v0_04_decoupled_host_survives_client_disconnect_and_reattaches_under_200ms() {
         let tmp = tempfile::tempdir().unwrap();
@@ -187,7 +239,10 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(&older, HostResponse::Error { message, .. } if *message == format!("expected protocol {PROTOCOL_VERSION}, got 1")),
+            matches!(&older, HostResponse::Error { message, .. } if *message == format!(
+                "expected protocol {MIN_PROTOCOL_VERSION}..={PROTOCOL_VERSION}, got 1..=1 (host_version {})",
+                env!("CARGO_PKG_VERSION")
+            )),
             "{older:?}"
         );
 

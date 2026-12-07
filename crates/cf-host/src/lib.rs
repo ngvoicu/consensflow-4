@@ -27,7 +27,7 @@ pub mod ssh;
 pub mod updater;
 pub mod wire;
 
-pub use board::{BoardConfig, BoardRuntime, Leftovers};
+pub use board::{BoardConfig, BoardRuntime, Leftovers, UpdateReadiness};
 pub use client::{ClientError, HostClient};
 pub use lease::{DesktopLeaseManager, LeaseError};
 pub use machines::{MachineProfile, MachineRegistry, MachineRunMode};

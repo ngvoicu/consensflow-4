@@ -33,7 +33,9 @@ use crate::osc7501::Osc7501Record;
 // `BoardCall::MemberNewSession`, structured cursor-paginated `History` (Chief/Lead/Worker),
 // unconditional `MigrationPreviewCf3`/`MigrationImportCf3` + `"cf3-import"` host capability,
 // and removal of `"Suggest a team"` (`SuggestedTeam`) and multi-role sharing (`MemberRole`/`roles`).
-// 17: `BoardCall::ProjectRemove` and `BoardReply::ProjectRemoved`.
+// 17: `BoardCall::ProjectRemove` and `BoardReply::ProjectRemoved`. Later, additive under 17
+// (no bump, so an older 17 host stays usable): unconditional `HostRequest::UpdateReadiness` /
+// `HostResponse::UpdateReadiness`, served by a host that advertises `"update-readiness"`.
 pub const PROTOCOL_VERSION: u32 = 17;
 pub const MIN_PROTOCOL_VERSION: u32 = 17;
 /// Hard ceiling on a single client request or chunked replay wire frame (1 MiB, `RM-01`/`RM-02`).
@@ -186,6 +188,21 @@ pub struct Cf3ImportedProject {
     pub dir: String,
     pub members_imported: u32,
     pub warnings: Vec<String>,
+}
+
+/// One agent terminal that would be cut by restarting its host now (`UPD-17`): its turn is
+/// under way, its harness's own command is running, or it has not settled at rest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct UpdateBlocker {
+    pub project_slug: String,
+    pub project_name: String,
+    pub member: String,
+    /// The task its terminal is for (`T-4`); none for a Chief's or a lead's own terminal.
+    pub task: Option<String>,
+    /// `"turn in progress"`, `"command running"` or `"settling / not at rest"`.
+    pub reason: String,
 }
 
 /// One CF3 project skipped during import and why (`A2-19`).
@@ -343,6 +360,10 @@ pub enum HostRequest {
         #[serde(default)]
         project_dirs: Vec<String>,
     },
+    /// What a restart of this host would cut, across all its projects (`UPD-17`): for the
+    /// person's updater only. Unconditional wire variant under protocol 17; supported when the
+    /// host advertises `"update-readiness"` (an older host answers it with an error).
+    UpdateReadiness,
     Shutdown,
 }
 
@@ -441,6 +462,14 @@ pub enum HostResponse {
         imported: Vec<Cf3ImportedProject>,
         skipped: Vec<Cf3SkippedProject>,
     },
+    /// `active_turns` is `blockers.len()`: every terminal that is not at rest counts.
+    /// `open_projects` are the slugs, sorted, of projects not paused, and of any paused project
+    /// that still has a live terminal.
+    UpdateReadiness {
+        active_turns: u32,
+        blockers: Vec<UpdateBlocker>,
+        open_projects: Vec<String>,
+    },
     Ok,
     Error {
         code: String,
@@ -515,7 +544,9 @@ pub enum HostEvent {
 
 #[cfg(test)]
 mod tests {
-    use super::{negotiate_protocol, HostErrorCode, HostRequest, HostResponse, SessionMode, PROTOCOL_VERSION};
+    use super::{
+        negotiate_protocol, HostErrorCode, HostRequest, HostResponse, SessionMode, UpdateBlocker, PROTOCOL_VERSION,
+    };
 
     /// The window's pages say the wire's version in one place of their own; it is this one.
     #[test]
@@ -567,5 +598,40 @@ mod tests {
             serde_json::from_str(r#"{"kind":"hello","protocol_version":15,"host_version":"4.0.0","host_pid":42}"#)
                 .unwrap();
         assert!(matches!(res, HostResponse::Hello { protocol_version: 15, host_pid: 42, .. }));
+    }
+
+    #[test]
+    fn update_readiness_wire_shape() {
+        let req = serde_json::to_value(HostRequest::UpdateReadiness).unwrap();
+        assert_eq!(req, serde_json::json!({ "op": "updateReadiness" }));
+
+        let res = HostResponse::UpdateReadiness {
+            active_turns: 1,
+            blockers: vec![UpdateBlocker {
+                project_slug: "demo".into(),
+                project_name: "Demo".into(),
+                member: "w1".into(),
+                task: Some("T-4".into()),
+                reason: "turn in progress".into(),
+            }],
+            open_projects: vec!["demo".into()],
+        };
+        let value = serde_json::to_value(&res).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "kind": "updateReadiness",
+                "active_turns": 1,
+                "blockers": [{
+                    "projectSlug": "demo",
+                    "projectName": "Demo",
+                    "member": "w1",
+                    "task": "T-4",
+                    "reason": "turn in progress"
+                }],
+                "open_projects": ["demo"]
+            })
+        );
+        assert_eq!(serde_json::from_value::<HostResponse>(value).unwrap(), res);
     }
 }

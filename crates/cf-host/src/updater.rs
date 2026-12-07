@@ -6,7 +6,9 @@
 //! ranges do not overlap, keeps remote agents untouched and surfaces exact `installed / running /
 //! wanted` versions so the user can choose to stage & update explicitly.
 
-use cf_proto::{negotiate_protocol, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
+use std::time::Duration;
+
+use cf_proto::{negotiate_protocol, HostRequest, HostResponse, UpdateBlocker, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
 use serde::{Deserialize, Serialize};
 
 use crate::bootstrap::{
@@ -73,6 +75,68 @@ pub fn assess_update(
         active_turns,
         ready_to_activate_now: active_turns == 0,
     }
+}
+
+/// The capability a host advertises in `Hello` when it answers `HostRequest::UpdateReadiness`.
+pub const UPDATE_READINESS_CAPABILITY: &str = "update-readiness";
+
+/// How long the local host is given to say what a restart would cut.
+const READINESS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What the local host says a restart of it would cut now (`UPD-17`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalUpdateReadiness {
+    /// The host advertises `"update-readiness"`; a host from before (`v4.0.0-alpha.6`) does not,
+    /// and is not asked.
+    pub supported: bool,
+    /// Why the host's answer is not known, when it was asked and did not give one.
+    pub error: Option<String>,
+    /// `blockers.len()`: every terminal not at rest.
+    pub active_turns: usize,
+    pub blockers: Vec<UpdateBlocker>,
+    pub open_projects: Vec<String>,
+}
+
+impl LocalUpdateReadiness {
+    /// Whether the counts are the host's own answer: only then may zero mean "nothing to cut".
+    pub fn known(&self) -> bool {
+        self.supported && self.error.is_none()
+    }
+}
+
+/// Assesses an update of the local host (`UPD-17`): asks it what a restart would cut when it
+/// advertises `"update-readiness"`, and plans with that. A host that cannot say (from before
+/// the capability, or whose answer failed) is never taken to be ready to activate now; the
+/// plan is otherwise as [`assess_update`] makes it.
+pub async fn assess_local_host_update(
+    session: &HostSession,
+    hello: &HostHelloInfo,
+    wanted_version: &str,
+    client_min: u32,
+    client_max: u32,
+) -> (UpdatePlan, LocalUpdateReadiness) {
+    let mut readiness = LocalUpdateReadiness {
+        supported: hello.capabilities.iter().any(|c| c == UPDATE_READINESS_CAPABILITY),
+        ..LocalUpdateReadiness::default()
+    };
+    if readiness.supported {
+        match session.request_timeout(HostRequest::UpdateReadiness, READINESS_TIMEOUT).await {
+            Ok(HostResponse::UpdateReadiness { active_turns, blockers, open_projects }) => {
+                readiness.active_turns = usize::try_from(active_turns).unwrap_or(usize::MAX).max(blockers.len());
+                readiness.blockers = blockers;
+                readiness.open_projects = open_projects;
+            }
+            Ok(HostResponse::Error { code, message }) => readiness.error = Some(format!("{code}: {message}")),
+            Ok(other) => readiness.error = Some(format!("unexpected answer {other:?}")),
+            Err(e) => readiness.error = Some(e.to_string()),
+        }
+    }
+    let mut plan = assess_update(hello, wanted_version, client_min, client_max, readiness.active_turns);
+    if let UpdatePlan::CompatibleUpdate { ready_to_activate_now, .. } = &mut plan {
+        *ready_to_activate_now &= readiness.known();
+    }
+    (plan, readiness)
 }
 
 /// Activates a previously staged release on `ssh_target` via `cf-host stage-activate --from ...`,
@@ -178,6 +242,119 @@ mod tests {
             capabilities: vec![],
             max_frame_bytes: 1_048_576,
         }
+    }
+
+    /// A host on the other end of an in-memory stream that answers `Hello` with `hello` and
+    /// `UpdateReadiness` with `readiness`, and counts the readiness questions it was asked.
+    async fn fake_host(
+        hello: HostHelloInfo,
+        readiness: HostResponse,
+    ) -> (HostSession, HostHelloInfo, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        use crate::server::WireFrame;
+
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        let counter = std::sync::Arc::clone(&asked);
+        tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(theirs);
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(WireFrame::Request { id, req }) = serde_json::from_str::<WireFrame>(&line) else {
+                    continue;
+                };
+                let res = match req {
+                    HostRequest::Hello { .. } => hello.to_response(),
+                    HostRequest::UpdateReadiness => {
+                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        readiness.clone()
+                    }
+                    _ => HostResponse::Ok,
+                };
+                let mut out = serde_json::to_string(&WireFrame::Response { id, res }).unwrap();
+                out.push('\n');
+                if write.write_all(out.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let (session, info) = HostSession::from_stream(ours, HelloOptions::local("updater-test")).await.unwrap();
+        (session, info, asked)
+    }
+
+    fn blocker(member: &str, reason: &str) -> UpdateBlocker {
+        UpdateBlocker {
+            project_slug: "demo".into(),
+            project_name: "Demo".into(),
+            member: member.into(),
+            task: Some("T-1".into()),
+            reason: reason.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn local_assessment_asks_a_capable_host_and_plans_with_its_blockers() {
+        let mut hello = sample_hello("4.0.0-alpha.6", MIN_PROTOCOL_VERSION, PROTOCOL_VERSION);
+        hello.capabilities = vec!["range-negotiation".into(), UPDATE_READINESS_CAPABILITY.into()];
+        let busy = HostResponse::UpdateReadiness {
+            active_turns: 1,
+            blockers: vec![blocker("w1", "turn in progress")],
+            open_projects: vec!["demo".into()],
+        };
+        let (session, info, asked) = fake_host(hello, busy).await;
+        let (min, max) = CLIENT_PROTOCOL_RANGE;
+        let (plan, ready) = assess_local_host_update(&session, &info, "4.0.0-alpha.7", min, max).await;
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(ready.supported && ready.known(), "{ready:?}");
+        assert_eq!(ready.active_turns, 1);
+        assert_eq!(ready.blockers, vec![blocker("w1", "turn in progress")]);
+        assert_eq!(ready.open_projects, vec!["demo".to_owned()]);
+        assert!(
+            matches!(plan, UpdatePlan::CompatibleUpdate { active_turns: 1, ready_to_activate_now: false, .. }),
+            "{plan:?}"
+        );
+
+        // The same host idle: ready now.
+        let mut hello = sample_hello("4.0.0-alpha.6", MIN_PROTOCOL_VERSION, PROTOCOL_VERSION);
+        hello.capabilities = vec![UPDATE_READINESS_CAPABILITY.into()];
+        let idle = HostResponse::UpdateReadiness { active_turns: 0, blockers: Vec::new(), open_projects: Vec::new() };
+        let (session, info, _) = fake_host(hello, idle).await;
+        let (plan, ready) = assess_local_host_update(&session, &info, "4.0.0-alpha.7", min, max).await;
+        assert!(ready.known() && ready.active_turns == 0, "{ready:?}");
+        assert!(matches!(plan, UpdatePlan::CompatibleUpdate { ready_to_activate_now: true, .. }), "{plan:?}");
+    }
+
+    #[tokio::test]
+    async fn local_assessment_of_an_alpha_6_host_without_the_capability_never_asks_and_is_not_ready() {
+        let hello = sample_hello("4.0.0-alpha.6", MIN_PROTOCOL_VERSION, PROTOCOL_VERSION);
+        assert!(!hello.capabilities.iter().any(|c| c == UPDATE_READINESS_CAPABILITY));
+        // Were it asked, it would say it is idle: it must not be asked, nor taken to be idle.
+        let idle = HostResponse::UpdateReadiness { active_turns: 0, blockers: Vec::new(), open_projects: Vec::new() };
+        let (session, info, asked) = fake_host(hello, idle).await;
+        let (min, max) = CLIENT_PROTOCOL_RANGE;
+        let (plan, ready) = assess_local_host_update(&session, &info, "4.0.0-alpha.7", min, max).await;
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!ready.supported && !ready.known() && ready.error.is_none(), "{ready:?}");
+        assert_eq!(
+            plan,
+            UpdatePlan::CompatibleUpdate {
+                running_version: "4.0.0-alpha.6".into(),
+                wanted_version: "4.0.0-alpha.7".into(),
+                active_turns: 0,
+                ready_to_activate_now: false,
+            }
+        );
+
+        // A capable host whose answer fails is not taken to be idle either.
+        let mut hello = sample_hello("4.0.0-alpha.7", MIN_PROTOCOL_VERSION, PROTOCOL_VERSION);
+        hello.capabilities = vec![UPDATE_READINESS_CAPABILITY.into()];
+        let failed = HostResponse::Error { code: "board-failed".into(), message: "store gone".into() };
+        let (session, info, _) = fake_host(hello, failed).await;
+        let (plan, ready) = assess_local_host_update(&session, &info, "4.0.0-alpha.8", min, max).await;
+        assert!(ready.supported && !ready.known(), "{ready:?}");
+        assert_eq!(ready.error.as_deref(), Some("board-failed: store gone"));
+        assert!(matches!(plan, UpdatePlan::CompatibleUpdate { ready_to_activate_now: false, .. }), "{plan:?}");
     }
 
     #[test]

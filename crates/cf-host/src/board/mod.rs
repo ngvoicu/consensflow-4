@@ -454,6 +454,17 @@ struct TerminalSlot {
     ended_before: Vec<String>,
 }
 
+/// What a restart of this host would cut now ([`BoardRuntime::update_readiness`], `UPD-17`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UpdateReadiness {
+    /// `blockers.len()`.
+    pub active_turns: u32,
+    /// Sorted by project, member, task.
+    pub blockers: Vec<cf_proto::UpdateBlocker>,
+    /// Slugs, sorted.
+    pub open_projects: Vec<String>,
+}
+
 pub struct BoardRuntime {
     board: Board,
     cfg: BoardConfig,
@@ -1059,6 +1070,71 @@ impl BoardRuntime {
     /// Directories of all projects currently registered in this board (`A2-19`).
     pub fn existing_project_dirs(&self) -> Result<Vec<String>, BoardError> {
         Ok(self.board.ledger().projects()?.into_iter().map(|p| p.dir).collect())
+    }
+
+    /// What a restart of this host would cut, across all its projects (`UPD-17`). Every live
+    /// member terminal (its pane still alive) that is in a turn, running its harness's own
+    /// command, or not yet at rest ([`Telling::at_rest`]) is a blocker; `active_turns` counts
+    /// them all, so an updater never takes a host with blockers to be ready. Open projects are
+    /// those not paused, with any paused project that still has a live terminal.
+    pub fn update_readiness(&self) -> Result<UpdateReadiness, BoardError> {
+        let now = self.now_ms();
+        // Taken from the terminals under their lock alone; the panes and the store are asked
+        // once it is let go.
+        let live: Vec<(PaneKey, String, Option<&'static str>)> = self
+            .slots()
+            .iter()
+            .filter_map(|(key, slot)| {
+                let live = slot.live.as_ref()?;
+                let reason = if live.telling.in_turn() {
+                    Some("turn in progress")
+                } else if live.command_running {
+                    Some("command running")
+                } else if !live.telling.at_rest(now) {
+                    Some("settling / not at rest")
+                } else {
+                    None
+                };
+                Some((*key, live.pane_id.clone(), reason))
+            })
+            .collect();
+        let live: Vec<(PaneKey, Option<&'static str>)> = live
+            .into_iter()
+            .filter(|(_, pane_id, _)| self.panes.get(pane_id).is_some_and(|pane| pane.snapshot().alive))
+            .map(|(key, _, reason)| (key, reason))
+            .collect();
+
+        let ledger = self.board.ledger();
+        let projects: HashMap<i64, Project> = ledger.projects()?.into_iter().map(|p| (p.id, p)).collect();
+        let mut with_live: HashSet<i64> = HashSet::new();
+        let mut blockers = Vec::new();
+        for (key, reason) in live {
+            let member = ledger.member(key.member)?;
+            let project = member.as_ref().and_then(|m| projects.get(&m.project_id));
+            if let Some(project) = project {
+                with_live.insert(project.id);
+            }
+            let Some(reason) = reason else {
+                continue;
+            };
+            blockers.push(cf_proto::UpdateBlocker {
+                project_slug: project.map(|p| p.slug.clone()).unwrap_or_default(),
+                project_name: project.map(|p| p.name.clone()).unwrap_or_default(),
+                member: member.map_or_else(|| format!("member {}", key.member), |m| m.name),
+                task: key.task.map(cf_proto::board::task_label),
+                reason: reason.to_owned(),
+            });
+        }
+        blockers.sort_by(|a, b| {
+            (&a.project_slug, &a.member, &a.task, &a.reason).cmp(&(&b.project_slug, &b.member, &b.task, &b.reason))
+        });
+        let mut open_projects: Vec<String> = projects
+            .values()
+            .filter(|p| !self.is_paused(p.id) || with_live.contains(&p.id))
+            .map(|p| p.slug.clone())
+            .collect();
+        open_projects.sort();
+        Ok(UpdateReadiness { active_turns: u32::try_from(blockers.len()).unwrap_or(u32::MAX), blockers, open_projects })
     }
 
     /// Creates a project with its initial team via [`Board::project_start`] and leaves it paused

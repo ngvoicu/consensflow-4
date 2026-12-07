@@ -6,4 +6,4 @@ export type HostRequest = { "op": "hello", protocol_version: number, client_name
 /**
  * Optional caller-scoped idempotency key for durable mutations across disconnects.
  */
-op_id?: string, } | { "op": "fsRoots" } | { "op": "fsList", path: string, cursor?: number, limit?: number, } | { "op": "fsCheck", path: string, } | { "op": "loginPaneSpawn", harness: string, cols: number, rows: number, } | { "op": "migrationPreviewCf3", db_path?: string, } | { "op": "migrationImportCf3", db_path?: string, project_dirs: Array<string>, } | { "op": "shutdown" };
+op_id?: string, } | { "op": "fsRoots" } | { "op": "fsList", path: string, cursor?: number, limit?: number, } | { "op": "fsCheck", path: string, } | { "op": "loginPaneSpawn", harness: string, cols: number, rows: number, } | { "op": "migrationPreviewCf3", db_path?: string, } | { "op": "migrationImportCf3", db_path?: string, project_dirs: Array<string>, } | { "op": "updateReadiness" } | { "op": "shutdown" };

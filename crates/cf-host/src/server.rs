@@ -94,6 +94,7 @@ impl HostIdentity {
             "op-id".to_owned(),
             "fs-browse".to_owned(),
             "login-pane".to_owned(),
+            "update-readiness".to_owned(),
         ];
         #[cfg(feature = "cf3-migration")]
         capabilities.push("cf3-import".to_owned());
@@ -407,6 +408,14 @@ fn is_transient_accept_error(e: &std::io::Error) -> bool {
 /// alive.
 const LOCK_PATIENCE: Duration = Duration::from_millis(400);
 
+/// The answer to a client whose protocols do not meet the host's: the host's
+/// `[min_protocol, max_protocol]`, the client's, and the host's version, after the words
+/// `expected protocol` that clients look for.
+pub(crate) fn protocol_mismatch_message(host_version: &str, host: (u32, u32), client: (u32, u32)) -> String {
+    let ((h_min, h_max), (c_min, c_max)) = (host, client);
+    format!("expected protocol {h_min}..={h_max}, got {c_min}..={c_max} (host_version {host_version})")
+}
+
 /// Whether a request is the person's alone: a board call that shows no member's pass, anything
 /// done to a terminal, and stopping the host or another's use of the desktop.
 pub(crate) fn persons_alone(req: &HostRequest) -> bool {
@@ -432,6 +441,7 @@ pub(crate) fn persons_alone(req: &HostRequest) -> bool {
         | HostRequest::LoginPaneSpawn { .. }
         | HostRequest::MigrationPreviewCf3 { .. }
         | HostRequest::MigrationImportCf3 { .. }
+        | HostRequest::UpdateReadiness
         | HostRequest::Shutdown => true,
     }
 }
@@ -860,7 +870,11 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
                 } else {
                     HostResponse::Error {
                         code: HostErrorCode::ProtocolMismatch.as_str().to_owned(),
-                        message: format!("expected protocol {PROTOCOL_VERSION}, got {protocol_version}"),
+                        message: protocol_mismatch_message(
+                            env!("CARGO_PKG_VERSION"),
+                            (MIN_PROTOCOL_VERSION, PROTOCOL_VERSION),
+                            (c_min, c_max),
+                        ),
                     }
                 }
             }
@@ -1326,6 +1340,37 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
                         message: "CF3 migration is not enabled in this host build".to_owned(),
                     }
                 }
+            }
+            HostRequest::UpdateReadiness => {
+                let Some(board) = board.clone() else {
+                    // A host with no board runs no agents: nothing a restart would cut.
+                    let res = HostResponse::UpdateReadiness {
+                        active_turns: 0,
+                        blockers: Vec::new(),
+                        open_projects: Vec::new(),
+                    };
+                    if ctrl_tx.send(WireFrame::Response { id, res }).await.is_err() {
+                        break;
+                    }
+                    continue;
+                };
+                let tx_clone = ctrl_tx.clone();
+                tokio::spawn(async move {
+                    let res = match tokio::task::spawn_blocking(move || board.update_readiness()).await {
+                        Ok(Ok(ready)) => HostResponse::UpdateReadiness {
+                            active_turns: ready.active_turns,
+                            blockers: ready.blockers,
+                            open_projects: ready.open_projects,
+                        },
+                        Ok(Err(e)) => HostResponse::Error { code: e.code().to_owned(), message: e.to_string() },
+                        Err(e) => HostResponse::Error {
+                            code: HostErrorCode::BoardFailed.as_str().to_owned(),
+                            message: e.to_string(),
+                        },
+                    };
+                    let _ = tx_clone.send(WireFrame::Response { id, res }).await;
+                });
+                continue;
             }
             HostRequest::Shutdown => {
                 let _ = shutdown_tx.send(true);

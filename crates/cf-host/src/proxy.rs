@@ -251,7 +251,11 @@ async fn handle_proxy_client(
             } else {
                 HostResponse::Error {
                     code: HostErrorCode::ProtocolMismatch.as_str().to_owned(),
-                    message: format!("expected protocol {h_min}..={h_max}, got {c_min}..={c_max}"),
+                    message: crate::server::protocol_mismatch_message(
+                        cached_hello.as_ref().map_or(env!("CARGO_PKG_VERSION"), |h| h.host_version.as_str()),
+                        (h_min, h_max),
+                        (c_min, c_max),
+                    ),
                 }
             };
             if out_tx.send(WireFrame::Response { id, res }).await.is_err() {

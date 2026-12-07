@@ -1585,3 +1585,117 @@ async fn project_remove_clears_all_rows_and_launches_without_touching_project_di
     assert!(!tmp.path().join("launches").join("alpha").exists(), "host launch folder should be removed");
     assert_eq!(std::fs::read_to_string(&keep_file).unwrap(), "important code", "project folder on disk untouched");
 }
+
+/// `UPD-17`: what a restart of the host would cut, over every project, from live terminals only.
+#[cfg(unix)]
+#[tokio::test]
+async fn update_readiness_lists_busy_live_terminals_and_open_or_live_projects() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    for slug in ["demo", "shut", "shut-live"] {
+        let dir = tmp.path().join(slug);
+        std::fs::create_dir_all(&dir).unwrap();
+        rt.handle(
+            None,
+            None,
+            None,
+            None,
+            BoardCall::ProjectAdd { dir: dir.to_string_lossy().into_owned(), name: Some(slug.into()) },
+        )
+        .unwrap();
+    }
+    rt.handle(None, Some("shut"), None, None, BoardCall::ProjectClose).unwrap();
+    rt.handle(None, Some("shut-live"), None, None, BoardCall::ProjectClose).unwrap();
+    let add = |project: &str, name: &str| {
+        rt.handle(
+            None,
+            Some(project),
+            None,
+            None,
+            BoardCall::MemberAdd {
+                name: name.into(),
+                role: MemberRole::Worker,
+                tier: Some(Tier::Standard),
+                harness: "mock".into(),
+                model: None,
+                effort: None,
+                read: None,
+                args: Vec::new(),
+                own_hands: None,
+            },
+        )
+        .unwrap();
+        let project = rt.board.ledger().project_by_slug(project).unwrap().unwrap();
+        rt.board.ledger().member_by_name(project.id, name).unwrap().unwrap()
+    };
+    let members: Vec<Member> = ["idle", "turn", "cmd", "settling", "dead"].iter().map(|n| add("demo", n)).collect();
+    let parked = add("shut-live", "parked");
+
+    // Nothing live yet: no blockers; only the projects that are not paused are open.
+    let ready = rt.update_readiness().unwrap();
+    assert_eq!(ready, UpdateReadiness { active_turns: 0, blockers: Vec::new(), open_projects: vec!["demo".into()] });
+
+    let alive_pane = || {
+        let mut cfg = PaneConfig::new("/bin/sleep", tmp.path().to_string_lossy().into_owned());
+        cfg.args = vec!["30".to_owned()];
+        cfg.inherit = Some(Vec::new());
+        rt.panes.spawn(cfg).unwrap()
+    };
+    let at_rest = || {
+        let mut telling = Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0);
+        telling.status(0, Some(ProgramState::Idle));
+        telling
+    };
+    let mut in_turn = at_rest();
+    in_turn.status(0, Some(ProgramState::Working));
+    let settling = Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0);
+    assert!(at_rest().at_rest(rt.now_ms()) && !settling.at_rest(rt.now_ms()) && in_turn.in_turn());
+
+    let mut spawned = Vec::new();
+    let mut put = |member: &Member, task: Option<i64>, telling: Telling, command_running: bool, alive: bool| {
+        let pane_id = if alive { alive_pane() } else { format!("gone-{}", member.name) };
+        spawned.push(pane_id.clone());
+        let mut live = dummy_live_pane(&pane_id, &format!("g-{}", member.name), telling);
+        live.command_running = command_running;
+        rt.slots().insert(PaneKey { member: member.id, task }, TerminalSlot { live: Some(live), ..Default::default() });
+    };
+    put(&members[0], Some(1), at_rest(), false, true);
+    put(&members[1], Some(2), in_turn, false, true);
+    put(&members[2], Some(3), at_rest(), true, true);
+    put(&members[3], Some(4), settling, false, true);
+    // A terminal whose pane is no longer held: nothing of it is cut by a restart.
+    put(&members[4], Some(5), Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0), false, false);
+    // A paused project's terminal still runs, at rest: the project is still open.
+    put(&parked, None, at_rest(), false, true);
+
+    let ready = rt.update_readiness().unwrap();
+    let blocker = |member: &str, task: &str, reason: &str| cf_proto::UpdateBlocker {
+        project_slug: "demo".into(),
+        project_name: "demo".into(),
+        member: member.into(),
+        task: Some(task.into()),
+        reason: reason.into(),
+    };
+    assert_eq!(
+        ready,
+        UpdateReadiness {
+            active_turns: 3,
+            blockers: vec![
+                blocker("cmd", "T-3", "command running"),
+                blocker("settling", "T-4", "settling / not at rest"),
+                blocker("turn", "T-2", "turn in progress"),
+            ],
+            open_projects: vec!["demo".into(), "shut-live".into()],
+        }
+    );
+    assert_eq!(ready.active_turns as usize, ready.blockers.len());
+
+    // Its pane ended: the paused project is no longer open.
+    let parked_pane = spawned.last().unwrap().clone();
+    assert!(rt.panes.kill(&parked_pane));
+    let ready = rt.update_readiness().unwrap();
+    assert_eq!(ready.open_projects, vec!["demo".to_owned()]);
+    for pane_id in spawned {
+        rt.panes.kill(&pane_id);
+    }
+}
