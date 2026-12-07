@@ -234,7 +234,7 @@ impl Board {
                 let answered = self.ledger.answered_question_ids_for_person(project.id)?;
                 let ids: Vec<i64> = messages
                     .iter()
-                    .filter(|message| !(message.kind == MessageKind::Question && !answered.contains(&message.id)))
+                    .filter(|message| message.kind != MessageKind::Question || answered.contains(&message.id))
                     .map(|message| message.id)
                     .collect();
                 self.ledger.mark_read(&ids, now)?;
@@ -499,7 +499,7 @@ impl Board {
             }
             if let Party::Member(to_id) = msg.to {
                 let recipient = self.ledger.member(to_id)?;
-                if !recipient.as_ref().is_some_and(|m| !m.left) {
+                if recipient.as_ref().is_none_or(|m| m.left) {
                     return refused(format!("the recipient of {} is no longer on the team", message_label(msg.id)));
                 }
                 if let Some(task) = self.ledger.open_task_of(to_id)? {

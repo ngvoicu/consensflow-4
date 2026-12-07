@@ -298,7 +298,6 @@ mod tests {
         assert_ne!(first, second);
         let (_, third) = read(&reads, true);
         assert_ne!(second, third);
-        drop(read);
         assert_eq!(count, 3);
         // Each is kept by its name, the last eight, and names differ across harnesses.
         let (_, codex_first) = reads.read("codex", false, || listed(&["a"]));

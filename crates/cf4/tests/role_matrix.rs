@@ -191,7 +191,6 @@ fn matrix_6_harnesses_x_11_roles_x_own_hands_x_batch_shim() {
                                 .files
                                 .iter()
                                 .any(|f| f.contents.contains("ConsensFlow") || f.contents.contains("cf4"));
-                            assert!(spec.briefed || !spec.briefed, "valid briefed state");
                             if spec.briefed {
                                 assert!(
                                     brief_in_files || spec.args.iter().any(|a| a.contains(&name)),

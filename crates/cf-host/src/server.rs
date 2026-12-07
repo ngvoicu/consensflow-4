@@ -777,10 +777,9 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
 
         // Enforce mandatory `Hello` as the first frame (`RM-01`). `Shutdown` is also permitted
         // after a mismatched `Hello` so `cf4 host stop` can stop an incompatible host cleanly.
-        if !hello_ok
-            && !matches!(req, HostRequest::Hello { .. })
-            && !(hello_seen && matches!(req, HostRequest::Shutdown))
-        {
+        let allowed_before_hello =
+            matches!(req, HostRequest::Hello { .. }) || (hello_seen && matches!(req, HostRequest::Shutdown));
+        if !hello_ok && !allowed_before_hello {
             let res = HostResponse::Error {
                 code: HostErrorCode::HandshakeRequired.as_str().to_owned(),
                 message: "hello handshake is required as the first request".to_owned(),

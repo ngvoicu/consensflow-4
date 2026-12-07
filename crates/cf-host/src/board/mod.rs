@@ -1283,7 +1283,7 @@ impl BoardRuntime {
         let used = harness.record_last_used(&text)?;
         // Only what the record says since that terminal started: before, its launch's own model
         // won over the conversation's.
-        if !used.at_ms.is_some_and(|at| at > launched.at_ms) {
+        if used.at_ms.is_none_or(|at| at <= launched.at_ms) {
             return None;
         }
         let effort = if used.model == launched_as {
@@ -1764,10 +1764,10 @@ impl BoardRuntime {
             }
             BoardCall::MemberAdd { harness, model, read, .. }
             | BoardCall::MemberBackup { harness, model, read, .. }
-            | BoardCall::MemberSwitch { harness, model, read, .. } => {
-                if needs_read(harness, model.as_deref(), read.as_deref()) {
-                    needed.push(harness.clone());
-                }
+            | BoardCall::MemberSwitch { harness, model, read, .. }
+                if needs_read(harness, model.as_deref(), read.as_deref()) =>
+            {
+                needed.push(harness.clone());
             }
             BoardCall::MemberChange { name, harness, model, effort, read, .. }
                 if needs_read(harness, model.as_deref(), read.as_deref()) =>

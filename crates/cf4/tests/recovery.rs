@@ -290,7 +290,7 @@ fn at_work_in_the_folder_and_written_down_for_none_of(
 fn gone_of(picture: &[cf_process::identity::Identity]) -> Vec<String> {
     picture
         .iter()
-        .filter(|its| !cf_process::identity::of(its.pid).is_some_and(|now| now.unique == its.unique))
+        .filter(|its| cf_process::identity::of(its.pid).is_none_or(|now| now.unique != its.unique))
         .map(|its| format!("pid {}", its.pid))
         .collect()
 }
