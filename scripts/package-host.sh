@@ -3,13 +3,17 @@
 #   darwin-arm64, darwin-x64, linux-x64 (musl static), linux-arm64 (musl static), windows-x64 (+ ConPTY)
 #
 # Usage:
-#   scripts/package-host.sh [--target <target>] [--out <dir>] [--key <pkcs8>]
+#   scripts/package-host.sh [--target <target>] [--out <dir>] [--key <pkcs8> | --unsigned]
 #
 # Output layout (compatible with both GitHub Releases and CF4_HOST_RELEASES_DIR):
 #   <out>/<version>/<target>/consensflow4-host-<target>.(tar.gz|zip)
 #   <out>/<version>/<target>/manifest.json
 #   <out>/<version>/<target>/manifest.sig
 #   <out>/public.key   (generated dev key when --key / CF4_RELEASE_SIGNING_KEY is omitted)
+#
+# --unsigned: build the archive, manifest.json and the flat consensflow4-host-<target>-manifest.json
+# only; no key is generated or read and nothing is signed. Release CI builds this way so build jobs
+# never hold the signing key; its publish job signs the manifests (`UPD-04`).
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -18,12 +22,14 @@ cd "$ROOT"
 TARGET=""
 OUT_DIR="${CF4_HOST_RELEASES_DIR:-$ROOT/target/host-releases}"
 SIGNING_KEY="${CF4_RELEASE_SIGNING_KEY:-}"
+UNSIGNED=false
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --target) TARGET="$2"; shift 2 ;;
         --out) OUT_DIR="$2"; shift 2 ;;
         --key) SIGNING_KEY="$2"; shift 2 ;;
+        --unsigned) UNSIGNED=true; shift ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -87,12 +93,14 @@ else
     BIN_DIR="$ROOT/target/$RUST_TARGET/release"
 fi
 
-# Always ensure native cf-host exists for Ed25519 signing/keygen.
-cargo build -q --release -p cf-host --bin cf-host
-if [ "$HOST_NATIVE" = "windows-x64" ]; then
-    SIGNER="$ROOT/target/release/cf-host.exe"
-else
-    SIGNER="$ROOT/target/release/cf-host"
+# Unless --unsigned, ensure native cf-host exists for Ed25519 signing/keygen.
+if [ "$UNSIGNED" != true ]; then
+    cargo build -q --release -p cf-host --bin cf-host
+    if [ "$HOST_NATIVE" = "windows-x64" ]; then
+        SIGNER="$ROOT/target/release/cf-host.exe"
+    else
+        SIGNER="$ROOT/target/release/cf-host"
+    fi
 fi
 
 STAGE=$(mktemp -d)
@@ -169,6 +177,15 @@ with open(out_path, "w") as f:
     f.write("\n")
 PY
 
+# Flat GitHub Release asset filename expected by cf-host HTTPS Install A (`RM-09`).
+cp "$DEST/manifest.json" "$DEST/consensflow4-host-$TARGET-manifest.json"
+
+if [ "$UNSIGNED" = true ]; then
+    rm -f "$DEST/manifest.sig" "$DEST/consensflow4-host-$TARGET-manifest.sig"
+    echo "── packaged (unsigned) $DEST/$ARCHIVE (sha256=$ARCHIVE_SHA)"
+    exit 0
+fi
+
 if [ -z "$SIGNING_KEY" ]; then
     if [ ! -f "$OUT_DIR/signing.pkcs8" ]; then
         mkdir -p "$OUT_DIR"
@@ -178,7 +195,5 @@ if [ -z "$SIGNING_KEY" ]; then
 fi
 
 "$SIGNER" release sign --manifest "$(native_path "$DEST/manifest.json")" --key "$(native_path "$SIGNING_KEY")" --out "$(native_path "$DEST/manifest.sig")"
-# Also write flat GitHub Release asset filenames expected by cf-host HTTPS Install A (`RM-09`).
-cp "$DEST/manifest.json" "$DEST/consensflow4-host-$TARGET-manifest.json"
 cp "$DEST/manifest.sig" "$DEST/consensflow4-host-$TARGET-manifest.sig"
 echo "── packaged & signed $DEST/$ARCHIVE (sha256=$ARCHIVE_SHA)"

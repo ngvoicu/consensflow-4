@@ -7,15 +7,17 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (defaults to v<Cargo.toml version>)"
+        description: "Dry run only: builds, verifies and lists what a tag push would publish (defaults to v<Cargo.toml version>)"
         required: false
         type: string
 
+# Build jobs get a read-only token and no release signing key; only `publish` may write (`UPD-04`).
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.95.0"
 
 jobs:
   verify-tag:
@@ -28,18 +30,47 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - id: meta
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -eu
-          VERSION=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          if [ "${{ github.event_name }}" = "push" ]; then
+          # Every version the release is stamped with must agree, and a pushed tag must name it.
+          VERSION=$(python3 - <<'PY'
+          import json, sys, tomllib
+          def toml(path):
+              with open(path, "rb") as f:
+                  return tomllib.load(f)
+          versions = {
+              "Cargo.toml [workspace.package].version": toml("Cargo.toml")["workspace"]["package"]["version"],
+              "apps/desktop/Cargo.toml [package].version": toml("apps/desktop/Cargo.toml")["package"]["version"],
+              "apps/desktop/tauri.conf.json version": json.load(open("apps/desktop/tauri.conf.json"))["version"],
+              "apps/ui/package.json version": json.load(open("apps/ui/package.json"))["version"],
+          }
+          for where, v in versions.items():
+              print(f"  {where} = {v!r}", file=sys.stderr)
+          want = versions["Cargo.toml [workspace.package].version"]
+          bad = [where for where, v in versions.items() if v != want]
+          if not isinstance(want, str) or not want or bad:
+              for where in bad:
+                  print(f"::error::version mismatch: {where} = {versions[where]!r}, Cargo.toml workspace = {want!r}", file=sys.stderr)
+              sys.exit(1)
+          print(want)
+          PY
+          )
+          if [ "$EVENT" = "push" ]; then
             TAG="${GITHUB_REF_NAME}"
             if [ "$TAG" != "v$VERSION" ]; then
-              echo "Tag $TAG does not match Cargo.toml workspace version v$VERSION" >&2
+              echo "::error::tag $TAG does not match the release version v$VERSION" >&2
               exit 1
             fi
           else
-            TAG="${{ inputs.tag }}"
+            TAG="$INPUT_TAG"
             [ -n "$TAG" ] || TAG="v$VERSION"
+            if [ "$TAG" != "v$VERSION" ]; then
+              echo "::error::tag input $TAG does not match the release version v$VERSION" >&2
+              exit 1
+            fi
           fi
           case "$VERSION" in
             *-*) PRERELEASE="true" ;;
@@ -48,13 +79,16 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
-          echo "Preparing release tag=$TAG version=$VERSION prerelease=$PRERELEASE"
+          echo "Preparing release tag=$TAG version=$VERSION prerelease=$PRERELEASE event=$EVENT"
 
   macos:
     name: macOS (${{ matrix.arch }}) desktop DMG & host archive
     needs: verify-tag
     runs-on: macos-latest
     timeout-minutes: 150
+    outputs:
+      sha_darwin_arm64: ${{ steps.digest.outputs.sha_darwin_arm64 }}
+      sha_darwin_x64: ${{ steps.digest.outputs.sha_darwin_x64 }}
     strategy:
       fail-fast: false
       matrix:
@@ -62,18 +96,21 @@ jobs:
           - arch: arm64
             rust_target: aarch64-apple-darwin
             host_target: darwin-arm64
+            digest_key: sha_darwin_arm64
           - arch: x64
             rust_target: x86_64-apple-darwin
             host_target: darwin-x64
+            digest_key: sha_darwin_x64
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Setup Rust stable + target
+      - name: Setup pinned Rust + target
         run: |
-          rustup update stable --no-self-update
-          rustup default stable
-          rustup target add "${{ matrix.rust_target }}"
+          set -eu
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+          rustup target add --toolchain "$RUST_TOOLCHAIN" "${{ matrix.rust_target }}"
           rustc --version
       - uses: Swatinem/rust-cache@v2
         with:
@@ -113,25 +150,40 @@ jobs:
             --dmg "$DMG" \
             --entitlements apps/desktop/Entitlements.plist \
             $EXTRA
-      - name: Build & sign host-only archive (${{ matrix.host_target }})
-        env:
-          CF4_RELEASE_SIGNING_KEY_B64: ${{ secrets.CF4_RELEASE_SIGNING_KEY }}
+      - name: Build unsigned host-only archive (${{ matrix.host_target }}, no signing key)
         run: |
           set -eu
-          KEY_ARG=""
-          if [ -n "$CF4_RELEASE_SIGNING_KEY_B64" ]; then
-            printf '%s' "$CF4_RELEASE_SIGNING_KEY_B64" | base64 -d > "$RUNNER_TEMP/signing.pkcs8"
-            chmod 600 "$RUNNER_TEMP/signing.pkcs8"
-            KEY_ARG="--key $RUNNER_TEMP/signing.pkcs8"
-          elif [ "${{ github.event_name }}" = "push" ]; then
-            echo "CF4_RELEASE_SIGNING_KEY secret is required for tagged releases" >&2
-            exit 1
-          fi
-          sh scripts/package-host.sh --target "${{ matrix.host_target }}" --out "$RUNNER_TEMP/hosts" $KEY_ARG
-          rm -f "$RUNNER_TEMP/signing.pkcs8"
+          sh scripts/package-host.sh --target "${{ matrix.host_target }}" --out "$RUNNER_TEMP/hosts" --unsigned
           cp "$RUNNER_TEMP/hosts/${{ needs.verify-tag.outputs.version }}/${{ matrix.host_target }}/consensflow4-host-${{ matrix.host_target }}.tar.gz" "$RUNNER_TEMP/out/"
           cp "$RUNNER_TEMP/hosts/${{ needs.verify-tag.outputs.version }}/${{ matrix.host_target }}/consensflow4-host-${{ matrix.host_target }}-manifest.json" "$RUNNER_TEMP/out/"
-          cp "$RUNNER_TEMP/hosts/${{ needs.verify-tag.outputs.version }}/${{ matrix.host_target }}/consensflow4-host-${{ matrix.host_target }}-manifest.sig" "$RUNNER_TEMP/out/"
+      - name: Record SHA-256 of every file this leg hands to publish
+        id: digest
+        shell: bash
+        env:
+          DIGEST_KEY: ${{ matrix.digest_key }}
+        run: |
+          set -eu
+          # One output per leg under its own name (see the note above `publish`).
+          cd "$RUNNER_TEMP/out"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha_of() { sha256sum "$1" | awk '{print $1}' | tr -d '*'; }
+          else
+            sha_of() { shasum -a 256 "$1" | awk '{print $1}'; }
+          fi
+          if [ -n "$(find . -mindepth 1 ! -type f)" ]; then
+            echo "::error::$RUNNER_TEMP/out holds something other than plain files" >&2
+            exit 1
+          fi
+          DIGEST=""
+          for f in $(find . -maxdepth 1 -type f | sed 's|^\./||' | LC_ALL=C sort); do
+            case "$f" in
+              *[!A-Za-z0-9._-]*) echo "::error::unexpected file name: $f" >&2; exit 1 ;;
+            esac
+            DIGEST="${DIGEST:+$DIGEST,}$f:$(sha_of "$f")"
+          done
+          [ -n "$DIGEST" ] || { echo "::error::nothing to hand over" >&2; exit 1; }
+          echo "$DIGEST_KEY=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "$DIGEST" | tr ',' '\n'
       - uses: actions/upload-artifact@v4
         with:
           name: release-macos-${{ matrix.arch }}
@@ -143,15 +195,18 @@ jobs:
     needs: verify-tag
     runs-on: windows-latest
     timeout-minutes: 60
+    outputs:
+      sha_windows_x64: ${{ steps.digest.outputs.sha_windows_x64 }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Setup Rust stable
+      - name: Setup pinned Rust
         shell: bash
         run: |
-          rustup update stable --no-self-update
-          rustup default stable
+          set -eu
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
           rustc --version
       - uses: Swatinem/rust-cache@v2
         with:
@@ -171,25 +226,41 @@ jobs:
       - name: Build Windows desktop installer, portable exe, portable zip & smoke-test
         shell: pwsh
         run: pwsh -File scripts/package-windows-native.ps1 -OutDir "$env:RUNNER_TEMP\out"
-      - name: Build & sign Windows host-only archive
+      - name: Build unsigned Windows host-only archive (no signing key)
         shell: bash
-        env:
-          CF4_RELEASE_SIGNING_KEY_B64: ${{ secrets.CF4_RELEASE_SIGNING_KEY }}
         run: |
           set -eu
-          KEY_ARG=""
-          if [ -n "$CF4_RELEASE_SIGNING_KEY_B64" ]; then
-            printf '%s' "$CF4_RELEASE_SIGNING_KEY_B64" | base64 -d > "$RUNNER_TEMP/signing.pkcs8"
-            KEY_ARG="--key $RUNNER_TEMP/signing.pkcs8"
-          elif [ "${{ github.event_name }}" = "push" ]; then
-            echo "CF4_RELEASE_SIGNING_KEY secret is required for tagged releases" >&2
-            exit 1
-          fi
-          sh scripts/package-host.sh --target windows-x64 --out "$RUNNER_TEMP/hosts" $KEY_ARG
-          rm -f "$RUNNER_TEMP/signing.pkcs8"
+          sh scripts/package-host.sh --target windows-x64 --out "$RUNNER_TEMP/hosts" --unsigned
           cp "$RUNNER_TEMP/hosts/${{ needs.verify-tag.outputs.version }}/windows-x64/consensflow4-host-windows-x64.zip" "$RUNNER_TEMP/out/"
           cp "$RUNNER_TEMP/hosts/${{ needs.verify-tag.outputs.version }}/windows-x64/consensflow4-host-windows-x64-manifest.json" "$RUNNER_TEMP/out/"
-          cp "$RUNNER_TEMP/hosts/${{ needs.verify-tag.outputs.version }}/windows-x64/consensflow4-host-windows-x64-manifest.sig" "$RUNNER_TEMP/out/"
+      - name: Record SHA-256 of every file this leg hands to publish
+        id: digest
+        shell: bash
+        env:
+          DIGEST_KEY: sha_windows_x64
+        run: |
+          set -eu
+          # One output per leg under its own name (see the note above `publish`).
+          cd "$RUNNER_TEMP/out"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha_of() { sha256sum "$1" | awk '{print $1}' | tr -d '*'; }
+          else
+            sha_of() { shasum -a 256 "$1" | awk '{print $1}'; }
+          fi
+          if [ -n "$(find . -mindepth 1 ! -type f)" ]; then
+            echo "::error::$RUNNER_TEMP/out holds something other than plain files" >&2
+            exit 1
+          fi
+          DIGEST=""
+          for f in $(find . -maxdepth 1 -type f | sed 's|^\./||' | LC_ALL=C sort); do
+            case "$f" in
+              *[!A-Za-z0-9._-]*) echo "::error::unexpected file name: $f" >&2; exit 1 ;;
+            esac
+            DIGEST="${DIGEST:+$DIGEST,}$f:$(sha_of "$f")"
+          done
+          [ -n "$DIGEST" ] || { echo "::error::nothing to hand over" >&2; exit 1; }
+          echo "$DIGEST_KEY=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "$DIGEST" | tr ',' '\n'
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows-x64
@@ -201,6 +272,9 @@ jobs:
     needs: verify-tag
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    outputs:
+      sha_linux_x64: ${{ steps.digest.outputs.sha_linux_x64 }}
+      sha_linux_arm64: ${{ steps.digest.outputs.sha_linux_arm64 }}
     strategy:
       fail-fast: false
       matrix:
@@ -210,77 +284,257 @@ jobs:
             cc_env: CC_x86_64_unknown_linux_musl
             linker_env: CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER
             runner: ubuntu-latest
+            digest_key: sha_linux_x64
           - host_target: linux-arm64
             rust_target: aarch64-unknown-linux-musl
             cc_env: CC_aarch64_unknown_linux_musl
             linker_env: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER
             runner: ubuntu-24.04-arm
+            digest_key: sha_linux_arm64
     steps:
       - uses: actions/checkout@v4
       - name: Install musl toolchain
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq musl-tools
-      - name: Setup Rust stable + musl target
+      - name: Setup pinned Rust + musl target
         run: |
-          rustup update stable --no-self-update
-          rustup default stable
-          rustup target add "${{ matrix.rust_target }}"
+          set -eu
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+          rustup target add --toolchain "$RUST_TOOLCHAIN" "${{ matrix.rust_target }}"
           rustc --version
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.host_target }}
-      - name: Build & sign static musl host archive
-        env:
-          CF4_RELEASE_SIGNING_KEY_B64: ${{ secrets.CF4_RELEASE_SIGNING_KEY }}
+      - name: Build unsigned static musl host archive (no signing key)
         run: |
           set -eu
           mkdir -p "$RUNNER_TEMP/out"
           export "${{ matrix.cc_env }}=musl-gcc"
           export "${{ matrix.linker_env }}=musl-gcc"
-          KEY_ARG=""
-          if [ -n "$CF4_RELEASE_SIGNING_KEY_B64" ]; then
-            printf '%s' "$CF4_RELEASE_SIGNING_KEY_B64" | base64 -d > "$RUNNER_TEMP/signing.pkcs8"
-            chmod 600 "$RUNNER_TEMP/signing.pkcs8"
-            KEY_ARG="--key $RUNNER_TEMP/signing.pkcs8"
-          elif [ "${{ github.event_name }}" = "push" ]; then
-            echo "CF4_RELEASE_SIGNING_KEY secret is required for tagged releases" >&2
-            exit 1
-          fi
-          sh scripts/package-host.sh --target "${{ matrix.host_target }}" --out "$RUNNER_TEMP/hosts" $KEY_ARG
-          rm -f "$RUNNER_TEMP/signing.pkcs8"
+          sh scripts/package-host.sh --target "${{ matrix.host_target }}" --out "$RUNNER_TEMP/hosts" --unsigned
           cp "$RUNNER_TEMP/hosts/${{ needs.verify-tag.outputs.version }}/${{ matrix.host_target }}/consensflow4-host-${{ matrix.host_target }}.tar.gz" "$RUNNER_TEMP/out/"
           cp "$RUNNER_TEMP/hosts/${{ needs.verify-tag.outputs.version }}/${{ matrix.host_target }}/consensflow4-host-${{ matrix.host_target }}-manifest.json" "$RUNNER_TEMP/out/"
-          cp "$RUNNER_TEMP/hosts/${{ needs.verify-tag.outputs.version }}/${{ matrix.host_target }}/consensflow4-host-${{ matrix.host_target }}-manifest.sig" "$RUNNER_TEMP/out/"
+      - name: Record SHA-256 of every file this leg hands to publish
+        id: digest
+        shell: bash
+        env:
+          DIGEST_KEY: ${{ matrix.digest_key }}
+        run: |
+          set -eu
+          # One output per leg under its own name (see the note above `publish`).
+          cd "$RUNNER_TEMP/out"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha_of() { sha256sum "$1" | awk '{print $1}' | tr -d '*'; }
+          else
+            sha_of() { shasum -a 256 "$1" | awk '{print $1}'; }
+          fi
+          if [ -n "$(find . -mindepth 1 ! -type f)" ]; then
+            echo "::error::$RUNNER_TEMP/out holds something other than plain files" >&2
+            exit 1
+          fi
+          DIGEST=""
+          for f in $(find . -maxdepth 1 -type f | sed 's|^\./||' | LC_ALL=C sort); do
+            case "$f" in
+              *[!A-Za-z0-9._-]*) echo "::error::unexpected file name: $f" >&2; exit 1 ;;
+            esac
+            DIGEST="${DIGEST:+$DIGEST,}$f:$(sha_of "$f")"
+          done
+          [ -n "$DIGEST" ] || { echo "::error::nothing to hand over" >&2; exit 1; }
+          echo "$DIGEST_KEY=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "$DIGEST" | tr ',' '\n'
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.host_target }}
           path: ${{ runner.temp }}/out/*
           if-no-files-found: error
 
+  # Matrix outputs: GitHub keeps one value per output name for a whole matrix job, and the leg
+  # that finishes last overwrites it. So no two legs ever write the same name: each leg writes
+  # only `sha_<target>` (from `matrix.digest_key`), and the job declares one output per target.
+  # Every value is `file:sha256,...` sorted by name, for every file that leg uploads.
   publish:
-    name: Publish GitHub Release
+    name: Verify, sign & publish GitHub Release
     needs: [verify-tag, macos, windows, linux-hosts]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.verify-tag.outputs.tag }}
+      VERSION: ${{ needs.verify-tag.outputs.version }}
+      PRERELEASE: ${{ needs.verify-tag.outputs.prerelease }}
     steps:
-      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: ${{ runner.temp }}/artifacts
-          merge-multiple: true
-      - name: Generate unified SHA256SUMS.txt
+          pattern: release-*
+      - name: Verify every artifact against its build job's SHA-256 output
+        env:
+          SHA_DARWIN_ARM64: ${{ needs.macos.outputs.sha_darwin_arm64 }}
+          SHA_DARWIN_X64: ${{ needs.macos.outputs.sha_darwin_x64 }}
+          SHA_WINDOWS_X64: ${{ needs.windows.outputs.sha_windows_x64 }}
+          SHA_LINUX_X64: ${{ needs.linux-hosts.outputs.sha_linux_x64 }}
+          SHA_LINUX_ARM64: ${{ needs.linux-hosts.outputs.sha_linux_arm64 }}
         run: |
           set -eu
-          cd "$RUNNER_TEMP/artifacts"
+          mkdir -p "$RUNNER_TEMP/release"
+          digest_of() {
+            (cd "$1" && find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort | while read -r f; do
+              printf '%s:%s\n' "$f" "$(sha256sum "$f" | awk '{print $1}')"
+            done | paste -sd, -)
+          }
+          verify() {
+            artifact=$1 expected=$2
+            dir="$RUNNER_TEMP/artifacts/$artifact"
+            if [ -z "$expected" ]; then
+              echo "::error::$artifact: its build job gave no SHA-256 output" >&2; exit 1
+            fi
+            if [ ! -d "$dir" ] || [ -n "$(find "$dir" -mindepth 1 ! -type f)" ]; then
+              echo "::error::$artifact: missing, or holds something other than plain files" >&2; exit 1
+            fi
+            actual=$(digest_of "$dir")
+            if [ "$actual" != "$expected" ]; then
+              echo "::error::$artifact: downloaded files differ from what its build job hashed" >&2
+              echo "expected: $expected" | tr ',' '\n' >&2
+              echo "actual:   $actual" | tr ',' '\n' >&2
+              exit 1
+            fi
+            for f in "$dir"/*; do
+              name=$(basename "$f")
+              if [ -e "$RUNNER_TEMP/release/$name" ]; then
+                echo "::error::$name comes from more than one build job" >&2; exit 1
+              fi
+              cp "$f" "$RUNNER_TEMP/release/$name"
+            done
+            echo "verified $artifact"
+          }
+          verify release-macos-arm64  "$SHA_DARWIN_ARM64"
+          verify release-macos-x64    "$SHA_DARWIN_X64"
+          verify release-windows-x64  "$SHA_WINDOWS_X64"
+          verify release-linux-x64    "$SHA_LINUX_X64"
+          verify release-linux-arm64  "$SHA_LINUX_ARM64"
+          extra=$(find "$RUNNER_TEMP/artifacts" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | grep -vxE 'release-(macos-arm64|macos-x64|windows-x64|linux-x64|linux-arm64)' || true)
+          if [ -n "$extra" ]; then
+            echo "::error::unexpected artifacts: $extra" >&2; exit 1
+          fi
+          # Each host manifest must name its own archive, version, target and archive digest.
+          python3 - "$RUNNER_TEMP/release" "$VERSION" <<'PY'
+          import hashlib, json, os, sys
+          rel, version = sys.argv[1:]
+          for target, ext in [("darwin-arm64", "tar.gz"), ("darwin-x64", "tar.gz"), ("linux-x64", "tar.gz"),
+                              ("linux-arm64", "tar.gz"), ("windows-x64", "zip")]:
+              archive = f"consensflow4-host-{target}.{ext}"
+              m = json.load(open(os.path.join(rel, f"consensflow4-host-{target}-manifest.json")))
+              sha = hashlib.sha256(open(os.path.join(rel, archive), "rb").read()).hexdigest()
+              got = (m.get("version"), m.get("target"), m.get("archiveName"), m.get("archiveSha256"))
+              if got != (version, target, archive, sha):
+                  sys.exit(f"::error::manifest for {target} does not match its archive: {got}")
+              print(f"manifest ok: {target}")
+          PY
+      - name: Extract the verified static cf-host to sign with (no compile)
+        run: |
+          set -eu
+          SIGNER_DIR="$RUNNER_TEMP/signer"
+          mkdir -p "$SIGNER_DIR"
+          tar -xzf "$RUNNER_TEMP/release/consensflow4-host-linux-x64.tar.gz" -C "$SIGNER_DIR" ./cf-host
+          # The binary must be the one the (verified) linux-x64 manifest lists.
+          python3 - "$SIGNER_DIR/cf-host" "$RUNNER_TEMP/release/consensflow4-host-linux-x64-manifest.json" <<'PY'
+          import hashlib, json, sys
+          binary, manifest = sys.argv[1:]
+          want = {f["name"]: f["sha256"] for f in json.load(open(manifest))["files"]}.get("cf-host")
+          got = hashlib.sha256(open(binary, "rb").read()).hexdigest()
+          if want != got:
+              sys.exit(f"::error::extracted cf-host {got} is not the manifest's {want}")
+          print(f"signer cf-host sha256={got}")
+          PY
+          chmod 755 "$SIGNER_DIR/cf-host"
+          # Bare `cf-host` (or `--help`) would start the host daemon; `release` alone prints its usage.
+          if "$SIGNER_DIR/cf-host" release > "$RUNNER_TEMP/signer-probe.txt" 2>&1; then
+            echo "::error::cf-host release without a subcommand should refuse" >&2; exit 1
+          fi
+          grep -q 'usage: cf-host release' "$RUNNER_TEMP/signer-probe.txt"
+          # Sign a scratch copy with a throwaway key, so a broken signer fails here, not mid-release.
+          PROBE="$RUNNER_TEMP/signer-selftest"
+          mkdir -p "$PROBE"
+          "$SIGNER_DIR/cf-host" release keygen --out "$PROBE" >/dev/null
+          "$SIGNER_DIR/cf-host" release sign --manifest "$RUNNER_TEMP/release/consensflow4-host-linux-x64-manifest.json" --key "$PROBE/signing.pkcs8" --out "$PROBE/probe.sig"
+          [ -s "$PROBE/probe.sig" ]
+          rm -rf "${PROBE:?}"
+          echo "signer ok"
+      - name: Sign the five host manifests (tag pushes only)
+        if: github.event_name == 'push'
+        env:
+          CF4_RELEASE_SIGNING_KEY_B64: ${{ secrets.CF4_RELEASE_SIGNING_KEY }}
+        run: |
+          set -eu
+          if [ -z "${CF4_RELEASE_SIGNING_KEY_B64:-}" ]; then
+            echo "::error::CF4_RELEASE_SIGNING_KEY secret is required for tagged releases" >&2
+            exit 1
+          fi
+          KEY="$RUNNER_TEMP/signing.pkcs8"
+          trap 'rm -f "$RUNNER_TEMP/signing.pkcs8"' EXIT
+          umask 077
+          printf '%s' "$CF4_RELEASE_SIGNING_KEY_B64" | base64 -d > "$KEY"
+          chmod 600 "$KEY"
+          for t in darwin-arm64 darwin-x64 linux-x64 linux-arm64 windows-x64; do
+            "$RUNNER_TEMP/signer/cf-host" release sign \
+              --manifest "$RUNNER_TEMP/release/consensflow4-host-$t-manifest.json" \
+              --key "$KEY" \
+              --out "$RUNNER_TEMP/release/consensflow4-host-$t-manifest.sig"
+            [ -s "$RUNNER_TEMP/release/consensflow4-host-$t-manifest.sig" ]
+            echo "signed consensflow4-host-$t-manifest.json"
+          done
+      - name: Generate SHA256SUMS.txt and check the exact asset list
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/release"
           rm -f SHA256SUMS.txt
-          find . -maxdepth 1 -type f ! -name '*.sha256' -printf '%f\n' | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt
+          find . -maxdepth 1 -type f ! -name '*.sha256' -printf '%f\n' | LC_ALL=C sort | xargs sha256sum > "$RUNNER_TEMP/SHA256SUMS.txt"
+          mv "$RUNNER_TEMP/SHA256SUMS.txt" SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - name: Create or update GitHub Release
+          V="$VERSION"
+          {
+            for a in arm64 x64; do
+              echo "ConsensFlow4-$V-macos-$a.dmg"; echo "ConsensFlow4-$V-macos-$a.dmg.sha256"
+            done
+            for w in setup.exe portable.exe portable.zip; do
+              echo "ConsensFlow4-$V-x64-$w"; echo "ConsensFlow4-$V-x64-$w.sha256"
+            done
+            for t in darwin-arm64 darwin-x64 linux-x64 linux-arm64 windows-x64; do
+              case "$t" in windows-*) echo "consensflow4-host-$t.zip" ;; *) echo "consensflow4-host-$t.tar.gz" ;; esac
+              echo "consensflow4-host-$t-manifest.json"
+              if [ "$EVENT" = "push" ]; then echo "consensflow4-host-$t-manifest.sig"; fi
+            done
+            echo "SHA256SUMS.txt"
+          } | LC_ALL=C sort > "$RUNNER_TEMP/expected-assets.txt"
+          find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort > "$RUNNER_TEMP/actual-assets.txt"
+          if ! diff -u "$RUNNER_TEMP/expected-assets.txt" "$RUNNER_TEMP/actual-assets.txt"; then
+            echo "::error::release assets differ from the expected list (diff above: - missing, + unexpected)" >&2
+            exit 1
+          fi
+          COUNT=$(wc -l < "$RUNNER_TEMP/actual-assets.txt" | tr -d ' ')
+          WANT=26
+          [ "$EVENT" = "push" ] || WANT=21
+          if [ "$COUNT" -ne "$WANT" ]; then
+            echo "::error::expected $WANT assets, found $COUNT" >&2; exit 1
+          fi
+          echo "assets ok: $COUNT"
+      - name: Dry run — what a tag push would publish (manual runs never publish)
+        if: github.event_name != 'push'
+        run: |
+          set -eu
+          echo "DRY RUN: nothing is created, uploaded or published."
+          echo "A push of $TAG (prerelease=$PRERELEASE) would publish these, plus the five signed -manifest.sig files:"
+          (cd "$RUNNER_TEMP/release" && ls -l)
+      - name: Create draft release, upload, verify digests, then publish (tag pushes only)
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.verify-tag.outputs.tag }}
-          VERSION: ${{ needs.verify-tag.outputs.version }}
-          PRERELEASE: ${{ needs.verify-tag.outputs.prerelease }}
         run: |
           set -eu
           NOTES="$RUNNER_TEMP/release-notes.md"
@@ -313,9 +567,50 @@ jobs:
           EXTRA=""
           [ "$PRERELEASE" = "true" ] && EXTRA="--prerelease"
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$RUNNER_TEMP/artifacts/"* --clobber
-            gh release edit "$TAG" --notes-file "$NOTES" $EXTRA
-          else
-            gh release create "$TAG" "$RUNNER_TEMP/artifacts/"* --title "ConsensFlow 4 $TAG" --notes-file "$NOTES" $EXTRA
+          # A published release is never changed; a leftover draft (from a failed run) is replaced.
+          if gh release view "$TAG" --json isDraft --jq .isDraft > "$RUNNER_TEMP/existing.txt" 2>/dev/null; then
+            if [ "$(cat "$RUNNER_TEMP/existing.txt")" != "true" ]; then
+              echo "::error::release $TAG is already published; refusing to change it" >&2
+              exit 1
+            fi
+            echo "replacing leftover draft release $TAG"
+            gh release delete "$TAG" --yes
           fi
+
+          gh release create "$TAG" --draft --verify-tag \
+            --title "ConsensFlow 4 $TAG" --notes-file "$NOTES" $EXTRA \
+            "$RUNNER_TEMP/release"/*
+
+          RELEASE_ID=$(gh api "repos/$GH_REPO/releases?per_page=100" --paginate \
+            --jq ".[] | select(.draft and .tag_name == \"$TAG\") | .id")
+          if [ -z "$RELEASE_ID" ] || [ "$(printf '%s\n' "$RELEASE_ID" | wc -l)" -ne 1 ]; then
+            echo "::error::expected exactly one draft release for $TAG, found: ${RELEASE_ID:-none}" >&2
+            exit 1
+          fi
+
+          # Every uploaded asset must be present, uploaded, and carry the local SHA-256.
+          gh api "repos/$GH_REPO/releases/$RELEASE_ID/assets?per_page=100" --paginate \
+            --jq '.[] | "\(.name) \(.id) \(.state) \(.digest // "")"' | LC_ALL=C sort > "$RUNNER_TEMP/remote-assets.txt"
+          awk '{print $1}' "$RUNNER_TEMP/remote-assets.txt" > "$RUNNER_TEMP/remote-names.txt"
+          if ! diff -u "$RUNNER_TEMP/actual-assets.txt" "$RUNNER_TEMP/remote-names.txt"; then
+            echo "::error::uploaded asset names differ from the local list" >&2; exit 1
+          fi
+          while read -r name id state digest; do
+            want="sha256:$(sha256sum "$RUNNER_TEMP/release/$name" | awk '{print $1}')"
+            if [ "$state" != "uploaded" ]; then
+              echo "::error::$name is in state $state" >&2; exit 1
+            fi
+            if [ -z "$digest" ]; then
+              # No digest from the API: fetch the asset back and hash it.
+              gh api -H "Accept: application/octet-stream" "repos/$GH_REPO/releases/assets/$id" > "$RUNNER_TEMP/asset-check"
+              digest="sha256:$(sha256sum "$RUNNER_TEMP/asset-check" | awk '{print $1}')"
+              rm -f "$RUNNER_TEMP/asset-check"
+            fi
+            if [ "$digest" != "$want" ]; then
+              echo "::error::$name uploaded as $digest, local $want" >&2; exit 1
+            fi
+            echo "uploaded ok: $name"
+          done < "$RUNNER_TEMP/remote-assets.txt"
+
+          gh release edit "$TAG" --draft=false
+          echo "published $TAG"
