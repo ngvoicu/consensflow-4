@@ -444,9 +444,34 @@ pub fn decode_public_key_bytes(raw: &[u8]) -> Result<Vec<u8>, ReleaseError> {
 // HTTPS
 // ---------------------------------------------------------------------------------------------
 
+/// The HTTPS client [`build_https_client`] makes, named for callers that hold one without
+/// depending on `reqwest` themselves.
+pub type HttpsClient = reqwest::Client;
+
 /// Builds the one kind of HTTP client release code uses: `ring` TLS, HTTPS only, at most
 /// [`MAX_REDIRECTS`] redirects each of which must stay on HTTPS, and a whole-request `timeout`.
 pub fn build_https_client(timeout: Duration) -> Result<reqwest::Client, ReleaseError> {
+    https_client_builder(timeout)
+        .build()
+        .map_err(|e| ReleaseError::Download { url: "(HTTPS client)".to_owned(), detail: error_chain(&e) })
+}
+
+/// [`build_https_client`], trusting one more root certificate (PEM) besides the public roots:
+/// for loopback HTTPS fixtures in tests, so no test ever turns certificate checks off.
+pub fn build_https_client_with_extra_root_pem(
+    timeout: Duration,
+    root_cert_pem: &[u8],
+) -> Result<reqwest::Client, ReleaseError> {
+    let refused = |detail: String| ReleaseError::Download { url: "(HTTPS client)".to_owned(), detail };
+    if !root_cert_pem.windows(27).any(|w| w == b"-----BEGIN CERTIFICATE-----") {
+        return Err(refused("the extra root is not a PEM certificate".to_owned()));
+    }
+    let root = reqwest::Certificate::from_pem(root_cert_pem)
+        .map_err(|e| refused(format!("invalid extra root certificate: {}", error_chain(&e))))?;
+    https_client_builder(timeout).add_root_certificate(root).build().map_err(|e| refused(error_chain(&e)))
+}
+
+fn https_client_builder(timeout: Duration) -> reqwest::ClientBuilder {
     ensure_ring_tls_provider();
     let redirects = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= MAX_REDIRECTS {
@@ -467,8 +492,6 @@ pub fn build_https_client(timeout: Duration) -> Result<reqwest::Client, ReleaseE
         .redirect(redirects)
         .timeout(timeout)
         .user_agent(format!("consensflow4/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| ReleaseError::Download { url: "(HTTPS client)".to_owned(), detail: error_chain(&e) })
 }
 
 fn require_https(url: &str) -> Result<reqwest::Url, ReleaseError> {
@@ -534,6 +557,86 @@ pub async fn http_get_bytes_limited(
         append_limited(&mut body, &chunk, max_bytes, url)?;
     }
     Ok(body)
+}
+
+/// Longest `ETag` kept from a response; a longer (or non-printable) one is ignored.
+pub const MAX_ETAG_BYTES: usize = 256;
+/// Most seconds of a `Retry-After` header believed: one day.
+pub const MAX_RETRY_AFTER_SECS: u64 = 24 * 3600;
+
+/// What a conditional GET came back with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConditionalGetOutcome {
+    /// `304`: the document has not changed since the `ETag` sent.
+    NotModified,
+    /// A `2xx` body, and the response's `ETag` if it sent a usable one.
+    Ok { bytes: Vec<u8>, etag: Option<String> },
+    /// `429`: asked to come back later, after `Retry-After` seconds when the server said.
+    RateLimited { retry_after_secs: Option<u64> },
+}
+
+/// GETs an HTTPS `url` into memory like [`http_get_bytes_limited`], sending `If-None-Match` when
+/// given one, and telling `304 Not Modified` and `429 Too Many Requests` apart from a body.
+pub async fn http_get_bytes_conditional(
+    client: &reqwest::Client,
+    url: &str,
+    if_none_match: Option<&str>,
+    max_bytes: u64,
+) -> Result<ConditionalGetOutcome, ReleaseError> {
+    let parsed = require_https(url)?;
+    let mut request = client.get(parsed);
+    if let Some(etag) = if_none_match.and_then(usable_etag) {
+        request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+    }
+    let mut resp = request.send().await.map_err(|e| download_error(url, &e))?;
+    if resp.url().scheme() != "https" {
+        return Err(ReleaseError::InsecureUrl(format!("{url} ended at a non-HTTPS URL")));
+    }
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_MODIFIED {
+        return Ok(ConditionalGetOutcome::NotModified);
+    }
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let retry_after_secs = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_retry_after_secs);
+        return Ok(ConditionalGetOutcome::RateLimited { retry_after_secs });
+    }
+    if !status.is_success() {
+        return Err(ReleaseError::Download { url: url.to_owned(), detail: format!("HTTP {status}") });
+    }
+    let etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .and_then(usable_etag)
+        .map(str::to_owned);
+    if resp.content_length().is_some_and(|len| len > max_bytes) {
+        return Err(ReleaseError::TooLarge { what: url.to_owned(), limit: max_bytes });
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| download_error(url, &e))? {
+        append_limited(&mut body, &chunk, max_bytes, url)?;
+    }
+    Ok(ConditionalGetOutcome::Ok { bytes: body, etag })
+}
+
+/// An `ETag` worth keeping and sending back: 1-256 printable ASCII bytes.
+fn usable_etag(raw: &str) -> Option<&str> {
+    let raw = raw.trim();
+    let printable = raw.bytes().all(|b| b.is_ascii_graphic() || b == b' ');
+    (!raw.is_empty() && raw.len() <= MAX_ETAG_BYTES && printable).then_some(raw)
+}
+
+/// `Retry-After` as whole seconds (the HTTP-date form is not believed), capped at one day.
+fn parse_retry_after_secs(raw: &str) -> Option<u64> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 20 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(raw.parse::<u64>().unwrap_or(u64::MAX).min(MAX_RETRY_AFTER_SECS))
 }
 
 /// Streams an HTTPS `url` into `dest`: through a sibling `<dest>.part`, counting the exact bytes
@@ -1723,5 +1826,231 @@ mod tests {
         assert!(!part.exists());
 
         assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+    }
+    // -----------------------------------------------------------------------------------------
+    // Conditional GET and the loopback HTTPS fixture
+    // -----------------------------------------------------------------------------------------
+
+    /// A self-signed `localhost` / `127.0.0.1` certificate (P-256, `CA:FALSE`, serverAuth, valid to
+    /// 2126) and its key, made only for these tests: a loopback server the client trusts through
+    /// [`build_https_client_with_extra_root_pem`], with certificate checks left on.
+    const FIXTURE_CERT_DER_B64: &str = "MIIBnTCCAUKgAwIBAgIUXlc828bP/C0NJly4CI6Za7y3T7UwCgYIKoZIzj0EAwIwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIwNzExMjc0NFoYDzIxMjYxMTEzMTEyNzQ0WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATL6uEqrPmyyp0jGP5r9A/LvnGccS3P0mVkbcOhd4XFgnUvefi/gi9NKiR60UcoLjJ974lvrZwiL7SQVWYF3KBvo3AwbjAdBgNVHQ4EFgQUI891PO00AXGWe/pOC/CUSXo2UcUwGgYDVR0RBBMwEYIJbG9jYWxob3N0hwR/AAABMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMAoGCCqGSM49BAMCA0kAMEYCIQC6HWLmLdkKY1D/HVMHtM696Txg3GdPuepFhEq9vWegfgIhAPAaQiAMMmgYTyVqJpNiqPgZwqYG/MgdAGiOrKW6luOu";
+    const FIXTURE_KEY_PKCS8_B64: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgzZxjLlI1bnKvc4pe8poLKVbbidR1OgOBQrLPqfs/dCehRANCAATL6uEqrPmyyp0jGP5r9A/LvnGccS3P0mVkbcOhd4XFgnUvefi/gi9NKiR60UcoLjJ974lvrZwiL7SQVWYF3KBv";
+
+    #[allow(deprecated, reason = "ring is the one TLS crypto provider (no aws-lc-rs)")]
+    fn ring_provider() -> rustls::crypto::CryptoProvider {
+        rustls::crypto::ring::default_provider()
+    }
+
+    fn fixture_cert_pem() -> Vec<u8> {
+        let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+        for line in FIXTURE_CERT_DER_B64.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(line).unwrap());
+            pem.push('\n');
+        }
+        pem.push_str("-----END CERTIFICATE-----\n");
+        pem.into_bytes()
+    }
+
+    /// One canned response: status line, extra headers, body.
+    struct Canned {
+        status: &'static str,
+        headers: Vec<(&'static str, String)>,
+        body: Vec<u8>,
+    }
+
+    impl Canned {
+        fn new(status: &'static str, body: &[u8]) -> Self {
+            Self { status, headers: Vec::new(), body: body.to_vec() }
+        }
+
+        fn header(mut self, name: &'static str, value: &str) -> Self {
+            self.headers.push((name, value.to_owned()));
+            self
+        }
+    }
+
+    /// A blocking HTTPS/1.1 server on `127.0.0.1` answering one connection per canned response,
+    /// in order, and recording each request's head (lowercased).
+    struct LoopbackHttps {
+        port: u16,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl LoopbackHttps {
+        fn start(responses: Vec<Canned>) -> Self {
+            use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+            let cert = CertificateDer::from(STANDARD.decode(FIXTURE_CERT_DER_B64).unwrap());
+            let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(STANDARD.decode(FIXTURE_KEY_PKCS8_B64).unwrap()));
+            let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(ring_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key)
+                .unwrap();
+            let config = std::sync::Arc::new(config);
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = requests.clone();
+            std::thread::spawn(move || {
+                let mut responses = responses.into_iter();
+                let mut next = responses.next();
+                while let Some(canned) = next.take() {
+                    let Ok((tcp, _)) = listener.accept() else { return };
+                    let conn = rustls::ServerConnection::new(config.clone()).unwrap();
+                    let mut tls = rustls::StreamOwned::new(conn, tcp);
+                    match read_request_head(&mut tls) {
+                        Some(head) => {
+                            seen.lock().unwrap().push(head.to_ascii_lowercase());
+                            let mut out = format!(
+                                "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                                canned.status,
+                                canned.body.len()
+                            );
+                            for (name, value) in &canned.headers {
+                                out.push_str(&format!("{name}: {value}\r\n"));
+                            }
+                            out.push_str("\r\n");
+                            let _ = tls.write_all(out.as_bytes());
+                            let _ = tls.write_all(&canned.body);
+                            tls.conn.send_close_notify();
+                            let _ = tls.flush();
+                            next = responses.next();
+                        }
+                        // A refused handshake uses up no canned response.
+                        None => next = Some(canned),
+                    }
+                }
+            });
+            Self { port, requests }
+        }
+
+        fn url(&self, path: &str) -> String {
+            format!("https://localhost:{}{path}", self.port)
+        }
+
+        fn requests(&self) -> Vec<String> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    fn read_request_head(tls: &mut impl io::Read) -> Option<String> {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if head.len() > 16 * 1024 || tls.read(&mut byte).ok()? == 0 {
+                return None;
+            }
+            head.push(byte[0]);
+        }
+        String::from_utf8(head).ok()
+    }
+
+    fn fixture_client() -> reqwest::Client {
+        build_https_client_with_extra_root_pem(FEED_TIMEOUT, &fixture_cert_pem()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn conditional_get_reads_etag_then_sends_it_and_tells_304_from_429() {
+        let server = LoopbackHttps::start(vec![
+            Canned::new("200 OK", b"feed-v1").header("ETag", "\"abc123\""),
+            Canned::new("304 Not Modified", b""),
+            Canned::new("429 Too Many Requests", b"slow down").header("Retry-After", "120"),
+            Canned::new("429 Too Many Requests", b""),
+            Canned::new("500 Internal Server Error", b"oops"),
+            Canned::new("200 OK", &[7u8; 64]),
+        ]);
+        let client = fixture_client();
+        let url = server.url("/alpha.json");
+
+        let first = http_get_bytes_conditional(&client, &url, None, 1024).await.unwrap();
+        assert_eq!(first, ConditionalGetOutcome::Ok { bytes: b"feed-v1".to_vec(), etag: Some("\"abc123\"".into()) });
+        let second = http_get_bytes_conditional(&client, &url, Some("\"abc123\""), 1024).await.unwrap();
+        assert_eq!(second, ConditionalGetOutcome::NotModified);
+        let third = http_get_bytes_conditional(&client, &url, None, 1024).await.unwrap();
+        assert_eq!(third, ConditionalGetOutcome::RateLimited { retry_after_secs: Some(120) });
+        let fourth = http_get_bytes_conditional(&client, &url, None, 1024).await.unwrap();
+        assert_eq!(fourth, ConditionalGetOutcome::RateLimited { retry_after_secs: None });
+        let err = http_get_bytes_conditional(&client, &url, None, 1024).await.unwrap_err();
+        assert!(matches!(&err, ReleaseError::Download { detail, .. } if detail.contains("500")), "{err:?}");
+        let err = http_get_bytes_conditional(&client, &url, None, 63).await.unwrap_err();
+        assert!(matches!(err, ReleaseError::TooLarge { limit: 63, .. }), "{err:?}");
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 6);
+        assert!(!requests[0].contains("if-none-match"), "{}", requests[0]);
+        assert!(requests[1].contains("if-none-match: \"abc123\"\r\n"), "{}", requests[1]);
+        assert!(requests[0].starts_with("get /alpha.json http/1.1\r\n"), "{}", requests[0]);
+    }
+
+    #[tokio::test]
+    async fn the_fixture_is_refused_without_its_extra_root_and_bad_pem_is_refused() {
+        let server = LoopbackHttps::start(vec![Canned::new("200 OK", b"ok")]);
+        let plain = build_https_client(FEED_TIMEOUT).unwrap();
+        let err = http_get_bytes_conditional(&plain, &server.url("/x"), None, 1024).await.unwrap_err();
+        assert!(matches!(err, ReleaseError::Download { .. }), "certificate checks are off: {err:?}");
+        // The same server is trusted once its root is added.
+        let got = http_get_bytes_conditional(&fixture_client(), &server.url("/x"), None, 1024).await.unwrap();
+        assert_eq!(got, ConditionalGetOutcome::Ok { bytes: b"ok".to_vec(), etag: None });
+
+        for bad in [&b""[..], b"not a certificate", b"-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n"] {
+            assert!(build_https_client_with_extra_root_pem(FEED_TIMEOUT, bad).is_err(), "{bad:?}");
+        }
+        let err = http_get_bytes_conditional(&plain, "http://127.0.0.1:9/feed", Some("\"x\""), 10).await.unwrap_err();
+        assert!(matches!(err, ReleaseError::InsecureUrl(_)), "{err:?}");
+    }
+
+    #[test]
+    fn etags_and_retry_after_are_bounded() {
+        assert_eq!(usable_etag(" W/\"v1\" "), Some("W/\"v1\""));
+        assert_eq!(usable_etag(""), None);
+        assert_eq!(usable_etag("bad\u{7f}tag"), None);
+        assert_eq!(usable_etag("caf\u{e9}"), None);
+        assert_eq!(usable_etag(&"e".repeat(MAX_ETAG_BYTES)).map(str::len), Some(MAX_ETAG_BYTES));
+        assert_eq!(usable_etag(&"e".repeat(MAX_ETAG_BYTES + 1)), None);
+
+        assert_eq!(parse_retry_after_secs("120"), Some(120));
+        assert_eq!(parse_retry_after_secs(" 0 "), Some(0));
+        assert_eq!(parse_retry_after_secs("99999999999"), Some(MAX_RETRY_AFTER_SECS));
+        assert_eq!(parse_retry_after_secs("18446744073709551616"), Some(MAX_RETRY_AFTER_SECS));
+        assert_eq!(parse_retry_after_secs("Wed, 21 Oct 2015 07:28:00 GMT"), None);
+        assert_eq!(parse_retry_after_secs("-5"), None);
+        assert_eq!(parse_retry_after_secs(""), None);
+    }
+
+    /// Set in the child process [`ring_tls_works_in_a_fresh_process`] starts.
+    const TLS_CHILD_SENTINEL: &str = "CF4_TLS_CHILD_CHECK";
+
+    /// Runs itself again as a brand-new test process, where no `rustls` crypto provider has been
+    /// installed by anything: building the release HTTPS client there must install `ring` and
+    /// complete a real TLS handshake, never panic with "no process-level CryptoProvider".
+    #[test]
+    fn ring_tls_works_in_a_fresh_process() {
+        if cf_base::env::Env::from_process().os(TLS_CHILD_SENTINEL).is_some() {
+            assert!(rustls::crypto::CryptoProvider::get_default().is_none(), "a provider was installed already");
+            build_https_client(FEED_TIMEOUT).unwrap();
+            let installed = rustls::crypto::CryptoProvider::get_default().expect("no provider after building");
+            let suites =
+                |p: &rustls::crypto::CryptoProvider| p.cipher_suites.iter().map(|s| s.suite()).collect::<Vec<_>>();
+            assert_eq!(suites(installed), suites(&ring_provider()));
+            let server = LoopbackHttps::start(vec![Canned::new("200 OK", b"child")]);
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let got =
+                runtime.block_on(http_get_bytes_conditional(&fixture_client(), &server.url("/c"), None, 64)).unwrap();
+            assert_eq!(got, ConditionalGetOutcome::Ok { bytes: b"child".to_vec(), etag: None });
+            return;
+        }
+        let name = "release::tests::ring_tls_works_in_a_fresh_process";
+        let out = cf_process::Program::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1", "--nocapture"])
+            .env(TLS_CHILD_SENTINEL, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.success(), "child failed ({:?}):\n{stdout}\n{stderr}", out.code);
+        assert!(stdout.contains("1 passed"), "the child ran no test:\n{stdout}\n{stderr}");
+        assert!(!stderr.contains("CryptoProvider"), "{stderr}");
     }
 }
