@@ -1,6 +1,6 @@
 {
   "productName": "ConsensFlow 4",
-  "version": "4.0.0-alpha.5",
+  "version": "4.0.0-alpha.6",
   "identifier": "dev.ngvoicu.consensflow4",
   "build": {
     "frontendDist": "../ui/dist",
