@@ -4,7 +4,14 @@
 #
 #   scripts/sign-macos.sh --app <path/to/App.app> --dmg <path/to/Out.dmg> \
 #                         --entitlements <path/to/Entitlements.plist> \
-#                         [--smoke-native] [--adhoc]
+#                         [--smoke-native] [--adhoc] \
+#                         [--tar <path/to/Out.app.tar.gz>] \
+#                         [--check-bin <path/to/cf-host> --arch <arm64|x64>] \
+#                         [--max-minos <ver>] [--expect-version <semver>]
+#
+# --tar writes the signed (and, without --adhoc, stapled) .app as a clean ustar .app.tar.gz for
+# the in-app updater, plus <tar>.sha256. --check-bin then checks that archive with
+# `cf-host release check-mac-archive` (UPD-07).
 #
 # Without --adhoc, ALL FIVE Apple secrets MUST be present in the environment:
 #   APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD, APPLE_API_KEY, APPLE_API_KEY_ID, APPLE_API_ISSUER
@@ -16,6 +23,17 @@ DMG=""
 ENTITLEMENTS=""
 SMOKE_NATIVE=0
 ADHOC=0
+TAR=""
+CHECK_BIN=""
+ARCH=""
+MAX_MINOS="11.0"
+EXPECT_VERSION=""
+
+need_value() {
+    case "${2-}" in
+        ""|--*) echo "sign-macos.sh: $1 needs a value" >&2; exit 2 ;;
+    esac
+}
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -24,6 +42,11 @@ while [ $# -gt 0 ]; do
         --entitlements) ENTITLEMENTS="$2"; shift 2 ;;
         --smoke-native) SMOKE_NATIVE=1; shift ;;
         --adhoc) ADHOC=1; shift ;;
+        --tar) need_value "$1" "${2-}"; TAR="$2"; shift 2 ;;
+        --check-bin) need_value "$1" "${2-}"; CHECK_BIN="$2"; shift 2 ;;
+        --arch) need_value "$1" "${2-}"; ARCH="$2"; shift 2 ;;
+        --max-minos) need_value "$1" "${2-}"; MAX_MINOS="$2"; shift 2 ;;
+        --expect-version) need_value "$1" "${2-}"; EXPECT_VERSION="$2"; shift 2 ;;
         *) echo "sign-macos.sh: unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -31,6 +54,18 @@ done
 [ -n "$APP" ] && [ -d "$APP" ] || { echo "sign-macos.sh: --app must point to an existing .app bundle" >&2; exit 2; }
 [ -n "$DMG" ] || { echo "sign-macos.sh: --dmg is required" >&2; exit 2; }
 [ -n "$ENTITLEMENTS" ] && [ -f "$ENTITLEMENTS" ] || { echo "sign-macos.sh: --entitlements file not found" >&2; exit 2; }
+case "$TAR" in
+    ""|*.app.tar.gz) ;;
+    *) echo "sign-macos.sh: --tar must name a .app.tar.gz file" >&2; exit 2 ;;
+esac
+if [ -n "$CHECK_BIN" ]; then
+    [ -n "$TAR" ] || { echo "sign-macos.sh: --check-bin needs --tar" >&2; exit 2; }
+    [ -x "$CHECK_BIN" ] || { echo "sign-macos.sh: --check-bin is not an executable file: $CHECK_BIN" >&2; exit 2; }
+    case "$ARCH" in
+        arm64|x64) ;;
+        *) echo "sign-macos.sh: --check-bin needs --arch arm64|x64" >&2; exit 2 ;;
+    esac
+fi
 
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 plutil -lint "$ENTITLEMENTS" >/dev/null
@@ -38,6 +73,7 @@ plutil -lint "$ENTITLEMENTS" >/dev/null
 BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Contents/Info.plist")
 APP_NAME=$(basename "$APP" .app)
 mkdir -p "$(dirname "$DMG")"
+[ -z "$TAR" ] || mkdir -p "$(dirname "$TAR")"
 
 SCRATCH=$(mktemp -d)
 chmod 700 "$SCRATCH"
@@ -85,6 +121,28 @@ run_signed_smoke() {
     echo "Signed-bundle smoke test: PASSED"
 }
 
+# Re-verify the (stapled) bundle, then pack it for the in-app updater: ustar, no AppleDouble
+# `._` files, xattrs (quarantine, provenance), ACLs or file flags, and entry names that start at
+# "<Name>.app/" (no "./"), as `cf-host release check-mac-archive` and the app's unpacker require.
+make_update_tar() {
+    codesign --verify --deep --strict "$APP"
+    [ -n "$TAR" ] || return 0
+    rm -f "$TAR" "$TAR.sha256"
+    COPYFILE_DISABLE=1 tar --format ustar --no-mac-metadata --no-xattrs --no-acls --no-fflags \
+        -C "$(dirname "$APP")" -czf "$TAR" "$(basename "$APP")"
+    shasum -a 256 "$TAR" | awk -v f="$(basename "$TAR")" '{print $1 "  " f}' > "$TAR.sha256"
+    echo "Update archive: $TAR ($(du -h "$TAR" | awk '{print $1}'))"
+    if [ -n "$CHECK_BIN" ]; then
+        if [ -n "$EXPECT_VERSION" ]; then
+            "$CHECK_BIN" release check-mac-archive --archive "$TAR" --arch "$ARCH" \
+                --max-minos "$MAX_MINOS" --expect-version "$EXPECT_VERSION"
+        else
+            "$CHECK_BIN" release check-mac-archive --archive "$TAR" --arch "$ARCH" \
+                --max-minos "$MAX_MINOS"
+        fi
+    fi
+}
+
 notarize_and_check() {
     ARTIFACT="$1"
     LABEL="$2"
@@ -125,6 +183,7 @@ if [ "$ADHOC" -eq 1 ]; then
     done
     codesign --force --timestamp=none --entitlements "$ENTITLEMENTS" --sign - "$APP"
     codesign --verify --deep --strict "$APP"
+    make_update_tar
 
     if [ "$SMOKE_NATIVE" -eq 1 ]; then
         run_signed_smoke
@@ -226,6 +285,7 @@ ditto -c -k --keepParent "$APP" "$APP_ZIP"
 notarize_and_check "$APP_ZIP" "app"
 xcrun stapler staple "$APP"
 xcrun stapler validate "$APP"
+make_update_tar
 
 # Assemble DMG around the already-stapled .app bundle.
 STAGE_DMG="$SCRATCH/stage-dmg"

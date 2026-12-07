@@ -27,8 +27,11 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
+      notes_sha256: ${{ steps.notes.outputs.notes_sha256 }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - id: meta
         env:
           EVENT: ${{ github.event_name }}
@@ -80,9 +83,85 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
           echo "Preparing release tag=$TAG version=$VERSION prerelease=$PRERELEASE event=$EVENT"
+      - name: Release notes body (annotated tag message, else the commit log)
+        id: notes
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -eu
+          if [ "$EVENT" = "push" ]; then
+            # checkout may leave the pushed tag lightweight; fetch the real tag object.
+            git fetch --force origin "+refs/tags/${TAG}:refs/tags/${TAG}"
+          fi
+          OUT="$RUNNER_TEMP/notes"
+          mkdir -p "$OUT"
+          python3 - "$TAG" "$OUT/release-notes-body.md" <<'PY'
+          import re, subprocess, sys
+          tag, out = sys.argv[1:]
+          LIMIT = 65_536
+          def git(*args, check=True):
+              r = subprocess.run(["git", *args], capture_output=True)
+              if check and r.returncode != 0:
+                  sys.exit(f"::error::git {' '.join(args)} failed: {r.stderr.decode(errors='replace')}")
+              return r
+          def cap(lines, unit):
+              # Whole lines only, <= LIMIT bytes in all, including the "... omitted" line.
+              lines = [l.encode() for l in lines]
+              total = sum(len(l) + 1 for l in lines)
+              if total <= LIMIT:
+                  return b"".join(l + b"\n" for l in lines)
+              kept, size = [], 0
+              for i, l in enumerate(lines):
+                  tail = f"... ({len(lines) - i - 1} more {unit} omitted)\n".encode()
+                  if size + len(l) + 1 + len(tail) > LIMIT:
+                      break
+                  kept.append(l); size += len(l) + 1
+              tail = f"... ({len(lines) - len(kept)} more {unit} omitted)\n".encode()
+              return b"".join(l + b"\n" for l in kept) + tail
+          ref = f"refs/tags/{tag}"
+          have_tag = git("rev-parse", "-q", "--verify", ref, check=False).returncode == 0
+          body = ""
+          if have_tag and git("cat-file", "-t", ref).stdout.strip() == b"tag":
+              raw = git("cat-file", "tag", ref).stdout.decode("utf-8", errors="replace")
+              msg = raw.split("\n\n", 1)[1] if "\n\n" in raw else ""
+              # Drop a PGP / SSH / X.509 signature block appended to the message.
+              msg = re.split(r"^-----BEGIN (?:PGP SIGNATURE|SSH SIGNATURE|SIGNED MESSAGE)-----$", msg, maxsplit=1, flags=re.M)[0]
+              body = "\n".join(l.rstrip() for l in msg.strip().splitlines())
+          if body:
+              data = cap(body.splitlines(), "lines")
+              print(f"notes: annotated tag message of {tag}", file=sys.stderr)
+          else:
+              rev = f"{ref}^{{commit}}" if have_tag else "HEAD"
+              prev = git("describe", "--tags", "--abbrev=0", "--match", "v*", f"{rev}^", check=False)
+              if prev.returncode == 0 and prev.stdout.strip():
+                  args = [f"{prev.stdout.decode().strip()}..{rev}"]
+                  how = f"commits since {prev.stdout.decode().strip()}"
+              else:
+                  args = ["-n", "50", rev]
+                  how = "last 50 commits (no earlier v* tag)"
+              log = git("log", "--no-merges", "--format=%h %s", *args).stdout.decode("utf-8", errors="replace")
+              lines = [f"- {l}" for l in log.splitlines() if l.strip()]
+              if not lines:
+                  lines = ["- (no commits)"]
+              data = cap(lines, "commits")
+              print(f"notes: {how} ({len(lines)})", file=sys.stderr)
+          assert len(data) <= LIMIT
+          data.decode("utf-8")
+          open(out, "wb").write(data)
+          PY
+          echo "notes_sha256=$(sha256sum "$OUT/release-notes-body.md" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          echo "----- release notes body -----"
+          cat "$OUT/release-notes-body.md"
+      - uses: actions/upload-artifact@v4
+        with:
+          # Not `release-*`: publish downloads that pattern as release assets.
+          name: meta-release-notes
+          path: ${{ runner.temp }}/notes/release-notes-body.md
+          if-no-files-found: error
 
   macos:
-    name: macOS (${{ matrix.arch }}) desktop DMG & host archive
+    name: macOS (${{ matrix.arch }}) desktop DMG, update archive & host archive
     needs: verify-tag
     runs-on: macos-latest
     timeout-minutes: 150
@@ -125,7 +204,7 @@ jobs:
         run: npm install -g pnpm@12
       - name: Build unsigned macOS .app (${{ matrix.arch }}, zero signing secrets)
         run: sh scripts/package-macos-release.sh --arch "${{ matrix.arch }}" --out "$RUNNER_TEMP/out" --unsigned-only
-      - name: Sign, smoke-test & notarize macOS .app + .dmg (${{ matrix.arch }})
+      - name: Sign, smoke-test & notarize macOS .app + .dmg, pack .app.tar.gz (${{ matrix.arch }})
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -136,20 +215,24 @@ jobs:
           set -eu
           APP="target/macos-release-build-${{ matrix.arch }}/ConsensFlow 4.app"
           DMG="$RUNNER_TEMP/out/ConsensFlow4-${{ needs.verify-tag.outputs.version }}-macos-${{ matrix.arch }}.dmg"
-          EXTRA=""
+          TAR="$RUNNER_TEMP/out/ConsensFlow4-${{ needs.verify-tag.outputs.version }}-macos-${{ matrix.arch }}.app.tar.gz"
+          set --
           NATIVE_ARCH=$(uname -m)
           if [ "${{ matrix.arch }}" = "arm64" ] && [ "$NATIVE_ARCH" = "arm64" ] || [ "${{ matrix.arch }}" = "x64" ] && [ "$NATIVE_ARCH" = "x86_64" ]; then
-            EXTRA="--smoke-native"
+            # On the native leg the bundle's own signed cf-host checks the archive early; publish checks both again.
+            set -- --smoke-native --check-bin "$APP/Contents/MacOS/cf-host" --arch "${{ matrix.arch }}" \
+              --expect-version "${{ needs.verify-tag.outputs.version }}"
           fi
           # Publishing tag pushes NEVER fall back to ad-hoc signing (`#20`).
           if [ "${{ github.event_name }}" != "push" ] && [ -z "${APPLE_CERTIFICATE:-}" ]; then
-            EXTRA="$EXTRA --adhoc"
+            set -- "$@" --adhoc
           fi
           sh scripts/sign-macos.sh \
             --app "$APP" \
             --dmg "$DMG" \
+            --tar "$TAR" \
             --entitlements apps/desktop/Entitlements.plist \
-            $EXTRA
+            "$@"
       - name: Build unsigned host-only archive (${{ matrix.host_target }}, no signing key)
         run: |
           set -eu
@@ -371,6 +454,26 @@ jobs:
         with:
           path: ${{ runner.temp }}/artifacts
           pattern: release-*
+      - uses: actions/download-artifact@v4
+        with:
+          name: meta-release-notes
+          path: ${{ runner.temp }}/meta-release-notes
+      - name: Verify the release notes body against verify-tag's SHA-256
+        env:
+          NOTES_SHA256: ${{ needs.verify-tag.outputs.notes_sha256 }}
+        run: |
+          set -eu
+          SRC="$RUNNER_TEMP/meta-release-notes/release-notes-body.md"
+          if [ -z "$NOTES_SHA256" ] || [ ! -f "$SRC" ] || [ -n "$(find "$RUNNER_TEMP/meta-release-notes" -mindepth 1 ! -path "$SRC")" ]; then
+            echo "::error::meta-release-notes: missing, unexpected files, or no SHA-256 from verify-tag" >&2; exit 1
+          fi
+          GOT=$(sha256sum "$SRC" | awk '{print $1}')
+          if [ "$GOT" != "$NOTES_SHA256" ]; then
+            echo "::error::release notes body $GOT differs from verify-tag's $NOTES_SHA256" >&2; exit 1
+          fi
+          # Kept outside the asset folder; UPD-08's `make-feed --notes-file` reads it from here too.
+          cp "$SRC" "$RUNNER_TEMP/release-notes-body.md"
+          echo "release notes body ok: $GOT"
       - name: Verify every artifact against its build job's SHA-256 output
         env:
           SHA_DARWIN_ARM64: ${{ needs.macos.outputs.sha_darwin_arm64 }}
@@ -464,6 +567,17 @@ jobs:
           [ -s "$PROBE/probe.sig" ]
           rm -rf "${PROBE:?}"
           echo "signer ok"
+      - name: Check both macOS update archives (.app.tar.gz)
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/release"
+          for a in arm64 x64; do
+            T="ConsensFlow4-$VERSION-macos-$a.app.tar.gz"
+            sha256sum -c "$T.sha256"
+            "$RUNNER_TEMP/signer/cf-host" release check-mac-archive \
+              --archive "$T" --arch "$a" --max-minos 11.0 --expect-version "$VERSION"
+            echo "macOS update archive ok: $T"
+          done
       - name: Sign the five host manifests (tag pushes only)
         if: github.event_name == 'push'
         env:
@@ -501,6 +615,7 @@ jobs:
           {
             for a in arm64 x64; do
               echo "ConsensFlow4-$V-macos-$a.dmg"; echo "ConsensFlow4-$V-macos-$a.dmg.sha256"
+              echo "ConsensFlow4-$V-macos-$a.app.tar.gz"; echo "ConsensFlow4-$V-macos-$a.app.tar.gz.sha256"
             done
             for w in setup.exe portable.exe portable.zip; do
               echo "ConsensFlow4-$V-x64-$w"; echo "ConsensFlow4-$V-x64-$w.sha256"
@@ -518,8 +633,8 @@ jobs:
             exit 1
           fi
           COUNT=$(wc -l < "$RUNNER_TEMP/actual-assets.txt" | tr -d ' ')
-          WANT=26
-          [ "$EVENT" = "push" ] || WANT=21
+          WANT=30
+          [ "$EVENT" = "push" ] || WANT=25
           if [ "$COUNT" -ne "$WANT" ]; then
             echo "::error::expected $WANT assets, found $COUNT" >&2; exit 1
           fi
@@ -531,6 +646,8 @@ jobs:
           echo "DRY RUN: nothing is created, uploaded or published."
           echo "A push of $TAG (prerelease=$PRERELEASE) would publish these, plus the five signed -manifest.sig files:"
           (cd "$RUNNER_TEMP/release" && ls -l)
+          echo "----- release notes body -----"
+          cat "$RUNNER_TEMP/release-notes-body.md"
       - name: Create draft release, upload, verify digests, then publish (tag pushes only)
         if: github.event_name == 'push'
         env:
@@ -561,8 +678,18 @@ jobs:
           - \`consensflow4-host-linux-arm64.tar.gz\` *(static musl)*
           - \`consensflow4-host-windows-x64.zip\` *(includes SHA-256-verified ConPTY 1.25.260930003)*
 
+          ## macOS Update Archives (in-app updater)
+
+          - \`ConsensFlow4-$VERSION-macos-arm64.app.tar.gz\`
+          - \`ConsensFlow4-$VERSION-macos-x64.app.tar.gz\`
+
           All SHA-256 digests are listed in \`SHA256SUMS.txt\`.
+
+          ## What's Changed
+
           EOF
+          # Appended as is: the body is data, never expanded by the shell.
+          cat "$RUNNER_TEMP/release-notes-body.md" >> "$NOTES"
 
           EXTRA=""
           [ "$PRERELEASE" = "true" ] && EXTRA="--prerelease"
