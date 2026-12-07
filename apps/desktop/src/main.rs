@@ -638,6 +638,18 @@ fn main() -> ExitCode {
                             session.close();
                         }
                     };
+                    // The last thing done here: every descriptor this process holds becomes
+                    // close-on-exec, so a program started after the loop ends (Tauri's restart
+                    // into an updated app) is left none of its sockets, pipes or terminals.
+                    match std::panic::catch_unwind(cf_process::close_all_on_exec) {
+                        Ok(Ok(())) => {}
+                        Ok(Err(why)) => {
+                            let _ = writeln!(std::io::stderr(), "consensflow4: at exit: {why}");
+                        }
+                        Err(_) => {
+                            let _ = writeln!(std::io::stderr(), "consensflow4: at exit: the descriptor sweep panicked");
+                        }
+                    }
                 }
             });
             ExitCode::SUCCESS

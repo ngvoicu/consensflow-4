@@ -338,6 +338,7 @@ version = "4.0.0-alpha.6"
 dependencies = [
  "cf-base",
  "cf-host",
+ "cf-process",
  "cf-proto",
  "serde",
  "serde_json",
@@ -430,6 +431,7 @@ dependencies = [
 name = "cf-process"
 version = "4.0.0-alpha.6"
 dependencies = [
+ "libc",
  "rustix",
  "windows-sys 0.61.2",
 ]

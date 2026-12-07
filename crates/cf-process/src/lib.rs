@@ -3,6 +3,7 @@
 //! ([`Program::converse`]), and the lock every start takes, a window's program in its terminal
 //! included ([`while_starting`]).
 
+mod descriptors;
 pub mod identity;
 pub mod tree;
 #[cfg(windows)]
@@ -12,6 +13,8 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Mutex, PoisonError};
+
+pub use descriptors::{close_all_on_exec, hold_only_the_streams};
 
 /// Held while a process is being started, and by nothing else. macOS makes a pipe and marks
 /// it close-on-exec in two steps; a process started on another thread between the two would
