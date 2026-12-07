@@ -1,6 +1,7 @@
 pub mod board;
 pub mod bootstrap;
 pub mod client;
+pub mod desktop_feed;
 pub mod found;
 pub mod fs;
 pub mod history;

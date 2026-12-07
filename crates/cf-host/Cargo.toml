@@ -25,6 +25,7 @@ reqwest.workspace = true
 ring.workspace = true
 rustls.workspace = true
 ruzstd.workspace = true
+semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
