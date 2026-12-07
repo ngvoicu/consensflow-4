@@ -161,7 +161,7 @@ if ($LASTEXITCODE -ne 0) { throw "makensis installer failed" }
 # Write SHA-256 files for all three artifacts
 foreach ($artifact in @($ZipPath, $PortableExe, $SetupExe)) {
     $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $artifact).Hash.ToLowerInvariant()
-    "$sha  $(Split-Path -Leaf $artifact)" | Set-Content -Encoding ASCII "$artifact.sha256"
+    [System.IO.File]::WriteAllText("$artifact.sha256", "$sha  $(Split-Path -Leaf $artifact)`n", [System.Text.Encoding]::ASCII)
     Write-Host "Built: $artifact (sha256=$sha)"
 }
 
