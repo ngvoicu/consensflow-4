@@ -407,14 +407,14 @@ mod tests {
         for (name, text) in sources {
             assert!(!text.contains("CF4_TEST_UPDATER"), "{name} names a CF4_TEST_UPDATER_* variable");
         }
-        let this = include_str!("mod.rs");
+        let this = include_str!("mod.rs").replace("\r\n", "\n");
         let code = this.split("#[cfg(test)]").next().unwrap();
         assert!(!code.contains("CF4_TEST_UPDATER"));
         assert!(code.contains("#[cfg(feature = \"test-door\")]\npub mod test_override;"));
         assert!(code
             .contains("#[cfg(feature = \"test-door\")]\n    let config = test_override::with_fixture(env, config)?;"));
 
-        let kind = include_str!("install_kind.rs");
+        let kind = include_str!("install_kind.rs").replace("\r\n", "\n");
         let kind_code = kind.split("#[cfg(test)]\n#[allow").next().unwrap();
         assert!(kind_code.contains(
             "#[cfg(any(test, feature = \"test-door\"))]\npub const TEST_UPDATER_URL_VAR: &str = \"CF4_TEST_UPDATER_URL\";"
