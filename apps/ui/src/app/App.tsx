@@ -15,6 +15,15 @@ import { ask } from "../host/board";
 import type { Link } from "../host/link";
 import type { MachinesApi, MachinesState } from "../host/machines";
 import { PROTOCOL_VERSION } from "../host/protocol";
+import {
+  dismissVersion,
+  FIRST_QUIET_CHECK_MS,
+  nextQuietDelay,
+  updateBadge,
+  updateBadgeLabel,
+  type UpdateSnapshot,
+  type UpdatesApi,
+} from "../host/updates";
 import { InboxRead, type InboxShown } from "../state/inboxRead";
 import { BoardPage } from "./Board";
 import { ChiefColumn } from "./ChiefColumn";
@@ -22,6 +31,7 @@ import { InboxDialog, StackDialog } from "./Dialogs";
 import { AddMachineDialog } from "./dialogs/AddMachineDialog";
 import { ImportCf3Dialog } from "./dialogs/ImportCf3Dialog";
 import { MachineSettingsDialog } from "./dialogs/MachineSettingsDialog";
+import { UpdatesDialog } from "./dialogs/UpdatesDialog";
 import { useBoard, useLinkState, useProjects } from "./hooks";
 import { waitingForYou } from "./lanes";
 import {
@@ -48,6 +58,7 @@ import { isMenuKey, projectToShow, takesTasks } from "./projectForms";
 import { type Back, type ProjectAction, ProjectMenu } from "./ProjectMenu";
 import { TaskDrawer } from "./TaskDrawer";
 import { cardAsked, cardsOf } from "./TerminalCard";
+import { showsUpdatesBanners, UpdatesBanner } from "./UpdatesBanner";
 import { WorkersColumn } from "./WorkersColumn";
 
 /**
@@ -60,11 +71,14 @@ export function App({
   note,
   chooseFolder,
   machines,
+  updates,
 }: {
   link: Link;
   note?: string;
   chooseFolder?: () => Promise<string | null>;
   machines?: MachinesApi;
+  /** The desktop shell's own updater; absent in a browser and in tests. */
+  updates?: UpdatesApi | undefined;
 }) {
   const state = useLinkState(link);
   const [machinesState, setMachinesState] = useState<MachinesState>({
@@ -101,6 +115,7 @@ export function App({
     | { kind: "specsSettings" }
     | { kind: "addMachine" }
     | { kind: "machineSettings" }
+    | { kind: "updates" }
     | { kind: "rename" | "describe" | "settings" | "remove"; slug: string; fromMenu: boolean }
     | null
   >(null);
@@ -113,6 +128,85 @@ export function App({
     const timer = window.setTimeout(() => setSaid(null), 6000);
     return () => window.clearTimeout(timer);
   }, [said]);
+  const [updateSnapshot, setUpdateSnapshot] = useState<UpdateSnapshot | null>(null);
+  // The version whose banner was dismissed here, for when session storage cannot keep it.
+  const [dismissedUpdate, setDismissedUpdate] = useState<string | null>(null);
+  useEffect(() => {
+    if (!updates) {
+      return;
+    }
+    let live = true;
+    const offChanged = updates.onChanged((next) => setUpdateSnapshot(next));
+    const offOpen = updates.onOpenDialog(() => setDialog({ kind: "updates" }));
+    const offResume = updates.onResumeNotice((notice) => setSaid(notice.text));
+    updates
+      .snapshot()
+      // An event that came first is as new as this answer, or newer.
+      .then((first) => live && setUpdateSnapshot((was) => was ?? first))
+      .catch(() => undefined);
+    updates
+      .takeResumeNotice()
+      .then((notice) => {
+        if (live && notice) {
+          setSaid(notice.text);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      live = false;
+      offChanged();
+      offOpen();
+      offResume();
+    };
+  }, [updates]);
+  // Quiet checks: 10 s after the window starts, then about every 6 h (±10%), never before the
+  // feed's backoff ends. The shell skips any that would be pointless (a download running...).
+  const quietPolling =
+    updateSnapshot !== null &&
+    updateSnapshot.pollingEnabled &&
+    updateSnapshot.autoPoll !== false &&
+    !updateSnapshot.swapped;
+  const backoffUntil = useRef<number | null>(null);
+  backoffUntil.current = updateSnapshot?.backoffUntilMs ?? null;
+  const firstQuietCheckDone = useRef(false);
+  useEffect(() => {
+    if (!updates || !quietPolling) {
+      return;
+    }
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = (delay: number) => {
+      timer = setTimeout(() => {
+        firstQuietCheckDone.current = true;
+        let pending: Promise<unknown>;
+        try {
+          pending = updates.check(false).then((next) => {
+            if (!stopped) {
+              setUpdateSnapshot(next);
+              backoffUntil.current = next.backoffUntilMs;
+            }
+          });
+        } catch {
+          pending = Promise.resolve();
+        }
+        void pending
+          .catch(() => undefined)
+          .then(() => {
+            if (!stopped) {
+              schedule(nextQuietDelay(Date.now(), backoffUntil.current));
+            }
+          });
+      }, delay);
+    };
+    schedule(firstQuietCheckDone.current ? nextQuietDelay(Date.now(), backoffUntil.current) : FIRST_QUIET_CHECK_MS);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [updates, quietPolling]);
+  const updateDot = updates ? updateBadge(updateSnapshot) : null;
+  const showBanners = Boolean(updates && updateSnapshot && showsUpdatesBanners(updateSnapshot, dismissedUpdate));
+  const hostLine = state.kind === "noHost" || state.kind === "connecting" || Boolean(state.health && state.health.status !== "connected");
   const [closing, setClosing] = useState(false);
   const [sidebarBusy, setSidebarBusy] = useState<string | null>(null);
   const [folds, setFolds] = useState<Folds>(keptFolds);
@@ -501,6 +595,7 @@ export function App({
             onSelect={(id) => void selectMachine(id)}
             onAddMachine={() => setDialog({ kind: "addMachine" })}
             onOpenSettings={() => setDialog({ kind: "machineSettings" })}
+            {...(updates ? { onOpenUpdates: () => setDialog({ kind: "updates" }), updateBadge: updateDot } : {})}
           />
         ) : null}
         <div className="session-id">
@@ -509,6 +604,19 @@ export function App({
         </div>
         {note ? <span className="bar-note">{note}</span> : null}
         <span className="spacer" />
+        {updates ? (
+          <button
+            type="button"
+            className="quiet-button updates-button"
+            data-update-state={updateDot ?? undefined}
+            aria-label={updateDot ? `Updates (${updateBadgeLabel(updateDot)})` : "Updates"}
+            title={updateDot ? `Updates: ${updateBadgeLabel(updateDot)}` : "Updates"}
+            onClick={() => setDialog({ kind: "updates" })}
+          >
+            Updates
+            {updateDot ? <span className="updates-dot" data-update-state={updateDot} aria-hidden="true" /> : null}
+          </button>
+        ) : null}
         <button type="button" className="quiet-button" data-waiting={waiting > 0 ? "true" : undefined} disabled={!board} onClick={openInbox}>
           Inbox{waiting > 0 ? ` (${waiting})` : ""}
         </button>
@@ -526,46 +634,62 @@ export function App({
         </button>
       </header>
 
-      {state.kind === "noHost" ? (
-        <p className="host-down" role="alert">
-          <strong>
-            {state.reason === "terminal"
-              ? state.terminalCode === "protocolIncompatible"
-                ? `Incompatible host on ${activeMachineLabel}.`
-                : `Connection to ${activeMachineLabel} needs attention.`
-              : "The host is not running."}
-          </strong>{" "}
-          {state.why}{" "}
-          {state.reason === "terminal" ? (
-            <>
-              {machines ? (
-                <button type="button" className="quiet-button" onClick={() => setDialog({ kind: "machineSettings" })}>
-                  Machine settings
-                </button>
-              ) : null}{" "}
-              <button type="button" className="quiet-button" onClick={() => link.retryNow?.()}>
-                Retry
-              </button>
-            </>
-          ) : (
-            "This window asks again by itself."
-          )}
-        </p>
-      ) : state.kind === "connecting" ? (
-        <p className="host-down" role="status" data-tone="waiting">
-          <strong>Connecting to {isRemote ? activeMachineLabel : "the host"}…</strong>
-        </p>
-      ) : state.health && state.health.status !== "connected" ? (
-        <p className="host-down" role="status" data-tone="waiting">
-          <strong>
-            {state.health.status === "unreachable"
-              ? `${activeMachineLabel} is unreachable.`
-              : `Connection to ${activeMachineLabel} is degraded.`}
-          </strong>{" "}
-          {state.health.status === "unreachable"
-            ? "Waiting to reconnect; remote agents continue running."
-            : `Missed ${state.health.missedPongs} heartbeat(s).`}
-        </p>
+      {hostLine || showBanners ? (
+        <div className="shell-banners">
+          {state.kind === "noHost" ? (
+            <p className="host-down" role="alert">
+              <strong>
+                {state.reason === "terminal"
+                  ? state.terminalCode === "protocolIncompatible"
+                    ? `Incompatible host on ${activeMachineLabel}.`
+                    : `Connection to ${activeMachineLabel} needs attention.`
+                  : "The host is not running."}
+              </strong>{" "}
+              {state.why}{" "}
+              {state.reason === "terminal" ? (
+                <>
+                  {machines ? (
+                    <button type="button" className="quiet-button" onClick={() => setDialog({ kind: "machineSettings" })}>
+                      Machine settings
+                    </button>
+                  ) : null}{" "}
+                  <button type="button" className="quiet-button" onClick={() => link.retryNow?.()}>
+                    Retry
+                  </button>
+                </>
+              ) : (
+                "This window asks again by itself."
+              )}
+            </p>
+          ) : state.kind === "connecting" ? (
+            <p className="host-down" role="status" data-tone="waiting">
+              <strong>Connecting to {isRemote ? activeMachineLabel : "the host"}…</strong>
+            </p>
+          ) : state.health && state.health.status !== "connected" ? (
+            <p className="host-down" role="status" data-tone="waiting">
+              <strong>
+                {state.health.status === "unreachable"
+                  ? `${activeMachineLabel} is unreachable.`
+                  : `Connection to ${activeMachineLabel} is degraded.`}
+              </strong>{" "}
+              {state.health.status === "unreachable"
+                ? "Waiting to reconnect; remote agents continue running."
+                : `Missed ${state.health.missedPongs} heartbeat(s).`}
+            </p>
+          ) : null}
+          {updates && updateSnapshot && showBanners ? (
+            <UpdatesBanner
+              updates={updates}
+              snapshot={updateSnapshot}
+              dismissed={dismissedUpdate}
+              onDismiss={(version) => {
+                dismissVersion(version);
+                setDismissedUpdate(version);
+              }}
+              onOpenDialog={() => setDialog({ kind: "updates" })}
+            />
+          ) : null}
+        </div>
       ) : null}
 
       <nav className="sidebar" aria-label="Projects">
@@ -933,6 +1057,9 @@ export function App({
           onResumeReconnect={() => link.resumeReconnect?.()}
           onClose={closeDialog}
         />
+      ) : null}
+      {updates && dialog?.kind === "updates" ? (
+        <UpdatesDialog updates={updates} snapshot={updateSnapshot} link={link} onSnapshot={setUpdateSnapshot} onClose={closeDialog} />
       ) : null}
 
       {inboxShown ? (

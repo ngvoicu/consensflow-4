@@ -311,6 +311,7 @@ mod tests {
             channel: Channel::Alpha,
             preference_problem: None,
             polling_enabled: false,
+            auto_poll: false,
             in_app_supported: false,
             local_network_notice: None,
             last_checked_ms: None,

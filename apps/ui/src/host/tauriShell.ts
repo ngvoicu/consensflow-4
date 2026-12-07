@@ -1,6 +1,7 @@
 // The desktop shell's Tauri commands: active host transport, folder picker, and multi-machine control (`RM-13`).
 
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { HostRequest } from "../bindings/HostRequest";
 import type { HostResponse } from "../bindings/HostResponse";
 import type { ShellCalls } from "./link";
@@ -15,6 +16,7 @@ import type {
   RemoteProbe,
   UpdateHostOutcome,
 } from "./machines";
+import type { LocalHostReadinessView, ResumeNoticeView, UpdateSnapshot, UpdatesApi } from "./updates";
 
 type Message = Parameters<Parameters<ShellCalls["connect"]>[0]>[0];
 
@@ -90,6 +92,85 @@ export const tauriMachines: MachinesApi = {
   },
   localHostRestart(resumeProjects) {
     return invoke<LocalHostRestartOutcome>("local_host_restart", { resumeProjects: resumeProjects ?? true });
+  },
+};
+
+/**
+ * Listens to a shell event; the answer stops listening at once, even before Tauri's own
+ * `listen` has resolved (the listener is then dropped as soon as it does, and hears nothing).
+ */
+function subscribe<T>(event: string, onPayload: (payload: T) => void): () => void {
+  let stopped = false;
+  let unlisten: UnlistenFn | null = null;
+  listen<T>(event, (heard) => {
+    if (!stopped) {
+      onPayload(heard.payload);
+    }
+  })
+    .then((stop) => {
+      if (stopped) {
+        stop();
+      } else {
+        unlisten = stop;
+      }
+    })
+    .catch(() => undefined);
+  return () => {
+    if (stopped) {
+      return;
+    }
+    stopped = true;
+    unlisten?.();
+    unlisten = null;
+  };
+}
+
+/** The window's own updater (`UPD-12`..`UPD-19`). */
+export const tauriUpdates: UpdatesApi = {
+  snapshot() {
+    return invoke<UpdateSnapshot>("updates_snapshot");
+  },
+  check(force) {
+    return invoke<UpdateSnapshot>("updates_check", { force });
+  },
+  setChannel(channel) {
+    return invoke<UpdateSnapshot>("updates_set_channel", { channel });
+  },
+  keepChannel() {
+    return invoke<UpdateSnapshot>("updates_keep_channel");
+  },
+  download() {
+    return invoke<UpdateSnapshot>("updates_download");
+  },
+  install(restartHost) {
+    return invoke<UpdateSnapshot>("updates_install", { restartHost: restartHost ?? null });
+  },
+  pauseAndInstall() {
+    return invoke<UpdateSnapshot>("updates_pause_and_install");
+  },
+  readiness() {
+    return invoke<LocalHostReadinessView>("updates_readiness");
+  },
+  takeResumeNotice() {
+    return invoke<ResumeNoticeView | null>("updates_take_resume_notice");
+  },
+  openPage(version) {
+    return invoke<void>("updates_open_page", { version: version ?? null });
+  },
+  openLocalNetworkSettings() {
+    return invoke<void>("updates_open_local_network_settings");
+  },
+  dismissLocalNetworkNotice() {
+    return invoke<UpdateSnapshot>("updates_dismiss_local_network_notice");
+  },
+  onChanged(listener) {
+    return subscribe<UpdateSnapshot>("updates://changed", listener);
+  },
+  onOpenDialog(listener) {
+    return subscribe<unknown>("updates://open-dialog", () => listener());
+  },
+  onResumeNotice(listener) {
+    return subscribe<ResumeNoticeView>("updates://resume-notice", listener);
   },
 };
 

@@ -160,9 +160,11 @@ button:disabled { opacity: .45; cursor: default; }
   white-space: nowrap;
 }
 
+/* The lines under the command bar (the host's, then the window's updates) stack here, in
+   order; with none of them shown the track takes no room. */
+.shell-banners { grid-area: down; display: flex; flex-direction: column; min-width: 0; }
 /* The host down: a line under the command bar, there until it is back. */
 .host-down {
-  grid-area: down;
   margin: 0;
   padding: 10px 16px;
   border-bottom: 1px solid rgba(248, 113, 113, .45);

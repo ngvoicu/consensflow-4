@@ -161,6 +161,9 @@ pub struct UpdateSnapshot {
     /// Set while `updates.json` could not be read; it is left on disk until the person chooses.
     pub preference_problem: Option<String>,
     pub polling_enabled: bool,
+    /// Whether the pages check by themselves on a timer (10 s after start, then about every
+    /// 6 h). Never in a `test-door` build, where a test asks for every check itself.
+    pub auto_poll: bool,
     pub in_app_supported: bool,
     pub local_network_notice: Option<LocalNetworkNotice>,
     pub last_checked_ms: Option<u64>,
@@ -562,6 +565,7 @@ impl UpdateManager {
             channel: inner.prefs.prefs.channel,
             preference_problem: inner.prefs.problem.clone(),
             polling_enabled: config.install_kind.polling_enabled(),
+            auto_poll: config.install_kind.polling_enabled() && cfg!(not(feature = "test-door")),
             in_app_supported: config.install_kind.in_app_install_supported(),
             local_network_notice: inner.local_network_notice.clone(),
             last_checked_ms: inner.prefs.prefs.last_checked_ms,
@@ -1567,6 +1571,7 @@ mod tests {
         assert_eq!(json["channel"], "alpha");
         assert_eq!(json["preferenceProblem"], serde_json::Value::Null);
         assert_eq!(json["pollingEnabled"], true);
+        assert_eq!(json["autoPoll"], cfg!(not(feature = "test-door")));
         assert_eq!(json["inAppSupported"], true);
         assert_eq!(json["localNetworkNotice"], serde_json::Value::Null);
         assert_eq!(json["lastCheckedMs"], T0);

@@ -68,6 +68,8 @@ export function MachineSwitcher({
   onSelect,
   onAddMachine,
   onOpenSettings,
+  onOpenUpdates,
+  updateBadge,
 }: {
   activeMachineId: string;
   machines: MachineProfile[];
@@ -78,6 +80,10 @@ export function MachineSwitcher({
   onSelect: (machineId: string) => void;
   onAddMachine: () => void;
   onOpenSettings: () => void;
+  /** Opens the window's Updates dialog; without it the menu has no "Check for updates…". */
+  onOpenUpdates?: (() => void) | undefined;
+  /** The Updates button's state (`available`, `ready`, `error`, `notice`), shown as a dot. */
+  updateBadge?: string | null | undefined;
 }) {
   const [open, setOpen] = useState(false);
   const boxRef = useRef<HTMLDivElement>(null);
@@ -199,6 +205,22 @@ export function MachineSwitcher({
           >
             <span className="machine-option-name">Machine settings…</span>
           </button>
+          {onOpenUpdates ? (
+            <button
+              type="button"
+              role="menuitem"
+              className="machine-option"
+              onClick={() => {
+                setOpen(false);
+                onOpenUpdates();
+              }}
+            >
+              <span className="machine-option-name">
+                Check for updates…
+                {updateBadge ? <span className="updates-dot" data-update-state={updateBadge} aria-hidden="true" /> : null}
+              </span>
+            </button>
+          ) : null}
         </div>
       ) : null}
     </div>
