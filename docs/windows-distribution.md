@@ -42,10 +42,10 @@ Microsoft's current onboarding flow offers free registration for both individual
 3. Complete identity verification. Individual verification uses a Microsoft account plus government-issued ID/selfie flow.
 4. Open Partner Center's **Apps and games** area.
 5. Reserve the product name, preferably `ConsensFlow 4`, before building the final MSIX identity.
-6. Record the Store-assigned package identity fields needed by `AppxManifest.xml`:
-   - `Identity Name`
-   - `Publisher` (the exact Store publisher subject string)
-   - `PublisherDisplayName`
+6. Record the Store-assigned package identity fields needed by `AppxManifest.xml` (and optionally set them as GitHub Actions repository variables so `.github/workflows/release.yml` stamps the Store identity directly; when unset, CI falls back to `dev.ngvoicu.consensflow4.dev`):
+   - `Identity Name` (`MSIX_IDENTITY_NAME`)
+   - `Publisher` (`MSIX_PUBLISHER`, the exact Store publisher subject string starting with `CN=`)
+   - `PublisherDisplayName` (`MSIX_PUBLISHER_DISPLAY_NAME`)
 7. Do not reuse the development identity in a Store submission package.
 
 ## MSIX Package Checklist
@@ -61,8 +61,8 @@ Use this checklist once `scripts/package-windows-msix.ps1` and `apps/desktop/msi
   - `<commitCount>` must fit the MSIX integer limit and must increase for subsequent submissions.
 - [ ] Include the same runtime payload as the other Windows formats: `cf-desktop.exe`, `cf-host.exe`, `cf4.exe`, WebView2 loader/runtime glue, pinned ConPTY runtime, license notices, icons, and release metadata.
 - [ ] Include required Store tile assets (`Square44x44Logo`, `Square150x150Logo`, `StoreLogo`, and wide/logo variants required by the listing/package).
-- [ ] Declare `rescap:runFullTrust` because this is a full-trust Win32/Desktop Bridge style application.
-- [ ] Add `rescap:unvirtualizedResources` **only if** the live MSIX spike proves that child coding-agent CLIs need direct, unvirtualized access to their normal user configuration locations. Do not add it preemptively without evidence.
+- [x] Declare `rescap:runFullTrust` because this is a full-trust Win32/Desktop Bridge style application.
+- [x] Live MSIX spike (`UPD-24`, `2026-12-07` on Windows 11): **omit** `rescap:unvirtualizedResources` (child harness CLIs run without package identity, `%USERPROFILE%\.consensflow4` is unvirtualized, and default `LocalCache` keeps WebView2 `EBWebView` across MSIX upgrades — never flip this later or `localStorage` moves) and **declare** `cf4.exe` and `cf-host.exe` as hidden `<Application AppListEntry="none">` entries so identity-less child harnesses can execute them from `WindowsApps`.
 - [ ] Detect package identity at runtime with `GetCurrentPackageFullName` and map it to the Store install kind.
 - [ ] In Store builds, disable all direct update-feed requests and show “Managed by Microsoft Store”.
 - [ ] In Store builds, hide the local NT service **“Boot”** mode. Do not install or require a local Windows service.

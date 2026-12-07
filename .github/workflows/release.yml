@@ -281,7 +281,7 @@ jobs:
           if-no-files-found: error
 
   windows:
-    name: Windows x64 (setup exe, portable exe, portable zip & host archive)
+    name: Windows x64 (MSIX, setup exe, portable exe, portable zip & host archive)
     needs: verify-tag
     runs-on: windows-latest
     timeout-minutes: 60
@@ -317,6 +317,13 @@ jobs:
       - name: Build Windows desktop installer, portable exe, portable zip & smoke-test
         shell: pwsh
         run: pwsh -File scripts/package-windows-native.ps1 -OutDir "$env:RUNNER_TEMP\out"
+      - name: Build unsigned Microsoft Store MSIX package (Partner Center re-signs)
+        shell: pwsh
+        env:
+          MSIX_IDENTITY_NAME: ${{ vars.MSIX_IDENTITY_NAME }}
+          MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
+          MSIX_PUBLISHER_DISPLAY_NAME: ${{ vars.MSIX_PUBLISHER_DISPLAY_NAME }}
+        run: pwsh -File scripts/package-windows-msix.ps1 -StageDir target/windows-native-stage/ConsensFlow4 -OutDir "$env:RUNNER_TEMP\out"
       - name: Build unsigned Windows host-only archive (no signing key)
         shell: bash
         run: |
@@ -380,7 +387,8 @@ jobs:
   # repackages the portable zip, portable exe, setup exe and host archive around them, signs both
   # installers, and only then writes the .sha256 files, smoke-tests and hands publish
   # `release-windows-x64-signed`. Microsoft's own conpty.dll, OpenConsole.exe and WebView2Loader.dll keep
-  # their own signatures and are never submitted.
+  # their own signatures and are never submitted. The unsigned MSIX (.msix + .msix.sha256) is carried
+  # forward unchanged because Microsoft Partner Center signs Store packages itself (`UPD-27`).
   # Optional variables: SIGNPATH_SIGNING_POLICY (default release-signing), SIGNPATH_BINARIES_ARTIFACT_CONFIG
   # (default binaries) and SIGNPATH_INSTALLERS_ARTIFACT_CONFIG (default installers).
   windows-sign:
@@ -635,6 +643,23 @@ jobs:
       - name: Write the .sha256 files of the final signed bytes and smoke-test the signed portable exe
         shell: pwsh
         run: pwsh -File scripts/package-windows-native.ps1 -Mode ChecksumsAndSmoke -OutDir "$env:RUNNER_TEMP\out"
+      - name: Carry forward the unsigned MSIX package (Partner Center signs it on upload)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $name = "ConsensFlow4-$env:VERSION-x64.msix"
+          $src = Join-Path $env:RUNNER_TEMP "unsigned\$name"
+          $srcSha = "$src.sha256"
+          $dst = Join-Path $env:RUNNER_TEMP "out\$name"
+          $dstSha = "$dst.sha256"
+          Copy-Item -LiteralPath $src -Destination $dst -Force
+          Copy-Item -LiteralPath $srcSha -Destination $dstSha -Force
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $dst).Hash.ToLowerInvariant()
+          $recorded = [System.IO.File]::ReadAllText($dstSha, [System.Text.Encoding]::ASCII)
+          if ($recorded -ne "$actual  $name`n") {
+            throw "${name}.sha256 mismatch or non-LF ending: got $($recorded.Trim()) vs $actual"
+          }
+          Write-Host "carried forward unsigned $name (sha256=$actual)"
       - name: Record SHA-256 of every file this job hands to publish
         id: digest
         shell: bash
@@ -998,6 +1023,7 @@ jobs:
             for w in setup.exe portable.exe portable.zip; do
               echo "ConsensFlow4-$V-x64-$w"; echo "ConsensFlow4-$V-x64-$w.sha256"
             done
+            echo "ConsensFlow4-$V-x64.msix"; echo "ConsensFlow4-$V-x64.msix.sha256"
             for t in darwin-arm64 darwin-x64 linux-x64 linux-arm64 windows-x64; do
               case "$t" in windows-*) echo "consensflow4-host-$t.zip" ;; *) echo "consensflow4-host-$t.tar.gz" ;; esac
               echo "consensflow4-host-$t-manifest.json"
@@ -1010,9 +1036,13 @@ jobs:
             echo "::error::release assets differ from the expected list (diff above: - missing, + unexpected)" >&2
             exit 1
           fi
+          for w in setup.exe portable.exe portable.zip; do
+            sha256sum -c "ConsensFlow4-$V-x64-$w.sha256"
+          done
+          sha256sum -c "ConsensFlow4-$V-x64.msix.sha256"
           COUNT=$(wc -l < "$RUNNER_TEMP/actual-assets.txt" | tr -d ' ')
-          WANT=30
-          [ "$EVENT" = "push" ] || WANT=25
+          WANT=32
+          [ "$EVENT" = "push" ] || WANT=27
           if [ "$COUNT" -ne "$WANT" ]; then
             echo "::error::expected $WANT assets, found $COUNT" >&2; exit 1
           fi
@@ -1071,6 +1101,7 @@ jobs:
 
           - **macOS (Apple Silicon):** \`ConsensFlow4-$VERSION-macos-arm64.dmg\` *(Developer ID signed & Apple notarized)*
           - **macOS (Intel):** \`ConsensFlow4-$VERSION-macos-x64.dmg\` *(Developer ID signed & Apple notarized)*
+          - **Windows x64 — Microsoft Store MSIX (unsigned):** \`ConsensFlow4-$VERSION-x64.msix\` *(unsigned package for Microsoft Partner Center upload, where Microsoft re-signs it for free)*
           - **Windows x64 — Setup Installer:** \`ConsensFlow4-$VERSION-x64-setup.exe\` *(per-user NSIS installer, Start Menu & Desktop shortcuts)*
           - **Windows x64 — Single-File Portable:** \`ConsensFlow4-$VERSION-x64-portable.exe\` *(self-extracting launcher, no installer)*
           - **Windows x64 — Portable ZIP:** \`ConsensFlow4-$VERSION-x64-portable.zip\` *(unpacked portable folder)*
