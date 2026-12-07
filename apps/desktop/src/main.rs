@@ -983,6 +983,63 @@ fn close_connections(handle: &tauri::AppHandle) {
     };
 }
 
+/// Windows' end of a Store install of the window (`UPD-25`, `updates/win_lifecycle.rs`): it is
+/// restarted after a Store update or a restart of Windows, and the local host's open projects
+/// are saved to be resumed by the next window. Nothing of it is fatal: what fails is logged.
+#[cfg(windows)]
+fn attach_windows_session_end(app: &tauri::App) {
+    use updates::install_kind::{classify_install, probe_install};
+    use updates::win_lifecycle;
+
+    let shell = app.state::<Shell>();
+    let probe = probe_install(&shell.env);
+    if !win_lifecycle::wanted(&classify_install(&probe), &probe.windows.package) {
+        return;
+    }
+    let Some(cf_home) = shell.cf_home.clone() else {
+        return;
+    };
+    let hwnd = match app.get_webview_window("main").map(|window| window.hwnd()) {
+        Some(Ok(hwnd)) => Some(hwnd.0),
+        Some(Err(why)) => {
+            let _ = writeln!(std::io::stderr(), "consensflow4: updates: the main window has no handle: {why}");
+            None
+        }
+        None => None,
+    };
+    let handle = app.handle().clone();
+    let open_projects: win_lifecycle::OpenProjects = Box::new(move || open_projects_at_session_end(&handle));
+    for why in win_lifecycle::activate(hwnd, cf_home, open_projects) {
+        let _ = writeln!(std::io::stderr(), "consensflow4: updates: {why}");
+    }
+}
+
+/// The local host's open projects, asked from the window's own thread while Windows ends it: the
+/// thread waits at most [`updates::win_lifecycle::SAVE_BUDGET`], whatever the host does.
+#[cfg(windows)]
+fn open_projects_at_session_end(handle: &tauri::AppHandle) -> Result<Vec<String>, String> {
+    use updates::win_lifecycle::SAVE_BUDGET;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let app = handle.clone();
+    tauri::async_runtime::spawn(async move {
+        let shell = app.state::<Shell>();
+        let asked = async {
+            let active = if *shell.active_machine_id.lock().await == "local" {
+                shell.session.lock().await.clone()
+            } else {
+                None
+            };
+            handoff::open_local_projects(active.as_deref(), &shell.socket).await
+        };
+        let listed = tokio::time::timeout(SAVE_BUDGET, asked)
+            .await
+            .unwrap_or_else(|_| Err(format!("no answer within {SAVE_BUDGET:?}")));
+        let _ = tx.send(listed);
+    });
+    rx.recv_timeout(SAVE_BUDGET).unwrap_or_else(|_| Err(format!("no answer within {SAVE_BUDGET:?}")))
+}
+
 /// What the window does before it quits for a relaunch after an update: what its own exit
 /// does, then Tauri's cleanup before a process exit.
 #[cfg(any(target_os = "macos", windows))]
@@ -1079,6 +1136,8 @@ fn main() -> ExitCode {
             .setup(move |app| {
                 let _ = attach_host_menu(app);
                 attach_updates_listener(app);
+                #[cfg(windows)]
+                attach_windows_session_end(app);
                 if let Some(at) = at {
                     test_door::open(app.handle().clone(), door, at);
                 }
@@ -1120,6 +1179,8 @@ fn main() -> ExitCode {
         .setup(|app| {
             let _ = attach_host_menu(app);
             attach_updates_listener(app);
+            #[cfg(windows)]
+            attach_windows_session_end(app);
             Ok(())
         });
 

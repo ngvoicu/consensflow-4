@@ -27,6 +27,7 @@ pub mod prefs;
 #[cfg(feature = "test-door")]
 pub mod test_override;
 pub mod win_install;
+pub mod win_lifecycle;
 
 use manager::{InstallTicket, SwapMarker, UpdateManager, UpdatePhase, UpdateSnapshot, UpdaterConfig};
 

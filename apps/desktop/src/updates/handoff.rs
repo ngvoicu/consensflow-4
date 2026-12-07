@@ -250,6 +250,28 @@ async fn open_projects(session: &HostSession, hello: &HostHelloInfo) -> Result<V
     }
 }
 
+/// The projects open on the local host, with nothing paused or stopped (`UPD-25`: Windows is
+/// ending the window). Asked through `active`, the window's own connection to the local host,
+/// when it has one; otherwise by connecting to `socket`, without starting a host. Empty when no
+/// host runs there. The caller bounds the time it waits.
+#[cfg_attr(not(windows), allow(dead_code, reason = "Windows ends a Store install this way; tested everywhere"))]
+pub async fn open_local_projects(active: Option<&HostSession>, socket: &Path) -> Result<Vec<String>, String> {
+    if let Some(session) = active.filter(|s| !s.is_closed()) {
+        if let Some(hello) = session.hello_info() {
+            return open_projects(session, hello).await.map(|open| distinct_slugs(&open));
+        }
+    }
+    let Some((session, greeting)) = connect_any(socket, "window-session-end").await? else {
+        return Ok(Vec::new());
+    };
+    let open = match HostHelloInfo::from_response(&greeting) {
+        Some(hello) => open_projects(&session, &hello).await.map(|open| distinct_slugs(&open)),
+        None => Err("the local host greeted this window in a way it does not know".to_owned()),
+    };
+    session.close();
+    open
+}
+
 /// Pauses every open project of the local host on `socket` and stops it, then waits (at most
 /// `timeout`) until it is gone. The open projects are saved to be resumed before any is closed.
 ///
@@ -892,6 +914,55 @@ mod tests {
             let host = start_host(&home, &socket).await;
             let why = wait_until_local_host_down(&socket, Duration::from_millis(300)).await.unwrap_err();
             assert!(why.contains("still answers") && why.contains("cf4 host stop"), "{why}");
+            let stopped = pause_and_stop_local_host(&socket, &home, HOST_DOWN_TIMEOUT).await.unwrap();
+            assert!(stopped.stopped);
+            tokio::time::timeout(Duration::from_secs(5), host).await.unwrap().unwrap();
+        });
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_open_projects_are_listed_for_the_end_of_a_session_without_pausing_any() {
+        let home = scratch_home("sessend");
+        let socket = home.join("h.sock");
+        block_on(async {
+            // No host: nothing is open, and none is started.
+            assert_eq!(open_local_projects(None, &socket).await.unwrap(), Vec::<String>::new());
+            assert!(probe_local_protocol(&socket).await.is_none());
+
+            let host = start_host(&home, &socket).await;
+            let (session, _) = HostSession::connect_local(&socket, HelloOptions::local("t")).await.unwrap();
+            let mut slugs = Vec::new();
+            for name in ["alpha", "beta"] {
+                let dir = home.join("work").join(name);
+                std::fs::create_dir_all(&dir).unwrap();
+                let added = person(
+                    &session,
+                    None,
+                    BoardCall::ProjectAdd { dir: dir.to_string_lossy().into_owned(), name: Some(name.into()) },
+                )
+                .await;
+                let BoardReply::Project { project, .. } = added else {
+                    panic!("not added: {added:?}");
+                };
+                slugs.push(project.slug);
+            }
+            let _ = person(&session, Some(&slugs[1]), BoardCall::ProjectClose).await;
+            let before = listed(&session).await;
+
+            // Through the window's own connection, and through a connection of its own.
+            assert_eq!(open_local_projects(Some(&session), &socket).await.unwrap(), vec![slugs[0].clone()]);
+            assert_eq!(open_local_projects(None, &socket).await.unwrap(), vec![slugs[0].clone()]);
+            // A closed connection of the window's is not asked: the socket is.
+            let closed = HostSession::connect_local(&socket, HelloOptions::local("t")).await.unwrap().0;
+            closed.close();
+            closed.closed().await;
+            assert_eq!(open_local_projects(Some(&closed), &socket).await.unwrap(), vec![slugs[0].clone()]);
+            // Nothing was paused, and nothing was saved: only listed.
+            assert_eq!(listed(&session).await, before);
+            assert!(!resume_marker_path(&home).exists());
+
+            drop(session);
             let stopped = pause_and_stop_local_host(&socket, &home, HOST_DOWN_TIMEOUT).await.unwrap();
             assert!(stopped.stopped);
             tokio::time::timeout(Duration::from_secs(5), host).await.unwrap().unwrap();

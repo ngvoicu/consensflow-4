@@ -31,9 +31,11 @@ libc = "0.2"
 
 # How the window was installed on Windows: the MSIX package identity (Appx) and the NSIS
 # installer's InstallDir (Registry). The update preferences replace their file atomically
-# (FileSystem: ReplaceFileW, MoveFileExW).
+# (FileSystem: ReplaceFileW, MoveFileExW). A Store install asks to be restarted after an update
+# (Recovery: RegisterApplicationRestart) and sees Windows end it (Shell: SetWindowSubclass;
+# WindowsAndMessaging: WM_QUERYENDSESSION, WM_ENDSESSION), `src/updates/win_lifecycle.rs`.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx", "Win32_System_Registry"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx", "Win32_System_Recovery", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [features]
 # The UI's pages are put inside the program (apps/ui/dist). Without it the program looks for

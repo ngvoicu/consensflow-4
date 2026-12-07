@@ -33,6 +33,38 @@ pub enum ServiceError {
     RolledBack { timeout: Duration, why: String },
     #[error("new release failed health check within {timeout:?} (no previous release to roll back to): {why}")]
     ActivationFailed { timeout: Duration, why: String },
+    #[error("{0}")]
+    Unsupported(&'static str),
+}
+
+/// Why a Microsoft Store (MSIX) install refuses the boot service (`UPD-25`).
+pub const MSIX_BOOT_REFUSAL: &str = "Unattended boot service mode is not available for Microsoft Store (MSIX) \
+     installations: a Windows service runs outside the package, where Windows does not let it start the package's \
+     programs. Use the user background service (--mode user).";
+
+/// Whether installing the service in `mode` is refused, and why: the boot service, from a process
+/// that runs inside an MSIX package.
+pub fn install_refusal(mode: MachineRunMode, packaged: bool) -> Option<&'static str> {
+    (packaged && mode == MachineRunMode::Boot).then_some(MSIX_BOOT_REFUSAL)
+}
+
+/// Whether this process runs inside an MSIX package: `GetCurrentPackageFullName` answers
+/// `ERROR_SUCCESS`, or `ERROR_INSUFFICIENT_BUFFER` for the empty buffer asked with here.
+#[cfg(windows)]
+pub fn running_in_msix_package() -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
+    use windows_sys::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
+
+    let mut length = 0u32;
+    // SAFETY: a zero length with no buffer only asks how long the name is.
+    let status = unsafe { GetCurrentPackageFullName(&mut length, std::ptr::null_mut()) };
+    status == ERROR_SUCCESS || status == ERROR_INSUFFICIENT_BUFFER
+}
+
+/// No other system has MSIX packages.
+#[cfg(not(windows))]
+pub fn running_in_msix_package() -> bool {
+    false
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,6 +279,9 @@ pub fn install_service_with_options(
     env: &cf_base::env::Env,
     register_os_service: bool,
 ) -> Result<ServiceStatus, ServiceError> {
+    if let Some(why) = install_refusal(mode, running_in_msix_package()) {
+        return Err(ServiceError::Unsupported(why));
+    }
     let (cf_host_bin, cf4_bin) = release_binaries(release_dir);
     let _ = &cf4_bin;
     if !cf_host_bin.is_file() {
@@ -683,6 +718,31 @@ async fn wait_for_hello(socket: &Path, timeout: Duration) -> Result<HostHelloInf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_store_install_refuses_the_boot_service_and_only_it() {
+        assert_eq!(install_refusal(MachineRunMode::Boot, true), Some(MSIX_BOOT_REFUSAL));
+        assert_eq!(install_refusal(MachineRunMode::User, true), None);
+        assert_eq!(install_refusal(MachineRunMode::Boot, false), None);
+        assert_eq!(install_refusal(MachineRunMode::User, false), None);
+        assert!(MSIX_BOOT_REFUSAL
+            .starts_with("Unattended boot service mode is not available for Microsoft Store (MSIX) installations"));
+        let said = ServiceError::Unsupported(MSIX_BOOT_REFUSAL).to_string();
+        assert_eq!(said, MSIX_BOOT_REFUSAL);
+        // A test runs outside any package.
+        assert!(!running_in_msix_package());
+    }
+
+    #[test]
+    fn a_process_outside_a_package_installs_the_boot_service_as_before() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Refused for its missing release, not for its mode: the MSIX check passes it on.
+        let env = cf_base::env::Env::from_process();
+        let refused =
+            install_service_with_options(tmp.path(), &tmp.path().join("none"), MachineRunMode::Boot, &env, false)
+                .unwrap_err();
+        assert!(matches!(refused, ServiceError::InvalidRelease { .. }), "{refused}");
+    }
 
     #[test]
     fn service_templates_render_cleanly_for_macos_linux_and_windows() {

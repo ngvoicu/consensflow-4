@@ -384,6 +384,10 @@ describe("Remote Machines Phase 4 UI (RM-14)", () => {
       );
     });
     expect(at.textContent).toContain("Update available: local host runs 4.0.0-alpha.1; this window ships 4.0.0-alpha.2.");
+    // The boot service is a remote machine's only: the local host (a Microsoft Store install
+    // above all, `UPD-25`) is never offered it.
+    expect(at.textContent).not.toContain("Unattended boot service");
+    expect(at.textContent).not.toContain("Background service");
     const restartBtn = [...at.querySelectorAll("button")].find((b) => b.textContent === "Restart local host");
     expect(restartBtn?.disabled).toBe(false);
     await act(async () => restartBtn?.click());
