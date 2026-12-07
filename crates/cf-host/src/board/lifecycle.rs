@@ -92,25 +92,23 @@ impl BoardRuntime {
             warn_err("revoke_live_grant", self.board.ledger().run_grant_revoke_token(&live.grant, now));
         }
         warn_err("revoke_slot_grants", self.board.ledger().run_grant_revoke_for(member_id, key.task, now));
-        // A Chief's or a lead's terminal ended in the middle of its turn: that turn is kept as
-        // cut, with the brief it read in it, until a start of the member uses it up (a Switch
-        // before then tells of it). By the person, unless the Switch ending it says otherwise.
-        if key.task.is_none() {
-            match live.as_ref().filter(|live| live.telling.in_turn()) {
-                Some(live) => {
-                    warn_err(
-                        "turn_cut",
-                        self.board.ledger().turn_cut(
-                            member_id,
-                            live.turn_began_ms.unwrap_or_else(|| SystemClock.now_ms()),
-                            live.read_this_turn.as_ref().and_then(|brought| brought.message),
-                            text::CutBy::Person.code(),
-                        ),
-                    );
-                }
-                None => {
-                    warn_err("turn_ended_on_end_pane", self.board.ledger().turn_ended(member_id));
-                }
+        // A terminal ended in the middle of its turn: keep the cut marker with the message read
+        // until the member's next start consumes it (a Switch before then includes it in handover).
+        // When `end_pane` runs directly it is person-initiated unless the Switch caller overrides.
+        match live.as_ref().filter(|live| live.telling.in_turn()) {
+            Some(live) => {
+                warn_err(
+                    "turn_cut",
+                    self.board.ledger().turn_cut(
+                        member_id,
+                        live.turn_began_ms.unwrap_or_else(|| SystemClock.now_ms()),
+                        live.read_this_turn.as_ref().and_then(|brought| brought.message),
+                        text::CutBy::Person.code(),
+                    ),
+                );
+            }
+            None => {
+                warn_err("turn_ended_on_end_pane", self.board.ledger().turn_ended(member_id));
             }
         }
         let live = live.map(|live| live.pane_id);
@@ -559,6 +557,41 @@ impl BoardRuntime {
         #[cfg(windows)]
         let muse_seed = self.muse_log_seed(member, key);
         let started = self.try_start(member, key, pre_seen);
+        // Recover any unacted message read right before a host crash / restart (`CutBy::Host`)
+        // and consume `turns_under_way` atomically before locking `slots` (maintains strict
+        // `ledger -> slots()` lock order and ensures `cut_turn_at_start` is visible before the
+        // terminal's first inbox call, `REL-04`).
+        let mut wake_requeued = false;
+        let cut_turn_notice = if started.is_ok() {
+            match recover_cut_turn(self.board.ledger(), member.id, key.task) {
+                Ok(Some(CutTurnRecovery::Requeued(msg_id))) => {
+                    tracing::info!(
+                        member_id = member.id,
+                        task_id = key.task,
+                        message_id = msg_id,
+                        "re-queued message from host-cut turn on reopen"
+                    );
+                    wake_requeued = true;
+                    None
+                }
+                Ok(Some(CutTurnRecovery::StandingNotice { message_id, notice })) => {
+                    tracing::info!(
+                        member_id = member.id,
+                        task_id = key.task,
+                        message_id,
+                        "attached host-cut turn notice to reopened terminal's first read"
+                    );
+                    Some(notice)
+                }
+                Ok(None) => None,
+                Err(err) => {
+                    tracing::warn!(op = "recover_cut_turn", error = %err, "board side-effect failed");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let mut slots = self.slots();
         let slot = slots.entry(key).or_default();
         match started {
@@ -582,16 +615,15 @@ impl BoardRuntime {
                     live.left = said_line(&ended, &live.others_at_start);
                     live.ended_at_start = ended;
                 }
+                live.cut_turn_at_start = slot.cut_turn_before.take().or(cut_turn_notice);
                 #[cfg(windows)]
                 let muse_watch = (member.harness == "muse").then(|| {
                     (live.launched_at_ms, (live.started_on.1.model.clone(), live.started_on.1.effort.clone()))
                 });
                 slot.live = Some(live);
                 drop(slots);
-                // A turn an earlier terminal or a Switch left cut is over: this one starts afresh.
-                // Persisted after `drop(slots)` to maintain strict `ledger -> slots()` lock order.
-                if key.task.is_none() {
-                    let _ = self.board.ledger().turn_ended(member.id);
+                if wake_requeued {
+                    self.wake.notify_one();
                 }
                 self.drop_ended_pane(old);
                 self.rt.spawn(Arc::clone(self).watch(key, Arc::clone(&pane)));
@@ -703,7 +735,7 @@ impl BoardRuntime {
         // Phase C: commit assignment ONLY if stop was confirmed and state was not superseded.
         let _turn = (!holds_turn).then(|| self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
-            let _ = ledger.pending_handoff_clear(task);
+            warn_err("pending_handoff_clear_closing", ledger.pending_handoff_clear(task));
             return FailoverOutcome::NotEligible;
         }
         let Ok(Some(pending)) = ledger.pending_handoff_get(task) else {
@@ -714,11 +746,11 @@ impl BoardRuntime {
             return FailoverOutcome::NotEligible;
         }
         let Ok(Some(member)) = ledger.member(key.member) else {
-            let _ = ledger.pending_handoff_clear(task);
+            warn_err("pending_handoff_clear_missing_member", ledger.pending_handoff_clear(task));
             return FailoverOutcome::NotEligible;
         };
         if member.stopped || self.is_paused(member.project_id) {
-            let _ = ledger.pending_handoff_clear(task);
+            warn_err("pending_handoff_clear_paused", ledger.pending_handoff_clear(task));
             return FailoverOutcome::NotEligible;
         }
         if !stopped {
@@ -753,7 +785,7 @@ impl BoardRuntime {
             Ok(moved)
         });
         let Ok(Some(backup)) = committed else {
-            let _ = ledger.pending_handoff_clear(task);
+            warn_err("pending_handoff_clear_uncommitted", ledger.pending_handoff_clear(task));
             return FailoverOutcome::NotEligible;
         };
         if let Some((harness, name)) = ended_conv {
@@ -926,11 +958,11 @@ impl BoardRuntime {
             find_program(&self.cfg.env, &spec.program).map(|p| cf_harness::resolve_executable(&spec.program, p))
         };
         let Some(program) = resolved else {
-            let _ = ledger.run_grant_revoke_token(&grant, SystemClock.now_ms());
+            warn_err("revoke_grant_missing_program", ledger.run_grant_revoke_token(&grant, SystemClock.now_ms()));
             return Err(format!("{} is not installed", spec.program));
         };
         if cfg!(windows) && harness.id() == "muse" && cf_harness::is_batch_shim(&program) {
-            let _ = ledger.run_grant_revoke_token(&grant, SystemClock.now_ms());
+            warn_err("revoke_grant_muse_batch", ledger.run_grant_revoke_token(&grant, SystemClock.now_ms()));
             return Err(format!(
                 "Muse Code's Windows launcher ({}) is a batch file with no pinned muse-bin-<version>.exe beside it (cmd.exe/PowerShell strip JSON quotes from -c flags): run `muse --version` once to finish its install or update",
                 program.display()
@@ -939,14 +971,18 @@ impl BoardRuntime {
         // The launch's own files, written fresh each time, its owner's alone (a copy of the
         // person's settings may be among them). A file may be in a folder of the launch
         // folder's (agy's role rule is).
-        let _ = std::fs::remove_dir_all(&launch_dir);
+        if let Err(err) = std::fs::remove_dir_all(&launch_dir) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(op = "remove_launch_dir", error = %err, "board side-effect failed");
+            }
+        }
         if let Err(e) = crate::launch_files::make_folder(&launch_dir) {
-            let _ = ledger.run_grant_revoke_token(&grant, SystemClock.now_ms());
+            warn_err("revoke_grant_make_folder", ledger.run_grant_revoke_token(&grant, SystemClock.now_ms()));
             return Err(format!("its launch folder could not be made: {e}"));
         }
         for file in &spec.files {
             if let Err(e) = crate::launch_files::write_file(&file.path, &file.contents) {
-                let _ = ledger.run_grant_revoke_token(&grant, SystemClock.now_ms());
+                warn_err("revoke_grant_write_file", ledger.run_grant_revoke_token(&grant, SystemClock.now_ms()));
                 return Err(format!("{} could not be written: {e}", file.path.display()));
             }
         }
@@ -963,20 +999,20 @@ impl BoardRuntime {
         // What was written down of the member's earlier terminals is forgotten when nothing
         // of theirs is running; while something is, it stays, and this terminal's is added.
         if self.running_of(member.id).is_some_and(|running| running.is_empty()) {
-            let _ = self.board.ledger().member_processes_forget(member.id);
+            warn_err("member_processes_forget", self.board.ledger().member_processes_forget(member.id));
         }
         let mut programs = self.programs();
         let pane_id = match self.panes.spawn(config) {
             Ok(id) => id,
             Err(e) => {
                 drop(programs);
-                let _ = ledger.run_grant_revoke_token(&grant, SystemClock.now_ms());
+                warn_err("revoke_grant_spawn", ledger.run_grant_revoke_token(&grant, SystemClock.now_ms()));
                 return Err(e.to_string());
             }
         };
         let Some(pane) = self.panes.get(&pane_id) else {
             drop(programs);
-            let _ = ledger.run_grant_revoke_token(&grant, SystemClock.now_ms());
+            warn_err("revoke_grant_gone", ledger.run_grant_revoke_token(&grant, SystemClock.now_ms()));
             return Err("its pane ended at once".to_owned());
         };
         let mut started_as = None;
@@ -1001,17 +1037,20 @@ impl BoardRuntime {
         // Written down in the store as it starts: everything it starts is known by it, to
         // this host and to one that comes after it.
         if let (Some(identities), Some(its)) = (self.identities.as_ref(), started_as) {
-            let _ = self.board.ledger().member_process_seen(
-                member.id,
-                &cf_ledger::SeenProcess {
-                    boot: identities.boot.clone(),
-                    pid: its.pid,
-                    unique: its.unique,
-                    version: its.version,
-                    closed: cf_ledger::Closed::No,
-                    // The terminal's own program: its rows are known by it.
-                    terminal: its.unique,
-                },
+            warn_err(
+                "member_process_seen",
+                self.board.ledger().member_process_seen(
+                    member.id,
+                    &cf_ledger::SeenProcess {
+                        boot: identities.boot.clone(),
+                        pid: its.pid,
+                        unique: its.unique,
+                        version: its.version,
+                        closed: cf_ledger::Closed::No,
+                        // The terminal's own program: its rows are known by it.
+                        terminal: its.unique,
+                    },
+                ),
             );
         }
         // The conversation it is started on is written down once its harness has got as far
@@ -1026,12 +1065,15 @@ impl BoardRuntime {
         // A conversation taken up: what this terminal is started on is written down with it, to
         // tell the person's own /model in it from the board's at the next reopen.
         if spec.conversation != Named::NotKept && matches!(conversation, Some(Conversation::TakeUp { .. })) {
-            let _ = ledger.conversation_launched(
-                member.id,
-                of_task,
-                runs.model.as_deref(),
-                runs.effort.as_deref(),
-                SystemClock.now_ms(),
+            warn_err(
+                "conversation_launched_take_up",
+                ledger.conversation_launched(
+                    member.id,
+                    of_task,
+                    runs.model.as_deref(),
+                    runs.effort.as_deref(),
+                    SystemClock.now_ms(),
+                ),
             );
         }
         Ok((
@@ -1072,10 +1114,128 @@ impl BoardRuntime {
                 turn_began_ms: None,
                 left: said_line(&seen_to.ended, &seen_to.others),
                 ended_at_start: seen_to.ended,
+                cut_turn_at_start: None,
                 others_at_start: seen_to.others,
                 told_trust: false,
             },
             pane,
         ))
+    }
+}
+
+/// Outcome of recovering an unacted message read immediately before a host crash or restart
+/// (`CutBy::Host`, `REL-04`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum CutTurnRecovery {
+    /// No unread message was waiting on this pane, so the cut message was marked unread for direct
+    /// re-delivery once.
+    Requeued(i64),
+    /// An unread message is already queued on this pane, so the cut message was NOT pushed ahead
+    /// of it; instead, a single notice is attached to the terminal's first inbox `standing` block.
+    StandingNotice { message_id: i64, notice: String },
+}
+
+/// Recovers an unacted message read immediately before a host crash or restart (`CutBy::Host`)
+/// and consumes the `turns_under_way` marker atomically so it never loops twice (`REL-04`).
+///
+/// - When no unread message is waiting on `task`, marks the cut message unread so the reopened
+///   terminal receives it automatically.
+/// - When an unread message is already waiting (e.g. a newer message from the person or a worker's
+///   `started_again` nudge), keeps FIFO order intact and returns a single deduplicated notice
+///   referencing `m-<n>` to attach to the terminal's first `cf4 inbox` `standing` output.
+pub(super) fn recover_cut_turn(
+    ledger: &cf_ledger::Ledger,
+    member_id: i64,
+    task: Option<i64>,
+) -> Result<Option<CutTurnRecovery>, cf_ledger::LedgerError> {
+    ledger.atomic(|| {
+        let Some((_began_ms, read_msg, cut_by)) = ledger.turn_under_way(member_id)? else {
+            return Ok(None);
+        };
+        let loaded = match read_msg {
+            Some(msg_id) => ledger.message(msg_id)?,
+            None => None,
+        };
+        let belongs_to_pane = match (task, &loaded) {
+            (Some(tid), Some(msg)) => msg.task_id == Some(tid),
+            _ => true,
+        };
+        if !belongs_to_pane {
+            return Ok(None);
+        }
+        let mut recovery = None;
+        if cut_by == text::CutBy::Host.code() {
+            if let Some(msg) = loaded {
+                if msg.to == cf_ledger::Party::Member(member_id)
+                    && msg.read_at_ms.is_some()
+                    && msg.withheld.is_none()
+                    && message_still_needs_turn(ledger, task, &msg)?
+                {
+                    let unread = ledger.unread_for_member(member_id)?;
+                    let has_unread = match task {
+                        Some(tid) => unread.iter().any(|m| m.task_id == Some(tid)),
+                        None => !unread.is_empty(),
+                    };
+                    if has_unread {
+                        recovery = Some(CutTurnRecovery::StandingNotice {
+                            message_id: msg.id,
+                            notice: cut_turn_notice_body(&msg),
+                        });
+                    } else {
+                        ledger.mark_unread(msg.id)?;
+                        recovery = Some(CutTurnRecovery::Requeued(msg.id));
+                    }
+                }
+            }
+        }
+        ledger.turn_ended(member_id)?;
+        Ok(recovery)
+    })
+}
+
+fn cut_turn_notice_body(msg: &cf_ledger::Message) -> String {
+    let label = cf_proto::board::message_label(msg.id);
+    let preview: String = msg.body.lines().next().unwrap_or_default().trim().chars().take(160).collect();
+    if preview.is_empty() {
+        format!(
+            "Your earlier terminal stopped before finishing its turn on {label}. \
+             Check whether anything from {label} still needs your attention."
+        )
+    } else {
+        format!(
+            "Your earlier terminal stopped before finishing its turn on {label} ({preview:?}). \
+             Check whether anything from {label} still needs your attention."
+        )
+    }
+}
+
+fn message_still_needs_turn(
+    ledger: &cf_ledger::Ledger,
+    pane_task: Option<i64>,
+    msg: &cf_ledger::Message,
+) -> Result<bool, cf_ledger::LedgerError> {
+    if msg.kind == cf_proto::MessageKind::Nudge {
+        return Ok(false);
+    }
+    if let Some(tid) = pane_task {
+        // `Board::standing_task` already re-delivers every `MessageKind::Task` (the initial brief
+        // and any sent-back rework notes) on the worker's first inbox read after restart;
+        // re-queuing the initial Task would suppress `You hold T-<n>`.
+        if msg.kind == cf_proto::MessageKind::Task {
+            return Ok(false);
+        }
+        return Ok(ledger.task(tid)?.is_some_and(|t| t.state == cf_proto::TaskState::Working));
+    }
+    match msg.kind {
+        cf_proto::MessageKind::Question => {
+            Ok(!ledger.answered_question_ids_for_person(msg.project_id)?.contains(&msg.id))
+        }
+        cf_proto::MessageKind::Result => match msg.task_id {
+            Some(tid) => Ok(ledger
+                .task(tid)?
+                .is_some_and(|t| matches!(t.state, cf_proto::TaskState::Done | cf_proto::TaskState::Finished))),
+            None => Ok(true),
+        },
+        _ => Ok(true),
     }
 }

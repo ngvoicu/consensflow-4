@@ -206,8 +206,8 @@ impl BoardRuntime {
         // Actions that touch SQLite/board state collected under `self.slots()` and executed AFTER
         // dropping `slots` so lock order is strictly `ledger -> slots()` everywhere (never AB-BA).
         let mut to_keep_record = None;
-        let mut coord_turn_began = None;
-        let mut coord_turn_ended = false;
+        let mut turn_began_ms = None;
+        let mut turn_ended_row = false;
         let mut worker_turn_ended = None;
         let mut non_worker_turn_ended = None;
         let closing = self.closing.load(std::sync::atomic::Ordering::SeqCst);
@@ -297,17 +297,16 @@ impl BoardRuntime {
                     }
                 }
             }
-            // A Chief's or a lead's turn transitions are persisted after dropping `slots`.
-            if key.task.is_none() {
-                match (was_in_turn, live.telling.in_turn()) {
-                    (false, true) => {
-                        coord_turn_began = Some(live.turn_began_ms.unwrap_or_else(|| SystemClock.now_ms()));
-                    }
-                    (true, false) if !closing => {
-                        coord_turn_ended = true;
-                    }
-                    _ => {}
+            // Persist turn transitions for both coordinators and workers (after dropping `slots`)
+            // so a host crash or Store MSIX `WM_ENDSESSION` restart knows what was in flight (`REL-04`).
+            match (was_in_turn, live.telling.in_turn()) {
+                (false, true) => {
+                    turn_began_ms = Some(live.turn_began_ms.unwrap_or_else(|| SystemClock.now_ms()));
                 }
+                (true, false) if !closing => {
+                    turn_ended_row = true;
+                }
+                _ => {}
             }
             if state == Some(ProgramState::Error) {
                 if before_state != Some(ProgramState::Error) {
@@ -347,12 +346,12 @@ impl BoardRuntime {
                 ledger.conversation_launched(member_id, of_task, model.as_deref(), effort.as_deref(), now),
             );
         }
-        if let Some(began_ms) = coord_turn_began {
-            let _ = self.board.ledger().turn_began(member_id, began_ms);
+        if let Some(began_ms) = turn_began_ms {
+            warn_err("turn_began", self.board.ledger().turn_began(member_id, began_ms));
         }
-        if coord_turn_ended {
-            let _ = self.board.ledger().turn_ended(member_id);
-            if named_in_record.is_none() {
+        if turn_ended_row {
+            warn_err("turn_ended", self.board.ledger().turn_ended(member_id));
+            if key.task.is_none() && named_in_record.is_none() {
                 if let Ok(Some((harness, name))) = self.board.ledger().conversation_of(member_id, None) {
                     self.copy_said_soon(vec![said::Conversation { member_id, harness, name, task_id: None }]);
                 }
@@ -376,10 +375,13 @@ impl BoardRuntime {
                 }
                 match last_reply {
                     None => {
-                        let _ = self.board.turn_ended(member_id, key.task);
+                        warn_err("board_turn_ended_worker", self.board.turn_ended(member_id, key.task));
                     }
                     Some(LastReply::WithReport) => {
-                        let _ = self.board.turn_ended_saying_its_first_line(member_id, key.task, line.as_deref());
+                        warn_err(
+                            "board_turn_ended_worker_line",
+                            self.board.turn_ended_saying_its_first_line(member_id, key.task, line.as_deref()),
+                        );
                     }
                     Some(LastReply::FromRecord) => {
                         from_record_turn_end = Some((began, prev));
@@ -389,10 +391,13 @@ impl BoardRuntime {
         } else if let Some((last_reply, began, prev)) = non_worker_turn_ended {
             match last_reply {
                 None => {
-                    let _ = self.board.turn_ended(member_id, key.task);
+                    warn_err("board_turn_ended_coord", self.board.turn_ended(member_id, key.task));
                 }
                 Some(LastReply::WithReport) => {
-                    let _ = self.board.turn_ended_saying_its_first_line(member_id, key.task, line.as_deref());
+                    warn_err(
+                        "board_turn_ended_coord_line",
+                        self.board.turn_ended_saying_its_first_line(member_id, key.task, line.as_deref()),
+                    );
                 }
                 Some(LastReply::FromRecord) => {
                     from_record_turn_end = Some((began, prev));
@@ -540,8 +545,8 @@ impl BoardRuntime {
                             named_in_record = live.named_by_its_record.clone().map(|(of_task, harness)| {
                                 (of_task, harness, live.started_on.1.model.clone(), live.started_on.1.effort.clone())
                             });
+                            warn_err("turn_ended_on_error", me.board.ledger().turn_ended(key.member));
                             if key.task.is_none() {
-                                let _ = me.board.ledger().turn_ended(key.member);
                                 if named_in_record.is_none() {
                                     if let Ok(Some((harness, name))) =
                                         me.board.ledger().conversation_of(key.member, None)
@@ -558,7 +563,7 @@ impl BoardRuntime {
                                     // A lead whose turn ended in a non-refusal error (such as Devin's
                                     // empty response) while holding an open feature with nothing out
                                     // gets the same single reminder as at a normal turn's end.
-                                    let _ = me.board.turn_ended(key.member, None);
+                                    warn_err("board_turn_ended_on_error", me.board.turn_ended(key.member, None));
                                 }
                             }
                         }
@@ -899,13 +904,16 @@ impl BoardRuntime {
             }
             match said.as_deref() {
                 Some(said) => {
-                    let _ = me.board.turn_ended_saying(key.member, key.task, Some(said));
+                    warn_err("board_turn_ended_saying", me.board.turn_ended_saying(key.member, key.task, Some(said)));
                 }
                 None if line.is_some() => {
-                    let _ = me.board.turn_ended_saying_its_first_line(key.member, key.task, line.as_deref());
+                    warn_err(
+                        "board_turn_ended_saying_line",
+                        me.board.turn_ended_saying_its_first_line(key.member, key.task, line.as_deref()),
+                    );
                 }
                 None => {
-                    let _ = me.board.turn_ended_saying(key.member, key.task, None);
+                    warn_err("board_turn_ended_saying_none", me.board.turn_ended_saying(key.member, key.task, None));
                 }
             }
             me.wake.notify_one();
@@ -944,7 +952,7 @@ impl BoardRuntime {
         let gave_up: Option<String>;
         let replaced_ended: Option<String>;
         let revoked_grant: String;
-        let end_coord_turn = key.task.is_none() && !self.closing.load(std::sync::atomic::Ordering::SeqCst);
+        let end_turn_row = !self.closing.load(std::sync::atomic::Ordering::SeqCst);
         let mut restart_as_new: Option<(Option<i64>, Option<String>)> = None;
         {
             let mut slots = self.slots();
@@ -967,6 +975,9 @@ impl BoardRuntime {
                 // What was done about what the terminals before it left is still to be
                 // said: the start that follows finds nothing more to do about it.
                 slot.ended_before = live.ended_at_start.clone();
+                if live.cut_turn_at_start.is_some() {
+                    slot.cut_turn_before = live.cut_turn_at_start.clone();
+                }
                 let old_ended = slot.ended_pane.replace(live.pane_id);
                 restart_as_new = Some((of_task, old_ended));
                 gave_up = None;
@@ -995,12 +1006,15 @@ impl BoardRuntime {
             }
         }
         // Ledger mutations run strictly after `slots` is dropped (canonical `ledger -> slots()` order).
-        if end_coord_turn {
-            let _ = self.board.ledger().turn_ended(member_id);
+        if end_turn_row {
+            warn_err("turn_ended_on_pane_end", self.board.ledger().turn_ended(member_id));
         }
         if let Some((of_task, old_ended)) = restart_as_new {
-            let _ = self.board.ledger().conversation_forget(member_id, of_task);
-            let _ = self.board.ledger().run_grant_revoke_token(&revoked_grant, SystemClock.now_ms());
+            warn_err("conversation_forget_restart", self.board.ledger().conversation_forget(member_id, of_task));
+            warn_err(
+                "revoke_grant_restart",
+                self.board.ledger().run_grant_revoke_token(&revoked_grant, SystemClock.now_ms()),
+            );
             self.input_owner.forget(pane_id);
             self.drop_ended_pane(old_ended);
             self.wake.notify_one();
@@ -1109,7 +1123,9 @@ impl BoardRuntime {
                             return Some(id);
                         }
                     }
-                    let _ = me.discover_muse_session(key, key.task, launched_at_ms, &runs_clone);
+                    if !me.discover_muse_session(key, key.task, launched_at_ms, &runs_clone) {
+                        tracing::debug!(member_id = key.member, task_id = key.task, "muse session not discovered yet");
+                    }
                     me.board
                         .ledger()
                         .conversation_of(key.member, key.task)

@@ -200,6 +200,10 @@ struct LivePane {
     /// What of that was asked to end and is gone, each by its program's name and number:
     /// told to the agent with its first read in this terminal.
     ended_at_start: Vec<String>,
+    /// Single deduplicated notice referencing a message cut mid-turn by a host crash when a
+    /// newer unread message is already queued ahead of it (`REL-04`): told once with the first
+    /// read in this terminal.
+    cut_turn_at_start: Option<String>,
     /// The rest of what was said of it.
     others_at_start: Vec<String>,
     /// Whether the person has already been notified once about a Claude Code folder-trust
@@ -452,6 +456,9 @@ struct TerminalSlot {
     /// agent, of the terminal started in its place. The rest is seen to again by that start
     /// itself, and said by it once.
     ended_before: Vec<String>,
+    /// Cut-turn standing notice preserved if the resumed conversation exits immediately and is
+    /// restarted as a new conversation (`REL-04`).
+    cut_turn_before: Option<String>,
 }
 
 /// What a restart of this host would cut now ([`BoardRuntime::update_readiness`], `UPD-17`).

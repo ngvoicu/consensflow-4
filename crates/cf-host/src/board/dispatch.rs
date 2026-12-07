@@ -1169,16 +1169,22 @@ impl BoardRuntime {
                 let standing = match (caller, key) {
                     (Caller::Member(member), Some(key)) => {
                         let first = self.slots().get_mut(&key).and_then(|slot| slot.live.as_mut()).and_then(|live| {
-                            (!std::mem::replace(&mut live.has_read, true)).then(|| live.ended_at_start.clone())
+                            (!std::mem::replace(&mut live.has_read, true))
+                                .then(|| (live.ended_at_start.clone(), live.cut_turn_at_start.clone()))
                         });
                         match first {
-                            Some(ended) => {
-                                let task = board.standing_task(member, &read)?;
-                                let ended = (!ended.is_empty()).then(|| text::ended_at_start_body(&ended.join(", ")));
-                                match (task, ended) {
-                                    (Some(task), Some(ended)) => Some(format!("{task}\n\n{ended}")),
-                                    (task, ended) => task.or(ended),
+                            Some((ended, cut_turn)) => {
+                                let mut parts = Vec::new();
+                                if let Some(task) = board.standing_task(member, &read)? {
+                                    parts.push(task);
                                 }
+                                if !ended.is_empty() {
+                                    parts.push(text::ended_at_start_body(&ended.join(", ")));
+                                }
+                                if let Some(cut_turn) = cut_turn {
+                                    parts.push(cut_turn);
+                                }
+                                (!parts.is_empty()).then(|| parts.join("\n\n"))
                             }
                             None => None,
                         }
@@ -1203,14 +1209,15 @@ impl BoardRuntime {
                         if let Some(live) =
                             slots.get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|_| something)
                         {
-                            let coord_msg = key.task.is_none().then_some(brought.message).flatten();
+                            let msg_id = brought.message;
                             live.read_this_turn = Some(brought);
-                            coord_msg
+                            msg_id
                         } else {
                             None
                         }
                     };
-                    // A Chief's or a lead's turn is kept in the store, for a Switch (outside `slots`).
+                    // Record the message read in the active turn for both coordinators and workers
+                    // so Switch and host-crash recovery know what was in flight (outside `slots`).
                     if let Some(read) = recorded_read {
                         warn_err("turn_read", self.board.ledger().turn_read(member.id, read));
                     }
