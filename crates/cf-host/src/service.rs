@@ -430,11 +430,37 @@ pub fn uninstall_service(cf_home: &Path, mode: MachineRunMode, env: &cf_base::en
     Ok(())
 }
 
+/// Whether a host is listening on `socket`, without speaking to it and without a Tokio runtime
+/// (so it is safe both from the CLI and from inside async code).
+///
+/// On Windows the host listens on the named pipe [`crate::wire::pipe_name`] stands for, never on
+/// a file at `socket`: the probe waits up to 100 ms for a free instance of that pipe
+/// (`WaitNamedPipeW`), which fails at once when no host created it. On Unix it connects to the
+/// socket, so a stale socket file left by a host that died reads as not running.
+pub fn probe_host_running(socket: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+
+        let wide: Vec<u16> = crate::wire::pipe_name(socket).encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives the call.
+        unsafe { WaitNamedPipeW(wide.as_ptr(), 100) != 0 }
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::net::UnixStream::connect(socket).is_ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        socket.exists()
+    }
+}
+
 /// Checks installed/running status of the host service (`RM-10`).
 pub fn service_status(cf_home: &Path, mode: MachineRunMode, env: &cf_base::env::Env) -> ServiceStatus {
     let current_release = read_current_release(cf_home).map(|p| p.display().to_string());
     let socket = cf_home.join("host.sock");
-    let running = socket.exists();
+    let running = probe_host_running(&socket);
 
     #[cfg(target_os = "macos")]
     let installed = {
@@ -715,5 +741,50 @@ mod tests {
             Some(prev_dir.as_path()),
             "current pointer must roll back to previous release"
         );
+    }
+
+    #[test]
+    fn probe_host_running_is_false_when_nothing_listens() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("host.sock");
+        assert!(!probe_host_running(&socket));
+        // A file left at the socket path (a host that died) is not a running host.
+        std::fs::write(&socket, b"").unwrap();
+        assert!(!probe_host_running(&socket));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_host_running_is_true_while_a_listener_is_bound() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("host.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert!(probe_host_running(&socket));
+        drop(listener);
+        let _ = std::fs::remove_file(&socket);
+        assert!(!probe_host_running(&socket));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn probe_host_running_is_true_while_the_named_pipe_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("host.sock");
+        let server = tokio::net::windows::named_pipe::ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(crate::wire::pipe_name(&socket))
+            .unwrap();
+        assert!(probe_host_running(&socket));
+        drop(server);
+        assert!(!probe_host_running(&socket));
+    }
+
+    #[test]
+    fn service_status_reports_not_running_without_a_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = cf_base::env::Env::from_pairs([("HOME", tmp.path().to_string_lossy().into_owned())]);
+        std::fs::write(tmp.path().join("host.sock"), b"").unwrap();
+        let status = service_status(tmp.path(), MachineRunMode::User, &env);
+        assert!(!status.running, "{status:?}");
     }
 }

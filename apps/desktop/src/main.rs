@@ -197,7 +197,16 @@ async fn connect_local_host(shell: &Shell) -> Result<(HostSession, cf_host::sess
                     shell.socket.display()
                 ));
             };
-            let launch_bin = local_host_launch_path(program, shell.cf_home.as_deref());
+            let launch_bin = {
+                let (program, cf_home, env) = (program.clone(), shell.cf_home.clone(), shell.env.clone());
+                tokio::task::spawn_blocking(move || {
+                    let msix = cfg!(windows) && updates::install_kind::detect_install_kind(&env).is_msix_store();
+                    local_host_launch_path(&program, cf_home.as_deref(), msix)
+                })
+                .await
+                .map_err(|why| format!("staging the host's program stopped: {why}"))?
+                .map_err(|why| format!("the host's program could not be staged to start: {why}"))?
+            };
             let env = shell.env.clone();
             let login = tokio::task::spawn_blocking(move || cf_host::login::environment(&env, cf_host::login::LIMIT))
                 .await

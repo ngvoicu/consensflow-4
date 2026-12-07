@@ -1,5 +1,6 @@
 //! Multi-machine registry, Windows runtime staging, and SSH bootstrap/update helpers (`RM-13`).
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -165,58 +166,188 @@ pub fn record_machine_seen(cf_home: &Path, machine_id: &str, hello: &HostHelloIn
     let _ = reg.save(cf_home);
 }
 
-/// Copies the local `cf-host` binary (and sibling runtime binaries/ConPTY DLLs) into
-/// `<cf_home>/runtime/` so installer overwrites on Windows never conflict with a running
-/// `cf-host.exe` (`RM-13`).
-pub fn stage_runtime_copy(program: &Path, runtime_dir: &Path) -> PathBuf {
-    let Some(src_dir) = program.parent() else {
-        return program.to_path_buf();
-    };
-    let Some(file_name) = program.file_name() else {
-        return program.to_path_buf();
-    };
-    if std::fs::create_dir_all(runtime_dir).is_err() {
-        return program.to_path_buf();
-    }
-    let staged_host = runtime_dir.join(file_name);
-    let siblings = [
-        file_name.to_string_lossy().into_owned(),
+/// Names of the files staged next to the host: the host itself first, then the siblings it
+/// needs at run time (absent siblings are skipped).
+fn runtime_file_names(host_file_name: &str) -> [String; 5] {
+    [
+        host_file_name.to_owned(),
         format!("cf4{}", std::env::consts::EXE_SUFFIX),
         "conpty.dll".to_owned(),
         "OpenConsole.exe".to_owned(),
         "OpenConsole-LICENSE.txt".to_owned(),
-    ];
-    for name in &siblings {
-        let src = src_dir.join(name);
-        if !src.is_file() {
-            continue;
-        }
-        let dst = runtime_dir.join(name);
-        let unchanged = match (std::fs::metadata(&src), std::fs::metadata(&dst)) {
-            (Ok(s), Ok(d)) => s.len() == d.len() && s.modified().ok() == d.modified().ok(),
-            _ => false,
-        };
-        if !unchanged {
-            // If `dst` is currently locked by a running host, keep using the existing staged copy.
-            let _ = std::fs::copy(&src, &dst);
-        }
+    ]
+}
+
+/// Sentinel written into a runtime slot only once every file in it was copied.
+const RUNTIME_COMPLETE: &str = ".complete";
+/// Prefix of a slot being filled; renamed onto the slot when complete.
+const RUNTIME_STAGING_PREFIX: &str = ".staging-";
+/// Suffix of a slot being removed.
+const RUNTIME_PRUNING_SUFFIX: &str = ".pruning";
+/// A `.staging-*` folder older than this is a leftover from a crashed launch.
+const RUNTIME_STALE_STAGING: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+static RUNTIME_STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// The runtime slot for `program` at `version`: `<sanitized-version>-<first 12 hex of the
+/// program's SHA-256>`, so that two builds of one version never share a folder.
+pub fn runtime_slot_name(version: &str, program: &Path) -> Result<String, String> {
+    let digest = cf_host::release::sha256_file(program)
+        .map_err(|why| format!("could not read the host program {}: {why}", program.display()))?;
+    let rev = digest.get(..12).ok_or_else(|| format!("short SHA-256 of {}", program.display()))?;
+    let mut clean: String = version
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let trimmed = clean.trim_start_matches('.').to_owned();
+    clean = if trimmed.is_empty() { "unknown".to_owned() } else { trimmed };
+    Ok(format!("{clean}-{rev}"))
+}
+
+/// Copies the local `cf-host` and its siblings into `<runtime_root>/<version>-<rev>/`, so that an
+/// installer overwriting the install folder on Windows never meets a running `cf-host.exe`, and
+/// one launch never mixes binaries of two builds (`RM-13`, `UPD-15`).
+///
+/// The slot is filled in a sibling `.staging-*` folder, marked with `.complete`, and renamed into
+/// place; a slot already complete is used as it is. Every copy error is returned.
+pub fn stage_versioned_runtime_copy(program: &Path, runtime_root: &Path, version: &str) -> Result<PathBuf, String> {
+    let src_dir = program.parent().ok_or_else(|| format!("the host program {} has no folder", program.display()))?;
+    let file_name = program
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("the host program {} has no file name", program.display()))?;
+    let slot = runtime_slot_name(version, program)?;
+    let slot_dir = runtime_root.join(&slot);
+    let staged_host = slot_dir.join(file_name);
+    if slot_is_usable(&slot_dir, &staged_host, program) {
+        return Ok(staged_host);
     }
-    if staged_host.is_file() {
-        staged_host
-    } else {
-        program.to_path_buf()
+    std::fs::create_dir_all(runtime_root)
+        .map_err(|why| format!("could not create {}: {why}", runtime_root.display()))?;
+    let seq = RUNTIME_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp = runtime_root.join(format!("{RUNTIME_STAGING_PREFIX}{slot}-{}-{seq}", std::process::id()));
+    let filled = fill_runtime_slot(src_dir, &temp, file_name);
+    if let Err(why) = filled {
+        let _ = std::fs::remove_dir_all(&temp);
+        return Err(why);
+    }
+    if slot_dir.exists() && !slot_dir.join(RUNTIME_COMPLETE).is_file() {
+        // An incomplete slot (from a build before the sentinel, or a damaged one): replace it.
+        let _ = std::fs::remove_dir_all(&slot_dir);
+    }
+    match std::fs::rename(&temp, &slot_dir) {
+        Ok(()) => Ok(staged_host),
+        Err(why) => {
+            let _ = std::fs::remove_dir_all(&temp);
+            if slot_is_usable(&slot_dir, &staged_host, program) {
+                // Another launch completed the same slot first.
+                Ok(staged_host)
+            } else {
+                Err(format!("could not move the staged host into {}: {why}", slot_dir.display()))
+            }
+        }
     }
 }
 
-/// Stages local `cf-host` outside the installer overwrite zone on Windows; returns `program` as-is elsewhere.
-pub fn local_host_launch_path(program: &Path, cf_home: Option<&Path>) -> PathBuf {
-    if !cfg!(windows) {
-        return program.to_path_buf();
+fn slot_is_usable(slot_dir: &Path, staged_host: &Path, program: &Path) -> bool {
+    if !slot_dir.join(RUNTIME_COMPLETE).is_file() {
+        return false;
+    }
+    match (std::fs::metadata(staged_host), std::fs::metadata(program)) {
+        (Ok(staged), Ok(source)) => staged.is_file() && staged.len() == source.len(),
+        _ => false,
+    }
+}
+
+fn fill_runtime_slot(src_dir: &Path, temp: &Path, host_file_name: &str) -> Result<(), String> {
+    std::fs::create_dir(temp).map_err(|why| format!("could not create {}: {why}", temp.display()))?;
+    for (index, name) in runtime_file_names(host_file_name).iter().enumerate() {
+        let src = src_dir.join(name);
+        if index > 0 && !src.is_file() {
+            continue;
+        }
+        let dst = temp.join(name);
+        std::fs::copy(&src, &dst)
+            .map_err(|why| format!("could not copy {} to {}: {why}", src.display(), dst.display()))?;
+    }
+    let sentinel = temp.join(RUNTIME_COMPLETE);
+    std::fs::write(&sentinel, b"").map_err(|why| format!("could not write {}: {why}", sentinel.display()))?;
+    Ok(())
+}
+
+/// Removes completed runtime slots other than `keep_slot`, earlier `.pruning` folders, and
+/// `.staging-*` leftovers older than ten minutes. A slot still in use (a running older
+/// `cf-host.exe` holds it on Windows) fails the rename and is left for a later launch. Folders
+/// that are none of these are never touched. Returns how many folders were removed.
+pub fn prune_old_runtime_dirs(runtime_root: &Path, keep_slot: &str) -> usize {
+    let Ok(entries) = std::fs::read_dir(runtime_root) else {
+        return 0;
+    };
+    let mut pruned = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+            continue;
+        };
+        if name == keep_slot {
+            continue;
+        }
+        if name.ends_with(RUNTIME_PRUNING_SUFFIX) {
+            if std::fs::remove_dir_all(&path).is_ok() {
+                pruned += 1;
+            }
+            continue;
+        }
+        let removable = if name.starts_with(RUNTIME_STAGING_PREFIX) {
+            entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age >= RUNTIME_STALE_STAGING)
+        } else {
+            path.join(RUNTIME_COMPLETE).is_file()
+        };
+        if !removable {
+            continue;
+        }
+        let doomed = runtime_root.join(format!("{name}{RUNTIME_PRUNING_SUFFIX}"));
+        if std::fs::rename(&path, &doomed).is_ok() && std::fs::remove_dir_all(&doomed).is_ok() {
+            pruned += 1;
+        }
+    }
+    pruned
+}
+
+/// The program to start the local host from. On Windows (outside the Store package, whose
+/// folder is already one per version) it is a versioned copy under `<cf_home>/runtime/`, and
+/// older copies are pruned; elsewhere it is `program` itself.
+pub fn local_host_launch_path(program: &Path, cf_home: Option<&Path>, skip_for_msix: bool) -> Result<PathBuf, String> {
+    if !cfg!(windows) || skip_for_msix {
+        return Ok(program.to_path_buf());
     }
     let Some(home) = cf_home else {
-        return program.to_path_buf();
+        return Ok(program.to_path_buf());
     };
-    stage_runtime_copy(program, &home.join("runtime"))
+    stage_for_launch(program, &home.join("runtime"), env!("CARGO_PKG_VERSION"))
+}
+
+fn stage_for_launch(program: &Path, runtime_root: &Path, version: &str) -> Result<PathBuf, String> {
+    let staged = stage_versioned_runtime_copy(program, runtime_root, version)?;
+    if let Some(slot) = staged.parent().and_then(|dir| dir.file_name()).and_then(|name| name.to_str()) {
+        let pruned = prune_old_runtime_dirs(runtime_root, slot);
+        if pruned > 0 {
+            let _ = writeln!(
+                std::io::stderr(),
+                "consensflow4: pruned {pruned} old host runtime folder(s) in {}",
+                runtime_root.display()
+            );
+        }
+    }
+    Ok(staged)
 }
 
 /// Checks whether the local host answers on `socket` without auto-spawning it.
@@ -499,26 +630,197 @@ mod tests {
         assert_eq!(release_public_key(&keyed).unwrap(), Some(custom.to_vec()));
     }
 
-    #[test]
-    fn stage_runtime_copy_duplicates_host_and_siblings_outside_install_dir() {
-        let root = std::env::temp_dir().join(format!("cf4-stage-rt-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+    struct TempRoot(PathBuf);
+
+    impl TempRoot {
+        fn new() -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(1);
+            let dir = std::env::temp_dir().join(format!(
+                "cf4-runtime-test-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fake_install(root: &Path, host_bytes: &[u8]) -> PathBuf {
         let install = root.join("install");
-        let runtime = root.join("runtime");
         std::fs::create_dir_all(&install).unwrap();
         let host = install.join(format!("cf-host{}", std::env::consts::EXE_SUFFIX));
-        let cf4 = install.join(format!("cf4{}", std::env::consts::EXE_SUFFIX));
-        std::fs::write(&host, b"host-bin").unwrap();
-        std::fs::write(&cf4, b"cf4-bin").unwrap();
+        std::fs::write(&host, host_bytes).unwrap();
+        std::fs::write(install.join(format!("cf4{}", std::env::consts::EXE_SUFFIX)), b"cf4-bin").unwrap();
         std::fs::write(install.join("conpty.dll"), b"dll").unwrap();
+        std::fs::write(install.join("OpenConsole.exe"), b"oc").unwrap();
+        std::fs::write(install.join("OpenConsole-LICENSE.txt"), b"lic").unwrap();
+        host
+    }
 
-        let staged = stage_runtime_copy(&host, &runtime);
-        assert_eq!(staged, runtime.join(format!("cf-host{}", std::env::consts::EXE_SUFFIX)));
+    fn dir_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> =
+            std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn runtime_slot_name_is_sanitized_version_and_twelve_hex_of_the_program() {
+        let tmp = TempRoot::new();
+        let host = fake_install(tmp.path(), b"host-bin");
+        let name = runtime_slot_name("4.0.0-alpha.6+build/7", &host).unwrap();
+        let (version, rev) = name.rsplit_once('-').unwrap();
+        assert_eq!(version, "4.0.0-alpha.6_build_7");
+        assert_eq!(rev.len(), 12);
+        assert!(rev.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(runtime_slot_name("..", &host).unwrap(), format!("unknown-{rev}"));
+        assert!(runtime_slot_name("4.0.0", &tmp.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn stage_versioned_runtime_copy_fills_a_complete_slot_and_reuses_it() {
+        let tmp = TempRoot::new();
+        let host = fake_install(tmp.path(), b"host-bin");
+        let runtime = tmp.path().join("runtime");
+
+        let staged = stage_versioned_runtime_copy(&host, &runtime, "4.0.0").unwrap();
+        let slot = staged.parent().unwrap().to_path_buf();
+        let slot_name = runtime_slot_name("4.0.0", &host).unwrap();
+        assert_eq!(slot, runtime.join(&slot_name));
+        assert_eq!(staged, slot.join(format!("cf-host{}", std::env::consts::EXE_SUFFIX)));
         assert_eq!(std::fs::read(&staged).unwrap(), b"host-bin");
-        assert_eq!(std::fs::read(runtime.join(format!("cf4{}", std::env::consts::EXE_SUFFIX))).unwrap(), b"cf4-bin");
-        assert_eq!(std::fs::read(runtime.join("conpty.dll")).unwrap(), b"dll");
+        let mut expected = vec![
+            ".complete".to_owned(),
+            "OpenConsole-LICENSE.txt".to_owned(),
+            "OpenConsole.exe".to_owned(),
+            format!("cf-host{}", std::env::consts::EXE_SUFFIX),
+            format!("cf4{}", std::env::consts::EXE_SUFFIX),
+            "conpty.dll".to_owned(),
+        ];
+        expected.sort();
+        assert_eq!(dir_names(&slot), expected);
+        assert_eq!(dir_names(&runtime), vec![slot_name.clone()], "no staging folder left behind");
 
-        let _ = std::fs::remove_dir_all(&root);
+        // Second call: the slot is used as it is, not rebuilt.
+        std::fs::write(slot.join("marker"), b"kept").unwrap();
+        let again = stage_versioned_runtime_copy(&host, &runtime, "4.0.0").unwrap();
+        assert_eq!(again, staged);
+        assert!(slot.join("marker").is_file(), "a complete slot is not rewritten");
+
+        // A rebuild of the same version gets its own slot.
+        std::fs::write(&host, b"host-bin-rebuilt").unwrap();
+        let rebuilt = stage_versioned_runtime_copy(&host, &runtime, "4.0.0").unwrap();
+        assert_ne!(rebuilt.parent().unwrap(), slot);
+        assert_eq!(std::fs::read(&rebuilt).unwrap(), b"host-bin-rebuilt");
+        assert_eq!(std::fs::read(&staged).unwrap(), b"host-bin", "the older slot is untouched");
+    }
+
+    #[test]
+    fn stage_versioned_runtime_copy_replaces_a_slot_without_its_sentinel() {
+        let tmp = TempRoot::new();
+        let host = fake_install(tmp.path(), b"host-bin");
+        let runtime = tmp.path().join("runtime");
+        let slot = runtime.join(runtime_slot_name("4.0.0", &host).unwrap());
+        std::fs::create_dir_all(&slot).unwrap();
+        std::fs::write(slot.join("conpty.dll"), b"old-dll").unwrap();
+
+        let staged = stage_versioned_runtime_copy(&host, &runtime, "4.0.0").unwrap();
+        assert!(slot.join(".complete").is_file());
+        assert_eq!(std::fs::read(slot.join("conpty.dll")).unwrap(), b"dll");
+        assert_eq!(std::fs::read(&staged).unwrap(), b"host-bin");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_versioned_runtime_copy_returns_the_error_and_leaves_no_staging_folder() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = TempRoot::new();
+        let host = fake_install(tmp.path(), b"host-bin");
+        let runtime = tmp.path().join("runtime");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = stage_versioned_runtime_copy(&host, &runtime, "4.0.0");
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let why = result.unwrap_err();
+        assert!(why.contains("could not create"), "{why}");
+        assert!(dir_names(&runtime).is_empty(), "{:?}", dir_names(&runtime));
+
+        // An unreadable sibling fails the copy, and the half-filled staging folder is removed.
+        std::fs::set_permissions(host.with_file_name("conpty.dll"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = stage_versioned_runtime_copy(&host, &runtime, "4.0.0");
+        std::fs::set_permissions(host.with_file_name("conpty.dll"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        if let Err(why) = result {
+            assert!(why.contains("conpty.dll"), "{why}");
+            assert!(dir_names(&runtime).is_empty(), "{:?}", dir_names(&runtime));
+        } // (running as root reads the file anyway)
+    }
+
+    #[test]
+    fn prune_old_runtime_dirs_removes_only_completed_old_slots_and_leftovers() {
+        let tmp = TempRoot::new();
+        let runtime = tmp.path().join("runtime");
+        for (name, complete) in [
+            ("4.0.0-aaaaaaaaaaaa", true),
+            ("4.0.1-bbbbbbbbbbbb", true),
+            ("4.0.2-cccccccccccc", true),
+            ("my-own-folder", false),
+            ("old.pruning", false),
+            (".staging-4.0.3-dddddddddddd-1-1", false),
+        ] {
+            std::fs::create_dir_all(runtime.join(name)).unwrap();
+            std::fs::write(runtime.join(name).join("file"), b"x").unwrap();
+            if complete {
+                std::fs::write(runtime.join(name).join(".complete"), b"").unwrap();
+            }
+        }
+        std::fs::write(runtime.join("cf-host.exe"), b"legacy flat file").unwrap();
+
+        let pruned = prune_old_runtime_dirs(&runtime, "4.0.2-cccccccccccc");
+        assert_eq!(pruned, 3);
+        assert_eq!(
+            dir_names(&runtime),
+            vec![".staging-4.0.3-dddddddddddd-1-1", "4.0.2-cccccccccccc", "cf-host.exe", "my-own-folder"],
+            "a fresh staging folder, the kept slot, files and foreign folders stay"
+        );
+        assert_eq!(prune_old_runtime_dirs(&tmp.path().join("missing"), "x"), 0);
+    }
+
+    #[test]
+    fn stage_for_launch_stages_then_prunes_older_slots() {
+        let tmp = TempRoot::new();
+        let host = fake_install(tmp.path(), b"host-bin");
+        let runtime = tmp.path().join("runtime");
+        let old = stage_versioned_runtime_copy(&host, &runtime, "3.9.0").unwrap();
+        let staged = stage_for_launch(&host, &runtime, "4.0.0").unwrap();
+        assert!(staged.is_file());
+        assert!(!old.exists(), "the older slot is pruned");
+        assert_eq!(dir_names(&runtime), vec![runtime_slot_name("4.0.0", &host).unwrap()]);
+    }
+
+    #[test]
+    fn local_host_launch_path_leaves_store_and_homeless_launches_alone() {
+        let tmp = TempRoot::new();
+        let host = fake_install(tmp.path(), b"host-bin");
+        let home = tmp.path().join("home");
+        assert_eq!(local_host_launch_path(&host, Some(&home), true).unwrap(), host);
+        assert_eq!(local_host_launch_path(&host, None, false).unwrap(), host);
+        assert!(!home.join("runtime").exists());
+        if !cfg!(windows) {
+            assert_eq!(local_host_launch_path(&host, Some(&home), false).unwrap(), host);
+            assert!(!home.join("runtime").exists());
+        }
     }
 
     #[test]
