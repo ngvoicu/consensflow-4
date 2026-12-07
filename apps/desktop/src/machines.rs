@@ -124,15 +124,15 @@ pub fn release_source(env: &Env) -> ReleaseSource {
 /// 1. Explicit `CF4_RELEASE_PUBLIC_KEY` env override if set.
 /// 2. `None` when `CF4_HOST_RELEASES_DIR` points at a local dev directory (which carries its own `public.key`).
 ///
-/// Otherwise (and always in release builds without `test-door`) the pinned official key
-/// (`DEFAULT_RELEASE_PUBLIC_KEY_B64`).
-pub fn release_public_key(env: &Env) -> Result<Option<Vec<u8>>, String> {
+/// Otherwise (and always in release builds without `test-door`) every pinned official key in
+/// `DEFAULT_TRUSTED_KEYS` (`k1` active + `k2` offline backup, `REL-05`/`REL-15`).
+pub fn release_public_keys(env: &Env) -> Result<Option<Vec<Vec<u8>>>, String> {
     if allow_test_release_overrides() {
         if let Some(raw) = env.text("CF4_RELEASE_PUBLIC_KEY") {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 return decode_public_key_bytes(trimmed.as_bytes())
-                    .map(Some)
+                    .map(|k| Some(vec![k]))
                     .map_err(|e| format!("invalid CF4_RELEASE_PUBLIC_KEY: {e}"));
             }
         }
@@ -140,9 +140,9 @@ pub fn release_public_key(env: &Env) -> Result<Option<Vec<u8>>, String> {
             return Ok(None);
         }
     }
-    decode_public_key_bytes(cf_host::release::DEFAULT_RELEASE_PUBLIC_KEY_B64.as_bytes())
+    cf_host::release::decode_trusted_keys(cf_host::release::DEFAULT_TRUSTED_KEYS)
         .map(Some)
-        .map_err(|e| format!("invalid embedded release public key: {e}"))
+        .map_err(|e| format!("invalid embedded release public keys: {e}"))
 }
 
 /// Records the latest `Hello` metadata for a saved remote machine in `machines.json`.
@@ -410,7 +410,7 @@ pub async fn install_and_save_machine(
 ) -> Result<InstallMachineOutcome, String> {
     let askpass = prepare_askpass(args.askpass_reply.as_deref())?;
     let source = release_source(&env);
-    let pub_key = release_public_key(&env)?;
+    let pub_keys = release_public_keys(&env)?;
     let version = env!("CARGO_PKG_VERSION");
     let custom_home = args.remote_home.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let ssh_opts = SshRunOptions {
@@ -420,7 +420,7 @@ pub async fn install_and_save_machine(
         register_service: args.register_service,
     };
     let report =
-        bootstrap_remote(&args.ssh_target, args.run_mode, &source, version, pub_key.as_deref(), ssh_opts, on_progress)
+        bootstrap_remote(&args.ssh_target, args.run_mode, &source, version, pub_keys.as_deref(), ssh_opts, on_progress)
             .await
             .map_err(|e| e.to_string())?;
 
@@ -500,7 +500,7 @@ pub async fn update_saved_machine(
             .map_err(|e| e.to_string())?
     };
     let source = release_source(env);
-    let pub_key = release_public_key(env)?;
+    let pub_keys = release_public_keys(env)?;
     let version = env!("CARGO_PKG_VERSION");
     let ssh_opts = SshRunOptions {
         extra_env: &askpass.env_vars,
@@ -515,7 +515,7 @@ pub async fn update_saved_machine(
             &source,
             version,
             previous_boot_id.as_deref(),
-            pub_key.as_deref(),
+            pub_keys.as_deref(),
             ssh_opts,
         )
         .await
@@ -529,7 +529,7 @@ pub async fn update_saved_machine(
         })
     } else {
         let staged_dir =
-            stage_release_over_ssh(&profile.ssh_target, &probe, &source, version, pub_key.as_deref(), ssh_opts)
+            stage_release_over_ssh(&profile.ssh_target, &probe, &source, version, pub_keys.as_deref(), ssh_opts)
                 .await
                 .map_err(|e| e.to_string())?;
         Ok(UpdateHostOutcome {
@@ -617,17 +617,18 @@ mod tests {
     #[test]
     fn release_trust_overrides_follow_build_gate() {
         assert!(allow_test_release_overrides(), "test builds take test overrides");
-        let pinned = decode_public_key_bytes(cf_host::release::DEFAULT_RELEASE_PUBLIC_KEY_B64.as_bytes()).unwrap();
+        let pinned = cf_host::release::decode_trusted_keys(cf_host::release::DEFAULT_TRUSTED_KEYS).unwrap();
+        assert_eq!(pinned.len(), 2);
         let plain = Env::from_pairs(Vec::<(String, String)>::new());
-        assert_eq!(release_public_key(&plain).unwrap(), Some(pinned));
+        assert_eq!(release_public_keys(&plain).unwrap(), Some(pinned));
         assert!(matches!(release_source(&plain), ReleaseSource::HttpsBaseUrl(u) if u == DEFAULT_RELEASES_BASE_URL));
         let dev = Env::from_pairs([("CF4_HOST_RELEASES_DIR", "/tmp/cf4-dev-releases")]);
-        assert_eq!(release_public_key(&dev).unwrap(), None);
+        assert_eq!(release_public_keys(&dev).unwrap(), None);
         assert!(matches!(release_source(&dev), ReleaseSource::LocalDir(_)));
         let custom = [7u8; 32];
         // base64 of 32 bytes of 0x07
         let keyed = Env::from_pairs([("CF4_RELEASE_PUBLIC_KEY", "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=")]);
-        assert_eq!(release_public_key(&keyed).unwrap(), Some(custom.to_vec()));
+        assert_eq!(release_public_keys(&keyed).unwrap(), Some(vec![custom.to_vec()]));
     }
 
     struct TempRoot(PathBuf);

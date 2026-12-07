@@ -82,6 +82,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       VERSION: ${{ inputs.version }}
       DRY_RUN: ${{ inputs.dry_run }}
+      RELEASE_KEY_ID: ${{ vars.RELEASE_KEY_ID || 'k1' }}
     steps:
       - name: Run from main only, with a stable version
         run: |
@@ -123,11 +124,11 @@ jobs:
           persist-credentials: false
           sparse-checkout: scripts/publish-feed.sh
           sparse-checkout-cone-mode: false
-      - name: Read and verify canary.json from the feeds branch (built-in k1 key)
+      - name: Read and verify canary.json from the feeds branch (any built-in trusted key)
         run: |
           set -eu
           gh api -H "Accept: application/vnd.github.raw" "repos/$GH_REPO/contents/canary.json?ref=feeds" > "$WORK/canary.json"
-          "$CF_HOST" release verify-feed --feed "$WORK/canary.json" --channel canary --key-id k1 --expect-version "$VERSION"
+          "$CF_HOST" release verify-feed --feed "$WORK/canary.json" --channel canary --expect-version "$VERSION"
       - name: Check every canary target against the published GitHub Release v${{ inputs.version }}
         run: |
           set -eu
@@ -201,9 +202,9 @@ jobs:
           PY
             set --
             while IFS= read -r -d '' a; do set -- "$@" "$a"; done < "$WORK/$CH.args"
-            "$CF_HOST" release make-feed --channel "$CH" --key-id k1 --key "$KEY" --out "$WORK/$CH.json" "$@"
+            "$CF_HOST" release make-feed --channel "$CH" --key-id "${RELEASE_KEY_ID:-k1}" --key "$KEY" --out "$WORK/$CH.json" "$@"
           done
-      - name: Verify the promoted feeds (built-in k1 key, every pinned file, same payload as canary)
+      - name: Verify the promoted feeds (active built-in key, every pinned file, same payload as canary)
         if: inputs.dry_run == false
         run: |
           set -eu
@@ -212,7 +213,7 @@ jobs:
             while IFS="$(printf '\t')" read -r name _ asset _ _; do
               set -- "$@" --asset "$name=$WORK/assets/$asset"
             done < "$WORK/targets.tsv"
-            "$CF_HOST" release verify-feed --feed "$WORK/$CH.json" --channel "$CH" --key-id k1 --expect-version "$VERSION" "$@"
+            "$CF_HOST" release verify-feed --feed "$WORK/$CH.json" --channel "$CH" --key-id "${RELEASE_KEY_ID:-k1}" --expect-version "$VERSION" "$@"
           done
           python3 - "$WORK/canary.json" "$WORK/stable.json" "$WORK/alpha.json" <<'PY'
           import json, sys

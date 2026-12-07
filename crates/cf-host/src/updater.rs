@@ -211,10 +211,10 @@ pub async fn stage_and_activate_remote(
     source: &ReleaseSource,
     version: &str,
     previous_boot_id: Option<&str>,
-    public_key_raw: Option<&[u8]>,
+    public_keys_raw: Option<&[Vec<u8>]>,
     ssh_opts: SshRunOptions<'_>,
 ) -> Result<HostHelloInfo, BootstrapError> {
-    let _ = stage_release_over_ssh(ssh_target, probe, source, version, public_key_raw, ssh_opts).await?;
+    let _ = stage_release_over_ssh(ssh_target, probe, source, version, public_keys_raw, ssh_opts).await?;
     activate_staged_remote_release(ssh_target, probe, version, previous_boot_id, ssh_opts).await
 }
 

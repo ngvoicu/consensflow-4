@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::machines::MachineRunMode;
-use crate::release::{fetch_verified_bundle, target_name_for, ReleaseError, ReleaseSource};
+use crate::release::{fetch_verified_bundle_any_key, target_name_for, ReleaseError, ReleaseSource};
 use crate::session::{HelloOptions, HostSession, SessionError};
 use crate::ssh::{classify_ssh_stderr, validate_ssh_target, SshConfig, SshError};
 
@@ -391,7 +391,7 @@ pub async fn stage_release_over_ssh(
     probe: &RemoteProbe,
     source: &ReleaseSource,
     version: &str,
-    public_key_raw: Option<&[u8]>,
+    public_keys_raw: Option<&[Vec<u8>]>,
     ssh_opts: SshRunOptions<'_>,
 ) -> Result<String, BootstrapError> {
     let target = probe
@@ -402,7 +402,7 @@ pub async fn stage_release_over_ssh(
     if !version.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) || version.is_empty() {
         return Err(BootstrapError::RemoteCommand(format!("invalid release version string {version:?}")));
     }
-    let bundle = fetch_verified_bundle(source, version, target, public_key_raw).await?;
+    let bundle = fetch_verified_bundle_any_key(source, version, target, public_keys_raw).await?;
     let expected_sha = bundle.manifest.archive_sha256.to_ascii_lowercase();
 
     let custom_home = ssh_opts.remote_home.map(str::trim).filter(|s| !s.is_empty());
@@ -505,7 +505,7 @@ pub async fn bootstrap_remote(
     mode: MachineRunMode,
     source: &ReleaseSource,
     version: &str,
-    public_key_raw: Option<&[u8]>,
+    public_keys_raw: Option<&[Vec<u8>]>,
     ssh_opts: SshRunOptions<'_>,
     mut on_progress: impl FnMut(BootstrapProgress),
 ) -> Result<BootstrapReport, BootstrapError> {
@@ -519,7 +519,7 @@ pub async fn bootstrap_remote(
     };
     on_progress(BootstrapProgress::Probed { probe: probe.clone() });
 
-    let release_dir = stage_release_over_ssh(ssh_target, &probe, source, version, public_key_raw, ssh_opts).await?;
+    let release_dir = stage_release_over_ssh(ssh_target, &probe, source, version, public_keys_raw, ssh_opts).await?;
     on_progress(BootstrapProgress::Installed {
         version: version.to_owned(),
         target: probe.target.clone().unwrap_or_default(),

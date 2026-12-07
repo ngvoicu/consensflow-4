@@ -70,8 +70,9 @@ async fn rm16_live_install_a_fs_login_and_mid_run_ssh_drop() {
             remote_home: remote_home.as_deref(),
             register_service,
         };
+        let pub_keys = [pub_raw.clone()];
         let report =
-            bootstrap_remote(&target, MachineRunMode::User, &source, version, Some(&pub_raw), ssh_opts, |step| {
+            bootstrap_remote(&target, MachineRunMode::User, &source, version, Some(&pub_keys), ssh_opts, |step| {
                 eprintln!("[RM-16 Install A] {step:?}");
             })
             .await

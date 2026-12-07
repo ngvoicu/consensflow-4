@@ -33,6 +33,12 @@ pub const DEFAULT_RELEASES_BASE_URL: &str = "https://github.com/ngvoicu/consensf
 /// GitHub Releases host-only archives (`RM-09`).
 pub const DEFAULT_RELEASE_PUBLIC_KEY_B64: &str = "DI1k8yZadBgJWGIg38SDZUIzekpEXcqPWI7B2ZujdeQ=";
 
+/// `keyId` of the offline spare release signing key (`REL-14`/`REL-15`).
+pub const BACKUP_KEY_ID: &str = "k2";
+
+/// Pinned offline spare Ed25519 verifying public key (base64, 32 bytes raw, `REL-14`/`REL-15`).
+pub const BACKUP_RELEASE_PUBLIC_KEY_B64: &str = "oF81hz0wrPKqFyT1//9fn9MsirBuLPmOtDUEZxTXjek=";
+
 /// One trusted Ed25519 release verifying key, named by the `keyId` a signed feed carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrustedKey {
@@ -43,10 +49,11 @@ pub struct TrustedKey {
 /// `keyId` of the currently active release signing key.
 pub const DEFAULT_KEY_ID: &str = "k1";
 
-/// Every release verifying key this build trusts. An offline backup key (`"k2"`) is added here
-/// without any schema change.
-pub const DEFAULT_TRUSTED_KEYS: &[TrustedKey] =
-    &[TrustedKey { id: DEFAULT_KEY_ID, public_key_b64: DEFAULT_RELEASE_PUBLIC_KEY_B64 }];
+/// Every release verifying key this build trusts (`k1` active, `k2` offline backup).
+pub const DEFAULT_TRUSTED_KEYS: &[TrustedKey] = &[
+    TrustedKey { id: DEFAULT_KEY_ID, public_key_b64: DEFAULT_RELEASE_PUBLIC_KEY_B64 },
+    TrustedKey { id: BACKUP_KEY_ID, public_key_b64: BACKUP_RELEASE_PUBLIC_KEY_B64 },
+];
 
 /// Domain-separation prefix for desktop update feed signatures, so a host `ReleaseManifest`
 /// signature can never verify as a desktop feed and vice versa.
@@ -244,6 +251,44 @@ pub fn verify_manifest_signature(
         .map_err(|_| ReleaseError::Signature("Ed25519 manifest signature verification failed".to_owned()))
 }
 
+/// Verifies a detached base64 Ed25519 signature over `manifest_bytes` against every key in
+/// `public_keys_raw`, succeeding if any valid 32-byte key verifies the signature (`REL-05`).
+pub fn verify_manifest_signature_any(
+    manifest_bytes: &[u8],
+    sig_base64: &str,
+    public_keys_raw: &[Vec<u8>],
+) -> Result<(), ReleaseError> {
+    if public_keys_raw.is_empty() {
+        return Err(ReleaseError::Signature("at least one 32-byte Ed25519 public key is required".to_owned()));
+    }
+    for key in public_keys_raw {
+        if key.len() != 32 {
+            return Err(ReleaseError::Signature(format!(
+                "expected 32-byte Ed25519 public key, got {} bytes",
+                key.len()
+            )));
+        }
+    }
+    let sig_bytes = STANDARD
+        .decode(sig_base64.trim())
+        .map_err(|e| ReleaseError::Signature(format!("signature is not valid base64: {e}")))?;
+    for raw in public_keys_raw {
+        let key = UnparsedPublicKey::new(&ED25519, raw);
+        if key.verify(manifest_bytes, &sig_bytes).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(ReleaseError::Signature("Ed25519 manifest signature verification failed".to_owned()))
+}
+
+/// Decodes every trusted Ed25519 key in `keys` into its raw 32-byte representation (`REL-05`).
+pub fn decode_trusted_keys(keys: &[TrustedKey]) -> Result<Vec<Vec<u8>>, ReleaseError> {
+    if keys.is_empty() {
+        return Err(ReleaseError::Signature("trusted release key list is empty".to_owned()));
+    }
+    keys.iter().map(|k| decode_public_key_bytes(k.public_key_b64.as_bytes())).collect()
+}
+
 /// Returns the decoded raw 32-byte public key of the trusted key named `key_id`.
 pub fn lookup_trusted_key(keys: &[TrustedKey], key_id: &str) -> Result<Vec<u8>, ReleaseError> {
     let key = keys
@@ -298,16 +343,16 @@ fn verify_archive_digest(manifest: &ReleaseManifest, archive_bytes: &[u8]) -> Re
     Ok(())
 }
 
-/// Checks the signature first, then parses the manifest and holds it to the request: the asked
-/// version and target, and a single plain archive file name.
+/// Checks the signature against any trusted key first, then parses the manifest and holds it
+/// to the request: the asked version and target, and a single plain archive file name.
 fn verify_signed_manifest(
     manifest_bytes: &[u8],
     sig_b64: &str,
-    public_key_raw: &[u8],
+    public_keys_raw: &[Vec<u8>],
     version: &str,
     target: &str,
 ) -> Result<ReleaseManifest, ReleaseError> {
-    verify_manifest_signature(manifest_bytes, sig_b64, public_key_raw)?;
+    verify_manifest_signature_any(manifest_bytes, sig_b64, public_keys_raw)?;
     let manifest: ReleaseManifest = serde_json::from_slice(manifest_bytes)?;
     if manifest.version != version {
         return Err(ReleaseError::ManifestMismatch(format!(
@@ -369,37 +414,50 @@ fn read_file_limited(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ReleaseErro
     Ok(buf)
 }
 
-/// Fetches and cryptographically verifies a host-only release bundle from `source`.
+/// Fetches and cryptographically verifies a host-only release bundle from `source` against a
+/// single optional pinned public key.
 pub async fn fetch_verified_bundle(
     source: &ReleaseSource,
     version: &str,
     target: &str,
     public_key_raw: Option<&[u8]>,
 ) -> Result<VerifiedBundle, ReleaseError> {
+    let keys = public_key_raw.map(|k| vec![k.to_vec()]);
+    fetch_verified_bundle_any_key(source, version, target, keys.as_deref()).await
+}
+
+/// Fetches and cryptographically verifies a host-only release bundle from `source`, accepting a
+/// signature made by any key in `public_keys_raw` (for seamless `k1` -> `k2` rotation, `REL-05`).
+pub async fn fetch_verified_bundle_any_key(
+    source: &ReleaseSource,
+    version: &str,
+    target: &str,
+    public_keys_raw: Option<&[Vec<u8>]>,
+) -> Result<VerifiedBundle, ReleaseError> {
     validate_release_token("version", version)?;
     validate_release_token("target", target)?;
     match source {
         ReleaseSource::LocalDir(root) => {
             let dir = root.join(version).join(target);
-            let key_bytes: Vec<u8> = match public_key_raw {
-                Some(k) => k.to_vec(),
+            let keys: Vec<Vec<u8>> = match public_keys_raw {
+                Some(ks) => ks.to_vec(),
                 None => {
                     // Local dev / Candidate release directories carry their matching `public.key`
                     // (raw 32 bytes or base64-encoded 32 bytes).
                     let raw = read_file_limited(&root.join("public.key"), MAX_PUBLIC_KEY_BYTES)
                         .or_else(|_| read_file_limited(&dir.join("public.key"), MAX_PUBLIC_KEY_BYTES))?;
-                    decode_public_key_bytes(&raw)?
+                    vec![decode_public_key_bytes(&raw)?]
                 }
             };
             let manifest_bytes = read_file_limited(&dir.join("manifest.json"), MAX_MANIFEST_BYTES)?;
             let sig_b64 = signature_text(read_file_limited(&dir.join("manifest.sig"), MAX_SIGNATURE_BYTES)?)?;
-            let manifest = verify_signed_manifest(&manifest_bytes, &sig_b64, &key_bytes, version, target)?;
+            let manifest = verify_signed_manifest(&manifest_bytes, &sig_b64, &keys, version, target)?;
             let archive_bytes = read_file_limited(&dir.join(&manifest.archive_name), MAX_ARCHIVE_BYTES)?;
             verify_archive_digest(&manifest, &archive_bytes)?;
             Ok(VerifiedBundle { manifest, manifest_bytes, signature_b64: sig_b64, archive_bytes })
         }
         ReleaseSource::HttpsBaseUrl(base) => {
-            let Some(key_bytes) = public_key_raw else {
+            let Some(keys) = public_keys_raw.filter(|ks| !ks.is_empty()) else {
                 return Err(ReleaseError::Signature(
                     "a pinned Ed25519 release public key is required for HTTPS downloads".to_owned(),
                 ));
@@ -411,7 +469,7 @@ pub async fn fetch_verified_bundle(
             let feed = build_https_client(FEED_TIMEOUT)?;
             let manifest_bytes = http_get_bytes_limited(&feed, &manifest_url, MAX_MANIFEST_BYTES).await?;
             let sig_b64 = signature_text(http_get_bytes_limited(&feed, &sig_url, MAX_SIGNATURE_BYTES).await?)?;
-            let manifest = verify_signed_manifest(&manifest_bytes, &sig_b64, key_bytes, version, target)?;
+            let manifest = verify_signed_manifest(&manifest_bytes, &sig_b64, keys, version, target)?;
             let archive_url = format!("{prefix}/{}", manifest.archive_name);
             let download = build_https_client(DOWNLOAD_TIMEOUT)?;
             let archive_bytes = http_get_bytes_limited(&download, &archive_url, MAX_ARCHIVE_BYTES).await?;
@@ -1271,17 +1329,34 @@ mod tests {
     }
 
     #[test]
-    fn lookup_trusted_key_finds_second_key_and_rejects_unknown() {
-        let (_, k2_raw) = generate_ed25519_keypair().unwrap();
-        let k2_b64: &'static str = Box::leak(STANDARD.encode(&k2_raw).into_boxed_str());
-        let keys = [
-            TrustedKey { id: DEFAULT_KEY_ID, public_key_b64: DEFAULT_RELEASE_PUBLIC_KEY_B64 },
-            TrustedKey { id: "k2", public_key_b64: k2_b64 },
-        ];
-        assert_eq!(lookup_trusted_key(&keys, "k2").unwrap(), k2_raw);
-        let err = lookup_trusted_key(&keys, "k9").unwrap_err();
+    fn lookup_trusted_key_finds_k1_and_backup_k2_and_rejects_unknown() {
+        let k1 = lookup_trusted_key(DEFAULT_TRUSTED_KEYS, DEFAULT_KEY_ID).unwrap();
+        let k2 = lookup_trusted_key(DEFAULT_TRUSTED_KEYS, BACKUP_KEY_ID).unwrap();
+        assert_eq!(k1, STANDARD.decode(DEFAULT_RELEASE_PUBLIC_KEY_B64).unwrap());
+        assert_eq!(k2, STANDARD.decode(BACKUP_RELEASE_PUBLIC_KEY_B64).unwrap());
+        assert_ne!(k1, k2);
+        let decoded = decode_trusted_keys(DEFAULT_TRUSTED_KEYS).unwrap();
+        assert_eq!(decoded, vec![k1, k2]);
+        let err = lookup_trusted_key(DEFAULT_TRUSTED_KEYS, "k9").unwrap_err();
         assert!(matches!(&err, ReleaseError::Signature(m) if m.contains("k9")), "{err:?}");
-        assert!(lookup_trusted_key(DEFAULT_TRUSTED_KEYS, "k2").is_err());
+    }
+
+    #[test]
+    fn verify_manifest_signature_any_supports_rotation_and_rejects_unknown() {
+        let (sk1, pk1) = generate_ed25519_keypair().unwrap();
+        let (sk2, pk2) = generate_ed25519_keypair().unwrap();
+        let (sk3, _pk3) = generate_ed25519_keypair().unwrap();
+        let trusted = vec![pk1, pk2];
+        let payload = br#"{"version":"4.0.0","target":"linux-x64"}"#;
+        let sig1 = sign_manifest_pkcs8(payload, &sk1).unwrap();
+        let sig2 = sign_manifest_pkcs8(payload, &sk2).unwrap();
+        let sig3 = sign_manifest_pkcs8(payload, &sk3).unwrap();
+        assert!(verify_manifest_signature_any(payload, &sig1, &trusted).is_ok());
+        assert!(verify_manifest_signature_any(payload, &sig2, &trusted).is_ok());
+        assert!(verify_manifest_signature_any(payload, &sig3, &trusted).is_err());
+        assert!(verify_manifest_signature_any(b"tampered", &sig2, &trusted).is_err());
+        assert!(verify_manifest_signature_any(payload, &sig1, &[]).is_err());
+        assert!(verify_manifest_signature_any(payload, &sig1, &[vec![0u8; 31]]).is_err());
     }
 
     #[test]
