@@ -148,7 +148,7 @@ Before applying at <https://signpath.org/apply>, confirm:
    - allowed release branch/tag rules matching the repository release process;
    - manual approval required for every release-signing request;
    - the maintainer/approver listed in [docs/CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md).
-7. Configure artifact rules so only official ConsensFlow artifacts are signable, with enforced product/version metadata.
+7. Configure artifact rules so only official ConsensFlow artifacts are signable, with enforced product/version metadata. The release workflow submits two artifact configurations: `binaries` (a zip holding `cf-desktop.exe`, `cf-host.exe` and `cf4.exe`, nothing else) and `installers` (a zip holding `ConsensFlow4-<version>-x64-portable.exe` and `ConsensFlow4-<version>-x64-setup.exe`). Microsoft's `conpty.dll`, `OpenConsole.exe` and `WebView2Loader.dll` are never submitted.
 8. Create a SignPath API token whose user is authorized as a submitter for the relevant signing policies.
 9. Run a non-publishing proof signing request first, inspect the signed output, and only then enable release use.
 
@@ -161,6 +161,9 @@ The workflow integration expects exactly these names:
 | Secret | `SIGNPATH_API_TOKEN` | SignPath API token for the CI submitter identity. |
 | Variable | `SIGNPATH_ORG_ID` | SignPath organization ID. |
 | Variable | `SIGNPATH_PROJECT_SLUG` | SignPath project slug. |
+| Variable (optional) | `SIGNPATH_SIGNING_POLICY` | Signing policy slug; default `release-signing`. |
+| Variable (optional) | `SIGNPATH_BINARIES_ARTIFACT_CONFIG` | Artifact configuration slug for the inner binaries; default `binaries`. |
+| Variable (optional) | `SIGNPATH_INSTALLERS_ARTIFACT_CONFIG` | Artifact configuration slug for the two NSIS installers; default `installers`. |
 
 Example configuration after the values exist:
 
@@ -172,9 +175,11 @@ gh variable set SIGNPATH_PROJECT_SLUG -R ngvoicu/consensflow-4 --body 'SIGNPATH_
 
 Do not commit real values to the repository. The signing workflow must remain optional/off-by-default until onboarding is complete: when the variables are unset, normal unsigned CI builds must stay green.
 
+The `windows-sign` job in `.github/workflows/release.yml` runs only on tag pushes with both `SIGNPATH_ORG_ID` and `SIGNPATH_PROJECT_SLUG` set; it fails with an explicit error if `SIGNPATH_API_TOKEN` is then missing. Manual (`workflow_dispatch`) dry runs never sign.
+
 ### Release Integration Rules
 
-When the workflow hook is implemented:
+The workflow hook (`windows-sign`, off by default) follows these rules:
 
 - Upload unsigned inner binaries/installers as GitHub Actions artifacts before submission.
 - Submit the exact artifact ID with `signpath/github-action-submit-signing-request` and `wait-for-completion: true`.

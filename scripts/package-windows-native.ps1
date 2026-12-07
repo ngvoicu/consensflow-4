@@ -6,11 +6,23 @@
 #
 # Usage:
 #   pwsh -File scripts/package-windows-native.ps1 [-OutDir target/release-packages]
+#
+# -Mode splits the run so release CI can Authenticode-sign in between (`UPD-28`):
+#   All (default)      build, stage, package, write .sha256 files, smoke-test: the whole run, as before.
+#   BuildOnly          compile and stage target/windows-native-stage/ConsensFlow4 (with RELEASE-INFO.json); no packages.
+#   PackageOnly        from a staged folder (-StageDir, default the one BuildOnly makes; its name must be
+#                      ConsensFlow4): rewrite RELEASE-INFO.json from the files in it, then build the portable
+#                      .zip, portable .exe and setup .exe in -OutDir. No compiling, no .sha256, no smoke test.
+#   ChecksumsAndSmoke  for the three packages already in -OutDir: write their .sha256 files and smoke-test the
+#                      portable .exe. Run it only once the packages hold their final (signed) bytes.
 param(
     [string]$OutDir = "target/release-packages",
     [string]$HomeFolder = ".consensflow4",
     [string]$ProductName = "ConsensFlow 4",
-    [string]$BundleId = "dev.ngvoicu.consensflow4"
+    [string]$BundleId = "dev.ngvoicu.consensflow4",
+    [ValidateSet("All", "BuildOnly", "PackageOnly", "ChecksumsAndSmoke")]
+    [string]$Mode = "All",
+    [string]$StageDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -32,134 +44,166 @@ $BuildDir = Join-Path $Root "target/windows-native-build"
 $StageRoot = Join-Path $Root "target/windows-native-stage"
 $AppDir = Join-Path $StageRoot "ConsensFlow4"
 
-New-Item -ItemType Directory -Force $OutPkg, $BuildDir, $StageRoot | Out-Null
+$DoBuild = $Mode -in @("All", "BuildOnly")
+$DoPackage = $Mode -in @("All", "PackageOnly")
+$DoFinish = $Mode -in @("All", "ChecksumsAndSmoke")
 
-Write-Host "Building Windows x64 native MSVC release: $ProductName $Version ($CommitCount, $RevShort) on ~/$HomeFolder"
-$env:CF4_HOME_FOLDER = $HomeFolder
-
-Write-Host "-- compiling cf-host.exe and cf4.exe (native MSVC)"
-$env:CARGO_TARGET_DIR = Join-Path $BuildDir "host"
-cargo build --release -p cf-host -p cf4 --bin cf-host --bin cf4
-if ($LASTEXITCODE -ne 0) { throw "cargo build host/cf4 failed" }
-
-Write-Host "-- building frontend UI bundle (apps/ui/dist)"
-Push-Location (Join-Path $Root "apps/ui")
-try {
-    pnpm install --frozen-lockfile --silent
-    if ($LASTEXITCODE -ne 0) { throw "pnpm install failed" }
-    pnpm build
-    if ($LASTEXITCODE -ne 0) { throw "pnpm build failed" }
-} finally {
-    Pop-Location
+if ($StageDir) {
+    # Only PackageOnly reads a staged folder; the build modes always stage into (and first wipe) $AppDir.
+    if ($Mode -ne "PackageOnly") { throw "-StageDir is for -Mode PackageOnly only (got -Mode $Mode)" }
+    $AppDir = if ([IO.Path]::IsPathRooted($StageDir)) { $StageDir } else { Join-Path $Root $StageDir }
+    $AppDir = [IO.Path]::GetFullPath($AppDir).TrimEnd([char[]]@('\', '/'))
+}
+if ($Mode -eq "PackageOnly") {
+    if (-not (Test-Path -LiteralPath $AppDir -PathType Container)) { throw "staged folder not found: $AppDir" }
+    # The portable .zip holds the folder itself, so its name is the folder name users unpack.
+    if ((Split-Path -Leaf $AppDir) -ne "ConsensFlow4") { throw "staged folder must be named ConsensFlow4: $AppDir" }
 }
 
-Write-Host "-- compiling cf-desktop.exe (native MSVC, pages-inside, no test-door)"
-$tauriConf = Get-Content -Raw (Join-Path $Root "apps/desktop/tauri.conf.json") | ConvertFrom-Json
-foreach ($w in $tauriConf.app.windows) {
-    $w.title = $ProductName
-}
-$env:TAURI_CONFIG = (@{
-    productName = $ProductName
-    identifier  = $BundleId
-    app         = @{ windows = $tauriConf.app.windows }
-} | ConvertTo-Json -Depth 10 -Compress)
+New-Item -ItemType Directory -Force $OutPkg | Out-Null
 
-Push-Location (Join-Path $Root "apps/desktop")
-try {
-    $env:CARGO_TARGET_DIR = Join-Path $BuildDir "desktop"
-    cargo build --release --features pages-inside
-    if ($LASTEXITCODE -ne 0) { throw "cargo build cf-desktop failed" }
-} finally {
-    Remove-Item Env:TAURI_CONFIG -ErrorAction SilentlyContinue
-    Pop-Location
-}
-
-if (Test-Path $AppDir) { Remove-Item -Recurse -Force $AppDir }
-New-Item -ItemType Directory -Force $AppDir | Out-Null
-
-$HostRel = Join-Path $BuildDir "host/release"
-$DesktopRel = Join-Path $BuildDir "desktop/release"
-Copy-Item (Join-Path $DesktopRel "cf-desktop.exe") $AppDir
-Copy-Item (Join-Path $HostRel "cf-host.exe") $AppDir
-Copy-Item (Join-Path $HostRel "cf4.exe") $AppDir
-
-$WebViewDll = Join-Path $DesktopRel "WebView2Loader.dll"
-if (-not (Test-Path $WebViewDll)) {
-    $found = Get-ChildItem -Path (Join-Path $DesktopRel "build") -Recurse -Filter "WebView2Loader.dll" |
-        Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
-    if ($found) { $WebViewDll = $found.FullName }
-}
-if (-not (Test-Path $WebViewDll)) {
-    throw "WebView2Loader.dll not found under $DesktopRel"
-}
-Copy-Item $WebViewDll (Join-Path $AppDir "WebView2Loader.dll")
-
-Write-Host "-- bundling pinned ConPTY (SHA-256 verified)"
-$env:CARGO_TARGET_DIR = Join-Path $BuildDir "host"
-cargo build -p cf-conpty
-if ($LASTEXITCODE -ne 0) { throw "cargo build cf-conpty failed" }
-& (Join-Path $BuildDir "host/debug/cf-conpty.exe") --cache (Join-Path $Root ".cache/conpty") --into $AppDir
-if ($LASTEXITCODE -ne 0) { throw "cf-conpty failed" }
-
-# Write RELEASE-INFO.json with per-file SHA-256 and sizes.
-$files = @()
-foreach ($item in (Get-ChildItem -File $AppDir | Sort-Object Name)) {
-    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $item.FullName).Hash.ToLowerInvariant()
-    $files += [ordered]@{
-        name   = $item.Name
-        sha256 = $hash
-        size   = $item.Length
-    }
-}
-$manifest = [ordered]@{
-    product     = $ProductName
-    bundleId    = $BundleId
-    version     = $Version
-    commitCount = $CommitCount
-    revision    = $Revision
-    target      = "windows-x64"
-    homeFolder  = $HomeFolder
-    files       = $files
-}
-($manifest | ConvertTo-Json -Depth 6) | Set-Content -Encoding UTF8 (Join-Path $AppDir "RELEASE-INFO.json")
-
-# 1. Portable ZIP
 $ZipPath = Join-Path $OutPkg "ConsensFlow4-$Version-x64-portable.zip"
-if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
-Compress-Archive -Path $AppDir -DestinationPath $ZipPath -CompressionLevel Optimal
-
-# Locate makensis (pre-installed on GitHub windows-latest)
-$Makensis = (Get-Command makensis -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
-if (-not $Makensis) {
-    foreach ($candidate in @(
-        "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
-        "${env:ProgramFiles}\NSIS\makensis.exe",
-        "C:\ProgramData\chocolatey\bin\makensis.exe"
-    )) {
-        if (Test-Path $candidate) { $Makensis = $candidate; break }
-    }
-}
-if (-not $Makensis) {
-    throw "makensis.exe not found; install NSIS to build Windows portable .exe and setup installer"
-}
-$IconFile = Join-Path $Root "apps/desktop/icons/icon.ico"
-
-# 2. Single-file portable .exe
 $PortableExe = Join-Path $OutPkg "ConsensFlow4-$Version-x64-portable.exe"
-if (Test-Path $PortableExe) { Remove-Item -Force $PortableExe }
-Write-Host "-- building single-file portable exe: $PortableExe"
-& $Makensis /V2 "/DVERSION=$Version" "/DREV_SHORT=$RevShort" "/DSTAGE_DIR=$AppDir" "/DOUT_FILE=$PortableExe" "/DICON_FILE=$IconFile" (Join-Path $Root "scripts/windows-portable.nsi")
-if ($LASTEXITCODE -ne 0) { throw "makensis portable failed" }
-
-# 3. Per-user NSIS setup installer .exe
 $SetupExe = Join-Path $OutPkg "ConsensFlow4-$Version-x64-setup.exe"
-if (Test-Path $SetupExe) { Remove-Item -Force $SetupExe }
-Write-Host "-- building setup installer exe: $SetupExe"
-& $Makensis /V2 "/DVERSION=$Version" "/DSTAGE_DIR=$AppDir" "/DOUT_FILE=$SetupExe" "/DICON_FILE=$IconFile" (Join-Path $Root "scripts/windows-installer.nsi")
-if ($LASTEXITCODE -ne 0) { throw "makensis installer failed" }
+
+if ($DoBuild) {
+    New-Item -ItemType Directory -Force $BuildDir, $StageRoot | Out-Null
+
+    Write-Host "Building Windows x64 native MSVC release: $ProductName $Version ($CommitCount, $RevShort) on ~/$HomeFolder"
+    $env:CF4_HOME_FOLDER = $HomeFolder
+
+    Write-Host "-- compiling cf-host.exe and cf4.exe (native MSVC)"
+    $env:CARGO_TARGET_DIR = Join-Path $BuildDir "host"
+    cargo build --release -p cf-host -p cf4 --bin cf-host --bin cf4
+    if ($LASTEXITCODE -ne 0) { throw "cargo build host/cf4 failed" }
+
+    Write-Host "-- building frontend UI bundle (apps/ui/dist)"
+    Push-Location (Join-Path $Root "apps/ui")
+    try {
+        pnpm install --frozen-lockfile --silent
+        if ($LASTEXITCODE -ne 0) { throw "pnpm install failed" }
+        pnpm build
+        if ($LASTEXITCODE -ne 0) { throw "pnpm build failed" }
+    } finally {
+        Pop-Location
+    }
+
+    Write-Host "-- compiling cf-desktop.exe (native MSVC, pages-inside, no test-door)"
+    $tauriConf = Get-Content -Raw (Join-Path $Root "apps/desktop/tauri.conf.json") | ConvertFrom-Json
+    foreach ($w in $tauriConf.app.windows) {
+        $w.title = $ProductName
+    }
+    $env:TAURI_CONFIG = (@{
+        productName = $ProductName
+        identifier  = $BundleId
+        app         = @{ windows = $tauriConf.app.windows }
+    } | ConvertTo-Json -Depth 10 -Compress)
+
+    Push-Location (Join-Path $Root "apps/desktop")
+    try {
+        $env:CARGO_TARGET_DIR = Join-Path $BuildDir "desktop"
+        cargo build --release --features pages-inside
+        if ($LASTEXITCODE -ne 0) { throw "cargo build cf-desktop failed" }
+    } finally {
+        Remove-Item Env:TAURI_CONFIG -ErrorAction SilentlyContinue
+        Pop-Location
+    }
+
+    if (Test-Path $AppDir) { Remove-Item -Recurse -Force $AppDir }
+    New-Item -ItemType Directory -Force $AppDir | Out-Null
+
+    $HostRel = Join-Path $BuildDir "host/release"
+    $DesktopRel = Join-Path $BuildDir "desktop/release"
+    Copy-Item (Join-Path $DesktopRel "cf-desktop.exe") $AppDir
+    Copy-Item (Join-Path $HostRel "cf-host.exe") $AppDir
+    Copy-Item (Join-Path $HostRel "cf4.exe") $AppDir
+
+    $WebViewDll = Join-Path $DesktopRel "WebView2Loader.dll"
+    if (-not (Test-Path $WebViewDll)) {
+        $found = Get-ChildItem -Path (Join-Path $DesktopRel "build") -Recurse -Filter "WebView2Loader.dll" |
+            Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
+        if ($found) { $WebViewDll = $found.FullName }
+    }
+    if (-not (Test-Path $WebViewDll)) {
+        throw "WebView2Loader.dll not found under $DesktopRel"
+    }
+    Copy-Item $WebViewDll (Join-Path $AppDir "WebView2Loader.dll")
+
+    Write-Host "-- bundling pinned ConPTY (SHA-256 verified)"
+    $env:CARGO_TARGET_DIR = Join-Path $BuildDir "host"
+    cargo build -p cf-conpty
+    if ($LASTEXITCODE -ne 0) { throw "cargo build cf-conpty failed" }
+    & (Join-Path $BuildDir "host/debug/cf-conpty.exe") --cache (Join-Path $Root ".cache/conpty") --into $AppDir
+    if ($LASTEXITCODE -ne 0) { throw "cf-conpty failed" }
+}
+
+if ($Mode -ne "ChecksumsAndSmoke") {
+    # Write RELEASE-INFO.json with per-file SHA-256 and sizes, of the bytes about to be packaged (signed ones
+    # after a PackageOnly re-run). It never lists itself.
+    $files = @()
+    foreach ($item in (Get-ChildItem -File $AppDir | Where-Object { $_.Name -ne "RELEASE-INFO.json" } | Sort-Object Name)) {
+        $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $item.FullName).Hash.ToLowerInvariant()
+        $files += [ordered]@{
+            name   = $item.Name
+            sha256 = $hash
+            size   = $item.Length
+        }
+    }
+    $manifest = [ordered]@{
+        product     = $ProductName
+        bundleId    = $BundleId
+        version     = $Version
+        commitCount = $CommitCount
+        revision    = $Revision
+        target      = "windows-x64"
+        homeFolder  = $HomeFolder
+        files       = $files
+    }
+    ($manifest | ConvertTo-Json -Depth 6) | Set-Content -Encoding UTF8 (Join-Path $AppDir "RELEASE-INFO.json")
+}
+
+if ($DoPackage) {
+    # 1. Portable ZIP
+    if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
+    Compress-Archive -Path $AppDir -DestinationPath $ZipPath -CompressionLevel Optimal
+
+    # Locate makensis (pre-installed on GitHub windows-latest)
+    $Makensis = (Get-Command makensis -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
+    if (-not $Makensis) {
+        foreach ($candidate in @(
+            "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
+            "${env:ProgramFiles}\NSIS\makensis.exe",
+            "C:\ProgramData\chocolatey\bin\makensis.exe"
+        )) {
+            if (Test-Path $candidate) { $Makensis = $candidate; break }
+        }
+    }
+    if (-not $Makensis) {
+        throw "makensis.exe not found; install NSIS to build Windows portable .exe and setup installer"
+    }
+    $IconFile = Join-Path $Root "apps/desktop/icons/icon.ico"
+
+    # 2. Single-file portable .exe
+    if (Test-Path $PortableExe) { Remove-Item -Force $PortableExe }
+    Write-Host "-- building single-file portable exe: $PortableExe"
+    & $Makensis /V2 "/DVERSION=$Version" "/DREV_SHORT=$RevShort" "/DSTAGE_DIR=$AppDir" "/DOUT_FILE=$PortableExe" "/DICON_FILE=$IconFile" (Join-Path $Root "scripts/windows-portable.nsi")
+    if ($LASTEXITCODE -ne 0) { throw "makensis portable failed" }
+
+    # 3. Per-user NSIS setup installer .exe
+    if (Test-Path $SetupExe) { Remove-Item -Force $SetupExe }
+    Write-Host "-- building setup installer exe: $SetupExe"
+    & $Makensis /V2 "/DVERSION=$Version" "/DSTAGE_DIR=$AppDir" "/DOUT_FILE=$SetupExe" "/DICON_FILE=$IconFile" (Join-Path $Root "scripts/windows-installer.nsi")
+    if ($LASTEXITCODE -ne 0) { throw "makensis installer failed" }
+}
+
+if (-not $DoFinish) {
+    Write-Host "-Mode ${Mode}: done; no .sha256 files written and no smoke test run"
+    exit 0
+}
 
 # Write SHA-256 files for all three artifacts
 foreach ($artifact in @($ZipPath, $PortableExe, $SetupExe)) {
+    if (-not (Test-Path -LiteralPath $artifact -PathType Leaf)) { throw "package not found: $artifact" }
     $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $artifact).Hash.ToLowerInvariant()
     [System.IO.File]::WriteAllText("$artifact.sha256", "$sha  $(Split-Path -Leaf $artifact)`n", [System.Text.Encoding]::ASCII)
     Write-Host "Built: $artifact (sha256=$sha)"

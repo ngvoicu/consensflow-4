@@ -287,6 +287,7 @@ jobs:
     timeout-minutes: 60
     outputs:
       sha_windows_x64: ${{ steps.digest.outputs.sha_windows_x64 }}
+      unsigned_binaries_artifact_id: ${{ steps.unsigned-binaries.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -354,6 +355,311 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows-x64
+          path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
+      # SignPath pass 1 input, only when `windows-sign` will run (same condition). Uploaded by this build
+      # job so SignPath's origin verification ties the binaries to this run, commit and job (`UPD-28`).
+      # Not `release-*`: publish downloads that pattern as release assets.
+      - name: Upload unsigned cf-desktop.exe, cf-host.exe and cf4.exe for SignPath (signing tag pushes only)
+        id: unsigned-binaries
+        if: github.event_name == 'push' && vars.SIGNPATH_ORG_ID != '' && vars.SIGNPATH_PROJECT_SLUG != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-unsigned-binaries
+          path: |
+            target/windows-native-stage/ConsensFlow4/cf-desktop.exe
+            target/windows-native-stage/ConsensFlow4/cf-host.exe
+            target/windows-native-stage/ConsensFlow4/cf4.exe
+          if-no-files-found: error
+
+  # Optional Windows Authenticode signing through SignPath Foundation (`UPD-28`), off by default. It runs
+  # only for tag pushes, and only once the repository variables SIGNPATH_ORG_ID and SIGNPATH_PROJECT_SLUG
+  # are set (a job-level `if:` cannot read `secrets.*`, so its first step checks the API token secret).
+  # Skipped, publish takes `release-windows-x64` exactly as before. Running, it compiles nothing and never
+  # holds the release manifest/feed signing key: it signs the `windows` job's cf-desktop.exe, cf-host.exe and cf4.exe,
+  # repackages the portable zip, portable exe, setup exe and host archive around them, signs both
+  # installers, and only then writes the .sha256 files, smoke-tests and hands publish
+  # `release-windows-x64-signed`. Microsoft's own conpty.dll, OpenConsole.exe and WebView2Loader.dll keep
+  # their own signatures and are never submitted.
+  # Optional variables: SIGNPATH_SIGNING_POLICY (default release-signing), SIGNPATH_BINARIES_ARTIFACT_CONFIG
+  # (default binaries) and SIGNPATH_INSTALLERS_ARTIFACT_CONFIG (default installers).
+  windows-sign:
+    name: Windows x64 Authenticode signing (SignPath Foundation, optional)
+    needs: [verify-tag, windows]
+    if: github.event_name == 'push' && vars.SIGNPATH_ORG_ID != '' && vars.SIGNPATH_PROJECT_SLUG != ''
+    runs-on: windows-latest
+    # Each release-signing request waits for a maintainer's manual approval in SignPath.
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      # The SignPath action reads this run's job details and the uploaded artifacts with the job token.
+      actions: read
+    outputs:
+      sha_windows_x64: ${{ steps.digest.outputs.sha_windows_x64 }}
+    env:
+      VERSION: ${{ needs.verify-tag.outputs.version }}
+    steps:
+      - name: Check the SignPath API token secret and the pass 1 artifact
+        shell: bash
+        env:
+          HAVE_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+          BINARIES_ARTIFACT_ID: ${{ needs.windows.outputs.unsigned_binaries_artifact_id }}
+        run: |
+          set -eu
+          if [ "$HAVE_TOKEN" != "true" ]; then
+            echo "::error::the SIGNPATH_ORG_ID and SIGNPATH_PROJECT_SLUG variables are set but the SIGNPATH_API_TOKEN secret is missing: add the secret (docs/windows-distribution.md), or unset both variables to release unsigned" >&2
+            exit 1
+          fi
+          if [ -z "$BINARIES_ARTIFACT_ID" ]; then
+            echo "::error::the windows job uploaded no windows-unsigned-binaries artifact" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          # The packager stamps RELEASE-INFO.json and the portable exe from git (revision, commit count).
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install NSIS (makensis)
+        shell: pwsh
+        run: choco install -y nsis --no-progress
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-windows-x64
+          path: ${{ runner.temp }}/unsigned
+      - name: Verify the unsigned Windows files against the windows job's SHA-256 output
+        shell: bash
+        env:
+          EXPECTED: ${{ needs.windows.outputs.sha_windows_x64 }}
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/unsigned"
+          if [ -z "$EXPECTED" ] || [ -n "$(find . -mindepth 1 ! -type f)" ]; then
+            echo "::error::release-windows-x64: no SHA-256 output, or holds something other than plain files" >&2
+            exit 1
+          fi
+          DIGEST=""
+          for f in $(find . -maxdepth 1 -type f | sed 's|^\./||' | LC_ALL=C sort); do
+            DIGEST="${DIGEST:+$DIGEST,}$f:$(sha256sum "$f" | awk '{print $1}' | tr -d '*')"
+          done
+          if [ "$DIGEST" != "$EXPECTED" ]; then
+            echo "::error::release-windows-x64 differs from what the windows job hashed" >&2
+            echo "expected: $EXPECTED" | tr ',' '\n' >&2
+            echo "actual:   $DIGEST" | tr ',' '\n' >&2
+            exit 1
+          fi
+          echo "verified release-windows-x64"
+      - name: Restore the staged app folder from the verified portable zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $StageParent = Join-Path $env:RUNNER_TEMP "stage"
+          $Stage = Join-Path $StageParent "ConsensFlow4"
+          Expand-Archive -LiteralPath (Join-Path $env:RUNNER_TEMP "unsigned\ConsensFlow4-$env:VERSION-x64-portable.zip") -DestinationPath $StageParent
+          if (-not (Test-Path -LiteralPath $Stage -PathType Container)) { throw "the portable zip holds no ConsensFlow4 folder" }
+          $info = Get-Content -Raw -LiteralPath (Join-Path $Stage "RELEASE-INFO.json") | ConvertFrom-Json
+          $listed = @($info.files | ForEach-Object { $_.name } | Sort-Object)
+          $present = @(Get-ChildItem -LiteralPath $Stage -Force | Where-Object { $_.Name -ne "RELEASE-INFO.json" } | ForEach-Object { $_.Name } | Sort-Object)
+          if (Get-ChildItem -LiteralPath $Stage -Force -Directory) { throw "the staged folder holds a subfolder" }
+          if (($listed -join "|") -ne ($present -join "|")) { throw "staged files ($($present -join ', ')) differ from RELEASE-INFO.json ($($listed -join ', '))" }
+          foreach ($f in $info.files) {
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $Stage $f.name)).Hash.ToLowerInvariant()
+            if ($actual -ne $f.sha256) { throw "SHA-256 mismatch for $($f.name) in the unsigned portable zip" }
+          }
+          foreach ($name in @("cf-desktop.exe", "cf-host.exe", "cf4.exe")) {
+            if ($name -notin $listed) { throw "$name is missing from the staged folder" }
+          }
+          Copy-Item -LiteralPath (Join-Path $Stage "RELEASE-INFO.json") -Destination (Join-Path $env:RUNNER_TEMP "RELEASE-INFO.unsigned.json")
+          Write-Host "staged $($listed.Count) files from the unsigned portable zip"
+      # Pinned to the v3.2 commit: this step and the pass 2 one are the only ones that hold SIGNPATH_API_TOKEN.
+      - name: "SignPath pass 1: sign cf-desktop.exe, cf-host.exe and cf4.exe (waits for approval)"
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORG_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_BINARIES_ARTIFACT_CONFIG || 'binaries' }}
+          github-artifact-id: ${{ needs.windows.outputs.unsigned_binaries_artifact_id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: ${{ runner.temp }}/signed-binaries
+      - name: Put the signed binaries into the staged folder (Authenticode must be Valid)
+        shell: pwsh
+        env:
+          SIGNED_DIR: ${{ runner.temp }}/signed-binaries
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Stage = Join-Path $env:RUNNER_TEMP "stage\ConsensFlow4"
+          # SignPath hands back the files themselves, or a zip of them, depending on the artifact configuration.
+          if (-not (Test-Path -LiteralPath $env:SIGNED_DIR -PathType Container)) { throw "SignPath returned nothing in $env:SIGNED_DIR" }
+          foreach ($zip in @(Get-ChildItem -LiteralPath $env:SIGNED_DIR -Recurse -File | Where-Object { $_.Extension -eq ".zip" })) {
+            Expand-Archive -LiteralPath $zip.FullName -DestinationPath (Join-Path $zip.DirectoryName "$($zip.BaseName).unzipped")
+          }
+          foreach ($name in @("cf-desktop.exe", "cf-host.exe", "cf4.exe")) {
+            $hits = @(Get-ChildItem -LiteralPath $env:SIGNED_DIR -Recurse -File | Where-Object { $_.Name -eq $name })
+            if ($hits.Count -ne 1) { throw "SignPath output: expected exactly one $name, found $($hits.Count)" }
+            $dest = Join-Path $Stage $name
+            Copy-Item -LiteralPath $hits[0].FullName -Destination $dest -Force
+            $sig = Get-AuthenticodeSignature -LiteralPath $dest
+            if ($sig.Status -ne "Valid") { throw "${name}: Authenticode status $($sig.Status): $($sig.StatusMessage)" }
+            Write-Host "signed ${name}: $($sig.SignerCertificate.Subject)"
+          }
+      - name: Repackage the portable zip, portable exe and setup exe around the signed binaries
+        shell: pwsh
+        run: pwsh -File scripts/package-windows-native.ps1 -Mode PackageOnly -StageDir "$env:RUNNER_TEMP\stage\ConsensFlow4" -OutDir "$env:RUNNER_TEMP\out"
+      - name: Check the new RELEASE-INFO.json changes only the three signed binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $old = Get-Content -Raw -LiteralPath (Join-Path $env:RUNNER_TEMP "RELEASE-INFO.unsigned.json") | ConvertFrom-Json
+          $new = Get-Content -Raw -LiteralPath (Join-Path $env:RUNNER_TEMP "stage\ConsensFlow4\RELEASE-INFO.json") | ConvertFrom-Json
+          foreach ($k in @("product", "bundleId", "version", "commitCount", "revision", "target", "homeFolder")) {
+            if ("$($old.$k)" -ne "$($new.$k)") { throw "RELEASE-INFO.json $k changed: $($old.$k) -> $($new.$k)" }
+          }
+          if ((@($old.files.name) -join "|") -ne (@($new.files.name) -join "|")) { throw "RELEASE-INFO.json lists other files after signing" }
+          $signed = @("cf-desktop.exe", "cf-host.exe", "cf4.exe")
+          foreach ($o in $old.files) {
+            $n = $new.files | Where-Object { $_.name -eq $o.name }
+            $changed = $n.sha256 -ne $o.sha256
+            if (($o.name -in $signed) -ne $changed) { throw "$($o.name): unexpected change state after signing (changed=$changed)" }
+          }
+          Write-Host "RELEASE-INFO.json: only the three signed binaries changed"
+      - name: Repackage the Windows host archive and manifest around the signed cf-host.exe and cf4.exe
+        shell: bash
+        run: |
+          set -eu
+          PYTHON=python3
+          if ! python3 -c "import sys" >/dev/null 2>&1; then PYTHON=python; fi
+          # Same layout and manifest schema as scripts/package-host.sh; only cf-host.exe and cf4.exe change.
+          "$PYTHON" - "$RUNNER_TEMP/unsigned" "$RUNNER_TEMP/stage/ConsensFlow4" "$RUNNER_TEMP/host-stage" "$RUNNER_TEMP/out" "$VERSION" <<'PY'
+          import hashlib, json, os, shutil, sys, zipfile
+          src, stage, work, out, version = sys.argv[1:]
+          target = "windows-x64"
+          archive = f"consensflow4-host-{target}.zip"
+          manifest_name = f"consensflow4-host-{target}-manifest.json"
+          signed = ("cf-host.exe", "cf4.exe")
+          def sha(path):
+              return hashlib.sha256(open(path, "rb").read()).hexdigest()
+          old = json.load(open(os.path.join(src, manifest_name)))
+          got = (old.get("version"), old.get("target"), old.get("archiveName"), old.get("archiveSha256"))
+          if got != (version, target, archive, sha(os.path.join(src, archive))):
+              sys.exit(f"::error::unsigned host manifest does not match its archive: {got}")
+          listed = {f["name"]: f["sha256"] for f in old["files"]}
+          os.makedirs(work)
+          with zipfile.ZipFile(os.path.join(src, archive)) as zf:
+              names = [i.filename for i in zf.infolist() if not i.is_dir()]
+              if sorted(names) != sorted(listed) or any("/" in n or "\\" in n or n in ("", ".", "..") for n in names):
+                  sys.exit(f"::error::unsigned host archive holds {sorted(names)}, its manifest lists {sorted(listed)}")
+              for n in names:
+                  data = zf.read(n)
+                  if hashlib.sha256(data).hexdigest() != listed[n]:
+                      sys.exit(f"::error::{n} in the unsigned host archive differs from its manifest")
+                  open(os.path.join(work, n), "wb").write(data)
+          for n in signed:
+              if n not in listed:
+                  sys.exit(f"::error::the unsigned host archive holds no {n}")
+              shutil.copyfile(os.path.join(stage, n), os.path.join(work, n))
+          # As scripts/package-host.sh writes it (its python fallback; Git Bash has no zip).
+          out_zip = os.path.join(out, archive)
+          with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+              for root, _, files in os.walk(work):
+                  for name in sorted(files):
+                      full = os.path.join(root, name)
+                      zf.write(full, os.path.relpath(full, work))
+          files = []
+          for name in sorted(os.listdir(work)):
+              full = os.path.join(work, name)
+              if os.path.isfile(full):
+                  data = open(full, "rb").read()
+                  files.append({"name": name, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)})
+          changed = sorted(f["name"] for f in files if f["sha256"] != listed.get(f["name"]))
+          if [f["name"] for f in files] != sorted(listed) or changed != sorted(signed):
+              sys.exit(f"::error::host archive repack changed {changed}, expected exactly {sorted(signed)}")
+          manifest = {
+              "version": version,
+              "minProtocol": int(old["minProtocol"]),
+              "maxProtocol": int(old["maxProtocol"]),
+              "target": target,
+              "archiveName": archive,
+              "archiveSha256": sha(out_zip),
+              "files": files,
+          }
+          with open(os.path.join(out, manifest_name), "w") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+          shutil.rmtree(work)
+          print(f"repackaged {archive} (sha256={manifest['archiveSha256']}) with signed {', '.join(signed)}")
+          PY
+      - name: Upload the unsigned portable exe and setup exe for SignPath
+        id: unsigned-installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-unsigned-installers
+          path: |
+            ${{ runner.temp }}/out/ConsensFlow4-${{ needs.verify-tag.outputs.version }}-x64-portable.exe
+            ${{ runner.temp }}/out/ConsensFlow4-${{ needs.verify-tag.outputs.version }}-x64-setup.exe
+          if-no-files-found: error
+      - name: "SignPath pass 2: sign the portable exe and setup exe (waits for approval)"
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORG_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_INSTALLERS_ARTIFACT_CONFIG || 'installers' }}
+          github-artifact-id: ${{ steps.unsigned-installers.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: ${{ runner.temp }}/signed-installers
+      - name: Put the signed installers in place (Authenticode must be Valid)
+        shell: pwsh
+        env:
+          SIGNED_DIR: ${{ runner.temp }}/signed-installers
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Out = Join-Path $env:RUNNER_TEMP "out"
+          # SignPath hands back the files themselves, or a zip of them, depending on the artifact configuration.
+          if (-not (Test-Path -LiteralPath $env:SIGNED_DIR -PathType Container)) { throw "SignPath returned nothing in $env:SIGNED_DIR" }
+          foreach ($zip in @(Get-ChildItem -LiteralPath $env:SIGNED_DIR -Recurse -File | Where-Object { $_.Extension -eq ".zip" })) {
+            Expand-Archive -LiteralPath $zip.FullName -DestinationPath (Join-Path $zip.DirectoryName "$($zip.BaseName).unzipped")
+          }
+          foreach ($name in @("ConsensFlow4-$env:VERSION-x64-portable.exe", "ConsensFlow4-$env:VERSION-x64-setup.exe")) {
+            $hits = @(Get-ChildItem -LiteralPath $env:SIGNED_DIR -Recurse -File | Where-Object { $_.Name -eq $name })
+            if ($hits.Count -ne 1) { throw "SignPath output: expected exactly one $name, found $($hits.Count)" }
+            $dest = Join-Path $Out $name
+            Copy-Item -LiteralPath $hits[0].FullName -Destination $dest -Force
+            $sig = Get-AuthenticodeSignature -LiteralPath $dest
+            if ($sig.Status -ne "Valid") { throw "${name}: Authenticode status $($sig.Status): $($sig.StatusMessage)" }
+            Write-Host "signed ${name}: $($sig.SignerCertificate.Subject)"
+          }
+      - name: Write the .sha256 files of the final signed bytes and smoke-test the signed portable exe
+        shell: pwsh
+        run: pwsh -File scripts/package-windows-native.ps1 -Mode ChecksumsAndSmoke -OutDir "$env:RUNNER_TEMP\out"
+      - name: Record SHA-256 of every file this job hands to publish
+        id: digest
+        shell: bash
+        env:
+          DIGEST_KEY: sha_windows_x64
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/out"
+          if [ -n "$(find . -mindepth 1 ! -type f)" ]; then
+            echo "::error::$RUNNER_TEMP/out holds something other than plain files" >&2
+            exit 1
+          fi
+          DIGEST=""
+          for f in $(find . -maxdepth 1 -type f | sed 's|^\./||' | LC_ALL=C sort); do
+            case "$f" in
+              *[!A-Za-z0-9._-]*) echo "::error::unexpected file name: $f" >&2; exit 1 ;;
+            esac
+            DIGEST="${DIGEST:+$DIGEST,}$f:$(sha256sum "$f" | awk '{print $1}' | tr -d '*')"
+          done
+          [ -n "$DIGEST" ] || { echo "::error::nothing to hand over" >&2; exit 1; }
+          echo "$DIGEST_KEY=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "$DIGEST" | tr ',' '\n'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64-signed
           path: ${{ runner.temp }}/out/*
           if-no-files-found: error
 
@@ -446,7 +752,9 @@ jobs:
   # Every value is `file:sha256,...` sorted by name, for every file that leg uploads.
   publish:
     name: Verify, sign & publish GitHub Release
-    needs: [verify-tag, macos, windows, linux-hosts]
+    needs: [verify-tag, macos, windows, windows-sign, linux-hosts]
+    # Runs when `windows-sign` succeeded or was skipped (signing off); never when it failed or was cancelled.
+    if: ${{ always() && needs.verify-tag.result == 'success' && needs.macos.result == 'success' && needs.windows.result == 'success' && needs.linux-hosts.result == 'success' && (needs.windows-sign.result == 'success' || needs.windows-sign.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -492,7 +800,9 @@ jobs:
         env:
           SHA_DARWIN_ARM64: ${{ needs.macos.outputs.sha_darwin_arm64 }}
           SHA_DARWIN_X64: ${{ needs.macos.outputs.sha_darwin_x64 }}
-          SHA_WINDOWS_X64: ${{ needs.windows.outputs.sha_windows_x64 }}
+          # Signed Windows files when `windows-sign` ran, else the windows job's unsigned ones (`UPD-28`).
+          WINDOWS_ARTIFACT: ${{ needs.windows-sign.result == 'success' && 'release-windows-x64-signed' || 'release-windows-x64' }}
+          SHA_WINDOWS_X64: ${{ needs.windows-sign.result == 'success' && needs.windows-sign.outputs.sha_windows_x64 || needs.windows.outputs.sha_windows_x64 }}
           SHA_LINUX_X64: ${{ needs.linux-hosts.outputs.sha_linux_x64 }}
           SHA_LINUX_ARM64: ${{ needs.linux-hosts.outputs.sha_linux_arm64 }}
         run: |
@@ -530,10 +840,15 @@ jobs:
           }
           verify release-macos-arm64  "$SHA_DARWIN_ARM64"
           verify release-macos-x64    "$SHA_DARWIN_X64"
-          verify release-windows-x64  "$SHA_WINDOWS_X64"
+          verify "$WINDOWS_ARTIFACT"  "$SHA_WINDOWS_X64"
           verify release-linux-x64    "$SHA_LINUX_X64"
           verify release-linux-arm64  "$SHA_LINUX_ARM64"
-          extra=$(find "$RUNNER_TEMP/artifacts" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | grep -vxE 'release-(macos-arm64|macos-x64|windows-x64|linux-x64|linux-arm64)' || true)
+          # With signing on, the windows job's unsigned release-windows-x64 is still downloaded: superseded, never copied.
+          KNOWN='release-(macos-arm64|macos-x64|windows-x64|linux-x64|linux-arm64)'
+          if [ "$WINDOWS_ARTIFACT" = "release-windows-x64-signed" ]; then
+            KNOWN='release-(macos-arm64|macos-x64|windows-x64|windows-x64-signed|linux-x64|linux-arm64)'
+          fi
+          extra=$(find "$RUNNER_TEMP/artifacts" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | grep -vxE "$KNOWN" || true)
           if [ -n "$extra" ]; then
             echo "::error::unexpected artifacts: $extra" >&2; exit 1
           fi
