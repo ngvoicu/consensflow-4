@@ -338,15 +338,29 @@ pub fn run_make_feed(args: &[String]) -> Result<String, String> {
     Ok(summary)
 }
 
+/// Splits `<file>[:<asset-name>]` without mistaking a Windows drive prefix (`C:\...` or `C:/...`)
+/// for the optional `:asset-name` separator.
+fn split_file_and_asset(rest: &str) -> Option<(&str, &str)> {
+    let (file, asset) = rest.rsplit_once(':')?;
+    if file.len() == 1
+        && file.as_bytes()[0].is_ascii_alphabetic()
+        && matches!(asset.as_bytes().first(), Some(b'\\' | b'/'))
+    {
+        return None;
+    }
+    Some((file, asset))
+}
+
 /// Parses `<name>=<kind>:<file>[:<asset-name>]` and pins the file. The asset name, when given, is
-/// after the last `:`, so a file path holding a `:` must name its asset.
+/// after the last `:` (ignoring a Windows drive prefix like `C:\...`), so any other file path
+/// holding a `:` must name its asset.
 fn build_target(spec: &str, version: &str, prefix: &str) -> Result<(String, FeedTarget), String> {
     let bad = |why: &str| format!("--target {spec:?}: {why} (expected <name>=<kind>:<file>[:<asset-name>])");
     let (name, rest) = spec.split_once('=').ok_or_else(|| bad("no '='"))?;
     let (kind, rest) = rest.split_once(':').ok_or_else(|| bad("no ':' after the kind"))?;
     let kind: FeedTargetKind = serde_json::from_value(serde_json::Value::String(kind.to_owned()))
         .map_err(|_| bad("kind must be macos-app-tar-gz or windows-nsis-setup"))?;
-    let (file, asset) = match rest.rsplit_once(':') {
+    let (file, asset) = match split_file_and_asset(rest) {
         Some((file, asset)) => (file, asset.to_owned()),
         None => {
             let base = Path::new(rest)
@@ -1723,7 +1737,13 @@ mod tests {
         refused(&absolute, "absolute");
 
         let mut backslash = good_bundle();
-        backslash.push(file("Contents\\evil", 0o644, b"x".to_vec()));
+        backslash.push(Ent {
+            path: format!("{BUNDLE}/Contents\\evil"),
+            kind: Kind::RawName,
+            mode: 0o644,
+            data: b"x".to_vec(),
+            pax: vec![],
+        });
         refused(&backslash, "backslash");
 
         let mut case_dup = good_bundle();
@@ -1739,6 +1759,18 @@ mod tests {
             pax: vec![],
         });
         refused(&dot_prefix, "'.' component");
+    }
+
+    #[test]
+    fn split_file_and_asset_preserves_windows_drive_letters() {
+        assert_eq!(split_file_and_asset(r"C:\Users\runner\setup.exe"), None);
+        assert_eq!(split_file_and_asset("D:/tmp/setup.exe"), None);
+        assert_eq!(
+            split_file_and_asset(r"C:\Users\runner\raw.exe:ConsensFlow4-4.0.0-x64-setup.exe"),
+            Some((r"C:\Users\runner\raw.exe", "ConsensFlow4-4.0.0-x64-setup.exe"))
+        );
+        assert_eq!(split_file_and_asset("/tmp/dir:1/raw.exe:asset.exe"), Some(("/tmp/dir:1/raw.exe", "asset.exe")));
+        assert_eq!(split_file_and_asset("/tmp/setup.exe"), None);
     }
 
     #[test]

@@ -1544,7 +1544,10 @@ mod tests {
         assert_archive_err(unpack_tar(&[E::File("a/../../evil", b"x")], None).1, "traversal");
         assert_archive_err(unpack_tar(&[E::File("/etc/evil", b"x")], None).1, "absolute");
         assert_archive_err(unpack_tar(&[E::File("a\\..\\evil", b"x")], None).1, "backslash");
-        assert_archive_err(unpack_tar(&[E::File("C:evil", b"x")], None).1, "':'");
+        assert_archive_err(
+            unpack_tar(&[E::File("C:evil", b"x")], None).1,
+            if cfg!(windows) { "absolute" } else { "':'" },
+        );
     }
 
     #[test]
