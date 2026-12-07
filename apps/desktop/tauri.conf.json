@@ -26,6 +26,7 @@
   },
   "bundle": {
     "active": false,
+    "publisher": "Gabriel Voicu",
     "icon": ["icons/icon.png", "icons/icon.ico"]
   }
 }

@@ -41,7 +41,13 @@
   </Resources>
 
   <Applications>
-    <!-- The window: the one entry in the Start menu. -->
+    <!--
+      Single Application entry (required by Microsoft Store WACK test #77, "Application count").
+      cf-desktop.exe stages its bundled cf-host.exe, cf4.exe, conpty.dll, and OpenConsole.exe
+      into <cf_home>\runtime\<version>-<rev>\ on Windows (including MSIX) so unpackaged external
+      harness processes (claude, codex, pi, devin, muse, agy) can invoke cf4.exe for the cf-board
+      MCP server and `cf4 inbox` without hitting WindowsApps ACL blocks (REL-18).
+    -->
     <Application Id="ConsensFlow4" Executable="cf-desktop.exe" EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
         DisplayName="{{DISPLAY_NAME}}"
@@ -51,32 +57,6 @@
         Square44x44Logo="Assets\Square44x44Logo.png">
         <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" ShortName="{{DISPLAY_NAME}}" />
       </uap:VisualElements>
-    </Application>
-
-    <!--
-      cf4.exe and cf-host.exe are declared, hidden (AppListEntry="none"), so that a process
-      without the package's identity may start them from C:\Program Files\WindowsApps\...: the
-      harnesses run cf4.exe for the cf-board MCP server and for `cf4 inbox`, and Windows refuses an
-      undeclared program there (Access is denied / spawn EPERM, UPD-24). Keep both declared.
-    -->
-    <Application Id="Cf4Cli" Executable="cf4.exe" EntryPoint="Windows.FullTrustApplication">
-      <uap:VisualElements
-        DisplayName="{{DISPLAY_NAME}} command line"
-        Description="The cf4 command line of {{DISPLAY_NAME}}."
-        BackgroundColor="#09090b"
-        Square150x150Logo="Assets\Square150x150Logo.png"
-        Square44x44Logo="Assets\Square44x44Logo.png"
-        AppListEntry="none" />
-    </Application>
-
-    <Application Id="CfHost" Executable="cf-host.exe" EntryPoint="Windows.FullTrustApplication">
-      <uap:VisualElements
-        DisplayName="{{DISPLAY_NAME}} host"
-        Description="The local host of {{DISPLAY_NAME}}."
-        BackgroundColor="#09090b"
-        Square150x150Logo="Assets\Square150x150Logo.png"
-        Square44x44Logo="Assets\Square44x44Logo.png"
-        AppListEntry="none" />
     </Application>
   </Applications>
 

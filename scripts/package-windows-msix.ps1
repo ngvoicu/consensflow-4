@@ -202,25 +202,18 @@ function Assert-RenderedManifest([string]$Text) {
         throw "the manifest turns AppData virtualization off: UPD-24 decided against it"
     }
     $apps = @($doc.SelectNodes("/m:Package/m:Applications/m:Application", $ns))
-    $expected = [ordered]@{ "ConsensFlow4" = "cf-desktop.exe"; "Cf4Cli" = "cf4.exe"; "CfHost" = "cf-host.exe" }
-    if ($apps.Count -ne $expected.Count) { throw "$($apps.Count) applications, not $($expected.Count)" }
-    foreach ($app in $apps) {
-        $id = $app.GetAttribute("Id")
-        if (-not $expected.Contains($id)) { throw "unexpected application $id" }
-        if ($app.GetAttribute("Executable") -ne $expected[$id]) { throw "application $id runs $($app.GetAttribute("Executable"))" }
-        if ($app.GetAttribute("EntryPoint") -ne "Windows.FullTrustApplication") { throw "application $id is not full trust" }
-        $visual = $app.SelectSingleNode("uap:VisualElements", $ns)
-        if (-not $visual) { throw "application $id has no uap:VisualElements" }
-        foreach ($attr in @("DisplayName", "Description", "BackgroundColor", "Square150x150Logo", "Square44x44Logo")) {
-            if (-not $visual.GetAttribute($attr)) { throw "application $id has no $attr" }
-        }
-        $listed = $visual.GetAttribute("AppListEntry")
-        if ($id -eq "ConsensFlow4") {
-            if ($listed -eq "none") { throw "the window is hidden from the Start menu" }
-        } elseif ($listed -ne "none") {
-            throw "application $id is not hidden (AppListEntry=`"$listed`")"
-        }
+    if ($apps.Count -ne 1) { throw "$($apps.Count) applications, not 1 (Microsoft Store WACK #77 rejects >1 <Application>)" }
+    $app = $apps[0]
+    $id = $app.GetAttribute("Id")
+    if ($id -ne "ConsensFlow4") { throw "unexpected application $id" }
+    if ($app.GetAttribute("Executable") -ne "cf-desktop.exe") { throw "application $id runs $($app.GetAttribute("Executable"))" }
+    if ($app.GetAttribute("EntryPoint") -ne "Windows.FullTrustApplication") { throw "application $id is not full trust" }
+    $visual = $app.SelectSingleNode("uap:VisualElements", $ns)
+    if (-not $visual) { throw "application $id has no uap:VisualElements" }
+    foreach ($attr in @("DisplayName", "Description", "BackgroundColor", "Square150x150Logo", "Square44x44Logo")) {
+        if (-not $visual.GetAttribute($attr)) { throw "application $id has no $attr" }
     }
+    if ($visual.GetAttribute("AppListEntry") -eq "none") { throw "the window is hidden from the Start menu" }
 }
 
 function Find-SdkTool([string]$Name) {
@@ -247,10 +240,18 @@ function Write-Manifest([string]$Path, [string]$Text) {
 function Copy-Assets([string]$IntoDir) {
     $assetsOut = Join-Path $IntoDir "Assets"
     New-Item -ItemType Directory -Force $assetsOut | Out-Null
+    $maxTileBytes = 204800 # Microsoft Store WACK #45 hard limit per tile asset
     foreach ($name in $RequiredAssets) {
         $from = Join-Path $AssetsDir $name
-        if (-not (Test-Path -LiteralPath $from -PathType Leaf) -or (Get-Item -LiteralPath $from).Length -eq 0) {
-            throw "tile image missing or empty: $from (run scripts/build-msix-assets.sh)"
+        if (-not (Test-Path -LiteralPath $from -PathType Leaf)) {
+            throw "tile image missing: $from (run scripts/build-msix-assets.sh)"
+        }
+        $len = (Get-Item -LiteralPath $from).Length
+        if ($len -eq 0) {
+            throw "tile image empty: $from (run scripts/build-msix-assets.sh)"
+        }
+        if ($len -ge $maxTileBytes) {
+            throw "tile image $name is $len bytes (must be < $maxTileBytes for WACK #45; run scripts/build-msix-assets.sh)"
         }
         Copy-Item -LiteralPath $from -Destination (Join-Path $assetsOut $name) -Force
     }
@@ -343,11 +344,17 @@ function Invoke-SelfTest {
     Check "the rendered manifest still names, in its comment only, why virtualization stays on" {
         $script:rendered -match 'DO NOT ADD IT IN A LATER VERSION'
     }
-    Check "a manifest with cf4.exe in the Start menu is refused" {
-        Throws { Assert-RenderedManifest ([regex]::Replace($script:rendered, '(Id="Cf4Cli"[\s\S]*?)AppListEntry="none"', '$1AppListEntry="default"')) }
+    Check "a manifest with >1 Application entry is refused (WACK #77)" {
+        $dup = $script:rendered.Replace('</Applications>', '<Application Id="Cf4Cli" Executable="cf4.exe" EntryPoint="Windows.FullTrustApplication"><uap:VisualElements DisplayName="cli" Description="cli" BackgroundColor="#09090b" Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png" AppListEntry="none" /></Application></Applications>')
+        Throws { Assert-RenderedManifest $dup }
     }
-    Check "every scaled and targetsize tile image is there and not empty" {
-        @($RequiredAssets | Where-Object { -not (Test-Path -LiteralPath (Join-Path $AssetsDir $_)) -or (Get-Item -LiteralPath (Join-Path $AssetsDir $_)).Length -eq 0 }).Count -eq 0
+    Check "every scaled and targetsize tile image exists, is non-empty, and is under 204800 bytes (WACK #45)" {
+        @($RequiredAssets | Where-Object {
+            $p = Join-Path $AssetsDir $_
+            if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return $true }
+            $l = (Get-Item -LiteralPath $p).Length
+            ($l -eq 0) -or ($l -ge 204800)
+        }).Count -eq 0
     }
     Check "no legacy unqualified PNG duplicates sit beside scale-100 tiles" {
         @("StoreLogo.png", "Square44x44Logo.png", "Square150x150Logo.png", "Wide310x150Logo.png" | Where-Object { Test-Path -LiteralPath (Join-Path $AssetsDir $_) }).Count -eq 0

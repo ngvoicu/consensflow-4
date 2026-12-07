@@ -322,11 +322,12 @@ pub fn prune_old_runtime_dirs(runtime_root: &Path, keep_slot: &str) -> usize {
     pruned
 }
 
-/// The program to start the local host from. On Windows (outside the Store package, whose
-/// folder is already one per version) it is a versioned copy under `<cf_home>/runtime/`, and
-/// older copies are pruned; elsewhere it is `program` itself.
-pub fn local_host_launch_path(program: &Path, cf_home: Option<&Path>, skip_for_msix: bool) -> Result<PathBuf, String> {
-    if !cfg!(windows) || skip_for_msix {
+/// The program to start the local host from. On Windows (including Microsoft Store MSIX, so
+/// `AppxManifest.xml` stays at a single `<Application>` for WACK #77 while unpackaged external
+/// harness CLIs invoke `cf4.exe` outside `WindowsApps`) it is a versioned copy under
+/// `<cf_home>/runtime/`, and older copies are pruned; elsewhere it is `program` itself.
+pub fn local_host_launch_path(program: &Path, cf_home: Option<&Path>) -> Result<PathBuf, String> {
+    if !cfg!(windows) {
         return Ok(program.to_path_buf());
     }
     let Some(home) = cf_home else {
@@ -811,15 +812,14 @@ mod tests {
     }
 
     #[test]
-    fn local_host_launch_path_leaves_store_and_homeless_launches_alone() {
+    fn local_host_launch_path_leaves_homeless_and_non_windows_launches_alone() {
         let tmp = TempRoot::new();
         let host = fake_install(tmp.path(), b"host-bin");
         let home = tmp.path().join("home");
-        assert_eq!(local_host_launch_path(&host, Some(&home), true).unwrap(), host);
-        assert_eq!(local_host_launch_path(&host, None, false).unwrap(), host);
+        assert_eq!(local_host_launch_path(&host, None).unwrap(), host);
         assert!(!home.join("runtime").exists());
         if !cfg!(windows) {
-            assert_eq!(local_host_launch_path(&host, Some(&home), false).unwrap(), host);
+            assert_eq!(local_host_launch_path(&host, Some(&home)).unwrap(), host);
             assert!(!home.join("runtime").exists());
         }
     }

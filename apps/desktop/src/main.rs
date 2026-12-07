@@ -215,14 +215,15 @@ async fn connect_local_host(shell: &Shell) -> Result<(HostSession, cf_host::sess
                 ));
             };
             let launch_bin = {
-                let (program, cf_home, env) = (program.clone(), shell.cf_home.clone(), shell.env.clone());
-                tokio::task::spawn_blocking(move || {
-                    let msix = cfg!(windows) && updates::install_kind::detect_install_kind(&env).is_msix_store();
-                    local_host_launch_path(&program, cf_home.as_deref(), msix)
-                })
-                .await
-                .map_err(|why| format!("staging the host's program stopped: {why}"))?
-                .map_err(|why| format!("the host's program could not be staged to start: {why}"))?
+                let (program, cf_home) = (program.clone(), shell.cf_home.clone());
+                // Stage on all Windows installs (including Microsoft Store MSIX) so unpackaged
+                // external harness CLIs can run `cf4.exe` from `<cf_home>\runtime\<ver>-<rev>\`
+                // without hitting WindowsApps ACL blocks, keeping AppxManifest.xml at 1 Application
+                // entry for Store WACK #77 (`REL-18`).
+                tokio::task::spawn_blocking(move || local_host_launch_path(&program, cf_home.as_deref()))
+                    .await
+                    .map_err(|why| format!("staging the host's program stopped: {why}"))?
+                    .map_err(|why| format!("the host's program could not be staged to start: {why}"))?
             };
             let env = shell.env.clone();
             let login = tokio::task::spawn_blocking(move || cf_host::login::environment(&env, cf_host::login::LIMIT))
