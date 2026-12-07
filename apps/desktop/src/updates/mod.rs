@@ -13,6 +13,9 @@ use cf_host::desktop_feed::{release_tag_url, Channel};
 
 pub mod floor;
 pub mod install_kind;
+#[cfg(target_os = "macos")]
+#[allow(dead_code, reason = "wired into updates_install by UPD-14")]
+pub mod macos_install;
 pub mod manager;
 pub mod prefs;
 #[cfg(feature = "test-door")]
@@ -26,7 +29,8 @@ pub const CHANGED_EVENT: &str = "updates://changed";
 pub const OPEN_DIALOG_EVENT: &str = "updates://open-dialog";
 /// The menu item's id.
 pub const CHECK_MENU_ID: &str = "check_for_updates";
-/// What `updates_install` says until the platform installers (`UPD-13`, `UPD-16b`) are wired.
+/// What `updates_install` says until the platform installers are wired into it (`UPD-14` with
+/// `macos_install` on macOS, `UPD-16b` on Windows).
 pub const INSTALL_NOT_WIRED: &str = "in-app install not yet wired on this platform";
 
 /// The Local Network privacy pane, on macOS 15 to 26.
