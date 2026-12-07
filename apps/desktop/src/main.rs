@@ -30,6 +30,9 @@ mod link;
 mod machines;
 #[cfg(feature = "test-door")]
 mod test_door;
+// Wired to the window by the update tasks that follow (UPD-10 to UPD-12).
+#[allow(dead_code)]
+mod updates;
 
 use machines::{
     change_machine_run_mode, check_local_host_status, install_and_save_machine, local_host_launch_path,

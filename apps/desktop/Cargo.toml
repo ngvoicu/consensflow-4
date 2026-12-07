@@ -24,6 +24,16 @@ cf-host = { path = "../../crates/cf-host" }
 cf-process = { path = "../../crates/cf-process" }
 cf-proto = { path = "../../crates/cf-proto" }
 
+# How the window was installed (src/updates/install_kind.rs): a read-only mount and the
+# folder's write access on a Mac.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# How the window was installed on Windows: the MSIX package identity (Appx) and the NSIS
+# installer's InstallDir (Registry).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_Packaging_Appx", "Win32_System_Registry"] }
+
 [features]
 # The UI's pages are put inside the program (apps/ui/dist). Without it the program looks for
 # the UI's dev server instead, which is what `tauri dev` wants.
@@ -32,6 +42,9 @@ pages-inside = ["tauri/custom-protocol"]
 # CF4_TEST_DOOR names a socket. No build the person runs has it: scripts/app.sh builds
 # without it, and a test builds it into a target folder of its own.
 test-door = ["tokio/net", "tokio/io-util"]
+# A Microsoft Store (MSIX) build: the Store updates the window, so it never polls for or
+# installs an update itself, even where Windows reports no package identity.
+store-build = []
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

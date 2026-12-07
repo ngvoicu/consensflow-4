@@ -340,12 +340,14 @@ dependencies = [
  "cf-host",
  "cf-process",
  "cf-proto",
+ "libc",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
