@@ -41,6 +41,15 @@ sh scripts/package-windows.sh                  # cross-compile portable .zip fro
 sh scripts/package-host.sh --target darwin-arm64
 ```
 
+## Privacy, Security & Code Signing
+
+- [Privacy Policy](docs/PRIVACY.md) — zero app telemetry, local-first data storage, and the exact user-directed network activity.
+- [Code signing policy](docs/CODE_SIGNING_POLICY.md) — build provenance, maintainer approval rules, current macOS signing status, and the pending SignPath Foundation Windows onboarding.
+- [macOS signing & notarization](docs/macos-signing.md) — Developer ID signing, Apple notarization, and required repository secrets.
+- [Windows distribution](docs/windows-distribution.md) — Microsoft Store MSIX, GitHub `setup.exe`/portable formats, update behavior, and signing status.
+
+Current GitHub alpha Windows `.exe` artifacts are not Authenticode-signed; the linked code signing policy tracks the prepared SignPath Foundation onboarding without claiming otherwise.
+
 ## License
 
-MIT
+[MIT](LICENSE)
