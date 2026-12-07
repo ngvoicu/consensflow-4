@@ -34,6 +34,9 @@ tokio = { workspace = true, features = ["rt", "sync", "time"] }
 uuid.workspace = true
 vt100.workspace = true
 
+[build-dependencies]
+tauri-winres.workspace = true
+
 [dev-dependencies]
 base64.workspace = true
 cf-host = { path = "../cf-host", features = ["fault-inject"] }

@@ -74,7 +74,7 @@ if ($DoBuild) {
 
     Write-Host "-- compiling cf-host.exe and cf4.exe (native MSVC)"
     $env:CARGO_TARGET_DIR = Join-Path $BuildDir "host"
-    cargo build --release -p cf-host -p cf4 --bin cf-host --bin cf4
+    cargo build --locked --release -p cf-host -p cf4 --bin cf-host --bin cf4
     if ($LASTEXITCODE -ne 0) { throw "cargo build host/cf4 failed" }
 
     Write-Host "-- building frontend UI bundle (apps/ui/dist)"
@@ -102,7 +102,7 @@ if ($DoBuild) {
     Push-Location (Join-Path $Root "apps/desktop")
     try {
         $env:CARGO_TARGET_DIR = Join-Path $BuildDir "desktop"
-        cargo build --release --features pages-inside
+        cargo build --locked --release --features pages-inside
         if ($LASTEXITCODE -ne 0) { throw "cargo build cf-desktop failed" }
     } finally {
         Remove-Item Env:TAURI_CONFIG -ErrorAction SilentlyContinue
@@ -131,7 +131,7 @@ if ($DoBuild) {
 
     Write-Host "-- bundling pinned ConPTY (SHA-256 verified)"
     $env:CARGO_TARGET_DIR = Join-Path $BuildDir "host"
-    cargo build -p cf-conpty
+    cargo build --locked -p cf-conpty
     if ($LASTEXITCODE -ne 0) { throw "cargo build cf-conpty failed" }
     & (Join-Path $BuildDir "host/debug/cf-conpty.exe") --cache (Join-Path $Root ".cache/conpty") --into $AppDir
     if ($LASTEXITCODE -ne 0) { throw "cf-conpty failed" }
@@ -167,7 +167,7 @@ if ($DoPackage) {
     if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
     Compress-Archive -Path $AppDir -DestinationPath $ZipPath -CompressionLevel Optimal
 
-    # Locate makensis (pre-installed on GitHub windows-latest)
+    # Locate makensis (installed in release CI via Chocolatey)
     $Makensis = (Get-Command makensis -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
     if (-not $Makensis) {
         foreach ($candidate in @(
@@ -182,17 +182,22 @@ if ($DoPackage) {
         throw "makensis.exe not found; install NSIS to build Windows portable .exe and setup installer"
     }
     $IconFile = Join-Path $Root "apps/desktop/icons/icon.ico"
+    if ($Version -notmatch '^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$') {
+        throw "Could not parse numeric version from '$Version' for Windows PE VIProductVersion"
+    }
+    $ViBuild = [Math]::Min([Math]::Max([int]$CommitCount, 0), 65535)
+    $ViVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3]).$ViBuild"
 
     # 2. Single-file portable .exe
     if (Test-Path $PortableExe) { Remove-Item -Force $PortableExe }
-    Write-Host "-- building single-file portable exe: $PortableExe"
-    & $Makensis /V2 "/DVERSION=$Version" "/DREV_SHORT=$RevShort" "/DSTAGE_DIR=$AppDir" "/DOUT_FILE=$PortableExe" "/DICON_FILE=$IconFile" (Join-Path $Root "scripts/windows-portable.nsi")
+    Write-Host "-- building single-file portable exe: $PortableExe (VIProductVersion=$ViVersion)"
+    & $Makensis /V2 "/DVERSION=$Version" "/DVI_VERSION=$ViVersion" "/DREV_SHORT=$RevShort" "/DSTAGE_DIR=$AppDir" "/DOUT_FILE=$PortableExe" "/DICON_FILE=$IconFile" (Join-Path $Root "scripts/windows-portable.nsi")
     if ($LASTEXITCODE -ne 0) { throw "makensis portable failed" }
 
     # 3. Per-user NSIS setup installer .exe
     if (Test-Path $SetupExe) { Remove-Item -Force $SetupExe }
-    Write-Host "-- building setup installer exe: $SetupExe"
-    & $Makensis /V2 "/DVERSION=$Version" "/DSTAGE_DIR=$AppDir" "/DOUT_FILE=$SetupExe" "/DICON_FILE=$IconFile" (Join-Path $Root "scripts/windows-installer.nsi")
+    Write-Host "-- building setup installer exe: $SetupExe (VIProductVersion=$ViVersion)"
+    & $Makensis /V2 "/DVERSION=$Version" "/DVI_VERSION=$ViVersion" "/DSTAGE_DIR=$AppDir" "/DOUT_FILE=$SetupExe" "/DICON_FILE=$IconFile" (Join-Path $Root "scripts/windows-installer.nsi")
     if ($LASTEXITCODE -ne 0) { throw "makensis installer failed" }
 }
 

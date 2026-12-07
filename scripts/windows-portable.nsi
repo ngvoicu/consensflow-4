@@ -26,10 +26,23 @@ AutoCloseWindow true
 !ifndef ICON_FILE
   !define ICON_FILE "..\apps\desktop\icons\icon.ico"
 !endif
+!ifndef VI_VERSION
+  !define VI_VERSION "4.0.0.0"
+!endif
 
 Name "ConsensFlow 4 Portable ${VERSION}"
 OutFile "${OUT_FILE}"
 Icon "${ICON_FILE}"
+
+VIProductVersion "${VI_VERSION}"
+VIFileVersion "${VI_VERSION}"
+VIAddVersionKey /LANG=1033 "ProductName" "ConsensFlow 4"
+VIAddVersionKey /LANG=1033 "ProductVersion" "${VERSION}"
+VIAddVersionKey /LANG=1033 "FileVersion" "${VERSION}"
+VIAddVersionKey /LANG=1033 "CompanyName" "Gabriel Voicu"
+VIAddVersionKey /LANG=1033 "LegalCopyright" "Copyright (c) 2026 Gabriel Voicu (MIT)"
+VIAddVersionKey /LANG=1033 "FileDescription" "ConsensFlow 4 Portable Launcher"
+VIAddVersionKey /LANG=1033 "OriginalFilename" "ConsensFlow4-${VERSION}-x64-portable.exe"
 
 Section "Portable"
   StrCpy $0 "$LOCALAPPDATA\ConsensFlow4\portable\${VERSION}-${REV_SHORT}"

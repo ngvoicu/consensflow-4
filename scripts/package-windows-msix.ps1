@@ -45,6 +45,7 @@ param(
     [switch]$SignSelfSigned,
     [string]$CertThumbprint = "",
     [string]$DryRunManifestOnly = "",
+    [switch]$RequireStoreIdentity,
     [switch]$SelfTest
 )
 
@@ -53,14 +54,24 @@ $ErrorActionPreference = "Stop"
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $TemplatePath = Join-Path $Root "apps/desktop/msix/AppxManifest.xml.in"
 $AssetsDir = Join-Path $Root "apps/desktop/msix/assets"
+$StoreListingLogo = Join-Path $Root "apps/desktop/msix/store-listing/StoreListingLogo-300x300.png"
 
 # The programs and files a staged ConsensFlow4 folder holds, each needed in the package.
 $RequiredPayload = @(
     "cf-desktop.exe", "cf-host.exe", "cf4.exe", "WebView2Loader.dll",
     "conpty.dll", "OpenConsole.exe", "OpenConsole-LICENSE.txt"
 )
-# The tile images the manifest names.
-$RequiredAssets = @("StoreLogo.png", "Square44x44Logo.png", "Square150x150Logo.png", "Wide310x150Logo.png")
+# HiDPI scaled and targetsize tile images indexed into resources.pri by makepri.exe (`REL-08`).
+$RequiredAssets = @(
+    "StoreLogo.scale-100.png", "StoreLogo.scale-125.png", "StoreLogo.scale-150.png", "StoreLogo.scale-200.png", "StoreLogo.scale-400.png",
+    "Square44x44Logo.scale-100.png", "Square44x44Logo.scale-125.png", "Square44x44Logo.scale-150.png", "Square44x44Logo.scale-200.png", "Square44x44Logo.scale-400.png",
+    "Square44x44Logo.targetsize-24.png", "Square44x44Logo.targetsize-24_altform-unplated.png",
+    "Square44x44Logo.targetsize-32.png", "Square44x44Logo.targetsize-32_altform-unplated.png",
+    "Square44x44Logo.targetsize-48.png", "Square44x44Logo.targetsize-48_altform-unplated.png",
+    "Square44x44Logo.targetsize-256.png", "Square44x44Logo.targetsize-256_altform-unplated.png",
+    "Square150x150Logo.scale-100.png", "Square150x150Logo.scale-125.png", "Square150x150Logo.scale-150.png", "Square150x150Logo.scale-200.png", "Square150x150Logo.scale-400.png",
+    "Wide310x150Logo.scale-100.png", "Wide310x150Logo.scale-125.png", "Wide310x150Logo.scale-150.png", "Wide310x150Logo.scale-200.png", "Wide310x150Logo.scale-400.png"
+)
 
 $DevIdentityName = "dev.ngvoicu.consensflow4.dev"
 $DevPublisher = "CN=dev.ngvoicu.consensflow4.dev"
@@ -76,6 +87,54 @@ function Resolve-Setting([string]$Given, [string]$EnvName, [string]$Default) {
     $fromEnv = [Environment]::GetEnvironmentVariable($EnvName)
     if ($fromEnv) { return $fromEnv }
     return $Default
+}
+
+# Resolves the 3 MSIX identity fields together so partial configs (1 or 2 of 3 set) always fail
+# closed, and stable tags (-RequireStoreIdentity) refuse falling back to the dev identity (`REL-07`).
+function Resolve-PackageIdentity([string]$GivenName, [string]$GivenPub, [string]$GivenDisplay, [bool]$RequireStore) {
+    $rawName = if ($GivenName) { $GivenName.Trim() } else { ([string][Environment]::GetEnvironmentVariable("MSIX_IDENTITY_NAME")).Trim() }
+    $rawPub = if ($GivenPub) { $GivenPub.Trim() } else { ([string][Environment]::GetEnvironmentVariable("MSIX_PUBLISHER")).Trim() }
+    $rawDisplay = if ($GivenDisplay) { $GivenDisplay.Trim() } else { ([string][Environment]::GetEnvironmentVariable("MSIX_PUBLISHER_DISPLAY_NAME")).Trim() }
+
+    $setCount = @($rawName, $rawPub, $rawDisplay | Where-Object { $_ -ne "" }).Count
+    if ($setCount -gt 0 -and $setCount -lt 3) {
+        $missing = @()
+        if (-not $rawName) { $missing += "MSIX_IDENTITY_NAME" }
+        if (-not $rawPub) { $missing += "MSIX_PUBLISHER" }
+        if (-not $rawDisplay) { $missing += "MSIX_PUBLISHER_DISPLAY_NAME" }
+        throw "partial MSIX identity configuration: missing $($missing -join ', ') (set all three for Store, or leave all three empty for dev)"
+    }
+    if ($setCount -eq 0) {
+        if ($RequireStore) {
+            throw "stable release requires Partner Center Store identity variables: set MSIX_IDENTITY_NAME, MSIX_PUBLISHER, and MSIX_PUBLISHER_DISPLAY_NAME"
+        }
+        return @{
+            IdentityName         = $DevIdentityName
+            Publisher            = $DevPublisher
+            PublisherDisplayName = $DevPublisherDisplayName
+            IsDev                = $true
+        }
+    }
+    if ($RequireStore -and ($rawName -eq $DevIdentityName -or $rawPub -eq $DevPublisher)) {
+        throw "stable release refuses development MSIX identity ($rawName / $rawPub)"
+    }
+    return @{
+        IdentityName         = $rawName
+        Publisher            = $rawPub
+        PublisherDisplayName = $rawDisplay
+        IsDev                = ($rawName -eq $DevIdentityName -or $rawPub -eq $DevPublisher)
+    }
+}
+
+# Removes <packaging> auto-split nodes from a generated priconfig.xml so makepri.exe writes one
+# single resources.pri suitable for a standalone .msix package (`REL-08`).
+function ConvertTo-SinglePriConfig([string]$XmlText) {
+    [xml]$doc = $XmlText
+    $packaging = $doc.SelectNodes("//packaging")
+    foreach ($node in @($packaging)) {
+        [void]$node.ParentNode.RemoveChild($node)
+    }
+    return $doc.OuterXml
 }
 
 # The package version for release $Version at commit $CommitCount: <major>.<minor>.<CommitCount>.0.
@@ -287,8 +346,47 @@ function Invoke-SelfTest {
     Check "a manifest with cf4.exe in the Start menu is refused" {
         Throws { Assert-RenderedManifest ([regex]::Replace($script:rendered, '(Id="Cf4Cli"[\s\S]*?)AppListEntry="none"', '$1AppListEntry="default"')) }
     }
-    Check "every tile image is there and not empty" {
+    Check "every scaled and targetsize tile image is there and not empty" {
         @($RequiredAssets | Where-Object { -not (Test-Path -LiteralPath (Join-Path $AssetsDir $_)) -or (Get-Item -LiteralPath (Join-Path $AssetsDir $_)).Length -eq 0 }).Count -eq 0
+    }
+    Check "no legacy unqualified PNG duplicates sit beside scale-100 tiles" {
+        @("StoreLogo.png", "Square44x44Logo.png", "Square150x150Logo.png", "Wide310x150Logo.png" | Where-Object { Test-Path -LiteralPath (Join-Path $AssetsDir $_) }).Count -eq 0
+    }
+    Check "standalone 300x300 Store listing logo exists and is not empty" {
+        (Test-Path -LiteralPath $StoreListingLogo -PathType Leaf) -and (Get-Item -LiteralPath $StoreListingLogo).Length -gt 0
+    }
+    Check "partial MSIX identity (1 or 2 of 3 set) is refused" {
+        $s1 = $env:MSIX_IDENTITY_NAME; $s2 = $env:MSIX_PUBLISHER; $s3 = $env:MSIX_PUBLISHER_DISPLAY_NAME
+        try {
+            Remove-Item Env:MSIX_IDENTITY_NAME, Env:MSIX_PUBLISHER, Env:MSIX_PUBLISHER_DISPLAY_NAME -ErrorAction SilentlyContinue
+            $one = Throws { Resolve-PackageIdentity "Store.App" "" "" $false }
+            $two = Throws { Resolve-PackageIdentity "Store.App" "CN=ABC" "" $false }
+            $all = (Resolve-PackageIdentity "Store.App" "CN=ABC" "Acme" $true).IdentityName -eq "Store.App"
+            $one -and $two -and $all
+        } finally {
+            if ($null -ne $s1) { $env:MSIX_IDENTITY_NAME = $s1 }
+            if ($null -ne $s2) { $env:MSIX_PUBLISHER = $s2 }
+            if ($null -ne $s3) { $env:MSIX_PUBLISHER_DISPLAY_NAME = $s3 }
+        }
+    }
+    Check "RequireStoreIdentity refuses unset and dev MSIX identity" {
+        $s1 = $env:MSIX_IDENTITY_NAME; $s2 = $env:MSIX_PUBLISHER; $s3 = $env:MSIX_PUBLISHER_DISPLAY_NAME
+        try {
+            Remove-Item Env:MSIX_IDENTITY_NAME, Env:MSIX_PUBLISHER, Env:MSIX_PUBLISHER_DISPLAY_NAME -ErrorAction SilentlyContinue
+            $devOk = (Resolve-PackageIdentity "" "" "" $false).IsDev
+            $emptyDenied = Throws { Resolve-PackageIdentity "" "" "" $true }
+            $devDenied = Throws { Resolve-PackageIdentity $DevIdentityName $DevPublisher $DevPublisherDisplayName $true }
+            $devOk -and $emptyDenied -and $devDenied
+        } finally {
+            if ($null -ne $s1) { $env:MSIX_IDENTITY_NAME = $s1 }
+            if ($null -ne $s2) { $env:MSIX_PUBLISHER = $s2 }
+            if ($null -ne $s3) { $env:MSIX_PUBLISHER_DISPLAY_NAME = $s3 }
+        }
+    }
+    Check "ConvertTo-SinglePriConfig strips split-package nodes" {
+        $sample = '<resources targetOsVersion="10.0.0"><index root="\"><default><qualifier name="Language" value="en-US"/></default></index><packaging><autoResourcePackage qualifier="Scale"/></packaging></resources>'
+        $out = ConvertTo-SinglePriConfig $sample
+        ($out -notmatch 'packaging') -and ($out -match 'en-US')
     }
 
     if ($failures.Count -gt 0) {
@@ -308,9 +406,10 @@ if ($SelfTest) {
 
 Set-Location $Root
 
-$IdentityName = Resolve-Setting $IdentityName "MSIX_IDENTITY_NAME" $DevIdentityName
-$Publisher = Resolve-Setting $Publisher "MSIX_PUBLISHER" $DevPublisher
-$PublisherDisplayName = Resolve-Setting $PublisherDisplayName "MSIX_PUBLISHER_DISPLAY_NAME" $DevPublisherDisplayName
+$resolvedId = Resolve-PackageIdentity $IdentityName $Publisher $PublisherDisplayName ([bool]$RequireStoreIdentity)
+$IdentityName = $resolvedId.IdentityName
+$Publisher = $resolvedId.Publisher
+$PublisherDisplayName = $resolvedId.PublisherDisplayName
 Assert-IdentityName $IdentityName
 if ($Publisher -notmatch '^CN=') { throw "-Publisher must be a distinguished name starting with CN= (got '$Publisher')" }
 
@@ -391,8 +490,8 @@ $OutPkg = if ([IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $Ro
 New-Item -ItemType Directory -Force $OutPkg | Out-Null
 $MsixPath = Join-Path $OutPkg "ConsensFlow4-$Version-x64.msix"
 
-# The package's layout: the staged folder as it is, the tile images, the manifest.
-foreach ($reserved in @("AppxManifest.xml", "AppxBlockMap.xml", "AppxSignature.p7x", "[Content_Types].xml", "Assets")) {
+# The package's layout: the staged folder as it is, the scaled tile images, manifest, and resources.pri.
+foreach ($reserved in @("AppxManifest.xml", "AppxBlockMap.xml", "AppxSignature.p7x", "[Content_Types].xml", "Assets", "resources.pri")) {
     if (Test-Path -LiteralPath (Join-Path $AppDir $reserved)) { throw "the staged folder already holds ${reserved}: $AppDir" }
 }
 $Layout = Join-Path $Root "target/windows-msix-stage/ConsensFlow4"
@@ -403,6 +502,27 @@ Get-ChildItem -LiteralPath $AppDir -Force | ForEach-Object {
 }
 Copy-Assets $Layout
 Write-Manifest (Join-Path $Layout "AppxManifest.xml") $Manifest
+
+$MakePri = Find-SdkTool "makepri.exe"
+$PriWork = Join-Path $Root "target/windows-msix-stage/pri-config"
+if (Test-Path -LiteralPath $PriWork) { Remove-Item -Recurse -Force -LiteralPath $PriWork }
+New-Item -ItemType Directory -Force $PriWork | Out-Null
+$PriConfig = Join-Path $PriWork "priconfig.xml"
+$PriOut = Join-Path $Layout "resources.pri"
+Write-Host "-- indexing scaled MSIX assets into resources.pri with $MakePri"
+& $MakePri createconfig /cf $PriConfig /dq en-US /pv 10.0.0 /o
+if ($LASTEXITCODE -ne 0) { throw "makepri createconfig failed ($LASTEXITCODE)" }
+$singlePriXml = ConvertTo-SinglePriConfig (Get-Content -Raw -LiteralPath $PriConfig)
+Write-Manifest $PriConfig $singlePriXml
+& $MakePri new /pr $Layout /cf $PriConfig /in $IdentityName /mn (Join-Path $Layout "AppxManifest.xml") /of $PriOut /o
+if ($LASTEXITCODE -ne 0) { throw "makepri new failed ($LASTEXITCODE)" }
+if (-not (Test-Path -LiteralPath $PriOut -PathType Leaf) -or (Get-Item -LiteralPath $PriOut).Length -eq 0) {
+    throw "makepri did not produce resources.pri at $PriOut"
+}
+$splitPris = @(Get-ChildItem -LiteralPath $Layout -Filter "resources.*.pri" -File)
+if ($splitPris.Count -gt 0) {
+    throw "unexpected split PRI files generated: $($splitPris.Name -join ', ')"
+}
 
 $MakeAppx = Find-SdkTool "makeappx.exe"
 Write-Host "-- packing $MsixPath ($IdentityName $MsixVersion, release $Version) with $MakeAppx"

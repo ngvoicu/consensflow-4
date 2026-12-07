@@ -27,6 +27,9 @@ SetCompressor /SOLID lzma
 !ifndef ICON_FILE
   !define ICON_FILE "..\apps\desktop\icons\icon.ico"
 !endif
+!ifndef VI_VERSION
+  !define VI_VERSION "4.0.0.0"
+!endif
 
 Name "ConsensFlow 4 ${VERSION}"
 OutFile "${OUT_FILE}"
@@ -54,6 +57,16 @@ Var Relaunch
 !insertmacro MUI_UNPAGE_INSTFILES
 
 !insertmacro MUI_LANGUAGE "English"
+
+VIProductVersion "${VI_VERSION}"
+VIFileVersion "${VI_VERSION}"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "ConsensFlow 4"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductVersion" "${VERSION}"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "FileVersion" "${VERSION}"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "CompanyName" "Gabriel Voicu"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "Copyright (c) 2026 Gabriel Voicu (MIT)"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "FileDescription" "ConsensFlow 4 Setup Installer"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "OriginalFilename" "ConsensFlow4-${VERSION}-x64-setup.exe"
 
 Function .onInit
   StrCpy $KeepHost 0
@@ -313,7 +326,7 @@ Section "ConsensFlow 4" SecMain
   IntFmt $0 "0x%08X" $0
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ConsensFlow4" "DisplayName" "ConsensFlow 4"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ConsensFlow4" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ConsensFlow4" "Publisher" "ngvoicu"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ConsensFlow4" "Publisher" "Gabriel Voicu"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ConsensFlow4" "DisplayIcon" "$INSTDIR\cf-desktop.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ConsensFlow4" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ConsensFlow4" "UninstallString" '"$INSTDIR\Uninstall.exe"'
