@@ -591,17 +591,23 @@ async fn updates_download(updates: tauri::State<'_, UpdatesState>) -> Result<Upd
 
 /// Installs the `Ready` file. On a Mac the new app is swapped in (`UPD-13`) and, once this
 /// answer has had time to reach the pages, the window quits and is opened again (`UPD-14`).
-/// Until Windows' installer is wired (`UPD-16b`) this fails there before anything is replaced,
-/// and the verified file stays `Ready`.
+/// On Windows the verified NSIS setup is started detached (`UPD-16b`), keeping a
+/// protocol-compatible host unless `restart_host` (default `false`) asks otherwise; once this
+/// answer has had time to reach the pages the window quits, and the setup replaces it and
+/// starts it again (`/RELAUNCH`). Elsewhere this fails before anything is replaced, and the
+/// verified file stays `Ready`.
 #[tauri::command]
 async fn updates_install(
     app: tauri::AppHandle,
     updates: tauri::State<'_, UpdatesState>,
     shell: tauri::State<'_, Shell>,
+    restart_host: Option<bool>,
 ) -> Result<UpdateSnapshot, String> {
     let manager = updates.manager()?.clone();
     #[cfg(target_os = "macos")]
     {
+        // The Mac app holds no host of its own to keep or restart here.
+        let _ = restart_host;
         let env = shell.env.clone();
         let snapshot = tauri::async_runtime::spawn_blocking(move || updates::install_mac_update(&manager, &env))
             .await
@@ -621,9 +627,35 @@ async fn updates_install(
         }
         Ok(snapshot)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     {
-        let _ = (&app, &shell);
+        let _ = &shell;
+        let restart_host = restart_host.unwrap_or(false);
+        let snapshot =
+            tauri::async_runtime::spawn_blocking(move || updates::install_windows_update(&manager, restart_host))
+                .await
+                .map_err(|why| format!("the install stopped unexpectedly: {why}"))??;
+        if snapshot.swapped {
+            tauri::async_runtime::spawn(async move {
+                // Long enough for this command's answer to reach the pages before the exit;
+                // the setup waits for this window to close before replacing cf-desktop.exe.
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let on_main = app.clone();
+                let ran = app.run_on_main_thread(move || {
+                    close_before_exit(&on_main);
+                    std::process::exit(0);
+                });
+                if ran.is_err() {
+                    close_before_exit(&app);
+                    std::process::exit(0);
+                }
+            });
+        }
+        Ok(snapshot)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (&app, &shell, restart_host);
         tauri::async_runtime::spawn_blocking(move || manager.install_with(true, updates::platform_install_stub))
             .await
             .map_err(|why| format!("the install stopped unexpectedly: {why}"))?
@@ -727,7 +759,7 @@ fn close_connections(handle: &tauri::AppHandle) {
 
 /// What the window does before it quits for a relaunch after an update: what its own exit
 /// does, then Tauri's cleanup before a process exit.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn close_before_exit(handle: &tauri::AppHandle) {
     close_connections(handle);
     handle.cleanup_before_exit();

@@ -23,6 +23,7 @@ pub mod manager;
 pub mod prefs;
 #[cfg(feature = "test-door")]
 pub mod test_override;
+pub mod win_install;
 
 use manager::{InstallTicket, SwapMarker, UpdateManager, UpdatePhase, UpdateSnapshot, UpdaterConfig};
 
@@ -32,8 +33,11 @@ pub const CHANGED_EVENT: &str = "updates://changed";
 pub const OPEN_DIALOG_EVENT: &str = "updates://open-dialog";
 /// The menu item's id.
 pub const CHECK_MENU_ID: &str = "check_for_updates";
-/// What `updates_install` says until the Windows installer is wired into it (`UPD-16b`).
-#[cfg_attr(target_os = "macos", allow(dead_code, reason = "macOS installs with macos_install (UPD-14)"))]
+/// What `updates_install` says where no in-app installer exists (neither macOS nor Windows).
+#[cfg_attr(
+    any(target_os = "macos", windows),
+    allow(dead_code, reason = "macOS installs with macos_install (UPD-14), Windows with win_install (UPD-16b)")
+)]
 pub const INSTALL_NOT_WIRED: &str = "in-app install not yet wired on this platform";
 
 /// The window's updater, or why it has none. Managed as Tauri state.
@@ -162,9 +166,57 @@ pub fn install_mac_update(manager: &UpdateManager, env: &Env) -> Result<UpdateSn
     })
 }
 
-/// The installer until Windows' is wired (`UPD-16b`): it replaces nothing and fails, so the
-/// verified file stays `Ready` with `install_error`.
-#[cfg_attr(target_os = "macos", allow(dead_code, reason = "macOS installs with macos_install (UPD-14)"))]
+/// Whether the Windows setup is passed `/KEEP_HOST`: only when the update speaks the running
+/// host's protocol and the person did not ask for the host to be restarted. An incompatible
+/// host must be restarted on the new version; with no host known (`Unknown`) nothing is kept,
+/// so a host whose protocol nobody checked never outlives the update.
+#[cfg_attr(not(windows), allow(dead_code, reason = "only the Windows setup keeps or restarts the host"))]
+pub fn keep_host_for(host_compatibility: manager::HostCompatibilityView, restart_host: bool) -> bool {
+    matches!(host_compatibility, manager::HostCompatibilityView::Compatible { .. }) && !restart_host
+}
+
+/// Starts the verified NSIS setup over the installed Windows app (`UPD-16b`), detached, with
+/// `/S`, `/KEEP_HOST` when [`keep_host_for`] says so, `/RELAUNCH`, and `/D=<install folder>`.
+/// The manager is marked `Swapped` the moment the setup has started; the caller then quits so
+/// the setup can replace `cf-desktop.exe` and start it again. Blocking: run it off the async
+/// runtime's threads.
+#[cfg(windows)]
+pub fn install_windows_update(manager: &UpdateManager, restart_host: bool) -> Result<UpdateSnapshot, String> {
+    use cf_host::desktop_feed::FeedTargetKind;
+    use install_kind::InstallKind;
+
+    let InstallKind::WinNsisInstalled { install_dir } = &manager.config().install_kind else {
+        return Err(
+            "This copy of ConsensFlow 4 cannot replace itself: install the update from its release page.".to_owned()
+        );
+    };
+    let install_dir = install_dir.clone();
+    let host_compatibility = match manager.snapshot().phase {
+        UpdatePhase::Ready { host_compatibility, .. } => host_compatibility,
+        _ => manager::HostCompatibilityView::Unknown,
+    };
+    let keep_host = keep_host_for(host_compatibility, restart_host);
+
+    manager.install_with(true, move |ticket, marker| {
+        if ticket.kind != FeedTargetKind::WindowsNsisSetup {
+            return Err("The verified update is not a Windows setup program.".to_owned());
+        }
+        let request = win_install::WinInstallRequest {
+            installer_path: ticket.file_path.clone(),
+            install_dir,
+            keep_host,
+            relaunch: true,
+        };
+        win_install::launch_nsis_installer(&request, || marker.mark())
+    })
+}
+
+/// The installer where there is none (neither macOS nor Windows): it replaces nothing and
+/// fails, so the verified file stays `Ready` with `install_error`.
+#[cfg_attr(
+    any(target_os = "macos", windows),
+    allow(dead_code, reason = "macOS installs with macos_install (UPD-14), Windows with win_install (UPD-16b)")
+)]
 pub fn platform_install_stub(_ticket: &InstallTicket, _marker: &SwapMarker) -> Result<(), String> {
     Err(INSTALL_NOT_WIRED.to_owned())
 }
@@ -189,6 +241,19 @@ mod tests {
             swapped: false,
             phase,
         }
+    }
+
+    #[test]
+    fn the_host_is_kept_only_when_compatible_and_not_asked_to_restart() {
+        use manager::HostCompatibilityView as H;
+        let compatible = H::Compatible { negotiated: 2 };
+        let incompatible = H::RequiresHostRestart { running_min: 1, running_max: 1, update_min: 2, update_max: 2 };
+        assert!(keep_host_for(compatible, false));
+        assert!(!keep_host_for(compatible, true));
+        assert!(!keep_host_for(incompatible, false));
+        assert!(!keep_host_for(incompatible, true));
+        assert!(!keep_host_for(H::Unknown, false));
+        assert!(!keep_host_for(H::Unknown, true));
     }
 
     #[test]
