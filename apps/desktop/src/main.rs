@@ -589,14 +589,45 @@ async fn updates_download(updates: tauri::State<'_, UpdatesState>) -> Result<Upd
     manager.download().await
 }
 
-/// Installs the `Ready` file. Until each platform's installer is wired (`UPD-13`, `UPD-16b`)
-/// this fails before anything is replaced, and the verified file stays `Ready`.
+/// Installs the `Ready` file. On a Mac the new app is swapped in (`UPD-13`) and, once this
+/// answer has had time to reach the pages, the window quits and is opened again (`UPD-14`).
+/// Until Windows' installer is wired (`UPD-16b`) this fails there before anything is replaced,
+/// and the verified file stays `Ready`.
 #[tauri::command]
-async fn updates_install(updates: tauri::State<'_, UpdatesState>) -> Result<UpdateSnapshot, String> {
+async fn updates_install(
+    app: tauri::AppHandle,
+    updates: tauri::State<'_, UpdatesState>,
+    shell: tauri::State<'_, Shell>,
+) -> Result<UpdateSnapshot, String> {
     let manager = updates.manager()?.clone();
-    tauri::async_runtime::spawn_blocking(move || manager.install_with(true, updates::platform_install_stub))
-        .await
-        .map_err(|why| format!("the install stopped unexpectedly: {why}"))?
+    #[cfg(target_os = "macos")]
+    {
+        let env = shell.env.clone();
+        let snapshot = tauri::async_runtime::spawn_blocking(move || updates::install_mac_update(&manager, &env))
+            .await
+            .map_err(|why| format!("the install stopped unexpectedly: {why}"))??;
+        if snapshot.swapped && updates::macos_relaunch::is_armed() {
+            tauri::async_runtime::spawn(async move {
+                // Long enough for this command's answer to reach the pages before the exit.
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let on_main = app.clone();
+                let ran = app.run_on_main_thread(move || {
+                    updates::macos_relaunch::relaunch_once(|| close_before_exit(&on_main));
+                });
+                if ran.is_err() {
+                    updates::macos_relaunch::relaunch_once(|| close_before_exit(&app));
+                }
+            });
+        }
+        Ok(snapshot)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (&app, &shell);
+        tauri::async_runtime::spawn_blocking(move || manager.install_with(true, updates::platform_install_stub))
+            .await
+            .map_err(|why| format!("the install stopped unexpectedly: {why}"))?
+    }
 }
 
 /// Opens the release page of `version`, or of the version on offer. The address is built here
@@ -608,45 +639,28 @@ async fn updates_open_page(updates: tauri::State<'_, UpdatesState>, version: Opt
     link::open_link(url).await
 }
 
-/// Opens the macOS settings pane where Local Network access is granted.
+/// Opens the macOS settings pane where Local Network access is granted. Once it has opened,
+/// the Local Network notice is taken as seen for this version.
 #[tauri::command]
 async fn updates_open_local_network_settings(updates: tauri::State<'_, UpdatesState>) -> Result<(), String> {
-    // The notice is marked seen by UPD-14, which fills it in; until then there is none.
-    let _ = updates.manager()?;
-    #[cfg(target_os = "macos")]
-    {
-        let url = updates::local_network_settings_url(updates::floor::current_macos_major());
-        tauri::async_runtime::spawn_blocking(move || open_system_settings(url))
-            .await
-            .map_err(|why| format!("could not open System Settings: {why}"))?
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Err("Local Network settings exist only on macOS.".to_owned())
-    }
+    let manager = updates.manager()?.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        updates::local_network::open_local_network_settings(updates::floor::current_macos_major())?;
+        manager.dismiss_local_network_notice().map(drop)
+    })
+    .await
+    .map_err(|why| format!("could not open System Settings: {why}"))?
 }
 
-/// Opens a System Settings pane with `/usr/bin/open`, holding none of this process's
-/// descriptors, and says whether it opened.
-#[cfg(target_os = "macos")]
-#[allow(clippy::disallowed_methods, reason = "a fixed system settings address opened through macOS open, no shell")]
-fn open_system_settings(url: &'static str) -> Result<(), String> {
-    let mut command = std::process::Command::new("/usr/bin/open");
-    command
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    cf_process::hold_only_the_streams(&mut command);
-    let status = command.status().map_err(|why| format!("could not start macOS open: {why}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "System Settings could not be opened (exit {}).",
-            status.code().map_or_else(|| "signal".to_owned(), |c| c.to_string())
-        ))
-    }
+/// The person has read the Local Network notice: it is not shown again for this version.
+#[tauri::command]
+async fn updates_dismiss_local_network_notice(
+    updates: tauri::State<'_, UpdatesState>,
+) -> Result<UpdateSnapshot, String> {
+    let manager = updates.manager()?.clone();
+    tauri::async_runtime::spawn_blocking(move || manager.dismiss_local_network_notice())
+        .await
+        .map_err(|why| format!("the notice could not be dismissed: {why}"))?
 }
 
 /// Emits every changed update snapshot to the pages. A closed window is not an error worth more
@@ -696,10 +710,36 @@ fn attach_host_menu(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
+/// Closes the local SSH process and CLI proxy; the remote host and its agents keep running.
+fn close_connections(handle: &tauri::AppHandle) {
+    let shell_state = handle.state::<Shell>();
+    if let Ok(mut guard) = shell_state.proxy_shutdown.try_lock() {
+        if let Some(tx) = guard.take() {
+            let _ = tx.send(true);
+        }
+    }
+    if let Ok(mut guard) = shell_state.session.try_lock() {
+        if let Some(session) = guard.take() {
+            session.close();
+        }
+    };
+}
+
+/// What the window does before it quits for a relaunch after an update: what its own exit
+/// does, then Tauri's cleanup before a process exit.
+#[cfg(target_os = "macos")]
+fn close_before_exit(handle: &tauri::AppHandle) {
+    close_connections(handle);
+    handle.cleanup_before_exit();
+}
+
 fn main() -> ExitCode {
     // The one read of the environment.
     let env = Env::from_process();
     let cf_home = env.cf_home();
+    // Read before anything here (the local host above all) can create the board: whether this
+    // home folder was used before decides the Local Network notice after an update.
+    let earlier_run = cf_home.as_deref().is_some_and(updates::local_network::detect_earlier_run);
     let Some(socket) = env.path("CF4_SOCKET").or_else(|| cf_home.as_ref().map(|home| home.join("host.sock"))) else {
         let _ = writeln!(std::io::stderr(), "consensflow4: no home folder is known (HOME or CONSENSFLOW4_HOME)");
         return ExitCode::FAILURE;
@@ -708,7 +748,7 @@ fn main() -> ExitCode {
     let host_program = env
         .path("CF4_HOST_BIN")
         .or_else(|| host_beside(std::env::current_exe().ok()?.parent()?, std::env::consts::EXE_SUFFIX));
-    let updates_state = UpdatesState::start(&env, cf_home.clone());
+    let updates_state = UpdatesState::start(&env, cf_home.clone(), earlier_run);
     if let Err(why) = updates_state.manager() {
         let _ = writeln!(std::io::stderr(), "consensflow4: {why}");
     }
@@ -771,6 +811,7 @@ fn main() -> ExitCode {
                 updates_install,
                 updates_open_page,
                 updates_open_local_network_settings,
+                updates_dismiss_local_network_notice,
                 test_door::test_door_said
             ])
             .setup(move |app| {
@@ -808,6 +849,7 @@ fn main() -> ExitCode {
             updates_install,
             updates_open_page,
             updates_open_local_network_settings,
+            updates_dismiss_local_network_notice,
         ])
         .setup(|app| {
             let _ = attach_host_menu(app);
@@ -819,18 +861,7 @@ fn main() -> ExitCode {
         Ok(app) => {
             app.run(|handle, event| {
                 if let tauri::RunEvent::Exit = event {
-                    // Close local SSH process & CLI proxy cleanly; remote host & agents keep running.
-                    let shell_state = handle.state::<Shell>();
-                    if let Ok(mut guard) = shell_state.proxy_shutdown.try_lock() {
-                        if let Some(tx) = guard.take() {
-                            let _ = tx.send(true);
-                        }
-                    }
-                    if let Ok(mut guard) = shell_state.session.try_lock() {
-                        if let Some(session) = guard.take() {
-                            session.close();
-                        }
-                    };
+                    close_connections(handle);
                     // The last thing done here: every descriptor this process holds becomes
                     // close-on-exec, so a program started after the loop ends (Tauri's restart
                     // into an updated app) is left none of its sockets, pipes or terminals.

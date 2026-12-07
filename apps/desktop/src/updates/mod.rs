@@ -3,8 +3,9 @@
 //! feed, downloads a verified file, and hands it to the installer.
 //!
 //! What the window's commands (`UPD-12`, in `main.rs`) need and is tested without a window lives
-//! here: the [`UpdatesState`] they share, the release page of a version, the channels a person
-//! may choose, and the macOS Local Network settings pane.
+//! here: the [`UpdatesState`] they share, the release page of a version, and the channels a
+//! person may choose. The Mac installer, its relaunch and the Local Network notice have modules
+//! of their own.
 
 use std::path::PathBuf;
 
@@ -13,9 +14,11 @@ use cf_host::desktop_feed::{release_tag_url, Channel};
 
 pub mod floor;
 pub mod install_kind;
+pub mod local_network;
 #[cfg(target_os = "macos")]
-#[allow(dead_code, reason = "wired into updates_install by UPD-14")]
 pub mod macos_install;
+#[cfg(target_os = "macos")]
+pub mod macos_relaunch;
 pub mod manager;
 pub mod prefs;
 #[cfg(feature = "test-door")]
@@ -29,16 +32,9 @@ pub const CHANGED_EVENT: &str = "updates://changed";
 pub const OPEN_DIALOG_EVENT: &str = "updates://open-dialog";
 /// The menu item's id.
 pub const CHECK_MENU_ID: &str = "check_for_updates";
-/// What `updates_install` says until the platform installers are wired into it (`UPD-14` with
-/// `macos_install` on macOS, `UPD-16b` on Windows).
+/// What `updates_install` says until the Windows installer is wired into it (`UPD-16b`).
+#[cfg_attr(target_os = "macos", allow(dead_code, reason = "macOS installs with macos_install (UPD-14)"))]
 pub const INSTALL_NOT_WIRED: &str = "in-app install not yet wired on this platform";
-
-/// The Local Network privacy pane, on macOS 15 to 26.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "macOS only; tested on every system"))]
-const LOCAL_NETWORK_PANE: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork";
-/// The Privacy & Security pane: where macOS 27 and later (and anything unknown) are sent.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "macOS only; tested on every system"))]
-const SECURITY_PANE: &str = "x-apple.systempreferences:com.apple.preference.security";
 
 /// The window's updater, or why it has none. Managed as Tauri state.
 pub struct UpdatesState {
@@ -48,9 +44,21 @@ pub struct UpdatesState {
 impl UpdatesState {
     /// The updater of the running window, reading the `test-door` fixture from `env` in
     /// `test-door` builds only. A window with no home folder, a refused fixture, or no TLS has
-    /// no updater; it says why on every command.
-    pub fn start(env: &Env, cf_home: Option<PathBuf>) -> Self {
+    /// no updater; it says why on every command. `earlier_run` is
+    /// [`local_network::detect_earlier_run`], read before the host could create its board: with
+    /// it, the macOS Local Network notice is shown once for this version.
+    pub fn start(env: &Env, cf_home: Option<PathBuf>, earlier_run: bool) -> Self {
         let manager = config_for(env, cf_home).and_then(UpdateManager::with_https);
+        if let Ok(manager) = &manager {
+            let current = manager.snapshot().current_version;
+            let seen = manager.local_network_notice_seen_version();
+            manager.set_local_network_notice(local_network::local_network_notice_for(
+                floor::current_macos_major(),
+                earlier_run,
+                &current,
+                seen.as_deref(),
+            ));
+        }
         Self { manager }
     }
 
@@ -101,17 +109,62 @@ pub fn release_page_url(requested: Option<&str>, snapshot: &UpdateSnapshot) -> R
     release_tag_url(version).map_err(|_| format!("{version:?} is not a release version."))
 }
 
-/// Which settings pane to open for Local Network access on a Mac of `macos_major`.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "macOS only; tested on every system"))]
-pub fn local_network_settings_url(macos_major: Option<u32>) -> &'static str {
-    match macos_major {
-        Some(15..=26) => LOCAL_NETWORK_PANE,
-        _ => SECURITY_PANE,
-    }
+/// Installs the `Ready` update over the running Mac app (`UPD-13`) and arms its relaunch
+/// (`UPD-14`). The swap marks the manager `Swapped` the moment it happens; after that nothing
+/// is offered as a retry. Blocking: run it off the async runtime's threads.
+///
+/// `env` is the window's: `CONSENSFLOW4_HOME` and `CF4_SOCKET` (when the window was started with
+/// them) are handed on to the relaunched app.
+#[cfg(target_os = "macos")]
+pub fn install_mac_update(manager: &UpdateManager, env: &Env) -> Result<UpdateSnapshot, String> {
+    use cf_host::desktop_feed::FeedTargetKind;
+    use install_kind::InstallKind;
+
+    let config = manager.config();
+    let InstallKind::MacAppWritable { bundle_path } = &config.install_kind else {
+        return Err(
+            "This copy of ConsensFlow 4 cannot replace itself: install the update from its release page.".to_owned()
+        );
+    };
+    let installed_bundle = bundle_path.clone();
+    let cf_home = config.cf_home.clone();
+    let installed_version = config.current_version.clone();
+    let relaunch_home = env.path("CONSENSFLOW4_HOME");
+    let relaunch_socket = env.path("CF4_SOCKET");
+    #[cfg(feature = "test-door")]
+    let direct_smoke_relaunch = test_override::direct_relaunch_requested(env);
+    #[cfg(not(feature = "test-door"))]
+    let direct_smoke_relaunch = false;
+
+    manager.install_with(true, move |ticket, marker| {
+        if ticket.kind != FeedTargetKind::MacosAppTarGz {
+            return Err("The verified update is not a macOS app archive.".to_owned());
+        }
+        let request = macos_install::MacInstallRequest {
+            archive_path: ticket.file_path.clone(),
+            installed_bundle,
+            expected_version: ticket.version.clone(),
+            installed_version,
+            cf_home,
+            // Ad-hoc `test-door` smoke builds carry no notarization to check.
+            verify_stapler: cfg!(not(feature = "test-door")),
+            archive_root_name: None,
+        };
+        let outcome = macos_install::install_macos_bundle(&request, || marker.mark())?;
+        macos_relaunch::arm_relaunch(macos_relaunch::RelaunchTarget {
+            bundle_path: outcome.bundle_path,
+            executable_name: outcome.executable_name,
+            old_pid: std::process::id(),
+            cf_home: relaunch_home,
+            cf_socket: relaunch_socket,
+            direct_smoke_relaunch,
+        })
+    })
 }
 
-/// The installer until each platform's is wired (`UPD-13` on macOS, `UPD-16b` on Windows): it
-/// replaces nothing and fails, so the verified file stays `Ready` with `install_error`.
+/// The installer until Windows' is wired (`UPD-16b`): it replaces nothing and fails, so the
+/// verified file stays `Ready` with `install_error`.
+#[cfg_attr(target_os = "macos", allow(dead_code, reason = "macOS installs with macos_install (UPD-14)"))]
 pub fn platform_install_stub(_ticket: &InstallTicket, _marker: &SwapMarker) -> Result<(), String> {
     Err(INSTALL_NOT_WIRED.to_owned())
 }
@@ -191,15 +244,6 @@ mod tests {
             release_page_url(None, &available).unwrap(),
             "https://github.com/ngvoicu/consensflow-4/releases/tag/v4.0.0-alpha.9"
         );
-    }
-
-    #[test]
-    fn the_local_network_pane_depends_on_the_macos_version() {
-        assert_eq!(local_network_settings_url(Some(15)), LOCAL_NETWORK_PANE);
-        assert_eq!(local_network_settings_url(Some(26)), LOCAL_NETWORK_PANE);
-        assert_eq!(local_network_settings_url(Some(27)), SECURITY_PANE);
-        assert_eq!(local_network_settings_url(Some(14)), SECURITY_PANE);
-        assert_eq!(local_network_settings_url(None), SECURITY_PANE);
     }
 
     /// The `CF4_TEST_UPDATER_*` names appear only in the `test-door` fixture module, and in

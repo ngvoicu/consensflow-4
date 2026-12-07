@@ -10,6 +10,10 @@
 //!   replaces the built-in `k1`.
 //! - `CF4_TEST_UPDATER_OS`: the OS version the window believes it runs, to test the OS floor.
 //!
+//! - `CF4_TEST_UPDATER_DIRECT_RELAUNCH=1`: after a Mac install, start the new app's program
+//!   directly instead of through LaunchServices (`UPD-14`), so a smoke test never meets the
+//!   person's own installed app.
+//!
 //! The certificate, key and OS are read only while a valid `CF4_TEST_UPDATER_URL` is set.
 
 use std::io::Read as _;
@@ -25,6 +29,13 @@ use super::manager::UpdaterConfig;
 pub const TEST_UPDATER_CERT_VAR: &str = "CF4_TEST_UPDATER_CERT";
 pub const TEST_UPDATER_KEY_VAR: &str = "CF4_TEST_UPDATER_KEY";
 pub const TEST_UPDATER_OS_VAR: &str = "CF4_TEST_UPDATER_OS";
+pub const TEST_UPDATER_DIRECT_RELAUNCH_VAR: &str = "CF4_TEST_UPDATER_DIRECT_RELAUNCH";
+
+/// Whether a test asked for the new app's program to be started directly after a Mac install.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "the relaunch is macOS's only"))]
+pub fn direct_relaunch_requested(env: &Env) -> bool {
+    env.text(TEST_UPDATER_DIRECT_RELAUNCH_VAR) == Some("1")
+}
 
 /// The longest root certificate file read.
 const MAX_CERT_BYTES: u64 = 64 * 1024;
@@ -277,5 +288,17 @@ mod tests {
         ]);
         assert!(FixtureOverride::from_env(&env).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_direct_relaunch_is_asked_for_only_with_1() {
+        assert!(direct_relaunch_requested(&Env::from_pairs([(TEST_UPDATER_DIRECT_RELAUNCH_VAR, "1")])));
+        for other in ["0", "true", "", " 1"] {
+            assert!(
+                !direct_relaunch_requested(&Env::from_pairs([(TEST_UPDATER_DIRECT_RELAUNCH_VAR, other)])),
+                "{other:?}"
+            );
+        }
+        assert!(!direct_relaunch_requested(&Env::from_pairs::<&str, &str>([])));
     }
 }
