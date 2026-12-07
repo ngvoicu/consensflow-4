@@ -37,6 +37,7 @@ use super::prefs::{load_prefs, save_runtime_metadata_if_clean, LoadedPrefs};
 /// What the window says once the app has been replaced, whatever happens after.
 pub const POST_SWAP_MESSAGE: &str = "Update installed; please quit and reopen ConsensFlow 4.";
 /// How often the window looks for an update by itself, before jitter.
+#[allow(dead_code, reason = "the quiet poll is scheduled by the pages (UPD-19)")]
 pub const QUIET_POLL_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 /// The wait after the first `429`; it doubles with each one after.
 const FIRST_RATE_LIMIT_BACKOFF_SECS: u64 = 60;
@@ -326,6 +327,7 @@ fn duration_ms(d: Duration) -> u64 {
 
 /// `base` moved by up to ±10%, picked from `seed`: so windows opened together do not all poll
 /// the feed at the same moment.
+#[allow(dead_code, reason = "the quiet poll is scheduled by the pages (UPD-19)")]
 pub fn next_poll_delay_with_jitter(base: Duration, seed: u64) -> Duration {
     let base_ms = duration_ms(base);
     let spread = base_ms / 10;
@@ -372,12 +374,14 @@ pub struct InstallTicket {
 
 /// Given to an installer run by [`UpdateManager::install_with`]: `mark` it the moment the app has
 /// been replaced (or its installer launched), so no later failure can be offered as a retry.
+#[allow(dead_code, reason = "marked by the platform installers of Phase 4 (UPD-13, UPD-16b)")]
 pub struct SwapMarker {
     manager: UpdateManager,
     version: String,
 }
 
 impl SwapMarker {
+    #[allow(dead_code, reason = "called by the platform installers of Phase 4 (UPD-13, UPD-16b)")]
     pub fn mark(&self) {
         self.manager.mark_swapped(self.version.clone());
     }

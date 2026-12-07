@@ -20,6 +20,10 @@ pub fn parse_floor(raw: &str) -> Option<[u32; 3]> {
 
 /// Whether the system version `actual` is at least `floor`. False when `actual` is unknown,
 /// empty or malformed, and false when `floor` is malformed.
+#[allow(
+    dead_code,
+    reason = "the feed's own floor is checked in cf_host::desktop_feed; kept for the installers of Phase 4"
+)]
 pub fn meets_floor(actual: Option<&str>, floor: &str) -> bool {
     let Some(actual) = actual.and_then(parse_floor) else {
         return false;
@@ -39,6 +43,7 @@ pub fn current_os_version() -> Option<String> {
 }
 
 /// The running Mac's major version (`15` for macOS 15.4.1); `None` elsewhere or when unknown.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "macOS only; tested on every system"))]
 pub fn current_macos_major() -> Option<u32> {
     if cfg!(target_os = "macos") {
         current_os_version().and_then(|v| parse_floor(&v)).map(|[major, _, _]| major)

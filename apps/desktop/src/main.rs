@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use cf_base::env::Env;
 use cf_host::bootstrap::{BootstrapProgress, RemoteProbe};
+use cf_host::desktop_feed::ProtocolRange;
 use cf_host::machines::{proxy_socket_path, MachineProfile, MachineRegistry, MachineRunMode};
 use cf_host::proxy::LocalCliProxy;
 use cf_host::session::{
@@ -22,7 +23,7 @@ use cf_host::ssh::SshConfig;
 use cf_proto::{HostEvent, HostRequest, HostResponse};
 use serde::Serialize;
 use tauri::ipc::Channel;
-use tauri::Manager as _;
+use tauri::{Emitter as _, Manager as _};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{watch, Mutex};
 
@@ -30,9 +31,10 @@ mod link;
 mod machines;
 #[cfg(feature = "test-door")]
 mod test_door;
-// Wired to the window by the update tasks that follow (UPD-10 to UPD-12).
-#[allow(dead_code)]
 mod updates;
+
+use updates::manager::UpdateSnapshot;
+use updates::UpdatesState;
 
 use machines::{
     change_machine_run_mode, check_local_host_status, install_and_save_machine, local_host_launch_path,
@@ -522,9 +524,162 @@ async fn choose_folder(app: tauri::AppHandle) -> Option<String> {
     Some(path.to_string_lossy().into_owned())
 }
 
+// ---------------------------------------------------------------------------------------------
+// Updates (UPD-12): the window's own updater, as the pages ask for it. Every changed snapshot is
+// also emitted as `updates://changed`.
+// ---------------------------------------------------------------------------------------------
+
+/// The protocol range of the local host this window is connected to; `None` when a remote
+/// machine is active or nothing is connected.
+async fn local_host_protocol(shell: &Shell) -> Option<ProtocolRange> {
+    if *shell.active_machine_id.lock().await != "local" {
+        return None;
+    }
+    let session = shell.session.lock().await.clone()?;
+    session.hello_info().map(|hello| ProtocolRange { min: hello.min_protocol, max: hello.max_protocol })
+}
+
+/// Where the window's updates stand.
+#[tauri::command]
+async fn updates_snapshot(updates: tauri::State<'_, UpdatesState>) -> Result<UpdateSnapshot, String> {
+    Ok(updates.manager()?.snapshot())
+}
+
+/// Looks at the chosen channel's feed; `force` when the person asked.
+#[tauri::command]
+async fn updates_check(
+    updates: tauri::State<'_, UpdatesState>,
+    shell: tauri::State<'_, Shell>,
+    force: Option<bool>,
+) -> Result<UpdateSnapshot, String> {
+    let manager = updates.manager()?.clone();
+    let running = local_host_protocol(&shell).await;
+    Ok(manager.check(force.unwrap_or(false), running).await)
+}
+
+/// Chooses the channel: `alpha` or `stable`.
+#[tauri::command]
+async fn updates_set_channel(
+    updates: tauri::State<'_, UpdatesState>,
+    channel: String,
+) -> Result<UpdateSnapshot, String> {
+    let channel = updates::parse_selectable_channel(&channel)?;
+    updates.manager()?.set_channel(channel)
+}
+
+/// Keeps the channel in an `updates.json` that could not be read, writing a good one.
+#[tauri::command]
+async fn updates_keep_channel(updates: tauri::State<'_, UpdatesState>) -> Result<UpdateSnapshot, String> {
+    updates.manager()?.keep_channel()
+}
+
+/// Downloads and verifies the offered file.
+#[tauri::command]
+async fn updates_download(updates: tauri::State<'_, UpdatesState>) -> Result<UpdateSnapshot, String> {
+    let manager = updates.manager()?.clone();
+    manager.download().await
+}
+
+/// Installs the `Ready` file. Until each platform's installer is wired (`UPD-13`, `UPD-16b`)
+/// this fails before anything is replaced, and the verified file stays `Ready`.
+#[tauri::command]
+async fn updates_install(updates: tauri::State<'_, UpdatesState>) -> Result<UpdateSnapshot, String> {
+    let manager = updates.manager()?.clone();
+    tauri::async_runtime::spawn_blocking(move || manager.install_with(true, updates::platform_install_stub))
+        .await
+        .map_err(|why| format!("the install stopped unexpectedly: {why}"))?
+}
+
+/// Opens the release page of `version`, or of the version on offer. The address is built here
+/// from a canonical version; no address from the pages or the feed is opened.
+#[tauri::command]
+async fn updates_open_page(updates: tauri::State<'_, UpdatesState>, version: Option<String>) -> Result<(), String> {
+    let snapshot = updates.manager()?.snapshot();
+    let url = updates::release_page_url(version.as_deref(), &snapshot)?;
+    link::open_link(url).await
+}
+
+/// Opens the macOS settings pane where Local Network access is granted.
+#[tauri::command]
+async fn updates_open_local_network_settings(updates: tauri::State<'_, UpdatesState>) -> Result<(), String> {
+    // The notice is marked seen by UPD-14, which fills it in; until then there is none.
+    let _ = updates.manager()?;
+    #[cfg(target_os = "macos")]
+    {
+        let url = updates::local_network_settings_url(updates::floor::current_macos_major());
+        tauri::async_runtime::spawn_blocking(move || open_system_settings(url))
+            .await
+            .map_err(|why| format!("could not open System Settings: {why}"))?
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("Local Network settings exist only on macOS.".to_owned())
+    }
+}
+
+/// Opens a System Settings pane with `/usr/bin/open`, holding none of this process's
+/// descriptors, and says whether it opened.
+#[cfg(target_os = "macos")]
+#[allow(clippy::disallowed_methods, reason = "a fixed system settings address opened through macOS open, no shell")]
+fn open_system_settings(url: &'static str) -> Result<(), String> {
+    let mut command = std::process::Command::new("/usr/bin/open");
+    command
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    cf_process::hold_only_the_streams(&mut command);
+    let status = command.status().map_err(|why| format!("could not start macOS open: {why}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "System Settings could not be opened (exit {}).",
+            status.code().map_or_else(|| "signal".to_owned(), |c| c.to_string())
+        ))
+    }
+}
+
+/// Emits every changed update snapshot to the pages. A closed window is not an error worth more
+/// than a line.
+fn attach_updates_listener(app: &tauri::App) {
+    let handle = app.handle().clone();
+    let state = app.state::<UpdatesState>();
+    let Ok(manager) = state.manager() else {
+        return;
+    };
+    manager.set_listener(Arc::new(move |snapshot: UpdateSnapshot| {
+        if let Err(why) = handle.emit(updates::CHANGED_EVENT, &snapshot) {
+            let _ = writeln!(std::io::stderr(), "consensflow4: {}: {why}", updates::CHANGED_EVENT);
+        }
+    }));
+}
+
+/// The pages open their Updates dialog.
+fn open_updates_dialog(app: &tauri::AppHandle) {
+    if let Err(why) = app.emit(updates::OPEN_DIALOG_EVENT, ()) {
+        let _ = writeln!(std::io::stderr(), "consensflow4: {}: {why}", updates::OPEN_DIALOG_EVENT);
+    }
+}
+
 fn attach_host_menu(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     use tauri::menu::{Menu, MenuItemBuilder, SubmenuBuilder};
     let menu = Menu::default(app.handle())?;
+    let check_item = MenuItemBuilder::with_id(updates::CHECK_MENU_ID, "Check for Updates…").build(app)?;
+    // On a Mac it follows "About" in the app's menu; elsewhere it ends the Help menu.
+    #[cfg(target_os = "macos")]
+    let placed = match menu.items()?.first().and_then(|item| item.as_submenu().cloned()) {
+        Some(app_menu) => app_menu.insert(&check_item, 1).is_ok(),
+        None => false,
+    };
+    #[cfg(not(target_os = "macos"))]
+    let placed = match menu.get(tauri::menu::HELP_SUBMENU_ID).and_then(|item| item.as_submenu().cloned()) {
+        Some(help) => help.append(&check_item).is_ok(),
+        None => false,
+    };
+    if !placed {
+        menu.append(&SubmenuBuilder::new(app, "Updates").item(&check_item).build()?)?;
+    }
     let stop_item = MenuItemBuilder::with_id("stop_local_host", "Stop Local Host").build(app)?;
     let host_submenu = SubmenuBuilder::new(app, "Host").item(&stop_item).build()?;
     menu.append(&host_submenu)?;
@@ -544,6 +699,10 @@ fn main() -> ExitCode {
     let host_program = env
         .path("CF4_HOST_BIN")
         .or_else(|| host_beside(std::env::current_exe().ok()?.parent()?, std::env::consts::EXE_SUFFIX));
+    let updates_state = UpdatesState::start(&env, cf_home.clone());
+    if let Err(why) = updates_state.manager() {
+        let _ = writeln!(std::io::stderr(), "consensflow4: {why}");
+    }
     let shell = Shell {
         cf_home,
         socket: socket.clone(),
@@ -558,16 +717,20 @@ fn main() -> ExitCode {
         proxy_task: Mutex::new(None),
     };
     let menu_socket = socket;
-    let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init()).manage(shell).on_menu_event(
-        move |_app, event| {
-            if event.id().as_ref() == "stop_local_host" {
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(shell)
+        .manage(updates_state)
+        .on_menu_event(move |app, event| match event.id().as_ref() {
+            "stop_local_host" => {
                 let sock = menu_socket.clone();
                 tauri::async_runtime::spawn(async move {
                     let _ = stop_local_host(&sock).await;
                 });
             }
-        },
-    );
+            updates::CHECK_MENU_ID => open_updates_dialog(app),
+            _ => {}
+        });
 
     #[cfg(feature = "test-door")]
     let builder = {
@@ -591,10 +754,19 @@ fn main() -> ExitCode {
                 machine_change_run_mode,
                 local_host_status,
                 local_host_stop,
+                updates_snapshot,
+                updates_check,
+                updates_set_channel,
+                updates_keep_channel,
+                updates_download,
+                updates_install,
+                updates_open_page,
+                updates_open_local_network_settings,
                 test_door::test_door_said
             ])
             .setup(move |app| {
                 let _ = attach_host_menu(app);
+                attach_updates_listener(app);
                 if let Some(at) = at {
                     test_door::open(app.handle().clone(), door, at);
                 }
@@ -619,9 +791,18 @@ fn main() -> ExitCode {
             machine_change_run_mode,
             local_host_status,
             local_host_stop,
+            updates_snapshot,
+            updates_check,
+            updates_set_channel,
+            updates_keep_channel,
+            updates_download,
+            updates_install,
+            updates_open_page,
+            updates_open_local_network_settings,
         ])
         .setup(|app| {
             let _ = attach_host_menu(app);
+            attach_updates_listener(app);
             Ok(())
         });
 

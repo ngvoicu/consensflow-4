@@ -14,22 +14,29 @@ use serde::Serialize;
 /// updates itself: it is replaced by the next candidate.
 pub const CANDIDATE_BUNDLE_ID: &str = "dev.ngvoicu.consensflow4.candidate";
 /// Names the update feed of a test (Phase 6's `test-updater-*.sh`). A `test-door` build
-/// classifies its install only while it is set.
+/// classifies its install only while it is set. No other build reads it (`UPD-12`).
+#[cfg(any(test, feature = "test-door"))]
 pub const TEST_UPDATER_URL_VAR: &str = "CF4_TEST_UPDATER_URL";
 /// The self-extracting `portable.exe` that started the window, when its launcher says so.
 pub const PORTABLE_EXE_VAR: &str = "CF4_PORTABLE_EXE";
 
 /// What the NSIS installer writes beside `cf-desktop.exe` (`scripts/windows-installer.nsi`).
+#[cfg_attr(not(windows), allow(dead_code, reason = "read by the Windows probe; named here so tests run everywhere"))]
 const UNINSTALLER: &str = "Uninstall.exe";
 /// What `portable.exe` writes once it has extracted the window (`scripts/windows-portable.nsi`).
+#[cfg_attr(not(windows), allow(dead_code, reason = "read by the Windows probe; named here so tests run everywhere"))]
 const UNPACKED_SENTINEL: &str = ".unpacked";
 /// Beside `cf-desktop.exe` in every Windows release: installed, `portable.exe` and `portable.zip`.
+#[cfg_attr(not(windows), allow(dead_code, reason = "read by the Windows probe; named here so tests run everywhere"))]
 const RELEASE_INFO: &str = "RELEASE-INFO.json";
 
 /// `GetCurrentPackageFullName`'s answers (`winerror.h`), named here so that their meaning is
 /// tested on every system.
+#[cfg_attr(not(windows), allow(dead_code, reason = "read by the Windows probe; named here so tests run everywhere"))]
 const ERROR_SUCCESS: u32 = 0;
+#[cfg_attr(not(windows), allow(dead_code, reason = "read by the Windows probe; named here so tests run everywhere"))]
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+#[cfg_attr(not(windows), allow(dead_code, reason = "read by the Windows probe; named here so tests run everywhere"))]
 const APPMODEL_ERROR_NO_PACKAGE: u32 = 15700;
 
 /// How the running window was installed.
@@ -66,6 +73,7 @@ impl InstallKind {
         matches!(self, Self::MacAppWritable { .. } | Self::WinNsisInstalled { .. })
     }
 
+    #[allow(dead_code, reason = "for the Store-managed paths of UPD-17 and after")]
     pub fn is_msix_store(&self) -> bool {
         matches!(self, Self::WinMsixStore { .. })
     }
@@ -94,7 +102,7 @@ pub struct InstallProbe {
     pub test_door_build: bool,
     /// `cfg!(feature = "store-build")`.
     pub store_build: bool,
-    /// [`TEST_UPDATER_URL_VAR`] is set and not empty.
+    /// `CF4_TEST_UPDATER_URL` is set and not empty; read in `test-door` builds only.
     pub test_updater_url_set: bool,
     /// The running program, as the system names it.
     pub current_exe: Option<PathBuf>,
@@ -122,9 +130,11 @@ pub struct MacFacts {
 pub enum PackageIdentity {
     #[default]
     Unpackaged,
-    Packaged {
-        full_name: Option<String>,
-    },
+    #[cfg_attr(
+        not(windows),
+        allow(dead_code, reason = "read by the Windows probe; named here so tests run everywhere")
+    )]
+    Packaged { full_name: Option<String> },
 }
 
 /// What was found beside `cf-desktop.exe` and in the registry.
@@ -251,6 +261,7 @@ pub fn is_translocated(bundle: &Path) -> bool {
 }
 
 /// `CFBundleIdentifier` of an XML `Info.plist`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "macOS only; tested on every system"))]
 pub fn bundle_identifier_from_plist(plist: &str) -> Option<String> {
     let after_key = &plist[plist.find("<key>CFBundleIdentifier</key>")? + "<key>CFBundleIdentifier</key>".len()..];
     let value = after_key.trim_start().strip_prefix("<string>")?;
@@ -260,6 +271,7 @@ pub fn bundle_identifier_from_plist(plist: &str) -> Option<String> {
 
 /// What `GetCurrentPackageFullName`'s status says of the process. A buffer too small for the
 /// name still means a package identity.
+#[cfg_attr(not(windows), allow(dead_code, reason = "read by the Windows probe; named here so tests run everywhere"))]
 pub fn package_identity_from_status(status: u32, full_name: Option<String>) -> PackageIdentity {
     match status {
         ERROR_SUCCESS => PackageIdentity::Packaged { full_name: full_name.filter(|name| !name.is_empty()) },
@@ -308,12 +320,16 @@ pub fn probe_install(env: &Env) -> InstallProbe {
     let windows = windows_facts(current_exe.as_deref(), env);
     #[cfg(not(windows))]
     let windows = WindowsFacts { portable_launcher_exe: env.path(PORTABLE_EXE_VAR), ..WindowsFacts::default() };
+    #[cfg(feature = "test-door")]
+    let test_updater_url_set = env.text(TEST_UPDATER_URL_VAR).is_some();
+    #[cfg(not(feature = "test-door"))]
+    let test_updater_url_set = false;
     InstallProbe {
         system,
         debug_build: cfg!(debug_assertions),
         test_door_build: cfg!(feature = "test-door"),
         store_build: cfg!(feature = "store-build"),
-        test_updater_url_set: env.text(TEST_UPDATER_URL_VAR).is_some(),
+        test_updater_url_set,
         current_exe,
         mac,
         windows,
