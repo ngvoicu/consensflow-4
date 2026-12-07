@@ -17,6 +17,7 @@ pub mod readiness;
 pub mod registry;
 pub mod relay;
 pub mod release;
+pub mod release_cli;
 mod said;
 pub mod server;
 pub mod service;

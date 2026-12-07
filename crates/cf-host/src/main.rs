@@ -200,7 +200,16 @@ fn run_release_cli(args: &[String]) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        _ => refuse("usage: cf-host release keygen|sign ..."),
+        Some(sub @ ("make-feed" | "verify-feed" | "check-mac-archive")) => {
+            match cf_host::release_cli::run(sub, &args[1..]) {
+                Ok(summary) => {
+                    let _ = writeln!(std::io::stdout(), "{summary}");
+                    ExitCode::SUCCESS
+                }
+                Err(why) => refuse(why),
+            }
+        }
+        _ => refuse(cf_host::release_cli::RELEASE_USAGE),
     }
 }
 
