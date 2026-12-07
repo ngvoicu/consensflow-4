@@ -64,12 +64,10 @@ if [ "$WINDOW" = 1 ]; then
 fi
 
 if [ "$HARNESS" = claude ]; then
-    for name in "$BRANCH"; do
-        if git -C "$ROOT" rev-parse -q --verify "refs/heads/$name" >/dev/null; then
-            echo "This repository already has a branch $name; the demo would use and delete it." >&2
-            exit 2
-        fi
-    done
+    if git -C "$ROOT" rev-parse -q --verify "refs/heads/$BRANCH" >/dev/null; then
+        echo "This repository already has a branch $BRANCH; the demo would use and delete it." >&2
+        exit 2
+    fi
     git -C "$ROOT" worktree add -q -b "$BRANCH" "$DEMO/project" HEAD
     cd "$DEMO/project"
 else

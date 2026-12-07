@@ -122,8 +122,10 @@ EOF
   fi
   for f in .consensflow4 "$HOME_FOLDER"; do
     if [ -e "$HOME/$f" ]; then
+      # shellcheck disable=SC2088
       printf '~/%s exists, inode %s\n' "$f" "$(stat -f %i "$HOME/$f")"
     else
+      # shellcheck disable=SC2088
       printf '~/%s (none)\n' "$f"
     fi
   done
@@ -133,6 +135,7 @@ EOF
 harness_state() {
   for f in .claude/settings.json .claude.json .codex/config.toml .pi/agent/settings.json .config/muse/settings.json \
     .config/devin/config.json .gemini/antigravity-cli/settings.json; do
+    # shellcheck disable=SC2088
     if [ -f "$HOME/$f" ]; then printf '~/%s  %s\n' "$f" "$(stat -f '%Sm' -t '%Y-%m-%d %H:%M:%S' "$HOME/$f")"; else printf '~/%s  (none)\n' "$f"; fi
   done
 }
@@ -599,7 +602,7 @@ FILE=$(get "$S" 's["phase"]["filePath"]')
 [ "$(hit_count "$V_D")" = 1 ] || fail "d: archive requests after the download: $(hit_count "$V_D")"
 js "window.__inst = null; I('updates_install', { restartHost: false }).then((v) => { window.__inst = { ok: true, v }; }, (e) => { window.__inst = { ok: false, e: String(e) }; }); return 'fired';" > /dev/null
 n=0
-until [ "$(js 'return window.__inst ? "done" : "wait";')" = done ]; do
+until [ "$(js 'return window.__inst ? "done" : "wait";')" = "done" ]; do
   n=$((n + 1)); [ $n -lt 300 ] || fail "d: the install did not answer"; sleep 0.1
 done
 INST=$(js 'return JSON.stringify(window.__inst);')
@@ -768,8 +771,10 @@ else
   HARNESS_NOTE="WARN: harness settings mtime changed externally (every process here ran with HOME=$FAKE_HOME): $(diff "$LOGS/harness-before.txt" "$LOGS/harness-after.txt" | grep '^[<>]' | tr '\n' ' ')"
 fi
 if cmp -s "$LOGS/person-home-before.txt" "$LOGS/person-home-after.txt"; then
+  # shellcheck disable=SC2088
   HOME_NOTE="~/.consensflow4 listing unchanged"
 else
+  # shellcheck disable=SC2088
   HOME_NOTE="~/.consensflow4 listing changed (not by this run: every process here ran on $HOME_DIR): $(diff "$LOGS/person-home-before.txt" "$LOGS/person-home-after.txt" | grep '^[<>]' | tr '\n' ' ')"
 fi
 say ""

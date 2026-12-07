@@ -1,3 +1,4 @@
+# shellcheck shell=sh
 # Sourced by the Windows scripts (they set ROOT). Puts Microsoft's console host (conpty.dll and
 # OpenConsole.exe) and its licence into a folder on the Windows machine, beside the programs
 # there.

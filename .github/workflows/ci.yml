@@ -15,46 +15,79 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.95.0"
+  PNPM_VERSION: "12.25.1"
+  ACTIONLINT_VERSION: "1.7.12"
+  ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
 
 jobs:
-  check-macos:
-    name: macOS (full check, UI, bindings, ring-only)
-    runs-on: macos-latest
-    timeout-minutes: 45
+  check-common:
+    name: Common (fmt, UI, bindings, ring-only, lints)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - name: Setup Rust stable
+      - name: Setup pinned Rust
         run: |
-          rustup update stable --no-self-update
-          rustup default stable
-          rustup component add rustfmt clippy
+          set -eu
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
           rustc --version
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            . -> target
-            apps/desktop -> apps/desktop/target
+          key: ci-common
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Setup pnpm
+      - name: Setup pinned pnpm & install UI deps
         run: |
-          npm install -g pnpm@12
+          set -eu
+          npm install -g "pnpm@${PNPM_VERSION}"
           pnpm --dir apps/ui install --frozen-lockfile
-      - name: Verify single ring TLS crypto (zero aws-lc-rs)
+      - name: Rust format check (workspace + desktop)
         run: |
+          set -eu
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path apps/desktop/Cargo.toml --all -- --check
+      - name: Verify single ring TLS crypto in workspace (zero aws-lc-rs)
+        run: |
+          set -eu
           if cargo tree --workspace | grep -q "aws-lc"; then
             echo "ERROR: aws-lc-rs found in workspace dependency graph" >&2
             exit 1
           fi
-          if (cd apps/desktop && cargo tree --features pages-inside | grep -q "aws-lc"); then
-            echo "ERROR: aws-lc-rs found in desktop dependency graph" >&2
-            exit 1
-          fi
-      - name: Production UI bundle check
-        run: pnpm --dir apps/ui build
-      - name: Format, clippy, Rust tests, UI typecheck/Vitest, and TS bindings
-        run: sh scripts/check.sh
+      - name: Verify cf3-migration optional feature strips cleanly
+        run: cargo check -p cf-host -p cf4 --no-default-features
+      - name: UI production build, typecheck, and Vitest
+        run: |
+          set -eu
+          pnpm --dir apps/ui build
+          pnpm --dir apps/ui exec vitest run --silent
+      - name: Verify generated TypeScript bindings match cf-proto
+        run: sh scripts/check-bindings.sh
+      - name: ShellCheck (core release scripts strict; all scripts zero errors)
+        run: |
+          set -eu
+          shellcheck \
+            scripts/check.sh \
+            scripts/check-bindings.sh \
+            scripts/build-msix-assets.sh \
+            scripts/package-macos-release.sh \
+            scripts/package-host.sh \
+            scripts/package-windows.sh \
+            scripts/publish-feed.sh \
+            scripts/sign-macos.sh
+          shellcheck --severity=error scripts/*.sh
+      - name: Actionlint (pinned, SHA-256 verified)
+        run: |
+          set -eu
+          WORK=$(mktemp -d)
+          trap 'rm -rf "$WORK"' EXIT
+          TGZ="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${TGZ}" -o "$WORK/$TGZ"
+          printf '%s  %s\n' "$ACTIONLINT_SHA256" "$WORK/$TGZ" | sha256sum -c -
+          tar -xzf "$WORK/$TGZ" -C "$WORK" actionlint
+          "$WORK/actionlint" -no-color
 
   check-linux:
     name: Linux (clippy & host tests)
@@ -62,55 +95,111 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Setup Rust stable
+      - name: Setup pinned Rust
         run: |
-          rustup update stable --no-self-update
-          rustup default stable
-          rustup component add clippy
+          set -eu
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
           rustc --version
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-linux
       - name: Clippy workspace
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Unit & transport tests
         run: |
+          set -eu
           cargo test --workspace --lib
           cargo test -p cf-host --test remote_transport
 
+  check-macos:
+    name: macOS (full check, desktop tests & ring-only)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup pinned Rust
+        run: |
+          set -eu
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt --component clippy --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-macos-dev
+          workspaces: |
+            . -> target/dev
+            apps/desktop -> target/dev
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Setup pinned pnpm
+        run: |
+          set -eu
+          npm install -g "pnpm@${PNPM_VERSION}"
+          pnpm --dir apps/ui install --frozen-lockfile
+      - name: Verify single ring TLS crypto in desktop (zero aws-lc-rs)
+        run: |
+          set -eu
+          if (cd apps/desktop && cargo tree --features pages-inside | grep -q "aws-lc"); then
+            echo "ERROR: aws-lc-rs found in desktop dependency graph" >&2
+            exit 1
+          fi
+      - name: Production UI bundle for pages-inside
+        run: pnpm --dir apps/ui build
+      - name: Full macOS check suite (includes workspace + desktop tests)
+        run: sh scripts/check.sh
+
   check-windows:
-    name: Windows (MSVC clippy, desktop clippy & unit tests)
+    name: Windows (MSVC clippy, workspace/desktop tests & MSIX self-test)
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - name: Setup Rust stable
+      - name: Setup pinned Rust
         shell: bash
         run: |
-          rustup update stable --no-self-update
-          rustup default stable
-          rustup component add clippy
+          set -eu
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
           rustc --version
       - uses: Swatinem/rust-cache@v2
         with:
+          key: ci-windows
           workspaces: |
             . -> target
             apps/desktop -> apps/desktop/target
+      - name: MSIX packager self-test
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/package-windows-msix.ps1 -SelfTest
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
       - name: Build UI dist for desktop pages-inside check
         shell: bash
         run: |
-          npm install -g pnpm@12
+          set -eu
+          npm install -g "pnpm@${PNPM_VERSION}"
           pnpm --dir apps/ui install --frozen-lockfile
           pnpm --dir apps/ui build
+      - name: Verify single ring TLS crypto in desktop (zero aws-lc-rs)
+        shell: bash
+        run: |
+          set -eu
+          if (cd apps/desktop && cargo tree --features pages-inside | grep -q "aws-lc"); then
+            echo "ERROR: aws-lc-rs found in desktop dependency graph" >&2
+            exit 1
+          fi
       - name: Clippy workspace & desktop
         shell: bash
         run: |
+          set -eu
           cargo clippy --workspace --all-targets -- -D warnings
           (cd apps/desktop && cargo clippy --all-targets --features pages-inside -- -D warnings)
-      - name: Workspace unit tests on Windows
+      - name: Workspace & desktop unit tests on Windows
         shell: bash
         run: |
+          set -eu
           panes_dir="$(cargo test --no-run --workspace --lib --message-format=json | node -e '
             const fs = require("fs"), path = require("path");
             let dir = "";
@@ -127,3 +216,5 @@ jobs:
           echo "Staging pinned ConPTY into $panes_dir"
           cargo run -p cf-conpty -- --cache .cache/conpty --into "$panes_dir"
           cargo test --workspace --lib
+          (cd apps/desktop && cargo test --features pages-inside)
+          (cd apps/desktop && cargo test --features pages-inside,test-door -- test_door test_override)

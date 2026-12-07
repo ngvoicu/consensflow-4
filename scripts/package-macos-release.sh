@@ -54,7 +54,7 @@ DMG="$OUT_DIR/ConsensFlow4-$VERSION-macos-$ARCH.dmg"
 echo "Building macOS $ARCH release: $NAME $VERSION ($COUNT, $REVISION) on ~/$HOME_FOLDER"
 export CF4_HOME_FOLDER="$HOME_FOLDER"
 
-CARGO_TARGET_DIR="$BUILD/host" cargo build --release --target "$RUST_TARGET" -p cf-host -p cf4 --bin cf-host --bin cf4
+CARGO_TARGET_DIR="$BUILD/host" cargo build --locked --release --target "$RUST_TARGET" -p cf-host -p cf4 --bin cf-host --bin cf4
 (cd apps/ui && pnpm install --frozen-lockfile --silent && pnpm build >/dev/null)
 
 TAURI_CONFIG=$(python3 - "$NAME" "$ID" <<'EOF'
@@ -68,7 +68,7 @@ print(json.dumps({"productName": name, "identifier": ident, "app": {"windows": w
 EOF
 )
 export TAURI_CONFIG
-(cd apps/desktop && CARGO_TARGET_DIR="$BUILD/desktop" cargo build --release --target "$RUST_TARGET" --features pages-inside)
+(cd apps/desktop && CARGO_TARGET_DIR="$BUILD/desktop" cargo build --locked --release --target "$RUST_TARGET" --features pages-inside)
 unset TAURI_CONFIG
 
 rm -rf "$APP"

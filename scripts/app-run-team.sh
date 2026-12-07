@@ -1,3 +1,4 @@
+# shellcheck shell=sh
 # The whole-team scenario of scripts/app-run.sh (SCENARIO=team), sourced by it in place of its
 # step 1, and ended here (the team spec's TEAM-39). A Chief, two leads and two team members on
 # four harnesses, made in New project, build a small Python package of two features from one

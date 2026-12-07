@@ -88,7 +88,6 @@ RAND=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
 TASK_NAME="cf4-upd-win-$RAND"
 W=""             # the run's folder there, once known
 REMOTE_READY=0   # the folder exists there
-SNAPSHOT=0       # the registry, shortcuts and portable folder were saved
 SSH_CTL="$T/ssh"
 
 say() { printf '%s\n' "$*" | tee -a "$STEPS"; }
@@ -135,6 +134,7 @@ $(cat)
   exit 3
 }"
   enc=$(printf '%s' "$script" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')
+  # shellcheck disable=SC3040
   ( set -o pipefail; ssh_w "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $enc" | tr -d '\r' )
 }
 
@@ -446,6 +446,7 @@ HN="$W\\home-nsis"; HZ="$W\\home-zip"; HE="$W\\home-exe"
 ZIPAPP="$W\\portable-zip\\ConsensFlow4"
 PIPE_N="cf4-door-upd${RAND}n"; PIPE_Z="cf4-door-upd${RAND}z"; PIPE_E="cf4-door-upd${RAND}e"
 for name in W INSTDIR PROOT EXTRACT HN HZ HE ZIPAPP LA; do
+  val=""
   eval "val=\$$name"
   PS_GLOBALS="$PS_GLOBALS\$$name = '$(psq "$val")'
 "
@@ -520,7 +521,6 @@ foreach ($r in @(@("local", $env:LOCALAPPDATA), @("roaming", $env:APPDATA))) {
 Set-Content -LiteralPath (Join-Path $BK "taken") -Value (Get-Date -Format o)
 "saved the registry, shortcuts and portable folder's state in $BK"
 PS
-SNAPSHOT=1
 
 # ---- Files over. ------------------------------------------------------------------------------
 cat > "$T/bin/server.py" <<'EOF'
@@ -983,7 +983,7 @@ mark_old "$PIPE_N"
 press "$PIPE_N" 'Install and restart' .update-banner > /dev/null || fail "a: no Install and restart button in the banner"
 [ "$(wait_gone "$P1" 60)" = gone ] || fail "a: the old window (pid $P1) did not exit"
 [ "$(wait_marker "$V_A")" = "$V_A" ] || fail "a: marker $(marker)"
-[ "$(wait_setups_done)" = done ] || fail "a: the setup did not end"
+[ "$(wait_setups_done)" = "done" ] || fail "a: the setup did not end"
 wait_door "$PIPE_N"
 P2=$(procs_at "$INSTDIR\\cf-desktop.exe" | awk -v old="$P1" '$1 != old {print $1; exit}')
 [ -n "$P2" ] || fail "a: no relaunched window from $INSTDIR"
@@ -1060,7 +1060,7 @@ done
 [ "$(wait_gone "$HOST_PID_B" 60)" = gone ] || fail "b: the old host (pid $HOST_PID_B) did not stop"
 [ "$(wait_gone "$P2" 60)" = gone ] || fail "b: the old window (pid $P2) did not exit"
 [ "$(wait_marker "$V_B")" = "$V_B" ] || fail "b: marker $(marker)"
-[ "$(wait_setups_done)" = done ] || fail "b: the setup did not end"
+[ "$(wait_setups_done)" = "done" ] || fail "b: the setup did not end"
 wait_door "$PIPE_N"
 P3=$(procs_at "$INSTDIR\\cf-desktop.exe" | awk -v old="$P2" '$1 != old {print $1; exit}')
 [ -n "$P3" ] || fail "b: no relaunched window"

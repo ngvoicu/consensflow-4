@@ -1,3 +1,4 @@
+# shellcheck shell=sh
 # The slot scenario of scripts/app-run.sh (SCENARIO=slots): the team's slots, a role and tier
 # each, in the built window. Sourced by it in step 1, before Start project; its functions run
 # there and after step 1. No task is given to anyone: no model turn is spent.

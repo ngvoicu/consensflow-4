@@ -80,22 +80,22 @@ native_path() {
 }
 
 if [ "$TARGET" = "$HOST_NATIVE" ] && [ "$TARGET" != "linux-x64" ] && [ "$TARGET" != "linux-arm64" ]; then
-    cargo build --release -p cf-host -p cf4 --bin cf-host --bin cf4
+    cargo build --locked --release -p cf-host -p cf4 --bin cf-host --bin cf4
     BIN_DIR="$ROOT/target/release"
 elif [ "$TARGET" = "windows-x64" ]; then
     CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="${CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER:-x86_64-w64-mingw32-gcc}" \
     CC_x86_64_pc_windows_gnu="${CC_x86_64_pc_windows_gnu:-x86_64-w64-mingw32-gcc}" \
     AR_x86_64_pc_windows_gnu="${AR_x86_64_pc_windows_gnu:-x86_64-w64-mingw32-ar}" \
-        cargo build --release --target "$RUST_TARGET" -p cf-host -p cf4 --bin cf-host --bin cf4
+        cargo build --locked --release --target "$RUST_TARGET" -p cf-host -p cf4 --bin cf-host --bin cf4
     BIN_DIR="$ROOT/target/$RUST_TARGET/release"
 else
-    cargo build --release --target "$RUST_TARGET" -p cf-host -p cf4 --bin cf-host --bin cf4
+    cargo build --locked --release --target "$RUST_TARGET" -p cf-host -p cf4 --bin cf-host --bin cf4
     BIN_DIR="$ROOT/target/$RUST_TARGET/release"
 fi
 
 # Unless --unsigned, ensure native cf-host exists for Ed25519 signing/keygen.
 if [ "$UNSIGNED" != true ]; then
-    cargo build -q --release -p cf-host --bin cf-host
+    cargo build -q --locked --release -p cf-host --bin cf-host
     if [ "$HOST_NATIVE" = "windows-x64" ]; then
         SIGNER="$ROOT/target/release/cf-host.exe"
     else
@@ -110,7 +110,7 @@ cp "$BIN_DIR/cf4$EXT" "$STAGE/cf4$EXT"
 
 if [ "$TARGET" = "windows-x64" ]; then
     echo "── bundling pinned ConPTY beside Windows host binaries"
-    cargo build -q -p cf-conpty
+    cargo build -q --locked -p cf-conpty
     CONPTY_BIN="$ROOT/target/debug/cf-conpty"
     [ "$HOST_NATIVE" = "windows-x64" ] && CONPTY_BIN="$ROOT/target/debug/cf-conpty.exe"
     CONPTY_SEED="${CONPTY_SEED:-$ROOT/../consensflow/app/.cache/microsoft.windows.console.conpty.1.25.260930003.nupkg}"

@@ -18,6 +18,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN: "1.95.0"
+  PNPM_VERSION: "12.25.1"
+  NSIS_VERSION: "3.13.0"
 
 jobs:
   verify-tag:
@@ -80,9 +82,11 @@ jobs:
             *-*) PRERELEASE="true" ;;
             *)   PRERELEASE="false" ;;
           esac
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=$VERSION"
+            echo "tag=$TAG"
+            echo "prerelease=$PRERELEASE"
+          } >> "$GITHUB_OUTPUT"
           echo "Preparing release tag=$TAG version=$VERSION prerelease=$PRERELEASE event=$EVENT"
       - name: Release notes body (annotated tag message, else the commit log)
         id: notes
@@ -208,7 +212,7 @@ jobs:
         with:
           node-version: "22"
       - name: Setup pnpm
-        run: npm install -g pnpm@12
+        run: npm install -g "pnpm@${PNPM_VERSION}"
       - name: Build unsigned macOS .app (${{ matrix.arch }}, zero signing secrets)
         run: sh scripts/package-macos-release.sh --arch "${{ matrix.arch }}" --out "$RUNNER_TEMP/out" --unsigned-only
       - name: Sign, smoke-test & notarize macOS .app + .dmg, pack .app.tar.gz (${{ matrix.arch }})
@@ -310,10 +314,10 @@ jobs:
           node-version: "22"
       - name: Setup pnpm
         shell: bash
-        run: npm install -g pnpm@12
+        run: npm install -g "pnpm@${PNPM_VERSION}"
       - name: Install NSIS (makensis)
         shell: pwsh
-        run: choco install -y nsis --no-progress
+        run: choco install -y nsis --version="$env:NSIS_VERSION" --no-progress
       - name: Build Windows desktop installer, portable exe, portable zip & smoke-test
         shell: pwsh
         run: pwsh -File scripts/package-windows-native.ps1 -OutDir "$env:RUNNER_TEMP\out"
@@ -323,7 +327,13 @@ jobs:
           MSIX_IDENTITY_NAME: ${{ vars.MSIX_IDENTITY_NAME }}
           MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
           MSIX_PUBLISHER_DISPLAY_NAME: ${{ vars.MSIX_PUBLISHER_DISPLAY_NAME }}
-        run: pwsh -File scripts/package-windows-msix.ps1 -StageDir target/windows-native-stage/ConsensFlow4 -OutDir "$env:RUNNER_TEMP\out"
+          IS_STABLE_PUSH: ${{ github.event_name == 'push' && needs.verify-tag.outputs.prerelease == 'false' }}
+        run: |
+          $extra = @()
+          if ($env:IS_STABLE_PUSH -eq "true") {
+            $extra += "-RequireStoreIdentity"
+          }
+          pwsh -File scripts/package-windows-msix.ps1 -StageDir target/windows-native-stage/ConsensFlow4 -OutDir "$env:RUNNER_TEMP\out" @extra
       - name: Build unsigned Windows host-only archive (no signing key)
         shell: bash
         run: |
@@ -429,7 +439,7 @@ jobs:
           persist-credentials: false
       - name: Install NSIS (makensis)
         shell: pwsh
-        run: choco install -y nsis --no-progress
+        run: choco install -y nsis --version="$env:NSIS_VERSION" --no-progress
       - uses: actions/download-artifact@v4
         with:
           name: release-windows-x64
@@ -965,6 +975,7 @@ jobs:
         if: github.event_name == 'push'
         env:
           CF4_RELEASE_SIGNING_KEY_B64: ${{ secrets.CF4_RELEASE_SIGNING_KEY }}
+          RELEASE_KEY_ID: ${{ vars.RELEASE_KEY_ID || 'k1' }}
           CHANNEL: ${{ steps.feedmeta.outputs.channel }}
           MIN_PROTOCOL: ${{ steps.feedmeta.outputs.min_protocol }}
           MAX_PROTOCOL: ${{ steps.feedmeta.outputs.max_protocol }}
@@ -997,10 +1008,10 @@ jobs:
             --notes-file "$RUNNER_TEMP/release-notes-body.md" \
             --min-protocol "$MIN_PROTOCOL" --max-protocol "$MAX_PROTOCOL" \
             --min-macos 11.0 --min-windows 10.0.19041 \
-            --key-id k1 --key "$KEY" --out "$RUNNER_TEMP/$CHANNEL.json"
-          # Checked as the app checks it: the built-in k1 key, and every pinned file.
+            --key-id "${RELEASE_KEY_ID:-k1}" --key "$KEY" --out "$RUNNER_TEMP/$CHANNEL.json"
+          # Checked as the app checks it: the built-in trusted key matching RELEASE_KEY_ID, and every pinned file.
           "$RUNNER_TEMP/signer/cf-host" release verify-feed \
-            --feed "$RUNNER_TEMP/$CHANNEL.json" --channel "$CHANNEL" --key-id k1 --expect-version "$VERSION" \
+            --feed "$RUNNER_TEMP/$CHANNEL.json" --channel "$CHANNEL" --key-id "${RELEASE_KEY_ID:-k1}" --expect-version "$VERSION" \
             --asset "darwin-arm64=$REL/ConsensFlow4-$VERSION-macos-arm64.app.tar.gz" \
             --asset "darwin-x64=$REL/ConsensFlow4-$VERSION-macos-x64.app.tar.gz" \
             --asset "windows-x64=$REL/ConsensFlow4-$VERSION-x64-setup.exe"
@@ -1036,6 +1047,9 @@ jobs:
             echo "::error::release assets differ from the expected list (diff above: - missing, + unexpected)" >&2
             exit 1
           fi
+          for a in arm64 x64; do
+            sha256sum -c "ConsensFlow4-$V-macos-$a.dmg.sha256"
+          done
           for w in setup.exe portable.exe portable.zip; do
             sha256sum -c "ConsensFlow4-$V-x64-$w.sha256"
           done
@@ -1050,6 +1064,7 @@ jobs:
       - name: Dry run — build and verify the desktop feed with a throwaway key (never published)
         if: github.event_name != 'push'
         env:
+          RELEASE_KEY_ID: ${{ vars.RELEASE_KEY_ID || 'k1' }}
           CHANNEL: ${{ steps.feedmeta.outputs.channel }}
           MIN_PROTOCOL: ${{ steps.feedmeta.outputs.min_protocol }}
           MAX_PROTOCOL: ${{ steps.feedmeta.outputs.max_protocol }}
@@ -1068,14 +1083,14 @@ jobs:
             --notes-file "$RUNNER_TEMP/release-notes-body.md" \
             --min-protocol "$MIN_PROTOCOL" --max-protocol "$MAX_PROTOCOL" \
             --min-macos 11.0 --min-windows 10.0.19041 \
-            --key-id k1 --key "$DRY/signing.pkcs8" --out "$DRY/$CHANNEL.json"
+            --key-id "${RELEASE_KEY_ID:-k1}" --key "$DRY/signing.pkcs8" --out "$DRY/$CHANNEL.json"
           "$RUNNER_TEMP/signer/cf-host" release verify-feed \
-            --feed "$DRY/$CHANNEL.json" --channel "$CHANNEL" --pubkey "$DRY/public.key" --key-id k1 \
+            --feed "$DRY/$CHANNEL.json" --channel "$CHANNEL" --pubkey "$DRY/public.key" --key-id "${RELEASE_KEY_ID:-k1}" \
             --expect-version "$VERSION" \
             --asset "darwin-arm64=$REL/ConsensFlow4-$VERSION-macos-arm64.app.tar.gz" \
             --asset "darwin-x64=$REL/ConsensFlow4-$VERSION-macos-x64.app.tar.gz" \
             --asset "windows-x64=$REL/ConsensFlow4-$VERSION-x64-setup.exe"
-          echo "DRY RUN: a push of $TAG would publish $CHANNEL.json (signed with k1) to the feeds branch; nothing was pushed."
+          echo "DRY RUN: a push of $TAG would publish $CHANNEL.json (signed with ${RELEASE_KEY_ID:-k1}) to the feeds branch; nothing was pushed."
       - name: Dry run — what a tag push would publish (manual runs never publish)
         if: github.event_name != 'push'
         run: |
@@ -1089,8 +1104,18 @@ jobs:
         if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
+          WINDOWS_SIGNED: ${{ needs.windows-sign.result == 'success' }}
         run: |
           set -eu
+          if [ "$WINDOWS_SIGNED" = "true" ]; then
+            WIN_SIGN_NOTE="Authenticode-signed via SignPath Foundation"
+            WIN_ZIP_NOTE="unpacked portable folder; inner ConsensFlow executables Authenticode-signed via SignPath Foundation"
+            WIN_ATTRIBUTION="Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)."
+          else
+            WIN_SIGN_NOTE="unsigned — direct GitHub Windows executables in this release are not Authenticode-signed"
+            WIN_ZIP_NOTE="unpacked portable folder, unsigned"
+            WIN_ATTRIBUTION="Direct GitHub Windows \`.exe\` artifacts in this release are **not Authenticode-signed**. See \`docs/CODE_SIGNING_POLICY.md\`."
+          fi
           NOTES="$RUNNER_TEMP/release-notes.md"
           cat > "$NOTES" <<EOF
           # ConsensFlow 4 ($TAG)
@@ -1102,9 +1127,11 @@ jobs:
           - **macOS (Apple Silicon):** \`ConsensFlow4-$VERSION-macos-arm64.dmg\` *(Developer ID signed & Apple notarized)*
           - **macOS (Intel):** \`ConsensFlow4-$VERSION-macos-x64.dmg\` *(Developer ID signed & Apple notarized)*
           - **Windows x64 — Microsoft Store MSIX (unsigned):** \`ConsensFlow4-$VERSION-x64.msix\` *(unsigned package for Microsoft Partner Center upload, where Microsoft re-signs it for free)*
-          - **Windows x64 — Setup Installer:** \`ConsensFlow4-$VERSION-x64-setup.exe\` *(per-user NSIS installer, Start Menu & Desktop shortcuts)*
-          - **Windows x64 — Single-File Portable:** \`ConsensFlow4-$VERSION-x64-portable.exe\` *(self-extracting launcher, no installer)*
-          - **Windows x64 — Portable ZIP:** \`ConsensFlow4-$VERSION-x64-portable.zip\` *(unpacked portable folder)*
+          - **Windows x64 — Setup Installer:** \`ConsensFlow4-$VERSION-x64-setup.exe\` *(per-user NSIS installer, Start Menu & Desktop shortcuts; $WIN_SIGN_NOTE)*
+          - **Windows x64 — Single-File Portable:** \`ConsensFlow4-$VERSION-x64-portable.exe\` *(self-extracting launcher, no installer; $WIN_SIGN_NOTE)*
+          - **Windows x64 — Portable ZIP:** \`ConsensFlow4-$VERSION-x64-portable.zip\` *($WIN_ZIP_NOTE)*
+
+          $WIN_ATTRIBUTION
 
           ## Standalone Server / Host Archives (Remote Machines Install A)
 

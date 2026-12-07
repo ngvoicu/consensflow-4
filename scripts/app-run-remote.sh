@@ -1,3 +1,4 @@
+# shellcheck shell=sh
 # The remote layer of scripts/app-run.sh (`RM-16`), sourced by it after the Windows layer when
 # REMOTE_HOST names a remote machine in your ssh settings. The window is this machine's; the host,
 # the project, and every team member's terminal live on the remote machine over one persistent

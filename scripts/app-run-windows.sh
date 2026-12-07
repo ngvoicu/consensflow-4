@@ -1,3 +1,4 @@
+# shellcheck shell=sh
 # The Windows layer of scripts/app-run.sh, sourced by it when WINDOWS_HOST names a Windows
 # machine in your ssh settings: the same run, in the ConsensFlow 4 window on that machine, driven
 # from this Mac.

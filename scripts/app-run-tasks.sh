@@ -1,3 +1,4 @@
+# shellcheck shell=sh
 # The two-task scenario of scripts/app-run.sh (SCENARIO=tasks), sourced by it after step 1 (the
 # team: one Lead and one standard team member of ROLE, here a researcher, made in New project).
 # A terminal per task (the team spec's phase 5), in the built window:

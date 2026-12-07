@@ -40,6 +40,7 @@ LINE="powershell -NoProfile -ExecutionPolicy Bypass -File \"$DIR/status-check-wi
 echo "Running the check there over ssh..."
 # Its exit code kept through tr (scripts/tests/app-run-windows.sh: a pipeline ends with its last
 # command's code), and this script's own at the end, after the line for the desktop.
+# shellcheck disable=SC3040
 if ( set -o pipefail; ssh -o BatchMode=yes "$WINDOWS_HOST" "$LINE" | tr -d '\r' ); then CHECKED=0; else CHECKED=$?; fi
 echo
 echo "In a PowerShell window on the Windows desktop, the same check is:"
