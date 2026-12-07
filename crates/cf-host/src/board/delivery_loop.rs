@@ -374,7 +374,7 @@ impl BoardRuntime {
                 };
                 let filled: Vec<String> =
                     args.iter().map(|arg| arg.replace("{session}", &session).replace("{line}", pointer)).collect();
-                let program = find_program(&self.cfg.env, program);
+                let program = find_program(&self.cfg.env, program).map(|p| cf_harness::resolve_executable(program, p));
                 let path = crate::found::programs_path(&self.cfg.env);
                 let pane_id = live.pane_id.clone();
                 // Run on a thread of its own, with a limit: a command that hangs holds up

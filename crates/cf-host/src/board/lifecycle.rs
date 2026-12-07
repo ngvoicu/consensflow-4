@@ -885,11 +885,15 @@ impl BoardRuntime {
                 .and_then(|folders| harness.own_settings(&folders.host_env()))
                 .as_deref(),
         );
-        // Resolve the harness executable BEFORE calling `harness.launch` so Windows `.cmd`/`.bat`
-        // batch shims are detected up front (`A2-05`, `#14`): Codex and Claude omit multi-KB CLI
-        // briefs under a batch shim and return `briefed: false` for safe first-inbox delivery.
+        // Resolve the harness executable BEFORE calling `harness.launch` so launcher wrappers
+        // (such as Muse Code's `muse.cmd` -> `muse-bin-<version>.exe`) resolve to their pinned
+        // native binary and remaining Windows `.cmd`/`.bat` batch shims are detected up front
+        // (`A2-05`, `#14`): Codex and Claude omit multi-KB CLI briefs under a batch shim and
+        // return `briefed: false` for safe first-inbox delivery.
         let meta_program = harness.meta().program;
-        let pre_resolved = (!meta_program.is_empty()).then(|| find_program(&self.cfg.env, meta_program)).flatten();
+        let pre_resolved = (!meta_program.is_empty())
+            .then(|| find_program(&self.cfg.env, meta_program).map(|p| harness.resolve_executable(p)))
+            .flatten();
         let via_batch_shim = pre_resolved.as_deref().is_some_and(cf_harness::is_batch_shim);
         let spec = harness.launch(&MemberLaunch {
             conversation,
@@ -907,14 +911,21 @@ impl BoardRuntime {
             specmint: placed_specs.as_ref(),
         });
         let resolved = if spec.program == meta_program {
-            pre_resolved.or_else(|| find_program(&self.cfg.env, &spec.program))
+            pre_resolved.or_else(|| find_program(&self.cfg.env, &spec.program).map(|p| harness.resolve_executable(p)))
         } else {
-            find_program(&self.cfg.env, &spec.program)
+            find_program(&self.cfg.env, &spec.program).map(|p| cf_harness::resolve_executable(&spec.program, p))
         };
         let Some(program) = resolved else {
             let _ = ledger.run_grant_revoke_token(&grant, SystemClock.now_ms());
             return Err(format!("{} is not installed", spec.program));
         };
+        if cfg!(windows) && harness.id() == "muse" && cf_harness::is_batch_shim(&program) {
+            let _ = ledger.run_grant_revoke_token(&grant, SystemClock.now_ms());
+            return Err(format!(
+                "Muse Code's Windows launcher ({}) is a batch file with no pinned muse-bin-<version>.exe beside it (cmd.exe/PowerShell strip JSON quotes from -c flags): run `muse --version` once to finish its install or update",
+                program.display()
+            ));
+        }
         // The launch's own files, written fresh each time, its owner's alone (a copy of the
         // person's settings may be among them). A file may be in a folder of the launch
         // folder's (agy's role rule is).

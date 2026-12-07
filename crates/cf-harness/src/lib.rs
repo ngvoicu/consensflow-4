@@ -48,6 +48,16 @@ pub fn all_meta() -> Vec<HarnessMeta> {
     all().into_iter().map(|h| h.meta()).collect()
 }
 
+/// Resolves a discovered harness launcher (such as Muse Code's `muse` / `muse.cmd`) to its
+/// pinned native binary when the adapter defines one, otherwise returns `found` unchanged
+/// (`ARCH-13`).
+pub fn resolve_executable(program: &str, found: PathBuf) -> PathBuf {
+    all()
+        .into_iter()
+        .find(|h| h.program() == program || h.id() == program)
+        .map_or(found.clone(), |h| h.resolve_executable(found))
+}
+
 /// Pure environment lookup implemented by the host so `cf-harness` stays pure
 /// without ever reading `std::env` directly (`ARCH-13`).
 pub trait EnvLookup {
@@ -374,6 +384,12 @@ pub trait Harness: Send + Sync {
     /// as its short name, unless an adapter says otherwise.
     fn program(&self) -> &'static str {
         self.id()
+    }
+    /// Resolves a launcher script (for example Muse Code's `muse.cmd` on Windows, where
+    /// `cmd.exe` / PowerShell 5.1 strip quotes inside JSON `-c` arguments) to the pinned native
+    /// binary beside it when present; returns `found` unchanged otherwise (`ARCH-13`).
+    fn resolve_executable(&self, found: PathBuf) -> PathBuf {
+        found
     }
     /// Static metadata for this harness zone (display name, capabilities, timing, install paths,
     /// and session env vars). Real adapters override this; mock/test harnesses get neutral defaults.

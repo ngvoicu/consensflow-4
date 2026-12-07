@@ -200,6 +200,9 @@ impl BoardRuntime {
         // Fallback read-only rollout discovery for a Codex pane on turn start/end when no
         // session has been reported yet via MCP, CLI, or `-c notify`.
         let mut codex_discover = None;
+        // Fallback read-only session discovery for a Muse Code pane on initial idle and turn
+        // start/end (notably on Windows where `-c hooks=` `SessionStart` is disabled).
+        let mut muse_discover = None;
         // Actions that touch SQLite/board state collected under `self.slots()` and executed AFTER
         // dropping `slots` so lock order is strictly `ledger -> slots()` everywhere (never AB-BA).
         let mut to_keep_record = None;
@@ -220,6 +223,7 @@ impl BoardRuntime {
             // goes on (the telling knows; see `Telling::in_turn`). Taken for a new turn, what
             // the turn was brought was forgotten, and a second read brought the next message.
             let before_state = live.telling.state();
+            let was_idle_seen = live.telling.idle_seen();
             let was_in_turn = live.telling.in_turn();
             let turn_ended = live.telling.status(self.now_ms(), state);
             // Its harness is up: the conversation it was started on is one to come back to.
@@ -228,6 +232,18 @@ impl BoardRuntime {
                 if let Some((of_task, harness, name)) = live.to_keep.take() {
                     let runs = &live.started_on.1;
                     to_keep_record = Some((of_task, harness, name, runs.model.clone(), runs.effort.clone()));
+                }
+                if !was_idle_seen {
+                    if let Some((of_task, harness)) = &live.named_by_the_agent {
+                        if harness == "muse" {
+                            muse_discover = Some((
+                                *of_task,
+                                live.launched_at_ms,
+                                live.started_on.1.model.clone(),
+                                live.started_on.1.effort.clone(),
+                            ));
+                        }
+                    }
                 }
             }
             if live.telling.in_turn() && !was_in_turn {
@@ -247,6 +263,13 @@ impl BoardRuntime {
                             live.started_on.1.model.clone(),
                             live.started_on.1.effort.clone(),
                         ));
+                    } else if harness == "muse" && muse_discover.is_none() {
+                        muse_discover = Some((
+                            *of_task,
+                            live.launched_at_ms,
+                            live.started_on.1.model.clone(),
+                            live.started_on.1.effort.clone(),
+                        ));
                     }
                 }
             }
@@ -256,16 +279,21 @@ impl BoardRuntime {
                 named_in_record = live.named_by_its_record.clone().map(|(of_task, harness)| {
                     (of_task, harness, live.started_on.1.model.clone(), live.started_on.1.effort.clone())
                 });
-                if codex_discover.is_none() {
-                    if let Some((of_task, harness)) = &live.named_by_the_agent {
-                        if harness == "codex" {
-                            codex_discover = Some((
-                                *of_task,
-                                live.launched_at_ms,
-                                live.started_on.1.model.clone(),
-                                live.started_on.1.effort.clone(),
-                            ));
-                        }
+                if let Some((of_task, harness)) = &live.named_by_the_agent {
+                    if codex_discover.is_none() && harness == "codex" {
+                        codex_discover = Some((
+                            *of_task,
+                            live.launched_at_ms,
+                            live.started_on.1.model.clone(),
+                            live.started_on.1.effort.clone(),
+                        ));
+                    } else if muse_discover.is_none() && harness == "muse" {
+                        muse_discover = Some((
+                            *of_task,
+                            live.launched_at_ms,
+                            live.started_on.1.model.clone(),
+                            live.started_on.1.effort.clone(),
+                        ));
                     }
                 }
             }
@@ -385,6 +413,9 @@ impl BoardRuntime {
         }
         if let Some((of_task, launched_at_ms, model, effort)) = codex_discover {
             self.discover_codex_thread_soon(key, of_task, launched_at_ms, (model, effort));
+        }
+        if let Some((of_task, launched_at_ms, model, effort)) = muse_discover {
+            self.discover_muse_session_soon(key, of_task, launched_at_ms, (model, effort));
         }
         if let Some((last_reply, began, refusal_seq, prev)) = refusal_first {
             self.rt.spawn(Arc::clone(self).turn_ended_unless_refused(

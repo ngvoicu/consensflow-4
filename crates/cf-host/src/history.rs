@@ -343,6 +343,114 @@ pub(crate) fn unclaimed_codex_thread(
     found
 }
 
+/// Reads up to `most` bytes from the beginning of `path` as lossy UTF-8.
+fn read_head(path: &Path, most: u64) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(most).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Lists immediate child directories of `folder` whose names are exactly `digits` ASCII digits,
+/// sorted lexicographically ascending (`YYYY`, `MM`, `DD`).
+fn dated_dirs(folder: &Path, digits: usize) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| {
+            let name = entry.file_name();
+            let text = name.to_string_lossy();
+            text.len() == digits && text.bytes().all(|b| b.is_ascii_digit())
+        })
+        .map(|entry| entry.path())
+        .collect();
+    out.sort();
+    out
+}
+
+/// Reads `pid=<n>` from a Muse `.session.lock` file when readable (on Windows, Muse locks the
+/// file exclusively while running, so `open`/`read` returns `None`).
+fn muse_lock_pid(lock: &Path) -> Option<u64> {
+    let text = read_head(lock, 256)?;
+    text.lines().find_map(|line| line.trim().strip_prefix("pid=")).and_then(|raw| raw.trim().parse().ok())
+}
+
+/// Best-effort read-only session discovery for an unnamed Muse Code pane (especially on Windows,
+/// where Muse Code does not receive a `-c hooks=` `SessionStart` hook).
+///
+/// Walks `sessions_dir/YYYY/MM/DD/<uuidv7>` folders begun at or after `since_ms` (with a 5 s
+/// clock slack), never descending into `subagent/`. Excludes any ID already in `known`.
+///
+/// 1. If `pid` is known, prefers an exact PID match against `route_facts` in the first 64 KiB of
+///    `session.jsonl` or a readable `.session.lock` (safe even with 5 parallel Muse instances).
+/// 2. Otherwise, when `allow_unique_fallback` is true (no other live Muse pane on the host is
+///    unnamed), returns `Some(id)` **only** when **exactly one** fresh unclaimed session folder
+///    exists; returns `None` when ambiguous.
+pub(crate) fn unclaimed_muse_session(
+    sessions_dir: &Path,
+    pid: Option<u32>,
+    since_ms: u64,
+    allow_unique_fallback: bool,
+    known: &std::collections::HashSet<String>,
+) -> Option<String> {
+    const HEAD_BYTES: u64 = 64 * 1024;
+    if !sessions_dir.is_dir() {
+        return None;
+    }
+    let slack_ms = since_ms.saturating_sub(5_000);
+    let mut looked = 0usize;
+    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+    for year in dated_dirs(sessions_dir, 4) {
+        for month in dated_dirs(&year, 2) {
+            for day in dated_dirs(&month, 2) {
+                let Ok(entries) = std::fs::read_dir(&day) else { continue };
+                for entry in entries.flatten() {
+                    looked += 1;
+                    if looked > LOOK_MOST {
+                        return None;
+                    }
+                    if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                        continue;
+                    }
+                    let id = entry.file_name().to_string_lossy().into_owned();
+                    if known.contains(&id) {
+                        continue;
+                    }
+                    if cf_harness::muse::record::uuidv7_ms(&id).is_none_or(|ms| ms < slack_ms) {
+                        continue;
+                    }
+                    let dir = entry.path();
+                    if dir.join("session.jsonl").is_file() || dir.join(".session.lock").exists() {
+                        candidates.push((id, dir));
+                    }
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    if let Some(target_pid) = pid.map(u64::from) {
+        for (id, dir) in candidates.iter().rev() {
+            let log_pid = read_head(&dir.join("session.jsonl"), HEAD_BYTES)
+                .as_deref()
+                .and_then(cf_harness::muse::record::route_facts_pid);
+            let owner = log_pid.or_else(|| muse_lock_pid(&dir.join(".session.lock")));
+            if owner == Some(target_pid) {
+                return Some(id.clone());
+            }
+        }
+    }
+    if allow_unique_fallback && candidates.len() == 1 {
+        return Some(candidates[0].0.clone());
+    }
+    None
+}
+
 /// One assembled entry: carries BOTH the structured UI view and the plain CLI/MCP text line
 /// from a single unified pass (`A2-16`, `#29`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1337,5 +1445,65 @@ mod tests {
         // Once t-one is claimed by another pane/history row, t-two resolves uniquely.
         known.insert("t-one".to_owned());
         assert_eq!(unclaimed_codex_thread(&sessions, &project, now_ms, &known).as_deref(), Some("t-two"));
+    }
+
+    #[test]
+    fn unclaimed_muse_session_matches_pid_or_unique_fresh_unclaimed_folder() {
+        let uuidv7 = |ms: u64, tail: u16| {
+            format!("{:08x}-{:04x}-7000-8000-00000000{:04x}", (ms >> 16) & 0xffff_ffff, ms & 0xffff, tail)
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions = tmp.path().join("sessions");
+        let day = sessions.join("2026/12/07");
+        std::fs::create_dir_all(&day).unwrap();
+
+        let launched_ms: u64 = 1_796_630_000_000;
+        let old_id = uuidv7(launched_ms - 60_000, 1);
+        let s1 = uuidv7(launched_ms + 200, 2);
+        let s2 = uuidv7(launched_ms + 500, 3);
+        let sub_id = uuidv7(launched_ms + 600, 4);
+
+        let make = |dir: &Path, log: &str, lock: Option<&str>| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("session.jsonl"), log).unwrap();
+            if let Some(lock_text) = lock {
+                std::fs::write(dir.join(".session.lock"), lock_text).unwrap();
+            }
+        };
+
+        // Old session & nested subagent folder are ignored.
+        make(&day.join(&old_id), "", Some("pid=4242\n"));
+        make(&day.join(&old_id).join("subagent").join(&sub_id), "", Some("pid=4242\n"));
+        let mut known = std::collections::HashSet::new();
+        assert_eq!(unclaimed_muse_session(&sessions, Some(4242), launched_ms, true, &known), None);
+
+        // Single fresh session with no readable PID (e.g. locked Windows `.session.lock`):
+        // captured only when `allow_unique_fallback` is true.
+        make(&day.join(&s1), "{\"retained_frame\":true}\n", None);
+        assert_eq!(unclaimed_muse_session(&sessions, Some(4242), launched_ms, false, &known), None);
+        assert_eq!(
+            unclaimed_muse_session(&sessions, Some(4242), launched_ms, true, &known).as_deref(),
+            Some(s1.as_str())
+        );
+
+        // Second fresh session with no PID -> ambiguous, refuses to guess.
+        make(&day.join(&s2), "{\"retained_frame\":true}\n", None);
+        assert_eq!(unclaimed_muse_session(&sessions, Some(4242), launched_ms, true, &known), None);
+
+        // Exact `route_facts` PID match resolves cleanly even with multiple unnamed sessions.
+        let rf = "{\"payload\":{\"kind\":\"route_facts\",\"record\":{\"pid\":4242}}}\n";
+        std::fs::write(day.join(&s2).join("session.jsonl"), rf).unwrap();
+        assert_eq!(
+            unclaimed_muse_session(&sessions, Some(4242), launched_ms, false, &known).as_deref(),
+            Some(s2.as_str())
+        );
+
+        // Claiming s2 leaves s1 unique again; `.session.lock` PID match also works.
+        known.insert(s2);
+        std::fs::write(day.join(&s1).join(".session.lock"), "pid=9001\n").unwrap();
+        assert_eq!(
+            unclaimed_muse_session(&sessions, Some(9001), launched_ms, false, &known).as_deref(),
+            Some(s1.as_str())
+        );
     }
 }

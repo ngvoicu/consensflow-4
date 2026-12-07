@@ -943,6 +943,106 @@ impl BoardRuntime {
         ledger.conversation_of(member.id, of_task).ok().flatten().is_some()
     }
 
+    /// Best-effort read-only session discovery for an unnamed Muse Code pane (notably on Windows,
+    /// where `-c hooks=` `SessionStart` is disabled, or if a Unix hook was skipped). Matches the
+    /// exact `muse-bin` PID first (via `route_facts` / `.session.lock`), falling back to a unique
+    /// fresh unclaimed UUIDv7 session folder only when no other live Muse pane on the host is
+    /// unnamed.
+    fn discover_muse_session_soon(
+        self: &Arc<Self>,
+        key: PaneKey,
+        of_task: Option<i64>,
+        launched_at_ms: u64,
+        runs: (Option<String>, Option<String>),
+    ) {
+        let runtime = Arc::clone(self);
+        self.rt.spawn(async move {
+            for wait in [Duration::from_millis(400), Duration::from_millis(1_500), SAID_COPY_AGAIN] {
+                tokio::time::sleep(wait).await;
+                let (rt, runs) = (Arc::clone(&runtime), runs.clone());
+                let captured =
+                    tokio::task::spawn_blocking(move || rt.discover_muse_session(key, of_task, launched_at_ms, &runs))
+                        .await
+                        .unwrap_or(false);
+                if captured {
+                    break;
+                }
+            }
+        });
+    }
+
+    fn discover_muse_session(
+        &self,
+        key: PaneKey,
+        of_task: Option<i64>,
+        launched_at_ms: u64,
+        (model, effort): &(Option<String>, Option<String>),
+    ) -> bool {
+        let ledger = self.board.ledger();
+        let Ok(Some(member)) = ledger.member(key.member) else { return true };
+        if member.harness != "muse" {
+            return true;
+        }
+        if ledger.conversation_of(member.id, of_task).ok().flatten().is_some() {
+            return true;
+        }
+        // Snapshot pane_id + sibling live Muse panes under `slots()`, then drop `slots()` before
+        // taking `programs()` or calling SQLite (canonical lock order, never nested).
+        let (pane_id, other_muse_keys): (String, Vec<(PaneKey, Option<i64>)>) = {
+            let slots = self.slots();
+            let Some(live) = slots.get(&key).and_then(|s| s.live.as_ref()) else {
+                return true;
+            };
+            if live.launched_at_ms != launched_at_ms {
+                return true;
+            }
+            let others = slots
+                .iter()
+                .filter(|(other_key, _)| **other_key != key)
+                .filter_map(|(other_key, slot)| {
+                    let other_live = slot.live.as_ref()?;
+                    let (task_id, harness) = other_live.named_by_the_agent.as_ref()?;
+                    (harness == "muse").then_some((*other_key, *task_id))
+                })
+                .collect();
+            (live.pane_id.clone(), others)
+        };
+        let pid = {
+            let programs = self.programs();
+            programs.known.iter().find(|entry| entry.pane_id == pane_id).map(|entry| entry.program.pid)
+        };
+        let allow_unique_fallback = !other_muse_keys
+            .iter()
+            .any(|(other, task_id)| ledger.conversation_of(other.member, *task_id).ok().flatten().is_none());
+        let Some(folders) = crate::history::Folders::of(&self.cfg.env) else { return false };
+        let sessions_dir = cf_harness::muse::record::sessions_dir(&folders.host_env());
+        let Ok(known) = ledger.known_conversation_names("muse") else { return false };
+        let Some(session_id) =
+            crate::history::unclaimed_muse_session(&sessions_dir, pid, launched_at_ms, allow_unique_fallback, &known)
+        else {
+            return false;
+        };
+        // Re-check under the transaction so an authoritative `SessionStart` hook or MCP call always wins.
+        let now = SystemClock.now_ms();
+        let saved = ledger.atomic(|| -> Result<bool, cf_ledger::LedgerError> {
+            if ledger.conversation_of(member.id, of_task)?.is_some() {
+                return Ok(false);
+            }
+            ledger.conversation_set(member.id, of_task, "muse", &session_id, now)?;
+            ledger.conversation_launched(member.id, of_task, model.as_deref(), effort.as_deref(), now)?;
+            Ok(true)
+        });
+        if matches!(saved, Ok(true)) {
+            if let Some(live) =
+                self.slots().get_mut(&key).and_then(|s| s.live.as_mut()).filter(|l| l.launched_at_ms == launched_at_ms)
+            {
+                live.telling.session(&session_id);
+            }
+            return true;
+        }
+        ledger.conversation_of(member.id, of_task).ok().flatten().is_some()
+    }
+
     fn is_paused(&self, project_id: i64) -> bool {
         self.paused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&project_id)
     }

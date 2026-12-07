@@ -26,17 +26,51 @@ use serde_json::Value;
 
 use crate::record::{field, lines, plain_name, text_of, Draft, Entry, LastUsed, RecordAt, RecordPlace, Who};
 
+/// Root folder where Muse Code writes `YYYY/MM/DD/<session>/session.jsonl` logs.
+pub fn sessions_dir(env: &crate::HostEnv<'_>) -> std::path::PathBuf {
+    env.data_home().join("muse").join("sessions")
+}
+
+/// Extracts the creation timestamp (milliseconds since Unix epoch) from a hyphenated UUIDv7
+/// session folder name, returning `None` for any other string.
+pub fn uuidv7_ms(id: &str) -> Option<u64> {
+    let bytes = id.as_bytes();
+    let shaped = id.len() == 36
+        && [8, 13, 18, 23].iter().all(|&at| bytes[at] == b'-')
+        && bytes.get(14) == Some(&b'7')
+        && bytes.iter().enumerate().all(|(at, b)| [8, 13, 18, 23].contains(&at) || b.is_ascii_hexdigit());
+    if !shaped {
+        return None;
+    }
+    let hex = format!("{}{}", &id[..8], &id[9..13]);
+    u64::from_str_radix(&hex, 16).ok()
+}
+
+/// Reads the owning Muse process PID from the head of a `session.jsonl` log (`route_facts`).
+pub fn route_facts_pid(head: &str) -> Option<u64> {
+    for line in head.lines() {
+        if !line.contains("\"route_facts\"") {
+            continue;
+        }
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let payload = field(Some(&record), "payload");
+        if text_of(payload, "kind") == Some("route_facts") {
+            if let Some(pid) = field(payload, "record").and_then(|r| r.get("pid")).and_then(Value::as_u64) {
+                return Some(pid);
+            }
+        }
+    }
+    None
+}
+
 /// Where Muse Code keeps the log of the session `name`: `session.jsonl` in the folder named
 /// for the session, in a folder of the day it began (`YYYY/MM/DD`) under `muse/sessions` in
 /// its data folder. A child agent's log, further down (`subagent/<child>/`), is not it.
 pub(super) fn at(place: &RecordPlace<'_>, name: &str) -> Result<RecordAt, String> {
     plain_name("Muse Code", name)?;
-    let data = place.env.data_home();
-    Ok(RecordAt::Under {
-        dir: data.join("muse").join("sessions"),
-        depth: 4,
-        path_ends_with: format!("/{name}/session.jsonl"),
-    })
+    Ok(RecordAt::Under { dir: sessions_dir(&place.env), depth: 4, path_ends_with: format!("/{name}/session.jsonl") })
 }
 
 /// What a session's log says.
@@ -647,5 +681,25 @@ mod tests {
             told(&entries(&text(&lines))),
             [(Reasoning, "Read it first."), (Tool, "read_file path: a"), (Tool, "read_file path: b")]
         );
+    }
+
+    #[test]
+    fn uuidv7_ms_and_route_facts_pid_parse_valid_inputs_and_reject_noise() {
+        let ms: u64 = 1_796_630_123_456;
+        let id = format!("{:08x}-{:04x}-7abc-8000-0123456789ab", ms >> 16, ms & 0xffff);
+        assert_eq!(uuidv7_ms(&id), Some(ms));
+        // UUIDv4 (version nibble 4), wrong length, and non-hex are rejected.
+        assert_eq!(uuidv7_ms("0d6f4f3e-1111-4222-8333-444455556666"), None);
+        assert_eq!(uuidv7_ms("not-a-uuid"), None);
+        assert_eq!(uuidv7_ms("01a24d33-0bce-71b0-9c86-93fad0adbb2z"), None);
+
+        let head = concat!(
+            "{\"retained_frame\":true}\n",
+            "not json\n",
+            "{\"payload\":{\"kind\":\"session_started\"}}\n",
+            "{\"payload\":{\"kind\":\"route_facts\",\"record\":{\"pid\":12345}}}\n",
+        );
+        assert_eq!(route_facts_pid(head), Some(12345));
+        assert_eq!(route_facts_pid("{\"payload\":{\"kind\":\"session_started\"}}\n"), None);
     }
 }

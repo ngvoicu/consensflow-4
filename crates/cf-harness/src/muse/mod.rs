@@ -16,7 +16,7 @@ use crate::{
     MemberLaunch, StatusSource,
 };
 
-mod record;
+pub mod record;
 
 const FLAGS: &[Flag] = &[
     Flag {
@@ -299,6 +299,10 @@ impl Harness for Muse {
         "muse"
     }
 
+    fn resolve_executable(&self, found: std::path::PathBuf) -> std::path::PathBuf {
+        pinned_binary(&found, cfg!(windows)).unwrap_or(found)
+    }
+
     fn meta(&self) -> HarnessMeta {
         HarnessMeta {
             id: "muse",
@@ -492,6 +496,65 @@ fn role_hooks(member: &MemberLaunch<'_>, role_file: &std::path::Path) -> Option<
     }
     let group = crate::session_role::group(member.cf4, role_file);
     crate::session_role::hooks_only_with(member.own_settings, group, true, false)
+}
+
+/// Maximum bytes read from `.muse-version` beside the Muse launcher (a version line is ~15 bytes).
+const PIN_FILE_MAX_BYTES: u64 = 256;
+
+/// Returns whether `line` strictly matches Muse Code's `.muse-version` format:
+/// `<major>.<minor>.<patch>-R<release>[.<patch>]` (ASCII digits only, no path separators).
+fn is_valid_pinned_version(line: &str) -> bool {
+    let Some((semver, rest)) = line.split_once("-R") else {
+        return false;
+    };
+    let all_digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let mut nums = semver.split('.');
+    let semver_ok = nums.next().is_some_and(all_digits)
+        && nums.next().is_some_and(all_digits)
+        && nums.next().is_some_and(all_digits)
+        && nums.next().is_none();
+    if !semver_ok {
+        return false;
+    }
+    match rest.split_once('.') {
+        Some((rel, sub)) => all_digits(rel) && all_digits(sub),
+        None => all_digits(rest),
+    }
+}
+
+/// Resolves Muse Code's launcher (`muse` on Unix, `muse.cmd` on Windows) to the pinned native
+/// binary `muse-bin-<version>[.exe]` named by `.muse-version` beside it (following symlinks).
+///
+/// Running `muse-bin-<version>.exe` directly on Windows bypasses `muse.cmd` -> PowerShell 5.1,
+/// which otherwise strips double quotes inside JSON `-c mcpServers.cf-board={...}` arguments and
+/// prevents Muse Code from starting. On Unix it also prevents mid-task auto-update races.
+pub fn pinned_binary(launcher: &std::path::Path, windows: bool) -> Option<std::path::PathBuf> {
+    use std::io::Read as _;
+
+    let real = std::fs::canonicalize(launcher).unwrap_or_else(|_| launcher.to_path_buf());
+    let dir = real.parent()?;
+    let pin_path = dir.join(".muse-version");
+    // Check regular file before opening so a FIFO/named pipe can never block the host.
+    if !std::fs::symlink_metadata(&pin_path).ok()?.file_type().is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(&pin_path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(PIN_FILE_MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > PIN_FILE_MAX_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let version = text.trim_start_matches('\u{feff}').trim();
+    if !is_valid_pinned_version(version) {
+        return None;
+    }
+    let suffix = if windows { ".exe" } else { "" };
+    let binary = dir.join(format!("muse-bin-{version}{suffix}"));
+    binary.is_file().then_some(binary)
 }
 
 /// Quiet SessionStart hook used when the role brief is past Muse's hook output ceiling so
@@ -1032,6 +1095,66 @@ mod tests {
                 silent.exchange.listing(&Ended::default()).unwrap_err(),
                 "muse serve did not answer within 30 s"
             );
+        }
+    }
+
+    #[test]
+    fn pinned_binary_resolves_windows_and_unix_launchers_and_rejects_invalid_pins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let win_launcher = dir.join("muse.cmd");
+        let unix_launcher = dir.join("muse");
+        std::fs::write(&win_launcher, "@echo off\r\n").unwrap();
+        std::fs::write(&unix_launcher, "#!/bin/sh\n").unwrap();
+
+        // No `.muse-version` -> falls back to launcher unchanged.
+        assert_eq!(pinned_binary(&win_launcher, true), None);
+        assert_eq!(pinned_binary(&unix_launcher, false), None);
+
+        // Valid pin with UTF-8 BOM + CRLF on Windows & plain line on Unix.
+        let win_bin = dir.join("muse-bin-1.4.25-R9361.1.exe");
+        let unix_bin = dir.join("muse-bin-1.4.25-R9361.1");
+        std::fs::write(dir.join(".muse-version"), "\u{feff}1.4.25-R9361.1\r\n").unwrap();
+        // Binary missing -> None.
+        assert_eq!(pinned_binary(&win_launcher, true), None);
+        std::fs::write(&win_bin, "mz").unwrap();
+        std::fs::write(&unix_bin, "elf").unwrap();
+        let canonical = std::fs::canonicalize(dir).unwrap();
+        assert_eq!(pinned_binary(&win_launcher, true), Some(canonical.join("muse-bin-1.4.25-R9361.1.exe")));
+        assert_eq!(pinned_binary(&unix_launcher, false), Some(canonical.join("muse-bin-1.4.25-R9361.1")));
+
+        // Top-level `resolve_executable` resolves Muse only and leaves other programs alone.
+        let other = dir.join("codex.cmd");
+        std::fs::write(&other, "").unwrap();
+        assert_eq!(crate::resolve_executable("codex", other.clone()), other);
+        let expected_muse = if cfg!(windows) {
+            canonical.join("muse-bin-1.4.25-R9361.1.exe")
+        } else {
+            canonical.join("muse-bin-1.4.25-R9361.1")
+        };
+        assert_eq!(
+            crate::resolve_executable("muse", if cfg!(windows) { win_launcher.clone() } else { unix_launcher.clone() },),
+            expected_muse
+        );
+
+        // Release without minor patch suffix (`1.4.25-R9361`) is valid.
+        let no_sub = dir.join("muse-bin-1.4.25-R9361.exe");
+        std::fs::write(&no_sub, "mz").unwrap();
+        std::fs::write(dir.join(".muse-version"), "1.4.25-R9361\n").unwrap();
+        assert_eq!(pinned_binary(&win_launcher, true), Some(canonical.join("muse-bin-1.4.25-R9361.exe")));
+
+        // Malformed / traversal / multi-line / oversized pins are strictly rejected.
+        for bad in [
+            "",
+            "1.4.25",
+            "../evil-R1.0",
+            "1.4.25-R9361.1\n1.4.26-R9999.1",
+            "1.4.25-Rabc",
+            "1.4.25-R1/../../cmd",
+            &"1".repeat(300),
+        ] {
+            std::fs::write(dir.join(".muse-version"), bad).unwrap();
+            assert_eq!(pinned_binary(&win_launcher, true), None, "accepted bad pin: {bad:?}");
         }
     }
 }

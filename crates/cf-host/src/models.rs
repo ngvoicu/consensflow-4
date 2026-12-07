@@ -167,7 +167,7 @@ pub fn run(env: &Env, read: ModelRead, wall_ms: i64) -> ModelListing {
         how,
         mut exchange,
     } = read;
-    let Some(path) = crate::found::program(env, &program) else {
+    let Some(path) = crate::found::program(env, &program).map(|p| cf_harness::resolve_executable(&program, p)) else {
         return ModelListing::failed(format!("{program} is not found where programs are"));
     };
     for folder in &pre_dirs {
