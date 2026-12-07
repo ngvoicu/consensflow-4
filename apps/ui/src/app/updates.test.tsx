@@ -1236,6 +1236,18 @@ describe("App entry points and the resume toast", () => {
     expect(el.querySelector("#updates-dialog-title")).not.toBeNull();
   });
 
+  it("noReleaseYet: renders a friendly empty state and lets you re-check", async () => {
+    const state = snap({ channel: "stable", phase: { kind: "noReleaseYet" }, lastCheckedMs: Date.UTC(2026, 11, 7, 12, 0) });
+    const { el, updates } = await mountDialog(state);
+    expect(phaseOf(el)).toBe("no-release-yet");
+    expect(el.textContent).toContain("No stable release published yet");
+    expect(el.textContent).toContain("Last checked");
+    expect(showsUpdateBanner(state, null)).toBe(false);
+    await click(button(el, "Check for updates"));
+    expect(updates.check).toHaveBeenCalledTimes(1);
+    expect(updates.check).toHaveBeenCalledWith(true);
+  });
+
   it("unsubscribes from the shell's events when it goes", async () => {
     const offs = { changed: vi.fn(), open: vi.fn(), resume: vi.fn() };
     const updates = stubUpdates(snap(), {

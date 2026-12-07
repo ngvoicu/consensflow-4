@@ -11,13 +11,16 @@ Real PTY terminals for six unmodified coding-agent harnesses (**Claude Code**, *
 
 ## Downloads (GitHub Releases)
 
-Each tagged release (`v4.0.0-alpha.*`) publishes:
+Each tagged release (`v*`) publishes:
 
-- **macOS:** `ConsensFlow4-<version>-macos-arm64.dmg`, `ConsensFlow4-<version>-macos-x64.dmg`
+- **macOS (Developer ID signed & Apple notarized):**
+  - `ConsensFlow4-<version>-macos-arm64.dmg`, `ConsensFlow4-<version>-macos-x64.dmg`
+  - `ConsensFlow4-<version>-macos-arm64.app.tar.gz`, `ConsensFlow4-<version>-macos-x64.app.tar.gz` *(in-app updater archives)*
 - **Windows x64:**
-  - `ConsensFlow4-<version>-x64-setup.exe` (per-user NSIS installer)
-  - `ConsensFlow4-<version>-x64-portable.exe` (single-file self-extracting portable launcher)
-  - `ConsensFlow4-<version>-x64-portable.zip` (unpacked portable folder)
+  - `ConsensFlow4-<version>-x64.msix` *(unsigned package for Microsoft Partner Center upload, where Microsoft re-signs it for the Microsoft Store)*
+  - `ConsensFlow4-<version>-x64-setup.exe` *(per-user NSIS installer with signed in-app updates)*
+  - `ConsensFlow4-<version>-x64-portable.exe` *(single-file self-extracting portable launcher)*
+  - `ConsensFlow4-<version>-x64-portable.zip` *(unpacked portable folder)*
 - **Standalone Headless Server / Host Archives** (Ed25519 signed, used by Remote Machines Install A):
   - `consensflow4-host-darwin-arm64.tar.gz`, `consensflow4-host-darwin-x64.tar.gz`
   - `consensflow4-host-linux-x64.tar.gz`, `consensflow4-host-linux-arm64.tar.gz` (static musl)

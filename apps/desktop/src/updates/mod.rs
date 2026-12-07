@@ -177,7 +177,7 @@ fn offered_version(phase: &UpdatePhase) -> Option<&str> {
         | UpdatePhase::Installing { version, .. }
         | UpdatePhase::Swapped { version, .. } => Some(version),
         UpdatePhase::Idle { up_to_date_version } => up_to_date_version.as_deref(),
-        UpdatePhase::Checking | UpdatePhase::Error { .. } => None,
+        UpdatePhase::Checking | UpdatePhase::NoReleaseYet | UpdatePhase::Error { .. } => None,
     }
 }
 

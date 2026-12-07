@@ -18,7 +18,7 @@ This policy covers Windows Authenticode signing of official ConsensFlow 4 releas
 
 <https://github.com/ngvoicu/consensflow-4>
 
-The intended signing scope includes ConsensFlow-authored Windows executables and installers such as `cf-desktop.exe`, `cf-host.exe`, `cf4.exe`, `ConsensFlow4-<version>-x64-setup.exe`, and `ConsensFlow4-<version>-x64-portable.exe`, after the SignPath onboarding and workflow integration are complete.
+The intended signing scope includes ConsensFlow-authored Windows executables and installers such as `cf-desktop.exe`, `cf-host.exe`, `cf4.exe`, `ConsensFlow4-<version>-x64-setup.exe`, and `ConsensFlow4-<version>-x64-portable.exe`, once SignPath Foundation onboarding is approved and repository credentials are configured (the optional, off-by-default workflow integration is already present in `.github/workflows/release.yml`).
 
 This policy does not cover:
 

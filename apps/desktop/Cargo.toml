@@ -2,6 +2,7 @@
 name = "cf-desktop"
 version = "4.0.0-alpha.7"
 edition = "2021"
+license = "MIT"
 publish = false
 description = "The ConsensFlow 4 window: a thin shell between the pages and the host."
 

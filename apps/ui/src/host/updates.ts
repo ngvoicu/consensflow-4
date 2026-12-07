@@ -30,6 +30,7 @@ export interface OsTooOldInfo {
 
 export type UpdatePhase =
   | { kind: "idle"; upToDateVersion: string | null }
+  | { kind: "noReleaseYet" }
   | { kind: "checking" }
   | {
       kind: "available";

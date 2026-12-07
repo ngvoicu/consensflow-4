@@ -433,6 +433,18 @@ function PhaseView({
         </div>
       );
     }
+    case "noReleaseYet": {
+      const checked = lastChecked(snapshot.lastCheckedMs);
+      return (
+        <div className="updates-phase" data-phase="no-release-yet">
+          <p className="updates-headline">No stable release published yet</p>
+          <p className="dialog-help">
+            Switch to the Alpha channel for prereleases, or check again later.
+            {checked ? ` Last checked ${checked}.` : null}
+          </p>
+        </div>
+      );
+    }
     case "checking":
       return (
         <div className="updates-phase" data-phase="checking">

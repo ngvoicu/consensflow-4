@@ -73,7 +73,6 @@ impl InstallKind {
         matches!(self, Self::MacAppWritable { .. } | Self::WinNsisInstalled { .. })
     }
 
-    #[allow(dead_code, reason = "for the Store-managed paths of UPD-17 and after")]
     pub fn is_msix_store(&self) -> bool {
         matches!(self, Self::WinMsixStore { .. })
     }

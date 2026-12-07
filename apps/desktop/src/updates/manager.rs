@@ -37,7 +37,7 @@ use super::prefs::{load_prefs, save_runtime_metadata_if_clean, LoadedPrefs};
 /// What the window says once the app has been replaced, whatever happens after.
 pub const POST_SWAP_MESSAGE: &str = "Update installed; please quit and reopen ConsensFlow 4.";
 /// How often the window looks for an update by itself, before jitter.
-#[allow(dead_code, reason = "the quiet poll is scheduled by the pages (UPD-19)")]
+#[cfg(test)]
 pub const QUIET_POLL_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 /// The wait after the first `429`; it doubles with each one after.
 const FIRST_RATE_LIMIT_BACKOFF_SECS: u64 = 60;
@@ -100,6 +100,8 @@ pub enum UpdatePhase {
     Idle {
         up_to_date_version: Option<String>,
     },
+    /// The selected channel (`stable`) has not published its first release feed yet (HTTP 404).
+    NoReleaseYet,
     Checking,
     /// A newer release. `in_app` when it can be downloaded and installed here; otherwise
     /// `manual_reason` or `os_too_old` says why not.
@@ -330,7 +332,7 @@ fn duration_ms(d: Duration) -> u64 {
 
 /// `base` moved by up to ±10%, picked from `seed`: so windows opened together do not all poll
 /// the feed at the same moment.
-#[allow(dead_code, reason = "the quiet poll is scheduled by the pages (UPD-19)")]
+#[cfg(test)]
 pub fn next_poll_delay_with_jitter(base: Duration, seed: u64) -> Duration {
     let base_ms = duration_ms(base);
     let spread = base_ms / 10;
@@ -447,6 +449,7 @@ struct CheckPlan {
 /// What a check brought back from the network.
 enum Fetched {
     NotModified,
+    NoStableYet,
     RateLimited(Option<u64>),
     Decided {
         decision: FeedDecision,
@@ -633,7 +636,8 @@ impl UpdateManager {
         let etag = if !force && inner.feed_seen { inner.prefs.prefs.etag.clone() } else { None };
         let previous = inner.phase.clone();
         inner.checking = true;
-        let shows_checking = matches!(previous, UpdatePhase::Idle { .. } | UpdatePhase::Error { .. });
+        let shows_checking =
+            matches!(previous, UpdatePhase::Idle { .. } | UpdatePhase::NoReleaseYet | UpdatePhase::Error { .. });
         if shows_checking {
             inner.phase = UpdatePhase::Checking;
         }
@@ -653,6 +657,11 @@ impl UpdateManager {
     async fn fetch_feed(&self, plan: &CheckPlan, running: Option<ProtocolRange>) -> Fetched {
         let transport = &self.shared.transport;
         let (bytes, etag) = match transport.get_feed(&plan.url, plan.etag.as_deref()).await {
+            Err(ReleaseError::Download { detail, .. })
+                if plan.channel == Channel::Stable && detail.starts_with("HTTP 404") =>
+            {
+                return Fetched::NoStableYet;
+            }
             Err(e) => return Fetched::Unreachable(e.to_string()),
             Ok(ConditionalGetOutcome::NotModified) => return Fetched::NotModified,
             Ok(ConditionalGetOutcome::RateLimited { retry_after_secs }) => {
@@ -732,6 +741,13 @@ impl UpdateManager {
                     inner.prefs.prefs.last_checked_ms = Some(now);
                     persist_quietly(&mut inner.prefs);
                     restore(inner);
+                }
+                Fetched::NoStableYet => {
+                    inner.prefs.prefs.etag = None;
+                    inner.prefs.prefs.last_checked_ms = Some(now);
+                    persist_quietly(&mut inner.prefs);
+                    inner.feed_seen = false;
+                    inner.phase = UpdatePhase::NoReleaseYet;
                 }
                 Fetched::RateLimited(retry_after) => {
                     let consecutive = inner.prefs.prefs.consecutive_429s.unwrap_or(0).saturating_add(1);
@@ -2177,6 +2193,27 @@ mod tests {
         {
             assert!(safe_asset_file_name(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn stable_channel_404_reports_no_release_yet_while_alpha_404_is_an_error() {
+        let rig = Rig::new("stable-404");
+        rig.manager.set_channel(Channel::Stable).unwrap();
+        rig.net.answer(Err(ReleaseError::Download {
+            url: format!("{DEFAULT_FEED_BASE_URL}/stable.json"),
+            detail: "HTTP 404 Not Found".to_owned(),
+        }));
+        let snap = rig.check(true);
+        assert_eq!(snap.phase, UpdatePhase::NoReleaseYet);
+        assert_eq!(snap.last_checked_ms, Some(T0));
+
+        rig.manager.set_channel(Channel::Alpha).unwrap();
+        rig.net.answer(Err(ReleaseError::Download {
+            url: format!("{DEFAULT_FEED_BASE_URL}/alpha.json"),
+            detail: "HTTP 404 Not Found".to_owned(),
+        }));
+        let snap = rig.check(true);
+        assert!(matches!(snap.phase, UpdatePhase::Error { .. }), "{:?}", snap.phase);
     }
 
     #[test]

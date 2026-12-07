@@ -28,13 +28,13 @@ Depending on how the application is used, the local ConsensFlow home folder can 
 - **Update and release metadata:** update preferences, downloaded or staged release files, signatures, hashes, and runtime copies.
 - **Diagnostic logs:** local host/window error logs needed for troubleshooting.
 
-Separately, the embedded webview stores local window-layout choices using `cf4.layout.*` keys in browser `localStorage`, plus ordinary webview cache/profile data managed by the operating system webview runtime.
+Separately, the embedded webview stores local window-layout choices using `cf4.layout.*` keys in browser `localStorage`, non-Store builds keep a per-session dismissed-update banner marker (`cf4.updates.dismissedVersion`) in `sessionStorage`, and the operating system webview runtime manages ordinary webview cache/profile data.
 
 These records can include personal or sensitive information because users control what they type, paste, open, or ask coding agents to process. Examples can include account names, hostnames, project paths, source code, prompts, model responses, or secrets accidentally typed into a terminal. ConsensFlow 4 does not upload this information to the maintainer.
 
 The same kind of board, session, machine, release, and diagnostic data can be created under `.consensflow4` on a remote machine when the user explicitly installs or connects to a remote ConsensFlow host there.
 
-Embedded-webview storage is separate from the board folder because the platform webview controls it. On Windows it is normally `%LOCALAPPDATA%\dev.ngvoicu.consensflow4\EBWebView`; on macOS it is the app-specific WKWebView website-data store managed by the operating system. It stores layout preferences and webview cache/profile data locally; it is not a telemetry channel.
+Embedded-webview storage is separate from the board folder because the platform webview controls it. On Windows it is normally `%LOCALAPPDATA%\dev.ngvoicu.consensflow4\EBWebView` for direct GitHub installs (`setup.exe` / portable), or `%LOCALAPPDATA%\Packages\<PackageFamilyName>\LocalCache\Local\dev.ngvoicu.consensflow4\EBWebView` for Microsoft Store MSIX installs (preserved across Store updates and removed automatically on uninstall); on macOS it is the app-specific WKWebView website-data store managed by the operating system. It stores layout preferences and webview cache/profile data locally; it is not a telemetry channel.
 
 ## How Information Is Used
 
@@ -100,7 +100,7 @@ Local data is retained until the user deletes or overwrites it; there is no inde
 - On Windows, inspect or delete `%USERPROFILE%\.consensflow4\`.
 - If `CONSENSFLOW4_HOME` or a candidate build folder was configured, inspect or delete that folder instead.
 - On a remote machine, inspect or delete the remote `.consensflow4` folder using that machine's normal user permissions.
-- To reset webview layout preferences and cache, remove the app-specific embedded-webview storage: normally `%LOCALAPPDATA%\dev.ngvoicu.consensflow4\EBWebView` on Windows, or the app-specific WKWebView website-data store on macOS. This does not remove board or task data in `.consensflow4`.
+- To reset webview layout preferences and cache, remove the app-specific embedded-webview storage: `%LOCALAPPDATA%\dev.ngvoicu.consensflow4\EBWebView` on unpackaged Windows installs, `%LOCALAPPDATA%\Packages\<PackageFamilyName>\LocalCache\Local\dev.ngvoicu.consensflow4\EBWebView` on Microsoft Store MSIX installs (also cleared automatically on uninstall), or the app-specific WKWebView website-data store on macOS. This does not remove board or task data in `.consensflow4`.
 
 Uninstalling the application may not remove the board folder because it is user data rather than program code. Delete it manually only when the stored board, sessions, machine profiles, and logs are no longer needed. Closing or uninstalling the local app does not delete data stored on remote machines.
 
