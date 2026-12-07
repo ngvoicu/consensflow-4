@@ -33,6 +33,25 @@ pub const DEFAULT_RELEASES_BASE_URL: &str = "https://github.com/ngvoicu/consensf
 /// GitHub Releases host-only archives (`RM-09`).
 pub const DEFAULT_RELEASE_PUBLIC_KEY_B64: &str = "DI1k8yZadBgJWGIg38SDZUIzekpEXcqPWI7B2ZujdeQ=";
 
+/// One trusted Ed25519 release verifying key, named by the `keyId` a signed feed carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrustedKey {
+    pub id: &'static str,
+    pub public_key_b64: &'static str,
+}
+
+/// `keyId` of the currently active release signing key.
+pub const DEFAULT_KEY_ID: &str = "k1";
+
+/// Every release verifying key this build trusts. An offline backup key (`"k2"`) is added here
+/// without any schema change.
+pub const DEFAULT_TRUSTED_KEYS: &[TrustedKey] =
+    &[TrustedKey { id: DEFAULT_KEY_ID, public_key_b64: DEFAULT_RELEASE_PUBLIC_KEY_B64 }];
+
+/// Domain-separation prefix for desktop update feed signatures, so a host `ReleaseManifest`
+/// signature can never verify as a desktop feed and vice versa.
+pub const DESKTOP_FEED_DOMAIN: &[u8] = b"cf4-desktop-feed-v1\n";
+
 /// Whole-request timeout for small feed documents (manifests, signatures, update feeds).
 pub const FEED_TIMEOUT: Duration = Duration::from_secs(20);
 /// Whole-request timeout for archive downloads.
@@ -223,6 +242,37 @@ pub fn verify_manifest_signature(
     let key = UnparsedPublicKey::new(&ED25519, public_key_raw);
     key.verify(manifest_bytes, &sig_bytes)
         .map_err(|_| ReleaseError::Signature("Ed25519 manifest signature verification failed".to_owned()))
+}
+
+/// Returns the decoded raw 32-byte public key of the trusted key named `key_id`.
+pub fn lookup_trusted_key(keys: &[TrustedKey], key_id: &str) -> Result<Vec<u8>, ReleaseError> {
+    let key = keys
+        .iter()
+        .find(|k| k.id == key_id)
+        .ok_or_else(|| ReleaseError::Signature(format!("unknown release signing keyId {key_id:?}")))?;
+    decode_public_key_bytes(key.public_key_b64.as_bytes())
+}
+
+fn domain_message(domain: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut message = Vec::with_capacity(domain.len() + payload.len());
+    message.extend_from_slice(domain);
+    message.extend_from_slice(payload);
+    message
+}
+
+/// Signs `domain || payload` with an Ed25519 PKCS#8 private key and returns base64 signature text.
+pub fn sign_with_domain(domain: &[u8], payload: &[u8], pkcs8_der: &[u8]) -> Result<String, ReleaseError> {
+    sign_manifest_pkcs8(&domain_message(domain, payload), pkcs8_der)
+}
+
+/// Verifies a detached base64 Ed25519 signature over `domain || payload` against `public_key_raw`.
+pub fn verify_with_domain(
+    domain: &[u8],
+    payload: &[u8],
+    sig_base64: &str,
+    public_key_raw: &[u8],
+) -> Result<(), ReleaseError> {
+    verify_manifest_signature(&domain_message(domain, payload), sig_base64, public_key_raw)
 }
 
 /// Verifies Ed25519 signature of `manifest_bytes`, parses [`ReleaseManifest`], and checks the
@@ -1108,6 +1158,61 @@ mod tests {
         let dest = tmp.path().join("unpacked");
         unpack_verified_archive(&bundle, &dest).unwrap();
         assert_eq!(std::fs::read(dest.join("cf-host")).unwrap(), bin_bytes);
+    }
+
+    #[test]
+    fn lookup_trusted_key_finds_default_k1() {
+        let key = lookup_trusted_key(DEFAULT_TRUSTED_KEYS, DEFAULT_KEY_ID).unwrap();
+        assert_eq!(key.len(), 32);
+        assert_eq!(key, STANDARD.decode(DEFAULT_RELEASE_PUBLIC_KEY_B64).unwrap());
+    }
+
+    #[test]
+    fn lookup_trusted_key_finds_second_key_and_rejects_unknown() {
+        let (_, k2_raw) = generate_ed25519_keypair().unwrap();
+        let k2_b64: &'static str = Box::leak(STANDARD.encode(&k2_raw).into_boxed_str());
+        let keys = [
+            TrustedKey { id: DEFAULT_KEY_ID, public_key_b64: DEFAULT_RELEASE_PUBLIC_KEY_B64 },
+            TrustedKey { id: "k2", public_key_b64: k2_b64 },
+        ];
+        assert_eq!(lookup_trusted_key(&keys, "k2").unwrap(), k2_raw);
+        let err = lookup_trusted_key(&keys, "k9").unwrap_err();
+        assert!(matches!(&err, ReleaseError::Signature(m) if m.contains("k9")), "{err:?}");
+        assert!(lookup_trusted_key(DEFAULT_TRUSTED_KEYS, "k2").is_err());
+    }
+
+    #[test]
+    fn domain_signature_round_trips() {
+        let (pkcs8, public) = generate_ed25519_keypair().unwrap();
+        let payload = br#"{"version":"4.0.0"}"#;
+        let sig = sign_with_domain(DESKTOP_FEED_DOMAIN, payload, &pkcs8).unwrap();
+        verify_with_domain(DESKTOP_FEED_DOMAIN, payload, &sig, &public).unwrap();
+    }
+
+    #[test]
+    fn domain_signature_rejects_cross_domain_use() {
+        let (pkcs8, public) = generate_ed25519_keypair().unwrap();
+        let payload = br#"{"version":"4.0.0"}"#;
+        // A plain host-manifest signature (no domain) must not verify as a desktop feed.
+        let plain = sign_manifest_pkcs8(payload, &pkcs8).unwrap();
+        let err = verify_with_domain(DESKTOP_FEED_DOMAIN, payload, &plain, &public).unwrap_err();
+        assert!(matches!(err, ReleaseError::Signature(_)), "{err:?}");
+        // A signature under another domain must not verify either.
+        let other = sign_with_domain(b"cf4-host-manifest-v1\n", payload, &pkcs8).unwrap();
+        assert!(verify_with_domain(DESKTOP_FEED_DOMAIN, payload, &other, &public).is_err());
+        // And a desktop-feed signature must not verify as a plain host manifest.
+        let feed = sign_with_domain(DESKTOP_FEED_DOMAIN, payload, &pkcs8).unwrap();
+        assert!(verify_manifest_signature(payload, &feed, &public).is_err());
+    }
+
+    #[test]
+    fn domain_signature_rejects_tampered_payload() {
+        let (pkcs8, public) = generate_ed25519_keypair().unwrap();
+        let mut payload = br#"{"version":"4.0.0"}"#.to_vec();
+        let sig = sign_with_domain(DESKTOP_FEED_DOMAIN, &payload, &pkcs8).unwrap();
+        payload[3] ^= 0x01;
+        let err = verify_with_domain(DESKTOP_FEED_DOMAIN, &payload, &sig, &public).unwrap_err();
+        assert!(matches!(err, ReleaseError::Signature(_)), "{err:?}");
     }
 
     #[test]

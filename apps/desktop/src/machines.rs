@@ -10,7 +10,7 @@ use cf_host::bootstrap::{
     write_one_shot_askpass_script, BootstrapProgress, BootstrapReport, RemoteProbe, RemoteShell, SshRunOptions,
 };
 use cf_host::machines::{slug_for_machine, MachineProfile, MachineRegistry, MachineRunMode};
-use cf_host::release::{decode_public_key_bytes, ReleaseSource};
+use cf_host::release::{decode_public_key_bytes, ReleaseSource, DEFAULT_RELEASES_BASE_URL};
 use cf_host::session::{HelloOptions, HostHelloInfo, HostSession};
 use cf_host::updater::stage_and_activate_remote;
 use cf_proto::{HostRequest, HostResponse, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
@@ -102,21 +102,42 @@ pub fn snapshot_machines(cf_home: Option<&Path>, active_machine_id: &str, connec
     }
 }
 
-/// Resolves the Ed25519 release verifying public key:
+/// Whether ambient env overrides of the release trust (`CF4_RELEASE_PUBLIC_KEY`,
+/// `CF4_HOST_RELEASES_DIR`) are honored. Only debug, test and `test-door` builds take them; a
+/// shipped release build always trusts the pinned keys and the official release feed.
+pub(crate) fn allow_test_release_overrides() -> bool {
+    cfg!(any(debug_assertions, test, feature = "test-door"))
+}
+
+/// Resolves where host release bundles come from: `CF4_HOST_RELEASES_DIR` when test overrides
+/// are allowed (see [`allow_test_release_overrides`]), otherwise the official GitHub Releases feed.
+pub fn release_source(env: &Env) -> ReleaseSource {
+    if allow_test_release_overrides() {
+        ReleaseSource::from_env(env)
+    } else {
+        ReleaseSource::HttpsBaseUrl(DEFAULT_RELEASES_BASE_URL.to_owned())
+    }
+}
+
+/// Resolves the Ed25519 release verifying public key. When test overrides are allowed:
 /// 1. Explicit `CF4_RELEASE_PUBLIC_KEY` env override if set.
 /// 2. `None` when `CF4_HOST_RELEASES_DIR` points at a local dev directory (which carries its own `public.key`).
-/// 3. Otherwise the pinned official GitHub Releases public key (`DEFAULT_RELEASE_PUBLIC_KEY_B64`).
+///
+/// Otherwise (and always in release builds without `test-door`) the pinned official key
+/// (`DEFAULT_RELEASE_PUBLIC_KEY_B64`).
 pub fn release_public_key(env: &Env) -> Result<Option<Vec<u8>>, String> {
-    if let Some(raw) = env.text("CF4_RELEASE_PUBLIC_KEY") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return decode_public_key_bytes(trimmed.as_bytes())
-                .map(Some)
-                .map_err(|e| format!("invalid CF4_RELEASE_PUBLIC_KEY: {e}"));
+    if allow_test_release_overrides() {
+        if let Some(raw) = env.text("CF4_RELEASE_PUBLIC_KEY") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return decode_public_key_bytes(trimmed.as_bytes())
+                    .map(Some)
+                    .map_err(|e| format!("invalid CF4_RELEASE_PUBLIC_KEY: {e}"));
+            }
         }
-    }
-    if env.path("CF4_HOST_RELEASES_DIR").is_some_and(|p| !p.as_os_str().is_empty()) {
-        return Ok(None);
+        if env.path("CF4_HOST_RELEASES_DIR").is_some_and(|p| !p.as_os_str().is_empty()) {
+            return Ok(None);
+        }
     }
     decode_public_key_bytes(cf_host::release::DEFAULT_RELEASE_PUBLIC_KEY_B64.as_bytes())
         .map(Some)
@@ -257,7 +278,7 @@ pub async fn install_and_save_machine(
     on_progress: impl FnMut(BootstrapProgress),
 ) -> Result<InstallMachineOutcome, String> {
     let askpass = prepare_askpass(args.askpass_reply.as_deref())?;
-    let source = ReleaseSource::from_env(&env);
+    let source = release_source(&env);
     let pub_key = release_public_key(&env)?;
     let version = env!("CARGO_PKG_VERSION");
     let custom_home = args.remote_home.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -347,7 +368,7 @@ pub async fn update_saved_machine(
             .map_err(|e| format!("probe task failed: {e}"))?
             .map_err(|e| e.to_string())?
     };
-    let source = ReleaseSource::from_env(env);
+    let source = release_source(env);
     let pub_key = release_public_key(env)?;
     let version = env!("CARGO_PKG_VERSION");
     let ssh_opts = SshRunOptions {
@@ -461,6 +482,22 @@ fn unique_machine_id(reg: &MachineRegistry, base: &str, ssh_target: &str) -> Str
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_trust_overrides_follow_build_gate() {
+        assert!(allow_test_release_overrides(), "test builds take test overrides");
+        let pinned = decode_public_key_bytes(cf_host::release::DEFAULT_RELEASE_PUBLIC_KEY_B64.as_bytes()).unwrap();
+        let plain = Env::from_pairs(Vec::<(String, String)>::new());
+        assert_eq!(release_public_key(&plain).unwrap(), Some(pinned));
+        assert!(matches!(release_source(&plain), ReleaseSource::HttpsBaseUrl(u) if u == DEFAULT_RELEASES_BASE_URL));
+        let dev = Env::from_pairs([("CF4_HOST_RELEASES_DIR", "/tmp/cf4-dev-releases")]);
+        assert_eq!(release_public_key(&dev).unwrap(), None);
+        assert!(matches!(release_source(&dev), ReleaseSource::LocalDir(_)));
+        let custom = [7u8; 32];
+        // base64 of 32 bytes of 0x07
+        let keyed = Env::from_pairs([("CF4_RELEASE_PUBLIC_KEY", "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=")]);
+        assert_eq!(release_public_key(&keyed).unwrap(), Some(custom.to_vec()));
+    }
 
     #[test]
     fn stage_runtime_copy_duplicates_host_and_siblings_outside_install_dir() {
