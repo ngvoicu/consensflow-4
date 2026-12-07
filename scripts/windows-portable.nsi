@@ -54,12 +54,67 @@ extract:
   FileClose $1
 
 launch:
-  ; Allow headless CI smoke verification of the self-extracting portable exe without GUI launch.
+  ; Allow headless CI smoke verification of the self-extracting portable exe without GUI launch
+  ; (it still prunes, so the smoke test covers that too).
   ReadEnvStr $2 "CF4_PORTABLE_EXTRACT_ONLY"
-  StrCmp $2 "1" done 0
+  StrCmp $2 "1" prune 0
 
+  ; Tells cf-desktop which single-file launcher started it (install_kind.rs: PORTABLE_EXE_VAR),
+  ; through the environment it inherits from this process.
+  StrCpy $3 "$EXEPATH"
+  System::Call 'kernel32::SetEnvironmentVariableW(w "CF4_PORTABLE_EXE", w r3) i .r4'
   SetOutPath "$0"
   Exec '"$0\cf-desktop.exe"'
 
-done:
+prune:
+  ; After the launch, so the window is not kept waiting; nothing here can stop it.
+  Call PruneStale
 SectionEnd
+
+; Removes earlier <version>-<rev> folders under portable\ that nothing uses any more. Only folders
+; holding a .unpacked sentinel (ours) are touched, never this one. A folder is first renamed to
+; <name>.pruning: Windows refuses that while any file in it is open or any process runs in it, so
+; a running copy is left alone. Errors only skip a folder.
+Function PruneStale
+  StrCpy $5 "$LOCALAPPDATA\ConsensFlow4\portable"
+  ClearErrors
+  FindFirst $6 $7 "$5\*"
+  IfErrors finish
+
+entry:
+  StrCmp $7 "" close
+  StrCmp $7 "." next
+  StrCmp $7 ".." next
+  ; StrCmp is case-insensitive.
+  StrCmp $7 "${VERSION}-${REV_SHORT}" next
+  IfFileExists "$5\$7\.unpacked" 0 next
+  ; A folder renamed by an earlier run whose removal did not finish.
+  StrCpy $8 $7 "" -8
+  StrCmp $8 ".pruning" remove
+  ClearErrors
+  Rename "$5\$7" "$5\$7.pruning"
+  IfErrors next
+  StrCpy $7 "$7.pruning"
+
+remove:
+  RMDir /r "$5\$7"
+  ; Left over (a file was taken meanwhile): mark it ours again, for the next run.
+  IfFileExists "$5\$7\*.*" 0 next
+  ClearErrors
+  FileOpen $8 "$5\$7\.unpacked" w
+  IfErrors next
+  FileWrite $8 "pruning$\r$\n"
+  FileClose $8
+
+next:
+  ClearErrors
+  FindNext $6 $7
+  IfErrors close
+  Goto entry
+
+close:
+  FindClose $6
+
+finish:
+  ClearErrors
+FunctionEnd

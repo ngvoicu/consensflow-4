@@ -167,18 +167,34 @@ foreach ($artifact in @($ZipPath, $PortableExe, $SetupExe)) {
 
 # Smoke-test the single-file portable .exe live on this runner: extract, verify SHA-256, boot cf-host + cf4!
 Write-Host "-- smoke-testing single-file portable .exe"
-$ExtractDir = Join-Path $env:LOCALAPPDATA "ConsensFlow4\portable\$Version-$RevShort"
+$PortableRoot = Join-Path $env:LOCALAPPDATA "ConsensFlow4\portable"
+$ExtractDir = Join-Path $PortableRoot "$Version-$RevShort"
 if (Test-Path $ExtractDir) { Remove-Item -Recurse -Force $ExtractDir }
+# The launcher prunes earlier extract folders that hold .unpacked, and only those: seed one of each.
+$SmokeTag = [Guid]::NewGuid().ToString('N').Substring(0, 8)
+$StaleDir = Join-Path $PortableRoot "0.0.0-smoke$SmokeTag"
+$ForeignDir = Join-Path $PortableRoot "not-ours-smoke$SmokeTag"
+New-Item -ItemType Directory -Force $StaleDir, $ForeignDir | Out-Null
+Set-Content -Encoding ASCII -LiteralPath (Join-Path $StaleDir ".unpacked") -Value "0.0.0-smoke$SmokeTag"
+Set-Content -Encoding ASCII -LiteralPath (Join-Path $StaleDir "cf-desktop.exe") -Value "stale"
+Set-Content -Encoding ASCII -LiteralPath (Join-Path $ForeignDir "keep.txt") -Value "not ours"
 $env:CF4_PORTABLE_EXTRACT_ONLY = "1"
 try {
     $p = Start-Process -FilePath $PortableExe -Wait -PassThru
     if ($p.ExitCode -ne 0) { throw "portable exe extract exited $($p.ExitCode)" }
+    if (Test-Path -LiteralPath $StaleDir) { throw "portable exe did not prune stale extract folder $StaleDir" }
+    if (Test-Path -LiteralPath "$StaleDir.pruning") { throw "portable exe left $StaleDir.pruning behind" }
+    if (-not (Test-Path -LiteralPath (Join-Path $ForeignDir "keep.txt"))) {
+        throw "portable exe touched $ForeignDir, a folder without .unpacked"
+    }
 } finally {
     Remove-Item Env:CF4_PORTABLE_EXTRACT_ONLY -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue -LiteralPath $StaleDir, "$StaleDir.pruning", $ForeignDir
 }
 if (-not (Test-Path (Join-Path $ExtractDir ".unpacked"))) {
     throw "portable exe did not create .unpacked in $ExtractDir"
 }
+Write-Host "Portable stale-folder pruning: PASSED"
 $extractedManifest = Get-Content -Raw (Join-Path $ExtractDir "RELEASE-INFO.json") | ConvertFrom-Json
 foreach ($f in $extractedManifest.files) {
     $fp = Join-Path $ExtractDir $f.name
@@ -192,13 +208,27 @@ try {
     $env:CONSENSFLOW4_HOME = $SmokeHome
     $env:CF4_SOCKET = $sock
     $hostProc = Start-Process -FilePath (Join-Path $ExtractDir "cf-host.exe") -ArgumentList @("--socket", $sock) -NoNewWindow -PassThru
+    # On Windows host.sock names a named pipe (cf-host wire.rs), never a file: ask the host itself.
+    $Cf4Exe = Join-Path $ExtractDir "cf4.exe"
+    $hostReady = $false
     for ($i = 0; $i -lt 50; $i++) {
-        if (Test-Path -LiteralPath $sock) { break }
+        if ($hostProc.HasExited) { throw "cf-host.exe exited before answering (exit $($hostProc.ExitCode))" }
+        # PowerShell 5.1 turns a native command's redirected stderr into a terminating error under "Stop".
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            & $Cf4Exe project list *> $null
+            $probeExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        if ($probeExit -eq 0) { $hostReady = $true; break }
         Start-Sleep -Milliseconds 100
     }
-    & (Join-Path $ExtractDir "cf4.exe") project list
+    if (-not $hostReady) { throw "cf-host.exe did not answer on its pipe within 5 s" }
+    & $Cf4Exe project list
     if ($LASTEXITCODE -ne 0) { throw "cf4.exe project list failed ($LASTEXITCODE)" }
-    & (Join-Path $ExtractDir "cf4.exe") host stop
+    & $Cf4Exe host stop
     if ($LASTEXITCODE -ne 0) { throw "cf4.exe host stop failed ($LASTEXITCODE)" }
     $hostProc.WaitForExit(5000) | Out-Null
     if (-not $hostProc.HasExited) { $hostProc.Kill() }
