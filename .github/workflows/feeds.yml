@@ -1,0 +1,249 @@
+name: Promote desktop feed
+
+# Manual promotion (`UPD-08`): the signed canary.json of a stable release becomes stable.json AND
+# alpha.json, re-signed for their channels, in one fast-forward commit on the orphan `feeds` branch.
+# alpha.json is left alone when the branch already has a newer alpha (e.g. 4.1.0-alpha.1).
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Stable version to promote from canary.json (e.g. 4.0.0)"
+        required: true
+        type: string
+      dry_run:
+        description: "Dry run: verify everything and show the decisions, sign nothing and push nothing"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.95.0"
+
+jobs:
+  # Builds the verifier/signer from this exact commit of main with no write token and no key.
+  build-signer:
+    name: Build cf-host (pinned Rust, read-only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - name: Run from main only
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::feeds.yml promotes only from main (this run is on ${GITHUB_REF})" >&2
+          exit 1
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Setup pinned Rust
+        run: |
+          set -eu
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: feeds-cf-host
+      - name: Build cf-host
+        run: cargo build --locked --release -p cf-host
+      - id: pack
+        name: Hand the binary over with its SHA-256
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/signer"
+          cp target/release/cf-host "$RUNNER_TEMP/signer/cf-host"
+          echo "sha256=$(sha256sum "$RUNNER_TEMP/signer/cf-host" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: feeds-signer
+          path: ${{ runner.temp }}/signer/cf-host
+          if-no-files-found: error
+          retention-days: 1
+
+  promote:
+    name: Promote canary.json to stable.json + alpha.json
+    needs: build-signer
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    # One writer of the `feeds` branch at a time, shared with release.yml's publish job.
+    concurrency:
+      group: cf4-feeds-branch
+      cancel-in-progress: false
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ inputs.version }}
+      DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - name: Run from main only, with a stable version
+        run: |
+          set -eu
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::feeds.yml promotes only from main (this run is on ${GITHUB_REF})" >&2; exit 1
+          fi
+          if ! printf '%s\n' "$VERSION" | grep -qxE '(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'; then
+            echo "::error::version must be a stable x.y.z (got '$VERSION'); only stable releases are promoted" >&2; exit 1
+          fi
+          case "$DRY_RUN" in true | false) ;; *) echo "::error::dry_run is '$DRY_RUN'" >&2; exit 1 ;; esac
+          # `runner.temp` is not available in job-level env, so the paths are set here.
+          WORK="$RUNNER_TEMP/promote"
+          mkdir -p "$WORK/assets"
+          { echo "WORK=$WORK"; echo "CF_HOST=$RUNNER_TEMP/signer/cf-host"; } >> "$GITHUB_ENV"
+          echo "promoting $VERSION (dry_run=$DRY_RUN)"
+      - uses: actions/download-artifact@v4
+        with:
+          name: feeds-signer
+          path: ${{ runner.temp }}/signer
+      - name: Check the signer against build-signer's SHA-256
+        env:
+          WANT: ${{ needs.build-signer.outputs.sha256 }}
+        run: |
+          set -eu
+          GOT=$(sha256sum "$CF_HOST" | awk '{print $1}')
+          if [ -z "$WANT" ] || [ "$GOT" != "$WANT" ]; then
+            echo "::error::cf-host $GOT is not the one build-signer built ($WANT)" >&2; exit 1
+          fi
+          chmod 755 "$CF_HOST"
+          if "$CF_HOST" release > "$WORK/probe.txt" 2>&1; then
+            echo "::error::cf-host release without a subcommand should refuse" >&2; exit 1
+          fi
+          grep -q 'usage: cf-host release' "$WORK/probe.txt"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: feed-publisher
+          persist-credentials: false
+          sparse-checkout: scripts/publish-feed.sh
+          sparse-checkout-cone-mode: false
+      - name: Read and verify canary.json from the feeds branch (built-in k1 key)
+        run: |
+          set -eu
+          gh api -H "Accept: application/vnd.github.raw" "repos/$GH_REPO/contents/canary.json?ref=feeds" > "$WORK/canary.json"
+          "$CF_HOST" release verify-feed --feed "$WORK/canary.json" --channel canary --key-id k1 --expect-version "$VERSION"
+      - name: Check every canary target against the published GitHub Release v${{ inputs.version }}
+        run: |
+          set -eu
+          TAG="v$VERSION"
+          gh api "repos/$GH_REPO/releases/tags/$TAG" > "$WORK/release.json"
+          python3 - "$WORK/canary.json" "$WORK/release.json" "$GH_REPO" "$TAG" > "$WORK/targets.tsv" <<'PY'
+          import json, sys
+          canary, release, repo, tag = sys.argv[1:]
+          feed = json.loads(json.load(open(canary))["payload"])
+          rel = json.load(open(release))
+          if rel.get("draft") or rel.get("tag_name") != tag:
+              sys.exit(f"::error::release {tag} is a draft or not found")
+          assets = {a["name"]: a for a in rel.get("assets", [])}
+          prefix = f"https://github.com/{repo}/releases/download/{tag}/"
+          if not feed["targets"] and not feed.get("movedTo"):
+              sys.exit("::error::canary.json has no targets")
+          for name, t in sorted(feed["targets"].items()):
+              if not t["url"].startswith(prefix):
+                  sys.exit(f"::error::target {name}: {t['url']} is not under {prefix}")
+              asset = t["url"][len(prefix):]
+              a = assets.get(asset)
+              if a is None or a.get("state") != "uploaded":
+                  sys.exit(f"::error::target {name}: release {tag} has no uploaded asset {asset}")
+              if a["size"] != t["size"]:
+                  sys.exit(f"::error::target {name}: asset {asset} is {a['size']} bytes, canary pins {t['size']}")
+              digest = a.get("digest") or ""
+              if digest and digest != "sha256:" + t["sha256"]:
+                  sys.exit(f"::error::target {name}: asset {asset} digest {digest}, canary pins sha256:{t['sha256']}")
+              print(f"{name}\t{t['kind']}\t{asset}\t{t['size']}\t{t['sha256']}")
+          PY
+          # Download each asset and hash it ourselves too: make-feed pins the files it is given.
+          while IFS="$(printf '\t')" read -r name kind asset size sha; do
+            gh release download "$TAG" --repo "$GH_REPO" --pattern "$asset" --dir "$WORK/assets" --clobber
+            GOT_SIZE=$(wc -c < "$WORK/assets/$asset" | tr -d " ")
+            GOT_SHA=$(sha256sum "$WORK/assets/$asset" | awk '{print $1}')
+            if [ "$GOT_SIZE" != "$size" ] || [ "$GOT_SHA" != "$sha" ]; then
+              echo "::error::$asset downloaded as $GOT_SIZE bytes sha256 $GOT_SHA; canary pins $size / $sha" >&2; exit 1
+            fi
+            echo "target ok: $name ($kind) $asset $size bytes sha256 $sha"
+          done < "$WORK/targets.tsv"
+      - name: Sign stable.json and alpha.json from canary's payload (real runs only)
+        if: inputs.dry_run == false
+        env:
+          CF4_RELEASE_SIGNING_KEY_B64: ${{ secrets.CF4_RELEASE_SIGNING_KEY }}
+        run: |
+          set -eu
+          if [ -z "${CF4_RELEASE_SIGNING_KEY_B64:-}" ]; then
+            echo "::error::CF4_RELEASE_SIGNING_KEY secret is required to promote" >&2; exit 1
+          fi
+          KEY="$RUNNER_TEMP/signing.pkcs8"
+          trap 'rm -f "$RUNNER_TEMP/signing.pkcs8"' EXIT
+          umask 077
+          printf '%s' "$CF4_RELEASE_SIGNING_KEY_B64" | base64 -d > "$KEY"
+          chmod 600 "$KEY"
+          for CH in stable alpha; do
+            python3 - "$WORK/canary.json" "$WORK/targets.tsv" "$WORK/assets" "$WORK/$CH.args" "$WORK/notes.md" <<'PY'
+          import json, sys
+          canary, tsv, assets, out, notes = sys.argv[1:]
+          feed = json.loads(json.load(open(canary))["payload"])
+          open(notes, "w", encoding="utf-8", newline="").write(feed["notes"])
+          args = ["--version", feed["version"], "--pub-date", feed["pubDate"],
+                  "--min-protocol", str(feed["protocol"]["min"]), "--max-protocol", str(feed["protocol"]["max"]),
+                  "--min-macos", feed["minimumSystem"]["macos"], "--min-windows", feed["minimumSystem"]["windows"],
+                  "--notes-file", notes]
+          if feed.get("movedTo"):
+              args += ["--moved-to", feed["movedTo"]]
+          for line in open(tsv).read().splitlines():
+              name, kind, asset, _size, _sha = line.split("\t")
+              args += ["--target", f"{name}={kind}:{assets}/{asset}:{asset}"]
+          open(out, "w").write("".join(a + "\0" for a in args))
+          PY
+            set --
+            while IFS= read -r -d '' a; do set -- "$@" "$a"; done < "$WORK/$CH.args"
+            "$CF_HOST" release make-feed --channel "$CH" --key-id k1 --key "$KEY" --out "$WORK/$CH.json" "$@"
+          done
+      - name: Verify the promoted feeds (built-in k1 key, every pinned file, same payload as canary)
+        if: inputs.dry_run == false
+        run: |
+          set -eu
+          for CH in stable alpha; do
+            set --
+            while IFS="$(printf '\t')" read -r name _ asset _ _; do
+              set -- "$@" --asset "$name=$WORK/assets/$asset"
+            done < "$WORK/targets.tsv"
+            "$CF_HOST" release verify-feed --feed "$WORK/$CH.json" --channel "$CH" --key-id k1 --expect-version "$VERSION" "$@"
+          done
+          python3 - "$WORK/canary.json" "$WORK/stable.json" "$WORK/alpha.json" <<'PY'
+          import json, sys
+          load = lambda p: json.loads(json.load(open(p))["payload"])
+          canary = load(sys.argv[1])
+          for path, ch in ((sys.argv[2], "stable"), (sys.argv[3], "alpha")):
+              got = load(path)
+              if got != dict(canary, channel=ch):
+                  sys.exit(f"::error::{ch}.json differs from canary.json in more than its channel")
+          print("stable.json and alpha.json carry canary's payload, re-signed for their channels")
+          PY
+      - name: Publish stable.json + alpha.json in one commit and prove the public copies (real runs only)
+        if: inputs.dry_run == false
+        run: |
+          set -eu
+          bash "$GITHUB_WORKSPACE/feed-publisher/scripts/publish-feed.sh" --repo "$GH_REPO" --prove \
+            --message "feeds: promote $VERSION to stable.json + alpha.json (run $GITHUB_RUN_ID)" \
+            "stable.json=$WORK/stable.json" "alpha.json=$WORK/alpha.json"
+      - name: Dry run — show what a real run would do (signs nothing, pushes nothing)
+        if: inputs.dry_run != false
+        run: |
+          set -eu
+          echo "DRY RUN: canary.json $VERSION and its release assets are verified."
+          for f in stable.json alpha.json; do
+            if gh api -H "Accept: application/vnd.github.raw" "repos/$GH_REPO/contents/$f?ref=feeds" > "$WORK/current-$f" 2>/dev/null; then
+              CUR=$(python3 -c 'import json,sys; print(json.loads(json.load(open(sys.argv[1]))["payload"])["version"])' "$WORK/current-$f")
+            else
+              CUR="(none)"
+            fi
+            echo "  $f on feeds: $CUR"
+          done
+          echo "A real run (dry_run=false) re-signs canary's payload as stable.json and alpha.json, and"
+          echo "publish-feed.sh writes each only if $VERSION is newer than what the branch holds (alpha.json"
+          echo "keeps a newer alpha), in one fast-forward commit, then proves the public copies."

@@ -28,6 +28,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
       notes_sha256: ${{ steps.notes.outputs.notes_sha256 }}
+      pub_date: ${{ steps.notes.outputs.pub_date }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -151,6 +152,12 @@ jobs:
           open(out, "wb").write(data)
           PY
           echo "notes_sha256=$(sha256sum "$OUT/release-notes-body.md" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          # The feed's pubDate: the tagged commit's committer date in UTC, so a re-run signs the same bytes.
+          REV=HEAD
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then REV="refs/tags/${TAG}^{commit}"; fi
+          PUB_DATE=$(date -u -d "@$(git log -1 --format=%ct "$REV")" +%Y-%m-%dT%H:%M:%SZ)
+          echo "pub_date=$PUB_DATE" >> "$GITHUB_OUTPUT"
+          echo "feed pubDate: $PUB_DATE"
           echo "----- release notes body -----"
           cat "$OUT/release-notes-body.md"
       - uses: actions/upload-artifact@v4
@@ -441,14 +448,21 @@ jobs:
     name: Verify, sign & publish GitHub Release
     needs: [verify-tag, macos, windows, linux-hosts]
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: write
+    # One writer of the `feeds` branch at a time, shared with feeds.yml (`UPD-08`). Dry runs never
+    # write it, so they get their own group and cannot queue (or, as a newer pending run, cancel) a
+    # waiting tag publish.
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'cf4-feeds-branch' || format('cf4-release-dry-run-{0}', github.run_id) }}
+      cancel-in-progress: false
     env:
       GH_REPO: ${{ github.repository }}
       TAG: ${{ needs.verify-tag.outputs.tag }}
       VERSION: ${{ needs.verify-tag.outputs.version }}
       PRERELEASE: ${{ needs.verify-tag.outputs.prerelease }}
+      PUB_DATE: ${{ needs.verify-tag.outputs.pub_date }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -578,10 +592,42 @@ jobs:
               --archive "$T" --arch "$a" --max-minos 11.0 --expect-version "$VERSION"
             echo "macOS update archive ok: $T"
           done
-      - name: Sign the five host manifests (tag pushes only)
+      - name: Desktop feed channel, protocol range and notes size
+        id: feedmeta
+        run: |
+          set -eu
+          # Only alpha prereleases and stable releases publish a feed; anything else stops here.
+          case "$VERSION" in
+            *-alpha.*) CHANNEL=alpha ;;
+            *-*)
+              echo "::error::$VERSION is a prerelease but not an alpha (x.y.z-alpha.N): only alpha and stable tags publish a desktop update feed" >&2
+              exit 1 ;;
+            *) CHANNEL=canary ;; # stable tags land on canary; feeds.yml promotes canary to stable + alpha
+          esac
+          read -r MIN_P MAX_P <<EOF
+          $(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print(int(m["minProtocol"]), int(m["maxProtocol"]))' "$RUNNER_TEMP/release/consensflow4-host-linux-x64-manifest.json")
+          EOF
+          NOTES_BYTES=$(wc -c < "$RUNNER_TEMP/release-notes-body.md" | tr -d ' ')
+          if [ "$NOTES_BYTES" -gt 65536 ]; then
+            echo "::error::release notes body is $NOTES_BYTES bytes, over the feed's 65536" >&2; exit 1
+          fi
+          case "$PUB_DATE" in
+            [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z) ;;
+            *) echo "::error::verify-tag gave no usable pub_date ($PUB_DATE)" >&2; exit 1 ;;
+          esac
+          {
+            echo "channel=$CHANNEL"
+            echo "min_protocol=$MIN_P"
+            echo "max_protocol=$MAX_P"
+          } >> "$GITHUB_OUTPUT"
+          echo "feed: $CHANNEL.json, version $VERSION, protocol $MIN_P..=$MAX_P, pubDate $PUB_DATE, notes $NOTES_BYTES bytes"
+      - name: Sign the five host manifests and the desktop feed (tag pushes only)
         if: github.event_name == 'push'
         env:
           CF4_RELEASE_SIGNING_KEY_B64: ${{ secrets.CF4_RELEASE_SIGNING_KEY }}
+          CHANNEL: ${{ steps.feedmeta.outputs.channel }}
+          MIN_PROTOCOL: ${{ steps.feedmeta.outputs.min_protocol }}
+          MAX_PROTOCOL: ${{ steps.feedmeta.outputs.max_protocol }}
         run: |
           set -eu
           if [ -z "${CF4_RELEASE_SIGNING_KEY_B64:-}" ]; then
@@ -601,6 +647,23 @@ jobs:
             [ -s "$RUNNER_TEMP/release/consensflow4-host-$t-manifest.sig" ]
             echo "signed consensflow4-host-$t-manifest.json"
           done
+          # The desktop update feed, signed while the key exists; outside the asset folder.
+          REL="$RUNNER_TEMP/release"
+          "$RUNNER_TEMP/signer/cf-host" release make-feed \
+            --channel "$CHANNEL" --version "$VERSION" --pub-date "$PUB_DATE" \
+            --target "darwin-arm64=macos-app-tar-gz:$REL/ConsensFlow4-$VERSION-macos-arm64.app.tar.gz" \
+            --target "darwin-x64=macos-app-tar-gz:$REL/ConsensFlow4-$VERSION-macos-x64.app.tar.gz" \
+            --target "windows-x64=windows-nsis-setup:$REL/ConsensFlow4-$VERSION-x64-setup.exe" \
+            --notes-file "$RUNNER_TEMP/release-notes-body.md" \
+            --min-protocol "$MIN_PROTOCOL" --max-protocol "$MAX_PROTOCOL" \
+            --min-macos 11.0 --min-windows 10.0.19041 \
+            --key-id k1 --key "$KEY" --out "$RUNNER_TEMP/$CHANNEL.json"
+          # Checked as the app checks it: the built-in k1 key, and every pinned file.
+          "$RUNNER_TEMP/signer/cf-host" release verify-feed \
+            --feed "$RUNNER_TEMP/$CHANNEL.json" --channel "$CHANNEL" --key-id k1 --expect-version "$VERSION" \
+            --asset "darwin-arm64=$REL/ConsensFlow4-$VERSION-macos-arm64.app.tar.gz" \
+            --asset "darwin-x64=$REL/ConsensFlow4-$VERSION-macos-x64.app.tar.gz" \
+            --asset "windows-x64=$REL/ConsensFlow4-$VERSION-x64-setup.exe"
       - name: Generate SHA256SUMS.txt and check the exact asset list
         env:
           EVENT: ${{ github.event_name }}
@@ -639,6 +702,35 @@ jobs:
             echo "::error::expected $WANT assets, found $COUNT" >&2; exit 1
           fi
           echo "assets ok: $COUNT"
+      - name: Dry run — build and verify the desktop feed with a throwaway key (never published)
+        if: github.event_name != 'push'
+        env:
+          CHANNEL: ${{ steps.feedmeta.outputs.channel }}
+          MIN_PROTOCOL: ${{ steps.feedmeta.outputs.min_protocol }}
+          MAX_PROTOCOL: ${{ steps.feedmeta.outputs.max_protocol }}
+        run: |
+          set -eu
+          DRY="$RUNNER_TEMP/feed-dry-run"
+          trap 'rm -rf "$RUNNER_TEMP/feed-dry-run"' EXIT
+          mkdir -p "$DRY"
+          "$RUNNER_TEMP/signer/cf-host" release keygen --out "$DRY" >/dev/null
+          REL="$RUNNER_TEMP/release"
+          "$RUNNER_TEMP/signer/cf-host" release make-feed \
+            --channel "$CHANNEL" --version "$VERSION" --pub-date "$PUB_DATE" \
+            --target "darwin-arm64=macos-app-tar-gz:$REL/ConsensFlow4-$VERSION-macos-arm64.app.tar.gz" \
+            --target "darwin-x64=macos-app-tar-gz:$REL/ConsensFlow4-$VERSION-macos-x64.app.tar.gz" \
+            --target "windows-x64=windows-nsis-setup:$REL/ConsensFlow4-$VERSION-x64-setup.exe" \
+            --notes-file "$RUNNER_TEMP/release-notes-body.md" \
+            --min-protocol "$MIN_PROTOCOL" --max-protocol "$MAX_PROTOCOL" \
+            --min-macos 11.0 --min-windows 10.0.19041 \
+            --key-id k1 --key "$DRY/signing.pkcs8" --out "$DRY/$CHANNEL.json"
+          "$RUNNER_TEMP/signer/cf-host" release verify-feed \
+            --feed "$DRY/$CHANNEL.json" --channel "$CHANNEL" --pubkey "$DRY/public.key" --key-id k1 \
+            --expect-version "$VERSION" \
+            --asset "darwin-arm64=$REL/ConsensFlow4-$VERSION-macos-arm64.app.tar.gz" \
+            --asset "darwin-x64=$REL/ConsensFlow4-$VERSION-macos-x64.app.tar.gz" \
+            --asset "windows-x64=$REL/ConsensFlow4-$VERSION-x64-setup.exe"
+          echo "DRY RUN: a push of $TAG would publish $CHANNEL.json (signed with k1) to the feeds branch; nothing was pushed."
       - name: Dry run — what a tag push would publish (manual runs never publish)
         if: github.event_name != 'push'
         run: |
@@ -741,3 +833,22 @@ jobs:
 
           gh release edit "$TAG" --draft=false
           echo "published $TAG"
+      - name: Fetch the feed publisher from this exact commit (tag pushes only)
+        if: github.event_name == 'push'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: feed-publisher
+          persist-credentials: false
+          sparse-checkout: scripts/publish-feed.sh
+          sparse-checkout-cone-mode: false
+      - name: Publish the signed feed to the feeds branch and prove the public copy (tag pushes only)
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ steps.feedmeta.outputs.channel }}
+        run: |
+          set -eu
+          bash "$GITHUB_WORKSPACE/feed-publisher/scripts/publish-feed.sh" --repo "$GH_REPO" --prove \
+            --message "feeds: $CHANNEL.json $VERSION (release $TAG, run $GITHUB_RUN_ID)" \
+            "$CHANNEL.json=$RUNNER_TEMP/$CHANNEL.json"
