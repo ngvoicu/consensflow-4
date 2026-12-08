@@ -27,24 +27,23 @@ For an agent on the team
 
 For a lead
   cf4 task finish [T-n] [\"<result>\"|-|--file <path>]
-                                      finish it: its result goes to the Chief (or person),
+                                      finish it: its single result goes to the Chief,
                                       freeing you for your next. Name it when one was sent back
 
 For the Chief, a lead, and for you
   cf4 board [--watch]                 the team, its live status, and tasks
   cf4 task new \"<title>\" [--brief \"<text>\"|- | --file <path>]
-               [--to <name> [--role <role>] | --tier <tier> [--role <role>]]
-               [--needs <T-1,T-2>]
-                                      give it to a member by name (optionally selecting one of
-                                      its roles), or by tier (critical, complex, standard,
-                                      light) and role (worker, frontend, architect, researcher,
-                                      advisor, reviewer, tester, integrator, designer; a worker
-                                      with none): each tiered (role, tier) slot holds up to 5
-                                      parallel instances, so routed tasks fan out across free
-                                      instances automatically and wait in FIFO line when all are
-                                      busy, empty, or paused. --needs holds the task until
-                                      prerequisites finish. Each instance runs one active task at
-                                      a time (distinct instances, roles, and tiers run in parallel)
+               [--to <name> | --role lead | --role designer | --tier <tier> [--role <role>]]
+               [--needs <T-1,T-2>] [--after <T-n>]
+                                      give it to a member by name, to the shared Lead queue
+                                      (--role lead, Chief only, no tier), to the image designer
+                                      (--role designer, no tier), or by tier (critical, complex,
+                                      standard, light) and role (worker, frontend, architect,
+                                      researcher, advisor, reviewer, tester, integrator; defaults
+                                      to worker). Each slot holds up to 5 instances (1 for designer),
+                                      fanning out to free instances and queuing FIFO when busy.
+                                      --needs holds the task until prerequisites finish; --after
+                                      continues a worker's archived session
   cf4 task assign <T-n> <name>        give a task to a worker
   cf4 task show [T-n]
   cf4 task accept <T-n>               accept a done task's result: it is finished. The work is
@@ -104,10 +103,9 @@ You only, from a terminal of your own
                                       holds up to 5 parallel instances
   cf4 team backup <name> --harness <harness> [--model <model>] [--effort <effort>]
                [--name <backup's name>] [-- <your own arguments>]
-                                      a backup for a member that takes tasks, on any harness:
-                                      it takes the member's tasks only when the member cannot
-                                      run them (named <name>-backup unless --name says);
-                                      changed with team change, taken off with team remove
+                                      a backup for a lead or tiered worker, on any harness
+                                      (named <name>-backup unless --name says); changed with
+                                      team change, removed with team remove
   cf4 team remove <name>              take a member that takes tasks off the team, its backup
                                       with it, or a backup alone, once what it holds is accepted
   cf4 team change <name> --harness <harness> [--model <model>] [--effort <effort>]

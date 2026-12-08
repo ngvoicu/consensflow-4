@@ -210,11 +210,11 @@ mod tests {
         for said in [told, crate::args::USAGE] {
             assert!(!said.contains("fewest"), "the old rule: {said}");
             assert!(
-                said.contains("up to 5") && said.contains("parallel instances"),
+                said.contains("up to 5") && said.contains("instances"),
                 "the multi-instance slot rule is not said: {said}"
             );
         }
-        assert!(told.contains("waits in FIFO line"), "{told}");
+        assert!(told.contains("FIFO queue"), "{told}");
     }
 
     #[test]

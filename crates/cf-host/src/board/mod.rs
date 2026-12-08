@@ -1508,7 +1508,13 @@ impl BoardRuntime {
         held: &[MemberRole],
         place: bool,
     ) -> (String, Option<cf_harness::specmint::PlacedSpecmint>) {
-        let base = text::role_brief(&member.name, role, member.own_hands, held);
+        let channel = if self.harnesses.get(member.harness.as_str()).is_some_and(|h| h.meta().capabilities.supports_mcp)
+        {
+            text::Channel::Mcp
+        } else {
+            text::Channel::Cli
+        };
+        let base = text::role_brief(&member.name, role, member.own_hands, held, channel);
         let placed = self.resolve_member_specs(project, member, role, place);
         let brief = match &placed {
             Some(specs) => {

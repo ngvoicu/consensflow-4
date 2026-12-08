@@ -525,7 +525,7 @@ async fn a2_03_post_creation_coordinator_own_hands_auto_start_and_brief_revision
 
     // Simulate Chief already conversing (`has_read = true`, `own_hands = false` so role_brief lists roles).
     rt.board.ledger().member_set_own_hands(chief.id, false).unwrap();
-    let initial_brief = text::role_brief("chief", MemberRole::Chief, false, &rt.roles_held(1));
+    let initial_brief = text::role_brief("chief", MemberRole::Chief, false, &rt.roles_held(1), text::Channel::Cli);
     let mut live = dummy_live_pane("p-chief", "rg-chief", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
     live.has_read = true;
     live.brief_revision = fnv1a_64(initial_brief.as_bytes());
@@ -552,7 +552,7 @@ async fn a2_03_post_creation_coordinator_own_hands_auto_start_and_brief_revision
     )
     .unwrap();
     let lead = rt.board.ledger().member_by_name(1, "lead1").unwrap().unwrap();
-    let lead_brief = text::role_brief("lead1", MemberRole::Lead, false, &rt.roles_held(1));
+    let lead_brief = text::role_brief("lead1", MemberRole::Lead, false, &rt.roles_held(1), text::Channel::Cli);
     let mut lead_live = dummy_live_pane("p-lead1", "rg-lead1", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
     lead_live.has_read = true;
     lead_live.brief_revision = fnv1a_64(lead_brief.as_bytes());

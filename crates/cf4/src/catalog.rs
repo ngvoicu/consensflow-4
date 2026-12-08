@@ -45,6 +45,8 @@ pub enum Visibility {
     CounselOnly,
     /// Members that hold a task or feature (Lead and all taking roles).
     Holders,
+    /// Everyone except Counsel (Chief, Lead, and all taking roles).
+    NotCounsel,
 }
 
 impl Visibility {
@@ -56,6 +58,7 @@ impl Visibility {
             Self::Standing => role.outlives_tasks(),
             Self::CounselOnly => role.is_counsel(),
             Self::Holders => role.holds_work(),
+            Self::NotCounsel => !role.is_counsel(),
         }
     }
 }
@@ -86,7 +89,7 @@ pub const OPERATIONS: &[Operation] = &[
     Operation { mcp_name: "task_cancel", cli_verb: &["task", "cancel"], visibility: Visibility::Coordinators },
     Operation { mcp_name: "team_use_backup", cli_verb: &["team", "use-backup"], visibility: Visibility::Coordinators },
     Operation { mcp_name: "answer", cli_verb: &["answer"], visibility: Visibility::Coordinators },
-    Operation { mcp_name: "ask", cli_verb: &["ask"], visibility: Visibility::All },
+    Operation { mcp_name: "ask", cli_verb: &["ask"], visibility: Visibility::NotCounsel },
     Operation { mcp_name: "say", cli_verb: &["say"], visibility: Visibility::All },
 ];
 
@@ -176,7 +179,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         }),
         "task_new" => json!({
             "name": "task_new",
-            "description": "Write a task and give it: by `tier` (and `role`, a worker when none is named), where a tiered (role, tier) slot holds up to 5 parallel instances and the task fans out to the first free instance (falling back to the nearest non-critical tier held, or critical only when no lower tier holds that role), or waits in FIFO line while every instance in the slot is busy, empty, or paused; or with `to`, to one member by name. Use `needs` to hold the task until prerequisite tasks finish. Each instance runs one active task at a time (multiple instances in the same slot, and distinct roles/tiers, run in parallel), and takes its next queued task when you accept or cancel the one it holds. A task its member cannot run goes to that member's backup. Members work in the project's folder.",
+            "description": "Create and route a task: by `tier` and `role` (defaults to `worker`, up to 5 instances per slot with automatic fan-out and FIFO queue), as a tier-less feature to leads (`role: \"lead\"`, Chief only) or image designer (`role: \"designer\"`), or directly to one member with `to`. Use `needs` for prerequisite tasks and `after` to continue a worker's archived session. Members work in the project's folder.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -233,7 +236,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         "task_finish" => match role {
             MemberRole::Lead => json!({
                 "name": "task_finish",
-                "description": "Finish a feature of yours: summarize what was asked, what changed, what you verified and how, and any remaining gap. Its result goes to the Chief (or person), freeing you for the next feature. It does what `cf4 task finish` does.",
+                "description": "Finish a feature of yours: summarize what was asked, what changed, what you verified and how, and any remaining gap. Its single result goes to the Chief, freeing you for the next feature.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -327,9 +330,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         "ask" => {
             let description = match role {
                 MemberRole::Chief => "Ask the person a question.",
-                MemberRole::Lead => {
-                    "Ask the Chief (or the person, when there is no Chief) a question when you are blocked."
-                }
+                MemberRole::Lead => "Ask the Chief a question when you are blocked.",
                 _ => "Ask whoever gave you your task a question when you are blocked.",
             };
             let schema = if role == MemberRole::Lead {
@@ -354,7 +355,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
             let description = if role.coordinates() {
                 "Write to a team member by its name (pass `task_id` when a taking member holds multiple open tasks), or to the person as \"person\" (\"you\" and \"human\" are accepted aliases).".to_owned()
             } else if role.is_counsel() {
-                "Write directly to the person (\"person\" / \"you\"), or draft a note to the Chief or a lead — held pending the person's approval before delivery. Cannot message task-taking workers directly.".to_owned()
+                "Write directly to the user (\"person\" / \"you\"), or draft a note to the Chief — held pending user approval before delivery. Cannot message leads, workers, or another Counsel.".to_owned()
             } else {
                 format!(
                     "Write to whoever gave you your task something that needs no answer. {}",
@@ -680,7 +681,6 @@ mod tests {
                         "messages_log",
                         "screen_read",
                         "task_show",
-                        "ask",
                         "say"
                     ]
                 );
@@ -693,9 +693,29 @@ mod tests {
                 assert!(!desc.contains("its copy"), "{role:?} {} still mentions stale git copy: {desc}", tool["name"]);
                 assert!(!desc.contains("in one line"), "{role:?} {} still enforces one line: {desc}", tool["name"]);
             }
-            let ask = list.iter().find(|t| t["name"] == "ask").unwrap()["description"].as_str().unwrap();
-            if role.takes_tasks() {
-                assert!(ask.contains("whoever gave you your task"), "{role:?} ask desc: {ask}");
+            if !role.is_counsel() {
+                let ask = list.iter().find(|t| t["name"] == "ask").unwrap()["description"].as_str().unwrap();
+                if role.takes_tasks() {
+                    assert!(ask.contains("whoever gave you your task"), "{role:?} ask desc: {ask}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn text_commands_match_catalog_operations_for_every_role() {
+        let all_roles = [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel]
+            .into_iter()
+            .chain(MemberRole::TAKING.iter().copied());
+        for role in all_roles {
+            for has_leads in [false, true] {
+                let expected: Vec<&str> = operations_for(role)
+                    .into_iter()
+                    .map(|op| op.mcp_name)
+                    .filter(|name| !(*name == "task_check" && !has_leads))
+                    .collect();
+                let actual: Vec<&str> = cf_engine::text::commands(role, has_leads).into_iter().map(|c| c.op).collect();
+                assert_eq!(actual, expected, "prompt/catalog drift for {role:?} (has_leads={has_leads})");
             }
         }
     }

@@ -917,7 +917,7 @@ mod tests {
             again: false,
         });
         assert!(text.starts_with("m-4 · note from the person\nPlease add a hello file.\n"), "{text}");
-        assert!(text.contains("The person you work for wrote this to you. Do what it asks"), "{text}");
+        assert!(text.contains("The user sent this message directly. Act on it now."), "{text}");
         assert!(text.contains("cf4 say person"), "{text}");
 
         // MCP channel recommends MCP tool names rather than bash commands (`ARCH-18`).

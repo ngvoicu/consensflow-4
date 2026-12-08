@@ -866,7 +866,7 @@ impl Board {
                 task_id: Some(task.id),
                 kind: MessageKind::Result,
                 body: &if is_feature {
-                    text::feature_result_body(&task_label(task.id), &member.name, result.trim(), to == Party::Person)
+                    text::feature_result_body(&task_label(task.id), &member.name, result.trim())
                 } else {
                     text::result_body(&task_label(task.id), result.trim())
                 },

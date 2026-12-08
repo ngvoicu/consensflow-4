@@ -604,7 +604,7 @@ fn a_lead_finishes_a_and_starts_b_while_the_chief_is_away_and_the_chief_sends_a_
     scene.wait_task("T-1", TaskState::Checked);
     let defect = scene.out("lead-read.txt");
     assert!(defect.contains("task from chief · T-1") && defect.contains("hello.txt holds hi!, not hi"), "{defect}");
-    assert!(defect.contains("T-3 stays in your hand as it is"), "{defect}");
+    assert!(defect.contains("T-3 remains open alongside it"), "{defect}");
     std::fs::write(&go_b, "").unwrap();
     scene.wait_task("T-3", TaskState::Checked);
 
@@ -616,10 +616,7 @@ fn a_lead_finishes_a_and_starts_b_while_the_chief_is_away_and_the_chief_sends_a_
     assert!(checked.contains("Checked by chief: read hello.txt: it holds hi"), "{checked}");
     // What the Chief verified is written to the person by the board, in the Chief's words.
     let for_you = scene.cf4(&["messages"]);
-    assert!(
-        for_you.contains("T-1, finished by lead1, is checked. What I verified myself: read hello.txt: it holds hi"),
-        "{for_you}"
-    );
+    assert!(for_you.contains("T-1, finished by lead1, is checked. Verified: read hello.txt: it holds hi"), "{for_you}");
 
     let done = Program::new(env!("CARGO_BIN_EXE_cf4-demo-verdict"))
         .args(["--lead-demo", "lead1"])
@@ -1250,7 +1247,7 @@ fn a_worker_out_of_credit_goes_to_its_backup_and_a_backup_out_of_quota_is_told_o
     });
     let moved = "T-1 is moved to @w1-backup, w1's backup: w1 could not run it (account out of credit: 402 Your credit balance is too low). It finishes there.";
     assert_eq!(yours.matches(moved).count(), 1, "{yours}");
-    let refused = "Worker w1-backup's provider refused its turn while it held T-1: quota reached.\nWhat its harness said (not a report, and not the board's words):\n> 429 Rate limit reached\n";
+    let refused = "Worker w1-backup's provider refused its turn while holding T-1: quota reached.\nWhat its harness said (not a report):\n> 429 Rate limit reached\n";
     assert_eq!(yours.matches(refused).count(), 1, "{yours}");
     std::thread::sleep(std::time::Duration::from_secs(3));
     assert_eq!(scene.cf4(&["messages"]).matches("provider refused").count(), 1, "told once");

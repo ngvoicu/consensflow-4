@@ -551,7 +551,9 @@ fn a_worker_that_never_reads_its_reminder_is_told_of_once_and_not_as_unreached()
     wait(30, "the Chief to be told its worker does not read", || notes_from_the_board(&chief_read()) >= 1);
     let read = chief_read();
     assert!(
-        read.contains("Worker w1, in the middle of T-1, has not read what was last written to it: notified twice without reading its inbox"),
+        read.contains(
+            "Worker w1, working on T-1, has not read the last message: notified twice without reading its inbox"
+        ),
         "{read}"
     );
     // The task did reach it.
@@ -640,7 +642,7 @@ fn what_a_harness_sends_with_its_report_of_the_turns_end_is_what_the_worker_said
     wait(20, "the person to be told of the silent worker", || scene.board().unread_for_you >= 1);
     let told = scene.cf4(&["inbox"]);
     // A report carries one line: said to be the first line, not the whole of the reply.
-    assert!(told.contains("The first line of what it said as its turn ended"), "{told}");
+    assert!(told.contains("First line at turn end"), "{told}");
     assert!(told.contains("> I created hello.txt with the word hi."), "{told}");
     assert!(!told.contains("After its reminder"), "{told}");
     assert_eq!(scene.task_state("T-1"), Some(TaskState::Working));
@@ -744,12 +746,10 @@ fn a_chief_that_does_not_read_what_its_worker_reported_is_told_of_to_the_person_
     wait(30, "the person to be told the Chief does not read", || scene.board().unread_for_you >= 1);
     let told = scene.cf4(&["inbox"]);
     assert!(
-        told.contains(
-            "The Chief (chief) has not read what was last written to it: notified twice without reading its inbox"
-        ),
+        told.contains("The Chief (chief) has not read the last message: notified twice without reading its inbox"),
         "{told}"
     );
-    assert!(told.contains("What its workers report waits there"), "{told}");
+    assert!(told.contains("Pending reports wait there"), "{told}");
     assert!(told.contains("cf4 say chief ") && told.contains("cf4 screen chief"), "{told}");
     assert_eq!(told.matches("note from board").count(), 1, "{told}");
     std::thread::sleep(Duration::from_millis(2500));
@@ -1030,7 +1030,7 @@ fn a_harness_that_errors_before_it_reads_its_task_leaves_no_work_queued_with_nob
     scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
     wait(20, "the Chief to be told of the error", || scene.out("chief-read.txt").contains("note from board"));
     let told = scene.out("chief-read.txt");
-    assert!(told.contains("Worker w1's harness reported an error while it held T-1"), "{told}");
+    assert!(told.contains("Worker w1's harness reported an error while holding T-1"), "{told}");
     assert_eq!(scene.task_state("T-1"), Some(TaskState::Queued));
     // And once: what the board would say later of a task that did not arrive is this round's
     // one note already.
@@ -1117,7 +1117,7 @@ fn a_chief_that_does_not_read_is_told_of_once_however_many_results_wait() {
     scene.member("chief", "chief", &["true"; 12]);
     scene.cf4(&["say", "chief", "Hello."]);
     wait(30, "the person to be told the Chief does not read", || scene.board().unread_for_you >= 1);
-    assert!(scene.cf4(&["inbox"]).contains("The Chief (chief) has not read what was last written to it"));
+    assert!(scene.cf4(&["inbox"]).contains("The Chief (chief) has not read the last message"));
 
     // Three workers' worth of results arrive behind what it has not read: each is a new
     // reason to tell it, and it is told; the person is not written a note for each.
@@ -1152,13 +1152,13 @@ fn a_chief_that_reads_after_all_is_said_to_have_read() {
     scene.member("chief", "chief", &["true", "true", "cf4 inbox > /dev/null", "cf4 inbox > /dev/null"]);
     scene.cf4(&["say", "chief", "Are you there?"]);
     wait(30, "the person to be told the Chief does not read", || scene.board().unread_for_you >= 1);
-    assert!(scene.cf4(&["inbox"]).contains("The Chief (chief) has not read what was last written to it"));
+    assert!(scene.cf4(&["inbox"]).contains("The Chief (chief) has not read the last message"));
 
     scene.cf4(&["say", "chief", "Once more."]);
     wait(30, "the person to be told the Chief has read", || scene.board().unread_for_you >= 1);
     let told = scene.cf4(&["inbox"]);
     assert!(
-        told.contains("The Chief (chief) has now read what had not got to it. What was said of it before is over."),
+        told.contains("The Chief (chief) has now read the pending message. The earlier alert is resolved."),
         "{told}"
     );
     assert_eq!(told.matches("note from board").count(), 1, "{told}");
@@ -1175,7 +1175,7 @@ fn a_chief_that_cannot_be_started_for_what_its_worker_asks_is_told_of_to_the_per
     let told = scene.cf4(&["inbox"]);
     assert!(
         told.contains(
-            "The Chief (chief) has not read what was last written to it: harness exited during startup 2 times in a row"
+            "The Chief (chief) has not read the last message: harness exited during startup 2 times in a row"
         ),
         "{told}"
     );
@@ -1210,7 +1210,7 @@ fn a_worker_whose_terminal_ended_is_started_again_by_the_chiefs_own_line() {
     scene.cf4(&["say", "chief", "Get hi written."]);
     scene.wait_task("T-1", TaskState::Done);
     let read = scene.out("chief-read.txt");
-    assert!(read.contains("A line to it starts it again: cf4 say w1 "), "{read}");
+    assert!(read.contains("Send a message to restart it: cf4 say w1 "), "{read}");
     assert_eq!(scene.board().unread_for_you, 0, "the person was asked for nothing");
 }
 
@@ -1239,7 +1239,7 @@ fn a_line_that_cannot_help_a_stuck_worker_brings_no_second_note() {
     });
     let told = scene.out("chief-read.txt");
     assert!(told.contains("T-1 has not reached worker w1: notified, but no turn started"), "{told}");
-    assert!(told.contains("Nothing more is told to it until the person has had a hand in its terminal"), "{told}");
+    assert!(told.contains("Delivery is paused until the user interacts with its terminal"), "{told}");
     assert!(!told.contains("cf4 say w1 "), "{told}");
     // Its line changed nothing, and nothing is said a second time: no note, turn, line,
     // note, at a turn each.
@@ -1258,7 +1258,7 @@ fn work_given_to_a_worker_the_person_stopped_is_told_of_to_the_chief() {
     wait(20, "the Chief to be told its worker is stopped", || notes_from_the_board(&chief_read()) >= 1);
     let read = chief_read();
     assert!(
-        read.contains("T-1 has not reached worker w1: the person stopped it. The board starts no team member that was stopped. Only the person can start it: cf4 say person "),
+        read.contains("T-1 has not reached worker w1: the user stopped it. The board does not start stopped members. Only the user can start it: cf4 say person "),
         "{read}"
     );
     std::thread::sleep(Duration::from_millis(2500));
@@ -1270,7 +1270,7 @@ fn work_given_to_a_worker_the_person_stopped_is_told_of_to_the_chief() {
     scene.wait_task("T-1", TaskState::Done);
     wait(20, "the Chief to read that its worker has read", || chief_read().contains("has now read"));
     let read = chief_read();
-    assert!(read.contains("Worker w1 has now read what had not got to it: T-1 is with it"), "{read}");
+    assert!(read.contains("Worker w1 has now read the pending message for T-1"), "{read}");
     assert_eq!(read.matches("has now read").count(), 1, "{read}");
 }
 
@@ -1412,7 +1412,7 @@ fn an_agent_that_was_not_handed_its_place_at_launch_reads_it_with_its_first_inbo
     unbriefed.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
     unbriefed.wait_task("T-1", TaskState::Done);
     let first = unbriefed.out("first.txt");
-    assert!(first.starts_with("You are a worker on a ConsensFlow board."), "{first}");
+    assert!(first.starts_with("You are a worker (**@w1**) on a ConsensFlow board."), "{first}");
     assert!(first.contains("T-1: Say hi"), "{first}");
     // Once for a pane, not with every read.
     let second = unbriefed.out("second.txt");
@@ -1454,9 +1454,9 @@ fn a_member_whose_harness_was_gone_in_the_middle_of_a_task_goes_on_when_it_is_st
     // Nothing starts it again by itself: the Chief is told, once, and what it can do.
     wait(10, "the Chief to read that the worker's terminal ended", || !scene.out("chief.txt").is_empty());
     let told = scene.out("chief.txt");
-    assert!(told.contains("Worker w1's terminal ended while T-1 was under way"), "{told}");
-    assert!(told.contains("A line to it starts it again: cf4 say w1 "), "{told}");
-    assert!(!told.contains("Only the person"), "{told}");
+    assert!(told.contains("Worker w1's terminal ended while T-1 was in progress"), "{told}");
+    assert!(told.contains("Send a message to restart it: cf4 say w1 "), "{told}");
+    assert!(!told.contains("Only the user"), "{told}");
     assert_eq!(told.matches("note from board").count(), 1, "{told}");
 
     // The next message starts its harness again, in the same copy. It is told nothing about
@@ -1507,7 +1507,7 @@ fn a_worker_stopped_in_the_middle_of_its_task_goes_on_when_it_is_started_again()
     let after = scene.out("after-start.txt");
     assert!(after.contains("You hold T-1: Say hi"), "{after}");
     assert!(after.contains("Write hi."), "{after}");
-    assert!(after.contains("Your terminal was started again"), "{after}");
+    assert!(after.contains("Your terminal restarted"), "{after}");
 
     // Asked again while it runs, it is written nothing: it was not stopped.
     let said = scene.cf4(&["team", "start", "w1"]);

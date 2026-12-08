@@ -389,7 +389,7 @@ async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
     let (code, role_out, err) =
         host.run_cf4(&["role"], &[("CF4_MEMBER", &w1_t2_grant), ("CF4_ROLE", "worker")], "").await;
     assert_eq!(code, 0, "stderr: {err}");
-    assert!(role_out.contains("You are a worker on a ConsensFlow board."), "{role_out}");
+    assert!(role_out.contains("You are a worker (**@w1**) on a ConsensFlow board."), "{role_out}");
 
     // 2. Second task T-3 on busy w1 queues in `lined` (1 active task per slot); cancelling T-2
     //    revokes `w1_t2_grant` and auto-dispatches T-3 to w1!
@@ -506,7 +506,7 @@ async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
     let replies: Vec<Value> = mcp_out.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(replies.len(), 4, "{mcp_out}");
     assert_eq!(replies[1]["result"]["isError"], false);
-    assert!(replies[1]["result"]["content"][0]["text"].as_str().unwrap().contains("You are the Chief"));
+    assert!(replies[1]["result"]["content"][0]["text"].as_str().unwrap().contains("You are **@chief**, the Chief"));
     assert_eq!(replies[2]["result"]["isError"], false);
     assert!(replies[2]["result"]["content"][0]["text"].as_str().unwrap().contains("T-5"));
     assert_eq!(replies[3]["result"]["isError"], false);

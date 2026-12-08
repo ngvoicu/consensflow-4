@@ -94,7 +94,7 @@ fn a_read_whose_answer_was_lost_is_answered_again_with_the_same_message() {
     unbriefed.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
     unbriefed.wait_task("T-1", TaskState::Done);
     let again = unbriefed.out("again.txt");
-    assert!(again.starts_with("You are a worker on a ConsensFlow board."), "{again}");
+    assert!(again.starts_with("You are a worker (**@w1**) on a ConsensFlow board."), "{again}");
     assert!(again.contains("T-1: Say hi") && again.contains("You were brought this earlier in this turn"), "{again}");
 }
 

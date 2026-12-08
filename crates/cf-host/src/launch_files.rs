@@ -107,7 +107,8 @@ mod tests {
         let mut longest = 0;
         for role in all {
             for own_hands in [true, false] {
-                let brief = cf_engine::text::role_brief(role.word(), role, own_hands, &all);
+                let brief =
+                    cf_engine::text::role_brief(role.word(), role, own_hands, &all, cf_engine::text::Channel::Cli);
                 let said = cf_harness::session_role::answer(&brief).len();
                 assert!(said <= cf_harness::session_role::ANSWER_MOST, "{role:?} {own_hands}: {said}");
                 longest = longest.max(said);
@@ -127,7 +128,8 @@ mod tests {
             [Chief, Lead, Worker, Frontend, Architect, Researcher, Advisor, Reviewer, Tester, Integrator, Designer];
         for role in all {
             for own_hands in [true, false] {
-                let brief = cf_engine::text::role_brief(role.word(), role, own_hands, &all);
+                let brief =
+                    cf_engine::text::role_brief(role.word(), role, own_hands, &all, cf_engine::text::Channel::Cli);
                 let launch = MemberLaunch {
                     model: Some("gpt-5.4"),
                     effort: Some("high"),

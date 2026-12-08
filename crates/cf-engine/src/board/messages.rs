@@ -362,6 +362,11 @@ impl Board {
         let Caller::Member(member) = caller else {
             return refused("ask is for a team member; to write to a team member, use: cf4 say <name> <text>");
         };
+        if member.role.is_counsel() {
+            return refused(
+                "Counsel answers directly in its terminal or uses say person — ask is not available to Counsel",
+            );
+        }
         let now = self.now();
         let task_id = self.resolve_scoped_task(member, task_id)?;
         let task = match task_id {

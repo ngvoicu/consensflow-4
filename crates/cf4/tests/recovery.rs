@@ -235,7 +235,7 @@ fn a_resume_ends_what_the_killed_hosts_terminal_left_and_leaves_a_stranger_in_th
     // The agent is told, with its first read, what was ended, so that it runs it again.
     assert!(
         scene.out("w1-read.txt").contains(&format!(
-            "They were asked to end before this terminal started, and are gone: perl (pid {command}). Look at what they had finished, and run again what you still need."
+            "Those commands were stopped before restart: perl (pid {command}). Check what completed and re-run anything still needed."
         )),
         "{}",
         scene.out("w1-read.txt")
@@ -933,10 +933,7 @@ fn a_leftover_that_finishes_by_itself_when_asked_is_not_said_to_have_been_ended(
     assert!(!said.contains("it was ended"), "{said}");
     assert!(said.contains(&format!("asked to end, and it is gone: perl (pid {job})")), "{said}");
     let told = scene.out("w1-read.txt");
-    assert!(
-        told.contains(&format!("They were asked to end before this terminal started, and are gone: perl (pid {job}).")),
-        "{told}"
-    );
+    assert!(told.contains(&format!("Those commands were stopped before restart: perl (pid {job}).")), "{told}");
     assert!(!told.contains("What they would have printed is gone"), "{told}");
 }
 
@@ -979,12 +976,7 @@ fn a_member_started_on_a_new_conversation_is_still_told_what_was_asked_to_end() 
         "{said}"
     );
     let told = scene.out("w1-read.txt");
-    assert!(
-        told.contains(&format!(
-            "They were asked to end before this terminal started, and are gone: perl (pid {command})."
-        )),
-        "{told}"
-    );
+    assert!(told.contains(&format!("Those commands were stopped before restart: perl (pid {command}).")), "{told}");
 }
 
 #[cfg(target_os = "macos")]

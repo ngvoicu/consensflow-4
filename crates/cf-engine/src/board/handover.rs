@@ -998,7 +998,7 @@ impl Board {
                 from: Party::Board,
                 task_id: Some(first.id),
                 kind: MessageKind::Note,
-                body: &text::lead_silent_escalation_body(&lead.name, &names, owner == Party::Person),
+                body: &text::lead_silent_escalation_body(&lead.name, &names),
                 reply_to: None,
             },
             self.now(),

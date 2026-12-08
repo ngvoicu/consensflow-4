@@ -55,7 +55,12 @@ fn matrix_6_harnesses_x_11_roles_x_own_hands_x_batch_shim() {
             let hands_modes: &[bool] = if role.has_own_hands() { &[false, true] } else { &[false] };
             for &own_hands in hands_modes {
                 let name = if role == MemberRole::Chief { "chief".to_owned() } else { format!("{}-m1", role.word()) };
-                let brief = cf_engine::text::role_brief(&name, role, own_hands, &ALL_ROLES);
+                let channel = if harness.meta().capabilities.supports_mcp {
+                    cf_engine::text::Channel::Mcp
+                } else {
+                    cf_engine::text::Channel::Cli
+                };
+                let brief = cf_engine::text::role_brief(&name, role, own_hands, &ALL_ROLES, channel);
 
                 // 1. Prompt invariants: exact identity, explicit anti-worktree rule (`#16`), top-of-prompt own_hands rule.
                 assert!(

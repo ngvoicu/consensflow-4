@@ -1,0 +1,244 @@
+//! Role brief assembly (`roles/*.md`), team capability summaries, and Specmint rule blocks.
+
+use cf_proto::MemberRole;
+
+use super::{render_commands, Channel};
+
+/// Builds a member's standing role brief for its exact transport (`Channel::Cli` or `Channel::Mcp`).
+///
+/// Role files use at most four placeholders: `{name}`, `{commands}`, `{team}`, and `{own_hands}`
+/// (in `chief.md` only). Shared opening and sub-agent identity rules are assembled once here.
+pub fn role_brief(name: &str, role: MemberRole, own_hands: bool, held: &[MemberRole], channel: Channel) -> String {
+    let has_leads = held.contains(&MemberRole::Lead);
+    let cmds = render_commands(role, channel, has_leads);
+    let opening = role_opening(name, role);
+    let subagent_guard = match channel {
+        Channel::Cli => {
+            "- If a team member's own sub-agent started you (your prompt did not come from the user or the board), \
+             you have no board identity: never run `cf4` commands; answer your parent directly."
+        }
+        Channel::Mcp => {
+            "- If a team member's own sub-agent started you (your prompt did not come from the user or the board), \
+             you have no board identity: never call `cf-board` tools; answer your parent directly."
+        }
+    };
+    let template = match role {
+        MemberRole::Chief => include_str!("../../roles/chief.md"),
+        MemberRole::Lead => include_str!("../../roles/lead.md"),
+        MemberRole::Counsel => include_str!("../../roles/counsel.md"),
+        MemberRole::Worker => include_str!("../../roles/worker.md"),
+        MemberRole::Frontend => include_str!("../../roles/frontend.md"),
+        MemberRole::Architect => include_str!("../../roles/architect.md"),
+        MemberRole::Researcher => include_str!("../../roles/researcher.md"),
+        MemberRole::Advisor => include_str!("../../roles/advisor.md"),
+        MemberRole::Reviewer => include_str!("../../roles/reviewer.md"),
+        MemberRole::Tester => include_str!("../../roles/tester.md"),
+        MemberRole::Integrator => include_str!("../../roles/integrator.md"),
+        MemberRole::Designer => include_str!("../../roles/designer.md"),
+    };
+    if role.coordinates() {
+        let effective_own = role.has_own_hands() && own_hands;
+        let team = coordinator_team(role, effective_own, held, has_leads, channel);
+        let own = if role.has_own_hands() { own_hands_brief(effective_own, channel) } else { String::new() };
+        let body = template
+            .replace("{name}", name)
+            .replace("{own_hands}", &own)
+            .replace("{commands}", &cmds)
+            .replace("{team}", &team);
+        let folder = include_str!("../../roles/one-folder.md").trim();
+        format!("{opening}\n\n{}\n\n## Shared folder\n{folder}\n{subagent_guard}\n", body.trim())
+    } else if role.is_counsel() {
+        let body = template.replace("{name}", name).replace("{commands}", &cmds);
+        format!("{opening}\n\n{}\n{subagent_guard}\n", body.trim())
+    } else {
+        let body = template.replace("{name}", name);
+        let shared = include_str!("../../roles/shared-taking.md").replace("{commands}", &cmds);
+        let folder = include_str!("../../roles/one-folder.md").trim();
+        format!("{opening}\n\n{}\n\n{}\n\n## Shared folder\n{folder}\n{subagent_guard}\n", body.trim(), shared.trim())
+    }
+}
+
+fn role_opening(name: &str, role: MemberRole) -> String {
+    match role {
+        MemberRole::Chief => format!(
+            "You are **@{name}**, the Chief of this project on a ConsensFlow board. The user works through you."
+        ),
+        MemberRole::Lead => format!(
+            "You are **@{name}**, a **lead** on a ConsensFlow board. You own one feature at a time end-to-end in this project folder and report to the Chief."
+        ),
+        MemberRole::Counsel => format!(
+            "You are **@{name}**, the user's private read-only **Counsel** on this project."
+        ),
+        other => {
+            let article = if other.name().starts_with(['a', 'e', 'i', 'o', 'u']) { "an" } else { "a" };
+            format!(
+                "You are {article} {} (**@{name}**) on a ConsensFlow board. Each task runs in its own terminal in this project folder; your delegator only sees what you send on the board.",
+                other.name()
+            )
+        }
+    }
+}
+
+/// Appends the `## This project's specs` section when Specmint is enabled for a coordinator.
+pub fn with_project_specs(mut brief: String, variant: cf_proto::SpecVariant, folder: &str, skill_path: &str) -> String {
+    if !brief.ends_with('\n') {
+        brief.push('\n');
+    }
+    brief.push_str(&format!(
+        "\n## This project's specs\n\n\
+         Specs are on in this project. Plan big work as specs with the Specmint skill `{}` ({}): \
+         its SKILL.md is at {skill_path}, and the files it names are beside it; read it before you plan. \
+         Your specs and their registry are in `{folder}`: use this copy of the skill and no other; \
+         its paths name it. Check existing specs before creating a new one, and avoid editing the \
+         same spec file simultaneously with another coordinator.\n",
+        variant.skill_name(),
+        variant.about(),
+    ));
+    brief
+}
+
+/// Whether `role` receives the project's Specmint skill and section (Chief and all Leads).
+pub fn receives_project_specs(role: MemberRole) -> bool {
+    role.coordinates()
+}
+
+fn own_hands_brief(on: bool, channel: Channel) -> String {
+    let delegate_tool = match channel {
+        Channel::Cli => "`cf4 task new`",
+        Channel::Mcp => "`task_new`",
+    };
+    let live = "This setting can change live mid-session; a board notice toggling it immediately overrides this rule.";
+    if on {
+        format!(
+            "OPERATING RULE — Do with your own hands is on: do the work yourself in this project folder. \
+             Only delegate a task on the board when the user asks you to. {live}"
+        )
+    } else {
+        format!(
+            "OPERATING RULE — Do with your own hands is off: you MUST NOT edit project files, write code, \
+             commit, push, release, or deploy directly, and MUST NOT delegate project work to your harness's \
+             own sub-agents unless the user explicitly asks you to. Delegate every project change on this \
+             board with {delegate_tool}. Reading files and running targeted verification checks stays your job. {live}"
+        )
+    }
+}
+
+/// Notice sent to the Chief when the user toggles "do with your own hands" (`ARCH-20`, `A2-06`).
+pub fn own_hands_note(_role: MemberRole, on: bool) -> String {
+    if on {
+        "The user turned \"do with your own hands\" on: do the work yourself in this project folder. \
+         Only delegate tasks on the board when asked."
+            .to_owned()
+    } else {
+        "The user turned \"do with your own hands\" off: do not edit project files directly or use your \
+         harness's own sub-agents unless explicitly asked. Delegate every project change as a board task; \
+         reading files and running verification checks remains your job."
+            .to_owned()
+    }
+}
+
+fn coordinator_team(
+    role: MemberRole,
+    own_hands: bool,
+    held: &[MemberRole],
+    has_leads: bool,
+    channel: Channel,
+) -> String {
+    let roles = roles_asked(held);
+    let leads_line = if role == MemberRole::Chief && has_leads {
+        match channel {
+            Channel::Cli => {
+                "\n- **Leads:** delegate end-to-end features to the shared Lead queue with `--role lead` (no tier), \
+                 or directly to one lead with `--to <lead>`. Each lead delegates subtasks to the team and sends one \
+                 result back to you. Verify it yourself, then run `cf4 task check <T-n> \"<what you verified>\"` \
+                 (or `cf4 task rework <T-n> \"<defect>\"` — the lead fixes it alongside current work)."
+            }
+            Channel::Mcp => {
+                "\n- **Leads:** delegate end-to-end features to the shared Lead queue with `role: \"lead\"` (no tier), \
+                 or directly to one lead with `to: \"<lead>\"`. Each lead delegates subtasks to the team and sends one \
+                 result back to you. Verify it yourself, then call `task_check` (or `task_rework` — the lead fixes it \
+                 alongside current work)."
+            }
+        }
+    } else {
+        ""
+    };
+    if own_hands {
+        return match channel {
+            Channel::Cli => format!(
+                "- When asked to delegate, run `cf4 task new \"<title>\" --brief \"<text>\" \
+                 --tier <critical|complex|standard|light> --role <{roles}>` (or `--to <name>` and `--needs <T-1,T-2>`).{leads_line}"
+            ),
+            Channel::Mcp => format!(
+                "- When asked to delegate, call `task_new` with `tier` (`critical|complex|standard|light`) and \
+                 `role` (`{roles}`), or `to` and `needs`.{leads_line}"
+            ),
+        };
+    }
+    let route_line = match channel {
+        Channel::Cli => format!(
+            "- Route tasks by tier and role: `--tier <critical|complex|standard|light> --role <{roles}>` \
+             (defaults to `worker`). Nearest non-critical tier matches first; ask for `critical` directly when needed. \
+             Use `--to <name>` for a specific member, `--needs <T-1,T-2>` for prerequisites, and `--after <T-n>` to \
+             continue a worker's archived session (start fresh after ~3 rounds or when switching areas)."
+        ),
+        Channel::Mcp => format!(
+            "- Route tasks with `task_new` using `tier` (`critical|complex|standard|light`) and `role` (`{roles}`, \
+             default `worker`). Nearest non-critical tier matches first; request `critical` directly when needed. \
+             Use `to` for a specific member, `needs` for prerequisites, and `after` to continue a worker's archived \
+             session (start fresh after ~3 rounds or when switching areas)."
+        ),
+    };
+    let shared = if role == MemberRole::Lead { "Team members are shared across all leads. " } else { "" };
+    let cap_line = format!(
+        "- {shared}Each `(role, tier)` slot holds up to 5 parallel instances. Tasks fan out automatically to free \
+         instances, start automatically, and wait in FIFO order when all instances are busy."
+    );
+    let brief_line = "- Write each brief for a teammate with zero memory of this conversation: include context, \
+         constraints, allowed files, expected output, and note which facts you verified (ask it to verify unchecked facts).";
+    let uses = role_uses(held, channel);
+    format!("{route_line}\n{cap_line}\n{brief_line}{leads_line}{uses}")
+}
+
+fn roles_asked(held: &[MemberRole]) -> String {
+    let words: Vec<&str> = MemberRole::TAKING
+        .iter()
+        .filter(|role| **role != MemberRole::Designer && held.contains(role))
+        .map(|role| role.word())
+        .collect();
+    if words.is_empty() {
+        "worker".to_owned()
+    } else {
+        words.join("|")
+    }
+}
+
+fn role_uses(held: &[MemberRole], channel: Channel) -> String {
+    let uses: Vec<String> = MemberRole::TAKING
+        .iter()
+        .filter(|role| held.contains(role))
+        .map(|role| format!("\n  - **{}:** {}", role.word(), role_use(*role, channel)))
+        .collect();
+    if uses.is_empty() {
+        return "\n- Your team has no task-taking members yet (add them in Project settings).".to_owned();
+    }
+    format!("\n- **Staffed roles:**{}", uses.concat())
+}
+
+fn role_use(role: MemberRole, channel: Channel) -> &'static str {
+    match role {
+        MemberRole::Worker => "standalone code changes, fixes, docs, scripts, or checks that return verified evidence.",
+        MemberRole::Frontend => "UI layout, states, styling, and motion. Specify purpose and constraints, never the visual look; avoid giving it and another member the same files at once.",
+        MemberRole::Architect => "system design, contracts, schemas, and module boundaries before large builds, plus design-compliance reviews.",
+        MemberRole::Researcher => "read-only investigation across code, docs, or web returning sourced findings with file/line references.",
+        MemberRole::Advisor => "read-only trade-off analysis for high-stakes decisions or stuck bugs (options, costs, recommendation).",
+        MemberRole::Reviewer => "independent read-only review returning numbered findings before accept. Reopen for blockers only; if two reviews both find blockers, simplify, split, or escalate.",
+        MemberRole::Tester => "running the built change or writing requested tests; returns exact commands and output.",
+        MemberRole::Integrator => "combining accepted changes and running checks without altering product behavior.",
+        MemberRole::Designer => match channel {
+            Channel::Cli => "image generation from an exact drawing order (subject, style, colors, size, references, save path). Tier-less: `--role designer`.",
+            Channel::Mcp => "image generation from an exact drawing order (subject, style, colors, size, references, save path). Tier-less: `role: \"designer\"`.",
+        },
+        MemberRole::Chief | MemberRole::Lead | MemberRole::Counsel => "",
+    }
+}
