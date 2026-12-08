@@ -290,8 +290,8 @@ export function SpecsSection({
           <span className="specs-pill" data-tdd={effectiveVariant.isTdd ? "true" : undefined}>
             {effectiveVariant.isTdd ? "Test-first TDD" : "Standard"}
           </span>
-          {bundleTag ? <span className="specs-version">{bundleTag}</span> : null}
           <span className="specs-variant-desc">{effectiveVariant.details}</span>
+          {bundleTag ? <span className="specs-version">{bundleTag}</span> : null}
         </div>
       ) : null}
       {projectSlug ? (

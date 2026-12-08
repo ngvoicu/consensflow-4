@@ -172,7 +172,7 @@ export function MemberFields({
           ))}
         </select>
       </label>
-      <label>
+      <label className="model-field">
         Model
         <span className="model-pick">
           <select

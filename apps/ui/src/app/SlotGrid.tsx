@@ -31,11 +31,14 @@ export const slotWords = (role: TakingRole, tier: Tier | null) => (role === "des
 
 function caretPosition(role: TakingRole, tier?: Tier | null): string {
   if (role === "designer" || tier == null) {
-    return "50%";
+    return "calc(var(--slots-role-col, 156px) + (100% - var(--slots-role-col, 156px)) * 0.5)";
   }
   const idx = TIERS.indexOf(tier);
-  const positions = ["24%", "44%", "64%", "85%"];
-  return positions[idx] ?? "50%";
+  if (idx < 0) {
+    return "50%";
+  }
+  const share = (2 * idx + 1) / (2 * TIERS.length);
+  return `calc(var(--slots-role-col, 156px) + (100% - var(--slots-role-col, 156px)) * ${share})`;
 }
 
 /**
@@ -89,23 +92,25 @@ export function SlotGrid({
           const isConfirming = confirmFire && confirming === cardKey;
           return (
             <div key={card.name} className="slot-card slot-holder" data-member={card.name}>
-              <button
-                type="button"
-                className="slot-fire"
-                aria-label={`Fire ${card.name}`}
-                disabled={Boolean(card.fireDisabledReason)}
-                title={card.fireDisabledReason ?? `Fire @${card.name}`}
-                onClick={() => {
-                  if (confirmFire) {
-                    setConfirming((was) => (was === cardKey ? null : cardKey));
-                  } else {
-                    onFire(card);
-                  }
-                }}
-              >
-                Fire
-              </button>
-              <span className="member-name">@{card.name}</span>
+              <div className="slot-card-head">
+                <span className="member-name">@{card.name}</span>
+                <button
+                  type="button"
+                  className="slot-fire"
+                  aria-label={`Fire ${card.name}`}
+                  disabled={Boolean(card.fireDisabledReason)}
+                  title={card.fireDisabledReason ?? `Fire @${card.name}`}
+                  onClick={() => {
+                    if (confirmFire) {
+                      setConfirming((was) => (was === cardKey ? null : cardKey));
+                    } else {
+                      onFire(card);
+                    }
+                  }}
+                >
+                  Fire
+                </button>
+              </div>
               <span className="member-meta">{card.runsOn}</span>
               <span className="member-meta">{card.state}</span>
               {card.cooldown ? <span className="member-meta member-cooldown">on cooldown: {card.cooldown}</span> : null}
@@ -188,39 +193,41 @@ export function SlotGrid({
   };
 
   return (
-    <table className="slots">
-      <thead>
-        <tr>
-          <th scope="col">Role</th>
-          {TIERS.map((tier) => (
-            <th key={tier} scope="col">
-              {tier}
-            </th>
-          ))}
-        </tr>
-      </thead>
-      <tbody>
-        {TAKING_ROLES.map(({ role }) => {
-          const openForm = forms[role];
-          return (
-            <Fragment key={role}>
-              <tr data-role={role}>
-                <th scope="row">{roleName(role)}</th>
-                {role === "designer" ? cell(role, null) : TIERS.map((tier) => cell(role, tier))}
-              </tr>
-              {openForm ? (
-                <tr className="slot-open-row">
-                  <td colSpan={TIERS.length + 1}>
-                    <div className="slot-open-panel" style={{ "--caret-x": caretPosition(role, openForm.tier) } as CSSProperties}>
-                      {openForm.content}
-                    </div>
-                  </td>
+    <div className="slots-scroll">
+      <table className="slots">
+        <thead>
+          <tr>
+            <th scope="col">Role</th>
+            {TIERS.map((tier) => (
+              <th key={tier} scope="col">
+                {tier}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {TAKING_ROLES.map(({ role }) => {
+            const openForm = forms[role];
+            return (
+              <Fragment key={role}>
+                <tr data-role={role}>
+                  <th scope="row">{roleName(role)}</th>
+                  {role === "designer" ? cell(role, null) : TIERS.map((tier) => cell(role, tier))}
                 </tr>
-              ) : null}
-            </Fragment>
-          );
-        })}
-      </tbody>
-    </table>
+                {openForm ? (
+                  <tr className="slot-open-row">
+                    <td colSpan={TIERS.length + 1}>
+                      <div className="slot-open-panel" style={{ "--caret-x": caretPosition(role, openForm.tier) } as CSSProperties}>
+                        {openForm.content}
+                      </div>
+                    </td>
+                  </tr>
+                ) : null}
+              </Fragment>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
   );
 }

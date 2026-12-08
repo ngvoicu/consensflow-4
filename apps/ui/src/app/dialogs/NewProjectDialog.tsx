@@ -163,7 +163,9 @@ export function NewProjectDialog({
           <Fragment key={id}>
             <fieldset className="staff-add">
               <legend>Hire {slot}</legend>
-              <span className="slot-badge">Slot: {slot}</span>
+              <div className="staff-add-head">
+                <span className="slot-badge">Slot: {slot}</span>
+              </div>
               <label>
                 Name
                 <input
@@ -191,7 +193,6 @@ export function NewProjectDialog({
                       </button>
                     ))}
                   </div>
-                  {names.length > 1 ? <p className="slot-names-preview">Creates: {names.map((n) => `@${n}`).join(", ")}</p> : null}
                 </div>
               ) : null}
               <MemberFields
@@ -202,9 +203,12 @@ export function NewProjectDialog({
                 about={`worker ${at + 1}`}
                 designer={draft.role === "designer"}
               />
-              <button type="button" className="quiet-button" onClick={() => setWorkers((was) => was.filter((one) => one.id !== id))}>
-                Fire
-              </button>
+              {names.length > 1 ? <p className="dialog-note slot-names-preview">Creates: {names.map((n) => `@${n}`).join(", ")}</p> : null}
+              <div className="staff-add-actions">
+                <button type="button" className="quiet-button" onClick={() => setWorkers((was) => was.filter((one) => one.id !== id))}>
+                  Fire
+                </button>
+              </div>
             </fieldset>
             {backup ? (
               <fieldset className="staff-add">
@@ -227,9 +231,11 @@ export function NewProjectDialog({
                   onChange={(now) => setWorkerById(id, (one) => ({ ...one, backup: now }))}
                   about={`the backup of ${draft.name}`}
                 />
-                <button type="button" className="quiet-button" onClick={() => setWorkerById(id, (one) => ({ ...one, backup: null }))}>
-                  Fire backup
-                </button>
+                <div className="staff-add-actions">
+                  <button type="button" className="quiet-button" onClick={() => setWorkerById(id, (one) => ({ ...one, backup: null }))}>
+                    Fire backup
+                  </button>
+                </div>
               </fieldset>
             ) : null}
           </Fragment>
@@ -282,33 +288,41 @@ export function NewProjectDialog({
           void start();
         }}
       >
-        <h2 id="new-project-title">New project</h2>
-        <p className="dialog-help">A project is a folder. Every team member works in it, beside you. ConsensFlow makes no copy of it and runs no git in it.</p>
-        <label>
-          Project folder
-          <span className="folder-pick">
-            <input name="directory" value={dir} onChange={(event) => setDir(event.target.value)} required placeholder={folderPlaceholder} autoComplete="off" spellCheck={false} autoFocus />
-            {canBrowseRemote ? (
-              <button type="button" className="quiet-button" onClick={() => setBrowsingRemote(true)}>
-                Browse host…
-              </button>
-            ) : chooseFolder ? (
-              <button
-                type="button"
-                className="quiet-button"
-                onClick={() =>
-                  void chooseFolder().then((picked) => {
-                    if (picked) {
-                      setDir(picked);
-                    }
-                  })
-                }
-              >
-                Choose…
-              </button>
-            ) : null}
-          </span>
-        </label>
+        <div className="dialog-header">
+          <h2 id="new-project-title">New project</h2>
+          <p className="dialog-help">A project is a folder. Every team member works in it, beside you. ConsensFlow makes no copy of it and runs no git in it.</p>
+        </div>
+        <div className="project-basics">
+          <label>
+            Project folder
+            <span className="folder-pick">
+              <input name="directory" value={dir} onChange={(event) => setDir(event.target.value)} required placeholder={folderPlaceholder} autoComplete="off" spellCheck={false} autoFocus />
+              {canBrowseRemote ? (
+                <button type="button" className="quiet-button" onClick={() => setBrowsingRemote(true)}>
+                  Browse host…
+                </button>
+              ) : chooseFolder ? (
+                <button
+                  type="button"
+                  className="quiet-button"
+                  onClick={() =>
+                    void chooseFolder().then((picked) => {
+                      if (picked) {
+                        setDir(picked);
+                      }
+                    })
+                  }
+                >
+                  Choose…
+                </button>
+              ) : null}
+            </span>
+          </label>
+          <label>
+            Name
+            <input name="name" value={name} onChange={(event) => setName(event.target.value)} maxLength={NAME_MOST} placeholder={nameFromFolder(dir.trim()) || "the folder's name, when left empty"} autoComplete="off" spellCheck={false} />
+          </label>
+        </div>
         {browsingRemote ? (
           <FolderPickerDialog
             bridge={bridge}
@@ -318,24 +332,22 @@ export function NewProjectDialog({
             onClose={() => setBrowsingRemote(false)}
           />
         ) : null}
-        <label>
-          Name
-          <input name="name" value={name} onChange={(event) => setName(event.target.value)} maxLength={NAME_MOST} placeholder={nameFromFolder(dir.trim()) || "the folder's name, when left empty"} autoComplete="off" spellCheck={false} />
-        </label>
         <fieldset className="project-section">
           <legend>Leadership</legend>
           <p className="dialog-help">
             The Chief runs the whole project; up to {LEADS_MOST} leads each own their features and share the workers; an optional Counsel advises only you (read-only, approval-gated messages to Chief or leads). Their terminals start with the project.
           </p>
-          <div className="leadership-grid">
+          <div className="leadership-grid leadership-grid-edit">
             {hasChief ? (
               <div className="leader-card" data-role="chief">
-                <button type="button" className="slot-fire" aria-label="Fire Chief" onClick={() => setHasChief(false)}>
-                  Fire Chief
-                </button>
                 <div className="leader-card-head">
-                  <span className="member-name">Chief of Staff</span>
-                  <span className="leader-badge">the Chief</span>
+                  <div className="leader-card-title">
+                    <span className="member-name">Chief of Staff</span>
+                    <span className="leader-badge">the Chief</span>
+                  </div>
+                  <button type="button" className="slot-fire" aria-label="Fire Chief" onClick={() => setHasChief(false)}>
+                    Fire Chief
+                  </button>
                 </div>
                 <div className="leader-fields">
                   <MemberFields draft={chief} harnesses={harnesses} models={models} onChange={setChief} about="the Chief" />
@@ -352,11 +364,11 @@ export function NewProjectDialog({
             )}
             {leads.map(({ id, draft: lead }, at) => (
               <div key={id} className="leader-card" data-role="lead" data-lead-index={at}>
-                <button type="button" className="slot-fire" aria-label={`Fire lead ${at + 1}`} onClick={() => setLeads((was) => was.filter((one) => one.id !== id))}>
-                  Fire Lead
-                </button>
                 <div className="leader-card-head">
                   <span className="member-name">Lead {at + 1}</span>
+                  <button type="button" className="slot-fire" aria-label={`Fire lead ${at + 1}`} onClick={() => setLeads((was) => was.filter((one) => one.id !== id))}>
+                    Fire Lead
+                  </button>
                 </div>
                 <div className="leader-fields">
                   <label>
@@ -399,14 +411,16 @@ export function NewProjectDialog({
             ) : null}
             {hasCounsel ? (
               <div className="leader-card" data-role="counsel">
-                <button type="button" className="slot-fire" aria-label="Fire Counsel" onClick={() => setHasCounsel(false)}>
-                  Fire Counsel
-                </button>
                 <div className="leader-card-head">
-                  <span className="member-name">Counsel</span>
-                  <span className="leader-badge">your advisor</span>
+                  <div className="leader-card-title">
+                    <span className="member-name">Counsel</span>
+                    <span className="leader-badge">your advisor</span>
+                  </div>
+                  <button type="button" className="slot-fire" aria-label="Fire Counsel" onClick={() => setHasCounsel(false)}>
+                    Fire Counsel
+                  </button>
                 </div>
-                <div className="leader-card-fields">
+                <div className="leader-fields">
                   <label>
                     Name
                     <input

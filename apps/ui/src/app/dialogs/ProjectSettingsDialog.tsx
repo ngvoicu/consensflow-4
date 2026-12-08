@@ -485,21 +485,23 @@ export function ProjectSettingsDialog({
         void save();
       }}
     >
-      <span className="staff-add-title">
-        {open.backupOf !== undefined
-          ? `Backup for ${open.backupOf}`
-          : open.member === null
-            ? open.role === "chief"
-              ? "Hire Chief"
-              : open.role === "lead"
-                ? "Hire Lead"
-                : open.role === "counsel"
-                  ? "Hire Counsel"
-                  : `Hire ${openSlotLabel ?? roleName(open.draft.role)}`
-            : `Edit ${open.member}`}
-      </span>
-      {open.member === null && openSlotLabel ? <span className="slot-badge">Slot: {openSlotLabel}</span> : null}
-      {open.member !== null && takesTasks(open.role) && !isBackup ? <span className="slot-badge">Role: {roleName(open.draft.role)}</span> : null}
+      <div className="staff-add-head">
+        <span className="staff-add-title">
+          {open.backupOf !== undefined
+            ? `Backup for ${open.backupOf}`
+            : open.member === null
+              ? open.role === "chief"
+                ? "Hire Chief"
+                : open.role === "lead"
+                  ? "Hire Lead"
+                  : open.role === "counsel"
+                    ? "Hire Counsel"
+                    : `Hire ${openSlotLabel ?? roleName(open.draft.role)}`
+              : `Edit ${open.member}`}
+        </span>
+        {open.member === null && openSlotLabel ? <span className="slot-badge">Slot: {openSlotLabel}</span> : null}
+        {open.member !== null && takesTasks(open.role) && !isBackup ? <span className="slot-badge">Role: {roleName(open.draft.role)}</span> : null}
+      </div>
       {open.member === null ? (
         <>
           <label>
@@ -532,9 +534,6 @@ export function ProjectSettingsDialog({
                   </button>
                 ))}
               </div>
-              {hirePreviewNames.length > 1 ? (
-                <p className="slot-names-preview">Creates: {hirePreviewNames.map((n) => `@${n}`).join(", ")}</p>
-              ) : null}
             </div>
           ) : null}
         </>
@@ -589,6 +588,9 @@ export function ProjectSettingsDialog({
         designer={takesTasks(open.role) && open.draft.role === "designer" && !isBackup}
         key={open.member ?? open.backupOf ?? `${open.role}:${open.slotTier ?? ""}`}
       />
+      {hirePreviewNames.length > 1 ? (
+        <p className="dialog-note slot-names-preview">Creates: {hirePreviewNames.map((n) => `@${n}`).join(", ")}</p>
+      ) : null}
       {open.member !== null && !takesTasks(open.role) ? (
         <p className="dialog-note">
           Another model of its harness: picked here, and its terminal is started again on its conversation once it is at rest. Another harness is a{" "}
@@ -612,19 +614,21 @@ export function ProjectSettingsDialog({
           {refusal}
         </p>
       ) : null}
-      <button type="submit" className="primary-button" disabled={busy || waits !== null}>
-        {busy ? (open.member === null ? "Hiring…" : "Saving…") : open.member === null ? (hireCount > 1 ? `Hire ${hireCount}×` : "Hire") : "Save"}
-      </button>
-      <button
-        type="button"
-        className="quiet-button"
-        onClick={() => {
-          setRefusal(null);
-          setOpen(null);
-        }}
-      >
-        Cancel
-      </button>
+      <div className="staff-add-actions">
+        <button type="submit" className="primary-button" disabled={busy || waits !== null}>
+          {busy ? (open.member === null ? "Hiring…" : "Saving…") : open.member === null ? (hireCount > 1 ? `Hire ${hireCount}×` : "Hire") : "Save"}
+        </button>
+        <button
+          type="button"
+          className="quiet-button"
+          onClick={() => {
+            setRefusal(null);
+            setOpen(null);
+          }}
+        >
+          Cancel
+        </button>
+      </div>
     </form>
   ) : null;
 
@@ -639,10 +643,12 @@ export function ProjectSettingsDialog({
   return (
     <Dialog kind="wide" labelledBy="project-settings-title" onClose={closeAndNotify}>
       <div className="dialog-form">
-        <h2 id="project-settings-title">Project settings</h2>
-        <p className="dialog-help">
-          {project.name}, in {project.dir}. Its name and its description are changed from its menu in the list of projects: right-click it there.
-        </p>
+        <div className="dialog-header">
+          <h2 id="project-settings-title">Project settings</h2>
+          <p className="dialog-help">
+            {project.name}, in {project.dir}. Its name and its description are changed from its menu in the list of projects: right-click it there.
+          </p>
+        </div>
         <fieldset className="project-section">
           <legend>Leadership</legend>
           <p className="dialog-help">
@@ -656,19 +662,21 @@ export function ProjectSettingsDialog({
           <div className="leadership-grid">
             {chief ? (
               <div className="leader-card" data-role="chief" data-member={chief.name}>
-                <button
-                  type="button"
-                  className="slot-fire"
-                  aria-label={`Fire ${chief.name}`}
-                  disabled={coordinators.length <= 1}
-                  title={coordinators.length <= 1 ? soleCoordinatorRefusal(chief) : `Fire ${chief.name}`}
-                  onClick={() => startFireCoord(chief)}
-                >
-                  Fire Chief
-                </button>
                 <div className="leader-card-head">
-                  <span className="member-name">Chief of Staff</span>
-                  <span className="leader-badge">the Chief</span>
+                  <div className="leader-card-title">
+                    <span className="member-name">Chief of Staff</span>
+                    <span className="leader-badge">the Chief</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="slot-fire"
+                    aria-label={`Fire ${chief.name}`}
+                    disabled={coordinators.length <= 1}
+                    title={coordinators.length <= 1 ? soleCoordinatorRefusal(chief) : `Fire ${chief.name}`}
+                    onClick={() => startFireCoord(chief)}
+                  >
+                    Fire Chief
+                  </button>
                 </div>
                 <span className="member-meta">
                   @{chief.name}
@@ -704,19 +712,21 @@ export function ProjectSettingsDialog({
             )}
             {leads.map((lead, idx) => (
               <div key={lead.name} className="leader-card" data-role="lead" data-lead-index={idx} data-member={lead.name}>
-                <button
-                  type="button"
-                  className="slot-fire"
-                  aria-label={`Fire ${lead.name}`}
-                  disabled={coordinators.length <= 1}
-                  title={coordinators.length <= 1 ? soleCoordinatorRefusal(lead) : `Fire @${lead.name}`}
-                  onClick={() => startFireCoord(lead)}
-                >
-                  Fire Lead
-                </button>
                 <div className="leader-card-head">
-                  <span className="member-name">@{lead.name}</span>
-                  <span className="leader-badge">Lead {idx + 1}</span>
+                  <div className="leader-card-title">
+                    <span className="member-name">@{lead.name}</span>
+                    <span className="leader-badge">Lead {idx + 1}</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="slot-fire"
+                    aria-label={`Fire ${lead.name}`}
+                    disabled={coordinators.length <= 1}
+                    title={coordinators.length <= 1 ? soleCoordinatorRefusal(lead) : `Fire @${lead.name}`}
+                    onClick={() => startFireCoord(lead)}
+                  >
+                    Fire Lead
+                  </button>
                 </div>
                 <span className="member-meta">
                   lead{lead.ownHands ? " · own hands" : ""}
@@ -754,17 +764,19 @@ export function ProjectSettingsDialog({
             ) : null}
             {counsel ? (
               <div className="leader-card" data-role="counsel" data-member={counsel.name}>
-                <button
-                  type="button"
-                  className="slot-fire"
-                  aria-label={`Fire ${counsel.name}`}
-                  onClick={() => setConfirmFireCounsel(true)}
-                >
-                  Fire Counsel
-                </button>
                 <div className="leader-card-head">
-                  <span className="member-name">@{counsel.name}</span>
-                  <span className="leader-badge">Counsel</span>
+                  <div className="leader-card-title">
+                    <span className="member-name">@{counsel.name}</span>
+                    <span className="leader-badge">Counsel</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="slot-fire"
+                    aria-label={`Fire ${counsel.name}`}
+                    onClick={() => setConfirmFireCounsel(true)}
+                  >
+                    Fire Counsel
+                  </button>
                 </div>
                 <span className="member-meta">your advisor · read-only · approval-gated</span>
                 <span className="member-meta">{runsOnLine(counsel)}</span>
@@ -856,19 +868,21 @@ export function ProjectSettingsDialog({
                   {refusal}
                 </p>
               ) : null}
-              <button type="submit" className="danger-button" disabled={busy} aria-label={`Confirm firing ${firingCoord.name}`}>
-                Confirm fire
-              </button>
-              <button
-                type="button"
-                className="quiet-button"
-                onClick={() => {
-                  setRefusal(null);
-                  setFiringCoord(null);
-                }}
-              >
-                Cancel
-              </button>
+              <div className="staff-add-actions">
+                <button type="submit" className="danger-button" disabled={busy} aria-label={`Confirm firing ${firingCoord.name}`}>
+                  Confirm fire
+                </button>
+                <button
+                  type="button"
+                  className="quiet-button"
+                  onClick={() => {
+                    setRefusal(null);
+                    setFiringCoord(null);
+                  }}
+                >
+                  Cancel
+                </button>
+              </div>
             </form>
           ) : null}
           {said?.where === "leadership" ? (
@@ -930,7 +944,6 @@ export function ProjectSettingsDialog({
             <button
               type="button"
               className="danger-button"
-              style={{ marginRight: "auto" }}
               onClick={() => {
                 teamMutated.current = false;
                 onRemove();
