@@ -1,6 +1,6 @@
 [package]
 name = "cf-desktop"
-version = "4.0.0-alpha.8"
+version = "4.0.0-alpha.9"
 edition = "2021"
 license = "MIT"
 publish = false
