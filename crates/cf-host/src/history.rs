@@ -180,6 +180,60 @@ impl From<String> for Unread {
     }
 }
 
+/// Whether a harness's wire/session log (`session_log`) currently names conversation `name`
+/// (covers single-file exporters like Devin during/after a mid-turn-1 stop before export runs).
+fn log_names(harness: &dyn Harness, place: &RecordPlace<'_>, name: &str) -> bool {
+    let Some(log) = place.launch_dir.and_then(|dir| harness.session_log(dir)) else {
+        return false;
+    };
+    let Ok((text, _)) = read_end(&log, crate::said::COPY_MOST) else {
+        return false;
+    };
+    harness.session_in_log(&text).is_some_and(|found| found == name)
+}
+
+/// Whether `harness` currently has a saved on-disk record for conversation `name` (rules T1–T5).
+///
+/// Returns `true` when `harness.record_at` returns `Err` (unknown layout — fall back to `TakeUp`),
+/// when a folder scan hits `LOOK_MOST` (inconclusive — conservative fallback), or when the record
+/// file exists on disk (and for single-file exporters like Devin whose path does not vary with
+/// `name`, matches `name` via `record_names` or `session_in_log`).
+pub(crate) fn record_exists(harness: &dyn Harness, place: &RecordPlace<'_>, name: &str) -> bool {
+    let Ok(at) = harness.record_at(place, name) else {
+        return true;
+    };
+    let (path, single_file) = match at {
+        RecordAt::File(path) => {
+            if !path.is_file() {
+                return log_names(harness, place, name);
+            }
+            let probe = if name == "00000000-0000-0000-0000-000000000000" {
+                "00000000-0000-0000-0000-000000000001"
+            } else {
+                "00000000-0000-0000-0000-000000000000"
+            };
+            let same_for_other = matches!(
+                harness.record_at(place, probe),
+                Ok(RecordAt::File(other)) if other == path
+            );
+            (path, same_for_other)
+        }
+        RecordAt::Under { dir, depth, path_ends_with } => match find_under(&dir, depth, &path_ends_with) {
+            Ok(path) => (path, false),
+            Err(why) if why.contains("more than ") => return true,
+            Err(_) => return false,
+        },
+    };
+    if single_file {
+        if let Ok((text, _)) = read_end(&path, crate::said::COPY_MOST) {
+            if let Ok(Some(of)) = harness.record_names(&text) {
+                return of == name || log_names(harness, place, name);
+            }
+        }
+    }
+    true
+}
+
 /// A harness's record of the conversation it calls `name`: its text (its last `most` bytes),
 /// and whether its front was left out; or why none was read.
 pub(crate) fn record_text(

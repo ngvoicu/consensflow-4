@@ -996,7 +996,8 @@ pub fn handover_body(h: &Handover<'_>) -> String {
     }
     if let Some((said, answered)) = h.last_words {
         let not_yet = if answered { "" } else { ", not answered on the board" };
-        out.push_str(&format!("\nThe person's last message to {earlier} on the board{not_yet}: \"{said}\"\n"));
+        let principal = if h.role == MemberRole::Lead { "The Chief's" } else { "The person's" };
+        out.push_str(&format!("\n{principal} last message to {earlier} on the board{not_yet}: \"{said}\"\n"));
     }
     if h.open.is_empty() {
         out.push_str("\nNothing on the board waits on you.\n");
@@ -1006,7 +1007,8 @@ pub fn handover_body(h: &Handover<'_>) -> String {
             out.push_str(&format!("- {line}\n"));
         }
     }
-    out.push_str("\nThen tell the person that you have taken over and what you see as next.");
+    let report_to = if h.role == MemberRole::Lead { "the Chief" } else { "the person" };
+    out.push_str(&format!("\nThen tell {report_to} that you have taken over and what you see as next."));
     out
 }
 

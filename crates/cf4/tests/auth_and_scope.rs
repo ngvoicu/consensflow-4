@@ -630,8 +630,8 @@ fn session_role_hooks_capture_and_resume_conversations_before_any_inbox_call() {
     );
 
     scene.cf4(&["say", "chief", "Trigger agy hook."]);
-    scene.cf4(&["say", "lead1", "Trigger codex notify hook."]);
-    scene.cf4(&["say", "lead2", "Trigger muse hook."]);
+    scene.cf4_as_chief(&["say", "lead1", "Trigger codex notify hook."]);
+    scene.cf4_as_chief(&["say", "lead2", "Trigger muse hook."]);
 
     wait(20, "all three hooks to finish", || {
         Path::new(&agy_done).is_file() && Path::new(&codex_done).is_file() && Path::new(&muse_done).is_file()
@@ -670,6 +670,12 @@ fn session_role_hooks_capture_and_resume_conversations_before_any_inbox_call() {
         Some(("scripted".to_owned(), "muse-sess-7".to_owned()))
     );
 
+    // Materialize the three hook-captured record files on disk so `conversation_to_take_up` takes them up.
+    let records_dir = scene.root.join("home/records");
+    std::fs::create_dir_all(&records_dir).unwrap();
+    for id in ["agy-root-1", "codex-thread-9", "muse-sess-7"] {
+        std::fs::write(records_dir.join(format!("{id}.txt")), "agent\t1\tcaptured\n").unwrap();
+    }
     // Pause and resume: all three standing panes take up the hook-captured conversations.
     scene.cf4(&["project", "close"]);
     scene.cf4(&["project", "resume"]);
@@ -705,13 +711,13 @@ fn what_a_members_agent_reads_of_another_member_names_nothing_it_may_not_run() {
     scene.cf4(&["say", "chief", "Get hi written."]);
     wait(20, "the Chief to look at the board", || !scene.out("chief-board.txt").is_empty());
     let seen = scene.out("chief-board.txt");
-    assert!(seen.contains("the person stopped it; only the person can start it"), "{seen}");
+    assert!(seen.contains("stopped by the user; only the user can start it"), "{seen}");
     for not in ["cf4 team start", "cf4 screen", "you stopped"] {
         assert!(!seen.contains(not), "{not:?} is in what the Chief reads: {seen}");
     }
     // The person reads the same member with what the person can do.
     let mine = scene.cf4(&["board"]);
-    assert!(mine.contains("you stopped it; start it again with: cf4 team start w1"), "{mine}");
+    assert!(mine.contains("stopped by you; start again with: cf4 team start w1"), "{mine}");
 }
 
 /// `cf4 relay`, as ssh runs it on the host's computer: what comes on its input reaches the host
@@ -766,7 +772,6 @@ fn a_lead_and_the_chief_each_decide_only_on_what_they_own() {
         "chief",
         &[&format!("cf4 inbox > /dev/null; cf4 task accept T-2 > {} 2>&1", o("chief-accept.txt"))],
     );
-    scene.cf4(&["team", "stop", "chief"]);
     scene.member(
         "lead1",
         "lead",
@@ -798,10 +803,11 @@ fn a_lead_and_the_chief_each_decide_only_on_what_they_own() {
             o("worker-open.txt")
         )],
     );
-    let given = scene.cf4(&["task", "new", "Say hi", "--to", "lead1"]);
+    // Person cannot assign features to a lead directly; Chief assigns T-1.
+    assert!(scene.cf4_fails(&["task", "new", "Say hi", "--to", "lead1"]).contains("Chief"));
+    let given = scene.cf4_as_chief(&["task", "new", "Say hi", "--to", "lead1"]);
     assert!(given.starts_with("T-1"), "{given}");
-    let (ok_again, _, why_again) = scene.cf4_raw(&["task", "new", "Another", "--to", "lead1"]);
-    assert!(!ok_again && why_again.contains("lead1 holds T-1 still"), "{why_again}");
+    scene.cf4(&["team", "stop", "chief"]);
     scene.wait_task("T-2", TaskState::Done);
     for (file, says) in [("to-lead.txt", "a lead gives its tasks to workers"), ("worker-open.txt", "no command")] {
         wait(10, file, || scene.out(file).contains(says));
@@ -810,15 +816,18 @@ fn a_lead_and_the_chief_each_decide_only_on_what_they_own() {
     let (ok, _, why) = scene.cf4_raw(&["feature", "open", "Mine"]);
     assert!(!ok && !why.is_empty(), "{why}");
     // The worker's task is the lead's to accept: not the Chief's, not the other lead's.
-    scene.cf4(&["say", "lead2", "Look."]);
     scene.cf4(&["team", "start", "chief"]);
+    scene.cf4_as_chief(&["say", "lead2", "Look."]);
     scene.cf4(&["say", "chief", "Look."]);
     for file in ["other-lead-accept.txt", "chief-accept.txt"] {
         wait(20, file, || scene.out(file).contains("T-2 is lead1's to accept: its result goes to lead1"));
     }
     assert_eq!(scene.task_state("T-2"), Some(TaskState::Done));
+    // A second feature to busy lead1 lines up in FIFO order (cancelling after T-2 check).
+    let lined = scene.cf4_as_chief(&["task", "new", "Another", "--to", "lead1"]);
+    assert!(lined.contains("in line"), "{lined}");
     // The lead accepts its worker's task; its own feature is the Chief's to accept.
-    scene.cf4(&["say", "lead1", "Go on."]);
+    scene.cf4_as_chief(&["say", "lead1", "Go on."]);
     wait(20, "the lead's own accept", || scene.out("accept-own-feature.txt").contains("T-1 is chief's to accept"));
     assert_eq!(scene.task_state("T-2"), Some(TaskState::Finished));
     assert!(scene.out("accept-own-worker.txt").contains("T-2 is accepted"), "{}", scene.out("accept-own-worker.txt"));

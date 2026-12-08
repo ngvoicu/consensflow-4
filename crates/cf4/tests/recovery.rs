@@ -224,7 +224,10 @@ fn a_resume_ends_what_the_killed_hosts_terminal_left_and_leaves_a_stranger_in_th
 
     // Resume: the old command is gone before the worker's terminal is back; the stranger
     // in the same folder runs on; and the worker goes on with the same task.
-    let resumed = scene.cf4(&["project", "resume"]);
+    let resumed = {
+        scene.ensure_stopped_chief();
+        scene.cf4(&["project", "resume"])
+    };
     assert!(resumed.contains("w1"), "{resumed}");
     wait(20, "the old command to be ended", || !is_running(command));
     scene.wait_task("T-1", TaskState::Done);
@@ -353,7 +356,10 @@ fn after_a_killed_host_each_members_own_command_is_ended_and_whatever_else_works
     }
 
     scene.open_again(&STAND_IN);
-    scene.cf4(&["project", "resume"]);
+    {
+        scene.ensure_stopped_chief();
+        scene.cf4(&["project", "resume"])
+    };
     for name in members {
         wait(20, "each team member's command to be ended", || !is_running(command(name)));
     }
@@ -584,7 +590,10 @@ fn what_a_left_shell_started_after_the_host_was_killed_is_named_and_left_alone()
     assert!(!is_written_down_as(&scene, "w1", command));
 
     scene.open_again(&STAND_IN);
-    scene.cf4(&["project", "resume"]);
+    {
+        scene.ensure_stopped_chief();
+        scene.cf4(&["project", "resume"])
+    };
     wait(20, "the shell to be ended", || !is_running(shell));
     scene.wait_task("T-1", TaskState::Done);
     assert!(is_running(command), "what nobody saw start was ended");
@@ -645,7 +654,10 @@ fn a_job_a_dispatcher_started_for_the_person_after_the_host_was_killed_is_left_a
     assert!(picture.iter().any(|one| one.unique == job.unique));
 
     scene.open_again(&STAND_IN);
-    scene.cf4(&["project", "resume"]);
+    {
+        scene.ensure_stopped_chief();
+        scene.cf4(&["project", "resume"])
+    };
     scene.wait_task("T-1", TaskState::Done);
     assert_eq!(gone_of(&picture), Vec::<String>::new(), "ended, and written down for no team member");
     let said = member_shown(&scene, "w1").note.unwrap_or_default();
@@ -714,7 +726,10 @@ sleep 90;
     scene.kill_host();
     assert!(of(job.pid).is_some() && of(server.pid).is_some());
     scene.open_again(&STAND_IN);
-    scene.cf4(&["project", "resume"]);
+    {
+        scene.ensure_stopped_chief();
+        scene.cf4(&["project", "resume"])
+    };
     scene.wait_task("T-1", TaskState::Done);
     let said = member_shown(&scene, "w1").note.unwrap_or_default();
     assert!(of(job.pid).is_none() && of(server.pid).is_none(), "{said}");
@@ -778,7 +793,10 @@ while (1) { sleep 90; }
 
     scene.kill_host();
     scene.open_again(&STAND_IN);
-    scene.cf4(&["project", "resume"]);
+    {
+        scene.ensure_stopped_chief();
+        scene.cf4(&["project", "resume"])
+    };
     scene.wait_task("T-1", TaskState::Done);
     let said = member_shown(&scene, "w1").note.unwrap_or_default();
     assert!(of(a.pid).is_none() && of(b.pid).is_none(), "{said}");
@@ -816,7 +834,10 @@ fn a_program_is_named_by_its_executables_name_though_its_folder_has_a_space() {
     wait(10, "the command to be written down as w1's", || is_written_down_as(&scene, "w1", pid));
     scene.kill_host();
     scene.open_again(&STAND_IN);
-    scene.cf4(&["project", "resume"]);
+    {
+        scene.ensure_stopped_chief();
+        scene.cf4(&["project", "resume"])
+    };
     scene.wait_task("T-1", TaskState::Done);
     let said = member_shown(&scene, "w1").note.unwrap_or_default();
     assert!(said.contains(&format!(": sleep (pid {pid})")), "{said}");
@@ -852,7 +873,10 @@ fn what_a_terminal_left_starts_after_it_is_gone_is_written_down_for_nobody() {
     scene.kill_host();
     std::thread::sleep(Duration::from_secs(1));
     scene.open_again_only_listing(&STAND_IN);
-    scene.cf4(&["project", "resume"]);
+    {
+        scene.ensure_stopped_chief();
+        scene.cf4(&["project", "resume"])
+    };
     wait(20, "w1's next terminal to be in its turn", || {
         member_shown(&scene, "w1").status.is_some_and(|status| status.state == cf_proto::ProgramState::Working)
     });
@@ -898,7 +922,10 @@ fn a_leftover_that_finishes_by_itself_when_asked_is_not_said_to_have_been_ended(
 
     scene.kill_host();
     scene.open_again(&STAND_IN);
-    scene.cf4(&["project", "resume"]);
+    {
+        scene.ensure_stopped_chief();
+        scene.cf4(&["project", "resume"])
+    };
     scene.wait_task("T-1", TaskState::Done);
     // It finished its work, by itself.
     assert_eq!(std::fs::read_to_string(&result).unwrap_or_default(), "done");
@@ -940,11 +967,17 @@ fn a_member_started_on_a_new_conversation_is_still_told_what_was_asked_to_end() 
 
     scene.kill_host();
     scene.open_again(&harness);
-    scene.cf4(&["project", "resume"]);
+    {
+        scene.ensure_stopped_chief();
+        scene.cf4(&["project", "resume"])
+    };
     scene.wait_task("T-1", TaskState::Done);
     assert!(!is_running(command));
     let said = member_shown(&scene, "w1").note.unwrap_or_default();
-    assert!(said.contains("could not be taken up") && said.contains(&format!("(pid {command})")), "{said}");
+    assert!(
+        said.contains("previous session couldn't be resumed") && said.contains(&format!("(pid {command})")),
+        "{said}"
+    );
     let told = scene.out("w1-read.txt");
     assert!(
         told.contains(&format!(
@@ -975,7 +1008,10 @@ fn a_chief_started_on_a_new_conversation_reads_what_was_asked_to_end_with_its_fi
     scene.kill_host();
     scene.open_again(&harness);
     scene.cf4(&["say", "chief", "Two."]);
-    scene.cf4(&["project", "resume"]);
+    {
+        scene.ensure_stopped_chief();
+        scene.cf4(&["project", "resume"])
+    };
     wait(20, "read", || scene.out("inbox").contains("Two."));
     let note = member_shown(&scene, "chief").note.unwrap_or_default();
     let saw = scene.out("inbox").contains(&format!("(pid {pid})"));
@@ -1012,6 +1048,7 @@ while (1) { sleep 20; }
     let first = cf_process::identity::of(pid).unwrap();
     scene.kill_host();
     scene.open_again(&STAND_IN);
+    scene.ensure_stopped_chief();
     let res = cf4_meanwhile(&scene, &["project", "resume"]);
     wait(8, "exec to sleep", || cf_process::tree::program_of(pid).as_deref() == Some("sleep"));
     let second = cf_process::identity::of(pid).unwrap();
@@ -1067,7 +1104,10 @@ my $p=fork(); exit 0 if $p; open(F,">$d/child.pid"); print F $$; close F; sleep 
     assert!(running);
     scene.kill_host();
     scene.open_again(&STAND_IN);
-    scene.cf4(&["project", "resume"]);
+    {
+        scene.ensure_stopped_chief();
+        scene.cf4(&["project", "resume"])
+    };
     let note = member_shown(&scene, "chief").note.unwrap_or_default();
     assert!(!is_running(parent));
     assert!(!note.contains("had left") && note.contains(&format!("(pid {pid})")), "{note}");
@@ -1110,6 +1150,7 @@ put('job0.pid',$$); sleep 30;"#,
     let parent = number_in(&files[0]).unwrap();
     scene.kill_host();
     scene.open_again(&STAND_IN);
+    scene.ensure_stopped_chief();
     let res = cf4_meanwhile(&scene, &["project", "resume"]);
     while cf_process::identity::of(parent).is_some() {
         std::thread::sleep(Duration::from_millis(2));
@@ -1153,7 +1194,10 @@ fn a_preview_left_by_a_stop_is_said_once_when_the_member_comes_back_on_a_new_con
     assert!(is_running(pid));
     scene.kill_host();
     scene.open_again(&harness);
-    scene.cf4(&["project", "resume"]);
+    {
+        scene.ensure_stopped_chief();
+        scene.cf4(&["project", "resume"])
+    };
     scene.cf4(&["say", "chief", "Two."]);
     scene.cf4(&["team", "start", "chief"]);
     wait(15, "fallback read", || scene.out("answer").contains("Two."));
@@ -1205,7 +1249,10 @@ put('p0',$$);sleep 30;"#).unwrap();
     let now = cf_base::time::Clock::now_ms(&cf_base::time::SystemClock) as f64 / 1000.0;
     std::fs::write(out.join("tmp"), format!("{}", now + 0.060)).unwrap();
     std::fs::rename(out.join("tmp"), out.join("start")).unwrap();
-    scene.cf4(&["project", "resume"]);
+    {
+        scene.ensure_stopped_chief();
+        scene.cf4(&["project", "resume"])
+    };
     scene.wait_task("T-1", TaskState::Done);
     let note = member_shown(&scene, "w1").note.unwrap_or_default();
     let mut wrong = Vec::new();
@@ -1351,7 +1398,10 @@ fn what_ends_by_itself_while_it_is_looked_for_is_not_said_to_be_left_running() {
     wait(10, "the stand-in to end with its terminal", || !is_running(standin));
 
     scene.open_again(&STAND_IN);
-    scene.cf4(&["project", "resume"]);
+    {
+        scene.ensure_stopped_chief();
+        scene.cf4(&["project", "resume"])
+    };
     wait(20, "the loop to be ended", || !is_running(command));
     scene.wait_task("T-1", TaskState::Done);
     let said = member_shown(&scene, "w1").note.unwrap_or_default();
@@ -1433,7 +1483,10 @@ fn after_a_killed_host_a_server_a_team_member_started_is_ended_with_the_jobs_it_
     scene.kill_host();
     std::thread::sleep(Duration::from_secs(1));
     scene.open_again(&STAND_IN);
-    scene.cf4(&["project", "resume"]);
+    {
+        scene.ensure_stopped_chief();
+        scene.cf4(&["project", "resume"])
+    };
     scene.wait_task("T-1", TaskState::Done);
     scene.wait_task("T-2", TaskState::Done);
     assert!(!is_running(job) && !is_running(server_pid));
@@ -1537,7 +1590,10 @@ fn after_an_orderly_stop_a_command_that_had_lost_its_starter_is_said_at_resume_a
     scene.host.stop();
     assert!(is_running(command), "the stop ended it");
     scene.open_again(&STAND_IN);
-    scene.cf4(&["project", "resume"]);
+    {
+        scene.ensure_stopped_chief();
+        scene.cf4(&["project", "resume"])
+    };
     scene.wait_task("T-1", TaskState::Done);
     let said = member_shown(&scene, "w1").note.unwrap_or_default();
     assert!(is_running(command), "what an orderly stop left was ended at Resume: {said}");
@@ -1636,7 +1692,10 @@ fn an_orderly_stop_after_a_harness_ended_by_itself_does_not_make_its_command_the
     scene.host.stop();
     assert!(is_running(command), "the stop ended it");
     scene.open_again(&STAND_IN);
-    scene.cf4(&["project", "resume"]);
+    {
+        scene.ensure_stopped_chief();
+        scene.cf4(&["project", "resume"])
+    };
     scene.wait_task("T-1", TaskState::Done);
     let said = member_shown(&scene, "w1").note.unwrap_or_default();
     assert!(!said.contains("the board itself ended"), "said to be of a terminal the board ended: {said}");
@@ -1727,7 +1786,10 @@ fn what_a_host_ended_terminal_left_starts_a_job_while_the_next_terminal_runs_and
     scene.kill_host();
     std::thread::sleep(Duration::from_secs(1));
     scene.open_again(&STAND_IN);
-    scene.cf4(&["project", "resume"]);
+    {
+        scene.ensure_stopped_chief();
+        scene.cf4(&["project", "resume"])
+    };
     scene.wait_task("T-1", TaskState::Done);
     let said = member_shown(&scene, "w1").note.unwrap_or_default();
     assert!(is_running(looper) && is_running(job), "what a host-ended terminal left was ended: {said}");
@@ -1764,7 +1826,10 @@ fn a_host_that_only_lists_ends_nothing_and_says_what_it_found() {
 
     // The host that comes after it only lists.
     scene.open_again_only_listing(&STAND_IN);
-    scene.cf4(&["project", "resume"]);
+    {
+        scene.ensure_stopped_chief();
+        scene.cf4(&["project", "resume"])
+    };
     scene.wait_task("T-1", TaskState::Done);
     assert!(is_running(command), "a host that only lists ended it");
     let said = member_shown(&scene, "w1").note.unwrap_or_default();
@@ -1823,7 +1888,10 @@ fn a_project_opens_paused_and_one_resume_brings_its_members_back() {
     // One Resume: the Chief is back and reads what waited; the worker with unfinished work
     // is back in the project's folder, is told to go on, and finishes. The member the person stopped
     // stays stopped.
-    let resumed = scene.cf4(&["project", "resume"]);
+    let resumed = {
+        scene.ensure_stopped_chief();
+        scene.cf4(&["project", "resume"])
+    };
     assert!(resumed.contains("chief") && resumed.contains("w1"), "{resumed}");
     assert!(!scene.cf4(&["board"]).contains("Paused"));
     wait(20, "the Chief to read what waited", || scene.out("chief-read.txt").contains("Are you there?"));
@@ -1876,7 +1944,10 @@ fn a_project_opens_paused_and_one_resume_brings_its_members_back() {
     );
     assert!(!scene.cf4(&["inbox"]).contains("terminal ended"));
     // Resumed once more, the worker that was in the middle goes on, and finishes.
-    scene.cf4(&["project", "resume"]);
+    {
+        scene.ensure_stopped_chief();
+        scene.cf4(&["project", "resume"])
+    };
     scene.wait_task("T-3", TaskState::Done);
 }
 
@@ -1896,7 +1967,10 @@ fn a_harness_that_names_its_own_session_is_taken_up_by_the_name_the_board_heard(
     assert_eq!(store_of(&scene).conversation_of(1, None).unwrap(), Some(("scripted".to_owned(), "sess-1".to_owned())));
     scene.open_again(&harness);
     scene.cf4(&["say", "chief", "Are you there?"]);
-    scene.cf4(&["project", "resume"]);
+    {
+        scene.ensure_stopped_chief();
+        scene.cf4(&["project", "resume"])
+    };
     wait(20, "the Chief to read what waited", || scene.out("chief-read.txt").contains("Are you there?"));
     let started = std::fs::read_to_string(scene.root.join("chief.steps.conversations")).unwrap();
     let lines: Vec<&str> = started.lines().collect();
@@ -1939,7 +2013,10 @@ fn a_harness_that_names_its_conversation_in_its_record_is_followed_and_taken_up_
     scene.kill_host();
     scene.open_again(&harness);
     scene.cf4(&["say", "chief", "Are you there?"]);
-    scene.cf4(&["project", "resume"]);
+    {
+        scene.ensure_stopped_chief();
+        scene.cf4(&["project", "resume"])
+    };
     wait(20, "the Chief to read what waited", || scene.out("chief-read.txt").contains("Are you there?"));
     let started = std::fs::read_to_string(scene.root.join("chief.steps.conversations")).unwrap();
     let lines: Vec<&str> = started.lines().collect();
@@ -1988,7 +2065,10 @@ fn a_terminal_stopped_in_its_first_turn_is_taken_up_by_the_name_its_log_gave() {
     scene.kill_host();
     scene.open_again(&harness);
     scene.cf4(&["say", "chief", "Are you there?"]);
-    scene.cf4(&["project", "resume"]);
+    {
+        scene.ensure_stopped_chief();
+        scene.cf4(&["project", "resume"])
+    };
     wait(20, "the Chief to read what waited", || scene.out("chief-read.txt").contains("Are you there?"));
     let started = std::fs::read_to_string(scene.root.join("chief.steps.conversations")).unwrap();
     let lines: Vec<&str> = started.lines().collect();
@@ -2013,7 +2093,10 @@ fn a_conversation_that_cannot_be_taken_up_gets_one_start_as_a_new_one() {
     scene.kill_host();
     scene.open_again(&harness);
     scene.cf4(&["say", "chief", "Are you there?"]);
-    scene.cf4(&["project", "resume"]);
+    {
+        scene.ensure_stopped_chief();
+        scene.cf4(&["project", "resume"])
+    };
     wait(20, "the Chief to read on a new conversation", || scene.out("chief-read.txt").contains("Are you there?"));
 
     // Started on a name; taken up on it, which ended at once; started on another.
@@ -2027,64 +2110,50 @@ fn a_conversation_that_cannot_be_taken_up_gets_one_start_as_a_new_one() {
     // Said on its line, and nobody is told that a terminal ended or could not be started.
     let chief = member_shown(&scene, "chief");
     assert!(chief.running, "{chief:?}");
-    assert_eq!(chief.note.as_deref(), Some("its conversation could not be taken up; it was started on a new one"));
-    assert!(scene.cf4(&["board"]).contains("note: its conversation could not be taken up"));
+    assert_eq!(chief.note.as_deref(), Some("Started a fresh session — previous session couldn't be resumed"));
+    assert!(scene.cf4(&["board"]).contains("note: Started a fresh session"));
     assert_eq!(scene.cf4(&["inbox"]), "Nothing new.\n");
 }
 
-/// A project with two leads and no Chief, across a host that was killed: opened again it is
-/// paused, with lead1's feature and its worker's task as they were; what you wrote while it was
-/// paused waits; one Resume brings back both leads (lead2 holds nothing, and is there for you to
-/// brief), lead1 in its own conversation, and the worker in the middle of its task, which goes
-/// on; lead1 finishes, and its one result comes to you.
+/// Legacy Chief-less stores (e.g. upgraded from alpha.9) open paused, refuse `project resume`
+/// with a clear message naming how to add a Chief, accept hiring a Chief while paused, and then
+/// resume cleanly (with the previously unused Lead staying `Ready` on demand).
 #[test]
-fn a_project_with_leads_and_no_chief_comes_back_whole_after_a_host_that_was_killed() {
+fn a_legacy_project_with_leads_and_no_chief_blocks_resume_until_a_chief_is_added() {
     let mut scene = Scene::apart();
-    let (after, lead2_read) = (scene.o("lead1-after.txt"), scene.o("lead2-read.txt"));
-    scene.member(
-        "lead1",
-        "lead",
-        &[
-            "cf4 inbox > /dev/null && cf4 task new 'Write one' --brief 'Write one into one.txt.' --to w1 > /dev/null",
-            &format!("cf4 inbox > {after}"),
-            "cf4 inbox > /dev/null && grep -qx one one.txt && cf4 task accept T-2 > /dev/null && cf4 task finish 'one.txt holds one' > /dev/null",
-        ],
-    );
-    scene.member("lead2", "lead", &[&format!("cf4 inbox > {lead2_read}")]);
-    scene.member(
-        "w1",
-        "worker",
-        &["cf4 inbox > /dev/null; sleep 600", "cf4 inbox > /dev/null; echo one > one.txt; cf4 task finish 'wrote one'"],
-    );
-    scene.cf4(&["task", "new", "One", "--brief", "one.txt holding one", "--to", "lead1"]);
-    scene.wait_task("T-2", TaskState::Working);
+    scene.member("lead1", "lead", &["cf4 inbox > /dev/null"]);
+    scene.member("lead2", "lead", &["cf4 inbox > /dev/null"]);
+    scene.member("w1", "worker", &["cf4 inbox > /dev/null"]);
+    // Simulate a legacy open feature held by lead1 before upgrade.
+    {
+        let store = store_of(&scene);
+        let pid = store.projects().unwrap()[0].id;
+        let lead1 = store.member_by_name(pid, "lead1").unwrap().unwrap();
+        let f = store.task_add(pid, "One", "Legacy feature", 1_000).unwrap();
+        store.task_set_assignee(f.id, Some(lead1.id), 1_000).unwrap();
+        store.task_set_state(f.id, TaskState::Working, 1_000).unwrap();
+    }
 
     scene.kill_host();
     scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
     let board = scene.cf4(&["board"]);
     assert!(board.contains("Paused"), "{board}");
-    assert_eq!(
-        (scene.task_state("T-1"), scene.task_state("T-2")),
-        (Some(TaskState::Working), Some(TaskState::Working))
-    );
-    // Written while paused: it waits, and nobody is started for it.
-    scene.cf4(&["say", "lead1", "Are you there?"]);
-    std::thread::sleep(Duration::from_millis(1000));
+    // Resume refused while no Chief exists!
+    let refused = scene.cf4_fails(&["project", "resume"]);
+    assert!(refused.contains("no Chief") && refused.contains("cf4 team add"), "{refused}");
     assert!(!member_shown(&scene, "lead1").running);
+    assert!(!member_shown(&scene, "lead2").running);
 
-    let resumed = scene.cf4(&["project", "resume"]);
-    assert!(resumed.contains("lead1") && resumed.contains("lead2") && resumed.contains("w1"), "{resumed}");
-    wait(20, "lead1 to read what waited", || scene.out("lead1-after.txt").contains("Are you there?"));
-    // In its own conversation: started on a name, and taken up on that same name.
-    let started = std::fs::read_to_string(scene.root.join("lead1.steps.conversations")).unwrap();
-    let lines: Vec<&str> = started.lines().collect();
-    assert_eq!(lines.len(), 2, "{started}");
-    assert_eq!(lines[1].strip_prefix("taken up "), lines[0].strip_prefix("new "), "{started}");
-    // lead2, holding nothing, is up for you to brief.
-    assert!(member_shown(&scene, "lead2").running);
-    // The worker goes on, and lead1's feature comes to you once.
-    wait(30, "lead1's finish", || scene.cf4(&["board"]).contains("T-1  finished by lead1"));
-    assert_eq!(scene.cf4(&["messages"]).matches("result from lead1 · T-1").count(), 1);
+    // Hiring a Chief while paused unlocks Resume; lead1 (holds T-1) starts unasked, while
+    // lead2 (no conversation, no feature) stays `Off::Ready` on demand!
+    scene.member("chief", "chief", &["cf4 inbox > /dev/null"]);
+    let (ok, resumed, err) = scene.cf4_raw(&["project", "resume"]);
+    assert!(ok, "resume failed: {err}");
+    assert!(resumed.contains("chief") && resumed.contains("lead1") && !resumed.contains("lead2"), "{resumed}");
+    assert!(member_shown(&scene, "chief").running);
+    assert!(member_shown(&scene, "lead1").running);
+    let l2 = member_shown(&scene, "lead2");
+    assert!(!l2.running && l2.off == Some(cf_proto::Off::Ready), "{l2:?}");
 }
 
 /// A host killed while two worker slots each hold a task in the middle of a turn (and a third task
@@ -2124,7 +2193,10 @@ fn a_host_killed_while_workers_hold_tasks_brings_each_back_on_its_own_conversati
 
     scene.kill_host();
     scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
-    let resumed = scene.cf4(&["project", "resume"]);
+    let resumed = {
+        scene.ensure_stopped_chief();
+        scene.cf4(&["project", "resume"])
+    };
     assert!(resumed.contains("w1") && resumed.contains("w2"), "{resumed}");
     scene.wait_task("T-1", TaskState::Done);
     scene.wait_task("T-2", TaskState::Done);
@@ -2148,15 +2220,17 @@ fn a_host_killed_while_workers_hold_tasks_brings_each_back_on_its_own_conversati
     assert!(member_shown(&scene, "w2").terminals.is_empty());
 }
 
-/// A lead's own hands is the project's, kept across a host that was killed.
+/// The Chief's own hands is kept across a host that was killed (Lead own hands is refused).
 #[test]
 fn own_hands_is_kept_across_a_host_that_was_killed() {
     let mut scene = Scene::apart();
+    scene.member("chief", "chief", &["cf4 inbox > /dev/null"]);
     scene.member("lead1", "lead", &["cf4 inbox > /dev/null"]);
-    scene.cf4(&["team", "hands", "lead1", "on"]);
+    assert!(scene.cf4_fails(&["team", "hands", "lead1", "on"]).contains("own hands"));
+    scene.cf4(&["team", "hands", "chief", "on"]);
     scene.kill_host();
     scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
-    assert!(scene.cf4(&["board"]).contains("lead1  lead (own hands)"), "{}", scene.cf4(&["board"]));
+    assert!(scene.cf4(&["board"]).contains("chief  chief (own hands)"), "{}", scene.cf4(&["board"]));
 }
 
 #[test]

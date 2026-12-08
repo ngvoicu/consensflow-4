@@ -634,7 +634,22 @@ impl Board {
                 "only the person or Counsel may read every message of the project".to_owned(),
             ));
         }
-        Ok(self.ledger.messages_of(project.id)?)
+        let messages = self.ledger.messages_of(project.id)?;
+        // Isolate sibling Counsels from each other's messages and drafts (`CCB-10` / §5).
+        if let Caller::Member(c) = caller {
+            let other_counsels: Vec<i64> = self
+                .ledger
+                .all_members_in_project(project.id)?
+                .into_iter()
+                .filter(|m| m.role.is_counsel() && m.id != c.id)
+                .map(|m| m.id)
+                .collect();
+            if !other_counsels.is_empty() {
+                let is_sibling = |p: Party| matches!(p, Party::Member(id) if other_counsels.contains(&id));
+                return Ok(messages.into_iter().filter(|m| !is_sibling(m.from) && !is_sibling(m.to)).collect());
+            }
+        }
+        Ok(messages)
     }
 
     /// Every message written to the person in a project, read or not, oldest first.

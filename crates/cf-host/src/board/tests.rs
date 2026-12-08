@@ -377,7 +377,7 @@ async fn unavailable_model_refusal_records_cooldown_shown_in_member_view_and_cle
         resets_at_ms: None,
     };
     let refused = Refused::of(&refusal, 10_000);
-    assert!(refused.reason.contains("unavailable or has been moved"), "{}", refused.reason);
+    assert!(refused.reason.contains("unavailable or moved"), "{}", refused.reason);
     let until = Refused::cooldown_until(&refusal, 10_000);
     assert_eq!(until, 10_000 + MANUAL_COOLDOWN_MS);
     rt.board.record_cooldown(w1.id, until, &refused.reason).unwrap();
@@ -387,7 +387,7 @@ async fn unavailable_model_refusal_records_cooldown_shown_in_member_view_and_cle
         panic!("expected Board");
     };
     let view = board.members.iter().find(|m| m.name == "w1").unwrap();
-    assert_eq!(view.cooldown_reason.as_deref(), Some("its model is unavailable or has been moved"));
+    assert_eq!(view.cooldown_reason.as_deref(), Some("model unavailable or moved"));
     assert_eq!(view.cooldown_until_ms, Some(until));
 
     // "Try again now" (MemberStart) clears the cooldown immediately.

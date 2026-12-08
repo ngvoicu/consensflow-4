@@ -196,6 +196,16 @@ impl BoardRuntime {
         for (member_id, _) in self.board.ledger().switches().unwrap_or_default() {
             self.switch_when_at_rest(member_id);
         }
+        // A manual worker backup move (`cf4 team use-backup` without `--now`) waiting for rest.
+        let deferred_moves: Vec<PaneKey> = self
+            .slots()
+            .iter()
+            .filter(|(key, slot)| key.task.is_some() && slot.move_to_backup_at_rest.is_some())
+            .map(|(key, _)| *key)
+            .collect();
+        for key in deferred_moves {
+            self.move_worker_to_backup_at_rest(key);
+        }
         // A Chief or a lead changed within its harness, once its terminal is at rest.
         let changed: Vec<i64> = self
             .slots()

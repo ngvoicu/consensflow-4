@@ -14,9 +14,19 @@ impl BoardRuntime {
     /// which can neither start a member nor look at a terminal, with what it can.
     pub(super) fn member_view(&self, member: &Member, for_the_person: bool) -> Result<MemberView, BoardError> {
         let ledger = self.board.ledger();
-        let unread = ledger.unread_for_member(member.id)?;
-        let runs = self.runs_on(member);
         let keys = self.keys_of(member);
+        // Count only active/deliverable unread messages so stale closed-task rows in pre-upgrade
+        // stores never pin a ghost `unread: 1` onto subsequent tasks (`A1`).
+        let unread_count: usize = if member.role.takes_tasks() {
+            let mut total = 0usize;
+            for key in &keys {
+                total = total.saturating_add(self.board.waiting_for(key.member, key.task)?);
+            }
+            total
+        } else {
+            ledger.unread_for_member(member.id)?.len()
+        };
+        let runs = self.runs_on(member);
         let first = keys.first().copied().unwrap_or(PaneKey::own(member.id));
         let mut shown = Vec::with_capacity(keys.len());
         for key in &keys {
@@ -83,6 +93,35 @@ impl BoardRuntime {
             Some(cd) => (Some(cd.reason), Some(cd.until_ms)),
             None => (None, None),
         };
+        let has_place = self.has_place(member);
+        let starts_on_resume = if member.standing() {
+            self.starts_unasked(member) || unread_count > 0
+        } else if member.role.outlives_tasks() {
+            false
+        } else {
+            has_place
+        };
+        let has_start_error = keys.iter().any(|k| self.slots().get(k).is_some_and(|s| s.start_error.is_some()));
+        let waiting_first_start =
+            !has_start_error && pane_id.is_none() && held.as_deref() == Some(Hold::NoPane.reason());
+        let off = if running {
+            None
+        } else if member.stopped {
+            Some(cf_proto::Off::Stopped)
+        } else if self.is_paused(member.project_id) && starts_on_resume {
+            Some(cf_proto::Off::Paused)
+        } else if !has_place
+            || waiting_first_start
+            || (member.standing()
+                && member.role == MemberRole::Lead
+                && !has_start_error
+                && pane_id.is_none()
+                && !self.starts_unasked(member))
+        {
+            Some(cf_proto::Off::Ready)
+        } else {
+            Some(cf_proto::Off::Ended)
+        };
         Ok(MemberView {
             name: member.name.clone(),
             role: member.role,
@@ -97,7 +136,7 @@ impl BoardRuntime {
             pane_id,
             running,
             status,
-            unread: u32::try_from(unread.len()).unwrap_or(u32::MAX),
+            unread: u32::try_from(unread_count).unwrap_or(u32::MAX),
             held,
             stopped: member.stopped,
             started_on: started_on.filter(|_| running),
@@ -105,7 +144,7 @@ impl BoardRuntime {
             switching_to,
             note: (!note.is_empty()).then(|| note.join("; ")),
             terminals,
-            off: None,
+            off,
             cooldown_reason,
             cooldown_until_ms,
         })
@@ -134,7 +173,7 @@ impl BoardRuntime {
         };
         // The command that shows its last screen: a task's names the task.
         let screen = match key.task {
-            Some(task) if !member.role.outlives_tasks() => {
+            Some(task) if !member.standing() => {
                 format!("cf4 screen {} {}", member.name, cf_proto::board::task_label(task))
             }
             _ => format!("cf4 screen {}", member.name),
@@ -143,9 +182,9 @@ impl BoardRuntime {
             if why != ENDED_AS_IT_STARTED {
                 why
             } else if for_the_person {
-                format!("{why}; its last screen: {screen}")
+                format!("{why}; last screen: {screen}")
             } else {
-                format!("{why}; only the person can look at its terminal")
+                format!("{why}; only the user can inspect the terminal")
             }
         });
         let live = pane_id
@@ -156,19 +195,23 @@ impl BoardRuntime {
         let running = live.is_some();
         let status = live.and_then(|snapshot| snapshot.root_status);
         // In a paused project no terminal is started by the board: said of each terminal that
-        // would run (not of a member the person stopped, nor of a worker with no task).
-        let waits_for_resume = !running && !member.stopped && self.is_paused(member.project_id) && has_place;
+        // would start on Resume (not stopped members, unstarted on-demand leads, backups, or
+        // idle workers).
+        let starts_on_resume = if member.standing() {
+            self.starts_unasked(member) || unread > 0
+        } else if member.role.outlives_tasks() {
+            false
+        } else {
+            has_place
+        };
+        let waits_for_resume = !running && !member.stopped && self.is_paused(member.project_id) && starts_on_resume;
         let held = if waits_for_resume {
             Some(if for_the_person {
-                "the project is paused; resume it with: cf4 project resume".to_owned()
+                "project is paused; resume with: cf4 project resume".to_owned()
             } else {
-                "the project is paused; only the person can resume it".to_owned()
+                "project is paused; only the user can resume it".to_owned()
             })
         } else if unread == 0 {
-            // Nothing waits to be read there, so nothing would start a terminal for it. One
-            // that is needed all the same says so: the last start failed, or the terminal is
-            // gone in the middle of its task. The person starts it.
-            // Only of a terminal that has work to be started for: the Chief's, or a task's.
             if running || member.stopped || !has_place {
                 None
             } else if let Some(why) = start_error {
@@ -177,29 +220,22 @@ impl BoardRuntime {
                 self.board.under_way_with_nothing_to_read(member, key.task)?.map(|task| {
                     let task = cf_proto::board::task_label(task.id);
                     if for_the_person {
-                        format!(
-                            "its terminal is gone while {task} is under way; start it again \
-                             with: cf4 team start {}",
-                            member.name
-                        )
+                        format!("terminal exited while {task} is in progress; restart with: cf4 team start {}", member.name)
                     } else {
                         format!(
-                            "its terminal is gone while {task} is under way; a line to it \
-                             starts it again: cf4 say {} \"<text>\"",
+                            "terminal exited while {task} is in progress; send a note to restart it: cf4 say {} \"<text>\"",
                             member.name
                         )
                     }
                 })
             }
         } else if !has_place {
-            // A worker with no task has no terminal, stopped or not, and nothing to run
-            // would bring one up.
-            Some("it holds no task; it reads what waits with its next task".to_owned())
+            Some("no active task; unread messages will be read with the next task".to_owned())
         } else if member.stopped {
             Some(if for_the_person {
-                format!("you stopped it; start it again with: cf4 team start {}", member.name)
+                format!("stopped by you; start again with: cf4 team start {}", member.name)
             } else {
-                "the person stopped it; only the person can start it".to_owned()
+                "stopped by the user; only the user can start it".to_owned()
             })
         } else {
             let from_pane = self
@@ -207,13 +243,11 @@ impl BoardRuntime {
                 .get(&key)
                 .and_then(|slot| slot.live.as_ref())
                 .map(|live| live.telling.held(self.now_ms(), newest));
-            // Where looking at its terminal is what helps, the board says how to the
-            // person; a member's agent cannot look, and is told who can.
             let look = |why: &str| {
                 if for_the_person {
                     format!("{why}; see: {screen}")
                 } else {
-                    format!("{why}; only the person can look at its terminal")
+                    format!("{why}; only the user can inspect the terminal")
                 }
             };
             let reason = |why: Hold| {
@@ -248,9 +282,12 @@ impl BoardRuntime {
         let change = self.changes.load(std::sync::atomic::Ordering::SeqCst);
         let ledger = self.board.ledger();
         let mut members = Vec::new();
-        let sees_details =
-            matches!(caller, Caller::Person) || matches!(caller, Caller::Member(m) if m.role.is_counsel());
         for member in ledger.members(project.id)? {
+            let sees_details = match caller {
+                Caller::Person => true,
+                Caller::Member(c) if c.role.is_counsel() => !member.role.is_counsel() || member.id == c.id,
+                Caller::Member(_) => false,
+            };
             members.push(self.member_view(&member, sees_details)?);
         }
         let raw_tasks = ledger.tasks(project.id)?;

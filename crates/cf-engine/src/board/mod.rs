@@ -413,7 +413,20 @@ impl Board {
         }
         let open: Vec<i64> = self.ledger.open_tasks_of(member.id)?.iter().map(|task| task.id).collect();
         let Some(&oldest) = open.first() else {
-            return Ok(all);
+            // Exclude stale messages tied to already finished/checked/cancelled tasks (`A1`).
+            let mut active = Vec::with_capacity(all.len());
+            for message in all {
+                let closed = match message.task_id {
+                    Some(tid) => self.ledger.task(tid)?.is_some_and(|t| {
+                        matches!(t.state, TaskState::Finished | TaskState::Checked | TaskState::Cancelled)
+                    }),
+                    None => false,
+                };
+                if !closed {
+                    active.push(message);
+                }
+            }
+            return Ok(active);
         };
         let terminal = member.scope.unwrap_or(oldest);
         if !open.contains(&terminal) {
@@ -421,7 +434,8 @@ impl Board {
         }
         Ok(all
             .into_iter()
-            .filter(|message| match message.task_id.filter(|id| open.contains(id)) {
+            .filter(|message| match message.task_id {
+                // Never leak a closed or other task's message into this task's terminal (`A1`).
                 Some(id) => id == terminal,
                 None => terminal == oldest,
             })

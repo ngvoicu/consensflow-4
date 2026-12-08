@@ -322,7 +322,9 @@ async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
     // - Lead (`cli-idle`, supports_mcp=false) receives `POINTER` (`cf4 inbox`)
     let (code, _, err) = host.run_cf4(&["say", "chief", "Start check"], &[], "").await;
     assert_eq!(code, 0, "stderr: {err}");
-    let (code, _, err) = host.run_cf4(&["say", "lead1", "Brief for lead"], &[], "").await;
+    let (code, _, err) = host
+        .run_cf4(&["say", "lead1", "Brief for lead"], &[("CF4_MEMBER", &chief_grant), ("CF4_ROLE", "chief")], "")
+        .await;
     assert_eq!(code, 0, "stderr: {err}");
     let chief_log = host.home.join("launches").join(&slug).join("chief").join("typed.log");
     let lead_log = host.home.join("launches").join(&slug).join("lead1").join("typed.log");
@@ -448,12 +450,24 @@ async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
     assert_eq!(code, 1, "expected missing dep error");
     assert!(err.contains("T-999"), "{err}");
 
-    // Finish T-3 via `--file`, accept T-3 -> T-4 auto-releases to `queued`!
+    // Finish T-3 via `--file` (blocked mid-turn until unread note m-6 is read), accept T-3 -> T-4 auto-releases!
     let finish_file = host.project_dir.join("result.txt");
     std::fs::write(&finish_file, "Login built and unit-tested.").unwrap();
     let (code, _, err) =
         host.run_cf4(&["task", "finish", "--file", "result.txt"], &[("CF4_MEMBER", &w1_t3_grant)], "").await;
-    assert_eq!(code, 0, "stderr: {err}");
+    assert_eq!(code, 1, "expected unread follow-up to block finish");
+    assert!(err.contains("unread"), "{err}");
+    // Drain T-3's initial brief and follow-up note m-6 using the same-turn unlock on refusal.
+    for attempt in 0..4 {
+        let (code, _, err) = host.run_cf4(&["inbox"], &[("CF4_MEMBER", &w1_t3_grant)], "").await;
+        assert_eq!(code, 0, "inbox {attempt}: {err}");
+        let (code, _, err) =
+            host.run_cf4(&["task", "finish", "--file", "result.txt"], &[("CF4_MEMBER", &w1_t3_grant)], "").await;
+        if code == 0 {
+            break;
+        }
+        assert!(attempt < 3 && err.contains("read your inbox before finishing"), "stderr: {err}");
+    }
     let (code, _, err) = host.run_cf4(&["task", "accept", "T-3"], &[("CF4_MEMBER", &lead_grant)], "").await;
     assert_eq!(code, 0, "stderr: {err}");
 
@@ -636,15 +650,20 @@ async fn coordinator_removal_handover_and_offline_chief_recovery_over_real_host(
     }
     let lead1_grant = wait_live_grant(&host.home, &slug, "lead1", None).await;
     let lead2_grant = wait_live_grant(&host.home, &slug, "lead2", None).await;
-    let _ = wait_live_grant(&host.home, &slug, "chief", None).await;
+    let chief_grant = wait_live_grant(&host.home, &slug, "chief", None).await;
+
+    // Chief assigns feature T-1 to lead1, then stops so feature finishes queue offline.
+    let (code, _, err) = host
+        .run_cf4(
+            &["task", "new", "Auth", "--brief", "Implement auth", "--to", "lead1"],
+            &[("CF4_MEMBER", &chief_grant), ("CF4_ROLE", "chief")],
+            "",
+        )
+        .await;
+    assert_eq!(code, 0, "assign feature T-1 failed: {err}");
     let (code, _, err) = host.run_cf4(&["team", "stop", "chief"], &[], "").await;
     assert_eq!(code, 0, "stop chief failed: {err}");
     let _ = std::fs::remove_file(host.home.join("launches").join(&slug).join("chief").join("grant.txt"));
-
-    // lead1 is assigned feature T-1 and delegates task T-2 to w1; w1 asks lead1 a question.
-    let (code, _, err) =
-        host.run_cf4(&["task", "new", "Auth", "--brief", "Implement auth", "--to", "lead1"], &[], "").await;
-    assert_eq!(code, 0, "assign feature T-1 failed: {err}");
     let (code, _, err) = host.run_cf4(&["inbox"], &[("CF4_MEMBER", &lead1_grant)], "").await;
     assert_eq!(code, 0, "lead1 inbox failed: {err}");
     let (code, _, err) = host
@@ -659,10 +678,10 @@ async fn coordinator_removal_handover_and_offline_chief_recovery_over_real_host(
     let (code, _, err) = host.run_cf4(&["ask", "HS256 or EdDSA?"], &[("CF4_MEMBER", &w1_grant)], "").await;
     assert_eq!(code, 0, "worker ask failed: {err}");
 
-    // Removing lead1 WITHOUT --handover must be refused, naming T-1 and T-2.
-    let (code, _, err) = host.run_cf4(&["team", "remove", "lead1"], &[], "").await;
-    assert_ne!(code, 0, "expected refusal without --handover");
-    assert!(err.contains("T-1") && err.contains("T-2") && err.contains("--handover"), "{err}");
+    // Removing lead1 WITH --handover chief is refused; --handover lead2 succeeds.
+    let (code, _, err) = host.run_cf4(&["team", "remove", "lead1", "--handover", "chief"], &[], "").await;
+    assert_ne!(code, 0, "expected refusal handing lead feature to chief");
+    assert!(err.contains("Chief holds no feature"), "{err}");
 
     // Removing lead1 WITH --handover lead2 succeeds, revokes lead1's grant, and hands over to lead2.
     let (code, out, err) = host.run_cf4(&["team", "remove", "lead1", "--handover", "lead2"], &[], "").await;
@@ -689,9 +708,17 @@ async fn coordinator_removal_handover_and_offline_chief_recovery_over_real_host(
     let (code, _, err) =
         host.run_cf4(&["answer", &format!("m-{q_id}"), "Use EdDSA"], &[("CF4_MEMBER", &lead2_grant)], "").await;
     assert_eq!(code, 0, "lead2 answer failed: {err}");
-    let (code, _, err) =
-        host.run_cf4(&["task", "finish", "Implemented EdDSA helper"], &[("CF4_MEMBER", &w1_grant)], "").await;
-    assert_eq!(code, 0, "w1 finish failed: {err}");
+    // Mid-turn finish refusal unlocks same-turn inbox read so w1 can read lead2's answer.
+    for attempt in 0..4 {
+        let (code, _, err) =
+            host.run_cf4(&["task", "finish", "Implemented EdDSA helper"], &[("CF4_MEMBER", &w1_grant)], "").await;
+        if code == 0 {
+            break;
+        }
+        assert!(attempt < 3 && err.contains("read your inbox before finishing"), "w1 finish failed: {err}");
+        let (code, _, err) = host.run_cf4(&["inbox"], &[("CF4_MEMBER", &w1_grant)], "").await;
+        assert_eq!(code, 0, "w1 inbox failed: {err}");
+    }
     let (code, _, err) = host.run_cf4(&["task", "accept", "T-2"], &[("CF4_MEMBER", &lead2_grant)], "").await;
     assert_eq!(code, 0, "lead2 accept failed: {err}");
     let (code, _, err) =

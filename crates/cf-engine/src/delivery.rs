@@ -53,12 +53,9 @@ impl Hold {
     /// terminal is said of the person, not of the reader.
     pub fn reason_for_a_member(self) -> &'static str {
         match self {
-            Hold::UnsentInput => "the person has unsent text in its terminal",
-            Hold::PersonAtIt => "the person is typing in its terminal",
-            Hold::ScreenOpen => {
-                "the person ran a command of its harness's own in its terminal, and its \
-                 screen may still be open"
-            }
+            Hold::UnsentInput => "the user has unsent text in the terminal",
+            Hold::PersonAtIt => "the user is typing in the terminal",
+            Hold::ScreenOpen => "the user opened a harness menu or command in the terminal",
             other => other.reason(),
         }
     }
@@ -66,22 +63,19 @@ impl Hold {
     /// The reason, as the person reads it beside the member.
     pub fn reason(self) -> &'static str {
         match self {
-            Hold::NoPane => "its terminal has not started yet",
-            Hold::Starting => "its harness has not reported idle yet",
-            Hold::Silent => "its harness reports nothing now",
-            Hold::Working => "it is working",
-            Hold::Blocked => "it waits for an answer in its terminal",
-            Hold::Errored => "its harness reports an error",
-            Hold::Settling => "it has only just become idle",
-            Hold::UnsentInput => "you have unsent text in its terminal; send it, or clear it and press Enter there",
-            Hold::PersonAtIt => "you are typing in its terminal",
-            Hold::ScreenOpen => {
-                "you ran a command of its harness's own in its terminal, and its screen may \
-                 still be open; press Esc there"
-            }
-            Hold::DoorNotTaken => "its harness has not taken the message handed to it",
-            Hold::ToldNotStarted => "it was told and has not started",
-            Hold::ToldNotRead => "it was told twice and has not read",
+            Hold::NoPane => "terminal has not started yet",
+            Hold::Starting => "waiting for harness to become ready",
+            Hold::Silent => "harness stopped reporting status",
+            Hold::Working => "working",
+            Hold::Blocked => "waiting for input in its terminal",
+            Hold::Errored => "harness reported an error",
+            Hold::Settling => "just became idle; waiting to settle",
+            Hold::UnsentInput => "you have unsent text in the terminal; send it, or clear it and press Enter",
+            Hold::PersonAtIt => "you are typing in the terminal",
+            Hold::ScreenOpen => "a harness menu or command may still be open in the terminal; press Esc",
+            Hold::DoorNotTaken => "harness has not picked up the queued message",
+            Hold::ToldNotStarted => "notified, but no turn started",
+            Hold::ToldNotRead => "notified twice without reading its inbox",
         }
     }
 }

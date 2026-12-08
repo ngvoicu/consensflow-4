@@ -1,5 +1,25 @@
 use super::*;
 
+/// Pre-checked conversation record status resolved outside `self.turn` (rules T1–T5).
+#[derive(Debug, Clone)]
+pub(super) enum ConvCheck {
+    /// Not pre-checked (falls back to `record_exists` only if no candidate check was done).
+    Unchecked,
+    /// Pre-checked off-turn for `(conversation_name, exists_on_disk)`.
+    Checked(String, bool),
+    /// Skip resume and start a fresh conversation (`start_as_new` after an unresumable exit).
+    ForceNew,
+}
+
+impl From<Option<(String, bool)>> for ConvCheck {
+    fn from(value: Option<(String, bool)>) -> Self {
+        match value {
+            Some((name, ok)) => Self::Checked(name, ok),
+            None => Self::Unchecked,
+        }
+    }
+}
+
 impl BoardRuntime {
     /// The person's start of one terminal of a member's (Start, or a project resumed): what was
     /// said of what did not reach it is said anew; a terminal not running is started, and a
@@ -10,6 +30,7 @@ impl BoardRuntime {
         self: &Arc<Self>,
         member: &Member,
         key: PaneKey,
+        pre_conv: ConvCheck,
     ) -> Result<Option<String>, BoardError> {
         if let Some(slot) = self.slots().get_mut(&key) {
             slot.told_unread = false;
@@ -17,13 +38,13 @@ impl BoardRuntime {
         let has_pane = self.slots().get(&key).is_some_and(|slot| slot.live.is_some());
         if !has_pane {
             self.board.started_again(member.id, key.task)?;
-            self.start_pane(member, key);
+            self.start_pane_with(member, key, None, pre_conv);
         }
         let failed = self
             .slots()
             .get(&key)
             .filter(|slot| slot.live.is_none())
-            .map(|slot| slot.start_error.clone().unwrap_or_else(|| "its terminal did not come up".to_owned()));
+            .map(|slot| slot.start_error.clone().unwrap_or_else(|| "terminal failed to start".to_owned()));
         Ok(failed.map(|why| match key.task {
             Some(task) => format!("{}'s terminal: {why}", cf_proto::board::task_label(task)),
             None => why,
@@ -45,6 +66,7 @@ impl BoardRuntime {
             if let Some(slot) = self.slots().get_mut(&key) {
                 slot.failed_starts = 0;
                 slot.start_error = None;
+                slot.move_to_backup_at_rest = None;
             }
         }
         (had_pane, gone)
@@ -239,6 +261,14 @@ impl BoardRuntime {
     /// conversation for the hand-over, as for anything it is to read, unless the person stopped
     /// it or its project is paused. Called with the board's turn held.
     pub(super) fn switch_member(self: &Arc<Self>, member_id: i64) -> Result<(), BoardError> {
+        self.switch_member_with(member_id, None)
+    }
+
+    pub(super) fn switch_member_with(
+        self: &Arc<Self>,
+        member_id: i64,
+        failed_cooldown_until_ms: Option<u64>,
+    ) -> Result<(), BoardError> {
         let ledger = self.board.ledger();
         let Some(switch) = ledger.switch_of(member_id)? else {
             return Ok(());
@@ -247,8 +277,25 @@ impl BoardRuntime {
             ledger.switch_clear(member_id)?;
             return Ok(());
         };
-        let was = self.runs_on(&member);
         let key = PaneKey::own(member_id);
+        let live_backup = if switch.swap {
+            match ledger.backup_of(member.id)?.filter(|b| !b.left && !b.stopped) {
+                Some(backup) => Some(backup),
+                None => {
+                    // Backup row was removed or stopped while the swap waited: clear switch, change nothing.
+                    ledger.switch_clear(member_id)?;
+                    if let Some(slot) = self.slots().get_mut(&key) {
+                        slot.swap_by = None;
+                        slot.moving = false;
+                    }
+                    self.announce(member_id);
+                    return Ok(());
+                }
+            }
+        } else {
+            None
+        };
+        let was = self.runs_on(&member);
         let live_cut = self.slots().get(&key).and_then(|slot| slot.live.as_ref()).map(|live| {
             let cut = live.telling.in_turn();
             (
@@ -260,8 +307,6 @@ impl BoardRuntime {
         let had_terminal = live_cut.is_some();
         let (cut, cut_began_ms, read_in_cut_turn, cut_by) = match live_cut {
             Some((cut, began, read)) => (cut, began, read, text::CutBy::Switch),
-            // No terminal: one ended in the middle of its turn (by the host's ending, the person,
-            // or an earlier Switch), as the store kept that turn.
             None => match ledger.turn_under_way(member_id)? {
                 Some((began, read, by)) => (true, Some(began), read, text::CutBy::from_code(by)),
                 None => (false, None, None, text::CutBy::Host),
@@ -270,11 +315,48 @@ impl BoardRuntime {
         if had_terminal {
             self.end_pane(key);
         }
-        let next = RunsOn {
-            model: switch.model.clone(),
-            model_name: switch.model_name.clone(),
-            effort: switch.effort.clone(),
-            args: Vec::new(),
+        let swap_by = self.slots().get_mut(&key).and_then(|slot| slot.swap_by.take()).unwrap_or(Party::Person);
+        let cause = if live_backup.is_some() {
+            match switch.why.as_deref() {
+                Some(why) => {
+                    let now = SystemClock.now_ms();
+                    let cooldown_until_ms =
+                        failed_cooldown_until_ms.unwrap_or_else(|| now.saturating_add(DEFAULT_QUOTA_COOLDOWN_MS));
+                    cf_engine::SwitchCause::Failed { why: why.to_owned(), cooldown_until_ms }
+                }
+                None => cf_engine::SwitchCause::ToBackup { by: swap_by },
+            }
+        } else {
+            cf_engine::SwitchCause::Person
+        };
+        let (to_harness, to_model, to_effort, to_model_name, to_args, to_words) = match &live_backup {
+            Some(backup) => {
+                let b_runs = self.runs_on(backup);
+                (
+                    backup.harness.as_str(),
+                    backup.model.as_deref(),
+                    backup.effort.as_deref(),
+                    backup.model_name.as_deref(),
+                    backup.args.as_slice(),
+                    b_runs.words(&backup.harness),
+                )
+            }
+            None => {
+                let next = RunsOn {
+                    model: switch.model.clone(),
+                    model_name: switch.model_name.clone(),
+                    effort: switch.effort.clone(),
+                    args: Vec::new(),
+                };
+                (
+                    switch.harness.as_str(),
+                    switch.model.as_deref(),
+                    switch.effort.as_deref(),
+                    switch.model_name.as_deref(),
+                    was.args.as_slice(),
+                    next.words(&switch.harness),
+                )
+            }
         };
         // The conversation the Switch ends: what was said in it to the last is copied after.
         let ended = ledger.conversation_of(member_id, None)?;
@@ -282,39 +364,41 @@ impl BoardRuntime {
             member_id,
             &cf_engine::Switching {
                 to: cf_engine::Runs {
-                    harness: &switch.harness,
-                    model: switch.model.as_deref(),
-                    effort: switch.effort.as_deref(),
-                    model_name: switch.model_name.as_deref(),
-                    // Within its harness, its own arguments but those that name a model or an
-                    // effort (they would win over the ones it is switched to); none of another.
-                    args: &was.args,
+                    harness: to_harness,
+                    model: to_model,
+                    effort: to_effort,
+                    model_name: to_model_name,
+                    args: to_args,
                 },
                 from_words: &was.words(&member.harness),
-                to_words: &next.words(&switch.harness),
+                to_words: &to_words,
                 from_model: was.model_name.as_deref().or(was.model.as_deref()),
                 from_effort: was.effort.as_deref(),
                 cut,
                 cut_began_ms,
                 cut_by,
                 read_in_cut_turn,
-                cause: &cf_engine::SwitchCause::Person,
-                exchange_with: None,
+                cause: &cause,
+                exchange_with: live_backup.as_ref().map(|b| b.id),
             },
         )?;
         if let Some((harness, name)) = ended {
             self.copy_said_soon(vec![said::Conversation { member_id, harness, name, task_id: None }]);
         }
         if let Some(slot) = self.slots().get_mut(&key) {
-            // A new harness, and a new start: what was said of the last ones is over.
             slot.failed_starts = 0;
             slot.start_error = None;
             slot.note = None;
             slot.change_at_rest = false;
+            slot.moving = false;
             slot.told_unread = false;
+            slot.attention_until_ms = None;
         }
         self.wake.notify_one();
         self.announce(member_id);
+        if let Some(backup) = &live_backup {
+            self.announce(backup.id);
+        }
         Ok(())
     }
 
@@ -368,7 +452,7 @@ impl BoardRuntime {
         let Some(slot) = slots.get_mut(&PaneKey::own(member.id)) else {
             return;
         };
-        slot.change_at_rest = member.role.outlives_tasks()
+        slot.change_at_rest = member.standing()
             && slot.live.as_ref().is_some_and(|live| {
                 let (harness, was) = &live.started_on;
                 *harness == member.harness
@@ -387,6 +471,19 @@ impl BoardRuntime {
     /// not written down by now (its harness never named it) is not taken up: the terminal goes
     /// on as it was started, and the member's line says so.
     pub(super) fn change_at_rest(self: &Arc<Self>, member_id: i64) {
+        let key = PaneKey::own(member_id);
+        let ready = {
+            let now = self.now_ms();
+            self.slots()
+                .get(&key)
+                .and_then(|slot| slot.live.as_ref())
+                .is_some_and(|live| !live.command_running && live.telling.at_rest(now))
+        };
+        if !ready {
+            return;
+        }
+        // Check saved record presence outside `self.turn` (rules T1–T5).
+        let pre_conv = ConvCheck::from(self.check_conversation_off_turn(key));
         let _turn = match self.turn.try_lock() {
             Ok(turn) => turn,
             Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
@@ -420,14 +517,14 @@ impl BoardRuntime {
                 return;
             }
             slot.change_at_rest = false;
-            if !kept || member.stopped {
+            if !kept || member.stopped || !member.standing() {
                 drop(slots);
                 self.announce(member_id);
                 return;
             }
         }
         self.end_pane(key);
-        self.start_pane(&member, key);
+        self.start_pane_with(&member, key, None, pre_conv);
     }
 
     pub(super) fn start_as_new(self: &Arc<Self>, key: PaneKey) {
@@ -450,7 +547,7 @@ impl BoardRuntime {
         }
         if let Ok(Some(member)) = self.board.ledger().member(key.member) {
             if !member.stopped && self.has_place_for(&member, key) {
-                self.start_pane(&member, key);
+                self.start_pane_with(&member, key, None, ConvCheck::ForceNew);
             }
         }
     }
@@ -492,29 +589,58 @@ impl BoardRuntime {
                 return;
             }
         }
-        // Clean up leftovers from crashed earlier terminals OUTSIDE `self.turn` (`ARCH-09`).
+        // Clean up leftovers and check record existence OUTSIDE `self.turn` (`ARCH-09`, rules T1–T5).
         let seen_to = self.see_to_what_was_left(key.member).unwrap_or_default();
+        let pre_conv = ConvCheck::from(self.check_conversation_off_turn(key));
         let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // Looked at again, now that nothing else changes.
         if let Some(member) = can_start() {
-            self.start_pane_with(&member, key, Some(seen_to));
+            self.start_pane_with(&member, key, Some(seen_to), pre_conv);
         } else if !seen_to.ended.is_empty() {
             // Preserve any processes we just ended so the next start still tells the agent.
             self.slots().entry(key).or_default().ended_before.extend(seen_to.ended);
         }
     }
 
-    /// Whether a member has work to be started for: a coordinator (the Chief, a lead) always,
-    /// a worker while it holds a task. Each is started in the project's folder.
-    pub(super) fn has_place(&self, member: &Member) -> bool {
-        member.role.outlives_tasks() || self.board.ledger().open_task_of(member.id).is_ok_and(|task| task.is_some())
+    /// Whether a standing seat's terminal is started unasked when its project starts or resumes,
+    /// or when it is added. Chief and Counsel always start unasked; a Lead starts unasked once it
+    /// has a saved conversation, an open feature, or a reopened feature (`CCB-13`).
+    pub(super) fn starts_unasked(&self, member: &Member) -> bool {
+        if !member.standing() {
+            return false;
+        }
+        match member.role {
+            MemberRole::Chief | MemberRole::Counsel => true,
+            MemberRole::Lead => {
+                let ledger = self.board.ledger();
+                ledger.conversation_of(member.id, None).ok().flatten().is_some()
+                    || ledger.open_task_of(member.id).ok().flatten().is_some()
+                    || !ledger.reopened_of(member.id).unwrap_or_default().is_empty()
+            }
+            _ => false,
+        }
     }
 
-    /// Whether this terminal of a member's has work to be started for: the Chief's, a lead's,
-    /// or Counsel's own always; a task's while its member holds the task.
-    pub(super) fn has_place_for(&self, member: &Member, key: PaneKey) -> bool {
+    /// Whether a member has work to be started for: a standing seat (Chief, Lead, Counsel — never
+    /// a Lead's backup row) always, or a taking member while it holds a task.
+    pub(super) fn has_place(&self, member: &Member) -> bool {
+        if member.standing() {
+            return true;
+        }
         if member.role.outlives_tasks() {
+            return false;
+        }
+        self.board.ledger().open_task_of(member.id).is_ok_and(|task| task.is_some())
+    }
+
+    /// Whether this terminal of a member's has work to be started for: a standing seat's own
+    /// terminal always; a Lead backup never; a task's terminal while its member holds the task.
+    pub(super) fn has_place_for(&self, member: &Member, key: PaneKey) -> bool {
+        if member.standing() {
             return key.task.is_none();
+        }
+        if member.role.outlives_tasks() {
+            return false;
         }
         key.task.is_some_and(|task| {
             self.board.ledger().open_tasks_of(member.id).is_ok_and(|open| open.iter().any(|held| held.id == task))
@@ -545,10 +671,16 @@ impl BoardRuntime {
     }
 
     pub(super) fn start_pane(self: &Arc<Self>, member: &Member, key: PaneKey) {
-        self.start_pane_with(member, key, None);
+        self.start_pane_with(member, key, None, ConvCheck::Unchecked);
     }
 
-    pub(super) fn start_pane_with(self: &Arc<Self>, member: &Member, key: PaneKey, pre_seen: Option<SeenTo>) {
+    pub(super) fn start_pane_with(
+        self: &Arc<Self>,
+        member: &Member,
+        key: PaneKey,
+        pre_seen: Option<SeenTo>,
+        pre_conv: ConvCheck,
+    ) {
         // A Chief or a lead taking its conversation up keeps the model the person picked in its
         // terminal (the harness's own /model), as ConsensFlow 3 does.
         let own = self.own_model_at_reopen(member);
@@ -558,7 +690,7 @@ impl BoardRuntime {
         }
         #[cfg(windows)]
         let muse_seed = self.muse_log_seed(member, key);
-        let started = self.try_start(member, key, pre_seen);
+        let started = self.try_start(member, key, pre_seen, &pre_conv);
         // Recover any unacted message read right before a host crash / restart (`CutBy::Host`)
         // and consume `turns_under_way` atomically before locking `slots` (maintains strict
         // `ledger -> slots()` lock order and ensures `cut_turn_at_start` is visible before the
@@ -650,9 +782,10 @@ impl BoardRuntime {
                 // Given up on: its member cannot run the task, which goes to its backup.
                 // `start_pane` is always invoked with `self.turn` held, so use `_under_turn`.
                 if slot.failed_starts >= START_TRIES {
-                    slot.moving = key.task.is_some();
+                    slot.moving = key.task.is_some() || (member.standing() && member.role == MemberRole::Lead);
                     drop(slots);
-                    self.moved_to_backup_under_turn(key, &format!("its terminal could not be started: {why}"));
+                    let reason = format!("terminal failed to start: {why}");
+                    self.moved_to_backup_under_turn(key, &reason);
                 }
             }
         }
@@ -668,7 +801,19 @@ impl BoardRuntime {
     ///   emit a durable `failover_blocked_notice` to the person & owner. Only when exit IS
     ///   confirmed, commit `moved_to_backup` + clear `pending_handoffs` atomically.
     pub(super) fn moved_to_backup(self: &Arc<Self>, key: PaneKey, why: &str) -> FailoverOutcome {
-        let outcome = self.move_to_backup_two_phase(key, why, false);
+        self.moved_to_backup_for(key, why, None, None)
+    }
+
+    /// Automatic failover for a live pane trigger, verifying `expected_pane_id` and applying any
+    /// refusal `cooldown` `(until_ms, reason)` atomically under `self.turn`.
+    pub(super) fn moved_to_backup_for(
+        self: &Arc<Self>,
+        key: PaneKey,
+        why: &str,
+        expected_pane_id: Option<&str>,
+        cooldown: Option<(u64, &str)>,
+    ) -> FailoverOutcome {
+        let outcome = self.move_to_backup_core(key, why, false, false, expected_pane_id, cooldown);
         self.finish_failover_slot(key, outcome);
         outcome
     }
@@ -676,9 +821,72 @@ impl BoardRuntime {
     /// Same two-phase stop-confirmed failover for callers that already hold `self.turn`
     /// (`start_pane` when `try_start` failed `START_TRIES` times).
     pub(super) fn moved_to_backup_under_turn(self: &Arc<Self>, key: PaneKey, why: &str) -> FailoverOutcome {
-        let outcome = self.move_to_backup_two_phase(key, why, true);
+        let outcome = self.move_to_backup_core(key, why, true, false, None, None);
         self.finish_failover_slot(key, outcome);
         outcome
+    }
+
+    /// Manual worker backup move (`cf4 team use-backup`), supporting both routed and named
+    /// (`--to`) tasks and permitting (while clearing) a resting backup (rule B5).
+    pub(super) fn move_worker_to_backup_manual(
+        self: &Arc<Self>,
+        key: PaneKey,
+        why: &str,
+        holds_turn: bool,
+    ) -> FailoverOutcome {
+        let outcome = self.move_to_backup_core(key, why, holds_turn, true, None, None);
+        self.finish_failover_slot(key, outcome);
+        outcome
+    }
+
+    /// Sends a coordinator attention note at most once per rest window (`until_ms`, rule B3),
+    /// announcing and waking delivery so idle recipients receive it immediately.
+    pub(super) fn notify_coordinator_attention(
+        &self,
+        op: &'static str,
+        key: PaneKey,
+        why: &str,
+        said: Option<&str>,
+        until_ms: u64,
+    ) {
+        let now = SystemClock.now_ms();
+        {
+            let mut slots = self.slots();
+            let slot = slots.entry(key).or_default();
+            if slot.attention_until_ms.is_some_and(|prev| prev > now) {
+                return;
+            }
+            slot.attention_until_ms = Some(until_ms);
+        }
+        match self.board.tell_coordinator_attention(key.member, why, said) {
+            Ok(true) => {
+                self.announce(key.member);
+                self.wake.notify_one();
+            }
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(op, error = %err, "board side-effect failed");
+            }
+        }
+    }
+
+    /// Executes a deferred manual worker backup move once its terminal is at rest.
+    pub(super) fn move_worker_to_backup_at_rest(self: &Arc<Self>, key: PaneKey) {
+        let now = self.now_ms();
+        let why = {
+            let mut slots = self.slots();
+            let Some(slot) = slots.get_mut(&key) else {
+                return;
+            };
+            let busy = slot.live.as_ref().is_some_and(|live| live.command_running || !live.telling.at_rest(now));
+            if busy {
+                return;
+            }
+            slot.move_to_backup_at_rest.take()
+        };
+        if let Some(why) = why {
+            self.move_worker_to_backup_manual(key, &why, false);
+        }
     }
 
     pub(super) fn finish_failover_slot(&self, key: PaneKey, outcome: FailoverOutcome) {
@@ -690,30 +898,136 @@ impl BoardRuntime {
         }
     }
 
-    pub(super) fn move_to_backup_two_phase(
+    fn move_to_backup_core(
         self: &Arc<Self>,
         key: PaneKey,
         why: &str,
         holds_turn: bool,
+        allow_named: bool,
+        expected_pane_id: Option<&str>,
+        cooldown: Option<(u64, &str)>,
     ) -> FailoverOutcome {
-        let Some(task) = key.task else {
-            return FailoverOutcome::NotEligible;
+        let pane_matches = |expected: &str| {
+            self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| live.pane_id == expected)
         };
         let ledger = self.board.ledger();
-
-        // Phase A: validate eligibility, persist pending_handoffs, and revoke outgoing grant.
-        let prepared: Option<Member> = {
+        let Some(task) = key.task else {
+            // Standing seat automatic failover: Leads exchange runs + args in place with their
+            // backup row; Chief and Counsel have no backups.
             let _turn = (!holds_turn).then(|| self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            if let Some(expected) = expected_pane_id {
+                if !pane_matches(expected) {
+                    return FailoverOutcome::Stale;
+                }
+            }
             if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
                 return FailoverOutcome::NotEligible;
             }
             let Ok(Some(member)) = ledger.member(key.member) else {
                 return FailoverOutcome::NotEligible;
             };
-            if member.stopped || self.is_paused(member.project_id) {
+            let record_standing_cooldown = || {
+                if let Some((until, reason)) = cooldown {
+                    warn_err("record_cooldown_standing", self.board.record_cooldown(member.id, until, reason));
+                }
+            };
+            if !member.standing()
+                || member.role != MemberRole::Lead
+                || member.stopped
+                || self.is_paused(member.project_id)
+            {
+                if member.standing() {
+                    record_standing_cooldown();
+                }
                 return FailoverOutcome::NotEligible;
             }
-            let Ok(Some(backup)) = self.board.failover_candidate(key.member, task) else {
+            if ledger.switch_of(member.id).ok().flatten().is_some() {
+                record_standing_cooldown();
+                return FailoverOutcome::NotEligible;
+            }
+            let Ok(Some(backup)) = self.board.backup_to_use(&member) else {
+                record_standing_cooldown();
+                return FailoverOutcome::NotEligible;
+            };
+            let now = SystemClock.now_ms();
+            let failed_until = cooldown.map_or_else(|| now.saturating_add(DEFAULT_QUOTA_COOLDOWN_MS), |(u, _)| u);
+            let switch = cf_ledger::Switch {
+                harness: backup.harness.clone(),
+                model: backup.model.clone(),
+                effort: backup.effort.clone(),
+                model_name: backup.model_name.clone(),
+                asked_at_ms: now,
+                swap: true,
+                why: Some(why.to_owned()),
+            };
+            if ledger.switch_set(member.id, &switch).is_err() {
+                record_standing_cooldown();
+                return FailoverOutcome::NotEligible;
+            }
+            return match self.switch_member_with(member.id, Some(failed_until)) {
+                Ok(()) => {
+                    tracing::info!(
+                        member_id = member.id,
+                        backup_id = backup.id,
+                        why,
+                        "lead automatic backup exchange committed"
+                    );
+                    FailoverOutcome::Moved
+                }
+                Err(err) => {
+                    tracing::warn!(member_id = member.id, error = %err, "lead backup exchange failed");
+                    warn_err("lead_swap_clear", ledger.switch_clear(member.id));
+                    record_standing_cooldown();
+                    FailoverOutcome::NotEligible
+                }
+            };
+        };
+
+        // Phase A: validate eligibility, persist pending_handoffs, and revoke outgoing grant.
+        let prepared: Option<Member> = {
+            let _turn = (!holds_turn).then(|| self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            if let Some(expected) = expected_pane_id {
+                if !pane_matches(expected) {
+                    return FailoverOutcome::Stale;
+                }
+            }
+            if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+                return FailoverOutcome::NotEligible;
+            }
+            if let Some((until, reason)) = cooldown {
+                warn_err("record_cooldown_worker", self.board.record_cooldown(key.member, until, reason));
+            }
+            let Ok(Some(member)) = ledger.member(key.member) else {
+                return FailoverOutcome::NotEligible;
+            };
+            if !allow_named && (member.stopped || self.is_paused(member.project_id)) {
+                return FailoverOutcome::NotEligible;
+            }
+            let candidate = if allow_named {
+                let Ok(Some(t)) = ledger.task(task) else {
+                    return FailoverOutcome::NotEligible;
+                };
+                let under_way = matches!(
+                    t.state,
+                    cf_proto::TaskState::Queued | cf_proto::TaskState::Working | cf_proto::TaskState::Waiting
+                );
+                if t.assignee != Some(key.member)
+                    || !under_way
+                    || !member.role.takes_tasks()
+                    || member.backup_of.is_some()
+                {
+                    None
+                } else {
+                    ledger
+                        .backup_of(member.id)
+                        .ok()
+                        .flatten()
+                        .filter(|b| !b.left && !b.stopped && ledger.open_task_of(b.id).ok().flatten().is_none())
+                }
+            } else {
+                self.board.failover_candidate(key.member, task).ok().flatten()
+            };
+            let Some(backup) = candidate else {
                 return FailoverOutcome::NotEligible;
             };
             let now = SystemClock.now_ms();
@@ -751,13 +1065,11 @@ impl BoardRuntime {
             warn_err("pending_handoff_clear_missing_member", ledger.pending_handoff_clear(task));
             return FailoverOutcome::NotEligible;
         };
-        if member.stopped || self.is_paused(member.project_id) {
+        if !allow_named && (member.stopped || self.is_paused(member.project_id)) {
             warn_err("pending_handoff_clear_paused", ledger.pending_handoff_clear(task));
             return FailoverOutcome::NotEligible;
         }
         if !stopped {
-            // Outgoing writer could not be confirmed stopped: keep `pending_handoffs` durable,
-            // refuse to start the backup on the shared project folder, and alert the person.
             tracing::warn!(
                 member_id = key.member,
                 task_id = task,
@@ -781,8 +1093,17 @@ impl BoardRuntime {
         }
         // Capture active worker task conversation before archiving so we copy its record off-turn (`A2-16`).
         let ended_conv = ledger.conversation_of(key.member, Some(task)).ok().flatten();
+        let now = SystemClock.now_ms();
         let committed = ledger.atomic(|| -> Result<Option<Member>, BoardError> {
-            let moved = self.board.moved_to_backup(key.member, task, why)?;
+            let moved = self.board.moved_to_backup_with(key.member, task, why, allow_named)?;
+            if moved.is_some() && !allow_named {
+                // Rule B2: every automatic move rests the failed primary runs at least `target_until`.
+                let (target_until, reason) = cooldown.unwrap_or((now.saturating_add(DEFAULT_QUOTA_COOLDOWN_MS), why));
+                let existing = ledger.member_cooldown_active(key.member, now)?.map_or(0, |c| c.until_ms);
+                if target_until > existing {
+                    ledger.member_cooldown_set(key.member, target_until, reason)?;
+                }
+            }
             ledger.pending_handoff_clear(task)?;
             Ok(moved)
         });
@@ -798,13 +1119,157 @@ impl BoardRuntime {
             from_member = key.member,
             to_member = backup.id,
             task_id = task,
+            manual = allow_named,
             "failover committed after confirmed stop"
         );
         self.announce(key.member);
         self.announce(backup.id);
-        // Its backup's terminal is started for it.
         self.wake.notify_one();
         FailoverOutcome::Moved
+    }
+
+    /// Reads the candidate conversation `(name, from_after_task_id)` for `(member, of_task)`
+    /// without mutating the ledger or touching the filesystem.
+    fn candidate_conversation(
+        &self,
+        member: &Member,
+        of_task: Option<i64>,
+    ) -> Result<Option<(String, Option<i64>)>, String> {
+        let ledger = self.board.ledger();
+        if let Some(name) = ledger
+            .conversation_of(member.id, of_task)
+            .map_err(|e| e.to_string())?
+            .filter(|(on, _)| *on == member.harness)
+            .map(|(_, name)| name)
+        {
+            return Ok(Some((name, None)));
+        }
+        if let Some(task_id) = of_task {
+            if let Some(prev_id) =
+                ledger.task(task_id).map_err(|e| e.to_string())?.and_then(|t| t.continue_from_task_id)
+            {
+                if let Some(prev_name) = ledger
+                    .earlier_conversation_for_task(member.id, prev_id, &member.harness)
+                    .map_err(|e| e.to_string())?
+                {
+                    return Ok(Some((prev_name, Some(prev_id))));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Checks on disk whether `key`'s candidate conversation record exists, intended to be called
+    /// **outside** `self.turn` so filesystem lookups never block concurrent board calls.
+    pub(super) fn check_conversation_off_turn(&self, key: PaneKey) -> Option<(String, bool)> {
+        let ledger = self.board.ledger();
+        let member = ledger.member(key.member).ok().flatten()?;
+        let (name, prev_task) = self.candidate_conversation(&member, key.task).ok().flatten()?;
+        let harness = self.harnesses.get(member.harness.as_str())?;
+        if harness.names_a_conversation(&member.args) {
+            return None;
+        }
+        let folders = crate::history::Folders::of(&self.cfg.env)?;
+        let project = ledger.project(member.project_id).ok().flatten()?;
+        let cwd = cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
+        let record_key = PaneKey { member: member.id, task: prev_task.or(key.task) };
+        let launch_dir = self.launch_dir(&project, &member, record_key);
+        let exists = crate::history::record_exists(harness.as_ref(), &folders.place(&cwd, Some(&launch_dir)), &name);
+        Some((name, exists))
+    }
+
+    /// Prefetches on-disk conversation record existence outside `self.turn` for board calls that
+    /// launch existing terminals (`ProjectResume`, `MemberStart`).
+    pub(super) fn prefetch_conversations(
+        &self,
+        caller: &Caller,
+        project: Option<&str>,
+        call: &BoardCall,
+    ) -> HashMap<PaneKey, (String, bool)> {
+        let mut out = HashMap::new();
+        let Ok(proj) = self.project_for(caller, project) else {
+            return out;
+        };
+        let ledger = self.board.ledger();
+        let keys: Vec<PaneKey> = match call {
+            BoardCall::ProjectResume => ledger
+                .members(proj.id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| !m.stopped)
+                .flat_map(|m| self.keys_of(&m))
+                .collect(),
+            BoardCall::MemberStart { name } => ledger
+                .member_by_name(proj.id, name)
+                .ok()
+                .flatten()
+                .map(|m| {
+                    let mut ks = self.keys_of(&m);
+                    // Include lined `--after` tasks that `member_started` may immediately dispatch.
+                    if m.role.takes_tasks() {
+                        for t in ledger.tasks(proj.id).unwrap_or_default() {
+                            if t.state == cf_proto::TaskState::Lined
+                                && t.continue_from_task_id.is_some()
+                                && (t.assignee.is_none() || t.assignee == Some(m.id))
+                            {
+                                ks.push(PaneKey { member: m.id, task: Some(t.id) });
+                            }
+                        }
+                    }
+                    ks
+                })
+                .unwrap_or_default(),
+            _ => return out,
+        };
+        for key in keys {
+            if let Some(res) = self.check_conversation_off_turn(key) {
+                out.insert(key, res);
+            }
+        }
+        out
+    }
+
+    /// Resolves the conversation to resume for `(member, of_task)` under rules T1–T5.
+    ///
+    /// Uses `pre_checked` when it matches the candidate name (so production callers run zero disk
+    /// lookups under `self.turn`). Missing records are silently forgotten so the terminal starts
+    /// fresh with zero note.
+    fn conversation_to_take_up(
+        &self,
+        project: &Project,
+        member: &Member,
+        of_task: Option<i64>,
+        cwd: &Path,
+        harness: &dyn cf_harness::Harness,
+        pre_checked: &ConvCheck,
+    ) -> Result<Option<String>, String> {
+        if matches!(pre_checked, ConvCheck::ForceNew) {
+            return Ok(None);
+        }
+        let Some((name, prev_task)) = self.candidate_conversation(member, of_task)? else {
+            return Ok(None);
+        };
+        let exists = match pre_checked {
+            ConvCheck::Checked(checked, ok) if *checked == name => *ok,
+            _ => crate::history::Folders::of(&self.cfg.env).is_none_or(|f| {
+                let record_key = PaneKey { member: member.id, task: prev_task.or(of_task) };
+                let record_dir = self.launch_dir(project, member, record_key);
+                crate::history::record_exists(harness, &f.place(cwd, Some(&record_dir)), &name)
+            }),
+        };
+        let ledger = self.board.ledger();
+        if !exists {
+            if prev_task.is_none() {
+                ledger.conversation_forget(member.id, of_task).map_err(|e| e.to_string())?;
+            }
+            return Ok(None);
+        }
+        if prev_task.is_some() {
+            ledger
+                .conversation_set(member.id, of_task, &member.harness, &name, SystemClock.now_ms())
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(Some(name))
     }
 
     pub(super) fn try_start(
@@ -812,6 +1277,7 @@ impl BoardRuntime {
         member: &Member,
         key: PaneKey,
         pre_seen: Option<SeenTo>,
+        pre_checked: &ConvCheck,
     ) -> Result<(LivePane, Arc<PaneHandle>), String> {
         let ledger = self.board.ledger();
         let project = ledger.project(member.project_id).map_err(|e| e.to_string())?.ok_or("its project is gone")?;
@@ -884,35 +1350,12 @@ impl BoardRuntime {
         // row in `earlier_conversations` for the same `(member, harness)` and persist it onto T-k
         // before launching so chained `--after` tasks need no chain walk.
         let of_task = key.task;
-        let mut kept = ledger
-            .conversation_of(member.id, of_task)
-            .map_err(|e| e.to_string())?
-            .filter(|(on, _)| *on == member.harness)
-            .map(|(_, name)| name);
-        if kept.is_none() {
-            if let Some(task_id) = of_task {
-                if let Some(prev_id) =
-                    ledger.task(task_id).map_err(|e| e.to_string())?.and_then(|t| t.continue_from_task_id)
-                {
-                    if let Some(prev_name) = ledger
-                        .earlier_conversation_for_task(member.id, prev_id, &member.harness)
-                        .map_err(|e| e.to_string())?
-                    {
-                        ledger
-                            .conversation_set(
-                                member.id,
-                                Some(task_id),
-                                &member.harness,
-                                &prev_name,
-                                SystemClock.now_ms(),
-                            )
-                            .map_err(|e| e.to_string())?;
-                        kept = Some(prev_name);
-                    }
-                }
-            }
-        }
         let fresh = Uuid::new_v4().to_string();
+        let kept = if harness.names_a_conversation(&member.args) {
+            None
+        } else {
+            self.conversation_to_take_up(&project, member, of_task, &cwd, harness.as_ref(), pre_checked)?
+        };
         let conversation = if harness.names_a_conversation(&member.args) {
             None
         } else {

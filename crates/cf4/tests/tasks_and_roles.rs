@@ -264,7 +264,7 @@ fn a_project_is_started_with_its_staff_and_its_chief_at_once_or_not_at_all() {
     assert!(!board().members.iter().any(|member| member.name == "w1" && member.running));
 
     // The same folder is not started a second time.
-    let again = start(vec![member("lead9", cf_proto::MemberRole::Lead, "scripted")], &folder);
+    let again = start(vec![member("chief9", cf_proto::MemberRole::Chief, "scripted")], &folder);
     let HostResponse::Error { message, .. } = again else { panic!("{again:?}") };
     assert!(message.contains("is a project already: Fresh start"), "{message}");
     assert_eq!(board().members.len(), 2);
@@ -515,9 +515,6 @@ const LEAD_OPENS_AND_GIVES: &str = "cf4 inbox > /dev/null && cf4 task new 'Write
 
 const LEAD_CHECKS_AND_FINISHES: &str = "cf4 inbox > /dev/null && grep -qx hi hello.txt && cf4 task accept T-2 > /dev/null && cf4 task finish 'hello.txt holds hi: w1 wrote it, and I read it myself' > /dev/null";
 
-const WORKER_WRITES_HI: &str =
-    "cf4 inbox > /dev/null && echo hi > hello.txt && cf4 task finish 'wrote hi into hello.txt'";
-
 /// The Lead demo on the stand-in. The person briefs a lead while the Chief is stopped. The
 /// lead builds A (T-1) with w1, finishes it, and starts B (T-3) at once, giving its task (T-4)
 /// to w2. Away the whole time, the Chief is brought nothing but A's one result. Brought back,
@@ -538,7 +535,6 @@ fn a_lead_finishes_a_and_starts_b_while_the_chief_is_away_and_the_chief_sends_a_
             &format!("cf4 inbox >> {chief_read} && grep -qx bye bye.txt && cf4 task check T-3 'read bye.txt: it holds bye' > /dev/null"),
         ],
     );
-    scene.cf4(&["team", "stop", "chief"]);
     scene.member(
         "lead1",
         "lead",
@@ -550,16 +546,35 @@ fn a_lead_finishes_a_and_starts_b_while_the_chief_is_away_and_the_chief_sends_a_
             "cf4 inbox > /dev/null && grep -qx bye bye.txt && cf4 task accept T-4 > /dev/null && cf4 task finish 'bye.txt holds bye; I read it' > /dev/null",
         ],
     );
-    scene.member("w1", "worker", &[WORKER_WRITES_HI]);
+    let go_a = scene.o("go-a");
+    scene.member(
+        "w1",
+        "worker",
+        &[&format!(
+            "cf4 inbox > /dev/null && while [ ! -f {go_a} ]; do sleep 0.05; done && echo hi > hello.txt && cf4 task finish 'hello.txt says hi'"
+        )],
+    );
     scene.member_tiered(
         "w2",
         "worker",
         "complex",
         &[&format!("cf4 inbox > /dev/null && while [ ! -f {go_b} ]; do sleep 0.1; done && echo bye > bye.txt && cf4 task finish 'wrote bye'")],
     );
-    scene.cf4(&["task", "new", "Say hi", "--brief", "A file hello.txt holding the single word hi.", "--to", "lead1"]);
+    scene.cf4_as_chief(&[
+        "task",
+        "new",
+        "Say hi",
+        "--brief",
+        "A file hello.txt holding the single word hi.",
+        "--to",
+        "lead1",
+    ]);
+    scene.wait_task("T-2", TaskState::Working);
+    // Queue B (T-3) behind A while Chief is still online, then pause Chief and let w1 finish.
+    scene.cf4_as_chief(&["task", "new", "Say bye", "--brief", "bye.txt holding bye", "--to", "lead1"]);
+    scene.cf4(&["team", "stop", "chief"]);
+    std::fs::write(&go_a, "").unwrap();
     scene.wait_task("T-1", TaskState::Finished);
-    scene.cf4(&["task", "new", "Say bye", "--brief", "bye.txt holding bye", "--to", "lead1"]);
 
     // Away: A finished, B in hand, A's one result waiting for the Chief, said by the demo's
     // own first look.
@@ -642,8 +657,8 @@ fn a_feature_given_to_a_lead_is_finished_by_it_checked_by_the_chief_and_comes_ba
         ],
     );
     scene.member("w1", "worker", &["cf4 inbox > /dev/null"]);
-    // Given by the person, as a task: the lead holds it, and its result goes to the Chief.
-    let given = scene.cf4(&["task", "new", "Say hi", "--brief", "hello.txt holding hi", "--to", "lead1"]);
+    // Given by the Chief: the lead holds it, and its result goes to the Chief.
+    let given = scene.cf4_as_chief(&["task", "new", "Say hi", "--brief", "hello.txt holding hi", "--to", "lead1"]);
     assert!(given.starts_with("T-1  queued  lead1  Say hi"), "{given}");
     scene.wait_task("T-1", TaskState::Checked);
     assert!(
@@ -653,7 +668,7 @@ fn a_feature_given_to_a_lead_is_finished_by_it_checked_by_the_chief_and_comes_ba
     );
     // An accept is not a check: refused, with how to record one.
     assert!(scene.out("accept.txt").contains("cf4 task check T-1"), "{}", scene.out("accept.txt"));
-    scene.cf4(&["task", "new", "Next", "--brief", "another feature", "--to", "lead1"]);
+    scene.cf4_as_chief(&["task", "new", "Next", "--brief", "another feature", "--to", "lead1"]);
     scene.wait_task("T-2", TaskState::Working);
     // Its task read by w1 before anything is sent back, so that what is seen after is what
     // the send-back left.
@@ -667,27 +682,20 @@ fn a_feature_given_to_a_lead_is_finished_by_it_checked_by_the_chief_and_comes_ba
     assert_eq!(scene.task_state("T-3"), Some(TaskState::Working));
 }
 
-/// The person's own flow, as the window's new-project form makes it: a plain folder, one lead
-/// and no Chief, with its own hands on. The lead's terminal is started with the project; it is
-/// told at its start that it does the work itself; briefed, it does the work itself (no worker
-/// task), and its one result comes to the person. Turned off, it is told so, once.
+/// `ProjectStart` requires a Chief and refuses `own_hands` on Leads; Chief starts immediately
+/// with `own_hands` on, while a freshly added Lead stays `Off::Ready` on demand until given work.
 #[test]
-fn a_project_with_one_lead_and_no_chief_starts_its_lead_and_brings_you_its_result() {
-    // Briefed with its first read, so that what it was told is in what it read.
+fn a_project_starts_with_mandatory_chief_and_on_demand_lead() {
     let scene =
         Scene::with(Scripted { door: Door::TypedLine, start: Start::Normal, briefed: false, says: Says::Nothing });
     let folder = scene.root.join("fresh");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("README.md"), "fresh\n").unwrap();
     let (first, told) = (scene.o("first-read.txt"), scene.o("told.txt"));
+    let chief_steps = scene.root.join("chief.steps");
+    std::fs::write(&chief_steps, format!("cf4 inbox > {first}\ncf4 inbox > {told}\n")).unwrap();
     let lead_steps = scene.root.join("lead1.steps");
-    std::fs::write(
-        &lead_steps,
-        format!(
-            "cf4 inbox > {first} && echo hi > hello.txt && cf4 task finish 'hello.txt holds hi; I wrote it and read it myself' > /dev/null\ncf4 inbox > {told}\n"
-        ),
-    )
-    .unwrap();
+    std::fs::write(&lead_steps, "cf4 inbox > /dev/null\n").unwrap();
     let worker_steps = scene.root.join("w1.steps");
     std::fs::write(&worker_steps, "cf4 inbox > /dev/null\n").unwrap();
     let spec = |name: &str, role, steps: &Path, own_hands| cf_proto::board::MemberSpec {
@@ -702,13 +710,43 @@ fn a_project_with_one_lead_and_no_chief_starts_its_lead_and_brings_you_its_resul
         args: vec![steps.to_string_lossy().into_owned()],
         own_hands,
     };
+    let no_chief = asked(
+        &scene,
+        cf_proto::BoardCall::ProjectStart {
+            dir: folder.to_string_lossy().into_owned(),
+            name: Some("Solo".to_owned()),
+            members: vec![spec("lead1", cf_proto::MemberRole::Lead, &lead_steps, false)],
+            specs: None,
+        },
+    );
+    assert!(
+        matches!(no_chief, HostResponse::Error { ref message, .. } if message.contains("one Chief")),
+        "{no_chief:?}"
+    );
+    let bad_lead = asked(
+        &scene,
+        cf_proto::BoardCall::ProjectStart {
+            dir: folder.to_string_lossy().into_owned(),
+            name: Some("Solo".to_owned()),
+            members: vec![
+                spec("chief", cf_proto::MemberRole::Chief, &chief_steps, true),
+                spec("lead1", cf_proto::MemberRole::Lead, &lead_steps, true),
+            ],
+            specs: None,
+        },
+    );
+    assert!(
+        matches!(bad_lead, HostResponse::Error { ref message, .. } if message.contains("own hands")),
+        "{bad_lead:?}"
+    );
     let started = asked(
         &scene,
         cf_proto::BoardCall::ProjectStart {
             dir: folder.to_string_lossy().into_owned(),
             name: Some("Solo".to_owned()),
             members: vec![
-                spec("lead1", cf_proto::MemberRole::Lead, &lead_steps, true),
+                spec("chief", cf_proto::MemberRole::Chief, &chief_steps, true),
+                spec("lead1", cf_proto::MemberRole::Lead, &lead_steps, false),
                 spec("w1", cf_proto::MemberRole::Worker, &worker_steps, false),
             ],
             specs: None,
@@ -717,36 +755,34 @@ fn a_project_with_one_lead_and_no_chief_starts_its_lead_and_brings_you_its_resul
     let HostResponse::Board { reply } = started else { panic!("{started:?}") };
     let BoardReply::ProjectStarted { chief_failed, not_started, .. } = *reply else { panic!("{reply:?}") };
     assert_eq!((chief_failed, not_started), (None, Vec::new()));
-    let cf4 = |args: &[&str]| {
-        let done = Program::new(env!("CARGO_BIN_EXE_cf4"))
+    let cf4_raw = |args: &[&str]| {
+        Program::new(env!("CARGO_BIN_EXE_cf4"))
             .args(["--project", "solo"])
             .args(args)
             .cwd(&scene.root)
             .env("CF4_SOCKET", &scene.host.socket)
             .output()
-            .unwrap();
+            .unwrap()
+    };
+    let cf4 = |args: &[&str]| {
+        let done = cf4_raw(args);
         assert!(done.success(), "{args:?}: {}", String::from_utf8_lossy(&done.stderr));
         String::from_utf8_lossy(&done.stdout).into_owned()
     };
-    // The lead's terminal is up with the project, before anything is written to it.
-    wait(10, "the lead's terminal", || {
-        cf4(&["board"]).lines().any(|line| line.starts_with("  lead1  lead (own hands)  scripted  idle"))
+    wait(10, "Chief terminal live", || {
+        cf4(&["board"]).lines().any(|line| line.starts_with("  chief  chief (own hands)  scripted  idle"))
     });
-    cf4(&["task", "new", "Say hi", "--brief", "hello.txt holding hi", "--to", "lead1"]);
-    wait(20, "the lead's finish", || cf4(&["board"]).contains("T-1  finished by lead1"));
-    let read = scene.out("first-read.txt");
-    assert!(read.contains("Do with your own hands is on") && !read.contains("own hands is off"), "{read}");
-    // It did the work itself: no task was given to a worker.
-    assert!(!cf4(&["board"]).contains("T-2"), "{}", cf4(&["board"]));
-    // Its one result came to the person.
-    let yours = cf4(&["messages"]);
-    assert_eq!(yours.matches("result from lead1 · T-1").count(), 1, "{yours}");
-    // Turned off: told once.
-    assert!(cf4(&["team", "hands", "lead1", "off"]).contains("lead1's own hands is off"));
-    cf4(&["team", "hands", "lead1", "off"]);
-    wait(20, "the lead to be told", || scene.out("told.txt").contains("turned \"do with your own hands\" off"));
-    assert_eq!(scene.out("told.txt").matches("own hands").count(), 1, "{}", scene.out("told.txt"));
-    assert!(cf4(&["board"]).contains("lead1  lead  scripted"));
+    let json_board: BoardReply = serde_json::from_str(&cf4(&["--json", "board"])).unwrap();
+    let BoardReply::Board { board } = json_board else { panic!("expected Board") };
+    let lead_view = board.members.iter().find(|m| m.name == "lead1").unwrap();
+    assert!(!lead_view.running && lead_view.off == Some(cf_proto::Off::Ready), "{lead_view:?}");
+    cf4(&["say", "chief", "Hello Chief."]);
+    wait(15, "chief first read", || scene.out("first-read.txt").contains("Do with your own hands is on"));
+    assert!(cf4(&["team", "hands", "chief", "off"]).contains("chief's own hands is off"));
+    cf4(&["team", "hands", "chief", "off"]);
+    wait(15, "chief notified once", || scene.out("told.txt").contains("turned \"do with your own hands\" off"));
+    assert_eq!(scene.out("told.txt").matches("own hands").count(), 1);
+    assert!(!cf4_raw(&["team", "hands", "lead1", "on"]).success());
 }
 
 /// Through the host: a worker is given two tasks at once, one by tier and one by name. The first
@@ -874,17 +910,9 @@ fn the_image_designer_runs_on_codex_alone_takes_its_task_with_no_tier_and_its_re
         let said = scene.cf4_fails(&line);
         assert!(said.contains(why), "{why:?} in {said}");
     }
-    assert!(scene
-        .cf4_fails(&["task", "new", "Logo", "--brief", "Draw it.", "--role", "designer"])
-        .contains("this project has no image designer"));
-    scene.cf4(&["team", "add", "d1", "--role", "designer", "--harness", "codex", "--", &file]);
-    assert!(scene
-        .cf4_fails(&["team", "add", "d2", "--role", "designer", "--harness", "codex"])
-        .contains("a project has one image designer: @d1"));
-    assert!(scene
-        .cf4_fails(&["task", "new", "Logo", "--brief", "Draw it.", "--role", "designer", "--tier", "light"])
-        .contains("has no tier"));
-    scene.cf4(&[
+    // Unified tier-less routing (`CCB-09`): routing `--role designer` before hiring a designer
+    // waits in FIFO line for the empty slot and dispatches automatically once `d1` is added.
+    let lined = scene.cf4(&[
         "task",
         "new",
         "Logo",
@@ -893,6 +921,12 @@ fn the_image_designer_runs_on_codex_alone_takes_its_task_with_no_tier_and_its_re
         "--role",
         "designer",
     ]);
+    assert!(lined.contains("in line") && lined.contains("empty designer slot"), "{lined}");
+    scene.cf4(&["team", "add", "d1", "--role", "designer", "--harness", "codex", "--", &file]);
+    assert!(scene.cf4_fails(&["team", "add", "d2", "--role", "designer", "--harness", "codex"]).contains("designer"));
+    assert!(scene
+        .cf4_fails(&["task", "new", "Logo", "--brief", "Draw it.", "--role", "designer", "--tier", "light"])
+        .contains("has no tier"));
     scene.wait_task("T-1", TaskState::Done);
     let shown = scene.cf4(&["task", "show", "T-1"]);
     assert!(shown.contains("· images/logo.png: a PNG image, 512 × 256, 24 bytes"), "{shown}");
@@ -1081,7 +1115,7 @@ fn a_task_whose_member_cannot_start_starts_over_with_its_backup_and_its_giver_is
     );
     let told = scene.cf4(&["inbox"]);
     assert!(
-        told.contains("T-1 is moved to @w1-backup, w1's backup: w1 could not run it (its harness ended at start 2 times in a row). It finishes there."),
+        told.contains("T-1 is moved to @w1-backup, w1's backup: w1 could not run it (harness exited during startup 2 times in a row). It finishes there."),
         "{told}"
     );
     assert!(!told.contains("has not reached"), "told once: {told}");
@@ -1136,7 +1170,7 @@ fn a_worker_out_of_quota_after_reading_your_answer_hands_the_task_and_the_answer
     let given = scene.out("backup-read.txt");
     assert!(given.contains(&format!("@w1 asked {asked}: \"Which word?\"; it was answered: hi")), "{given}");
     let told = scene.cf4(&["inbox"]);
-    let why = "T-1 is moved to @w1-backup, w1's backup: w1 could not run it (its quota ran out: 429 Rate limit reached for requests). It finishes there.";
+    let why = "T-1 is moved to @w1-backup, w1's backup: w1 could not run it (quota reached: 429 Rate limit reached for requests). It finishes there.";
     assert_eq!(told.matches(why).count(), 1, "told once: {told}");
     assert_eq!(std::fs::read_to_string(scene.root.join("w1.steps.turn")).unwrap().trim(), "2", "w1 was not reminded");
 }
@@ -1182,7 +1216,7 @@ fn a_worker_refused_before_it_reads_your_answer_hands_the_task_and_the_answer_to
     let given = scene.out("backup-read.txt");
     assert!(given.contains(&format!("@w1 asked {asked}: \"Which word?\"; it was answered: hi")), "{given}");
     let told = scene.cf4(&["inbox"]);
-    assert!(told.contains("w1 could not run it (its quota ran out: You have hit your usage limit)"), "{told}");
+    assert!(told.contains("w1 could not run it (quota reached: You have hit your usage limit)"), "{told}");
     assert_eq!(std::fs::read_to_string(scene.root.join("w1.steps.turn")).unwrap().trim(), "2", "not typed to again");
 }
 
@@ -1214,9 +1248,9 @@ fn a_worker_out_of_credit_goes_to_its_backup_and_a_backup_out_of_quota_is_told_o
         yours = scene.cf4(&["messages"]);
         yours.contains("provider refused")
     });
-    let moved = "T-1 is moved to @w1-backup, w1's backup: w1 could not run it (its account is out of credit: 402 Your credit balance is too low). It finishes there.";
+    let moved = "T-1 is moved to @w1-backup, w1's backup: w1 could not run it (account out of credit: 402 Your credit balance is too low). It finishes there.";
     assert_eq!(yours.matches(moved).count(), 1, "{yours}");
-    let refused = "Worker w1-backup's provider refused its turn while it held T-1: its quota ran out.\nWhat its harness said (not a report, and not the board's words):\n> 429 Rate limit reached\n";
+    let refused = "Worker w1-backup's provider refused its turn while it held T-1: quota reached.\nWhat its harness said (not a report, and not the board's words):\n> 429 Rate limit reached\n";
     assert_eq!(yours.matches(refused).count(), 1, "{yours}");
     std::thread::sleep(std::time::Duration::from_secs(3));
     assert_eq!(scene.cf4(&["messages"]).matches("provider refused").count(), 1, "told once");
@@ -1269,12 +1303,12 @@ fn a_task_whose_harness_errs_or_asks_to_sign_in_and_stays_so_goes_to_the_backup(
     );
     let told = scene.cf4(&["inbox"]);
     assert!(
-        told.contains("T-1 is moved to @w1-backup, w1's backup: w1 could not run it (its harness reported an error"),
+        told.contains("T-1 is moved to @w1-backup, w1's backup: w1 could not run it (harness reported an error"),
         "{told}"
     );
     assert!(
         told.contains(
-            "T-2 is moved to @w2-backup, w2's backup: w2 could not run it (its harness waits to be signed in"
+            "T-2 is moved to @w2-backup, w2's backup: w2 could not run it (harness is waiting to be signed in"
         ),
         "{told}"
     );
@@ -1355,7 +1389,6 @@ fn a_question_about_reopened_a_leaves_b_as_it_was_and_its_answer_comes_back_abou
             "cf4 inbox > q.txt && cf4 answer \"$(sed -n 's/^\\(m-[0-9]*\\) · question.*/\\1/p' q.txt)\" 'Yes: exactly the two bytes hi.' > /dev/null",
         ],
     );
-    scene.cf4(&["team", "stop", "chief"]);
     scene.member(
         "lead1",
         "lead",
@@ -1367,16 +1400,34 @@ fn a_question_about_reopened_a_leaves_b_as_it_was_and_its_answer_comes_back_abou
             &format!("cf4 inbox > {answer}"),
         ],
     );
-    scene.member("w1", "worker", &[WORKER_WRITES_HI]);
+    let go_a = scene.o("go-a");
+    scene.member(
+        "w1",
+        "worker",
+        &[&format!(
+            "cf4 inbox > /dev/null && while [ ! -f {go_a} ]; do sleep 0.05; done && echo hi > hello.txt && cf4 task finish 'hello.txt says hi'"
+        )],
+    );
     scene.member_tiered(
         "w2",
         "worker",
         "complex",
         &[&format!("cf4 inbox > /dev/null && while [ ! -f {go_b} ]; do sleep 0.1; done && echo bye > bye.txt && cf4 task finish 'wrote bye'")],
     );
-    scene.cf4(&["task", "new", "Say hi", "--brief", "A file hello.txt holding the single word hi.", "--to", "lead1"]);
+    scene.cf4_as_chief(&[
+        "task",
+        "new",
+        "Say hi",
+        "--brief",
+        "A file hello.txt holding the single word hi.",
+        "--to",
+        "lead1",
+    ]);
+    scene.wait_task("T-2", TaskState::Working);
+    scene.cf4_as_chief(&["task", "new", "Say bye", "--brief", "bye.txt holding bye", "--to", "lead1"]);
+    scene.cf4(&["team", "stop", "chief"]);
+    std::fs::write(&go_a, "").unwrap();
     scene.wait_task("T-1", TaskState::Finished);
-    scene.cf4(&["task", "new", "Say bye", "--brief", "bye.txt holding bye", "--to", "lead1"]);
     scene.wait_task("T-4", TaskState::Working);
     scene.cf4(&["team", "start", "chief"]);
     wait(30, "the lead's question", || scene.out("asked.txt").contains("is sent to chief"));
@@ -1418,7 +1469,6 @@ fn no_finish_reminder_reaches_a_lead_while_its_question_is_outstanding() {
             "cf4 inbox > q.txt && cf4 answer \"$(sed -n 's/^\\(m-[0-9]*\\) · question.*/\\1/p' q.txt)\" 'Yes: exactly the two bytes hi.' > /dev/null",
         ],
     );
-    scene.cf4(&["team", "stop", "chief"]);
     scene.member(
         "lead1",
         "lead",
@@ -1429,7 +1479,8 @@ fn no_finish_reminder_reaches_a_lead_while_its_question_is_outstanding() {
             &format!("cf4 inbox > {nudged}"),
         ],
     );
-    scene.cf4(&["task", "new", "Say hi", "--brief", "hello.txt holding hi", "--to", "lead1"]);
+    scene.cf4_as_chief(&["task", "new", "Say hi", "--brief", "hello.txt holding hi", "--to", "lead1"]);
+    scene.cf4(&["team", "stop", "chief"]);
     scene.wait_task("T-1", TaskState::Finished);
     // You send it back; the lead asks the Chief, which is away.
     scene.cf4(&["task", "rework", "T-1", "hello.txt must hold exactly hi"]);
@@ -1457,7 +1508,6 @@ fn no_finish_reminder_reaches_a_lead_while_its_question_is_outstanding() {
 fn a_lead_quiet_with_its_feature_open_is_asked_once(scene: Scene) {
     let asked = scene.o("asked.txt");
     scene.member("chief", "chief", &["cf4 inbox > /dev/null"]);
-    scene.cf4(&["team", "stop", "chief"]);
     scene.member(
         "lead1",
         "lead",
@@ -1468,7 +1518,8 @@ fn a_lead_quiet_with_its_feature_open_is_asked_once(scene: Scene) {
             "cf4 inbox > /dev/null",
         ],
     );
-    scene.cf4(&["task", "new", "Say hi", "--brief", "hello.txt holding hi", "--to", "lead1"]);
+    scene.cf4_as_chief(&["task", "new", "Say hi", "--brief", "hello.txt holding hi", "--to", "lead1"]);
+    scene.cf4(&["team", "stop", "chief"]);
     wait(20, "the board's question", || scene.out("asked.txt").contains("Is it finished?"));
     let said = scene.out("asked.txt");
     assert!(said.contains("nudge from board · T-1") && said.contains("cf4 task finish T-1"), "{said}");

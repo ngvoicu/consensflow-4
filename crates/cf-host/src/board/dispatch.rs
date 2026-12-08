@@ -121,8 +121,10 @@ impl BoardRuntime {
                 return Ok(reply);
             }
         }
-        // Probe harness model lists OUTSIDE `self.turn` so slow subprocesses never stall the board.
+        // Probe harness model lists and saved session records OUTSIDE `self.turn` so slow
+        // subprocesses and disk checks never stall concurrent board calls.
         let prefetched = self.prefetch_models(&caller, project, &call);
+        let pre_convs = self.prefetch_conversations(&caller, project, &call);
         if let BoardCall::TaskAccept { task_id, .. } = &call {
             // Whether the caller may accept this task at all comes first: one who may not is
             // told so at once. Then the member's turn is waited for, before the board's own
@@ -199,7 +201,7 @@ impl BoardRuntime {
             &call,
             BoardCall::TaskNew { assignee: Some(_), tier: None, .. }
                 | BoardCall::TaskNew { assignee: None, tier: Some(_), .. }
-                | BoardCall::TaskNew { assignee: None, tier: None, role: Some(MemberRole::Designer), .. }
+                | BoardCall::TaskNew { assignee: None, tier: None, role: Some(_), .. }
                 | BoardCall::TaskNew { after: Some(_), .. }
         );
         let mut post_commit_start: Option<(Project, String)> = None;
@@ -265,15 +267,14 @@ impl BoardRuntime {
                     // otherwise started only for something to read.
                     let mut chief_failed = None;
                     let mut not_started = Vec::new();
-                    for coordinator in added.iter().filter(|member| member.role.outlives_tasks()) {
+                    for coordinator in added.iter().filter(|member| self.starts_unasked(member)) {
                         self.start_pane(coordinator, PaneKey::own(coordinator.id));
-                        let failed = self
-                            .slots()
-                            .get(&PaneKey::own(coordinator.id))
-                            .filter(|slot| slot.live.is_none())
-                            .map(|slot| {
-                                slot.start_error.clone().unwrap_or_else(|| "its terminal did not come up".to_owned())
-                            });
+                        let failed =
+                            self.slots().get(&PaneKey::own(coordinator.id)).filter(|slot| slot.live.is_none()).map(
+                                |slot| {
+                                    slot.start_error.clone().unwrap_or_else(|| "terminal failed to start".to_owned())
+                                },
+                            );
                         match (coordinator.role, failed) {
                             (MemberRole::Chief, failed) => chief_failed = failed,
                             (_, Some(why)) => {
@@ -376,7 +377,7 @@ impl BoardRuntime {
                         BoardCall::MemberAdd { name, role, .. } if role.outlives_tasks() => Some(name.clone()),
                         _ => None,
                     };
-                    let reply = self.in_project(&caller, &project, other, &prefetched)?;
+                    let reply = self.in_project(&caller, &project, other, &prefetched, &pre_convs)?;
                     if let Some(coord_name) = added_coord {
                         post_commit_start = Some((project.clone(), coord_name));
                     }
@@ -414,12 +415,15 @@ impl BoardRuntime {
             (None, _) => execute()?,
         };
         if let Some((proj, coord_name)) = post_commit_start {
-            // Start newly hired Chief/Lead terminal AFTER SQLite commit so no process spawn ever
-            // runs inside `ledger.atomic` (`A2-03`, `#6`).
+            // Start newly hired standing seats AFTER SQLite commit so no process spawn ever runs
+            // inside `ledger.atomic` (`A2-03`, `#6`). Fresh Leads stay idle until their first
+            // feature/message unless `give_next_in_line` already dispatched a waiting feature.
             if !self.is_paused(proj.id) {
                 if let Ok(Some(member)) = self.board.ledger().member_by_name(proj.id, &coord_name) {
-                    self.start_pane(&member, PaneKey::own(member.id));
-                    self.touched(&proj);
+                    if self.starts_unasked(&member) {
+                        self.start_pane(&member, PaneKey::own(member.id));
+                        self.touched(&proj);
+                    }
                 }
             }
         }
@@ -448,6 +452,7 @@ impl BoardRuntime {
         project: &Project,
         call: BoardCall,
         prefetched: &HashMap<String, cf_proto::ModelListing>,
+        pre_convs: &HashMap<PaneKey, (String, bool)>,
     ) -> Result<BoardReply, BoardError> {
         let board = &self.board;
         let message =
@@ -510,7 +515,7 @@ impl BoardRuntime {
                 }
                 // A Chief or a lead goes to another harness by a Switch alone, which hands its
                 // work over to the new conversation; a change would leave it with none.
-                if let Some(was) = was.as_ref().filter(|was| was.role.outlives_tasks() && was.harness != harness) {
+                if let Some(was) = was.as_ref().filter(|was| was.standing() && was.harness != harness) {
                     return Err(refused(format!(
                         "{} runs on {}: another harness is a Switch, which hands its work over to the new \
                          conversation (cf4 team switch {} --harness {harness} --model …; in the window, Switch)",
@@ -553,10 +558,16 @@ impl BoardRuntime {
             BoardCall::History { of, page, find, tools, before, limit } => {
                 let member = match (caller, of) {
                     (Caller::Member(member), None) => member.clone(),
-                    (Caller::Member(caller_m), Some(name)) if caller_m.role.is_counsel() => board
-                        .ledger()
-                        .member_by_name(project.id, &name)?
-                        .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?,
+                    (Caller::Member(caller_m), Some(name)) if caller_m.role.is_counsel() => {
+                        let target = board
+                            .ledger()
+                            .member_by_name(project.id, &name)?
+                            .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
+                        if target.id != caller_m.id && target.role.is_counsel() {
+                            return Err(refused("Counsel does not read another Counsel"));
+                        }
+                        target
+                    }
                     (Caller::Member(_), Some(_)) => {
                         return Err(refused("a team member reads its own history: cf4 history"))
                     }
@@ -574,7 +585,7 @@ impl BoardRuntime {
                 let model = runs.model_name.as_deref().or(runs.model.as_deref());
                 let effort = runs.effort.as_deref();
                 let currents: Vec<crate::history::Current<'_>> = if active_convs.is_empty() {
-                    if member.role.outlives_tasks() {
+                    if member.standing() {
                         vec![crate::history::Current {
                             harness: member.harness.as_str(),
                             name: None,
@@ -687,8 +698,82 @@ impl BoardRuntime {
                     .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
                 Ok(BoardReply::MemberSwitched { member: self.member_view(&member, true)? })
             }
-            BoardCall::MemberToBackup { .. } => {
-                Err(refused("manual switch to backup is not yet active on this branch"))
+            BoardCall::MemberToBackup { name, now } => {
+                let (member, backup) = board.member_to_backup(caller, project, &name)?;
+                let now_ms = SystemClock.now_ms();
+                if member.standing() {
+                    // Lead: atomic run+args exchange via `switch_member` (immediately when `now`,
+                    // paused, or unstarted; otherwise at the end of the current turn).
+                    board.ledger().switch_set(
+                        member.id,
+                        &cf_ledger::Switch {
+                            harness: backup.harness.clone(),
+                            model: backup.model.clone(),
+                            effort: backup.effort.clone(),
+                            model_name: backup.model_name.clone(),
+                            asked_at_ms: now_ms,
+                            swap: true,
+                            why: None,
+                        },
+                    )?;
+                    let has_terminal = {
+                        let mut slots = self.slots();
+                        let slot = slots.entry(PaneKey::own(member.id)).or_default();
+                        slot.change_at_rest = false;
+                        slot.swap_by = Some(match caller {
+                            Caller::Person => Party::Person,
+                            Caller::Member(m) => Party::Member(m.id),
+                        });
+                        slot.live.is_some()
+                    };
+                    if now || !has_terminal || self.is_paused(project.id) {
+                        self.switch_member(member.id)?;
+                    } else {
+                        self.wake.notify_one();
+                    }
+                } else {
+                    // Taking worker: rest primary for `MANUAL_COOLDOWN_MS`, clear backup rest
+                    // (rule B5), and move active routed AND named tasks (now or at turn end).
+                    let by_text = match caller {
+                        Caller::Person => "switched to backup by you".to_owned(),
+                        Caller::Member(c) => format!("switched to backup by @{}", c.name),
+                    };
+                    warn_err(
+                        "record_manual_cooldown",
+                        board.record_cooldown(member.id, now_ms.saturating_add(MANUAL_COOLDOWN_MS), &by_text),
+                    );
+                    warn_err("clear_backup_cooldown", board.clear_cooldown(backup.id));
+                    let open = board.ledger().open_tasks_of(member.id)?;
+                    for task in open {
+                        let under_way = matches!(
+                            task.state,
+                            cf_proto::TaskState::Queued | cf_proto::TaskState::Working | cf_proto::TaskState::Waiting
+                        );
+                        if !under_way {
+                            continue;
+                        }
+                        let key = PaneKey { member: member.id, task: Some(task.id) };
+                        let busy = self
+                            .slots()
+                            .get(&key)
+                            .and_then(|s| s.live.as_ref())
+                            .is_some_and(|live| live.command_running || !live.telling.at_rest(self.now_ms()));
+                        if now || !busy || self.is_paused(project.id) {
+                            self.move_worker_to_backup_manual(key, &by_text, true);
+                        } else {
+                            self.slots().entry(key).or_default().move_to_backup_at_rest = Some(by_text.clone());
+                            self.wake.notify_one();
+                        }
+                    }
+                    self.announce(backup.id);
+                }
+                let refreshed = board
+                    .ledger()
+                    .member(member.id)?
+                    .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
+                Ok(BoardReply::MemberSwitched {
+                    member: self.member_view(&refreshed, matches!(caller, Caller::Person))?,
+                })
             }
             BoardCall::MemberNewSession { name } => {
                 // Reuses `switch_member` on the member's current runs, lifting only the same-runs
@@ -823,20 +908,31 @@ impl BoardRuntime {
             }
             BoardCall::ProjectResume => {
                 Board::may_resume_or_close(caller, "resume a project")?;
+                if board.ledger().chief(project.id)?.is_none() {
+                    return Err(refused(
+                        "this project has no Chief: add one first (cf4 team add chief --role chief --harness <harness>)",
+                    ));
+                }
                 self.set_paused(project.id, false);
-                // The person's Start for each member that has somewhere to work and that they
-                // did not stop: the Chief and the leads, and each task's terminal of a member
-                // that takes tasks, each in the project's folder. The Chief first.
                 let mut members = board.ledger().members(project.id)?;
                 members.sort_by_key(|member| member.role != MemberRole::Chief);
                 let (mut started, mut not_started) = (Vec::new(), Vec::new());
                 for member in members {
-                    if member.stopped || !self.has_place(&member) {
+                    let should_start = if member.role.outlives_tasks() {
+                        self.starts_unasked(&member)
+                    } else {
+                        self.has_place(&member)
+                    };
+                    if member.stopped || !should_start {
                         continue;
                     }
                     let mut failures = Vec::new();
                     for key in self.keys_of(&member) {
-                        if let Some(why) = self.start_by_the_person(&member, key)? {
+                        if let Some(why) = self.start_by_the_person(
+                            &member,
+                            key,
+                            lifecycle::ConvCheck::from(pre_convs.get(&key).cloned()),
+                        )? {
                             failures.push(why);
                         }
                     }
@@ -874,7 +970,7 @@ impl BoardRuntime {
             }
             BoardCall::MemberStart { name } => {
                 let member = board.member_to_stop_or_start(caller, project, &name, "start a team member")?;
-                if self.is_paused(project.id) && member.role.outlives_tasks() {
+                if self.is_paused(project.id) && member.standing() {
                     return Err(refused(format!(
                         "{} is paused; resume the project to start {} (cf4 project resume)",
                         project.name, member.name
@@ -883,18 +979,21 @@ impl BoardRuntime {
                 board.ledger().member_set_stopped(member.id, false)?;
                 // Manual start clears any active quota cooldown early (`ARCH-21`).
                 warn_err("clear_cooldown", board.clear_cooldown(member.id));
+                if let Some(slot) = self.slots().get_mut(&PaneKey::own(member.id)) {
+                    slot.attention_until_ms = None;
+                }
                 // It takes what waits in line for it: what was given by its tier while each of
                 // the tier was stopped.
                 board.member_started(member.id)?;
                 let member = board.member_to_stop_or_start(caller, project, &name, "start a team member")?;
-                // Started now where it has work to be started for: the Chief's and a lead's own
-                // terminal always, each task's of a member that takes tasks. A worker with no
-                // task is started when it is given one. What came of it is the answer: a start
-                // that failed is not "started".
                 let mut failures = Vec::new();
                 if self.has_place(&member) {
                     for key in self.keys_of(&member) {
-                        if let Some(why) = self.start_by_the_person(&member, key)? {
+                        if let Some(why) = self.start_by_the_person(
+                            &member,
+                            key,
+                            lifecycle::ConvCheck::from(pre_convs.get(&key).cloned()),
+                        )? {
                             failures.push(why);
                         }
                     }
@@ -911,7 +1010,7 @@ impl BoardRuntime {
             BoardCall::Show => {
                 let board_view = self.view(project, caller)?;
                 if let Caller::Member(member) = caller {
-                    if member.role.outlives_tasks() {
+                    if member.standing() {
                         let roster_rev = self.roster_revision(project.id);
                         let key = self.key_of_caller(member);
                         if let Some(live) = self.slots().get_mut(&key).and_then(|s| s.live.as_mut()) {
@@ -1008,8 +1107,10 @@ impl BoardRuntime {
                 let cancelled = board.task_cancel(caller, project, id, reason.as_deref())?;
                 warn_err("pending_handoff_clear_cancel", board.ledger().pending_handoff_clear(cancelled.id));
                 if let Some(assignee_id) = cancelled.assignee {
-                    let is_coordinator =
-                        board.ledger().member(assignee_id)?.is_some_and(|member| member.role.coordinates());
+                    let is_coordinator = board
+                        .ledger()
+                        .member(assignee_id)?
+                        .is_some_and(|member| member.standing() && member.role.coordinates());
                     if !is_coordinator {
                         let now = SystemClock.now_ms();
                         warn_err(
@@ -1080,7 +1181,21 @@ impl BoardRuntime {
                     }
                     _ => result,
                 };
-                task(board.task_finish(caller, id, &result)?)
+                match board.task_finish(caller, id, &result) {
+                    Ok(done) => task(done),
+                    Err(err @ BoardError::Refused(_)) => {
+                        if err.to_string().contains("read your inbox before finishing") {
+                            if let Caller::Member(member) = caller {
+                                let key = self.key_of_caller(member);
+                                if let Some(live) = self.slots().get_mut(&key).and_then(|s| s.live.as_mut()) {
+                                    live.read_this_turn = None;
+                                }
+                            }
+                        }
+                        Err(err)
+                    }
+                    Err(err) => Err(err),
+                }
             }
             BoardCall::ForYou => {
                 let raw = board.for_you(caller, project)?;
@@ -1295,9 +1410,16 @@ impl BoardRuntime {
                     .ledger()
                     .member_by_name(project.id, &target_name)?
                     .ok_or_else(|| BoardError::NotFound(format!("no team member is named {target_name}")))?;
+                if matches!(caller, Caller::Member(c) if c.role.is_counsel() && target.id != c.id && target.role.is_counsel())
+                {
+                    return Err(refused("Counsel does not read another Counsel"));
+                }
+                if target.role.outlives_tasks() && !target.standing() {
+                    return Err(refused(format!("{} is a backup and has no terminal of its own", target.name)));
+                }
                 let tid = task_id.as_deref().map(Self::task_id).transpose()?;
                 let key = match tid {
-                    Some(id) if !target.role.outlives_tasks() => PaneKey { member: target.id, task: Some(id) },
+                    Some(id) if !target.standing() => PaneKey { member: target.id, task: Some(id) },
                     _ => PaneKey::own(target.id),
                 };
                 let pane_id = self

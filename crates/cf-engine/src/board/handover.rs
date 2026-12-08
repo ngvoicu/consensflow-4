@@ -145,20 +145,23 @@ impl Board {
         })
     }
 
-    /// The last thing the person wrote to a member on the board, its first line, and whether
-    /// the member wrote to the person after it. What was typed into its terminal is not here.
+    /// The last thing a standing member's principal (the Chief for a lead; the person for the
+    /// Chief or Counsel) wrote to it on the board, its first line, and whether it wrote back.
     fn last_words_to(&self, member: &Member) -> Result<Option<(String, bool)>, BoardError> {
+        let principal = if member.role == MemberRole::Lead {
+            self.ledger.chief(member.project_id)?.map_or(Party::Person, |c| Party::Member(c.id))
+        } else {
+            Party::Person
+        };
         let messages = self.ledger.messages_of(member.project_id)?;
-        let Some(last) = messages
-            .iter()
-            .rev()
-            .find(|message| message.from == Party::Person && message.to == Party::Member(member.id))
+        let Some(last) =
+            messages.iter().rev().find(|message| message.from == principal && message.to == Party::Member(member.id))
         else {
             return Ok(None);
         };
-        let answered = messages.iter().any(|message| {
-            message.id > last.id && message.from == Party::Member(member.id) && message.to == Party::Person
-        });
+        let answered = messages
+            .iter()
+            .any(|message| message.id > last.id && message.from == Party::Member(member.id) && message.to == principal);
         let first: String = last.body.lines().next().unwrap_or_default().chars().take(300).collect();
         Ok(Some((first, answered)))
     }
@@ -345,8 +348,9 @@ impl Board {
                 let owns_active = member.role.takes_tasks()
                     && self
                         .ledger
-                        .open_task_of(member.id)?
-                        .is_some_and(|task| self.owner_of(&task).is_ok_and(|owner| owner == Party::Member(c.id)));
+                        .open_tasks_of(member.id)?
+                        .iter()
+                        .any(|task| self.owner_of(task).is_ok_and(|owner| owner == Party::Member(c.id)));
                 if !owns_active {
                     return Err(BoardError::NotAllowed(format!(
                         "a lead can only switch a worker holding a task that lead owns (not @{name})"
@@ -860,8 +864,9 @@ impl Board {
         Ok(self.held_task(&member)?.filter(|task| task.state == TaskState::Working))
     }
 
-    /// Sends a durable "coordinator needs attention" note to the person when a Chief or Lead hits
-    /// a standing harness error or quota/credit refusal (`ARCH-21`).
+    /// Sends a durable "coordinator needs attention" note when a standing seat hits a standing
+    /// harness error or quota/credit refusal (`ARCH-21`): to the Chief for a Lead (falling back to
+    /// the person only in a legacy Chief-less store), and to the person for the Chief or Counsel.
     pub fn tell_coordinator_attention(
         &self,
         member_id: i64,
@@ -872,13 +877,18 @@ impl Board {
             let Some(member) = self.ledger.member(member_id)? else {
                 return Ok(false);
             };
-            if !member.role.outlives_tasks() {
+            if !member.standing() {
                 return Ok(false);
             }
+            let to = if member.role == MemberRole::Lead {
+                self.ledger.chief(member.project_id)?.map_or(Party::Person, |c| Party::Member(c.id))
+            } else {
+                Party::Person
+            };
             self.send(
                 &NewMessage {
                     project_id: member.project_id,
-                    to: Party::Person,
+                    to,
                     from: Party::Board,
                     task_id: None,
                     kind: MessageKind::Note,

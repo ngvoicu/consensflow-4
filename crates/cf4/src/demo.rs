@@ -195,7 +195,14 @@ pub fn lead_demo(
             .collect()
     };
     let defects = |task: &str| -> Vec<&MessageView> {
-        log.iter()
+        let Some(first_result_idx) = log
+            .iter()
+            .position(|m| m.to == chief.name && m.kind == MessageKind::Result && m.task_id.as_deref() == Some(task))
+        else {
+            return Vec::new();
+        };
+        log[first_result_idx + 1..]
+            .iter()
             .filter(|m| {
                 m.from == chief.name
                     && m.to == lead

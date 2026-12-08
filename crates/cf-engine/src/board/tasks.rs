@@ -830,6 +830,24 @@ impl Board {
             | TaskState::Cancelled => return refused(format!("{} is not being worked on", task_label(task.id))),
         }
         let now = self.now();
+        // Prevent silently closing a task when mid-turn follow-up messages (`say --task` notes or
+        // answers to the member's question) are still unread for this task (`A1`).
+        let unread_followups: Vec<String> = self
+            .ledger
+            .unread_for_member(member.id)?
+            .into_iter()
+            .filter(|m| m.task_id == Some(task.id) && matches!(m.kind, MessageKind::Note | MessageKind::Answer))
+            .map(|m| cf_proto::board::message_label(m.id))
+            .collect();
+        if !unread_followups.is_empty() {
+            return refused(format!(
+                "{} has {} unread message{} ({}) — read your inbox before finishing so you do not miss follow-up instructions",
+                task_label(task.id),
+                unread_followups.len(),
+                if unread_followups.len() == 1 { "" } else { "s" },
+                unread_followups.join(", "),
+            ));
+        }
         self.ledger.task_set_result(task.id, result.trim(), now)?;
         // A coordinator's explicit finish is the feature's: it is finished, and the coordinator
         // is free for its next at once. A worker's is a report, for whoever gave it to accept.
@@ -890,7 +908,9 @@ impl Board {
     /// Whether a task is a lead's feature: the task a lead holds.
     fn a_leads(&self, task: &Task) -> Result<Option<Member>, BoardError> {
         Ok(match task.assignee {
-            Some(holder) => self.ledger.member(holder)?.filter(|member| member.role == MemberRole::Lead),
+            Some(holder) => {
+                self.ledger.member(holder)?.filter(|member| member.standing() && member.role == MemberRole::Lead)
+            }
             None => None,
         })
     }
@@ -993,6 +1013,11 @@ impl Board {
         // Archive the task's conversation in `earlier_conversations` for `--after` reuse and Worker History (`A2-04`).
         self.ledger.conversation_archive_for_task(task_id, now, false)?;
         let task = self.reread(task_id)?;
+        // Clear any leftover unread messages scoped to this accepted task so they never linger in
+        // `unread` counts or leak into a subsequent task's terminal (`A1`).
+        if let Some(assignee) = task.assignee {
+            self.ledger.mark_task_messages_read(assignee, task.id, now)?;
+        }
         // Unblock any dependents first, then sweep free slots once in global FIFO order (`A2-01`).
         self.release_unblocked_dependents(task_id)?;
         self.dispatch_all_free_slots(task.project_id)?;

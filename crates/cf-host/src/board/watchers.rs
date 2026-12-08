@@ -59,8 +59,20 @@ impl BoardRuntime {
         pane: &Arc<PaneHandle>,
         root: &cf_proto::Osc7501Record,
     ) {
-        if key.task.is_none() || root.state != ProgramState::Blocked || root.kind != Some(cf_proto::BlockedKind::Auth) {
+        if root.state != ProgramState::Blocked || root.kind != Some(cf_proto::BlockedKind::Auth) {
             return;
+        }
+        if key.task.is_none() {
+            let is_lead = self
+                .board
+                .ledger()
+                .member(key.member)
+                .ok()
+                .flatten()
+                .is_some_and(|m| m.standing() && m.role == MemberRole::Lead);
+            if !is_lead {
+                return;
+            }
         }
         let wait_ms = self
             .slots()
@@ -81,7 +93,13 @@ impl BoardRuntime {
                     .and_then(|slot| slot.live.as_ref())
                     .is_some_and(|live| live.pane_id == pane_id);
                 if still && its {
-                    me.moved_to_backup(key, "its harness waits to be signed in");
+                    let why = "harness is waiting to be signed in";
+                    let until = SystemClock.now_ms().saturating_add(DEFAULT_QUOTA_COOLDOWN_MS);
+                    if me.moved_to_backup_for(key, why, Some(&pane_id), None) == FailoverOutcome::NotEligible
+                        && key.task.is_none()
+                    {
+                        me.notify_coordinator_attention("tell_coordinator_attention_signin", key, why, None, until);
+                    }
                 }
             })
             .await;
@@ -503,24 +521,22 @@ impl BoardRuntime {
             }
             let now_ms = SystemClock.now_ms();
             let refused = refusal.as_ref().map(|refusal| Refused::of(refusal, now_ms));
-            if let (Some(refusal), Some(refused)) = (refusal.as_ref(), refused.as_ref()) {
-                let until = Refused::cooldown_until(refusal, now_ms);
-                warn_err("record_cooldown_error", me.board.record_cooldown(key.member, until, &refused.reason));
-            }
+            let cooldown = refusal
+                .as_ref()
+                .zip(refused.as_ref())
+                .map(|(raw, r)| (Refused::cooldown_until(raw, now_ms), r.reason.as_str()));
             let why = match (&refused, said.as_deref()) {
                 (Some(refused), _) => refused.why(),
-                (None, Some(said)) => format!("its harness reported an error: {said}"),
-                (None, None) => "its harness reported an error".to_owned(),
+                (None, Some(said)) => format!("harness reported an error: {said}"),
+                (None, None) => "harness reported an error".to_owned(),
             };
-            if matches!(me.moved_to_backup(key, &why), FailoverOutcome::Moved | FailoverOutcome::Blocked) {
+            if me.moved_to_backup_for(key, &why, Some(&pane_id), cooldown) != FailoverOutcome::NotEligible {
                 return;
             }
             if key.task.is_none() {
                 let attention_said = refused.as_ref().map(|r| r.said.as_str()).or(said.as_deref());
-                warn_err(
-                    "tell_coordinator_attention_error",
-                    me.board.tell_coordinator_attention(key.member, &why, attention_said),
-                );
+                let until = cooldown.map_or_else(|| now_ms.saturating_add(DEFAULT_QUOTA_COOLDOWN_MS), |(u, _)| u);
+                me.notify_coordinator_attention("tell_coordinator_attention_error", key, &why, attention_said, until);
             }
             let trouble = match &refused {
                 Some(refused) => Trouble::Refused { why: &refused.reason, said: &refused.said },
@@ -704,8 +720,9 @@ impl BoardRuntime {
             let now_ms = SystemClock.now_ms();
             let refused = Refused::of(&refusal, now_ms);
             let until = Refused::cooldown_until(&refusal, now_ms);
-            warn_err("record_cooldown_turn_end", self.board.record_cooldown(key.member, until, &refused.reason));
-            if self.moved_to_backup(key, &refused.why()) == FailoverOutcome::NotEligible {
+            if self.moved_to_backup_for(key, &refused.why(), Some(pane_id), Some((until, &refused.reason)))
+                == FailoverOutcome::NotEligible
+            {
                 warn_err(
                     "tell_of_refused",
                     self.board.tell_of(
@@ -716,6 +733,9 @@ impl BoardRuntime {
                 );
             }
             return;
+        }
+        if let Some(slot) = self.slots().get_mut(&key) {
+            slot.attention_until_ms = None;
         }
         match last_reply {
             None => {
@@ -844,12 +864,21 @@ impl BoardRuntime {
             if !still {
                 return;
             }
-            let refused = Refused::of(&refusal, SystemClock.now_ms());
-            warn_err(
+            let now_ms = SystemClock.now_ms();
+            let refused = Refused::of(&refusal, now_ms);
+            let until = Refused::cooldown_until(&refusal, now_ms);
+            if me.moved_to_backup_for(key, &refused.why(), Some(&pane_id), Some((until, &refused.reason)))
+                != FailoverOutcome::NotEligible
+            {
+                return;
+            }
+            me.notify_coordinator_attention(
                 "tell_coordinator_attention_refusal",
-                me.board.tell_coordinator_attention(key.member, &refused.why(), Some(&refused.said)),
+                key,
+                &refused.why(),
+                Some(&refused.said),
+                until,
             );
-            me.announce(key.member);
         })
         .await;
     }
@@ -990,18 +1019,15 @@ impl BoardRuntime {
                 slot.failed_starts = if live.has_read { 0 } else { slot.failed_starts + 1 };
                 if slot.failed_starts >= START_TRIES {
                     slot.start_error = Some(if live.telling.idle_seen() {
-                        format!("its harness ended {START_TRIES} times in a row without reading")
+                        format!("harness exited {START_TRIES} times in a row without reading its inbox")
                     } else {
-                        format!("its harness ended at start {START_TRIES} times in a row")
+                        format!("harness exited during startup {START_TRIES} times in a row")
                     });
                 } else if !live.has_read && !live.telling.idle_seen() {
-                    // It never got as far as idle: it ended as it started. Said at once, for a
-                    // member with nothing to read is not started a second time, and would sit
-                    // there with no terminal and no reason.
                     slot.start_error = Some(ENDED_AS_IT_STARTED.to_owned());
                 }
                 gave_up = slot.start_error.clone().filter(|_| slot.failed_starts >= START_TRIES);
-                slot.moving = gave_up.is_some() && key.task.is_some();
+                slot.moving = gave_up.is_some();
                 replaced_ended = slot.ended_pane.replace(live.pane_id);
             }
         }

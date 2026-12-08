@@ -498,7 +498,13 @@ impl Harness for Scripted {
         {
             // One that names its own session keeps its record by that name; one that names it in
             // its record keeps the one record beside the launch folder.
-            let record = if self.start == Start::ServesTheBoard { format!("sess-{name}") } else { name.to_owned() };
+            let record = if self.start == Start::ServesTheBoard {
+                format!("sess-{name}")
+            } else if self.door == Door::Command {
+                "sess-1".to_owned()
+            } else {
+                name.to_owned()
+            };
             let record = match self.start {
                 Start::NamesInItsRecord => {
                     env.push(("STANDIN_NAMES_IN_RECORD".to_owned(), "1".to_owned()));
@@ -1008,6 +1014,72 @@ impl Scene {
         let (ok, out, err) = self.cf4_raw(args);
         assert!(ok, "cf4 {args:?} failed: {err}");
         out
+    }
+
+    /// Runs `cf4` authenticated as active member `name` (requires `name`'s terminal to be live
+    /// for mutations; ensures a Chief is present when called via [`Self::cf4_as_chief`]).
+    pub fn cf4_as_raw(&self, name: &str, args: &[&str]) -> (bool, String, String) {
+        let store = store_of(self);
+        let project_id = store.projects().unwrap()[0].id;
+        let member = store
+            .member_by_name(project_id, name)
+            .unwrap()
+            .unwrap_or_else(|| panic!("no member named {name} in test store"));
+        let run = Program::new(env!("CARGO_BIN_EXE_cf4"));
+        let run = if self.project.is_dir() {
+            run.args(args.iter().copied()).cwd(&self.project)
+        } else {
+            run.args(["--project", "demo"]).args(args.iter().copied()).cwd(&self.root)
+        };
+        let done = run.env("CF4_SOCKET", &self.host.socket).env("CF4_MEMBER", &member.pass).output().unwrap();
+        (
+            done.success(),
+            String::from_utf8_lossy(&done.stdout).into_owned(),
+            String::from_utf8_lossy(&done.stderr).into_owned(),
+        )
+    }
+
+    /// Runs `cf4` as the project's Chief, adding an idle Chief seat first if the test scene did
+    /// not already hire one.
+    pub fn cf4_as_chief(&self, args: &[&str]) -> String {
+        let has_chief = {
+            let store = store_of(self);
+            let pid = store.projects().unwrap()[0].id;
+            store.chief(pid).unwrap().is_some()
+        };
+        if !has_chief {
+            self.member("chief", "chief", &[]);
+            wait(10, "chief terminal live", || member_shown(self, "chief").running);
+        } else if !member_shown(self, "chief").running {
+            self.cf4(&["team", "start", "chief"]);
+            wait(10, "chief terminal live", || member_shown(self, "chief").running);
+        }
+        let (ok, out, err) = self.cf4_as_raw("chief", args);
+        assert!(ok, "cf4 (as chief) {args:?} failed: {err}");
+        out
+    }
+
+    /// Ensures the project has a stopped Chief seat so worker-only recovery scenes satisfy the
+    /// mandatory-Chief `ProjectResume` gate without spawning an extra terminal.
+    pub fn ensure_stopped_chief(&self) {
+        let store = store_of(self);
+        let pid = store.projects().unwrap()[0].id;
+        if store.chief(pid).unwrap().is_none() {
+            let file = self.root.join("chief-gate.steps");
+            std::fs::write(&file, "\n").unwrap();
+            self.cf4(&[
+                "team",
+                "add",
+                "chief",
+                "--role",
+                "chief",
+                "--harness",
+                "scripted",
+                "--",
+                &file.to_string_lossy(),
+            ]);
+            self.cf4(&["team", "stop", "chief"]);
+        }
     }
 
     /// What cf4 says when it refuses `args`.

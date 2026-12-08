@@ -3008,15 +3008,16 @@ fn read_after_all_is_said_of_the_message_that_had_not_arrived_and_of_no_other() 
 }
 
 #[test]
-fn a_line_that_waited_through_an_accept_is_not_said_to_be_the_next_tasks() {
-    // The Chief's line does not get to w1, and the Chief is told. T-1 is reported and
-    // accepted with the line still unread. Given T-2, w1 reads T-2 and then the line.
+fn a_line_sent_during_a_task_blocks_finish_until_read_and_never_leaks_past_accept() {
     let demo = demo();
     let first = given(&demo);
     let worker = member_of(&demo.worker).id;
     assert_eq!(demo.board.inbox(&demo.worker, &demo.project).unwrap()[0].kind, MessageKind::Task);
     demo.board.say(&demo.chief, &demo.project, "w1", "Use tabs.").unwrap();
     assert!(demo.board.tell_of(worker, None, &NOT_READ).unwrap());
+    // Cannot finish T-1 while "Use tabs." is still unread.
+    assert!(matches!(demo.board.task_finish(&demo.worker, None, "done"), Err(BoardError::Refused(_))));
+    assert_eq!(demo.board.inbox(&demo.worker, &demo.project).unwrap()[0].body, "Use tabs.");
     demo.board.task_finish(&demo.worker, None, "done").unwrap();
     demo.board.accepted(first.id).unwrap();
     read(&demo, &demo.chief);
@@ -3024,13 +3025,9 @@ fn a_line_that_waited_through_an_accept_is_not_said_to_be_the_next_tasks() {
     let (second, member) = demo.board.may_assign(&demo.chief, &demo.project, second.id, "w1").unwrap();
     demo.board.assigned(&demo.chief, &second, &member).unwrap();
 
+    // T-2 sees only its own brief — nothing leaked from T-1.
     assert_eq!(demo.board.inbox(&demo.worker, &demo.project).unwrap()[0].kind, MessageKind::Task);
-    assert!(read(&demo, &demo.chief).is_empty());
-    assert_eq!(demo.board.inbox(&demo.worker, &demo.project).unwrap()[0].body, "Use tabs.");
-    let over = read(&demo, &demo.chief);
-    assert_eq!(over.len(), 1);
-    assert!(over[0].body.contains("Worker w1 has now read what had not got to it."), "{}", over[0].body);
-    assert!(!over[0].body.contains("T-2") && !over[0].body.contains("T-1"), "{}", over[0].body);
+    assert!(demo.board.inbox(&demo.worker, &demo.project).unwrap().is_empty());
 
     // A task that did not arrive is named when it is read: the note was about it.
     let demo = self::demo();
@@ -3683,6 +3680,7 @@ fn adding_a_chief_to_a_legacy_leads_only_project_takes_no_existing_work_from_lea
     // lead1 still answers its worker, accepts its worker's task, and finishes F1; F1's result now
     // routes to the newly added Chief!
     l.board.answer(&l.lead, &l.project, q.id, "JSON").unwrap();
+    while !l.board.inbox(&l.w1, &l.project).unwrap().is_empty() {}
     l.board.task_finish(&l.w1, Some(w_task.id), "done").unwrap();
     let acc = l.board.may_accept(&l.lead, &l.project, w_task.id).unwrap();
     l.board.accepted(acc.id).unwrap();
@@ -3740,6 +3738,7 @@ fn removing_a_lead_hands_over_to_chosen_lead_or_defaults_to_queue_and_chief_and_
     assert!(l2_unread.iter().any(|m| m.id == n1.id));
 
     demo.board.answer(&lead2, &demo.project, q1.id, "Use 8080").unwrap();
+    while !demo.board.inbox(&demo.worker, &demo.project).unwrap().is_empty() {}
     demo.board.task_finish(&demo.worker, Some(w_task.id), "port 8080 set").unwrap();
     let acc = demo.board.may_accept(&lead2, &demo.project, w_task.id).unwrap();
     demo.board.accepted(acc.id).unwrap();
@@ -4480,4 +4479,73 @@ fn lead_backup_exchange_preserves_member_id_given_by_and_enforces_cooldown_and_a
     // Lead2 cannot message a worker holding lead1's task; lead1 can.
     assert!(matches!(board.say(&lead2, &project, "w1-backup", "hi"), Err(BoardError::Refused(_))));
     assert!(board.say(&lead1, &project, "w1-backup", "keep going").is_ok());
+}
+
+#[test]
+fn a1_mid_turn_unread_blocks_task_finish_and_closed_task_messages_never_leak_and_b6_slot_wait() {
+    let demo = demo();
+    let w1_id = member_of(&demo.worker).id;
+    let t1 = demo.board.task_new_given(&demo.chief, &demo.project, "First", "One", "w1").unwrap();
+    demo.board.inbox(&demo.worker, &demo.project).unwrap();
+
+    // B6: T-2 blocked on `--needs T-1` reports `slot_wait: None` (not misleading `Busy`), even while w1 works T-1.
+    let t2 = demo.board.task_new_given_as(&demo.chief, &demo.project, "Second", "Two", "w1", None, &[t1.id]).unwrap();
+    assert_eq!(demo.board.task_view(&t2).unwrap().slot_wait, None);
+    let batch = demo.board.task_views(demo.project.id, &[t1.clone(), t2.clone()]).unwrap();
+    assert_eq!(batch[1].slot_wait, None);
+
+    // A1: Mid-turn addendum note on T-1 blocks `task_finish` until worker reads its inbox.
+    let addendum = demo.board.say(&demo.chief, &demo.project, "w1", "Addendum: use anchor").unwrap();
+    let err = demo.board.task_finish(&demo.worker, Some(t1.id), "done without reading").unwrap_err();
+    assert!(err.to_string().contains(&message_label(addendum.id)), "{err}");
+    assert!(err.to_string().contains("unread"), "{err}");
+
+    // Once worker reads the addendum, `task_finish` succeeds.
+    let read = demo.board.inbox(&demo.worker, &demo.project).unwrap();
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].id, addendum.id);
+    demo.board.task_finish(&demo.worker, Some(t1.id), "done with anchor").unwrap();
+
+    // Even if a late unread note was added right before accept (or existed in a legacy store),
+    // accepting T-1 clears T-1's unread messages and never leaks them into T-2's inbox!
+    demo.board
+        .ledger()
+        .message_add(
+            &cf_ledger::NewMessage {
+                project_id: demo.project.id,
+                to: Party::Member(w1_id),
+                from: Party::Member(member_of(&demo.chief).id),
+                task_id: Some(t1.id),
+                kind: MessageKind::Note,
+                body: "late note on T-1",
+                reply_to: None,
+            },
+            2_000,
+        )
+        .unwrap();
+    demo.board.accepted(demo.board.may_accept(&demo.chief, &demo.project, t1.id).unwrap().id).unwrap();
+    assert_eq!(demo.board.reread(t2.id).unwrap().state, TaskState::Queued);
+    // Simulate a pre-upgrade stale unread message tied to already-finished T-1: still never leaks into T-2!
+    let ghost = demo
+        .board
+        .ledger()
+        .message_add(
+            &cf_ledger::NewMessage {
+                project_id: demo.project.id,
+                to: Party::Member(w1_id),
+                from: Party::Member(member_of(&demo.chief).id),
+                task_id: Some(t1.id),
+                kind: MessageKind::Note,
+                body: "legacy ghost from T-1",
+                reply_to: None,
+            },
+            3_000,
+        )
+        .unwrap();
+    assert_eq!(demo.board.waiting_for(w1_id, Some(t2.id)).unwrap(), 1);
+    let w1_t2 = demo.board.caller(Some(&format!("pass-w1/{}", t2.id))).unwrap();
+    let t2_inbox = demo.board.inbox(&w1_t2, &demo.project).unwrap();
+    assert_eq!(t2_inbox.len(), 1);
+    assert_eq!(t2_inbox[0].task_id, Some(t2.id));
+    assert_ne!(t2_inbox[0].id, ghost.id);
 }

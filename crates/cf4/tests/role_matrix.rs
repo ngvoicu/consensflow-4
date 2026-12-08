@@ -52,7 +52,7 @@ fn matrix_6_harnesses_x_11_roles_x_own_hands_x_batch_shim() {
     for harness in &harnesses {
         let id = harness.id();
         for &role in &ALL_ROLES {
-            let hands_modes: &[bool] = if role.coordinates() { &[false, true] } else { &[false] };
+            let hands_modes: &[bool] = if role.has_own_hands() { &[false, true] } else { &[false] };
             for &own_hands in hands_modes {
                 let name = if role == MemberRole::Chief { "chief".to_owned() } else { format!("{}-m1", role.word()) };
                 let brief = cf_engine::text::role_brief(&name, role, own_hands, &ALL_ROLES);
@@ -73,7 +73,7 @@ fn matrix_6_harnesses_x_11_roles_x_own_hands_x_batch_shim() {
                 } else {
                     assert!(brief.contains("the Chief"), "{id}/chief: brief must name the Chief");
                 }
-                if role.coordinates() {
+                if role.has_own_hands() {
                     let top: String = brief.chars().take(900).collect();
                     let top_lower = top.to_ascii_lowercase();
                     assert!(
@@ -95,6 +95,12 @@ fn matrix_6_harnesses_x_11_roles_x_own_hands_x_batch_shim() {
                             "{id}/{role:?}/own_hands=true: top rule must permit direct work:\n{top}"
                         );
                     }
+                } else if role == MemberRole::Lead {
+                    let top: String = brief.chars().take(1000).collect();
+                    assert!(
+                        top.to_ascii_lowercase().contains("delegate") && !brief.contains("own hands is on"),
+                        "{id}/Lead: brief must always delegate:\n{top}"
+                    );
                 }
 
                 // 2. Role-appropriate MCP tool catalog invariants.
@@ -205,7 +211,7 @@ fn matrix_6_harnesses_x_11_roles_x_own_hands_x_batch_shim() {
             }
         }
     }
-    assert_eq!(total_launches, 6 * 13 * 2, "expected 156 matrix cells (6 harnesses × 13 role/hands × 2 launch modes)");
+    assert_eq!(total_launches, 6 * 12 * 2, "expected 144 matrix cells (6 harnesses × 12 role/hands × 2 launch modes)");
 }
 
 #[test]
@@ -257,7 +263,7 @@ fn standin_board_lifecycle_exercises_all_11_roles_own_hands_fifo_after_ask_rewor
     assert!(designer_err.contains("Codex") || designer_err.contains("codex"), "{designer_err}");
 
     // Assign feature T-1 to lead1 so it moves to Working when lead1 reads its inbox.
-    scene.cf4(&["task", "new", "Ship Alpha 2", "--brief", "Coordinate all roles.", "--to", "lead1"]);
+    scene.cf4_as_chief(&["task", "new", "Ship Alpha 2", "--brief", "Coordinate all roles.", "--to", "lead1"]);
     scene.wait_task("T-1", TaskState::Working);
 
     // 2. 1-session-per-slot FIFO: two routed tasks to standard worker -> T-2 active, T-3 Lined!
@@ -335,12 +341,11 @@ fn standin_board_lifecycle_exercises_all_11_roles_own_hands_fifo_after_ask_rewor
     assert!(!worker_hist.is_empty(), "worker history should return recorded content");
 
     // 6. Lead finishes T-1 via PTY, then Chief verifies and checks T-1 via PTY!
-    scene.cf4(&["say", "lead1", "All tasks done; finish T-1."]);
+    scene.cf4_as_chief(&["say", "lead1", "All tasks done; finish T-1."]);
     scene.wait_task("T-1", TaskState::Checked);
 
-    // 7. Live `own_hands` toggles on Chief and Lead (off -> on -> off).
+    // 7. Live `own_hands` toggles on Chief only (Lead refused).
     assert!(scene.cf4(&["team", "hands", "chief", "on"]).contains("own hands"));
     assert!(scene.cf4(&["team", "hands", "chief", "off"]).contains("own hands"));
-    assert!(scene.cf4(&["team", "hands", "lead1", "on"]).contains("own hands"));
-    assert!(scene.cf4(&["team", "hands", "lead1", "off"]).contains("own hands"));
+    assert!(scene.cf4_fails(&["team", "hands", "lead1", "on"]).contains("own hands"));
 }

@@ -351,18 +351,23 @@ pub fn board(view: &BoardView) -> String {
             let _ = write!(out, "  note: {note}");
         }
         out.push('\n');
-        // A member that takes tasks has a terminal for each task it holds: each under its line.
-        for terminal in member.terminals.iter().filter(|terminal| terminal.task.is_some()) {
-            let task = terminal.task.as_deref().unwrap_or_default();
-            let _ = write!(
-                out,
-                "    {task}'s terminal: {}",
-                terminal_status(member, terminal.running, terminal.status.as_ref(), Some(task))
-            );
-            if let Some(why) = &terminal.held {
-                let _ = write!(out, "  held: {why}");
+        // Show per-task terminal sub-lines only when a member holds more than one terminal,
+        // avoiding duplicating the same status and held text right beneath a single-task row (`B8`).
+        let task_terminals: Vec<&cf_proto::TerminalView> =
+            member.terminals.iter().filter(|terminal| terminal.task.is_some()).collect();
+        if task_terminals.len() > 1 {
+            for terminal in task_terminals {
+                let task = terminal.task.as_deref().unwrap_or_default();
+                let _ = write!(
+                    out,
+                    "    {task}'s terminal: {}",
+                    terminal_status(member, terminal.running, terminal.status.as_ref(), Some(task))
+                );
+                if let Some(why) = &terminal.held {
+                    let _ = write!(out, "  held: {why}");
+                }
+                out.push('\n');
             }
-            out.push('\n');
         }
     }
     out.push_str("Tasks\n");

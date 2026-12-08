@@ -105,7 +105,6 @@ fn a_leads_finish_and_its_result_are_kept_whole_or_not_at_all() {
     let mut scene = Scene::apart_crashing_at("a task reported, its result not yet queued");
     let (first, again) = (scene.o("finish-1.txt"), scene.o("finish-2.txt"));
     scene.member("chief", "chief", &["cf4 inbox > /dev/null"]);
-    scene.cf4(&["team", "stop", "chief"]);
     scene.member(
         "lead1",
         "lead",
@@ -116,7 +115,8 @@ fn a_leads_finish_and_its_result_are_kept_whole_or_not_at_all() {
             &format!("cf4 inbox > /dev/null; cf4 task finish 'hello.txt holds hi' > {again} 2>&1; cf4 task finish T-1 'again' >> {again} 2>&1"),
         ],
     );
-    scene.cf4(&["task", "new", "Say hi", "--brief", "hello.txt holding hi", "--to", "lead1"]);
+    scene.cf4_as_chief(&["task", "new", "Say hi", "--brief", "hello.txt holding hi", "--to", "lead1"]);
+    scene.cf4(&["team", "stop", "chief"]);
     scene.host.wait_ended();
     scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
     // The feature was opened in a change of its own and stays; its finish was not kept, and
@@ -124,7 +124,9 @@ fn a_leads_finish_and_its_result_are_kept_whole_or_not_at_all() {
     assert_eq!(scene.task_state("T-1"), Some(TaskState::Working), "the finish was not kept");
     assert!(waiting_for(&scene, "chief").is_empty(), "nor its result");
     scene.cf4(&["project", "resume"]);
-    scene.cf4(&["say", "lead1", "Finish it again."]);
+    scene.cf4(&["team", "start", "chief"]);
+    scene.cf4_as_chief(&["say", "lead1", "Finish it again."]);
+    scene.cf4(&["team", "stop", "chief"]);
     wait(30, "the lead's finish made again", || scene.out("finish-2.txt").contains("finished already"));
     let said = scene.out("finish-2.txt");
     assert!(said.starts_with("T-1  finished by lead1  lead1  Say hi"), "{said}");
@@ -247,7 +249,7 @@ fn a_member_is_not_started_again_while_its_task_is_being_accepted() {
     type_into(&scene, "w1", b"half a thought");
     scene.cf4(&["say", "w1", "One more thing."]);
     wait(10, "the message to be held", || {
-        member_shown(&scene, "w1").held.is_some_and(|why| why.starts_with("you have unsent text in its terminal"))
+        member_shown(&scene, "w1").held.is_some_and(|why| why.starts_with("you have unsent text in the terminal"))
     });
 
     // Accepting ends the worker's terminal. While that is under way the member has something

@@ -111,15 +111,25 @@ impl Board {
             None => (None, None),
         };
         let needs_ids = self.ledger.task_dependencies_of(task.id)?;
-        let needs = (!needs_ids.is_empty()).then(|| needs_ids.into_iter().map(task_label).collect());
         let slot_wait = if task.state == TaskState::Lined {
-            let active = self.ledger.members(task.project_id)?;
-            let active_refs: Vec<&Member> = active.iter().collect();
             let all_tasks = self.ledger.tasks(task.project_id)?;
-            slot_wait_from(task, &active_refs, &all_tasks)
+            let unmet_needs = needs_ids.iter().any(|need_id| {
+                all_tasks
+                    .iter()
+                    .find(|t| t.id == *need_id)
+                    .is_some_and(|t| !matches!(t.state, TaskState::Finished | TaskState::Checked))
+            });
+            if unmet_needs {
+                None
+            } else {
+                let active = self.ledger.members(task.project_id)?;
+                let active_refs: Vec<&Member> = active.iter().collect();
+                slot_wait_from(task, &active_refs, &all_tasks)
+            }
         } else {
             None
         };
+        let needs = (!needs_ids.is_empty()).then(|| needs_ids.into_iter().map(task_label).collect());
         Ok(TaskView {
             id: task_label(task.id),
             title: task.title.clone(),
@@ -149,10 +159,11 @@ impl Board {
         }
         let members: HashMap<i64, Member> =
             self.ledger.all_members_in_project(project_id)?.into_iter().map(|m| (m.id, m)).collect();
-        let mut deps_by_task: HashMap<i64, Vec<String>> = HashMap::new();
+        let mut deps_by_task: HashMap<i64, Vec<i64>> = HashMap::new();
         for (task_id, needs_id) in self.ledger.task_dependencies_in_project(project_id)? {
-            deps_by_task.entry(task_id).or_default().push(task_label(needs_id));
+            deps_by_task.entry(task_id).or_default().push(needs_id);
         }
+        let task_states: HashMap<i64, TaskState> = tasks.iter().map(|t| (t.id, t.state)).collect();
         let mut active_sorted: Vec<&Member> = members.values().filter(|m| !m.left).collect();
         active_sorted.sort_by_key(|m| m.id);
         let mut out = Vec::with_capacity(tasks.len());
@@ -164,8 +175,12 @@ impl Board {
                 },
                 None => (None, None),
             };
-            let needs = deps_by_task.remove(&task.id).filter(|list| !list.is_empty());
-            let slot_wait = slot_wait_from(task, &active_sorted, tasks);
+            let need_ids = deps_by_task.remove(&task.id).unwrap_or_default();
+            let unmet_needs = need_ids.iter().any(|need_id| {
+                task_states.get(need_id).is_some_and(|st| !matches!(st, TaskState::Finished | TaskState::Checked))
+            });
+            let needs = (!need_ids.is_empty()).then(|| need_ids.into_iter().map(task_label).collect());
+            let slot_wait = if unmet_needs { None } else { slot_wait_from(task, &active_sorted, tasks) };
             out.push(TaskView {
                 id: task_label(task.id),
                 title: task.title.clone(),

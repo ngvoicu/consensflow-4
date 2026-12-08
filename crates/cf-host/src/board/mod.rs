@@ -52,7 +52,7 @@ const DOOR_POLL: Duration = Duration::from_millis(150);
 const START_TRIES: u32 = 2;
 /// Why a member is down when its harness never got as far as idle. Where to look is added
 /// for whoever reads it: the person can look at its last screen, a member's agent cannot.
-const ENDED_AS_IT_STARTED: &str = "its harness ended as it started";
+const ENDED_AS_IT_STARTED: &str = "harness exited during startup";
 /// How long an accept waits for the member's turn to end. A member reports its task from inside
 /// its turn, so whoever accepts at once arrives a moment before that turn is over.
 const ACCEPT_WAIT: Duration = Duration::from_secs(30);
@@ -66,6 +66,8 @@ enum FailoverOutcome {
     Blocked,
     /// Task/member is not eligible for backup failover (no backup, stopped, named task, etc.).
     NotEligible,
+    /// Trigger referred to a pane that was already ended or swapped by another action.
+    Stale,
 }
 
 /// Logs a non-fatal board/ledger/filesystem side-effect error instead of swallowing it silently (`ARCH-10`).
@@ -315,7 +317,7 @@ fn end_program(program: &cf_process::tree::Root) -> bool {
 
 /// On the line of a member whose terminal is on a new conversation because its own could not
 /// be taken up.
-const NEW_CONVERSATION: &str = "its conversation could not be taken up; it was started on a new one";
+const NEW_CONVERSATION: &str = "Started a fresh session — previous session couldn't be resumed";
 
 /// How long a harness's own error stands before whoever decides is told of it: one that
 /// the harness gets over by itself (it tries again) is over well within this.
@@ -347,12 +349,12 @@ impl Refused {
             cf_harness::record::Refused::Quota => match refusal.resets_at_ms.filter(|at| *at > now_ms) {
                 Some(at) => {
                     let minutes = (at - now_ms).div_ceil(60_000);
-                    format!("its quota ran out, and resets in about {} h {} min", minutes / 60, minutes % 60)
+                    format!("quota reached; resets in about {} h {} min", minutes / 60, minutes % 60)
                 }
-                None => "its quota ran out".to_owned(),
+                None => "quota reached".to_owned(),
             },
-            cf_harness::record::Refused::Credits => "its account is out of credit".to_owned(),
-            cf_harness::record::Refused::ModelUnavailable => "its model is unavailable or has been moved".to_owned(),
+            cf_harness::record::Refused::Credits => "account out of credit".to_owned(),
+            cf_harness::record::Refused::ModelUnavailable => "model unavailable or moved".to_owned(),
         };
         Self { reason, said: cf_harness::models::masked(&refusal.said) }
     }
@@ -459,6 +461,13 @@ struct TerminalSlot {
     /// Cut-turn standing notice preserved if the resumed conversation exits immediately and is
     /// restarted as a new conversation (`REL-04`).
     cut_turn_before: Option<String>,
+    /// Caller that requested a pending manual Lead backup exchange (`MemberToBackup { now: false }`).
+    swap_by: Option<Party>,
+    /// Reason string for a pending deferred manual worker backup move (`MemberToBackup { now: false }`).
+    move_to_backup_at_rest: Option<String>,
+    /// Earliest wall-clock timestamp (ms) when another coordinator attention note may be sent
+    /// for this slot (rule B3: at most once per rest window).
+    attention_until_ms: Option<u64>,
 }
 
 /// What a restart of this host would cut now ([`BoardRuntime::update_readiness`], `UPD-17`).
@@ -661,7 +670,7 @@ impl BoardRuntime {
         let mut all = Vec::new();
         for project in runtime.board.ledger().projects()? {
             for member in runtime.board.ledger().members(project.id)? {
-                if member.role.outlives_tasks() {
+                if member.standing() {
                     all.extend(runtime.said_conversations(member.id));
                 }
             }
@@ -1199,7 +1208,7 @@ impl BoardRuntime {
     /// board's own model was changed since that terminal started (the later act stands), nor a
     /// model the harness moved to by itself (a fallback), nor where the record cannot be read.
     fn own_model_at_reopen(&self, member: &Member) -> Option<Member> {
-        if !member.role.outlives_tasks() {
+        if !member.standing() {
             return None;
         }
         let ledger = self.board.ledger();
@@ -1268,7 +1277,7 @@ impl BoardRuntime {
         let changed = ledger.member(member.id).ok().flatten()?;
         let mut slots = self.slots();
         slots.entry(PaneKey::own(member.id)).or_default().note = Some(format!(
-            "on {}, the model picked in its terminal (its harness's own /model), kept at this reopen",
+            "Kept model picked via /model: {}",
             RunsOn { model: Some(used.model.clone()), model_name: Some(used.model), effort, args: Vec::new() }
                 .words(&member.harness)
         ));
@@ -1375,7 +1384,7 @@ impl BoardRuntime {
         let mut to_notify: Vec<(i64, String, bool)> = Vec::new();
         {
             let mut slots = self.slots();
-            for coord in members.iter().filter(|m| m.role.outlives_tasks() && !m.stopped) {
+            for coord in members.iter().filter(|m| m.standing() && !m.stopped) {
                 let Some(live) = slots.get_mut(&PaneKey::own(coord.id)).and_then(|s| s.live.as_mut()) else {
                     continue;
                 };
@@ -1452,7 +1461,7 @@ impl BoardRuntime {
         role: MemberRole,
         place: bool,
     ) -> Option<cf_harness::specmint::PlacedSpecmint> {
-        if !text::receives_project_specs(role) {
+        if !member.standing() || !text::receives_project_specs(role) {
             return None;
         }
         let app = self.board.ledger().app_specs().ok()?;
@@ -1519,7 +1528,7 @@ impl BoardRuntime {
         };
         let held = self.roles_held(project.id);
         let mut to_notify: Vec<(i64, String, String)> = Vec::new();
-        for coord in members.iter().filter(|m| !m.stopped && text::receives_project_specs(m.role)) {
+        for coord in members.iter().filter(|m| m.standing() && !m.stopped && text::receives_project_specs(m.role)) {
             let (brief, placed) = self.role_brief_for(project, coord, coord.role, &held, true);
             let brief_rev = fnv1a_64(brief.as_bytes());
             let should_send = {
@@ -1835,7 +1844,7 @@ impl BoardRuntime {
     /// takes tasks, the task's it names ([`cf_ledger::Member::scope`]), or with none its oldest
     /// task's.
     fn key_of_caller(&self, member: &Member) -> PaneKey {
-        if member.role.outlives_tasks() {
+        if member.standing() {
             return PaneKey::own(member.id);
         }
         let task =
@@ -1847,7 +1856,7 @@ impl BoardRuntime {
     /// tasks. None for a task nobody holds.
     fn key_of_task(&self, task: &cf_ledger::Task) -> Option<PaneKey> {
         let member = self.board.ledger().member(task.assignee?).ok().flatten()?;
-        Some(if member.role.outlives_tasks() {
+        Some(if member.standing() {
             PaneKey::own(member.id)
         } else {
             PaneKey { member: member.id, task: Some(task.id) }
@@ -1859,8 +1868,11 @@ impl BoardRuntime {
     /// tasks and holds none has one with no task, which is never started: what waits for it is
     /// read with its next task.
     fn keys_of(&self, member: &Member) -> Vec<PaneKey> {
-        if member.role.outlives_tasks() {
+        if member.standing() {
             return vec![PaneKey::own(member.id)];
+        }
+        if member.role.outlives_tasks() {
+            return Vec::new();
         }
         let open = self.board.ledger().open_tasks_of(member.id).unwrap_or_default();
         if open.is_empty() {
