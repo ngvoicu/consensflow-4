@@ -690,14 +690,50 @@ mod tests {
         let mut env = Env::from_process();
         env.set("HOME", home.to_string_lossy().into_owned());
         env.set("CONSENSFLOW4_HOME", home.to_string_lossy().into_owned());
+        env.set("PATH", "");
         BoardConfig {
             ledger_path: home.join("board.sqlite3"),
             launches_root: home.join("launches"),
             cf4: PathBuf::from("/bin/true"),
             env,
-            harnesses: Vec::new(),
+            harnesses: cf_harness::all(),
             leftovers: Leftovers::ListOnly,
         }
+    }
+
+    async fn add_project_with_chief(session: &HostSession, home: &Path, name: &str) -> String {
+        let dir = home.join("work").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let added = person(
+            session,
+            None,
+            BoardCall::ProjectAdd { dir: dir.to_string_lossy().into_owned(), name: Some(name.into()) },
+        )
+        .await;
+        let BoardReply::Project { project, .. } = added else {
+            panic!("not added: {added:?}");
+        };
+        // Mandatory Chief (protocol 18): projects without a Chief cannot resume.
+        let chief = person(
+            session,
+            Some(&project.slug),
+            BoardCall::MemberAdd {
+                name: "chief".into(),
+                role: cf_proto::MemberRole::Chief,
+                tier: None,
+                harness: "pi".into(),
+                model: None,
+                effort: None,
+                read: None,
+                args: Vec::new(),
+                own_hands: None,
+            },
+        )
+        .await;
+        assert!(matches!(chief, BoardReply::Member { .. }), "{chief:?}");
+        let stopped_chief = person(session, Some(&project.slug), BoardCall::MemberStop { name: "chief".into() }).await;
+        assert!(matches!(stopped_chief, BoardReply::MemberStopped { .. }), "{stopped_chief:?}");
+        project.slug
     }
 
     /// Starts a host with a board on `home`, and waits until it answers.
@@ -743,18 +779,7 @@ mod tests {
             assert!(hello.capabilities.iter().any(|c| c == UPDATE_READINESS_CAPABILITY));
             let mut slugs = Vec::new();
             for name in ["alpha", "beta", "gamma"] {
-                let dir = home.join("work").join(name);
-                std::fs::create_dir_all(&dir).unwrap();
-                let added = person(
-                    &session,
-                    None,
-                    BoardCall::ProjectAdd { dir: dir.to_string_lossy().into_owned(), name: Some(name.into()) },
-                )
-                .await;
-                let BoardReply::Project { project, .. } = added else {
-                    panic!("not added: {added:?}");
-                };
-                slugs.push(project.slug);
+                slugs.push(add_project_with_chief(&session, &home, name).await);
             }
             // The third is closed by the person: it is not to be resumed.
             let closed = person(&session, Some(&slugs[2]), BoardCall::ProjectClose).await;
@@ -934,18 +959,7 @@ mod tests {
             let (session, _) = HostSession::connect_local(&socket, HelloOptions::local("t")).await.unwrap();
             let mut slugs = Vec::new();
             for name in ["alpha", "beta"] {
-                let dir = home.join("work").join(name);
-                std::fs::create_dir_all(&dir).unwrap();
-                let added = person(
-                    &session,
-                    None,
-                    BoardCall::ProjectAdd { dir: dir.to_string_lossy().into_owned(), name: Some(name.into()) },
-                )
-                .await;
-                let BoardReply::Project { project, .. } = added else {
-                    panic!("not added: {added:?}");
-                };
-                slugs.push(project.slug);
+                slugs.push(add_project_with_chief(&session, &home, name).await);
             }
             let _ = person(&session, Some(&slugs[1]), BoardCall::ProjectClose).await;
             let before = listed(&session).await;

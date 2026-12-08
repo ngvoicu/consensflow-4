@@ -25,6 +25,9 @@ cf-host = { path = "../../crates/cf-host" }
 cf-process = { path = "../../crates/cf-process" }
 cf-proto = { path = "../../crates/cf-proto" }
 
+[dev-dependencies]
+cf-harness = { path = "../../crates/cf-harness" }
+
 # How the window was installed (src/updates/install_kind.rs): a read-only mount and the
 # folder's write access on a Mac.
 [target.'cfg(unix)'.dependencies]

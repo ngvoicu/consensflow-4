@@ -337,6 +337,7 @@ name = "cf-desktop"
 version = "4.0.0-alpha.9"
 dependencies = [
  "cf-base",
+ "cf-harness",
  "cf-host",
  "cf-process",
  "cf-proto",
