@@ -26,11 +26,12 @@ dialog.dialog-wide { width: min(1440px, calc(100vw - 40px)); }
 dialog.dialog-wide:has(.import-cf3) { width: min(980px, calc(100vw - 40px)); }
 dialog.history-viewer { width: min(1100px, calc(100vw - 48px)); }
 dialog.specs-viewer { width: min(1260px, calc(100vw - 48px)); overflow: hidden; }
-.dialog-form { display: grid; gap: 16px; padding: 22px 26px 24px; }
+.dialog-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; padding: 22px 26px 24px; }
 dialog.dialog-wide > .dialog-form { gap: 18px; padding: 24px 28px 26px; }
-.dialog-header { display: grid; gap: 4px; }
+.dialog-header { display: grid; gap: 4px; min-width: 0; }
 .dialog-form h2 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -.015em; line-height: 1.25; }
-.dialog-form label { display: grid; gap: 6px; min-width: 0; font-size: 12px; color: var(--muted); }
+.dialog-form label { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; font-size: 12px; color: var(--muted); }
+.dialog-form label.own-hands { grid-template-columns: auto minmax(0, 1fr); }
 .dialog-form input, .dialog-form select, .dialog-form textarea {
   padding: 6px 10px;
   border-radius: 6px;
@@ -38,10 +39,17 @@ dialog.dialog-wide > .dialog-form { gap: 18px; padding: 24px 28px 26px; }
   background: var(--ink);
   color: var(--text);
   min-width: 0;
+  max-width: 100%;
 }
-.dialog-form input:not([type="checkbox"]):not([type="radio"]),
-.dialog-form select { min-height: 33px; }
-.dialog-form select { width: 100%; }
+.dialog-form input:not([type="checkbox"]):not([type="radio"]) { min-height: 33px; }
+.dialog-form select {
+  width: 100%;
+  height: 33px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dialog-form label.own-hands > input[type="checkbox"] { width: 15px; height: 15px; margin: 0; accent-color: var(--violet); }
 .dialog-form textarea { resize: vertical; }
 .dialog-form .strips { margin: 0; }
 .dialog-help { margin: 0; font-size: 12px; line-height: 1.48; color: var(--muted); }
@@ -60,12 +68,13 @@ dialog.dialog-wide .project-section > .dialog-help { max-width: 96ch; }
 .history-find .history-tools input { flex: none; }
 .history-text { margin: 0; max-height: 60vh; overflow: auto; padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; font: 12px/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 /* A project's folder: the field, and the button that asks the system for one. */
-.folder-pick { display: flex; gap: 8px; align-items: stretch; }
+.folder-pick { display: flex; gap: 8px; align-items: stretch; min-width: 0; width: 100%; }
 .folder-pick input { flex: 1; min-width: 0; }
 .folder-pick > button, .model-pick > button, .name-edit-row > button { flex: none; min-height: 33px; }
-/* A model picked from its harness's own list, with Refresh beside it; what the read said under it. */
-.model-pick { display: flex; gap: 8px; align-items: stretch; min-width: 0; }
-.model-pick select { flex: 1 1 0; min-width: 0; width: 100%; }
+/* A model picked from its harness's own list, with Refresh beside it; what the read said under it.
+   Explicit `minmax(0, 1fr) auto` grid stops WKWebView native <select> options from overflowing cards. */
+.model-pick { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: stretch; min-width: 0; width: 100%; }
+.model-pick select { width: 100%; max-width: 100%; min-width: 0; }
 .dialog-note.model-read[role="status"] { color: var(--muted); flex-basis: 100%; overflow-wrap: anywhere; }
 .dialog-note.model-wait[role="status"] { color: var(--muted); flex-basis: 100%; overflow-wrap: anywhere; }
 .staff-add .dialog-note, .staff-add .dialog-refusal, .chief-pick .dialog-note, .chief-pick .dialog-refusal { flex-basis: 100%; }
@@ -114,16 +123,16 @@ dialog.dialog-wide .project-section { padding: 14px 18px 16px; gap: 12px; }
 }
 .staff-add-title { font: 700 10.5px/1 var(--mono); letter-spacing: .14em; text-transform: uppercase; }
 .staff-add > .staff-add-title { flex-basis: 100%; }
-.staff-add label { display: grid; gap: 5px; font-size: 12px; color: var(--muted); flex: 0 1 156px; min-width: 122px; }
-.staff-add label.model-field { flex: 1 1 250px; min-width: 210px; max-width: 440px; }
-.staff-add label:has(.name-edit-row) { flex: 0 1 286px; min-width: 220px; }
-.staff-add label.own-hands { flex: 1 0 100%; max-width: none; order: 3; }
+.staff-add label { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; font-size: 12px; color: var(--muted); flex: 0 1 156px; min-width: 122px; max-width: 100%; }
+.staff-add label.model-field { flex: 1 1 250px; min-width: 210px; max-width: min(440px, 100%); }
+.staff-add label:has(.name-edit-row) { flex: 0 1 286px; min-width: 220px; max-width: 100%; }
+.staff-add label.own-hands { grid-template-columns: auto minmax(0, 1fr); flex: 1 0 100%; max-width: none; order: 3; }
 .staff-add > .model-read { order: 2; flex-basis: 100%; }
 .staff-add > .member-args { order: 2; flex-basis: 100%; margin: 0; font-size: 12px; color: var(--muted); }
 .staff-add > .dialog-note:not(.model-read):not(.slot-names-preview),
 .staff-add > .dialog-help,
 .staff-add > .dialog-refusal { order: 4; flex-basis: 100%; }
-.staff-add > .slot-names-preview { order: 4; flex: 1 1 260px; align-self: center; }
+.staff-add > .slot-names-preview { order: 4; flex: 1 1 260px; align-self: end; min-height: 33px; display: flex; align-items: center; }
 .staff-add > .staff-add-title + .dialog-help { order: 0; }
 .staff-add > .staff-add-title ~ label { flex: 0 1 260px; }
 .staff-add-actions {
@@ -155,6 +164,7 @@ dialog.dialog-wide .project-section { padding: 14px 18px 16px; gap: 12px; }
   flex-direction: column;
   gap: 6px;
   min-width: 0;
+  overflow: clip;
   padding: 12px 14px;
   border: 1px solid var(--line);
   border-left: 3px solid var(--violet);
@@ -303,6 +313,7 @@ dialog.dialog-wide .project-section { padding: 14px 18px 16px; gap: 12px; }
   grid-template-columns: minmax(0, 1fr);
   gap: 4px;
   min-width: 0;
+  overflow: clip;
   padding: 9px 11px;
   border: 1px solid var(--line);
   border-radius: 8px;
