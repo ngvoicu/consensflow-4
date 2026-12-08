@@ -497,11 +497,11 @@ fn a_store_of_layout_28_brought_up_keeps_its_team_and_two_members_of_one_slot_as
         (by_tier.state, by_tier.assignee, by_tier.given_by, by_tier.first_given_to),
         (TaskState::Queued, Some(2), Some(3), Some(2))
     );
-    assert_eq!(by_tier.route, Some(Route { role: MemberRole::Worker, tier: Tier::Standard, asked: None }));
+    assert_eq!(by_tier.route, Some(Route { role: MemberRole::Worker, tier: Some(Tier::Standard), asked: None }));
     let waits = store.task(5).unwrap().unwrap();
     assert_eq!(
         (waits.state, waits.assignee, waits.route.map(|r| (r.role, r.tier))),
-        (TaskState::Lined, None, Some((MemberRole::Reviewer, Tier::Light)))
+        (TaskState::Lined, None, Some((MemberRole::Reviewer, Some(Tier::Light))))
     );
     assert_eq!(store.unread_for_member(2).unwrap().iter().map(|m| m.task_id).collect::<Vec<_>>(), [Some(4)]);
     assert_eq!(store.tasks(1).unwrap().len(), 5);
@@ -897,4 +897,97 @@ fn layout_31_upgrades_to_32_flattening_multi_role_members_and_archiving_task_con
         .member_add(&NewMember { own_hands: true, ..member(1, "chief", MemberRole::Chief, "p-chief") }, 300)
         .unwrap();
     assert!(chief.own_hands);
+}
+
+#[test]
+fn a_store_of_layout_33_upgrades_cleanly_to_34() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    a_store_of_layout(&path, 33);
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "-- Project 1 (has active Chief): lead with own_hands=1, backup lead, counsel draft -> lead, stale named_role, pending switch.
+             INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, own_hands)
+               VALUES (2, 1, 'chief', 'chief', 'claude', '[]', 'p-chief', 2, 1);
+             INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, own_hands)
+               VALUES (3, 1, 'lead1', 'lead', 'claude', '[]', 'p-lead1', 3, 1);
+             INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, backup_of)
+               VALUES (4, 1, 'lead1-backup', 'lead', 'codex', '[]', 'p-lead1-bk', 4, 3);
+             INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms)
+               VALUES (5, 1, 'counsel', 'counsel', 'pi', '[]', 'p-counsel', 5);
+             UPDATE tasks SET route_role = 'worker', route_tier = NULL WHERE id = 1;
+             UPDATE tasks SET route_role = 'worker', route_tier = 'standard' WHERE id = 2;
+             INSERT INTO messages (id, project_id, to_member, from_member, kind, body, created_at_ms, withheld)
+               VALUES (10, 1, 3, 5, 'note', 'Check auth edge case.', 10, 3);
+             INSERT INTO messages (id, project_id, to_member, from_member, kind, body, created_at_ms, withheld)
+               VALUES (11, 1, 3, 5, 'note', 'Already delivered.', 11, 0);
+             INSERT INTO switches (member_id, harness, model, effort, model_name, asked_at_ms)
+               VALUES (2, 'codex', 'gpt-5', 'high', 'GPT-5', 20);
+             -- Project 2 (legacy Chief-less): pending Counsel -> Lead draft stays untouched.
+             INSERT INTO projects (id, slug, name, dir, created_at_ms) VALUES (2, 'solo', 'Solo', '/work/solo', 1);
+             INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, own_hands)
+               VALUES (20, 2, 'lead-solo', 'lead', 'claude', '[]', 'p-ls', 1, 1);
+             INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms)
+               VALUES (21, 2, 'counsel-solo', 'counsel', 'pi', '[]', 'p-cs', 2);
+             INSERT INTO messages (id, project_id, to_member, from_member, kind, body, created_at_ms, withheld)
+               VALUES (20, 2, 20, 21, 'note', 'Keep pending without chief.', 20, 3);",
+        )
+        .unwrap();
+    }
+    let store = Ledger::open(&path).unwrap();
+    assert!(tmp.path().join("board.sqlite3.layout-33").exists());
+    // Chief keeps own_hands; leads have own_hands cleared.
+    let chief = store.member(2).unwrap().unwrap();
+    let lead1 = store.member(3).unwrap().unwrap();
+    let lead1_bk = store.member(4).unwrap().unwrap();
+    let lead_solo = store.member(20).unwrap().unwrap();
+    assert!(chief.own_hands && chief.standing());
+    assert!(!lead1.own_hands && lead1.standing());
+    assert!(!lead1_bk.standing(), "Lead backup is not a standing seat");
+    assert!(!lead_solo.own_hands);
+    // Legacy tier-less route_role (named_role) cleared; tiered route preserved.
+    assert_eq!(store.task(1).unwrap().unwrap().route, None);
+    assert_eq!(
+        store.task(2).unwrap().unwrap().route,
+        Some(Route { role: MemberRole::Worker, tier: Some(Tier::Standard), asked: None })
+    );
+    // Pending Counsel -> Lead draft moved to active Chief with prefix; delivered note untouched.
+    let moved = store.message(10).unwrap().unwrap();
+    assert_eq!(moved.to, Party::Member(2));
+    assert_eq!(moved.withheld, Some(cf_proto::Withheld::Pending));
+    assert_eq!(moved.body, "Written for @lead1: Check auth edge case.");
+    let delivered = store.message(11).unwrap().unwrap();
+    assert_eq!(delivered.to, Party::Member(3));
+    assert_eq!(delivered.body, "Already delivered.");
+    // Chief-less project keeps its pending draft untouched (refused on approve in engine).
+    let solo_draft = store.message(20).unwrap().unwrap();
+    assert_eq!(solo_draft.to, Party::Member(20));
+    assert_eq!(solo_draft.withheld, Some(cf_proto::Withheld::Pending));
+    // switches.swap defaults to false and round-trips true + why.
+    let existing_sw = store.switch_of(2).unwrap().unwrap();
+    assert!(!existing_sw.swap && existing_sw.why.is_none());
+    store
+        .switch_set(
+            3,
+            &Switch {
+                harness: "codex".into(),
+                model: Some("gpt-5".into()),
+                effort: None,
+                model_name: None,
+                asked_at_ms: 99,
+                swap: true,
+                why: Some("quota exhausted".into()),
+            },
+        )
+        .unwrap();
+    let swapped = store.switch_of(3).unwrap().unwrap();
+    assert!(swapped.swap && swapped.why.as_deref() == Some("quota exhausted"));
+    // Tier-less route (Lead) round-trips and appears in waiting_for_a_slot.
+    let feat = store.task_add(1, "Feature X", "Build X", 50).unwrap();
+    store.task_set_route(feat.id, Some(Route { role: MemberRole::Lead, tier: None, asked: None })).unwrap();
+    store.task_line_up(feat.id, 50).unwrap();
+    let waiting = store.waiting_for_a_slot(1).unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].route, Some(Route { role: MemberRole::Lead, tier: None, asked: None }));
 }

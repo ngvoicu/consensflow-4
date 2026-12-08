@@ -124,9 +124,17 @@ fn task_state(task: &TaskView, members: &[MemberView]) -> String {
     }
 }
 
-/// "complex reviewers": the members a task given by role and tier is for.
+/// "complex reviewer" or "lead" (tier-less): singular label of a routed slot.
+fn route_slot_label(route: &RouteView) -> String {
+    match route.tier {
+        Some(tier) => format!("{} {}", tier.word(), route.role.word()),
+        None => route.role.word().to_owned(),
+    }
+}
+
+/// "complex reviewers" or "leads": the members a routed task is for.
 fn route_words(route: &RouteView) -> String {
-    format!("{} {}s", route.tier.word(), route.role.word())
+    format!("{}s", route_slot_label(route))
 }
 
 fn task_line(task: &TaskView, members: &[MemberView], tasks: &[TaskView]) -> String {
@@ -165,7 +173,7 @@ fn task_line(task: &TaskView, members: &[MemberView], tasks: &[TaskView]) -> Str
                     }
                     cf_proto::SlotWait::Empty => {
                         if let Some(route) = &task.routed {
-                            waits.push(format!("empty {} {} slot", route.tier.word(), route.role.word()));
+                            waits.push(format!("empty {} slot", route_slot_label(route)));
                         }
                     }
                 }
@@ -175,7 +183,7 @@ fn task_line(task: &TaskView, members: &[MemberView], tasks: &[TaskView]) -> Str
                     (None, Some(route)) => members.iter().find(|m| {
                         m.backup_of.is_none()
                             && m.role == route.role
-                            && (!route.role.has_tier() || m.tier == Some(route.tier))
+                            && (!route.role.has_tier() || m.tier == route.tier)
                     }),
                     (None, None) => None,
                 };
@@ -199,10 +207,10 @@ fn task_line(task: &TaskView, members: &[MemberView], tasks: &[TaskView]) -> Str
                         }
                     }
                 } else if let Some(route) = &task.routed {
-                    waits.push(format!("empty {} {} slot", route.tier.word(), route.role.word()));
+                    waits.push(format!("empty {} slot", route_slot_label(route)));
                 }
             } else if let Some(route) = &task.routed {
-                waits.push(format!("empty {} {} slot", route.tier.word(), route.role.word()));
+                waits.push(format!("empty {} slot", route_slot_label(route)));
             }
         }
         if !waits.is_empty() {
@@ -216,29 +224,22 @@ fn task_line(task: &TaskView, members: &[MemberView], tasks: &[TaskView]) -> Str
 /// when it went to the nearest one held.
 fn route_line(task: &TaskView) -> Option<String> {
     let route = task.routed.as_ref()?;
+    let slot = route_slot_label(route);
     let went = match (&task.assignee, task.state) {
         (None, _) => match &task.slot_wait {
             Some(cf_proto::SlotWait::Busy { member, holding }) => format!(
-                "It waits for the {} {} slot: waits for {member} holding {}. It goes to {member} as soon as it is free.",
-                route.tier.word(),
-                route.role.word(),
+                "It waits for the {slot} slot: waits for {member} holding {}. It goes to {member} as soon as it is free.",
                 holding.join(", ")
             ),
             Some(cf_proto::SlotWait::Stopped { member }) => format!(
-                "It waits for the {} {} slot: {member} holds the slot, and is stopped. It goes to {member} once started again.",
-                route.tier.word(),
-                route.role.word()
+                "It waits for the {slot} slot: {member} holds the slot, and is stopped. It goes to {member} once started again."
             ),
             Some(cf_proto::SlotWait::Empty) => format!(
-                "It waits for the {} {} slot: no team member holds this slot yet. It goes to the slot's member as soon as one is added.",
-                route.tier.word(),
-                route.role.word()
+                "It waits for the {slot} slot: no team member holds this slot yet. It goes to the slot's member as soon as one is added."
             ),
             None => format!(
-                "It waits for the {} {} slot: no team member there is free to take it (none holds the \
-                 slot, or its member is stopped). It goes to the slot's member as soon as there is one.",
-                route.tier.word(),
-                route.role.word()
+                "It waits for the {slot} slot: no team member there is free to take it (none holds the \
+                 slot, or its member is stopped). It goes to the slot's member as soon as there is one."
             ),
         },
         (Some(name), TaskState::Lined) => match &task.slot_wait {
@@ -250,16 +251,19 @@ fn route_line(task: &TaskView) -> Option<String> {
             }
             _ => format!("It waits in line for {name}."),
         },
-        (Some(name), _) => format!("Given by role and tier to {name}, a {} {}.", route.tier.word(), route.role.word()),
+        (Some(name), _) => match route.tier {
+            Some(_) => format!("Given by role and tier to {name}, a {slot}."),
+            None => format!("Given by role to {name}, a {slot}."),
+        },
     };
-    Some(match route.asked {
-        Some(asked) => format!(
+    Some(match (route.asked, route.tier) {
+        (Some(asked), Some(tier)) => format!(
             "{went} No {} is {}: it went to the nearest tier held, {}.",
             route.role.word(),
             asked.word(),
-            route.tier.word()
+            tier.word()
         ),
-        None => went,
+        _ => went,
     })
 }
 
@@ -952,6 +956,7 @@ mod tests {
             status: None,
             unread: 0,
             held: None,
+            off: None,
             cooldown_reason: None,
             cooldown_until_ms: None,
         };
@@ -994,6 +999,7 @@ mod tests {
             status: None,
             unread: u32::from(held.is_some()),
             held: held.map(str::to_owned),
+            off: None,
             cooldown_reason: None,
             cooldown_until_ms: None,
         };
@@ -1122,7 +1128,7 @@ mod tests {
 
     #[test]
     fn a_task_waiting_for_a_slot_says_nobody_there_is_free_to_take_it() {
-        let route = RouteView { role: MemberRole::Reviewer, tier: cf_proto::Tier::Complex, asked: None };
+        let route = RouteView { role: MemberRole::Reviewer, tier: Some(cf_proto::Tier::Complex), asked: None };
         let task = TaskView {
             routed: Some(route),
             id: "T-2".to_owned(),
@@ -1198,6 +1204,7 @@ mod tests {
             status: None,
             unread: 0,
             held: None,
+            off: None,
             cooldown_reason: None,
             cooldown_until_ms: None,
         };

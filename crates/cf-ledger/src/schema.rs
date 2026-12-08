@@ -6,7 +6,7 @@ use rusqlite::Row;
 use crate::{Check, LedgerError, Member, Message, Party, Project, Route, Task};
 
 /// The store's layout as this code reads and writes it, made whole when the store is new.
-pub const SCHEMA_VERSION: i64 = 33;
+pub const SCHEMA_VERSION: i64 = 34;
 
 /// The first layout a store is brought up from (the owner, 2026-12-01: "preserve the previous
 /// board layout before asking me to put a real project on it"). A store of it or of a later
@@ -29,6 +29,7 @@ pub(crate) const UPGRADES: &[&str] = &[
     include_str!("../upgrades/31.sql"),
     include_str!("../upgrades/32.sql"),
     include_str!("../upgrades/33.sql"),
+    include_str!("../upgrades/34.sql"),
 ];
 
 pub(crate) const SCHEMA: &str = "
@@ -184,7 +185,9 @@ CREATE TABLE switches (
     model       TEXT,
     effort      TEXT,
     model_name  TEXT,
-    asked_at_ms INTEGER NOT NULL
+    asked_at_ms INTEGER NOT NULL,
+    swap        INTEGER NOT NULL DEFAULT 0 CHECK (swap IN (0, 1)),
+    why         TEXT
 );
 -- The processes of a member's terminal, as the system itself tells them apart, written down
 -- while the terminal lives. A host that comes after one that was killed knows by these what
@@ -474,14 +477,13 @@ pub(crate) fn task_row(row: &Row<'_>) -> Raw<Task> {
         },
         None => None,
     };
-    let (route, named_role) = match (parsed_role, tier_from(route_tier)) {
-        (Some(role), Ok(Some(tier))) => match tier_from(route_asked) {
-            Ok(asked) => (Some(Route { role, tier, asked }), None),
+    let route = match (parsed_role, tier_from(route_tier)) {
+        (Some(role), Ok(tier)) => match tier_from(route_asked) {
+            Ok(asked) => Some(Route { role, tier, asked }),
             Err(e) => return Ok(Err(e)),
         },
-        (Some(role), Ok(None)) => (None, Some(role)),
         (_, Err(e)) => return Ok(Err(e)),
-        (None, Ok(_)) => (None, None),
+        (None, Ok(_)) => None,
     };
     Ok(state_from(&state).map(|state| Task {
         id,
@@ -502,7 +504,6 @@ pub(crate) fn task_row(row: &Row<'_>) -> Raw<Task> {
         }),
         first_given_to: (first_given_to != 0).then_some(first_given_to),
         route,
-        named_role,
         parent_feature_id,
         lined_seq,
         continue_from_task_id,

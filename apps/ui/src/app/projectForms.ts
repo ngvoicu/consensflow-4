@@ -37,20 +37,8 @@ export function roleName(role: MemberRole): string {
 /** The four work tiers, the most critical first. */
 export const TIERS: Tier[] = ["critical", "complex", "standard", "light"];
 
-/** Whether a member coordinates tasks (Chief or lead; Counsel is read-only). */
-export function isCoordinator(role: MemberRole): boolean {
-  return role === "chief" || role === "lead";
-}
-
-/** Whether a member holds a standing persistent terminal that outlives tasks (Chief, lead, or Counsel). */
-export function outlivesTasks(role: MemberRole): boolean {
-  return role === "chief" || role === "lead" || role === "counsel";
-}
-
-/** Whether a member takes tasks: every role except Chief, lead, and Counsel. */
-export function takesTasks(role: MemberRole): boolean {
-  return !outlivesTasks(role);
-}
+import { isCoordinator, takesTasks } from "./roles";
+export { allowsBackup, hasOwnHands, hasTier, holdsWork, isCoordinator, outlivesTasks, slotCap, takesTasks } from "./roles";
 
 /** The most a project's name and description hold; the board refuses more. */
 export const NAME_MOST = 100;

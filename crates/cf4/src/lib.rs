@@ -182,6 +182,7 @@ fn is_durable_mutation(call: &BoardCall) -> bool {
             | BoardCall::ProjectResume
             | BoardCall::MemberAdd { .. }
             | BoardCall::MemberSwitch { .. }
+            | BoardCall::MemberToBackup { .. }
             | BoardCall::MemberNewSession { .. }
             | BoardCall::MemberRemove { .. }
             | BoardCall::TaskNew { .. }

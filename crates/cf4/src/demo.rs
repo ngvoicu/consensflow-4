@@ -465,6 +465,7 @@ mod tests {
             args: Vec::new(),
             pane_id: None,
             running: false,
+            off: None,
             status: None,
             unread: 0,
             held: None,

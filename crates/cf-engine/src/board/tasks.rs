@@ -190,9 +190,7 @@ impl Board {
             let task = self.task_new_with_needs(caller, project, title, brief, needs)?;
             self.step("a task written, not yet given");
             let (task, member) = self.may_assign(caller, project, task.id, member)?;
-            if let Some(wanted_role) = role {
-                self.ledger.task_set_named_role(task.id, Some(wanted_role))?;
-            }
+            let _ = role;
             let blocked = !self.ledger.task_dependencies_unfinished(task.id)?.is_empty();
             if blocked {
                 let now = self.now();
@@ -313,7 +311,7 @@ impl Board {
             ));
         }
         self.ledger.atomic(|| {
-            let route = self.route_for(project.id, role, asked)?;
+            let route = self.route_for(project.id, role, Some(asked))?;
             let giver = match caller {
                 Caller::Member(member) => Some(member.id),
                 Caller::Person => None,
@@ -322,7 +320,7 @@ impl Board {
                 task.title == title.trim()
                     && task.brief == brief.trim()
                     && task.given_by == giver
-                    && task.route.is_some_and(|was| was.role == role && was.asked.unwrap_or(was.tier) == asked)
+                    && task.route.is_some_and(|was| was.role == role && was.asked.or(was.tier) == Some(asked))
                     && !matches!(
                         task.state,
                         TaskState::Backlog | TaskState::Finished | TaskState::Checked | TaskState::Cancelled
@@ -359,16 +357,22 @@ impl Board {
         })
     }
 
-    /// "complex reviewers": the members a route names.
+    /// "complex reviewers" or "leads" (tier-less): the members a route names.
     pub fn route_words(route: &Route) -> String {
-        format!("{} {}s", route.tier.word(), route.role.word())
+        match route.tier {
+            Some(tier) => format!("{} {}s", tier.word(), route.role.word()),
+            None => format!("{}s", route.role.word()),
+        }
     }
 
     /// The slot a task asked of a role and tier goes to: that slot when a member holds it, or
     /// the nearest held non-Critical tier, falling back to `Critical` only when no non-Critical
-    /// tier holds the role (`A2-02`). Where nobody holds the role, the slot asked: the task waits
-    /// there, never refused, and goes to a member added to it.
-    fn route_for(&self, project_id: i64, role: MemberRole, asked: Tier) -> Result<Route, BoardError> {
+    /// tier holds the role (`A2-02`). Tier-less roles resolve directly to `tier: None`.
+    fn route_for(&self, project_id: i64, role: MemberRole, asked: Option<Tier>) -> Result<Route, BoardError> {
+        if !role.has_tier() {
+            return Ok(Route { role, tier: None, asked: None });
+        }
+        let asked = asked.unwrap_or_default();
         let held: Vec<Tier> = self
             .ledger
             .members(project_id)?
@@ -378,8 +382,8 @@ impl Board {
             .filter_map(|(_, tier)| tier)
             .collect();
         Ok(match asked.nearest_first().into_iter().find(|tier| held.contains(tier)) {
-            Some(tier) => Route { role, tier, asked: (tier != asked).then_some(asked) },
-            None => Route { role, tier: asked, asked: None },
+            Some(tier) => Route { role, tier: Some(tier), asked: (tier != asked).then_some(asked) },
+            None => Route { role, tier: Some(asked), asked: None },
         })
     }
 
@@ -432,7 +436,7 @@ impl Board {
     /// backup of an instance currently on cooldown. Returns `None` when every instance is stopped
     /// or busy so the task lines up in FIFO order.
     fn free_member_for(&self, project_id: i64, route: &Route) -> Result<Option<Member>, BoardError> {
-        let holders = self.holders(project_id, route.role, Some(route.tier))?;
+        let holders = self.holders(project_id, route.role, route.tier)?;
         let mut fallback_backup = None;
         for primary in &holders {
             if let Some(runner) = self.slot_runner(primary)? {
@@ -509,9 +513,9 @@ impl Board {
                     continue;
                 }
                 let Some(was) = task.route else { continue };
-                let route = self.route_for(primary.project_id, was.role, was.asked.unwrap_or(was.tier))?;
+                let route = self.route_for(primary.project_id, was.role, was.asked.or(was.tier))?;
                 let holds_route = self
-                    .holders(primary.project_id, route.role, Some(route.tier))?
+                    .holders(primary.project_id, route.role, route.tier)?
                     .iter()
                     .any(|holder| holder.id == primary.id);
                 if holds_route {
@@ -546,7 +550,7 @@ impl Board {
     pub(super) fn dispatch_all_free_slots(&self, project_id: i64) -> Result<(), BoardError> {
         for task in self.ledger.waiting_for_a_slot(project_id)? {
             let Some(was) = task.route else { continue };
-            let route = self.route_for(project_id, was.role, was.asked.unwrap_or(was.tier))?;
+            let route = self.route_for(project_id, was.role, was.asked.or(was.tier))?;
             if route != was {
                 self.ledger.task_set_route(task.id, Some(route))?;
             }

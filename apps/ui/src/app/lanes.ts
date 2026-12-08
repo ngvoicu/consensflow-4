@@ -137,7 +137,7 @@ export function lanesOf(board: BoardView): Lanes {
       (lane) =>
         lane.member.backupOf === null &&
         lane.member.role === role &&
-        (role === "designer" || lane.member.tier === tier),
+        (role === "designer" || role === "lead" || lane.member.tier === tier),
     );
   const others = empty();
   let any = false;

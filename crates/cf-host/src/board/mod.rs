@@ -1597,7 +1597,7 @@ impl BoardRuntime {
     fn role_in(&self, member: &Member, key: Option<PaneKey>) -> MemberRole {
         key.and_then(|key| key.task)
             .and_then(|task| self.board.ledger().task(task).ok().flatten())
-            .and_then(|task| task.route.map(|route| route.role).or(task.named_role))
+            .and_then(|task| task.route.map(|route| route.role))
             .filter(|role| *role == member.role || member.backup_of.is_some())
             .unwrap_or(member.role)
     }

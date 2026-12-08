@@ -464,7 +464,7 @@ fn a_task_given_by_role_and_tier_goes_to_a_free_member_of_them_and_not_of_anothe
     let task = board.task_new_routed(&lead, &project, "Build it", "", MemberRole::Worker, Tier::Complex).unwrap();
     assert_eq!(holder(&board, &task).as_deref(), Some("w-complex"));
     assert_eq!(task.state, TaskState::Queued);
-    assert_eq!(task.route, Some(Route { role: MemberRole::Worker, tier: Tier::Complex, asked: None }));
+    assert_eq!(task.route, Some(Route { role: MemberRole::Worker, tier: Some(Tier::Complex), asked: None }));
     let review = board.task_new_routed(&lead, &project, "Review it", "", MemberRole::Reviewer, Tier::Complex).unwrap();
     assert_eq!(holder(&board, &review).as_deref(), Some("r-complex"));
     // Its brief is in that member's inbox, from the lead.
@@ -570,7 +570,7 @@ fn a_retry_after_a_member_of_the_tier_asked_joins_is_the_same_task() {
         board.task_new_routed(&lead, &project, "Review", "As said.", MemberRole::Reviewer, Tier::Critical).unwrap();
     assert_eq!(
         first.route,
-        Some(Route { role: MemberRole::Reviewer, tier: Tier::Complex, asked: Some(Tier::Critical) })
+        Some(Route { role: MemberRole::Reviewer, tier: Some(Tier::Complex), asked: Some(Tier::Critical) })
     );
     // A critical reviewer joins; the same call made again (its answer lost) is that task.
     board
@@ -604,8 +604,8 @@ fn two_tiers_asked_on_purpose_that_fall_back_to_the_same_worker_are_two_tasks() 
         board.task_new_routed(&lead, &project, "Same", "As said.", MemberRole::Worker, Tier::Critical).unwrap();
     let light = board.task_new_routed(&lead, &project, "Same", "As said.", MemberRole::Worker, Tier::Light).unwrap();
     assert_ne!(critical.id, light.id);
-    assert_eq!(critical.route.map(|r| (r.tier, r.asked)), Some((Tier::Standard, Some(Tier::Critical))));
-    assert_eq!(light.route.map(|r| (r.tier, r.asked)), Some((Tier::Standard, Some(Tier::Light))));
+    assert_eq!(critical.route.map(|r| (r.tier, r.asked)), Some((Some(Tier::Standard), Some(Tier::Critical))));
+    assert_eq!(light.route.map(|r| (r.tier, r.asked)), Some((Some(Tier::Standard), Some(Tier::Light))));
     // w1 holds critical immediately; light queues in line for the standard slot (`A2-01`).
     assert_eq!(holder(&board, &critical).as_deref(), Some("w1"));
     assert_eq!((light.state, holder(&board, &light).as_deref()), (TaskState::Lined, None));
@@ -633,12 +633,15 @@ fn a_tier_nobody_of_the_role_holds_prefers_non_critical_first_and_falls_back_to_
     assert_eq!(holder(&board, &task).as_deref(), Some("r-standard"));
     assert_eq!(
         task.route,
-        Some(Route { role: MemberRole::Reviewer, tier: Tier::Standard, asked: Some(Tier::Complex) })
+        Some(Route { role: MemberRole::Reviewer, tier: Some(Tier::Standard), asked: Some(Tier::Complex) })
     );
     // Light: standard is nearest non-Critical; r-standard is busy so light queues in line for it.
     let light = board.task_new_routed(&lead, &project, "Glance", "", MemberRole::Reviewer, Tier::Light).unwrap();
     assert_eq!((light.state, light.assignee), (TaskState::Lined, None));
-    assert_eq!(light.route, Some(Route { role: MemberRole::Reviewer, tier: Tier::Standard, asked: Some(Tier::Light) }));
+    assert_eq!(
+        light.route,
+        Some(Route { role: MemberRole::Reviewer, tier: Some(Tier::Standard), asked: Some(Tier::Light) })
+    );
     assert_eq!(Tier::Standard.nearest_first(), vec![Tier::Standard, Tier::Complex, Tier::Light, Tier::Critical]);
     assert_eq!(Tier::Complex.nearest_first(), vec![Tier::Complex, Tier::Standard, Tier::Light, Tier::Critical]);
     assert_eq!(Tier::Light.nearest_first(), vec![Tier::Light, Tier::Standard, Tier::Complex, Tier::Critical]);
@@ -649,7 +652,7 @@ fn a_tier_nobody_of_the_role_holds_prefers_non_critical_first_and_falls_back_to_
     // No member of a role at all: not refused, it waits in the slot asked.
     let none = board.task_new_routed(&lead, &project, "Test", "", MemberRole::Tester, Tier::Standard).unwrap();
     assert_eq!((none.state, none.assignee), (TaskState::Lined, None));
-    assert_eq!(none.route, Some(Route { role: MemberRole::Tester, tier: Tier::Standard, asked: None }));
+    assert_eq!(none.route, Some(Route { role: MemberRole::Tester, tier: Some(Tier::Standard), asked: None }));
     // A coordinator is not given work by tier.
     assert!(board.task_new_routed(&lead, &project, "Lead it", "", MemberRole::Lead, Tier::Standard).is_err());
 }
@@ -662,7 +665,7 @@ fn a_role_held_only_at_critical_falls_back_to_critical_for_lower_tiers_and_re_ro
     assert_eq!((fallback.state, holder(&board, &fallback).as_deref()), (TaskState::Queued, Some("a-critical")));
     assert_eq!(
         fallback.route,
-        Some(Route { role: MemberRole::Architect, tier: Tier::Critical, asked: Some(Tier::Standard) })
+        Some(Route { role: MemberRole::Architect, tier: Some(Tier::Critical), asked: Some(Tier::Standard) })
     );
     // An unstaffed role waiting in line ALSO re-routes into Critical if a Critical holder joins later (`#22`).
     let waiting = board.task_new_routed(&lead, &project, "Audit", "", MemberRole::Reviewer, Tier::Standard).unwrap();
@@ -684,7 +687,7 @@ fn a_role_held_only_at_critical_falls_back_to_critical_for_lower_tiers_and_re_ro
     assert_eq!((moved.state, holder(&board, &moved).as_deref()), (TaskState::Queued, Some("r-crit")));
     assert_eq!(
         moved.route,
-        Some(Route { role: MemberRole::Reviewer, tier: Tier::Critical, asked: Some(Tier::Standard) })
+        Some(Route { role: MemberRole::Reviewer, tier: Some(Tier::Critical), asked: Some(Tier::Standard) })
     );
 }
 
@@ -818,7 +821,7 @@ fn a_task_for_an_empty_role_waits_in_its_line_and_goes_to_a_member_added_there()
     // Nobody is a tester: the task waits in the standard testers' line, nobody's yet.
     let test = board.task_new_routed(&lead, &project, "Test it", "", MemberRole::Tester, Tier::Standard).unwrap();
     assert_eq!((test.state, test.assignee), (TaskState::Lined, None));
-    assert_eq!(test.route, Some(Route { role: MemberRole::Tester, tier: Tier::Standard, asked: None }));
+    assert_eq!(test.route, Some(Route { role: MemberRole::Tester, tier: Some(Tier::Standard), asked: None }));
     // Nobody is an architect: waits in standard architects' line.
     let frame = board.task_new_routed(&lead, &project, "Frame it", "", MemberRole::Architect, Tier::Standard).unwrap();
     assert_eq!((frame.state, frame.assignee), (TaskState::Lined, None));
@@ -838,7 +841,7 @@ fn a_task_for_an_empty_role_waits_in_its_line_and_goes_to_a_member_added_there()
     assert_eq!((frame.state, holder(&board, &frame).as_deref()), (TaskState::Queued, Some("a-light")));
     assert_eq!(
         frame.route,
-        Some(Route { role: MemberRole::Architect, tier: Tier::Light, asked: Some(Tier::Standard) })
+        Some(Route { role: MemberRole::Architect, tier: Some(Tier::Light), asked: Some(Tier::Standard) })
     );
 }
 
@@ -1405,13 +1408,16 @@ fn a_member_whose_tier_the_person_changes_is_given_by_its_new_tier_at_once() {
     assert_eq!(board.member_tier(&you, &project, "w1", Tier::Critical).unwrap().tier, Some(Tier::Critical));
     let still = board.reread(waits.id).unwrap();
     assert_eq!((still.state, still.assignee), (TaskState::Lined, None));
-    assert_eq!(still.route, Some(Route { role: MemberRole::Worker, tier: Tier::Standard, asked: Some(Tier::Complex) }));
+    assert_eq!(
+        still.route,
+        Some(Route { role: MemberRole::Worker, tier: Some(Tier::Standard), asked: Some(Tier::Complex) })
+    );
     // w2 moved into the complex slot takes what waits there at once.
     let w2 = board.member_tier(&you, &project, "w2", Tier::Complex).unwrap();
     assert_eq!(w2.tier, Some(Tier::Complex));
     let waits = board.reread(waits.id).unwrap();
     assert_eq!((waits.state, holder(&board, &waits).as_deref()), (TaskState::Queued, Some("w2")));
-    assert_eq!(waits.route, Some(Route { role: MemberRole::Worker, tier: Tier::Complex, asked: None }));
+    assert_eq!(waits.route, Some(Route { role: MemberRole::Worker, tier: Some(Tier::Complex), asked: None }));
     // The person's alone, and never a lead's.
     assert!(board.member_tier(&lead, &project, "w2", Tier::Light).is_err());
     assert!(board
@@ -1436,14 +1442,17 @@ fn the_member_of_a_slot_moved_away_while_a_task_waits_there_leaves_it_waiting_fo
     assert_eq!(board.member_tier(&you, &project, "w1", Tier::Light).unwrap().tier, Some(Tier::Light));
     let still = board.reread(waits.id).unwrap();
     assert_eq!((still.state, still.assignee), (TaskState::Lined, None));
-    assert_eq!(still.route, Some(Route { role: MemberRole::Worker, tier: Tier::Light, asked: Some(Tier::Standard) }));
+    assert_eq!(
+        still.route,
+        Some(Route { role: MemberRole::Worker, tier: Some(Tier::Light), asked: Some(Tier::Standard) })
+    );
     // A member added to the standard slot takes it at once, for the tier it was asked.
     board
         .member_add_tiered(&you, &project, "w2", MemberRole::Worker, Some(Tier::Standard), "pi", None, &[], "p-w2")
         .unwrap();
     let taken = board.reread(waits.id).unwrap();
     assert_eq!((taken.state, holder(&board, &taken).as_deref()), (TaskState::Queued, Some("w2")));
-    assert_eq!(taken.route, Some(Route { role: MemberRole::Worker, tier: Tier::Standard, asked: None }));
+    assert_eq!(taken.route, Some(Route { role: MemberRole::Worker, tier: Some(Tier::Standard), asked: None }));
 }
 
 #[test]

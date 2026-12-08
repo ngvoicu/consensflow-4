@@ -207,10 +207,21 @@ impl Ledger {
     /// asked for in its place.
     pub fn switch_set(&self, member_id: i64, switch: &Switch) -> Result<(), LedgerError> {
         self.exec(
-            "INSERT INTO switches (member_id, harness, model, effort, model_name, asked_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO switches (member_id, harness, model, effort, model_name, asked_at_ms, swap, why)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT (member_id) DO UPDATE SET harness = excluded.harness, model = excluded.model,
-                 effort = excluded.effort, model_name = excluded.model_name, asked_at_ms = excluded.asked_at_ms",
-            params![member_id, switch.harness, switch.model, switch.effort, switch.model_name, ms(switch.asked_at_ms)],
+                 effort = excluded.effort, model_name = excluded.model_name, asked_at_ms = excluded.asked_at_ms,
+                 swap = excluded.swap, why = excluded.why",
+            params![
+                member_id,
+                switch.harness,
+                switch.model,
+                switch.effort,
+                switch.model_name,
+                ms(switch.asked_at_ms),
+                i64::from(switch.swap),
+                switch.why,
+            ],
         )
     }
 
@@ -227,10 +238,11 @@ impl Ledger {
     fn switches_where(&self, filter: &str, args: impl rusqlite::Params) -> Result<Vec<(i64, Switch)>, LedgerError> {
         self.many(
             &format!(
-                "SELECT member_id, harness, model, effort, model_name, asked_at_ms FROM switches {filter} ORDER BY asked_at_ms"
+                "SELECT member_id, harness, model, effort, model_name, asked_at_ms, swap, why FROM switches {filter} ORDER BY asked_at_ms"
             ),
             args,
             |row| {
+                let swap: i64 = row.get(6)?;
                 Ok(Ok((
                     row.get(0)?,
                     Switch {
@@ -239,6 +251,8 @@ impl Ledger {
                         effort: row.get(3)?,
                         model_name: row.get(4)?,
                         asked_at_ms: from_ms(row.get(5)?),
+                        swap: swap != 0,
+                        why: row.get(7)?,
                     },
                 )))
             },

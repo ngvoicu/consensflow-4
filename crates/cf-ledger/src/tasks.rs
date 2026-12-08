@@ -1,6 +1,6 @@
 //! Task, dependency DAG, and pending-handoff rows in the board store (`ARCH-25`).
 
-use cf_proto::{MemberRole, TaskState, Tier};
+use cf_proto::{TaskState, Tier};
 use rusqlite::params;
 
 use crate::schema::{from_ms, ms, role_text, state_text, task_row, TASK_COLS, THE_PERSON};
@@ -30,7 +30,6 @@ impl Ledger {
             check: None,
             first_given_to: None,
             route: None,
-            named_role: None,
             parent_feature_id: None,
             lined_seq: None,
             continue_from_task_id: None,
@@ -137,7 +136,7 @@ impl Ledger {
             &format!(
                 "SELECT {TASK_COLS} FROM tasks
                  WHERE project_id = ?1 AND state = 'lined' AND assignee IS NULL
-                   AND route_role IS NOT NULL AND route_tier IS NOT NULL
+                   AND route_role IS NOT NULL
                  ORDER BY lined_seq, id"
             ),
             [project_id],
@@ -145,25 +144,16 @@ impl Ledger {
         )
     }
 
-    /// Writes down the role and tier a task is given by.
+    /// Writes down the role (and optional tier) a task is given by.
     pub fn task_set_route(&self, id: i64, route: Option<Route>) -> Result<(), LedgerError> {
         self.exec(
             "UPDATE tasks SET route_role = ?2, route_tier = ?3, route_asked = ?4 WHERE id = ?1",
             params![
                 id,
                 route.map(|route| role_text(route.role)),
-                route.map(|route| route.tier.word()),
+                route.and_then(|route| route.tier).map(Tier::word),
                 route.and_then(|route| route.asked).map(Tier::word)
             ],
-        )
-    }
-
-    /// Writes down an explicit role for a named assignment (`--to <name> --role <role>`, `ARCH-21`),
-    /// leaving `route_tier` NULL so the task remains a named assignment.
-    pub fn task_set_named_role(&self, id: i64, role: Option<MemberRole>) -> Result<(), LedgerError> {
-        self.exec(
-            "UPDATE tasks SET route_role = ?2, route_tier = NULL, route_asked = NULL WHERE id = ?1",
-            params![id, role.map(role_text)],
         )
     }
 

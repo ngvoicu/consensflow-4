@@ -28,7 +28,7 @@ fn slot_wait_from(task: &Task, active_members: &[&Member], all_tasks: &[Task]) -
             .iter()
             .copied()
             .filter(|m| {
-                m.backup_of.is_none() && m.role == route.role && (!route.role.has_tier() || m.tier == Some(route.tier))
+                m.backup_of.is_none() && m.role == route.role && (!route.role.has_tier() || m.tier == route.tier)
             })
             .collect(),
         (None, None) => Vec::new(),

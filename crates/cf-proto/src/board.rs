@@ -52,7 +52,23 @@ pub enum MemberRole {
 }
 
 impl MemberRole {
-    /// The roles that take tasks from a coordinator, in the team's order (ConsensFlow 3's).
+    /// All twelve member roles, in canonical display order.
+    pub const ALL: [MemberRole; 12] = [
+        Self::Chief,
+        Self::Lead,
+        Self::Counsel,
+        Self::Worker,
+        Self::Frontend,
+        Self::Architect,
+        Self::Researcher,
+        Self::Advisor,
+        Self::Reviewer,
+        Self::Tester,
+        Self::Integrator,
+        Self::Designer,
+    ];
+
+    /// The roles that take tasks from a coordinator, in the team's order.
     pub const TAKING: [MemberRole; 9] = [
         Self::Worker,
         Self::Frontend,
@@ -67,29 +83,29 @@ impl MemberRole {
 
     /// Whether it coordinates: the Chief and a lead give tasks out, own them and decide on
     /// what comes of them.
-    pub fn coordinates(self) -> bool {
+    pub const fn coordinates(self) -> bool {
         matches!(self, Self::Chief | Self::Lead)
     }
 
     /// Whether this member is the person's read-only advisor (`@counsel`).
-    pub fn is_counsel(self) -> bool {
+    pub const fn is_counsel(self) -> bool {
         matches!(self, Self::Counsel)
     }
 
     /// Whether this member holds a single persistent standing terminal that outlives tasks
     /// (the Chief, a lead, or Counsel).
-    pub fn outlives_tasks(self) -> bool {
+    pub const fn outlives_tasks(self) -> bool {
         matches!(self, Self::Chief | Self::Lead | Self::Counsel)
     }
 
     /// Whether it takes tasks from a coordinator: every role except Chief, lead, and Counsel.
-    pub fn takes_tasks(self) -> bool {
+    pub const fn takes_tasks(self) -> bool {
         !self.outlives_tasks()
     }
 
     /// The role as it is written: `chief`, `lead`, `counsel`, `worker`, `frontend`, `architect`,
     /// `researcher`, `advisor`, `reviewer`, `tester`, `integrator`, `designer`.
-    pub fn word(self) -> &'static str {
+    pub const fn word(self) -> &'static str {
         match self {
             Self::Chief => "chief",
             Self::Lead => "lead",
@@ -106,9 +122,43 @@ impl MemberRole {
         }
     }
 
-    /// Whether it has a work tier: every role that takes tasks but the image designer.
-    pub fn has_tier(self) -> bool {
-        self.takes_tasks() && self != Self::Designer
+    /// Whether it has a work tier: every role that takes tasks except the image designer.
+    pub const fn has_tier(self) -> bool {
+        self.takes_tasks() && !matches!(self, Self::Designer)
+    }
+
+    /// Whether it may toggle "do with your own hands": Chief only.
+    pub const fn has_own_hands(self) -> bool {
+        matches!(self, Self::Chief)
+    }
+
+    /// Maximum active primary instances per slot (`(role, tier)` for tiered roles; whole project for
+    /// tier-less roles).
+    pub const fn slot_cap(self) -> usize {
+        match self {
+            Self::Chief | Self::Designer => 1,
+            Self::Counsel => 2,
+            Self::Lead
+            | Self::Worker
+            | Self::Frontend
+            | Self::Architect
+            | Self::Researcher
+            | Self::Advisor
+            | Self::Reviewer
+            | Self::Tester
+            | Self::Integrator => 5,
+        }
+    }
+
+    /// Whether a primary member in this role may have an optional backup (`backup_of`).
+    pub const fn allows_backup(self) -> bool {
+        self.has_tier() || matches!(self, Self::Lead)
+    }
+
+    /// Whether a primary member in this role can hold assigned work (features for Leads, tasks for
+    /// taking roles).
+    pub const fn holds_work(self) -> bool {
+        matches!(self, Self::Lead) || self.takes_tasks()
     }
 
     /// The role as it is said: "frontend designer" for `frontend`, else its word.
@@ -471,6 +521,10 @@ pub struct MemberView {
     /// `status` and `held` above are the first's (its oldest task's).
     #[serde(default)]
     pub terminals: Vec<TerminalView>,
+    /// Why a member currently has no running terminal; `None` while one runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub off: Option<Off>,
     /// Why new routed tasks are currently bypassing this member for its backup (quota, credits,
     /// or an unavailable model), cleared on expiry, model change, or "Try again now" (`TEAM-34`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -480,6 +534,21 @@ pub struct MemberView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub cooldown_until_ms: Option<u64>,
+}
+
+/// Why a team member has no running terminal: `None` while one runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum Off {
+    /// Stopped manually by the person.
+    Stopped,
+    /// Project is paused; starts on Resume.
+    Paused,
+    /// Waiting for work (taking member with no task, or lead with nothing assigned yet).
+    Ready,
+    /// Terminal ended or failed to start; `held` explains why.
+    Ended,
 }
 
 /// One terminal of a member's: the Chief's or a lead's own, or one task's.
@@ -562,8 +631,8 @@ pub enum SlotWait {
 #[ts(export)]
 pub struct RouteView {
     pub role: MemberRole,
-    /// The tier it went to.
-    pub tier: Tier,
+    /// The tier it went to; `None` for tier-less roles (`lead`, `designer`).
+    pub tier: Option<Tier>,
     /// The tier asked for, when nobody of the role holds it and it went to the nearest one
     /// held.
     pub asked: Option<Tier>,
@@ -743,6 +812,14 @@ pub enum BoardCall {
         /// The read of the harness's models the model was picked from.
         #[serde(default)]
         read: Option<String>,
+        /// At once, cutting off a turn under way; else after its turn.
+        #[serde(default)]
+        now: bool,
+    },
+    /// Moves a team member to its configured backup: a Lead's row and its backup's row exchange
+    /// what they run on; a taking member rests and its active task moves to its backup.
+    MemberToBackup {
+        name: String,
         /// At once, cutting off a turn under way; else after its turn.
         #[serde(default)]
         now: bool,
@@ -1236,5 +1313,35 @@ mod tests {
         assert_eq!(parse_label('m', "m-12"), Some(12));
         assert_eq!(parse_label('T', "T-0"), None);
         assert_eq!(parse_label('T', "T-x"), None);
+    }
+
+    /// `apps/ui/src/app/roles.ts` mirrors `MemberRole`'s capability methods line-for-line.
+    #[test]
+    fn windows_role_table_matches_rust_capabilities() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/ui/src/app/roles.ts");
+        let text = std::fs::read_to_string(path).unwrap();
+        let mut seen = 0usize;
+        for role in MemberRole::ALL {
+            let prefix = format!("  {}: {{", role.word());
+            let line = text
+                .lines()
+                .find(|line| line.starts_with(&prefix))
+                .unwrap_or_else(|| panic!("missing role {:?} in {path}", role.word()));
+            let expected = format!(
+                "  {}: {{ coordinates: {}, outlivesTasks: {}, takesTasks: {}, hasTier: {}, hasOwnHands: {}, slotCap: {}, allowsBackup: {}, holdsWork: {} }},",
+                role.word(),
+                role.coordinates(),
+                role.outlives_tasks(),
+                role.takes_tasks(),
+                role.has_tier(),
+                role.has_own_hands(),
+                role.slot_cap(),
+                role.allows_backup(),
+                role.holds_work(),
+            );
+            assert_eq!(line, expected, "capability mismatch for role {} in {path}", role.word());
+            seen += 1;
+        }
+        assert_eq!(seen, 12);
     }
 }

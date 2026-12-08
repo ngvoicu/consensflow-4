@@ -658,7 +658,15 @@ impl BoardRuntime {
                 }
                 board.ledger().switch_set(
                     member.id,
-                    &cf_ledger::Switch { harness, model, effort, model_name, asked_at_ms: SystemClock.now_ms() },
+                    &cf_ledger::Switch {
+                        harness,
+                        model,
+                        effort,
+                        model_name,
+                        asked_at_ms: SystemClock.now_ms(),
+                        swap: false,
+                        why: None,
+                    },
                 )?;
                 warn_err("clear_cooldown_switch", board.clear_cooldown(member.id));
                 // The later of the two acts stands: a change that waited for rest is not made.
@@ -679,6 +687,9 @@ impl BoardRuntime {
                     .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
                 Ok(BoardReply::MemberSwitched { member: self.member_view(&member, true)? })
             }
+            BoardCall::MemberToBackup { .. } => {
+                Err(refused("manual switch to backup is not yet active on this branch"))
+            }
             BoardCall::MemberNewSession { name } => {
                 // Reuses `switch_member` on the member's current runs, lifting only the same-runs
                 // refusal so turn-end waiting, History archiving, and `copy_said_soon` all stay unified (`A2-04`).
@@ -692,6 +703,8 @@ impl BoardRuntime {
                         effort: was.effort,
                         model_name: was.model_name,
                         asked_at_ms: SystemClock.now_ms(),
+                        swap: false,
+                        why: None,
                     },
                 )?;
                 warn_err("clear_cooldown_new_session", board.clear_cooldown(member.id));

@@ -7,8 +7,8 @@ pub mod specs;
 
 pub use board::{
     BoardCall, BoardReply, BoardView, CheckView, HarnessReadiness, HistoryItemKind, HistoryItemMeta, HistoryItemView,
-    KeptTask, MemberRole, MemberView, MessageKind, MessageView, ProjectView, RouteView, SlotWait, TaskState, TaskView,
-    TerminalView, Tier, Withheld,
+    KeptTask, MemberRole, MemberView, MessageKind, MessageView, Off, ProjectView, RouteView, SlotWait, TaskState,
+    TaskView, TerminalView, Tier, Withheld,
 };
 pub use host::{
     negotiate_protocol, FsEntry, FsRoot, HostErrorCode, HostEvent, HostRequest, HostResponse, PaneSummary, SessionMode,

@@ -36,8 +36,12 @@ use crate::osc7501::Osc7501Record;
 // 17: `BoardCall::ProjectRemove` and `BoardReply::ProjectRemoved`. Later, additive under 17
 // (no bump, so an older 17 host stays usable): unconditional `HostRequest::UpdateReadiness` /
 // `HostResponse::UpdateReadiness`, served by a host that advertises `"update-readiness"`.
-pub const PROTOCOL_VERSION: u32 = 17;
-pub const MIN_PROTOCOL_VERSION: u32 = 17;
+// 18: Chief-centric team & cleanup (`v4.0.0-alpha.10`): removed ConsensFlow 3 import RPCs and
+// `BoardCall::FeatureOpen`; added `BoardCall::MemberToBackup` and `MemberView::off` (`Off`);
+// `RouteView::tier` is now `Option<Tier>` for tier-less routing (`lead`, `designer`); mandatory
+// Chief, up to 2 Counsel, up to 5 Leads (with optional backups), Chief-only `own_hands`.
+pub const PROTOCOL_VERSION: u32 = 18;
+pub const MIN_PROTOCOL_VERSION: u32 = 18;
 /// Hard ceiling on a single client request or chunked replay wire frame (1 MiB, `RM-01`/`RM-02`).
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// Maximum raw byte payload inside a single `PaneAttached` / `PaneReplayChunk` replay frame (256 KiB).

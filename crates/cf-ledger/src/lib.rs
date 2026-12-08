@@ -158,18 +158,24 @@ pub struct Member {
 }
 
 impl Member {
-    /// The slot it holds: its single `role` at its `tier` (the image designer's at none).
-    /// A backup, a coordinator, and a member that left hold none (`A2-12`).
+    /// Whether it is a standing seat: a Chief, a Lead, or a Counsel that is not a backup.
+    /// A Lead's backup is a second set of runs: it has no terminal, takes no message, and holds no task.
+    pub fn standing(&self) -> bool {
+        self.role.outlives_tasks() && self.backup_of.is_none()
+    }
+
+    /// The slot it holds: its single `role` at its `tier` (`None` for tier-less roles).
+    /// A backup and a member that left hold none.
     pub fn slots(&self) -> Vec<(MemberRole, Option<Tier>)> {
-        if self.backup_of.is_some() || self.left || !self.role.takes_tasks() {
+        if self.backup_of.is_some() || self.left {
             return Vec::new();
         }
         vec![(self.role, self.role.has_tier().then(|| self.tier.unwrap_or_default()))]
     }
 
-    /// Whether it holds the slot of `role` at `tier` (the image designer's at any).
+    /// Whether it holds the slot of `role` at `tier` (for tier-less roles, any `tier`).
     pub fn holds(&self, role: MemberRole, tier: Option<Tier>) -> bool {
-        if self.backup_of.is_some() || self.left || !self.role.takes_tasks() {
+        if self.backup_of.is_some() || self.left {
             return false;
         }
         self.role == role && (!role.has_tier() || self.tier.unwrap_or_default() == tier.unwrap_or_default())
@@ -237,11 +243,8 @@ pub struct Task {
     pub check: Option<Check>,
     /// The member it was first given to, whoever has it now.
     pub first_given_to: Option<i64>,
-    /// The role and tier it was given by, when the board picked its member.
+    /// The role (and tier, when tiered) it was given by, when the board picked its member.
     pub route: Option<Route>,
-    /// Explicit role requested on a named assignment (`--to <name> --role <role>`, `ARCH-21`),
-    /// stored in `route_role` with `route_tier IS NULL` so failover rules stay unchanged.
-    pub named_role: Option<MemberRole>,
     /// The lead's feature that spawned this subtask, when given by a lead holding a feature.
     pub parent_feature_id: Option<i64>,
     /// Global FIFO position assigned when this task entered `Lined`.
@@ -289,12 +292,12 @@ pub struct MemberCooldown {
     pub reason: String,
 }
 
-/// The role and tier a task was given by: the tier it went to, and the one asked when that
-/// was not held.
+/// The role (and optional tier) a task was given by: `tier` is `None` for tier-less roles
+/// (`lead`, `designer`); `asked` records the requested tier when routed to a fallback tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Route {
     pub role: MemberRole,
-    pub tier: Tier,
+    pub tier: Option<Tier>,
     pub asked: Option<Tier>,
 }
 
@@ -455,6 +458,12 @@ pub struct Switch {
     pub effort: Option<String>,
     pub model_name: Option<String>,
     pub asked_at_ms: u64,
+    /// When `true`, exchanges runs + arguments atomically with the seat's backup row (Lead backup).
+    /// The fields above mirror the backup's runs as of when the switch was requested for display;
+    /// the exchange reads the live backup row when executed.
+    pub swap: bool,
+    /// Why the board initiated this switch (`None` when requested by the person or a coordinator).
+    pub why: Option<String>,
 }
 
 #[derive(Debug, Clone)]

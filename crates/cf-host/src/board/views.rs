@@ -105,6 +105,7 @@ impl BoardRuntime {
             switching_to,
             note: (!note.is_empty()).then(|| note.join("; ")),
             terminals,
+            off: None,
             cooldown_reason,
             cooldown_until_ms,
         })
