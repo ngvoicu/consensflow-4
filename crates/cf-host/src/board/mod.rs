@@ -28,6 +28,7 @@ use crate::said;
 
 mod delivery_loop;
 mod dispatch;
+mod failover;
 mod input_owner;
 mod lifecycle;
 mod recovery;

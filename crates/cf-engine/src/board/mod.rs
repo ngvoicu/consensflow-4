@@ -4,6 +4,7 @@ mod handover;
 mod members;
 mod messages;
 mod projects;
+mod routing;
 mod tasks;
 mod views;
 
@@ -15,7 +16,7 @@ use std::sync::Arc;
 use cf_base::time::Clock;
 use cf_ledger::{Ledger, LedgerError, Member, Message, NewMessage, Party, Project, Task};
 use cf_proto::board::{task_label, BOARD, PERSON};
-use cf_proto::{MemberRole, TaskState, Tier};
+use cf_proto::{MemberRole, MessageKind, TaskState, Tier};
 use thiserror::Error;
 
 use crate::delivery::GaveUp;
@@ -214,6 +215,19 @@ fn state_word(state: TaskState) -> &'static str {
         TaskState::Checked => "checked",
         TaskState::Reopened => "sent back, to be fixed",
         TaskState::Cancelled => "cancelled",
+    }
+}
+
+/// A message's kind as a hand-over says it.
+fn kind_word(kind: MessageKind) -> &'static str {
+    match kind {
+        MessageKind::Task => "task",
+        MessageKind::Result => "result",
+        MessageKind::Question => "question",
+        MessageKind::Answer => "answer",
+        MessageKind::Note => "note",
+        MessageKind::Nudge => "reminder",
+        MessageKind::Handover => "hand-over",
     }
 }
 

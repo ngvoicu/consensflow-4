@@ -3565,7 +3565,7 @@ fn failover_candidate_and_blocked_notice_keep_task_on_original_owner_until_stop_
         .unwrap();
     assert_eq!(t1.assignee, Some(w1_id));
 
-    let candidate = demo.board.failover_candidate(w1_id, t1.id).unwrap().unwrap();
+    let candidate = demo.board.failover_candidate(w1_id, t1.id, false).unwrap().unwrap();
     assert_eq!(candidate.name, "w1-backup");
 
     // When outgoing terminal exit cannot be confirmed, failover_blocked_notice alerts both
@@ -3574,6 +3574,36 @@ fn failover_candidate_and_blocked_notice_keep_task_on_original_owner_until_stop_
     assert_eq!(demo.board.ledger().task(t1.id).unwrap().unwrap().assignee, Some(w1_id));
     let for_person = demo.board.ledger().unread_for_person(demo.project.id).unwrap();
     assert!(for_person.iter().any(|m| m.body.contains("NOT moved to backup @w1-backup")), "{for_person:?}");
+}
+
+#[test]
+fn manual_failover_candidate_allows_a_stopped_primary_worker_and_named_tasks() {
+    let demo = demo();
+    let w1_id = member_of(&demo.worker).id;
+    demo.board
+        .member_backup(
+            &Caller::Person,
+            &demo.project,
+            "w1",
+            Some("w1-backup"),
+            &Runs { harness: "pi", model: None, effort: None, model_name: None, args: &[] },
+            "pass-b1",
+        )
+        .unwrap();
+    // Given by name: never an automatic move, a manual one all the same.
+    let t1 = demo.board.task_new(&demo.chief, &demo.project, "Build", "Do it.").unwrap();
+    demo.board.assigned(&demo.chief, &t1, member_of(&demo.worker)).unwrap();
+    assert!(demo.board.failover_candidate(w1_id, t1.id, false).unwrap().is_none());
+    assert_eq!(demo.board.failover_candidate(w1_id, t1.id, true).unwrap().unwrap().name, "w1-backup");
+
+    // The person stopped w1: automatic failover holds back, `cf4 team use-backup` still moves it.
+    demo.board.ledger().member_set_stopped(w1_id, true).unwrap();
+    assert!(demo.board.failover_candidate(w1_id, t1.id, false).unwrap().is_none());
+    assert_eq!(demo.board.failover_candidate(w1_id, t1.id, true).unwrap().unwrap().name, "w1-backup");
+    let moved = demo.board.moved_to_backup_with(w1_id, t1.id, "switched to backup by you", true).unwrap();
+    assert_eq!(moved.map(|backup| backup.name).as_deref(), Some("w1-backup"));
+    let task = demo.board.ledger().task(t1.id).unwrap().unwrap();
+    assert_ne!(task.assignee, Some(w1_id));
 }
 
 #[test]
@@ -3738,6 +3768,124 @@ fn removing_a_lead_hands_over_to_chosen_lead_or_defaults_to_queue_and_chief_and_
         demo.board.member_remove_with(&you, &demo.project, "chief", Some("lead2")),
         Err(BoardError::Refused(_))
     ));
+}
+
+/// A project with a Chief and leads `lead1` and `lead2`, `lead1` holding `F1`, finished and sent
+/// back by the Chief (`Reopened`), and `F2` at work.
+fn lead_with_reopened_feature() -> (Demo, Caller, Caller, Task, Task) {
+    let demo = demo();
+    let you = Caller::Person;
+    let lead1 = Caller::Member(
+        demo.board.member_add(&you, &demo.project, "lead1", MemberRole::Lead, "pi", None, &[], "p-l1").unwrap(),
+    );
+    let lead2 = Caller::Member(
+        demo.board.member_add(&you, &demo.project, "lead2", MemberRole::Lead, "pi", None, &[], "p-l2").unwrap(),
+    );
+    let f1 = give_feature(&demo.board, &demo.chief, &demo.project, &lead1, "Login", "Build the login page.");
+    demo.board.task_finish(&lead1, Some(f1.id), "login built").unwrap();
+    demo.board.rework(&demo.chief, &demo.project, f1.id, "The submit button does nothing.").unwrap();
+    assert_eq!(demo.board.reread(f1.id).unwrap().state, TaskState::Reopened);
+    let f2 = give_feature(&demo.board, &demo.chief, &demo.project, &lead1, "Signup", "Build the signup page.");
+    assert!(matches!(demo.board.reread(f2.id).unwrap().state, TaskState::Queued | TaskState::Working));
+    (demo, lead1, lead2, f1, f2)
+}
+
+#[test]
+fn an_idle_lead_given_a_removed_leads_features_gets_each_brief_and_its_latest_defect() {
+    let (demo, _lead1, lead2, f1, f2) = lead_with_reopened_feature();
+    let lead2_id = member_of(&lead2).id;
+    demo.board.member_remove_with(&Caller::Person, &demo.project, "lead1", Some("lead2")).unwrap();
+
+    assert_eq!(demo.board.reread(f1.id).unwrap().assignee, Some(lead2_id));
+    assert_eq!(demo.board.reread(f2.id).unwrap().assignee, Some(lead2_id));
+    let unread = demo.board.ledger().unread_for_member(lead2_id).unwrap();
+    let given = |task: &Task| {
+        unread
+            .iter()
+            .find(|m| m.kind == MessageKind::Task && m.task_id == Some(task.id))
+            .map(|m| m.body.clone())
+            .unwrap_or_else(|| panic!("{} is not given to lead2: {unread:?}", task_label(task.id)))
+    };
+    let f1_body = given(&f1);
+    assert!(f1_body.contains("Build the login page."), "{f1_body}");
+    assert!(f1_body.contains("The submit button does nothing."), "{f1_body}");
+    let f2_body = given(&f2);
+    assert!(f2_body.contains("Build the signup page."), "{f2_body}");
+    // Each feature's own instructions travel with it, once; none is moved over a second time.
+    assert_eq!(unread.iter().filter(|m| m.kind == MessageKind::Task).count(), 2, "{unread:?}");
+
+    let handover = unread.iter().find(|m| m.kind == MessageKind::Handover).unwrap();
+    assert!(handover.body.contains("(sent back, to be fixed)"), "{}", handover.body);
+    let f2_line =
+        format!("{} ({}): Signup", task_label(f2.id), super::state_word(demo.board.reread(f2.id).unwrap().state));
+    assert!(handover.body.contains(&f2_line), "{}", handover.body);
+    for debug in ["Reopened", "Working", "Queued", "Question", "Task)"] {
+        assert!(!handover.body.contains(debug), "{debug} in {}", handover.body);
+    }
+}
+
+#[test]
+fn a_reopened_feature_put_back_in_line_reaches_the_next_lead_with_its_brief_and_defect() {
+    let (demo, _lead1, lead2, f1, f2) = lead_with_reopened_feature();
+    let lead2_id = member_of(&lead2).id;
+    // lead2 is busy with a feature of its own: lead1's go back in line, the oldest first.
+    let f0 = give_feature(&demo.board, &demo.chief, &demo.project, &lead2, "Profile", "Build the profile page.");
+    demo.board.member_remove_with(&Caller::Person, &demo.project, "lead1", None).unwrap();
+    assert_eq!(demo.board.reread(f1.id).unwrap().state, TaskState::Lined);
+    assert_eq!(demo.board.reread(f2.id).unwrap().state, TaskState::Lined);
+
+    demo.board.task_finish(&lead2, Some(f0.id), "profile built").unwrap();
+    let f1_now = demo.board.reread(f1.id).unwrap();
+    assert_eq!((f1_now.state, f1_now.assignee), (TaskState::Queued, Some(lead2_id)));
+    let unread = demo.board.ledger().unread_for_member(lead2_id).unwrap();
+    let body = &unread.iter().find(|m| m.kind == MessageKind::Task && m.task_id == Some(f1.id)).unwrap().body;
+    assert!(body.contains("Build the login page."), "{body}");
+    assert!(body.contains("The submit button does nothing."), "{body}");
+}
+
+#[test]
+fn removing_a_lead_with_no_chief_hands_its_unread_and_questions_to_the_person() {
+    let leads = leads(false);
+    let (board, project) = (&leads.board, &leads.project);
+    let lead_id = member_of(&leads.lead).id;
+    // A feature lead1 held from before the upgrade (a Chief-less store cannot give new ones).
+    let feature = board.ledger().task_add(project.id, "Feature", "Build it.", 1_000).unwrap();
+    board.ledger().task_set_assignee(feature.id, Some(lead_id), 1_000).unwrap();
+    board.ledger().task_set_state(feature.id, TaskState::Working, 1_000).unwrap();
+    let sub = board.task_new_given(&leads.lead, project, "Sub", "Do it.", "w1").unwrap();
+    let question = board.ask(&leads.w1, Some(sub.id), "Which port?").unwrap();
+    assert_eq!(question.to, Party::Member(lead_id));
+    // A note waiting unread for the lead (a worker's own `say` goes to whoever it answers to).
+    let note = board
+        .ledger()
+        .message_add(
+            &NewMessage {
+                project_id: project.id,
+                to: Party::Member(lead_id),
+                from: Party::Member(member_of(&leads.w2).id),
+                task_id: None,
+                kind: MessageKind::Note,
+                body: "A note for the lead.",
+                reply_to: None,
+            },
+            1_000,
+        )
+        .unwrap();
+
+    let removal = board.member_remove_with(&Caller::Person, project, "lead1", None).unwrap();
+    assert!(removal.handed_over_to.is_none());
+    assert_eq!(removal.handed_over_messages, 2);
+    // Nothing stays addressed to the departed lead.
+    assert!(board.ledger().unread_for_member(lead_id).unwrap().is_empty());
+    assert!(board.ledger().unanswered_questions_to(lead_id).unwrap().is_empty());
+    let for_person = board.ledger().unread_for_person(project.id).unwrap();
+    assert!(for_person.iter().any(|m| m.id == question.id), "{for_person:?}");
+    assert!(for_person.iter().any(|m| m.id == note.id), "{for_person:?}");
+    assert!(for_person.iter().any(|m| m.kind == MessageKind::Handover && m.body.contains("lead1")), "{for_person:?}");
+    assert_eq!(board.reread(sub.id).unwrap().given_by, None);
+    assert_eq!(board.reread(feature.id).unwrap().state, TaskState::Backlog);
+    // The person answers the worker's question.
+    board.answer(&Caller::Person, project, question.id, "8080").unwrap();
 }
 
 #[test]

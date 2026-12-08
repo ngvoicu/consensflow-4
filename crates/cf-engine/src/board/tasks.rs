@@ -378,205 +378,6 @@ impl Board {
         }
     }
 
-    /// The slot a task asked of a role and tier goes to: that slot when a member holds it, or
-    /// the nearest held non-Critical tier, falling back to `Critical` only when no non-Critical
-    /// tier holds the role (`A2-02`). Tier-less roles resolve directly to `tier: None`.
-    fn route_for(&self, project_id: i64, role: MemberRole, asked: Option<Tier>) -> Result<Route, BoardError> {
-        if !role.has_tier() {
-            return Ok(Route { role, tier: None, asked: None });
-        }
-        let asked = asked.unwrap_or_default();
-        let held: Vec<Tier> = self
-            .ledger
-            .members(project_id)?
-            .iter()
-            .flat_map(Member::slots)
-            .filter(|(held, _)| *held == role)
-            .filter_map(|(_, tier)| tier)
-            .collect();
-        Ok(match asked.nearest_first().into_iter().find(|tier| held.contains(tier)) {
-            Some(tier) => Route { role, tier: Some(tier), asked: (tier != asked).then_some(asked) },
-            None => Route { role, tier: Some(asked), asked: None },
-        })
-    }
-
-    /// Resolves the primary slot-holding member for `member` (either `member` itself or the
-    /// primary whose backup it is).
-    pub(super) fn slot_primary_of(&self, member: &Member) -> Result<Member, BoardError> {
-        match member.backup_of {
-            Some(primary_id) => Ok(self.ledger.member(primary_id)?.unwrap_or_else(|| member.clone())),
-            None => Ok(member.clone()),
-        }
-    }
-
-    /// Single source of truth for whether a slot (primary + backup combined) is free to take
-    /// a new active task (`A2-01`). Upgraded stores with >1 active task in a slot keep them
-    /// running and stay busy until every active task in the slot is accepted or cancelled.
-    pub(super) fn slot_is_free(&self, member: &Member) -> Result<bool, BoardError> {
-        if !member.role.takes_tasks() {
-            return Ok(self.ledger.open_task_of(member.id)?.is_none());
-        }
-        let primary = self.slot_primary_of(member)?;
-        if self.ledger.open_task_of(primary.id)?.is_some() {
-            return Ok(false);
-        }
-        if let Some(backup) = self.ledger.backup_of(primary.id)? {
-            if self.ledger.open_task_of(backup.id)?.is_some() {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    /// Who executes the next routed task for `primary`'s slot right now: `None` when the primary
-    /// is stopped/left or the slot (primary or backup) already holds an active task; otherwise
-    /// the backup if the primary is in an active quota cooldown and the backup is unstopped,
-    /// else the primary (`A2-01`, `ARCH-21`).
-    fn slot_runner(&self, primary: &Member) -> Result<Option<Member>, BoardError> {
-        if primary.left || primary.stopped || !self.slot_is_free(primary)? {
-            return Ok(None);
-        }
-        // Only taking roles route tasks to a separate backup member row; Leads swap runs in place.
-        if primary.role.takes_tasks() && self.ledger.member_cooldown_active(primary.id, self.now())?.is_some() {
-            if let Some(backup) = self.ledger.backup_of(primary.id)?.filter(|b| !b.stopped && !b.left) {
-                return Ok(Some(backup));
-            }
-        }
-        Ok(Some(primary.clone()))
-    }
-
-    /// Who takes a task of a role and tier now: checks every instance holding `(role, tier)` in
-    /// order, preferring the first free primary (not on cooldown), else the first free unstopped
-    /// backup of an instance currently on cooldown. Returns `None` when every instance is stopped
-    /// or busy so the task lines up in FIFO order.
-    fn free_member_for(&self, project_id: i64, route: &Route) -> Result<Option<Member>, BoardError> {
-        let holders = self.holders(project_id, route.role, route.tier)?;
-        let mut fallback_backup = None;
-        for primary in &holders {
-            if let Some(runner) = self.slot_runner(primary)? {
-                if runner.id == primary.id {
-                    return Ok(Some(runner));
-                }
-                if fallback_backup.is_none() {
-                    fallback_backup = Some(runner);
-                }
-            }
-        }
-        Ok(fallback_backup)
-    }
-
-    /// Unified FIFO dispatcher for one slot (`A2-01`): if the slot (primary + backup) is free,
-    /// picks the single unblocked `Lined` task with the lowest `(lined_seq, id)` across BOTH
-    /// named tasks for the slot and routed waiting tasks targeting the slot, and gives it.
-    pub(super) fn dispatch_next_for_slot(&self, member_id: i64) -> Result<(), BoardError> {
-        let Some(member) = self.ledger.member(member_id)?.filter(|m| !m.left && m.role.holds_work()) else {
-            return Ok(());
-        };
-        let primary = self.slot_primary_of(&member)?;
-        if primary.left || !self.slot_is_free(&primary)? {
-            return Ok(());
-        }
-        let backup = if primary.role.takes_tasks() { self.ledger.backup_of(primary.id)? } else { None };
-
-        enum Candidate {
-            Named { task: Task, target: Member },
-            Routed { task: Task, route: Route, was: Route, runner: Member },
-        }
-        impl Candidate {
-            fn fifo_key(&self) -> (i64, i64) {
-                let task = match self {
-                    Self::Named { task, .. } | Self::Routed { task, .. } => task,
-                };
-                (task.lined_seq.unwrap_or(i64::MAX), task.id)
-            }
-        }
-
-        let mut best: Option<Candidate> = None;
-        let mut consider = |cand: Candidate| {
-            let take = match &best {
-                None => true,
-                Some(current) => cand.fifo_key() < current.fifo_key(),
-            };
-            if take {
-                best = Some(cand);
-            }
-        };
-
-        // 1. Named tasks lined for this slot's primary (or legacy backup line).
-        if !primary.stopped {
-            for task in self.ledger.lined_for(primary.id)? {
-                if self.ledger.task_dependencies_unfinished(task.id)?.is_empty() {
-                    consider(Candidate::Named { task, target: primary.clone() });
-                    break;
-                }
-            }
-        }
-        if let Some(backup) = backup.as_ref().filter(|b| !b.stopped && !b.left) {
-            for task in self.ledger.lined_for(backup.id)? {
-                if self.ledger.task_dependencies_unfinished(task.id)?.is_empty() {
-                    consider(Candidate::Named { task, target: backup.clone() });
-                    break;
-                }
-            }
-        }
-
-        // 2. Routed tasks waiting for a slot that currently resolves to `primary`.
-        if let Some(runner) = self.slot_runner(&primary)? {
-            for task in self.ledger.waiting_for_a_slot(primary.project_id)? {
-                if !self.ledger.task_dependencies_unfinished(task.id)?.is_empty() {
-                    continue;
-                }
-                let Some(was) = task.route else { continue };
-                let route = self.route_for(primary.project_id, was.role, was.asked.or(was.tier))?;
-                let holds_route = self
-                    .holders(primary.project_id, route.role, route.tier)?
-                    .iter()
-                    .any(|holder| holder.id == primary.id);
-                if holds_route {
-                    consider(Candidate::Routed { task, route, was, runner: runner.clone() });
-                    break;
-                }
-            }
-        }
-
-        match best {
-            Some(Candidate::Named { task, target }) => {
-                let from = task.given_by.map_or(Party::Person, Party::Member);
-                let task = self.reread(task.id)?;
-                self.given_now(&task, &target, from)?;
-            }
-            Some(Candidate::Routed { task, route, was, runner }) => {
-                if route != was {
-                    self.ledger.task_set_route(task.id, Some(route))?;
-                }
-                self.ledger.task_set_assignee(task.id, Some(runner.id), self.now())?;
-                let from = task.given_by.map_or(Party::Person, Party::Member);
-                let task = self.reread(task.id)?;
-                self.given_now(&task, &runner, from)?;
-            }
-            None => {}
-        }
-        Ok(())
-    }
-
-    /// Re-evaluates routes on all waiting routed tasks and dispatches at most one FIFO task
-    /// to every free taking slot in `project_id` (`A2-01`).
-    pub(super) fn dispatch_all_free_slots(&self, project_id: i64) -> Result<(), BoardError> {
-        for task in self.ledger.waiting_for_a_slot(project_id)? {
-            let Some(was) = task.route else { continue };
-            let route = self.route_for(project_id, was.role, was.asked.or(was.tier))?;
-            if route != was {
-                self.ledger.task_set_route(task.id, Some(route))?;
-            }
-        }
-        for member in self.ledger.members(project_id)? {
-            if member.backup_of.is_none() && member.role.holds_work() {
-                self.dispatch_next_for_slot(member.id)?;
-            }
-        }
-        Ok(())
-    }
-
     /// Every task waiting for a slot, placed again, in FIFO order through the unified slot
     /// dispatcher (`A2-01`).
     pub(super) fn place_waiting(&self, project_id: i64) -> Result<(), BoardError> {
@@ -751,7 +552,7 @@ impl Board {
 
     /// A task goes to its member now: given, and written into the member's inbox, from
     /// whoever gave it.
-    fn given_now(&self, task: &Task, member: &Member, from: Party) -> Result<Task, BoardError> {
+    pub(super) fn given_now(&self, task: &Task, member: &Member, from: Party) -> Result<Task, BoardError> {
         let now = self.now();
         self.ledger.task_set_state(task.id, TaskState::Queued, now)?;
         self.send(
@@ -761,12 +562,33 @@ impl Board {
                 from,
                 task_id: Some(task.id),
                 kind: MessageKind::Task,
-                body: &text::task_body(&task_label(task.id), &task.title, &task.brief),
+                body: &self.given_body(task)?,
                 reply_to: None,
             },
             now,
         )?;
         self.reread(task.id)
+    }
+
+    /// What a member is given of a task: the task itself and, when it was sent back to whoever
+    /// held it before, the latest note that sent it back: the defect it still carries
+    /// (`T-125 F-06`).
+    pub(super) fn given_body(&self, task: &Task) -> Result<String, BoardError> {
+        let mut body = text::task_body(&task_label(task.id), &task.title, &task.brief);
+        // Each member's first instruction is the task as given to it; any later one sent it back.
+        let mut given_to = std::collections::HashSet::new();
+        let mut latest = None;
+        for told in self.ledger.task_instructions(task.id)? {
+            if let Party::Member(to) = told.to {
+                if !given_to.insert(to) {
+                    latest = Some(told.body);
+                }
+            }
+        }
+        if let Some(note) = latest {
+            body.push_str(&text::sent_back_before(&note));
+        }
+        Ok(body)
     }
 
     /// Dispatches at most one next unblocked FIFO task for `member_id`'s slot (and sweeps any

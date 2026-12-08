@@ -124,9 +124,10 @@ impl Ledger {
         )
     }
 
-    /// Reassigns pending inbox messages / unanswered questions to `to_member` and marks them
-    /// unread so the inheriting coordinator receives and can answer them (`LEAD-15`).
-    pub fn messages_transfer_to(&self, ids: &[i64], to_member: i64) -> Result<(), LedgerError> {
+    /// Reassigns pending inbox messages / unanswered questions to `to_member` (`None`: the
+    /// person, as every message to the person is stored) and marks them unread so whoever
+    /// inherits them receives and can answer them (`LEAD-15`).
+    pub fn messages_transfer_to(&self, ids: &[i64], to_member: Option<i64>) -> Result<(), LedgerError> {
         if ids.is_empty() {
             return Ok(());
         }
@@ -138,6 +139,20 @@ impl Ledger {
             stmt.execute(params![id, to_member])?;
         }
         Ok(())
+    }
+
+    /// Everything any member was told to do about a task, oldest first: for each member, the
+    /// task as given to it, then each note that sent it back (see [`Ledger::instructions`]).
+    pub fn task_instructions(&self, task_id: i64) -> Result<Vec<Message>, LedgerError> {
+        self.many(
+            &format!(
+                "SELECT {MESSAGE_COLS} FROM messages
+                 WHERE task_id = ?1 AND kind = 'task' AND to_member IS NOT NULL AND withheld = 0
+                 ORDER BY id"
+            ),
+            [task_id],
+            message_row,
+        )
     }
 
     /// Every message of a project, to anyone, oldest first.

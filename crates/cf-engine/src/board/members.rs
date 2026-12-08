@@ -3,7 +3,8 @@ use cf_proto::board::{message_label, task_label, BOARD, PERSON};
 use cf_proto::{MemberRole, MessageKind, TaskState, Tier};
 
 use super::{
-    image_designer_runs, member_name_is_plain, refused, slot_taken, Board, BoardError, Caller, MemberRemoval, Runs,
+    image_designer_runs, kind_word, member_name_is_plain, refused, slot_taken, state_word, Board, BoardError, Caller,
+    MemberRemoval, Runs,
 };
 use crate::text;
 
@@ -491,8 +492,15 @@ impl Board {
             .collect();
 
         // Collect all unread inbox messages PLUS any unanswered questions addressed to this lead
-        // (even if already read) so no inbox item or worker question is ever stranded.
-        let mut pending_msgs = self.ledger.unread_for_member(member.id)?;
+        // (even if already read) so no inbox item or worker question is ever stranded. A
+        // feature's own instructions are not moved: they travel with the feature, which is given
+        // afresh, with its brief and the latest note that sent it back.
+        let feature_ids: std::collections::HashSet<i64> = features.iter().map(|task| task.id).collect();
+        let is_feature_instruction = |m: &cf_ledger::Message| {
+            m.kind == MessageKind::Task && m.task_id.is_some_and(|id| feature_ids.contains(&id))
+        };
+        let (instructions, mut pending_msgs): (Vec<_>, Vec<_>) =
+            self.ledger.unread_for_member(member.id)?.into_iter().partition(is_feature_instruction);
         let mut seen_msg_ids: std::collections::HashSet<i64> = pending_msgs.iter().map(|m| m.id).collect();
         for question in self.ledger.unanswered_questions_to(member.id)? {
             if seen_msg_ids.insert(question.id) {
@@ -501,7 +509,6 @@ impl Board {
         }
         pending_msgs.sort_by_key(|m| m.id);
 
-        let has_work = !features.is_empty() || !delegated.is_empty() || !pending_msgs.is_empty();
         let target_lead = match handover_to.map(str::trim).filter(|s| !s.is_empty()) {
             Some(target_name) => {
                 let to = self
@@ -523,153 +530,153 @@ impl Board {
         };
 
         let now = self.now();
-        let (handed_over_to, handed_over_tasks, handed_over_messages) = if let Some(to) = target_lead {
-            if has_work {
-                let mut feature_lines = Vec::with_capacity(features.len());
-                for task in &features {
-                    let is_active = matches!(task.state, TaskState::Queued | TaskState::Working | TaskState::Waiting);
-                    let to_busy = self.ledger.open_task_of(to.id)?.is_some();
-                    self.ledger.task_set_assignee(task.id, Some(to.id), now)?;
-                    if is_active && to_busy {
-                        self.ledger.task_line_up(task.id, now)?;
-                        feature_lines.push(format!(
-                            "{} (queued for @{}): {}",
-                            task_label(task.id),
-                            to.name,
-                            task.title
-                        ));
-                    } else {
-                        feature_lines.push(format!("{} ({:?}): {}", task_label(task.id), task.state, task.title));
-                    }
-                }
-                let mut delegated_lines = Vec::with_capacity(delegated.len());
-                for task in &delegated {
-                    self.ledger.task_set_given_by(task.id, Some(to.id))?;
-                    let holder = match task.assignee {
-                        Some(id) => format!("@{}", self.party_name(Party::Member(id))?),
-                        None => "unassigned".to_owned(),
-                    };
-                    delegated_lines.push(format!(
-                        "{} ({:?}, {holder}): {}",
-                        task_label(task.id),
-                        task.state,
-                        task.title
-                    ));
-                }
-                let pending_ids: Vec<i64> = pending_msgs.iter().map(|m| m.id).collect();
-                self.ledger.messages_transfer_to(&pending_ids, to.id)?;
-                let mut msg_lines = Vec::with_capacity(pending_msgs.len());
-                for msg in &pending_msgs {
-                    let from = self.party_name(msg.from)?;
-                    let first = msg.body.lines().next().unwrap_or("").trim();
-                    msg_lines.push(format!("{} ({:?} from {from}): {first}", message_label(msg.id), msg.kind));
-                }
-                let body = text::coordinator_removal_handover(
-                    member.role,
-                    &member.name,
-                    &feature_lines,
-                    &delegated_lines,
-                    &msg_lines,
-                );
-                self.send(
-                    &NewMessage {
-                        project_id: project.id,
-                        to: Party::Member(to.id),
-                        from: Party::Board,
-                        task_id: None,
-                        kind: MessageKind::Handover,
-                        body: &body,
-                        reply_to: None,
-                    },
-                    now,
-                )?;
-                (Some(to), features.len() + delegated.len(), pending_msgs.len())
-            } else {
-                (None, 0, 0)
-            }
-        } else if has_work {
-            let has_other_lead = self
-                .ledger
-                .members(project.id)?
-                .into_iter()
-                .any(|m| m.standing() && m.role == MemberRole::Lead && m.id != member.id);
-            let mut feature_lines = Vec::with_capacity(features.len());
-            // Re-insert in reverse order so the oldest feature sits at the head of the Lead line.
-            for task in features.iter().rev() {
-                self.ledger.task_set_assignee(task.id, None, now)?;
-                self.ledger.task_set_check(task.id, None, now)?;
-                if has_other_lead {
-                    self.ledger.task_set_route(
-                        task.id,
-                        Some(cf_ledger::Route { role: MemberRole::Lead, tier: None, asked: None }),
-                    )?;
-                    self.ledger.task_line_up_head(task.id, now)?;
-                } else {
-                    self.ledger.task_set_route(task.id, None)?;
-                    self.ledger.task_set_state(task.id, TaskState::Backlog, now)?;
-                }
-            }
-            for task in &features {
-                let dest = if has_other_lead { "returned to head of lead queue" } else { "moved to backlog" };
-                feature_lines.push(format!("{} ({dest}): {}", task_label(task.id), task.title));
-            }
-            if let Some(chief) = self.ledger.chief(project.id)? {
-                let mut delegated_lines = Vec::with_capacity(delegated.len());
-                for task in &delegated {
-                    self.ledger.task_set_given_by(task.id, Some(chief.id))?;
-                    let holder = match task.assignee {
-                        Some(id) => format!("@{}", self.party_name(Party::Member(id))?),
-                        None => "unassigned".to_owned(),
-                    };
-                    delegated_lines.push(format!(
-                        "{} ({:?}, {holder}): {}",
-                        task_label(task.id),
-                        task.state,
-                        task.title
-                    ));
-                }
-                let pending_ids: Vec<i64> = pending_msgs.iter().map(|m| m.id).collect();
-                self.ledger.messages_transfer_to(&pending_ids, chief.id)?;
-                let mut msg_lines = Vec::with_capacity(pending_msgs.len());
-                for msg in &pending_msgs {
-                    let from = self.party_name(msg.from)?;
-                    let first = msg.body.lines().next().unwrap_or("").trim();
-                    msg_lines.push(format!("{} ({:?} from {from}): {first}", message_label(msg.id), msg.kind));
-                }
-                let body = text::coordinator_removal_handover(
-                    member.role,
-                    &member.name,
-                    &feature_lines,
-                    &delegated_lines,
-                    &msg_lines,
-                );
-                self.send(
-                    &NewMessage {
-                        project_id: project.id,
-                        to: Party::Member(chief.id),
-                        from: Party::Board,
-                        task_id: None,
-                        kind: MessageKind::Handover,
-                        body: &body,
-                        reply_to: None,
-                    },
-                    now,
-                )?;
-                (Some(chief), features.len() + delegated.len(), pending_msgs.len())
-            } else {
-                for task in &delegated {
-                    self.ledger.task_set_given_by(task.id, None)?;
-                }
-                (None, features.len() + delegated.len(), 0)
-            }
+        self.ledger.mark_read(&instructions.iter().map(|m| m.id).collect::<Vec<_>>(), now)?;
+        let has_work = !features.is_empty() || !delegated.is_empty() || !pending_msgs.is_empty();
+        let removal = if !has_work {
+            MemberRemoval { member, handed_over_to: None, handed_over_tasks: 0, handed_over_messages: 0 }
         } else {
-            (None, 0, 0)
+            let (heir, feature_lines) = match target_lead {
+                Some(to) => {
+                    let lines = self.features_handed_to(&features, &to)?;
+                    (Some(to), lines)
+                }
+                None => {
+                    let lines = self.features_put_back(project, &member, &features)?;
+                    (self.ledger.chief(project.id)?, lines)
+                }
+            };
+            self.hand_over_to(project, member, heir, &feature_lines, &delegated, &pending_msgs)?
         };
 
-        self.ledger.switch_clear(member.id)?;
-        self.ledger.member_leave(member.id, now)?;
+        self.ledger.switch_clear(removal.member.id)?;
+        self.ledger.member_leave(removal.member.id, now)?;
         self.dispatch_all_free_slots(project.id)?;
-        Ok(MemberRemoval { member, handed_over_to, handed_over_tasks, handed_over_messages })
+        Ok(removal)
+    }
+
+    /// A removed lead's features, each given to lead `to` (`--handover`): one under way waits in
+    /// `to`'s line while `to` holds a feature, and is given from there; any other is given to
+    /// `to` now, with its brief and the latest note that sent it back (`T-125 F-06`).
+    fn features_handed_to(&self, features: &[Task], to: &Member) -> Result<Vec<String>, BoardError> {
+        let now = self.now();
+        let mut lines = Vec::with_capacity(features.len());
+        for task in features {
+            let is_active = matches!(task.state, TaskState::Queued | TaskState::Working | TaskState::Waiting);
+            let to_busy = self.ledger.open_task_of(to.id)?.is_some();
+            self.ledger.task_set_assignee(task.id, Some(to.id), now)?;
+            if is_active && to_busy {
+                self.ledger.task_line_up(task.id, now)?;
+                lines.push(format!("{} (queued for @{}): {}", task_label(task.id), to.name, task.title));
+                continue;
+            }
+            if task.state != TaskState::Lined {
+                self.send(
+                    &NewMessage {
+                        project_id: task.project_id,
+                        to: Party::Member(to.id),
+                        from: task.given_by.map_or(Party::Person, Party::Member),
+                        task_id: Some(task.id),
+                        kind: MessageKind::Task,
+                        body: &self.given_body(task)?,
+                        reply_to: None,
+                    },
+                    now,
+                )?;
+            }
+            lines.push(format!("{} ({}): {}", task_label(task.id), state_word(task.state), task.title));
+        }
+        Ok(lines)
+    }
+
+    /// A removed lead's features, with no lead named to take them: back at the head of the lead
+    /// line, oldest first, while another lead stands; else back in the backlog. Whoever is given
+    /// one next is given its brief and the latest note that sent it back (`T-125 F-06`).
+    fn features_put_back(
+        &self,
+        project: &Project,
+        member: &Member,
+        features: &[Task],
+    ) -> Result<Vec<String>, BoardError> {
+        let now = self.now();
+        let has_other_lead = self
+            .ledger
+            .members(project.id)?
+            .into_iter()
+            .any(|m| m.standing() && m.role == MemberRole::Lead && m.id != member.id);
+        // Re-insert in reverse order so the oldest feature sits at the head of the Lead line.
+        for task in features.iter().rev() {
+            self.ledger.task_set_assignee(task.id, None, now)?;
+            self.ledger.task_set_check(task.id, None, now)?;
+            if has_other_lead {
+                self.ledger.task_set_route(
+                    task.id,
+                    Some(cf_ledger::Route { role: MemberRole::Lead, tier: None, asked: None }),
+                )?;
+                self.ledger.task_line_up_head(task.id, now)?;
+            } else {
+                self.ledger.task_set_route(task.id, None)?;
+                self.ledger.task_set_state(task.id, TaskState::Backlog, now)?;
+            }
+        }
+        let dest = if has_other_lead { "returned to head of lead queue" } else { "moved to backlog" };
+        Ok(features.iter().map(|task| format!("{} ({dest}): {}", task_label(task.id), task.title)).collect())
+    }
+
+    /// Hands a removed lead's delegated tasks, pending messages and unanswered questions to its
+    /// heir: a lead (`--handover`), else the Chief, else (a project with no Chief) the person,
+    /// and tells the heir what it now holds in one hand-over.
+    fn hand_over_to(
+        &self,
+        project: &Project,
+        member: Member,
+        heir: Option<Member>,
+        feature_lines: &[String],
+        delegated: &[Task],
+        pending_msgs: &[cf_ledger::Message],
+    ) -> Result<MemberRemoval, BoardError> {
+        let heir_id = heir.as_ref().map(|heir| heir.id);
+        let mut delegated_lines = Vec::with_capacity(delegated.len());
+        for task in delegated {
+            self.ledger.task_set_given_by(task.id, heir_id)?;
+            let holder = match task.assignee {
+                Some(id) => format!("@{}", self.party_name(Party::Member(id))?),
+                None => "unassigned".to_owned(),
+            };
+            delegated_lines.push(format!(
+                "{} ({}, {holder}): {}",
+                task_label(task.id),
+                state_word(task.state),
+                task.title
+            ));
+        }
+        let pending_ids: Vec<i64> = pending_msgs.iter().map(|m| m.id).collect();
+        self.ledger.messages_transfer_to(&pending_ids, heir_id)?;
+        let mut msg_lines = Vec::with_capacity(pending_msgs.len());
+        for msg in pending_msgs {
+            let from = self.party_name(msg.from)?;
+            let first = msg.body.lines().next().unwrap_or("").trim();
+            msg_lines.push(format!("{} ({} from {from}): {first}", message_label(msg.id), kind_word(msg.kind)));
+        }
+        let body =
+            text::coordinator_removal_handover(member.role, &member.name, feature_lines, &delegated_lines, &msg_lines);
+        self.send(
+            &NewMessage {
+                project_id: project.id,
+                to: heir_id.map_or(Party::Person, Party::Member),
+                from: Party::Board,
+                task_id: None,
+                kind: MessageKind::Handover,
+                body: &body,
+                reply_to: None,
+            },
+            self.now(),
+        )?;
+        Ok(MemberRemoval {
+            member,
+            handed_over_to: heir,
+            handed_over_tasks: feature_lines.len() + delegated.len(),
+            handed_over_messages: pending_msgs.len(),
+        })
     }
 
     /// Turns a Chief's or a lead's "do with your own hands" on or off. When it changes, the

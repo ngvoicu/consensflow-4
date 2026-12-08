@@ -375,23 +375,40 @@ impl Board {
         Ok((member, backup))
     }
 
-    /// Read-only check whether `task_id` on `member_id` is eligible for automatic failover to an
-    /// active backup (`ARCH-03` two-phase failover Phase A). Taking roles only: a Lead's feature
-    /// uses in-place run exchange via [`Board::backup_to_use`], never the task mover.
-    pub fn failover_candidate(&self, member_id: i64, task_id: i64) -> Result<Option<Member>, BoardError> {
+    /// Read-only check whether `task_id` on `member_id` may move to the member's backup, and to
+    /// which (`ARCH-03` two-phase failover Phase A; the one rule [`Board::moved_to_backup_with`]
+    /// applies too). Taking roles only: a Lead's feature uses in-place run exchange via
+    /// [`Board::backup_to_use`], never the task mover.
+    ///
+    /// Automatic (`allow_named = false`): routed tasks of an unstopped primary, to a backup
+    /// [`Board::backup_to_use`] passes. Manual (`allow_named = true`, `cf4 team use-backup`):
+    /// named tasks too, off a stopped primary as well, to any unstopped backup, resting or not.
+    pub fn failover_candidate(
+        &self,
+        member_id: i64,
+        task_id: i64,
+        allow_named: bool,
+    ) -> Result<Option<Member>, BoardError> {
         let Some(task) = self.ledger.task(task_id)? else {
             return Ok(None);
         };
         let under_way = matches!(task.state, TaskState::Queued | TaskState::Working | TaskState::Waiting);
-        if task.route.is_none() || task.assignee != Some(member_id) || !under_way {
+        if (!allow_named && task.route.is_none()) || task.assignee != Some(member_id) || !under_way {
             return Ok(None);
         }
+        // A manual move goes on off a stopped primary: the person stopped it to move its work.
         let Some(member) = self.ledger.member(member_id)?.filter(|member| {
-            member.role.takes_tasks() && member.backup_of.is_none() && !member.left && !member.stopped
+            member.role.takes_tasks() && member.backup_of.is_none() && !member.left && (allow_named || !member.stopped)
         }) else {
             return Ok(None);
         };
-        let Some(backup) = self.backup_to_use(&member)? else {
+        let backup = if allow_named {
+            // A resting backup is taken all the same: the move clears its rest (rule B5).
+            self.ledger.backup_of(member.id)?.filter(|backup| !backup.left && !backup.stopped)
+        } else {
+            self.backup_to_use(&member)?
+        };
+        let Some(backup) = backup else {
             return Ok(None);
         };
         Ok(self.ledger.open_task_of(backup.id)?.is_none().then_some(backup))
@@ -478,36 +495,15 @@ impl Board {
         allow_named: bool,
     ) -> Result<Option<Member>, BoardError> {
         self.ledger.atomic(|| {
-            let Some(task) = self.ledger.task(task_id)? else {
+            let Some(backup) = self.failover_candidate(member_id, task_id, allow_named)? else {
                 return Ok(None);
             };
-            let under_way = matches!(task.state, TaskState::Queued | TaskState::Working | TaskState::Waiting);
-            if (!allow_named && task.route.is_none()) || task.assignee != Some(member_id) || !under_way {
-                return Ok(None);
-            }
-            let Some(member) = self
-                .ledger
-                .member(member_id)?
-                .filter(|member| member.role.takes_tasks() && member.backup_of.is_none() && !member.left)
-            else {
-                return Ok(None);
-            };
-            let backup = if allow_named {
-                let Some(backup) = self.ledger.backup_of(member.id)?.filter(|backup| !backup.left && !backup.stopped)
-                else {
-                    return Ok(None);
-                };
+            if allow_named {
                 self.ledger.member_cooldown_clear(backup.id)?;
-                backup
-            } else {
-                let Some(backup) = self.backup_to_use(&member)? else {
-                    return Ok(None);
-                };
-                backup
-            };
-            if self.ledger.open_task_of(backup.id)?.is_some() {
-                return Ok(None);
             }
+            let (Some(task), Some(member)) = (self.ledger.task(task_id)?, self.ledger.member(member_id)?) else {
+                return Ok(None);
+            };
             let now = self.now();
             // Nothing of it is the member's any more: what it had not read, and its conversation.
             let unread: Vec<Message> = self

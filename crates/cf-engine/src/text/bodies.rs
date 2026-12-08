@@ -12,6 +12,12 @@ pub fn task_body(task: &str, title: &str, brief: &str) -> String {
     }
 }
 
+/// Added to a task given afresh that was sent back to whoever held it before: the latest note
+/// that sent it back, as it was written (`T-125 F-06`).
+pub fn sent_back_before(note: &str) -> String {
+    format!("\n\nIt was sent back to whoever held it before; the latest note that sent it back:\n{}", note.trim())
+}
+
 pub fn result_body(task: &str, result: &str) -> String {
     format!("{task} is done: {result}")
 }
