@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::board::{BoardCall, BoardReply, MemberRole, Tier};
+use crate::board::{BoardCall, BoardReply};
 use crate::lease::DesktopLeaseSnapshot;
 use crate::osc7501::Osc7501Record;
 
@@ -144,52 +144,6 @@ pub struct FsRoot {
     pub path: String,
 }
 
-/// Preview of one team member mapped from a ConsensFlow 3 database (`A2-19`, unconditional wire type).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct Cf3MemberPreview {
-    pub name: String,
-    pub role: MemberRole,
-    pub tier: Option<Tier>,
-    pub harness: String,
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    pub own_hands: bool,
-    pub backup_of: Option<String>,
-}
-
-/// Preview of one project discovered in a ConsensFlow 3 database (`A2-19`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct Cf3ProjectPreview {
-    #[ts(type = "number")]
-    pub cf3_id: i64,
-    pub name: String,
-    pub dir: String,
-    pub description: Option<String>,
-    pub dir_exists: bool,
-    pub already_exists: bool,
-    pub importable: bool,
-    pub members: Vec<Cf3MemberPreview>,
-    pub warnings: Vec<String>,
-}
-
-/// One project imported into CF4 (in paused state, zero terminals started, `A2-19`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct Cf3ImportedProject {
-    #[ts(type = "number")]
-    pub cf3_id: i64,
-    pub slug: String,
-    pub name: String,
-    pub dir: String,
-    pub members_imported: u32,
-    pub warnings: Vec<String>,
-}
-
 /// One agent terminal that would be cut by restarting its host now (`UPD-17`): its turn is
 /// under way, its harness's own command is running, or it has not settled at rest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -202,18 +156,6 @@ pub struct UpdateBlocker {
     /// The task its terminal is for (`T-4`); none for a Chief's or a lead's own terminal.
     pub task: Option<String>,
     /// `"turn in progress"`, `"command running"` or `"settling / not at rest"`.
-    pub reason: String,
-}
-
-/// One CF3 project skipped during import and why (`A2-19`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct Cf3SkippedProject {
-    #[ts(type = "number")]
-    pub cf3_id: i64,
-    pub name: String,
-    pub dir: String,
     pub reason: String,
 }
 
@@ -344,22 +286,6 @@ pub enum HostRequest {
         cols: u16,
         rows: u16,
     },
-    /// Read-only preview of projects & active members in a ConsensFlow 3 database (`A2-19`).
-    /// Unconditional wire variant; supported when host advertises `"cf3-import"`.
-    MigrationPreviewCf3 {
-        #[serde(default)]
-        #[ts(optional)]
-        db_path: Option<String>,
-    },
-    /// Imports selected CF3 projects into CF4 in paused state with zero terminals started (`A2-19`).
-    /// Empty `project_dirs` imports every eligible project not already present in CF4.
-    MigrationImportCf3 {
-        #[serde(default)]
-        #[ts(optional)]
-        db_path: Option<String>,
-        #[serde(default)]
-        project_dirs: Vec<String>,
-    },
     /// What a restart of this host would cut, across all its projects (`UPD-17`): for the
     /// person's updater only. Unconditional wire variant under protocol 17; supported when the
     /// host advertises `"update-readiness"` (an older host answers it with an error).
@@ -453,14 +379,6 @@ pub enum HostResponse {
         readable: bool,
         writable: bool,
         error: Option<String>,
-    },
-    MigrationPreviewCf3 {
-        db_path: String,
-        projects: Vec<Cf3ProjectPreview>,
-    },
-    MigrationImportCf3 {
-        imported: Vec<Cf3ImportedProject>,
-        skipped: Vec<Cf3SkippedProject>,
     },
     /// `active_turns` is `blockers.len()`: every terminal that is not at rest counts.
     /// `open_projects` are the slugs, sorted, of projects not paused, and of any paused project

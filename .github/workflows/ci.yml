@@ -56,8 +56,6 @@ jobs:
             echo "ERROR: aws-lc-rs found in workspace dependency graph" >&2
             exit 1
           fi
-      - name: Verify cf3-migration optional feature strips cleanly
-        run: cargo check -p cf-host -p cf4 --no-default-features
       - name: UI production build, typecheck, and Vitest
         run: |
           set -eu

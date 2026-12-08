@@ -1074,11 +1074,6 @@ impl BoardRuntime {
         }
     }
 
-    /// Directories of all projects currently registered in this board (`A2-19`).
-    pub fn existing_project_dirs(&self) -> Result<Vec<String>, BoardError> {
-        Ok(self.board.ledger().projects()?.into_iter().map(|p| p.dir).collect())
-    }
-
     /// What a restart of this host would cut, across all its projects (`UPD-17`). Every live
     /// member terminal (its pane still alive) that is in a turn, running its harness's own
     /// command, or not yet at rest ([`Telling::at_rest`]) is a blocker; `active_turns` counts
@@ -1142,47 +1137,6 @@ impl BoardRuntime {
             .collect();
         open_projects.sort();
         Ok(UpdateReadiness { active_turns: u32::try_from(blockers.len()).unwrap_or(u32::MAX), blockers, open_projects })
-    }
-
-    /// Creates a project with its initial team via [`Board::project_start`] and leaves it paused
-    /// with zero terminals started (used by optional CF3 migration, `A2-18`/`A2-19`).
-    pub fn import_paused_project(
-        &self,
-        dir: &str,
-        name: &str,
-        description: Option<&str>,
-        specs: &[cf_proto::board::MemberSpec],
-        project_specs: Option<&cf_proto::SpecsOverride>,
-    ) -> Result<(Project, u32), BoardError> {
-        let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let dir = self.project_folder(dir)?;
-        for member in specs {
-            self.known_harness(&member.harness)?;
-        }
-        let passes: Vec<String> = specs.iter().map(|_| format!("s-{}", Uuid::new_v4())).collect();
-        let (mut project, added) = self.board.project_start(&Caller::Person, &dir, Some(name), specs, &passes)?;
-        if let Some(desc) = description.map(str::trim).filter(|s| !s.is_empty()) {
-            let trimmed: String = desc.lines().next().unwrap_or("").chars().take(200).collect();
-            if !trimmed.is_empty() {
-                if let Ok(updated) = self.board.project_describe(&Caller::Person, &project, &trimmed) {
-                    project = updated;
-                }
-            }
-        }
-        if let Some(override_specs) = project_specs.filter(|s| !s.is_empty()) {
-            if let Ok((updated, _)) = self.board.project_specs_set(
-                &Caller::Person,
-                &project,
-                override_specs.on,
-                override_specs.folder.as_deref(),
-                override_specs.variant,
-            ) {
-                project = updated;
-            }
-        }
-        self.set_paused(project.id, true);
-        self.touched_in_the_list(&project);
-        Ok((project, u32::try_from(added.len()).unwrap_or(u32::MAX)))
     }
 
     /// The host is ending every terminal: none of them ends by itself from here on. Which

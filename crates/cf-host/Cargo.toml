@@ -6,8 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = ["cf3-migration"]
-cf3-migration = ["dep:cf3-import"]
 fault-inject = ["cf-engine/fault-inject"]
 
 [dependencies]
@@ -19,7 +17,6 @@ cf-ledger.workspace = true
 cf-panes.workspace = true
 cf-process.workspace = true
 cf-proto.workspace = true
-cf3-import = { workspace = true, optional = true }
 flate2.workspace = true
 reqwest.workspace = true
 ring.workspace = true

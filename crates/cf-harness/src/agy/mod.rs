@@ -101,7 +101,7 @@ impl Harness for Agy {
     fn meta(&self) -> HarnessMeta {
         HarnessMeta {
             id: "agy",
-            display_name: "agy",
+            display_name: "Antigravity",
             program: "agy",
             capabilities: HarnessCapabilities {
                 can_generate_images: false,
@@ -144,7 +144,7 @@ impl Harness for Agy {
     /// `agy models`: signed out, it fails ("Please sign in to view available models").
     fn model_read(&self, _place: &crate::models::ReadPlace<'_>) -> Option<crate::models::ModelRead> {
         Some(crate::models::ModelRead {
-            display_name: "agy",
+            display_name: "Antigravity",
             program: "agy".to_owned(),
             args: vec!["models".to_owned()],
             env: Vec::new(),

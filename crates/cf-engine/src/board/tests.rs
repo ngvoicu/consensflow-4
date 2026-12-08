@@ -99,15 +99,27 @@ fn leads(with_chief: bool) -> Leads {
     }
 }
 
+/// Helper replacing removed `feature_open`: assigns a feature to `lead` and reads its brief
+/// so the feature is `Working` and `lead`'s inbox stays empty (matching prior test setup).
+fn give_feature(board: &Board, giver: &Caller, project: &Project, lead: &Caller, title: &str, brief: &str) -> Task {
+    let task = board.task_new_given(giver, project, title, brief, &member_of(lead).name).unwrap();
+    board.inbox(lead, project).unwrap();
+    board.reread(task.id).unwrap()
+}
+
 impl Leads {
     fn chief(&self) -> &Caller {
         self.chief.as_ref().unwrap()
     }
 
-    /// The lead opens a feature, gives its one task to `worker`, which does it and reports;
+    fn giver(&self) -> &Caller {
+        self.chief.as_ref().unwrap_or(&Caller::Person)
+    }
+
+    /// Gives a feature to the lead, which gives its one task to `worker`, which does it and reports;
     /// the lead reads the report and accepts it. The feature is still the lead's, at work.
     fn feature_built_by(&self, title: &str, worker: &Caller) -> Task {
-        let feature = self.board.feature_open(&self.lead, &self.project, title, "As briefed.").unwrap();
+        let feature = give_feature(&self.board, self.giver(), &self.project, &self.lead, title, "As briefed.");
         let task = self
             .board
             .task_new_given(
@@ -273,9 +285,9 @@ fn three_leads_share_two_workers_and_each_hears_only_of_the_work_it_gave() {
     let who = |name: &str| board.caller(Some(&format!("p-{name}"))).unwrap();
     let (l1, l2, l3, w1, w2) = (who("lead1"), who("lead2"), who("lead3"), who("w1"), who("w2"));
     let id = |caller: &Caller| member_of(caller).id;
-    let f1 = board.feature_open(&l1, &project, "One", "one.txt").unwrap();
-    let f2 = board.feature_open(&l2, &project, "Two", "two.txt").unwrap();
-    let f3 = board.feature_open(&l3, &project, "Three", "three.txt").unwrap();
+    let f1 = give_feature(&board, &you, &project, &l1, "One", "one.txt");
+    let f2 = give_feature(&board, &you, &project, &l2, "Two", "two.txt");
+    let f3 = give_feature(&board, &you, &project, &l3, "Three", "three.txt");
     let t1 = board.task_new_given(&l1, &project, "one.txt", "Write one.", "w1").unwrap();
     let t2 = board.task_new_given(&l2, &project, "two.txt", "Write two.", "w2").unwrap();
     // w2 holds lead2's task, so lead3's task waits in w2's FIFO line until lead2 accepts t2 (`A2-01`).
@@ -344,8 +356,8 @@ fn a_task_for_a_busy_slot_lines_up_in_fifo_order_and_dispatches_on_accept() {
     }
     let who = |name: &str| board.caller(Some(&format!("p-{name}"))).unwrap();
     let (l1, l2, w1) = (who("lead1"), who("lead2"), who("w1"));
-    board.feature_open(&l1, &project, "One", "").unwrap();
-    board.feature_open(&l2, &project, "Two", "").unwrap();
+    give_feature(&board, &you, &project, &l1, "One", "");
+    give_feature(&board, &you, &project, &l2, "Two", "");
     let first = board.task_new_given(&l1, &project, "one.txt", "Write one.", "w1").unwrap();
     // w1's slot is busy: lead2's tasks wait in FIFO line (`A2-01`).
     let second = board.task_new_given(&l2, &project, "two.txt", "Write two.", "w1").unwrap();
@@ -395,8 +407,8 @@ fn two_leads_three_workers() -> (Board, Project, [Caller; 5]) {
     }
     let who = |name: &str| board.caller(Some(&format!("p-{name}"))).unwrap();
     let callers = [who("lead1"), who("lead2"), who("w1"), who("w2"), who("w3")];
-    board.feature_open(&callers[0], &project, "One", "").unwrap();
-    board.feature_open(&callers[1], &project, "Two", "").unwrap();
+    give_feature(&board, &you, &project, &callers[0], "One", "");
+    give_feature(&board, &you, &project, &callers[1], "Two", "");
     (board, project, callers)
 }
 
@@ -412,7 +424,7 @@ fn tiered(staff: &[(&str, MemberRole, Tier, &str)]) -> (Board, Project, Caller) 
             .unwrap();
     }
     let lead = board.caller(Some("p-lead1")).unwrap();
-    board.feature_open(&lead, &project, "The feature", "").unwrap();
+    give_feature(&board, &you, &project, &lead, "The feature", "");
     (board, project, lead)
 }
 
@@ -1598,7 +1610,7 @@ fn a_leads_explicit_finish_frees_it_and_brings_the_chief_one_result_and_nothing_
 
     // The lead is free at once: it holds nothing, and opens its next feature.
     assert!(l.board.ledger().open_task_of(member_of(&l.lead).id).unwrap().is_none());
-    let b = l.board.feature_open(&l.lead, &l.project, "B", "Next.").unwrap();
+    let b = give_feature(&l.board, l.chief(), &l.project, &l.lead, "B", "Next.");
     assert_eq!(b.state, TaskState::Working);
 
     // Finished once: a second finish is refused and queues nothing.
@@ -1650,7 +1662,7 @@ fn a_defect_in_a_finished_feature_goes_back_to_its_lead_and_the_feature_in_hand_
     l.board.task_finish(&l.lead, None, "hello.txt holds hi").unwrap();
     l.board.task_check(l.chief(), &l.project, a.id, "read it").unwrap();
     // The lead is at B, with a task of B's out with w2.
-    let b = l.board.feature_open(&l.lead, &l.project, "B", "Next.").unwrap();
+    let b = give_feature(&l.board, l.chief(), &l.project, &l.lead, "B", "Next.");
     let b_task = l.board.task_new_given(&l.lead, &l.project, "B: the file", "Write it.", "w2").unwrap();
     let b_before = (l.board.reread(b.id).unwrap(), l.board.reread(b_task.id).unwrap());
 
@@ -1689,7 +1701,7 @@ fn a_defect_in_a_finished_feature_goes_back_to_its_lead_and_the_feature_in_hand_
 fn a_lead_that_ends_its_turn_with_its_feature_open_and_nothing_out_is_asked_once() {
     let l = leads(true);
     let lead = member_of(&l.lead).id;
-    let a = l.board.feature_open(&l.lead, &l.project, "A", "As briefed.").unwrap();
+    let a = give_feature(&l.board, l.chief(), &l.project, &l.lead, "A", "As briefed.");
     let task = l.board.task_new_given(&l.lead, &l.project, "A: the file", "Write it.", "w1").unwrap();
     // A task of its own is out: the lead waits for it, and is asked nothing.
     assert!(!l.board.turn_end_counts(lead, None).unwrap());
@@ -1732,7 +1744,7 @@ fn a_lead_that_ends_its_turn_with_its_feature_open_and_nothing_out_is_asked_once
 fn a_reopened_beside_b(l: &Leads) -> (Task, Task, Task) {
     let a = l.feature_built_by("A", &l.w1);
     l.board.task_finish(&l.lead, None, "hello.txt holds hi").unwrap();
-    let b = l.board.feature_open(&l.lead, &l.project, "B", "Next.").unwrap();
+    let b = give_feature(&l.board, l.chief(), &l.project, &l.lead, "B", "Next.");
     let b_task = l.board.task_new_given(&l.lead, &l.project, "B: the file", "Write it.", "w2").unwrap();
     l.board.rework(l.chief(), &l.project, a.id, "hello.txt holds hi!").unwrap();
     assert_eq!(l.board.inbox(&l.lead, &l.project).unwrap().len(), 1, "the defect, read");
@@ -1821,7 +1833,7 @@ fn a_question_about_a_feature_finished_since_does_not_silence_the_lead_for_its_n
     l.board.inbox(&l.lead, &l.project).unwrap();
     l.board.task_finish(&l.lead, Some(a.id), "hello.txt holds hi").unwrap();
     // B, quiet with nothing out: the question about A, finished, holds nothing back.
-    l.board.feature_open(&l.lead, &l.project, "B", "Next.").unwrap();
+    give_feature(&l.board, l.chief(), &l.project, &l.lead, "B", "Next.");
     assert!(l.board.turn_end_counts(lead, None).unwrap());
     assert!(l.board.turn_ended(lead, None).unwrap());
 }
@@ -1830,7 +1842,7 @@ fn a_question_about_a_feature_finished_since_does_not_silence_the_lead_for_its_n
 fn a_lead_waiting_for_an_answer_is_not_asked_whether_it_is_finished() {
     let l = leads(true);
     let lead = member_of(&l.lead).id;
-    l.board.feature_open(&l.lead, &l.project, "A", "As briefed.").unwrap();
+    give_feature(&l.board, l.chief(), &l.project, &l.lead, "A", "As briefed.");
     l.board.ask(&l.lead, None, "Which file?").unwrap();
     assert!(!l.board.turn_end_counts(lead, None).unwrap());
     assert!(!l.board.turn_ended(lead, None).unwrap());
@@ -3592,7 +3604,7 @@ fn batch_task_views_and_message_views_match_single_item_views_including_departed
     let lead =
         demo.board.member_add(&you, &demo.project, "lead1", MemberRole::Lead, "pi", None, &[], "pass-l1").unwrap();
     let lead_caller = Caller::Member(lead);
-    let feat = demo.board.feature_open(&lead_caller, &demo.project, "Feat", "Ship feature").unwrap();
+    let feat = give_feature(&demo.board, &demo.chief, &demo.project, &lead_caller, "Feat", "Ship feature");
     demo.board.task_finish(&lead_caller, Some(feat.id), "feature done").unwrap();
     demo.board.task_check(&demo.chief, &demo.project, feat.id, "verified").unwrap();
 
@@ -3671,11 +3683,12 @@ fn removing_a_coordinator_requires_another_coordinator_and_explicit_handover_for
 
     // Create a reopened feature F0, an open feature F1, a delegated worker task W1, a worker
     // question Q1 that lead1 has ALREADY read (but not answered!), and an unread note N1.
-    let f0 = demo.board.feature_open(&lead1, &demo.project, "Reopened feat", "Old").unwrap();
+    let f0 = give_feature(&demo.board, &demo.chief, &demo.project, &lead1, "Reopened feat", "Old");
     demo.board.task_finish(&lead1, Some(f0.id), "first try").unwrap();
     demo.board.rework(&demo.chief, &demo.project, f0.id, "fix edge case").unwrap();
+    demo.board.inbox(&lead1, &demo.project).unwrap();
 
-    let f1 = demo.board.feature_open(&lead1, &demo.project, "Active feat", "New").unwrap();
+    let f1 = give_feature(&demo.board, &demo.chief, &demo.project, &lead1, "Active feat", "New");
     let w_task = demo.board.task_new_given(&lead1, &demo.project, "Worker job", "Do it", "w1").unwrap();
     let q1 = demo.board.ask(&demo.worker, Some(w_task.id), "Which port?").unwrap();
     // Simulate lead1 reading Q1 without answering it yet!
@@ -3740,7 +3753,7 @@ fn chief_inheriting_a_leads_feature_can_finish_it_and_deliver_result_to_person()
     let lead1 = Caller::Member(
         demo.board.member_add(&you, &demo.project, "lead1", MemberRole::Lead, "pi", None, &[], "p-l1").unwrap(),
     );
-    let f1 = demo.board.feature_open(&lead1, &demo.project, "Core feature", "Ship it").unwrap();
+    let f1 = give_feature(&demo.board, &demo.chief, &demo.project, &lead1, "Core feature", "Ship it");
     demo.board.member_remove_with(&you, &demo.project, "lead1", Some("chief")).unwrap();
 
     let finished = demo.board.task_finish(&demo.chief, Some(f1.id), "shipped by chief").unwrap();
@@ -3768,8 +3781,8 @@ fn two_leads_with_overlapping_work_cannot_accept_or_rework_each_others_tasks() {
     let lead2 = Caller::Member(
         demo.board.member_add(&you, &demo.project, "lead2", MemberRole::Lead, "pi", None, &[], "p-l2").unwrap(),
     );
-    let f1 = demo.board.feature_open(&lead1, &demo.project, "Edit shared.rs part A", "A").unwrap();
-    let f2 = demo.board.feature_open(&lead2, &demo.project, "Edit shared.rs part B", "B").unwrap();
+    let f1 = give_feature(&demo.board, &demo.chief, &demo.project, &lead1, "Edit shared.rs part A", "A");
+    let f2 = give_feature(&demo.board, &demo.chief, &demo.project, &lead2, "Edit shared.rs part B", "B");
     let w2 = demo
         .board
         .member_add_tiered(
@@ -4114,10 +4127,9 @@ fn counsel_is_read_only_and_gates_messages_to_chief_and_leads_for_approval() {
         l.board.member_add(&you, &l.project, "counsel", MemberRole::Counsel, "claude", None, &[], "p-counsel").unwrap();
     let counsel = l.board.caller(Some("p-counsel")).unwrap();
 
-    // Counsel cannot have own_hands, cannot create tasks, cannot open features, cannot take tasks.
+    // Counsel cannot have own_hands, cannot create tasks, cannot take tasks.
     assert!(matches!(l.board.member_hands(&you, &l.project, "counsel", true), Err(BoardError::Refused(_))));
     assert!(matches!(l.board.task_new(&counsel, &l.project, "No", "No"), Err(BoardError::NotAllowed(_))));
-    assert!(matches!(l.board.feature_open(&counsel, &l.project, "No", "No"), Err(BoardError::NotAllowed(_))));
     assert!(matches!(
         l.board.task_new_given(l.chief(), &l.project, "No", "No", "counsel"),
         Err(BoardError::Refused(_))

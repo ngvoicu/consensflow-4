@@ -106,7 +106,8 @@ fn matrix_6_harnesses_x_11_roles_x_own_hands_x_batch_shim() {
                     if role == MemberRole::Chief {
                         assert!(tools.contains(&"task_check"), "Chief must have task_check");
                     } else {
-                        assert!(tools.contains(&"feature_open"), "Lead must have feature_open");
+                        assert!(!tools.contains(&"feature_open"), "Lead must NOT expose removed feature_open");
+                        assert!(tools.contains(&"task_finish"), "Lead must have task_finish");
                     }
                 } else {
                     for required in ["task_finish", "ask", "say", "task_show"] {
@@ -221,7 +222,7 @@ fn standin_board_lifecycle_exercises_all_11_roles_own_hands_fifo_after_ask_rewor
         "lead1",
         "lead",
         &[
-            "cf4 inbox && cf4 feature open 'Ship Alpha 2' --brief 'Coordinate all roles.'",
+            "cf4 inbox",
             "cf4 inbox && cf4 task finish T-1 'All roles completed and verified.'",
             "cf4 inbox",
             "cf4 inbox",
@@ -255,8 +256,8 @@ fn standin_board_lifecycle_exercises_all_11_roles_own_hands_fifo_after_ask_rewor
     let designer_err = scene.cf4_fails(&["team", "add", "des1", "--role", "designer", "--harness", "scripted"]);
     assert!(designer_err.contains("Codex") || designer_err.contains("codex"), "{designer_err}");
 
-    // Ask lead1 to open feature T-1 via its live PTY.
-    scene.cf4(&["say", "lead1", "Open the Alpha 2 feature now."]);
+    // Assign feature T-1 to lead1 so it moves to Working when lead1 reads its inbox.
+    scene.cf4(&["task", "new", "Ship Alpha 2", "--brief", "Coordinate all roles.", "--to", "lead1"]);
     scene.wait_task("T-1", TaskState::Working);
 
     // 2. 1-session-per-slot FIFO: two routed tasks to standard worker -> T-2 active, T-3 Lined!

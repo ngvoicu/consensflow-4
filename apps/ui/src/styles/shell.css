@@ -23,8 +23,7 @@
 .shell[data-projects="hidden"] { grid-template-columns: 34px minmax(0, 1fr); }
 .shell[data-projects="hidden"] .sidebar { padding: 0; overflow: hidden; background: rgba(14, 14, 17, .55); }
 .shell[data-projects="hidden"] .sidebar-title,
-.shell[data-projects="hidden"] .projects,
-.shell[data-projects="hidden"] .sidebar-footer { display: none; }
+.shell[data-projects="hidden"] .projects { display: none; }
 .shell[data-projects="hidden"] .sidebar .panel-head { justify-content: center; padding: 8px 4px 4px; min-height: 34px; }
 .shell[data-projects="hidden"] .sidebar .fold-icon svg { transform: rotate(180deg); }
 

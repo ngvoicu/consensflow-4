@@ -345,18 +345,20 @@ async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
     assert!(msg_section.contains("call `say` with `to: \"person\"`"), "{inbox_text}");
     assert!(!msg_section.contains("cf4 say"), "{inbox_text}");
 
-    // 1. Feature open via `--file` + `parent_feature_id` provenance + `--to w1 --role reviewer`!
+    // 1. Chief assigns feature T-1 to lead1 via `--file` + `parent_feature_id` provenance!
     let feature_file = host.project_dir.join("feature-brief.txt");
     std::fs::write(&feature_file, "Full feature spec with \"quotes\" and $vars\nLine 2").unwrap();
     let (code, out, err) = host
         .run_cf4(
-            &["feature", "open", "Auth feature", "--file", "feature-brief.txt"],
-            &[("CF4_MEMBER", &lead_grant), ("CF4_ROLE", "lead")],
+            &["task", "new", "Auth feature", "--file", "feature-brief.txt", "--to", "lead1"],
+            &[("CF4_MEMBER", &chief_grant), ("CF4_ROLE", "chief")],
             "",
         )
         .await;
     assert_eq!(code, 0, "stderr: {err}");
     assert!(out.contains("T-1"), "{out}");
+    let _ = host.run_cf4(&["inbox"], &[("CF4_MEMBER", &lead_grant)], "").await;
+    let _ = host.run_cf4(&["inbox"], &[("CF4_MEMBER", &lead_grant)], "").await;
 
     // Passing a mismatched `--role` for w1 is cleanly refused (`A2-12`).
     let (code, _, err) = host
@@ -459,12 +461,16 @@ async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
     assert_eq!(code, 0, "stderr: {err}");
     assert!(show_t4.contains("T-4  queued  w1"), "{show_t4}");
 
-    // 4. Cancelling Lead's own feature T-1 frees Lead's feature slot so Lead can open a new feature!
+    // 4. Cancelling feature T-1 frees Lead's feature slot so Chief can assign a new feature!
     let (code, _, err) =
-        host.run_cf4(&["task", "cancel", "T-1", "Scope changed"], &[("CF4_MEMBER", &lead_grant)], "").await;
+        host.run_cf4(&["task", "cancel", "T-1", "Scope changed"], &[("CF4_MEMBER", &chief_grant)], "").await;
     assert_eq!(code, 0, "stderr: {err}");
     let (code, out, err) = host
-        .run_cf4(&["feature", "open", "Second feature", "--brief", "New scope"], &[("CF4_MEMBER", &lead_grant)], "")
+        .run_cf4(
+            &["task", "new", "Second feature", "--brief", "New scope", "--to", "lead1"],
+            &[("CF4_MEMBER", &chief_grant)],
+            "",
+        )
         .await;
     assert_eq!(code, 0, "stderr: {err}");
     assert!(out.contains("T-5"), "{out}");
@@ -635,11 +641,12 @@ async fn coordinator_removal_handover_and_offline_chief_recovery_over_real_host(
     assert_eq!(code, 0, "stop chief failed: {err}");
     let _ = std::fs::remove_file(host.home.join("launches").join(&slug).join("chief").join("grant.txt"));
 
-    // lead1 opens feature T-1 and delegates task T-2 to w1; w1 asks lead1 a question.
-    let (code, _, err) = host
-        .run_cf4(&["feature", "open", "Auth", "--brief", "Implement auth"], &[("CF4_MEMBER", &lead1_grant)], "")
-        .await;
-    assert_eq!(code, 0, "feature open failed: {err}");
+    // lead1 is assigned feature T-1 and delegates task T-2 to w1; w1 asks lead1 a question.
+    let (code, _, err) =
+        host.run_cf4(&["task", "new", "Auth", "--brief", "Implement auth", "--to", "lead1"], &[], "").await;
+    assert_eq!(code, 0, "assign feature T-1 failed: {err}");
+    let (code, _, err) = host.run_cf4(&["inbox"], &[("CF4_MEMBER", &lead1_grant)], "").await;
+    assert_eq!(code, 0, "lead1 inbox failed: {err}");
     let (code, _, err) = host
         .run_cf4(
             &["task", "new", "Token helper", "--brief", "Write token helper", "--tier", "standard"],

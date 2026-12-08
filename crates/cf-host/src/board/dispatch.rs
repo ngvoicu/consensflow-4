@@ -39,7 +39,6 @@ fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
             | BoardCall::MemberHands { .. }
             | BoardCall::Say { .. }
             | BoardCall::TaskNew { .. }
-            | BoardCall::FeatureOpen { .. }
             | BoardCall::TaskAssign { .. }
             | BoardCall::TaskRework { .. }
             | BoardCall::TaskCheck { .. }
@@ -978,7 +977,6 @@ impl BoardRuntime {
                     }
                 }
             }
-            BoardCall::FeatureOpen { title, brief } => task(board.feature_open(caller, project, &title, &brief)?),
             BoardCall::TaskAssign { task_id, member } => {
                 task(self.assign(caller, project, Self::task_id(&task_id)?, &member)?)
             }

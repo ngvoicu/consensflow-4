@@ -213,7 +213,7 @@ fn lead_rework_fix(own_hands: bool) -> &'static str {
 /// What a Chief or a lead is told of "do with your own hands" at the very top of its brief (`A2-06`).
 fn own_hands_brief(role: MemberRole, on: bool) -> String {
     let finish = if role == MemberRole::Lead {
-        " You still put each feature on the board and finish it there: cf4 feature open, then cf4 task finish."
+        " You still finish each assigned feature on the board with cf4 task finish."
     } else {
         ""
     };
@@ -241,7 +241,7 @@ fn own_hands_brief(role: MemberRole, on: bool) -> String {
 /// Written to a Chief or a lead when the person turns its "do with your own hands" on or off (`ARCH-20`, `A2-06`).
 pub fn own_hands_note(role: MemberRole, on: bool) -> String {
     let finish = if role == MemberRole::Lead && on {
-        " You still put each feature on the board and finish it there: cf4 feature open, then cf4 task finish."
+        " You still finish each assigned feature on the board with cf4 task finish."
     } else {
         ""
     };
@@ -1181,7 +1181,7 @@ mod tests {
     #[test]
     fn role_labels_and_own_hands_note_are_accurate() {
         let lead_note = own_hands_note(MemberRole::Lead, true);
-        assert!(lead_note.contains("cf4 feature open") && lead_note.contains("cf4 task finish"), "{lead_note}");
+        assert!(!lead_note.contains("feature open") && lead_note.contains("cf4 task finish"), "{lead_note}");
         let chief_note = own_hands_note(MemberRole::Chief, true);
         assert!(!chief_note.contains("feature open"), "{chief_note}");
 

@@ -37,7 +37,7 @@ const bridge: Bridge = {
           reply: "harnesses",
           harnesses: [
             { id: "pi", displayName: "Pi", installed: true, canGenerateImages: false, supportsMcp: true },
-            { id: "agy", displayName: "agy", installed: true, canGenerateImages: false, supportsMcp: false },
+            { id: "agy", displayName: "Antigravity", installed: true, canGenerateImages: false, supportsMcp: false },
             { id: "devin", displayName: "Devin", installed: false, canGenerateImages: false, supportsMcp: false },
           ],
         },
@@ -174,7 +174,7 @@ describe("the New project form and each harness's models", () => {
     root = createRoot(page);
     await act(async () => root?.render(<NewProjectDialog bridge={bridge} onStarted={() => undefined} onClose={() => undefined} />));
     set(field(page, "Harness for the Chief"), "agy");
-    expect(said(page)).toContain("agy's models could not be read: agy models: Please sign in to view available models.");
+    expect(said(page)).toContain("Antigravity's models could not be read: agy models: Please sign in to view available models.");
     // No model can be picked, so the form is not sent.
     expect((field(page, "Model for the Chief") as HTMLSelectElement).validity.valueMissing).toBe(true);
     set(field(page, "Harness for the Chief"), "pi");

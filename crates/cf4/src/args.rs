@@ -26,9 +26,6 @@ For an agent on the team
                                       gave you your task, whatever name you write
 
 For a lead
-  cf4 feature open \"<title>\" [--brief \"<text>\"|- | --file <path>]
-                                      put the feature you were briefed on onto the board: you
-                                      hold it
   cf4 task finish [T-n] [\"<result>\"|-|--file <path>]
                                       finish it: its result goes to the Chief (or person),
                                       freeing you for your next. Name it when one was sent back
@@ -69,9 +66,6 @@ You only, from a terminal of your own
                                       takes tasks has one for each task it holds
   cf4 host stop                       end the host and every terminal it runs
   cf4 doctor                          content-free diagnostic report of host, store, logs & harnesses
-  cf4 migrate cf3 [--db <path>] [--apply]
-                                      preview (or with --apply, import paused) projects & teams
-                                      from a ConsensFlow 3 SQLite database without modifying it
   cf4 project add [<folder>] [--name <name>]
   cf4 project list                    each project's short name, its name, its folder
   cf4 project resume                  bring a paused project's team back, each in its own
@@ -184,11 +178,6 @@ pub enum Command {
     RemoteStart {
         machine: String,
     },
-    /// Preview or import projects & teams from a ConsensFlow 3 SQLite store (`A2-19`).
-    MigrateCf3 {
-        db_path: Option<String>,
-        apply: bool,
-    },
     Call(BoardCall),
 }
 
@@ -247,7 +236,6 @@ fn shape_of(verb: &[&str]) -> Shape {
             text_from: Some(2),
             ..Shape::default()
         },
-        ["feature", "open"] => Shape { values: &["--brief", "--file"], text_from: Some(2), ..Shape::default() },
         ["ask", ..] => Shape { values: &["--file"], text_from: Some(1), ..Shape::default() },
         ["say", ..] => Shape { values: &["--task", "--file"], text_from: Some(2), ..Shape::default() },
         ["answer", ..] | ["task", "finish"] => Shape { values: &["--file"], text_from: Some(2), ..Shape::default() },
@@ -256,7 +244,6 @@ fn shape_of(verb: &[&str]) -> Shape {
             Shape { values: &["--file"], text_from: Some(3), ..Shape::default() }
         }
         ["message", "approve" | "decline"] => Shape { values: &["--file"], text_from: Some(3), ..Shape::default() },
-        ["migrate", "cf3"] => Shape { values: &["--db"], switches: &["--apply"], ..Shape::default() },
         ["specs", "set"] => {
             Shape { values: &["--folder", "--variant"], switches: &["--on", "--off"], ..Shape::default() }
         }
@@ -445,7 +432,7 @@ impl Line {
     /// the command's name. Never run as the command with "--help" for its text.
     fn asks_for_help(&self) -> bool {
         let named = match self.words.first().map(String::as_str) {
-            Some("project" | "team" | "task" | "host" | "migrate") => 2,
+            Some("project" | "team" | "task" | "host") => 2,
             _ => 1,
         };
         self.help
@@ -593,18 +580,6 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         ["doctor", ..] => {
             no_more(&all, 1, "doctor")?;
             Command::Doctor
-        }
-        ["migrate", "cf3"] => {
-            no_more(&all, 2, &written)?;
-            let db_path = line.option("--db").map(|raw| {
-                let p = Path::new(&raw);
-                if p.is_absolute() || raw.starts_with('~') {
-                    raw
-                } else {
-                    cwd.join(p).to_string_lossy().into_owned()
-                }
-            });
-            Command::MigrateCf3 { db_path, apply: line.switch("--apply") }
         }
         ["relay", ..] => {
             no_more(&all, 1, "relay")?;
@@ -982,11 +957,6 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 after,
             })
         }
-        ["feature", "open"] => {
-            let (brief, src) = parse_brief_or_source(line.option("--brief"), line.option("--file"))?;
-            text_source = src;
-            Command::Call(BoardCall::FeatureOpen { title: text_of(all.get(2..).unwrap_or(&[]), "the title")?, brief })
-        }
         ["task", "assign"] => {
             no_more(&all, 4, &written)?;
             Command::Call(BoardCall::TaskAssign {
@@ -1343,10 +1313,7 @@ mod tests {
         assert_eq!(call(&["messages"]), BoardCall::ForYou);
         assert_eq!(call(&["messages", "--all"]), BoardCall::Log);
         assert!(parsed(&["messages", "--some"]).is_err());
-        assert_eq!(
-            call(&["feature", "open", "Say", "hi", "--brief", "Write hi."]),
-            BoardCall::FeatureOpen { title: "Say hi".to_owned(), brief: "Write hi.".to_owned() }
-        );
+        assert!(parsed(&["feature", "open", "Say", "hi"]).is_err());
         assert_eq!(
             call(&["task", "finish", "hello.txt", "says", "hi"]),
             BoardCall::TaskFinish { task_id: None, result: "hello.txt says hi".to_owned() }

@@ -163,9 +163,9 @@ pub fn lead_demo(
         return Verdict::Failed("the project has no Chief".to_owned());
     };
     let from_you: Vec<&MessageView> = log.iter().filter(|m| m.from == cf_proto::board::PERSON).collect();
-    if from_you.len() > 1 || from_you.iter().any(|m| m.to != lead) {
+    if from_you.len() > 2 || from_you.iter().any(|m| m.to != lead) {
         return Verdict::Failed(format!(
-            "you wrote {} message(s) on the board ({}); the demo has you write the lead's brief and nothing else",
+            "you wrote {} message(s) on the board ({}); the demo has you write at most the two feature briefs",
             from_you.len(),
             from_you.iter().map(|m| format!("{} to {}", m.id, m.to)).collect::<Vec<_>>().join(", ")
         ));

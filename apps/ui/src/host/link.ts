@@ -74,7 +74,6 @@ const DURABLE_BOARD_MUTATIONS = new Set([
   "memberRemove",
   "taskNew",
   "taskAssign",
-  "featureOpen",
   "taskAccept",
   "taskRework",
   "taskCheck",

@@ -599,46 +599,6 @@ impl Board {
         Ok(())
     }
 
-    /// A lead opens the feature it was briefed on: a task it holds itself, at work at once and
-    /// with nothing to read, written in one change. What comes of it goes to the Chief
-    /// ([`Board::owner_of`]).
-    pub fn feature_open(
-        &self,
-        caller: &Caller,
-        project: &Project,
-        title: &str,
-        brief: &str,
-    ) -> Result<Task, BoardError> {
-        let lead = match caller {
-            Caller::Member(member) if member.role == MemberRole::Lead && member.project_id == project.id => member,
-            Caller::Member(_) => return Err(BoardError::NotAllowed("only a lead opens a feature".to_owned())),
-            Caller::Person => {
-                return refused(
-                    "a lead opens its own feature; to give one to a lead, run: cf4 task new \"<title>\" \
-                     --brief \"<text>\" --to <lead>",
-                )
-            }
-        };
-        if title.trim().is_empty() {
-            return refused("a feature needs a title");
-        }
-        self.ledger.atomic(|| {
-            if let Some(open) = self.ledger.open_task_of(lead.id)? {
-                return refused(format!(
-                    "{} holds {} still; a lead holds one feature at a time",
-                    lead.name,
-                    task_label(open.id)
-                ));
-            }
-            let now = self.now();
-            let task = self.ledger.task_add(project.id, title.trim(), brief.trim(), now)?;
-            self.ledger.task_set_given_by(task.id, Some(lead.id))?;
-            self.ledger.task_set_assignee(task.id, Some(lead.id), now)?;
-            self.ledger.task_set_state(task.id, TaskState::Working, now)?;
-            self.reread(task.id)
-        })
-    }
-
     /// Who owns a piece of work: whoever hears what comes of it (its result, a question,
     /// that its worker forgot to report, was not reached, or its harness failed) and decides
     /// on it. The coordinator that gave the task, while it is a coordinator of the project

@@ -29,7 +29,6 @@ import { BoardPage } from "./Board";
 import { ChiefColumn } from "./ChiefColumn";
 import { InboxDialog, StackDialog } from "./Dialogs";
 import { AddMachineDialog } from "./dialogs/AddMachineDialog";
-import { ImportCf3Dialog } from "./dialogs/ImportCf3Dialog";
 import { MachineSettingsDialog } from "./dialogs/MachineSettingsDialog";
 import { UpdatesDialog } from "./dialogs/UpdatesDialog";
 import { useBoard, useLinkState, useProjects } from "./hooks";
@@ -110,7 +109,6 @@ export function App({
   const [dialog, setDialog] = useState<
     | { kind: "stack"; title: string; tasks: string[] }
     | { kind: "newProject" }
-    | { kind: "importCf3" }
     | { kind: "specs" }
     | { kind: "specsSettings" }
     | { kind: "addMachine" }
@@ -776,13 +774,6 @@ export function App({
             </li>
           ) : null}
         </ul>
-        {state.kind === "connected" && connectedHost?.capabilities.includes("cf3-import") ? (
-          <div className="sidebar-footer">
-            <button type="button" className="quiet-button sidebar-import-btn" onClick={() => setDialog({ kind: "importCf3" })}>
-              Import from CF3…
-            </button>
-          </div>
-        ) : null}
       </nav>
 
       <main
@@ -987,20 +978,6 @@ export function App({
             setProject(started.slug);
             setOpenTask(null);
             setSaid(words);
-          }}
-          onClose={closeDialog}
-        />
-      ) : null}
-      {dialog?.kind === "importCf3" ? (
-        <ImportCf3Dialog
-          bridge={link}
-          onImported={(imported, words) => {
-            setSaid(words);
-            const first = imported[0];
-            if (first && !project) {
-              setProject(first.slug);
-            }
-            refresh();
           }}
           onClose={closeDialog}
         />

@@ -305,7 +305,7 @@ mod tests {
         assert_eq!(worker[1]["result"]["isError"], true);
         assert_eq!(asked, 0);
 
-        // A lead coordinates and holds its feature: the coordinator tools plus feature_open and task_finish.
+        // A lead coordinates and holds its feature: the coordinator tools plus task_finish (no feature_open).
         let open = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"feature_open","arguments":{"title":"Say hi","brief":"hello.txt"}}});
         let mut called = Vec::new();
         let lead = talk_as(
@@ -323,7 +323,6 @@ mod tests {
                 "role_read",
                 "board_show",
                 "history",
-                "feature_open",
                 "task_new",
                 "task_assign",
                 "task_show",
@@ -336,13 +335,8 @@ mod tests {
                 "say"
             ]
         );
-        assert_eq!(
-            called,
-            vec![
-                BoardCall::FeatureOpen { title: "Say hi".to_owned(), brief: "hello.txt".to_owned() },
-                BoardCall::TaskFinish { task_id: None, result: "x".to_owned() }
-            ]
-        );
+        assert_eq!(lead[1]["result"]["isError"], true);
+        assert_eq!(called, vec![BoardCall::TaskFinish { task_id: None, result: "x".to_owned() }]);
         // A lead's question names the feature it is about, and its finish names the feature.
         let mut called = Vec::new();
         let ask = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ask","arguments":{"question":"Line end?","task_id":"T-1"}}});

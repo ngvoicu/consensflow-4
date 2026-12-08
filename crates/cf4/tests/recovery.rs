@@ -2045,7 +2045,7 @@ fn a_project_with_leads_and_no_chief_comes_back_whole_after_a_host_that_was_kill
         "lead1",
         "lead",
         &[
-            "cf4 inbox > /dev/null && cf4 feature open 'One' --brief 'one.txt holding one' > /dev/null && cf4 task new 'Write one' --brief 'Write one into one.txt.' --to w1 > /dev/null",
+            "cf4 inbox > /dev/null && cf4 task new 'Write one' --brief 'Write one into one.txt.' --to w1 > /dev/null",
             &format!("cf4 inbox > {after}"),
             "cf4 inbox > /dev/null && grep -qx one one.txt && cf4 task accept T-2 > /dev/null && cf4 task finish 'one.txt holds one' > /dev/null",
         ],
@@ -2056,7 +2056,7 @@ fn a_project_with_leads_and_no_chief_comes_back_whole_after_a_host_that_was_kill
         "worker",
         &["cf4 inbox > /dev/null; sleep 600", "cf4 inbox > /dev/null; echo one > one.txt; cf4 task finish 'wrote one'"],
     );
-    scene.cf4(&["say", "lead1", "Get one.txt holding one added."]);
+    scene.cf4(&["task", "new", "One", "--brief", "one.txt holding one", "--to", "lead1"]);
     scene.wait_task("T-2", TaskState::Working);
 
     scene.kill_host();

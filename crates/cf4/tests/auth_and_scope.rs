@@ -772,10 +772,7 @@ fn a_lead_and_the_chief_each_decide_only_on_what_they_own() {
         "lead",
         &[
             &format!(
-                "cf4 inbox > /dev/null; cf4 feature open 'Say hi' > {} 2>&1; cf4 feature open 'Another' > {} 2>&1; \
-                 cf4 task new 'Help' --to lead2 > {} 2>&1; cf4 task new 'Write hi' --to w1 > {} 2>&1",
-                o("open.txt"),
-                o("open-again.txt"),
+                "cf4 inbox > /dev/null; cf4 task new 'Help' --to lead2 > {} 2>&1; cf4 task new 'Write hi' --to w1 > {} 2>&1",
                 o("to-lead.txt"),
                 o("to-worker.txt")
             ),
@@ -801,19 +798,17 @@ fn a_lead_and_the_chief_each_decide_only_on_what_they_own() {
             o("worker-open.txt")
         )],
     );
-    scene.cf4(&["say", "lead1", "Go."]);
+    let given = scene.cf4(&["task", "new", "Say hi", "--to", "lead1"]);
+    assert!(given.starts_with("T-1"), "{given}");
+    let (ok_again, _, why_again) = scene.cf4_raw(&["task", "new", "Another", "--to", "lead1"]);
+    assert!(!ok_again && why_again.contains("lead1 holds T-1 still"), "{why_again}");
     scene.wait_task("T-2", TaskState::Done);
-    assert!(scene.out("open.txt").starts_with("T-1"), "{}", scene.out("open.txt"));
-    for (file, says) in [
-        ("open-again.txt", "lead1 holds T-1 still; a lead holds one feature at a time"),
-        ("to-lead.txt", "a lead gives its tasks to workers"),
-        ("worker-open.txt", "only a lead opens a feature"),
-    ] {
+    for (file, says) in [("to-lead.txt", "a lead gives its tasks to workers"), ("worker-open.txt", "no command")] {
         wait(10, file, || scene.out(file).contains(says));
     }
-    // Only a lead opens a feature; the person gives one to a lead as a task.
+    // `cf4 feature open` has been removed cleanly.
     let (ok, _, why) = scene.cf4_raw(&["feature", "open", "Mine"]);
-    assert!(!ok && why.contains("cf4 task new"), "{why}");
+    assert!(!ok && !why.is_empty(), "{why}");
     // The worker's task is the lead's to accept: not the Chief's, not the other lead's.
     scene.cf4(&["say", "lead2", "Look."]);
     scene.cf4(&["team", "start", "chief"]);

@@ -1686,14 +1686,13 @@ fn a_lead_whose_turn_ended_in_an_error_reads_the_reopened_feature_after_the_erro
     a_lead_with_steps(
         &scene,
         &[
-            "cf4 inbox > /dev/null; cf4 feature open 'Add hello.txt' --brief 'Write hi.'; \
-             cf4 task finish 'Wrote hello.txt'; touch \"$END_IN_ERROR\"",
+            "cf4 inbox > /dev/null; cf4 task finish 'Wrote hello.txt'; touch \"$END_IN_ERROR\"",
             &format!("cf4 inbox > {read_rework}; cf4 task finish 'Fixed hello.txt'; touch \"$END_IN_ERROR\""),
             &format!("cf4 inbox > {read_rework_fast}; cf4 task finish 'Fixed again'; touch \"$END_IN_ERROR\""),
             &format!("cf4 inbox > {handover}"),
         ],
     );
-    scene.cf4(&["say", "lead1", "Add hello.txt holding hi."]);
+    scene.cf4(&["task", "new", "Add hello.txt", "--brief", "Write hi.", "--to", "lead1"]);
     scene.wait_task("T-1", TaskState::Finished);
     // Case 1: reopened after ERROR_STANDS has passed.
     std::thread::sleep(Duration::from_secs(3));

@@ -95,7 +95,7 @@ describe("the window's words", () => {
     expect(memberLine(member({ harness: "claude", model: "opus" }))).toBe("Claude Code · opus");
     expect(memberLine(member({ harness: "codex", model: null }))).toBe("Codex");
     expect(memberLine(member({ harness: "muse", model: "m" }))).toBe("Muse Code · m");
-    expect(memberLine(member({ harness: "agy", model: null }))).toBe("agy");
+    expect(memberLine(member({ harness: "agy", model: null }))).toBe("Antigravity");
     expect(memberLine(member({ harness: "newone", model: null }))).toBe("newone");
     // Its model as its list names it, and its effort.
     expect(memberLine(member({ harness: "pi", model: "openai/gpt-5.6-luna", modelName: "openai/gpt-5.6-luna", effort: "low" }))).toBe("Pi · openai/gpt-5.6-luna · low");

@@ -39,8 +39,6 @@ pub enum Visibility {
     Coordinators,
     /// Chief only.
     ChiefOnly,
-    /// Lead only.
-    LeadOnly,
     /// Standing persistent seats (Chief, Lead, and Counsel).
     Standing,
     /// Counsel only (read-only advisor superpowers: full message log & live teammate screens).
@@ -55,7 +53,6 @@ impl Visibility {
             Self::All => true,
             Self::Coordinators => role.coordinates(),
             Self::ChiefOnly => role == MemberRole::Chief,
-            Self::LeadOnly => role == MemberRole::Lead,
             Self::Standing => role.outlives_tasks(),
             Self::CounselOnly => role.is_counsel(),
             Self::Holders => role == MemberRole::Lead || role.takes_tasks(),
@@ -79,7 +76,6 @@ pub const OPERATIONS: &[Operation] = &[
     Operation { mcp_name: "history", cli_verb: &["history"], visibility: Visibility::Standing },
     Operation { mcp_name: "messages_log", cli_verb: &["messages", "--all"], visibility: Visibility::CounselOnly },
     Operation { mcp_name: "screen_read", cli_verb: &["screen"], visibility: Visibility::CounselOnly },
-    Operation { mcp_name: "feature_open", cli_verb: &["feature", "open"], visibility: Visibility::LeadOnly },
     Operation { mcp_name: "task_new", cli_verb: &["task", "new"], visibility: Visibility::Coordinators },
     Operation { mcp_name: "task_assign", cli_verb: &["task", "assign"], visibility: Visibility::Coordinators },
     Operation { mcp_name: "task_show", cli_verb: &["task", "show"], visibility: Visibility::All },
@@ -175,18 +171,6 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                     "task_id": text_prop("Optional task (T-<n>) when inspecting a worker running a task terminal")
                 },
                 "required": ["member"]
-            }
-        }),
-        "feature_open" => json!({
-            "name": "feature_open",
-            "description": "Put the feature you were briefed on onto the board: you hold it, and its result goes to the Chief (or the person, with no Chief) when you finish it. It does what `cf4 feature open` does.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "title": text_prop("A short title"),
-                    "brief": text_prop("What was asked, complete")
-                },
-                "required": ["title", "brief"]
             }
         }),
         "task_new" => json!({
@@ -477,7 +461,6 @@ pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<Board
         },
         "messages_log" => BoardCall::Log,
         "screen_read" => BoardCall::Screen { member: need("member")?, task_id: may("task_id")? },
-        "feature_open" => BoardCall::FeatureOpen { title: need("title")?, brief: need("brief")? },
         "task_new" => BoardCall::TaskNew {
             title: need("title")?,
             brief: need("brief")?,
@@ -547,12 +530,6 @@ mod tests {
                 MemberRole::Chief,
                 vec!["history", "--page", "2", "--find", "sql", "--tools"],
                 json!({ "page": 2, "find": "sql", "tools": true }),
-            ),
-            (
-                "feature_open",
-                MemberRole::Lead,
-                vec!["feature", "open", "Auth", "--brief", "Add login"],
-                json!({ "title": "Auth", "brief": "Add login" }),
             ),
             (
                 "task_new",

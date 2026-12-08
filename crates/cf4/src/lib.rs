@@ -65,7 +65,7 @@ fn apply_text_source(invocation: &mut Invocation, cwd: &Path, input: &mut dyn Bu
     };
     if let Command::Call(call) = &mut invocation.command {
         match call {
-            BoardCall::TaskNew { brief, .. } | BoardCall::FeatureOpen { brief, .. } => *brief = trimmed,
+            BoardCall::TaskNew { brief, .. } => *brief = trimmed,
             BoardCall::TaskFinish { result, .. } => *result = require_non_empty("the result")?,
             BoardCall::TaskRework { note, .. } => *note = require_non_empty("what to change")?,
             BoardCall::TaskCheck { what, .. } => *what = require_non_empty("what you verified yourself")?,
@@ -186,7 +186,6 @@ fn is_durable_mutation(call: &BoardCall) -> bool {
             | BoardCall::MemberRemove { .. }
             | BoardCall::TaskNew { .. }
             | BoardCall::TaskAssign { .. }
-            | BoardCall::FeatureOpen { .. }
             | BoardCall::TaskAccept { .. }
             | BoardCall::TaskRework { .. }
             | BoardCall::TaskCheck { .. }
@@ -646,116 +645,6 @@ pub fn run(
                 Err(why) => {
                     let _ = writeln!(err, "cf4: {why}");
                     1
-                }
-            }
-        }
-        Command::MigrateCf3 { ref db_path, apply } => {
-            if env.text("CF4_MEMBER").is_some() {
-                let _ = writeln!(err, "cf4: migrate is for the person alone, from outside a team member's terminal");
-                return 1;
-            }
-            if !apply {
-                match runtime
-                    .block_on(line.client.request(HostRequest::MigrationPreviewCf3 { db_path: db_path.clone() }))
-                {
-                    Ok(ref resp @ HostResponse::MigrationPreviewCf3 { ref db_path, ref projects }) => {
-                        if invocation.json {
-                            let _ = writeln!(out, "{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
-                        } else {
-                            let _ = writeln!(out, "ConsensFlow 3 database: {db_path}");
-                            if projects.is_empty() {
-                                let _ = writeln!(out, "No projects found.");
-                            }
-                            for proj in projects {
-                                let status = if proj.already_exists {
-                                    "already in CF4 (skip)"
-                                } else if !proj.dir_exists {
-                                    "folder missing (skip)"
-                                } else if proj.importable {
-                                    "ready to import"
-                                } else {
-                                    "not importable"
-                                };
-                                let _ = writeln!(out, "\n- {} ({}) [{}]", proj.name, proj.dir, status);
-                                for m in &proj.members {
-                                    let tier = m.tier.map(|t| format!(" {}", t.word())).unwrap_or_default();
-                                    let bak =
-                                        m.backup_of.as_deref().map(|b| format!(" backup of @{b}")).unwrap_or_default();
-                                    let hands = if m.own_hands { " own-hands" } else { "" };
-                                    let _ = writeln!(
-                                        out,
-                                        "    @{} ({}{tier}{bak}{hands}) on {}",
-                                        m.name,
-                                        m.role.word(),
-                                        m.harness
-                                    );
-                                }
-                                for warn in &proj.warnings {
-                                    let _ = writeln!(out, "    warning: {warn}");
-                                }
-                            }
-                            let _ = writeln!(
-                                out,
-                                "\nRun with --apply to import eligible projects (paused, zero terminals started)."
-                            );
-                        }
-                        0
-                    }
-                    Ok(HostResponse::Error { message, .. }) => {
-                        let _ = writeln!(err, "cf4: {message}");
-                        1
-                    }
-                    Ok(other) => {
-                        let _ = writeln!(err, "cf4: unexpected host reply: {other:?}");
-                        1
-                    }
-                    Err(why) => {
-                        let _ = writeln!(err, "cf4: the host did not answer: {why}");
-                        1
-                    }
-                }
-            } else {
-                match runtime.block_on(
-                    line.client.request(HostRequest::MigrationImportCf3 {
-                        db_path: db_path.clone(),
-                        project_dirs: Vec::new(),
-                    }),
-                ) {
-                    Ok(ref resp @ HostResponse::MigrationImportCf3 { ref imported, ref skipped }) => {
-                        if invocation.json {
-                            let _ = writeln!(out, "{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
-                        } else {
-                            let _ = writeln!(
-                                out,
-                                "Imported {} project(s) (paused, zero terminals started); skipped {}.",
-                                imported.len(),
-                                skipped.len()
-                            );
-                            for p in imported {
-                                let _ = writeln!(
-                                    out,
-                                    "  + {} ({}, slug {}, {} member(s))",
-                                    p.name, p.dir, p.slug, p.members_imported
-                                );
-                            }
-                            for s in skipped {
-                                let _ = writeln!(out, "  - {} ({}): {}", s.name, s.dir, s.reason);
-                            }
-                        }
-                        0
-                    }
-                    Ok(HostResponse::Error { message, .. }) => {
-                        let _ = writeln!(err, "cf4: {message}");
-                        1
-                    }
-                    Ok(other) => {
-                        let _ = writeln!(err, "cf4: unexpected host reply: {other:?}");
-                        1
-                    }
-                    Err(why) => {
-                        let _ = writeln!(err, "cf4: the host did not answer: {why}");
-                        1
-                    }
                 }
             }
         }

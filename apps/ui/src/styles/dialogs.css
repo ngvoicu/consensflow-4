@@ -23,7 +23,6 @@ dialog::backdrop {
 dialog:modal { overscroll-behavior: contain; }
 dialog.settings { width: min(560px, calc(100vw - 48px)); }
 dialog.dialog-wide { width: min(1440px, calc(100vw - 40px)); }
-dialog.dialog-wide:has(.import-cf3) { width: min(980px, calc(100vw - 40px)); }
 dialog.history-viewer { width: min(1100px, calc(100vw - 48px)); }
 dialog.specs-viewer { width: min(1260px, calc(100vw - 48px)); overflow: hidden; }
 .dialog-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; padding: 22px 26px 24px; }
@@ -549,92 +548,6 @@ dialog.dialog-wide > .dialog-form > .dialog-actions {
 .machine-facts > div { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 8px; }
 .machine-facts dt { color: var(--muted); }
 .machine-facts dd { margin: 0; overflow-wrap: anywhere; }
-/* CF3 migration dialog & capability-gated sidebar footer (`A2-19`). */
-.sidebar-footer {
-  flex: none;
-  display: grid;
-  gap: 6px;
-  margin-top: 8px;
-  padding-top: 10px;
-  border-top: 1px solid var(--line-soft);
-}
-.sidebar-import-btn {
-  width: 100%;
-  justify-content: center;
-}
-.import-cf3 .dialog-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-}
-.import-cf3-path {
-  display: flex;
-  gap: 8px;
-}
-.import-cf3-path input {
-  flex: 1;
-  min-width: 0;
-}
-.import-cf3-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: grid;
-  gap: 10px;
-  max-height: 46vh;
-  overflow-y: auto;
-}
-.import-cf3-card {
-  padding: 10px 12px;
-  border-radius: 8px;
-  border: 1px solid var(--line-soft);
-  background: var(--panel-raised);
-  display: grid;
-  gap: 6px;
-}
-.import-cf3-card[data-importable="false"] { opacity: .72; }
-.import-cf3-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  cursor: pointer;
-}
-.import-cf3-name { font-weight: 600; }
-.import-cf3-badge {
-  margin-left: auto;
-  font-size: 11px;
-  padding: 1px 7px;
-  border-radius: 999px;
-  border: 1px solid var(--line);
-  color: var(--muted);
-}
-.import-cf3-badge[data-tone="ok"] { border-color: rgba(110, 231, 183, .45); color: var(--ok); }
-.import-cf3-badge[data-tone="warn"] { border-color: rgba(252, 211, 77, .45); color: var(--amber); }
-.import-cf3-dir { font: 11px var(--mono); color: var(--muted); overflow-wrap: anywhere; }
-.import-cf3-members { display: flex; flex-wrap: wrap; gap: 6px; }
-.import-cf3-chip {
-  font: 11px var(--mono);
-  padding: 2px 7px;
-  border-radius: 5px;
-  background: var(--deep);
-  border: 1px solid var(--line-soft);
-  color: var(--text);
-}
-.import-cf3-warnings {
-  margin: 2px 0 0;
-  padding-left: 18px;
-  font-size: 12px;
-  color: var(--amber);
-}
-.import-cf3-result {
-  padding: 12px;
-  border-radius: 8px;
-  border: 1px solid rgba(110, 231, 183, .35);
-  background: rgba(6, 95, 70, .18);
-  font-size: 13px;
-}
-.import-cf3-result ul { margin: 8px 0 0; padding-left: 18px; }
 
 /* Specmint settings, variant chooser cards, and Specs viewer dialog. */
 .link-button {

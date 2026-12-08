@@ -111,13 +111,12 @@ fn a_leads_finish_and_its_result_are_kept_whole_or_not_at_all() {
         "lead",
         &[
             &format!(
-                "cf4 inbox > /dev/null && cf4 feature open 'Say hi' --brief 'hello.txt holding hi' > /dev/null && \
-                 cf4 task finish 'hello.txt holds hi' > {first} 2>&1"
+                "cf4 inbox > /dev/null && cf4 task finish 'hello.txt holds hi' > {first} 2>&1"
             ),
             &format!("cf4 inbox > /dev/null; cf4 task finish 'hello.txt holds hi' > {again} 2>&1; cf4 task finish T-1 'again' >> {again} 2>&1"),
         ],
     );
-    scene.cf4(&["say", "lead1", "Open your feature and finish it."]);
+    scene.cf4(&["task", "new", "Say hi", "--brief", "hello.txt holding hi", "--to", "lead1"]);
     scene.host.wait_ended();
     scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
     // The feature was opened in a change of its own and stays; its finish was not kept, and

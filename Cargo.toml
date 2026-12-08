@@ -9,7 +9,6 @@ members = [
     "crates/cf-engine",
     "crates/cf-harness",
     "crates/cf-host",
-    "crates/cf3-import",
     "crates/cf4",
     "crates/cf-conpty",
 ]
@@ -32,7 +31,6 @@ cf-ledger = { path = "crates/cf-ledger" }
 cf-engine = { path = "crates/cf-engine" }
 cf-harness = { path = "crates/cf-harness" }
 cf-host = { path = "crates/cf-host" }
-cf3-import = { path = "crates/cf3-import" }
 base64 = "0.22"
 parking_lot = "0.12"
 portable-pty = "0.9"

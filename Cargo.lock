@@ -151,7 +151,6 @@ dependencies = [
  "cf-panes",
  "cf-process",
  "cf-proto",
- "cf3-import",
  "flate2",
  "reqwest",
  "ring",
@@ -222,18 +221,6 @@ dependencies = [
  "serde",
  "serde_json",
  "ts-rs",
-]
-
-[[package]]
-name = "cf3-import"
-version = "4.0.0-alpha.9"
-dependencies = [
- "cf-base",
- "cf-proto",
- "rusqlite",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
 ]
 
 [[package]]

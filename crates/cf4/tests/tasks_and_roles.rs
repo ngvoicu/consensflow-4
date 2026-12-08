@@ -511,7 +511,7 @@ fn a_member_changed_while_its_terminal_runs_says_what_that_terminal_was_started_
     assert_eq!(again.started_on, None);
 }
 
-const LEAD_OPENS_AND_GIVES: &str = "cf4 inbox > /dev/null && cf4 feature open 'Say hi' --brief 'A file hello.txt holding the single word hi.' > /dev/null && cf4 task new 'Write hi' --brief 'Write the single word hi into hello.txt.' --to w1 > /dev/null";
+const LEAD_OPENS_AND_GIVES: &str = "cf4 inbox > /dev/null && cf4 task new 'Write hi' --brief 'Write the single word hi into hello.txt.' --to w1 > /dev/null";
 
 const LEAD_CHECKS_AND_FINISHES: &str = "cf4 inbox > /dev/null && grep -qx hi hello.txt && cf4 task accept T-2 > /dev/null && cf4 task finish 'hello.txt holds hi: w1 wrote it, and I read it myself' > /dev/null";
 
@@ -544,10 +544,8 @@ fn a_lead_finishes_a_and_starts_b_while_the_chief_is_away_and_the_chief_sends_a_
         "lead",
         &[
             LEAD_OPENS_AND_GIVES,
-            &format!(
-                "{LEAD_CHECKS_AND_FINISHES} && cf4 feature open 'Say bye' --brief 'bye.txt holding bye' > /dev/null && \
-                 cf4 task new 'Write bye' --brief 'Write the single word bye into bye.txt.' --to w2 > /dev/null"
-            ),
+            LEAD_CHECKS_AND_FINISHES,
+            "cf4 inbox > /dev/null && cf4 task new 'Write bye' --brief 'Write the single word bye into bye.txt.' --to w2 > /dev/null",
             &format!("cf4 inbox > {lead_read} && echo hi > hello.txt && cf4 task finish T-1 'hello.txt holds hi again; I read it' > /dev/null"),
             "cf4 inbox > /dev/null && grep -qx bye bye.txt && cf4 task accept T-4 > /dev/null && cf4 task finish 'bye.txt holds bye; I read it' > /dev/null",
         ],
@@ -559,7 +557,9 @@ fn a_lead_finishes_a_and_starts_b_while_the_chief_is_away_and_the_chief_sends_a_
         "complex",
         &[&format!("cf4 inbox > /dev/null && while [ ! -f {go_b} ]; do sleep 0.1; done && echo bye > bye.txt && cf4 task finish 'wrote bye'")],
     );
-    scene.cf4(&["say", "lead1", "A, then B: hello.txt holding hi, then bye.txt holding bye."]);
+    scene.cf4(&["task", "new", "Say hi", "--brief", "A file hello.txt holding the single word hi.", "--to", "lead1"]);
+    scene.wait_task("T-1", TaskState::Finished);
+    scene.cf4(&["task", "new", "Say bye", "--brief", "bye.txt holding bye", "--to", "lead1"]);
 
     // Away: A finished, B in hand, A's one result waiting for the Chief, said by the demo's
     // own first look.
@@ -637,7 +637,7 @@ fn a_feature_given_to_a_lead_is_finished_by_it_checked_by_the_chief_and_comes_ba
         "lead",
         &[
             "cf4 inbox > /dev/null && echo hi > hello.txt && cf4 task finish 'hello.txt holds hi; I wrote and read it myself' > /dev/null",
-            "cf4 inbox > /dev/null && cf4 feature open 'Next' --brief 'another feature' > /dev/null && cf4 task new 'Part' --to w1 > /dev/null",
+            "cf4 inbox > /dev/null && cf4 task new 'Part' --to w1 > /dev/null",
             "cf4 inbox > /dev/null",
         ],
     );
@@ -653,7 +653,7 @@ fn a_feature_given_to_a_lead_is_finished_by_it_checked_by_the_chief_and_comes_ba
     );
     // An accept is not a check: refused, with how to record one.
     assert!(scene.out("accept.txt").contains("cf4 task check T-1"), "{}", scene.out("accept.txt"));
-    scene.cf4(&["say", "lead1", "Open the next one."]);
+    scene.cf4(&["task", "new", "Next", "--brief", "another feature", "--to", "lead1"]);
     scene.wait_task("T-2", TaskState::Working);
     // Its task read by w1 before anything is sent back, so that what is seen after is what
     // the send-back left.
@@ -684,7 +684,7 @@ fn a_project_with_one_lead_and_no_chief_starts_its_lead_and_brings_you_its_resul
     std::fs::write(
         &lead_steps,
         format!(
-            "cf4 inbox > {first} && cf4 feature open 'Say hi' --brief 'hello.txt holding hi' > /dev/null && echo hi > hello.txt && cf4 task finish 'hello.txt holds hi; I wrote it and read it myself' > /dev/null\ncf4 inbox > {told}\n"
+            "cf4 inbox > {first} && echo hi > hello.txt && cf4 task finish 'hello.txt holds hi; I wrote it and read it myself' > /dev/null\ncf4 inbox > {told}\n"
         ),
     )
     .unwrap();
@@ -732,7 +732,7 @@ fn a_project_with_one_lead_and_no_chief_starts_its_lead_and_brings_you_its_resul
     wait(10, "the lead's terminal", || {
         cf4(&["board"]).lines().any(|line| line.starts_with("  lead1  lead (own hands)  scripted  idle"))
     });
-    cf4(&["say", "lead1", "Get hello.txt holding hi added."]);
+    cf4(&["task", "new", "Say hi", "--brief", "hello.txt holding hi", "--to", "lead1"]);
     wait(20, "the lead's finish", || cf4(&["board"]).contains("T-1  finished by lead1"));
     let read = scene.out("first-read.txt");
     assert!(read.contains("Do with your own hands is on") && !read.contains("own hands is off"), "{read}");
@@ -1355,15 +1355,14 @@ fn a_question_about_reopened_a_leaves_b_as_it_was_and_its_answer_comes_back_abou
             "cf4 inbox > q.txt && cf4 answer \"$(sed -n 's/^\\(m-[0-9]*\\) · question.*/\\1/p' q.txt)\" 'Yes: exactly the two bytes hi.' > /dev/null",
         ],
     );
+    scene.cf4(&["team", "stop", "chief"]);
     scene.member(
         "lead1",
         "lead",
         &[
             LEAD_OPENS_AND_GIVES,
-            &format!(
-                "{LEAD_CHECKS_AND_FINISHES} && cf4 feature open 'Say bye' --brief 'bye.txt holding bye' > /dev/null && \
-                 cf4 task new 'Write bye' --brief 'Write the single word bye into bye.txt.' --to w2 > /dev/null"
-            ),
+            LEAD_CHECKS_AND_FINISHES,
+            "cf4 inbox > /dev/null && cf4 task new 'Write bye' --brief 'Write the single word bye into bye.txt.' --to w2 > /dev/null",
             &format!("cf4 inbox > /dev/null && cf4 ask T-1 'Is a line end after hi a defect too?' > {asked} 2>&1"),
             &format!("cf4 inbox > {answer}"),
         ],
@@ -1375,7 +1374,11 @@ fn a_question_about_reopened_a_leaves_b_as_it_was_and_its_answer_comes_back_abou
         "complex",
         &[&format!("cf4 inbox > /dev/null && while [ ! -f {go_b} ]; do sleep 0.1; done && echo bye > bye.txt && cf4 task finish 'wrote bye'")],
     );
-    scene.cf4(&["say", "lead1", "A, then B."]);
+    scene.cf4(&["task", "new", "Say hi", "--brief", "A file hello.txt holding the single word hi.", "--to", "lead1"]);
+    scene.wait_task("T-1", TaskState::Finished);
+    scene.cf4(&["task", "new", "Say bye", "--brief", "bye.txt holding bye", "--to", "lead1"]);
+    scene.wait_task("T-4", TaskState::Working);
+    scene.cf4(&["team", "start", "chief"]);
     wait(30, "the lead's question", || scene.out("asked.txt").contains("is sent to chief"));
     // A stays sent back; B is not made to wait, and its worker's task is as it was.
     assert_eq!(scene.task_state("T-1"), Some(TaskState::Reopened));
@@ -1420,13 +1423,13 @@ fn no_finish_reminder_reaches_a_lead_while_its_question_is_outstanding() {
         "lead1",
         "lead",
         &[
-            "cf4 inbox > /dev/null && cf4 feature open 'Say hi' --brief 'hello.txt holding hi' > /dev/null && echo hi > hello.txt && cf4 task finish 'hello.txt holds hi' > /dev/null",
+            "cf4 inbox > /dev/null && echo hi > hello.txt && cf4 task finish 'hello.txt holds hi' > /dev/null",
             &format!("cf4 inbox > /dev/null && cf4 ask 'Is a line end after hi a defect too?' > {asked} 2>&1"),
             "cf4 inbox > /dev/null",
             &format!("cf4 inbox > {nudged}"),
         ],
     );
-    scene.cf4(&["say", "lead1", "Get hello.txt holding hi added."]);
+    scene.cf4(&["task", "new", "Say hi", "--brief", "hello.txt holding hi", "--to", "lead1"]);
     scene.wait_task("T-1", TaskState::Finished);
     // You send it back; the lead asks the Chief, which is away.
     scene.cf4(&["task", "rework", "T-1", "hello.txt must hold exactly hi"]);
@@ -1459,13 +1462,13 @@ fn a_lead_quiet_with_its_feature_open_is_asked_once(scene: Scene) {
         "lead1",
         "lead",
         &[
-            // Its own hands: the feature open, the file written, and no finish.
-            "cf4 inbox > /dev/null && cf4 feature open 'Say hi' --brief 'hello.txt holding hi' > /dev/null && echo hi > hello.txt",
+            // Its own hands: the feature assigned, the file written, and no finish.
+            "cf4 inbox > /dev/null && echo hi > hello.txt",
             &format!("cf4 inbox > {asked}"),
             "cf4 inbox > /dev/null",
         ],
     );
-    scene.cf4(&["say", "lead1", "Get hello.txt holding hi added."]);
+    scene.cf4(&["task", "new", "Say hi", "--brief", "hello.txt holding hi", "--to", "lead1"]);
     wait(20, "the board's question", || scene.out("asked.txt").contains("Is it finished?"));
     let said = scene.out("asked.txt");
     assert!(said.contains("nudge from board · T-1") && said.contains("cf4 task finish T-1"), "{said}");

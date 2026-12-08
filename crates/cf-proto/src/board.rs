@@ -864,12 +864,6 @@ pub enum BoardCall {
         task_id: String,
         member: String,
     },
-    /// A lead opens the feature it was briefed on: a task it holds, at work at once. Its
-    /// result goes to the Chief.
-    FeatureOpen {
-        title: String,
-        brief: String,
-    },
     /// One task. With none named, the task the calling member holds.
     TaskShow {
         task_id: Option<String>,
