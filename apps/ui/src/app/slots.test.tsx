@@ -286,7 +286,11 @@ describe("Project settings: Leadership & team slots", () => {
     await press(r2Card, "Fire r2");
     expect(calls.filter((call) => call.call === "memberRemove")).toEqual([]);
     await press(r2Card, "Confirm fire r2");
+    // Firing a backup asks first too.
     await press(page, "Fire the backup of w1");
+    expect(calls.filter((call) => call.call === "memberRemove")).toEqual([{ call: "memberRemove", name: "r2" }]);
+    expect(page.textContent).toContain("Fire @w1-backup?");
+    await press(page, "Confirm fire the backup of w1");
     expect(calls.filter((call) => call.call === "memberRemove")).toEqual([
       { call: "memberRemove", name: "r2" },
       { call: "memberRemove", name: "w1-backup" },
@@ -574,8 +578,8 @@ describe("multi-instance role × tier slots (1×–5×)", () => {
     expect([...workerCell.querySelectorAll(".slot-holder .member-name")].map(words)).toEqual(["@w1", "@w2", "@w3", "@w4"]);
     expect(words(workerCell.querySelector(".slot-count"))).toBe("4× 4/5");
 
-    // Firing one preview card decrements from 4× to 3×.
-    await click(button(workerCell, "Fire w4"));
+    // Removing one preview card decrements from 4× to 3×.
+    await click(button(workerCell, "Remove w4"));
     expect([...workerCell.querySelectorAll(".slot-holder .member-name")].map(words)).toEqual(["@w1", "@w2", "@w3"]);
 
     const dirInput = page.querySelector<HTMLInputElement>('input[name="directory"]')!;

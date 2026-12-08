@@ -61,11 +61,6 @@ dialog.dialog-wide .project-section > .dialog-help { max-width: 96ch; }
   align-items: start;
 }
 .history { min-width: min(760px, 86vw); }
-.history-find { display: flex; gap: 8px; }
-.history-find input { flex: 1; }
-.history-find .history-tools { display: flex; align-items: center; gap: 4px; white-space: nowrap; }
-.history-find .history-tools input { flex: none; }
-.history-text { margin: 0; max-height: 60vh; overflow: auto; padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; font: 12px/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 /* A project's folder: the field, and the button that asks the system for one. */
 .folder-pick { display: flex; gap: 8px; align-items: stretch; min-width: 0; width: 100%; }
 .folder-pick input { flex: 1; min-width: 0; }
@@ -76,10 +71,10 @@ dialog.dialog-wide .project-section > .dialog-help { max-width: 96ch; }
 .model-pick select { width: 100%; max-width: 100%; min-width: 0; }
 .dialog-note.model-read[role="status"] { color: var(--muted); flex-basis: 100%; overflow-wrap: anywhere; }
 .dialog-note.model-wait[role="status"] { color: var(--muted); flex-basis: 100%; overflow-wrap: anywhere; }
-.staff-add .dialog-note, .staff-add .dialog-refusal, .chief-pick .dialog-note, .chief-pick .dialog-refusal { flex-basis: 100%; }
+.staff-add .dialog-note, .staff-add .dialog-refusal { flex-basis: 100%; }
 .dialog-form input[name="directory"] { font: 12px var(--mono); }
 /* A section of a project's settings, and of a new project: each a group of its own. */
-.chief-pick, .project-section {
+.project-section {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 12px;
@@ -91,14 +86,7 @@ dialog.dialog-wide .project-section > .dialog-help { max-width: 96ch; }
   background: rgba(255, 255, 255, .012);
 }
 dialog.dialog-wide .project-section { padding: 14px 18px 16px; gap: 12px; }
-.chief-pick legend, .project-section legend, .staff-add legend { padding: 0 6px; font: 700 10px/1 var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--muted); }
-.staff { width: 100%; border-collapse: collapse; font-size: 13px; }
-.staff th { text-align: left; font: 700 10px/1 var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--muted); padding: 4px 8px 6px; }
-.staff td { padding: 10px 10px; border-top: 1px solid var(--line-soft); vertical-align: middle; }
-.staff .member-name { font: 600 13px var(--mono); }
-.staff .member-meta { color: var(--muted); font: 11px/1.6 var(--mono); }
-.staff .member-args { overflow-wrap: anywhere; }
-.staff td:last-child { text-align: right; }
+.project-section legend, .staff-add legend { padding: 0 6px; font: 700 10px/1 var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--muted); }
 /* A member's form, where it was opened: lit violet, as what the person is about to add or change. */
 .staff-add {
   display: flex;
@@ -144,8 +132,8 @@ dialog.dialog-wide .project-section { padding: 14px 18px 16px; gap: 12px; }
   align-self: end;
 }
 .staff-add-actions > button { min-height: 33px; }
-.staff-add .member-args, .chief-pick .member-args { flex-basis: 100%; }
-.staff-add textarea, .chief-pick textarea { font: 12px/1.5 var(--mono); }
+.staff-add .member-args { flex-basis: 100%; }
+.staff-add textarea { font: 12px/1.5 var(--mono); }
 .staff-tools { display: flex; gap: 8px; }
 /* Top Leadership section (the Chief + up to 3 color-striped Leads + optional Counsel). */
 .leadership-grid {
@@ -559,6 +547,8 @@ dialog.dialog-wide > .dialog-form > .dialog-actions {
 .machine-harness-state { font: 11px var(--mono); color: var(--muted); }
 .machine-harness-state[data-tone="ok"] { color: var(--ok); }
 .machine-harness-state[data-tone="warn"] { color: var(--amber); }
+/* Installed, sign-in not known from outside: said plainly, not as a warning. */
+.machine-harness-state[data-tone="neutral"] { color: var(--text); }
 .machine-facts { margin: 0; display: grid; gap: 6px; font-size: 12px; }
 .machine-facts > div { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 8px; }
 .machine-facts dt { color: var(--muted); }

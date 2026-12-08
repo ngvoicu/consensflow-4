@@ -215,6 +215,10 @@ export function CounselColumn({
           const isFolded = foldedPanes.has(counsel.name);
           const next = counsels[idx + 1];
           const dividerEnabled = !isFolded && next !== undefined && !foldedPanes.has(next.name);
+          // The splitter's place, said as the upper pane's share of the two it divides (`P6`).
+          const upper = effectiveSplits[idx] ?? 1 / counsels.length;
+          const lower = effectiveSplits[idx + 1] ?? 1 / counsels.length;
+          const share = upper + lower > 0 ? Math.round((upper / (upper + lower)) * 100) : 50;
           return (
             <Fragment key={counsel.name}>
               <TerminalCard
@@ -242,6 +246,9 @@ export function CounselColumn({
                   role="separator"
                   aria-orientation="horizontal"
                   aria-label={`Resize @${counsel.name} and @${next?.name ?? "counsel"}`}
+                  aria-valuenow={dividerEnabled ? share : undefined}
+                  aria-valuemin={dividerEnabled ? 0 : undefined}
+                  aria-valuemax={dividerEnabled ? 100 : undefined}
                   tabIndex={dividerEnabled ? 0 : -1}
                   {...(dividerEnabled ? startDrag(idx) : {})}
                 />

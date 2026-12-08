@@ -6,7 +6,8 @@
 import { act, type ReactElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { afterEach, describe, expect, it } from "vitest";
+import { Terminal } from "@xterm/xterm";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BoardCall } from "../bindings/BoardCall";
 import type { BoardView } from "../bindings/BoardView";
 import type { HostEvent } from "../bindings/HostEvent";
@@ -239,6 +240,59 @@ describe("the workspace columns with Chief and task terminals", () => {
   });
 });
 
+describe("a member's note shown in two places (R5)", () => {
+  it("goes from the terminal card's head the moment it is dismissed on the board's row", () => {
+    sessionStorage.clear();
+    const withNote = member("lead1", { role: "lead", tier: null, paneId: "pane-a", running: true, status: { state: "idle" }, note: "Started on a fresh conversation." });
+    const page = live(
+      <>
+        <BoardPage bridge={bridge} board={board([chief, withNote], [])} actions={{ shown: [], onShowTerminal: nothing, onHideTerminal: nothing, onOpenTask: nothing, onOpenStack: nothing, onInbox: nothing, onChanged: nothing }} />
+        <TerminalCard bridge={bridge} project="p" member={withNote} since={1} lit={false} onKeys={nothing} onChanged={nothing} />
+      </>,
+    );
+    expect(page.querySelector("tr[data-member='lead1'] .row-note")).not.toBeNull();
+    expect(page.querySelector(".terminal-card .row-note")).not.toBeNull();
+    act(() => page.querySelector<HTMLButtonElement>("tr[data-member='lead1'] .note-dismiss")?.click());
+    expect(page.querySelector("tr[data-member='lead1'] .row-note")).toBeNull();
+    expect(page.querySelector(".terminal-card .row-note")).toBeNull();
+    sessionStorage.clear();
+  });
+});
+
+describe("a Chief or Counsel whose pane ended and is kept (R4)", () => {
+  const counsel = member("counsel", { role: "counsel", tier: null });
+  for (const [who, seat] of [["Chief", chief], ["Counsel", counsel]] as const) {
+    it(`offers Start in the ${who}'s card head, never beside Stop`, async () => {
+      const calls: BoardCall[] = [];
+      const recording: Bridge = {
+        request: async (req) => {
+          if (req.op === "board") calls.push(req.call);
+          return { kind: "ok" };
+        },
+        onEvent: () => () => undefined,
+      };
+      const dead = { ...seat, paneId: `pane-${seat.name}`, running: false, off: "ended" as const, status: null, terminals: [] };
+      const page = live(<TerminalCard bridge={recording} project="p" member={dead} since={1} lit={false} onKeys={nothing} onChanged={nothing} />);
+      const head = page.querySelector(".terminal-head .terminal-tools");
+      const labels = [...(head?.querySelectorAll("button") ?? [])].map((one) => one.textContent);
+      expect(labels).toContain("Start");
+      expect(labels).not.toContain("Stop");
+      // The kept pane is still shown, not the off panel.
+      expect(page.querySelector(".terminal-off")).toBeNull();
+      await act(async () => press(page, "Start"));
+      expect(calls).toContainEqual({ call: "memberStart", name: seat.name });
+
+      act(() => root?.unmount());
+      root = null;
+      const running = { ...dead, running: true, status: { state: "idle" as const } };
+      const again = live(<TerminalCard bridge={recording} project="p" member={running} since={1} lit={false} onKeys={nothing} onChanged={nothing} />);
+      const now = [...again.querySelectorAll(".terminal-head .terminal-tools button")].map((one) => one.textContent);
+      expect(now).toContain("Stop");
+      expect(now).not.toContain("Start");
+    });
+  }
+});
+
 describe("a task's terminal, from the board", () => {
   const shown: Array<[string, string | null | undefined]> = [];
   const actions: BoardActions = {
@@ -398,9 +452,9 @@ describe("zero unmount / exactly 1 paneAttach per pane across workspace changes 
     expect(attaches["pane-1"]).toBe(1);
 
     // Collapse & expand Terminals column while both are open.
-    press(page, "Hide terminals");
+    press(page, "Hide Terminals");
     await flush();
-    press(page, "Show terminals");
+    press(page, "Show Terminals");
     await flush();
 
     // Hide Lead via its card Hide button (stays mounted, hidden=true).
@@ -417,7 +471,7 @@ describe("zero unmount / exactly 1 paneAttach per pane across workspace changes 
     expect(page.querySelector<HTMLElement>(".workspace-col[data-column='terminals']")?.hidden).toBe(true);
 
     // 2. Collapse & expand Projects, Chief, and Counsel (while 3 columns are open).
-    press(page, "Hide projects");
+    press(page, "Hide Projects");
     await flush();
     expect(page.querySelector(".shell")?.getAttribute("data-projects")).toBe("hidden");
     const projectsRail = page.querySelector<HTMLButtonElement>(".sidebar .col-rail-label");
@@ -466,6 +520,107 @@ describe("zero unmount / exactly 1 paneAttach per pane across workspace changes 
     for (const id of ["pane-c1", "pane-c2", "pane-chief", "pane-lead1"]) {
       expect(attaches[id]).toBe(1);
       expect(detaches[id] ?? 0).toBe(0);
+    }
+  });
+});
+
+describe("a brief drop of the host (R1)", () => {
+  const hostInfo = (bootId: string) => ({ hostId: "h1", bootId, os: "macos", arch: "aarch64", hostname: "local", homeDir: "/Users/test", pathSep: "/", capabilities: [] as string[] });
+
+  function linkThroughDrops() {
+    const currentBoard = board([chief], []);
+    let linkState: LinkState = { kind: "connected", hostVersion: "4.0.0-alpha.10", since: 1, host: hostInfo("b1") };
+    const stateListeners = new Set<() => void>();
+    const attaches: Array<{ pane: string; since: number | null }> = [];
+    const detaches: Array<{ pane: string; attach: number | null | undefined }> = [];
+    const link: Link = {
+      state: () => linkState,
+      onState: (fn) => {
+        stateListeners.add(fn);
+        return () => stateListeners.delete(fn);
+      },
+      onEvent: () => () => undefined,
+      request: async (req: HostRequest): Promise<HostResponse> => {
+        if (req.op === "paneAttach") {
+          attaches.push({ pane: req.pane_id, since: req.since_seq });
+          return {
+            kind: "paneAttached",
+            attach: attaches.length,
+            pane: { paneId: req.pane_id, cols: 100, rows: 30, seq: 5, alive: true, exitCode: null, rootStatus: null, subStatuses: [] },
+            replay_base64: "",
+            replay_end_seq: 5,
+            truncated: false,
+            replay_chunked: false,
+          };
+        }
+        if (req.op === "paneDetach") {
+          detaches.push({ pane: req.pane_id, attach: req.attach });
+          return { kind: "ok" };
+        }
+        if (req.op === "board" && req.call.call === "projectList") {
+          return { kind: "board", reply: { reply: "projects", projects: [currentBoard.project] } };
+        }
+        if (req.op === "board" && req.call.call === "show") {
+          return { kind: "board", reply: { reply: "board", board: currentBoard } };
+        }
+        return { kind: "ok" };
+      },
+    };
+    const become = (next: LinkState) => {
+      linkState = next;
+      act(() => {
+        for (const fn of stateListeners) fn();
+      });
+    };
+    return { link, attaches, detaches, become };
+  }
+
+  const flush = async () => {
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+  };
+
+  it("keeps the Chief's terminal mounted and resumes it by since_seq on the same boot, clearing it once when the boot changed", async () => {
+    const resets = vi.spyOn(Terminal.prototype, "reset");
+    try {
+      const { link, attaches, detaches, become } = linkThroughDrops();
+      const page = live(<App link={link} />);
+      await flush();
+      await flush();
+      expect(attaches).toEqual([{ pane: "pane-chief", since: null }]);
+      const mounted = page.querySelector(".terminal-card[data-member='chief'] .terminal-host");
+      expect(mounted).not.toBeNull();
+
+      // The host goes for a moment, and the same host, same boot, comes back.
+      become({ kind: "noHost", why: "connection lost", reason: "error" });
+      await flush();
+      become({ kind: "connecting" });
+      await flush();
+      become({ kind: "connected", hostVersion: "4.0.0-alpha.10", since: 2, host: hostInfo("b1") });
+      await flush();
+      await flush();
+      expect(attaches).toEqual([
+        { pane: "pane-chief", since: null },
+        { pane: "pane-chief", since: 5 },
+      ]);
+      // Never unmounted: the same terminal, and only the old showing's number ended by the resume.
+      expect(page.querySelector(".terminal-card[data-member='chief'] .terminal-host")).toBe(mounted);
+      expect(detaches).toEqual([{ pane: "pane-chief", attach: 1 }]);
+      expect(resets).not.toHaveBeenCalled();
+
+      // The host restarted (a new boot) behind another drop: the terminal is cleared once, and shown afresh.
+      become({ kind: "noHost", why: "connection lost", reason: "error" });
+      await flush();
+      become({ kind: "connected", hostVersion: "4.0.0-alpha.10", since: 3, host: hostInfo("b2") });
+      await flush();
+      await flush();
+      expect(attaches.at(-1)).toEqual({ pane: "pane-chief", since: null });
+      expect(attaches.filter((one) => one.since === null)).toHaveLength(2);
+      expect(resets).toHaveBeenCalledTimes(1);
+      expect(page.querySelector(".terminal-card[data-member='chief'] .terminal-host")).toBe(mounted);
+    } finally {
+      resets.mockRestore();
     }
   });
 });

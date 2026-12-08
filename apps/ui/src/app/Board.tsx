@@ -10,6 +10,7 @@ import { useStopStart } from "./hooks";
 import { type Cells, type ChiefLane, cellOf, type GroupRole, groupMarks, type Lane, laneGroupsOf, lanesOf, waitingForYou } from "./lanes";
 import { keep, kept } from "./layout";
 import { LinkifiedText } from "./markdown";
+import { MemberNote } from "./MemberNote";
 import { Dialog, Icon, ICONS, IconButton, Lamp, Problem } from "./parts";
 import { hasTier, outlivesTasks } from "./roles";
 import { asTerminal, columnOf, COLUMNS, inHand, runsNow, memberLine, memberNow, stateWords, taskTerminals, terminalTitle, unsaid } from "./words";
@@ -687,54 +688,6 @@ export function MemberTerminals({ member, onShow }: { member: MemberView; onShow
         );
       })}
     </ul>
-  );
-}
-
-const noteDismissKey = (member: MemberView) => (member.paneId ? `cf4.note.dismissed.${member.paneId}` : null);
-
-function isNoteDismissed(member: MemberView): boolean {
-  const k = noteDismissKey(member);
-  if (!k) return false;
-  try {
-    return globalThis.sessionStorage?.getItem(k) === member.note;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Subtle dismissible board callout for a running terminal (e.g. session resumed fresh or child
- * commands stopped before restart). Dismissals persist per `paneId` in `sessionStorage` (`CCB-22`).
- */
-export function MemberNote({ member }: { member: MemberView }) {
-  const [dismissedFor, setDismissedFor] = useState<string | null>(() =>
-    member.note && isNoteDismissed(member) ? `${member.paneId ?? member.name}:${member.note}` : null,
-  );
-  if (!member.note) {
-    return null;
-  }
-  const token = `${member.paneId ?? member.name}:${member.note}`;
-  if (dismissedFor === token || isNoteDismissed(member)) {
-    return null;
-  }
-  const dismiss = () => {
-    const k = noteDismissKey(member);
-    if (k && member.note) {
-      try {
-        globalThis.sessionStorage?.setItem(k, member.note);
-      } catch {
-        // Ignore unavailable sessionStorage.
-      }
-    }
-    setDismissedFor(token);
-  };
-  return (
-    <span className="row-note" role="note">
-      <span className="row-note-text">{member.note}</span>
-      <button type="button" className="note-dismiss" aria-label={`Dismiss note for @${member.name}`} title="Dismiss note" onClick={dismiss}>
-        ×
-      </button>
-    </span>
   );
 }
 

@@ -28,6 +28,25 @@ export interface SlotOpenForm {
   tier?: Tier | null;
 }
 
+/** The `1×–5×` picker for how many instances one hire into a slot makes; nothing when only one can. */
+export function InstanceCount({ count, most, label, onCount }: { count: number; most: number; label: string; onCount: (n: number) => void }) {
+  if (most <= 1) {
+    return null;
+  }
+  return (
+    <div className="slot-count-field">
+      <span>Instances</span>
+      <div className="slot-count-picker" role="group" aria-label={label}>
+        {Array.from({ length: most }, (_, idx) => idx + 1).map((n) => (
+          <button key={n} type="button" className="slot-count-btn" aria-pressed={count === n} onClick={() => onCount(n)}>
+            {n}×
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 /** `"standard reviewer"`, or `"lead"` / `"image designer"` for tier-less slots. */
 export const slotWords = (role: SlotRole, tier: Tier | null) =>
   !hasTier(role) || tier === null ? roleName(role) : `${tier} ${roleName(role)}`;
@@ -59,6 +78,7 @@ export function SlotGrid({
   onBackup,
   onUseBackup,
   onTryAgain,
+  drafts = false,
 }: {
   cards: SlotCard[];
   forms: Partial<Record<SlotRole, SlotOpenForm>>;
@@ -73,13 +93,17 @@ export function SlotGrid({
   onUseBackup?: (name: string, now: boolean) => void;
   /** Clears an active cooldown early (`memberStart`). */
   onTryAgain?: (name: string) => void;
+  /** Cards of a project not started yet: their members are removed from the form, not fired. */
+  drafts?: boolean;
 }) {
+  const fireWord = drafts ? "Remove" : "Fire";
   const [confirming, setConfirming] = useState<string | null>(null);
   const [switchingBackup, setSwitchingBackup] = useState<string | null>(null);
 
   const renderCard = (card: SlotCard, role: SlotRole, tier: Tier | null) => {
     const cardKey = `${role}:${tier ?? "one"}:${card.name}`;
     const isConfirming = confirmFire && !card.customFire && confirming === cardKey;
+    const isConfirmingBackup = confirmFire && confirming === `${cardKey}:backup`;
     const isSwitchingBackup = switchingBackup === cardKey;
     return (
       <div key={card.name} className="slot-card slot-holder" data-member={card.name} data-role={role}>
@@ -88,9 +112,9 @@ export function SlotGrid({
           <button
             type="button"
             className="slot-fire"
-            aria-label={`Fire ${card.name}`}
+            aria-label={`${fireWord} ${card.name}`}
             disabled={Boolean(card.fireDisabledReason)}
-            title={card.fireDisabledReason ?? `Fire @${card.name}`}
+            title={card.fireDisabledReason ?? `${fireWord} @${card.name}`}
             onClick={() => {
               if (confirmFire && !card.customFire) {
                 setSwitchingBackup(null);
@@ -100,7 +124,7 @@ export function SlotGrid({
               }
             }}
           >
-            Fire
+            {fireWord}
           </button>
         </div>
         <span className="member-meta">{card.runsOn}</span>
@@ -117,6 +141,24 @@ export function SlotGrid({
               onClick={() => {
                 setConfirming(null);
                 onFire(card);
+              }}
+            >
+              Yes, fire
+            </button>
+            <button type="button" className="quiet-button" onClick={() => setConfirming(null)}>
+              Cancel
+            </button>
+          </div>
+        ) : isConfirmingBackup ? (
+          <div className="slot-fire-confirm" role="group" aria-label={`Confirm firing the backup of ${card.name}`}>
+            <span>Fire @{card.backup}?</span>
+            <button
+              type="button"
+              className="danger-button"
+              aria-label={`Confirm fire the backup of ${card.name}`}
+              onClick={() => {
+                setConfirming(null);
+                onBackup(card.name, "remove");
               }}
             >
               Yes, fire
@@ -198,8 +240,20 @@ export function SlotGrid({
                     Change backup
                   </button>
                 ) : null}
-                <button type="button" className="quiet-button" aria-label={`Fire the backup of ${card.name}`} onClick={() => onBackup(card.name, "remove")}>
-                  Fire backup
+                <button
+                  type="button"
+                  className="quiet-button"
+                  aria-label={`${fireWord} the backup of ${card.name}`}
+                  onClick={() => {
+                    if (confirmFire) {
+                      setSwitchingBackup(null);
+                      setConfirming(`${cardKey}:backup`);
+                    } else {
+                      onBackup(card.name, "remove");
+                    }
+                  }}
+                >
+                  {fireWord} backup
                 </button>
               </>
             ) : null}

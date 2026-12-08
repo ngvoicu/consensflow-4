@@ -42,8 +42,35 @@ export function roleName(role: MemberRole): string {
 /** The four work tiers, highest first. */
 export const TIERS: Tier[] = ["critical", "complex", "standard", "light"];
 
-import { hasOwnHands, hasTier, takesTasks } from "./roles";
+import { hasOwnHands, hasTier, slotCap, takesTasks } from "./roles";
 export { allowsBackup, hasOwnHands, hasTier, holdsWork, isCoordinator, outlivesTasks, slotCap, takesTasks } from "./roles";
+
+/** The first `<prefix>N` not taken, from 1. */
+export const nextName = (prefix: string, taken: readonly string[]) => {
+  let n = 1;
+  while (taken.includes(`${prefix}${n}`)) {
+    n += 1;
+  }
+  return `${prefix}${n}`;
+};
+
+/** The most Counsels a project has. */
+export const COUNSEL_CAP = slotCap("counsel");
+
+/** The name a new Counsel is offered: `counsel`, or `counsel2`, `counsel3`… when that is taken. */
+export function nextCounselName(taken: readonly string[]): string {
+  return taken.includes("counsel") ? nextName("counsel", [...taken, "counsel1"]) : "counsel";
+}
+
+/**
+ * How many instances one hire into a slot makes (`1×–5×`), and the most it may make: the slot's
+ * cap less the members already in it. A slot of one makes one.
+ */
+export function hireCountFor(role: MemberRole, wanted: number | undefined, alreadyInSlot: number): { count: number; most: number } {
+  const cap = slotCap(role);
+  const most = cap <= 1 ? 1 : Math.max(1, cap - alreadyInSlot);
+  return { count: Math.max(1, Math.min(most, Math.floor(wanted ?? 1))), most };
+}
 
 /** The most a project's name and description hold; the board refuses more. */
 export const NAME_MOST = 100;

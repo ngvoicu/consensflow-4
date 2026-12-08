@@ -8,23 +8,27 @@ import type { HostIdentityInfo } from "../../host/link";
 import { pickWaits, useModels } from "../models";
 import { Dialog } from "../parts";
 import {
+  COUNSEL_CAP,
   designerHarness,
   expandInstanceNames,
   hasTier,
+  hireCountFor,
   type MemberDraft,
   NAME_MOST,
   NAME_PREFIX,
   nameFromFolder,
+  nextCounselName,
+  nextName,
   SLOT_INSTANCES_MOST,
   SLOT_ROLES,
   slotCap,
   type SlotRole,
   specOf,
 } from "../projectForms";
-import { type SlotCard, SlotGrid, type SlotOpenForm, slotWords } from "../SlotGrid";
+import { InstanceCount, type SlotCard, SlotGrid, type SlotOpenForm, slotWords } from "../SlotGrid";
 import { harnessName } from "../words";
 import { FolderPickerDialog } from "./FolderPickerDialog";
-import { emptyDraft, MemberFields, nextName, OwnHands, useHarnesses } from "./MemberFields";
+import { emptyDraft, MemberFields, OwnHands, useHarnesses } from "./MemberFields";
 import { SpecsSection } from "./SpecsSection";
 
 interface KeyedCounsel {
@@ -36,11 +40,28 @@ interface KeyedSlot {
   id: number;
   draft: MemberDraft;
   count: number;
-  /** Per-instance backups keyed by expanded primary handle (supports batch `1×–5×` slots). */
-  backups: Record<string, MemberDraft>;
+  /**
+   * Per-instance backups by the instance's place in the group (0-based), not by its generated
+   * name: firing a middle instance or renaming the group keeps each backup with its instance.
+   * A backup's name is `""` until the person types one (`backupName`).
+   */
+  backups: Array<MemberDraft | null>;
 }
 
-const COUNSEL_CAP = slotCap("counsel");
+/** The name a backup goes by: the one the person typed, or `<instance>-backup`. */
+const backupName = (backup: MemberDraft, instanceName: string) =>
+  backup.name.trim() || `${instanceName}-backup`.slice(0, 32);
+
+/** The group's backups without the one at `at`; those after it move up one place. */
+const withoutBackup = (backups: Array<MemberDraft | null>, at: number) => backups.filter((_, idx) => idx !== at);
+
+/** The group's backups with `backup` at `at`, leaving no hole unfilled before it. */
+const withBackup = (backups: Array<MemberDraft | null>, at: number, backup: MemberDraft | null) => {
+  const next = [...backups];
+  while (next.length <= at) next.push(null);
+  next[at] = backup;
+  return next;
+};
 
 /**
  * New project dialog: folder, name, Leadership (mandatory Chief + 0..2 Counsels), and Team slots
@@ -95,18 +116,26 @@ export function NewProjectDialog({
     ...counsels.map(({ draft }) => draft.name.trim()),
   ].filter(Boolean);
   const expandedSlots = slots.map((entry) => {
-    const cap = slotCap(entry.draft.role);
-    const count = cap <= 1 ? 1 : Math.max(1, Math.min(cap, entry.count));
+    const { count } = hireCountFor(entry.draft.role, entry.count, 0);
     const names = expandInstanceNames(entry.draft.name, count, usedNamesSoFar);
     usedNamesSoFar.push(...names);
-    for (const instanceName of names) {
-      const bk = entry.backups[instanceName];
-      if (bk?.name.trim()) {
-        usedNamesSoFar.push(bk.name.trim());
+    names.forEach((instanceName, at) => {
+      const bk = entry.backups[at];
+      if (bk) {
+        usedNamesSoFar.push(backupName(bk, instanceName));
       }
-    }
+    });
     return { ...entry, count, names };
   });
+  // The form's own words for each group, numbered among its kind ("lead 1", "worker 1"), not
+  // across kinds; the members' names are generated apart from these.
+  const aboutOf = new Map<number, string>();
+  const numbered: Record<string, number> = {};
+  for (const { id, draft } of expandedSlots) {
+    const kind = draft.role === "lead" ? "lead" : "worker";
+    numbered[kind] = (numbered[kind] ?? 0) + 1;
+    aboutOf.set(id, `${kind} ${numbered[kind]}`);
+  }
 
   // Every configured member (including Counsels, Leads, and per-instance backups) must have a picked model.
   const waits =
@@ -116,10 +145,10 @@ export function NewProjectDialog({
         about: counsels.length > 1 ? `Counsel ${at + 1}` : "Counsel",
         draft,
       })),
-      ...expandedSlots.flatMap(({ draft, backups, names }, at) => [
-        ...(draft.role === "designer" ? [] : [{ about: draft.role === "lead" ? `lead ${at + 1}` : `worker ${at + 1}`, draft }]),
-        ...names.flatMap((instanceName) => {
-          const bk = backups[instanceName];
+      ...expandedSlots.flatMap(({ id, draft, backups, names }) => [
+        ...(draft.role === "designer" ? [] : [{ about: aboutOf.get(id) ?? "worker", draft }]),
+        ...names.flatMap((instanceName, at) => {
+          const bk = backups[at];
           return bk ? [{ about: `the backup of ${instanceName}`, draft: bk }] : [];
         }),
       ]),
@@ -134,7 +163,7 @@ export function NewProjectDialog({
   const newCards: SlotCard[] = expandedSlots.flatMap(({ draft, backups, names }) =>
     hasTier(draft.role) && draft.tier === ""
       ? []
-      : names.map((instanceName) => ({
+      : names.map((instanceName, at) => ({
           name: instanceName,
           role: draft.role,
           tier: hasTier(draft.role) ? (draft.tier as Tier) : null,
@@ -146,24 +175,33 @@ export function NewProjectDialog({
             .filter(Boolean)
             .join(" · "),
           state: draft.role === "lead" ? "starts on demand" : "ready for tasks",
-          backup: backups[instanceName]?.name ?? null,
+          backup: backups[at] ? backupName(backups[at], instanceName) : null,
         })),
   );
 
+  /** The group an instance is in, and its place there. */
+  const instanceOf = (name: string) => {
+    for (const entry of expandedSlots) {
+      const at = entry.names.indexOf(name);
+      if (at >= 0) return { entry, at };
+    }
+    return null;
+  };
+
+  // Removing one instance of a group takes that one and its backup; those after it move up.
   const fireNew = (card: SlotCard) => {
-    const match = expandedSlots.find((entry) => entry.names.includes(card.name));
-    if (!match) {
+    const found = instanceOf(card.name);
+    if (!found) {
       return;
     }
+    const { entry: match, at } = found;
     setSlots((was) =>
       match.count > 1
-        ? was.map((one) => {
-            if (one.id !== match.id) return one;
-            const nextBackups = { ...one.backups };
-            const dropped = match.names[match.names.length - 1];
-            if (dropped) delete nextBackups[dropped];
-            return { ...one, count: Math.max(1, one.count - 1), backups: nextBackups };
-          })
+        ? was.map((one) =>
+            one.id === match.id
+              ? { ...one, count: Math.max(1, match.count - 1), backups: withoutBackup(one.backups, at) }
+              : one,
+          )
         : was.filter((one) => one.id !== match.id),
     );
   };
@@ -175,20 +213,16 @@ export function NewProjectDialog({
       continue;
     }
     const last = here[here.length - 1];
-    const cap = slotCap(role);
     const tierless = !hasTier(role);
     newForms[role] = {
       tier: last && !tierless && last.draft.tier !== "" ? (last.draft.tier as Tier) : null,
-      content: here.map(({ id, draft, backups, count, names, at }) => {
+      content: here.map(({ id, draft, backups, count, names }) => {
         const slot = slotWords(draft.role, tierless || draft.tier === "" ? null : (draft.tier as Tier));
-        const otherInSlot =
-          cap <= 1
-            ? 0
-            : expandedSlots
-                .filter((w) => w.id !== id && w.draft.role === draft.role && (tierless || w.draft.tier === draft.tier))
-                .reduce((sum, w) => sum + w.count, 0);
-        const maxCount = cap <= 1 ? 1 : Math.max(1, cap - otherInSlot);
-        const aboutLabel = draft.role === "lead" ? `lead ${at + 1}` : `worker ${at + 1}`;
+        const otherInSlot = expandedSlots
+          .filter((w) => w.id !== id && w.draft.role === draft.role && (tierless || w.draft.tier === draft.tier))
+          .reduce((sum, w) => sum + w.count, 0);
+        const { most } = hireCountFor(draft.role, count, otherInSlot);
+        const aboutLabel = aboutOf.get(id) ?? "worker";
         return (
           <Fragment key={id}>
             <fieldset className="staff-add">
@@ -209,24 +243,12 @@ export function NewProjectDialog({
                   spellCheck={false}
                 />
               </label>
-              {maxCount > 1 ? (
-                <div className="slot-count-field">
-                  <span>Instances</span>
-                  <div className="slot-count-picker" role="group" aria-label={`Instances for ${aboutLabel}`}>
-                    {Array.from({ length: maxCount }, (_, idx) => idx + 1).map((n) => (
-                      <button
-                        key={n}
-                        type="button"
-                        className="slot-count-btn"
-                        aria-pressed={count === n}
-                        onClick={() => setSlotById(id, (one) => ({ ...one, count: n }))}
-                      >
-                        {n}×
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              ) : null}
+              <InstanceCount
+                count={count}
+                most={most}
+                label={`Instances for ${aboutLabel}`}
+                onCount={(n) => setSlotById(id, (one) => ({ ...one, count: n, backups: one.backups.slice(0, n) }))}
+              />
               <MemberFields
                 draft={draft}
                 harnesses={harnesses}
@@ -244,24 +266,24 @@ export function NewProjectDialog({
                 </button>
               </div>
             </fieldset>
-            {names.map((instanceName) => {
-              const backup = backups[instanceName];
+            {names.map((instanceName, at) => {
+              const backup = backups[at];
               if (!backup) return null;
               return (
-                <fieldset key={`${id}:bk:${instanceName}`} className="staff-add">
+                <fieldset key={`${id}:bk:${at}`} className="staff-add">
                   <legend>Backup for @{instanceName}</legend>
                   <label>
                     Name
                     <input
                       aria-label={`Name of the backup of ${instanceName}`}
                       value={backup.name}
+                      placeholder={backupName({ ...backup, name: "" }, instanceName)}
                       onChange={(event) =>
                         setSlotById(id, (one) => ({
                           ...one,
-                          backups: { ...one.backups, [instanceName]: { ...backup, name: event.target.value } },
+                          backups: withBackup(one.backups, at, { ...backup, name: event.target.value }),
                         }))
                       }
-                      required
                       autoComplete="off"
                       spellCheck={false}
                     />
@@ -270,25 +292,14 @@ export function NewProjectDialog({
                     draft={backup}
                     harnesses={harnesses}
                     models={models}
-                    onChange={(now) =>
-                      setSlotById(id, (one) => ({
-                        ...one,
-                        backups: { ...one.backups, [instanceName]: now },
-                      }))
-                    }
+                    onChange={(now) => setSlotById(id, (one) => ({ ...one, backups: withBackup(one.backups, at, now) }))}
                     about={`the backup of ${instanceName}`}
                   />
                   <div className="staff-add-actions">
                     <button
                       type="button"
                       className="quiet-button"
-                      onClick={() =>
-                        setSlotById(id, (one) => {
-                          const next = { ...one.backups };
-                          delete next[instanceName];
-                          return { ...one, backups: next };
-                        })
-                      }
+                      onClick={() => setSlotById(id, (one) => ({ ...one, backups: withBackup(one.backups, at, null) }))}
                     >
                       Remove backup
                     </button>
@@ -319,10 +330,10 @@ export function NewProjectDialog({
           const kind = draft.role === "lead" ? "lead" : "taking";
           return [
             ...names.map((instanceName) => ({ ...specOf(draft, kind), name: instanceName })),
-            ...names.flatMap((instanceName) => {
-              const bk = backups[instanceName];
+            ...names.flatMap((instanceName, at) => {
+              const bk = backups[at];
               return bk
-                ? [{ ...specOf({ ...bk, role: draft.role, tier: "" }, kind), backupOf: instanceName, tier: null }]
+                ? [{ ...specOf({ ...bk, name: backupName(bk, instanceName), role: draft.role, tier: "" }, kind), backupOf: instanceName, tier: null }]
                 : [];
             }),
           ];
@@ -393,15 +404,6 @@ export function NewProjectDialog({
             <input name="name" value={name} onChange={(event) => setName(event.target.value)} maxLength={NAME_MOST} placeholder={nameFromFolder(dir.trim()) || "defaults to folder name"} autoComplete="off" spellCheck={false} />
           </label>
         </div>
-        {browsingRemote ? (
-          <FolderPickerDialog
-            bridge={bridge}
-            initialPath={dir}
-            hostLabel={hostLabel}
-            onPick={(picked) => setDir(picked)}
-            onClose={() => setBrowsingRemote(false)}
-          />
-        ) : null}
         <fieldset className="project-section">
           <legend>Leadership</legend>
           <p className="dialog-help">
@@ -432,7 +434,7 @@ export function NewProjectDialog({
                     <button
                       type="button"
                       className="slot-fire"
-                      aria-label={`Fire ${label}`}
+                      aria-label={`Remove ${label}`}
                       onClick={() => setCounsels((was) => was.filter((one) => one.id !== id))}
                     >
                       Remove
@@ -475,8 +477,7 @@ export function NewProjectDialog({
                   type="button"
                   className="quiet-button"
                   onClick={() => {
-                    const taken = counsels.map((c) => c.draft.name);
-                    const suggested = taken.includes("counsel") ? nextName("counsel", [...taken, "counsel1"]) : "counsel";
+                    const suggested = nextCounselName(counsels.map((c) => c.draft.name));
                     setCounsels((was) => [...was, { id: allocId(), draft: emptyDraft(suggested) }]);
                   }}
                 >
@@ -514,32 +515,25 @@ export function NewProjectDialog({
                       tier: tier ?? "",
                     },
                     count: 1,
-                    backups: {},
+                    backups: [],
                   },
                 ];
               })
             }
             onFire={fireNew}
+            drafts
             onBackup={(memberName, what) => {
-              const target = expandedSlots.find((entry) => entry.names.includes(memberName));
-              if (!target) return;
-              setSlotById(target.id, (one) => {
-                if (what === "remove") {
-                  const next = { ...one.backups };
-                  delete next[memberName];
-                  return { ...one, backups: next };
-                }
-                return {
-                  ...one,
-                  backups: {
-                    ...one.backups,
-                    [memberName]: one.backups[memberName] ?? {
-                      ...emptyDraft(`${memberName}-backup`.slice(0, 32)),
-                      role: one.draft.role,
-                    },
-                  },
-                };
-              });
+              const found = instanceOf(memberName);
+              if (!found) return;
+              const { entry, at } = found;
+              setSlotById(entry.id, (one) => ({
+                ...one,
+                backups: withBackup(
+                  one.backups,
+                  at,
+                  what === "remove" ? null : (one.backups[at] ?? { ...emptyDraft(""), role: one.draft.role }),
+                ),
+              }));
             }}
           />
         </fieldset>
@@ -568,6 +562,16 @@ export function NewProjectDialog({
           </button>
         </div>
       </form>
+      {/* Outside the form: Enter or Go in the picker is the picker's, never Start project (`B2`). */}
+      {browsingRemote ? (
+        <FolderPickerDialog
+          bridge={bridge}
+          initialPath={dir}
+          hostLabel={hostLabel}
+          onPick={(picked) => setDir(picked)}
+          onClose={() => setBrowsingRemote(false)}
+        />
+      ) : null}
     </Dialog>
   );
 }

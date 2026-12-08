@@ -196,9 +196,9 @@ describe("the board", () => {
     const gone = "its terminal is gone while T-2 is under way; start it again with: cf4 team start w2";
     const members = [
       member("w1", { running: true, paneId: "p1", status: { state: "working", msg: "editing" }, held: "it is working", unread: 2 }),
-      member("w2", { held: gone }),
-      member("w3", { stopped: true }),
-      member("w4"),
+      member("w2", { held: gone, off: "ended" }),
+      member("w3", { stopped: true, off: "stopped" }),
+      member("w4", { off: "ready" }),
     ];
     const tasks = [task(1, "working", "w1"), task(2, "working", "w2"), task(3, "working", "w3")];
     const page = drawn(<BoardPage bridge={bridge} board={board(members, tasks)} actions={actions()} />);

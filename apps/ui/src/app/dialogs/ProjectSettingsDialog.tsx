@@ -8,13 +8,17 @@ import type { Bridge } from "../../host/bridge";
 import { type Own, pickWaits, useModels } from "../models";
 import { Dialog } from "../parts";
 import {
+  COUNSEL_CAP,
   draftOf,
   expandInstanceNames,
   hasOwnHands,
   hasTier,
+  hireCountFor,
   looksModelDerivedName,
   type MemberDraft,
   NAME_PREFIX,
+  nextCounselName,
+  nextName,
   outlivesTasks,
   roleName,
   SLOT_INSTANCES_MOST,
@@ -26,13 +30,12 @@ import {
   takesTasks,
   TIERS,
 } from "../projectForms";
-import { type SlotCard, SlotGrid, slotWords } from "../SlotGrid";
+import { InstanceCount, type SlotCard, SlotGrid, slotWords } from "../SlotGrid";
 import { harnessName } from "../words";
-import { emptyDraft, MemberFields, nextName, OwnHands, RoleAndTier, useHarnesses } from "./MemberFields";
+import { emptyDraft, MemberFields, OwnHands, RoleAndTier, useHarnesses } from "./MemberFields";
 import { SpecsSection } from "./SpecsSection";
 import { SwitchDialog } from "./SwitchDialog";
 
-const COUNSEL_CAP = slotCap("counsel");
 
 const runsOnLine = (member: MemberView) => {
   const model = member.modelName ?? member.model;
@@ -239,9 +242,8 @@ export function ProjectSettingsDialog({
           (!hasTier(open.slotRole) || member.tier === (open.slotTier ?? null)),
       ).length
     : 0;
-  const maxHireCount =
-    isHiringMultiSlot && open.slotRole ? Math.max(1, slotCap(open.slotRole) - existingInOpenSlot) : 1;
-  const hireCount = isHiringMultiSlot ? Math.max(1, Math.min(maxHireCount, open.count ?? 1)) : 1;
+  const { count: hireCount, most: maxHireCount } =
+    isHiringMultiSlot && open.slotRole ? hireCountFor(open.slotRole, open.count, existingInOpenSlot) : { count: 1, most: 1 };
   const hirePreviewNames =
     isHiringMultiSlot && hireCount > 1
       ? expandInstanceNames(open.draft.name, hireCount, board.members.map((member) => member.name))
@@ -555,24 +557,12 @@ export function ProjectSettingsDialog({
               autoFocus
             />
           </label>
-          {isHiringMultiSlot && maxHireCount > 1 ? (
-            <div className="slot-count-field">
-              <span>Instances</span>
-              <div className="slot-count-picker" role="group" aria-label="Instances to hire">
-                {Array.from({ length: maxHireCount }, (_, idx) => idx + 1).map((n) => (
-                  <button
-                    key={n}
-                    type="button"
-                    className="slot-count-btn"
-                    aria-pressed={hireCount === n}
-                    onClick={() => setOpen((was) => (was ? { ...was, count: n } : null))}
-                  >
-                    {n}×
-                  </button>
-                ))}
-              </div>
-            </div>
-          ) : null}
+          <InstanceCount
+            count={hireCount}
+            most={maxHireCount}
+            label="Instances to hire"
+            onCount={(n) => setOpen((was) => (was ? { ...was, count: n } : null))}
+          />
         </>
       ) : !isStandingEdit ? (
         (() => {
@@ -670,6 +660,8 @@ export function ProjectSettingsDialog({
   ) : null;
 
   const coordStatus = (member: MemberView) => (member.running ? "running" : member.stopped ? "stopped" : "not started");
+  const otherLeads = firingLead ? standingLeads.filter((lead) => lead.name !== firingLead.name) : [];
+  const firingBackup = firingLead ? backupOf(firingLead.name) : null;
   const leadFirePanel = firingLead ? (
     <form
       className="staff-add"
@@ -680,9 +672,12 @@ export function ProjectSettingsDialog({
     >
       <span className="staff-add-title">Fire @{firingLead.name}</span>
       <p className="dialog-help">
-        By default, open features return to the shared Lead queue (or backlog) and pending worker tasks and messages transfer to the Chief. Optionally hand open work directly to another lead:
+        {otherLeads.length > 0
+          ? "By default, open features go back to the shared Lead queue (or the backlog), and pending worker tasks and messages go to the Chief. Or hand its open work to another Lead:"
+          : "Its open features go back to the shared Lead queue (or the backlog), and pending worker tasks and messages go to the Chief."}
+        {firingBackup ? ` Its backup @${firingBackup.name} leaves with it.` : ""}
       </p>
-      {standingLeads.filter((l) => l.name !== firingLead.name).length > 0 ? (
+      {otherLeads.length > 0 ? (
         <label>
           Hand over open work to (optional)
           <select
@@ -691,13 +686,11 @@ export function ProjectSettingsDialog({
             onChange={(event) => setFiringLead({ ...firingLead, handoverTo: event.target.value })}
           >
             <option value="">Return to queue / Chief (default)</option>
-            {standingLeads
-              .filter((l) => l.name !== firingLead.name)
-              .map((l) => (
-                <option key={l.name} value={l.name}>
-                  @{l.name} (lead)
-                </option>
-              ))}
+            {otherLeads.map((l) => (
+              <option key={l.name} value={l.name}>
+                @{l.name} (lead)
+              </option>
+            ))}
           </select>
         </label>
       ) : null}
@@ -861,11 +854,7 @@ export function ProjectSettingsDialog({
                   onClick={() =>
                     openForm({
                       member: null,
-                      draft: emptyDraft(
-                        members.some((m) => m.name === "counsel")
-                          ? nextName("counsel", [...members.map((m) => m.name), "counsel1"])
-                          : "counsel",
-                      ),
+                      draft: emptyDraft(nextCounselName(members.map((m) => m.name))),
                       role: "counsel",
                     })
                   }

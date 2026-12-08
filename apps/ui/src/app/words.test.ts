@@ -29,7 +29,7 @@ describe("what the window says of an accept and of a member it was asked to chan
     expect(off({ off: "ended", held: "no such folder" })).toEqual(["Terminal closed.", "no such folder"]);
     expect(off({ off: "ready" })).toEqual(["No active task.", "Starts automatically when assigned a task."]);
     expect(off({ role: "lead", off: "ready" })).toEqual(["Ready on demand.", "Starts automatically on its first feature or message."]);
-    expect(off({ role: "lead", backupOf: "lead1", off: "ready" })[0]).toBe("Standby backup.");
+    expect(off({ role: "lead", backupOf: "lead1", off: "ready" })[0]).toBe("Ready on demand.");
     expect(off({ role: "chief", off: "ready" })[0]).toBe("Terminal closed.");
     expect(off({ role: "counsel", off: "ready" })[0]).toBe("Terminal closed.");
     expect(off({ role: "counsel", off: "paused" }, true)[0]).toBe("Project paused.");

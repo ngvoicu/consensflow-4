@@ -3,7 +3,7 @@ import { Terminal } from "@xterm/xterm";
 import { useEffect, useRef, useState } from "react";
 import type { Bridge } from "../host/bridge";
 import { openExternalLink } from "../host/tauriShell";
-import { PaneSession } from "./paneSession";
+import { MIN_COLS, MIN_ROWS, PaneSession, usableGrid } from "./paneSession";
 import { plainWebLinks, terminalLinkHandler } from "./links";
 import { drawDimWords, pageTheme, TERMINAL_FONT } from "./look";
 import { sendOnlyThePersonsInput, sentInstead } from "./personsInput";
@@ -80,6 +80,20 @@ export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, 
     terminal.open(element);
     drawDimWords(element.ownerDocument, colours);
 
+    let ended = false;
+    let sized = "";
+    /** Fits the terminal to its box, when the box holds a usable grid of at least 20 × 4. */
+    const fitOnly = () => {
+      if (ended || element.clientWidth === 0 || element.clientHeight === 0) {
+        return false;
+      }
+      if (!usableGrid(fit.proposeDimensions())) {
+        return false;
+      }
+      fit.fit();
+      return true;
+    };
+
     setPartialRestored(false);
     const shown = new PaneSession({
       bridge,
@@ -90,6 +104,13 @@ export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, 
       screen: {
         write: (data) => terminal.write(data),
         reset: () => terminal.reset(),
+        // A terminal with no usable box of its own (hidden, or squeezed below 20 × 4) takes
+        // the pane's size, so its history is not wrapped into a grid it was never drawn for.
+        size: (cols, rows) => {
+          if (!fitOnly() && (terminal.cols !== cols || terminal.rows !== rows)) {
+            terminal.resize(cols, rows);
+          }
+        },
       },
       onNotSent: (why) => notSent.current?.(why),
       onExited: (code) => exitedRef.current?.(code),
@@ -116,21 +137,13 @@ export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, 
       shown.typed(Uint8Array.from(data, (char) => char.charCodeAt(0) & 0xff)),
     );
 
-    let ended = false;
-    let sized = "";
-    const fitOnly = () => {
-      if (ended || element.clientWidth === 0 || element.clientHeight === 0) {
-        return false;
-      }
-      fit.fit();
-      return true;
-    };
+
     const sendSize = () => {
       if (ended || element.clientWidth === 0 || element.clientHeight === 0) {
         return;
       }
       // Never send degenerate PTY sizes below 20 × 4 (`A2-14`, `#18`).
-      if (terminal.cols < 20 || terminal.rows < 4) {
+      if (terminal.cols < MIN_COLS || terminal.rows < MIN_ROWS) {
         return;
       }
       const size = `${terminal.cols}x${terminal.rows}`;
@@ -156,8 +169,16 @@ export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, 
         }
       });
     let waiting: ReturnType<typeof setTimeout> | undefined;
+    let hidden = element.clientWidth === 0 || element.clientHeight === 0;
     const observer = new ResizeObserver(() => {
       clearTimeout(waiting);
+      const wasHidden = hidden;
+      hidden = element.clientWidth === 0 || element.clientHeight === 0;
+      if (wasHidden && !hidden) {
+        // A pane just shown is fitted at once: it never flashes at the size it had hidden.
+        fitToBox();
+        return;
+      }
       waiting = setTimeout(fitToBox, 80);
     });
     observer.observe(element);

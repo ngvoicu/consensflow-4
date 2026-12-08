@@ -58,10 +58,14 @@ export function IconButton({
   );
 }
 
-/** The arrow on a panel's fold: it points the way the panel goes. */
+/**
+ * The arrow on a panel's fold: it points the way the panel goes. Its name says what a press
+ * does ("Hide Board", "Show Board"), and only that changes: no pressed state is said besides.
+ */
 export function FoldButton({ pressed, what, to, onClick }: { pressed: boolean; what: string; to: "left" | "right"; onClick: () => void }) {
+  const action = `${pressed ? "Hide" : "Show"} ${what}`;
   return (
-    <button type="button" className="fold-icon" aria-pressed={pressed} aria-label={`${pressed ? "Hide" : "Show"} ${what}`} title={`${pressed ? "Hide" : "Show"} ${what}`} onClick={onClick}>
+    <button type="button" className="fold-icon" aria-label={action} title={action} onClick={onClick}>
       <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
         <path d={to === "left" ? "M10 3 5 8l5 5" : "m6 3 5 5-5 5"} />
       </svg>

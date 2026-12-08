@@ -4,8 +4,8 @@ import type { TerminalView } from "../bindings/TerminalView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { TerminalPane } from "../terminal/TerminalPane";
-import { MemberNote } from "./Board";
 import { useStopStart } from "./hooks";
+import { MemberNote } from "./MemberNote";
 import { Icon, ICONS, IconButton, Lamp } from "./parts";
 import { HistoryDialog, SwitchDialog } from "./ProjectDialogs";
 import { hasOwnHands, outlivesTasks, takesTasks } from "./roles";
@@ -278,6 +278,17 @@ export function TerminalCard({
                 Stop
               </button>
             )
+          ) : canStart && member.paneId ? (
+            // The pane ended and is kept on screen: Start is here, as the off panel is not (`R4`).
+            <button
+              type="button"
+              className="quiet-button"
+              disabled={busy}
+              title={`Start ${title} again`}
+              onClick={() => void stopOrStart("memberStart")}
+            >
+              Start
+            </button>
           ) : null}
           {canHide ? (
             all ? (

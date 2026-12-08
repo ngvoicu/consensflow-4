@@ -73,7 +73,8 @@ export function TerminalsColumn({
       const card =
         stackRef.current?.querySelector<HTMLElement>(sel) ??
         stackRef.current?.querySelector<HTMLElement>(`.terminal-card[data-member="${CSS.escape(reveal.member)}"]`);
-      card?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+      const still = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
+      card?.scrollIntoView?.({ block: "nearest", behavior: still ? "auto" : "smooth" });
     });
     return () => cancelAnimationFrame(frame);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -91,7 +92,7 @@ export function TerminalsColumn({
     >
       <div className="panel-head col-head">
         <h2 className="col-title">Terminals ({visibleCount})</h2>
-        <FoldButton pressed={!collapsed} what="terminals" to="right" onClick={onToggle} />
+        <FoldButton pressed={!collapsed} what="Terminals" to="right" onClick={onToggle} />
       </div>
       {collapsed ? (
         <button type="button" className="col-rail-label" onClick={onToggle} title="Expand Terminals">

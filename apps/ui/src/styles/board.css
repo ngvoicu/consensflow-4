@@ -291,7 +291,7 @@ tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), tran
   border-radius: 50%;
   border: 1.5px solid var(--line);
 }
-/* A member at work burns violet, and breathes (still where motion is reduced). */
+/* A member at work burns violet, and breathes (still where motion is reduced: `tokens.css`). */
 .lamp[data-state="working"] {
   background: var(--violet);
   border-color: var(--violet);
@@ -306,15 +306,13 @@ tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), tran
 .lamp[data-state="idle"] { border-color: rgba(165, 180, 252, .65); background: rgba(165, 180, 252, .16); }
 .lamp[data-state="unknown"] { border-style: dashed; border-color: var(--muted); }
 .lamp[data-state="out"] { border-color: var(--danger); background: rgba(248, 113, 113, .3); }
-.lamp[data-state="stopped"] { border-color: var(--slate); background: var(--slate); opacity: .75; }
-.lamp[data-state="paused"] { border-color: rgba(252, 211, 77, .5); background: transparent; }
-.lamp[data-state="ready"] { border-color: rgba(110, 231, 183, .55); background: transparent; }
+/* Off, held and waiting-to-start lamps read at 10px on the dark panels: a full-strength ring
+   and a faint fill, never a grey on grey. */
+.lamp[data-state="stopped"] { border-color: var(--muted); background: rgba(161, 161, 170, .28); }
+.lamp[data-state="paused"] { border-color: var(--amber); background: rgba(252, 211, 77, .16); }
+.lamp[data-state="ready"] { border-color: var(--ok); background: rgba(110, 231, 183, .16); }
 @keyframes lamp-pulse {
   50% { box-shadow: 0 0 0 5px rgba(167, 139, 250, .07), 0 0 20px rgba(139, 92, 246, .45); }
-}
-@media (prefers-reduced-motion: reduce) {
-  .lamp { animation: none !important; }
-  .fold-group .icon { transition: none; }
 }
 
 /* A card: the number block in the colour of its state, the result on it when done. The
@@ -683,8 +681,6 @@ tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), tran
   font-size: 12px;
 }
 .drawer-hint { font-size: 12px; color: var(--muted); }
-/* What a look says that its patch does not show: read before the changes. */
-.changes-note { margin: 0 0 8px; padding: 6px 8px; border-left: 2px solid var(--warn, #b7791f); font-size: 12px; line-height: 1.45; color: var(--text); background: color-mix(in srgb, var(--warn, #b7791f) 10%, transparent); }
 /* What the board answered to the last thing asked of it here. */
 .drawer-said {
   margin: 12px 0 0;
@@ -717,7 +713,6 @@ tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), tran
   text-transform: uppercase;
   color: var(--muted);
 }
-.drawer-count { margin-left: auto; font-weight: 400; letter-spacing: .04em; text-transform: none; }
 .drawer-section[data-section="changes"] { background: var(--ink); border-left-color: var(--line); }
 .drawer-section[data-section="result"] { border-left-color: var(--ok); }
 .drawer-section[data-section="kept"] { border-color: rgba(252, 211, 77, .4); border-left-color: var(--amber); background: rgba(252, 211, 77, .05); }
@@ -728,9 +723,6 @@ details.drawer-section:not([open]) > summary { margin-bottom: 0; }
 details.drawer-section:not([open]) > summary::before { content: '▸'; }
 details.drawer-section > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 2px; }
 .drawer-text { margin: 0; font-size: 13px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
-.drawer-path { margin: 4px 0 0; font: 11px/1.5 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
-.drawer-kept { margin: 8px 0 0; font-size: 13px; color: var(--amber); overflow-wrap: anywhere; }
-.drawer-kept ul { margin: 4px 0 0; padding: 0; list-style: none; font: 11px/1.5 var(--mono); color: var(--text); }
 .drawer-section textarea {
   display: block;
   width: 100%;
@@ -742,26 +734,4 @@ details.drawer-section > summary:focus-visible { outline: 2px solid var(--accent
   resize: vertical;
 }
 .drawer-section .drawer-actions { margin-top: 8px; }
-/* What a task changed: its files, then the patch, each line by the sign git puts before it. */
-.changed-files { list-style: none; margin: 0 0 10px; padding: 0; display: grid; gap: 3px; font: 11px/1.5 var(--mono); }
-.changed-files li { display: flex; gap: 8px; min-width: 0; }
-.changed-files .changed-kind { flex: none; width: 9ch; color: var(--muted); }
-.changed-files :is([data-kind="added"], [data-kind="untracked"]) .changed-kind { color: var(--ok); }
-.changed-files [data-kind="deleted"] .changed-kind { color: var(--danger); }
-.changed-files :is([data-kind="modified"], [data-kind="renamed"]) .changed-kind { color: var(--amber); }
-.changed-path { min-width: 0; overflow-wrap: anywhere; }
-.patch {
-  margin: 0;
-  padding: 8px 0;
-  border: 1px solid var(--line-soft);
-  border-radius: 6px;
-  background: var(--deep);
-  font: 11px/1.55 var(--mono);
-  overflow-x: auto;
-}
-.patch-line { display: block; min-width: max-content; padding: 0 10px; white-space: pre; }
-.patch-line[data-line="file"] { color: var(--muted); }
-.patch-line[data-line="place"] { color: var(--accent); }
-.patch-line[data-line="added"] { color: var(--ok); background: rgba(110, 231, 183, .07); }
-.patch-line[data-line="removed"] { color: var(--danger); background: rgba(248, 113, 113, .07); }
 

@@ -97,6 +97,19 @@ describe("collapsing panels and realistic minimum widths", () => {
     expect(board.widthPx).toBeGreaterThanOrEqual(BOARD_LEAST);
   });
 
+  it("rails Counsel before opened Terminals at a 1440px window, unless Counsel is the one focused (R6)", () => {
+    const present = ["counsel", "chief", "board", "terminals"] as const;
+    const room = 1440 - 224;
+    const railed = (focused: "counsel" | "chief" | "board" | "terminals") =>
+      resolveColumns(present, open, defaultShares(present), room, focused)
+        .filter((c) => c.autoRailed)
+        .map((c) => c.id);
+    expect(railed("board")).toEqual(["counsel"]);
+    expect(railed("chief")).toEqual(["counsel"]);
+    expect(railed("terminals")).toEqual(["counsel"]);
+    expect(railed("counsel")).toEqual(["terminals"]);
+  });
+
   it("keeps focused column expanded even when it is normally first to degrade", () => {
     const present = ["counsel", "chief", "board", "terminals"] as const;
     const cols = resolveColumns(present, open, defaultShares(present), 960, "terminals");

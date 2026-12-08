@@ -16,6 +16,43 @@ export function useLinkState(link: Link): LinkState {
   );
 }
 
+/** The last connection seen on one machine: what a terminal resumes from (`R1`). */
+export interface LatchedConnection {
+  /** Counts up each time everything shown is to be asked for again; 0 before any connection. */
+  since: number;
+  hostId: string | undefined;
+  bootId: string | undefined;
+}
+
+const NOT_YET: LatchedConnection = { since: 0, hostId: undefined, bootId: undefined };
+
+/**
+ * The connection's `since`, `hostId` and `bootId`, kept through a brief `noHost` or
+ * `connecting`: a terminal shown through the drop stays mounted, and on reconnect to the same
+ * boot resumes from where it was (`since_seq`) instead of being cleared and shown afresh.
+ * Starts again whenever `scope` (the machine and its connection generation) changes.
+ */
+export function useLatchedConnection(state: LinkState, scope: string): LatchedConnection {
+  const live: LatchedConnection | null =
+    state.kind === "connected" ? { since: state.since, hostId: state.host?.hostId, bootId: state.host?.bootId } : null;
+  const [kept, setKept] = useState<{ scope: string; value: LatchedConnection }>(() => ({ scope, value: live ?? NOT_YET }));
+  let next = kept;
+  if (kept.scope !== scope) {
+    next = { scope, value: live ?? NOT_YET };
+  } else if (
+    live !== null &&
+    (live.since !== kept.value.since || live.hostId !== kept.value.hostId || live.bootId !== kept.value.bootId)
+  ) {
+    next = { scope, value: live };
+  }
+  if (next !== kept) {
+    // Adjusting state while rendering, as React allows for what follows from props: no ref is
+    // written, and the value returned is already the new one.
+    setKept(next);
+  }
+  return next.value;
+}
+
 /**
  * The projects on this host, kept as the host has them: asked for when connected, and again
  * when a board is announced that is not among them (a project added while the window is

@@ -14,26 +14,13 @@ import {
   type RemoteProbe,
 } from "../../host/machines";
 import { Dialog } from "../parts";
-import { harnessName } from "../words";
+import { harnessName, readinessShown } from "../words";
 
 interface StageState {
   installed: string | null;
   running: string | null;
   boardReady: string | null;
   harnesses: HarnessView[] | null;
-}
-
-function readinessLabel(readiness: HarnessView["readiness"]): string {
-  switch (readiness) {
-    case "ready":
-      return "Ready";
-    case "needs-login":
-      return "Needs sign-in";
-    case "needs-logged-in-user":
-      return "Needs logged-in desktop session";
-    default:
-      return "Unknown";
-  }
 }
 
 export function AddMachineDialog({
@@ -199,8 +186,8 @@ export function AddMachineDialog({
                 {done.report.harnesses.map((h) => (
                   <li key={h.id} className="machine-harness-row">
                     <span className="machine-harness-name">{harnessName(h.id)}</span>
-                    <span className="machine-harness-state" data-tone={h.installed && h.readiness === "ready" ? "ok" : "warn"}>
-                      {h.installed ? readinessLabel(h.readiness) : "Not installed"}
+                    <span className="machine-harness-state" data-tone={readinessShown(h).tone}>
+                      {readinessShown(h).text}
                     </span>
                   </li>
                 ))}

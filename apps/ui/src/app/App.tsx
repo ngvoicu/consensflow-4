@@ -1,14 +1,4 @@
-import {
-  type CSSProperties,
-  Fragment,
-  type KeyboardEvent,
-  type PointerEvent,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { type CSSProperties, Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { MemberView } from "../bindings/MemberView";
 import type { TaskView } from "../bindings/TaskView";
 import { ask } from "../host/board";
@@ -31,24 +21,8 @@ import { InboxDialog, StackDialog } from "./Dialogs";
 import { AddMachineDialog } from "./dialogs/AddMachineDialog";
 import { MachineSettingsDialog } from "./dialogs/MachineSettingsDialog";
 import { UpdatesDialog } from "./dialogs/UpdatesDialog";
-import { useBoard, useLinkState, useProjects } from "./hooks";
+import { useBoard, useLatchedConnection, useLinkState, useProjects } from "./hooks";
 import { waitingForYou } from "./lanes";
-import {
-  DIVIDER,
-  dragAdjacentShares,
-  type Folds,
-  keepFolds,
-  keepShares,
-  keptFolds,
-  keptShares,
-  type Panel,
-  presentColumns,
-  resolveColumns,
-  type ResolvedColumn,
-  shareStorageKey,
-  toggled,
-  type WorkspaceColumn,
-} from "./layout";
 import { CounselColumn } from "./CounselColumn";
 import { MachineSwitcher } from "./MachineSwitcher";
 import { FoldButton, Problem } from "./parts";
@@ -58,6 +32,7 @@ import { type Back, type ProjectAction, ProjectMenu } from "./ProjectMenu";
 import { TaskDrawer } from "./TaskDrawer";
 import { cardAsked, cardsOf } from "./TerminalCard";
 import { TerminalsColumn } from "./TerminalsColumn";
+import { useWorkspaceLayout } from "./useWorkspaceLayout";
 import { showsUpdatesBanners, UpdatesBanner } from "./UpdatesBanner";
 
 /**
@@ -96,7 +71,9 @@ export function App({
     activeMachineId === "local" ? null : machinesState.machines.find((m) => m.id === activeMachineId) ?? null;
   const isRemote = activeMachineId !== "local";
   const activeMachineLabel = activeProfile ? activeProfile.label : "Local";
-  const sessionScope = `${activeMachineId}:${machinesState.connectionGen}:${connectedHost?.hostId ?? ""}`;
+  // Kept through a brief drop, so terminals shown through it stay mounted and resume (`R1`).
+  const latched = useLatchedConnection(state, `${activeMachineId}:${machinesState.connectionGen}`);
+  const sessionScope = `${activeMachineId}:${machinesState.connectionGen}:${latched.hostId ?? ""}`;
   const since = state.kind === "connected" ? state.since : null;
   const { projects, problem: projectsProblem } = useProjects(link, since, sessionScope);
   const [project, setProject] = useState<string | null>(null);
@@ -206,19 +183,6 @@ export function App({
   const showBanners = Boolean(updates && updateSnapshot && showsUpdatesBanners(updateSnapshot, dismissedUpdate));
   const hostLine = state.kind === "noHost" || state.kind === "connecting" || Boolean(state.health && state.health.status !== "connected");
   const [sidebarBusy, setSidebarBusy] = useState<string | null>(null);
-  const [folds, setFolds] = useState<Folds>(keptFolds);
-  const [focusedColumn, setFocusedColumn] = useState<WorkspaceColumn | null>("board");
-  const [sharesByKey, setSharesByKey] = useState<Record<string, Record<WorkspaceColumn, number>>>({});
-  const [roomWidth, setRoomWidth] = useState<number>(() =>
-    typeof window !== "undefined" && window.innerWidth > 0 ? Math.max(960, window.innerWidth - 224) : 1280,
-  );
-  const [resizing, setResizing] = useState(false);
-  const dragRef = useRef<{
-    leftId: WorkspaceColumn;
-    rightId: WorkspaceColumn;
-    startX: number;
-    startResolved: ResolvedColumn[];
-  } | null>(null);
 
   const [inboxShown, setInboxShown] = useState<InboxShown>(null);
   const refreshNow = useRef(refresh);
@@ -230,23 +194,6 @@ export function App({
       inboxRead.current?.open(board.project.slug);
     }
   };
-  const main = useRef<HTMLElement>(null);
-
-  useEffect(() => {
-    const el = main.current;
-    if (!el) return;
-    const measure = () => {
-      const w = Math.round(el.getBoundingClientRect().width);
-      if (w > 0) {
-        setRoomWidth(w);
-      }
-    };
-    measure();
-    if (typeof ResizeObserver === "undefined") return;
-    const obs = new ResizeObserver(measure);
-    obs.observe(el);
-    return () => obs.disconnect();
-  }, []);
 
   const refreshMachines = useCallback(async () => {
     if (!machines) return;
@@ -327,124 +274,8 @@ export function App({
   );
   const hasShownTerminals = hasShownLeads || shownWorkers.length > 0;
 
-  const present = useMemo<WorkspaceColumn[]>(
-    () =>
-      board
-        ? presentColumns({
-            hasCounsel: counsels.length > 0,
-            hasShownTerminals,
-          })
-        : ["board"],
-    [board, counsels.length, hasShownTerminals],
-  );
-  const presentKey = shareStorageKey(present);
-  const activeShares = sharesByKey[presentKey] ?? keptShares(present);
-  const resolved = useMemo(
-    () => resolveColumns(present, folds, activeShares, roomWidth, focusedColumn),
-    [present, folds, activeShares, roomWidth, focusedColumn],
-  );
-
-  const gridTemplateColumns = useMemo(() => {
-    if (resolved.length === 0) return "minmax(0, 1fr)";
-    const expandedCount = resolved.filter((c) => !c.collapsed).length;
-    return resolved
-      .map((col, idx) => {
-        const track = col.collapsed
-          ? `${col.widthPx}px`
-          : expandedCount === 1
-            ? "minmax(0, 1fr)"
-            : `minmax(${col.minPx}px, ${col.widthPx}fr)`;
-        return idx === 0 ? track : `${DIVIDER}px ${track}`;
-      })
-      .join(" ");
-  }, [resolved]);
-
-  const foldPanel = (panel: Panel) => {
-    setFolds((was) => {
-      const now = toggled(was, panel, present);
-      keepFolds(now);
-      return now;
-    });
-  };
-
-  const toggleWorkspaceColumn = (col: ResolvedColumn) => {
-    if (col.autoRailed && !col.userCollapsed) {
-      // Expanding an auto-railed column focuses it without persisting a derived fold.
-      setFocusedColumn(col.id);
-      return;
-    }
-    const expanding = col.collapsed;
-    foldPanel(col.id);
-    if (expanding) {
-      setFocusedColumn(col.id);
-    }
-  };
-
-  const unfoldColumn = (colId: WorkspaceColumn) => {
-    setFocusedColumn(colId);
-    setFolds((was) => {
-      if (!was[colId]) return was;
-      const now = { ...was, [colId]: false };
-      keepFolds(now);
-      return now;
-    });
-  };
-
-  const dividerHandlers = (dividerIndex: number) => {
-    // Find nearest expanded column on each side of this divider.
-    const leftExpanded = [...resolved.slice(0, dividerIndex)].reverse().find((c) => !c.collapsed);
-    const rightExpanded = resolved.slice(dividerIndex).find((c) => !c.collapsed);
-    const disabled = !leftExpanded || !rightExpanded;
-    return {
-      disabled,
-      leftId: leftExpanded?.id,
-      rightId: rightExpanded?.id,
-      onPointerDown: (event: PointerEvent<HTMLDivElement>) => {
-        if (disabled || !leftExpanded || !rightExpanded) return;
-        event.preventDefault();
-        try {
-          event.currentTarget.setPointerCapture(event.pointerId);
-        } catch {
-          // Fallback without pointer capture.
-        }
-        dragRef.current = {
-          leftId: leftExpanded.id,
-          rightId: rightExpanded.id,
-          startX: event.clientX,
-          startResolved: resolved,
-        };
-        setResizing(true);
-      },
-      onPointerMove: (event: PointerEvent<HTMLDivElement>) => {
-        const drag = dragRef.current;
-        if (!drag) return;
-        const next = dragAdjacentShares(drag.startResolved, drag.leftId, drag.rightId, event.clientX - drag.startX, activeShares);
-        setSharesByKey((prev) => ({ ...prev, [presentKey]: next }));
-      },
-      onPointerUp: (event: PointerEvent<HTMLDivElement>) => {
-        const drag = dragRef.current;
-        if (!drag) return;
-        dragRef.current = null;
-        setResizing(false);
-        const next = dragAdjacentShares(drag.startResolved, drag.leftId, drag.rightId, event.clientX - drag.startX, activeShares);
-        setSharesByKey((prev) => ({ ...prev, [presentKey]: next }));
-        keepShares(present, next);
-      },
-      onPointerCancel: () => {
-        dragRef.current = null;
-        setResizing(false);
-      },
-      onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => {
-        if (disabled || !leftExpanded || !rightExpanded) return;
-        const step = event.key === "ArrowLeft" ? -32 : event.key === "ArrowRight" ? 32 : null;
-        if (step === null) return;
-        event.preventDefault();
-        const next = dragAdjacentShares(resolved, leftExpanded.id, rightExpanded.id, step, activeShares);
-        setSharesByKey((prev) => ({ ...prev, [presentKey]: next }));
-        keepShares(present, next);
-      },
-    };
-  };
+  const { main, folds, present, resolved, gridTemplateColumns, resizing, setFocusedColumn, foldPanel, toggleWorkspaceColumn, unfoldColumn, dividerHandlers } =
+    useWorkspaceLayout({ hasBoard: board !== null, hasCounsel: counsels.length > 0, hasShownTerminals });
 
   const current = projects?.find((one) => one.slug === project);
   const focusProject = (slug: string) =>
@@ -696,7 +527,7 @@ export function App({
       <nav className="sidebar" aria-label="Projects">
         <div className="panel-head">
           <h2 className="sidebar-title">Projects</h2>
-          <FoldButton pressed={!folds.projects} what="projects" to="left" onClick={() => foldPanel("projects")} />
+          <FoldButton pressed={!folds.projects} what="Projects" to="left" onClick={() => foldPanel("projects")} />
         </div>
         {folds.projects ? (
           <button
@@ -758,7 +589,9 @@ export function App({
                       type="button"
                       className="quiet-button"
                       aria-label={`Resume ${one.name}`}
-                      disabled={sidebarBusy === one.slug}
+                      // Known only for the project loaded here: others are refused by the host, in words.
+                      disabled={sidebarBusy === one.slug || (board?.project.slug === one.slug && chief === null)}
+                      title={board?.project.slug === one.slug && chief === null ? "Add a Chief in Project settings before resuming" : undefined}
                       onClick={() => void resumeProjectFor(one.slug)}
                     >
                       {sidebarBusy === one.slug ? "Resuming…" : "Resume"}
@@ -807,6 +640,9 @@ export function App({
                   role="separator"
                   aria-orientation="vertical"
                   aria-label={`Resize ${divider.leftId ?? "left"} and ${divider.rightId ?? "right"}`}
+                  aria-valuenow={divider.disabled ? undefined : divider.value.now}
+                  aria-valuemin={divider.disabled ? undefined : divider.value.min}
+                  aria-valuemax={divider.disabled ? undefined : divider.value.max}
                   tabIndex={divider.disabled ? -1 : 0}
                   onPointerDown={divider.onPointerDown}
                   onPointerMove={divider.onPointerMove}
@@ -822,9 +658,9 @@ export function App({
                   project={board.project.slug}
                   paused={board.project.paused}
                   counsels={counsels}
-                  since={since ?? 0}
-                  hostId={connectedHost?.hostId}
-                  bootId={connectedHost?.bootId}
+                  since={latched.since}
+                  hostId={latched.hostId}
+                  bootId={latched.bootId}
                   isRemote={isRemote}
                   lit={lit}
                   collapsed={col.collapsed}
@@ -842,9 +678,9 @@ export function App({
                   project={board.project.slug}
                   paused={board.project.paused}
                   chief={chief}
-                  since={since ?? 0}
-                  hostId={connectedHost?.hostId}
-                  bootId={connectedHost?.bootId}
+                  since={latched.since}
+                  hostId={latched.hostId}
+                  bootId={latched.bootId}
                   isRemote={isRemote}
                   lit={chief !== null && lit === chief.name}
                   collapsed={col.collapsed}
@@ -869,7 +705,7 @@ export function App({
                   <div className="panel-head col-head">
                     <h2 className="col-title">Board</h2>
                     {present.length > 1 && boardCol ? (
-                      <FoldButton pressed={!boardCol.collapsed} what="board" to="left" onClick={() => toggleWorkspaceColumn(boardCol)} />
+                      <FoldButton pressed={!boardCol.collapsed} what="Board" to="left" onClick={() => toggleWorkspaceColumn(boardCol)} />
                     ) : null}
                   </div>
                   {boardCol?.collapsed ? (
@@ -913,9 +749,9 @@ export function App({
             shown={shown}
             workers={shownWorkers}
             open={hasShownTerminals}
-            since={since ?? 0}
-            hostId={connectedHost?.hostId}
-            bootId={connectedHost?.bootId}
+            since={latched.since}
+            hostId={latched.hostId}
+            bootId={latched.bootId}
             isRemote={isRemote}
             lit={lit}
             collapsed={terminalsCol?.collapsed ?? false}

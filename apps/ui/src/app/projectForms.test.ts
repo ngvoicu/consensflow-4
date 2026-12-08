@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { MemberView } from "../bindings/MemberView";
-import { draftOf, isMenuKey, menuItemAfter, nameFromFolder, placedWithin, specOf, projectToShow } from "./projectForms";
+import { COUNSEL_CAP, draftOf, hireCountFor, isMenuKey, menuItemAfter, nameFromFolder, nextCounselName, placedWithin, specOf, projectToShow } from "./projectForms";
 
 describe("a member in a dialog", () => {
   const member: MemberView = { name: "w1", role: "worker", harness: "codex", model: null, effort: null, modelName: null, args: ["-a", "never"], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, backupOf: null, terminals: [], tier: "complex" };
@@ -68,5 +68,22 @@ describe("the project's menu", () => {
     expect(menuItemAfter("Home", 2, 3)).toBe(0);
     expect(menuItemAfter("End", 0, 3)).toBe(2);
     expect(menuItemAfter("a", 0, 3)).toBeNull();
+  });
+});
+
+describe("a hire into a slot, shared by New project and Project settings", () => {
+  it("makes 1× to 5×, never more than the slot has room for, and one in a slot of one", () => {
+    expect(hireCountFor("lead", undefined, 0)).toEqual({ count: 1, most: 5 });
+    expect(hireCountFor("worker", 4, 0)).toEqual({ count: 4, most: 5 });
+    expect(hireCountFor("worker", 4, 3)).toEqual({ count: 2, most: 2 });
+    expect(hireCountFor("worker", 9, 5)).toEqual({ count: 1, most: 1 });
+    expect(hireCountFor("designer", 3, 0)).toEqual({ count: 1, most: 1 });
+  });
+
+  it("offers a new Counsel a name not taken, up to the cap of two", () => {
+    expect(COUNSEL_CAP).toBe(2);
+    expect(nextCounselName([])).toBe("counsel");
+    expect(nextCounselName(["chief", "counsel"])).toBe("counsel2");
+    expect(nextCounselName(["counsel", "counsel2"])).toBe("counsel3");
   });
 });

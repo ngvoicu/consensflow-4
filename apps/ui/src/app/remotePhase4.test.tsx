@@ -90,6 +90,7 @@ function stubMachines(overrides: Partial<MachinesApi> = {}): MachinesApi {
           stage: "harnessesReady",
           harnesses: [
             { id: "codex", displayName: "Codex", installed: true, canGenerateImages: false, supportsMcp: true, readiness: "needs-login", detail: "run codex login" },
+            { id: "pi", displayName: "Pi", installed: true, canGenerateImages: false, supportsMcp: true, readiness: "unknown" },
           ],
         },
       ];
@@ -113,6 +114,7 @@ function stubMachines(overrides: Partial<MachinesApi> = {}): MachinesApi {
           projectsCount: 1,
           harnesses: [
             { id: "codex", displayName: "Codex", installed: true, canGenerateImages: false, supportsMcp: true, readiness: "needs-login", detail: "run codex login" },
+            { id: "pi", displayName: "Pi", installed: true, canGenerateImages: false, supportsMcp: true, readiness: "unknown" },
           ],
         },
       };
@@ -259,6 +261,12 @@ describe("Remote Machines Phase 4 UI (RM-14)", () => {
     await act(async () => installBtn?.click());
     expect(at.textContent).toContain("1. Installed");
     expect(at.textContent).toContain("Needs sign-in");
+    // Installed, sign-in not known: said plainly and neutrally; warning only for what needs the person.
+    const tones = [...at.querySelectorAll(".machine-harness-state")].map((one) => [one.textContent, one.getAttribute("data-tone")]);
+    expect(tones).toEqual([
+      ["Needs sign-in", "warn"],
+      ["Installed", "neutral"],
+    ]);
     const switchBtn = [...at.querySelectorAll("button")].find((b) => b.textContent?.includes("Switch to Windows Box"));
     await act(async () => switchBtn?.click());
     expect(added).toEqual([{ id: "zeewin2", switchNow: true }]);
@@ -292,6 +300,7 @@ describe("Remote Machines Phase 4 UI (RM-14)", () => {
               reply: "harnesses",
               harnesses: [
                 { id: "codex", displayName: "Codex", installed: true, canGenerateImages: false, supportsMcp: true, readiness: "needs-login", detail: "run codex login" },
+                { id: "pi", displayName: "Pi", installed: true, canGenerateImages: false, supportsMcp: true, readiness: "unknown" },
               ],
             },
           };
@@ -337,6 +346,11 @@ describe("Remote Machines Phase 4 UI (RM-14)", () => {
         />,
       );
     });
+    const tones = [...at.querySelectorAll(".machine-harness-state")].map((one) => [one.textContent, one.getAttribute("data-tone")]);
+    expect(tones).toEqual([
+      ["Needs sign-in", "warn"],
+      ["Installed", "neutral"],
+    ]);
     const stageBtn = [...at.querySelectorAll("button")].find((b) => b.textContent === "Stage update in background");
     await act(async () => stageBtn?.click());
     expect(updateSpy).toHaveBeenCalledWith("zeewin2", false);

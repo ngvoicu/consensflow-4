@@ -151,9 +151,9 @@
 /* Scrollbars that stay, not the overlay that hides between scrolls: a terminal's scrollback,
    and a board too narrow for its columns, which would otherwise hide the last of them with
    no sign they are there. */
-.xterm-viewport::-webkit-scrollbar, .board::-webkit-scrollbar, .drawer-body::-webkit-scrollbar, .patch::-webkit-scrollbar, .sidebar::-webkit-scrollbar, .projects::-webkit-scrollbar, dialog ::-webkit-scrollbar { width: 10px; height: 10px; }
-.xterm-viewport::-webkit-scrollbar-track, .board::-webkit-scrollbar-track, .drawer-body::-webkit-scrollbar-track, .patch::-webkit-scrollbar-track, .sidebar::-webkit-scrollbar-track, .projects::-webkit-scrollbar-track, dialog ::-webkit-scrollbar-track { background: var(--deep); }
-.xterm-viewport::-webkit-scrollbar-thumb, .board::-webkit-scrollbar-thumb, .drawer-body::-webkit-scrollbar-thumb, .patch::-webkit-scrollbar-thumb, .sidebar::-webkit-scrollbar-thumb, .projects::-webkit-scrollbar-thumb, dialog ::-webkit-scrollbar-thumb { background: var(--line); border: 2px solid var(--deep); border-radius: 5px; }
+.xterm-viewport::-webkit-scrollbar, .board::-webkit-scrollbar, .drawer-body::-webkit-scrollbar, .sidebar::-webkit-scrollbar, .projects::-webkit-scrollbar, dialog ::-webkit-scrollbar { width: 10px; height: 10px; }
+.xterm-viewport::-webkit-scrollbar-track, .board::-webkit-scrollbar-track, .drawer-body::-webkit-scrollbar-track, .sidebar::-webkit-scrollbar-track, .projects::-webkit-scrollbar-track, dialog ::-webkit-scrollbar-track { background: var(--deep); }
+.xterm-viewport::-webkit-scrollbar-thumb, .board::-webkit-scrollbar-thumb, .drawer-body::-webkit-scrollbar-thumb, .sidebar::-webkit-scrollbar-thumb, .projects::-webkit-scrollbar-thumb, dialog ::-webkit-scrollbar-thumb { background: var(--line); border: 2px solid var(--deep); border-radius: 5px; }
 .xterm-viewport::-webkit-scrollbar-thumb:hover, .board::-webkit-scrollbar-thumb:hover { background: var(--muted); }
 .board::-webkit-scrollbar-corner { background: var(--deep); }
 

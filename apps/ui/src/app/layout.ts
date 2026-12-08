@@ -116,8 +116,12 @@ export function toggled(folds: Folds, panel: Panel, present: readonly WorkspaceC
   return next;
 }
 
-/** Degradation order when window width cannot satisfy all expanded minimums (lowest priority first). */
-const DEGRADE_ORDER: readonly WorkspaceColumn[] = ["terminals", "counsel", "chief", "board"];
+/**
+ * Degradation order when window width cannot satisfy all expanded minimums (lowest priority
+ * first). Counsel rails before Terminals: terminals are open because the person opened them
+ * (`R6`); the focused column is never railed while another can be.
+ */
+const DEGRADE_ORDER: readonly WorkspaceColumn[] = ["counsel", "terminals", "chief", "board"];
 
 /**
  * Resolves exact pixel widths and non-persisted auto-rail degradation for the active columns.

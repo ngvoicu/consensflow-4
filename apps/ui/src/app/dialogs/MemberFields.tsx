@@ -40,14 +40,6 @@ export const emptyDraft = (name: string): MemberDraft => ({ name, harness: "", m
 export const runsOnWords = (member: MemberView) => [harnessName(member.harness), member.modelName ?? member.model, member.effort].filter(Boolean).join(" · ");
 
 /** The next free name of the form `<prefix><n>`. */
-export const nextName = (prefix: string, taken: string[]) => {
-  let n = 1;
-  while (taken.includes(`${prefix}${n}`)) {
-    n += 1;
-  }
-  return `${prefix}${n}`;
-};
-
 /**
  * What a member runs on: its harness, then a model from the list that harness itself gives
  * (read as the dialog opens; Refresh reads it again, and the pick is checked against the new
@@ -287,7 +279,7 @@ export function OwnHands({ draft, onChange, about }: { draft: MemberDraft; onCha
   return (
     <label className="own-hands">
       <input type="checkbox" aria-label={`Do with its own hands: ${about}`} checked={draft.ownHands} onChange={(event) => onChange({ ...draft, ownHands: event.target.checked })} />
-      Do with your own hands
+      Do with its own hands
       <span className="dialog-help">On: does the work directly. Off: delegates work as tasks on the board. Toggle anytime on its terminal.</span>
     </label>
   );

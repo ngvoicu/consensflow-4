@@ -15,24 +15,8 @@ import {
   osBadge,
 } from "../../host/machines";
 import { Dialog } from "../parts";
-import { harnessName } from "../words";
+import { harnessName, readinessShown } from "../words";
 import { LoginTerminalDialog } from "./LoginTerminalDialog";
-
-function readinessText(h: HarnessView): string {
-  if (!h.installed) {
-    return "Not installed";
-  }
-  switch (h.readiness) {
-    case "ready":
-      return "Ready";
-    case "needs-login":
-      return "Needs sign-in";
-    case "needs-logged-in-user":
-      return "Needs logged-in desktop session";
-    default:
-      return "Unknown";
-  }
-}
 
 export function MachineSettingsDialog({
   bridge,
@@ -370,8 +354,8 @@ export function MachineSettingsDialog({
                     {h.detail ? <span className="machine-harness-detail"> · {h.detail}</span> : null}
                   </div>
                   <div className="staff-tools">
-                    <span className="machine-harness-state" data-tone={h.installed && h.readiness === "ready" ? "ok" : "warn"}>
-                      {readinessText(h)}
+                    <span className="machine-harness-state" data-tone={readinessShown(h).tone}>
+                      {readinessShown(h).text}
                     </span>
                     {h.installed ? (
                       <button

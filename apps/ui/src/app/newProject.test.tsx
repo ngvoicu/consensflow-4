@@ -166,6 +166,136 @@ describe("the New project form and hiring from a slot", () => {
   });
 });
 
+const byLabel = (page: HTMLElement, label: string) => {
+  const button = page.querySelector<HTMLButtonElement>(`button[aria-label='${label}']`);
+  if (!button) throw new Error(`no button ${label}`);
+  act(() => button.click());
+};
+const instances = (page: HTMLElement, about: string, n: number) =>
+  act(() => page.querySelectorAll<HTMLButtonElement>(`[aria-label="Instances for ${about}"] .slot-count-btn`)[n - 1]!.click());
+async function opened() {
+  const page = document.createElement("div");
+  document.body.append(page);
+  root = createRoot(page);
+  await act(async () => root?.render(<NewProjectDialog bridge={bridge} onStarted={() => undefined} onClose={() => undefined} />));
+  set(field(page, "directory"), "/work/p");
+  set(field(page, "Harness for the Chief"), "pi");
+  return page;
+}
+async function startedTeam(page: HTMLElement) {
+  for (const select of page.querySelectorAll<HTMLSelectElement>("select[aria-label^='Harness for']")) {
+    if (select.value === "") set(select, "pi");
+  }
+  press(page, "Start project");
+  await act(async () => undefined);
+  const started = calls.find((call) => call.call === "projectStart");
+  return started && started.call === "projectStart" ? started.members.map((m) => [m.name, m.backupOf]) : null;
+}
+
+describe("a group of instances and its backups (R2, R3)", () => {
+  it("removing the middle @lead2 of three takes it and its backup; @lead3 moves up with its own", async () => {
+    const page = await opened();
+    byLabel(page, "Hire lead");
+    instances(page, "lead 1", 3);
+    byLabel(page, "Add a backup for lead1");
+    byLabel(page, "Add a backup for lead2");
+    byLabel(page, "Add a backup for lead3");
+    set(field(page, "Name of the backup of lead1"), "spare");
+    // Unedited, a backup's name is its instance's, worked out when shown.
+    expect((field(page, "Name of the backup of lead3") as HTMLInputElement).value).toBe("");
+    expect((field(page, "Name of the backup of lead3") as HTMLInputElement).placeholder).toBe("lead3-backup");
+    set(field(page, "Harness for the backup of lead3"), "pi");
+
+    byLabel(page, "Remove lead2");
+    expect([...page.querySelectorAll(".slot-card .member-name")].map((one) => one.textContent)).toEqual(["@lead1", "@lead2"]);
+    // What was lead3's backup, with the harness picked for it, is now lead2's.
+    expect((field(page, "Harness for the backup of lead2") as HTMLSelectElement).value).toBe("pi");
+    expect(await startedTeam(page)).toEqual([
+      ["chief", null],
+      ["lead1", null],
+      ["lead2", null],
+      ["spare", "lead1"],
+      ["lead2-backup", "lead2"],
+    ]);
+  });
+
+  it("keeps each backup with its instance when the group is renamed", async () => {
+    const page = await opened();
+    byLabel(page, "Hire lead");
+    instances(page, "lead 1", 2);
+    byLabel(page, "Add a backup for lead2");
+    set(field(page, "Name of lead 1"), "boss1");
+    expect(page.querySelector("[aria-label='Name of the backup of boss2']")).not.toBeNull();
+    expect(await startedTeam(page)).toEqual([
+      ["chief", null],
+      ["boss1", null],
+      ["boss2", null],
+      ["boss2-backup", "boss2"],
+    ]);
+  });
+
+  it("keeps each backup with its instance when an earlier group is counted again", async () => {
+    const page = await opened();
+    byLabel(page, "Hire lead");
+    byLabel(page, "Hire another lead");
+    instances(page, "lead 2", 2);
+    // The second group is lead2, lead3; the backup is its second's.
+    byLabel(page, "Add a backup for lead3");
+    instances(page, "lead 1", 3);
+    // The first group takes lead1..lead3; the second moves on to lead4, lead5, its backup with it.
+    expect(page.querySelector("[aria-label='Name of the backup of lead5']")).not.toBeNull();
+    expect(await startedTeam(page)).toEqual([
+      ["chief", null],
+      ["lead1", null],
+      ["lead2", null],
+      ["lead3", null],
+      ["lead4", null],
+      ["lead5", null],
+      ["lead5-backup", "lead5"],
+    ]);
+  });
+
+  it("numbers each group among its own kind, not across kinds", async () => {
+    const page = await opened();
+    byLabel(page, "Hire standard worker");
+    byLabel(page, "Hire lead");
+    expect(page.querySelector("[aria-label='Name of lead 1']")).not.toBeNull();
+    expect(page.querySelector("[aria-label='Name of worker 1']")).not.toBeNull();
+    expect(page.querySelector("[aria-label='Name of lead 2']")).toBeNull();
+  });
+});
+
+describe("the folder picker over the New project form (B2)", () => {
+  it("never starts the project from Go or Enter in the picker", async () => {
+    const browsing: Bridge = {
+      onEvent: () => () => undefined,
+      request: async (request) => {
+        if (request.op === "fsRoots") return { kind: "fsRoots", home: "/home/a", path_sep: "/", roots: [] };
+        if (request.op === "fsList") return { kind: "fsList", path: request.path, parent: null, entries: [], next_cursor: null, error: null };
+        return bridge.request(request);
+      },
+    };
+    const page = document.createElement("div");
+    document.body.append(page);
+    root = createRoot(page);
+    const host = { hostId: "h", bootId: "b", os: "linux", arch: "x86_64", hostname: "box", homeDir: "/home/a", pathSep: "/", capabilities: ["fs-browse"] };
+    await act(async () => root?.render(<NewProjectDialog bridge={browsing} host={host} isRemote onStarted={() => undefined} onClose={() => undefined} />));
+    set(field(page, "directory"), "/work/p");
+    set(field(page, "Harness for the Chief"), "pi");
+    press(page, "Browse host…");
+    await act(async () => undefined);
+    const picker = page.querySelector<HTMLInputElement>("[aria-label='Remote folder path']");
+    expect(picker).not.toBeNull();
+    // The picker's form is not inside the project's form.
+    expect(picker?.closest("form")?.parentElement?.closest("form")).toBeNull();
+    press(page, "Go");
+    await act(async () => undefined);
+    act(() => picker?.closest("form")?.requestSubmit());
+    await act(async () => undefined);
+    expect(calls.some((call) => call.call === "projectStart")).toBe(false);
+  });
+});
+
 const options = (page: HTMLElement, label: string) => [...field(page, label).querySelectorAll("option")].map((one) => one.textContent);
 const said = (page: HTMLElement) => [...page.querySelectorAll("[role=status]")].map((one) => one.textContent);
 

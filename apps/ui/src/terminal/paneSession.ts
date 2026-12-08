@@ -18,11 +18,26 @@ import { type Bridge, fromBase64, toBase64 } from "../host/bridge";
 /** The most one piece of input may hold. A paste over this is refused whole, never cut. */
 export const MAX_INPUT_BYTES = 1024 * 1024;
 
+/** The smallest grid a terminal is fitted to, or a pane is told it has (`A2-14`, `#18`). */
+export const MIN_COLS = 20;
+export const MIN_ROWS = 4;
+
+/** Whether a proposed grid is big enough to fit a terminal to; a hidden or squeezed box is not. */
+export function usableGrid(grid: { cols: number; rows: number } | undefined): grid is { cols: number; rows: number } {
+  return grid !== undefined && grid.cols >= MIN_COLS && grid.rows >= MIN_ROWS;
+}
+
 /** What a session needs of the terminal that shows the pane. */
 export interface Screen {
   write(data: Uint8Array): void;
   /** Clears everything shown and every mode set, as a terminal just opened. */
   reset(): void;
+  /**
+   * The size the pane's program drew its history at, given before that history is written:
+   * a terminal with no room of its own yet (hidden, `0×0`) takes it, so the history is not
+   * wrapped into a grid it was never drawn for.
+   */
+  size?(cols: number, rows: number): void;
 }
 
 export interface PaneSessionOptions {
@@ -76,6 +91,8 @@ export class PaneSession {
   /** Buffered chunks while a `paneReplayChunk` stream is being reassembled (`RM-02`/`RM-06`). */
   private replayChunks: Uint8Array[] = [];
   private waitingReplayChunks = false;
+  /** The pane's size when this showing began: the history in chunks is written at it. */
+  private replaySize: { cols: number; rows: number } | null = null;
 
   constructor(options: PaneSessionOptions) {
     this.options = options;
@@ -111,6 +128,7 @@ export class PaneSession {
     this.attachedHostId = hostId;
     this.attachedBootId = bootId;
     if (!sameBoot) {
+      // The whole history comes again: `attachFrom` gives the screen the pane's size first.
       this.screen.reset();
       this.shownUpTo = null;
       return this.attachFrom(null);
@@ -169,6 +187,7 @@ export class PaneSession {
     this.taking = true;
     this.replayChunks = [];
     this.waitingReplayChunks = reply.replay_chunked;
+    this.replaySize = { cols: reply.pane.cols, rows: reply.pane.rows };
     if (reply.truncated) {
       if (incremental) {
         this.screen.reset();
@@ -178,6 +197,7 @@ export class PaneSession {
     if (!reply.replay_chunked) {
       const bytes = fromBase64(reply.replay_base64);
       if (bytes.length > 0) {
+        this.sizeForHistory();
         this.screen.write(bytes);
       }
       this.shownUpTo = reply.replay_end_seq;
@@ -204,6 +224,14 @@ export class PaneSession {
       this.options.onExited?.(reply.pane.exitCode);
     }
     return reply.pane;
+  }
+
+  /** Gives the screen the pane's size before its history is written on it. */
+  private sizeForHistory(): void {
+    const size = this.replaySize;
+    if (size !== null && size.cols > 0 && size.rows > 0) {
+      this.screen.size?.(size.cols, size.rows);
+    }
   }
 
   private heard(event: HostEvent): void {
@@ -255,6 +283,9 @@ export class PaneSession {
             this.screen.reset();
           }
           this.options.onTruncated?.();
+        }
+        if (chunks.length > 0) {
+          this.sizeForHistory();
         }
         for (const piece of chunks) {
           this.screen.write(piece);

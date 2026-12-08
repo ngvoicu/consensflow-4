@@ -1,6 +1,7 @@
 // Plain-English labels for board views. Nothing here decides state — the host does.
 
 import type { BoardReply } from "../bindings/BoardReply";
+import type { HarnessView } from "../bindings/HarnessView";
 import type { MemberView } from "../bindings/MemberView";
 import type { Off } from "../bindings/Off";
 import type { TaskState } from "../bindings/TaskState";
@@ -54,26 +55,11 @@ export function stateWords(task: TaskView, holder?: MemberView | null): string {
 /** 8-state member status lamp driven directly by host `running` + `status` / `off` (`CCB-22`). */
 export type Lamp = "working" | "waiting" | "idle" | "unknown" | "out" | "stopped" | "paused" | "ready";
 
-function offOf(member: MemberView): Off {
-  if (member.off) {
-    return member.off;
-  }
-  if (member.stopped) {
-    return "stopped";
-  }
-  if (member.held?.toLowerCase().includes("paused")) {
-    return "paused";
-  }
-  if (member.held !== null || member.paneId !== null) {
-    return "ended";
-  }
-  return "ready";
-}
-
 /** Current status text and lamp state for a member (strictly host-driven; no `holdsTask` heuristics). */
 export function memberNow(member: MemberView): { text: string; lamp: Lamp } {
   if (!member.running) {
-    switch (offOf(member)) {
+    // The host says why whenever no terminal runs; not said, the terminal is taken as closed.
+    switch (member.off ?? "ended") {
       case "stopped":
         return { text: "Stopped", lamp: "stopped" };
       case "paused":
@@ -121,9 +107,7 @@ export function notRunningWords(member: MemberView, paused = false): [string, st
   }
   if (member.off === "ready") {
     if (member.role === "lead") {
-      return member.backupOf !== null
-        ? ["Standby backup.", `Exchanges runs with @${member.backupOf} on failover or when switched manually.`]
-        : ["Ready on demand.", member.held ?? "Starts automatically on its first feature or message."];
+      return ["Ready on demand.", member.held ?? "Starts automatically on its first feature or message."];
     }
     if (member.role !== "chief" && member.role !== "counsel") {
       return ["No active task.", member.held ?? "Starts automatically when assigned a task."];
@@ -207,4 +191,25 @@ export function terminalTitle(member: MemberView, task: string): string {
 /** Avoids repeating an error message already displayed in `member.held`. */
 export function unsaid(problem: string | null, member: MemberView): string | null {
   return problem !== null && member.held !== null && problem.includes(member.held) ? null : problem;
+}
+
+/**
+ * A harness's readiness on a machine, in words, and the tone it is shown in. `unknown` on an
+ * installed harness is not a warning: the host cannot tell from outside whether it is signed
+ * in, and a live sign-in prompt says so when it is not. Warning is kept for what needs the person.
+ */
+export function readinessShown(harness: Pick<HarnessView, "installed" | "readiness">): { text: string; tone: "ok" | "neutral" | "warn" } {
+  if (!harness.installed) {
+    return { text: "Not installed", tone: "warn" };
+  }
+  switch (harness.readiness) {
+    case "ready":
+      return { text: "Ready", tone: "ok" };
+    case "needs-login":
+      return { text: "Needs sign-in", tone: "warn" };
+    case "needs-logged-in-user":
+      return { text: "Needs logged-in desktop session", tone: "warn" };
+    default:
+      return { text: "Installed", tone: "neutral" };
+  }
 }
