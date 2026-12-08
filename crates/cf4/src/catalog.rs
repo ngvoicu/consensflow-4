@@ -712,7 +712,7 @@ mod tests {
                 let expected: Vec<&str> = operations_for(role)
                     .into_iter()
                     .map(|op| op.mcp_name)
-                    .filter(|name| !(*name == "task_check" && !has_leads))
+                    .filter(|name| *name != "task_check" || has_leads)
                     .collect();
                 let actual: Vec<&str> = cf_engine::text::commands(role, has_leads).into_iter().map(|c| c.op).collect();
                 assert_eq!(actual, expected, "prompt/catalog drift for {role:?} (has_leads={has_leads})");
