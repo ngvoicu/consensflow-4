@@ -1,13 +1,13 @@
-import { Fragment, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ProjectView } from "../../bindings/ProjectView";
 import type { SpecsOverride } from "../../bindings/SpecsOverride";
 import type { Tier } from "../../bindings/Tier";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
 import type { HostIdentityInfo } from "../../host/link";
-import { pickWaits, useModels } from "../models";
+import { pickWaits, revalidated, useModels } from "../models";
 import { Dialog } from "../parts";
-import { DESIGNER_HARNESS, expandInstanceNames, LEADS_MOST, NAME_MOST, NAME_PREFIX, nameFromFolder, type MemberDraft, SLOT_INSTANCES_MOST, specOf, TAKING_ROLES, type TakingRole } from "../projectForms";
+import { DESIGNER_HARNESS, expandInstanceNames, LEADS_MOST, NAME_MOST, NAME_PREFIX, nameFromFolder, type MemberDraft, SLOT_INSTANCES_MOST, specOf, type TakingRole } from "../projectForms";
 import { type SlotCard, SlotGrid, type SlotOpenForm, slotWords } from "../SlotGrid";
 import { harnessName } from "../words";
 import { FolderPickerDialog } from "./FolderPickerDialog";
@@ -25,6 +25,11 @@ interface KeyedWorker {
   count: number;
   backup: MemberDraft | null;
 }
+
+type OpenSlotDraft =
+  | { key: number; kind: "hire"; role: TakingRole; tier: Tier | null; draft: MemberDraft; count: number }
+  | { key: number; kind: "edit"; workerId: number; role: TakingRole; tier: Tier | null; draft: MemberDraft; count: number }
+  | { key: number; kind: "backupAdd" | "backupEdit"; workerId: number; ownerName: string; role: TakingRole; tier: Tier | null; draft: MemberDraft };
 
 /**
  * A new project: its folder, its name, Leadership (the Chief and up to three leads) at the top,
@@ -75,15 +80,44 @@ export function NewProjectDialog({
   const [counsel, setCounsel] = useState<MemberDraft>(emptyDraft("counsel"));
   // Stable client IDs prevent React index-key state corruption when items are removed (`ARCH-27`).
   const [leads, setLeads] = useState<KeyedLead[]>([]);
-  // Each member that takes tasks, with its optional backup.
+  // Saved members that take tasks, each with its optional saved backup.
   const [workers, setWorkers] = useState<KeyedWorker[]>([]);
-  const setWorkerById = (id: number, change: (was: KeyedWorker) => KeyedWorker) =>
-    setWorkers((was) => was.map((one) => (one.id === id ? change(one) : one)));
+  // Active inline hire/edit/backup draft; committed into `workers` only on explicit Save (no autosave).
+  const [open, setOpen] = useState<OpenSlotDraft | null>(null);
+  const [openError, setOpenError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
+
+  // Keep already-saved (collapsed) worker and backup picks synced when a harness model list refreshes.
+  useEffect(() => {
+    setWorkers((was) => {
+      let changed = false;
+      const next = was.map((one) => {
+        let draft = one.draft;
+        let backup = one.backup;
+        if (draft.role !== "designer") {
+          const check = revalidated(draft, models.reads[draft.harness]);
+          if (check) {
+            draft = { ...draft, ...check.pick };
+            changed = true;
+          }
+        }
+        if (backup) {
+          const check = revalidated(backup, models.reads[backup.harness]);
+          if (check) {
+            backup = { ...backup, ...check.pick };
+            changed = true;
+          }
+        }
+        return draft === one.draft && backup === one.backup ? one : { ...one, draft, backup };
+      });
+      return changed ? next : was;
+    });
+  }, [models.reads]);
+
   // Somebody to brief: the Chief, or a lead.
   const nobody = !hasChief && leads.length === 0;
-  // Every member waits for a model picked from a usable list of its harness's.
+  // Every saved member waits for a model picked from a usable list of its harness's.
   const waits =
     [
       ...(hasChief ? [{ about: "the Chief", draft: chief }] : []),
@@ -99,11 +133,12 @@ export function NewProjectDialog({
       })
       .find((why) => why !== null) ?? null;
 
-  const usedNamesSoFar: string[] = [
+  const baseUsedNames: string[] = [
     ...(hasChief ? [chief.name.trim()] : []),
     ...leads.map(({ draft }) => draft.name.trim()),
     ...(hasCounsel ? [counsel.name.trim()] : []),
   ].filter(Boolean);
+  const usedNamesSoFar = [...baseUsedNames];
   const expandedWorkers = workers.map((entry) => {
     const count = entry.draft.role === "designer" ? 1 : Math.max(1, Math.min(SLOT_INSTANCES_MOST, entry.count));
     const names = expandInstanceNames(entry.draft.name, count, usedNamesSoFar);
@@ -129,123 +164,204 @@ export function NewProjectDialog({
           backup: idx === 0 ? (backup?.name ?? null) : null,
         })),
   );
+  const fireWorkerById = (id: number) => {
+    setWorkers((was) => was.filter((one) => one.id !== id));
+    setOpen((cur) => (cur && cur.kind !== "hire" && cur.workerId === id ? null : cur));
+    setOpenError(null);
+  };
   const fireNew = (card: SlotCard) => {
     const match = expandedWorkers.find((entry) => entry.names.includes(card.name));
     if (!match) {
       return;
     }
-    setWorkers((was) =>
-      match.count > 1
-        ? was.map((one) => (one.id === match.id ? { ...one, count: Math.max(1, one.count - 1) } : one))
-        : was.filter((one) => one.id !== match.id),
-    );
+    if (match.count > 1) {
+      const nextCount = Math.max(1, match.count - 1);
+      setWorkers((was) => was.map((one) => (one.id === match.id ? { ...one, count: nextCount } : one)));
+      setOpen((cur) => (cur && cur.kind === "edit" && cur.workerId === match.id ? { ...cur, count: Math.min(cur.count, nextCount) } : cur));
+    } else {
+      fireWorkerById(match.id);
+    }
+  };
+  const closeOpen = () => {
+    setOpen(null);
+    setOpenError(null);
+  };
+
+  const openIsBackup = open !== null && (open.kind === "backupAdd" || open.kind === "backupEdit");
+  const openIsDesigner = open !== null && !openIsBackup && open.role === "designer";
+  const openWaits = open && !openIsDesigner ? pickWaits(open.draft, models.reads[open.draft.harness], null) : null;
+  const openSlotLabel = open ? slotWords(open.role, open.tier) : null;
+  const openTargetLabel = open
+    ? openIsBackup
+      ? `backup of ${open.ownerName}`
+      : (openSlotLabel ?? open.role)
+    : null;
+
+  const saveOpen = () => {
+    if (!open || openWaits) {
+      return;
+    }
+    const trimmedName = open.draft.name.trim();
+    if (trimmedName === "") {
+      setOpenError("Give this member a name before saving.");
+      return;
+    }
+    if (!openIsDesigner && open.draft.harness === "") {
+      setOpenError("Choose a harness before saving.");
+      return;
+    }
+    const savedDraft: MemberDraft = { ...open.draft, name: trimmedName };
+    if (open.kind === "hire") {
+      const count = openIsDesigner ? 1 : Math.max(1, Math.min(SLOT_INSTANCES_MOST, open.count));
+      setWorkers((was) => [...was, { id: allocId(), draft: savedDraft, count, backup: null }]);
+    } else if (open.kind === "edit") {
+      const count = openIsDesigner ? 1 : Math.max(1, Math.min(SLOT_INSTANCES_MOST, open.count));
+      setWorkers((was) => was.map((one) => (one.id === open.workerId ? { ...one, draft: savedDraft, count } : one)));
+    } else {
+      setWorkers((was) => was.map((one) => (one.id === open.workerId ? { ...one, backup: savedDraft } : one)));
+    }
+    closeOpen();
   };
 
   const newForms: Partial<Record<TakingRole, SlotOpenForm>> = {};
-  for (const { role } of TAKING_ROLES) {
-    const here = expandedWorkers.flatMap((worker, at) => (worker.draft.role === role ? [{ ...worker, at }] : []));
-    if (here.length === 0) {
-      continue;
-    }
-    const last = here[here.length - 1];
-    newForms[role] = {
-      tier: last && last.draft.role !== "designer" && last.draft.tier !== "" ? (last.draft.tier as Tier) : null,
-      content: here.map(({ id, draft, backup, count, names, at }) => {
-        const slot = slotWords(draft.role, draft.role === "designer" || draft.tier === "" ? null : (draft.tier as Tier));
-        const otherInSlot =
-          draft.role === "designer"
-            ? 0
-            : expandedWorkers
-                .filter((w) => w.id !== id && w.draft.role === draft.role && w.draft.tier === draft.tier)
-                .reduce((sum, w) => sum + w.count, 0);
-        const maxCount = draft.role === "designer" ? 1 : Math.max(1, SLOT_INSTANCES_MOST - otherInSlot);
-        return (
-          <Fragment key={id}>
-            <fieldset className="staff-add">
-              <legend>Hire {slot}</legend>
-              <div className="staff-add-head">
-                <span className="slot-badge">Slot: {slot}</span>
-              </div>
-              <label>
-                Name
-                <input
-                  aria-label={`Name of worker ${at + 1}`}
-                  value={draft.name}
-                  onChange={(event) => setWorkerById(id, (one) => ({ ...one, draft: { ...one.draft, name: event.target.value } }))}
-                  required
-                  autoComplete="off"
-                  spellCheck={false}
-                />
-              </label>
-              {draft.role !== "designer" && maxCount > 1 ? (
-                <div className="slot-count-field">
-                  <span>Instances</span>
-                  <div className="slot-count-picker" role="group" aria-label={`Instances for worker ${at + 1}`}>
-                    {Array.from({ length: maxCount }, (_, idx) => idx + 1).map((n) => (
-                      <button
-                        key={n}
-                        type="button"
-                        className="slot-count-btn"
-                        aria-pressed={count === n}
-                        onClick={() => setWorkerById(id, (one) => ({ ...one, count: n }))}
-                      >
-                        {n}×
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              ) : null}
-              <MemberFields
-                draft={draft}
-                harnesses={harnesses}
-                models={models}
-                onChange={(now) => setWorkerById(id, (one) => ({ ...one, draft: now }))}
-                about={`worker ${at + 1}`}
-                designer={draft.role === "designer"}
-              />
-              {names.length > 1 ? <p className="dialog-note slot-names-preview">Creates: {names.map((n) => `@${n}`).join(", ")}</p> : null}
-              <div className="staff-add-actions">
-                <button type="button" className="quiet-button" onClick={() => setWorkers((was) => was.filter((one) => one.id !== id))}>
-                  Fire
-                </button>
-              </div>
-            </fieldset>
-            {backup ? (
-              <fieldset className="staff-add">
-                <legend>The backup of {draft.name}</legend>
-                <label>
-                  Name
-                  <input
-                    aria-label={`Name of the backup of ${draft.name}`}
-                    value={backup.name}
-                    onChange={(event) => setWorkerById(id, (one) => ({ ...one, backup: one.backup && { ...one.backup, name: event.target.value } }))}
-                    required
-                    autoComplete="off"
-                    spellCheck={false}
-                  />
-                </label>
-                <MemberFields
-                  draft={backup}
-                  harnesses={harnesses}
-                  models={models}
-                  onChange={(now) => setWorkerById(id, (one) => ({ ...one, backup: now }))}
-                  about={`the backup of ${draft.name}`}
-                />
-                <div className="staff-add-actions">
-                  <button type="button" className="quiet-button" onClick={() => setWorkerById(id, (one) => ({ ...one, backup: null }))}>
-                    Fire backup
+  if (open) {
+    const slot = openSlotLabel ?? slotWords(open.role, open.tier);
+    const otherInSlot =
+      openIsBackup || openIsDesigner
+        ? 0
+        : expandedWorkers
+            .filter((w) => (open.kind === "edit" ? w.id !== open.workerId : true) && w.draft.role === open.role && w.draft.tier === (open.tier ?? ""))
+            .reduce((sum, w) => sum + w.count, 0);
+    const maxCount = openIsBackup || openIsDesigner ? 1 : Math.max(1, SLOT_INSTANCES_MOST - otherInSlot);
+    const openCount = open.kind === "hire" || open.kind === "edit" ? Math.max(1, Math.min(maxCount, open.count)) : 1;
+    const namesTakenByOthers = [
+      ...baseUsedNames,
+      ...expandedWorkers.flatMap((w) =>
+        open.kind === "edit" && w.id === open.workerId ? [] : [...w.names, ...(w.backup?.name.trim() ? [w.backup.name.trim()] : [])],
+      ),
+    ];
+    const previewNames =
+      (open.kind === "hire" || open.kind === "edit") && openCount > 1
+        ? expandInstanceNames(open.draft.name, openCount, namesTakenByOthers)
+        : [];
+    const workerIndex =
+      open.kind === "edit"
+        ? Math.max(0, workers.findIndex((one) => one.id === open.workerId))
+        : workers.length;
+    const about = openIsBackup ? `the backup of ${open.ownerName}` : `worker ${workerIndex + 1}`;
+    const legend =
+      open.kind === "backupAdd"
+        ? `Backup for ${open.ownerName}`
+        : open.kind === "backupEdit"
+          ? `Edit backup of ${open.ownerName}`
+          : open.kind === "edit"
+            ? `Edit ${open.draft.name.trim() || slot}`
+            : `Hire ${slot}`;
+
+    newForms[open.role] = {
+      tier: open.tier,
+      content: (
+        <fieldset className="staff-add" key={open.key}>
+          <legend>{legend}</legend>
+          {!openIsBackup ? (
+            <div className="staff-add-head">
+              <span className="slot-badge">Slot: {slot}</span>
+            </div>
+          ) : null}
+          <label>
+            Name
+            <input
+              aria-label={openIsBackup ? `Name of the backup of ${open.ownerName}` : `Name of worker ${workerIndex + 1}`}
+              value={open.draft.name}
+              onChange={(event) => {
+                setOpenError(null);
+                setOpen((cur) => (cur ? { ...cur, draft: { ...cur.draft, name: event.target.value } } : null));
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  saveOpen();
+                }
+              }}
+              autoComplete="off"
+              spellCheck={false}
+              autoFocus
+            />
+          </label>
+          {!openIsBackup && !openIsDesigner && maxCount > 1 ? (
+            <div className="slot-count-field">
+              <span>Instances</span>
+              <div className="slot-count-picker" role="group" aria-label={`Instances for worker ${workerIndex + 1}`}>
+                {Array.from({ length: maxCount }, (_, idx) => idx + 1).map((n) => (
+                  <button
+                    key={n}
+                    type="button"
+                    className="slot-count-btn"
+                    aria-pressed={openCount === n}
+                    onClick={() => setOpen((cur) => (cur && (cur.kind === "hire" || cur.kind === "edit") ? { ...cur, count: n } : cur))}
+                  >
+                    {n}×
                   </button>
-                </div>
-              </fieldset>
+                ))}
+              </div>
+            </div>
+          ) : null}
+          <MemberFields
+            key={open.key}
+            draft={open.draft}
+            harnesses={harnesses}
+            models={models}
+            onChange={(now) => {
+              setOpenError(null);
+              setOpen((cur) => (cur ? { ...cur, draft: now } : null));
+            }}
+            about={about}
+            designer={openIsDesigner}
+          />
+          {previewNames.length > 1 ? <p className="dialog-note slot-names-preview">Creates: {previewNames.map((n) => `@${n}`).join(", ")}</p> : null}
+          {openWaits ? (
+            <p className="dialog-note model-wait" role="status">
+              {openWaits[0]?.toUpperCase()}
+              {openWaits.slice(1)}
+            </p>
+          ) : null}
+          {openError ? (
+            <p className="dialog-refusal" role="alert">
+              {openError}
+            </p>
+          ) : null}
+          <div className="staff-add-actions">
+            <button type="button" className="primary-button" disabled={openWaits !== null} onClick={saveOpen}>
+              Save
+            </button>
+            <button type="button" className="quiet-button" onClick={closeOpen}>
+              Cancel
+            </button>
+            {open.kind === "edit" ? (
+              <button type="button" className="quiet-button" onClick={() => fireWorkerById(open.workerId)}>
+                Fire
+              </button>
+            ) : open.kind === "backupEdit" ? (
+              <button
+                type="button"
+                className="quiet-button"
+                onClick={() => {
+                  const targetId = open.workerId;
+                  setWorkers((was) => was.map((one) => (one.id === targetId ? { ...one, backup: null } : one)));
+                  closeOpen();
+                }}
+              >
+                Fire backup
+              </button>
             ) : null}
-          </Fragment>
-        );
-      }),
+          </div>
+        </fieldset>
+      ),
     };
   }
 
   const start = async () => {
-    if (waits) {
+    if (waits || open !== null) {
       return;
     }
     setBusy(true);
@@ -461,40 +577,82 @@ export function NewProjectDialog({
           <SlotGrid
             cards={newCards}
             forms={newForms}
-            onHire={(role, tier) =>
-              setWorkers((was) => {
-                const slotLimit = role === "designer" ? 1 : SLOT_INSTANCES_MOST;
-                const currentInSlot = was
-                  .filter((one) => one.draft.role === role && (role === "designer" || one.draft.tier === (tier ?? "")))
-                  .reduce((sum, one) => sum + (role === "designer" ? 1 : one.count), 0);
-                if (currentInSlot >= slotLimit) {
-                  return was;
-                }
-                return [
-                  ...was,
-                  {
-                    id: allocId(),
-                    draft: {
-                      ...emptyDraft(nextName(NAME_PREFIX[role], usedNamesSoFar)),
-                      role,
-                      tier: tier ?? "",
-                    },
-                    count: 1,
-                    backup: null,
-                  },
-                ];
-              })
-            }
+            onHire={(role, tier) => {
+              const slotLimit = role === "designer" ? 1 : SLOT_INSTANCES_MOST;
+              const currentInSlot = expandedWorkers
+                .filter((one) => one.draft.role === role && (role === "designer" || one.draft.tier === (tier ?? "")))
+                .reduce((sum, one) => sum + (role === "designer" ? 1 : one.count), 0);
+              if (currentInSlot >= slotLimit) {
+                return;
+              }
+              setOpenError(null);
+              setOpen({
+                key: allocId(),
+                kind: "hire",
+                role,
+                tier: role === "designer" ? null : tier,
+                draft: {
+                  ...emptyDraft(nextName(NAME_PREFIX[role], usedNamesSoFar)),
+                  role,
+                  tier: tier ?? "",
+                },
+                count: 1,
+              });
+            }}
             onFire={fireNew}
-            onBackup={(memberName, what) =>
-              setWorkers((was) =>
-                was.map((one) =>
-                  one.draft.name !== memberName
-                    ? one
-                    : { ...one, backup: what === "remove" ? null : (one.backup ?? { ...emptyDraft(`${memberName}-backup`.slice(0, 32)), role: one.draft.role }) },
-                ),
-              )
-            }
+            onEdit={(memberName) => {
+              const match = expandedWorkers.find((entry) => entry.names[0] === memberName);
+              if (!match) {
+                return;
+              }
+              setOpenError(null);
+              setOpen({
+                key: allocId(),
+                kind: "edit",
+                workerId: match.id,
+                role: match.draft.role,
+                tier: match.draft.role === "designer" ? null : (match.draft.tier as Tier),
+                draft: { ...match.draft },
+                count: match.count,
+              });
+            }}
+            onBackup={(memberName, what) => {
+              const match = expandedWorkers.find((entry) => entry.names[0] === memberName);
+              if (!match) {
+                return;
+              }
+              const tier = match.draft.role === "designer" ? null : (match.draft.tier as Tier);
+              if (what === "remove") {
+                setWorkers((was) => was.map((one) => (one.id === match.id ? { ...one, backup: null } : one)));
+                setOpen((cur) =>
+                  cur && (cur.kind === "backupAdd" || cur.kind === "backupEdit") && cur.workerId === match.id ? null : cur,
+                );
+                setOpenError(null);
+                return;
+              }
+              setOpenError(null);
+              if (what === "change" && match.backup) {
+                setOpen({
+                  key: allocId(),
+                  kind: "backupEdit",
+                  workerId: match.id,
+                  ownerName: memberName,
+                  role: match.draft.role,
+                  tier,
+                  draft: { ...match.backup },
+                });
+              } else {
+                setOpen({
+                  key: allocId(),
+                  kind: "backupAdd",
+                  workerId: match.id,
+                  ownerName: memberName,
+                  role: match.draft.role,
+                  tier,
+                  draft: { ...emptyDraft(`${memberName}-backup`.slice(0, 32)), role: match.draft.role },
+                });
+              }
+            }}
           />
         </fieldset>
         <SpecsSection bridge={bridge} onDraftChange={setSpecsOverride} />
@@ -513,6 +671,11 @@ export function NewProjectDialog({
             Hire the Chief or a lead: someone for you to brief.
           </p>
         ) : null}
+        {openTargetLabel ? (
+          <p className="dialog-note" role="status">
+            Unsaved {openTargetLabel} draft: click Save to keep it, or Cancel to discard it.
+          </p>
+        ) : null}
         {waits ? (
           <p className="dialog-note model-wait" role="status">
             {waits}
@@ -522,7 +685,7 @@ export function NewProjectDialog({
           <button type="button" className="quiet-button" onClick={onClose}>
             Cancel
           </button>
-          <button type="submit" className="primary-button" disabled={busy || nobody || waits !== null}>
+          <button type="submit" className="primary-button" disabled={busy || nobody || waits !== null || open !== null}>
             Start project
           </button>
         </div>

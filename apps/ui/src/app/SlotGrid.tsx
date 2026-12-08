@@ -65,7 +65,7 @@ export function SlotGrid({
   onFire: (card: SlotCard) => void;
   /** Ask for inline confirmation inside the card before firing (live project settings). */
   confirmFire?: boolean;
-  /** None where every form is drawn open (New project): no Edit, nor Change backup. */
+  /** Opens the member's inline edit form (and offers Change backup when a backup is set). */
   onEdit?: (name: string) => void;
   onBackup: (name: string, act: "add" | "change" | "remove") => void;
   /** Clears an active quota/credit/unavailable-model cooldown early (`TEAM-34`). */

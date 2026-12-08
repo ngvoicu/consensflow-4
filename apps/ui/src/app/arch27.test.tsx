@@ -144,10 +144,25 @@ describe("ARCH-27 UI hardening", () => {
     const hireLight = at.querySelector<HTMLButtonElement>("button[aria-label='Hire light worker']");
     expect(hireStd).toBeTruthy();
     expect(hireLight).toBeTruthy();
-    await act(async () => hireStd?.click());
-    await act(async () => hireLight?.click());
+    const pickHarness = async (label: string, value: string) => {
+      const sel = at.querySelector<HTMLSelectElement>(`select[aria-label='${label}']`)!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set?.call(sel, value);
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+    };
+    const clickSave = async () => {
+      const saveBtn = [...at.querySelectorAll<HTMLButtonElement>(".slot-open-row button")].find((b) => b.textContent === "Save")!;
+      await act(async () => saveBtn.click());
+    };
 
-    // Rename worker 2 to "second-custom" and remove worker 1.
+    // Save first worker (w1).
+    await act(async () => hireStd?.click());
+    await pickHarness("Harness for worker 1", "pi");
+    await clickSave();
+
+    // Hire second worker, rename to "second-custom", and save.
+    await act(async () => hireLight?.click());
     const nameInput2 = at.querySelector<HTMLInputElement>("input[aria-label='Name of worker 2']");
     expect(nameInput2).toBeTruthy();
     await act(async () => {
@@ -156,11 +171,14 @@ describe("ARCH-27 UI hardening", () => {
         nameInput2.dispatchEvent(new Event("input", { bubbles: true }));
       }
     });
-    const fireButtons = [...at.querySelectorAll<HTMLButtonElement>(".slot-open-row fieldset button")].filter((b) => b.textContent === "Fire");
-    expect(fireButtons.length).toBe(2);
-    await act(async () => fireButtons[0]?.click());
+    await pickHarness("Harness for worker 2", "pi");
+    await clickSave();
 
-    // Remaining worker keeps "second-custom" cleanly.
+    // Remove first worker via its card Fire button; second worker keeps "second-custom" cleanly.
+    const fireFirst = at.querySelector<HTMLButtonElement>("button[aria-label='Fire w1']")!;
+    await act(async () => fireFirst.click());
+    const editSecond = at.querySelector<HTMLButtonElement>("button[aria-label='Edit second-custom']")!;
+    await act(async () => editSecond.click());
     const remaining = at.querySelector<HTMLInputElement>("input[aria-label='Name of worker 1']");
     expect(remaining?.value).toBe("second-custom");
   });

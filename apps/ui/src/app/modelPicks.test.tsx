@@ -248,6 +248,7 @@ describe("a Refresh checks every pick on that harness against the new list", () 
     expect(sent(pi.calls, "projectStart")).toEqual([]);
 
     set(field(at, "Model for the Chief"), "openai/nova");
+    await act(async () => button(at, "Save").click());
     await send(at);
     expect(sent(pi.calls, "projectStart")).toMatchObject([
       {
@@ -329,6 +330,7 @@ describe("the image designer in the New project form", () => {
     expect(at.querySelector("select[aria-label='Tier of worker 1']")).toBeNull();
     expect(at.querySelector("select[aria-label='Model for worker 1']")).toBeNull();
     expect(at.textContent).toContain("Runs on Codex, which draws with its own image model: no model, effort or tier to pick.");
+    await act(async () => button(at, "Save").click());
     await send(at);
     expect(sent(pi.calls, "projectStart")).toMatchObject([{ members: [{ name: "chief" }, { name: "d1", role: "designer", harness: "codex", model: null, effort: null, tier: null }] }]);
   });

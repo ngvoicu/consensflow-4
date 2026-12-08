@@ -207,7 +207,6 @@ export function App({
   const updateDot = updates ? updateBadge(updateSnapshot) : null;
   const showBanners = Boolean(updates && updateSnapshot && showsUpdatesBanners(updateSnapshot, dismissedUpdate));
   const hostLine = state.kind === "noHost" || state.kind === "connecting" || Boolean(state.health && state.health.status !== "connected");
-  const [closing, setClosing] = useState(false);
   const [sidebarBusy, setSidebarBusy] = useState<string | null>(null);
   const [folds, setFolds] = useState<Folds>(keptFolds);
   const [focusedColumn, setFocusedColumn] = useState<WorkspaceColumn | null>("board");
@@ -512,10 +511,8 @@ export function App({
   };
 
   const closeProjectFor = async (slug: string) => {
-    setClosing(slug === project);
     setSidebarBusy(slug);
     const answer = await ask(link, slug, { call: "projectClose" });
-    setClosing(false);
     setSidebarBusy(null);
     if (!answer.ok) {
       setSaid(answer.why);
@@ -538,11 +535,6 @@ export function App({
       setSaid(`Not started: ${answer.reply.not_started.map((one) => `@${one.member} (${one.why})`).join("; ")}`);
     }
     refresh();
-  };
-  const closeProject = () => {
-    if (project) {
-      void closeProjectFor(project);
-    }
   };
   const openStack =
     dialog?.kind === "stack" && board
@@ -625,9 +617,6 @@ export function App({
         </button>
         <button type="button" className="quiet-button" disabled={!board || !project} onClick={() => project && setDialog({ kind: "settings", slug: project, fromMenu: false })}>
           Project settings
-        </button>
-        <button type="button" className="quiet-button" disabled={!board || !project || board.project.paused || closing} title="End this project's terminals and pause it. Resume brings its team back." onClick={closeProject}>
-          {closing ? "Closing…" : "Close"}
         </button>
         <button type="button" className="primary-button" disabled={state.kind !== "connected"} onClick={() => setDialog({ kind: "newProject" })}>
           New project
@@ -768,6 +757,7 @@ export function App({
                     type="button"
                     className="quiet-button"
                     aria-label={`Close ${one.name}`}
+                    title="End this project's terminals and pause it. Resume brings its team back."
                     disabled={sidebarBusy === one.slug}
                     onClick={() => void closeProjectFor(one.slug)}
                   >

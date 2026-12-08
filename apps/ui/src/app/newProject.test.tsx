@@ -115,6 +115,12 @@ describe("the New project form and hiring from a slot", () => {
     expect(page.querySelector("select[aria-label='Tier of worker 1']")).toBeNull();
     expect(page.querySelector(".slot-open-row .slot-badge")?.textContent).toBe("Slot: complex tester");
     set(field(page, "Harness for worker 1"), "pi");
+    // Not autosaved: card does not appear and Start project waits until Save or Cancel.
+    expect(page.querySelector("td[aria-label='the complex tester slot'] .slot-card")).toBeNull();
+    expect([...page.querySelectorAll("button")].find((one) => one.textContent === "Start project")?.disabled).toBe(true);
+    press(page, "Save");
+    expect(page.querySelector(".slot-open-row")).toBeNull();
+    expect(page.querySelector("td[aria-label='the complex tester slot'] .slot-card")).not.toBeNull();
     press(page, "Start project");
     await act(async () => undefined);
     const started = calls.find((call) => call.call === "projectStart");
@@ -122,6 +128,48 @@ describe("the New project form and hiring from a slot", () => {
       ["chief", "chief", null],
       ["t1", "tester", "complex"],
     ]);
+  });
+
+  it("discards unsaved hire and backup drafts on Cancel and requires harness before saving", async () => {
+    const page = document.createElement("div");
+    document.body.append(page);
+    root = createRoot(page);
+    await act(async () => root?.render(<NewProjectDialog bridge={bridge} onStarted={() => undefined} onClose={() => undefined} />));
+    set(field(page, "directory"), "/work/p");
+    set(field(page, "Harness for the Chief"), "pi");
+    act(() => page.querySelector<HTMLButtonElement>("button[aria-label='Hire light worker']")!.click());
+    // Saving without choosing a harness refuses inline instead of autosaving an incomplete worker.
+    press(page, "Save");
+    expect(page.querySelector(".slot-open-row [role='alert']")?.textContent).toContain("Choose a harness");
+    expect(page.querySelector("td[aria-label='the light worker slot'] .slot-card")).toBeNull();
+    // Cancelling discards the draft cleanly.
+    const rowCancel = [...page.querySelectorAll<HTMLButtonElement>(".slot-open-row button")].find((b) => b.textContent === "Cancel")!;
+    act(() => rowCancel.click());
+    expect(page.querySelector(".slot-open-row")).toBeNull();
+    expect(page.querySelector("td[aria-label='the light worker slot'] .slot-card")).toBeNull();
+
+    // Save a worker, open Add backup, then Cancel -> backup is not attached.
+    act(() => page.querySelector<HTMLButtonElement>("button[aria-label='Hire light worker']")!.click());
+    set(field(page, "Harness for worker 1"), "pi");
+    press(page, "Save");
+    act(() => page.querySelector<HTMLButtonElement>("button[aria-label='Add a backup for w1']")!.click());
+    set(field(page, "Harness for the backup of w1"), "pi");
+    expect(page.querySelector("td[aria-label='the light worker slot']")?.textContent).not.toContain("backup @w1-backup");
+    const backupCancel = [...page.querySelectorAll<HTMLButtonElement>(".slot-open-row button")].find((b) => b.textContent === "Cancel")!;
+    act(() => backupCancel.click());
+    expect(page.querySelector("td[aria-label='the light worker slot']")?.textContent).not.toContain("backup @w1-backup");
+
+    // Edit w1, rename in draft, Cancel -> saved name stays w1; Edit again and Save -> updates.
+    act(() => page.querySelector<HTMLButtonElement>("button[aria-label='Edit w1']")!.click());
+    set(field(page, "Name of worker 1"), "temp-name");
+    expect(page.querySelector("td[aria-label='the light worker slot'] .member-name")?.textContent).toBe("@w1");
+    const editCancel = [...page.querySelectorAll<HTMLButtonElement>(".slot-open-row button")].find((b) => b.textContent === "Cancel")!;
+    act(() => editCancel.click());
+    expect(page.querySelector("td[aria-label='the light worker slot'] .member-name")?.textContent).toBe("@w1");
+    act(() => page.querySelector<HTMLButtonElement>("button[aria-label='Edit w1']")!.click());
+    set(field(page, "Name of worker 1"), "saved-name");
+    press(page, "Save");
+    expect(page.querySelector("td[aria-label='the light worker slot'] .member-name")?.textContent).toBe("@saved-name");
   });
 });
 
