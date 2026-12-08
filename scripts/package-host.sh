@@ -113,8 +113,9 @@ if [ "$TARGET" = "windows-x64" ]; then
     cargo build -q --locked -p cf-conpty
     CONPTY_BIN="$ROOT/target/debug/cf-conpty"
     [ "$HOST_NATIVE" = "windows-x64" ] && CONPTY_BIN="$ROOT/target/debug/cf-conpty.exe"
-    CONPTY_SEED="${CONPTY_SEED:-$ROOT/../consensflow/app/.cache/microsoft.windows.console.conpty.1.25.260930003.nupkg}"
-    if [ -f "$CONPTY_SEED" ]; then
+    # An optional local copy of the pinned ConPTY package, named by CONPTY_SEED.
+    CONPTY_SEED="${CONPTY_SEED:-}"
+    if [ -n "$CONPTY_SEED" ] && [ -f "$CONPTY_SEED" ]; then
         "$CONPTY_BIN" --cache "$(native_path "$ROOT/.cache/conpty")" --into "$(native_path "$STAGE")" --seed "$(native_path "$CONPTY_SEED")"
     else
         "$CONPTY_BIN" --cache "$(native_path "$ROOT/.cache/conpty")" --into "$(native_path "$STAGE")"

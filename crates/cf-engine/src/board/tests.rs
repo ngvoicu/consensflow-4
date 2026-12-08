@@ -1652,7 +1652,7 @@ fn a_feature_is_checked_only_by_its_owners_record_of_what_it_verified() {
     let Err(BoardError::Refused(why)) = l.board.may_accept(l.chief(), &l.project, a.id) else {
         panic!("a lead's finished feature is checked, not accepted")
     };
-    assert!(why.contains("cf4 task check T-1"), "{why}");
+    assert!(why.contains("a feature is checked, not accepted") && !why.contains("cf4 "), "{why}");
     assert!(matches!(l.board.task_check(l.chief(), &l.project, a.id, "  "), Err(BoardError::Refused(_))));
     assert!(matches!(l.board.task_check(&l.w1, &l.project, a.id, "fine"), Err(BoardError::NotAllowed(_))));
     // A worker's task is accepted, not checked.
@@ -1692,7 +1692,7 @@ fn a_defect_in_a_finished_feature_goes_back_to_its_lead_and_the_feature_in_hand_
     assert_eq!(defect.len(), 1);
     assert_eq!(defect[0].task_id, Some(a.id));
     assert!(defect[0].body.contains("hello.txt holds hi! now, not hi"), "{}", defect[0].body);
-    assert!(defect[0].body.contains("cf4 task finish T-1"), "{}", defect[0].body);
+    assert!(defect[0].body.contains("finish T-1 again") && !defect[0].body.contains("cf4 "), "{}", defect[0].body);
     assert_eq!(l.board.inbox(&l.lead, &l.project).unwrap().len(), 1);
 
     // B, and the task out under it, are as they were; B is the one in the lead's hand.
@@ -1738,7 +1738,7 @@ fn a_lead_that_ends_its_turn_with_its_feature_open_and_nothing_out_is_asked_once
     let asked = l.unread_for(&l.lead);
     assert_eq!(asked.len(), 1);
     assert_eq!((asked[0].kind, asked[0].task_id), (MessageKind::Nudge, Some(a.id)));
-    assert!(asked[0].body.contains("cf4 task finish T-1"), "{}", asked[0].body);
+    assert!(asked[0].body.contains("finish it by its task id") && !asked[0].body.contains("cf4 "), "{}", asked[0].body);
     // Asking finishes nothing.
     assert_eq!(l.board.reread(a.id).unwrap().state, TaskState::Working);
     l.board.inbox(&l.lead, &l.project).unwrap();
@@ -1778,7 +1778,8 @@ fn a_question_about_a_reopened_feature_leaves_the_feature_in_hand_as_it_was_and_
     let Err(BoardError::Refused(why)) = l.board.ask(&l.lead, None, "Which bytes?") else {
         panic!("a question is about one feature")
     };
-    assert!(why.contains("T-1") && why.contains("T-3") && why.contains("cf4 ask T-"), "{why}");
+    assert!(why.contains("T-1") && why.contains("T-3") && why.contains("by its task id"), "{why}");
+    assert!(!why.contains("cf4 "), "{why}");
 
     let asked = l.board.ask(&l.lead, Some(a.id), "Is a line end after hi a defect too?").unwrap();
     assert_eq!((asked.task_id, asked.to), (Some(a.id), Party::Member(member_of(l.chief()).id)));
@@ -2170,7 +2171,7 @@ fn each_terminal_of_a_worker_reads_and_is_reminded_of_its_own_task_alone() {
     let on = |task: &Task| demo.board.caller(Some(&format!("pass-w1/{}", task.id))).unwrap();
     // With two open tasks, omitting `--task` is refused as ambiguous (`ARCH-19`).
     let ambiguous = demo.board.say(&Caller::Person, &demo.project, "w1", "Use tabs.").unwrap_err();
-    assert!(ambiguous.to_string().contains("--task"), "{ambiguous}");
+    assert!(ambiguous.to_string().contains("name the task you are writing about"), "{ambiguous}");
     // Naming the task routes the note directly to that task's terminal.
     demo.board.say_about(&Caller::Person, &demo.project, "w1", "Use tabs.", Some(first.id)).unwrap();
     assert_eq!(demo.board.waiting_for(w1, Some(first.id)).unwrap(), 2);
@@ -2260,7 +2261,8 @@ fn a_turn_that_ends_without_the_task_finished_is_nudged_once() {
     assert_eq!(nudge.len(), 1);
     assert_eq!(nudge[0].kind, MessageKind::Nudge);
     assert_eq!(nudge[0].from, Party::Board);
-    assert!(nudge[0].body.contains("cf4 task finish"));
+    // What is wrong is stored; how to finish is said on read, in the worker's channel.
+    assert!(nudge[0].body.contains("finish T-1 with your result") && !nudge[0].body.contains("cf4 "));
 
     // Once is enough for the worker: silent again, it is the Chief who is told, and the
     // worker is written nothing more.
@@ -2390,8 +2392,8 @@ fn a_worker_silent_after_its_reminder_is_told_of_once_and_its_task_stays_open() 
     for part in [
         "Worker w1 ended its turn on T-1 without reporting a result",
         "T-1 is still open",
-        // Each thing it names is the Chief's to run.
-        "cf4 say w1 ",
+        // Each thing it names is the Chief's to do.
+        "write to @w1 on the board about T-1",
     ] {
         assert!(told[0].body.contains(part), "{part:?} is not in: {}", told[0].body);
     }
@@ -2429,7 +2431,7 @@ fn what_a_silent_worker_said_goes_to_the_chief_in_its_own_words() {
         "Last output at turn end",
         "not a report",
         "T-1 is still open",
-        "cf4 say w1 ",
+        "write to @w1 on the board about T-1",
     ] {
         assert!(body.contains(part), "{part:?} is not in: {body}");
     }
@@ -2703,14 +2705,14 @@ fn a_task_that_did_not_reach_its_worker_is_told_of_once_with_what_went_wrong() {
     assert_eq!(told[0].task_id, Some(task.id));
     for part in [
         "T-1 has not reached worker w1: it was told twice and has not read",
-        "cf4 say w1 --task T-1 ",
-        "cf4 say person ",
+        "write to @w1 on the board about T-1",
+        "tell the user what you need",
     ] {
         assert!(told[0].body.contains(part), "{part:?} is not in: {}", told[0].body);
     }
     // What only the person may run is not offered to the Chief. Nothing was changed
     // by a worker that has not read: no changes are offered either.
-    for not in ["cf4 screen", "cf4 team start", "cf4 task diff"] {
+    for not in ["cf4 ", "person"] {
         assert!(!told[0].body.contains(not), "{not:?} is in: {}", told[0].body);
     }
 
@@ -2728,10 +2730,10 @@ fn what_would_get_an_unreached_worker_going_is_said_as_it_is() {
     // door stuck: nothing more is told until the person has had a hand in its terminal.
     // Not started: the person starts it. The Chief is never offered what it cannot do.
     for (gave_up, to_chief, not_to_chief) in [
-        (GaveUp::NotRead, "cf4 say w1 ", "until the user"),
-        (GaveUp::Stuck, "until the user interacts with its terminal", "cf4 say w1 "),
-        (GaveUp::NotStarted, "Only the user can start it", "cf4 say w1 "),
-        (GaveUp::Stopped, "Only the user can start it", "cf4 say w1 "),
+        (GaveUp::NotRead, "write to @w1 on the board", "until the user"),
+        (GaveUp::Stuck, "until the user interacts with its terminal", "write to @w1"),
+        (GaveUp::NotStarted, "Only the user can start it", "write to @w1"),
+        (GaveUp::Stopped, "Only the user can start it", "write to @w1"),
     ] {
         let demo = demo();
         given(&demo);
@@ -2749,8 +2751,8 @@ fn what_would_get_an_unreached_worker_going_is_said_as_it_is() {
         assert!(body.contains(&format!("T-1 has not reached worker w1: {saw}")), "{gave_up:?}: {body}");
         assert!(body.contains(to_chief), "{gave_up:?}: {body}");
         assert!(!body.contains(not_to_chief), "{gave_up:?}: {body}");
-        assert!(body.contains("cf4 say person "), "{gave_up:?}: {body}");
-        assert!(!body.contains("cf4 screen") && !body.contains("cf4 team start"), "{gave_up:?}: {body}");
+        assert!(body.contains("tell the user what you need"), "{gave_up:?}: {body}");
+        assert!(!body.contains("cf4 "), "{gave_up:?}: {body}");
     }
 }
 
@@ -2791,7 +2793,7 @@ fn a_line_to_a_worker_that_holds_no_task_is_refused_with_where_it_belongs() {
         match demo.board.say(writer, &demo.project, "w1", "Thanks, that was it.") {
             Err(BoardError::Refused(why)) => {
                 assert!(why.contains("w1 holds no task"), "{why}");
-                assert!(why.contains("cf4 task new"), "{why}");
+                assert!(why.contains("the brief of its next task, given to w1") && !why.contains("cf4 "), "{why}");
             }
             other => panic!("{other:?}"),
         }
@@ -2821,7 +2823,7 @@ fn an_answer_to_a_worker_whose_task_is_finished_is_refused_and_not_kept_for_its_
     match demo.board.answer(&demo.chief, &demo.project, question, "Yes, add one.") {
         Err(BoardError::Refused(why)) => {
             assert!(why.contains("w1 asked this about T-1, which is finished"), "{why}");
-            assert!(why.contains("Nothing was sent") && why.contains("cf4 task new"), "{why}");
+            assert!(why.contains("Nothing was sent") && why.contains("the brief of a new task given to w1"), "{why}");
         }
         other => panic!("{other:?}"),
     }
@@ -2901,8 +2903,8 @@ fn a_refusal_for_quota_or_credit_is_told_of_once_with_why_and_what_its_harness_s
         "Worker w1's provider refused its turn while holding T-1: its quota ran out, and \
          resets in about 1 h 5 min.\nWhat its harness said (not a report):\n> You've hit your \
          usage limit.\nT-1 is still open: nothing was reported for it. Only the user can inspect \
-         its terminal: cf4 say person \"<what you need>\". Once resolved, send a message to \
-         resume: cf4 say w1 --task T-1 \"<what to do>\"."
+         its terminal: tell the user what you need. Once resolved, send a message to \
+         resume: write to @w1 on the board about T-1."
     );
 }
 
@@ -2922,8 +2924,8 @@ fn a_harness_error_is_told_of_once_for_a_round_with_what_the_harness_said() {
         "Worker w1's harness reported an error while holding T-1. This is a harness error, \
          not a question waiting for an answer.\nWhat the harness said (not a report):\n\
          > API Error: 529 overloaded\nT-1 is still open: nothing was reported for it. Only the \
-         user can inspect its terminal: cf4 say person \"<what you need>\". Once resolved, send \
-         a message to start a turn: cf4 say w1 --task T-1 \"<what to do>\"."
+         user can inspect its terminal: tell the user what you need. Once resolved, send \
+         a message to start a turn: write to @w1 on the board about T-1."
     );
     assert_eq!(demo.board.ledger().task(task.id).unwrap().unwrap().state, TaskState::Queued);
     // The Chief writes to it: a new round, and an error after that is told of again,
@@ -3081,7 +3083,7 @@ fn a_worker_that_does_not_read_in_the_middle_of_its_task_is_not_said_to_be_unrea
         "Worker w1, working on T-1, has not read the last message: \
          it was told twice and has not read",
         // The task did reach it, and it may have changed something.
-        "cf4 say w1 ",
+        "write to @w1 on the board about T-1",
     ] {
         assert!(told[0].body.contains(part), "{part:?} is not in: {}", told[0].body);
     }
@@ -3142,9 +3144,13 @@ fn a_worker_whose_terminal_ended_is_told_of_and_the_person_is_whoever_decides_wi
     assert!(demo.board.tell_of(worker, None, &Trouble::TerminalEnded).unwrap());
     let told = read(&demo, &demo.chief);
     assert!(told[0].body.contains("Worker w1's terminal ended while T-1 was in progress"), "{}", told[0].body);
-    assert!(told[0].body.contains("Send a message to restart it: cf4 say w1 "), "{}", told[0].body);
+    assert!(
+        told[0].body.contains("Send a message to restart it: write to @w1 on the board about T-1"),
+        "{}",
+        told[0].body
+    );
     assert!(!told[0].body.contains("Only the user"), "{}", told[0].body);
-    assert!(!told[0].body.contains("cf4 team start"), "{}", told[0].body);
+    assert!(!told[0].body.contains("cf4 "), "{}", told[0].body);
     assert!(!demo.board.tell_of(worker, None, &Trouble::TerminalEnded).unwrap());
 
     // With no Chief: the person, with what the person can do.
@@ -3239,8 +3245,8 @@ fn a_chief_that_does_not_read_is_told_of_to_the_person() {
         "{}",
         told[0].body
     );
-    assert!(told[0].body.contains("cf4 say person "), "{}", told[0].body);
-    assert!(!told[0].body.contains("cf4 screen"), "{}", told[0].body);
+    assert!(told[0].body.contains("tell the user what you need"), "{}", told[0].body);
+    assert!(!told[0].body.contains("cf4 "), "{}", told[0].body);
 
     // A worker in the middle of its task is told of by its task, and not this way.
     given(&demo);
@@ -3447,7 +3453,7 @@ fn a_member_reading_its_task_for_the_first_time_is_told_nothing_beside_it() {
     given(&demo);
     let read = demo.board.inbox(&demo.worker, &demo.project).unwrap();
     // The task itself is in what it reads.
-    assert_eq!(demo.board.standing_task(member_of(&demo.worker), &read).unwrap(), None);
+    assert_eq!(demo.board.standing_task(member_of(&demo.worker), &read, text::Channel::Cli).unwrap(), None);
 }
 
 #[test]
@@ -3458,7 +3464,7 @@ fn a_member_started_again_in_the_middle_of_its_task_is_told_the_task() {
     // A new pane: its first read holds nothing, and it remembers nothing.
     let read = demo.board.inbox(&demo.worker, &demo.project).unwrap();
     assert!(read.is_empty());
-    let standing = demo.board.standing_task(member_of(&demo.worker), &read).unwrap().unwrap();
+    let standing = demo.board.standing_task(member_of(&demo.worker), &read, text::Channel::Cli).unwrap().unwrap();
     assert!(standing.contains("You hold T-1: Say hi"), "{standing}");
     assert!(standing.contains("Write hi into hello.txt."), "{standing}");
     assert!(standing.contains("cf4 task finish"), "{standing}");
@@ -3481,7 +3487,7 @@ fn a_member_started_again_after_its_task_was_sent_back_is_told_the_task_with_the
     let read = demo.board.inbox(&demo.worker, &demo.project).unwrap();
     assert_eq!(read.len(), 1);
     assert!(read[0].body.contains("And add a full stop."));
-    let standing = demo.board.standing_task(member_of(&demo.worker), &read).unwrap().unwrap();
+    let standing = demo.board.standing_task(member_of(&demo.worker), &read, text::Channel::Cli).unwrap().unwrap();
     assert!(standing.contains("You hold T-1: Say hi"), "{standing}");
     assert!(standing.contains("Write hi into hello.txt."), "{standing}");
     assert!(standing.contains("Make it louder."), "{standing}");
@@ -3499,7 +3505,7 @@ fn a_member_started_again_after_it_reported_is_told_what_it_reported() {
     demo.board.say(&demo.chief, &demo.project, "w1", "Which file did you change?").unwrap();
     let read = demo.board.inbox(&demo.worker, &demo.project).unwrap();
     assert_eq!(read.len(), 1);
-    let standing = demo.board.standing_task(member_of(&demo.worker), &read).unwrap().unwrap();
+    let standing = demo.board.standing_task(member_of(&demo.worker), &read, text::Channel::Cli).unwrap().unwrap();
     assert!(standing.contains("You hold T-1: Say hi"), "{standing}");
     assert!(standing.contains("hello.txt says hi"), "{standing}");
     // It is not told to do the work again.
@@ -3509,8 +3515,8 @@ fn a_member_started_again_after_it_reported_is_told_what_it_reported() {
 #[test]
 fn a_member_that_holds_no_task_is_told_of_none() {
     let demo = demo();
-    assert_eq!(demo.board.standing_task(member_of(&demo.worker), &[]).unwrap(), None);
-    assert_eq!(demo.board.standing_task(member_of(&demo.chief), &[]).unwrap(), None);
+    assert_eq!(demo.board.standing_task(member_of(&demo.worker), &[], text::Channel::Cli).unwrap(), None);
+    assert_eq!(demo.board.standing_task(member_of(&demo.chief), &[], text::Channel::Cli).unwrap(), None);
 }
 
 #[test]
@@ -4064,7 +4070,7 @@ fn a2_01_upgraded_multi_task_slot_and_unblocked_dependents_and_cancel_warning_an
     demo.board.task_cancel(&demo.chief, &demo.project, t3.id, Some("dropped")).unwrap();
     let notes = demo.board.ledger().unread_for_member(member_of(&demo.chief).id).unwrap();
     assert!(
-        notes.iter().any(|m| m.body.contains(&task_label(dep_on_t3.id)) && m.body.contains("--needs")),
+        notes.iter().any(|m| m.body.contains(&task_label(dep_on_t3.id)) && m.body.contains("still needs it")),
         "{notes:?}"
     );
 }
@@ -4808,7 +4814,7 @@ fn a11_06_a_task_moved_to_the_backup_carries_the_notes_and_answers_written_on_it
     let label = task_label(task.id);
     let note = body.find("- @lead1 wrote: Use lowercase.").expect(body);
     let back = body.find(&format!("- {label} needs more work: Lowercase, as said.")).expect(body);
-    let person = body.find("- the person wrote: No trailing newline.").expect(body);
+    let person = body.find("- the user wrote: No trailing newline.").expect(body);
     assert!(note < back && back < person, "{body}");
     assert!(!body.contains("terminal restarted"), "the board's own line stays behind: {body}");
     assert!(board.ledger().unread_for_member(w1.id).unwrap().is_empty(), "nothing of it is w1's");
@@ -4854,4 +4860,43 @@ fn a11_07_a_counsel_reads_nothing_of_a_sibling_counsel() {
     assert!(seen.iter().any(|m| m.body == "For the Chief."));
     assert_eq!(demo.board.without_sibling_counsels(&you, demo.project.id, all.clone()).unwrap(), all);
     assert_eq!(demo.board.without_sibling_counsels(&demo.chief, demo.project.id, all.clone()).unwrap(), all);
+}
+
+#[test]
+fn chief_names_the_chief_only_when_no_member_has_that_name() {
+    // `T-118` #10, `T-123` F17: an exact member name is looked up first.
+    let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
+    let you = Caller::Person;
+    let project = board.project_add(&you, "/work/alias", None).unwrap();
+    let boss = board.member_add(&you, &project, "boss", MemberRole::Chief, "pi", None, &[], "p-boss").unwrap();
+    for name in ["chief", "Chief", "CHIEF"] {
+        assert_eq!(board.party_named(&project, name).unwrap(), Party::Member(boss.id), "{name}");
+    }
+    // A worker that is itself named `chief` is the one so named.
+    let worker = board.member_add(&you, &project, "chief", MemberRole::Worker, "pi", None, &[], "p-w").unwrap();
+    assert_eq!(board.party_named(&project, "chief").unwrap(), Party::Member(worker.id));
+    // Other case still falls back to the Chief: only the exact name is the worker's.
+    assert_eq!(board.party_named(&project, "Chief").unwrap(), Party::Member(boss.id));
+    assert!(matches!(board.party_named(&project, "nobody"), Err(BoardError::NotFound(_))));
+
+    // Without a Chief, `chief` names nobody.
+    let alone = board.project_add(&you, "/work/alias-alone", None).unwrap();
+    assert!(matches!(board.party_named(&alone, "chief"), Err(BoardError::NotFound(_))));
+}
+
+#[test]
+fn a_member_cannot_take_one_of_the_persons_names() {
+    // A member named `person` or `human` could never be written to: those name the person.
+    for name in ["person", "human", PERSON, BOARD] {
+        assert!(!member_name_is_plain(name), "{name}");
+    }
+    for name in ["chief", "w1", "lead-2"] {
+        assert!(member_name_is_plain(name), "{name}");
+    }
+    let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
+    let you = Caller::Person;
+    let project = board.project_add(&you, "/work/names", None).unwrap();
+    for name in ["person", "human"] {
+        assert!(board.member_add(&you, &project, name, MemberRole::Worker, "pi", None, &[], "p").is_err(), "{name}");
+    }
 }

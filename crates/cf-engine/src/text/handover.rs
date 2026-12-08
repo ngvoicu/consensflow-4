@@ -62,11 +62,11 @@ pub fn handover_body(h: &Handover<'_>) -> String {
     };
     let action = match h.cause {
         Some(why) => format!("{} was {why}, moving from {} to {}.", capitalised(&whose), h.from, h.to),
-        None => format!("The person switched {whose} from {} to you, {}.", h.from, h.to),
+        None => format!("The user switched {whose} from {} to you, {}.", h.from, h.to),
     };
     let mut out = format!(
         "You are {who} now. {action} You take over the same board, team, and work; your role instructions are loaded as usual.\n\n\
-         Before you act, check earlier history with cf4 history (newest first; cf4 history --page 2 for older; cf4 history --find \"words\" to search). It is a record, not new requests: do not redo completed work.\n"
+         Before you act, check your earlier conversations in your board history (newest page first; older pages and a word search are there too). It is a record, not new requests: do not redo completed work.\n"
     );
     if let Some(cut) = &h.cut {
         let which = cut.began.map(|began| format!(" (the turn that began {began})")).unwrap_or_default();
@@ -76,7 +76,7 @@ pub fn handover_body(h: &Handover<'_>) -> String {
                 capitalised(earlier)
             )),
             CutBy::Person => out.push_str(&format!(
-                "\n{} was in the middle of a turn{which} when the person stopped or closed it, and that turn was cut off: check what it left half done.",
+                "\n{} was in the middle of a turn{which} when the user stopped or closed it, and that turn was cut off: check what it left half done.",
                 capitalised(earlier)
             )),
             CutBy::Switch => out.push_str(&format!(
@@ -88,13 +88,13 @@ pub fn handover_body(h: &Handover<'_>) -> String {
             Some((label, from, first)) => out.push_str(&format!(
                 " The brief it was working on still needs your attention: {label} from {from}, \"{first}\". You are brought it again after this."
             )),
-            None => out.push_str(" What it was working on is not on the board: read the end of its conversation with cf4 history."),
+            None => out.push_str(" What it was working on is not on the board: read the end of its conversation in your board history."),
         }
         out.push('\n');
     }
     if let Some((said, answered)) = h.last_words {
         let not_yet = if answered { "" } else { ", not answered on the board" };
-        let principal = if h.role == MemberRole::Lead { "The Chief's" } else { "The person's" };
+        let principal = if h.role == MemberRole::Lead { "The Chief's" } else { "The user's" };
         out.push_str(&format!("\n{principal} last message to {earlier} on the board{not_yet}: \"{said}\"\n"));
     }
     if h.open.is_empty() {
@@ -105,7 +105,7 @@ pub fn handover_body(h: &Handover<'_>) -> String {
             out.push_str(&format!("- {line}\n"));
         }
     }
-    let report_to = if h.role == MemberRole::Lead { "the Chief" } else { "the person" };
+    let report_to = if h.role == MemberRole::Lead { "the Chief" } else { "the user" };
     out.push_str(&format!("\nThen tell {report_to} that you have taken over and what you see as next."));
     out
 }

@@ -72,7 +72,6 @@ jobs:
             scripts/build-msix-assets.sh \
             scripts/package-macos-release.sh \
             scripts/package-host.sh \
-            scripts/package-windows.sh \
             scripts/publish-feed.sh \
             scripts/sign-macos.sh
           shellcheck --severity=error scripts/*.sh

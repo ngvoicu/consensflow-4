@@ -1,5 +1,38 @@
 use super::*;
 
+/// Who a member's view is shown to, for what it says of a terminal that is not getting on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Viewer {
+    /// The person: told the `cf4` commands for what only the person can do.
+    Person,
+    /// Counsel looking at a teammate other than another Counsel: told it can read the screen,
+    /// and that only the user starts or resumes anything (`T-123 F16`).
+    Counsel,
+    /// Any other agent: told only what it can do.
+    Member,
+}
+
+impl Viewer {
+    /// How `caller` sees `member`.
+    pub(super) fn of(caller: &Caller, member: &Member) -> Self {
+        match caller {
+            Caller::Person => Self::Person,
+            Caller::Member(c) if c.role.is_counsel() && (!member.role.is_counsel() || member.id == c.id) => {
+                Self::Counsel
+            }
+            Caller::Member(_) => Self::Member,
+        }
+    }
+
+    fn for_the_person(self) -> bool {
+        self == Self::Person
+    }
+
+    fn sees_screen(self) -> bool {
+        matches!(self, Self::Person | Self::Counsel)
+    }
+}
+
 impl BoardRuntime {
     pub(super) fn project_shown(&self, project: &Project, caller: &Caller) -> cf_proto::board::ProjectView {
         let mut shown = Board::project_view(project, caller);
@@ -12,7 +45,7 @@ impl BoardRuntime {
     /// A member as the board shows it, with each of its terminals. Why it is not getting on is
     /// said to whoever reads: to the person with what the person can do; to a member's agent,
     /// which can neither start a member nor look at a terminal, with what it can.
-    pub(super) fn member_view(&self, member: &Member, for_the_person: bool) -> Result<MemberView, BoardError> {
+    pub(super) fn member_view(&self, member: &Member, viewer: Viewer) -> Result<MemberView, BoardError> {
         let ledger = self.board.ledger();
         let keys = self.keys_of(member);
         // Count only active/deliverable unread messages so stale closed-task rows in pre-upgrade
@@ -30,7 +63,7 @@ impl BoardRuntime {
         let first = keys.first().copied().unwrap_or(PaneKey::own(member.id));
         let mut shown = Vec::with_capacity(keys.len());
         for key in &keys {
-            shown.push((*key, self.terminal_shown(member, *key, for_the_person)?));
+            shown.push((*key, self.terminal_shown(member, *key, viewer)?));
         }
         let restarts_at_rest =
             self.slots().get(&PaneKey::own(member.id)).is_some_and(|slot| slot.change_at_rest && slot.live.is_some());
@@ -153,12 +186,8 @@ impl BoardRuntime {
     /// One terminal of a member's as the board shows it: its pane (running, or ended with its
     /// last screen kept), what its harness reports, and why it is not getting on, when it is
     /// not.
-    pub(super) fn terminal_shown(
-        &self,
-        member: &Member,
-        key: PaneKey,
-        for_the_person: bool,
-    ) -> Result<Shown, BoardError> {
+    pub(super) fn terminal_shown(&self, member: &Member, key: PaneKey, viewer: Viewer) -> Result<Shown, BoardError> {
+        let for_the_person = viewer.for_the_person();
         let unread = self.board.waiting_for(key.member, key.task)?;
         // What it is to be brought next: the telling is of that one.
         let newest = self.next_unread(key);
@@ -172,17 +201,19 @@ impl BoardRuntime {
                 slot.is_some_and(|s| s.ended_unread),
             )
         };
-        // The command that shows its last screen: a task's names the task.
-        let screen = match key.task {
-            Some(task) if !member.standing() => {
+        // The command that shows its last screen: a task's names the task. Counsel, which
+        // reads screens in its own channel, is told only that it can.
+        let screen = match (viewer, key.task) {
+            (Viewer::Person, Some(task)) if !member.standing() => {
                 format!("cf4 screen {} {}", member.name, cf_proto::board::task_label(task))
             }
-            _ => format!("cf4 screen {}", member.name),
+            (Viewer::Person, _) => format!("cf4 screen {}", member.name),
+            _ => "read its screen".to_owned(),
         };
         let start_error = start_error.map(|why| {
             if why != ENDED_AS_IT_STARTED {
                 why
-            } else if for_the_person {
+            } else if viewer.sees_screen() {
                 format!("{why}; last screen: {screen}")
             } else {
                 format!("{why}; only the user can inspect the terminal")
@@ -221,10 +252,13 @@ impl BoardRuntime {
                 self.board.under_way_with_nothing_to_read(member, key.task)?.map(|task| {
                     let task = cf_proto::board::task_label(task.id);
                     if for_the_person {
-                        format!("terminal exited while {task} is in progress; restart with: cf4 team start {}", member.name)
+                        format!(
+                            "terminal exited while {task} is in progress; restart with: cf4 team start {}",
+                            member.name
+                        )
                     } else {
                         format!(
-                            "terminal exited while {task} is in progress; send a note to restart it: cf4 say {} \"<text>\"",
+                            "terminal exited while {task} is in progress; a message to @{} about {task} restarts it",
                             member.name
                         )
                     }
@@ -245,7 +279,7 @@ impl BoardRuntime {
                 .and_then(|slot| slot.live.as_ref())
                 .map(|live| live.telling.held(self.now_ms(), newest));
             let look = |why: &str| {
-                if for_the_person {
+                if viewer.sees_screen() {
                     format!("{why}; see: {screen}")
                 } else {
                     format!("{why}; only the user can inspect the terminal")
@@ -284,12 +318,7 @@ impl BoardRuntime {
         let ledger = self.board.ledger();
         let mut members = Vec::new();
         for member in ledger.members(project.id)? {
-            let sees_details = match caller {
-                Caller::Person => true,
-                Caller::Member(c) if c.role.is_counsel() => !member.role.is_counsel() || member.id == c.id,
-                Caller::Member(_) => false,
-            };
-            members.push(self.member_view(&member, sees_details)?);
+            members.push(self.member_view(&member, Viewer::of(caller, &member))?);
         }
         let raw_tasks = ledger.tasks(project.id)?;
         let tasks = self.board.task_views(project.id, &raw_tasks)?;
@@ -307,7 +336,11 @@ impl BoardRuntime {
             project: self.project_shown(project, caller),
             members,
             tasks,
-            unread_for_you: u32::try_from(ledger.unread_for_person(project.id)?.len()).unwrap_or(u32::MAX),
+            // The person's unread count is the person's alone: a member is never shown it.
+            unread_for_you: match caller {
+                Caller::Person => u32::try_from(ledger.unread_for_person(project.id)?.len()).unwrap_or(u32::MAX),
+                Caller::Member(_) => 0,
+            },
             change,
             pending_approvals,
         })

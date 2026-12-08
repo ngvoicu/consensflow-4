@@ -5,9 +5,42 @@ use std::fmt::Write as _;
 use cf_engine::text::{from_the_person, guidance_for, Channel};
 use cf_proto::board::PERSON;
 use cf_proto::{
-    BoardReply, BoardView, MemberRole, MemberView, MessageKind, MessageView, ProgramState, RouteView, TaskState,
-    TaskView,
+    BoardCall, BoardReply, BoardView, MemberRole, MemberView, MessageKind, MessageView, ProgramState, RouteView,
+    TaskState, TaskView,
 };
+
+/// Who reads a reply, for the hints it carries: the person reads the `cf4` commands for what
+/// only the person does; Counsel reads how to see a screen in its own channel; any other agent
+/// reads neither (`T-123 F11`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Reader {
+    /// The person, who starts, resumes and adds team members.
+    person: bool,
+    /// The channel a screen is read in, for a reader that may read one.
+    screen: Option<Channel>,
+}
+
+impl Reader {
+    const PERSON: Self = Self { person: true, screen: Some(Channel::Cli) };
+
+    fn of(caller_role: Option<MemberRole>, channel: Channel) -> Self {
+        match caller_role {
+            None => Self::PERSON,
+            Some(role) if role.is_counsel() => Self { person: false, screen: Some(channel) },
+            Some(_) => Self { person: false, screen: None },
+        }
+    }
+
+    /// How this reader sees `member`'s screen (of `task`'s terminal), where it may.
+    fn screen_of(self, member: &str, task: Option<&str>) -> Option<String> {
+        Some(match (self.screen?, task) {
+            (Channel::Cli, Some(task)) => format!("cf4 screen {member} {task}"),
+            (Channel::Cli, None) => format!("cf4 screen {member}"),
+            (Channel::Mcp, Some(task)) => format!("`screen_read` with member {member} and task_id {task}"),
+            (Channel::Mcp, None) => format!("`screen_read` with member {member}"),
+        })
+    }
+}
 
 fn state_word(state: TaskState) -> &'static str {
     match state {
@@ -36,7 +69,7 @@ fn kind_word(kind: MessageKind) -> &'static str {
     }
 }
 
-fn member_status(member: &MemberView, held_tasks: &[&str]) -> String {
+fn member_status(member: &MemberView, held_tasks: &[&str], reader: Reader) -> String {
     if member.role.takes_tasks() {
         // Strict worker status precedence (`A2-07`):
         // 1. active task held -> busy on <T-n> (live status or starting/held)
@@ -50,7 +83,7 @@ fn member_status(member: &MemberView, held_tasks: &[&str]) -> String {
             } else if let Some(status) = member.status.as_ref() {
                 osc_status_words(status)
             } else if member.running {
-                format!("reports nothing; see: cf4 screen {}", member.name)
+                reports_nothing(reader.screen_of(&member.name, None))
             } else if member.held.is_some() {
                 "held".to_owned()
             } else {
@@ -66,7 +99,14 @@ fn member_status(member: &MemberView, held_tasks: &[&str]) -> String {
         }
         return "available".to_owned();
     }
-    terminal_status(member, member.running, member.status.as_ref(), None)
+    terminal_status(member, member.running, member.status.as_ref(), None, reader)
+}
+
+fn reports_nothing(screen: Option<String>) -> String {
+    match screen {
+        Some(screen) => format!("reports nothing; see: {screen}"),
+        None => "reports nothing".to_owned(),
+    }
 }
 
 fn osc_status_words(status: &cf_proto::Osc7501Record) -> String {
@@ -90,13 +130,11 @@ fn terminal_status(
     running: bool,
     status: Option<&cf_proto::Osc7501Record>,
     task: Option<&str>,
+    reader: Reader,
 ) -> String {
     let Some(status) = status else {
         return if running {
-            match task {
-                Some(task) => format!("reports nothing; see: cf4 screen {} {task}", member.name),
-                None => format!("reports nothing; see: cf4 screen {}", member.name),
-            }
+            reports_nothing(reader.screen_of(&member.name, task))
         } else if member.stopped {
             "paused by person".to_owned()
         } else if task.is_some() {
@@ -267,17 +305,35 @@ fn route_line(task: &TaskView) -> Option<String> {
     })
 }
 
+/// The board as the person reads it on the command line.
 pub fn board(view: &BoardView) -> String {
+    board_for(view, None, Channel::Cli)
+}
+
+/// The board as `caller_role` reads it in `channel` (`None`: the person). An agent is never
+/// shown what only the person does (start, resume, add) nor the person's unread count; Counsel
+/// alone is shown how to read a screen, in its own channel (`T-123 F11`).
+pub fn board_for(view: &BoardView, caller_role: Option<MemberRole>, channel: Channel) -> String {
+    board_as(view, Reader::of(caller_role, channel))
+}
+
+fn board_as(view: &BoardView, reader: Reader) -> String {
     let mut out = format!("{} ({})\n", view.project.name, view.project.dir);
     if view.project.paused {
         // Said first: nothing below is started by the board until it is resumed.
-        out.push_str(
-            "Paused: its team members are not started until it is resumed. Resume it with: cf4 project resume\n",
-        );
+        out.push_str(if reader.person {
+            "Paused: its team members are not started until it is resumed. Resume it with: cf4 project resume\n"
+        } else {
+            "Paused: its team members are not started until the user resumes it.\n"
+        });
     }
     out.push_str("Team\n");
     if view.members.is_empty() {
-        out.push_str("  none yet; add one with: cf4 team add <name> --harness <harness>\n");
+        out.push_str(if reader.person {
+            "  none yet; add one with: cf4 team add <name> --harness <harness>\n"
+        } else {
+            "  none yet\n"
+        });
     }
     for member in &view.members {
         // "standard worker": a member that takes tasks with its tier. A backup is said as whose.
@@ -332,8 +388,15 @@ pub fn board(view: &BoardView) -> String {
             None => runs_on,
         };
         let hands = if member.own_hands { " (own hands)" } else { "" };
-        let _ =
-            write!(out, "  {}  {}{hands}  {}  {}{}", member.name, role, runs_on, member_status(member, &held), holds);
+        let _ = write!(
+            out,
+            "  {}  {}{hands}  {}  {}{}",
+            member.name,
+            role,
+            runs_on,
+            member_status(member, &held, reader),
+            holds
+        );
         if member.unread > 0 {
             let _ = write!(out, "  {} unread", member.unread);
         }
@@ -341,10 +404,18 @@ pub fn board(view: &BoardView) -> String {
             let _ = write!(out, "  held: {why}");
         }
         if let Some(why) = &member.cooldown_reason {
-            if member.role.takes_tasks() && held.is_empty() && !member.stopped {
-                let _ = write!(out, "  (clear with: cf4 team start {})", member.name);
-            } else {
-                let _ = write!(out, "  cooldown: {why} (clear with: cf4 team start {})", member.name);
+            let free = member.role.takes_tasks() && held.is_empty() && !member.stopped;
+            match (free, reader.person) {
+                (true, true) => {
+                    let _ = write!(out, "  (clear with: cf4 team start {})", member.name);
+                }
+                (true, false) => {}
+                (false, true) => {
+                    let _ = write!(out, "  cooldown: {why} (clear with: cf4 team start {})", member.name);
+                }
+                (false, false) => {
+                    let _ = write!(out, "  cooldown: {why}");
+                }
             }
         }
         if let Some(note) = &member.note {
@@ -361,7 +432,7 @@ pub fn board(view: &BoardView) -> String {
                 let _ = write!(
                     out,
                     "    {task}'s terminal: {}",
-                    terminal_status(member, terminal.running, terminal.status.as_ref(), Some(task))
+                    terminal_status(member, terminal.running, terminal.status.as_ref(), Some(task), reader)
                 );
                 if let Some(why) = &terminal.held {
                     let _ = write!(out, "  held: {why}");
@@ -377,10 +448,10 @@ pub fn board(view: &BoardView) -> String {
     for task in &view.tasks {
         let _ = writeln!(out, "  {}", task_line(task, &view.members, &view.tasks));
     }
-    if view.unread_for_you > 0 {
+    if view.unread_for_you > 0 && reader.person {
         let _ = writeln!(out, "For you: {} unread; read with: cf4 inbox", view.unread_for_you);
     }
-    if let Some(pending) = view.pending_approvals.as_deref().filter(|list| !list.is_empty()) {
+    if let Some(pending) = view.pending_approvals.as_deref().filter(|list| !list.is_empty() && reader.person) {
         let _ = writeln!(out, "Pending approval ({}):", pending.len());
         for msg in pending {
             let preview = msg.body.lines().next().unwrap_or("").trim();
@@ -397,7 +468,7 @@ pub fn board(view: &BoardView) -> String {
 fn message_for(channel: Channel, message: &MessageView) -> String {
     // To the agent that reads it, "you" is the agent: the person is named.
     let to_agent = message.to != PERSON;
-    let from = if to_agent && message.from == PERSON { "the person" } else { message.from.as_str() };
+    let from = if to_agent && message.from == PERSON { "the user" } else { message.from.as_str() };
     let mut out = format!("{} · {} from {from}", message.id, kind_word(message.kind));
     if let Some(task) = &message.task_id {
         let _ = write!(out, " · {task}");
@@ -493,8 +564,38 @@ pub fn reply(reply: &BoardReply) -> String {
 }
 
 /// Renders a [`BoardReply`] tailored for either the CLI (`cf4 ...`) or MCP (`task_finish`, etc.)
-/// channel (`ARCH-18`).
+/// channel (`ARCH-18`), for the person, with every task's brief and result in full.
 pub fn reply_for(channel: Channel, reply: &BoardReply) -> String {
+    render(channel, Reader::of(None, channel), true, reply)
+}
+
+/// Whether `call` changes a task: its reply then confirms it in a few lines, without the brief
+/// and result the caller just wrote or can read with `task show` (`btb` #2).
+fn changes_a_task(call: &BoardCall) -> bool {
+    matches!(
+        call,
+        BoardCall::TaskNew { .. }
+            | BoardCall::TaskAssign { .. }
+            | BoardCall::TaskFinish { .. }
+            | BoardCall::TaskAccept { .. }
+            | BoardCall::TaskRework { .. }
+            | BoardCall::TaskCheck { .. }
+    )
+}
+
+/// Renders the reply to `call` for `caller_role` (`None`: the person) in `channel`, for both
+/// `cf4` and `cf4 mcp`: a task's brief and result are shown in full by `task show` alone, and an
+/// agent is never shown what only the person does.
+pub fn reply_for_call(
+    channel: Channel,
+    caller_role: Option<MemberRole>,
+    call: &BoardCall,
+    reply: &BoardReply,
+) -> String {
+    render(channel, Reader::of(caller_role, channel), !changes_a_task(call), reply)
+}
+
+fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardReply) -> String {
     match reply {
         BoardReply::Heard => String::new(),
         BoardReply::ForYou { messages } if messages.is_empty() => "Nothing was written to you here.\n".to_owned(),
@@ -615,14 +716,26 @@ pub fn reply_for(channel: Channel, reply: &BoardReply) -> String {
         }
         BoardReply::History { text, .. } => text.clone(),
         BoardReply::MemberSwitched { member } => match &member.switching_to {
+            // A worker switched to its backup: its own runs stay, its open tasks go.
+            _ if member.role.takes_tasks() => format!(
+                "{} is switched to its backup: its open tasks move to the backup (each as its terminal comes \
+                 to rest, or now), and {} rests for a while.\n",
+                member.name, member.name
+            ),
             Some(to) => format!(
                 "{} is switched to {to} once its turn ends: its terminal is then closed, and a new \
                  conversation is started there and handed what is open.\n",
                 member.name
             ),
-            None => format!(
+            // Only the person reads another member's earlier conversations.
+            None if reader.person => format!(
                 "{} is switched to {}: a new conversation, handed what is open; cf4 history reads the \
                  earlier ones.\n",
+                member.name,
+                runs_on(member)
+            ),
+            None => format!(
+                "{} is switched to {}: a new conversation, handed what is open.\n",
                 member.name,
                 runs_on(member)
             ),
@@ -662,7 +775,7 @@ pub fn reply_for(channel: Channel, reply: &BoardReply) -> String {
         BoardReply::MemberStarted { member, .. } => {
             format!("{} is not stopped. It holds no task: its terminal comes up when it is given one.\n", member.name)
         }
-        BoardReply::Board { board: view } => board(view),
+        BoardReply::Board { board: view } => board_as(view, reader),
         BoardReply::Task { task } => {
             // Shown alone, without the team: `task.assignee_role` still preserves Lead labels.
             let mut out = task_line(task, &[], &[]);
@@ -681,10 +794,10 @@ pub fn reply_for(channel: Channel, reply: &BoardReply) -> String {
             if let Some(route) = route_line(task) {
                 let _ = writeln!(out, "{route}");
             }
-            if !task.brief.is_empty() {
+            if task_in_full && !task.brief.is_empty() {
                 let _ = writeln!(out, "{}", task.brief);
             }
-            if let Some(result) = &task.result {
+            if let Some(result) = task.result.as_ref().filter(|_| task_in_full) {
                 let _ = writeln!(out, "Result: {result}");
             }
             if let Some(check) = &task.checked {
@@ -706,7 +819,7 @@ pub fn reply_for(channel: Channel, reply: &BoardReply) -> String {
         }
         BoardReply::Message { message } => match message.withheld {
             Some(cf_proto::Withheld::Pending) => {
-                format!("{} is queued for the person's approval before delivery to {}.\n", message.id, message.to)
+                format!("{} is queued for the user's approval before delivery to {}.\n", message.id, message.to)
             }
             Some(cf_proto::Withheld::Declined) => {
                 format!("{} to {} is declined (not delivered).\n", message.id, message.to)
@@ -916,7 +1029,7 @@ mod tests {
             more: 0,
             again: false,
         });
-        assert!(text.starts_with("m-4 · note from the person\nPlease add a hello file.\n"), "{text}");
+        assert!(text.starts_with("m-4 · note from the user\nPlease add a hello file.\n"), "{text}");
         assert!(text.contains("The user sent this message directly. Act on it now."), "{text}");
         assert!(text.contains("cf4 say person"), "{text}");
 
@@ -1183,6 +1296,185 @@ mod tests {
         let empty = reply(&BoardReply::Task { task: TaskView { slot_wait: Some(cf_proto::SlotWait::Empty), ..task } });
         assert!(empty.contains("(empty complex reviewer slot)"), "{empty}");
         assert!(empty.contains("no team member holds this slot yet"), "{empty}");
+    }
+
+    fn a_member(name: &str, role: MemberRole) -> MemberView {
+        MemberView {
+            own_hands: false,
+            tier: role.takes_tasks().then_some(cf_proto::Tier::Standard),
+            backup_of: None,
+            stopped: false,
+            note: None,
+            terminals: Vec::new(),
+            started_on: None,
+            restarts_at_rest: false,
+            switching_to: None,
+            name: name.to_owned(),
+            role,
+            harness: "pi".to_owned(),
+            model: None,
+            effort: None,
+            model_name: None,
+            args: Vec::new(),
+            pane_id: None,
+            running: true,
+            status: None,
+            unread: 0,
+            held: None,
+            off: None,
+            cooldown_reason: Some("quota exhausted".to_owned()),
+            cooldown_until_ms: None,
+        }
+    }
+
+    fn a_task() -> TaskView {
+        TaskView {
+            routed: None,
+            id: "T-1".to_owned(),
+            title: "Say hi".to_owned(),
+            brief: "THE WHOLE BRIEF".to_owned(),
+            state: TaskState::Done,
+            assignee: Some("w1".to_owned()),
+            assignee_role: Some(MemberRole::Worker),
+            parent_feature_id: Some("T-9".to_owned()),
+            needs: Some(vec!["T-0".to_owned()]),
+            continue_from: None,
+            slot_wait: None,
+            result: Some("THE WHOLE RESULT".to_owned()),
+            changed_at_ms: 0,
+            checked: None,
+        }
+    }
+
+    fn a_board() -> BoardView {
+        BoardView {
+            project: ProjectView {
+                slug: "demo".to_owned(),
+                name: "Demo".to_owned(),
+                dir: "/work/demo".to_owned(),
+                description: None,
+                paused: true,
+                specs: None,
+            },
+            members: vec![a_member("chief", MemberRole::Chief), a_member("w1", MemberRole::Worker)],
+            tasks: vec![a_task()],
+            unread_for_you: 3,
+            change: 0,
+            pending_approvals: None,
+        }
+    }
+
+    #[test]
+    fn a_task_change_is_confirmed_in_a_few_lines_and_only_task_show_gives_it_whole() {
+        let reply = BoardReply::Task { task: a_task() };
+        let shown =
+            reply_for_call(Channel::Cli, None, &BoardCall::TaskShow { task_id: Some("T-1".to_owned()) }, &reply);
+        assert!(shown.contains("THE WHOLE BRIEF") && shown.contains("Result: THE WHOLE RESULT"), "{shown}");
+        let changes = [
+            BoardCall::TaskNew {
+                title: "t".to_owned(),
+                brief: "b".to_owned(),
+                assignee: None,
+                tier: None,
+                role: None,
+                needs: None,
+                after: None,
+            },
+            BoardCall::TaskAssign { task_id: "T-1".to_owned(), member: "w1".to_owned() },
+            BoardCall::TaskFinish { task_id: None, result: "r".to_owned() },
+            BoardCall::TaskAccept { task_id: "T-1".to_owned() },
+            BoardCall::TaskRework { task_id: "T-1".to_owned(), note: "n".to_owned() },
+            BoardCall::TaskCheck { task_id: "T-1".to_owned(), what: "w".to_owned() },
+        ];
+        for call in &changes {
+            for channel in [Channel::Cli, Channel::Mcp] {
+                let compact = reply_for_call(channel, Some(MemberRole::Chief), call, &reply);
+                assert!(compact.starts_with("T-1  done  w1  Say hi\n"), "{call:?}: {compact}");
+                assert!(compact.contains("Feature: T-9") && compact.contains("Needs: T-0"), "{call:?}: {compact}");
+                assert!(
+                    !compact.contains("THE WHOLE BRIEF") && !compact.contains("THE WHOLE RESULT"),
+                    "{call:?}: {compact}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_agent_reads_the_board_without_what_only_the_person_does() {
+        let view = a_board();
+        let person = board(&view);
+        for hint in ["cf4 project resume", "For you: 3 unread", "cf4 team start w1"] {
+            assert!(person.contains(hint), "{hint}: {person}");
+        }
+        for channel in [Channel::Cli, Channel::Mcp] {
+            for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Worker, MemberRole::Counsel] {
+                let agent = board_for(&view, Some(role), channel);
+                for hint in ["cf4 project resume", "For you:", "cf4 team start", "cf4 team add"] {
+                    assert!(!agent.contains(hint), "{role:?}/{channel:?} {hint}: {agent}");
+                }
+                assert!(agent.contains("until the user resumes it"), "{agent}");
+                // Counsel alone is told how to read a screen, in its own channel.
+                let screen = match (role, channel) {
+                    (MemberRole::Counsel, Channel::Cli) => Some("cf4 screen chief"),
+                    (MemberRole::Counsel, Channel::Mcp) => Some("`screen_read` with member chief"),
+                    _ => None,
+                };
+                match screen {
+                    Some(screen) => assert!(agent.contains(screen), "{role:?}/{channel:?}: {agent}"),
+                    None => assert!(!agent.contains("screen"), "{role:?}/{channel:?}: {agent}"),
+                }
+            }
+        }
+    }
+
+    /// No reply an agent can be given over MCP tells it to run `cf4 …` (`T-123 F11`).
+    #[test]
+    fn no_reply_an_agent_reads_over_mcp_names_the_command_line() {
+        let mut switched = a_member("lead1", MemberRole::Lead);
+        switched.cooldown_reason = None;
+        let mut worker_switched = a_member("w1", MemberRole::Worker);
+        worker_switched.cooldown_reason = None;
+        let mut message = note(MessageKind::Note, "chief", None);
+        message.from = PERSON.to_owned();
+        let replies = [
+            BoardReply::Board { board: a_board() },
+            BoardReply::Task { task: a_task() },
+            BoardReply::TaskCancelled { task: a_task() },
+            BoardReply::Accept { task: a_task() },
+            BoardReply::MemberSwitched { member: switched.clone() },
+            BoardReply::MemberSwitched { member: worker_switched },
+            BoardReply::MemberSwitched { member: MemberView { switching_to: Some("codex".to_owned()), ..switched } },
+            BoardReply::Inbox {
+                messages: vec![
+                    note(MessageKind::Task, "w1", Some("T-1")),
+                    note(MessageKind::Result, "chief", Some("T-1")),
+                    note(MessageKind::Question, "chief", None),
+                    note(MessageKind::Nudge, "w1", Some("T-1")),
+                    message,
+                ],
+                brief: None,
+                standing: None,
+                more: 2,
+                again: false,
+            },
+            BoardReply::Inbox { messages: Vec::new(), brief: None, standing: None, more: 0, again: false },
+            BoardReply::Message { message: note(MessageKind::Note, "chief", None) },
+            BoardReply::RoleBrief { brief: "brief".to_owned(), revision: 1 },
+        ];
+        for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Worker, MemberRole::Counsel] {
+            for reply in &replies {
+                let text = reply_for_call(Channel::Mcp, Some(role), &BoardCall::Show, reply);
+                assert!(!text.contains("cf4 "), "{role:?} {reply:?}:\n{text}");
+            }
+        }
+        // A worker switched to its backup is told where its tasks went, not of a new conversation.
+        let text = reply_for_call(
+            Channel::Mcp,
+            Some(MemberRole::Chief),
+            &BoardCall::Show,
+            &BoardReply::MemberSwitched { member: a_member("w1", MemberRole::Worker) },
+        );
+        assert!(text.contains("its open tasks move to the backup") && !text.contains("new conversation"), "{text}");
     }
 
     #[test]

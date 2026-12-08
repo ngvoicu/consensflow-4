@@ -79,7 +79,7 @@ remove_project() {
     else
       there=$(win "@(Get-CimInstance Win32_Process | Where-Object { \$_.ExecutablePath -like '$WRUN\\home\\*' }).Count" 2> /dev/null || echo '?')
     fi
-    printf 'left running at the end: on %s, %s of the run'"'"'s programs; on this Mac, cf4 remote %s\n' \
+    printf 'left running at the end: on %s, %s of the run'"'"'s programs; on this Mac, cf4 remote start %s\n' \
       "$WIN" "$there" "$( [ -n "$REMOTE_PID" ] && kill -0 "$REMOTE_PID" 2> /dev/null && echo running || echo ended)" >> "$OUT/where.txt"
   fi
 }
@@ -122,13 +122,22 @@ remote_up() {
   [ "${REMOTE_LEGACY_WMI:-0}" = "1" ] || return 0
   if [ -n "$REMOTE_PID" ] && kill -0 "$REMOTE_PID" 2> /dev/null; then return 0; fi
   rm -f "$REMOTE_SOCK"
-  "$ROOT/target/debug/cf4" --socket "$REMOTE_SOCK" remote "$WIN" -- \
-    "& '$WBIN\\cf4.exe' --socket '$WRUN\\home\\host.sock' relay" >> "$RUN/remote.log" 2>&1 &
+  # A saved machine whose relay is the copied cf4.exe, served on $REMOTE_SOCK by `cf4 remote start`.
+  mkdir -p "$RUN/legacy-home"
+  python3 - "$RUN/legacy-home/machines.json" "$WIN" "& '$WBIN\\cf4.exe' --socket '$WRUN\\home\\host.sock' relay" <<'EOF'
+import json, sys
+path, target, relay = sys.argv[1:4]
+machine = {"id": "legacy-wmi", "label": "legacy-wmi", "sshTarget": target, "remoteCf4": relay, "remoteShell": "powershell", "lastOs": "windows"}
+with open(path, "w", encoding="utf-8") as out:
+    json.dump({"version": 1, "machines": [machine]}, out)
+EOF
+  CONSENSFLOW4_HOME="$RUN/legacy-home" "$ROOT/target/debug/cf4" --socket "$REMOTE_SOCK" remote start legacy-wmi \
+    >> "$RUN/remote.log" 2>&1 &
   REMOTE_PID=$!
   n=0
   until [ -S "$REMOTE_SOCK" ]; do
     n=$((n + 1))
-    [ "$n" -le 20 ] || fail "cf4 remote served no socket within 10 s: $(tail -2 "$RUN/remote.log")"
+    [ "$n" -le 20 ] || fail "cf4 remote start served no socket within 10 s: $(tail -2 "$RUN/remote.log")"
     sleep 0.5
   done
 }

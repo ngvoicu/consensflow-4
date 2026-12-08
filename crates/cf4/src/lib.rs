@@ -15,8 +15,6 @@ pub mod catalog;
 pub mod demo;
 pub mod doctor;
 pub mod mcp;
-#[cfg(unix)]
-pub mod remote;
 pub mod render;
 
 use args::{Command, Invocation, TextSource};
@@ -319,29 +317,28 @@ fn live_role_brief(env: &Env, invocation: &Invocation, cwd: &Path, session: Opti
     })
 }
 
+/// A reply as `--json` prints it. The board leaves out each task's `brief` and `result`, which
+/// `cf4 task show <T-n>` gives in full: the whole board of a long project is otherwise hundreds of
+/// kilobytes (`btb` #1). What is left still reads as a [`BoardReply`].
+pub fn json_of(reply: &BoardReply) -> String {
+    let BoardReply::Board { .. } = reply else {
+        return serde_json::to_string_pretty(reply).unwrap_or_default();
+    };
+    let Ok(mut value) = serde_json::to_value(reply) else {
+        return String::new();
+    };
+    if let Some(tasks) = value.pointer_mut("/board/tasks").and_then(serde_json::Value::as_array_mut) {
+        for task in tasks.iter_mut().filter_map(serde_json::Value::as_object_mut) {
+            task.remove("brief");
+            task.remove("result");
+        }
+    }
+    serde_json::to_string_pretty(&value).unwrap_or_default()
+}
+
 /// Whether these arguments run `cf4 relay`, which reads and writes its own input and output.
 pub fn is_relay(args: &[String], cwd: &Path) -> bool {
     args::parse(args, cwd).is_ok_and(|invocation| invocation.command == Command::Relay)
-}
-
-/// Serves the host of another computer on `socket`, through `ssh <ssh> <far…>`: until it cannot.
-#[cfg(unix)]
-fn remote(socket: &Path, ssh: &str, far: &[String], err: &mut dyn Write) -> u8 {
-    let program = cf_process::Program::new("ssh").args(["-o", "BatchMode=yes", "-T", ssh]).args(far.iter().cloned());
-    let _ = writeln!(err, "cf4: the host of {ssh} is served on {}", socket.display());
-    match remote::serve(socket, &program) {
-        Ok(()) => 0,
-        Err(why) => {
-            let _ = writeln!(err, "cf4: {} cannot be served: {why}", socket.display());
-            2
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn remote(_socket: &Path, _ssh: &str, _far: &[String], err: &mut dyn Write) -> u8 {
-    let _ = writeln!(err, "cf4 remote runs where a Unix socket can be made: the Mac and Linux");
-    2
 }
 
 /// Serves a saved remote machine locally over one persistent multiplexed SSH session (`RM-05`).
@@ -507,7 +504,6 @@ pub fn run(
                 }
             };
         }
-        Command::Remote { ssh, far } => return remote(&socket, ssh, far, err),
         Command::RemoteStart { machine } => {
             return remote_start(machine, invocation.socket.as_deref(), env, &runtime, err);
         }
@@ -564,14 +560,20 @@ pub fn run(
         },
         Err(_) if env.text("CF4_MEMBER").is_some() => {
             // An agent in a member: its host runs, or it would not have been started. A harness
-            // that runs commands in a sandbox keeps them from the host's socket.
+            // that runs commands in a sandbox keeps them from the host's socket. Its tools are
+            // named only to an agent that has them: not to `cf4 mcp` itself, and not to a
+            // terminal the board gave the command line alone (`CF4_CHANNEL=cli`, `T-123 F18`).
             let role =
                 env.text("CF4_ROLE").and_then(cf_proto::MemberRole::from_word).unwrap_or(cf_proto::MemberRole::Worker);
-            let tools = catalog::tool_names_for(role).join(", ");
+            let has_tools = invocation.command != Command::Mcp && env.text("CF4_CHANNEL") != Some("cli");
+            let instead = if has_tools {
+                format!(" Use the tools of cf-board instead: {}.", catalog::tool_names_for(role).join(", "))
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 err,
-                "cf4: the board cannot be reached from this shell ({}); a sandbox may be in \
-                 the way. Use the tools of cf-board instead: {tools}.",
+                "cf4: the board cannot be reached from this shell ({}); a sandbox may be in the way.{instead}",
                 socket.display()
             );
             return 2;
@@ -582,11 +584,15 @@ pub fn run(
         }
     };
 
-    let show = |reply: &BoardReply| {
+    // An agent's replies are worded for an agent on the command line; the person's for the person.
+    let caller_role = line.member.as_ref().map(|_| {
+        env.text("CF4_ROLE").and_then(cf_proto::MemberRole::from_word).unwrap_or(cf_proto::MemberRole::Worker)
+    });
+    let show = |call: &BoardCall, reply: &BoardReply| {
         if invocation.json {
-            serde_json::to_string_pretty(reply).unwrap_or_default() + "\n"
+            json_of(reply) + "\n"
         } else {
-            render::reply(reply)
+            render::reply_for_call(cf_engine::text::Channel::Cli, caller_role, call, reply)
         }
     };
     match invocation.command {
@@ -594,7 +600,6 @@ pub fn run(
         Command::Help
         | Command::SessionRole { .. }
         | Command::Relay
-        | Command::Remote { .. }
         | Command::RemoteStart { .. }
         | Command::Doctor => 0,
         Command::Mcp => {
@@ -608,8 +613,8 @@ pub fn run(
                 let _ = runtime.block_on(line.call_from(BoardCall::Started, None));
             }
             mcp::serve_as(input, out, &served, &mut |call, session| {
-                let reply = runtime.block_on(line.call_from(call, session))?;
-                let text = render::reply_for(cf_engine::text::Channel::Mcp, &reply);
+                let reply = runtime.block_on(line.call_from(call.clone(), session))?;
+                let text = render::reply_for_call(cf_engine::text::Channel::Mcp, Some(role), &call, &reply);
                 if not_done(&reply) {
                     Err(text)
                 } else {
@@ -655,11 +660,11 @@ pub fn run(
         }
         Command::Call(ref call) => match runtime.block_on(line.call(call.clone())) {
             Ok(reply) if not_done(&reply) => {
-                let _ = write!(err, "{}", show(&reply));
+                let _ = write!(err, "{}", show(call, &reply));
                 1
             }
             Ok(reply) => {
-                let _ = write!(out, "{}", show(&reply));
+                let _ = write!(out, "{}", show(call, &reply));
                 0
             }
             Err(why) => {
@@ -673,7 +678,7 @@ pub fn run(
             loop {
                 match runtime.block_on(line.call(BoardCall::Show)) {
                     Ok(reply) => {
-                        let text = show(&reply);
+                        let text = show(&BoardCall::Show, &reply);
                         if text != last {
                             let _ = write!(out, "{text}");
                             if watch {
@@ -701,5 +706,61 @@ pub fn run(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cf_proto::{BoardView, MemberRole, ProjectView, TaskState, TaskView};
+
+    use super::*;
+
+    #[test]
+    fn the_boards_json_leaves_out_briefs_and_results_and_still_reads_as_a_reply() {
+        let task = TaskView {
+            routed: None,
+            id: "T-1".to_owned(),
+            title: "Say hi".to_owned(),
+            brief: "A LONG BRIEF".to_owned(),
+            state: TaskState::Done,
+            assignee: Some("w1".to_owned()),
+            assignee_role: Some(MemberRole::Worker),
+            parent_feature_id: None,
+            needs: None,
+            continue_from: None,
+            slot_wait: None,
+            result: Some("A LONG RESULT".to_owned()),
+            changed_at_ms: 0,
+            checked: None,
+        };
+        let board = BoardReply::Board {
+            board: BoardView {
+                project: ProjectView {
+                    slug: "demo".to_owned(),
+                    name: "Demo".to_owned(),
+                    dir: "/work/demo".to_owned(),
+                    description: None,
+                    paused: false,
+                    specs: None,
+                },
+                members: Vec::new(),
+                tasks: vec![task.clone()],
+                unread_for_you: 0,
+                change: 0,
+                pending_approvals: None,
+            },
+        };
+        let json = json_of(&board);
+        assert!(!json.contains("A LONG BRIEF") && !json.contains("A LONG RESULT"), "{json}");
+        assert!(!json.contains("\"brief\"") && !json.contains("\"result\""), "{json}");
+        let BoardReply::Board { board: read } = serde_json::from_str::<BoardReply>(&json).unwrap() else {
+            panic!("{json}")
+        };
+        assert_eq!(read.tasks[0].title, "Say hi");
+        assert_eq!((read.tasks[0].brief.as_str(), read.tasks[0].result.as_deref()), ("", None));
+
+        // `task show` keeps both.
+        let shown = json_of(&BoardReply::Task { task });
+        assert!(shown.contains("A LONG BRIEF") && shown.contains("A LONG RESULT"), "{shown}");
     }
 }

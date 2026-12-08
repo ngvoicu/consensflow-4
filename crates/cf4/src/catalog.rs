@@ -117,17 +117,17 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
     match name {
         "inbox_read" => json!({
             "name": "inbox_read",
-            "description": "Read what is new for you on the ConsensFlow board. Call this when you are told to read your board inbox: it does what `cf4 inbox` does, and reaches the board where a sandbox keeps commands from it.",
+            "description": "Read what is new for you on the ConsensFlow board. Call this when you are told to read your board inbox.",
             "inputSchema": nothing
         }),
         "role_read" => json!({
             "name": "role_read",
-            "description": "Read your current role brief and team capabilities live from the board. It does what `cf4 role` does.",
+            "description": "Read your current role brief and team capabilities live from the board.",
             "inputSchema": nothing
         }),
         "board_show" => json!({
             "name": "board_show",
-            "description": "See the team members, their live status, and the tasks. It does what `cf4 board` does.",
+            "description": "See the team members, their live status, and the tasks.",
             "inputSchema": nothing
         }),
         "history" => {
@@ -148,7 +148,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
             } else {
                 json!({
                     "name": "history",
-                    "description": "Read your past and current conversations (newest page first), search them with `find`, or include tool calls with `tools`. It does what `cf4 history` does.",
+                    "description": "Read your past and current conversations (newest page first), search them with `find`, or include tool calls with `tools`.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -162,12 +162,12 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         }
         "messages_log" => json!({
             "name": "messages_log",
-            "description": "Read every message on the project's board (read-only). It does what `cf4 messages --all` does.",
+            "description": "Read every message on the project's board (read-only).",
             "inputSchema": nothing
         }),
         "screen_read" => json!({
             "name": "screen_read",
-            "description": "Read the rendered plain-text snapshot of a running teammate's live terminal screen (credentials masked). It does what `cf4 screen <member> [<T-n>]` does.",
+            "description": "Read the rendered plain-text snapshot of a running teammate's live terminal screen (credentials masked).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -186,7 +186,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                     "title": text_prop("A short title"),
                     "brief": text_prop("What to do, complete enough to be done alone"),
                     "tier": { "type": "string", "enum": ["critical", "complex", "standard", "light"], "description": "The work tier it needs" },
-                    "role": { "type": "string", "enum": if role == MemberRole::Chief { json!(["lead", "worker", "frontend", "architect", "researcher", "advisor", "reviewer", "tester", "integrator", "designer"]) } else { json!(["worker", "frontend", "architect", "researcher", "advisor", "reviewer", "tester", "integrator", "designer"]) }, "description": "Who does it: lead owns a feature end-to-end (Chief only, no tier); worker changes files; frontend builds UI; architect designs before building; researcher investigates; advisor answers questions; reviewer reviews and reports; tester tests; integrator merges work; designer generates images (no tier). Defaults to worker." },
+                    "role": { "type": "string", "enum": if role == MemberRole::Chief { json!(["lead", "worker", "frontend", "architect", "researcher", "advisor", "reviewer", "tester", "integrator", "designer"]) } else { json!(["worker", "frontend", "architect", "researcher", "advisor", "reviewer", "tester", "integrator", "designer"]) }, "description": "Who does it: lead owns a feature end-to-end (Chief only, no tier); worker changes files; frontend builds UI; architect designs before building; researcher investigates; advisor answers questions; reviewer reviews and reports; tester tests; integrator combines accepted work in the shared folder and runs checks (no merges); designer generates images (no tier). Defaults to worker." },
                     "to": text_prop("A member's name, to give it to that member instead"),
                     "needs": { "type": "array", "items": { "type": "string" }, "description": "Optional prerequisite tasks (e.g. [\"T-1\", \"T-2\"]) that must finish before this task starts" },
                     "after": text_prop("Optional earlier task (e.g. \"T-1\") whose active taking member and archived conversation this task continues")
@@ -209,7 +209,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         "task_show" => match role {
             MemberRole::Chief | MemberRole::Counsel => json!({
                 "name": "task_show",
-                "description": "Read a task's brief, state, dependencies, and result. It does what `cf4 task show <T-n>` does.",
+                "description": "Read a task's brief, state, dependencies, and result.",
                 "inputSchema": {
                     "type": "object",
                     "properties": { "task_id": text_prop("The task (T-<n>)") },
@@ -248,7 +248,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
             }),
             _ => json!({
                 "name": "task_finish",
-                "description": "Report the result of the task you hold: summarize what you changed or found, how you verified it, and any remaining gap. It does what `cf4 task finish` does.",
+                "description": "Report the result of the task you hold: summarize what you changed or found, how you verified it, and any remaining gap.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -281,7 +281,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         }),
         "task_check" => json!({
             "name": "task_check",
-            "description": "Record what you verified yourself of a lead's finished feature: it is shown checked, and the person is told. It does what `cf4 task check` does.",
+            "description": "Record what you verified yourself of a lead's finished feature: it is shown checked, and the user is told.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -293,7 +293,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         }),
         "task_cancel" => json!({
             "name": "task_cancel",
-            "description": "Cancel an unfinished task or feature, revoking its terminal grant and freeing any blocked slot. It does what `cf4 task cancel` does.",
+            "description": "Cancel an unfinished task or feature, revoking its terminal grant and freeing any blocked slot.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -305,7 +305,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         }),
         "team_use_backup" => json!({
             "name": "team_use_backup",
-            "description": "Switch a lead or taking worker to its configured backup, after its current turn or immediately with `now`. For a lead, exchanges runs and arguments with the backup row in place. For a taking worker, rests the primary and moves its open task to the backup. It does what `cf4 team use-backup <name> [--now]` does.",
+            "description": "Switch a lead or taking worker to its configured backup, after its current turn or immediately with `now`. For a lead, exchanges runs and arguments with the backup row in place. For a taking worker, rests the primary and moves its open task to the backup.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -329,7 +329,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         }),
         "ask" => {
             let description = match role {
-                MemberRole::Chief => "Ask the person a question.",
+                MemberRole::Chief => "Ask the user a question.",
                 MemberRole::Lead => "Ask the Chief a question when you are blocked.",
                 _ => "Ask whoever gave you your task a question when you are blocked.",
             };
@@ -352,8 +352,10 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
             json!({ "name": "ask", "description": description, "inputSchema": schema })
         }
         "say" => {
-            let description = if role.coordinates() {
-                "Write to a team member by its name (pass `task_id` when a taking member holds multiple open tasks), or to the person as \"person\" (\"you\" and \"human\" are accepted aliases).".to_owned()
+            let description = if role == MemberRole::Chief {
+                "Write to a team member by its name (pass `task_id` when a taking member holds multiple open tasks), or to the user as \"person\" (\"you\" and \"human\" are accepted aliases).".to_owned()
+            } else if role == MemberRole::Lead {
+                "Write to the Chief, or to a worker holding a task you gave, by its name (pass `task_id` when that worker holds multiple open tasks).".to_owned()
             } else if role.is_counsel() {
                 "Write directly to the user (\"person\" / \"you\"), or draft a note to the Chief — held pending user approval before delivery. Cannot message leads, workers, or another Counsel.".to_owned()
             } else {
@@ -362,11 +364,17 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                     cf_engine::text::NOTES_GO
                 )
             };
+            let to = match role {
+                MemberRole::Chief => "A team member's name, or \"person\" for the user",
+                MemberRole::Lead => "The Chief's name, or the name of a worker holding a task you gave",
+                MemberRole::Counsel => "\"person\" for the user, or the Chief's name",
+                _ => "Your delegator's name (your note goes to whoever gave you your task)",
+            };
             let schema = if role.coordinates() {
                 json!({
                     "type": "object",
                     "properties": {
-                        "to": text_prop("A team member's name, or \"person\""),
+                        "to": text_prop(to),
                         "body": text_prop("The text"),
                         "task_id": text_prop("Optional target task (T-<n>) when messaging a member holding multiple open tasks")
                     },
@@ -376,7 +384,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                 json!({
                     "type": "object",
                     "properties": {
-                        "to": text_prop("A team member's name, or \"person\""),
+                        "to": text_prop(to),
                         "body": text_prop("The text")
                     },
                     "required": ["to", "body"]
@@ -692,6 +700,24 @@ mod tests {
                 let desc = tool["description"].as_str().unwrap();
                 assert!(!desc.contains("its copy"), "{role:?} {} still mentions stale git copy: {desc}", tool["name"]);
                 assert!(!desc.contains("in one line"), "{role:?} {} still enforces one line: {desc}", tool["name"]);
+                // MCP agents get tools, not the CLI: no tool says what `cf4 …` does (`T-118` #7).
+                let whole = tool.to_string();
+                assert!(
+                    !whole.contains("cf4 ") && !whole.contains("It does what"),
+                    "{role:?} {}: {whole}",
+                    tool["name"]
+                );
+                assert!(!whole.contains("the person"), "{role:?} {} says 'the person': {whole}", tool["name"]);
+                assert!(
+                    !whole.contains("merges work"),
+                    "{role:?} {} says the integrator merges: {whole}",
+                    tool["name"]
+                );
+            }
+            // A lead cannot write to the user: its `say` never offers "person" (`T-118` #6).
+            if role == MemberRole::Lead {
+                let say = list.iter().find(|t| t["name"] == "say").unwrap().to_string();
+                assert!(!say.contains("person"), "lead say offers person: {say}");
             }
             if !role.is_counsel() {
                 let ask = list.iter().find(|t| t["name"] == "ask").unwrap()["description"].as_str().unwrap();
@@ -714,8 +740,20 @@ mod tests {
                     .map(|op| op.mcp_name)
                     .filter(|name| *name != "task_check" || has_leads)
                     .collect();
-                let actual: Vec<&str> = cf_engine::text::commands(role, has_leads).into_iter().map(|c| c.op).collect();
+                let commands = cf_engine::text::commands(role, has_leads);
+                let actual: Vec<&str> = commands.iter().map(|c| c.op).collect();
                 assert_eq!(actual, expected, "prompt/catalog drift for {role:?} (has_leads={has_leads})");
+                // Each command's CLI form is `cf4 <cli_verb>` of its catalog operation (`T-118` #14c).
+                for cmd in &commands {
+                    let op = OPERATIONS.iter().find(|op| op.mcp_name == cmd.op).unwrap();
+                    let verb = format!("cf4 {}", op.cli_verb.join(" "));
+                    assert!(
+                        cmd.cli == verb || cmd.cli.starts_with(&format!("{verb} ")),
+                        "{role:?} {}: CLI form {:?} does not start with {verb:?}",
+                        cmd.op,
+                        cmd.cli
+                    );
+                }
             }
         }
     }

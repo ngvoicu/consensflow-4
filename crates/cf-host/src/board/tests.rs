@@ -616,7 +616,7 @@ async fn a2_03_post_creation_coordinator_own_hands_auto_start_and_brief_revision
     assert_eq!(chief_unread.len(), 1, "{chief_unread:?}");
     assert_eq!(lead_unread.len(), 1, "{lead_unread:?}");
     assert!(chief_unread[0].body.contains("The team changed on this board"), "{}", chief_unread[0].body);
-    assert!(chief_unread[0].body.contains("cf4 role"), "{}", chief_unread[0].body);
+    assert_eq!(chief_unread[0].body, text::TEAM_CHANGED_ROLES_NOTE);
 
     // A follow-up edit while the previous team-change note is still unread never stacks duplicates.
     rt.handle(
@@ -678,7 +678,7 @@ async fn a2_03_post_creation_coordinator_own_hands_auto_start_and_brief_revision
     rt.flush_due_team_notices_at(after_tier + TEAM_CHANGE_DEBOUNCE_MS + 1);
     assert_eq!(rt.board.ledger().unread_for_member(chief.id).unwrap().len(), 1);
     assert_eq!(rt.board.ledger().unread_for_member(lead.id).unwrap().len(), 1);
-    assert!(rt.board.ledger().unread_for_member(chief.id).unwrap()[0].body.contains("cf4 board"));
+    assert!(rt.board.ledger().unread_for_member(chief.id).unwrap()[0].body.contains("look at the board"));
 }
 
 #[tokio::test]

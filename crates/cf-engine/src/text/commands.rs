@@ -10,12 +10,11 @@ use super::Channel;
 /// One member-facing board operation rendered inside `{commands}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Command {
-    /// Canonical operation name matching `catalog::Operation::mcp_name`.
+    /// Canonical operation name matching `catalog::Operation::mcp_name`: also the exact MCP
+    /// tool name shown on `Channel::Mcp`.
     pub op: &'static str,
     /// Exact CLI form for `Channel::Cli`.
     pub cli: &'static str,
-    /// Exact MCP tool name for `Channel::Mcp`.
-    pub mcp: &'static str,
     /// Concise plain-English summary tailored to the caller's role.
     pub what: &'static str,
 }
@@ -24,38 +23,21 @@ pub struct Command {
 /// For `Chief`, `task_check` is included only when `has_leads` is `true`.
 pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
     let mut out = vec![
-        Command {
-            op: "inbox_read",
-            cli: "cf4 inbox",
-            mcp: "inbox_read",
-            what: "Read your next unread message (one per turn).",
-        },
-        Command {
-            op: "role_read",
-            cli: "cf4 role",
-            mcp: "role_read",
-            what: "Re-read your live role brief and team roles.",
-        },
+        Command { op: "inbox_read", cli: "cf4 inbox", what: "Read your next unread message (one per turn)." },
+        Command { op: "role_read", cli: "cf4 role", what: "Re-read your live role brief and team roles." },
     ];
     if role.outlives_tasks() {
-        out.push(Command {
-            op: "board_show",
-            cli: "cf4 board",
-            mcp: "board_show",
-            what: "Inspect team members, live status, and tasks.",
-        });
+        out.push(Command { op: "board_show", cli: "cf4 board", what: "Inspect team members, live status, and tasks." });
         out.push(if role.is_counsel() {
             Command {
                 op: "history",
                 cli: "cf4 history [--of <name>] [--page <n>] [--find \"<words>\"] [--tools]",
-                mcp: "history",
                 what: "Read your own or a teammate's saved transcript (newest first; other Counsels blocked).",
             }
         } else {
             Command {
                 op: "history",
                 cli: "cf4 history [--page <n>] [--find \"<words>\"] [--tools]",
-                mcp: "history",
                 what: "Read or search your past conversations (newest first).",
             }
         });
@@ -64,13 +46,11 @@ pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
         out.push(Command {
             op: "messages_log",
             cli: "cf4 messages --all",
-            mcp: "messages_log",
             what: "Read the project's message history (read-only; sibling Counsel messages hidden).",
         });
         out.push(Command {
             op: "screen_read",
             cli: "cf4 screen <name> [<T-n>]",
-            mcp: "screen_read",
             what: "Read a teammate's live terminal screen snapshot (other Counsels blocked).",
         });
     }
@@ -78,9 +58,8 @@ pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
         out.push(Command {
             op: "task_new",
             cli: "cf4 task new \"<title>\" --brief \"<text>\" [--tier <t>] [--role <r>] [--to <name>] [--needs <T-1,T-2>] [--after <T-n>]",
-            mcp: "task_new",
             what: if role == MemberRole::Chief && has_leads {
-                "Create and route a task by tier/role, a feature to leads (`role: \"lead\"`), or directly to one member."
+                "Create and route a task by tier/role, a feature to leads (role lead, no tier), or directly to one member."
             } else {
                 "Create and route a task by tier/role or assign directly to one member."
             },
@@ -88,7 +67,6 @@ pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
         out.push(Command {
             op: "task_assign",
             cli: "cf4 task assign <T-n> <name>",
-            mcp: "task_assign",
             what: "Assign a backlog or waiting task manually.",
         });
     }
@@ -96,19 +74,16 @@ pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
         MemberRole::Chief | MemberRole::Counsel => Command {
             op: "task_show",
             cli: "cf4 task show <T-n>",
-            mcp: "task_show",
             what: "Read a task's brief, state, dependencies, and result.",
         },
         MemberRole::Lead => Command {
             op: "task_show",
             cli: "cf4 task show [T-n]",
-            mcp: "task_show",
             what: "Read a task or your open feature (omit id for the feature you hold).",
         },
         _ => Command {
             op: "task_show",
             cli: "cf4 task show [T-n]",
-            mcp: "task_show",
             what: "Re-read the task you hold (or another task by id).",
         },
     });
@@ -117,14 +92,12 @@ pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
             Command {
                 op: "task_finish",
                 cli: "cf4 task finish [T-n] \"<result>\"",
-                mcp: "task_finish",
                 what: "Finish your feature and send its single result to the Chief (name T-n when finishing a reworked feature).",
             }
         } else {
             Command {
                 op: "task_finish",
                 cli: "cf4 task finish \"<result>\"",
-                mcp: "task_finish",
                 what: "Report your finished result to your delegator.",
             }
         });
@@ -133,13 +106,11 @@ pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
         out.push(Command {
             op: "task_accept",
             cli: "cf4 task accept <T-n>",
-            mcp: "task_accept",
             what: "Accept a done worker task (files are already in this folder).",
         });
         out.push(Command {
             op: "task_rework",
             cli: "cf4 task rework <T-n> \"<what to change>\"",
-            mcp: "task_rework",
             what: if role == MemberRole::Chief && has_leads {
                 "Send a done task back for changes, or reopen a lead's finished feature with a defect."
             } else {
@@ -151,7 +122,6 @@ pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
         out.push(Command {
             op: "task_check",
             cli: "cf4 task check <T-n> \"<what you verified>\"",
-            mcp: "task_check",
             what: "Record what you verified of a lead's finished feature (notifies the user).",
         });
     }
@@ -159,65 +129,47 @@ pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
         out.push(Command {
             op: "task_cancel",
             cli: "cf4 task cancel <T-n> [\"<reason>\"]",
-            mcp: "task_cancel",
             what: "Cancel an unfinished task and free its slot.",
         });
         out.push(Command {
             op: "team_use_backup",
             cli: "cf4 team use-backup <name> [--now]",
-            mcp: "team_use_backup",
             what: if role == MemberRole::Chief {
                 "Switch a lead or worker to its backup after the current turn (or immediately with now)."
             } else {
                 "Switch a worker holding one of your open tasks to its backup."
             },
         });
-        out.push(Command {
-            op: "answer",
-            cli: "cf4 answer <m-n> \"<answer>\"",
-            mcp: "answer",
-            what: "Answer a blocking question.",
-        });
+        out.push(Command { op: "answer", cli: "cf4 answer <m-n> \"<answer>\"", what: "Answer a blocking question." });
     }
     if !role.is_counsel() {
         out.push(match role {
-            MemberRole::Chief => {
-                Command { op: "ask", cli: "cf4 ask \"<question>\"", mcp: "ask", what: "Ask the user a question." }
-            }
+            MemberRole::Chief => Command { op: "ask", cli: "cf4 ask \"<question>\"", what: "Ask the user a question." },
             MemberRole::Lead => Command {
                 op: "ask",
                 cli: "cf4 ask [T-n] \"<question>\"",
-                mcp: "ask",
                 what: "Ask the Chief a blocking question about a feature.",
             },
-            _ => Command {
-                op: "ask",
-                cli: "cf4 ask \"<question>\"",
-                mcp: "ask",
-                what: "Ask your delegator when blocked.",
-            },
+            _ => Command { op: "ask", cli: "cf4 ask \"<question>\"", what: "Ask your delegator when blocked." },
         });
     }
     out.push(match role {
         MemberRole::Chief => Command {
             op: "say",
             cli: "cf4 say <name|person> [--task <T-n>] \"<text>\"",
-            mcp: "say",
             what: "Message a team member (include task id for a worker task) or `person` (the user).",
         },
         MemberRole::Lead => Command {
             op: "say",
             cli: "cf4 say <name> [--task <T-n>] \"<text>\"",
-            mcp: "say",
             what: "Message the Chief or a worker holding your task.",
         },
         MemberRole::Counsel => Command {
             op: "say",
             cli: "cf4 say <person|chief> \"<text>\"",
-            mcp: "say",
             what: "Message `person` immediately, or draft a message to the Chief (held for user approval).",
         },
-        _ => Command { op: "say", cli: "cf4 say <name> \"<text>\"", mcp: "say", what: super::NOTES_GO },
+        _ => Command { op: "say", cli: "cf4 say <name> \"<text>\"", what: super::NOTES_GO },
     });
     out
 }
@@ -228,7 +180,7 @@ pub fn render_commands(role: MemberRole, channel: Channel, has_leads: bool) -> S
         .into_iter()
         .map(|cmd| match channel {
             Channel::Cli => format!("- `{}` — {}", cmd.cli, cmd.what),
-            Channel::Mcp => format!("- `{}` — {}", cmd.mcp, cmd.what),
+            Channel::Mcp => format!("- `{}` — {}", cmd.op, cmd.what),
         })
         .collect();
     if channel == Channel::Cli {
@@ -254,9 +206,14 @@ pub fn from_the_person(channel: Channel) -> &'static str {
     }
 }
 
-/// CLI default action guidance after reading a message.
-pub fn guidance(kind: MessageKind, task: Option<&str>, message: &str, from_lead: bool) -> Option<String> {
-    guidance_for(Channel::Cli, kind, task, message, from_lead)
+/// How a task holder finishes `task` or asks when blocked, in its own `channel`.
+pub(super) fn finish_or_ask(channel: Channel, task: &str) -> String {
+    match channel {
+        Channel::Cli => {
+            format!("When done, run: cf4 task finish {task} \"<result>\". If blocked, run: cf4 ask \"<question>\".")
+        }
+        Channel::Mcp => format!("When done, call `task_finish` (for {task}). If blocked, call `ask`."),
+    }
 }
 
 /// Channel-aware action guidance (`ARCH-18`): MCP tools on `Channel::Mcp`, `cf4` commands on `Channel::Cli`.
@@ -268,14 +225,13 @@ pub fn guidance_for(
     from_lead: bool,
 ) -> Option<String> {
     match (channel, kind, task) {
-        (Channel::Cli, MessageKind::Task, Some(task)) => Some(format!(
-            "Work in this project folder now — reading the brief does not finish it. When done, run: \
-             cf4 task finish {task} \"<result>\". If blocked, run: cf4 ask \"<question>\"."
+        (_, MessageKind::Task, Some(task)) => Some(format!(
+            "Work in this project folder now — reading the brief does not finish it. {}",
+            finish_or_ask(channel, task)
         )),
-        (Channel::Mcp, MessageKind::Task, Some(task)) => Some(format!(
-            "Work in this project folder now — reading the brief does not finish it. When done, call \
-             `task_finish` (for {task}). If blocked, call `ask`."
-        )),
+        // A reminder stores what is wrong in plain words; how to finish or ask is said here,
+        // in the reader's own channel (`T-123 F12`).
+        (_, MessageKind::Nudge, Some(task)) => Some(finish_or_ask(channel, task)),
         (Channel::Cli, MessageKind::Result, Some(task)) if from_lead => Some(format!(
             "Once verified yourself, record it with: cf4 task check {task} \"<what you verified>\". \
              To send a defect back: cf4 task rework {task} \"<defect>\"."

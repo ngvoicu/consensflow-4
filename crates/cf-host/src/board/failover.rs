@@ -432,6 +432,6 @@ impl BoardRuntime {
             .ledger()
             .member(member.id)?
             .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
-        Ok(BoardReply::MemberSwitched { member: self.member_view(&refreshed, matches!(caller, Caller::Person))? })
+        Ok(BoardReply::MemberSwitched { member: self.member_view(&refreshed, Viewer::of(caller, &refreshed))? })
     }
 }

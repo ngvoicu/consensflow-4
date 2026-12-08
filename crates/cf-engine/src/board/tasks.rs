@@ -224,12 +224,12 @@ impl Board {
             let prev_label = task_label(prev.id);
             if prev.state == TaskState::Cancelled {
                 return refused(format!(
-                    "{prev_label} was cancelled; start a fresh task instead of --after {prev_label}"
+                    "{prev_label} was cancelled; start a fresh task instead of continuing after {prev_label}"
                 ));
             }
             let Some(assignee_id) = prev.assignee else {
                 return refused(format!(
-                    "{prev_label} has no team member assigned; --after requires a task assigned to a taking member"
+                    "{prev_label} has no team member assigned; continuing after a task needs one assigned to a taking member"
                 ));
             };
             let member = self
@@ -244,7 +244,7 @@ impl Board {
             }
             if member.role.coordinates() {
                 return refused(format!(
-                    "{prev_label} belongs to {}, a {}; --after continues a task-taking member's session",
+                    "{prev_label} belongs to {}, a {}; continuing after a task continues a task-taking member's session",
                     member.name,
                     member.role.name()
                 ));
@@ -316,10 +316,10 @@ impl Board {
             }
         }
         if role.has_tier() && asked.is_none() {
-            return refused("name the tier too (--tier critical, complex, standard or light)");
+            return refused("name the tier too (critical, complex, standard or light)");
         }
         if !role.has_tier() && asked.is_some() {
-            return refused(format!("a {}'s task has no tier: give it with --role {} alone", role.name(), role.word()));
+            return refused(format!("a {}'s task has no tier: give it with role {} alone", role.name(), role.word()));
         }
         self.ledger.atomic(|| {
             let route = self.route_for(project.id, role, asked)?;
@@ -617,15 +617,11 @@ impl Board {
         let task_id = self.resolve_scoped_task(member, task_id)?;
         let task = match task_id {
             Some(id) => self.ledger.task(id)?,
-            None => self.the_one_meant(member, "name the one you finish", |t| {
-                format!("cf4 task finish {t} \"<its result>\"")
-            })?,
+            None => self.the_one_meant(member, "name the one you finish by its task id")?,
         };
         let Some(task) = task.filter(|task| task.assignee == Some(member.id)) else {
             return Err(BoardError::NotFound(if member.role == MemberRole::Chief {
-                "the Chief holds no task to finish. To tell the person something, run: cf4 say \
-                 you \"<text>\""
-                    .to_owned()
+                "the Chief holds no task to finish. To tell the user something, write to the user instead".to_owned()
             } else {
                 "this team member holds no such task".to_owned()
             }));
@@ -710,12 +706,7 @@ impl Board {
     /// for a member that takes tasks the task of the terminal it calls from. A lead with a
     /// feature sent back to it beside another names which one: which is not guessed: the
     /// refusal says `name_it`, and the `command` for each.
-    pub(super) fn the_one_meant(
-        &self,
-        member: &Member,
-        name_it: &str,
-        command: impl Fn(&str) -> String,
-    ) -> Result<Option<Task>, BoardError> {
+    pub(super) fn the_one_meant(&self, member: &Member, name_it: &str) -> Result<Option<Task>, BoardError> {
         if !member.role.coordinates() {
             return self.held_task(member);
         }
@@ -726,8 +717,7 @@ impl Board {
         }
         open.sort_by_key(|task| task.id);
         let names: Vec<String> = open.iter().map(|task| task_label(task.id)).collect();
-        let commands: Vec<String> = names.iter().map(|name| command(name)).collect();
-        refused(format!("{} holds {} open; {name_it}: {}", member.name, text::and_list(&names), commands.join(", or ")))
+        refused(format!("{} holds {} open; {name_it}", member.name, text::and_list(&names)))
     }
 
     /// Whether a task is a lead's feature: the task a lead holds.
@@ -760,9 +750,7 @@ impl Board {
         let task = self.task_in(project, task_id)?;
         let label = task_label(task.id);
         let Some(lead) = self.a_leads(&task)? else {
-            return refused(format!(
-                "{label} is not a lead's feature; a task's result is accepted: cf4 task accept {label}"
-            ));
+            return refused(format!("{label} is not a lead's feature; a task's result is accepted, not checked"));
         };
         self.owns(caller, &task, "check")?;
         if !matches!(task.state, TaskState::Finished | TaskState::Checked) {
@@ -808,9 +796,9 @@ impl Board {
             let label = task_label(task.id);
             return refused(if matches!(task.state, TaskState::Finished | TaskState::Checked) {
                 format!(
-                    "{label} was finished by its lead, {}; a feature is checked, not accepted. To record \
-                     what you verified yourself: cf4 task check {label} \"<what you verified, and how>\". \
-                     To send a defect back: cf4 task rework {label} \"<the defect, and how to see it>\"",
+                    "{label} was finished by its lead, {}; a feature is checked, not accepted. Check it \
+                     with what you verified yourself, and how; or send it back for rework with the defect, \
+                     and how to see it",
                     lead.name
                 )
             } else {
@@ -870,8 +858,7 @@ impl Board {
         if !may {
             return refused(match &lead {
                 Some(lead) => format!(
-                    "{label} is not finished by its lead, {name}, yet; to tell it something, write to \
-                     it: cf4 say {name} \"<text>\"",
+                    "{label} is not finished by its lead, {name}, yet; to tell it something, write to @{name}",
                     name = lead.name
                 ),
                 None => format!("{label} is not reported as done; only a done task is sent back"),
@@ -942,12 +929,12 @@ impl Board {
             Caller::Member(lead) if lead.role == MemberRole::Lead => {
                 if task.given_by != Some(lead.id) && task.assignee != Some(lead.id) {
                     return Err(BoardError::NotAllowed(format!(
-                        "only the person, the Chief, or the lead who owns {label} may cancel it"
+                        "only the user, the Chief, or the lead who owns {label} may cancel it"
                     )));
                 }
             }
             Caller::Member(_) => {
-                return Err(BoardError::NotAllowed("only coordinators or the person may cancel a task".to_owned()))
+                return Err(BoardError::NotAllowed("only coordinators or the user may cancel a task".to_owned()))
             }
         }
         if matches!(task.state, TaskState::Finished | TaskState::Checked | TaskState::Cancelled) {
@@ -996,7 +983,7 @@ impl Board {
         if !waiting_deps.is_empty() {
             let owner = self.owner_of(&task)?;
             let note = format!(
-                "{label} was cancelled, but {} still lists it in --needs and will wait until cancelled or reassigned.",
+                "{label} was cancelled, but {} still needs it and will wait until cancelled or reassigned.",
                 text::and_list(&waiting_deps)
             );
             self.send(

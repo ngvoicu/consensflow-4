@@ -664,7 +664,7 @@ fn a_feature_given_to_a_lead_is_finished_by_it_checked_by_the_chief_and_comes_ba
         scene.out("chief-read.txt")
     );
     // An accept is not a check: refused, with how to record one.
-    assert!(scene.out("accept.txt").contains("cf4 task check T-1"), "{}", scene.out("accept.txt"));
+    assert!(scene.out("accept.txt").contains("a feature is checked, not accepted"), "{}", scene.out("accept.txt"));
     scene.cf4_as_chief(&["task", "new", "Next", "--brief", "another feature", "--to", "lead1"]);
     scene.wait_task("T-2", TaskState::Working);
     // Its task read by w1 before anything is sent back, so that what is seen after is what

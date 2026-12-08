@@ -710,7 +710,7 @@ impl Board {
                     from: Party::Board,
                     task_id: None,
                     kind: MessageKind::Note,
-                    body: &text::own_hands_note(member.role, on),
+                    body: &text::own_hands_note(on),
                     reply_to: None,
                 },
                 self.now(),

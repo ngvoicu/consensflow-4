@@ -97,7 +97,7 @@ impl Board {
                             message_label(read),
                             self.party_name(message.from).map(|from| {
                                 if from == PERSON {
-                                    "the person".to_owned()
+                                    "the user".to_owned()
                                 } else {
                                     format!("@{from}")
                                 }
@@ -116,7 +116,7 @@ impl Board {
             let cause_text = match switching.cause {
                 SwitchCause::Person => None,
                 SwitchCause::ToBackup { by } => Some(match by {
-                    Party::Person => "switched to its backup by the person".to_owned(),
+                    Party::Person => "switched to its backup by the user".to_owned(),
                     Party::Member(id) => format!("switched to its backup by @{}", self.party_name(Party::Member(*id))?),
                     Party::Board => "switched to its backup by the board".to_owned(),
                 }),
@@ -195,10 +195,7 @@ impl Board {
             let on = question.task_id.map(|task| format!(" on {}", task_label(task))).unwrap_or_default();
             let who = self.party_name(question.from)?;
             let first: String = question.body.lines().next().unwrap_or_default().chars().take(200).collect();
-            open.push(format!(
-                "@{who} asks{on}: \"{first}\" (cf4 answer {} \"<your answer>\")",
-                message_label(question.id)
-            ));
+            open.push(format!("@{who} asks{on}: \"{first}\" (question {}, to answer)", message_label(question.id)));
         }
         let tasks = self.ledger.tasks(member.project_id)?;
         for task in tasks.iter().filter(|task| task.given_by == Some(member.id)) {
@@ -208,21 +205,16 @@ impl Board {
             };
             let label = task_label(task.id);
             match task.state {
-                TaskState::Done => open.push(format!(
-                    "{label} \"{}\": {with}'s result waits for your decision (cf4 task show {label})",
-                    task.title
-                )),
+                TaskState::Done => {
+                    open.push(format!("{label} \"{}\": {with}'s result waits for your decision", task.title));
+                }
                 TaskState::Queued
                 | TaskState::Working
                 | TaskState::Waiting
                 | TaskState::Lined
                 | TaskState::Backlog
                 | TaskState::Reopened => {
-                    open.push(format!(
-                        "{label} \"{}\" is with {with}, {} (cf4 task show {label})",
-                        task.title,
-                        state_word(task.state)
-                    ));
+                    open.push(format!("{label} \"{}\" is with {with}, {}", task.title, state_word(task.state)));
                 }
                 TaskState::Finished | TaskState::Checked | TaskState::Cancelled => {}
             }
@@ -235,16 +227,12 @@ impl Board {
                 )
         }) {
             let label = task_label(task.id);
-            open.push(format!(
-                "{label} \"{}\" is yours, {} (cf4 task show {label})",
-                task.title,
-                state_word(task.state)
-            ));
+            open.push(format!("{label} \"{}\" is yours, {}", task.title, state_word(task.state)));
         }
         let waiting = self.ledger.unread_for_member(member.id)?.len();
         if waiting > 0 {
             open.push(format!(
-                "{waiting} message{} wait{} for you: cf4 inbox brings them, one at a time",
+                "{waiting} message{} wait{} for you in your board inbox, brought one at a time",
                 if waiting == 1 { "" } else { "s" },
                 if waiting == 1 { "s" } else { "" }
             ));
@@ -260,7 +248,12 @@ impl Board {
     /// Nothing when the member holds no task, and nothing when the task itself is among what
     /// it reads now: reading it is being told it. A note that sends a task back is not the
     /// task.
-    pub fn standing_task(&self, member: &Member, read_now: &[Message]) -> Result<Option<String>, BoardError> {
+    pub fn standing_task(
+        &self,
+        member: &Member,
+        read_now: &[Message],
+        channel: text::Channel,
+    ) -> Result<Option<String>, BoardError> {
         let Some(task) = self.held_task(member)? else {
             return Ok(None);
         };
@@ -275,7 +268,7 @@ impl Board {
         let earlier: Vec<&str> =
             sent_back.iter().filter(|note| !reads_now(note)).map(|note| note.body.as_str()).collect();
         let reported = (task.state == TaskState::Done).then(|| task.result.as_deref().unwrap_or(""));
-        Ok(Some(text::standing_task(&task_label(task.id), &task.title, &task.brief, &earlier, reported)))
+        Ok(Some(text::standing_task(&task_label(task.id), &task.title, &task.brief, &earlier, reported, channel)))
     }
 
     /// Whoever decides on a worker's task (the Chief; the person where there is none) is
@@ -335,7 +328,10 @@ impl Board {
         }
         if !member.role.allows_backup() {
             return refused(if member.role.outlives_tasks() {
-                format!("{name} has one seat: the person switches what it runs on (cf4 team switch {name} …)")
+                match caller {
+                    Caller::Person => format!("{name} has one seat: switch what it runs on (cf4 team switch {name} …)"),
+                    Caller::Member(_) => format!("{name} has one seat: only the user can switch what it runs on"),
+                }
             } else {
                 format!("{name} is an image designer and has no backup")
             });
@@ -358,15 +354,23 @@ impl Board {
             }
             Caller::Member(_) => {
                 return Err(BoardError::NotAllowed(
-                    "only the person, the Chief, or a lead owning the worker's task may switch to a backup".to_owned(),
+                    "only the user, the Chief, or a lead owning the worker's task may switch to a backup".to_owned(),
                 ));
             }
         }
         let Some(backup) = self.ledger.backup_of(member.id)? else {
-            return refused(format!("{name} has no backup: add one with cf4 team backup {name} …"));
+            return refused(match caller {
+                Caller::Person => format!("{name} has no backup: add one with cf4 team backup {name} …"),
+                Caller::Member(_) => format!("{name} has no backup; only the user can add one"),
+            });
         };
         if backup.stopped {
-            return refused(format!("{} is stopped: start it first (cf4 team start {})", backup.name, backup.name));
+            return refused(match caller {
+                Caller::Person => {
+                    format!("{} is stopped: start it first (cf4 team start {})", backup.name, backup.name)
+                }
+                Caller::Member(_) => format!("{} is stopped; only the user can start it", backup.name),
+            });
         }
         if member.standing() && self.ledger.switch_of(member.id)?.is_some() {
             return refused(format!("{name} is switching already"));
@@ -560,7 +564,7 @@ impl Board {
                 body.push_str(&format!("\n\nSince it was given to @{}, it was told, the latest last:", member.name));
                 for message in &since {
                     let who = match message.from {
-                        Party::Person => "the person".to_owned(),
+                        Party::Person => "the user".to_owned(),
                         from => format!("@{}", self.party_name(from)?),
                     };
                     body.push_str("\n- ");
@@ -667,6 +671,7 @@ impl Board {
             }
             let to = self.answers_to(&member, None)?;
             self.mark_what_did_not_arrive(&member)?;
+            let (reader_role, chief) = self.reader_of(to, member.project_id)?;
             self.send(
                 &NewMessage {
                     project_id: member.project_id,
@@ -674,13 +679,27 @@ impl Board {
                     from: Party::Board,
                     task_id: None,
                     kind: MessageKind::Note,
-                    body: &text::unread_body(&member.name, member.role, why, gave_up, to == Party::Person),
+                    body: &text::unread_body(&member.name, member.role, why, gave_up, reader(reader_role, &chief)),
                     reply_to: None,
                 },
                 self.now(),
             )?;
             Ok(true)
         })
+    }
+
+    /// Who reads a notice sent `to`: the person, or a coordinator's role, with the project's
+    /// Chief's name for a lead to report to (`T-125 F-09`).
+    fn reader_of(&self, to: Party, project_id: i64) -> Result<(Option<MemberRole>, Option<String>), BoardError> {
+        let role = match to {
+            Party::Member(id) => self.ledger.member(id)?.map(|member| member.role),
+            Party::Person | Party::Board => None,
+        };
+        let chief = match role {
+            Some(MemberRole::Lead) => self.ledger.chief(project_id)?.map(|chief| chief.name),
+            _ => None,
+        };
+        Ok((role, chief))
     }
 
     /// The message that did not get to a member's terminal is the one it is to be brought
@@ -726,6 +745,7 @@ impl Board {
         if matches!(trouble, Trouble::NotReached { .. }) {
             self.mark_what_did_not_arrive(member)?;
         }
+        let (reader_role, chief) = self.reader_of(to, member.project_id)?;
         self.send(
             &NewMessage {
                 project_id: member.project_id,
@@ -745,7 +765,7 @@ impl Board {
                             (TaskState::Queued, Some(_)) => text::Unread::SentBack,
                             _ => text::Unread::Later,
                         },
-                        for_the_person: to == Party::Person,
+                        reader: reader(reader_role, &chief),
                         reported_before: task.result.is_some(),
                     },
                     trouble,
@@ -986,7 +1006,7 @@ impl Board {
             }
             let to = match self.owner_of(first)? {
                 Party::Member(_) => "the Chief",
-                Party::Person | Party::Board => "the person",
+                Party::Person | Party::Board => "the user",
             };
             let names: Vec<String> = not_nudged.iter().map(|task| task_label(task.id)).collect();
             self.send(
@@ -1084,5 +1104,14 @@ impl Board {
             self.now(),
         )?;
         Ok(true)
+    }
+}
+
+/// The [`text::Reader`] of a notice whose recipient [`Board::reader_of`] found.
+fn reader(role: Option<MemberRole>, chief: &Option<String>) -> text::Reader<'_> {
+    match role {
+        None => text::Reader::Person,
+        Some(MemberRole::Lead) => text::Reader::Lead { chief: chief.as_deref() },
+        Some(_) => text::Reader::Chief,
     }
 }

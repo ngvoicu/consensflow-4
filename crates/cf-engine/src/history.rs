@@ -120,7 +120,7 @@ fn framed(pages: Vec<Vec<String>>, top: impl Fn(usize, usize) -> String, more: &
             let n = at + 1;
             let mut page = format!("{}\n\n{}", top(n, count), parts.join("\n\n"));
             if n < count {
-                page.push_str(&format!("\n\nOlder: {more} --page {}", n + 1));
+                page.push_str(&format!("\n\nOlder: page {}{more}", n + 1));
             }
             page.push('\n');
             page
@@ -140,7 +140,7 @@ pub fn pages(who: &str, conversations: &[Told]) -> Vec<String> {
             let which = if n == 1 { "the most recent" } else { "older" };
             format!("The history of {who}, page {n} of {count}: {which}.")
         },
-        "cf4 history",
+        "",
     )
 }
 
@@ -162,7 +162,7 @@ pub fn found(who: &str, conversations: &[Told], words: &str) -> Vec<String> {
     framed(
         packed(&parts(&held)),
         |n, count| format!("What {who}'s history says of \"{words}\", page {n} of {count}."),
-        &format!("cf4 history --find \"{words}\""),
+        " of this search",
     )
 }
 
@@ -209,7 +209,7 @@ mod tests {
             );
         }
         assert!(pages[0].starts_with(&format!("The history of the Chief, page 1 of {}: the most recent.", pages.len())));
-        assert!(pages[0].contains("entry 399") && pages[0].trim_end().ends_with("Older: cf4 history --page 2"));
+        assert!(pages[0].contains("entry 399") && pages[0].trim_end().ends_with("Older: page 2"));
         let last = pages.last().unwrap();
         assert!(last.contains("── one ──") && last.contains("entry 000") && !last.contains("Older:"));
         // Every entry is on exactly one page, and in order across them from the last page up.

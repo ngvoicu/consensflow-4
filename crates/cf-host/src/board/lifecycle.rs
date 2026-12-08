@@ -979,9 +979,9 @@ impl BoardRuntime {
         let path = cf_base::paths::with_first(cf4_dir, Some(&crate::found::programs_path(&self.cfg.env)));
         let role_in = self.role_in(member, Some(key));
         let role = role_in.word();
-        // Whether it does the work with its own hands, as it was at this start: told to the
-        // board's tools too, which hand the role's text to a harness that reads it there.
-        let own_hands = if member.own_hands { "1" } else { "0" };
+        let supports_mcp = harness.meta().capabilities.supports_mcp;
+        // Which of the board's interfaces this terminal gets, for `cf4` to word what it says.
+        let channel = if supports_mcp { "mcp" } else { "cli" };
         // Issue an opaque revocable per-run grant (`ARCH-02`) bound to `(member.id, key.task, gen)`
         // so a worker terminal can neither forge a sibling task's pass nor call the board after
         // its terminal is accepted, stopped, or failed over.
@@ -998,7 +998,7 @@ impl BoardRuntime {
             ("CF4_SOCKET".to_owned(), socket.clone()),
             ("CF4_MEMBER".to_owned(), grant.clone()),
             ("CF4_ROLE".to_owned(), role.to_owned()),
-            ("CF4_OWN_HANDS".to_owned(), own_hands.to_owned()),
+            ("CF4_CHANNEL".to_owned(), channel.to_owned()),
             ("PATH".to_owned(), path.to_string_lossy().into_owned()),
         ];
         if let Some(task) = key.task {
@@ -1014,12 +1014,11 @@ impl BoardRuntime {
                 ("CF4_SOCKET".to_owned(), socket),
                 ("CF4_MEMBER".to_owned(), grant.clone()),
                 ("CF4_ROLE".to_owned(), role.to_owned()),
-                ("CF4_OWN_HANDS".to_owned(), own_hands.to_owned()),
-                // The roles its team holds, for a coordinator's text the board's tools give.
-                ("CF4_ROLES".to_owned(), held.iter().map(|role| role.word()).collect::<Vec<_>>().join(",")),
+                ("CF4_CHANNEL".to_owned(), "mcp".to_owned()),
             ],
         };
-        let (brief, placed_specs) = self.role_brief_for(&project, member, role_in, &held, true);
+        let (brief, placed_specs) =
+            self.role_brief_for(&project, member, role_in, &held, channel_of(supports_mcp), true);
         let brief_revision = fnv1a_64(brief.as_bytes());
         let roster_revision = self.roster_revision(project.id);
         // As the harness itself will resolve it: a folder trusted for the launch is named so.
@@ -1224,7 +1223,7 @@ impl BoardRuntime {
                 healthy_turns: 0,
                 had_person_input: false,
                 started_on: (member.harness.clone(), runs),
-                supports_mcp: harness.meta().capabilities.supports_mcp,
+                supports_mcp,
                 last_reply: spec.last_reply,
                 last_seen_reply: None,
                 read_this_turn: None,

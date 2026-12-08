@@ -11,7 +11,7 @@ pub use cf_base::env::Env;
 pub use cf_harness::{DeliveryDoor, Flag, Harness, LaunchFile, LaunchSpec, MemberLaunch, StatusSource};
 pub use cf_host::{BoardConfig, HostClient, HostServer};
 pub use cf_process::Program;
-pub use cf_proto::{BoardReply, BoardView, HostRequest, HostResponse, TaskState};
+pub use cf_proto::{BoardReply, BoardView, HostRequest, HostResponse, TaskState, TaskView};
 
 pub const STANDIN: &str = r#"#!/bin/sh
 # A scripted stand-in for a harness. $1 is its steps file: one command for each turn.
@@ -1132,6 +1132,16 @@ impl Scene {
         let text = self.cf4(&["--json", "board"]);
         match serde_json::from_str::<BoardReply>(&text).unwrap() {
             BoardReply::Board { board } => board,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// One task in full, its brief and result too, as `cf4 --json task show` gives it: the
+    /// board's JSON leaves both out.
+    pub fn task(&self, id: &str) -> TaskView {
+        let text = self.cf4(&["--json", "task", "show", id]);
+        match serde_json::from_str::<BoardReply>(&text).unwrap() {
+            BoardReply::Task { task } => task,
             other => panic!("{other:?}"),
         }
     }

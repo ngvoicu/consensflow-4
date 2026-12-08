@@ -291,7 +291,7 @@ mod tests {
 
     #[test]
     fn role_labels_and_own_hands_note_are_accurate() {
-        let chief_note = own_hands_note(MemberRole::Chief, true);
+        let chief_note = own_hands_note(true);
         assert!(!chief_note.contains("feature open"), "{chief_note}");
 
         let rework = feature_rework_body("T-1", "chief", "bug", None);
@@ -299,7 +299,7 @@ mod tests {
         let rework_beside = feature_rework_body("T-1", "chief", "bug", Some("T-2"));
         assert!(rework_beside.contains("Delegate") && rework_beside.contains("T-2"), "{rework_beside}");
 
-        let unread = unread_body("lead1", MemberRole::Lead, "stopped", GaveUp::Stopped, true);
+        let unread = unread_body("lead1", MemberRole::Lead, "stopped", GaveUp::Stopped, Reader::Person);
         assert!(unread.starts_with("Lead lead1 has not read") && !unread.contains("Worker lead1"), "{unread}");
 
         let read_back = read_after_all_body("r1", MemberRole::Reviewer, Some("T-4"));
@@ -311,14 +311,43 @@ mod tests {
                 worker: "r1",
                 role: MemberRole::Reviewer,
                 unread: Unread::Given,
-                for_the_person: false,
+                reader: Reader::Chief,
                 reported_before: false,
             },
             &Trouble::HarnessError { said: Some("boom") },
         );
         assert!(trouble.starts_with("Reviewer r1's harness reported"), "{trouble}");
-        assert!(trouble.contains("cf4 say r1 --task T-3"), "{trouble}");
-        assert!(trouble.contains("cf4 say person"), "{trouble}");
+        assert!(trouble.contains("write to @r1 on the board about T-3"), "{trouble}");
+        assert!(trouble.contains("Only the user can inspect its terminal: tell the user what you need"), "{trouble}");
+
+        // A lead cannot write to the user: it is told to report to the Chief, by name (`T-125 F-09`).
+        let to_lead = trouble_body(
+            &TroubleWith {
+                task: "T-3",
+                worker: "r1",
+                role: MemberRole::Reviewer,
+                unread: Unread::Given,
+                reader: Reader::Lead { chief: Some("boss") },
+                reported_before: false,
+            },
+            &Trouble::NotReached { why: "not read", gave_up: GaveUp::NotStarted },
+        );
+        assert!(to_lead.contains("report it to @boss, or reassign or cancel T-3"), "{to_lead}");
+        assert!(!to_lead.contains("person") && !to_lead.contains("tell the user"), "{to_lead}");
+
+        // The user is told the exact commands.
+        let to_person = trouble_body(
+            &TroubleWith {
+                task: "T-3",
+                worker: "r1",
+                role: MemberRole::Reviewer,
+                unread: Unread::Given,
+                reader: Reader::Person,
+                reported_before: false,
+            },
+            &Trouble::HarnessError { said: None },
+        );
+        assert!(to_person.contains("cf4 say r1 --task T-3") && to_person.contains("cf4 screen r1 T-3"), "{to_person}");
 
         let counsel_ho = handover_body(&Handover {
             role: MemberRole::Counsel,
@@ -331,6 +360,144 @@ mod tests {
             open: &[],
         });
         assert!(counsel_ho.contains("You are Counsel @c1 now.") && !counsel_ho.contains("lead"), "{counsel_ho}");
+    }
+
+    /// What a stored body may not hold: the `cf4` command line, a backticked tool name, or an
+    /// MCP tool identifier (`task_*`, `*_read`). Plain words ("say", "ask", "history") are fine.
+    fn leaks_how(body: &str) -> Option<String> {
+        if body.contains("cf4 ") {
+            return Some("cf4 ".to_owned());
+        }
+        let tools = ["say", "ask", "answer", "inbox", "history", "role", "board", "screen", "messages", "task"];
+        if let Some(tool) = tools.iter().find(|tool| body.contains(&format!("`{tool}`"))) {
+            return Some(format!("`{tool}`"));
+        }
+        body.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .find(|word| {
+                word.starts_with("task_")
+                    || word.ends_with("_read")
+                    || ["board_show", "messages_log", "team_use_backup"].contains(word)
+            })
+            .map(str::to_owned)
+    }
+
+    #[test]
+    fn the_leak_check_tells_commands_from_plain_words() {
+        assert_eq!(leaks_how("say it, ask about it, read its history"), None);
+        assert!(leaks_how("run cf4 inbox").is_some());
+        assert!(leaks_how("call `say` with to").is_some());
+        assert!(leaks_how("call task_finish now").is_some());
+        assert!(leaks_how("call inbox_read").is_some());
+    }
+
+    /// Every agent-facing body the board stores says what, not how: it reaches an agent on the
+    /// command line or over MCP alike, and how is added on read in the reader's own channel
+    /// (`T-123 F14`). Bodies only the user reads (checked, folder trust, the Chief's or Counsel's
+    /// attention, notices with `Reader::Person`) are left out on purpose.
+    #[test]
+    fn stored_agent_facing_bodies_are_channel_neutral() {
+        let mut bodies: Vec<(String, String)> = Vec::new();
+        let mut add = |what: &str, body: String| bodies.push((what.to_owned(), body));
+        add("task_body", task_body("T-1", "Title", "Do it"));
+        add("sent_back_before", sent_back_before("fix the bug"));
+        add("result_body", result_body("T-1", "done"));
+        add("feature_result_body", feature_result_body("T-1", "lead1", "done"));
+        add("feature_rework_body", feature_rework_body("T-1", "chief", "bug", None));
+        add("feature_rework_body beside", feature_rework_body("T-1", "chief", "bug", Some("T-2")));
+        add("finished_yet_body one", finished_yet_body(&["T-1".to_owned()], "the Chief"));
+        add("finished_yet_body many", finished_yet_body(&["T-1".to_owned(), "T-2".to_owned()], "the user"));
+        add("lead_silent_escalation_body", lead_silent_escalation_body("lead1", &["T-1".to_owned()]));
+        for said in [None, Some("quota")] {
+            add(
+                "coordinator_attention_body lead",
+                coordinator_attention_body(MemberRole::Lead, "lead1", "error", said),
+            );
+        }
+        add("moved_question_answer", moved_question_answer("m-1", "w1", "T-1", "which?", "this"));
+        add("rework_body", rework_body("T-1", "change it"));
+        add("read_after_all_body", read_after_all_body("w1", MemberRole::Worker, Some("T-1")));
+        add("nudge_body", nudge_body("T-1"));
+        add("started_again_body", started_again_body("T-1"));
+        add("ended_at_start_body", ended_at_start_body("npm test"));
+        add("own_hands_note on", own_hands_note(true));
+        add("own_hands_note off", own_hands_note(false));
+        add("TEAM_CHANGED_ROLES_NOTE", TEAM_CHANGED_ROLES_NOTE.to_owned());
+        add("TEAM_CHANGED_ROSTER_NOTE", TEAM_CHANGED_ROSTER_NOTE.to_owned());
+        for on in [false, true] {
+            let effective =
+                cf_proto::EffectiveSpecs { on, folder: ".specs".to_owned(), variant: cf_proto::SpecVariant::Core };
+            add("specs_changed_body", specs_changed_body(&effective, Some("/x/SKILL.md")));
+        }
+        add(
+            "coordinator_removal_handover",
+            coordinator_removal_handover(
+                MemberRole::Lead,
+                "lead1",
+                &["T-1".to_owned()],
+                &["T-2".to_owned()],
+                &["m-1".to_owned()],
+            ),
+        );
+        for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel] {
+            for cause in [None, Some("switched to its backup by the user")] {
+                for (by, brief) in
+                    [(CutBy::Host, None), (CutBy::Person, Some(("m-1", "the user", "do it"))), (CutBy::Switch, None)]
+                {
+                    add(
+                        "handover_body",
+                        handover_body(&Handover {
+                            role,
+                            name: "c1",
+                            from: "claude",
+                            to: "codex",
+                            cause,
+                            cut: Some(CutTurn { began: Some("10:00"), by, brief }),
+                            last_words: Some(("hello", false)),
+                            open: &["T-1 \"Title\" is yours, working".to_owned()],
+                        }),
+                    );
+                }
+            }
+        }
+        let troubles = [
+            Trouble::Silent { said_then: Some("then"), said_after: Some("after"), first_line: false },
+            Trouble::Silent { said_then: None, said_after: None, first_line: true },
+            Trouble::NotReached { why: "not read", gave_up: GaveUp::NotRead },
+            Trouble::NotReached { why: "stuck", gave_up: GaveUp::Stuck },
+            Trouble::NotReached { why: "no start", gave_up: GaveUp::NotStarted },
+            Trouble::NotReached { why: "stopped", gave_up: GaveUp::Stopped },
+            Trouble::TerminalEnded,
+            Trouble::HarnessError { said: Some("boom") },
+            Trouble::Refused { why: "quota", said: "limit" },
+        ];
+        for reader in [Reader::Chief, Reader::Lead { chief: Some("boss") }, Reader::Lead { chief: None }] {
+            for role in [MemberRole::Worker, MemberRole::Lead] {
+                for unread in [Unread::Given, Unread::SentBack, Unread::Later] {
+                    for trouble in &troubles {
+                        let with =
+                            TroubleWith { task: "T-1", worker: "w1", role, unread, reader, reported_before: false };
+                        add("trouble_body", trouble_body(&with, trouble));
+                    }
+                }
+                for gave_up in [GaveUp::NotRead, GaveUp::Stuck, GaveUp::NotStarted, GaveUp::Stopped] {
+                    add("unread_body", unread_body("w1", role, "why", gave_up, reader));
+                }
+            }
+        }
+        for (what, body) in &bodies {
+            assert_eq!(leaks_how(body), None, "{what} says how, not what:\n{body}");
+            assert!(!body.contains("the person"), "{what} says 'the person':\n{body}");
+        }
+    }
+
+    #[test]
+    fn a_reminder_is_told_how_to_finish_in_the_readers_channel() {
+        let cli = guidance_for(Channel::Cli, MessageKind::Nudge, Some("T-1"), "m-1", false).unwrap();
+        assert!(cli.contains("cf4 task finish T-1") && cli.contains("cf4 ask"), "{cli}");
+        let mcp = guidance_for(Channel::Mcp, MessageKind::Nudge, Some("T-1"), "m-1", false).unwrap();
+        assert!(mcp.contains("`task_finish`") && mcp.contains("`ask`") && !mcp.contains("cf4 "), "{mcp}");
+        let standing = standing_task("T-1", "Title", "Brief", &[], None, Channel::Mcp);
+        assert!(standing.contains("`task_finish`") && !standing.contains("cf4 "), "{standing}");
     }
 
     #[test]

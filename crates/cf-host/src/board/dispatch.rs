@@ -558,7 +558,7 @@ impl BoardRuntime {
                     self.schedule_team_notice(project.id);
                 }
                 self.change_when_at_rest(&member);
-                Ok(BoardReply::MemberChanged { member: self.member_view(&member, true)? })
+                Ok(BoardReply::MemberChanged { member: self.member_view(&member, Viewer::Person)? })
             }
             BoardCall::History { of, page, find, tools, before, limit } => {
                 let member = match (caller, of) {
@@ -573,9 +573,7 @@ impl BoardRuntime {
                         }
                         target
                     }
-                    (Caller::Member(_), Some(_)) => {
-                        return Err(refused("a team member reads its own history: cf4 history"))
-                    }
+                    (Caller::Member(_), Some(_)) => return Err(refused("a team member reads only its own history")),
                     (Caller::Person, Some(name)) => board
                         .ledger()
                         .member_by_name(project.id, &name)?
@@ -621,7 +619,7 @@ impl BoardRuntime {
                 let messages =
                     board.without_sibling_counsels(caller, project.id, board.ledger().messages_of(project.id)?)?;
                 let name_of = |party: Party| match party {
-                    Party::Person => "the person".to_owned(),
+                    Party::Person => "the user".to_owned(),
                     Party::Board => "the board".to_owned(),
                     party => board.party_name(party).map(|name| format!("@{name}")).unwrap_or_default(),
                 };
@@ -703,7 +701,7 @@ impl BoardRuntime {
                     .ledger()
                     .member(member.id)?
                     .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
-                Ok(BoardReply::MemberSwitched { member: self.member_view(&member, true)? })
+                Ok(BoardReply::MemberSwitched { member: self.member_view(&member, Viewer::Person)? })
             }
             BoardCall::MemberToBackup { name, now } => self.member_to_backup_call(caller, project, &name, now),
             BoardCall::MemberNewSession { name } => {
@@ -739,10 +737,10 @@ impl BoardRuntime {
                     .ledger()
                     .member(member.id)?
                     .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
-                Ok(BoardReply::MemberSwitched { member: self.member_view(&member, true)? })
+                Ok(BoardReply::MemberSwitched { member: self.member_view(&member, Viewer::Person)? })
             }
             BoardCall::MemberTier { name, tier } => Ok(BoardReply::Member {
-                member: self.member_view(&board.member_tier(caller, project, &name, tier)?, true)?,
+                member: self.member_view(&board.member_tier(caller, project, &name, tier)?, Viewer::Person)?,
             }),
             BoardCall::MemberBackup { of, name, harness, model, effort, read, args } => {
                 self.known_harness(&harness)?;
@@ -763,7 +761,7 @@ impl BoardRuntime {
                     args: &args,
                 };
                 let backup = board.member_backup(caller, project, &of, name.as_deref(), &runs, &pass)?;
-                Ok(BoardReply::Member { member: self.member_view(&backup, true)? })
+                Ok(BoardReply::Member { member: self.member_view(&backup, Viewer::Person)? })
             }
             BoardCall::MemberRemove { name, handover_to } => {
                 let backup = board
@@ -820,7 +818,7 @@ impl BoardRuntime {
                     &pass,
                     own_hands.unwrap_or(false),
                 )?;
-                Ok(BoardReply::Member { member: self.member_view(&member, true)? })
+                Ok(BoardReply::Member { member: self.member_view(&member, Viewer::Person)? })
             }
             BoardCall::MemberStop { name } => {
                 let member = board.member_to_stop_or_start(caller, project, &name, "stop a team member")?;
@@ -835,14 +833,12 @@ impl BoardRuntime {
                 // the answer.
                 let (_, all_ended) = self.end_panes_of(member.id);
                 let member = board.member_to_stop_or_start(caller, project, &name, "stop a team member")?;
-                Ok(BoardReply::MemberStopped { member: self.member_view(&member, true)?, all_ended })
+                Ok(BoardReply::MemberStopped { member: self.member_view(&member, Viewer::Person)?, all_ended })
             }
             BoardCall::ProjectResume => {
                 Board::may_resume_or_close(caller, "resume a project")?;
                 if board.ledger().chief(project.id)?.is_none() {
-                    return Err(refused(
-                        "this project has no Chief: add one first (cf4 team add chief --role chief --harness <harness>)",
-                    ));
+                    return Err(refused("Add a Chief in Project settings before resuming."));
                 }
                 self.set_paused(project.id, false);
                 let mut members = board.ledger().members(project.id)?;
@@ -931,12 +927,12 @@ impl BoardRuntime {
                 }
                 let failed = (!failures.is_empty()).then(|| failures.join("; "));
                 self.wake.notify_one();
-                Ok(BoardReply::MemberStarted { member: self.member_view(&member, true)?, failed })
+                Ok(BoardReply::MemberStarted { member: self.member_view(&member, Viewer::Person)?, failed })
             }
             BoardCall::MemberHands { name, own_hands } => {
                 let member = board.member_hands(caller, project, &name, own_hands)?;
                 self.wake.notify_one();
-                Ok(BoardReply::MemberHands { member: self.member_view(&member, true)? })
+                Ok(BoardReply::MemberHands { member: self.member_view(&member, Viewer::Person)? })
             }
             BoardCall::Show => {
                 let board_view = self.view(project, caller)?;
@@ -1182,13 +1178,15 @@ impl BoardRuntime {
                 let messages = board.message_views(project.id, &read)?;
                 // An agent whose harness could not be handed its place at launch reads it
                 // with the first inbox of its pane. Precompute role/held outside `self.slots()`
-                // to maintain strict `ledger -> slots()` lock order.
+                // to maintain strict `ledger -> slots()` lock order; the brief itself (which
+                // may write Specmint files) is built with `self.slots()` let go.
                 let brief = match (caller, key) {
                     (Caller::Member(member), Some(key)) => {
                         let role = self.role_in(member, Some(key));
                         let held = self.roles_held(member.project_id);
                         let inbox_roster_rev = self.roster_revision(member.project_id);
-                        self.slots()
+                        let to_brief = self
+                            .slots()
                             .get_mut(&key)
                             .and_then(|slot| {
                                 // It read: whatever was said of it not being reached is over.
@@ -1200,14 +1198,18 @@ impl BoardRuntime {
                             .and_then(|live| {
                                 // The agent's own read is the receipt of what its pane was told.
                                 live.telling.read();
-                                (!live.briefed).then(|| {
-                                    live.briefed = true;
-                                    let (brief, _) = self.role_brief_for(project, member, role, &held, true);
-                                    live.brief_revision = fnv1a_64(brief.as_bytes());
-                                    live.roster_revision = inbox_roster_rev;
-                                    brief
-                                })
-                            })
+                                // Claimed here, so that a read alongside does not brief it twice.
+                                (!std::mem::replace(&mut live.briefed, true)).then_some(live.supports_mcp)
+                            });
+                        to_brief.map(|supports_mcp| {
+                            let (brief, _) =
+                                self.role_brief_for(project, member, role, &held, channel_of(supports_mcp), true);
+                            if let Some(live) = self.slots().get_mut(&key).and_then(|slot| slot.live.as_mut()) {
+                                live.brief_revision = fnv1a_64(brief.as_bytes());
+                                live.roster_revision = inbox_roster_rev;
+                            }
+                            brief
+                        })
                     }
                     _ => None,
                 };
@@ -1219,13 +1221,14 @@ impl BoardRuntime {
                 let standing = match (caller, key) {
                     (Caller::Member(member), Some(key)) => {
                         let first = self.slots().get_mut(&key).and_then(|slot| slot.live.as_mut()).and_then(|live| {
-                            (!std::mem::replace(&mut live.has_read, true))
-                                .then(|| (live.ended_at_start.clone(), live.cut_turn_at_start.clone()))
+                            (!std::mem::replace(&mut live.has_read, true)).then(|| {
+                                (live.ended_at_start.clone(), live.cut_turn_at_start.clone(), live.supports_mcp)
+                            })
                         });
                         match first {
-                            Some((ended, cut_turn)) => {
+                            Some((ended, cut_turn, supports_mcp)) => {
                                 let mut parts = Vec::new();
-                                if let Some(task) = board.standing_task(member, &read)? {
+                                if let Some(task) = board.standing_task(member, &read, channel_of(supports_mcp))? {
                                     parts.push(task);
                                 }
                                 if !ended.is_empty() {
@@ -1288,7 +1291,14 @@ impl BoardRuntime {
                     let key = self.key_of_caller(member);
                     let role = self.role_in(member, Some(key));
                     let held = self.roles_held(member.project_id);
-                    let (brief, _) = self.role_brief_for(project, member, role, &held, true);
+                    // Its running terminal's channel; a terminal not up reads as its harness would.
+                    let supports_mcp = self
+                        .slots()
+                        .get(&key)
+                        .and_then(|slot| slot.live.as_ref())
+                        .map(|live| live.supports_mcp)
+                        .unwrap_or_else(|| self.harness_supports_mcp(&member.harness));
+                    let (brief, _) = self.role_brief_for(project, member, role, &held, channel_of(supports_mcp), true);
                     let revision = fnv1a_64(brief.as_bytes());
                     if let Some(live) = self.slots().get_mut(&key).and_then(|s| s.live.as_mut()) {
                         live.brief_revision = revision;
@@ -1299,7 +1309,7 @@ impl BoardRuntime {
             },
             BoardCall::TeamNotify => match caller {
                 Caller::Person => Ok(BoardReply::TeamNotified { notified: self.flush_team_notice(project) }),
-                Caller::Member(_) => Err(refused("only the person can flush team change notices")),
+                Caller::Member(_) => Err(refused("only the user can flush team change notices")),
             },
             BoardCall::ProjectSpecsSet { on, folder, variant } => {
                 let app = board.app_specs(caller)?;
@@ -1344,7 +1354,7 @@ impl BoardRuntime {
                 };
                 if !allowed {
                     return Err(BoardError::NotAllowed(
-                        "only the person or Counsel may inspect another team member's terminal screen (not allowed from inside a team member's terminal)".to_owned(),
+                        "only the user or Counsel may inspect another team member's terminal screen (not allowed from inside a team member's terminal)".to_owned(),
                     ));
                 }
                 let target = board

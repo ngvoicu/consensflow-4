@@ -110,7 +110,7 @@ save_board() {
 }
 # The team and the tasks as the board has them, without what changes by itself (status, panes).
 team_and_tasks() {
-  q "print(json.dumps({'members': [{k: m[k] for k in ('name', 'role', 'tier', 'roles', 'harness', 'model', 'effort', 'args', 'ownHands')} for m in b['members']], 'tasks': [{k: t[k] for k in ('id', 'title', 'state', 'assignee', 'result', 'routed', 'checked')} for t in b['tasks']]}, indent=1, sort_keys=True))"
+  q "print(json.dumps({'members': [{k: m[k] for k in ('name', 'role', 'tier', 'roles', 'harness', 'model', 'effort', 'args', 'ownHands')} for m in b['members']], 'tasks': [{k: t.get(k) for k in ('id', 'title', 'state', 'assignee', 'result', 'routed', 'checked')} for t in b['tasks']]}, indent=1, sort_keys=True))"
 }
 # Each question waiting for you, answered in the inbox, all at one opening: the one this run
 # expects as the person would; any other "your call", noted. The Chief's question that holds

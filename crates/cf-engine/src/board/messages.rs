@@ -8,14 +8,21 @@ use crate::text;
 impl Board {
     // Messages
 
-    fn party_named(&self, project: &Project, name: &str) -> Result<Party, BoardError> {
+    /// Whom `name` names: the person by one of its names; a member by its exact name; and only
+    /// when no member is so named, `chief` (any case) for the project's active Chief.
+    pub(super) fn party_named(&self, project: &Project, name: &str) -> Result<Party, BoardError> {
         if is_person_target(name) {
             return Ok(Party::Person);
         }
-        self.ledger
-            .member_by_name(project.id, name)?
-            .map(|member| Party::Member(member.id))
-            .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))
+        if let Some(member) = self.ledger.member_by_name(project.id, name)? {
+            return Ok(Party::Member(member.id));
+        }
+        if name.eq_ignore_ascii_case("chief") {
+            if let Some(chief) = self.ledger.chief(project.id)? {
+                return Ok(Party::Member(chief.id));
+            }
+        }
+        Err(BoardError::NotFound(format!("no team member is named {name}")))
     }
 
     /// A plain message from the caller to a member, or to the person.
@@ -79,7 +86,9 @@ impl Board {
                 let chief_hint = self.ledger.chief(project.id)?.map_or_else(|| "chief".to_owned(), |c| c.name);
                 match to {
                     Party::Person | Party::Board => {
-                        return refused(format!("a lead writes to the Chief: cf4 say {chief_hint} …"));
+                        return refused(format!(
+                            "a lead writes to the Chief (@{chief_hint}) or to a worker holding a task it gave"
+                        ));
                     }
                     Party::Member(id) => {
                         let reader =
@@ -87,7 +96,9 @@ impl Board {
                                 BoardError::NotFound(format!("no active team member is named {to:?}"))
                             })?;
                         if reader.role != MemberRole::Chief && !reader.role.takes_tasks() {
-                            return refused(format!("a lead writes to the Chief: cf4 say {chief_hint} …"));
+                            return refused(format!(
+                                "a lead writes to the Chief (@{chief_hint}) or to a worker holding a task it gave"
+                            ));
                         }
                     }
                 }
@@ -123,7 +134,7 @@ impl Board {
                         let task = self.task_in(project, tid)?;
                         if task.assignee != Some(worker.id) || !in_hand(task.state) {
                             return refused(format!(
-                                "{} does not hold {} open; name an open task of {} with --task <T-n>",
+                                "{} does not hold {} open; name an open task of {}",
                                 worker.name,
                                 task_label(tid),
                                 worker.name
@@ -146,8 +157,8 @@ impl Board {
                             [] => {
                                 return refused(format!(
                                     "{name} holds no task, and a worker with no task has no terminal \
-                                     to read in. Put what it should know into its next task: cf4 \
-                                     task new \"<title>\" --brief \"<text>\" --to {name}",
+                                     to read in. Put what it should know into the brief of its next task, \
+                                     given to {name}",
                                     name = worker.name
                                 ));
                             }
@@ -166,8 +177,7 @@ impl Board {
                             many => {
                                 let labels: Vec<String> = many.iter().map(|t| task_label(t.id)).collect();
                                 return refused(format!(
-                                    "{name} holds {} open tasks ({}); specify which task terminal with: \
-                                     cf4 say {name} --task <T-n> \"<text>\"",
+                                    "{name} holds {} open tasks ({}); name the task you are writing about",
                                     many.len(),
                                     labels.join(", "),
                                     name = worker.name
@@ -360,11 +370,11 @@ impl Board {
 
     fn ask_as_one(&self, caller: &Caller, task_id: Option<i64>, question: &str) -> Result<Message, BoardError> {
         let Caller::Member(member) = caller else {
-            return refused("ask is for a team member; to write to a team member, use: cf4 say <name> <text>");
+            return refused("ask is for a team member; to write to a team member, say it to them instead");
         };
         if member.role.is_counsel() {
             return refused(
-                "Counsel answers directly in its terminal or uses say person — ask is not available to Counsel",
+                "Counsel answers directly in its terminal or writes to the user — ask is not available to Counsel",
             );
         }
         let now = self.now();
@@ -389,9 +399,7 @@ impl Board {
                     }
                 }
             }
-            None => self.the_one_meant(member, "name the feature your question is about", |t| {
-                format!("cf4 ask {t} \"<your question>\"")
-            })?,
+            None => self.the_one_meant(member, "name the feature your question is about by its task id")?,
         };
         // A question goes to whoever owns the work it is about.
         let to = self.answers_to(member, task.as_ref())?;
@@ -502,8 +510,7 @@ impl Board {
                     return refused(format!(
                         "{name} asked this about {about}, and that task's terminal is gone: it \
                          would read an answer at the head of other work, or nowhere. Nothing was \
-                         sent. If it still matters, put it into a task: cf4 task new \"<title>\" \
-                         --brief \"<text>\" --to {name}",
+                         sent. If it still matters, put it into the brief of a new task given to {name}",
                         name = worker.name
                     ));
                 }
@@ -636,7 +643,7 @@ impl Board {
         };
         if !allowed {
             return Err(BoardError::NotAllowed(
-                "only the person or Counsel may read every message of the project".to_owned(),
+                "only the user or Counsel may read every message of the project".to_owned(),
             ));
         }
         self.without_sibling_counsels(caller, project.id, self.ledger.messages_of(project.id)?)

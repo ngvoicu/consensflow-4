@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use cf_base::env::Env;
 use cf_base::time::{Clock as _, SystemClock};
+use cf_engine::text::{TEAM_CHANGED_ROLES_NOTE, TEAM_CHANGED_ROSTER_NOTE};
 use cf_engine::{text, Board, BoardError, Caller, GaveUp, Hold, Step, Telling, Trouble, Way};
 use cf_harness::{Conversation, DeliveryDoor, Harness, LastReply, McpServer, MemberLaunch, Named};
 use cf_ledger::{Ledger, Member, Party, Project};
@@ -33,6 +34,7 @@ mod input_owner;
 mod lifecycle;
 mod recovery;
 mod views;
+use views::Viewer;
 mod watchers;
 
 #[cfg(test)]
@@ -222,10 +224,6 @@ struct LivePane {
 /// flushes immediately on Close via `BoardCall::TeamNotify`.
 pub(super) const TEAM_CHANGE_DEBOUNCE_MS: u64 = 20_000;
 
-const TEAM_CHANGED_ROLES_NOTE: &str =
-    "The team changed on this board: run cf4 role (or role_read) and cf4 board to see the updated roles and slots.";
-const TEAM_CHANGED_ROSTER_NOTE: &str = "The team changed on this board: run cf4 board to see the updated team roster.";
-
 /// Single brief retry window when a harness flushes its transcript record slightly after
 /// reporting OSC 7501 turn-end (`ARCH-14`), replacing the old 15×100ms polling loop.
 const RECORD_FLUSH_WAIT: Duration = Duration::from_millis(300);
@@ -279,6 +277,15 @@ fn keep_the_conversation_left(
 /// Cursor of the last `Who::Agent` entry already seen in a terminal's transcript record
 /// (`(agent_entry_count, at_ms, fnv1a_text_hash)`), preventing stale earlier-turn replies.
 type ReplyCursor = (usize, Option<u64>, u64);
+/// The board's channel for a terminal whose harness does (or does not) get `cf-board` over MCP.
+pub(super) fn channel_of(supports_mcp: bool) -> text::Channel {
+    if supports_mcp {
+        text::Channel::Mcp
+    } else {
+        text::Channel::Cli
+    }
+}
+
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
@@ -1423,7 +1430,8 @@ impl BoardRuntime {
                 let Some(live) = slots.get_mut(&PaneKey::own(coord.id)).and_then(|s| s.live.as_mut()) else {
                     continue;
                 };
-                let (brief, _) = self.role_brief_for(project, coord, coord.role, &held, false);
+                let channel = channel_of(live.supports_mcp);
+                let (brief, _) = self.role_brief_for(project, coord, coord.role, &held, channel, false);
                 let brief_rev = fnv1a_64(brief.as_bytes());
                 let brief_changed = live.brief_revision != brief_rev;
                 let roster_changed = live.roster_revision != roster_rev;
@@ -1533,22 +1541,26 @@ impl BoardRuntime {
         }
     }
 
-    /// Builds a member's full standing role brief, appending `## This project's specs` when
-    /// Specmint is enabled for this coordinator.
+    /// Whether `harness` hands its agent `cf-board` over MCP.
+    pub(super) fn harness_supports_mcp(&self, harness: &str) -> bool {
+        self.harnesses.get(harness).is_some_and(|h| h.meta().capabilities.supports_mcp)
+    }
+
+    /// Builds a member's full standing role brief for its terminal's `channel`, appending
+    /// `## This project's specs` when Specmint is enabled for this coordinator.
+    ///
+    /// The caller says the channel (from the running terminal's `supports_mcp`, or the launch's):
+    /// this never locks `self.slots()`, which several callers hold already. With `place`, the
+    /// Specmint files are written: call it so outside `self.slots()`.
     pub(super) fn role_brief_for(
         &self,
         project: &Project,
         member: &Member,
         role: MemberRole,
         held: &[MemberRole],
+        channel: text::Channel,
         place: bool,
     ) -> (String, Option<cf_harness::specmint::PlacedSpecmint>) {
-        let channel = if self.harnesses.get(member.harness.as_str()).is_some_and(|h| h.meta().capabilities.supports_mcp)
-        {
-            text::Channel::Mcp
-        } else {
-            text::Channel::Cli
-        };
         let base = text::role_brief(&member.name, role, member.own_hands, held, channel);
         let placed = self.resolve_member_specs(project, member, role, place);
         let brief = match &placed {
@@ -1570,7 +1582,14 @@ impl BoardRuntime {
         let held = self.roles_held(project.id);
         let mut to_notify: Vec<(i64, String, String)> = Vec::new();
         for coord in members.iter().filter(|m| m.standing() && !m.stopped && text::receives_project_specs(m.role)) {
-            let (brief, placed) = self.role_brief_for(project, coord, coord.role, &held, true);
+            // Its running terminal's channel, read and let go before the files are placed.
+            let Some(supports_mcp) =
+                self.slots().get(&PaneKey::own(coord.id)).and_then(|s| s.live.as_ref()).map(|live| live.supports_mcp)
+            else {
+                continue;
+            };
+            let (brief, placed) =
+                self.role_brief_for(project, coord, coord.role, &held, channel_of(supports_mcp), true);
             let brief_rev = fnv1a_64(brief.as_bytes());
             let should_send = {
                 let mut slots = self.slots();
@@ -1589,20 +1608,8 @@ impl BoardRuntime {
                 }
             };
             if should_send {
-                let body = if effective.on {
-                    let skill_note = placed
-                        .as_ref()
-                        .map(|p| format!(" Its SKILL.md is at {}.", p.skill_file.display()))
-                        .unwrap_or_default();
-                    format!(
-                        "Project specs setting updated: Specmint is now ON using `{}` ({}) in `{}`.{skill_note} Call `role_read` (or `cf4 role`) to see your updated brief.",
-                        effective.variant.skill_name(),
-                        effective.variant.about(),
-                        effective.folder,
-                    )
-                } else {
-                    "Project specs setting updated: Specmint is now OFF for this project. Call `role_read` (or `cf4 role`) to see your updated brief.".to_owned()
-                };
+                let skill_file = placed.as_ref().map(|p| p.skill_file.display().to_string());
+                let body = text::specs_changed_body(effective, skill_file.as_deref());
                 to_notify.push((coord.id, coord.name.clone(), body));
             }
         }

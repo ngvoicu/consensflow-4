@@ -2132,7 +2132,7 @@ fn a_legacy_project_with_leads_and_no_chief_blocks_resume_until_a_chief_is_added
     assert!(board.contains("Paused"), "{board}");
     // Resume refused while no Chief exists!
     let refused = scene.cf4_fails(&["project", "resume"]);
-    assert!(refused.contains("no Chief") && refused.contains("cf4 team add"), "{refused}");
+    assert!(refused.contains("Add a Chief in Project settings before resuming"), "{refused}");
     assert!(!member_shown(&scene, "lead1").running);
     assert!(!member_shown(&scene, "lead2").running);
 

@@ -22,6 +22,18 @@ fn negotiate_protocol(requested: Option<&str>) -> &'static str {
         .unwrap_or(PROTOCOL)
 }
 
+/// JSON-RPC's code for a line that is not JSON.
+const PARSE_ERROR: i64 = -32700;
+/// JSON-RPC's code for JSON that is not one request object (a batch, too, is not taken).
+const INVALID_REQUEST: i64 = -32600;
+
+/// Answers a message that cannot be taken with a JSON-RPC error whose id is null. Says whether
+/// the answer could be written.
+fn answer_error(out: &mut dyn Write, code: i64, message: &str) -> bool {
+    let answer = json!({ "jsonrpc": "2.0", "id": Value::Null, "error": { "code": code, "message": message } });
+    writeln!(out, "{answer}").and_then(|()| out.flush()).is_ok()
+}
+
 /// Whom the server serves, and what its harness needs of it.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Served<'a> {
@@ -59,8 +71,32 @@ pub fn serve_as(
             Ok(0) | Err(_) => return 0,
             Ok(_) => {}
         }
-        let Ok(message) = serde_json::from_str::<Value>(line.trim()) else {
+        let text = line.trim();
+        if text.is_empty() {
             continue;
+        }
+        // What cannot be read, or is not one request, is answered with JSON-RPC's own error
+        // (id null) rather than dropped: a client waiting on it would wait for ever.
+        let message = match serde_json::from_str::<Value>(text) {
+            Ok(message @ Value::Object(_)) => message,
+            Ok(Value::Array(_)) => {
+                if !answer_error(out, INVALID_REQUEST, "batches are not supported: send one request per line") {
+                    return 0;
+                }
+                continue;
+            }
+            Ok(_) => {
+                if !answer_error(out, INVALID_REQUEST, "a request is a JSON object") {
+                    return 0;
+                }
+                continue;
+            }
+            Err(why) => {
+                if !answer_error(out, PARSE_ERROR, &format!("not JSON: {why}")) {
+                    return 0;
+                }
+                continue;
+            }
         };
         // A message without an id is a notification: nothing is answered.
         let Some(id) = message.get("id").cloned() else {
@@ -128,6 +164,23 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(serve(&mut input.as_bytes(), &mut out, role, board), 0);
         String::from_utf8(out).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    }
+
+    #[test]
+    fn a_line_that_is_not_one_request_is_answered_with_a_json_rpc_error() {
+        let input = "{not json\n[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]\n42\n\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n";
+        let mut out = Vec::new();
+        assert_eq!(serve(&mut input.as_bytes(), &mut out, MemberRole::Worker, &mut |_| Ok(String::new())), 0);
+        let answers: Vec<Value> =
+            String::from_utf8(out).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(answers.len(), 4, "{answers:?}");
+        assert_eq!(answers[0]["error"]["code"], -32700, "{}", answers[0]);
+        assert_eq!(answers[0]["id"], Value::Null);
+        assert_eq!(answers[1]["error"]["code"], -32600, "batch: {}", answers[1]);
+        assert_eq!(answers[2]["error"]["code"], -32600, "not an object: {}", answers[2]);
+        // What follows is still served.
+        assert_eq!(answers[3]["id"], 2);
+        assert_eq!(answers[3]["result"], json!({}));
     }
 
     #[test]

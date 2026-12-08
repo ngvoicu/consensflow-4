@@ -61,7 +61,11 @@ fn a_chief_and_a_worker_finish_a_task(door: Door) {
     for member in &board.members {
         assert_eq!(member.unread, 0, "{member:?}");
     }
-    let task = &board.tasks[0];
+    // The board's JSON leaves briefs and results out (`btb` #1): `task show` gives them whole.
+    let json = scene.cf4(&["--json", "board"]);
+    assert!(!json.contains("\"brief\"") && !json.contains("\"result\""), "{json}");
+    let task = scene.task(&board.tasks[0].id);
+    assert_eq!(task.brief, "Write hi into hello.txt.", "{task:?}");
     assert_eq!(task.result.as_deref(), Some("hello.txt says hi"));
 
     // Everything that went into each terminal, in full: the board's one line each time, by
@@ -122,7 +126,7 @@ fn a_turn_that_ends_with_the_task_unfinished_is_nudged_and_the_mcp_server_finish
     assert!(nudge.contains("T-1 is not finished"), "{nudge}");
     let done: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
     assert_eq!(done["result"]["isError"], false, "{done}");
-    assert_eq!(scene.board().tasks[0].result.as_deref(), Some("finished through MCP"));
+    assert_eq!(scene.task("T-1").result.as_deref(), Some("finished through MCP"));
 
     // With no Chief, the result is the person's to read.
     let mine = scene.cf4(&["inbox"]);
@@ -333,7 +337,7 @@ fn a_harness_that_never_reports_idle_is_never_typed_into_and_the_task_survives_a
     scene.ensure_stopped_chief();
     scene.cf4(&["project", "resume"]);
     scene.wait_task("T-1", TaskState::Done);
-    assert_eq!(scene.board().tasks[0].result.as_deref(), Some("after the restart"));
+    assert_eq!(scene.task("T-1").result.as_deref(), Some("after the restart"));
 }
 
 #[test]
@@ -801,7 +805,7 @@ fn a_worker_whose_task_was_accepted_is_not_started_for_a_line_nor_said_to_be() {
     );
     // A line to it now is refused, with where what it should know belongs.
     let (ok, _, why) = scene.cf4_raw(&["say", "w1", "Thanks, that was it."]);
-    assert!(!ok && why.contains("w1 holds no task") && why.contains("cf4 task new"), "{why}");
+    assert!(!ok && why.contains("w1 holds no task") && why.contains("the brief of its next task"), "{why}");
 
     // Whatever the person does, nothing is tried for it and nothing is said of it: no
     // start offered that starts nothing, and no note after each thing the person does.
@@ -914,7 +918,7 @@ fn what_waits_for_a_busy_chief_is_brought_one_message_a_turn_in_order() {
     ] {
         let read = &turns[turn];
         assert!(read.contains(words), "turn {turn}: {read}");
-        assert_eq!(read.matches("note from the person").count(), 1, "turn {turn}: {read}");
+        assert_eq!(read.matches("note from the user").count(), 1, "turn {turn}: {read}");
         assert!(read.contains(waits), "turn {turn}: {read}");
         if waits.is_empty() {
             assert!(!read.contains("more wait"), "turn {turn}: {read}");
@@ -1210,7 +1214,7 @@ fn a_worker_whose_terminal_ended_is_started_again_by_the_chiefs_own_line() {
     scene.cf4(&["say", "chief", "Get hi written."]);
     scene.wait_task("T-1", TaskState::Done);
     let read = scene.out("chief-read.txt");
-    assert!(read.contains("Send a message to restart it: cf4 say w1 "), "{read}");
+    assert!(read.contains("Send a message to restart it: write to @w1 on the board about T-1"), "{read}");
     assert_eq!(scene.board().unread_for_you, 0, "the person was asked for nothing");
 }
 
@@ -1258,7 +1262,7 @@ fn work_given_to_a_worker_the_person_stopped_is_told_of_to_the_chief() {
     wait(20, "the Chief to be told its worker is stopped", || notes_from_the_board(&chief_read()) >= 1);
     let read = chief_read();
     assert!(
-        read.contains("T-1 has not reached worker w1: the user stopped it. The board does not start stopped members. Only the user can start it: cf4 say person "),
+        read.contains("T-1 has not reached worker w1: the user stopped it. The board does not start stopped members. Only the user can start it: tell the user what you need."),
         "{read}"
     );
     std::thread::sleep(Duration::from_millis(2500));
@@ -1426,7 +1430,7 @@ fn an_agent_that_was_not_handed_its_place_at_launch_reads_it_with_its_first_inbo
     briefed.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
     briefed.wait_task("T-1", TaskState::Done);
     let first = briefed.out("first.txt");
-    assert!(first.starts_with("m-1 · task from the person · T-1"), "{first}");
+    assert!(first.starts_with("m-1 · task from the user · T-1"), "{first}");
 }
 
 #[test]
@@ -1455,7 +1459,7 @@ fn a_member_whose_harness_was_gone_in_the_middle_of_a_task_goes_on_when_it_is_st
     wait(10, "the Chief to read that the worker's terminal ended", || !scene.out("chief.txt").is_empty());
     let told = scene.out("chief.txt");
     assert!(told.contains("Worker w1's terminal ended while T-1 was in progress"), "{told}");
-    assert!(told.contains("Send a message to restart it: cf4 say w1 "), "{told}");
+    assert!(told.contains("Send a message to restart it: write to @w1 on the board about T-1"), "{told}");
     assert!(!told.contains("Only the user"), "{told}");
     assert_eq!(told.matches("note from board").count(), 1, "{told}");
 

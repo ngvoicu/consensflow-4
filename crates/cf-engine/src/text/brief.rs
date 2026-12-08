@@ -48,8 +48,9 @@ pub fn role_brief(name: &str, role: MemberRole, own_hands: bool, held: &[MemberR
         let folder = include_str!("../../roles/one-folder.md").trim();
         format!("{opening}\n\n{}\n\n## Shared folder\n{folder}\n{subagent_guard}\n", body.trim())
     } else if role.is_counsel() {
+        // The sub-agent rule is not a command: it goes under its own heading, after the list.
         let body = template.replace("{name}", name).replace("{commands}", &cmds);
-        format!("{opening}\n\n{}\n{subagent_guard}\n", body.trim())
+        format!("{opening}\n\n{}\n\n## Sub-agents\n{subagent_guard}\n", body.trim())
     } else {
         let body = template.replace("{name}", name);
         let shared = include_str!("../../roles/shared-taking.md").replace("{commands}", &cmds);
@@ -110,8 +111,9 @@ fn own_hands_brief(on: bool, channel: Channel) -> String {
     let live = "This setting can change live mid-session; a board notice toggling it immediately overrides this rule.";
     if on {
         format!(
-            "OPERATING RULE — Do with your own hands is on: do the work yourself in this project folder. \
-             Only delegate a task on the board when the user asks you to. {live}"
+            "OPERATING RULE — Do with your own hands is on: do the work yourself in this project folder, \
+             including deep reviews and full test suites. Only delegate a task on the board when the user \
+             asks you to; this rule overrides any advice below to send work to the board. {live}"
         )
     } else {
         format!(
@@ -124,7 +126,7 @@ fn own_hands_brief(on: bool, channel: Channel) -> String {
 }
 
 /// Notice sent to the Chief when the user toggles "do with your own hands" (`ARCH-20`, `A2-06`).
-pub fn own_hands_note(_role: MemberRole, on: bool) -> String {
+pub fn own_hands_note(on: bool) -> String {
     if on {
         "The user turned \"do with your own hands\" on: do the work yourself in this project folder. \
          Only delegate tasks on the board when asked."

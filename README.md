@@ -40,7 +40,6 @@ Local packaging scripts:
 
 ```sh
 sh scripts/package-macos-release.sh --arch arm64
-sh scripts/package-windows.sh                  # cross-compile portable .zip from macOS via mingw-w64
 sh scripts/package-host.sh --target darwin-arm64
 ```
 

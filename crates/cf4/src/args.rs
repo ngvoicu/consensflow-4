@@ -115,20 +115,21 @@ You only, from a terminal of your own
                                       on the new model, once it is at rest. Another harness for
                                       either is a Switch
   cf4 history [--page <n>] [--find <words>] [--of <name>] [--tools]
-                                      a Chief's or a lead's conversations, the one it is in and the
+                                      a Chief's, a lead's or a Counsel's conversations, the one it is in and the
                                       earlier ones: what you and it said, kept by the board from its
                                       harness's record, its reasoning where its harness wrote it,
                                       and what was written on the board, the newest page first;
-                                      --tools tells its tool calls too; a member reads its own,
-                                      you name whose
+                                      --tools tells its tool calls too; a member reads its own
+                                      (Counsel names any but another Counsel's), you name whose
   cf4 team switch <name> --harness <harness> [--model <model>] [--effort <effort>] [--now]
                                       the Chief or a lead, to another harness or model, on a new
                                       conversation handed what is open (cf4 history reads the
                                       earlier ones): after its turn, or --now, cutting it off
   cf4 team stop <name>                end a team member's terminal; it is not started again by itself
   cf4 team start <name>               let it be started again, and start it now if it has work
-  cf4 team hands <name> on|off        a Chief's or a lead's \"do with your own hands\": on, it does
-                                      the work itself; off, it has workers do it. It is told
+  cf4 team hands <name> on|off        the Chief's \"do with your own hands\" (the Chief alone has
+                                      it): on, it does the work itself; off, it has workers do
+                                      it. It is told
 
 Anywhere
   --project <short name|folder>       which project (default: the folder you are in); a
@@ -167,12 +168,6 @@ pub enum Command {
     Doctor,
     /// Run on the host's computer by ssh: this program's input and output joined to the host.
     Relay,
-    /// The host of another computer, reached through `ssh <ssh>` running `far` there (`cf4
-    /// relay`), served on this computer's `--socket`.
-    Remote {
-        ssh: String,
-        far: Vec<String>,
-    },
     /// Serves a saved remote machine from `machines.json` over one persistent multiplexed SSH
     /// session (`RM-05`). Works on macOS, Linux, and Windows.
     RemoteStart {
@@ -589,13 +584,6 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         ["remote", "start"] => {
             no_more(&all, 3, "remote start")?;
             Command::RemoteStart { machine: one(&all, 2, "the saved machine's name or id")?.to_owned() }
-        }
-        ["remote", ..] => {
-            no_more(&words, 2, "remote")?;
-            if after.is_empty() {
-                return Err("say what to run there, after --: cf4 remote <ssh host> -- <cf4 there> relay --socket <its host's socket>".to_owned());
-            }
-            Command::Remote { ssh: one(&words, 1, "the ssh host")?.to_owned(), far: after.clone() }
         }
         ["board" | "status", ..] => {
             no_more(&all, 1, verb[0])?;

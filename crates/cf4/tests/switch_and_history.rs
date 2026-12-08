@@ -99,8 +99,8 @@ fn a_lead_switched_after_its_turn_is_handed_what_is_open_on_a_new_conversation_a
     assert_eq!(read("turn").trim(), "2", "its turn was not cut off");
     let handover = scene.out("handover-1.txt");
     for words in [
-        "You are lead @lead1 now. The person switched lead @lead1 from scripted (m-1 · low) to you, other (m-2 · high).",
-        "cf4 history",
+        "You are lead @lead1 now. The user switched lead @lead1 from scripted (m-1 · low) to you, other (m-2 · high).",
+        "your board history",
         "The Chief's last message to the earlier lead on the board, not answered on the board: \"Think about it.\"",
         "Then tell the Chief that you have taken over and what you see as next.",
     ] {
@@ -268,7 +268,7 @@ fn a_lead_closed_in_its_turn_then_switched_while_paused_is_told_of_the_cut_turn_
     let handover = scene.out("handover.txt");
     for words in [
         "was in the middle of a turn (the turn that began 20",
-        "when the person stopped or closed it, and that turn was cut off",
+        "when the user stopped or closed it, and that turn was cut off",
         "The brief it was working on still needs your attention: m-1 from @chief, \"Think about it.\".",
     ] {
         assert!(handover.contains(words), "{words:?} in {handover}");
@@ -308,7 +308,7 @@ fn switched_twice_while_paused_only_the_last_handover_is_brought_and_the_first_i
     let history = scene.cf4(&["history", "--of", "lead1"]);
     for words in [
         "── lead1 on other (m-2)",
-        "(a later Switch replaced this hand-over before it was read: never brought): You are lead @lead1 now. The person switched lead @lead1 from scripted (m-1 · low) to you, other (m-2).",
+        "(a later Switch replaced this hand-over before it was read: never brought): You are lead @lead1 now. The user switched lead @lead1 from scripted (m-1 · low) to you, other (m-2).",
     ] {
         assert!(history.contains(words), "{words:?} in {history}");
     }
@@ -374,7 +374,7 @@ fn the_chief_is_switched_within_its_harness_and_its_old_model_in_its_arguments_d
     scene.cf4(&["team", "switch", "chief", "--harness", "scripted", "--model", "m-2", "--effort", "high", "--now"]);
     wait(30, "the hand-over to be read", || !scene.out("handover.txt").is_empty());
     let handover = scene.out("handover.txt");
-    assert!(handover.contains("You are the Chief now. The person switched this project's Chief from scripted (m-9) to you, scripted (m-2 · high)."), "{handover}");
+    assert!(handover.contains("You are the Chief now. The user switched this project's Chief from scripted (m-9) to you, scripted (m-2 · high)."), "{handover}");
     let chief = member_shown(&scene, "chief");
     assert_eq!(
         (chief.model.as_deref(), chief.effort.as_deref(), chief.args.clone()),
@@ -532,7 +532,7 @@ fn a_leads_tool_calls_and_reasoning_are_kept_and_its_tool_calls_told_when_asked_
     std::fs::remove_dir_all(scene.root.join("home/records")).unwrap();
     let told = scene.cf4(&["history", "--of", "lead1"]);
     for words in [
-        "(1 tool call of its is not told here: cf4 history --tools tells them)",
+        "(1 tool call of its is not told here: the history with tools included tells it)",
         "(its reasoning is not told where its harness kept it unreadable)",
         "The person: Name the package.",
         "lead1's reasoning: A short word is best.",
@@ -751,9 +751,9 @@ fn the_handover_says_what_is_open_for_the_lead_on_the_board() {
     let handover = scene.out("handover.txt");
     for words in [
         "What is open on the board now:",
-        "- @w1 asks on T-2: \"Which single word?\" (cf4 answer m-",
-        "- T-2 \"Say hi\" is with @w1, waiting for an answer (cf4 task show T-2)",
-        "- T-1 \"Feature A\" is yours, working (cf4 task show T-1)",
+        "- @w1 asks on T-2: \"Which single word?\" (question m-",
+        "- T-2 \"Say hi\" is with @w1, waiting for an answer",
+        "- T-1 \"Feature A\" is yours, working",
     ] {
         assert!(handover.contains(words), "{words:?} in {handover}");
     }

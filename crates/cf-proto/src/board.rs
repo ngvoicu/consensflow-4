@@ -574,6 +574,8 @@ pub struct TaskView {
     /// `T-<n>`.
     pub id: String,
     pub title: String,
+    // Left out of `cf4 --json board` (read it with `task show`), and so read as empty when absent.
+    #[serde(default)]
     pub brief: String,
     pub state: TaskState,
     pub assignee: Option<String>,

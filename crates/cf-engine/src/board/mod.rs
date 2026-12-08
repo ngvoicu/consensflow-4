@@ -178,6 +178,9 @@ fn member_name_is_plain(name: &str) -> bool {
         && !name.starts_with('-')
         && name != PERSON
         && name != BOARD
+        // The person's other names on the board: a member so named could never be written to.
+        && name != "person"
+        && name != "human"
 }
 
 /// What an image designer runs on: Codex, whose image tool draws, on its own default model;

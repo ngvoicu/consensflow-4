@@ -634,7 +634,7 @@ fn assemble_said_line(
             HistoryItemKind::Prompt,
             "The person".to_owned(),
             masked.clone(),
-            HistoryItemMeta { from: Some("the person".to_owned()), task_id, ..Default::default() },
+            HistoryItemMeta { from: Some("the user".to_owned()), task_id, ..Default::default() },
         ),
         Sayer::Agent => (
             HistoryItemKind::Text,
@@ -701,15 +701,15 @@ fn assemble_board_message(member_id: i64, message: &Message, name_of: &dyn Fn(Pa
     let masked_full = cf_harness::models::masked(message.body.trim());
     let masked_short = cf_harness::models::masked(&body_short);
     let (plain, kind, view_text) = if message.withheld == Some(Withheld::Declined) && to_it {
-        let s = format!("{head}: the person declined it, and it was never brought");
+        let s = format!("{head}: the user declined it, and it was never brought");
         (s.clone(), HistoryItemKind::Notice, s)
     } else if message.withheld == Some(Withheld::Pending) && to_it {
-        let s = format!("{head}: awaiting the person's approval (not delivered yet)");
+        let s = format!("{head}: awaiting the user's approval (not delivered yet)");
         (s.clone(), HistoryItemKind::Notice, s)
     } else {
         let note = match message.withheld {
-            Some(Withheld::Declined) => " (the person declined it: never brought)",
-            Some(Withheld::Pending) => " (awaiting the person's approval: not delivered yet)",
+            Some(Withheld::Declined) => " (the user declined it: never brought)",
+            Some(Withheld::Pending) => " (awaiting the user's approval: not delivered yet)",
             Some(Withheld::Replaced) => " (a later Switch replaced this hand-over before it was read: never brought)",
             None => "",
         };
@@ -942,10 +942,10 @@ pub fn assemble(
                 match not_told {
                     0 => {}
                     1 => {
-                        heading_text.push_str("\n(1 tool call of its is not told here: cf4 history --tools tells them)")
+                        heading_text.push_str("\n(1 tool call of its is not told here: the history with tools included tells it)")
                     }
                     n => heading_text.push_str(&format!(
-                        "\n({n} tool calls of its are not told here: cf4 history --tools tells them)"
+                        "\n({n} tool calls of its are not told here: the history with tools included tells them)"
                     )),
                 }
                 if lines.iter().any(|line| line.who == Sayer::Reasoning && line.text.trim().is_empty()) {
@@ -1250,7 +1250,7 @@ mod tests {
         assert_eq!(
             notes,
             [
-                "(2 tool calls of its are not told here: cf4 history --tools tells them)",
+                "(2 tool calls of its are not told here: the history with tools included tells them)",
                 "(its reasoning is not told where its harness kept it unreadable)",
             ]
         );
@@ -1275,7 +1275,7 @@ mod tests {
         let told = told("lead1", 7, &[], Some(&now_on_pi()), &one, &[], &|_| String::new(), false);
         assert_eq!(
             told[0].heading.lines().nth(1),
-            Some("(1 tool call of its is not told here: cf4 history --tools tells them)")
+            Some("(1 tool call of its is not told here: the history with tools included tells it)")
         );
     }
 
