@@ -81,7 +81,7 @@ pub fn role_brief(name: &str, role: MemberRole, own_hands: bool, held: &[MemberR
 }
 
 /// Appends the `## This project's specs` rule section to a coordinator's role brief when Specmint
-/// is enabled for the project (Chief when staffed; Leads in a leads-only project with no Chief).
+/// is enabled for the project (Chief and all Leads).
 pub fn with_project_specs(mut brief: String, variant: cf_proto::SpecVariant, folder: &str, skill_path: &str) -> String {
     if !brief.ends_with('\n') {
         brief.push('\n');
@@ -91,7 +91,8 @@ pub fn with_project_specs(mut brief: String, variant: cf_proto::SpecVariant, fol
          Specs are on in this project. Plan big work as specs with the Specmint skill `{}` ({}): \
          its SKILL.md is at {skill_path}, and the files it names are beside it; read it before you plan. \
          Your specs and their registry are in `{folder}`: use this copy of the skill and no other; \
-         its paths name it.\n",
+         its paths name it. Check existing specs before creating a new one, and avoid editing the \
+         same spec file simultaneously with another coordinator.\n",
         variant.skill_name(),
         variant.about(),
     ));
@@ -99,13 +100,9 @@ pub fn with_project_specs(mut brief: String, variant: cf_proto::SpecVariant, fol
 }
 
 /// Whether `role` receives the project's Specmint skill and `## This project's specs` section.
-/// Given to the Chief when staffed, or to Leads in a leads-only project with no Chief.
-pub fn receives_project_specs(role: MemberRole, held: &[MemberRole]) -> bool {
-    match role {
-        MemberRole::Chief => true,
-        MemberRole::Lead => !held.contains(&MemberRole::Chief),
-        _ => false,
-    }
+/// Given to every coordinator (Chief and Leads), whether or not a Chief is also staffed.
+pub fn receives_project_specs(role: MemberRole) -> bool {
+    role.coordinates()
 }
 
 /// Where a note of a member that takes tasks goes, as the board sends it
@@ -1213,5 +1210,18 @@ mod tests {
         assert!(trouble.starts_with("Reviewer r1's harness reported"), "{trouble}");
         assert!(trouble.contains("cf4 say r1 --task T-3"), "{trouble}");
         assert!(trouble.contains("cf4 say person"), "{trouble}");
+    }
+
+    #[test]
+    fn specs_are_given_to_chief_and_leads_only() {
+        assert!(receives_project_specs(MemberRole::Chief));
+        assert!(receives_project_specs(MemberRole::Lead));
+        assert!(!receives_project_specs(MemberRole::Counsel));
+        for role in MemberRole::TAKING {
+            assert!(!receives_project_specs(role), "{role:?} should not receive project specs");
+        }
+        let brief = with_project_specs("Role.".to_owned(), cf_proto::SpecVariant::Core, ".specs", "/s/SKILL.md");
+        assert!(brief.contains("specmint-core") && brief.contains("/s/SKILL.md") && brief.contains("`.specs`"));
+        assert!(brief.contains("Check existing specs before creating a new one"));
     }
 }

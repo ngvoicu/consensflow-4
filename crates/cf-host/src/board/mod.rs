@@ -1496,10 +1496,9 @@ impl BoardRuntime {
         project: &Project,
         member: &Member,
         role: MemberRole,
-        held: &[MemberRole],
         place: bool,
     ) -> Option<cf_harness::specmint::PlacedSpecmint> {
-        if !text::receives_project_specs(role, held) {
+        if !text::receives_project_specs(role) {
             return None;
         }
         let app = self.board.ledger().app_specs().ok()?;
@@ -1547,7 +1546,7 @@ impl BoardRuntime {
         place: bool,
     ) -> (String, Option<cf_harness::specmint::PlacedSpecmint>) {
         let base = text::role_brief(&member.name, role, member.own_hands, held);
-        let placed = self.resolve_member_specs(project, member, role, held, place);
+        let placed = self.resolve_member_specs(project, member, role, place);
         let brief = match &placed {
             Some(specs) => {
                 let skill_path = specs.skill_file.to_string_lossy();
@@ -1566,7 +1565,7 @@ impl BoardRuntime {
         };
         let held = self.roles_held(project.id);
         let mut to_notify: Vec<(i64, String, String)> = Vec::new();
-        for coord in members.iter().filter(|m| !m.stopped && text::receives_project_specs(m.role, &held)) {
+        for coord in members.iter().filter(|m| !m.stopped && text::receives_project_specs(m.role)) {
             let (brief, placed) = self.role_brief_for(project, coord, coord.role, &held, true);
             let brief_rev = fnv1a_64(brief.as_bytes());
             let should_send = {

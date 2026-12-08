@@ -214,7 +214,7 @@ export function SpecsSection({
     <fieldset className="project-section specs-section">
       <legend>Specs (Specmint{settings?.specmint.version ? ` v${settings.specmint.version}` : ""})</legend>
       <p className="dialog-help">
-        Give the Chief (or leads, when no Chief is staffed) a bundled Specmint skill to plan phased specs inside this project.{" "}
+        Give the Chief and leads a bundled Specmint skill to plan phased specs inside this project.{" "}
         {onOpenAppDefaults ? (
           <button type="button" className="link-button" onClick={onOpenAppDefaults}>
             Edit specs settings…
