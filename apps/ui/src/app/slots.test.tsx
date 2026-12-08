@@ -405,16 +405,10 @@ describe("New project: the team's slots", () => {
     expect(page.querySelector("tr[data-role='reviewer'] + tr.slot-open-row fieldset")).not.toBeNull();
     expect(words(page.querySelector(".slot-open-row .slot-badge"))).toBe("Slot: complex reviewer");
     set(field(page, "Harness for worker 1"), "pi");
-    // Not autosaved until Save is pressed.
-    expect(words(cell(page, "complex reviewer"))).not.toContain("@r1");
-    await press(page, "Save");
-    // Held now: a card, with Edit and a backup to add.
+    // Held now: a card, with a backup to add.
     expect(words(cell(page, "complex reviewer"))).toContain("@r1");
     await press(page, "Add a backup for r1");
     set(field(page, "Harness for the backup of r1"), "pi");
-    expect(words(cell(page, "complex reviewer"))).not.toContain("backup @r1-backup");
-    await press(page, "Save");
-    expect(words(cell(page, "complex reviewer"))).toContain("backup @r1-backup");
     await press(page, "Start project");
     const started = calls.find((call) => call.call === "projectStart");
     expect(started && started.call === "projectStart" ? started.members.map((one) => [one.name, one.role, one.tier, one.backupOf]) : null).toEqual([
@@ -550,16 +544,11 @@ describe("multi-instance role × tier slots (1×–5×)", () => {
     const pickerBtns = page.querySelectorAll<HTMLButtonElement>('[aria-label="Instances for worker 1"] .slot-count-btn');
     expect([...pickerBtns].map(words)).toEqual(["1×", "2×", "3×", "4×", "5×"]);
     await click(pickerBtns[3]!);
-    expect(words(page.querySelector(".slot-names-preview"))).toContain("@w1, @w2, @w3, @w4");
-    set(field(page, "Harness for worker 1"), "pi");
-    await flush();
     const workerCell = cell(page, "standard worker");
-    expect(workerCell.querySelectorAll(".slot-holder")).toHaveLength(0);
-    await click(button(page, "Save"));
     expect([...workerCell.querySelectorAll(".slot-holder .member-name")].map(words)).toEqual(["@w1", "@w2", "@w3", "@w4"]);
     expect(words(workerCell.querySelector(".slot-count"))).toBe("4× 4/5");
 
-    // Firing one saved card decrements from 4× to 3×.
+    // Firing one preview card decrements from 4× to 3×.
     await click(button(workerCell, "Fire w4"));
     expect([...workerCell.querySelectorAll(".slot-holder .member-name")].map(words)).toEqual(["@w1", "@w2", "@w3"]);
 
