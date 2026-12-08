@@ -583,8 +583,9 @@ async fn forward_pane(
     }
 }
 
-/// Checks whether a local connecting PID is descended from any running team member terminal.
-async fn check_peer_inside_pane(
+/// Checks whether a local connecting PID is descended from any running team member terminal
+/// of `board`'s. Shared by the host's own socket and the local CLI proxy (`A11-08`).
+pub(crate) async fn check_peer_inside_pane(
     cached: Option<bool>,
     peer: Option<u32>,
     board: Option<&Arc<BoardRuntime>>,

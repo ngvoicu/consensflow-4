@@ -310,7 +310,8 @@ async fn host_connect(
 
     if let (Some(profile), Some(cf_home)) = (remote_profile, &shell.cf_home) {
         let sock = proxy_socket_path(cf_home, &profile.id);
-        let proxy = LocalCliProxy::new(sock, Arc::clone(&session));
+        // A person-only request from inside this machine's own team's terminals is refused.
+        let proxy = LocalCliProxy::new(sock, Arc::clone(&session)).with_local_host_socket(&shell.socket);
         let stop = proxy.shutdown_handle();
         let task = tauri::async_runtime::spawn(async move {
             let _ = proxy.run().await;

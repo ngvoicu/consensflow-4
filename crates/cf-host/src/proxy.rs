@@ -17,28 +17,48 @@ use tokio::io::{AsyncWriteExt as _, BufReader};
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::board::BoardRuntime;
-use crate::server::{persons_alone, WireFrame};
-use crate::session::{HostHelloInfo, HostSession};
+use crate::server::{check_peer_inside_pane, persons_alone, WireFrame};
+use crate::session::{HelloOptions, HostHelloInfo, HostSession};
 use crate::wire::{self, Accepted, LineRead, Listener};
+
+/// How long the proxy waits for the local host to say who it is before it refuses.
+const LOCAL_HOST_HELLO_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Serves a local authenticated proxy socket forwarding into one persistent [`HostSession`].
 pub struct LocalCliProxy {
     socket_path: PathBuf,
     session: Arc<HostSession>,
     local_board: Option<Arc<BoardRuntime>>,
+    local_host_socket: Option<PathBuf>,
     shutdown_tx: watch::Sender<bool>,
 }
 
 impl LocalCliProxy {
     pub fn new(socket_path: impl AsRef<Path>, session: Arc<HostSession>) -> Self {
         let (shutdown_tx, _) = watch::channel(false);
-        Self { socket_path: socket_path.as_ref().to_path_buf(), session, local_board: None, shutdown_tx }
+        Self {
+            socket_path: socket_path.as_ref().to_path_buf(),
+            session,
+            local_board: None,
+            local_host_socket: None,
+            shutdown_tx,
+        }
     }
 
     /// Optional local [`BoardRuntime`] so the near-side proxy refuses person-only requests
     /// originating from inside local team member terminals (`RM-05`).
     pub fn with_local_board(mut self, board: Arc<BoardRuntime>) -> Self {
         self.local_board = Some(board);
+        self
+    }
+
+    /// The socket of this machine's own `cf-host`, for a proxy that runs without its board (in
+    /// the window, or `cf4 remote start`): a person-only request from a process that host
+    /// started (one of its team's terminals) is refused; with no local host running, there is
+    /// no such terminal. Where the host runs and the caller's ancestry cannot be told, it is
+    /// refused (`A11-08`).
+    pub fn with_local_host_socket(mut self, socket: impl AsRef<Path>) -> Self {
+        self.local_host_socket = Some(socket.as_ref().to_path_buf());
         self
     }
 
@@ -74,11 +94,14 @@ impl LocalCliProxy {
                     match accepted {
                         Ok((stream, peer_pid)) => {
                             let session = Arc::clone(&self.session);
-                            let local_board = self.local_board.clone();
+                            let local = LocalSide {
+                                board: self.local_board.clone(),
+                                host_socket: self.local_host_socket.clone(),
+                            };
                             let hello = hello.clone();
                             let shutdown = self.shutdown_tx.subscribe();
                             tokio::spawn(async move {
-                                handle_proxy_client(stream, peer_pid, session, local_board, hello, shutdown).await;
+                                handle_proxy_client(stream, peer_pid, session, local, hello, shutdown).await;
                             });
                         }
                         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
@@ -98,11 +121,63 @@ impl LocalCliProxy {
     }
 }
 
+/// What the proxy knows of this machine's own host, to tell whether a caller runs inside one of
+/// its team's terminals.
+struct LocalSide {
+    board: Option<Arc<BoardRuntime>>,
+    host_socket: Option<PathBuf>,
+}
+
+impl LocalSide {
+    /// Whether `peer` runs inside a local team member's terminal: `None` when that cannot be told.
+    async fn peer_inside_pane(&self, cached: Option<bool>, peer: Option<u32>) -> Option<bool> {
+        match (&self.board, &self.host_socket, cached) {
+            (_, _, Some(known)) => Some(known),
+            (None, Some(socket), None) => peer_under_local_host(socket, peer).await,
+            (board, _, None) => check_peer_inside_pane(None, peer, board.as_ref()).await,
+        }
+    }
+}
+
+/// Whether `peer` was started, however far down, by the `cf-host` that answers on `socket`:
+/// `Some(false)` when no host answers there (none runs, so no team terminal does); `None` when
+/// one runs and that cannot be told (its greeting, its process, or the caller's not known).
+pub(crate) async fn peer_under_local_host(socket: &Path, peer: Option<u32>) -> Option<bool> {
+    let stream = match wire::connect(socket).await {
+        Ok(stream) => stream,
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => return Some(false),
+        Err(_) => return None,
+    };
+    let greeted = tokio::time::timeout(
+        LOCAL_HOST_HELLO_LIMIT,
+        HostSession::from_stream_any(stream, HelloOptions::local("cf4 proxy")),
+    )
+    .await;
+    let host_pid = match greeted {
+        Ok(Ok((session, HostResponse::Hello { host_pid, .. }))) => {
+            session.close();
+            host_pid
+        }
+        Ok(Ok((session, _))) => {
+            session.close();
+            return None;
+        }
+        Ok(Err(_)) | Err(_) => return None,
+    };
+    let peer = peer?;
+    tokio::task::spawn_blocking(move || {
+        let host = cf_process::tree::known(host_pid)?;
+        cf_process::tree::is_under(peer, &[host])
+    })
+    .await
+    .unwrap_or(None)
+}
+
 async fn handle_proxy_client(
     stream: Accepted,
     peer_pid: Option<u32>,
     session: Arc<HostSession>,
-    local_board: Option<Arc<BoardRuntime>>,
+    local: LocalSide,
     cached_hello: Option<HostHelloInfo>,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -187,21 +262,7 @@ async fn handle_proxy_client(
         // Near-side caller authorization: never let a local team member terminal issue person-only
         // remote commands through the local CLI proxy (`RM-05`, T-84 Finding #1).
         if persons_alone(&req) && from_local_pane != Some(false) {
-            let (members, a_member_unknown) = local_board.as_ref().map(|b| b.member_programs()).unwrap_or_default();
-            let inside = match (from_local_pane, peer_pid) {
-                (Some(known), _) => Some(known),
-                _ if members.is_empty() && !a_member_unknown => Some(false),
-                (None, Some(pid)) => {
-                    let found = tokio::task::spawn_blocking(move || cf_process::tree::is_under(pid, &members))
-                        .await
-                        .unwrap_or(None);
-                    match found {
-                        Some(false) if a_member_unknown => None,
-                        other => other,
-                    }
-                }
-                (None, None) => None,
-            };
+            let inside = local.peer_inside_pane(from_local_pane, peer_pid).await;
             if let Some(known) = inside {
                 from_local_pane = Some(known);
             }
@@ -279,4 +340,91 @@ async fn handle_proxy_client(
     events_task.abort();
     drop(out_tx);
     let _ = writer.await;
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::io::BufRead as _;
+
+    use cf_proto::{HostResponse, MAX_FRAME_BYTES, PROTOCOL_VERSION};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    use super::peer_under_local_host;
+    use crate::server::WireFrame;
+
+    /// A stand-in for this machine's own host: it greets as a host whose process is `host_pid`.
+    #[allow(clippy::unwrap_used, reason = "a test's stand-in host: a failure here is the test's answer")]
+    async fn a_local_host(sock: &std::path::Path, host_pid: u32) {
+        let listener = tokio::net::UnixListener::bind(sock).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (read, mut write) = tokio::io::split(stream);
+                    let mut lines = BufReader::new(read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let asked: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let res = HostResponse::Hello {
+                            protocol_version: PROTOCOL_VERSION,
+                            min_protocol: PROTOCOL_VERSION,
+                            max_protocol: PROTOCOL_VERSION,
+                            host_id: "local".to_owned(),
+                            boot_id: "boot".to_owned(),
+                            host_version: env!("CARGO_PKG_VERSION").to_owned(),
+                            host_pid,
+                            os: std::env::consts::OS.to_owned(),
+                            arch: std::env::consts::ARCH.to_owned(),
+                            hostname: String::new(),
+                            home_dir: String::new(),
+                            path_sep: "/".to_owned(),
+                            capabilities: Vec::new(),
+                            max_frame_bytes: MAX_FRAME_BYTES as u64,
+                        };
+                        let id = asked["id"].as_u64().unwrap();
+                        let mut out = serde_json::to_string(&WireFrame::Response { id, res }).unwrap();
+                        out.push('\n');
+                        if write.write_all(out.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /// A program that stays a while, and one it started: what it says first is that one's pid.
+    #[allow(clippy::unwrap_used, reason = "a test's stand-in processes: a failure here is the test's answer")]
+    fn a_tree() -> (std::process::Child, u32) {
+        let mut parent =
+            cf_process::Program::new("/bin/sh").args(["-c", "sleep 30 & echo $!; wait"]).spawn_piped().unwrap();
+        let mut first = String::new();
+        std::io::BufReader::new(parent.stdout.take().unwrap()).read_line(&mut first).unwrap();
+        (parent, first.trim().parse().unwrap())
+    }
+
+    fn end(mut tree: (std::process::Child, u32)) {
+        let _ = cf_process::Program::new("kill").args([tree.1.to_string()]).output();
+        let _ = tree.0.kill();
+        let _ = tree.0.wait();
+    }
+
+    /// `A11-08` (`T-125 F-02`): a proxy with no board of its own refuses a person-only request
+    /// from a process this machine's host started (a team member's terminal), takes one from
+    /// a process outside it, and with no local host running takes it from anyone; where the
+    /// caller cannot be told, it is refused.
+    #[tokio::test]
+    async fn a_proxy_without_a_board_tells_a_local_team_terminal_by_the_local_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("host.sock");
+        assert_eq!(peer_under_local_host(&sock, Some(std::process::id())).await, Some(false), "no host runs");
+        assert_eq!(peer_under_local_host(&sock, None).await, Some(false), "no host runs");
+
+        let host = a_tree();
+        let outside = a_tree();
+        a_local_host(&sock, host.0.id()).await;
+        assert_eq!(peer_under_local_host(&sock, Some(host.1)).await, Some(true), "started by the host");
+        assert_eq!(peer_under_local_host(&sock, Some(outside.1)).await, Some(false), "not the host's");
+        assert_eq!(peer_under_local_host(&sock, None).await, None, "the caller is not known");
+        end(host);
+        end(outside);
+    }
 }

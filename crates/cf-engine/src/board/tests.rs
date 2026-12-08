@@ -3002,7 +3002,9 @@ fn a_line_sent_during_a_task_blocks_finish_until_read_and_never_leaks_past_accep
     demo.board.say(&demo.chief, &demo.project, "w1", "Use tabs.").unwrap();
     assert!(demo.board.tell_of(worker, None, &NOT_READ).unwrap());
     // Cannot finish T-1 while "Use tabs." is still unread.
-    assert!(matches!(demo.board.task_finish(&demo.worker, None, "done"), Err(BoardError::Refused(_))));
+    let refused = demo.board.task_finish(&demo.worker, None, "done").unwrap_err();
+    assert!(matches!(refused, BoardError::UnreadBeforeFinish(_)), "{refused:?}");
+    assert_eq!(refused.code(), "refused");
     assert_eq!(demo.board.inbox(&demo.worker, &demo.project).unwrap()[0].body, "Use tabs.");
     demo.board.task_finish(&demo.worker, None, "done").unwrap();
     demo.board.accepted(first.id).unwrap();
@@ -4677,4 +4679,179 @@ fn a1_mid_turn_unread_blocks_task_finish_and_closed_task_messages_never_leak_and
     assert_eq!(t2_inbox.len(), 1);
     assert_eq!(t2_inbox[0].task_id, Some(t2.id));
     assert_ne!(t2_inbox[0].id, ghost.id);
+}
+
+/// `A11-06`: a resting runner takes no routed task, whatever its role: a lead on cooldown is
+/// skipped for a free lead, and a worker on cooldown with no backup leaves the task in line;
+/// the slot of a busy lead shows `Busy` though a resting lead is idle; and the rest ending
+/// (cleared, or seen to be over) gives the task.
+#[test]
+fn a11_06_a_resting_runner_takes_no_routed_task_and_its_slot_shows_busy_until_the_rest_ends() {
+    let clock = Arc::new(ManualClock::at(10_000));
+    let board = Board::new(Ledger::in_memory().unwrap(), clock.clone());
+    let you = Caller::Person;
+    let project = board.project_add(&you, "/work/rest", None).unwrap();
+    for (name, role, tier) in [
+        ("chief", MemberRole::Chief, None),
+        ("lead1", MemberRole::Lead, None),
+        ("lead2", MemberRole::Lead, None),
+        ("w1", MemberRole::Worker, Some(Tier::Standard)),
+    ] {
+        board.member_add_tiered(&you, &project, name, role, tier, "pi", None, &[], &format!("p-{name}")).unwrap();
+    }
+    let who = |name: &str| board.caller(Some(&format!("p-{name}"))).unwrap();
+    let (chief, lead1) = (who("chief"), who("lead1"));
+    let lead2 = member_of(&who("lead2")).clone();
+    let w1 = member_of(&who("w1")).clone();
+
+    // lead2 rests: F-1 goes to lead1, F-2 waits in line, and its slot is busy with lead1's.
+    board.record_cooldown(lead2.id, 70_000, "quota").unwrap();
+    assert_eq!(board.next_cooldown_expiry().unwrap(), None, "nothing waits in line yet");
+    let f1 = board.task_new_routed_with_needs(&chief, &project, "F1", "", MemberRole::Lead, None, &[]).unwrap();
+    assert_eq!(holder(&board, &f1).as_deref(), Some("lead1"));
+    let f2 = board.task_new_routed_with_needs(&chief, &project, "F2", "", MemberRole::Lead, None, &[]).unwrap();
+    assert_eq!((f2.state, f2.assignee), (TaskState::Lined, None));
+    let busy = cf_proto::SlotWait::Busy { member: "lead1".to_owned(), holding: vec![task_label(f1.id)] };
+    assert_eq!(board.task_view(&f2).unwrap().slot_wait, Some(busy.clone()));
+    let all = board.ledger().tasks(project.id).unwrap();
+    let shown = board.task_views(project.id, &all).unwrap();
+    assert_eq!(shown.iter().find(|t| t.id == task_label(f2.id)).unwrap().slot_wait, Some(busy));
+    assert_eq!(board.next_cooldown_expiry().unwrap(), Some(70_000));
+
+    // The rest is over by the clock: nothing gives F-2 until the board is asked to.
+    clock.advance(60_000);
+    assert_eq!(board.next_cooldown_expiry().unwrap(), None);
+    assert_eq!(board.reread(f2.id).unwrap().state, TaskState::Lined);
+    let given = board.give_all_in_line().unwrap();
+    assert_eq!(given.iter().map(|p| p.id).collect::<Vec<_>>(), [project.id]);
+    assert_eq!(holder(&board, &board.reread(f2.id).unwrap()).as_deref(), Some("lead2"));
+
+    // A worker without a backup, resting: a routed task waits for it; cleared, it is given.
+    board.inbox(&lead1, &project).unwrap();
+    board.record_cooldown(w1.id, 200_000, "quota").unwrap();
+    let t = board.task_new_routed(&lead1, &project, "Work", "", MemberRole::Worker, Tier::Standard).unwrap();
+    assert_eq!((t.state, t.assignee), (TaskState::Lined, None));
+    assert_eq!(board.next_cooldown_expiry().unwrap(), Some(200_000));
+    board.clear_cooldown(w1.id).unwrap();
+    let t = board.reread(t.id).unwrap();
+    assert_eq!((t.state, holder(&board, &t).as_deref()), (TaskState::Queued, Some("w1")));
+}
+
+/// `A11-06`: a Switch of a member to another harness or model ends its rest, and what waited
+/// in line for it goes to it; one to the same harness and model keeps the rest.
+#[test]
+fn a11_06_a_switch_to_another_model_ends_the_rest_and_gives_what_waited() {
+    let clock = Arc::new(ManualClock::at(10_000));
+    let board = Board::new(Ledger::in_memory().unwrap(), clock);
+    let you = Caller::Person;
+    let project = board.project_add(&you, "/work/switch", None).unwrap();
+    let chief = board.member_add(&you, &project, "chief", MemberRole::Chief, "pi", None, &[], "p-chief").unwrap();
+    let lead = board.member_add(&you, &project, "lead1", MemberRole::Lead, "pi", None, &[], "p-l1").unwrap();
+    board.record_cooldown(lead.id, 99_000, "quota").unwrap();
+    let f1 = board
+        .task_new_routed_with_needs(&Caller::Member(chief), &project, "F1", "", MemberRole::Lead, None, &[])
+        .unwrap();
+    assert_eq!(f1.state, TaskState::Lined);
+    let switch = |model: Option<&str>| {
+        board
+            .member_switch(
+                lead.id,
+                &super::Switching {
+                    to: Runs { harness: "pi", model, effort: None, model_name: model, args: &[] },
+                    from_words: "Pi",
+                    to_words: "Pi",
+                    from_model: None,
+                    from_effort: None,
+                    cut: false,
+                    cut_began_ms: None,
+                    read_in_cut_turn: None,
+                    cut_by: text::CutBy::Host,
+                    cause: &super::SwitchCause::Person,
+                    exchange_with: None,
+                },
+            )
+            .unwrap()
+    };
+    switch(None);
+    assert!(board.active_cooldown(lead.id).unwrap().is_some(), "the same runs rest on");
+    assert_eq!(board.reread(f1.id).unwrap().state, TaskState::Lined);
+    switch(Some("other-model"));
+    assert!(board.active_cooldown(lead.id).unwrap().is_none());
+    assert_eq!(holder(&board, &board.reread(f1.id).unwrap()).as_deref(), Some("lead1"));
+}
+
+/// `A11-06`: a task moved to the backup carries every note and answer written to its member
+/// on it, read or not, in the order written beside what sent it back; never the board's own,
+/// nor one withheld.
+#[test]
+fn a11_06_a_task_moved_to_the_backup_carries_the_notes_and_answers_written_on_it() {
+    let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
+    let backup = board.member_backup(&Caller::Person, &project, "w1", None, &runs_on("codex"), "p-b1").unwrap();
+    let task = board
+        .task_new_routed(&lead, &project, "Write hello.txt", "One word.", MemberRole::Worker, Tier::Standard)
+        .unwrap();
+    let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+    let w1_in_task = board.caller(Some(&format!("p-w1/{}", task.id))).unwrap();
+    board.inbox(&w1_in_task, &project).unwrap();
+    board.say_about(&lead, &project, "w1", "Use lowercase.", Some(task.id)).unwrap();
+    board.inbox(&w1_in_task, &project).unwrap();
+    board.task_finish(&w1_in_task, None, "wrote Hi").unwrap();
+    board.rework(&lead, &project, task.id, "Lowercase, as said.").unwrap();
+    board.inbox(&w1_in_task, &project).unwrap();
+    // The board's own line on the task, and the person's note w1 never read.
+    assert!(board.started_again(w1.id, Some(task.id)).unwrap());
+    board.say_about(&Caller::Person, &project, "w1", "No trailing newline.", Some(task.id)).unwrap();
+    board.moved_to_backup(w1.id, task.id, "its harness ended as it started").unwrap().unwrap();
+    let given = board.ledger().unread_for_member(backup.id).unwrap();
+    assert_eq!(given.len(), 1, "{given:?}");
+    let body = &given[0].body;
+    let label = task_label(task.id);
+    let note = body.find("- @lead1 wrote: Use lowercase.").expect(body);
+    let back = body.find(&format!("- {label} needs more work: Lowercase, as said.")).expect(body);
+    let person = body.find("- the person wrote: No trailing newline.").expect(body);
+    assert!(note < back && back < person, "{body}");
+    assert!(!body.contains("terminal restarted"), "the board's own line stays behind: {body}");
+    assert!(board.ledger().unread_for_member(w1.id).unwrap().is_empty(), "nothing of it is w1's");
+}
+
+/// `A11-07`: a finish takes what else waits on the task with it (a board's nudge): nothing
+/// stays unread on a member that is done; and a task deleted reads what waited on it, so it
+/// never comes back as a message of no task.
+#[test]
+fn a11_07_a_finish_and_a_delete_leave_nothing_unread_of_the_task() {
+    let demo = demo();
+    let task = given(&demo);
+    let worker = member_of(&demo.worker).id;
+    demo.board.inbox(&demo.worker, &demo.project).unwrap();
+    assert!(demo.board.turn_ended(worker, None).unwrap(), "nudged");
+    assert_eq!(demo.board.ledger().unread_for_member(worker).unwrap().len(), 1);
+    demo.board.task_finish(&demo.worker, None, "done").unwrap();
+    assert!(demo.board.ledger().unread_for_member(worker).unwrap().is_empty());
+
+    // The Chief never read the result; the task is accepted and deleted.
+    demo.board.accepted(task.id).unwrap();
+    let chief = member_of(&demo.chief).id;
+    assert!(demo.board.ledger().unread_for_member(chief).unwrap().iter().any(|m| m.task_id == Some(task.id)));
+    demo.board.task_delete(&Caller::Person, &demo.project, task.id).unwrap();
+    let left: Vec<(MessageKind, Option<i64>)> =
+        demo.board.ledger().unread_for_member(chief).unwrap().iter().map(|m| (m.kind, m.task_id)).collect();
+    assert!(left.iter().all(|(_, task_id)| task_id.is_some()), "{left:?}");
+}
+
+/// `A11-07`: what a Counsel reads of a project, in the log or in another's history, holds
+/// nothing to or from a sibling Counsel.
+#[test]
+fn a11_07_a_counsel_reads_nothing_of_a_sibling_counsel() {
+    let demo = demo();
+    let you = Caller::Person;
+    let c1 = demo.board.member_add(&you, &demo.project, "c1", MemberRole::Counsel, "pi", None, &[], "p-c1").unwrap();
+    let c2 = demo.board.member_add(&you, &demo.project, "c2", MemberRole::Counsel, "pi", None, &[], "p-c2").unwrap();
+    demo.board.say(&you, &demo.project, "c2", "For c2 alone.").unwrap();
+    demo.board.say(&you, &demo.project, "chief", "For the Chief.").unwrap();
+    let all = demo.board.ledger().messages_of(demo.project.id).unwrap();
+    let seen = demo.board.without_sibling_counsels(&Caller::Member(c1), demo.project.id, all.clone()).unwrap();
+    assert!(seen.iter().all(|m| m.to != Party::Member(c2.id) && m.from != Party::Member(c2.id)), "{seen:?}");
+    assert!(seen.iter().any(|m| m.body == "For the Chief."));
+    assert_eq!(demo.board.without_sibling_counsels(&you, demo.project.id, all.clone()).unwrap(), all);
+    assert_eq!(demo.board.without_sibling_counsels(&demo.chief, demo.project.id, all.clone()).unwrap(), all);
 }

@@ -38,6 +38,10 @@ pub enum BoardError {
     /// A slot that is already at capacity (`MemberRole::slot_cap`).
     #[error("{0}")]
     SlotTaken(String),
+    /// A finish refused while notes or answers on the task wait unread: a refusal (`refused`
+    /// on the wire), told apart so the host knows the member is to read first (`A11-07`).
+    #[error("{0}")]
+    UnreadBeforeFinish(String),
 }
 
 impl BoardError {
@@ -47,7 +51,7 @@ impl BoardError {
             BoardError::Ledger(_) => "store-failed",
             BoardError::NotAllowed(_) => "not-allowed",
             BoardError::NotFound(_) => "not-found",
-            BoardError::Refused(_) => "refused",
+            BoardError::Refused(_) | BoardError::UnreadBeforeFinish(_) => "refused",
             BoardError::SlotTaken(_) => "slot-taken",
         }
     }
@@ -315,7 +319,8 @@ impl Board {
         &self.ledger
     }
 
-    fn now(&self) -> u64 {
+    /// The board's clock: wall-clock milliseconds since the epoch (cooldowns are kept by it).
+    pub fn now(&self) -> u64 {
         self.clock.now_ms()
     }
 

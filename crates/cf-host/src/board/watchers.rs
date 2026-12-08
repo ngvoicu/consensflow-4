@@ -228,6 +228,7 @@ impl BoardRuntime {
         let mut turn_ended_row = false;
         let mut worker_turn_ended = None;
         let mut non_worker_turn_ended = None;
+        let mut fresh_proven = false;
         let closing = self.closing.load(std::sync::atomic::Ordering::SeqCst);
         {
             let mut slots = self.slots();
@@ -353,6 +354,22 @@ impl BoardRuntime {
                 }
                 non_worker_turn_ended = Some((live.last_reply.clone(), live.turn_began_ms, live.last_seen_reply));
             }
+            // A turn that ended well (idle or done), once it had read: two such, and a fresh
+            // conversation of a Chief's, a lead's or a Counsel's is shown to be well.
+            if was_in_turn
+                && !live.telling.in_turn()
+                && live.has_read
+                && matches!(state, Some(ProgramState::Idle | ProgramState::Done))
+            {
+                live.healthy_turns = live.healthy_turns.saturating_add(1);
+                fresh_proven = key.task.is_none() && live.healthy_turns >= FRESH_PROVEN_AFTER_TURNS;
+            }
+            if fresh_proven {
+                fresh_proven = slots.get_mut(&key).is_some_and(|slot| slot.fresh_proven());
+            }
+        }
+        if fresh_proven {
+            self.announce(member_id);
         }
         // All ledger / board mutations run strictly outside `self.slots()` (canonical lock order).
         if let Some((of_task, harness, name, model, effort)) = to_keep_record {
@@ -1018,13 +1035,15 @@ impl BoardRuntime {
                 // nothing read is counted, whether it got as far as idle or not.
                 slot.failed_starts = if live.has_read { 0 } else { slot.failed_starts + 1 };
                 if slot.failed_starts >= START_TRIES {
-                    slot.start_error = Some(if live.telling.idle_seen() {
+                    slot.ended_unread = live.telling.idle_seen();
+                    slot.start_error = Some(if slot.ended_unread {
                         format!("harness exited {START_TRIES} times in a row without reading its inbox")
                     } else {
                         format!("harness exited during startup {START_TRIES} times in a row")
                     });
                 } else if !live.has_read && !live.telling.idle_seen() {
                     slot.start_error = Some(ENDED_AS_IT_STARTED.to_owned());
+                    slot.ended_unread = false;
                 }
                 gave_up = slot.start_error.clone().filter(|_| slot.failed_starts >= START_TRIES);
                 slot.moving = gave_up.is_some();

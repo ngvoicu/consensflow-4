@@ -67,27 +67,84 @@ impl<'a> Folders<'a> {
 /// decompression bombs while keeping Codex rollouts readable, `ARCH-15`).
 const ZST_DECOMPRESS_MOST: u64 = 64 * 1024 * 1024;
 
+/// Why [`find_under`] found no file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NotFound {
+    /// Every folder was looked through: there is no such file.
+    Absent(String),
+    /// Whether there is one is not known: too many files to look through, or a folder or file
+    /// that could not be looked at for a reason other than not being there (`A11-07`).
+    Unsure(String),
+}
+
+impl std::fmt::Display for NotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Absent(why) | Self::Unsure(why) => f.write_str(why),
+        }
+    }
+}
+
+impl From<NotFound> for String {
+    fn from(why: NotFound) -> Self {
+        why.to_string()
+    }
+}
+
+/// Whether `path` is a file: `None` when that could not be told (an error other than its not
+/// being there, such as a permission refused for a moment).
+fn is_file(path: &Path) -> Option<bool> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Some(meta.is_file()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
 /// The one file under `dir`, at most `depth` folders down, whose path ends with `ends_with`
 /// (preferring an uncompressed match, and falling back to `<ends_with>.zst` when present).
-fn find_under(dir: &Path, depth: usize, ends_with: &str) -> Result<PathBuf, String> {
+fn find_under(dir: &Path, depth: usize, ends_with: &str) -> Result<PathBuf, NotFound> {
     let mut looked = 0;
     let mut folders = vec![(dir.to_path_buf(), 0)];
     let mut compressed: Option<PathBuf> = None;
+    let mut unsure = false;
     let zst_suffix = format!("{ends_with}.zst");
     while let Some((folder, down)) = folders.pop() {
-        let Ok(entries) = std::fs::read_dir(&folder) else { continue };
-        for entry in entries.flatten() {
+        let entries = match std::fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                unsure = true;
+                continue;
+            }
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                unsure = true;
+                continue;
+            };
             looked += 1;
             if looked > LOOK_MOST {
-                return Err(format!("its record was not found: more than {LOOK_MOST} files under {}", dir.display()));
+                return Err(NotFound::Unsure(format!(
+                    "its record was not found: more than {LOOK_MOST} files under {}",
+                    dir.display()
+                )));
             }
             let path = entry.path();
             let shown = path.to_string_lossy().replace('\\', "/");
-            if shown.ends_with(ends_with) && path.is_file() {
-                return Ok(path);
+            if shown.ends_with(ends_with) {
+                match is_file(&path) {
+                    Some(true) => return Ok(path),
+                    Some(false) => {}
+                    None => unsure = true,
+                }
             }
-            if compressed.is_none() && shown.ends_with(&zst_suffix) && path.is_file() {
-                compressed = Some(path.clone());
+            if compressed.is_none() && shown.ends_with(&zst_suffix) {
+                match is_file(&path) {
+                    Some(true) => compressed = Some(path.clone()),
+                    Some(false) => {}
+                    None => unsure = true,
+                }
             }
             if down < depth && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 folders.push((path, down + 1));
@@ -97,7 +154,10 @@ fn find_under(dir: &Path, depth: usize, ends_with: &str) -> Result<PathBuf, Stri
     if let Some(path) = compressed {
         return Ok(path);
     }
-    Err(format!("its record was not found under {}", dir.display()))
+    if unsure {
+        return Err(NotFound::Unsure(format!("its record could not be looked for under {}", dir.display())));
+    }
+    Err(NotFound::Absent(format!("its record was not found under {}", dir.display())))
 }
 
 /// A record's text: all of it, or its last `most` bytes, with whether its front was left out.
@@ -195,7 +255,8 @@ fn log_names(harness: &dyn Harness, place: &RecordPlace<'_>, name: &str) -> bool
 /// Whether `harness` currently has a saved on-disk record for conversation `name` (rules T1–T5).
 ///
 /// Returns `true` when `harness.record_at` returns `Err` (unknown layout — fall back to `TakeUp`),
-/// when a folder scan hits `LOOK_MOST` (inconclusive — conservative fallback), or when the record
+/// when a folder scan hits `LOOK_MOST` or a disk error other than `NotFound` (inconclusive —
+/// conservative fallback, `A11-07`), or when the record
 /// file exists on disk (and for single-file exporters like Devin whose path does not vary with
 /// `name`, matches `name` via `record_names` or `session_in_log`).
 pub(crate) fn record_exists(harness: &dyn Harness, place: &RecordPlace<'_>, name: &str) -> bool {
@@ -204,8 +265,11 @@ pub(crate) fn record_exists(harness: &dyn Harness, place: &RecordPlace<'_>, name
     };
     let (path, single_file) = match at {
         RecordAt::File(path) => {
-            if !path.is_file() {
-                return log_names(harness, place, name);
+            match is_file(&path) {
+                Some(true) => {}
+                Some(false) => return log_names(harness, place, name),
+                // Whether it is there is not known: it is not taken for gone.
+                None => return true,
             }
             let probe = if name == "00000000-0000-0000-0000-000000000000" {
                 "00000000-0000-0000-0000-000000000001"
@@ -220,8 +284,8 @@ pub(crate) fn record_exists(harness: &dyn Harness, place: &RecordPlace<'_>, name
         }
         RecordAt::Under { dir, depth, path_ends_with } => match find_under(&dir, depth, &path_ends_with) {
             Ok(path) => (path, false),
-            Err(why) if why.contains("more than ") => return true,
-            Err(_) => return false,
+            Err(NotFound::Unsure(_)) => return true,
+            Err(NotFound::Absent(_)) => return false,
         },
     };
     if single_file {
@@ -254,7 +318,7 @@ pub(crate) fn record_text(
             path
         }
         RecordAt::Under { dir, depth, path_ends_with } => {
-            find_under(&dir, depth, &path_ends_with).map_err(|why| Unread::Why(tilde(why)))?
+            find_under(&dir, depth, &path_ends_with).map_err(|why| Unread::Why(tilde(why.into())))?
         }
     };
     let (text, cut) = read_end(&path, most).map_err(|why| Unread::Why(tilde(why)))?;
@@ -1297,7 +1361,33 @@ mod tests {
         let (tail, cut) = read_end(&zst_path, 16).unwrap();
         assert!(cut);
         assert_eq!(tail, r#"ge":"from zst"}}"#);
-        assert!(find_under(tmp.path(), 2, "-abc.jsonl").unwrap_err().starts_with("its record was not found under"));
+        assert!(matches!(
+            find_under(tmp.path(), 2, "-abc.jsonl").unwrap_err(),
+            NotFound::Absent(why) if why.starts_with("its record was not found under")
+        ));
+    }
+
+    /// A folder that could not be read for a reason other than its not being there (a
+    /// permission refused, for a moment) says nothing of whether the record is in it: the
+    /// record is not taken for gone (`A11-07`).
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_could_not_be_read_leaves_it_unsure_whether_the_record_is_there() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let day = tmp.path().join("2026");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(day.join("rollout-1-abc.jsonl"), "{}").unwrap();
+        std::fs::set_permissions(&day, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::read_dir(&day).is_ok();
+        let found = find_under(tmp.path(), 3, "-abc.jsonl");
+        std::fs::set_permissions(&day, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if readable {
+            // Run as a user every folder is open to (root): nothing to show here.
+            return;
+        }
+        assert!(matches!(found, Err(NotFound::Unsure(_))), "{found:?}");
+        assert!(matches!(find_under(&tmp.path().join("gone"), 3, "-abc.jsonl"), Err(NotFound::Absent(_))));
     }
 
     /// Why a record was not read names where it was looked for, the home folder as `~`: what a

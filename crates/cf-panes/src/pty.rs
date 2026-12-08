@@ -14,13 +14,6 @@ use uuid::Uuid;
 use crate::ring::{ReplayChunk, ScrollbackRing, DEFAULT_RING_CAPACITY};
 use crate::terminal_queries::{Osc7501State, ProgramStatusTable, QueryScanner};
 
-/// Whether the host answers the terminal's queries (DA1, cursor position, colours) while a
-/// window is attached. `true`: the host answers every query itself, so a window that is hidden,
-/// throttled or behind can never leave the program waiting; the window must then answer none.
-/// `false`: the host answers only while no window is attached and leaves the rest to the window.
-/// The OSC 7501 probe is answered by the host either way.
-const HOST_ANSWERS_WHILE_ATTACHED: bool = true;
-
 #[derive(Debug, Error)]
 pub enum PaneError {
     #[error("failed to allocate PTY: {0}")]
@@ -241,7 +234,6 @@ impl PaneHandle {
         });
 
         let reader_state = Arc::clone(&state);
-        let reader_attached = Arc::clone(&attached_clients);
         let reader_size = Arc::clone(&size_packed);
         let reader_events = events.clone();
         let reader_lifecycle = lifecycle_events.clone();
@@ -280,9 +272,11 @@ impl PaneHandle {
                                 vt.process(&chunk[vt_pos..]);
                             }
 
-                            let detached = HOST_ANSWERS_WHILE_ATTACHED || reader_attached.load(Ordering::Acquire) == 0;
-                            let replies = if detached { &scan.ordered_replies_detached } else { &scan.replies_always };
-                            for r in replies {
+                            // The host answers the terminal's queries (DA1, cursor position,
+                            // colours, the OSC 7501 probe) itself, window or not: a window that is
+                            // hidden, throttled or behind never leaves the program waiting, and
+                            // answers none.
+                            for r in &scan.replies {
                                 let _ = reply_tx.try_send(r.clone());
                             }
 

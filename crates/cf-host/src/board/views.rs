@@ -163,12 +163,13 @@ impl BoardRuntime {
         // What it is to be brought next: the telling is of that one.
         let newest = self.next_unread(key);
         let has_place = self.has_place_for(member, key);
-        let (pane_id, start_error) = {
+        let (pane_id, start_error, ended_unread) = {
             let slots = self.slots();
             let slot = slots.get(&key);
             (
                 slot.and_then(|s| s.live.as_ref().map(|live| live.pane_id.clone()).or_else(|| s.ended_pane.clone())),
                 slot.and_then(|s| s.start_error.clone()),
+                slot.is_some_and(|s| s.ended_unread),
             )
         };
         // The command that shows its last screen: a task's names the task.
@@ -267,7 +268,7 @@ impl BoardRuntime {
                 )) => Some(look(reason(why))),
                 Some(why) => why.map(|why| reason(why).to_owned()),
                 None => Some(match start_error {
-                    Some(why) if why.contains("without reading") => look(&why),
+                    Some(why) if ended_unread => look(&why),
                     Some(why) => why,
                     None => Hold::NoPane.reason().to_owned(),
                 }),

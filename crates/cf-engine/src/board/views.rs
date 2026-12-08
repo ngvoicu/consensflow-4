@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use cf_ledger::{Check, Member, Message, Party, Project, Task};
 use cf_proto::board::{message_label, task_label, BOARD, PERSON};
@@ -18,7 +18,15 @@ fn is_in_hand_task(state: TaskState) -> bool {
     matches!(state, TaskState::Queued | TaskState::Working | TaskState::Waiting | TaskState::Done)
 }
 
-fn slot_wait_from(task: &Task, active_members: &[&Member], all_tasks: &[Task]) -> Option<SlotWait> {
+/// Why a `Lined` task has not started. `resting`: the members on an active cooldown; a routed
+/// task does not go to a resting holder (it goes to its free backup, or waits), so a resting
+/// holder is no free one (`A11-06`).
+fn slot_wait_from(
+    task: &Task,
+    active_members: &[&Member],
+    all_tasks: &[Task],
+    resting: &HashSet<i64>,
+) -> Option<SlotWait> {
     if task.state != TaskState::Lined {
         return None;
     }
@@ -57,13 +65,19 @@ fn slot_wait_from(task: &Task, active_members: &[&Member], all_tasks: &[Task]) -
             holding.extend(direct);
             continue;
         }
-        if let Some(backup) = active_members.iter().copied().find(|m| m.backup_of == Some(holder.id)) {
+        let backup = active_members.iter().copied().find(|m| m.backup_of == Some(holder.id));
+        if let Some(backup) = backup {
             let backup_holding = active_of(backup.id);
             if !backup_holding.is_empty() {
                 busy_names.push(backup.name.clone());
                 holding.extend(backup_holding);
                 continue;
             }
+        }
+        // A routed task skips a resting holder: its unstopped backup runs it, or nobody does.
+        let rests = task.assignee.is_none() && resting.contains(&holder.id);
+        if rests && !(holder.role.takes_tasks() && backup.is_some_and(|b| !b.stopped)) {
+            continue;
         }
         // At least one unstopped instance is free (e.g. task is waiting on `--needs` dependencies).
         return None;
@@ -73,6 +87,18 @@ fn slot_wait_from(task: &Task, active_members: &[&Member], all_tasks: &[Task]) -
 
 impl Board {
     // How things are shown
+
+    /// The members among `members` on an active cooldown now.
+    fn resting(&self, members: &[&Member]) -> Result<HashSet<i64>, BoardError> {
+        let now = self.now();
+        let mut resting = HashSet::new();
+        for member in members {
+            if self.ledger.member_cooldown_active(member.id, now)?.is_some() {
+                resting.insert(member.id);
+            }
+        }
+        Ok(resting)
+    }
 
     pub fn party_name(&self, party: Party) -> Result<String, BoardError> {
         Ok(match party {
@@ -124,7 +150,8 @@ impl Board {
             } else {
                 let active = self.ledger.members(task.project_id)?;
                 let active_refs: Vec<&Member> = active.iter().collect();
-                slot_wait_from(task, &active_refs, &all_tasks)
+                let resting = self.resting(&active_refs)?;
+                slot_wait_from(task, &active_refs, &all_tasks, &resting)
             }
         } else {
             None
@@ -166,6 +193,7 @@ impl Board {
         let task_states: HashMap<i64, TaskState> = tasks.iter().map(|t| (t.id, t.state)).collect();
         let mut active_sorted: Vec<&Member> = members.values().filter(|m| !m.left).collect();
         active_sorted.sort_by_key(|m| m.id);
+        let resting = self.resting(&active_sorted)?;
         let mut out = Vec::with_capacity(tasks.len());
         for task in tasks {
             let (assignee, assignee_role) = match task.assignee {
@@ -180,7 +208,7 @@ impl Board {
                 task_states.get(need_id).is_some_and(|st| !matches!(st, TaskState::Finished | TaskState::Checked))
             });
             let needs = (!need_ids.is_empty()).then(|| need_ids.into_iter().map(task_label).collect());
-            let slot_wait = if unmet_needs { None } else { slot_wait_from(task, &active_sorted, tasks) };
+            let slot_wait = if unmet_needs { None } else { slot_wait_from(task, &active_sorted, tasks, &resting) };
             out.push(TaskView {
                 id: task_label(task.id),
                 title: task.title.clone(),

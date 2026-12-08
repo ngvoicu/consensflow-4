@@ -1,6 +1,6 @@
 use cf_ledger::{EarlierConversation, Member, Message, NewMessage, Party, Project, Task};
 use cf_proto::board::{message_label, task_label, PERSON};
-use cf_proto::{MemberRole, MessageKind, TaskState, Withheld};
+use cf_proto::{MemberRole, MessageKind, TaskState};
 
 use super::{refused, state_word, Board, BoardError, Caller, SwitchCause, Switching, Trouble};
 use crate::delivery::GaveUp;
@@ -35,6 +35,7 @@ impl Board {
                 },
             )?;
             let to = switching.to;
+            let rests_no_more;
             if let Some(backup_id) = switching.exchange_with {
                 let backup =
                     self.ledger.member(backup_id)?.filter(|b| !b.left && b.backup_of == Some(member.id)).ok_or_else(
@@ -51,6 +52,7 @@ impl Board {
                     &member.args,
                 )?;
                 self.ledger.member_cooldown_clear(member.id)?;
+                rests_no_more = true;
                 match switching.cause {
                     SwitchCause::Failed { why, cooldown_until_ms } => {
                         self.ledger.member_cooldown_set(backup.id, *cooldown_until_ms, why)?;
@@ -62,6 +64,11 @@ impl Board {
             } else {
                 let args: &[String] = if to.harness == member.harness { to.args } else { &[] };
                 self.ledger.member_change(member.id, to.harness, to.model, to.effort, to.model_name, args)?;
+                // A rest was for what it ran on: on another harness or model it rests no more.
+                rests_no_more = to.harness != member.harness || to.model != member.model.as_deref();
+                if rests_no_more {
+                    self.ledger.member_cooldown_clear(member.id)?;
+                }
             }
             self.ledger.conversations_forget_for_member(member.id)?;
             self.ledger.switch_clear(member.id)?;
@@ -141,6 +148,10 @@ impl Board {
                 },
                 now,
             )?;
+            // What waited in line while it rested goes now, after the hand-over.
+            if rests_no_more {
+                self.give_next_in_line(member.id)?;
+            }
             self.ledger.member(member.id)?.ok_or_else(|| BoardError::NotFound(format!("no team member {member_id}")))
         })
     }
@@ -196,21 +207,9 @@ impl Board {
                 None => "nobody yet".to_owned(),
             };
             let label = task_label(task.id);
-            // A task of its that the person declined, when the board had human approval: never
-            // brought, and said so.
-            let held = messages
-                .iter()
-                .rev()
-                .find(|message| {
-                    message.task_id == Some(task.id)
-                        && message.from == Party::Member(member.id)
-                        && message.kind == MessageKind::Task
-                })
-                .filter(|message| message.withheld == Some(Withheld::Declined))
-                .map_or("", |_| "; the person declined the task: it was never brought");
             match task.state {
                 TaskState::Done => open.push(format!(
-                    "{label} \"{}\": {with}'s result waits for your decision{held} (cf4 task show {label})",
+                    "{label} \"{}\": {with}'s result waits for your decision (cf4 task show {label})",
                     task.title
                 )),
                 TaskState::Queued
@@ -220,7 +219,7 @@ impl Board {
                 | TaskState::Backlog
                 | TaskState::Reopened => {
                     open.push(format!(
-                        "{label} \"{}\" is with {with}, {}{held} (cf4 task show {label})",
+                        "{label} \"{}\" is with {with}, {} (cf4 task show {label})",
                         task.title,
                         state_word(task.state)
                     ));
@@ -536,18 +535,44 @@ impl Board {
             self.ledger.task_set_state(task.id, TaskState::Queued, now)?;
             let label = task_label(task.id);
             let mut body = text::task_body(&label, &task.title, &task.brief);
-            // Each note that sent it back to the member, the latest last: the backup is to do the
-            // task as it stands, not as it was first given.
+            // Each note that sent it back to the member, and each note or answer written to it on
+            // the task (not the board's, not withheld; read or not), the latest last: the backup
+            // is to do the task as it stands, not as it was first given. An answer to a question
+            // listed below comes with its question there.
             let told = self.ledger.instructions(member.id, task.id)?;
-            let sent_back: Vec<&str> = told.iter().skip(1).map(|note| note.body.as_str()).collect();
-            if !sent_back.is_empty() {
-                body.push_str(&format!("\n\nSince it was given to @{}, it was sent back:", member.name));
-                for note in &sent_back {
+            let sent_back = told.len() > 1;
+            let mut since: Vec<&Message> = told.iter().skip(1).collect();
+            since.extend(messages.iter().filter(|message| {
+                message.to == Party::Member(member.id)
+                    && message.task_id == Some(task.id)
+                    && message.from != Party::Board
+                    && message.withheld.is_none()
+                    && match message.kind {
+                        MessageKind::Note => true,
+                        MessageKind::Answer => {
+                            !asked.iter().any(|(question, _)| message.reply_to == Some(question.id))
+                        }
+                        _ => false,
+                    }
+            }));
+            since.sort_by_key(|message| message.id);
+            if !since.is_empty() {
+                body.push_str(&format!("\n\nSince it was given to @{}, it was told, the latest last:", member.name));
+                for message in &since {
+                    let who = match message.from {
+                        Party::Person => "the person".to_owned(),
+                        from => format!("@{}", self.party_name(from)?),
+                    };
                     body.push_str("\n- ");
-                    body.push_str(note);
+                    match message.kind {
+                        MessageKind::Note => body.push_str(&format!("{who} wrote: ")),
+                        MessageKind::Answer => body.push_str(&format!("{who} answered: ")),
+                        _ => {}
+                    }
+                    body.push_str(message.body.trim());
                 }
             }
-            if task.state != TaskState::Queued || !sent_back.is_empty() {
+            if task.state != TaskState::Queued || sent_back {
                 body.push_str(&format!(
                     "\n\n@{} began this task and could not go on: look in the project's folder for changes it made, keep what is right, and go on from there.",
                     member.name

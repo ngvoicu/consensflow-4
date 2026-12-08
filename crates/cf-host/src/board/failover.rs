@@ -308,6 +308,7 @@ impl BoardRuntime {
                     "failover to {} held: previous terminal processes could not be confirmed stopped",
                     backup.name
                 ));
+                slot.ended_unread = false;
             }
             self.announce(key.member);
             return FailoverOutcome::Blocked;

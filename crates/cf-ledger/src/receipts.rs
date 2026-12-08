@@ -98,6 +98,12 @@ impl Ledger {
         )
     }
 
+    /// Revokes every grant still live, of every member: a host that opens the store runs none
+    /// of the terminals they were issued to (`A11-08`).
+    pub fn run_grant_revoke_all(&self, now_ms: u64) -> Result<(), LedgerError> {
+        self.exec("UPDATE run_grants SET revoked_at_ms = ?1 WHERE revoked_at_ms IS NULL", params![ms(now_ms)])
+    }
+
     pub fn run_grant_revoke_all_for_member(&self, member_id: i64, now_ms: u64) -> Result<(), LedgerError> {
         self.exec(
             "UPDATE run_grants SET revoked_at_ms = ?2 WHERE member_id = ?1 AND revoked_at_ms IS NULL",

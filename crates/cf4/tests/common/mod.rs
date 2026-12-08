@@ -1031,7 +1031,14 @@ impl Scene {
         } else {
             run.args(["--project", "demo"]).args(args.iter().copied()).cwd(&self.root)
         };
-        let done = run.env("CF4_SOCKET", &self.host.socket).env("CF4_MEMBER", &member.pass).output().unwrap();
+        // The host takes a member's call only with a per-run grant, as its terminal is issued
+        // one (`A11-08`): one of the member's own, of no task, is issued for this call.
+        static ISSUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let at_ms = cf_base::time::Clock::now_ms(&cf_base::time::SystemClock);
+        let n = ISSUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let grant = format!("rg-test-{}-{at_ms}-{n}", member.id);
+        store.run_grant_issue(&grant, member.id, None, 0, at_ms).unwrap();
+        let done = run.env("CF4_SOCKET", &self.host.socket).env("CF4_MEMBER", &grant).output().unwrap();
         (
             done.success(),
             String::from_utf8_lossy(&done.stdout).into_owned(),

@@ -155,6 +155,9 @@ struct LivePane {
     /// the task its member holds, as it stands; and a pane that ends with nothing read did not
     /// do what it was started for.
     has_read: bool,
+    /// Turns that ended well (idle or done) once it had read: a fresh conversation of a
+    /// Chief's, a lead's or a Counsel's that has had two is well, and its note says so no more.
+    healthy_turns: u32,
     /// Whether the person has typed real input into this pane (distinguishing active user
     /// conversation from harness startup blips when deciding whether to send a brief-change notice).
     had_person_input: bool,
@@ -318,7 +321,13 @@ fn end_program(program: &cf_process::tree::Root) -> bool {
 
 /// On the line of a member whose terminal is on a new conversation because its own could not
 /// be taken up.
+/// What every per-run grant (a terminal's `CF4_MEMBER`) begins with: the only pass the host
+/// takes from a member (`ARCH-02`, `A11-08`).
+const GRANT_PREFIX: &str = "rg-";
 const NEW_CONVERSATION: &str = "Started a fresh session — previous session couldn't be resumed";
+/// How many turns a fresh conversation of a Chief's, a lead's or a Counsel's ends well, once it
+/// has read, before [`NEW_CONVERSATION`] is said of it no more (`A11-07`).
+const FRESH_PROVEN_AFTER_TURNS: u32 = 2;
 
 /// How long a harness's own error stands before whoever decides is told of it: one that
 /// the harness gets over by itself (it tries again) is over well within this.
@@ -435,6 +444,9 @@ struct TerminalSlot {
     ended_pane: Option<String>,
     failed_starts: u32,
     start_error: Option<String>,
+    /// `start_error` says its harness got as far as its prompt and ended, time after time,
+    /// without reading its inbox: its last screen says why (`A11-07`).
+    ended_unread: bool,
     /// Its member was given up on, and its task is being moved to the member's backup
     /// ([`BoardRuntime::moved_to_backup`]): set before the lock that saw it is let go, so that
     /// nobody is told meanwhile that the task has not reached the member. Cleared where it was
@@ -516,6 +528,10 @@ pub struct BoardRuntime {
     /// Set whenever a delivery pass deferred a `try_lock()` on `self.turn` so `run()` schedules a
     /// short retry instead of sleeping indefinitely with pending starts/switches.
     turn_contended: std::sync::atomic::AtomicBool,
+    /// When (board clock: wall-clock epoch ms, never `now_ms`) the earliest cooldown that holds
+    /// work back in line ends: the pass after it gives that work (`A11-06`). `Some(0)` at open,
+    /// so a rest that ended while no host ran lets its work go on the first pass.
+    rest_ends_at: Mutex<Option<u64>>,
     /// What the telling of panes counts its time from.
     began: Instant,
     /// The host is ending, and its terminals with it: a terminal that ends now did not end
@@ -580,6 +596,18 @@ fn resolved(dir: &str) -> String {
     cf_base::paths::canonical(dir).map(|path| path.to_string_lossy().into_owned()).unwrap_or_else(|_| dir.to_owned())
 }
 
+impl TerminalSlot {
+    /// Its fresh conversation is shown to be well: [`NEW_CONVERSATION`] is said of it no more.
+    /// Says whether that changed its line.
+    fn fresh_proven(&mut self) -> bool {
+        let said = self.note.as_deref() == Some(NEW_CONVERSATION);
+        if said {
+            self.note = None;
+        }
+        said
+    }
+}
+
 impl BoardRuntime {
     pub fn open(
         cfg: BoardConfig,
@@ -612,6 +640,9 @@ impl BoardRuntime {
                 }
             }));
         }
+        // No terminal outlives the host that started it: every grant an earlier host issued is
+        // revoked before this one launches any (`A11-08`).
+        board.ledger().run_grant_revoke_all(board.now())?;
         let harnesses = cfg.harnesses.iter().map(|harness| (harness.id(), Arc::clone(harness))).collect();
         let (changed, _) = broadcast::channel(64);
         // Every project the store holds opens paused: its members come back on the person's
@@ -648,6 +679,7 @@ impl BoardRuntime {
             paused: Mutex::new(paused),
             wake: Notify::new(),
             turn_contended: std::sync::atomic::AtomicBool::new(false),
+            rest_ends_at: Mutex::new(Some(0)),
             began: Instant::now(),
             models: crate::models::ModelReads::new(),
             pending_team_notice: Mutex::new(HashMap::new()),
@@ -662,8 +694,10 @@ impl BoardRuntime {
         for (member_id, _) in runtime.board.ledger().switches()? {
             if let Err(why) = runtime.switch_member(member_id) {
                 // Said on the member's line; the host opens whatever comes of one switch.
-                runtime.slots().entry(PaneKey::own(member_id)).or_default().start_error =
-                    Some(format!("its Switch could not be done: {why}"));
+                let mut slots = runtime.slots();
+                let slot = slots.entry(PaneKey::own(member_id)).or_default();
+                slot.start_error = Some(format!("its Switch could not be done: {why}"));
+                slot.ended_unread = false;
             }
         }
         // What the coordinators said while no host ran, or before this build copied it, is

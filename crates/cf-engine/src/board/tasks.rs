@@ -662,14 +662,17 @@ impl Board {
             .map(|m| cf_proto::board::message_label(m.id))
             .collect();
         if !unread_followups.is_empty() {
-            return refused(format!(
+            return Err(BoardError::UnreadBeforeFinish(format!(
                 "{} has {} unread message{} ({}) — read your inbox before finishing so you do not miss follow-up instructions",
                 task_label(task.id),
                 unread_followups.len(),
                 if unread_followups.len() == 1 { "" } else { "s" },
                 unread_followups.join(", "),
-            ));
+            )));
         }
+        // What else waits for it on the task (a nudge of the board's) is over with the task: it
+        // never stays unread on a member that is done, nor wakes it.
+        self.ledger.mark_task_messages_read(member.id, task.id, now)?;
         self.ledger.task_set_result(task.id, result.trim(), now)?;
         // A coordinator's explicit finish is the feature's: it is finished, and the coordinator
         // is free for its next at once. A worker's is a report, for whoever gave it to accept.
@@ -1071,7 +1074,7 @@ impl Board {
             if let Some(why) = Self::finished_task_keep_reason(&task, &all_tasks, &deps_by_needed) {
                 return refused(format!("cannot delete {}: {why}", task_label(task.id)));
             }
-            self.ledger.task_delete(task.id)?;
+            self.ledger.task_delete(task.id, self.now())?;
             Ok(task_label(task.id))
         })
     }
@@ -1101,7 +1104,7 @@ impl Board {
                 if let Some(why) = Self::finished_task_keep_reason(task, &all_tasks, &deps_by_needed) {
                     kept.push(cf_proto::KeptTask { id: task_label(task.id), why });
                 } else {
-                    self.ledger.task_delete(task.id)?;
+                    self.ledger.task_delete(task.id, self.now())?;
                     deleted.push(task.id);
                 }
             }

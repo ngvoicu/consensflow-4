@@ -132,7 +132,13 @@ fn a_leads_finish_and_its_result_are_kept_whole_or_not_at_all() {
     assert!(said.starts_with("T-1  finished by lead1  lead1  Say hi"), "{said}");
     assert_eq!(scene.task_state("T-1"), Some(TaskState::Finished));
     // One result for the Chief; the finish made a second time was refused, and queued none.
-    assert_eq!(waiting_for(&scene, "chief"), [(cf_proto::MessageKind::Result, Some(1))]);
+    // Only results are counted: the host that came back requeued T-1 to lead1 (its turn was
+    // cut), so "Finish it again." waits behind it, and the stand-in has no third `cf4 inbox`
+    // to read it; whether the board has yet told the Chief so (a note of its own, on no task)
+    // depends on timing, and is not what this test is about.
+    let results: Vec<_> =
+        waiting_for(&scene, "chief").into_iter().filter(|(kind, _)| *kind == cf_proto::MessageKind::Result).collect();
+    assert_eq!(results, [(cf_proto::MessageKind::Result, Some(1))]);
 }
 
 /// Runs the same `cf4` call from several threads at one moment, as the person. Gives back how

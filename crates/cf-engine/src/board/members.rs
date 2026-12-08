@@ -726,10 +726,43 @@ impl Board {
         Ok(())
     }
 
-    /// Clears any active quota cooldown on `member_id` (e.g. on manual `cf4 team start`, `ARCH-21`).
+    /// Clears any active quota cooldown on `member_id` (e.g. on manual `cf4 team start`, a
+    /// change, a Switch or a new session, `ARCH-21`), and gives each free slot of its project
+    /// what waits in line: work held back while it rested goes now.
     pub fn clear_cooldown(&self, member_id: i64) -> Result<(), BoardError> {
-        self.ledger.member_cooldown_clear(member_id)?;
-        Ok(())
+        self.ledger.atomic(|| {
+            self.ledger.member_cooldown_clear(member_id)?;
+            self.give_next_in_line(member_id)
+        })
+    }
+
+    /// The earliest moment (board clock, epoch ms) an active cooldown ends on a member of a
+    /// project with work waiting in line, so the host wakes then and gives it: `None` when no
+    /// resting member holds anything back (`A11-06`).
+    pub fn next_cooldown_expiry(&self) -> Result<Option<u64>, BoardError> {
+        Ok(self.ledger.cooldown_holding_work_until(self.now())?)
+    }
+
+    /// Gives each free slot what waits in line, in every project: a rest that ended lets the
+    /// work it held back go (`A11-06`). Returns the projects where something was given.
+    pub fn give_all_in_line(&self) -> Result<Vec<Project>, BoardError> {
+        self.ledger.atomic(|| {
+            let mut given = Vec::new();
+            for project in self.ledger.projects()? {
+                let lined = |board: &Self| -> Result<usize, BoardError> {
+                    Ok(board.ledger.tasks(project.id)?.iter().filter(|t| t.state == TaskState::Lined).count())
+                };
+                let before = lined(self)?;
+                if before == 0 {
+                    continue;
+                }
+                self.dispatch_all_free_slots(project.id)?;
+                if lined(self)? < before {
+                    given.push(project);
+                }
+            }
+            Ok(given)
+        })
     }
 
     /// Returns the active cooldown on `member_id`, if any, as of the board clock (`TEAM-34`).

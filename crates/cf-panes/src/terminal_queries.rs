@@ -62,9 +62,9 @@ impl ProgramStatusTable {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ScanOutcome {
-    pub replies_always: Vec<Vec<u8>>,
-    pub replies_when_detached: Vec<Vec<u8>>,
-    pub ordered_replies_detached: Vec<Vec<u8>>,
+    /// The host's answers to the queries seen, in the order asked: the host answers every
+    /// query itself, attached window or not (a window answers none).
+    pub replies: Vec<Vec<u8>>,
     pub status_updates: Vec<Osc7501State>,
     pub osc7501_queries_seen: u32,
     pub da1_queries_seen: u32,
@@ -224,8 +224,7 @@ fn handle_osc(payload: &[u8], cut: bool, term: Terminator, out: &mut ScanOutcome
                 reply.extend_from_slice(b"\x1b]7501;");
                 reply.extend_from_slice(OSC_7501_QUERY_REPLY_BODY.as_bytes());
                 reply.extend_from_slice(term.as_bytes());
-                out.replies_always.push(reply.clone());
-                out.ordered_replies_detached.push(reply);
+                out.replies.push(reply);
             } else if let Some(update) = parse_osc7501(body, cut) {
                 out.status_updates.push(update);
             }
@@ -233,14 +232,12 @@ fn handle_osc(payload: &[u8], cut: bool, term: Terminator, out: &mut ScanOutcome
         "10" if body == "?" => {
             let mut reply = b"\x1b]10;rgb:fafa/fafa/fafa".to_vec();
             reply.extend_from_slice(term.as_bytes());
-            out.replies_when_detached.push(reply.clone());
-            out.ordered_replies_detached.push(reply);
+            out.replies.push(reply);
         }
         "11" if body == "?" => {
             let mut reply = b"\x1b]11;rgb:0909/0909/0b0b".to_vec();
             reply.extend_from_slice(term.as_bytes());
-            out.replies_when_detached.push(reply.clone());
-            out.ordered_replies_detached.push(reply);
+            out.replies.push(reply);
         }
         _ => {}
     }
@@ -252,19 +249,16 @@ fn handle_csi(params: &[u8], final_byte: u8, out: &mut ScanOutcome, cursor: impl
             out.dsr_queries_seen += 1;
             let (row, col) = cursor();
             let reply = format!("\x1b[{};{}R", row.max(1), col.max(1)).into_bytes();
-            out.replies_when_detached.push(reply.clone());
-            out.ordered_replies_detached.push(reply);
+            out.replies.push(reply);
         }
         (b"" | b"0", b'c') => {
             out.da1_queries_seen += 1;
             let reply = b"\x1b[?62;c".to_vec();
-            out.replies_when_detached.push(reply.clone());
-            out.ordered_replies_detached.push(reply);
+            out.replies.push(reply);
         }
         (b">" | b">0", b'c') => {
             let reply = b"\x1b[>0;0;0c".to_vec();
-            out.replies_when_detached.push(reply.clone());
-            out.ordered_replies_detached.push(reply);
+            out.replies.push(reply);
         }
         _ => {}
     }
@@ -428,23 +422,22 @@ mod tests {
 
         assert_eq!(out.osc7501_queries_seen, 1);
         assert_eq!(out.da1_queries_seen, 1);
-        assert_eq!(out.replies_always.len(), 1);
-        assert_eq!(out.replies_always[0], format!("\x1b]7501;{OSC_7501_QUERY_REPLY_BODY}\x07").into_bytes());
-        assert_eq!(out.ordered_replies_detached.len(), 2);
-        assert!(out.ordered_replies_detached[0].starts_with(b"\x1b]7501;?:"));
-        assert_eq!(out.ordered_replies_detached[1], b"\x1b[?62;c");
+        assert_eq!(out.replies.len(), 2);
+        assert_eq!(out.replies[0], format!("\x1b]7501;{OSC_7501_QUERY_REPLY_BODY}\x07").into_bytes());
+        assert!(out.replies[0].starts_with(b"\x1b]7501;?:"));
+        assert_eq!(out.replies[1], b"\x1b[?62;c");
     }
 
     #[test]
     fn preserves_st_terminator_and_handles_split_chunks() {
         let mut scanner = QueryScanner::new();
         let p1 = scanner.feed(b"\x1b]75");
-        assert!(p1.replies_always.is_empty());
+        assert!(p1.replies.is_empty());
         let p2 = scanner.feed(b"01;?\x1b");
-        assert!(p2.replies_always.is_empty());
+        assert!(p2.replies.is_empty());
         let p3 = scanner.feed(b"\\");
         assert_eq!(p3.osc7501_queries_seen, 1);
-        assert_eq!(p3.replies_always[0], format!("\x1b]7501;{OSC_7501_QUERY_REPLY_BODY}\x1b\\").into_bytes());
+        assert_eq!(p3.replies[0], format!("\x1b]7501;{OSC_7501_QUERY_REPLY_BODY}\x1b\\").into_bytes());
     }
 
     #[test]
@@ -483,13 +476,12 @@ mod tests {
     }
 
     #[test]
-    fn answers_conpty_dsr_and_color_queries_when_detached() {
+    fn answers_conpty_dsr_and_color_queries() {
         let mut scanner = QueryScanner::new();
         let out = scanner.feed(b"\x1b[6n\x1b]11;?\x07");
         assert_eq!(out.dsr_queries_seen, 1);
-        assert!(out.replies_always.is_empty());
-        assert_eq!(out.replies_when_detached.len(), 2);
-        assert_eq!(out.replies_when_detached[0], b"\x1b[1;1R");
-        assert_eq!(out.replies_when_detached[1], b"\x1b]11;rgb:0909/0909/0b0b\x07");
+        assert_eq!(out.replies.len(), 2);
+        assert_eq!(out.replies[0], b"\x1b[1;1R");
+        assert_eq!(out.replies[1], b"\x1b]11;rgb:0909/0909/0b0b\x07");
     }
 }

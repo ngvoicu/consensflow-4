@@ -108,6 +108,11 @@ impl BoardRuntime {
         op_id: Option<&str>,
         call: BoardCall,
     ) -> Result<BoardReply, BoardError> {
+        // A member calls through the host with the grant its terminal was issued, and only
+        // that: a member's own pass names no terminal, and is never taken here (`A11-08`).
+        if pass.is_some_and(|token| !token.starts_with(GRANT_PREFIX)) {
+            return Err(BoardError::NotAllowed("a team member calls with its terminal's pass".to_owned()));
+        }
         let caller = self.board.caller(pass)?;
         let looks = only_looks(&call);
         let receipt_key = (!looks)
@@ -612,7 +617,9 @@ impl BoardRuntime {
                 };
                 let earlier = board.ledger().earlier_conversations(member.id)?;
                 let said = board.ledger().said_of(member.id)?;
-                let messages = board.ledger().messages_of(project.id)?;
+                // A Counsel reads nothing of a sibling Counsel's in another's history either.
+                let messages =
+                    board.without_sibling_counsels(caller, project.id, board.ledger().messages_of(project.id)?)?;
                 let name_of = |party: Party| match party {
                     Party::Person => "the person".to_owned(),
                     Party::Board => "the board".to_owned(),
@@ -1106,14 +1113,24 @@ impl BoardRuntime {
                     _ => result,
                 };
                 match board.task_finish(caller, id, &result) {
-                    Ok(done) => task(done),
-                    Err(err @ BoardError::Refused(_)) => {
-                        if err.to_string().contains("read your inbox before finishing") {
-                            if let Caller::Member(member) = caller {
+                    Ok(done) => {
+                        // A Chief, a lead or a Counsel that finished its work on a fresh
+                        // conversation is shown to be well on it.
+                        if let Caller::Member(member) = caller {
+                            if member.standing() {
                                 let key = self.key_of_caller(member);
-                                if let Some(live) = self.slots().get_mut(&key).and_then(|s| s.live.as_mut()) {
-                                    live.read_this_turn = None;
+                                if let Some(slot) = self.slots().get_mut(&key) {
+                                    slot.fresh_proven();
                                 }
+                            }
+                        }
+                        task(done)
+                    }
+                    Err(err @ BoardError::UnreadBeforeFinish(_)) => {
+                        if let Caller::Member(member) = caller {
+                            let key = self.key_of_caller(member);
+                            if let Some(live) = self.slots().get_mut(&key).and_then(|s| s.live.as_mut()) {
+                                live.read_this_turn = None;
                             }
                         }
                         Err(err)

@@ -282,6 +282,21 @@ impl Ledger {
         )
     }
 
+    /// When the earliest active cooldown ends on a member of a project that has work waiting
+    /// in line: the moment that work may go to it. `None` when no such rest holds anything back.
+    pub fn cooldown_holding_work_until(&self, now_ms: u64) -> Result<Option<u64>, LedgerError> {
+        let until: Option<i64> = self
+            .one(
+                "SELECT MIN(c.until_ms) FROM member_cooldowns AS c JOIN members AS m ON m.id = c.member_id
+             WHERE c.until_ms > ?1
+               AND EXISTS (SELECT 1 FROM tasks AS t WHERE t.project_id = m.project_id AND t.state = 'lined')",
+                [ms(now_ms)],
+                |row| Ok(Ok(row.get(0)?)),
+            )?
+            .flatten();
+        Ok(until.map(from_ms))
+    }
+
     pub fn member_cooldown_clear(&self, member_id: i64) -> Result<(), LedgerError> {
         self.exec("DELETE FROM member_cooldowns WHERE member_id = ?1", [member_id])
     }

@@ -350,8 +350,12 @@ impl Ledger {
     /// archived conversation transcripts (`task_id` detached to `NULL`). Cascades delete
     /// `task_dependencies`, `pending_handoffs`, and `run_grants`. Caller must enforce terminal
     /// state and dependency safety inside `atomic()`.
-    pub fn task_delete(&self, task_id: i64) -> Result<(), LedgerError> {
+    /// Deletes a task. What waited unread on it is read as of `now_ms` first: a message the
+    /// task no longer tags never comes back as one of nobody's task (`A11-07`).
+    pub fn task_delete(&self, task_id: i64, now_ms: u64) -> Result<(), LedgerError> {
         let conn = self.conn();
+        conn.prepare_cached("UPDATE messages SET read_at_ms = ?2 WHERE task_id = ?1 AND read_at_ms IS NULL")?
+            .execute(params![task_id, ms(now_ms)])?;
         conn.prepare_cached("UPDATE tasks SET parent_feature_id = NULL WHERE parent_feature_id = ?1")?
             .execute([task_id])?;
         conn.prepare_cached("UPDATE tasks SET continue_from_task_id = NULL WHERE continue_from_task_id = ?1")?

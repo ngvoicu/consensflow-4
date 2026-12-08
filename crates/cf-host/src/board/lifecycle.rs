@@ -32,10 +32,17 @@ impl BoardRuntime {
         key: PaneKey,
         pre_conv: ConvCheck,
     ) -> Result<Option<String>, BoardError> {
-        if let Some(slot) = self.slots().get_mut(&key) {
+        let has_pane = {
+            let mut slots = self.slots();
+            let slot = slots.entry(key).or_default();
             slot.told_unread = false;
-        }
-        let has_pane = self.slots().get(&key).is_some_and(|slot| slot.live.is_some());
+            // What was said of a terminal that is gone is over, unless the start that comes is
+            // the one on a new conversation it was said for.
+            if slot.live.is_none() && !slot.start_as_new {
+                slot.note = None;
+            }
+            slot.live.is_some()
+        };
         if !has_pane {
             self.board.started_again(member.id, key.task)?;
             self.start_pane_with(member, key, None, pre_conv);
@@ -67,6 +74,11 @@ impl BoardRuntime {
                 slot.failed_starts = 0;
                 slot.start_error = None;
                 slot.move_to_backup_at_rest = None;
+                // What was said of the terminal is over, unless it is said of the start on a
+                // new conversation that waits.
+                if !slot.start_as_new {
+                    slot.note = None;
+                }
             }
         }
         (had_pane, gone)
@@ -423,8 +435,12 @@ impl BoardRuntime {
             if let Err(why) = self.switch_member(member_id) {
                 tracing::error!(member_id, error = %why, "deferred member switch failed; clearing pending switch");
                 warn_err("switch_clear_after_failure", self.board.ledger().switch_clear(member_id));
-                self.slots().entry(PaneKey::own(member_id)).or_default().start_error =
-                    Some(format!("its Switch could not be done: {why}"));
+                {
+                    let mut slots = self.slots();
+                    let slot = slots.entry(PaneKey::own(member_id)).or_default();
+                    slot.start_error = Some(format!("its Switch could not be done: {why}"));
+                    slot.ended_unread = false;
+                }
                 self.announce(member_id);
             }
         }
@@ -779,6 +795,7 @@ impl BoardRuntime {
                 // On one line, whatever the system wrote: a member is shown on one.
                 let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
                 slot.start_error = Some(why.clone());
+                slot.ended_unread = false;
                 // Given up on: its member cannot run the task, which goes to its backup.
                 // `start_pane` is always invoked with `self.turn` held, so use `_under_turn`.
                 if slot.failed_starts >= START_TRIES {
@@ -969,7 +986,7 @@ impl BoardRuntime {
         // so a worker terminal can neither forge a sibling task's pass nor call the board after
         // its terminal is accepted, stopped, or failed over.
         let run_gen = self.run_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        let grant = format!("rg-{}", Uuid::new_v4());
+        let grant = format!("{GRANT_PREFIX}{}", Uuid::new_v4());
         let grant_now = SystemClock.now_ms();
         ledger
             .atomic(|| -> Result<(), cf_ledger::LedgerError> {
@@ -1204,6 +1221,7 @@ impl BoardRuntime {
                 brief_revision,
                 roster_revision,
                 has_read: false,
+                healthy_turns: 0,
                 had_person_input: false,
                 started_on: (member.harness.clone(), runs),
                 supports_mcp: harness.meta().capabilities.supports_mcp,

@@ -93,6 +93,7 @@ fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> LivePane {
         brief_revision: 0,
         roster_revision: 0,
         has_read: false,
+        healthy_turns: 0,
         had_person_input: false,
         started_on: ("mock".to_owned(), RunsOn { model: None, model_name: None, effort: None, args: Vec::new() }),
         supports_mcp: false,
@@ -230,7 +231,13 @@ async fn stop_confirmed_failover_moves_task_to_backup_and_revokes_old_grant() {
     let w1 = rt.board.ledger().member_by_name(proj_row.id, "w1").unwrap().unwrap();
     let backup = rt.board.ledger().member_by_name(proj_row.id, "w1-backup").unwrap().unwrap();
 
-    // Give chief a live slot so member-scoped calls from chief are accepted by dispatch.
+    // Give chief a live slot so member-scoped calls from chief are accepted by dispatch, and
+    // the grant its terminal calls with: the host takes no bare member pass (`A11-08`).
+    rt.board.ledger().run_grant_issue("rg-chief", chief.id, None, 1, 50_000).unwrap();
+    assert!(matches!(
+        rt.handle(Some(&chief.pass), Some(&project.slug), None, None, BoardCall::Show),
+        Err(BoardError::NotAllowed(_))
+    ));
     rt.slots().insert(
         PaneKey::own(chief.id),
         TerminalSlot {
@@ -245,7 +252,7 @@ async fn stop_confirmed_failover_moves_task_to_backup_and_revokes_old_grant() {
 
     let task = match rt
         .handle(
-            Some(&chief.pass),
+            Some("rg-chief"),
             Some(&project.slug),
             None,
             None,
@@ -1983,4 +1990,187 @@ async fn recover_cut_turn_requeues_worker_message_only_when_task_matches_and_wor
     assert_eq!(lifecycle::recover_cut_turn(ledger, worker.id, Some(t1.id)).unwrap(), None);
     assert!(ledger.message(msg.id).unwrap().unwrap().read_at_ms.is_some());
     assert!(ledger.turn_under_way(worker.id).unwrap().is_none());
+}
+
+/// A pane whose board line waits for its Enter, due now (`enter_after_ms: 0`).
+fn a_line_waiting_for_enter(pane_id: &str) -> LivePane {
+    let mut telling = Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0);
+    telling.status(0, Some(ProgramState::Idle));
+    assert_eq!(telling.next(0, Some(1), false), Step::TypeLine { upto: 1 });
+    telling.line_typed(0, 1);
+    dummy_live_pane(pane_id, "rg-1", telling)
+}
+
+/// `A11-08` (`T-123 F4`, `T-125 F-01`): the Enter is recorded in the telling before it is
+/// written with `slots()` let go, so the turn it starts (OSC 7501 `working`, heard while the
+/// write is under way) ends the telling cleanly and no second Enter follows; a write that
+/// fails is undone (`telling.failed()`); a pane whose input gate is held is skipped.
+#[cfg(unix)]
+#[tokio::test]
+async fn a11_08_an_enter_is_recorded_before_its_write_and_a_failed_write_is_undone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let mut cfg = PaneConfig::new("/bin/cat", tmp.path().to_string_lossy().into_owned());
+    cfg.inherit = Some(Vec::new());
+    let pane_id = rt.panes.spawn(cfg).unwrap();
+    let key = PaneKey::own(1);
+    rt.slots().insert(key, TerminalSlot { live: Some(a_line_waiting_for_enter(&pane_id)), ..Default::default() });
+
+    // Another writer holds the pane's input: this pass leaves the pane as it is, and tries again soon.
+    {
+        let gate = rt.input_owner.gate(&pane_id);
+        let _held = gate.lock().unwrap();
+        rt.step(key);
+    }
+    assert!(rt.turn_contended.swap(false, std::sync::atomic::Ordering::AcqRel));
+    {
+        let mut slots = rt.slots();
+        let live = slots.get_mut(&key).unwrap().live.as_mut().unwrap();
+        let mut untouched = live.telling.clone();
+        assert_eq!(untouched.next(rt.now_ms(), None, false), Step::PressEnter, "nothing was written");
+    }
+
+    // The Enter goes in; the turn it starts is heard: the telling is over, and no second Enter.
+    rt.step(key);
+    {
+        let mut slots = rt.slots();
+        let live = slots.get_mut(&key).unwrap().live.as_mut().unwrap();
+        live.telling.status(rt.now_ms(), Some(ProgramState::Working));
+        assert!(live.telling.in_turn());
+        live.telling.status(rt.now_ms(), Some(ProgramState::Idle));
+        assert_eq!(live.telling.next(rt.now_ms() + 60_000, None, false), Step::Nothing, "no second Enter");
+    }
+    rt.panes.kill(&pane_id);
+
+    // A pane that is gone takes no Enter: what was recorded for it is undone.
+    let gone = PaneKey::own(2);
+    rt.slots().insert(gone, TerminalSlot { live: Some(a_line_waiting_for_enter("gone-pane")), ..Default::default() });
+    rt.step(gone);
+    let mut slots = rt.slots();
+    let live = slots.get_mut(&gone).unwrap().live.as_mut().unwrap();
+    assert_eq!(live.telling.next(rt.now_ms(), Some(1), false), Step::TypeLine { upto: 1 }, "told afresh");
+}
+
+/// `A11-06`: a rest that holds work back in line wakes delivery when it ends, measured on the
+/// board's own clock (wall-clock epoch ms, never the host's monotonic `pass_now`), and the pass
+/// then gives the work.
+#[tokio::test]
+async fn a11_06_a_rest_holding_work_back_wakes_delivery_when_it_ends_and_the_work_is_given() {
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::at(10_000));
+    let rt = make_runtime(tmp.path(), Arc::clone(&clock));
+    // The first pass gives whatever a rest that ended while no host ran held back.
+    rt.give_after_rest();
+    assert_eq!(rt.next_delivery_deadline(rt.now_ms(), Instant::now()), None);
+
+    let you = Caller::Person;
+    let project = rt.board.project_add(&you, "/work/rest", None).unwrap();
+    let chief = rt.board.member_add(&you, &project, "chief", MemberRole::Chief, "mock", None, &[], "p-chief").unwrap();
+    let lead = rt.board.member_add(&you, &project, "lead1", MemberRole::Lead, "mock", None, &[], "p-lead1").unwrap();
+    rt.board.record_cooldown(lead.id, 70_000, "quota").unwrap();
+    let feature = rt
+        .board
+        .task_new_routed_with_needs(&Caller::Member(chief), &project, "F1", "", MemberRole::Lead, None, &[])
+        .unwrap();
+    assert_eq!(feature.state, cf_proto::TaskState::Lined);
+
+    // 60 s of the board's clock to wait, whatever the host's monotonic clock says.
+    let before = Instant::now();
+    let wake = rt.next_delivery_deadline(1_000_000_000, before).unwrap();
+    assert!(wake >= before + Duration::from_secs(59) && wake <= Instant::now() + Duration::from_secs(60), "{wake:?}");
+    rt.give_after_rest();
+    assert_eq!(rt.board.ledger().task(feature.id).unwrap().unwrap().state, cf_proto::TaskState::Lined, "not yet");
+
+    clock.advance(60_000);
+    rt.give_after_rest();
+    let given = rt.board.ledger().task(feature.id).unwrap().unwrap();
+    assert_eq!((given.state, given.assignee), (cf_proto::TaskState::Queued, Some(lead.id)));
+    assert_eq!(rt.next_delivery_deadline(rt.now_ms(), Instant::now()), None);
+}
+
+/// `A11-08`: no terminal outlives the host that started it: a grant an earlier host issued is
+/// revoked when the store is opened.
+#[tokio::test]
+async fn a11_08_a_host_opening_the_store_revokes_every_grant_an_earlier_host_issued() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    {
+        let board = Board::new(Ledger::open(&path).unwrap(), Arc::new(ManualClock::at(1_000)));
+        let project = board.project_add(&Caller::Person, "/work/old", None).unwrap();
+        let chief =
+            board.member_add(&Caller::Person, &project, "chief", MemberRole::Chief, "mock", None, &[], "p-c").unwrap();
+        board.ledger().run_grant_issue("rg-earlier-host", chief.id, None, 1, 1_000).unwrap();
+        assert!(matches!(board.caller(Some("rg-earlier-host")), Ok(Caller::Member(_))));
+    }
+    let cfg = BoardConfig {
+        ledger_path: path.clone(),
+        launches_root: tmp.path().join("launches"),
+        cf4: PathBuf::from("/usr/bin/true"),
+        env: Env::from_pairs([("HOME", tmp.path().as_os_str().to_os_string())]),
+        harnesses: vec![Arc::new(MockHarness("mock"))],
+        leftovers: Leftovers::End,
+        #[cfg(feature = "fault-inject")]
+        crash_at: None,
+    };
+    let rt = BoardRuntime::open_with(
+        Ledger::open(&path).unwrap(),
+        Arc::new(ManualClock::at(2_000)),
+        cfg,
+        &tmp.path().join("host.sock"),
+        Arc::new(PaneRegistry::new()),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    assert_eq!(rt.board.ledger().run_grant_lookup("rg-earlier-host").unwrap().unwrap().revoked_at_ms, Some(2_000));
+    assert!(matches!(
+        rt.handle(Some("rg-earlier-host"), Some("old"), None, None, BoardCall::Show),
+        Err(BoardError::NotAllowed(_))
+    ));
+}
+
+/// `A11-07` (`T-125 F-08`): a fresh conversation's note goes once it is shown to be well: two
+/// turns that end well after it has read; and a stop says nothing of it any more.
+#[tokio::test]
+async fn a11_07_a_fresh_conversations_note_goes_after_two_healthy_turns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let key = PaneKey::own(77);
+    let mut telling = Telling::new(Way::Typed { enter_after_ms: 300 }, 0, 0);
+    telling.status(0, Some(ProgramState::Idle));
+    rt.slots().insert(
+        key,
+        TerminalSlot {
+            live: Some(dummy_live_pane("p-fresh", "rg-fresh", telling)),
+            note: Some(NEW_CONVERSATION.to_owned()),
+            ..Default::default()
+        },
+    );
+    let turn = |rt: &Arc<BoardRuntime>| {
+        rt.reported(key, "p-fresh", Some((ProgramState::Working, None)));
+        rt.reported(key, "p-fresh", Some((ProgramState::Idle, None)));
+    };
+    let note = |rt: &Arc<BoardRuntime>| rt.slots().get(&key).unwrap().note.clone();
+    // Turns before it has read prove nothing.
+    turn(&rt);
+    turn(&rt);
+    assert_eq!(note(&rt).as_deref(), Some(NEW_CONVERSATION));
+    rt.slots().get_mut(&key).unwrap().live.as_mut().unwrap().has_read = true;
+    turn(&rt);
+    assert_eq!(note(&rt).as_deref(), Some(NEW_CONVERSATION), "one turn is not two");
+    turn(&rt);
+    assert_eq!(note(&rt), None);
+
+    // Ended by the person, what was said of its terminal is over; not where the start on a new
+    // conversation it is said for still waits.
+    rt.slots().get_mut(&key).unwrap().note = Some("Kept model picked via /model: x".to_owned());
+    rt.end_panes_of(77);
+    assert_eq!(rt.slots().get(&key).unwrap().note, None);
+    {
+        let mut slots = rt.slots();
+        let slot = slots.get_mut(&key).unwrap();
+        slot.note = Some(NEW_CONVERSATION.to_owned());
+        slot.start_as_new = true;
+    }
+    rt.end_panes_of(77);
+    assert_eq!(rt.slots().get(&key).unwrap().note.as_deref(), Some(NEW_CONVERSATION));
 }
