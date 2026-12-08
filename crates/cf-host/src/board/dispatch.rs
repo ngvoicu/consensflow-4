@@ -948,7 +948,7 @@ impl BoardRuntime {
                             board.task_new_given_as(caller, project, &title, &brief, &member, role, &need_ids)?;
                         task(given)
                     }
-                    // The board picks the member: one of the role (a worker's with none) and tier.
+                    // The board picks the member: by role and tier (defaulting role to worker).
                     (None, Some(tier)) => {
                         let given = board.task_new_routed_with_needs(
                             caller,
@@ -956,37 +956,20 @@ impl BoardRuntime {
                             &title,
                             &brief,
                             role.unwrap_or_default(),
-                            tier,
+                            Some(tier),
                             &need_ids,
                         )?;
                         task(given)
                     }
-                    // The image designer's task has no tier: it goes to the project's one.
-                    (None, None) if role == Some(MemberRole::Designer) => {
-                        let designer = board
-                            .ledger()
-                            .members(project.id)?
-                            .into_iter()
-                            .find(|member| member.role == MemberRole::Designer)
-                            .ok_or_else(|| {
-                                refused("this project has no image designer: the person adds one, on Codex")
-                            })?;
-                        let given = board.task_new_given_as(
-                            caller,
-                            project,
-                            &title,
-                            &brief,
-                            &designer.name,
-                            Some(MemberRole::Designer),
-                            &need_ids,
-                        )?;
-                        task(given)
-                    }
+                    // Tier-less role routing (`lead`, `designer`) uses the unified FIFO dispatcher;
+                    // tiered roles without `--tier` are refused cleanly inside `task_new_routed_with_needs`.
                     (None, None) => {
-                        if role.is_some() {
-                            return Err(refused("name the tier too (--tier critical, complex, standard or light)"));
-                        }
-                        task(board.task_new_with_needs(caller, project, &title, &brief, &need_ids)?)
+                        let given = if let Some(role) = role {
+                            board.task_new_routed_with_needs(caller, project, &title, &brief, role, None, &need_ids)?
+                        } else {
+                            board.task_new_with_needs(caller, project, &title, &brief, &need_ids)?
+                        };
+                        task(given)
                     }
                 }
             }

@@ -2,6 +2,7 @@ use std::path::Path;
 
 use cf_ledger::{Member, Project};
 use cf_proto::board::MemberSpec;
+use cf_proto::MemberRole;
 
 use super::{refused, slug_of, Board, BoardError, Caller, Runs, DESCRIPTION_MOST, NAME_MOST};
 
@@ -110,9 +111,11 @@ impl Board {
         if passes.len() != members.len() || model_names.len() != members.len() {
             return refused("a project is started with one pass for each of its team members");
         }
-        // Somebody leads it: a Chief, or one to three leads, or both.
-        if !members.iter().any(|member| member.role.coordinates()) {
-            return refused("a project needs a Chief or a lead to brief: add one, or more leads (up to three)");
+        // Every project has exactly one mandatory Chief (non-backup).
+        let chiefs =
+            members.iter().filter(|member| member.role == MemberRole::Chief && member.backup_of.is_none()).count();
+        if chiefs != 1 {
+            return refused("a project has one Chief");
         }
         self.ledger.atomic(|| {
             if let Some(there) = self.ledger.projects()?.into_iter().find(|project| project.dir == dir) {
@@ -162,7 +165,7 @@ impl Board {
                     member.tier,
                     &runs,
                     pass,
-                    member.own_hands && member.role.coordinates(),
+                    member.own_hands,
                 )?;
                 added.push(new);
             }

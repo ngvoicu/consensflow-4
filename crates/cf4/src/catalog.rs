@@ -55,7 +55,7 @@ impl Visibility {
             Self::ChiefOnly => role == MemberRole::Chief,
             Self::Standing => role.outlives_tasks(),
             Self::CounselOnly => role.is_counsel(),
-            Self::Holders => role == MemberRole::Lead || role.takes_tasks(),
+            Self::Holders => role.holds_work(),
         }
     }
 }
@@ -84,6 +84,7 @@ pub const OPERATIONS: &[Operation] = &[
     Operation { mcp_name: "task_rework", cli_verb: &["task", "rework"], visibility: Visibility::Coordinators },
     Operation { mcp_name: "task_check", cli_verb: &["task", "check"], visibility: Visibility::ChiefOnly },
     Operation { mcp_name: "task_cancel", cli_verb: &["task", "cancel"], visibility: Visibility::Coordinators },
+    Operation { mcp_name: "team_use_backup", cli_verb: &["team", "use-backup"], visibility: Visibility::Coordinators },
     Operation { mcp_name: "answer", cli_verb: &["answer"], visibility: Visibility::Coordinators },
     Operation { mcp_name: "ask", cli_verb: &["ask"], visibility: Visibility::All },
     Operation { mcp_name: "say", cli_verb: &["say"], visibility: Visibility::All },
@@ -182,7 +183,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                     "title": text_prop("A short title"),
                     "brief": text_prop("What to do, complete enough to be done alone"),
                     "tier": { "type": "string", "enum": ["critical", "complex", "standard", "light"], "description": "The work tier it needs" },
-                    "role": { "type": "string", "enum": ["worker", "frontend", "architect", "researcher", "advisor", "reviewer", "tester", "integrator", "designer"], "description": "Who does it: worker changes files; frontend builds UI; architect designs before building; researcher investigates; advisor answers questions; reviewer reviews and reports; tester tests; integrator merges work; designer generates images (no tier). Defaults to worker." },
+                    "role": { "type": "string", "enum": if role == MemberRole::Chief { json!(["lead", "worker", "frontend", "architect", "researcher", "advisor", "reviewer", "tester", "integrator", "designer"]) } else { json!(["worker", "frontend", "architect", "researcher", "advisor", "reviewer", "tester", "integrator", "designer"]) }, "description": "Who does it: lead owns a feature end-to-end (Chief only, no tier); worker changes files; frontend builds UI; architect designs before building; researcher investigates; advisor answers questions; reviewer reviews and reports; tester tests; integrator merges work; designer generates images (no tier). Defaults to worker." },
                     "to": text_prop("A member's name, to give it to that member instead"),
                     "needs": { "type": "array", "items": { "type": "string" }, "description": "Optional prerequisite tasks (e.g. [\"T-1\", \"T-2\"]) that must finish before this task starts" },
                     "after": text_prop("Optional earlier task (e.g. \"T-1\") whose active taking member and archived conversation this task continues")
@@ -297,6 +298,18 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                     "reason": text_prop("Optional reason for cancelling")
                 },
                 "required": ["task_id"]
+            }
+        }),
+        "team_use_backup" => json!({
+            "name": "team_use_backup",
+            "description": "Switch a lead or taking worker to its configured backup, after its current turn or immediately with `now`. For a lead, exchanges runs and arguments with the backup row in place. For a taking worker, rests the primary and moves its open task to the backup. It does what `cf4 team use-backup <name> [--now]` does.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": text_prop("The primary team member's name (not the backup's name)"),
+                    "now": { "type": "boolean", "description": "Switch immediately instead of waiting for the current turn to end" }
+                },
+                "required": ["name"]
             }
         }),
         "answer" => json!({
@@ -477,10 +490,10 @@ pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<Board
                 .transpose()?,
             role: may("role")?
                 .map(|word| {
-                    MemberRole::from_word(&word).filter(|role| role.takes_tasks()).ok_or_else(|| {
+                    MemberRole::from_word(&word).filter(|r| r.holds_work()).ok_or_else(|| {
                         CatalogError::new(
                             CatalogError::INVALID_ARGUMENT,
-                            format!("a task's role is {}, not {word}", MemberRole::taking_words()),
+                            format!("a task's role is lead, {}, not {word}", MemberRole::taking_words()),
                         )
                     })
                 })
@@ -498,6 +511,7 @@ pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<Board
         "task_rework" => BoardCall::TaskRework { task_id: need("task_id")?, note: need("note")? },
         "task_check" => BoardCall::TaskCheck { task_id: need("task_id")?, what: need("what")? },
         "task_cancel" => BoardCall::TaskCancel { task_id: need("task_id")?, reason: may("reason")? },
+        "team_use_backup" => BoardCall::MemberToBackup { name: need("name")?, now: may_bool("now")? },
         "answer" => BoardCall::Answer { message_id: need("message_id")?, body: need("body")? },
         "ask" => BoardCall::Ask { question: need("question")?, task_id: may("task_id")? },
         "say" => BoardCall::Say { to: need("to")?, body: need("body")?, task_id: may("task_id")? },
@@ -587,6 +601,12 @@ mod tests {
                 MemberRole::Chief,
                 vec!["task", "cancel", "T-1", "Superseded"],
                 json!({ "task_id": "T-1", "reason": "Superseded" }),
+            ),
+            (
+                "team_use_backup",
+                MemberRole::Chief,
+                vec!["team", "use-backup", "w1", "--now"],
+                json!({ "name": "w1", "now": true }),
             ),
             (
                 "answer",

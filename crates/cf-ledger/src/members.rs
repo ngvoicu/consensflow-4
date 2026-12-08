@@ -41,7 +41,7 @@ impl Ledger {
                     member.model_name,
                     roles_text(&roles),
                     member.backup_of,
-                    i64::from(member.own_hands && role.coordinates())
+                    i64::from(member.own_hands && role.has_own_hands())
                 ])?;
                 id
             }
@@ -59,7 +59,7 @@ impl Ledger {
                     list_text(member.args),
                     member.pass,
                     ms(now_ms),
-                    i64::from(member.own_hands && role.coordinates()),
+                    i64::from(member.own_hands && role.has_own_hands()),
                     member.tier.map(Tier::word),
                     member.effort,
                     member.model_name,

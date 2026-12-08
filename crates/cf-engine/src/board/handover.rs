@@ -1,8 +1,8 @@
-use cf_ledger::{EarlierConversation, Member, Message, NewMessage, Party, Task};
+use cf_ledger::{EarlierConversation, Member, Message, NewMessage, Party, Project, Task};
 use cf_proto::board::{message_label, task_label, PERSON};
 use cf_proto::{MemberRole, MessageKind, TaskState, Withheld};
 
-use super::{state_word, Board, BoardError, Switching, Trouble};
+use super::{refused, state_word, Board, BoardError, Caller, SwitchCause, Switching, Trouble};
 use crate::delivery::GaveUp;
 use crate::text;
 
@@ -35,8 +35,34 @@ impl Board {
                 },
             )?;
             let to = switching.to;
-            let args: &[String] = if to.harness == member.harness { to.args } else { &[] };
-            self.ledger.member_change(member.id, to.harness, to.model, to.effort, to.model_name, args)?;
+            if let Some(backup_id) = switching.exchange_with {
+                let backup =
+                    self.ledger.member(backup_id)?.filter(|b| !b.left && b.backup_of == Some(member.id)).ok_or_else(
+                        || BoardError::NotFound(format!("{} has no active backup {backup_id}", member.name)),
+                    )?;
+                // Exchange runs and launch arguments whole between the standing seat and its backup.
+                self.ledger.member_change(member.id, to.harness, to.model, to.effort, to.model_name, to.args)?;
+                self.ledger.member_change(
+                    backup.id,
+                    &member.harness,
+                    member.model.as_deref(),
+                    member.effort.as_deref(),
+                    member.model_name.as_deref(),
+                    &member.args,
+                )?;
+                self.ledger.member_cooldown_clear(member.id)?;
+                match switching.cause {
+                    SwitchCause::Failed { why, cooldown_until_ms } => {
+                        self.ledger.member_cooldown_set(backup.id, *cooldown_until_ms, why)?;
+                    }
+                    SwitchCause::ToBackup { .. } | SwitchCause::Person => {
+                        self.ledger.member_cooldown_clear(backup.id)?;
+                    }
+                }
+            } else {
+                let args: &[String] = if to.harness == member.harness { to.args } else { &[] };
+                self.ledger.member_change(member.id, to.harness, to.model, to.effort, to.model_name, args)?;
+            }
             self.ledger.conversations_forget_for_member(member.id)?;
             self.ledger.switch_clear(member.id)?;
             // A cut turn stays known until the member starts on its new conversation: a later
@@ -80,11 +106,21 @@ impl Board {
                 None => None,
             };
             let began = switching.cut_began_ms.map(crate::history::utc);
+            let cause_text = match switching.cause {
+                SwitchCause::Person => None,
+                SwitchCause::ToBackup { by } => Some(match by {
+                    Party::Person => "switched to its backup by the person".to_owned(),
+                    Party::Member(id) => format!("switched to its backup by @{}", self.party_name(Party::Member(*id))?),
+                    Party::Board => "switched to its backup by the board".to_owned(),
+                }),
+                SwitchCause::Failed { why, .. } => Some(format!("automatically failed over to its backup ({why})")),
+            };
             let body = text::handover_body(&text::Handover {
-                is_chief: member.role == MemberRole::Chief,
+                role: member.role,
                 name: &member.name,
                 from: switching.from_words,
                 to: switching.to_words,
+                cause: cause_text.as_deref(),
                 cut: switching.cut.then(|| text::CutTurn {
                     began: began.as_deref(),
                     by: switching.cut_by,
@@ -261,8 +297,83 @@ impl Board {
         })
     }
 
-    /// Read-only check whether `task_id` on `member_id` is eligible to fail over to an active
-    /// backup (`ARCH-03` two-phase failover Phase A).
+    /// Whether the board may automatically move `seat` to its backup now, returning the backup's
+    /// row (rule B3: present, active, not stopped, and not currently resting on cooldown).
+    pub fn backup_to_use(&self, seat: &Member) -> Result<Option<Member>, BoardError> {
+        if !seat.role.allows_backup() || seat.backup_of.is_some() || seat.left || seat.stopped {
+            return Ok(None);
+        }
+        let Some(backup) = self.ledger.backup_of(seat.id)? else {
+            return Ok(None);
+        };
+        if backup.left || backup.stopped {
+            return Ok(None);
+        }
+        if self.ledger.member_cooldown_active(backup.id, self.now())?.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(backup))
+    }
+
+    /// Validates a manual `MemberToBackup` request without mutating ledger state.
+    /// Does not reject a resting backup: rule B5 clears its rest on manual switch.
+    pub fn member_to_backup(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        name: &str,
+    ) -> Result<(Member, Member), BoardError> {
+        let member = self
+            .ledger
+            .member_by_name(project.id, name)?
+            .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
+        if let Some(of_id) = member.backup_of {
+            let of = self.party_name(Party::Member(of_id))?;
+            return refused(format!("{name} is {of}'s backup: name {of}"));
+        }
+        if !member.role.allows_backup() {
+            return refused(if member.role.outlives_tasks() {
+                format!("{name} has one seat: the person switches what it runs on (cf4 team switch {name} …)")
+            } else {
+                format!("{name} is an image designer and has no backup")
+            });
+        }
+        match caller {
+            Caller::Person => {}
+            Caller::Member(c) if c.standing() && c.role == MemberRole::Chief && c.project_id == project.id => {}
+            Caller::Member(c) if c.standing() && c.role == MemberRole::Lead && c.project_id == project.id => {
+                let owns_active = member.role.takes_tasks()
+                    && self
+                        .ledger
+                        .open_task_of(member.id)?
+                        .is_some_and(|task| self.owner_of(&task).is_ok_and(|owner| owner == Party::Member(c.id)));
+                if !owns_active {
+                    return Err(BoardError::NotAllowed(format!(
+                        "a lead can only switch a worker holding a task that lead owns (not @{name})"
+                    )));
+                }
+            }
+            Caller::Member(_) => {
+                return Err(BoardError::NotAllowed(
+                    "only the person, the Chief, or a lead owning the worker's task may switch to a backup".to_owned(),
+                ));
+            }
+        }
+        let Some(backup) = self.ledger.backup_of(member.id)? else {
+            return refused(format!("{name} has no backup: add one with cf4 team backup {name} …"));
+        };
+        if backup.stopped {
+            return refused(format!("{} is stopped: start it first (cf4 team start {})", backup.name, backup.name));
+        }
+        if member.standing() && self.ledger.switch_of(member.id)?.is_some() {
+            return refused(format!("{name} is switching already"));
+        }
+        Ok((member, backup))
+    }
+
+    /// Read-only check whether `task_id` on `member_id` is eligible for automatic failover to an
+    /// active backup (`ARCH-03` two-phase failover Phase A). Taking roles only: a Lead's feature
+    /// uses in-place run exchange via [`Board::backup_to_use`], never the task mover.
     pub fn failover_candidate(&self, member_id: i64, task_id: i64) -> Result<Option<Member>, BoardError> {
         let Some(task) = self.ledger.task(task_id)? else {
             return Ok(None);
@@ -271,17 +382,15 @@ impl Board {
         if task.route.is_none() || task.assignee != Some(member_id) || !under_way {
             return Ok(None);
         }
-        let Some(member) = self
-            .ledger
-            .member(member_id)?
-            .filter(|member| member.backup_of.is_none() && !member.left && !member.stopped)
-        else {
+        let Some(member) = self.ledger.member(member_id)?.filter(|member| {
+            member.role.takes_tasks() && member.backup_of.is_none() && !member.left && !member.stopped
+        }) else {
             return Ok(None);
         };
-        Ok(self
-            .ledger
-            .backup_of(member.id)?
-            .filter(|backup| !backup.stopped && self.ledger.open_task_of(backup.id).ok().flatten().is_none()))
+        let Some(backup) = self.backup_to_use(&member)? else {
+            return Ok(None);
+        };
+        Ok(self.ledger.open_task_of(backup.id)?.is_none().then_some(backup))
     }
 
     /// Durable notice when failover to a backup was held because the previous terminal's process
@@ -348,19 +457,49 @@ impl Board {
     /// and told to look for changes the member made when it had begun; and it finishes there. Whoever owns it is told, in one line. Never a task given by name,
     /// one a backup holds, or one whose member has no backup, or one the person stopped: None.
     pub fn moved_to_backup(&self, member_id: i64, task_id: i64, why: &str) -> Result<Option<Member>, BoardError> {
+        self.moved_to_backup_with(member_id, task_id, why, false)
+    }
+
+    /// Moves an active task of a taking member to its configured backup.
+    ///
+    /// When `allow_named` is `false` (automatic failover), only routed tasks (`--tier`/`--role`)
+    /// move and the backup must pass [`Board::backup_to_use`] (active, not stopped, not resting).
+    /// When `allow_named` is `true` (manual `MemberToBackup`), named (`--to`) tasks also move,
+    /// a resting backup is permitted, and its cooldown is cleared (rule B5).
+    pub fn moved_to_backup_with(
+        &self,
+        member_id: i64,
+        task_id: i64,
+        why: &str,
+        allow_named: bool,
+    ) -> Result<Option<Member>, BoardError> {
         self.ledger.atomic(|| {
             let Some(task) = self.ledger.task(task_id)? else {
                 return Ok(None);
             };
             let under_way = matches!(task.state, TaskState::Queued | TaskState::Working | TaskState::Waiting);
-            if task.route.is_none() || task.assignee != Some(member_id) || !under_way {
+            if (!allow_named && task.route.is_none()) || task.assignee != Some(member_id) || !under_way {
                 return Ok(None);
             }
-            let Some(member) = self.ledger.member(member_id)?.filter(|member| member.backup_of.is_none() && !member.left) else {
+            let Some(member) = self
+                .ledger
+                .member(member_id)?
+                .filter(|member| member.role.takes_tasks() && member.backup_of.is_none() && !member.left)
+            else {
                 return Ok(None);
             };
-            let Some(backup) = self.ledger.backup_of(member.id)?.filter(|backup| !backup.stopped) else {
-                return Ok(None);
+            let backup = if allow_named {
+                let Some(backup) = self.ledger.backup_of(member.id)?.filter(|backup| !backup.left && !backup.stopped)
+                else {
+                    return Ok(None);
+                };
+                self.ledger.member_cooldown_clear(backup.id)?;
+                backup
+            } else {
+                let Some(backup) = self.backup_to_use(&member)? else {
+                    return Ok(None);
+                };
+                backup
             };
             if self.ledger.open_task_of(backup.id)?.is_some() {
                 return Ok(None);
@@ -444,6 +583,14 @@ impl Board {
                 },
                 now,
             )?;
+            let notice = if allow_named {
+                format!("{label} is moved to @{}, {}'s backup ({why}). It finishes there.", backup.name, member.name)
+            } else {
+                format!(
+                    "{label} is moved to @{}, {}'s backup: {} could not run it ({why}). It finishes there.",
+                    backup.name, member.name, member.name
+                )
+            };
             self.send(
                 &NewMessage {
                     project_id: task.project_id,
@@ -451,10 +598,7 @@ impl Board {
                     from: Party::Board,
                     task_id: Some(task.id),
                     kind: MessageKind::Note,
-                    body: &format!(
-                        "{label} is moved to @{}, {}'s backup: {} could not run it ({why}). It finishes there.",
-                        backup.name, member.name, member.name
-                    ),
+                    body: &notice,
                     reply_to: None,
                 },
                 now,

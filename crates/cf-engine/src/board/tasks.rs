@@ -284,10 +284,11 @@ impl Board {
         role: MemberRole,
         asked: Tier,
     ) -> Result<Task, BoardError> {
-        self.task_new_routed_with_needs(caller, project, title, brief, role, asked, &[])
+        self.task_new_routed_with_needs(caller, project, title, brief, role, Some(asked), &[])
     }
 
-    /// A task written and given by role and tier with optional prerequisite tasks (`--needs`, `ARCH-21`).
+    /// A task written and given by role (and tier, when `role.has_tier()`) with optional
+    /// prerequisite tasks (`--needs`, `ARCH-21`). Supports tier-less roles (`lead`, `designer`).
     #[allow(clippy::too_many_arguments, reason = "routed task creation parameters with optional dependencies")]
     pub fn task_new_routed_with_needs(
         &self,
@@ -296,22 +297,32 @@ impl Board {
         title: &str,
         brief: &str,
         role: MemberRole,
-        asked: Tier,
+        asked: Option<Tier>,
         needs: &[i64],
     ) -> Result<Task, BoardError> {
         self.lead(caller, project, "give out a task")?;
-        if role == MemberRole::Designer {
-            return refused("an image designer's task has no tier: give it with --role designer alone");
+        if !role.holds_work() {
+            return refused(format!("a task cannot be given by role to a {}", role.name()));
         }
-        if !role.takes_tasks() {
-            return refused(format!(
-                "a task is given by role and tier to a member that takes tasks ({}); a {} is given its work by name",
-                MemberRole::taking_words(),
-                role.word()
-            ));
+        if role == MemberRole::Lead {
+            match caller {
+                Caller::Member(giver) if giver.standing() && giver.role == MemberRole::Chief => {}
+                Caller::Person => {
+                    return refused("a feature is the Chief's to give: tell the Chief what you want built");
+                }
+                Caller::Member(_) => {
+                    return refused("a lead gives tasks to workers; only the Chief gives features to a lead");
+                }
+            }
+        }
+        if role.has_tier() && asked.is_none() {
+            return refused("name the tier too (--tier critical, complex, standard or light)");
+        }
+        if !role.has_tier() && asked.is_some() {
+            return refused(format!("a {}'s task has no tier: give it with --role {} alone", role.name(), role.word()));
         }
         self.ledger.atomic(|| {
-            let route = self.route_for(project.id, role, Some(asked))?;
+            let route = self.route_for(project.id, role, asked)?;
             let giver = match caller {
                 Caller::Member(member) => Some(member.id),
                 Caller::Person => None,
@@ -320,7 +331,9 @@ impl Board {
                 task.title == title.trim()
                     && task.brief == brief.trim()
                     && task.given_by == giver
-                    && task.route.is_some_and(|was| was.role == role && was.asked.or(was.tier) == Some(asked))
+                    && task
+                        .route
+                        .is_some_and(|was| was.role == role && (!role.has_tier() || was.asked.or(was.tier) == asked))
                     && !matches!(
                         task.state,
                         TaskState::Backlog | TaskState::Finished | TaskState::Checked | TaskState::Cancelled
@@ -423,7 +436,8 @@ impl Board {
         if primary.left || primary.stopped || !self.slot_is_free(primary)? {
             return Ok(None);
         }
-        if self.ledger.member_cooldown_active(primary.id, self.now())?.is_some() {
+        // Only taking roles route tasks to a separate backup member row; Leads swap runs in place.
+        if primary.role.takes_tasks() && self.ledger.member_cooldown_active(primary.id, self.now())?.is_some() {
             if let Some(backup) = self.ledger.backup_of(primary.id)?.filter(|b| !b.stopped && !b.left) {
                 return Ok(Some(backup));
             }
@@ -455,14 +469,14 @@ impl Board {
     /// picks the single unblocked `Lined` task with the lowest `(lined_seq, id)` across BOTH
     /// named tasks for the slot and routed waiting tasks targeting the slot, and gives it.
     pub(super) fn dispatch_next_for_slot(&self, member_id: i64) -> Result<(), BoardError> {
-        let Some(member) = self.ledger.member(member_id)?.filter(|m| !m.left && m.role.takes_tasks()) else {
+        let Some(member) = self.ledger.member(member_id)?.filter(|m| !m.left && m.role.holds_work()) else {
             return Ok(());
         };
         let primary = self.slot_primary_of(&member)?;
         if primary.left || !self.slot_is_free(&primary)? {
             return Ok(());
         }
-        let backup = self.ledger.backup_of(primary.id)?;
+        let backup = if primary.role.takes_tasks() { self.ledger.backup_of(primary.id)? } else { None };
 
         enum Candidate {
             Named { task: Task, target: Member },
@@ -556,7 +570,7 @@ impl Board {
             }
         }
         for member in self.ledger.members(project_id)? {
-            if member.backup_of.is_none() && member.role.takes_tasks() {
+            if member.backup_of.is_none() && member.role.holds_work() {
                 self.dispatch_next_for_slot(member.id)?;
             }
         }
@@ -582,19 +596,6 @@ impl Board {
             if !self.ledger.task_dependencies_unfinished(dep.id)?.is_empty() {
                 continue;
             }
-            if let Some(member_id) = dep.assignee {
-                let Some(member) = self.ledger.member(member_id)?.filter(|m| !m.stopped && !m.left) else {
-                    continue;
-                };
-                if !member.role.takes_tasks() {
-                    if self.ledger.open_task_of(member.id)?.is_some_and(|open| open.id != dep.id) {
-                        continue;
-                    }
-                    let from = dep.given_by.map_or(Party::Person, Party::Member);
-                    self.given_now(&dep, &member, from)?;
-                    continue;
-                }
-            }
             sweep_project = Some(dep.project_id);
         }
         if let Some(project_id) = sweep_project {
@@ -615,7 +616,7 @@ impl Board {
     /// Chief to the person, and never to the lead itself, whoever opened it.
     pub fn owner_of(&self, task: &Task) -> Result<Party, BoardError> {
         let held_by_coordinator = match task.assignee {
-            Some(holder) => self.ledger.member(holder)?.filter(|member| member.role.coordinates()),
+            Some(holder) => self.ledger.member(holder)?.filter(|member| member.standing() && member.role.coordinates()),
             None => None,
         };
         if let Some(holder) = held_by_coordinator {
@@ -629,7 +630,7 @@ impl Board {
                 .ledger
                 .members(task.project_id)?
                 .into_iter()
-                .any(|member| member.id == giver && member.role.coordinates());
+                .any(|member| member.id == giver && member.standing() && member.role.coordinates());
             if still_coordinates {
                 return Ok(Party::Member(giver));
             }
@@ -693,34 +694,24 @@ impl Board {
             ));
         }
         match member.role {
-            // A feature is given to a lead by the person or the Chief; a lead gives its
-            // tasks to workers.
-            MemberRole::Lead if !matches!(caller, Caller::Member(giver) if giver.role == MemberRole::Lead) => {}
-            MemberRole::Lead => {
-                return refused(
-                    "a lead gives its tasks to workers; a feature is given to a lead by the person or the Chief",
-                )
-            }
+            // A feature is the Chief's alone to give; the human talks only to Chief and Counsel.
+            MemberRole::Lead => match caller {
+                Caller::Member(giver) if giver.standing() && giver.role == MemberRole::Chief => {}
+                Caller::Person => {
+                    return refused("a feature is the Chief's to give: tell the Chief what you want built");
+                }
+                Caller::Member(_) => {
+                    return refused("a lead gives its tasks to workers; only the Chief gives features to a lead");
+                }
+            },
             MemberRole::Chief => return refused("a task is given to a worker or to a lead; the Chief gives tasks out"),
             MemberRole::Counsel => {
                 return refused("a task cannot be given to Counsel: Counsel is the person's read-only advisor")
             }
-            // A worker, a reviewer, an advisor or a tester.
+            // A worker, frontend, architect, researcher, advisor, reviewer, tester, integrator, or designer.
             _ => {}
         }
-        // A member that takes tasks is given it at once, beside what it holds, in a terminal of
-        // its own ([`Board::assigned`]); a lead holds one feature at a time.
-        if member.role == MemberRole::Lead {
-            if let Some(open) = self.ledger.open_task_of(member.id)? {
-                return refused(format!(
-                    "{} holds {} still; a lead holds one feature at a time",
-                    member.name,
-                    task_label(open.id)
-                ));
-            }
-        }
-        // Moved to the line it is in already (the move made again, in a line kept from a store of
-        // the time a member held one task at a time): it keeps its place.
+        // Moved to the line it is in already: it keeps its place.
         if task.state == TaskState::Lined && task.assignee == Some(member.id) {
             return refused(format!(
                 "{} is already in line for {}; it keeps its place",
@@ -746,19 +737,7 @@ impl Board {
     }
 
     fn assigned_as_one(&self, caller: &Caller, task: &Task, member: &Member) -> Result<Task, BoardError> {
-        // A lead holds one feature at a time ([`Board::may_assign`] says so first).
-        if !member.role.takes_tasks() {
-            if let Some(open) = self.ledger.open_task_of(member.id)?.filter(|open| open.id != task.id) {
-                return refused(format!(
-                    "{} holds {} still; a lead holds one feature at a time",
-                    member.name,
-                    task_label(open.id)
-                ));
-            }
-            self.ledger.task_set_assignee(task.id, Some(member.id), self.now())?;
-            return self.given_now(task, member, caller.party());
-        }
-        // Each taking slot (primary + backup) runs one active task at a time (`A2-01`).
+        // Every work-holding slot (Lead, or taking primary + backup) runs one active task at a time.
         // If busy, park the new task in FIFO `Lined` order; otherwise give it immediately.
         let now = self.now();
         self.ledger.task_set_assignee(task.id, Some(member.id), now)?;
@@ -793,7 +772,7 @@ impl Board {
     /// Dispatches at most one next unblocked FIFO task for `member_id`'s slot (and sweeps any
     /// newly eligible waiting slots in the project) strictly honoring `slot_is_free` (`A2-01`).
     pub(super) fn give_next_in_line(&self, member_id: i64) -> Result<(), BoardError> {
-        let Some(member) = self.ledger.member(member_id)?.filter(|member| member.role.takes_tasks()) else {
+        let Some(member) = self.ledger.member(member_id)?.filter(|member| member.role.holds_work()) else {
             return Ok(());
         };
         self.dispatch_all_free_slots(member.project_id)
@@ -879,6 +858,7 @@ impl Board {
         )?;
         if is_feature {
             self.release_unblocked_dependents(task.id)?;
+            self.dispatch_all_free_slots(task.project_id)?;
         }
         self.reread(task.id)
     }
@@ -1060,13 +1040,7 @@ impl Board {
                 self.ledger.task_set_state(task.id, TaskState::Reopened, now)?;
                 self.ledger.task_set_check(task.id, None, now)?;
                 let in_hand = self.ledger.open_task_of(lead.id)?.map(|task| task_label(task.id));
-                text::feature_rework_body(
-                    &label,
-                    &self.party_name(caller.party())?,
-                    note.trim(),
-                    in_hand.as_deref(),
-                    lead.own_hands,
-                )
+                text::feature_rework_body(&label, &self.party_name(caller.party())?, note.trim(), in_hand.as_deref())
             }
             None => {
                 self.ledger.task_set_state(task.id, TaskState::Queued, now)?;
@@ -1157,9 +1131,8 @@ impl Board {
                         now,
                     )?;
                 }
-            } else {
-                self.dispatch_all_free_slots(project.id)?;
             }
+            self.dispatch_all_free_slots(project.id)?;
         }
         // Tell the giver (or caller if different) when cancelled task still blocks `--needs` dependents (`A2-01`).
         let mut waiting_deps = Vec::new();

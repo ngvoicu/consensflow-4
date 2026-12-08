@@ -298,6 +298,8 @@ impl BoardRuntime {
                 cut_began_ms,
                 cut_by,
                 read_in_cut_turn,
+                cause: &cf_engine::SwitchCause::Person,
+                exchange_with: None,
             },
         )?;
         if let Some((harness, name)) = ended {

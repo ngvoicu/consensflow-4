@@ -34,8 +34,7 @@ pub enum BoardError {
     /// The thing named is there, and this cannot be done to it as it stands.
     #[error("{0}")]
     Refused(String),
-    /// A role and tier slot that is already at capacity (up to [`MOST_PER_SLOT`] for tiered roles,
-    /// or `1` for the image designer).
+    /// A slot that is already at capacity (`MemberRole::slot_cap`).
     #[error("{0}")]
     SlotTaken(String),
 }
@@ -62,26 +61,25 @@ pub struct MemberRemoval {
     pub handed_over_messages: usize,
 }
 
-/// Maximum parallel primary instances allowed in a single tiered `(role, tier)` slot.
-/// The tier-less image designer remains limited to `1` per project.
-pub const MOST_PER_SLOT: usize = 5;
-
-/// The refusal of a slot at capacity: `role` at `tier` (the image designer's at none).
+/// The refusal of a slot at capacity (`role.slot_cap()`).
 fn slot_taken(role: MemberRole, tier: Option<Tier>, holders: &[cf_ledger::Member]) -> BoardError {
+    let cap = role.slot_cap();
     let names = holders.iter().map(|h| format!("@{}", h.name)).collect::<Vec<_>>().join(", ");
-    BoardError::SlotTaken(match tier {
-        Some(tier) => format!(
-            "the {} {} slot is full ({}/{MOST_PER_SLOT} instances: {names}). Pick another tier or fire one first",
+    BoardError::SlotTaken(match (role, tier) {
+        (MemberRole::Chief, _) => format!("this project already has a Chief: {names}"),
+        (MemberRole::Counsel, _) => format!("a project has at most {cap} Counsel: {names}"),
+        (_, Some(tier)) => format!(
+            "the {} {} slot is full ({}/{cap} instances: {names}). Pick another tier or remove one first",
             tier.word(),
             role.name(),
             holders.len()
         ),
-        None => format!("a project has one {}: {names} holds its slot", role.name()),
+        (_, None) if cap == 1 => format!("a project has one {}: {names} holds its slot", role.name()),
+        (_, None) => {
+            format!("the {} slot is full ({}/{cap} instances: {names}). Remove one first", role.name(), holders.len())
+        }
     })
 }
-
-/// The most leads a project has.
-const MOST_LEADS: usize = 2;
 
 /// Who is making a call: the person at the command line or the window, or a member's agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,11 +222,23 @@ pub fn is_person_target(name: &str) -> bool {
     name.eq_ignore_ascii_case(PERSON) || name.eq_ignore_ascii_case("person") || name.eq_ignore_ascii_case("human")
 }
 
-/// A Switch of a Chief or a lead, as it is done: what it runs on next, and what is known of the
-/// conversation it leaves.
+/// Why a standing seat starts a new conversation on other runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SwitchCause {
+    /// Manual Switch by the person (`cf4 team switch`).
+    Person,
+    /// Moved to its configured backup by a caller (`cf4 team use-backup`).
+    ToBackup { by: Party },
+    /// Automatic failover triggered by the board; rests the failed runs until `cooldown_until_ms`.
+    Failed { why: String, cooldown_until_ms: u64 },
+}
+
+/// A Switch of a Chief, lead, or Counsel, as it is done: what it runs on next, and what is known
+/// of the conversation it leaves.
 #[derive(Debug, Clone, Copy)]
 pub struct Switching<'a> {
-    /// What it runs on next. A Switch to another harness takes no arguments of the old one.
+    /// What it runs on next. A plain Switch to another harness clears old arguments; a backup
+    /// exchange (`exchange_with.is_some()`) preserves each row's own arguments whole.
     pub to: Runs<'a>,
     /// What it ran on, and what it runs on next, as the hand-over says them ("Pi · m · low").
     pub from_words: &'a str,
@@ -242,6 +252,10 @@ pub struct Switching<'a> {
     pub cut_began_ms: Option<u64>,
     pub cut_by: text::CutBy,
     pub read_in_cut_turn: Option<i64>,
+    /// Why this switch happened.
+    pub cause: &'a SwitchCause,
+    /// Backup row to exchange runs + arguments with atomically (`None` for a plain Switch).
+    pub exchange_with: Option<i64>,
 }
 
 /// What a team member runs on: its harness, the model its launch passes, the effort and the
@@ -417,7 +431,11 @@ impl Board {
     fn lead(&self, caller: &Caller, project: &Project, doing: &str) -> Result<(), BoardError> {
         match caller {
             Caller::Person => Ok(()),
-            Caller::Member(member) if member.role.coordinates() && member.project_id == project.id => Ok(()),
+            Caller::Member(member)
+                if member.standing() && member.role.coordinates() && member.project_id == project.id =>
+            {
+                Ok(())
+            }
             Caller::Member(_) => {
                 Err(BoardError::NotAllowed(format!("only the Chief, a lead or the person may {doing}")))
             }

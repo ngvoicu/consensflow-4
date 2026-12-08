@@ -1,6 +1,6 @@
 use cf_ledger::{Member, Message, NewMessage, Party, Project, Task};
 use cf_proto::board::{message_label, task_label};
-use cf_proto::{MessageKind, TaskState};
+use cf_proto::{MemberRole, MessageKind, TaskState};
 
 use super::{in_hand, is_person_target, refused, Board, BoardError, Caller};
 use crate::text;
@@ -56,6 +56,43 @@ impl Board {
                 return refused("a team member does not write to itself");
             }
         }
+        // Refuse writing to a Lead's backup row: it is a set of runs, not a standing seat.
+        if let Party::Member(id) = to {
+            if let Some(reader) = self.ledger.member(id)?.filter(|m| !m.left) {
+                if let Some(of_id) = reader.backup_of.filter(|_| !reader.role.takes_tasks()) {
+                    let of = self.party_name(Party::Member(of_id))?;
+                    return refused(format!("{} is {of}'s backup: write to {of}", reader.name));
+                }
+            }
+        }
+        // The human talks only to the Chief and Counsel on the board (Leads hear from the Chief).
+        if matches!(caller, Caller::Person) {
+            if let Party::Member(id) = to {
+                if self.ledger.member(id)?.is_some_and(|m| !m.left && m.standing() && m.role == MemberRole::Lead) {
+                    return refused("tell the Chief: a lead hears from the Chief");
+                }
+            }
+        }
+        // A Lead writes only to the Chief and to workers holding tasks it gave.
+        if let Caller::Member(sender) = caller {
+            if sender.role == MemberRole::Lead {
+                let chief_hint = self.ledger.chief(project.id)?.map_or_else(|| "chief".to_owned(), |c| c.name);
+                match to {
+                    Party::Person | Party::Board => {
+                        return refused(format!("a lead writes to the Chief: cf4 say {chief_hint} …"));
+                    }
+                    Party::Member(id) => {
+                        let reader =
+                            self.ledger.member(id)?.filter(|m| !m.left).ok_or_else(|| {
+                                BoardError::NotFound(format!("no active team member is named {to:?}"))
+                            })?;
+                        if reader.role != MemberRole::Chief && !reader.role.takes_tasks() {
+                            return refused(format!("a lead writes to the Chief: cf4 say {chief_hint} …"));
+                        }
+                    }
+                }
+            }
+        }
         let counsel_gated = match caller {
             Caller::Member(member) if member.role.is_counsel() => match to {
                 Party::Person => false,
@@ -65,12 +102,12 @@ impl Board {
                         .member(id)?
                         .filter(|m| !m.left)
                         .ok_or_else(|| BoardError::NotFound(format!("no active team member is named {to:?}")))?;
-                    if !reader.role.coordinates() {
-                        return refused(format!(
-                            "Counsel can write only to you, the Chief, or a lead (not @{}, who is a {})",
-                            reader.name,
-                            reader.role.name()
-                        ));
+                    if !(reader.standing() && reader.role == MemberRole::Chief) {
+                        return refused(if reader.role.is_counsel() {
+                            "Counsel cannot write to another Counsel".to_owned()
+                        } else {
+                            "Counsel writes to the Chief: the Chief decides what a lead hears".to_owned()
+                        });
                     }
                     true
                 }
@@ -92,6 +129,14 @@ impl Board {
                                 worker.name
                             ));
                         }
+                        if matches!(caller, Caller::Member(sender) if sender.role == MemberRole::Lead)
+                            && self.owner_of(&task)? != caller.party()
+                        {
+                            return refused(format!(
+                                "{} does not hold a task you gave: a lead only writes to workers on its own tasks",
+                                worker.name
+                            ));
+                        }
                         self.new_round(task.id)?;
                         about = Some(task.id);
                     }
@@ -107,6 +152,14 @@ impl Board {
                                 ));
                             }
                             [only] => {
+                                if matches!(caller, Caller::Member(sender) if sender.role == MemberRole::Lead)
+                                    && self.owner_of(only)? != caller.party()
+                                {
+                                    return refused(format!(
+                                        "{} does not hold a task you gave: a lead only writes to workers on its own tasks",
+                                        worker.name
+                                    ));
+                                }
                                 self.new_round(only.id)?;
                                 about = Some(only.id);
                             }
@@ -499,8 +552,15 @@ impl Board {
             }
             if let Party::Member(to_id) = msg.to {
                 let recipient = self.ledger.member(to_id)?;
-                if recipient.as_ref().is_none_or(|m| m.left) {
+                let Some(recipient) = recipient.filter(|m| !m.left) else {
                     return refused(format!("the recipient of {} is no longer on the team", message_label(msg.id)));
+                };
+                if let Party::Member(from_id) = msg.from {
+                    if self.ledger.member(from_id)?.is_some_and(|m| m.role.is_counsel())
+                        && !(recipient.standing() && recipient.role == MemberRole::Chief)
+                    {
+                        return refused("Counsel writes to the Chief only now: decline it");
+                    }
                 }
                 if let Some(task) = self.ledger.open_task_of(to_id)? {
                     self.new_round(task.id)?;

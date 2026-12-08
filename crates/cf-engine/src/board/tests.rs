@@ -158,35 +158,36 @@ impl Leads {
 }
 
 #[test]
-fn own_hands_is_a_coordinators_set_by_the_person_alone_and_told_once_for_each_change() {
+fn own_hands_is_the_chiefs_alone_set_by_the_person_and_told_once_for_each_change() {
     let l = leads(true);
     let you = Caller::Person;
-    let lead = member_of(&l.lead).id;
-    assert!(!member_of(&l.lead).own_hands, "off unless the person turns it on");
-    let on = l.board.member_hands(&you, &l.project, "lead1", true).unwrap();
+    let chief_id = member_of(l.chief()).id;
+    assert!(!member_of(l.chief()).own_hands, "off unless the person turns it on");
+    let on = l.board.member_hands(&you, &l.project, "chief", true).unwrap();
     assert!(on.own_hands);
-    let told = l.unread_for(&l.lead);
+    let told = l.unread_for(l.chief());
     assert_eq!(told.len(), 1);
     assert_eq!((told[0].from, told[0].kind), (Party::Board, MessageKind::Note));
     assert!(told[0].body.contains("own hands\" on: from now on, do the work yourself"), "{}", told[0].body);
     // The same again writes nothing.
-    l.board.member_hands(&you, &l.project, "lead1", true).unwrap();
-    assert_eq!(l.unread_for(&l.lead).len(), 1);
-    let off = l.board.member_hands(&you, &l.project, "lead1", false).unwrap();
+    l.board.member_hands(&you, &l.project, "chief", true).unwrap();
+    assert_eq!(l.unread_for(l.chief()).len(), 1);
+    let off = l.board.member_hands(&you, &l.project, "chief", false).unwrap();
     assert!(!off.own_hands);
-    assert_eq!(l.unread_for(&l.lead).len(), 2);
-    assert!(l.board.ledger().member(lead).unwrap().is_some_and(|m| !m.own_hands));
-    // The Chief has one too; a worker does the tasks it is given; nobody but the person sets it.
-    assert!(l.board.member_hands(&you, &l.project, "chief", true).unwrap().own_hands);
+    assert_eq!(l.unread_for(l.chief()).len(), 2);
+    assert!(l.board.ledger().member(chief_id).unwrap().is_some_and(|m| !m.own_hands));
+    // A lead, worker, and Counsel do not have own_hands; nobody but the person sets it.
+    assert!(matches!(l.board.member_hands(&you, &l.project, "lead1", true), Err(BoardError::Refused(_))));
     assert!(matches!(l.board.member_hands(&you, &l.project, "w1", true), Err(BoardError::Refused(_))));
-    assert!(matches!(l.board.member_hands(l.chief(), &l.project, "lead1", true), Err(BoardError::NotAllowed(_))));
-    // What it is told at launch says which, and only that.
+    assert!(matches!(l.board.member_hands(l.chief(), &l.project, "chief", true), Err(BoardError::NotAllowed(_))));
+    // What Chief is told at launch reflects own_hands; Lead always delegates regardless of flag.
     let (with, without) = (
-        text::role_brief("lead1", MemberRole::Lead, true, &[]),
-        text::role_brief("lead1", MemberRole::Lead, false, &[]),
+        text::role_brief("chief", MemberRole::Chief, true, &[]),
+        text::role_brief("chief", MemberRole::Chief, false, &[]),
     );
     assert!(with.contains("own hands is on") && !with.contains("own hands is off"), "{with}");
     assert!(without.contains("own hands is off") && !without.contains("own hands is on"), "{without}");
+    assert!(!text::role_brief("lead1", MemberRole::Lead, true, &[]).contains("own hands is on"));
     assert!(!text::role_brief("w1", MemberRole::Worker, false, &[]).contains("own hands"));
 }
 
@@ -253,41 +254,21 @@ fn three_leads_share_two_workers_and_each_hears_only_of_the_work_it_gave() {
     let you = Caller::Person;
     let project = board.project_add(&you, "/work/three", None).unwrap();
     for (name, role, tier) in [
+        ("chief", MemberRole::Chief, None),
         ("lead1", MemberRole::Lead, None),
         ("lead2", MemberRole::Lead, None),
+        ("lead3", MemberRole::Lead, None),
         ("w1", MemberRole::Worker, None),
         ("w2", MemberRole::Worker, Some(Tier::Complex)),
     ] {
         board.member_add_tiered(&you, &project, name, role, tier, "pi", None, &[], &format!("p-{name}")).unwrap();
     }
-    // Insert a grandfathered 3rd lead directly via the ledger to verify pre-existing 3-lead projects keep working.
-    board
-        .ledger()
-        .member_add(
-            &cf_ledger::NewMember {
-                project_id: project.id,
-                name: "lead3",
-                role: MemberRole::Lead,
-                harness: "pi",
-                model: None,
-                effort: None,
-                model_name: None,
-                args: &[],
-                pass: "p-lead3",
-                tier: None,
-                roles: &[MemberRole::Lead],
-                backup_of: None,
-                own_hands: false,
-            },
-            1_000,
-        )
-        .unwrap();
     let who = |name: &str| board.caller(Some(&format!("p-{name}"))).unwrap();
-    let (l1, l2, l3, w1, w2) = (who("lead1"), who("lead2"), who("lead3"), who("w1"), who("w2"));
+    let (chief, l1, l2, l3, w1, w2) = (who("chief"), who("lead1"), who("lead2"), who("lead3"), who("w1"), who("w2"));
     let id = |caller: &Caller| member_of(caller).id;
-    let f1 = give_feature(&board, &you, &project, &l1, "One", "one.txt");
-    let f2 = give_feature(&board, &you, &project, &l2, "Two", "two.txt");
-    let f3 = give_feature(&board, &you, &project, &l3, "Three", "three.txt");
+    let f1 = give_feature(&board, &chief, &project, &l1, "One", "one.txt");
+    let f2 = give_feature(&board, &chief, &project, &l2, "Two", "two.txt");
+    let f3 = give_feature(&board, &chief, &project, &l3, "Three", "three.txt");
     let t1 = board.task_new_given(&l1, &project, "one.txt", "Write one.", "w1").unwrap();
     let t2 = board.task_new_given(&l2, &project, "two.txt", "Write two.", "w2").unwrap();
     // w2 holds lead2's task, so lead3's task waits in w2's FIFO line until lead2 accepts t2 (`A2-01`).
@@ -329,10 +310,10 @@ fn three_leads_share_two_workers_and_each_hears_only_of_the_work_it_gave() {
     assert_eq!(done3.id, t3.id);
     board.accepted(board.may_accept(&l3, &project, done3.id).unwrap().id).unwrap();
     board.task_finish(&l3, Some(f3.id), "three.txt holds three").unwrap();
-    // With no Chief, the person is brought the three results, one for each feature.
+    // All three feature results go to the Chief.
     let results: Vec<Option<i64>> = board
         .ledger()
-        .messages_for_person(project.id)
+        .unread_for_member(id(&chief))
         .unwrap()
         .iter()
         .filter(|m| m.kind == MessageKind::Result)
@@ -347,6 +328,7 @@ fn a_task_for_a_busy_slot_lines_up_in_fifo_order_and_dispatches_on_accept() {
     let you = Caller::Person;
     let project = board.project_add(&you, "/work/line", None).unwrap();
     for (name, role, tier) in [
+        ("chief", MemberRole::Chief, None),
         ("lead1", MemberRole::Lead, None),
         ("lead2", MemberRole::Lead, None),
         ("w1", MemberRole::Worker, None),
@@ -355,9 +337,9 @@ fn a_task_for_a_busy_slot_lines_up_in_fifo_order_and_dispatches_on_accept() {
         board.member_add_tiered(&you, &project, name, role, tier, "pi", None, &[], &format!("p-{name}")).unwrap();
     }
     let who = |name: &str| board.caller(Some(&format!("p-{name}"))).unwrap();
-    let (l1, l2, w1) = (who("lead1"), who("lead2"), who("w1"));
-    give_feature(&board, &you, &project, &l1, "One", "");
-    give_feature(&board, &you, &project, &l2, "Two", "");
+    let (chief, l1, l2, w1) = (who("chief"), who("lead1"), who("lead2"), who("w1"));
+    give_feature(&board, &chief, &project, &l1, "One", "");
+    give_feature(&board, &chief, &project, &l2, "Two", "");
     let first = board.task_new_given(&l1, &project, "one.txt", "Write one.", "w1").unwrap();
     // w1's slot is busy: lead2's tasks wait in FIFO line (`A2-01`).
     let second = board.task_new_given(&l2, &project, "two.txt", "Write two.", "w1").unwrap();
@@ -386,17 +368,19 @@ fn a_task_for_a_busy_slot_lines_up_in_fifo_order_and_dispatches_on_accept() {
     let (reassigned_task, w2_member) = board.may_assign(&l2, &project, third.id, "w2").unwrap();
     let given_w2 = board.assigned(&l2, &reassigned_task, &w2_member).unwrap();
     assert_eq!((given_w2.state, holder(&board, &given_w2).as_deref()), (TaskState::Queued, Some("w2")));
-    // A feature given to a lead that holds one is still refused: a lead holds one at a time.
-    assert!(board.task_new_given(&you, &project, "Another", "", "lead1").is_err());
+    // A feature given to a busy lead by the Chief lines up in FIFO order; from person it is refused.
+    assert!(board.task_new_given(&you, &project, "No", "", "lead1").is_err());
+    let queued_for_lead = board.task_new_given(&chief, &project, "Another", "", "lead1").unwrap();
+    assert_eq!(queued_for_lead.state, TaskState::Lined);
 }
 
-/// A project with two leads and three workers, each lead with a feature open.
+/// A project with a Chief, two leads and three workers, each lead with a feature open.
 fn two_leads_three_workers() -> (Board, Project, [Caller; 5]) {
     let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
     let you = Caller::Person;
     let project = board.project_add(&you, "/work/q", None).unwrap();
-    // Three workers, each in a slot of its own: a role and tier holds one member.
     for (name, role, tier) in [
+        ("chief", MemberRole::Chief, None),
         ("lead1", MemberRole::Lead, None),
         ("lead2", MemberRole::Lead, None),
         ("w1", MemberRole::Worker, Some(Tier::Standard)),
@@ -406,25 +390,28 @@ fn two_leads_three_workers() -> (Board, Project, [Caller; 5]) {
         board.member_add_tiered(&you, &project, name, role, tier, "pi", None, &[], &format!("p-{name}")).unwrap();
     }
     let who = |name: &str| board.caller(Some(&format!("p-{name}"))).unwrap();
+    let chief = who("chief");
     let callers = [who("lead1"), who("lead2"), who("w1"), who("w2"), who("w3")];
-    give_feature(&board, &you, &project, &callers[0], "One", "");
-    give_feature(&board, &you, &project, &callers[1], "Two", "");
+    give_feature(&board, &chief, &project, &callers[0], "One", "");
+    give_feature(&board, &chief, &project, &callers[1], "Two", "");
     (board, project, callers)
 }
 
-/// A project with a lead, and members of roles and tiers, each `(name, role, tier, harness)`.
+/// A project with a Chief, a lead, and members of roles and tiers, each `(name, role, tier, harness)`.
 fn tiered(staff: &[(&str, MemberRole, Tier, &str)]) -> (Board, Project, Caller) {
     let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
     let you = Caller::Person;
     let project = board.project_add(&you, "/work/tiers", None).unwrap();
+    board.member_add(&you, &project, "chief", MemberRole::Chief, "pi", None, &[], "p-chief").unwrap();
     board.member_add(&you, &project, "lead1", MemberRole::Lead, "pi", None, &[], "p-lead1").unwrap();
     for (name, role, tier, harness) in staff {
         board
             .member_add_tiered(&you, &project, name, *role, Some(*tier), harness, None, &[], &format!("p-{name}"))
             .unwrap();
     }
+    let chief = board.caller(Some("p-chief")).unwrap();
     let lead = board.caller(Some("p-lead1")).unwrap();
-    give_feature(&board, &you, &project, &lead, "The feature", "");
+    give_feature(&board, &chief, &project, &lead, "The feature", "");
     (board, project, lead)
 }
 
@@ -695,7 +682,7 @@ fn a_role_held_only_at_critical_falls_back_to_critical_for_lower_tiers_and_re_ro
 fn a_role_and_tier_holds_up_to_five_instances_and_a_sixth_is_refused_with_slot_taken() {
     let (board, project, _lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
     let you = Caller::Person;
-    for n in 2..=MOST_PER_SLOT {
+    for n in 2..=MemberRole::Worker.slot_cap() {
         board
             .member_add_tiered(
                 &you,
@@ -895,7 +882,7 @@ fn a_slot_held_by_two_from_a_store_of_before_gives_its_tasks_to_the_earliest_add
     assert_eq!(view.slot_wait, Some(cf_proto::SlotWait::Stopped { member: "w1, w2".to_owned() }));
     // Up to 5 instances can be added; the 6th is refused with `slot-taken`.
     let you = Caller::Person;
-    for n in 3..=MOST_PER_SLOT {
+    for n in 3..=MemberRole::Worker.slot_cap() {
         board
             .member_add_tiered(
                 &you,
@@ -938,7 +925,7 @@ fn a_backup_is_a_member_of_its_own_one_a_member_and_none_for_a_coordinator_the_i
     let task = board.task_new_routed(&lead, &project, "One", "", MemberRole::Worker, Tier::Standard).unwrap();
     assert_eq!(holder(&board, &task).as_deref(), Some("w1"));
     // A backup does not occupy one of the 5 primary slot instances: w2..w5 still fit alongside w1 + w1-backup.
-    for n in 2..=MOST_PER_SLOT {
+    for n in 2..=MemberRole::Worker.slot_cap() {
         board
             .member_add_tiered(
                 &you,
@@ -957,7 +944,7 @@ fn a_backup_is_a_member_of_its_own_one_a_member_and_none_for_a_coordinator_the_i
         .member_add_tiered(&you, &project, "w6", MemberRole::Worker, Some(Tier::Standard), "pi", None, &[], "p-w6")
         .unwrap_err();
     assert!(taken.to_string().contains("the standard worker slot is full (5/5 instances:"), "{taken}");
-    for n in 2..=MOST_PER_SLOT {
+    for n in 2..=MemberRole::Worker.slot_cap() {
         board.member_remove(&you, &project, &format!("w{n}")).unwrap();
     }
     // Its tier is its member's, moved with it; it has no role of its own to give.
@@ -976,8 +963,19 @@ fn a_backup_is_a_member_of_its_own_one_a_member_and_none_for_a_coordinator_the_i
         .unwrap_err()
         .to_string()
         .contains("a backup has no backup"));
+    // Leads CAN have a backup; Chief, Counsel, backup rows, and the image designer CANNOT.
+    let lead_backup = board.member_backup(&you, &project, "lead1", None, &runs_on("codex"), "p-b4").unwrap();
+    assert_eq!(lead_backup.name, "lead1-backup");
+    assert_eq!(lead_backup.role, MemberRole::Lead);
+    assert_eq!(lead_backup.tier, None);
     assert!(board
-        .member_backup(&you, &project, "lead1", None, &runs_on("pi"), "p-b4")
+        .member_backup(&you, &project, "chief", None, &runs_on("pi"), "p-b4c")
+        .unwrap_err()
+        .to_string()
+        .contains("has no backup"));
+    board.member_add(&you, &project, "counsel", MemberRole::Counsel, "pi", None, &[], "p-c1").unwrap();
+    assert!(board
+        .member_backup(&you, &project, "counsel", None, &runs_on("pi"), "p-b4n")
         .unwrap_err()
         .to_string()
         .contains("has no backup"));
@@ -1020,11 +1018,11 @@ fn a_member_is_taken_off_the_team_with_its_backup_and_not_while_it_holds_work() 
     board
         .member_add_tiered(&you, &project, "w2", MemberRole::Worker, Some(Tier::Standard), "pi", None, &[], "p-w2")
         .unwrap();
-    // A backup is taken off alone; the Chief or a lead is not taken off here.
+    // A backup is taken off alone; the Chief is never removed.
     board.member_backup(&you, &project, "w2", None, &runs_on("codex"), "p-b2").unwrap();
     board.member_remove(&you, &project, "w2-backup").unwrap();
     assert!(board.ledger().member_by_name(project.id, "w2").unwrap().is_some());
-    assert!(board.member_remove(&you, &project, "lead1").unwrap_err().to_string().contains("at least one coordinator"));
+    assert!(matches!(board.member_remove(&you, &project, "chief"), Err(BoardError::Refused(_))));
     assert!(board.member_remove(&lead, &project, "w2").is_err(), "the person's alone");
 }
 
@@ -1265,7 +1263,6 @@ fn a_taking_members_note_goes_to_whoever_gave_its_task() {
         ("w3", MemberRole::Tester, Tier::Standard, "pi"),
     ]);
     let you = Caller::Person;
-    board.member_add(&you, &project, "chief", MemberRole::Chief, "pi", None, &[], "p-chief").unwrap();
     let named = |name: &str| board.ledger().member_by_name(project.id, name).unwrap().unwrap();
     let by_lead = board.task_new_routed(&lead, &project, "One", "", MemberRole::Worker, Tier::Standard).unwrap();
     let by_you = board.task_new_routed(&you, &project, "Two", "", MemberRole::Reviewer, Tier::Standard).unwrap();
@@ -1569,38 +1566,58 @@ fn a_project_starts_with_a_chief_or_one_to_three_leads() {
     let Err(BoardError::Refused(why)) =
         board.project_start(&you, "/work/a", None, &[member("w1", MemberRole::Worker)], &passes(1))
     else {
-        panic!("a project with nobody to lead it")
+        panic!("a project with no Chief")
     };
-    assert!(why.contains("a Chief or a lead"), "{why}");
-    let three: Vec<MemberSpec> = (1..=3).map(|n| member(&format!("lead{n}"), MemberRole::Lead)).collect();
-    assert!(matches!(board.project_start(&you, "/work/a", None, &three, &passes(3)), Err(BoardError::Refused(_))));
-    assert!(board.ledger().projects().unwrap().is_empty());
-    // Counsel alone does not satisfy the "at least one Chief or lead" requirement.
+    assert!(why.contains("a project has one Chief"), "{why}");
+    // Leads alone (no Chief) and Counsel alone are both refused.
+    assert!(matches!(
+        board.project_start(&you, "/work/a", None, &[member("lead1", MemberRole::Lead)], &passes(1)),
+        Err(BoardError::Refused(_))
+    ));
     assert!(matches!(
         board.project_start(&you, "/work/a", None, &[member("counsel", MemberRole::Counsel)], &passes(1)),
         Err(BoardError::Refused(_))
     ));
-
-    // One lead and no Chief, with its own hands on.
-    let mut lead = member("lead1", MemberRole::Lead);
-    lead.own_hands = true;
-    let (project, members) =
-        board.project_start(&you, "/work/a", None, &[lead, member("w1", MemberRole::Worker)], &passes(2)).unwrap();
-    assert!(members[0].own_hands && !members[1].own_hands);
-    assert!(board.ledger().chief(project.id).unwrap().is_none());
-    // Two leads at most, added later too; plus one optional Counsel seat.
-    board.member_add(&you, &project, "lead2", MemberRole::Lead, "pi", None, &[], "p-lead2").unwrap();
-    let Err(BoardError::Refused(why)) =
-        board.member_add(&you, &project, "lead3", MemberRole::Lead, "pi", None, &[], "p-3")
-    else {
-        panic!("a third lead")
-    };
-    assert!(why.contains("two leads"), "{why}");
-    board.member_add(&you, &project, "counsel", MemberRole::Counsel, "pi", None, &[], "p-counsel").unwrap();
+    // Lead with own_hands=true is refused atomically.
+    let mut bad_lead = member("lead1", MemberRole::Lead);
+    bad_lead.own_hands = true;
     assert!(matches!(
-        board.member_add(&you, &project, "counsel2", MemberRole::Counsel, "pi", None, &[], "p-c2"),
+        board.project_start(&you, "/work/a", None, &[member("chief", MemberRole::Chief), bad_lead], &passes(2)),
         Err(BoardError::Refused(_))
     ));
+    assert!(board.ledger().projects().unwrap().is_empty());
+
+    // Valid start: 1 mandatory Chief (with own_hands=true), 1 lead, 1 worker.
+    let mut chief = member("chief", MemberRole::Chief);
+    chief.own_hands = true;
+    let (project, members) = board
+        .project_start(
+            &you,
+            "/work/a",
+            None,
+            &[chief, member("lead1", MemberRole::Lead), member("w1", MemberRole::Worker)],
+            &passes(3),
+        )
+        .unwrap();
+    assert!(members[0].own_hands && !members[1].own_hands && !members[2].own_hands);
+    assert!(board.ledger().chief(project.id).unwrap().is_some());
+    // Up to 5 leads total; 6th returns SlotTaken.
+    for n in 2..=5 {
+        board
+            .member_add(&you, &project, &format!("lead{n}"), MemberRole::Lead, "pi", None, &[], &format!("p-lead{n}"))
+            .unwrap();
+    }
+    assert_eq!(
+        board.member_add(&you, &project, "lead6", MemberRole::Lead, "pi", None, &[], "p-6").unwrap_err().code(),
+        "slot-taken"
+    );
+    // Up to 2 Counsels total; 3rd returns SlotTaken.
+    board.member_add(&you, &project, "counsel1", MemberRole::Counsel, "pi", None, &[], "p-c1").unwrap();
+    board.member_add(&you, &project, "counsel2", MemberRole::Counsel, "pi", None, &[], "p-c2").unwrap();
+    assert_eq!(
+        board.member_add(&you, &project, "counsel3", MemberRole::Counsel, "pi", None, &[], "p-c3").unwrap_err().code(),
+        "slot-taken"
+    );
 }
 
 #[test]
@@ -1859,28 +1876,24 @@ fn a_lead_waiting_for_an_answer_is_not_asked_whether_it_is_finished() {
 }
 
 #[test]
-fn with_no_chief_a_leads_result_goes_to_the_person_who_checks_it() {
+fn legacy_no_chief_store_keeps_finishing_existing_feature_to_person_and_blocks_new_person_assign() {
     let l = leads(false);
-    let a = l.feature_built_by("A", &l.w1);
-    l.board.task_finish(&l.lead, None, "hello.txt holds hi").unwrap();
+    // Person can no longer assign new features to a Lead even in a legacy Chief-less store.
+    assert!(matches!(
+        l.board.task_new_given(&Caller::Person, &l.project, "Blocked", "", "lead1"),
+        Err(BoardError::Refused(_))
+    ));
+    // A pre-existing feature already held by lead1 (from before upgrade) can still finish cleanly.
+    let f = l.board.ledger().task_add(l.project.id, "A", "Legacy.", 1_000).unwrap();
+    l.board.ledger().task_set_assignee(f.id, Some(member_of(&l.lead).id), 1_000).unwrap();
+    l.board.ledger().task_set_state(f.id, TaskState::Working, 1_000).unwrap();
+    l.board.task_finish(&l.lead, Some(f.id), "hello.txt holds hi").unwrap();
     let told = l.board.ledger().unread_for_person(l.project.id).unwrap();
     assert_eq!(told.len(), 1);
-    assert_eq!((told[0].kind, told[0].task_id), (MessageKind::Result, Some(a.id)));
-    // Said to the person as the person's: no word of telling the person.
-    assert!(
-        told[0].body.contains("cf4 task check T-1")
-            && !told[0].body.contains("open T-1 on the board")
-            && !told[0].body.contains("tells the person"),
-        "{}",
-        told[0].body
-    );
-    assert!(l.board.ledger().open_task_of(member_of(&l.lead).id).unwrap().is_none());
-
-    let checked = l.board.task_check(&Caller::Person, &l.project, a.id, "read it myself").unwrap();
+    assert_eq!((told[0].kind, told[0].task_id), (MessageKind::Result, Some(f.id)));
+    let checked = l.board.task_check(&Caller::Person, &l.project, f.id, "read it myself").unwrap();
     assert_eq!(checked.state, TaskState::Checked);
     assert_eq!(checked.check.map(|c| c.by), Some(Party::Person));
-    // Nobody writes to the person what the person did.
-    assert_eq!(l.board.ledger().unread_for_person(l.project.id).unwrap().len(), 1);
 }
 
 #[test]
@@ -3422,7 +3435,7 @@ fn a_members_name_is_plain_and_a_project_has_one_chief() {
     for bad in ["", "You", PERSON, BOARD, "two words", "-x", "w1"] {
         assert!(matches!(add(bad, MemberRole::Worker), Err(BoardError::Refused(_))), "{bad:?}");
     }
-    assert!(matches!(add("boss", MemberRole::Chief), Err(BoardError::Refused(_))));
+    assert_eq!(add("boss", MemberRole::Chief).unwrap_err().code(), "slot-taken");
     assert_eq!(add("w-2", MemberRole::Reviewer).unwrap(), "w-2");
 }
 
@@ -3643,44 +3656,46 @@ fn batch_task_views_and_message_views_match_single_item_views_including_departed
 }
 
 #[test]
-fn adding_a_chief_to_a_leads_only_project_takes_no_existing_work_from_leads() {
-    let (board, project, lead1) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
+fn adding_a_chief_to_a_legacy_leads_only_project_takes_no_existing_work_from_leads() {
+    let l = leads(false);
     let you = Caller::Person;
-    let lead2 =
-        Caller::Member(board.member_add(&you, &project, "lead2", MemberRole::Lead, "pi", None, &[], "p-l2").unwrap());
-    let f1 = board.ledger().open_task_of(member_of(&lead1).id).unwrap().unwrap();
+    let lead2 = Caller::Member(
+        l.board.member_add(&you, &l.project, "lead2", MemberRole::Lead, "pi", None, &[], "p-l2").unwrap(),
+    );
+    let f1 = l.board.ledger().task_add(l.project.id, "Legacy feature", "In flight.", 1_000).unwrap();
+    l.board.ledger().task_set_assignee(f1.id, Some(member_of(&l.lead).id), 1_000).unwrap();
+    l.board.ledger().task_set_state(f1.id, TaskState::Working, 1_000).unwrap();
     let w_task =
-        board.task_new_routed(&lead1, &project, "Subtask 1", "Do it", MemberRole::Worker, Tier::Standard).unwrap();
-    let w1 = board.caller(Some("p-w1")).unwrap();
-    let q = board.ask(&w1, Some(w_task.id), "Which format?").unwrap();
-    assert_eq!(q.to, Party::Member(member_of(&lead1).id));
+        l.board.task_new_routed(&l.lead, &l.project, "Subtask 1", "Do it", MemberRole::Worker, Tier::Standard).unwrap();
+    let q = l.board.ask(&l.w1, Some(w_task.id), "Which format?").unwrap();
+    assert_eq!(q.to, Party::Member(member_of(&l.lead).id));
 
-    // Add a Chief mid-flight: neither lead1's feature nor its worker task moves away.
-    let chief =
-        Caller::Member(board.member_add(&you, &project, "chief", MemberRole::Chief, "pi", None, &[], "p-ch").unwrap());
-    assert_eq!(board.ledger().task(f1.id).unwrap().unwrap().assignee, Some(member_of(&lead1).id));
+    // Add a Chief to restore a legacy Chief-less store: lead1's existing work stays untouched.
+    let chief = Caller::Member(
+        l.board.member_add(&you, &l.project, "chief", MemberRole::Chief, "pi", None, &[], "p-ch").unwrap(),
+    );
+    assert_eq!(l.board.ledger().task(f1.id).unwrap().unwrap().assignee, Some(member_of(&l.lead).id));
     assert_eq!(
-        board.owner_of(&board.ledger().task(w_task.id).unwrap().unwrap()).unwrap(),
-        Party::Member(member_of(&lead1).id)
+        l.board.owner_of(&l.board.ledger().task(w_task.id).unwrap().unwrap()).unwrap(),
+        Party::Member(member_of(&l.lead).id)
     );
 
     // lead1 still answers its worker, accepts its worker's task, and finishes F1; F1's result now
     // routes to the newly added Chief!
-    board.answer(&lead1, &project, q.id, "JSON").unwrap();
-    board.task_finish(&w1, Some(w_task.id), "done").unwrap();
-    let acc = board.may_accept(&lead1, &project, w_task.id).unwrap();
-    board.accepted(acc.id).unwrap();
-    board.task_finish(&lead1, Some(f1.id), "F1 complete").unwrap();
-    let chief_unread = board.ledger().unread_for_member(member_of(&chief).id).unwrap();
+    l.board.answer(&l.lead, &l.project, q.id, "JSON").unwrap();
+    l.board.task_finish(&l.w1, Some(w_task.id), "done").unwrap();
+    let acc = l.board.may_accept(&l.lead, &l.project, w_task.id).unwrap();
+    l.board.accepted(acc.id).unwrap();
+    l.board.task_finish(&l.lead, Some(f1.id), "F1 complete").unwrap();
+    let chief_unread = l.board.ledger().unread_for_member(member_of(&chief).id).unwrap();
     assert_eq!(chief_unread.len(), 1);
     assert_eq!(chief_unread[0].kind, MessageKind::Result);
     assert_eq!(chief_unread[0].task_id, Some(f1.id));
-    // lead2 was untouched.
-    assert!(board.ledger().unread_for_member(member_of(&lead2).id).unwrap().is_empty());
+    assert!(l.board.ledger().unread_for_member(member_of(&lead2).id).unwrap().is_empty());
 }
 
 #[test]
-fn removing_a_coordinator_requires_another_coordinator_and_explicit_handover_for_open_work() {
+fn removing_a_lead_hands_over_to_chosen_lead_or_defaults_to_queue_and_chief_and_chief_cannot_be_removed() {
     let demo = demo();
     let you = Caller::Person;
     let lead1_m =
@@ -3690,8 +3705,6 @@ fn removing_a_coordinator_requires_another_coordinator_and_explicit_handover_for
     let lead1 = Caller::Member(lead1_m.clone());
     let lead2 = Caller::Member(lead2_m.clone());
 
-    // Create a reopened feature F0, an open feature F1, a delegated worker task W1, a worker
-    // question Q1 that lead1 has ALREADY read (but not answered!), and an unread note N1.
     let f0 = give_feature(&demo.board, &demo.chief, &demo.project, &lead1, "Reopened feat", "Old");
     demo.board.task_finish(&lead1, Some(f0.id), "first try").unwrap();
     demo.board.rework(&demo.chief, &demo.project, f0.id, "fix edge case").unwrap();
@@ -3700,20 +3713,13 @@ fn removing_a_coordinator_requires_another_coordinator_and_explicit_handover_for
     let f1 = give_feature(&demo.board, &demo.chief, &demo.project, &lead1, "Active feat", "New");
     let w_task = demo.board.task_new_given(&lead1, &demo.project, "Worker job", "Do it", "w1").unwrap();
     let q1 = demo.board.ask(&demo.worker, Some(w_task.id), "Which port?").unwrap();
-    // Simulate lead1 reading Q1 without answering it yet!
     demo.board.ledger().mark_read(&[q1.id], 5_000).unwrap();
     let n1 = demo.board.say(&demo.chief, &demo.project, "lead1", "Keep it simple").unwrap();
 
-    // Without --handover, removal is refused and names what is open.
-    let err = demo.board.member_remove_with(&you, &demo.project, "lead1", None).unwrap_err().to_string();
-    assert!(err.contains(&task_label(f0.id)), "{err}");
-    assert!(err.contains(&task_label(f1.id)), "{err}");
-    assert!(err.contains(&task_label(w_task.id)), "{err}");
-    assert!(err.contains("--handover"), "{err}");
-
-    // Handover to self or to a worker is refused.
+    // Handover to self, to a worker, or to Chief is refused.
     assert!(demo.board.member_remove_with(&you, &demo.project, "lead1", Some("lead1")).is_err());
     assert!(demo.board.member_remove_with(&you, &demo.project, "lead1", Some("w1")).is_err());
+    assert!(demo.board.member_remove_with(&you, &demo.project, "lead1", Some("chief")).is_err());
 
     // Handover to lead2 transfers everything atomically and sends a Handover summary message.
     let removal = demo.board.member_remove_with(&you, &demo.project, "lead1", Some("lead2")).unwrap();
@@ -3722,62 +3728,63 @@ fn removing_a_coordinator_requires_another_coordinator_and_explicit_handover_for
     assert!(removal.handed_over_messages >= 2);
     assert!(demo.board.ledger().member_by_name(demo.project.id, "lead1").unwrap().is_none());
 
-    // Features and delegated task now belong to lead2.
     assert_eq!(demo.board.ledger().task(f0.id).unwrap().unwrap().assignee, Some(lead2_m.id));
     assert_eq!(demo.board.ledger().task(f1.id).unwrap().unwrap().assignee, Some(lead2_m.id));
     let w_after = demo.board.ledger().task(w_task.id).unwrap().unwrap();
     assert_eq!(w_after.given_by, Some(lead2_m.id));
     assert_eq!(demo.board.owner_of(&w_after).unwrap(), Party::Member(lead2_m.id));
 
-    // lead2's inbox contains the Handover message, Q1 (marked unread again!), and N1.
     let l2_unread = demo.board.ledger().unread_for_member(lead2_m.id).unwrap();
     assert!(l2_unread.iter().any(|m| m.kind == MessageKind::Handover && m.body.contains("lead1")));
     assert!(l2_unread.iter().any(|m| m.id == q1.id));
     assert!(l2_unread.iter().any(|m| m.id == n1.id));
 
-    // lead2 can answer the read-but-unanswered question Q1, accept W1, and finish both F0 and F1!
     demo.board.answer(&lead2, &demo.project, q1.id, "Use 8080").unwrap();
     demo.board.task_finish(&demo.worker, Some(w_task.id), "port 8080 set").unwrap();
     let acc = demo.board.may_accept(&lead2, &demo.project, w_task.id).unwrap();
     demo.board.accepted(acc.id).unwrap();
-    // Holding two open/reopened features requires naming which one to finish.
     assert!(demo.board.task_finish(&lead2, None, "ambiguous").is_err());
     demo.board.task_finish(&lead2, Some(f0.id), "F0 fixed").unwrap();
     demo.board.task_finish(&lead2, Some(f1.id), "F1 done").unwrap();
 
-    // Idle coordinator (chief, once inbox read) can be removed when lead2 remains; removing the
-    // last coordinator (lead2) is refused.
+    // Removing the Chief is unconditionally refused, even when idle and another Lead exists.
     let ch_msgs: Vec<i64> =
         demo.board.ledger().unread_for_member(member_of(&demo.chief).id).unwrap().iter().map(|m| m.id).collect();
     demo.board.ledger().mark_read(&ch_msgs, 6_000).unwrap();
-    demo.board.member_remove_with(&you, &demo.project, "chief", None).unwrap();
-    let last_err = demo.board.member_remove_with(&you, &demo.project, "lead2", None).unwrap_err().to_string();
-    assert!(last_err.contains("at least one coordinator"), "{last_err}");
+    assert!(matches!(demo.board.member_remove_with(&you, &demo.project, "chief", None), Err(BoardError::Refused(_))));
+    assert!(matches!(
+        demo.board.member_remove_with(&you, &demo.project, "chief", Some("lead2")),
+        Err(BoardError::Refused(_))
+    ));
 }
 
 #[test]
-fn chief_inheriting_a_leads_feature_can_finish_it_and_deliver_result_to_person() {
+fn removing_last_lead_without_handover_returns_feature_to_backlog_and_delegates_to_chief() {
     let demo = demo();
     let you = Caller::Person;
     let lead1 = Caller::Member(
         demo.board.member_add(&you, &demo.project, "lead1", MemberRole::Lead, "pi", None, &[], "p-l1").unwrap(),
     );
     let f1 = give_feature(&demo.board, &demo.chief, &demo.project, &lead1, "Core feature", "Ship it");
-    demo.board.member_remove_with(&you, &demo.project, "lead1", Some("chief")).unwrap();
+    let w_task = demo.board.task_new_given(&lead1, &demo.project, "Subtask", "Do it", "w1").unwrap();
+    let q1 = demo.board.ask(&demo.worker, Some(w_task.id), "Which port?").unwrap();
 
-    let finished = demo.board.task_finish(&demo.chief, Some(f1.id), "shipped by chief").unwrap();
-    assert_eq!(finished.state, TaskState::Finished);
-    let for_you = demo.board.ledger().unread_for_person(demo.project.id).unwrap();
-    assert_eq!(for_you.len(), 1);
-    assert_eq!(for_you[0].kind, MessageKind::Result);
-    assert_eq!(for_you[0].task_id, Some(f1.id));
-    assert!(demo
-        .board
-        .ledger()
-        .unread_for_member(member_of(&demo.chief).id)
-        .unwrap()
-        .iter()
-        .all(|m| m.kind != MessageKind::Result));
+    // Explicit --handover chief is refused.
+    assert!(matches!(
+        demo.board.member_remove_with(&you, &demo.project, "lead1", Some("chief")),
+        Err(BoardError::Refused(_))
+    ));
+
+    // Default removal (no --handover) returns F1 to backlog (no other Lead) and gives W1 + Q1 + Handover to Chief.
+    let removal = demo.board.member_remove_with(&you, &demo.project, "lead1", None).unwrap();
+    assert_eq!(removal.handed_over_to.as_ref().map(|m| m.name.as_str()), Some("chief"));
+    let f1_after = demo.board.reread(f1.id).unwrap();
+    assert_eq!((f1_after.state, f1_after.assignee), (TaskState::Backlog, None));
+    let w_after = demo.board.reread(w_task.id).unwrap();
+    assert_eq!(w_after.given_by, Some(member_of(&demo.chief).id));
+    let ch_unread = demo.board.ledger().unread_for_member(member_of(&demo.chief).id).unwrap();
+    assert!(ch_unread.iter().any(|m| m.id == q1.id));
+    assert!(ch_unread.iter().any(|m| m.kind == MessageKind::Handover && m.body.contains("lead1")));
 }
 
 #[test]
@@ -3931,31 +3938,25 @@ fn a2_01_upgraded_multi_task_slot_and_unblocked_dependents_and_cancel_warning_an
 }
 
 #[test]
-fn a2_03_member_add_runs_with_hands_persists_own_hands_with_no_note_and_refuses_workers() {
-    let demo = demo();
+fn a2_03_member_add_runs_with_hands_persists_own_hands_for_chief_and_refuses_leads_and_workers() {
+    let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
     let you = Caller::Person;
+    let project = board.project_add(&you, "/work/hands", None).unwrap();
     let runs = Runs { harness: "codex", model: None, effort: None, model_name: None, args: &[] };
-    let lead = demo
-        .board
-        .member_add_runs_with_hands(&you, &demo.project, "lead1", MemberRole::Lead, None, &runs, "p-lead1", true)
+    let chief = board
+        .member_add_runs_with_hands(&you, &project, "chief", MemberRole::Chief, None, &runs, "p-chief", true)
         .unwrap();
-    assert!(lead.own_hands);
+    assert!(chief.own_hands);
     assert!(
-        demo.board.ledger().unread_for_member(lead.id).unwrap().is_empty(),
+        board.ledger().unread_for_member(chief.id).unwrap().is_empty(),
         "own_hands on insert must emit no spurious note"
     );
-    let err = demo
-        .board
-        .member_add_runs_with_hands(
-            &you,
-            &demo.project,
-            "w2",
-            MemberRole::Worker,
-            Some(Tier::Complex),
-            &runs,
-            "p-w2",
-            true,
-        )
+    let lead_err = board
+        .member_add_runs_with_hands(&you, &project, "lead1", MemberRole::Lead, None, &runs, "p-lead1", true)
+        .unwrap_err();
+    assert!(lead_err.to_string().contains("own hands"), "{lead_err}");
+    let err = board
+        .member_add_runs_with_hands(&you, &project, "w2", MemberRole::Worker, Some(Tier::Complex), &runs, "p-w2", true)
         .unwrap_err();
     assert!(err.to_string().contains("own hands"), "{err}");
 }
@@ -4163,14 +4164,19 @@ fn counsel_is_read_only_and_gates_messages_to_chief_and_leads_for_approval() {
     // Counsel cannot message task-taking workers directly.
     assert!(matches!(l.board.say(&counsel, &l.project, "w1", "Hey worker"), Err(BoardError::Refused(_))));
 
-    // Messages from Counsel to Chief or a Lead are held as `Withheld::Pending` until the person approves!
+    // Messages from Counsel to a Lead or another Counsel are refused; only Chief is gated.
+    assert!(matches!(l.board.say(&counsel, &l.project, "lead1", "Add regression test."), Err(BoardError::Refused(_))));
+    let _c2 =
+        l.board.member_add(&you, &l.project, "counsel2", MemberRole::Counsel, "claude", None, &[], "p-c2").unwrap();
+    assert!(matches!(l.board.say(&counsel, &l.project, "counsel2", "Secret?"), Err(BoardError::Refused(_))));
+
+    // Messages from Counsel to Chief are held as `Withheld::Pending` until the person approves!
     let draft_chief = l.board.say(&counsel, &l.project, "chief", "Consider reviewing auth.rs first.").unwrap();
     assert_eq!(draft_chief.withheld, Some(cf_proto::Withheld::Pending));
     assert!(l.unread_for(l.chief()).is_empty(), "pending draft must NOT appear in Chief inbox");
 
-    let draft_lead = l.board.say(&counsel, &l.project, "lead1", "Add regression test for logout.").unwrap();
-    assert_eq!(draft_lead.withheld, Some(cf_proto::Withheld::Pending));
-    assert!(l.unread_for(&l.lead).is_empty(), "pending draft must NOT appear in Lead inbox");
+    let draft_second = l.board.say(&counsel, &l.project, "chief", "Add regression test for logout.").unwrap();
+    assert_eq!(draft_second.withheld, Some(cf_proto::Withheld::Pending));
 
     let pending = l.board.pending_approvals(&you, &l.project).unwrap();
     assert_eq!(pending.len(), 2);
@@ -4181,9 +4187,33 @@ fn counsel_is_read_only_and_gates_messages_to_chief_and_leads_for_approval() {
         Err(BoardError::NotAllowed(_))
     ));
     assert!(matches!(
-        l.board.message_decline(l.chief(), &l.project, draft_lead.id, None),
+        l.board.message_decline(l.chief(), &l.project, draft_second.id, None),
         Err(BoardError::NotAllowed(_))
     ));
+
+    // A stale pre-upgrade pending Counsel draft addressed to a Lead cannot be approved.
+    let stale_lead_draft = l
+        .board
+        .ledger()
+        .message_add(
+            &cf_ledger::NewMessage {
+                project_id: l.project.id,
+                to: Party::Member(member_of(&l.lead).id),
+                from: Party::Member(c_member.id),
+                task_id: None,
+                kind: MessageKind::Note,
+                body: "Old draft to lead",
+                reply_to: None,
+            },
+            2_000,
+        )
+        .unwrap();
+    l.board.ledger().message_set_withheld(stale_lead_draft.id, Some(cf_proto::Withheld::Pending)).unwrap();
+    assert!(matches!(
+        l.board.message_approve(&you, &l.project, stale_lead_draft.id, None),
+        Err(BoardError::Refused(_))
+    ));
+    l.board.message_decline(&you, &l.project, stale_lead_draft.id, Some("stale")).unwrap();
 
     // Approving with edited body releases immediately to Chief's inbox!
     let approved = l
@@ -4196,14 +4226,11 @@ fn counsel_is_read_only_and_gates_messages_to_chief_and_leads_for_approval() {
     assert_eq!(chief_unread.len(), 1);
     assert_eq!(chief_unread[0].body, "Please review auth.rs before merging.");
 
-    // Declining marks Declined, keeps Lead's inbox empty, and writes a board note to Counsel!
-    let declined = l.board.message_decline(&you, &l.project, draft_lead.id, Some("Already covered")).unwrap();
+    // Declining marks Declined, keeps Chief's inbox without it, and writes a board note to Counsel!
+    let declined = l.board.message_decline(&you, &l.project, draft_second.id, Some("Already covered")).unwrap();
     assert_eq!(declined.withheld, Some(cf_proto::Withheld::Declined));
-    assert!(l.unread_for(&l.lead).is_empty());
     let counsel_unread = l.board.ledger().unread_for_member(c_member.id).unwrap();
-    assert_eq!(counsel_unread.len(), 1);
-    assert!(counsel_unread[0].body.contains("declined"));
-    assert!(counsel_unread[0].body.contains("Already covered"));
+    assert!(counsel_unread.iter().any(|m| m.body.contains("declined") && m.body.contains("Already covered")));
 
     // Chief can reply back to Counsel directly once engaged.
     let reply = l.board.say(l.chief(), &l.project, "counsel", "Checked auth.rs — looks good.").unwrap();
@@ -4266,4 +4293,191 @@ fn member_change_can_rename_while_preserving_tasks_and_enforcing_uniqueness() {
         Err(BoardError::Refused(_))
     ));
     assert_eq!(board.ledger().member(w1.id).unwrap().unwrap().name, "claude-opus-5-5-high");
+}
+
+#[test]
+fn five_leads_shared_fifo_queue_with_needs_dispatches_all_without_stranding() {
+    let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
+    let you = Caller::Person;
+    let project = board.project_add(&you, "/work/leads5", None).unwrap();
+    board.member_add(&you, &project, "chief", MemberRole::Chief, "pi", None, &[], "p-chief").unwrap();
+    for n in 1..=5 {
+        board
+            .member_add(&you, &project, &format!("lead{n}"), MemberRole::Lead, "pi", None, &[], &format!("p-l{n}"))
+            .unwrap();
+    }
+    let chief = board.caller(Some("p-chief")).unwrap();
+    let lead1 = board.caller(Some("p-l1")).unwrap();
+    // Only the Chief can route `--role lead`; person and a lead are refused.
+    assert!(board.task_new_routed_with_needs(&you, &project, "No", "", MemberRole::Lead, None, &[]).is_err());
+    assert!(board.task_new_routed_with_needs(&lead1, &project, "No", "", MemberRole::Lead, None, &[]).is_err());
+
+    // Queue 5 immediate features + 2 dependent (--needs) features across 5 Leads.
+    let mut feats = Vec::new();
+    for n in 1..=5 {
+        let f = board
+            .task_new_routed_with_needs(&chief, &project, &format!("F{n}"), "build", MemberRole::Lead, None, &[])
+            .unwrap();
+        assert_eq!(f.state, TaskState::Queued);
+        assert_eq!(holder(&board, &f).as_deref(), Some(format!("lead{n}").as_str()));
+        feats.push(f);
+    }
+    let f6 = board
+        .task_new_routed_with_needs(&chief, &project, "F6", "after F1", MemberRole::Lead, None, &[feats[0].id])
+        .unwrap();
+    let f7 = board
+        .task_new_routed_with_needs(&chief, &project, "F7", "after F2", MemberRole::Lead, None, &[feats[1].id])
+        .unwrap();
+    assert_eq!((f6.state, f6.assignee), (TaskState::Lined, None));
+    assert_eq!((f7.state, f7.assignee), (TaskState::Lined, None));
+
+    // Finish F1 on lead1 -> F6 immediately unblocks and dispatches to lead1 (no stranding!).
+    board.inbox(&lead1, &project).unwrap();
+    board.task_finish(&lead1, Some(feats[0].id), "F1 done").unwrap();
+    let f6_now = board.reread(f6.id).unwrap();
+    assert_eq!((f6_now.state, holder(&board, &f6_now).as_deref()), (TaskState::Queued, Some("lead1")));
+    assert_eq!(board.reread(f7.id).unwrap().state, TaskState::Lined);
+
+    // Finish F2 on lead2 -> F7 dispatches to lead2.
+    let lead2 = board.caller(Some("p-l2")).unwrap();
+    board.inbox(&lead2, &project).unwrap();
+    board.task_finish(&lead2, Some(feats[1].id), "F2 done").unwrap();
+    let f7_now = board.reread(f7.id).unwrap();
+    assert_eq!((f7_now.state, holder(&board, &f7_now).as_deref()), (TaskState::Queued, Some("lead2")));
+
+    // Removing lead1 with no --handover puts F6 at the head of the Lead queue (dispatches to a free Lead).
+    let lead3 = board.caller(Some("p-l3")).unwrap();
+    board.inbox(&lead3, &project).unwrap();
+    board.task_finish(&lead3, Some(feats[2].id), "F3 done").unwrap();
+    let f8 = board.task_new_routed_with_needs(&chief, &project, "F8", "later", MemberRole::Lead, None, &[]).unwrap();
+    assert_eq!(holder(&board, &f8).as_deref(), Some("lead3"));
+    let f9 = board.task_new_routed_with_needs(&chief, &project, "F9", "waiting", MemberRole::Lead, None, &[]).unwrap();
+    assert_eq!(f9.state, TaskState::Lined);
+    board.member_remove_with(&you, &project, "lead1", None).unwrap();
+    assert_eq!(board.reread(f6.id).unwrap().state, TaskState::Lined);
+    // When lead4 finishes F4, F6 (placed at head on lead1 removal) dispatches BEFORE F9!
+    let lead4 = board.caller(Some("p-l4")).unwrap();
+    board.inbox(&lead4, &project).unwrap();
+    board.task_finish(&lead4, Some(feats[3].id), "F4 done").unwrap();
+    assert_eq!(holder(&board, &board.reread(f6.id).unwrap()).as_deref(), Some("lead4"));
+    assert_eq!(board.reread(f9.id).unwrap().state, TaskState::Lined);
+}
+
+#[test]
+fn lead_backup_exchange_preserves_member_id_given_by_and_enforces_cooldown_and_auth() {
+    let clock = Arc::new(ManualClock::at(10_000));
+    let board = Board::new(Ledger::in_memory().unwrap(), clock.clone());
+    let you = Caller::Person;
+    let project = board.project_add(&you, "/work/swap", None).unwrap();
+    let chief_m = board.member_add(&you, &project, "chief", MemberRole::Chief, "claude", None, &[], "p-chief").unwrap();
+    let lead_args = vec!["--flag-a".to_owned()];
+    let lead_runs = Runs {
+        harness: "claude",
+        model: Some("opus"),
+        effort: Some("high"),
+        model_name: Some("Opus"),
+        args: &lead_args,
+    };
+    let lead_m = board.member_add_runs(&you, &project, "lead1", MemberRole::Lead, None, &lead_runs, "p-l1").unwrap();
+    let b_args = vec!["--flag-b".to_owned()];
+    let b_runs = Runs {
+        harness: "codex",
+        model: Some("gpt-5"),
+        effort: Some("medium"),
+        model_name: Some("GPT-5"),
+        args: &b_args,
+    };
+    let backup_m = board.member_backup(&you, &project, "lead1", None, &b_runs, "p-l1b").unwrap();
+    let w1_m = board
+        .member_add_tiered(&you, &project, "w1", MemberRole::Worker, Some(Tier::Standard), "pi", None, &[], "p-w1")
+        .unwrap();
+    let wb_m = board.member_backup(&you, &project, "w1", None, &runs_on("codex"), "p-w1b").unwrap();
+    let lead2_m = board.member_add(&you, &project, "lead2", MemberRole::Lead, "pi", None, &[], "p-l2").unwrap();
+    let (chief, lead1, lead2, w1) = (
+        Caller::Member(chief_m),
+        Caller::Member(lead_m.clone()),
+        Caller::Member(lead2_m),
+        Caller::Member(w1_m.clone()),
+    );
+
+    // Lead1 owns a feature and delegates a named task to w1.
+    let feat = give_feature(&board, &chief, &project, &lead1, "Auth", "Ship auth");
+    let wt = board.task_new_given(&lead1, &project, "Named work", "Do it", "w1").unwrap();
+
+    // Auth matrix for member_to_backup.
+    assert!(board.member_to_backup(&you, &project, "lead1").is_ok());
+    assert!(board.member_to_backup(&chief, &project, "lead1").is_ok());
+    assert!(matches!(board.member_to_backup(&lead1, &project, "lead1"), Err(BoardError::NotAllowed(_))));
+    assert!(board.member_to_backup(&lead1, &project, "w1").is_ok());
+    assert!(matches!(board.member_to_backup(&lead2, &project, "w1"), Err(BoardError::NotAllowed(_))));
+    assert!(matches!(board.member_to_backup(&w1, &project, "w1"), Err(BoardError::NotAllowed(_))));
+    assert!(matches!(board.member_to_backup(&you, &project, "lead1-backup"), Err(BoardError::Refused(_))));
+    assert!(matches!(board.member_to_backup(&you, &project, "chief"), Err(BoardError::Refused(_))));
+    assert!(matches!(board.member_to_backup(&you, &project, "lead2"), Err(BoardError::Refused(_))));
+
+    // Automatic failover exchanges runs + args atomically and rests the moved-out runs on backup row.
+    let live_b = board.backup_to_use(&lead_m).unwrap().unwrap();
+    assert_eq!(live_b.id, backup_m.id);
+    let to_runs = Runs {
+        harness: &live_b.harness,
+        model: live_b.model.as_deref(),
+        effort: live_b.effort.as_deref(),
+        model_name: live_b.model_name.as_deref(),
+        args: &live_b.args,
+    };
+    let swapped = board
+        .member_switch(
+            lead_m.id,
+            &super::Switching {
+                to: to_runs,
+                from_words: "claude / opus",
+                to_words: "codex / gpt-5",
+                from_model: Some("Opus"),
+                from_effort: Some("high"),
+                cut: false,
+                cut_began_ms: None,
+                read_in_cut_turn: None,
+                cut_by: text::CutBy::Host,
+                cause: &super::SwitchCause::Failed {
+                    why: "quota exhausted".to_owned(),
+                    cooldown_until_ms: 10_000 + 60_000,
+                },
+                exchange_with: Some(live_b.id),
+            },
+        )
+        .unwrap();
+    assert_eq!(swapped.id, lead_m.id);
+    assert_eq!(
+        (swapped.harness.as_str(), swapped.model.as_deref(), swapped.args.as_slice()),
+        ("codex", Some("gpt-5"), b_args.as_slice())
+    );
+    let b_after = board.ledger().member(backup_m.id).unwrap().unwrap();
+    assert_eq!(
+        (b_after.harness.as_str(), b_after.model.as_deref(), b_after.args.as_slice()),
+        ("claude", Some("opus"), lead_args.as_slice())
+    );
+    // Feature assignee and worker subtask given_by stay on lead_m.id!
+    assert_eq!(board.reread(feat.id).unwrap().assignee, Some(lead_m.id));
+    assert_eq!(board.reread(wt.id).unwrap().given_by, Some(lead_m.id));
+    // Double-failover blocked while backup row rests (rule B3)!
+    assert!(board.backup_to_use(&swapped).unwrap().is_none());
+    // Manual switch IS still permitted while backup rests (rule B5) and clears cooldown on both rows.
+    assert!(board.member_to_backup(&chief, &project, "lead1").is_ok());
+
+    // Automatic worker failover skips named (--to) task; manual moved_to_backup_with(..., true) moves it
+    // even when backup is resting and clears the backup's cooldown.
+    board.ledger().member_cooldown_set(wb_m.id, 10_000 + 60_000, "earlier quota").unwrap();
+    assert!(board.moved_to_backup(w1_m.id, wt.id, "quota").unwrap().is_none());
+    let moved = board.moved_to_backup_with(w1_m.id, wt.id, "switched by @lead1", true).unwrap().unwrap();
+    assert_eq!(moved.id, wb_m.id);
+    assert_eq!(board.reread(wt.id).unwrap().assignee, Some(wb_m.id));
+    assert!(board.ledger().member_cooldown_active(wb_m.id, 10_000).unwrap().is_none());
+    // Lead backup row NEVER receives routed features even when primary rests.
+    board.ledger().member_cooldown_set(lead_m.id, 10_000 + 60_000, "rest").unwrap();
+    assert!(matches!(board.say(&chief, &project, "lead1-backup", "hi"), Err(BoardError::Refused(_))));
+    assert!(matches!(board.say(&you, &project, "lead1", "hi"), Err(BoardError::Refused(_))));
+    assert!(matches!(board.say(&lead1, &project, "person", "hi"), Err(BoardError::Refused(_))));
+    // Lead2 cannot message a worker holding lead1's task; lead1 can.
+    assert!(matches!(board.say(&lead2, &project, "w1-backup", "hi"), Err(BoardError::Refused(_))));
+    assert!(board.say(&lead1, &project, "w1-backup", "keep going").is_ok());
 }

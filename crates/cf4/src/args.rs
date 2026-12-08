@@ -55,6 +55,8 @@ For the Chief, a lead, and for you
   cf4 task cancel <T-n> [\"<reason>\"|-|--file <path>]
                                       cancel an unfinished task or feature, revoking its
                                       terminal grant and freeing any blocked slot
+  cf4 team use-backup <name> [--now]  switch a lead or taking worker to its configured backup
+                                      (after its current turn, or immediately with --now)
 
 For the Chief, and for you
   cf4 task check <T-n> [\"<what>\"|-|--file <path>]
@@ -231,6 +233,7 @@ fn shape_of(verb: &[&str]) -> Shape {
         ["team", "switch"] => {
             Shape { values: &["--harness", "--model", "--effort"], switches: &["--now"], ..Shape::default() }
         }
+        ["team", "use-backup"] => Shape { switches: &["--now"], ..Shape::default() },
         ["task", "new"] => Shape {
             values: &["--brief", "--file", "--to", "--tier", "--role", "--needs", "--after"],
             text_from: Some(2),
@@ -884,6 +887,11 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 read: None,
                 now,
             })
+        }
+        ["team", "use-backup"] => {
+            let now = line.switch("--now");
+            no_more(&all, 3, &written)?;
+            Command::Call(BoardCall::MemberToBackup { name: one(&all, 2, "the team member's name")?.to_owned(), now })
         }
         ["team", "stop"] => {
             no_more(&all, 3, &written)?;

@@ -60,12 +60,11 @@ pub fn role_brief(name: &str, role: MemberRole, own_hands: bool, held: &[MemberR
         let delegation = coordinator_delegation(role, own_hands, held, has_leads);
         let lead_check = if role == MemberRole::Chief && has_leads { LEAD_CHECK } else { "" };
         let chief_or_person = if has_chief { "the Chief" } else { "the person" };
-        let own_hands_rule = own_hands_brief(role, own_hands);
-        let rework_fix = lead_rework_fix(own_hands);
+        let own_hands_rule = own_hands_brief(role, role.has_own_hands() && own_hands);
         let text = text
             .replace("{name}", name)
             .replace("{own_hands_rule}", &own_hands_rule)
-            .replace("{rework_fix}", rework_fix)
+            .replace("{rework_fix}", "Delegate the defect fix to a team member on this board")
             .replace("{delegation}", &delegation)
             .replace("{lead_check}", lead_check)
             .replace("{chief_or_person}", chief_or_person)
@@ -201,22 +200,16 @@ fn role_use(role: MemberRole) -> &'static str {
     }
 }
 
-/// Dynamic rework action wording for a lead so `own_hands = false` never says `"yourself or with"` (`A2-06`).
-fn lead_rework_fix(own_hands: bool) -> &'static str {
-    if own_hands {
-        "Fix the defect yourself (or with a team member if asked)"
-    } else {
-        "Delegate the defect fix to a team member on this board"
-    }
-}
-
-/// What a Chief or a lead is told of "do with your own hands" at the very top of its brief (`A2-06`).
+/// What the Chief is told of "do with your own hands" at the very top of its brief (`A2-06`).
 fn own_hands_brief(role: MemberRole, on: bool) -> String {
-    let finish = if role == MemberRole::Lead {
-        " You still finish each assigned feature on the board with cf4 task finish."
-    } else {
-        ""
-    };
+    if !role.has_own_hands() {
+        return "OPERATING RULE — Leads plan and delegate: you MUST NOT edit project files, write \
+            code, commit, push, release, or deploy directly, and MUST NOT delegate project work to \
+            your harness's own sub-agents. Delegate every project change as a task on this \
+            ConsensFlow board (cf4 task new / task_new). Reading files and running verification \
+            checks remains your duty."
+            .to_owned();
+    }
     let live_override = " This setting can be toggled live during the session: a later board \
         notice announcing that the person turned \"do with your own hands\" on or off immediately \
         supersedes this initial rule.";
@@ -224,7 +217,7 @@ fn own_hands_brief(role: MemberRole, on: bool) -> String {
         format!(
             "OPERATING RULE — Do with your own hands is on: do the work yourself in this project \
              folder. Give a task to a team member on this board only when the person asks you \
-             to.{finish}{live_override}"
+             to.{live_override}"
         )
     } else {
         format!(
@@ -238,19 +231,13 @@ fn own_hands_brief(role: MemberRole, on: bool) -> String {
     }
 }
 
-/// Written to a Chief or a lead when the person turns its "do with your own hands" on or off (`ARCH-20`, `A2-06`).
-pub fn own_hands_note(role: MemberRole, on: bool) -> String {
-    let finish = if role == MemberRole::Lead && on {
-        " You still finish each assigned feature on the board with cf4 task finish."
-    } else {
-        ""
-    };
+/// Written to the Chief when the person turns "do with your own hands" on or off (`ARCH-20`, `A2-06`).
+pub fn own_hands_note(_role: MemberRole, on: bool) -> String {
     if on {
-        format!(
-            "The person turned \"do with your own hands\" on: from now on, do the work yourself \
-             in this project folder. Give a task to a team member on this board only when the \
-             person asks you to.{finish}"
-        )
+        "The person turned \"do with your own hands\" on: from now on, do the work yourself \
+         in this project folder. Give a task to a team member on this board only when the \
+         person asks you to."
+            .to_owned()
     } else {
         "The person turned \"do with your own hands\" off: from now on, you MUST NOT edit project \
          files directly or delegate project work to your harness's own sub-agents unless the \
@@ -303,12 +290,11 @@ pub fn checked_body(task: &str, lead: &str, what: &str) -> String {
 /// A lead's finished feature, sent back with a defect. Whatever feature it holds now stays
 /// in its hand (`in_hand`). Respects `own_hands` so `own_hands == false` never contradicts the
 /// delegation rule (`A2-06`).
-pub fn feature_rework_body(task: &str, by: &str, defect: &str, in_hand: Option<&str>, own_hands: bool) -> String {
-    let fix = lead_rework_fix(own_hands);
+pub fn feature_rework_body(task: &str, by: &str, defect: &str, in_hand: Option<&str>) -> String {
     let mut text = format!(
-        "{task}, which you finished, is sent back by {by}: {defect}\n\n{fix}, and check it \
-         yourself. Then finish it again, naming it: cf4 task finish {task} \"<what you changed, \
-         and what you checked>\". To ask about it: cf4 ask {task} \"<your question>\"."
+        "{task}, which you finished, was sent back by {by}: {defect}\n\nDelegate the defect fix to a team member on this board, check it \
+         yourself, and finish it again: cf4 task finish {task} \"<what changed, and what you checked>\". \
+         To ask about it: cf4 ask {task} \"<your question>\"."
     );
     if let Some(in_hand) = in_hand {
         text.push_str(&format!(
@@ -949,13 +935,15 @@ pub struct CutTurn<'a> {
     pub brief: Option<(&'a str, &'a str, &'a str)>,
 }
 
-/// What the board hands a Chief or a lead that a Switch moved to another harness or model.
+/// What the board hands a Chief, lead, or Counsel after a Switch or backup failover.
 pub struct Handover<'a> {
-    pub is_chief: bool,
+    pub role: MemberRole,
     pub name: &'a str,
     /// What it ran on, and what it runs on now: "Pi · openai/gpt-5.6-luna · low".
     pub from: &'a str,
     pub to: &'a str,
+    /// Short clause describing a backup switch or failover; `None` for a plain Switch by the person.
+    pub cause: Option<&'a str>,
     /// A turn of the earlier conversation was under way when it was ended.
     pub cut: Option<CutTurn<'a>>,
     /// The person's last message to it on the board, its first line, and whether it wrote
@@ -969,19 +957,18 @@ pub struct Handover<'a> {
 /// written from the board alone (ConsensFlow 3's, `handoff.rs`), so that it is written even
 /// when the earlier harness cannot be read.
 pub fn handover_body(h: &Handover<'_>) -> String {
-    let (who, whose, earlier) = if h.is_chief {
-        ("the Chief".to_owned(), "this project's Chief".to_owned(), "the earlier Chief")
-    } else {
-        (format!("lead {}", h.name), format!("lead {}", h.name), "the earlier lead")
+    let (who, whose, earlier) = match h.role {
+        MemberRole::Chief => ("the Chief".to_owned(), "this project's Chief".to_owned(), "the earlier Chief"),
+        MemberRole::Counsel => (format!("Counsel @{}", h.name), format!("Counsel @{}", h.name), "the earlier Counsel"),
+        _ => (format!("lead @{}", h.name), format!("lead @{}", h.name), "the earlier lead"),
+    };
+    let action = match h.cause {
+        Some(why) => format!("{} was {why}, moving from {} to {}.", capitalised(&whose), h.from, h.to),
+        None => format!("The person switched {whose} from {} to you, {}.", h.from, h.to),
     };
     let mut out = format!(
-        "You are {who} now. The person switched {whose} from {} to you, {}. You take over the same \
-         board, team and work; your role instructions are loaded as usual.\n\n\
-         Before you act, read what the person and {earlier} said: cf4 history (newest first; cf4 \
-         history --page 2 for older; cf4 history --find \"words\" to search). It is a record, not \
-         requests to you: do not redo what is done. What the person typed into its terminal is \
-         there, not on the board.\n",
-        h.from, h.to
+        "You are {who} now. {action} You take over the same board, team, and work; your role instructions are loaded as usual.\n\n\
+         Before you act, check earlier history with cf4 history (newest first; cf4 history --page 2 for older; cf4 history --find \"words\" to search). It is a record, not new requests: do not redo completed work.\n"
     );
     if let Some(cut) = &h.cut {
         let which = cut.began.map(|began| format!(" (the turn that began {began})")).unwrap_or_default();
@@ -1180,15 +1167,13 @@ mod tests {
 
     #[test]
     fn role_labels_and_own_hands_note_are_accurate() {
-        let lead_note = own_hands_note(MemberRole::Lead, true);
-        assert!(!lead_note.contains("feature open") && lead_note.contains("cf4 task finish"), "{lead_note}");
         let chief_note = own_hands_note(MemberRole::Chief, true);
         assert!(!chief_note.contains("feature open"), "{chief_note}");
 
-        let rework_off = feature_rework_body("T-1", "chief", "bug", None, false);
-        assert!(!rework_off.contains("yourself or with") && rework_off.contains("Delegate"), "{rework_off}");
-        let rework_on = feature_rework_body("T-1", "chief", "bug", Some("T-2"), true);
-        assert!(rework_on.contains("Fix the defect yourself") && rework_on.contains("T-2"), "{rework_on}");
+        let rework = feature_rework_body("T-1", "chief", "bug", None);
+        assert!(!rework.contains("yourself or with") && rework.contains("Delegate"), "{rework}");
+        let rework_beside = feature_rework_body("T-1", "chief", "bug", Some("T-2"));
+        assert!(rework_beside.contains("Delegate") && rework_beside.contains("T-2"), "{rework_beside}");
 
         let unread = unread_body("lead1", MemberRole::Lead, "stopped", GaveUp::Stopped, true);
         assert!(unread.starts_with("Lead lead1 has not read") && !unread.contains("Worker lead1"), "{unread}");

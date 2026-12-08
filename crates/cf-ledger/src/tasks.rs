@@ -108,6 +108,17 @@ impl Ledger {
         )
     }
 
+    /// Puts a task at the head of its FIFO line (before every currently queued task), used when
+    /// a removed Lead's unfinished feature returns to the shared Lead line.
+    pub fn task_line_up_head(&self, id: i64, now_ms: u64) -> Result<(), LedgerError> {
+        self.exec(
+            "UPDATE tasks SET state = 'lined', updated_at_ms = ?2,
+                 lined_seq = (SELECT COALESCE(MIN(lined_seq), 1) - 1 FROM tasks)
+             WHERE id = ?1",
+            params![id, ms(now_ms)],
+        )
+    }
+
     /// The first task in a member's own line, kept from a store of the time a member held one
     /// task at a time.
     pub fn next_in_line(&self, member_id: i64) -> Result<Option<Task>, LedgerError> {

@@ -9,7 +9,7 @@ pub mod telling;
 pub mod text;
 pub mod unsent;
 
-pub use board::{Board, BoardError, Caller, MemberRemoval, Runs, Switching, Trouble};
+pub use board::{Board, BoardError, Caller, MemberRemoval, Runs, SwitchCause, Switching, Trouble};
 pub use delivery::{may_point, turn_ended, GaveUp, Hold, PaneFacts};
 pub use telling::{Step, Telling, Way};
 pub use unsent::{is_report, UnsentInput};

@@ -285,6 +285,7 @@ mod tests {
                 "task_rework",
                 "task_check",
                 "task_cancel",
+                "team_use_backup",
                 "answer",
                 "ask",
                 "say"
@@ -330,6 +331,7 @@ mod tests {
                 "task_accept",
                 "task_rework",
                 "task_cancel",
+                "team_use_backup",
                 "answer",
                 "ask",
                 "say"
