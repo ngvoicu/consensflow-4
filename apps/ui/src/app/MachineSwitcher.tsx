@@ -29,6 +29,7 @@ export function deriveMachineStatus(
   state: LinkState,
   appVersion: string,
   stagedUpdate: boolean,
+  isLocal = false,
 ): MachineStatusBadge {
   if (state.kind === "connecting") {
     return { tone: "waiting", label: "Connecting…" };
@@ -53,7 +54,7 @@ export function deriveMachineStatus(
     return { tone: "warn", label: "Update staged" };
   }
   if (appVersion && state.hostVersion && state.hostVersion !== appVersion) {
-    return { tone: "warn", label: `Update available` };
+    return { tone: "warn", label: isLocal ? "Restart host" : "Update available" };
   }
   return { tone: "ok", label: "Connected" };
 }
@@ -118,7 +119,7 @@ export function MachineSwitcher({
       : activeProfile
         ? osBadge(activeProfile.lastOs)
         : "";
-  const status = deriveMachineStatus(linkState, appVersion, Boolean(stagedUpdate));
+  const status = deriveMachineStatus(linkState, appVersion, Boolean(stagedUpdate), activeMachineId === "local");
 
   return (
     <div className="machine-switcher" ref={boxRef}>

@@ -29,13 +29,12 @@ const FLAGS: &[Flag] = &[
               its own: by the id agy gave it, which the board heard from the agent's first call",
     },
     Flag {
-        flag: "--add-dir <the project's folder> --add-dir <launch folder>/role",
+        flag: "--add-dir <launch folder>/role",
         why: "the member's role text, as an always-on rule (`.agents/rules/consensflow-role.md`) \
               and, when keeping a conversation, a SessionStart capture hook (`.agents/hooks.json`) \
-              in a folder of the launch's own that agy reads as one more workspace folder: in \
-              agy's own instructions for this terminal, and nothing written in the project or in \
-              agy's own folder. The project's folder is handed first, so that it stays the \
-              terminal's own (ConsensFlow 3, T-2495)",
+              in a folder of the launch's own that agy reads as one more workspace folder after \
+              `cwd` (which agy already puts first): in agy's own instructions for this terminal, \
+              and nothing written in the project or in agy's own folder",
     },
     Flag {
         flag: "--dangerously-skip-permissions",
@@ -112,7 +111,7 @@ impl Harness for Agy {
                 has_last_used_model: true,
                 has_refusal_detection: true,
             },
-            timing: HarnessTiming { settle_ms: 500, enter_again: 2, sign_in_stands_ms: 4_000 },
+            timing: HarnessTiming { settle_ms: 1_500, enter_again: 2, sign_in_stands_ms: 4_000 },
             install: InstallPaths {
                 home_dirs: &[&[".local", "bin"]],
                 windows_local_dir: Some(&["agy", "bin"]),
@@ -200,16 +199,11 @@ impl Harness for Agy {
                 crate::Named::FromTheAgent
             }
         };
-        // The role's rule, in a folder of the launch's own handed as a workspace folder, after
-        // the project's.
+        // The role's rule, in a folder of the launch's own handed as an extra workspace folder;
+        // agy already registers `cwd` first as the primary workspace (avoid duplicating it).
         let role = member.launch_dir.join("role");
         let rule = role.join(".agents").join("rules").join("consensflow-role.md");
-        args.extend([
-            "--add-dir".to_owned(),
-            member.cwd.to_string_lossy().into_owned(),
-            "--add-dir".to_owned(),
-            role.to_string_lossy().into_owned(),
-        ]);
+        args.extend(["--add-dir".to_owned(), role.to_string_lossy().into_owned()]);
         let mut trusted_dirs = vec![member.cwd.to_string_lossy().into_owned(), role.to_string_lossy().into_owned()];
         if let Some(root) = member.specmint.and_then(|s| s.own_root.as_deref()) {
             let root_str = root.to_string_lossy().into_owned();
@@ -237,8 +231,9 @@ impl Harness for Agy {
             env,
             files,
             door: DeliveryDoor::TypedLine { enter_after_ms: 300 },
-            // Starting, `agy` asks to sign in for a moment before it reports idle.
-            status: StatusSource { settle_ms: 500 },
+            // Starting, `agy` completes OAuth/model-config init asynchronously right after the
+            // banner appears; a 1.5s settle window avoids typing inbox lines into an unready backend.
+            status: StatusSource { settle_ms: 1_500 },
             briefed: true,
             // Unified last reply from agy's transcript, falling back to the OSC 7501 status line
             // when the conversation id is not yet known on turn 1 (`ARCH-14`, `ARCH-16`).
@@ -443,8 +438,8 @@ mod tests {
         // resolves it.
         // And no question before acting: `--dangerously-skip-permissions`, as ConsensFlow 3
         // starts every agy window.
-        // The folder of the launch's own that holds the role's rule is a workspace of the launch
-        // too, trusted with the project's, which is handed first.
+        // The folder of the launch's own that holds the role's rule is added via `--add-dir`
+        // without duplicating `cwd` (which agy already puts first); both remain in trustedWorkspaces.
         let role = Path::new("/launch/w1").join("role");
         let role = role.to_string_lossy();
         let trusted = |cwd: &str| serde_json::json!({ "trustedWorkspaces": [cwd, role.as_ref()] }).to_string();
@@ -452,15 +447,7 @@ mod tests {
         assert_eq!(plain.program, "agy");
         assert_eq!(
             plain.args,
-            [
-                "--add-dir",
-                "/copies/demo/T-1",
-                "--add-dir",
-                role.as_ref(),
-                "--dangerously-skip-permissions",
-                "--settings",
-                &trusted("/copies/demo/T-1"),
-            ]
+            ["--add-dir", role.as_ref(), "--dangerously-skip-permissions", "--settings", &trusted("/copies/demo/T-1"),]
         );
         // A member's own mode or settings are dropped before the launch: it never asks.
         let own: Vec<String> = ["--mode", "plan", "--settings", "{}", "--dangerously-skip-permissions", "--verbose"]
@@ -474,8 +461,6 @@ mod tests {
                 "--model",
                 "gemini-4-hydrogen-low",
                 "--add-dir",
-                "/copies/demo/T-1",
-                "--add-dir",
                 role.as_ref(),
                 "--dangerously-skip-permissions",
                 "--settings",
@@ -486,15 +471,7 @@ mod tests {
         // A folder on Windows, as JSON reads it.
         assert_eq!(
             launch_in(r"C:\Users\Me\demo", &[]).args,
-            [
-                "--add-dir",
-                r"C:\Users\Me\demo",
-                "--add-dir",
-                role.as_ref(),
-                "--dangerously-skip-permissions",
-                "--settings",
-                &trusted(r"C:\Users\Me\demo"),
-            ]
+            ["--add-dir", role.as_ref(), "--dangerously-skip-permissions", "--settings", &trusted(r"C:\Users\Me\demo"),]
         );
     }
 
@@ -538,8 +515,6 @@ mod tests {
             [
                 "--conversation",
                 "c-1",
-                "--add-dir",
-                "/demo",
                 "--add-dir",
                 role.as_ref(),
                 "--dangerously-skip-permissions",

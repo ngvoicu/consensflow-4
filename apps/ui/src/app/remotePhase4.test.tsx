@@ -163,6 +163,12 @@ describe("Remote Machines Phase 4 UI (RM-14)", () => {
     expect(
       deriveMachineStatus({ kind: "connected", hostVersion: "3.9.0", since: 1 }, "4.0.0", true),
     ).toEqual({ tone: "warn", label: "Update staged" });
+    expect(
+      deriveMachineStatus({ kind: "connected", hostVersion: "3.9.0", since: 1 }, "4.0.0", false, false),
+    ).toEqual({ tone: "warn", label: "Update available" });
+    expect(
+      deriveMachineStatus({ kind: "connected", hostVersion: "3.9.0", since: 1 }, "4.0.0", false, true),
+    ).toEqual({ tone: "warn", label: "Restart host" });
   });
 
   it("MachineSwitcher lists Local and saved remote machines and emits selection", async () => {
