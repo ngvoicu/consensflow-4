@@ -59,9 +59,19 @@
 .terminal-collapsed-status[data-state="working"] { color: var(--violet); }
 .terminal-collapsed-status[data-state="waiting"] { color: var(--amber); }
 .terminal-collapsed-status[data-state="out"] { color: var(--danger); }
-.terminal-card[data-collapsed="true"] { grid-template-rows: auto; }
-.terminal-card[data-collapsed="true"] .terminal-head { flex-wrap: nowrap; border-bottom: 0; padding: 5px 10px; }
-.terminal-card[data-collapsed="true"] .terminal-collapsed-status { display: inline; }
+.terminal-card[data-collapsed="true"] {
+  grid-template-rows: max-content;
+  align-self: start;
+  overflow: clip;
+}
+.terminal-card[data-collapsed="true"] .terminal-head {
+  flex-wrap: nowrap;
+  border-bottom: 0;
+  min-height: 28px;
+  padding: 4px 10px;
+}
+.terminal-card[data-collapsed="true"] .terminal-collapsed-status { display: inline; min-width: 0; }
+.terminal-card[data-collapsed="true"] .terminal-tools { flex: none; flex-wrap: nowrap; }
 .terminal-card[data-collapsed="true"] .terminal-tools > button,
 .terminal-card[data-collapsed="true"] .terminal-about,
 .terminal-card[data-collapsed="true"] .terminal-wrap,

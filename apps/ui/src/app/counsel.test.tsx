@@ -13,6 +13,7 @@ import type { MessageView } from "../bindings/MessageView";
 import type { Bridge } from "../host/bridge";
 import { type BoardActions, BoardPage } from "./Board";
 import { ProjectSettingsDialog } from "./dialogs/ProjectSettingsDialog";
+import { LEAD_DIVIDER } from "./layout";
 import { LeadsColumn } from "./LeadsColumn";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -162,7 +163,13 @@ describe("Counsel in LeadsColumn", () => {
     expect([...(counselCard?.querySelectorAll("button") ?? [])].map((b) => b.textContent)).toContain("Switch");
     expect([...(counselCard?.querySelectorAll("button") ?? [])].map((b) => b.textContent)).toContain("New session");
 
-    // Individual Leads and Counsel panes collapse into horizontal title bars while staying mounted.
+    // Individual Leads and Counsel panes collapse into compact max-content title bars while
+    // re-normalizing open panes' fr tracks to 100fr (>= 1) so open panes reclaim all free height.
+    const stack = page.querySelector<HTMLElement>(".lead-stack");
+    const frSum = () =>
+      [...(stack?.style.gridTemplateRows.matchAll(/([0-9.]+)fr/g) ?? [])].reduce((sum, m) => sum + Number(m[1]), 0);
+    expect(frSum()).toBeCloseTo(100, 1);
+
     const foldCounsel = counselCard?.querySelector<HTMLButtonElement>('button[aria-label="Collapse @counsel"]');
     expect(foldCounsel).not.toBeNull();
     await act(async () => {
@@ -170,12 +177,31 @@ describe("Counsel in LeadsColumn", () => {
     });
     expect(counselCard?.getAttribute("data-collapsed")).toBe("true");
     expect(lead1Card?.getAttribute("data-collapsed")).toBeNull();
-    const expandCounsel = counselCard?.querySelector<HTMLButtonElement>('button[aria-label="Expand @counsel"]');
-    expect(expandCounsel).not.toBeNull();
+    expect(stack?.style.gridTemplateRows).toBe(`minmax(0px, 50fr) ${LEAD_DIVIDER}px minmax(0px, 50fr) 6px max-content`);
+    expect(frSum()).toBeCloseTo(100, 1);
+
+    const foldLead1 = lead1Card?.querySelector<HTMLButtonElement>('button[aria-label="Collapse @lead1"]');
     await act(async () => {
-      expandCounsel?.click();
+      foldLead1?.click();
+    });
+    expect(stack?.style.gridTemplateRows).toBe("max-content 6px minmax(0px, 100fr) 6px max-content");
+    expect(frSum()).toBeCloseTo(100, 1);
+
+    const foldLead2 = page.querySelector<HTMLButtonElement>('button[aria-label="Collapse @lead2"]');
+    await act(async () => {
+      foldLead2?.click();
+    });
+    expect(stack?.getAttribute("data-all-collapsed")).toBe("true");
+    expect(stack?.style.gridTemplateRows).toBe("max-content 6px max-content 6px max-content");
+
+    await act(async () => {
+      page.querySelector<HTMLButtonElement>('button[aria-label="Expand @lead1"]')?.click();
+      page.querySelector<HTMLButtonElement>('button[aria-label="Expand @lead2"]')?.click();
+      counselCard?.querySelector<HTMLButtonElement>('button[aria-label="Expand @counsel"]')?.click();
     });
     expect(counselCard?.getAttribute("data-collapsed")).toBeNull();
+    expect(stack?.getAttribute("data-all-collapsed")).toBeNull();
+    expect(frSum()).toBeCloseTo(100, 1);
   });
 });
 

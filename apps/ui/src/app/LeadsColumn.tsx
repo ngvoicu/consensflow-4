@@ -107,11 +107,28 @@ export function LeadsColumn({
   }, [reveal?.n, collapsed]);
 
   const effectiveSplits = splits.length === leads.length ? splits : keptLeadSplits(leads.length);
-  const allCollapsed = leads.length > 0 && leads.every((lead) => foldedPanes.has(lead.name));
+  const openCount = leads.reduce((count, lead) => count + (foldedPanes.has(lead.name) ? 0 : 1), 0);
+  const allCollapsed = leads.length > 0 && openCount === 0;
+  const openSplitSum = leads.reduce(
+    (sum, lead, idx) => sum + (foldedPanes.has(lead.name) ? 0 : (effectiveSplits[idx] ?? 1 / leads.length)),
+    0,
+  );
+  // Normalize open `fr` tracks to sum to 100fr (always >> 1): in CSS Grid, when flexible
+  // factors sum to < 1.0 (e.g. collapsing one of two 0.5fr panes), the open pane only gets
+  // a fraction of leftover height and CSS Grid stretches `auto` collapsed rows into the rest.
+  // Using `max-content` for collapsed rows also prevents track stretching.
   const rowTracks: string[] = [];
   leads.forEach((lead, idx) => {
     const isFolded = foldedPanes.has(lead.name);
-    rowTracks.push(isFolded ? "auto" : `minmax(0, ${(effectiveSplits[idx] ?? 1 / leads.length).toFixed(4)}fr)`);
+    if (isFolded) {
+      rowTracks.push("max-content");
+    } else {
+      const weight =
+        openSplitSum > 0
+          ? ((effectiveSplits[idx] ?? 1 / leads.length) / openSplitSum) * 100
+          : 100 / Math.max(1, openCount);
+      rowTracks.push(`minmax(0, ${weight.toFixed(4)}fr)`);
+    }
     if (idx < leads.length - 1) {
       const nextLead = leads[idx + 1];
       const bothOpen = !isFolded && nextLead !== undefined && !foldedPanes.has(nextLead.name);
@@ -136,7 +153,12 @@ export function LeadsColumn({
       if (!drag || drag.index !== index) return;
       const height = stackRef.current?.getBoundingClientRect().height ?? 0;
       if (height <= 0) return;
-      setSplits(dragLeadSplit(drag.startSplits, index, event.clientY - drag.startY, height));
+      const dragOpenSum = leads.reduce(
+        (sum, lead, idx) => sum + (foldedPanes.has(lead.name) ? 0 : (drag.startSplits[idx] ?? 0)),
+        0,
+      );
+      const scale = dragOpenSum > 0 ? dragOpenSum : 1;
+      setSplits(dragLeadSplit(drag.startSplits, index, (event.clientY - drag.startY) * scale, height));
     },
     onPointerUp: (event: PointerEvent<HTMLDivElement>) => {
       const drag = dragRef.current;
@@ -145,7 +167,12 @@ export function LeadsColumn({
       setDragging(false);
       const height = stackRef.current?.getBoundingClientRect().height ?? 0;
       if (height <= 0) return;
-      const next = dragLeadSplit(drag.startSplits, index, event.clientY - drag.startY, height);
+      const dragOpenSum = leads.reduce(
+        (sum, lead, idx) => sum + (foldedPanes.has(lead.name) ? 0 : (drag.startSplits[idx] ?? 0)),
+        0,
+      );
+      const scale = dragOpenSum > 0 ? dragOpenSum : 1;
+      const next = dragLeadSplit(drag.startSplits, index, (event.clientY - drag.startY) * scale, height);
       setSplits(next);
       keepLeadSplits(leads.length, next);
     },
