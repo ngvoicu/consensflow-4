@@ -26,6 +26,7 @@ const SESSION_VARIABLES: &[&str] = &[
     "CLAUDE_CODE_MESSAGING_TOKEN",
     "CLAUDE_CODE_BRIDGE_SESSION_ID",
     "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_CHILD_NOTES_DIR",
     "CLAUDE_PID",
     "CLAUDE_EFFORT",
     "AI_AGENT",
@@ -67,6 +68,10 @@ const SESSION_VARIABLES: &[&str] = &[
     // agy
     "GEMINI_CLI",
     "ANTIGRAVITY_CONVERSATION_ID",
+    // The language server of the agy session, and how to reach it.
+    "ANTIGRAVITY_LS_ADDRESS",
+    "ANTIGRAVITY_CSRF_TOKEN",
+    "ANTIGRAVITY_PROJECT_ID",
 ];
 
 /// Whether `name` marks a session of some harness's own, as the system compares names: on
@@ -95,6 +100,10 @@ mod tests {
             "CHISEL_PURE_ACP_WIRE_LOG",
             "GEMINI_CLI",
             "ANTIGRAVITY_CONVERSATION_ID",
+            "ANTIGRAVITY_LS_ADDRESS",
+            "ANTIGRAVITY_CSRF_TOKEN",
+            "ANTIGRAVITY_PROJECT_ID",
+            "CLAUDE_CODE_CHILD_NOTES_DIR",
         ] {
             assert!(is_session_variable(OsStr::new(name)), "{name}");
         }
@@ -103,6 +112,8 @@ mod tests {
             "CLAUDE_CODE_USE_BEDROCK",
             "CODEX_HOME",
             "PI_CODING_AGENT_DIR",
+            "ANTIGRAVITY_APP_DATA_DIR",
+            "AGY_CLI_OSC7501_MESSAGES",
             "ANTHROPIC_API_KEY",
             "PATH",
         ] {

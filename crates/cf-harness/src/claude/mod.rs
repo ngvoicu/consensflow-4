@@ -19,19 +19,21 @@ const FLAGS: &[Flag] = &[
         why: "the board's MCP server, beside the person's own",
     },
     Flag {
-        flag: "--allowedTools mcp__cf-board,Bash(cf4 inbox),Bash(cf4 task *),Bash(cf4 feature *),Bash(cf4 history *),Bash(cf4 ask *),Bash(cf4 answer *),Bash(cf4 say *),Bash(cf4 board)",
+        flag: "--allowedTools mcp__cf-board,Bash(cf4 inbox),Bash(cf4 task *),Bash(cf4 history *),Bash(cf4 ask *),Bash(cf4 answer *),Bash(cf4 say *),Bash(cf4 board)",
         why: "the board's own tools, and the cf4 commands a team member has, named as allowed; \
               in the mode below nothing asks anyway",
     },
     Flag {
-        flag: "--append-system-prompt <the team member's role text>",
-        why: "adds the team member's place on the board to Claude Code's own instructions; nothing \
-              of them is replaced",
+        flag: "--append-system-prompt-file <launch folder>/role.md",
+        why: "adds the team member's place on the board, written in a file of the launch's own, to \
+              Claude Code's own instructions; nothing of them is replaced. A file, so that the \
+              command line stays short (a Windows batch launcher's too); on a fresh start, \
+              `-p --resume` and an interactive `--resume` alike (seen live)",
     },
     Flag {
         flag: "--system-prompt-snapshot off",
-        why: "ensures an updated --append-system-prompt takes effect on --resume after team or \
-              own-hands edits instead of replaying a snapshotted prompt from turn 1",
+        why: "ensures an updated role file takes effect on --resume after team or own-hands edits \
+              instead of replaying a snapshotted prompt from turn 1",
     },
     Flag {
         flag: "--permission-mode bypassPermissions",
@@ -69,7 +71,7 @@ const FLAGS: &[Flag] = &[
 ];
 
 /// The `cf4` commands a member's agent runs, as Claude Code's allow rules name them.
-const MEMBER_COMMANDS: &[&str] = &["inbox", "task *", "feature *", "history *", "ask *", "answer *", "say *", "board"];
+const MEMBER_COMMANDS: &[&str] = &["inbox", "task *", "history *", "ask *", "answer *", "say *", "board"];
 
 /// How Claude Code's models are read, as the person could run it: one `claude -p` over
 /// stream-json, asked its SDK's `initialize`, which lists the models and the efforts each takes.
@@ -241,7 +243,8 @@ impl Harness for Claude {
             model: &["--model"],
             effort: &["--effort"],
             fixed: &["--permission-mode", "--settings"],
-            fixed_flags: &["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"],
+            // `--restricted` would take away the tools a member works with.
+            fixed_flags: &["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--restricted"],
             ..Default::default()
         }
     }
@@ -316,13 +319,17 @@ impl Harness for Claude {
         // the person's own arguments is taken for part of one.
         args.push("--allowedTools".to_owned());
         args.push(allowed.join(","));
-        let briefed = !member.via_batch_shim && !member.role_brief.is_empty();
+        // The role text in a file of the launch's own: only its path is on the command line, so
+        // a Windows batch launcher's `cmd.exe` sees no long text and none of its metacharacters.
+        let briefed = !member.role_brief.is_empty();
         if briefed {
-            args.push("--append-system-prompt".to_owned());
-            args.push(member.role_brief.to_owned());
-            // Disable system prompt snapshotting so updated role briefs (own_hands/team changes) take
-            // effect on --resume (`ARCH-15`). (Claude 2.1.336 only exposes `--append-system-prompt`
-            // interactively; `--append-system-prompt-file` is not a standalone interactive option.)
+            let role = member.launch_dir.join("role.md");
+            args.push("--append-system-prompt-file".to_owned());
+            args.push(role.to_string_lossy().into_owned());
+            files.push(LaunchFile { path: role, contents: member.role_brief.to_owned() });
+            // Disable system prompt snapshotting so an updated role file (own_hands/team changes)
+            // takes effect on --resume (`ARCH-15`); proven live on a fresh start, `-p --resume`
+            // and an interactive `--resume` (`T-125`).
             args.extend(["--system-prompt-snapshot".to_owned(), "off".to_owned()]);
         }
         // Acting without asking first, always: a member's own mode or settings are dropped before
@@ -360,8 +367,9 @@ impl Harness for Claude {
             }
             None => Named::NotKept,
         };
+        // One word: `--add-dir` takes a list, and would take the person's own words after it.
         if let Some(root) = member.specmint.and_then(|s| s.own_root.as_deref()) {
-            args.extend(["--add-dir".to_owned(), root.to_string_lossy().into_owned()]);
+            args.push(format!("--add-dir={}", root.to_string_lossy()));
         }
         args.extend(member.args.iter().cloned());
 
@@ -406,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_batch_shim_omits_cli_brief_and_returns_briefed_false() {
+    fn windows_batch_shim_is_briefed_by_its_role_file_alone() {
         let shim = Claude.launch(&MemberLaunch {
             conversation: None,
             model: None,
@@ -422,8 +430,64 @@ mod tests {
             via_batch_shim: true,
             specmint: None,
         });
-        assert!(!shim.briefed);
-        assert!(!shim.args.iter().any(|a| a == "--append-system-prompt"), "{:?}", shim.args);
+        // Only the file's path is on the command line, which `cmd.exe` reads as it is.
+        assert!(shim.briefed);
+        assert!(!shim.args.iter().any(|a| a.contains("<angle>") || a == "--append-system-prompt"), "{:?}", shim.args);
+        let at = shim.args.iter().position(|a| a == "--append-system-prompt-file").unwrap();
+        assert_eq!(Path::new(&shim.args[at + 1]), Path::new("C:\\launch\\w1").join("role.md"));
+        assert_eq!(shim.files[0].contents, "You are a worker with <angle> | pipe.");
+    }
+
+    #[test]
+    fn no_role_text_adds_no_role_file_and_is_not_briefed() {
+        let spec = Claude.launch(&MemberLaunch {
+            conversation: None,
+            model: None,
+            effort: None,
+            args: &[],
+            cwd: Path::new("/work/demo"),
+            launch_dir: Path::new("/launch/w1"),
+            cf4: Path::new("/bin/cf4"),
+            agent_env: &[],
+            mcp: None,
+            role_brief: "",
+            own_settings: crate::OwnSettings::None,
+            via_batch_shim: false,
+            specmint: None,
+        });
+        assert!(!spec.briefed);
+        assert!(spec.files.is_empty());
+        assert!(!spec.args.iter().any(|a| a.starts_with("--append-system-prompt") || a == "--system-prompt-snapshot"));
+    }
+
+    #[test]
+    fn a_specmint_root_is_one_word_so_the_persons_own_words_are_not_taken_for_folders() {
+        let placed = crate::specmint::PlacedSpecmint {
+            variant: cf_proto::SpecVariant::Core,
+            folder: ".specs".to_owned(),
+            skill_file: Path::new("/launch/w1/specmint/SKILL.md").to_path_buf(),
+            own_root: Some(Path::new("/launch/w1/specmint").to_path_buf()),
+        };
+        let own = ["do the thing".to_owned()];
+        let spec = Claude.launch(&MemberLaunch {
+            conversation: None,
+            model: None,
+            effort: None,
+            args: &own,
+            cwd: Path::new("/work/demo"),
+            launch_dir: Path::new("/launch/w1"),
+            cf4: Path::new("/bin/cf4"),
+            agent_env: &[],
+            mcp: None,
+            role_brief: "",
+            own_settings: crate::OwnSettings::None,
+            via_batch_shim: false,
+            specmint: Some(&placed),
+        });
+        let at = spec.args.iter().position(|a| a.starts_with("--add-dir")).unwrap();
+        assert_eq!(spec.args[at], "--add-dir=/launch/w1/specmint");
+        assert_eq!(spec.args[at + 1], "do the thing");
+        assert!(!spec.args.iter().any(|a| a == "--add-dir"));
     }
 
     /// The settings added for one launch: Claude Code's bypassPermissions mode with its one-time
@@ -446,6 +510,7 @@ mod tests {
             vec!["--settings", "/their/settings.json", "--keep"],
             vec!["--settings={\"model\":\"x\"}", "--keep"],
             vec!["--dangerously-skip-permissions", "--keep"],
+            vec!["--restricted", "--keep"],
         ] {
             let own: Vec<String> = own.into_iter().map(str::to_owned).collect();
             assert_eq!(Claude.own_pick(&own).rest, ["--keep"], "{own:?}");
@@ -469,10 +534,10 @@ mod tests {
                 "--mcp-config",
                 mcp_path.to_string_lossy().as_ref(),
                 "--allowedTools",
-                "mcp__cf-board,Bash(cf4 inbox),Bash(cf4 task *),Bash(cf4 feature *),Bash(cf4 history *),\
+                "mcp__cf-board,Bash(cf4 inbox),Bash(cf4 task *),Bash(cf4 history *),\
                  Bash(cf4 ask *),Bash(cf4 answer *),Bash(cf4 say *),Bash(cf4 board)",
-                "--append-system-prompt",
-                "You are a worker.",
+                "--append-system-prompt-file",
+                "/launch/w1/role.md",
                 "--system-prompt-snapshot",
                 "off",
                 // Without asking first; no Stop hooks injected (`ARCH-14`).
@@ -486,8 +551,15 @@ mod tests {
                 "--verbose",
             ]
         );
-        assert_eq!(spec.files.len(), 1);
+        assert_eq!(spec.files.len(), 2);
         assert_eq!(spec.files[0].path, Path::new("/launch/w1/mcp.json"));
+        assert_eq!(
+            spec.files[1],
+            LaunchFile {
+                path: Path::new("/launch/w1/role.md").to_path_buf(),
+                contents: "You are a worker.".to_owned()
+            }
+        );
         let config: serde_json::Value = serde_json::from_str(&spec.files[0].contents).unwrap();
         let server = &config["mcpServers"]["cf-board"];
         assert_eq!(server["command"], "/app/cf4");
@@ -507,10 +579,10 @@ mod tests {
             spec.args,
             [
                 "--allowedTools",
-                "Bash(cf4 inbox),Bash(cf4 task *),Bash(cf4 feature *),Bash(cf4 history *),\
+                "Bash(cf4 inbox),Bash(cf4 task *),Bash(cf4 history *),\
                  Bash(cf4 ask *),Bash(cf4 answer *),Bash(cf4 say *),Bash(cf4 board)",
-                "--append-system-prompt",
-                "You are a worker.",
+                "--append-system-prompt-file",
+                "/launch/w1/role.md",
                 "--system-prompt-snapshot",
                 "off",
                 "--permission-mode",
@@ -519,7 +591,7 @@ mod tests {
                 BYPASS_SETTINGS,
             ]
         );
-        assert!(spec.files.is_empty());
+        assert_eq!(spec.files.iter().map(|f| f.path.as_path()).collect::<Vec<_>>(), [Path::new("/launch/w1/role.md")]);
         assert_eq!(spec.door, DeliveryDoor::TypedLine { enter_after_ms: 300 });
         // What must reach the agent's commands rides in Claude Code's own environment.
         assert_eq!(spec.env, [("CF4_MEMBER".to_owned(), "pass".to_owned())]);

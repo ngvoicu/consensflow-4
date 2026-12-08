@@ -348,6 +348,8 @@ const REFUSAL_MOST: u64 = 1024 * 1024;
 /// How far a harness's clock, as its record says the time, may be behind the host's.
 const REFUSAL_CLOCK_SLACK_MS: u64 = 2_000;
 
+/// The bound on a harness's own command asked when its spent quota resets (`A11-16`).
+const QUOTA_PROBE_BOUND: Duration = Duration::from_secs(5);
 /// Fallback cooldown when a provider reports quota exhaustion without a reset timestamp (`TEAM-34`).
 const DEFAULT_QUOTA_COOLDOWN_MS: u64 = 15 * 60 * 1000;
 /// Cooldown for account credits or a moved/unavailable model until the person acts

@@ -159,7 +159,7 @@ pub struct PlacedSpecmint {
     /// Full path to `SKILL.md` (named directly inside the coordinator's role brief).
     pub skill_file: PathBuf,
     /// ConsensFlow's own workspace/skill root containing `.claude/skills/specmint-<variant>`,
-    /// passed via `--add-dir` (Claude, agy) when not reusing a user-installed global skill.
+    /// passed via `--add-dir=` (Claude) or `--add-dir` (agy) when not reusing a user-installed global skill.
     pub own_root: Option<PathBuf>,
 }
 
@@ -440,9 +440,10 @@ mod tests {
         };
 
         let claude_own = Claude.launch(&base(Some(&own)));
-        assert!(claude_own.args.windows(2).any(|w| w == ["--add-dir", "/cf4/integrations/specmint/x"]));
+        // One word for Claude Code, whose `--add-dir` takes a list.
+        assert!(claude_own.args.iter().any(|a| a == "--add-dir=/cf4/integrations/specmint/x"));
         let claude_global = Claude.launch(&base(Some(&global)));
-        assert!(!claude_global.args.iter().any(|a| a == "--add-dir"));
+        assert!(!claude_global.args.iter().any(|a| a.starts_with("--add-dir")));
 
         let agy_own = Agy.launch(&base(Some(&own)));
         assert!(agy_own.args.windows(2).any(|w| w == ["--add-dir", "/cf4/integrations/specmint/x"]));

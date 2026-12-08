@@ -266,6 +266,10 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
             buf
         }
     };
+    // agy's later model calls of a turn name the session its first did: nothing is asked.
+    if quiet && cf_harness::session_role::is_repeat_invocation(&event) {
+        return;
+    }
     if cf_harness::session_role::is_helper_event(&event) {
         return;
     }

@@ -96,6 +96,21 @@ pub fn is_helper_event(event: &[u8]) -> bool {
     object_is_helper(&parsed) || parsed.get("payload").is_some_and(object_is_helper)
 }
 
+/// Whether `event` is agy's `PreInvocation` for a model call after the first of a turn (its
+/// `invocationNum` past 0: a step after a tool's result). agy counts from 0 again at each turn
+/// the person or the board starts, and may leave a 0 out: missing is 0. Such a call names the
+/// session the turn's first did, so the hook asks the host nothing for it.
+pub fn is_repeat_invocation(event: &[u8]) -> bool {
+    if event.len() as u64 > EVENT_MOST {
+        return false;
+    }
+    let Ok(parsed) = serde_json::from_slice::<Value>(event) else {
+        return false;
+    };
+    let number = parsed.get("invocationNum").or_else(|| parsed.get("invocation_num")).and_then(Value::as_u64);
+    number.unwrap_or(0) > 0
+}
+
 /// Extracts the terminal's own root session/conversation/thread ID from a harness hook JSON
 /// payload (`SessionStart`, Codex `notify`, etc.), ignoring malformed payloads, oversized input,
 /// invalid IDs, and helper/sub-agent events.
@@ -320,6 +335,28 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// agy's `PreInvocation`, as agy 1.5.26 hands it (camelCase): only the first model call of
+    /// a turn (`invocationNum` 0, or none) goes on to the host; each later one returns at once.
+    #[test]
+    fn only_the_first_model_call_of_an_agy_turn_goes_on() {
+        let event = |extra: &str| {
+            format!(
+                "{{\"hookEventName\":\"PreInvocation\",\"conversationId\":\"c1\",\"rootConversationId\":\"c1\",\
+                 \"initialNumSteps\":3{extra}}}"
+            )
+        };
+        assert!(!is_repeat_invocation(event(",\"invocationNum\":0").as_bytes()));
+        assert!(!is_repeat_invocation(event("").as_bytes()));
+        assert!(!is_repeat_invocation(event(",\"invocationNum\":null").as_bytes()));
+        assert!(is_repeat_invocation(event(",\"invocationNum\":1").as_bytes()));
+        assert!(is_repeat_invocation(event(",\"invocationNum\":5").as_bytes()));
+        assert!(is_repeat_invocation(event(",\"invocation_num\":2").as_bytes()));
+        // Another harness's start, and what is no JSON, go on as they did.
+        assert!(!is_repeat_invocation(b"{\"hook_event_name\":\"SessionStart\",\"session_id\":\"s\"}"));
+        assert!(!is_repeat_invocation(b"not json"));
+        assert_eq!(session_id_of(event(",\"invocationNum\":0").as_bytes()).as_deref(), Some("c1"));
+    }
 
     const ROLE: &str = "You are a lead on a ConsensFlow board.\nSay \"hi\".";
 

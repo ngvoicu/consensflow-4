@@ -142,11 +142,62 @@ pub enum RecordAt {
     /// `path_ends_with` (a harness that files its records by day, or by folder of its own).
     /// It is written with `/` between folders, whatever the system.
     Under { dir: std::path::PathBuf, depth: usize, path_ends_with: String },
+    /// As [`RecordAt::Under`], looked for under each of `dirs` in turn, the first found: the
+    /// few day folders a record named by a UUIDv7 can be in ([`day_folders`]), so that no
+    /// harness's whole tree of sessions is walked.
+    UnderOneOf { dirs: Vec<std::path::PathBuf>, depth: usize, path_ends_with: String },
 }
 
-/// How deep under its folder ConsensFlow 3 looks for a record of Claude Code's, Codex's or Pi's
-/// (its `find::DEPTH`).
-pub const DEPTH: usize = 6;
+/// How deep under its `projects` folder Claude Code's transcript is: `<project>/<session>.jsonl`.
+/// A subagent's own transcript and a tool's results further down are not walked.
+pub const CLAUDE_DEPTH: usize = 1;
+/// How deep under its sessions folder Pi's session file is: `<project>/<time>_<session>.jsonl`.
+pub const PI_DEPTH: usize = 1;
+/// How deep under its `sessions` folder Codex's rollout is: `YYYY/MM/DD/rollout-….jsonl`.
+pub const CODEX_DEPTH: usize = 3;
+
+/// The creation time, in milliseconds since the epoch, of a hyphenated UUIDv7 (its first 48
+/// bits); `None` for any other text (a UUIDv4 among them).
+pub fn uuidv7_ms(id: &str) -> Option<u64> {
+    let bytes = id.as_bytes();
+    let shaped = id.len() == 36
+        && [8, 13, 18, 23].iter().all(|&at| bytes[at] == b'-')
+        && bytes.get(14) == Some(&b'7')
+        && bytes.iter().enumerate().all(|(at, b)| [8, 13, 18, 23].contains(&at) || b.is_ascii_hexdigit());
+    if !shaped {
+        return None;
+    }
+    let hex = format!("{}{}", &id[..8], &id[9..13]);
+    u64::from_str_radix(&hex, 16).ok()
+}
+
+/// The day folders (`<root>/YYYY/MM/DD`) a record begun at `ms` can be filed under by a harness
+/// that names the folder for the day in its own time zone: the day in UTC, the day before and
+/// the day after (every zone from UTC-12 to UTC+14 falls in them).
+pub fn day_folders(root: &std::path::Path, ms: u64) -> Vec<std::path::PathBuf> {
+    let day = i64::try_from(ms / 86_400_000).unwrap_or(i64::MAX / 2);
+    [day, day - 1, day + 1]
+        .into_iter()
+        .map(|days| {
+            let (year, month, day) = civil_from_days(days);
+            root.join(format!("{year:04}")).join(format!("{month:02}")).join(format!("{day:02}"))
+        })
+        .collect()
+}
+
+/// The day of the calendar `days` from the epoch is (Howard Hinnant's `civil_from_days`).
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let of_era = z - era * 146_097;
+    let year_of_era = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let mp = (5 * of_year + 2) / 153;
+    let day = of_year - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
 
 /// Why `name` cannot be the name of a conversation of `harness`'s, where it cannot: it is to
 /// be the end of a path, so it is not empty, not `.` or `..`, and has no folder in it.
@@ -376,17 +427,32 @@ pub fn refused_for(status: Option<u16>, code: Option<&str>, words: &str) -> Opti
 }
 
 /// The codes of an account's credit spent or its billing refused: Muse Code's and Anthropic's
-/// `billing_error`, OpenAI's `insufficient_quota`.
-const CREDIT_CODES: [&str; 2] = ["billing_error", "insufficient_quota"];
+/// `billing_error`, OpenAI's `insufficient_quota`, and Codex's spend limits of an API key, a
+/// project or an organization. Not Codex's `session_budget_exceeded`: that is one session's own
+/// cap, not the account's.
+const CREDIT_CODES: [&str; 5] = [
+    "billing_error",
+    "insufficient_quota",
+    "api_key_spend_limit_exceeded",
+    "project_spend_limit_exceeded",
+    "organization_spend_limit_exceeded",
+];
 /// The same in a provider's words: OpenRouter's "requires more credits", Anthropic's "credit
-/// balance is too low".
-const CREDIT_WORDS: [&str; 6] = [
+/// balance is too low", Claude Code's monthly spend limit and spent usage credits, agy's
+/// prepaid balance, and Codex's spend-limit codes written in its message.
+const CREDIT_WORDS: [&str; 12] = [
     "billing_error",
     "insufficient_quota",
     "requires more credits",
     "credit balance is too low",
     "insufficient credits",
     "out of credits",
+    "monthly spend limit",
+    "out of usage credits",
+    "prepaid balance is insufficient",
+    "api_key_spend_limit_exceeded",
+    "project_spend_limit_exceeded",
+    "organization_spend_limit_exceeded",
 ];
 /// The codes of a limit that resets: Claude Code's `rate_limit`, Anthropic's
 /// `rate_limit_error`, Codex's `usage_limit_exceeded` and `rate_limit_exceeded`,
@@ -394,9 +460,16 @@ const CREDIT_WORDS: [&str; 6] = [
 const QUOTA_CODES: [&str; 5] =
     ["rate_limit", "rate_limit_error", "usage_limit_exceeded", "rate_limit_exceeded", "resource_exhausted"];
 /// The same in a provider's words: Anthropic's spent extra usage (sent as a 400), a
-/// subscription's usage limit, and Gemini/Devin rate-limit or quota exhaustion text.
-const QUOTA_WORDS: [&str; 5] =
-    ["out of extra usage", "usage limit", "resource_exhausted", "rate limit exceeded", "quota exceeded"];
+/// subscription's usage limit, Gemini/Devin rate-limit or quota exhaustion text, and agy's
+/// spent quota.
+const QUOTA_WORDS: [&str; 6] = [
+    "out of extra usage",
+    "usage limit",
+    "resource_exhausted",
+    "rate limit exceeded",
+    "quota exceeded",
+    "exhausted your quota",
+];
 /// The codes of a moved, deprecated, or unavailable model (`TEAM-34`).
 const MODEL_CODES: [&str; 3] = ["model_not_found", "model_deprecated", "model_unavailable"];
 /// The same in a provider's words (`TEAM-34`).
@@ -533,6 +606,20 @@ mod tests {
             (None, None, "API error 402 [request_id=x]: Billing verification failed. (billing_error)", Some(Credits)),
             (None, None, "This request requires more credits, or fewer max_tokens.", Some(Credits)),
             (None, None, "Your credit balance is too low to access the Anthropic API.", Some(Credits)),
+            // Claude Code's spend limit and its usage credits, agy's prepaid balance, Codex's
+            // spend limits by code and in its words.
+            (None, None, "You've reached your monthly spend limit. Raise it in your settings.", Some(Credits)),
+            (None, None, "You're out of usage credits.", Some(Credits)),
+            (None, None, "Your prepaid balance is insufficient to complete this request.", Some(Credits)),
+            (None, Some("api_key_spend_limit_exceeded"), "Spend limit reached.", Some(Credits)),
+            (None, Some("project_spend_limit_exceeded"), "", Some(Credits)),
+            (None, Some("organization_spend_limit_exceeded"), "", Some(Credits)),
+            (None, None, "error: project_spend_limit_exceeded", Some(Credits)),
+            // agy's spent quota resets with time.
+            (None, None, "You have exhausted your quota on this model.", Some(Quota)),
+            // One Codex session's own budget is no account's limit: neither credit nor quota.
+            (None, Some("session_budget_exceeded"), "This session has exceeded its budget.", None),
+            (None, None, "session_budget_exceeded: the session's budget is spent", None),
             // A moved, deprecated, or unavailable model (`TEAM-34`).
             (Some(404), Some("model_not_found"), "The model `gpt-4o-old` does not exist", Some(ModelUnavailable)),
             (
@@ -570,6 +657,29 @@ mod tests {
         for (status, code, words, want) in cases {
             assert_eq!(refused_for(*status, *code, words), *want, "{status:?} {code:?} {words:?}");
         }
+    }
+
+    #[test]
+    fn a_uuidv7s_time_gives_the_day_folders_around_it_in_utc() {
+        use std::path::{Path, PathBuf};
+        let id = |ms: u64| format!("{:08x}-{:04x}-7abc-8000-0123456789ab", ms >> 16, ms & 0xffff);
+        let root = Path::new("/s");
+        let day = |y: &str, m: &str, d: &str| -> PathBuf { root.join(y).join(m).join(d) };
+        // 2026-12-01T00:30:00Z: just past UTC midnight, the day before is a month and a day back.
+        let ms = 1_796_085_000_000;
+        assert_eq!(iso_ms("2026-12-01T00:30:00Z"), Some(ms));
+        assert_eq!(uuidv7_ms(&id(ms)), Some(ms));
+        assert_eq!(day_folders(root, ms), [day("2026", "12", "01"), day("2026", "11", "30"), day("2026", "12", "02")]);
+        // The year's last day: the next is the next year's first.
+        let eve = iso_ms("2026-12-31T23:59:59Z").unwrap();
+        assert_eq!(day_folders(root, eve), [day("2026", "12", "31"), day("2026", "12", "30"), day("2027", "01", "01")]);
+        // A leap day.
+        let leap = iso_ms("2028-02-29T12:00:00Z").unwrap();
+        assert_eq!(day_folders(root, leap)[0], day("2028", "02", "29"));
+        assert_eq!(day_folders(root, 0), [day("1970", "01", "01"), day("1969", "12", "31"), day("1970", "01", "02")]);
+        // A UUIDv4 and noise are none.
+        assert_eq!(uuidv7_ms("0d6f4f3e-1111-4222-8333-444455556666"), None);
+        assert_eq!(uuidv7_ms("not-a-uuid"), None);
     }
 
     #[test]

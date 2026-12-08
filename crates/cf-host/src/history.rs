@@ -161,6 +161,24 @@ fn find_under(dir: &Path, depth: usize, ends_with: &str) -> Result<PathBuf, NotF
     Err(NotFound::Absent(format!("its record was not found under {}", dir.display())))
 }
 
+/// As [`find_under`], under each of `dirs` in turn (a record's few day folders): the first found.
+/// Unsure where it was found in none and one could not be looked in.
+fn find_under_one_of(dirs: &[PathBuf], depth: usize, ends_with: &str) -> Result<PathBuf, NotFound> {
+    let mut unsure = None;
+    for dir in dirs {
+        match find_under(dir, depth, ends_with) {
+            Ok(path) => return Ok(path),
+            Err(NotFound::Unsure(why)) => unsure = unsure.or(Some(why)),
+            Err(NotFound::Absent(_)) => {}
+        }
+    }
+    if let Some(why) = unsure {
+        return Err(NotFound::Unsure(why));
+    }
+    let looked: Vec<String> = dirs.iter().map(|dir| dir.display().to_string()).collect();
+    Err(NotFound::Absent(format!("its record was not found under {}", looked.join(", "))))
+}
+
 /// A record's text: all of it, or its last `most` bytes, with whether its front was left out.
 /// Transparently decompresses `.zst` rollouts (Codex) via pure-Rust `ruzstd` (`ARCH-15`).
 fn read_end(path: &Path, most: u64) -> Result<(String, bool), String> {
@@ -288,6 +306,13 @@ pub(crate) fn record_exists(harness: &dyn Harness, place: &RecordPlace<'_>, name
             Err(NotFound::Unsure(_)) => return true,
             Err(NotFound::Absent(_)) => return false,
         },
+        RecordAt::UnderOneOf { dirs, depth, path_ends_with } => {
+            match find_under_one_of(&dirs, depth, &path_ends_with) {
+                Ok(path) => (path, false),
+                Err(NotFound::Unsure(_)) => return true,
+                Err(NotFound::Absent(_)) => return false,
+            }
+        }
     };
     if single_file {
         if let Ok((text, _)) = read_end(&path, crate::said::COPY_MOST) {
@@ -321,6 +346,9 @@ pub(crate) fn record_text(
         RecordAt::Under { dir, depth, path_ends_with } => {
             find_under(&dir, depth, &path_ends_with).map_err(|why| Unread::Why(tilde(why.into())))?
         }
+        RecordAt::UnderOneOf { dirs, depth, path_ends_with } => {
+            find_under_one_of(&dirs, depth, &path_ends_with).map_err(|why| Unread::Why(tilde(why.into())))?
+        }
     };
     let (text, cut) = read_end(&path, most).map_err(|why| Unread::Why(tilde(why)))?;
     // A record that says which conversation it is of (one file, whichever it is: Devin's
@@ -339,7 +367,7 @@ pub(crate) fn record_text(
 pub(crate) fn name_in_record(harness: &dyn Harness, place: &RecordPlace<'_>) -> Option<String> {
     let path = match harness.record_at(place, "").ok()? {
         RecordAt::File(path) => path,
-        RecordAt::Under { .. } => return None,
+        RecordAt::Under { .. } | RecordAt::UnderOneOf { .. } => return None,
     };
     let (text, _) = read_end(&path, crate::said::COPY_MOST).ok()?;
     let name = harness.record_names(&text).ok().flatten()?;
@@ -541,6 +569,7 @@ pub(crate) fn record_path(harness: &dyn Harness, place: &RecordPlace<'_>, name: 
     match harness.record_at(place, name).ok()? {
         RecordAt::File(path) => path.is_file().then_some(path),
         RecordAt::Under { dir, depth, path_ends_with } => find_under(&dir, depth, &path_ends_with).ok(),
+        RecordAt::UnderOneOf { dirs, depth, path_ends_with } => find_under_one_of(&dirs, depth, &path_ends_with).ok(),
     }
 }
 
@@ -1329,6 +1358,85 @@ mod tests {
         ));
     }
 
+    /// Claude Code's and Pi's records are one folder down, Codex's three: a subagent's own
+    /// transcript or a tool's results further down are not walked, even where their names match.
+    #[test]
+    fn claude_codes_and_pis_records_are_looked_for_one_folder_down_and_no_deeper() {
+        let tmp = tempfile::tempdir().unwrap();
+        let place = RecordPlace { env: cf_harness::HostEnv::empty(tmp.path()), cwd: tmp.path(), launch_dir: None };
+        let name = "0d6f4f3e-1111-4222-8333-444455556666";
+        let harness = |id: &str| cf_harness::by_id(id).unwrap();
+        // Claude Code: only `<project>/<session>.jsonl`, not `<project>/<session>/subagents/…`.
+        let projects = tmp.path().join(".claude").join("projects").join("-work-demo");
+        let deep = projects.join(name).join("subagents");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join(format!("{name}.jsonl")), "{}").unwrap();
+        assert_eq!(record_path(harness("claude").as_ref(), &place, name), None);
+        assert!(!record_exists(harness("claude").as_ref(), &place, name));
+        std::fs::write(projects.join(format!("{name}.jsonl")), "{}").unwrap();
+        assert_eq!(record_path(harness("claude").as_ref(), &place, name), Some(projects.join(format!("{name}.jsonl"))));
+        // Pi: only `<project>/<time>_<session>.jsonl`.
+        let sessions = tmp.path().join(".pi").join("agent").join("sessions").join("--work-demo--");
+        let deep = sessions.join("nested").join("deeper");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join(format!("1_{name}.jsonl")), "{}").unwrap();
+        assert_eq!(record_path(harness("pi").as_ref(), &place, name), None);
+        std::fs::write(sessions.join(format!("2_{name}.jsonl")), "{}").unwrap();
+        assert_eq!(record_path(harness("pi").as_ref(), &place, name), Some(sessions.join(format!("2_{name}.jsonl"))));
+        // Codex, by a name that is no UUIDv7: `YYYY/MM/DD/rollout-…`, and no deeper.
+        let codex = tmp.path().join(".codex").join("sessions");
+        let deep = codex.join("2026").join("12").join("02").join("extra");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join(format!("rollout-1-{name}.jsonl")), "{}").unwrap();
+        assert_eq!(record_path(harness("codex").as_ref(), &place, name), None);
+        let day = codex.join("2026").join("12").join("02");
+        std::fs::write(day.join(format!("rollout-2-{name}.jsonl")), "{}").unwrap();
+        assert_eq!(
+            record_path(harness("codex").as_ref(), &place, name),
+            Some(day.join(format!("rollout-2-{name}.jsonl")))
+        );
+    }
+
+    /// Codex's and Muse Code's sessions are named by a UUIDv7: its record is looked for only in
+    /// the day folders around its time in UTC, the day before and after among them (a local day
+    /// behind or ahead of UTC's), never in the rest of the tree.
+    #[test]
+    fn a_uuidv7_sessions_record_is_found_in_the_day_folders_around_its_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let place = RecordPlace { env: cf_harness::HostEnv::empty(tmp.path()), cwd: tmp.path(), launch_dir: None };
+        // Begun at 2026-12-01T00:30:00Z: in UTC the 1st, the 30th of November a zone behind it.
+        let ms: u64 = 1_796_085_000_000;
+        let name = format!("{:08x}-{:04x}-7abc-8000-0123456789ab", ms >> 16, ms & 0xffff);
+        let codex = cf_harness::by_id("codex").unwrap();
+        let muse = cf_harness::by_id("muse").unwrap();
+        let sessions = tmp.path().join(".codex").join("sessions");
+        let muse_sessions = tmp.path().join(".local").join("share").join("muse").join("sessions");
+        for (y, m, d) in [("2026", "11", "30"), ("2026", "12", "01"), ("2026", "12", "02")] {
+            // Each in turn is the one it is in.
+            let day = sessions.join(y).join(m).join(d);
+            std::fs::create_dir_all(&day).unwrap();
+            let file = day.join(format!("rollout-2026-{m}-{d}T00-00-00-{name}.jsonl"));
+            std::fs::write(&file, "{}").unwrap();
+            assert_eq!(record_path(codex.as_ref(), &place, &name), Some(file.clone()), "{y}-{m}-{d}");
+            assert!(record_exists(codex.as_ref(), &place, &name));
+            std::fs::remove_file(&file).unwrap();
+            let session = muse_sessions.join(y).join(m).join(d).join(&name);
+            std::fs::create_dir_all(&session).unwrap();
+            let log = session.join("session.jsonl");
+            std::fs::write(&log, "{}").unwrap();
+            assert_eq!(record_path(muse.as_ref(), &place, &name), Some(log.clone()), "{y}-{m}-{d}");
+            std::fs::remove_file(&log).unwrap();
+        }
+        // Two days off is not looked in: not found, and gone for sure.
+        let far = sessions.join("2026").join("11").join("29");
+        std::fs::create_dir_all(&far).unwrap();
+        std::fs::write(far.join(format!("rollout-x-{name}.jsonl")), "{}").unwrap();
+        assert_eq!(record_path(codex.as_ref(), &place, &name), None);
+        assert!(!record_exists(codex.as_ref(), &place, &name));
+        let why = record_text(codex.as_ref(), &place, &name, 100).unwrap_err().to_string();
+        assert!(why.contains("2026/12/01") || why.contains("2026\\12\\01"), "{why}");
+    }
+
     /// A folder that could not be read for a reason other than its not being there (a
     /// permission refused, for a moment) says nothing of whether the record is in it: the
     /// record is not taken for gone (`A11-07`).
@@ -1365,6 +1473,32 @@ mod tests {
             why,
             format!("its record was not found under ~{}", &looked[tmp.path().display().to_string().len()..])
         );
+    }
+
+    /// Where Devin writes no wire log (`CHISEL_PURE_ACP_WIRE_LOG` not taken, or the file not
+    /// there yet), its export alone names the conversation: the name is read from it, the record
+    /// is there for that name and not for another (`A11-17`).
+    #[test]
+    fn devins_export_alone_names_its_conversation_where_no_wire_log_is_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let launch = tmp.path().join("launches/demo/w1");
+        std::fs::create_dir_all(&launch).unwrap();
+        let place =
+            RecordPlace { env: cf_harness::HostEnv::empty(tmp.path()), cwd: tmp.path(), launch_dir: Some(&launch) };
+        let devin = cf_harness::by_id("devin").unwrap();
+        let log = devin.session_log(&launch).unwrap();
+        assert!(log.ends_with("devin-wire.jsonl") && !log.exists());
+        assert_eq!(name_in_log(devin.as_ref(), &launch), None);
+        let export = tmp.path().join("launches/demo/w1.devin-conversation.json");
+        std::fs::write(
+            &export,
+            r#"{"session_id": "quiet-heron", "steps": [{"source": "user", "message": "Hi.", "timestamp": "2026-12-03T13:59:09Z"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(name_in_record(devin.as_ref(), &place).as_deref(), Some("quiet-heron"));
+        assert!(record_exists(devin.as_ref(), &place, "quiet-heron"));
+        assert!(!record_exists(devin.as_ref(), &place, "other-session"));
+        assert!(record_text(devin.as_ref(), &place, "quiet-heron", 1 << 20).is_ok());
     }
 
     /// Devin's record is one file beside the terminal's launch folder, whichever conversation it

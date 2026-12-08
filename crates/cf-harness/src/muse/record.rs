@@ -42,20 +42,8 @@ pub fn lock_pid(text: &str) -> Option<u64> {
     text.lines().find_map(|line| line.trim().strip_prefix("pid=")).and_then(|raw| raw.trim().parse().ok())
 }
 
-/// Extracts the creation timestamp (milliseconds since Unix epoch) from a hyphenated UUIDv7
-/// session folder name, returning `None` for any other string.
-pub fn uuidv7_ms(id: &str) -> Option<u64> {
-    let bytes = id.as_bytes();
-    let shaped = id.len() == 36
-        && [8, 13, 18, 23].iter().all(|&at| bytes[at] == b'-')
-        && bytes.get(14) == Some(&b'7')
-        && bytes.iter().enumerate().all(|(at, b)| [8, 13, 18, 23].contains(&at) || b.is_ascii_hexdigit());
-    if !shaped {
-        return None;
-    }
-    let hex = format!("{}{}", &id[..8], &id[9..13]);
-    u64::from_str_radix(&hex, 16).ok()
-}
+/// The creation time of a UUIDv7 session folder's name ([`crate::record::uuidv7_ms`]).
+pub use crate::record::uuidv7_ms;
 
 /// Reads the owning Muse process PID from the head of a `session.jsonl` log (`route_facts`).
 pub fn route_facts_pid(head: &str) -> Option<u64> {
@@ -128,9 +116,18 @@ pub fn log_status(line: &str) -> Option<(cf_proto::ProgramState, Option<String>)
 /// Where Muse Code keeps the log of the session `name`: `session.jsonl` in the folder named
 /// for the session, in a folder of the day it began (`YYYY/MM/DD`) under `muse/sessions` in
 /// its data folder. A child agent's log, further down (`subagent/<child>/`), is not it.
+///
+/// Muse names a session by a UUIDv7, whose time says the day: only the day folders around it
+/// are looked in ([`crate::record::day_folders`]). A name that is no UUIDv7 is looked for in
+/// the whole tree of days.
 pub(super) fn at(place: &RecordPlace<'_>, name: &str) -> Result<RecordAt, String> {
     plain_name("Muse Code", name)?;
-    Ok(RecordAt::Under { dir: sessions_dir(&place.env), depth: 4, path_ends_with: format!("/{name}/session.jsonl") })
+    let sessions = sessions_dir(&place.env);
+    let path_ends_with = format!("/{name}/session.jsonl");
+    Ok(match uuidv7_ms(name) {
+        Some(ms) => RecordAt::UnderOneOf { dirs: crate::record::day_folders(&sessions, ms), depth: 1, path_ends_with },
+        None => RecordAt::Under { dir: sessions, depth: 4, path_ends_with },
+    })
 }
 
 /// What a session's log says.
@@ -671,13 +668,25 @@ mod tests {
 
     #[test]
     fn the_log_is_in_the_sessions_own_folder_in_a_folder_of_its_day() {
+        // A UUIDv7 begun at 2026-11-02T10:10:34Z: its day in UTC, the day before and the day after.
         let name = "01a19bbd-425c-7251-a574-dbe6e17f25a4";
-        let under = |dir: PathBuf| RecordAt::Under { dir, depth: 4, path_ends_with: format!("/{name}/session.jsonl") };
+        let days = |sessions: PathBuf| RecordAt::UnderOneOf {
+            dirs: ["02", "01", "03"].iter().map(|day| sessions.join("2026").join("11").join(day)).collect(),
+            depth: 1,
+            path_ends_with: format!("/{name}/session.jsonl"),
+        };
         let home = Path::new("/made/up/home");
         let default_place =
             RecordPlace { env: crate::HostEnv::empty(home), cwd: Path::new("/made/up/project"), launch_dir: None };
         let default = home.join(".local").join("share").join("muse").join("sessions");
-        assert_eq!(at(&default_place, name), Ok(under(default)));
+        assert_eq!(at(&default_place, name), Ok(days(default.clone())));
+        // A name that is no UUIDv7: the whole tree of days, its session's folder four down.
+        let v4 = "0d6f4f3e-1111-4222-8333-444455556666";
+        assert_eq!(
+            at(&default_place, v4),
+            Ok(RecordAt::Under { dir: default, depth: 4, path_ends_with: format!("/{v4}/session.jsonl") })
+        );
+        let under = days;
         let data = Path::new("/made/up/data");
         let lookup = |k: &str| (k == "XDG_DATA_HOME").then(|| data.to_path_buf());
         let custom_place = RecordPlace {

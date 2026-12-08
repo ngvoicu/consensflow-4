@@ -10,6 +10,7 @@
 //! does Codex's, and takes the conversation up with `--conversation`.
 
 mod record;
+mod usage;
 
 use crate::{
     DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, InstallPaths, LaunchSpec, MemberLaunch, StatusSource,
@@ -30,10 +31,10 @@ const FLAGS: &[Flag] = &[
     Flag {
         flag: "--add-dir <launch folder>/role",
         why: "the member's role text, as an always-on rule (`.agents/rules/consensflow-role.md`) \
-              and, when keeping a conversation, a SessionStart capture hook (`.agents/hooks.json`) \
-              in a folder of the launch's own that agy reads as one more workspace folder after \
-              `cwd` (which agy already puts first): in agy's own instructions for this terminal, \
-              and nothing written in the project or in agy's own folder",
+              that first tells the agent the project's folder it works in, and, when keeping a \
+              conversation, a SessionStart capture hook (`.agents/hooks.json`), in a folder of the \
+              launch's own that agy reads as one more workspace folder: in agy's own instructions \
+              for this terminal, and nothing written in the project or in agy's own folder",
     },
     Flag {
         flag: "--dangerously-skip-permissions",
@@ -47,6 +48,16 @@ const FLAGS: &[Flag] = &[
               about a folder not in its trustedWorkspaces whatever its permission flag says. \
               Settings given here add to the person's own for the launch, and nothing is saved. \
               agy takes one --settings: the team member's own is dropped",
+    },
+    Flag {
+        flag: "AGY_CLI_OSC7501=on",
+        why: "in the pane's environment: agy reports its status (OSC 7501) from its start, \
+              without waiting for the terminal to be asked",
+    },
+    Flag {
+        flag: "AGY_CLI_OSC7501_MESSAGES=",
+        why: "in the pane's environment, set empty: the person's own `brief` would leave the \
+              question agy waits on out of the status it reports",
     },
     Flag {
         flag: "CF4_SESSION_FROM=ANTIGRAVITY_CONVERSATION_ID",
@@ -173,6 +184,11 @@ impl Harness for Agy {
         record::refusal(text)
     }
 
+    /// `agy usage --json`, its buckets read for the model's family ([`usage`]).
+    fn quota_reset_probe(&self) -> Option<crate::QuotaResetProbe> {
+        Some(crate::QuotaResetProbe { args: &["usage", "--json"], parse: usage::quota_resets_at })
+    }
+
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
         let mut args = Vec::new();
         if let Some(model) = member.model {
@@ -184,6 +200,9 @@ impl Harness for Agy {
             args.extend(["--effort".to_owned(), effort.to_owned()]);
         }
         let mut env = member.agent_env.to_vec();
+        // Its status from the start, each of its messages whole.
+        env.push(("AGY_CLI_OSC7501".to_owned(), "on".to_owned()));
+        env.push(("AGY_CLI_OSC7501_MESSAGES".to_owned(), String::new()));
         // Kept where the board asks for it: a new one is named by agy, and heard from the
         // agent; one to come back to is taken up by the id it was heard by.
         let conversation = match member.conversation {
@@ -197,8 +216,10 @@ impl Harness for Agy {
                 crate::Named::FromTheAgent
             }
         };
-        // The role's rule, in a folder of the launch's own handed as an extra workspace folder;
-        // agy already registers `cwd` first as the primary workspace (avoid duplicating it).
+        // The role's rule, in a folder of the launch's own handed as an extra workspace folder.
+        // agy then lists that folder among its workspaces before the one it was started in, and
+        // may start a command in it (seen live, agy 1.5.26): the rule names the project's folder
+        // first. `cwd` itself is not handed again.
         let role = member.launch_dir.join("role");
         let rule = role.join(".agents").join("rules").join("consensflow-role.md");
         args.extend(["--add-dir".to_owned(), role.to_string_lossy().into_owned()]);
@@ -215,7 +236,7 @@ impl Harness for Agy {
         args.extend(["--settings".to_owned(), trusted.to_string()]);
         args.extend(member.args.iter().cloned());
 
-        let mut files = vec![crate::LaunchFile { path: rule, contents: rule_text(member.role_brief) }];
+        let mut files = vec![crate::LaunchFile { path: rule, contents: rule_text(member.cwd, member.role_brief) }];
         if member.conversation.is_some() {
             if let Some(contents) = hooks_json(member.cf4, cfg!(windows)) {
                 files.push(crate::LaunchFile { path: role.join(".agents").join("hooks.json"), contents });
@@ -239,10 +260,14 @@ impl Harness for Agy {
     }
 }
 
-/// The role's rule: always on, as agy reads a rule's front matter.
-fn rule_text(role_brief: &str) -> String {
+/// The role's rule: always on, as agy reads a rule's front matter. It says first where the agent
+/// works: agy may start a command in the role's own folder, which it lists before the project's.
+fn rule_text(cwd: &std::path::Path, role_brief: &str) -> String {
     format!(
-        "---\ntrigger: always_on\ndescription: \"This team member's role on the ConsensFlow board\"\n---\n\n{role_brief}\n"
+        "---\ntrigger: always_on\ndescription: \"This team member's role on the ConsensFlow board\"\n---\n\n\
+         You work in `{}`: run every command there (`cd` into it first, or give whole paths), because agy may \
+         start a command in another folder.\n\n{role_brief}\n",
+        cwd.display()
     )
 }
 
@@ -304,6 +329,22 @@ mod tests {
         };
         assert_eq!(Agy.record_at(&win_place, name), Ok(file("/made/up/profile")));
         assert!(Agy.record_at(&default_place, "../x").is_err());
+        // Its data folder where `ANTIGRAVITY_APP_DATA_DIR` names one, on every system.
+        let data = Path::new("/made/up/agy-data");
+        let lookup = |k: &str| (k == "ANTIGRAVITY_APP_DATA_DIR").then(|| data.to_path_buf());
+        for windows in [false, true] {
+            let place = crate::record::RecordPlace {
+                env: crate::HostEnv::new(home, &lookup).with_windows(windows),
+                cwd: Path::new("/made/up/project"),
+                launch_dir: None,
+            };
+            assert_eq!(
+                Agy.record_at(&place, name),
+                Ok(crate::record::RecordAt::File(
+                    data.join("brain").join(name).join(".system_generated/logs/transcript_full.jsonl")
+                ))
+            );
+        }
     }
 
     /// What agy wrote (`agy.jsonl`): person's `<USER_REQUEST>`, model's reasoning (`Who::Reasoning`),
@@ -588,11 +629,30 @@ gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
             spec.files,
             [crate::LaunchFile {
                 path: Path::new("/launch/w1/role/.agents/rules/consensflow-role.md").to_path_buf(),
-                contents: "---\ntrigger: always_on\ndescription: \"This team member's role on the ConsensFlow board\"\n---\n\nYou are a worker.\n"
+                contents: "---\ntrigger: always_on\ndescription: \"This team member's role on the ConsensFlow board\"\n---\n\n\
+                    You work in `/copies/demo/T-1`: run every command there (`cd` into it first, or give whole paths), \
+                    because agy may start a command in another folder.\n\nYou are a worker.\n"
                     .to_owned(),
             }]
         );
-        assert_eq!(spec.env, [("CF4_MEMBER".to_owned(), "pass".to_owned())]);
+        // Its status from the start, whatever the person's own environment says of its messages.
+        assert_eq!(
+            spec.env,
+            [
+                ("CF4_MEMBER".to_owned(), "pass".to_owned()),
+                ("AGY_CLI_OSC7501".to_owned(), "on".to_owned()),
+                ("AGY_CLI_OSC7501_MESSAGES".to_owned(), String::new()),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_rule_says_first_where_the_agent_works() {
+        let text = rule_text(Path::new("/work/my project"), "You are the Chief.");
+        let body = text.split_once("\n---\n\n").map(|(_, body)| body).unwrap();
+        assert!(body.starts_with("You work in `/work/my project`: run every command there"), "{body}");
+        assert!(body.ends_with("\n\nYou are the Chief.\n"), "{body}");
+        assert!(text.starts_with("---\ntrigger: always_on\n"), "{text}");
     }
 
     #[test]

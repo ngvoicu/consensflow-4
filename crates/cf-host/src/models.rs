@@ -275,6 +275,33 @@ pub fn run(env: &Env, read: ModelRead, wall_ms: i64) -> ModelListing {
     }
 }
 
+/// When a harness's spent quota resets, as its own command says it ([`cf_harness::QuotaResetProbe`]):
+/// its program found where programs are, run with none of a harness session's own variables,
+/// within `bound`; what it printed read by the adapter. None where it is not found, does not
+/// end in time or well, or says nothing of it (`A11-16`).
+pub fn quota_reset(
+    env: &Env,
+    program: &str,
+    probe: cf_harness::QuotaResetProbe,
+    model: Option<&str>,
+    now_ms: u64,
+    bound: Duration,
+) -> Option<u64> {
+    let path = crate::found::program(env, program).map(|p| cf_harness::resolve_executable(program, p))?.ok()?;
+    let mut started = cf_process::Program::new(&path).args(probe.args).env("PATH", crate::found::programs_path(env));
+    for (name, _) in env.iter().filter(|(name, _)| cf_panes::session_variables::is_session_variable(name)) {
+        started = started.without(name);
+    }
+    let finished = match started.printed_within(bound) {
+        Ok(Some(finished)) if finished.success() => finished,
+        Ok(Some(_)) | Ok(None) | Err(_) => {
+            tracing::debug!(program, "quota reset probe said nothing");
+            return None;
+        }
+    };
+    (probe.parse)(&String::from_utf8_lossy(&finished.stdout), model, now_ms)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,6 +417,40 @@ mod tests {
     #[cfg(unix)]
     fn env() -> Env {
         Env::from_pairs([("PATH", std::ffi::OsString::from("/usr/bin:/bin"))])
+    }
+
+    /// The harness's own quota command, run off the turn within its bound: what it printed is
+    /// read by the adapter's parser; a failure, a hang past the bound or a program not found say
+    /// nothing, and the board's default cooldown stands.
+    #[cfg(unix)]
+    #[test]
+    fn a_quota_reset_probe_reads_what_its_program_printed_and_nothing_on_failure_or_hang() {
+        use std::os::unix::fs::PermissionsExt as _;
+        fn parse(stdout: &str, model: Option<&str>, now_ms: u64) -> Option<u64> {
+            let at: u64 = stdout.trim().parse().ok()?;
+            (model == Some("gemini-3") && at > now_ms).then_some(at)
+        }
+        let probe = cf_harness::QuotaResetProbe { args: &["usage", "--json"], parse };
+        let tmp = tempfile::tempdir().unwrap();
+        let write = |name: &str, body: &str| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // It is handed the probe's arguments.
+        write("says", "[ \"$1 $2\" = 'usage --json' ] && echo 5000");
+        write("fails", "echo 5000; exit 3");
+        write("hangs", "sleep 5; echo 5000");
+        let path = format!("{}:/usr/bin:/bin", tmp.path().display());
+        let env = Env::from_pairs([("PATH", std::ffi::OsString::from(path))]);
+        let bound = Duration::from_millis(1_500);
+        assert_eq!(quota_reset(&env, "says", probe, Some("gemini-3"), 10, bound), Some(5000));
+        assert_eq!(quota_reset(&env, "says", probe, Some("claude"), 10, bound), None);
+        assert_eq!(quota_reset(&env, "fails", probe, Some("gemini-3"), 10, bound), None);
+        let began = Instant::now();
+        assert_eq!(quota_reset(&env, "hangs", probe, Some("gemini-3"), 10, Duration::from_millis(300)), None);
+        assert!(began.elapsed() < Duration::from_secs(3), "{:?}", began.elapsed());
+        assert_eq!(quota_reset(&env, "no-such-program-here", probe, Some("gemini-3"), 10, bound), None);
     }
 
     #[cfg(unix)]

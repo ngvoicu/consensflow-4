@@ -225,9 +225,10 @@ pub struct MemberLaunch<'a> {
     /// own arguments name one.
     pub conversation: Option<Conversation<'a>>,
     /// Whether the resolved harness executable is a Windows `.cmd`/`.bat` batch shim (`A2-05`).
-    /// Under a batch shim, `Codex` and `Claude` omit multi-KB CLI briefs (avoiding `cmd.exe`'s
-    /// 8,191-char limit and `<`/`|` metacharacter hazard) and return `briefed: false` so the
-    /// board delivers `role_brief` safely on first inbox read.
+    /// Under a batch shim, `Codex` omits its multi-KB CLI brief (avoiding `cmd.exe`'s 8,191-char
+    /// limit and `<`/`|` metacharacter hazard) and returns `briefed: false` so the board delivers
+    /// `role_brief` safely on first inbox read. Claude Code is handed its role in a file, whose
+    /// path alone is on the command line, and is briefed either way.
     pub via_batch_shim: bool,
     /// Resolved Specmint skill for this launch (present only for a coordinator when specs are on).
     pub specmint: Option<&'a specmint::PlacedSpecmint>,
@@ -348,6 +349,18 @@ pub(crate) fn any_option(own_args: &[String], options: &[&str]) -> bool {
 /// as a home folder under "Application Support" has.
 pub fn sh_quoted(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
+}
+
+/// A command of the harness's own that says when its spent quota resets, and how what it prints
+/// is read (`A11-16`). The host runs it, off the turn and within a short bound, only after a
+/// quota refusal whose record said no reset; nothing here runs anything.
+#[derive(Debug, Clone, Copy)]
+pub struct QuotaResetProbe {
+    /// Its arguments, after the harness's own program.
+    pub args: &'static [&'static str],
+    /// When the quota of the model `model` ran on resets, in milliseconds since the epoch, from
+    /// what the command printed; none where it does not say.
+    pub parse: fn(stdout: &str, model: Option<&str>, now_ms: u64) -> Option<u64>,
 }
 
 /// One thing an adapter adds to a launch, and why.
@@ -471,6 +484,11 @@ pub trait Harness: Send + Sync {
     /// provider refused it for quota or for credit. None where it did not, or where this
     /// adapter reads none (the refusal is then any other error of the harness's).
     fn record_refusal(&self, _text: &str) -> Option<record::Refusal> {
+        None
+    }
+    /// How the host asks the harness when its spent quota resets, where its record of a quota
+    /// refusal does not say. None where the adapter knows no way.
+    fn quota_reset_probe(&self) -> Option<QuotaResetProbe> {
         None
     }
 }

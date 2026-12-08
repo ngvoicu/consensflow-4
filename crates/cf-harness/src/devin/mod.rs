@@ -28,8 +28,9 @@ use crate::{
 
 /// How Devin's models are read, as the person could run it: the account's list, fetched from
 /// Devin's server with its login. Signed out, or with no network, it fails in its own words: it
-/// keeps no copy.
-const MODELS_HOW: &str = "devin models list --format json";
+/// keeps no copy. In this process (`--process-model in-process`, taken by every subcommand), so
+/// that a refresh never starts Devin's shared background daemon, which would outlive it.
+const MODELS_HOW: &str = "devin models --process-model in-process list --format json";
 
 /// The most `devin models list` may print: its list is about 500 KB.
 const MODELS_LIMIT: usize = 8 << 20;
@@ -244,8 +245,9 @@ impl Harness for Devin {
             ..Default::default()
         }
     }
-    /// `devin models list --format json`: printed whole, then parsed. Signed out it fails in
-    /// its own words ("Not logged in. Run `devin auth login` to authenticate.").
+    /// `devin models --process-model in-process list --format json` ([`MODELS_HOW`]): printed
+    /// whole, then parsed. Signed out it fails in its own words ("Not logged in. Run `devin auth
+    /// login` to authenticate.").
     fn model_read(&self, _place: &crate::models::ReadPlace<'_>) -> Option<crate::models::ModelRead> {
         Some(crate::models::ModelRead {
             display_name: "Devin",
@@ -663,7 +665,11 @@ mod tests {
     fn a_read_runs_the_list_and_a_signed_out_devins_words_are_the_reason() {
         let place = crate::models::ReadPlace { home: Path::new("/cf"), env: None, refresh: true };
         let mut read = Devin.model_read(&place).unwrap();
-        assert_eq!((read.program.as_str(), read.args.join(" ").as_str()), ("devin", "models list --format json"));
+        // In this process: a refresh never starts Devin's shared background daemon.
+        assert_eq!(
+            (read.program.as_str(), read.args.join(" ").as_str()),
+            ("devin", "models --process-model in-process list --format json")
+        );
         assert_eq!(read.how, MODELS_HOW);
         assert!(read.exchange.start().is_empty() && read.pre_steps.is_empty() && read.env.is_empty());
 
@@ -674,9 +680,9 @@ mod tests {
         let signed_out = crate::models::Ended { stderr: said["stderr"].as_str().unwrap().to_owned(), ..ended(1) };
         assert_eq!(
             read_of("", signed_out).unwrap_err(),
-            "devin models list --format json: Not logged in. Run `devin auth login` to authenticate."
+            "devin models --process-model in-process list --format json: Not logged in. Run `devin auth login` to authenticate."
         );
-        assert!(read_of("{", ended(0)).unwrap_err().starts_with("devin models list --format json said no JSON: "));
+        assert!(read_of("{", ended(0)).unwrap_err().starts_with(&format!("{MODELS_HOW} said no JSON: ")));
         assert_eq!(
             read_of(&serde_json::json!({ "families": [] }).to_string(), ended(0)).unwrap_err(),
             "Devin lists no model"
@@ -684,6 +690,6 @@ mod tests {
         // Given up on at the bound, half a list is no list.
         let half = &RECORDED[..RECORDED.len() / 2];
         let given_up = crate::models::Ended { at: AT, ..Default::default() };
-        assert_eq!(read_of(half, given_up).unwrap_err(), "devin models list --format json did not answer within 30 s");
+        assert_eq!(read_of(half, given_up).unwrap_err(), format!("{MODELS_HOW} did not answer within 30 s"));
     }
 }

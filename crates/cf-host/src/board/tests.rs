@@ -2173,3 +2173,67 @@ async fn a11_07_a_fresh_conversations_note_goes_after_two_healthy_turns() {
     rt.end_panes_of(77);
     assert_eq!(rt.slots().get(&key).unwrap().note.as_deref(), Some(NEW_CONVERSATION));
 }
+
+/// Every call of an agent's carries what its harness calls its session, and agy's hook says it
+/// again at each turn's first model call: once written down, the same name is not written again,
+/// and when its terminal was started on it stays the launch's (`A11-17`). Another name is.
+#[tokio::test]
+async fn a_session_heard_again_under_the_same_name_is_not_written_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::at(10_000));
+    let rt = make_runtime(tmp.path(), Arc::clone(&clock));
+    let project_dir = tmp.path().join("same-session");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    rt.handle(
+        None,
+        None,
+        None,
+        None,
+        BoardCall::ProjectAdd { dir: project_dir.to_string_lossy().into_owned(), name: Some("p".into()) },
+    )
+    .unwrap();
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        None,
+        BoardCall::MemberAdd {
+            name: "chief".into(),
+            role: MemberRole::Chief,
+            tier: None,
+            harness: "mock".into(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+            own_hands: None,
+        },
+    )
+    .unwrap();
+    let chief = rt.board.ledger().member_by_name(1, "chief").unwrap().unwrap();
+    rt.board.ledger().run_grant_issue("rg-chief", chief.id, None, 1, 50_000).unwrap();
+    let mut live = dummy_live_pane("chief-pane", "rg-chief", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
+    live.named_by_the_agent = Some((None, "mock".to_owned()));
+    rt.slots().insert(PaneKey::own(chief.id), TerminalSlot { live: Some(live), ..Default::default() });
+    let heard = |session: &str| {
+        rt.handle(Some("rg-chief"), Some("p"), Some(session), None, BoardCall::Show).unwrap();
+        let ledger = rt.board.ledger();
+        (
+            ledger.conversation_of(chief.id, None).unwrap(),
+            ledger.conversation_launched_on(chief.id, None).unwrap().map(|launched| launched.at_ms),
+        )
+    };
+    let (first, launched) = heard("s-1");
+    assert_eq!(first, Some(("mock".to_owned(), "s-1".to_owned())));
+    assert!(launched.is_some());
+    std::thread::sleep(Duration::from_millis(5));
+    // The same name again: nothing written, the launch's time kept.
+    assert_eq!(heard("s-1"), (first.clone(), launched));
+    std::thread::sleep(Duration::from_millis(5));
+    // Another: written, and the one left kept among the earlier ones.
+    let (second, relaunched) = heard("s-2");
+    assert_eq!(second, Some(("mock".to_owned(), "s-2".to_owned())));
+    assert!(relaunched > launched, "{relaunched:?} {launched:?}");
+    let earlier = rt.board.ledger().earlier_conversations(chief.id).unwrap();
+    assert_eq!(earlier.iter().map(|e| e.name.as_deref()).collect::<Vec<_>>(), [Some("s-1")]);
+}

@@ -171,8 +171,17 @@ impl BoardRuntime {
                 live.telling.session(session);
                 live.named_by_the_agent.clone().map(|named| (named, live.started_on.1.clone()))
             });
+            let ledger = self.board.ledger();
+            // Written down already under the same name (each call of an agent's carries it, and
+            // agy's hook at each turn's first model call): nothing is written again, and the time
+            // its terminal was started on it stays the launch's.
+            let to_keep = to_keep.filter(|((of_task, harness), _)| {
+                !matches!(
+                    ledger.conversation_of(member.id, *of_task),
+                    Ok(Some((on, name))) if on == *harness && name == session
+                )
+            });
             if let Some(((of_task, harness), runs)) = to_keep {
-                let ledger = self.board.ledger();
                 let now = SystemClock.now_ms();
                 let written = ledger.conversation_of(member.id, of_task).ok().flatten();
                 let began_at_ms = ledger.conversation_began(member.id, of_task).ok().flatten();

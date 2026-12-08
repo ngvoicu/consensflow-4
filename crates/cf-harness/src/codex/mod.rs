@@ -1,10 +1,10 @@
 //! Codex.
 //!
 //! Codex reports its status itself. A team member acts without asking first and outside
-//! Codex's sandbox, as ConsensFlow 3 starts every one. A sandbox (the person's own choice) keeps
-//! the agent's commands from the host's socket, so the board reaches the agent as an MCP server
-//! too: its tools are approved for the launch, and its own instructions carry the member's role
-//! text. A
+//! Codex's sandbox, as ConsensFlow 3 starts every one. The board reaches the agent as an MCP
+//! server too: its tools are approved for the launch, its settings (the member's pass among them)
+//! reach it by name from the pane's environment and never on the command line, and Codex's own
+//! instructions carry the member's role text. A
 //! message goes in by `codex queue` once the board knows the thread, which every tool call
 //! names; until then the board's one line is typed.
 
@@ -26,8 +26,8 @@ const FLAGS: &[Flag] = &[
         why: "Codex's own mode for acting without asking first and outside its sandbox, as \
               ConsensFlow 3 starts every team member, fresh and taken up, so that none waits on a \
               question nobody watches. Always: the team member's own word on how Codex asks or \
-              sandboxes (-a, --ask-for-approval, -s, --sandbox, --full-auto, and the settings \
-              approval_policy and sandbox_mode) is dropped",
+              sandboxes (-a, --ask-for-approval, -s, --sandbox, --approve-for-me, an older \
+              Codex's --full-auto, and the settings approval_policy and sandbox_mode) is dropped",
     },
     Flag {
         flag: "resume <the session's name>",
@@ -47,10 +47,16 @@ const FLAGS: &[Flag] = &[
               among the team member's own arguments is dropped",
     },
     Flag {
-        flag: "-c mcp_servers.cf-board={command, args, env, default_tools_approval_mode=\"approve\"}",
-        why: "the board's MCP server, beside the person's own. Its tools are approved for this \
-              launch: Codex's sandbox keeps the cf4 command from the host, so the tools are \
-              how the agent reaches the board",
+        flag: "-c mcp_servers.cf-board={command, args, env_vars, default_tools_approval_mode=\"approve\"}",
+        why: "the board's MCP server, beside the person's own, its tools approved for this launch. \
+              Its settings (the team member's pass among them) reach it by name (`env_vars`) from \
+              the pane's environment, only those that are set there: none is written on the \
+              command line, where any process of the machine could read it",
+    },
+    Flag {
+        flag: "CF4_SESSION_META=threadId",
+        why: "in the pane's environment, for the board's MCP server alone (named in its env_vars): \
+              the field of a tool call's `_meta` Codex names its thread in",
     },
     Flag {
         flag: "-c developer_instructions=<role brief>",
@@ -60,9 +66,11 @@ const FLAGS: &[Flag] = &[
     },
     Flag {
         flag: "-c shell_environment_policy.set.<NAME>=<value>",
-        why: "hands the board's settings (the team member's pass, the host's socket) to the \
-              commands the agent runs; Codex does not pass the pane's own \
-              environment on when the person's config says inherit = \"core\"",
+        why: "hands the board's settings (the host's socket, the member's role) to the commands \
+              the agent runs; Codex does not pass the pane's own environment on when the person's \
+              config says inherit = \"core\". Never the team member's pass, which would be on the \
+              command line: the commands have it from the pane's environment, which Codex passes \
+              on by default, and the agent reaches the board by the MCP server anyway",
     },
     Flag { flag: "-m <model>", why: "only when the team member names a model" },
     Flag {
@@ -373,7 +381,9 @@ impl Harness for Codex {
             model_setting: Some("model"),
             effort_setting: Some("model_reasoning_effort"),
             fixed: &["-a", "--ask-for-approval", "-s", "--sandbox"],
-            fixed_flags: &["--full-auto", "--dangerously-bypass-approvals-and-sandbox"],
+            // `--approve-for-me` routes approvals through a review in the workspace-write sandbox;
+            // `--full-auto` is an older Codex's.
+            fixed_flags: &["--full-auto", "--approve-for-me", "--dangerously-bypass-approvals-and-sandbox"],
             fixed_settings: &["approval_policy", "sandbox_mode", "projects", "developer_instructions"],
             ..Default::default()
         }
@@ -464,17 +474,37 @@ impl Harness for Codex {
             "projects".to_owned(),
             format!("{{{}={{trust_level=\"trusted\"}}}}", toml_string(&member.cwd.to_string_lossy())),
         );
+        // What reaches the pane, and so Codex: the agent's settings, and those of the board's
+        // server that are not among them.
+        let mut env = member.agent_env.to_vec();
         if let Some(mcp) = member.mcp {
-            let mut env = mcp.env.clone();
-            env.push(("CF4_SESSION_META".to_owned(), THREAD_IN_META.to_owned()));
+            let mut server_env = mcp.env.clone();
+            server_env.push(("CF4_SESSION_META".to_owned(), THREAD_IN_META.to_owned()));
+            // Each by name, from the pane's environment (`env_vars`), only one that is set there:
+            // Codex refuses to start a server whose listed variable is not set. One the pane has
+            // with another value (none does) is written in the server's own `env`.
+            let mut by_name: Vec<String> = Vec::new();
+            let mut inline: Vec<(String, String)> = Vec::new();
+            for (name, value) in server_env {
+                match env.iter().find(|(set_name, _)| *set_name == name) {
+                    Some((_, set_value)) if *set_value != value => inline.push((name, value)),
+                    Some(_) => by_name.push(name),
+                    None => {
+                        env.push((name.clone(), value));
+                        by_name.push(name);
+                    }
+                }
+            }
             let list: Vec<String> = mcp.args.iter().map(|arg| toml_string(arg)).collect();
+            let names: Vec<String> = by_name.iter().map(|name| toml_string(name)).collect();
+            let inline = if inline.is_empty() { String::new() } else { format!(",env={}", toml_table(&inline)) };
             set(
                 format!("mcp_servers.{}", mcp.name),
                 format!(
-                    "{{command={},args=[{}],env={},default_tools_approval_mode=\"approve\"}}",
+                    "{{command={},args=[{}],env_vars=[{}]{inline},default_tools_approval_mode=\"approve\"}}",
                     toml_string(&mcp.command),
                     list.join(","),
-                    toml_table(&env)
+                    names.join(","),
                 ),
             );
         }
@@ -488,9 +518,11 @@ impl Harness for Codex {
             set("developer_instructions".to_owned(), toml_string(member.role_brief));
         }
         // What must reach the agent's commands. PATH is left to the pane's own environment:
-        // Codex passes that one on, and adds to it itself.
+        // Codex passes that one on, and adds to it itself. The member's pass is never written on
+        // the command line (`ps`, `/proc/<pid>/cmdline`): the commands have it from the pane's
+        // environment, which Codex passes on unless the person's config says otherwise.
         let mut for_commands: Vec<(String, String)> =
-            member.agent_env.iter().filter(|(name, _)| name != "PATH").cloned().collect();
+            member.agent_env.iter().filter(|(name, _)| name != "PATH" && name != "CF4_MEMBER").cloned().collect();
         for_commands.push(("CF4_SESSION_FROM".to_owned(), THREAD_IN_ENV.to_owned()));
         for (name, value) in &for_commands {
             set(format!("shell_environment_policy.set.{name}"), toml_string(value));
@@ -529,7 +561,7 @@ impl Harness for Codex {
             conversation: named,
             program: "codex".to_owned(),
             args,
-            env: member.agent_env.to_vec(),
+            env,
             files: Vec::new(),
             door: DeliveryDoor::Command {
                 program: "codex".to_owned(),
@@ -544,8 +576,8 @@ impl Harness for Codex {
             briefed,
             // Unified last reply from Codex's rollout transcript (`ARCH-14`).
             // Role identity is injected directly via `-c developer_instructions=...` (`A2-05`);
-            // thread_id capture remains `Named::FromTheAgent` via `cf-board` MCP `_meta.openai/session`
-            // and `CODEX_THREAD_ID`.
+            // thread_id capture remains `Named::FromTheAgent` via the `threadId` of each `cf-board`
+            // MCP call's `_meta`, and `CODEX_THREAD_ID`.
         }
     }
 }
@@ -637,6 +669,7 @@ mod tests {
             &["-s", "workspace-write"],
             &["--sandbox", "read-only"],
             &["--full-auto"],
+            &["--approve-for-me"],
             &[bypass],
             &["-c", "approval_policy=\"on-request\""],
             &["-c", "sandbox_mode=\"read-only\""],
@@ -693,14 +726,16 @@ mod tests {
     fn the_board_comes_as_tools_approved_and_developer_instructions_carries_the_role_text() {
         let mcp = board();
         let spec = launch(None, &[], Some(&mcp));
+        // Its settings by name, from the pane's environment, where each is set.
         assert_eq!(
             config(&spec, "mcp_servers.cf-board"),
             Some(
-                "{command=\"/app/cf4\",args=[\"mcp\"],env={\"CF4_MEMBER\"=\"pass\",\
-                 \"CF4_SESSION_META\"=\"threadId\"},\
+                "{command=\"/app/cf4\",args=[\"mcp\"],env_vars=[\"CF4_MEMBER\",\"CF4_SESSION_META\"],\
                  default_tools_approval_mode=\"approve\"}"
             )
         );
+        assert!(spec.env.contains(&("CF4_MEMBER".to_owned(), "pass".to_owned())));
+        assert!(spec.env.contains(&("CF4_SESSION_META".to_owned(), "threadId".to_owned())));
         assert!(spec.briefed);
         // Role brief is injected directly via `-c developer_instructions=<toml_string(brief)>` (`A2-05`).
         assert_eq!(config(&spec, "developer_instructions"), Some("\"You are a worker.\""));
@@ -732,7 +767,9 @@ mod tests {
     #[test]
     fn the_boards_settings_reach_the_agents_commands_by_codexs_own_policy() {
         let spec = launch(None, &[], None);
-        assert_eq!(config(&spec, "shell_environment_policy.set.CF4_MEMBER"), Some("\"pass\""));
+        // The member's pass rides in the pane's environment, never on the command line.
+        assert_eq!(config(&spec, "shell_environment_policy.set.CF4_MEMBER"), None);
+        assert!(spec.env.contains(&("CF4_MEMBER".to_owned(), "pass".to_owned())));
         assert_eq!(
             config(&spec, "shell_environment_policy.set.GIT_CONFIG_GLOBAL"),
             Some("\"/copies/demo/T-1.gitconfig\"")
@@ -741,6 +778,68 @@ mod tests {
         // PATH rides in the pane's own environment, which Codex passes on and adds to.
         assert_eq!(config(&spec, "shell_environment_policy.set.PATH"), None);
         assert!(spec.env.contains(&("PATH".to_owned(), "/app:/usr/bin".to_owned())));
+    }
+
+    /// The member's pass is a secret: no process of the machine may read it from Codex's command
+    /// line (`ps`, `/proc/<pid>/cmdline`). The server and the agent's commands have it from the
+    /// pane's environment; no `include_only` narrows what Codex hands its commands.
+    #[test]
+    fn the_members_pass_is_never_on_codexs_command_line() {
+        let secret = "cf4g-0d6f4f3e-1111-4222-8333-444455556666";
+        let agent_env = vec![
+            ("CF4_SOCKET".to_owned(), "/cf/host.sock".to_owned()),
+            ("CF4_MEMBER".to_owned(), secret.to_owned()),
+            ("CF4_ROLE".to_owned(), "worker".to_owned()),
+            ("CF4_CHANNEL".to_owned(), "mcp".to_owned()),
+            ("PATH".to_owned(), "/app:/usr/bin".to_owned()),
+        ];
+        let mcp = McpServer {
+            name: "cf-board".to_owned(),
+            command: "/app/cf4".to_owned(),
+            args: vec!["mcp".to_owned()],
+            env: agent_env[..4].to_vec(),
+        };
+        for task in [None, Some("7")] {
+            let mut agent_env = agent_env.clone();
+            let mut mcp = mcp.clone();
+            if let Some(task) = task {
+                agent_env.push(("CF4_TASK".to_owned(), task.to_owned()));
+                mcp.env.push(("CF4_TASK".to_owned(), task.to_owned()));
+            }
+            for conversation in [None, Some(Conversation::New { name: "n" }), Some(Conversation::TakeUp { name: "t" })]
+            {
+                let spec = Codex.launch(&MemberLaunch {
+                    conversation,
+                    model: Some("gpt-6"),
+                    effort: Some("high"),
+                    args: &[],
+                    cwd: Path::new("/work/demo"),
+                    launch_dir: Path::new("/launch/w1"),
+                    cf4: Path::new("/bin/cf4"),
+                    agent_env: &agent_env,
+                    mcp: Some(&mcp),
+                    role_brief: "You are a worker.",
+                    own_settings: crate::OwnSettings::None,
+                    via_batch_shim: false,
+                    specmint: None,
+                });
+                assert!(!spec.args.iter().any(|arg| arg.contains(secret)), "{:?}", spec.args);
+                assert!(!spec.args.iter().any(|arg| arg.contains("include_only")), "{:?}", spec.args);
+                assert!(spec.env.contains(&("CF4_MEMBER".to_owned(), secret.to_owned())));
+                // Each name the server takes is set in the pane, and only those: CF4_TASK where
+                // there is a task.
+                let server = config(&spec, "mcp_servers.cf-board").unwrap();
+                let names = server.split("env_vars=[").nth(1).and_then(|rest| rest.split(']').next()).unwrap();
+                let names: Vec<&str> = names.split(',').map(|name| name.trim_matches('"')).collect();
+                for name in &names {
+                    assert!(spec.env.iter().any(|(set, _)| set == name), "{name} is not set: {:?}", spec.env);
+                }
+                assert_eq!(names.contains(&"CF4_TASK"), task.is_some(), "{names:?}");
+                assert!(!server.contains("env={"), "{server}");
+                // The other settings still reach the agent's commands.
+                assert_eq!(config(&spec, "shell_environment_policy.set.CF4_SOCKET"), Some("\"/cf/host.sock\""));
+            }
+        }
     }
 
     #[test]

@@ -1,9 +1,12 @@
 //! Muse Code.
 //!
 //! Muse Code reports its status when the terminal answers its questions, which the host
-//! does. Its own door refuses a sender from outside, so the board's one line is typed. It
-//! runs the agent's commands in a sandbox that keeps them from the host's socket, so the
-//! board reaches the agent as an MCP server, added for the run beside the person's own. Muse
+//! does. Its own door refuses a sender from outside, so the board's one line is typed. The
+//! board reaches the agent as an MCP server, added for the run beside the person's own: not for
+//! a sandbox (`--yolo` turns Muse's off, so the `cf4` command would reach the host too), but
+//! because the server is this run's alone and nothing of it is saved, its pass is handed to it
+//! as a whole `${VAR}` value that is never written out, and Muse hands it the session's id, by
+//! which the board hears the session. Muse
 //! Code does not hand a server's instructions to its model, and takes hooks for one run
 //! (`-c hooks=`) only in place of the person's own: the run's are the person's with a hook
 //! put first that gives each session of the terminal the member's role as it starts
@@ -20,9 +23,9 @@ pub mod record;
 const FLAGS: &[Flag] = &[
     Flag {
         flag: "-c mcpServers.cf-board={\"command\",\"args\",\"env\":{\"<NAME>\":\"${<NAME>}\"}}",
-        why: "the board's MCP server for this run, beside the person's own: Muse Code's \
-              sandbox keeps the cf4 command from the host, so the tools are how the agent \
-              reaches the board. The team member's pass is handed to it by name, not written out",
+        why: "the board's MCP server for this run, beside the person's own: this run's alone, \
+              and the way Muse Code hands the board its session's id. The team member's pass is \
+              handed to it by name, as a whole `${VAR}` value, not written out",
     },
     Flag {
         flag: "--yolo",

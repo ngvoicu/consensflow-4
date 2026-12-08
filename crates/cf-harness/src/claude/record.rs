@@ -27,7 +27,7 @@ use std::collections::{HashMap, HashSet};
 use serde_json::Value;
 
 use crate::record::{
-    field, iso_ms, lines, plain_name, text_of, Draft, Entry, LastUsed, RecordAt, RecordPlace, Who, DEPTH,
+    field, iso_ms, lines, plain_name, text_of, Draft, Entry, LastUsed, RecordAt, RecordPlace, Who, CLAUDE_DEPTH,
 };
 
 /// Where Claude Code keeps the transcript of the session `name`: the file named `<name>.jsonl`
@@ -35,7 +35,7 @@ use crate::record::{
 pub(super) fn at(place: &RecordPlace<'_>, name: &str) -> Result<RecordAt, String> {
     plain_name("Claude Code", name)?;
     let config = place.env.path("CLAUDE_CONFIG_DIR").unwrap_or_else(|| place.env.home.join(".claude"));
-    Ok(RecordAt::Under { dir: config.join("projects"), depth: DEPTH, path_ends_with: format!("/{name}.jsonl") })
+    Ok(RecordAt::Under { dir: config.join("projects"), depth: CLAUDE_DEPTH, path_ends_with: format!("/{name}.jsonl") })
 }
 
 /// What Claude Code writes as the user's turn when the person cut its turn short.
@@ -353,10 +353,22 @@ pub(super) fn refusal(text: &str) -> Option<crate::record::Refusal> {
                 refused,
                 said: crate::record::one_line(&words),
                 at_ms: text_of(line, "timestamp").and_then(iso_ms),
-                resets_at_ms: None,
+                resets_at_ms: if refused == crate::record::Refused::Quota { trailing_reset(&words) } else { None },
             });
     }
     last
+}
+
+/// When a subscription's usage limit resets, where Claude Code's words end in it: `…|<seconds
+/// since the epoch>` ("Claude AI usage limit reached|1793640000"), in milliseconds. None for any
+/// other ending, or a time of no sense (none, or past what milliseconds hold).
+fn trailing_reset(words: &str) -> Option<u64> {
+    let (_, seconds) = words.trim_end().rsplit_once('|')?;
+    if seconds.is_empty() || seconds.len() > 12 || !seconds.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let seconds: u64 = seconds.parse().ok().filter(|seconds| *seconds > 0)?;
+    seconds.checked_mul(1000)
 }
 
 #[cfg(test)]
@@ -728,7 +740,7 @@ mod tests {
         let name = "0d6f4f3e-1111-4222-8333-444455556666";
         let under = |dir: PathBuf| RecordAt::Under {
             dir,
-            depth: crate::record::DEPTH,
+            depth: crate::record::CLAUDE_DEPTH,
             path_ends_with: format!("/{name}.jsonl"),
         };
         let home = Path::new("/made/up/home");
@@ -781,6 +793,36 @@ mod tests {
         // A refusal for a moment is not one.
         let busy = refused(529, "server_error", "API Error: 529 Overloaded", "2026-12-03T10:00:07.000Z");
         assert_eq!(refusal(&text(&[busy])), None);
+    }
+
+    /// A subscription's usage limit, in the words Claude Code writes of it, ends in when it
+    /// resets: seconds since the epoch, after a `|`.
+    #[test]
+    fn a_usage_limit_that_says_when_it_resets_is_read_with_its_reset() {
+        use crate::record::Refused;
+        let at = "2026-12-03T10:00:05.000Z";
+        let limit = refused(429, "rate_limit", "Claude AI usage limit reached|1793640000", at);
+        let read = refusal(&text(&[limit])).unwrap();
+        assert_eq!((read.refused, read.resets_at_ms), (Refused::Quota, Some(1_793_640_000_000)));
+        // No time, a time of no sense, or a time not at the end: no reset.
+        for words in [
+            "Claude AI usage limit reached",
+            "Claude AI usage limit reached|",
+            "Claude AI usage limit reached|0",
+            "Claude AI usage limit reached|-5",
+            "Claude AI usage limit reached|17936400x",
+            "Claude AI usage limit reached|99999999999999999999",
+            "Claude AI usage limit reached|1793640000 later",
+        ] {
+            let read = refusal(&text(&[refused(429, "rate_limit", words, at)])).unwrap();
+            assert_eq!((read.refused, read.resets_at_ms), (Refused::Quota, None), "{words}");
+        }
+        // A line's end after it is no matter.
+        assert_eq!(trailing_reset("limit|1793640000\n"), Some(1_793_640_000_000));
+        // A credit refusal carries none, whatever its words end in.
+        let credit = refused(400, "billing_error", "You're out of usage credits|1793640000", at);
+        let read = refusal(&text(&[credit])).unwrap();
+        assert_eq!((read.refused, read.resets_at_ms), (Refused::Credits, None));
     }
 
     /// Each entry's who, and its words.

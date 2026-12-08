@@ -20,38 +20,31 @@ use std::collections::{HashMap, HashSet};
 use serde_json::Value;
 
 use crate::record::{
-    field, iso_ms, lines, plain_name, text_of, Draft, Entry, LastUsed, RecordAt, RecordPlace, Who, DEPTH,
+    field, iso_ms, lines, plain_name, text_of, Draft, Entry, LastUsed, RecordAt, RecordPlace, Who, PI_DEPTH,
 };
 
-/// Where Pi keeps the file of the session `name`: the file named `<time>_<name>.jsonl` under
-/// its sessions folder.
+/// Where Pi keeps the file of the session `name`: the file named `<time>_<name>.jsonl` in a
+/// folder of its project under its sessions folder: `PI_CODING_AGENT_SESSION_DIR` where set,
+/// else `sessions` in `PI_CODING_AGENT_DIR` where that is set, else `~/.pi/agent/sessions`.
 pub(super) fn at(place: &RecordPlace<'_>, name: &str) -> Result<RecordAt, String> {
     plain_name("Pi", name)?;
     let sessions = place
         .env
         .path("PI_CODING_AGENT_SESSION_DIR")
+        .or_else(|| place.env.path("PI_CODING_AGENT_DIR").map(|agent| agent.join("sessions")))
         .unwrap_or_else(|| place.env.home.join(".pi").join("agent").join("sessions"));
-    Ok(RecordAt::Under { dir: sessions, depth: DEPTH, path_ends_with: format!("_{name}.jsonl") })
+    Ok(RecordAt::Under { dir: sessions, depth: PI_DEPTH, path_ends_with: format!("_{name}.jsonl") })
 }
 
 /// What a session file says, following the active `parentId` branch from the last entry (`ARCH-16`)
 /// so abandoned `/tree` branches are excluded from history and last-reply reads.
 pub(super) fn entries(text: &str) -> Vec<Entry> {
-    let parsed: Vec<Value> = lines(text).collect();
-    let active_branch = active_tree_branch(&parsed);
     let mut drafts = Vec::new();
     // Each step of the agent's among the drafts, by its line's id.
     let mut steps: Vec<(String, usize)> = Vec::new();
     // The steps Pi left out of the model's context.
     let mut omitted: HashSet<String> = HashSet::new();
-    for line in &parsed {
-        if let Some(ref active) = active_branch {
-            if let Some(id) = text_of(Some(line), "id") {
-                if text_of(Some(line), "type") != Some("session") && !active.contains(id) {
-                    continue;
-                }
-            }
-        }
+    for line in &on_active_branch(text) {
         let message = field(Some(line), "message").filter(|message| !message.is_null());
         let at_ms = written_ms(line, message);
         match text_of(Some(line), "type") {
@@ -86,6 +79,24 @@ pub(super) fn entries(text: &str) -> Vec<Entry> {
         }
     }
     crate::record::said(drafts)
+}
+
+/// The lines of a session file on its active branch ([`active_tree_branch`]), in their order:
+/// every line where the file keeps no branches; else the session's own line, a line with no id,
+/// and the lines of the branch the last entry is on. A branch left with `/tree` is no part of
+/// what the session says now: not its words, not its model, not its refusal.
+fn on_active_branch(text: &str) -> Vec<Value> {
+    let parsed: Vec<Value> = lines(text).collect();
+    let Some(active) = active_tree_branch(&parsed) else {
+        return parsed;
+    };
+    parsed
+        .into_iter()
+        .filter(|line| match text_of(Some(line), "id") {
+            Some(id) => text_of(Some(line), "type") == Some("session") || active.contains(id),
+            None => true,
+        })
+        .collect()
 }
 
 /// Walks `id -> parentId` backward from the last non-session entry with an `id` when the file
@@ -190,7 +201,7 @@ fn pi_text(content: Option<&Value>) -> String {
 /// the last model that answered: an answer that ended in an error is passed over. Pi is never
 /// said to have moved by itself: no move of its own was ever recorded.
 pub(super) fn last_used(text: &str) -> Option<LastUsed> {
-    lines(text).filter_map(|line| answered_on(&line)).last()
+    on_active_branch(text).iter().rev().find_map(answered_on)
 }
 
 /// The model and thinking an answer that did not fail ran on.
@@ -212,11 +223,12 @@ fn answered_on(line: &Value) -> Option<LastUsed> {
     })
 }
 
-/// The refusal the record's last turn ended in, as Pi writes it: an assistant message whose `stopReason` is `error`, with its `errorMessage`. None where a
-/// later step of the agent's answered.
+/// The refusal the record's last turn ended in, as Pi writes it: an assistant message whose
+/// `stopReason` is `error`, with its `errorMessage`, on the active branch. None where a later
+/// step of the agent's answered.
 pub(super) fn refusal(text: &str) -> Option<crate::record::Refusal> {
     let mut last = None;
-    for line in lines(text) {
+    for line in on_active_branch(text) {
         let message = field(Some(&line), "message").filter(|message| !message.is_null());
         if text_of(Some(&line), "type") != Some("message") || text_of(message, "role") != Some("assistant") {
             continue;
@@ -477,7 +489,7 @@ mod tests {
         let name = "0d6f4f3e-1111-4222-8333-444455556666";
         let under = |dir: PathBuf| RecordAt::Under {
             dir,
-            depth: crate::record::DEPTH,
+            depth: crate::record::PI_DEPTH,
             path_ends_with: format!("_{name}.jsonl"),
         };
         let home = Path::new("/made/up/home");
@@ -494,6 +506,77 @@ mod tests {
         };
         assert_eq!(at(&custom_place, name), Ok(under(sessions.to_path_buf())));
         assert!(at(&default_place, "a/b").is_err());
+        // Pi's own folder, where it is moved: its `sessions`. The sessions folder named for
+        // itself still comes first.
+        let agent = Path::new("/made/up/agent");
+        let lookup = |k: &str| (k == "PI_CODING_AGENT_DIR").then(|| agent.to_path_buf());
+        let moved = RecordPlace {
+            env: crate::HostEnv::new(home, &lookup),
+            cwd: Path::new("/made/up/project"),
+            launch_dir: None,
+        };
+        assert_eq!(at(&moved, name), Ok(under(agent.join("sessions"))));
+        let lookup = |k: &str| match k {
+            "PI_CODING_AGENT_DIR" => Some(agent.to_path_buf()),
+            "PI_CODING_AGENT_SESSION_DIR" => Some(sessions.to_path_buf()),
+            _ => None,
+        };
+        let both = RecordPlace {
+            env: crate::HostEnv::new(home, &lookup),
+            cwd: Path::new("/made/up/project"),
+            launch_dir: None,
+        };
+        assert_eq!(at(&both, name), Ok(under(sessions.to_path_buf())));
+    }
+
+    /// A branch left with `/tree` is no part of what the session says now: a refusal it ended in
+    /// and the model it ran on are not the active branch's (`A11-18`).
+    #[test]
+    fn an_abandoned_branchs_refusal_and_model_do_not_poison_the_active_branch() {
+        use crate::record::Refused;
+        let user = |id: &str, parent: Option<&str>, words: &str| {
+            json!({"type": "message", "id": id, "parentId": parent, "message": {"role": "user",
+                   "content": [{"type": "text", "text": words}]}})
+        };
+        let answered = |id: &str, parent: &str, model: &str| {
+            json!({"type": "message", "id": id, "parentId": parent, "timestamp": "2026-12-03T10:00:00.000Z",
+                   "message": {"role": "assistant", "provider": "openai", "model": model, "thinkingLevel": "low",
+                   "stopReason": "stop", "content": [{"type": "text", "text": "Done."}]}})
+        };
+        let refused = |id: &str, parent: &str| {
+            json!({"type": "message", "id": id, "parentId": parent, "timestamp": "2026-12-03T10:05:00.000Z",
+                   "message": {"role": "assistant", "provider": "anthropic", "model": "claude-x", "content": [],
+                   "stopReason": "error", "errorMessage": "429 Rate limit reached for requests"}})
+        };
+        let session = json!({"type": "session", "id": "s1", "version": 3});
+        // u1 → a1 (gpt-5), then u2 → a2 (claude-x, refused) on a branch later left: the person
+        // went back to a1 and asked again (u3), not answered yet.
+        let lines = [
+            session.clone(),
+            user("u1", None, "go"),
+            answered("a1", "u1", "gpt-5"),
+            user("u2", Some("a1"), "more"),
+            refused("a2", "u2"),
+            user("u3", Some("a1"), "something else"),
+        ];
+        let all = text(&lines);
+        assert_eq!(refusal(&all), None);
+        assert_eq!(last_used(&all).map(|used| used.model), Some("openai/gpt-5".to_owned()));
+        // On the refused branch still, it is that branch's refusal.
+        let on_it = text(&lines[..5]);
+        assert_eq!(refusal(&on_it).map(|r| r.refused), Some(Refused::Quota));
+        // A branch left that ran on another model: the active one's model is said.
+        let lines = [
+            session,
+            user("u1", None, "go"),
+            answered("a1", "u1", "gpt-5"),
+            user("u2", Some("a1"), "more"),
+            answered("a2", "u2", "gpt-6-left"),
+            user("u3", Some("a1"), "again"),
+            answered("a3", "u3", "gpt-5-mini"),
+            user("u4", Some("a1"), "once more"),
+        ];
+        assert_eq!(last_used(&text(&lines)).map(|used| used.model), Some("openai/gpt-5".to_owned()));
     }
 
     fn errored(words: &str, at: &str) -> Value {

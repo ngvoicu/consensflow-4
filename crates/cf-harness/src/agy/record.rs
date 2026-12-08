@@ -21,18 +21,16 @@ use crate::record::{
     RecordPlace, Refusal, Who,
 };
 
-/// Where agy keeps the transcript of conversation `name`: under the profile folder on Windows,
-/// else under the home.
+/// Where agy keeps the transcript of conversation `name`: in its data folder, the one
+/// `ANTIGRAVITY_APP_DATA_DIR` names where set, else `.gemini/antigravity-cli` under the profile
+/// folder on Windows, and under the home elsewhere.
 pub(super) fn at(place: &RecordPlace<'_>, name: &str) -> Result<RecordAt, String> {
     plain_name("agy", name)?;
-    Ok(RecordAt::File(
-        place
-            .env
-            .profile_or_home()
-            .join(".gemini/antigravity-cli/brain")
-            .join(name)
-            .join(".system_generated/logs/transcript_full.jsonl"),
-    ))
+    let data = place
+        .env
+        .path("ANTIGRAVITY_APP_DATA_DIR")
+        .unwrap_or_else(|| place.env.profile_or_home().join(".gemini").join("antigravity-cli"));
+    Ok(RecordAt::File(data.join("brain").join(name).join(".system_generated/logs/transcript_full.jsonl")))
 }
 
 /// What a transcript says: person messages, agent reasoning, agent replies, and tool calls

@@ -93,7 +93,9 @@ pub(super) fn read(place: &ReadPlace<'_>) -> ModelRead {
         display_name: "Pi",
         program: "pi".to_owned(),
         args: ARGS.map(str::to_owned).to_vec(),
-        env: vec![("PI_OFFLINE".to_owned(), "1".to_owned())],
+        // Offline by `--offline` alone: a `PI_OFFLINE` here would reach a Refresh's
+        // `pi update --models` too, which is to fetch.
+        env: Vec::new(),
         cwd: None,
         pre_dirs: Vec::new(),
         pre_steps: place

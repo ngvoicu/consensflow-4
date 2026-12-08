@@ -258,7 +258,7 @@ fn a_reason_with_no_mark_is_only_masked_so_the_login_and_billing_messages_read_a
         "Invalid API key · Please run /login",
         "its login was refused: Invalid API key",
         "Not logged in. Run `devin auth login` to authenticate.",
-        "devin models list --format json: Not logged in. Run `devin auth login` to authenticate.",
+        "devin models --process-model in-process list --format json: Not logged in. Run `devin auth login` to authenticate.",
         "No Meta credentials were found. Run `muse login`.",
         "API error 401 [request_id=x]: invalid api key (authentication_error)",
         "credential error: authentication failed for the account",

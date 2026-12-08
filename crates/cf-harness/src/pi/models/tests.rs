@@ -100,7 +100,9 @@ fn the_list_is_read_offline_with_the_packages_and_extensions_a_window_starts_wit
         !read.args.iter().any(|arg| arg == "--no-extensions" || arg == "-ne"),
         "Pi's --no-extensions leaves out settings.json's packages: a provider from one lists nothing"
     );
-    assert_eq!(read.env, [("PI_OFFLINE".to_owned(), "1".to_owned())]);
+    // Offline once, by its flag: no `PI_OFFLINE`, which would reach a Refresh's update too.
+    assert!(read.env.is_empty(), "{:?}", read.env);
+    assert!(super::read(&place(true)).env.is_empty());
     assert!(read.cwd.is_none() && read.pre_dirs.is_empty() && read.post_read_files.is_empty());
     assert_eq!(read.bound_ms, LISTING_TIMEOUT_MS);
     assert_eq!(read.how, HOW);

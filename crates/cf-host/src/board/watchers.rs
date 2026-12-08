@@ -467,7 +467,7 @@ impl BoardRuntime {
         // it is told of that instead. Where its provider refused it for quota or credit, as
         // its harness's record says, that is why.
         let me = Arc::clone(&self);
-        let refusal = tokio::task::spawn_blocking(move || me.refusal_of(key, began)).await.ok().flatten();
+        let refusal = tokio::task::spawn_blocking(move || me.settled_refusal_of(key, began)).await.ok().flatten();
         let me = Arc::clone(&self);
         let _ = tokio::task::spawn_blocking(move || {
             let still = me.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| {
@@ -583,7 +583,7 @@ impl BoardRuntime {
         if refusal.is_some() {
             tokio::time::sleep(ERROR_STANDS.saturating_sub(REFUSAL_LOOK)).await;
             let me = Arc::clone(&self);
-            refusal = tokio::task::spawn_blocking(move || me.refusal_of(key, began)).await.ok().flatten();
+            refusal = tokio::task::spawn_blocking(move || me.settled_refusal_of(key, began)).await.ok().flatten();
         }
         // When not refused, read the agent's last reply directly from its transcript
         // (`ARCH-14`), with at most one brief retry if the harness flushes slightly after
@@ -812,7 +812,7 @@ impl BoardRuntime {
         if refusal.is_some() {
             tokio::time::sleep(ERROR_STANDS.saturating_sub(REFUSAL_LOOK)).await;
             let me = Arc::clone(&self);
-            refusal = tokio::task::spawn_blocking(move || me.refusal_of(key, began)).await.ok().flatten();
+            refusal = tokio::task::spawn_blocking(move || me.settled_refusal_of(key, began)).await.ok().flatten();
         }
         let Some(refusal) = refusal else {
             return;
@@ -903,6 +903,27 @@ impl BoardRuntime {
     /// credit), as its harness's record says it: one written since `since_ms`, where that is
     /// known. None where it ended otherwise, or the record cannot be read.
     pub(super) fn refusal_of(&self, key: PaneKey, since_ms: Option<u64>) -> Option<cf_harness::record::Refusal> {
+        self.refusal_read(key, since_ms, false)
+    }
+
+    /// As [`Self::refusal_of`], for the refusal that stands: a quota refusal whose record said
+    /// no reset is asked of its harness's own command, where its adapter knows one
+    /// ([`cf_harness::Harness::quota_reset_probe`]); off the turn, within [`QUOTA_PROBE_BOUND`].
+    /// Where that says nothing, the board's default cooldown stands.
+    pub(super) fn settled_refusal_of(
+        &self,
+        key: PaneKey,
+        since_ms: Option<u64>,
+    ) -> Option<cf_harness::record::Refusal> {
+        self.refusal_read(key, since_ms, true)
+    }
+
+    fn refusal_read(
+        &self,
+        key: PaneKey,
+        since_ms: Option<u64>,
+        ask_reset: bool,
+    ) -> Option<cf_harness::record::Refusal> {
         let ledger = self.board.ledger();
         let member = ledger.member(key.member).ok().flatten()?;
         let (on, name) = ledger.conversation_of(member.id, key.task).ok().flatten()?;
@@ -914,13 +935,31 @@ impl BoardRuntime {
         let (text, _) =
             crate::history::record_text(harness.as_ref(), &folders.place(&cwd, Some(&launch_dir)), &name, REFUSAL_MOST)
                 .ok()?;
-        let refusal = harness.record_refusal(&text)?;
+        let mut refusal = harness.record_refusal(&text)?;
         // An earlier turn's is not this one's.
         let this_turns = match (since_ms, refusal.at_ms) {
             (Some(since), Some(at)) => at.saturating_add(REFUSAL_CLOCK_SLACK_MS) >= since,
             _ => true,
         };
-        this_turns.then_some(refusal)
+        if !this_turns {
+            return None;
+        }
+        if ask_reset && refusal.refused == cf_harness::record::Refused::Quota && refusal.resets_at_ms.is_none() {
+            if let Some(probe) = harness.quota_reset_probe() {
+                // The model it ran on, as its record says, else the one it was launched on.
+                let model =
+                    harness.record_last_used(&text).map(|used| used.model).or_else(|| self.runs_on(&member).model);
+                refusal.resets_at_ms = crate::models::quota_reset(
+                    &self.cfg.env,
+                    harness.program(),
+                    probe,
+                    model.as_deref(),
+                    SystemClock.now_ms(),
+                    QUOTA_PROBE_BOUND,
+                );
+            }
+        }
+        Some(refusal)
     }
 
     pub(super) fn pane_ended(self: &Arc<Self>, key: PaneKey, pane_id: &str) {

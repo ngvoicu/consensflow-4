@@ -26,16 +26,24 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::record::{
-    field, iso_ms, lines, plain_name, text_of, Draft, Entry, LastUsed, RecordAt, RecordPlace, Who, DEPTH,
+    field, iso_ms, lines, plain_name, text_of, Draft, Entry, LastUsed, RecordAt, RecordPlace, Who, CODEX_DEPTH,
 };
 
 /// Where Codex keeps the rollout of the thread `name`: the file named
 /// `rollout-<time>-<name>.jsonl` in a folder of a day (`YYYY/MM/DD`) under the `sessions`
 /// folder of its home. Compressed, the same name ends in `.zst`.
+///
+/// Codex names a thread by a UUIDv7, whose time says the day: only the day folders around it are
+/// looked in ([`crate::record::day_folders`]). A name that is no UUIDv7 is looked for in the
+/// whole tree of days, three folders down.
 pub(super) fn at(place: &RecordPlace<'_>, name: &str) -> Result<RecordAt, String> {
     plain_name("Codex", name)?;
-    let home = place.env.path("CODEX_HOME").unwrap_or_else(|| place.env.home.join(".codex"));
-    Ok(RecordAt::Under { dir: home.join("sessions"), depth: DEPTH, path_ends_with: format!("-{name}.jsonl") })
+    let sessions = sessions_dir(&place.env);
+    let path_ends_with = format!("-{name}.jsonl");
+    Ok(match crate::record::uuidv7_ms(name) {
+        Some(ms) => RecordAt::UnderOneOf { dirs: crate::record::day_folders(&sessions, ms), depth: 0, path_ends_with },
+        None => RecordAt::Under { dir: sessions, depth: CODEX_DEPTH, path_ends_with },
+    })
 }
 
 /// Codex's `sessions` root folder (`$CODEX_HOME/sessions`, else `~/.codex/sessions`).
@@ -189,6 +197,12 @@ impl Rollout {
                 let query = field(field(payload, "action"), "query").cloned().unwrap_or(Value::Null);
                 call("web_search", Some(&serde_json::json!({ "query": query })))
             }
+            // An image the model made: what it was asked to draw, never the image itself (its
+            // `result`, the picture in base64).
+            Some("image_generation_call") => {
+                let prompt = field(payload, "revised_prompt").cloned().unwrap_or(Value::Null);
+                call("image_generation", Some(&serde_json::json!({ "prompt": prompt })))
+            }
             _ => return,
         };
         if let Some(tool) = tool {
@@ -325,43 +339,74 @@ fn settings_of(line: &Value) -> Option<LastUsed> {
     })
 }
 
-/// The refusal the record's last turn ended in, as Codex writes it: a `task_complete` whose `error` names its `codex_error_info`, the reset from the fullest window of the latest `rate_limits`. None where a
-/// later step of the agent's answered.
+/// The refusal the record's last turn ended in, as Codex writes it: an `error` event, or a
+/// `task_complete` whose `error` names it, by its `codex_error_info` and its message; a quota's
+/// reset from the fullest window of the latest `rate_limits`. None where a later turn began or
+/// the agent answered after it, or the turn it ended in ended with no error of its own.
 pub(super) fn refusal(text: &str) -> Option<crate::record::Refusal> {
     let mut last = None;
     let mut limits: Option<Value> = None;
+    // Whether an `error` event was written in the turn under way: Codex then ends the turn with
+    // a `task_complete` that carries no error, which does not clear it.
+    let mut errored_this_turn = false;
     for line in lines(text) {
         let payload = field(Some(&line), "payload");
-        if text_of(Some(&line), "type") != Some("event_msg") {
-            continue;
-        }
-        match text_of(payload, "type") {
-            Some("token_count") => {
+        let at_ms = || text_of(Some(&line), "timestamp").and_then(iso_ms);
+        match (text_of(Some(&line), "type"), text_of(payload, "type")) {
+            (Some("event_msg"), Some("token_count")) => {
                 if let Some(now) = field(payload, "rate_limits").filter(|now| now.is_object()) {
                     limits = Some(now.clone());
                 }
             }
-            Some("task_complete") => {
-                let error = field(payload, "error").filter(|error| !error.is_null());
-                last = error.and_then(|error| {
-                    let words = text_of(Some(error), "message").unwrap_or_default();
-                    let refused = crate::record::refused_for(None, text_of(Some(error), "codex_error_info"), words)?;
-                    Some(crate::record::Refusal {
-                        refused,
-                        said: crate::record::one_line(words),
-                        at_ms: text_of(Some(&line), "timestamp").and_then(iso_ms),
-                        resets_at_ms: if refused == crate::record::Refused::Quota {
-                            fullest_reset(limits.as_ref())
-                        } else {
-                            None
-                        },
-                    })
-                });
+            (Some("event_msg"), Some("task_started")) => {
+                last = None;
+                errored_this_turn = false;
+            }
+            (Some("event_msg"), Some("error")) => {
+                if let Some(refusal) = refused(payload, at_ms(), limits.as_ref()) {
+                    last = Some(refusal);
+                    errored_this_turn = true;
+                }
+            }
+            (Some("event_msg"), Some("task_complete")) => match field(payload, "error").filter(|e| !e.is_null()) {
+                Some(error) => last = refused(Some(error), at_ms(), limits.as_ref()),
+                None if errored_this_turn => {}
+                None => last = None,
+            },
+            // The agent said something after it: the turn went on.
+            (Some("event_msg"), Some("agent_message")) | (Some("response_item"), Some("message"))
+                if text_of(payload, "role").is_none_or(|role| role == "assistant") =>
+            {
+                last = None;
+                errored_this_turn = false;
             }
             _ => {}
         }
     }
     last
+}
+
+/// What an error of Codex's (an `error` event's payload, a `task_complete`'s `error`) is, from
+/// its `codex_error_info` and its `message`, where it is a refusal.
+fn refused(error: Option<&Value>, at_ms: Option<u64>, limits: Option<&Value>) -> Option<crate::record::Refusal> {
+    let words = text_of(error, "message").unwrap_or_default();
+    let refused = crate::record::refused_for(None, error_code(field(error, "codex_error_info")), words)?;
+    Some(crate::record::Refusal {
+        refused,
+        said: crate::record::one_line(words),
+        at_ms,
+        resets_at_ms: if refused == crate::record::Refused::Quota { fullest_reset(limits) } else { None },
+    })
+}
+
+/// A `codex_error_info`'s code: the text itself, or the one field's name of a code that carries
+/// more (`{"http_connection_failed": {…}}`).
+fn error_code(info: Option<&Value>) -> Option<&str> {
+    match info? {
+        Value::String(code) => Some(code),
+        Value::Object(fields) if fields.len() == 1 => fields.keys().next().map(String::as_str),
+        _ => None,
+    }
 }
 
 /// When the fuller of the two windows of Codex's rate limits resets, in milliseconds.
@@ -618,16 +663,27 @@ mod tests {
 
     #[test]
     fn the_rollout_is_the_file_named_for_its_thread_under_sessions() {
+        // A UUIDv7 thread begun at 2026-11-02T08:59:05Z: its day in UTC, the day before and after.
         let name = "01a19b7b-d0b3-7072-bcfc-176c99f2a577";
-        let under = |dir: PathBuf| RecordAt::Under {
-            dir,
-            depth: crate::record::DEPTH,
+        let under = |sessions: PathBuf| RecordAt::UnderOneOf {
+            dirs: ["02", "01", "03"].iter().map(|day| sessions.join("2026").join("11").join(day)).collect(),
+            depth: 0,
             path_ends_with: format!("-{name}.jsonl"),
         };
         let home = Path::new("/made/up/home");
         let default_place =
             RecordPlace { env: crate::HostEnv::empty(home), cwd: Path::new("/made/up/project"), launch_dir: None };
         assert_eq!(at(&default_place, name), Ok(under(home.join(".codex").join("sessions"))));
+        // A name that is no UUIDv7: the whole tree of days, three folders down.
+        let v4 = "0d6f4f3e-1111-4222-8333-444455556666";
+        assert_eq!(
+            at(&default_place, v4),
+            Ok(RecordAt::Under {
+                dir: home.join(".codex").join("sessions"),
+                depth: crate::record::CODEX_DEPTH,
+                path_ends_with: format!("-{v4}.jsonl"),
+            })
+        );
         let codex = Path::new("/made/up/codex");
         let lookup = |k: &str| (k == "CODEX_HOME").then(|| codex.to_path_buf());
         let custom_place = RecordPlace {
@@ -672,6 +728,54 @@ mod tests {
         assert_eq!(refusal(&text(&[full, busy])), None);
     }
 
+    fn error_event(info: Value, words: &str, at: &str) -> Value {
+        json!({"timestamp": at, "type": "event_msg", "payload": {"type": "error", "message": words,
+               "codex_error_info": info}})
+    }
+
+    fn started(at: &str) -> Value {
+        json!({"timestamp": at, "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t2"}})
+    }
+
+    /// Codex writes a refusal as an `error` event, and ends the turn with a `task_complete` of
+    /// no error: the refusal stands until a later turn or the agent's answer.
+    #[test]
+    fn an_error_event_for_a_usage_limit_is_a_quota_with_its_reset_and_a_spend_limit_is_credits() {
+        use crate::record::Refused;
+        let at = "2026-12-03T10:00:05.000Z";
+        let full = limits(100.0, 1_793_640_000, 40.0, 1_794_000_000, at);
+        let limit = error_event(json!("usage_limit_exceeded"), "You've hit your usage limit.", at);
+        let read = refusal(&text(&[full.clone(), limit.clone(), ended(None, at)])).unwrap();
+        assert_eq!(
+            (read.refused, read.at_ms, read.resets_at_ms, read.said.as_str()),
+            (Refused::Quota, iso_ms(at), Some(1_793_640_000_000), "You've hit your usage limit.")
+        );
+        // Each spend limit of the account's, by its code: credits, with no reset.
+        for code in
+            ["api_key_spend_limit_exceeded", "project_spend_limit_exceeded", "organization_spend_limit_exceeded"]
+        {
+            let spent = error_event(json!(code), "Spend limit reached.", at);
+            let read = refusal(&text(&[full.clone(), spent, ended(None, at)])).unwrap();
+            assert_eq!((read.refused, read.resets_at_ms), (Refused::Credits, None), "{code}");
+        }
+        // A code that carries more is read by its name.
+        let carried = error_event(json!({"usage_limit_exceeded": {"plan": "plus"}}), "Limit.", at);
+        assert_eq!(refusal(&text(&[carried])).map(|r| r.refused), Some(Refused::Quota));
+        // One session's own budget is no account's limit.
+        let budget = error_event(json!("session_budget_exceeded"), "This session has exceeded its budget.", at);
+        assert_eq!(refusal(&text(&[full.clone(), budget, ended(None, at)])), None);
+        // A later turn, or the agent's answer, clears it.
+        let later = "2026-12-03T11:00:00.000Z";
+        assert_eq!(refusal(&text(&[limit.clone(), ended(None, at), started(later)])), None);
+        assert_eq!(refusal(&text(&[limit.clone(), answered("Done.")])), None);
+        let said = json!({"type": "event_msg", "payload": {"type": "agent_message", "message": "Done."}});
+        assert_eq!(refusal(&text(&[limit.clone(), said])), None);
+        // A later turn that ended refused again is that refusal.
+        let again =
+            [limit, ended(None, at), started(later), error_event(json!("usage_limit_exceeded"), "Again.", later)];
+        assert_eq!(refusal(&text(&again)).map(|r| r.said), Some("Again.".to_owned()));
+    }
+
     /// Each entry's who, and its words.
     fn whose(entries: &[Entry]) -> Vec<(Who, &str)> {
         entries.iter().map(|entry| (entry.who, entry.text.as_str())).collect()
@@ -706,6 +810,8 @@ mod tests {
                 json!({"type": "local_shell_call", "call_id": "c2", "action": {"type": "exec", "command": ["git", "status"]}}),
             ),
             item(json!({"type": "web_search_call", "action": {"type": "search", "query": "serde preserve_order"}})),
+            item(json!({"type": "image_generation_call", "id": "ig_1", "status": "completed",
+                "revised_prompt": "A red fox in the snow", "result": "iVBORw0KGgoAAAANSUhEUgAA"})),
         ];
         assert_eq!(
             whose(&entries(&text(&lines))),
@@ -714,6 +820,8 @@ mod tests {
                 (Tool, "shell command: [\"ls\",\"-a\"]"),
                 (Tool, "shell command: [\"git\",\"status\"]"),
                 (Tool, "web_search query: serde preserve_order"),
+                // What was asked of the picture, never the picture.
+                (Tool, "image_generation prompt: A red fox in the snow"),
             ]
         );
     }
