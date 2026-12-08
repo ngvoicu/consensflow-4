@@ -7,37 +7,42 @@ import type { MemberSpec } from "../bindings/MemberSpec";
 import type { MemberView } from "../bindings/MemberView";
 import type { Tier } from "../bindings/Tier";
 
-/** The roles that take tasks from the Chief or a lead, as they are listed. */
+/** The roles that take tasks from the Chief or a lead, in canonical display order. */
 export type TakingRole = "worker" | "frontend" | "architect" | "researcher" | "advisor" | "reviewer" | "tester" | "integrator" | "designer";
+/** Every role configured inside `SlotGrid` (tier-less Leads first, then taking roles). */
+export type SlotRole = "lead" | TakingRole;
 export const TAKING_ROLES: Array<{ role: TakingRole; name: string; does: string }> = [
-  { role: "worker", name: "worker", does: "changes the project's files" },
-  { role: "frontend", name: "frontend designer", does: "decides and builds how screens look, feel and move" },
-  { role: "architect", name: "architect", does: "designs the software before it is built" },
-  { role: "researcher", name: "researcher", does: "finds what is asked, and says where" },
-  { role: "advisor", name: "advisor", does: "answers a question" },
-  { role: "reviewer", name: "reviewer", does: "reviews work and reports what it found" },
-  { role: "tester", name: "tester", does: "runs and tests" },
-  { role: "integrator", name: "integrator", does: "brings accepted work together, and runs the checks" },
-  { role: "designer", name: "image designer", does: "draws images with Codex's image tool (no tier; one a project)" },
+  { role: "worker", name: "worker", does: "edits project files and runs checks" },
+  { role: "frontend", name: "frontend designer", does: "designs and builds UI layout, styles, and motion" },
+  { role: "architect", name: "architect", does: "designs architecture, APIs, and contracts before build" },
+  { role: "researcher", name: "researcher", does: "investigates code, docs, and web with sourced findings" },
+  { role: "advisor", name: "advisor", does: "weighs trade-offs and recommends options" },
+  { role: "reviewer", name: "reviewer", does: "reviews finished work and reports numbered findings" },
+  { role: "tester", name: "tester", does: "runs checks and writes requested tests" },
+  { role: "integrator", name: "integrator", does: "combines accepted work and runs checks" },
+  { role: "designer", name: "image designer", does: "generates images with Codex (no tier; max 1)" },
+];
+export const SLOT_ROLES: Array<{ role: SlotRole; name: string; does: string }> = [
+  { role: "lead", name: "lead", does: "owns features end-to-end and delegates subtasks (no tier; up to 5)" },
+  ...TAKING_ROLES,
 ];
 
-/** The image designer: on a harness that can generate images (Codex), with no model, effort or tier. */
-export const DESIGNER_HARNESS = "codex";
+const DEFAULT_DESIGNER_HARNESS = "codex";
 
 /** Returns the harness id capable of generating images, derived from host metadata with fallback. */
 export function designerHarness(harnesses?: ReadonlyArray<Pick<HarnessView, "id" | "canGenerateImages">>): string {
-  return harnesses?.find((h) => h.canGenerateImages)?.id ?? DESIGNER_HARNESS;
+  return harnesses?.find((h) => h.canGenerateImages)?.id ?? DEFAULT_DESIGNER_HARNESS;
 }
 
-/** A role as it is said: "frontend designer" for frontend, else its word. */
+/** A role's display label: "frontend designer" for frontend, "image designer" for designer, else its word. */
 export function roleName(role: MemberRole): string {
-  return TAKING_ROLES.find((one) => one.role === role)?.name ?? role;
+  return SLOT_ROLES.find((one) => one.role === role)?.name ?? role;
 }
 
-/** The four work tiers, the most critical first. */
+/** The four work tiers, highest first. */
 export const TIERS: Tier[] = ["critical", "complex", "standard", "light"];
 
-import { isCoordinator, takesTasks } from "./roles";
+import { hasOwnHands, hasTier, takesTasks } from "./roles";
 export { allowsBackup, hasOwnHands, hasTier, holdsWork, isCoordinator, outlivesTasks, slotCap, takesTasks } from "./roles";
 
 /** The most a project's name and description hold; the board refuses more. */
@@ -73,10 +78,10 @@ export interface MemberDraft {
    * as they are, shown, and cleared on asking. A new member has none; none are typed.
    */
   args: string[];
-  /** A Chief's or a lead's "do with your own hands". */
+  /** Chief's "do with your own hands" setting (Chief only). */
   ownHands: boolean;
-  /** For a member that takes tasks: its role, and its tier, which the person chooses. */
-  role: TakingRole;
+  /** Role and optional tier for `SlotGrid` members (Leads and taking roles). */
+  role: SlotRole;
   tier: Tier | "";
 }
 
@@ -88,37 +93,43 @@ export function draftOf(member: MemberView): MemberDraft {
     effort: member.effort ?? "",
     read: null,
     args: member.args,
-    ownHands: member.ownHands,
-    role: takesTasks(member.role) ? (member.role as TakingRole) : "worker",
+    ownHands: hasOwnHands(member.role) && member.ownHands,
+    role: member.role === "lead" || takesTasks(member.role) ? (member.role as SlotRole) : "worker",
     tier: member.tier ?? "",
   };
 }
 
-/** A member as it is asked for: the Chief, a lead, Counsel, or one that takes tasks. */
+/** Builds a wire `MemberSpec` from a form draft. */
 export function specOf(draft: MemberDraft, kind: "chief" | "lead" | "counsel" | "taking"): MemberSpec {
   const role: MemberRole = kind === "taking" ? draft.role : kind;
   const designer = role === "designer";
   return {
     name: draft.name.trim(),
     role,
-    harness: designer ? DESIGNER_HARNESS : draft.harness,
+    harness: designer ? DEFAULT_DESIGNER_HARNESS : draft.harness,
     model: designer || draft.model === "" ? null : draft.model,
     effort: designer || draft.model === "" || draft.effort === "" ? null : draft.effort,
     read: designer ? null : draft.read,
     args: draft.args,
-    ownHands: isCoordinator(role) && draft.ownHands,
-    tier: kind === "taking" && !designer && draft.tier !== "" ? draft.tier : null,
+    ownHands: hasOwnHands(role) && draft.ownHands,
+    tier: hasTier(role) && draft.tier !== "" ? draft.tier : null,
     backupOf: null,
   };
 }
 
-/** The role a member holds as a slot; a backup holds none of its own. */
-export function rolesOf(member: Pick<MemberView, "role" | "backupOf">): MemberRole[] {
-  return member.backupOf !== null ? [] : [member.role];
-}
-
-/** How a new member of a role is named first: its letters, and the next free number. */
-export const NAME_PREFIX: Record<TakingRole, string> = { worker: "w", frontend: "fe", architect: "ar", researcher: "rs", advisor: "ad", reviewer: "r", tester: "t", integrator: "i", designer: "d" };
+/** Default handle prefix for each `SlotGrid` role. */
+export const NAME_PREFIX: Record<SlotRole, string> = {
+  lead: "lead",
+  worker: "w",
+  frontend: "fe",
+  architect: "ar",
+  researcher: "rs",
+  advisor: "ad",
+  reviewer: "r",
+  tester: "t",
+  integrator: "i",
+  designer: "d",
+};
 
 const MEMBER_NAME_MAX = 32;
 const MODEL_NAME_PREFIXES = [
@@ -249,10 +260,7 @@ export function projectToShow(listed: string[] | null, shown: string | null, jus
   return listed[0] ?? null;
 }
 
-/** The most leads a new project or new hire allows; existing 3-lead projects stay grandfathered. */
-export const LEADS_MOST = 2;
-
-/** The most parallel primary instances allowed inside one tiered `(role, tier)` slot. */
+/** Maximum parallel primary instances allowed inside one multi-instance slot. */
 export const SLOT_INSTANCES_MOST = 5;
 
 /**

@@ -1,12 +1,12 @@
-// Multi-column resizable and collapsible workspace layout (`A2-14`, `#18`, `#30`).
+// Multi-column resizable and collapsible workspace layout (`A2-14`, `#18`, `#30`, `CCB-20`).
 //
-// Adaptive left-to-right columns (to the right of the Projects sidebar):
-//   [Leads (when >= 1 lead)] | [Chief (when Chief staffed)] | [Board (always)] | [Workers (when >= 1 shown)]
+// Left-to-right columns (to the right of the Projects sidebar):
+//   [Counsel (0..2, hidden when 0)] | [Chief (always)] | [Board (always)] | [Terminals (closed until clicked)]
 //
-// Horizontal shares are persisted per visible column set (`shares.<cols>`) only on explicit
-// user drags. Minimum widths (320px per terminal column, 280px for board) are always enforced;
-// when minimums exceed room width (e.g. 960px window), non-focused columns degrade automatically
-// to 34px slim rails via CSS display:none without writing derived rails to storage.
+// Horizontal shares persist per visible column set (`shares.<cols>`) only on explicit user drags.
+// Minimum widths (320px per terminal column, 280px for board) are always enforced; when minimums
+// exceed room width, non-focused columns auto-rail to 34px via CSS display:none without writing
+// derived rails to storage.
 
 /** Vertical drag divider between adjacent workspace columns. */
 export const DIVIDER = 12;
@@ -14,30 +14,29 @@ export const DIVIDER = 12;
 export const RAIL_WIDTH = 34;
 /** Minimum usable width of the Kanban board column. */
 export const BOARD_LEAST = 280;
-/** Minimum usable width of any terminal column (Leads, Chief, Workers; `#18`). */
+/** Minimum usable width of any terminal column (Counsel, Chief, Terminals; `#18`). */
 export const TERMINAL_LEAST = 320;
-/** Minimum usable height of each Lead pane inside the Leads column (`head + 10 rows`, `#18`). */
-export const LEAD_MIN_HEIGHT = 190;
-/** Height of the horizontal resize handle between stacked Lead panes. */
-export const LEAD_DIVIDER = 10;
+/** Minimum usable height of each Counsel pane inside the Counsel column (`head + 10 rows`, `#18`). */
+export const COUNSEL_MIN_HEIGHT = 190;
+/** Height of the horizontal resize handle between stacked Counsel panes. */
+export const COUNSEL_DIVIDER = 10;
 
-export type WorkspaceColumn = "leads" | "chief" | "board" | "workers";
-export const COLUMN_ORDER: readonly WorkspaceColumn[] = ["leads", "chief", "board", "workers"];
+export type WorkspaceColumn = "counsel" | "chief" | "board" | "terminals";
+export const COLUMN_ORDER: readonly WorkspaceColumn[] = ["counsel", "chief", "board", "terminals"];
 
 export type Panel = "projects" | WorkspaceColumn;
 
 export interface Folds {
   projects: boolean;
-  leads: boolean;
+  counsel: boolean;
   chief: boolean;
   board: boolean;
-  workers: boolean;
+  terminals: boolean;
 }
 
 export interface ColumnPresence {
-  hasLeads: boolean;
-  hasChief: boolean;
-  hasShownWorkers: boolean;
+  hasCounsel: boolean;
+  hasShownTerminals: boolean;
 }
 
 export interface ResolvedColumn {
@@ -59,32 +58,30 @@ export function minWidthOf(column: WorkspaceColumn): number {
 }
 
 /** Visible workspace columns in canonical left-to-right order. */
-export function presentColumns({ hasLeads, hasChief, hasShownWorkers }: ColumnPresence): WorkspaceColumn[] {
+export function presentColumns({ hasCounsel, hasShownTerminals }: ColumnPresence): WorkspaceColumn[] {
   const cols: WorkspaceColumn[] = [];
-  if (hasLeads) cols.push("leads");
-  if (hasChief) cols.push("chief");
-  cols.push("board");
-  if (hasShownWorkers) cols.push("workers");
+  if (hasCounsel) cols.push("counsel");
+  cols.push("chief", "board");
+  if (hasShownTerminals) cols.push("terminals");
   return cols;
 }
 
 /**
  * Default horizontal width shares for a set of present columns:
- * - Leads + Chief + Board => 1/3 | 1/3 | 1/3
- * - Chief + Board or Leads + Board => 1/2 | 1/2
- * - Board alone => 1
- * - With Workers open => Workers gets 28%, base columns share the remaining 72% proportionally.
+ * - Counsel + Chief + Board => 1/3 | 1/3 | 1/3
+ * - Chief + Board => 1/2 | 1/2
+ * - With Terminals open => Terminals gets 28%, base columns share the remaining 72% proportionally.
  */
 export function defaultShares(present: readonly WorkspaceColumn[]): Record<WorkspaceColumn, number> {
-  const result: Record<WorkspaceColumn, number> = { leads: 0, chief: 0, board: 0, workers: 0 };
+  const result: Record<WorkspaceColumn, number> = { counsel: 0, chief: 0, board: 0, terminals: 0 };
   if (present.length === 0) {
     result.board = 1;
     return result;
   }
-  const hasWorkers = present.includes("workers");
-  const base = present.filter((c) => c !== "workers");
-  if (hasWorkers && base.length > 0) {
-    result.workers = 0.28;
+  const hasTerminals = present.includes("terminals");
+  const base = present.filter((c) => c !== "terminals");
+  if (hasTerminals && base.length > 0) {
+    result.terminals = 0.28;
     const each = (1 - 0.28) / base.length;
     for (const c of base) {
       result[c] = each;
@@ -113,7 +110,6 @@ export function toggled(folds: Folds, panel: Panel, present: readonly WorkspaceC
     if (fallback) {
       next[fallback] = false;
     } else {
-      // Only column present cannot be collapsed.
       return folds;
     }
   }
@@ -121,7 +117,7 @@ export function toggled(folds: Folds, panel: Panel, present: readonly WorkspaceC
 }
 
 /** Degradation order when window width cannot satisfy all expanded minimums (lowest priority first). */
-const DEGRADE_ORDER: readonly WorkspaceColumn[] = ["workers", "leads", "chief", "board"];
+const DEGRADE_ORDER: readonly WorkspaceColumn[] = ["terminals", "counsel", "chief", "board"];
 
 /**
  * Resolves exact pixel widths and non-persisted auto-rail degradation for the active columns.
@@ -141,7 +137,6 @@ export function resolveColumns(
   const autoRailed = new Set<WorkspaceColumn>();
   const isCollapsed = (c: WorkspaceColumn) => folds[c] || autoRailed.has(c);
 
-  // Ensure at least one present column is expanded even if persisted folds collapsed all.
   const expandedList = () => present.filter((c) => !isCollapsed(c));
   const initialExpanded = expandedList();
   const forceOpen: WorkspaceColumn | null =
@@ -159,7 +154,6 @@ export function resolveColumns(
     return sum;
   };
 
-  // Auto-rail non-focused columns in degradation order until minimums fit or only 1 column remains.
   if (roomWidth > 0) {
     while (present.filter((c) => !effectivelyCollapsed(c)).length > 1 && neededPx() > roomWidth) {
       const candidate =
@@ -176,7 +170,6 @@ export function resolveColumns(
   const railedCount = present.length - expanded.length;
   const available = Math.max(0, roomWidth - railedCount * RAIL_WIDTH - dividersPx);
 
-  // Water-fill proportional distribution honoring each expanded column's minimum width.
   const weights = new Map<WorkspaceColumn, number>();
   let totalWeight = 0;
   for (const c of expanded) {
@@ -191,7 +184,6 @@ export function resolveColumns(
   let remainingPx = available;
   let remainingWeight = totalWeight;
 
-  // Iteratively lock any column whose proportional share falls below its minimum width.
   for (;;) {
     let lockedAny = false;
     for (const c of expanded) {
@@ -240,16 +232,20 @@ export function resolveColumns(
 }
 
 /**
- * Updates horizontal shares when the person drags the divider between `leftId` and `rightId`
- * by `deltaPx`, clamping both sides to their minimum widths without altering unrelated columns.
+ * Updates horizontal shares when the user drags the divider between `leftId` and `rightId`
+ * by `deltaPx`, preserving saved shares of any currently collapsed columns (`CCB-20`).
  */
 export function dragAdjacentShares(
   resolved: readonly ResolvedColumn[],
   leftId: WorkspaceColumn,
   rightId: WorkspaceColumn,
   deltaPx: number,
+  previous?: Partial<Record<WorkspaceColumn, number>>,
 ): Record<WorkspaceColumn, number> {
+  const present = resolved.map((c) => c.id);
+  const defaults = defaultShares(present);
   const expanded = resolved.filter((c) => !c.collapsed);
+  const collapsed = resolved.filter((c) => c.collapsed);
   const left = expanded.find((c) => c.id === leftId);
   const right = expanded.find((c) => c.id === rightId);
   const totalPx = expanded.reduce((sum, c) => sum + c.widthPx, 0);
@@ -262,31 +258,45 @@ export function dragAdjacentShares(
     nextWidths.set(leftId, clampedLeft);
     nextWidths.set(rightId, pairPx - clampedLeft);
   }
-  const result: Record<WorkspaceColumn, number> = { leads: 0, chief: 0, board: 0, workers: 0 };
+  const result: Record<WorkspaceColumn, number> = { counsel: 0, chief: 0, board: 0, terminals: 0 };
+  let collapsedSum = 0;
+  for (const c of collapsed) {
+    const prev = previous?.[c.id];
+    const share = typeof prev === "number" && Number.isFinite(prev) && prev > 0 ? prev : defaults[c.id];
+    result[c.id] = share;
+    collapsedSum += share;
+  }
+  const expandedBudget = collapsedSum < 0.99 ? 1 - collapsedSum : 1;
   if (totalPx > 0) {
     for (const c of expanded) {
-      result[c.id] = (nextWidths.get(c.id) ?? c.widthPx) / totalPx;
+      result[c.id] = ((nextWidths.get(c.id) ?? c.widthPx) / totalPx) * expandedBudget;
+    }
+  }
+  const total = present.reduce((sum, id) => sum + result[id], 0);
+  if (total > 0) {
+    for (const id of present) {
+      result[id] /= total;
     }
   }
   return result;
 }
 
-/** Default vertical split ratios for 1..3 stacked Lead panes (`1 -> [1]`, `2 -> [0.5, 0.5]`, `3 -> [1/3, 1/3, 1/3]`). */
-export function defaultLeadSplits(count: number): number[] {
+/** Default vertical split ratios for 1..2 stacked Counsel panes (`1 -> [1]`, `2 -> [0.5, 0.5]`). */
+export function defaultCounselSplits(count: number): number[] {
   if (count <= 0) return [];
   return Array.from({ length: count }, () => 1 / count);
 }
 
-/** Adjusts adjacent vertical Lead pane ratios by `deltaPx`, enforcing `LEAD_MIN_HEIGHT` (`head + 10 rows`). */
-export function dragLeadSplit(splits: readonly number[], index: number, deltaPx: number, totalHeight: number): number[] {
+/** Adjusts adjacent vertical Counsel pane ratios by `deltaPx`, enforcing `COUNSEL_MIN_HEIGHT`. */
+export function dragCounselSplit(splits: readonly number[], index: number, deltaPx: number, totalHeight: number): number[] {
   if (splits.length < 2 || index < 0 || index >= splits.length - 1) {
     return [...splits];
   }
-  const dividers = (splits.length - 1) * LEAD_DIVIDER;
+  const dividers = (splits.length - 1) * COUNSEL_DIVIDER;
   const usable = Math.max(1, totalHeight - dividers);
   const next = [...splits];
   const pair = (next[index] ?? 0) + (next[index + 1] ?? 0);
-  const minShare = usable >= splits.length * LEAD_MIN_HEIGHT ? LEAD_MIN_HEIGHT / usable : pair * 0.2;
+  const minShare = usable >= splits.length * COUNSEL_MIN_HEIGHT ? COUNSEL_MIN_HEIGHT / usable : pair * 0.2;
   const clamped = Math.max(minShare, Math.min(pair - minShare, (next[index] ?? 0) + deltaPx / usable));
   next[index] = clamped;
   next[index + 1] = pair - clamped;
@@ -295,7 +305,39 @@ export function dragLeadSplit(splits: readonly number[], index: number, deltaPx:
 
 // Local browser persistence (safe when storage is unavailable or refuses).
 
-const key = (name: string) => `cf4.layout.${name}`;
+const PREFIX = "cf4.layout.";
+const key = (name: string) => `${PREFIX}${name}`;
+
+const LEGACY_KEYS = new Set(["col.leads", "col.workers"]);
+
+/** Removes obsolete alpha.9 `cf4.layout.*` keys (`leads`/`workers`) once at app load (`CCB-20`). */
+export function purgeLegacyLayoutKeys(): void {
+  try {
+    const storage = globalThis.localStorage;
+    if (!storage) return;
+    const toRemove: string[] = [];
+    for (let i = 0; i < storage.length; i += 1) {
+      const full = storage.key(i);
+      if (!full || !full.startsWith(PREFIX)) continue;
+      const suffix = full.slice(PREFIX.length);
+      if (
+        LEGACY_KEYS.has(suffix) ||
+        suffix.startsWith("lead-splits.") ||
+        suffix.startsWith("leads.folded.") ||
+        (suffix.startsWith("shares.") && (suffix.includes("leads") || suffix.includes("workers")))
+      ) {
+        toRemove.push(full);
+      }
+    }
+    for (const full of toRemove) {
+      storage.removeItem(full);
+    }
+  } catch {
+    // No storage.
+  }
+}
+
+purgeLegacyLayoutKeys();
 
 export function kept(name: string): string | null {
   try {
@@ -326,14 +368,12 @@ export function keptShares(present: readonly WorkspaceColumn[]): Record<Workspac
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     let sum = 0;
-    const out: Record<WorkspaceColumn, number> = { leads: 0, chief: 0, board: 0, workers: 0 };
+    const out: Record<WorkspaceColumn, number> = { counsel: 0, chief: 0, board: 0, terminals: 0 };
     for (const col of present) {
       const val = parsed[col];
-      if (typeof val !== "number" || !Number.isFinite(val) || val <= 0) {
-        return defaults;
-      }
-      out[col] = val;
-      sum += val;
+      const weight = typeof val === "number" && Number.isFinite(val) && val > 0 ? val : defaults[col];
+      out[col] = weight;
+      sum += weight;
     }
     if (sum <= 0) return defaults;
     for (const col of present) {
@@ -346,13 +386,15 @@ export function keptShares(present: readonly WorkspaceColumn[]): Record<Workspac
 }
 
 export function keepShares(present: readonly WorkspaceColumn[], shares: Partial<Record<WorkspaceColumn, number>>): void {
+  const defaults = defaultShares(present);
   const payload: Partial<Record<WorkspaceColumn, number>> = {};
   let sum = 0;
   for (const col of present) {
     const val = shares[col];
-    if (typeof val === "number" && Number.isFinite(val) && val > 0) {
-      payload[col] = val;
-      sum += val;
+    const weight = typeof val === "number" && Number.isFinite(val) && val > 0 ? val : defaults[col];
+    if (weight > 0) {
+      payload[col] = weight;
+      sum += weight;
     }
   }
   if (sum <= 0) return;
@@ -367,10 +409,10 @@ export function keepShares(present: readonly WorkspaceColumn[], shares: Partial<
 export function keptFolds(): Folds {
   return {
     projects: kept("projects") === "hidden",
-    leads: kept("col.leads") === "hidden",
+    counsel: kept("col.counsel") === "hidden",
     chief: kept("col.chief") === "hidden",
     board: kept("col.board") === "hidden",
-    workers: kept("col.workers") === "hidden",
+    terminals: kept("col.terminals") === "hidden",
   };
 }
 
@@ -381,10 +423,10 @@ export function keepFolds(folds: Folds): void {
   }
 }
 
-export function keptLeadSplits(count: number): number[] {
-  const defaults = defaultLeadSplits(count);
+export function keptCounselSplits(project: string, count: number): number[] {
+  const defaults = defaultCounselSplits(count);
   if (count <= 1) return defaults;
-  const raw = kept(`lead-splits.${count}`);
+  const raw = kept(`counsel.split.${project}`);
   if (!raw) return defaults;
   try {
     const parsed = JSON.parse(raw) as unknown;
@@ -398,9 +440,9 @@ export function keptLeadSplits(count: number): number[] {
   }
 }
 
-export function keepLeadSplits(count: number, splits: readonly number[]): void {
+export function keepCounselSplits(project: string, count: number, splits: readonly number[]): void {
   if (count <= 1 || splits.length !== count) return;
   const sum = splits.reduce((a, b) => a + b, 0);
   if (sum <= 0) return;
-  keep(`lead-splits.${count}`, JSON.stringify(splits.map((n) => n / sum)));
+  keep(`counsel.split.${project}`, JSON.stringify(splits.map((n) => n / sum)));
 }

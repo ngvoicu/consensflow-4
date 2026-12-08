@@ -156,9 +156,9 @@ describe("ARCH-27 UI hardening", () => {
         nameInput2.dispatchEvent(new Event("input", { bubbles: true }));
       }
     });
-    const fireButtons = [...at.querySelectorAll<HTMLButtonElement>(".slot-open-row fieldset button")].filter((b) => b.textContent === "Fire");
-    expect(fireButtons.length).toBe(2);
-    await act(async () => fireButtons[0]?.click());
+    const removeButtons = [...at.querySelectorAll<HTMLButtonElement>(".slot-open-row fieldset button")].filter((b) => b.textContent === "Remove");
+    expect(removeButtons.length).toBe(2);
+    await act(async () => removeButtons[0]?.click());
 
     // Remaining worker keeps "second-custom" cleanly.
     const remaining = at.querySelector<HTMLInputElement>("input[aria-label='Name of worker 1']");

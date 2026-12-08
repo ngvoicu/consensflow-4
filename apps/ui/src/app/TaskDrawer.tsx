@@ -6,6 +6,7 @@ import type { Bridge } from "../host/bridge";
 import { finishedTaskKeepReason } from "./Board";
 import { LinkifiedText } from "./markdown";
 import { Problem } from "./parts";
+import { takesTasks } from "./roles";
 import { acceptedAs, columnOf, harnessName, stateWords, taskTerminals } from "./words";
 
 /**
@@ -36,8 +37,8 @@ export function TaskDrawer({
   const [said, setSaid] = useState<string[] | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [note, setNote] = useState("");
-  // Who a task may be given to: a worker (never a backup), or a lead for a feature of its own (`ARCH-27`); never Chief or Counsel.
-  const workers = board.members.filter((m) => m.role !== "chief" && m.role !== "counsel" && m.backupOf === null);
+  // Human-assignable members: task-taking primaries only (Chief assigns features to Leads).
+  const workers = board.members.filter((m) => takesTasks(m.role) && m.backupOf === null);
   const [pickedMember, setMember] = useState(workers[0]?.name ?? "");
   const member = workers.some((w) => w.name === pickedMember) ? pickedMember : (workers[0]?.name ?? "");
   const holder = board.members.find((one) => one.name === task.assignee);
@@ -95,7 +96,7 @@ export function TaskDrawer({
           </button>
         </div>
         <p className="drawer-meta">
-          {stands} · {holder ? `held by @${holder.name} (${harnessName(holder.harness)})` : task.assignee ? `held by @${task.assignee}` : "held by nobody yet"}
+          {stands} · {holder ? `assigned to @${holder.name} (${harnessName(holder.harness)})` : task.assignee ? `assigned to @${task.assignee}` : "unassigned"}
         </p>
         {holder && onShowTerminal && taskTerminals(holder).some((terminal) => terminal.task === task.id) ? (
           <div className="drawer-actions">

@@ -43,7 +43,12 @@
   padding: 10px 12px 12px;
   background: linear-gradient(90deg, rgba(252, 211, 77, .06), transparent 45%), var(--deep);
 }
-.foryou-head { display: flex; align-items: center; gap: 10px; min-height: 30px; flex-wrap: wrap; }
+.foryou[data-empty="true"] {
+  border-color: var(--line-soft);
+  background: var(--deep);
+  padding: 7px 12px;
+}
+.foryou-head { display: flex; align-items: center; gap: 10px; min-height: 28px; flex-wrap: wrap; }
 .foryou-name {
   margin: 0;
   font: 700 11px/1 var(--mono);
@@ -52,6 +57,8 @@
   color: var(--amber);
 }
 .foryou-status { margin-left: auto; font: 600 11px var(--mono); color: var(--amber); }
+.foryou[data-empty="true"] .foryou-name,
+.foryou[data-empty="true"] .foryou-status { color: var(--muted); }
 
 /* The kanban: a row per member, a column per state. A board too narrow for its columns
    scrolls sideways rather than crush them: the staff column, and each state's room for a
@@ -108,7 +115,6 @@
    button; folded, what of it needs the person beside it, each in its state's colour (CF3 style). */
 .kanban tbody.role-group { --group-accent: var(--violet); }
 .kanban tbody.role-group[data-group="lead"] { --group-accent: #34d399; }
-.kanban tbody.role-group[data-group="counsel"] { --group-accent: #e879f9; }
 .kanban tbody.role-group[data-group="worker"] { --group-accent: #a78bfa; }
 .kanban tbody.role-group[data-group="frontend"] { --group-accent: #f472b6; }
 .kanban tbody.role-group[data-group="architect"] { --group-accent: #38bdf8; }
@@ -179,7 +185,7 @@
 .group-mark::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--mark); }
 .group-mark[data-mark="working"] { --mark: var(--violet); --mark-ground: rgba(167, 139, 250, .12); }
 .group-mark[data-mark="working"]::before { box-shadow: 0 0 8px var(--glow); }
-.group-mark:is([data-mark="held"], [data-mark="waiting"]) { --mark: var(--amber); --mark-ground: rgba(252, 211, 77, .1); }
+.group-mark[data-mark="waiting"] { --mark: var(--amber); --mark-ground: rgba(252, 211, 77, .1); }
 .group-mark[data-mark="done"] { --mark: var(--ok); --mark-ground: rgba(110, 231, 183, .1); }
 .group-mark[data-mark="attention"] { --mark: var(--danger); --mark-ground: rgba(248, 113, 113, .12); }
 .kanban tbody td, .kanban tbody th {
@@ -194,29 +200,28 @@
 .row-head { text-align: left; font-weight: normal; }
 .row-title { display: flex; align-items: flex-start; gap: 8px; }
 .row-title .lamp { margin-top: 2px; }
-/* A worker is named as it is, in lower case; the Chief is a label, and stays capitals. */
+/* Member handles keep their original casing; only the Chief label stays uppercase. */
 .row-name { min-width: 0; font: 600 12px/1.35 var(--mono); letter-spacing: 0; overflow-wrap: anywhere; }
 tr[data-role="chief"] .row-name { font: 700 11px/1.35 var(--mono); letter-spacing: .16em; text-transform: uppercase; }
-tr[data-role="lead"] .row-name { font: 700 11px/1.35 var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--lead-seat, #34d399); }
-tr[data-role="lead"][data-lead-index="0"] { --lead-seat: #34d399; }
-tr[data-role="lead"][data-lead-index="1"] { --lead-seat: #38bdf8; }
-tr[data-role="lead"][data-lead-index="2"] { --lead-seat: #fbbf24; }
-tr[data-role="counsel"] .row-name { font: 700 11px/1.35 var(--mono); letter-spacing: .14em; text-transform: uppercase; color: #e879f9; }
-tr[data-backup="true"] > th.row-head { padding-left: 16px; }
-.team-kind {
-  flex: none;
-  padding: 2px 6px 1px;
-  border: 1px solid rgba(167, 139, 250, .45);
-  border-radius: 999px;
-  font: 600 9px/1.2 var(--mono);
-  letter-spacing: .14em;
-  text-transform: uppercase;
-  color: var(--violet);
+tr[data-role="lead"] .row-name { color: #34d399; }
+tr[data-backup="true"] > th.row-head {
+  padding-left: 18px;
+  box-shadow: inset 3px 0 0 color-mix(in srgb, var(--group-accent, var(--line)) 45%, transparent);
 }
-tr.chief-lane > th, tr.chief-lane > td { background: linear-gradient(90deg, rgba(124, 58, 237, .07), transparent 45%); }
-/* Under the name: the tier with a mark of its weight (CF3 style), the role, then harness & model. */
+tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), transparent 45%); }
+/* Under the name: tier dot or matching role dot for tier-less roles (lead, designer), then harness & model. */
 .row-meta { display: block; margin-top: 5px; font: 11px/1.45 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
 .row-meta .meta-role { color: var(--text); font-weight: 600; }
+.row-meta .meta-role[data-tierless="true"]::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 5px;
+  border-radius: 50%;
+  vertical-align: 1px;
+  background: var(--group-accent, var(--slate));
+}
 .row-meta .meta-tier { color: var(--text); font-weight: 600; white-space: nowrap; }
 .row-meta .meta-tier::before {
   content: "";
@@ -240,7 +245,32 @@ tr.chief-lane > th, tr.chief-lane > td { background: linear-gradient(90deg, rgba
 :is(.row-status, .terminal-status)[data-state="out"] { color: var(--danger); }
 /* Why a member is not getting on: a message held back, a terminal that could not be started. */
 .row-held { display: block; margin-top: 4px; font: 600 11px/1.4 var(--mono); color: var(--amber); overflow-wrap: anywhere; }
-.row-note { display: block; margin-top: 4px; font: 400 11px/1.4 var(--mono); color: var(--muted, inherit); overflow-wrap: anywhere; }
+.row-note {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 6px;
+  max-width: 100%;
+  margin-top: 5px;
+  padding: 4px 7px;
+  border: 1px solid var(--line-soft);
+  border-left: 2px solid var(--sky);
+  border-radius: 5px;
+  background: rgba(147, 197, 253, .06);
+  font: 400 11px/1.4 var(--mono);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.row-note-text { min-width: 0; flex: 1 1 auto; }
+.note-dismiss {
+  flex: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0 2px;
+  font: 600 13px/1 var(--ui);
+}
+.note-dismiss:hover { color: var(--text); }
 .row-refused { display: block; margin-top: 4px; font: 600 11px/1.4 var(--mono); color: var(--danger); overflow-wrap: anywhere; }
 .row-unread { margin-left: auto; padding: 1px 7px; border: 1px solid rgba(165, 180, 252, .45); border-radius: 999px; font: 600 10px/1.5 var(--mono); color: var(--accent); white-space: nowrap; }
 .row-tools { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; align-items: center; }
@@ -273,11 +303,18 @@ tr.chief-lane > th, tr.chief-lane > td { background: linear-gradient(90deg, rgba
   border-color: var(--amber);
   box-shadow: 0 0 10px rgba(252, 211, 77, .55);
 }
-.lamp[data-state="idle"] { border-color: rgba(165, 180, 252, .5); }
-.lamp[data-state="unknown"] { border-style: dashed; }
-.lamp[data-state="out"] { border-color: var(--danger); background: rgba(248, 113, 113, .25); }
+.lamp[data-state="idle"] { border-color: rgba(165, 180, 252, .65); background: rgba(165, 180, 252, .16); }
+.lamp[data-state="unknown"] { border-style: dashed; border-color: var(--muted); }
+.lamp[data-state="out"] { border-color: var(--danger); background: rgba(248, 113, 113, .3); }
+.lamp[data-state="stopped"] { border-color: var(--slate); background: var(--slate); opacity: .75; }
+.lamp[data-state="paused"] { border-color: rgba(252, 211, 77, .5); background: transparent; }
+.lamp[data-state="ready"] { border-color: rgba(110, 231, 183, .55); background: transparent; }
 @keyframes lamp-pulse {
   50% { box-shadow: 0 0 0 5px rgba(167, 139, 250, .07), 0 0 20px rgba(139, 92, 246, .45); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .lamp { animation: none !important; }
+  .fold-group .icon { transition: none; }
 }
 
 /* A card: the number block in the colour of its state, the result on it when done. The
@@ -334,6 +371,7 @@ tr.chief-lane > th, tr.chief-lane > td { background: linear-gradient(90deg, rgba
 .card-mark { grid-area: result; padding-bottom: 6px; font: 600 11px var(--mono); color: var(--ok); }
 .card[data-state="reopened"] .card-mark { color: var(--amber); }
 .card[data-state="lined"] .card-mark { color: var(--muted); }
+.card[data-state="cancelled"] .card-mark { color: var(--muted); }
 .card-result {
   grid-area: result;
   padding-bottom: 6px;
@@ -361,14 +399,13 @@ tr.chief-lane > th, tr.chief-lane > td { background: linear-gradient(90deg, rgba
 @container (max-width: 150px) {
   .card { grid-template-columns: minmax(0, 1fr); grid-template-areas: "number" "title" "route" "result"; padding: 0; }
   .card-number { padding: 3px 6px; }
-  .card-title, .card-route, .card-result { padding-left: 6px; padding-right: 6px; }
+  .card-title, .card-route, .card-mark, .card-result { padding-left: 6px; padding-right: 6px; }
   .card-title { padding-top: 4px; -webkit-line-clamp: 4; }
 }
 
 /* Medium board (680px–860px): tighten column tracks so all 6 Kanban columns stay visible
    side-by-side without horizontal scrolling. */
 @container (max-width: 860px) and (min-width: 680px) {
-  .board-scroll { overflow-x: visible; }
   .kanban { min-width: 0; }
   .kanban .kanban-staff { width: 156px; }
   .kanban thead th { padding: 5px 5px; font-size: 9px; letter-spacing: .08em; }

@@ -1,5 +1,6 @@
-// The board as rows and columns: a permanent top Chief lane (when the project has a Chief),
-// plus a row for each lead and taking member, and a column for each task state.
+// Board lanes and groups: permanent top Chief lane (unassigned/backlog tasks), followed by
+// collapsible role groups (Leads first, then active taking roles). Counsel lives strictly in the
+// left-hand CounselColumn and is omitted from the 6-column task table (`CCB-22`).
 
 import type { BoardView } from "../bindings/BoardView";
 import type { MemberRole } from "../bindings/MemberRole";
@@ -8,23 +9,19 @@ import type { MessageView } from "../bindings/MessageView";
 import type { TaskState } from "../bindings/TaskState";
 import type { TaskView } from "../bindings/TaskView";
 import { roleName, TAKING_ROLES, TIERS } from "./projectForms";
+import { hasTier } from "./roles";
 import { asTerminal, columnOf, inHand, taskTerminals } from "./words";
 
-/** A row's tasks, by the column they are in. */
+/** A row's tasks keyed by Kanban column state. */
 export type Cells = Record<TaskState, TaskView[]>;
 
 export interface Lane {
   member: MemberView;
   cells: Cells;
-  /** Rows take turns in shade, so one is told from the next at a glance. */
+  /** Alternating zebra shade (backups inherit their primary's shade so pairs read together). */
   shade: "odd" | "even";
 }
 
-/**
- * The permanent top Chief lane (always shown when the project has a Chief, even when empty),
- * holding unassigned backlog tasks, empty-slot routed tasks, and departed-member tasks.
- * When a project has no Chief, this lane appears only while unassigned/departed tasks exist.
- */
 export interface ChiefLane {
   member: MemberView | null;
   cells: Cells;
@@ -35,38 +32,35 @@ export interface Lanes {
   workers: Lane[];
 }
 
-export type GroupRole = Exclude<MemberRole, "chief">;
+export type GroupRole = Exclude<MemberRole, "chief" | "counsel">;
 
-/** One role's collapsible section on the board (Leads first, then each active taking role). */
+/** One collapsible role section on the board (Leads first, then active taking roles). */
 export interface LaneGroup {
   role: GroupRole;
   label: string;
   lanes: Lane[];
 }
 
-const GROUP_ORDER: readonly GroupRole[] = ["lead", "counsel", ...TAKING_ROLES.map((one) => one.role)];
+const GROUP_ORDER: readonly GroupRole[] = ["lead", ...TAKING_ROLES.map((one) => one.role)];
 
-/** Display heading for a board role band: "Leads", "Counsel", "Workers", "Frontend designers". */
+/** Display heading for a board role band: "Leads", "Workers", "Frontend designers". */
 export function groupLabel(role: GroupRole): string {
   if (role === "lead") {
     return "Leads";
-  }
-  if (role === "counsel") {
-    return "Counsel";
   }
   const base = roleName(role);
   return `${base[0]?.toUpperCase() ?? ""}${base.slice(1)}s`;
 }
 
 /**
- * Groups non-Chief board lanes by role in canonical order (Leads first, then `TAKING_ROLES`),
- * sorts primaries inside each group by tier weight (`critical` → `light`) with each backup placed
- * right under its primary, and resets odd/even row shading at the top of each group (CF3 style).
+ * Groups non-Chief, non-Counsel board lanes by role in canonical order (Leads first, then
+ * `TAKING_ROLES`), sorts primaries by tier (`critical` → `light`) with each backup immediately
+ * under its primary sharing its shade (`CCB-22`).
  */
 export function laneGroupsOf(lanes: Lane[]): LaneGroup[] {
   const byRole = new Map<GroupRole, Lane[]>();
   for (const lane of lanes) {
-    if (lane.member.role === "chief") {
+    if (lane.member.role === "chief" || lane.member.role === "counsel") {
       continue;
     }
     const role = lane.member.role;
@@ -108,28 +102,44 @@ export function laneGroupsOf(lanes: Lane[]): LaneGroup[] {
       }
     }
     const ordered: Lane[] = [];
+    let pairIndex = 0;
     for (const primary of primaries) {
-      ordered.push(primary);
+      const shade: "odd" | "even" = pairIndex % 2 === 0 ? "odd" : "even";
+      pairIndex += 1;
+      ordered.push({ ...primary, shade });
       const backups = backupsByOwner.get(primary.member.name);
       if (backups) {
-        ordered.push(...backups);
+        for (const bk of backups) {
+          ordered.push({ ...bk, shade });
+        }
       }
     }
-    ordered.push(...orphanBackups);
-    groups.push({
-      role,
-      label: groupLabel(role),
-      lanes: ordered.map((lane, at) => ({ ...lane, shade: at % 2 === 0 ? "odd" : "even" })),
-    });
+    for (const orphan of orphanBackups) {
+      const shade: "odd" | "even" = pairIndex % 2 === 0 ? "odd" : "even";
+      pairIndex += 1;
+      ordered.push({ ...orphan, shade });
+    }
+    groups.push({ role, label: groupLabel(role), lanes: ordered });
   }
   return groups;
 }
 
-const empty = (): Cells => ({ backlog: [], queued: [], lined: [], working: [], waiting: [], done: [], finished: [], checked: [], reopened: [], cancelled: [] });
+const empty = (): Cells => ({
+  backlog: [],
+  queued: [],
+  lined: [],
+  working: [],
+  waiting: [],
+  done: [],
+  finished: [],
+  checked: [],
+  reopened: [],
+  cancelled: [],
+});
 
 export function lanesOf(board: BoardView): Lanes {
   const workers: Lane[] = board.members
-    .filter((member) => member.role !== "chief")
+    .filter((member) => member.role !== "chief" && member.role !== "counsel")
     .map((member, at) => ({ member, cells: empty(), shade: at % 2 === 0 ? "odd" : "even" }));
   const byName = new Map(workers.map((lane) => [lane.member.name, lane]));
   const slotHolder = (role: MemberView["role"], tier: MemberView["tier"]) =>
@@ -137,7 +147,7 @@ export function lanesOf(board: BoardView): Lanes {
       (lane) =>
         lane.member.backupOf === null &&
         lane.member.role === role &&
-        (role === "designer" || role === "lead" || lane.member.tier === tier),
+        (!hasTier(role) || lane.member.tier === tier),
     );
   const others = empty();
   let any = false;
@@ -159,7 +169,7 @@ export function lanesOf(board: BoardView): Lanes {
   return { chief: chief !== null || any ? { member: chief, cells: others } : null, workers };
 }
 
-/** How many cards a cell shows: more are one tile with their number, opened as a list. */
+/** Max individual cards rendered in a cell before collapsing into a stack tile. */
 export const CELL_HOLDS = 3;
 
 export type Cell = { kind: "cards"; tasks: TaskView[] } | { kind: "stack"; tasks: TaskView[] };
@@ -173,18 +183,14 @@ export function cellOf(tasks: TaskView[]): Cell {
   return { kind: "stack", tasks: [...tasks].sort((a, b) => numberOf(b) - numberOf(a)) };
 }
 
-/** Whether a member has a task in hand: one that is on the board and not finished. */
+/** Whether a member currently holds an active task in hand. */
 export function holdsTask(board: BoardView, member: MemberView): boolean {
   return board.tasks.some((task) => task.assignee === member.name && inHand(task));
 }
 
 export type Mark = "working" | "waiting" | "attention" | "done";
 
-/**
- * What a folded group says beside its name, so that nothing hides in a fold: members at work,
- * members that wait for the person in their terminal, members that need the person (an error, a
- * terminal that is gone in the middle of a task or could not be started), and tasks done.
- */
+/** Summary status pills shown beside a collapsed role band header. */
 export function groupMarks(board: BoardView, lanes: Lane[]): Array<{ mark: Mark; text: string }> {
   let working = 0;
   let waiting = 0;
@@ -196,7 +202,10 @@ export function groupMarks(board: BoardView, lanes: Lane[]): Array<{ mark: Mark;
       working += 1;
     } else if (state === "blocked") {
       waiting += 1;
-    } else if (state === "error" || (!member.running && !member.stopped && member.held !== null && holdsTask(board, member))) {
+    } else if (
+      state === "error" ||
+      (!member.running && (member.off === "ended" || (!member.off && !member.stopped && member.held !== null && holdsTask(board, member))))
+    ) {
       attention += 1;
     }
     done += cells.done.length;
@@ -206,10 +215,10 @@ export function groupMarks(board: BoardView, lanes: Lane[]): Array<{ mark: Mark;
     marks.push({ mark: "working", text: `${working} working` });
   }
   if (waiting > 0) {
-    marks.push({ mark: "waiting", text: `${waiting} waiting for you` });
+    marks.push({ mark: "waiting", text: `${waiting} waiting` });
   }
   if (attention > 0) {
-    marks.push({ mark: "attention", text: `${attention} need${attention === 1 ? "s" : ""} you` });
+    marks.push({ mark: "attention", text: `${attention} need${attention === 1 ? "s" : ""} attention` });
   }
   if (done > 0) {
     marks.push({ mark: "done", text: `${done} done` });
@@ -217,19 +226,19 @@ export function groupMarks(board: BoardView, lanes: Lane[]): Array<{ mark: Mark;
   return marks;
 }
 
-/** A terminal that waits for the person: its member as that terminal shows it, and its task. */
 export interface InTerminal {
   member: MemberView;
-  /** The task whose terminal it is, for a member that takes tasks; none for its one terminal. */
   task: string | null;
 }
 
-/**
- * What waits for the person, each kind apart: a harness's own question in a member's terminal
- * (its permission prompts, answered there), and what was written to them on the board. A
- * member that takes tasks may wait in each of its tasks' terminals.
- */
-export function waitingForYou(board: BoardView): { inTerminal: InTerminal[]; unread: number; pendingApprovals: MessageView[]; count: number } {
+/** Items awaiting user action: blocked terminal prompts, unread inbox messages, and Counsel drafts. */
+export function waitingForYou(board: BoardView): {
+  inTerminal: InTerminal[];
+  unread: number;
+  pendingApprovals: MessageView[];
+  inboxCount: number;
+  count: number;
+} {
   const inTerminal = board.members
     .flatMap((member): InTerminal[] => {
       const terminals = taskTerminals(member);
@@ -240,10 +249,12 @@ export function waitingForYou(board: BoardView): { inTerminal: InTerminal[]; unr
     })
     .filter(({ member }) => member.running && member.status?.state === "blocked");
   const pendingApprovals = board.pendingApprovals ?? [];
+  const inboxCount = board.unreadForYou + pendingApprovals.length;
   return {
     inTerminal,
     unread: board.unreadForYou,
     pendingApprovals,
-    count: inTerminal.length + board.unreadForYou + pendingApprovals.length,
+    inboxCount,
+    count: inTerminal.length + inboxCount,
   };
 }

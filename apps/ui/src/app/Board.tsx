@@ -7,12 +7,13 @@ import type { TaskView } from "../bindings/TaskView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { useStopStart } from "./hooks";
-import { type Cells, type ChiefLane, cellOf, type GroupRole, groupMarks, holdsTask, type Lane, laneGroupsOf, lanesOf, waitingForYou } from "./lanes";
+import { type Cells, type ChiefLane, cellOf, type GroupRole, groupMarks, type Lane, laneGroupsOf, lanesOf, waitingForYou } from "./lanes";
 import { keep, kept } from "./layout";
 import { LinkifiedText } from "./markdown";
 import { Dialog, Icon, ICONS, IconButton, Lamp, Problem } from "./parts";
+import { hasTier, outlivesTasks } from "./roles";
 import { asTerminal, columnOf, COLUMNS, inHand, runsNow, memberLine, memberNow, stateWords, taskTerminals, terminalTitle, unsaid } from "./words";
-import { roleName, takesTasks } from "./projectForms";
+import { roleName } from "./projectForms";
 
 /** What the board lets the person do from it. */
 export interface BoardActions {
@@ -100,6 +101,7 @@ export function BoardPage({ bridge, board, actions }: { bridge: Bridge; board: B
 export function Paused({ bridge, board, onChanged }: { bridge: Bridge; board: BoardView; onChanged: () => void }) {
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
+  const hasChief = board.members.some((m) => m.role === "chief" && m.backupOf === null);
   const resume = async () => {
     setBusy(true);
     setProblem(null);
@@ -116,8 +118,18 @@ export function Paused({ bridge, board, onChanged }: { bridge: Bridge; board: Bo
     <section className="paused" aria-label="Paused">
       <div className="paused-line">
         <h2 className="paused-name">Paused</h2>
-        <span className="paused-words">No team member is started until you resume this project. A team member you stopped stays stopped.</span>
-        <button type="button" className="primary-button" disabled={busy} onClick={resume}>
+        <span className="paused-words">
+          {hasChief
+            ? "No terminals run while paused. Resume restarts active seats; stopped members stay stopped."
+            : "This project has no Chief yet. Hire a Chief in Project settings before resuming."}
+        </span>
+        <button
+          type="button"
+          className="primary-button"
+          disabled={busy || !hasChief}
+          title={hasChief ? "Resume this project" : "Hire a Chief in Project settings first"}
+          onClick={resume}
+        >
           {busy ? "Resuming…" : "Resume"}
         </button>
       </div>
@@ -246,7 +258,7 @@ export function ForYou({
 }) {
   const waits = waitingForYou(board);
   return (
-    <section className="foryou" aria-label="For you">
+    <section className="foryou" data-empty={waits.count === 0 ? "true" : undefined} aria-label="For you">
       <div className="foryou-head">
         <h2 className="foryou-name">For you</h2>
         <span className="foryou-status">{waits.count === 0 ? "Nothing waiting" : `${waits.count} waiting`}</span>
@@ -284,7 +296,7 @@ export function ForYou({
               <div className="strip-line">
                 <span className="strip-number">{waits.unread}</span>
                 <span className="strip-title">
-                  {waits.unread === 1 ? "One message was" : `${waits.unread} messages were`} written to you on the board.
+                  {waits.unread === 1 ? "1 unread message" : `${waits.unread} unread messages`} in your board inbox.
                 </span>
                 <span className="strip-route">in the inbox</span>
               </div>
@@ -404,15 +416,8 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
             </tr>
             {isFolded
               ? null
-              : group.lanes.map((lane, idx) => (
-                  <WorkerRow
-                    key={lane.member.name}
-                    bridge={bridge}
-                    board={board}
-                    lane={lane}
-                    leadIndex={group.role === "lead" ? idx : undefined}
-                    actions={actions}
-                  />
+              : group.lanes.map((lane) => (
+                  <WorkerRow key={lane.member.name} bridge={bridge} board={board} lane={lane} actions={actions} />
                 ))}
           </tbody>
         );
@@ -546,11 +551,12 @@ function ChiefRow({ lane, actions }: { lane: ChiefLane; actions: BoardActions })
       <th className="row-head" scope="row">
         <div className="row-title">
           {lane.member ? <Lamp state={memberNow(lane.member).lamp} /> : null}
-          <span className="row-name">{lane.member ? "Chief of Staff" : "Nobody yet"}</span>
+          <span className="row-name">{lane.member ? "Chief of Staff" : "Unassigned"}</span>
         </div>
-        <span className="row-meta">{lane.member ? "unassigned backlog & departed tasks" : "not given to a worker yet"}</span>
+        <span className="row-meta">Unassigned tasks</span>
+        {lane.member ? <MemberNote member={lane.member} /> : null}
       </th>
-      <CellsOf cells={lane.cells} who={lane.member ? "Chief of Staff" : "nobody yet"} actions={actions} />
+      <CellsOf cells={lane.cells} who={lane.member ? "Chief of Staff" : "unassigned"} actions={actions} />
     </tr>
   );
 }
@@ -559,59 +565,49 @@ function WorkerRow({
   bridge,
   board,
   lane,
-  leadIndex,
   actions,
 }: {
   bridge: Bridge;
   board: BoardView;
   lane: Lane;
-  leadIndex?: number | undefined;
   actions: BoardActions;
 }) {
   const { member } = lane;
-  const inHand = holdsTask(board, member);
-  const now = memberNow(member, inHand);
+  const now = memberNow(member);
   const { problem, busy, stopOrStart } = useStopStart(bridge, board.project.slug, member.name, actions.onChanged);
   const isShown = actions.shown.includes(member.name);
-  // Started from its row when the project is active and it has somewhere to work with no terminal.
-  // While the project is paused, no member is individually startable — resume the project instead.
-  const coordinates = !takesTasks(member.role);
-  const startable =
-    !board.project.paused && !member.running && (coordinates ? member.stopped || member.held !== null : member.stopped || inHand);
   const isBackup = member.backupOf !== null;
+  const isLeadBackup = member.role === "lead" && isBackup;
+  const standing = outlivesTasks(member.role) && !isBackup;
+  const startable =
+    !board.project.paused &&
+    !member.running &&
+    !isLeadBackup &&
+    (standing
+      ? member.stopped || member.off === "ended" || member.off === "ready" || member.held !== null
+      : member.stopped || member.off === "ended" || member.held !== null);
   const label = roleName(member.role);
+  const tierless = !hasTier(member.role);
   return (
     <tr
       data-shade={lane.shade}
       data-role={member.role}
       data-member={member.name}
-      data-lead-index={leadIndex}
       data-backup={isBackup ? "true" : undefined}
     >
       <th className="row-head" scope="row">
         <div className="row-title">
           <Lamp state={now.lamp} />
-          {isBackup ? <span className="team-kind">backup</span> : null}
           <span className="row-name">@{member.name}</span>
           {member.unread > 0 ? (
-            <span className="row-unread" title="Messages it has not read">
+            <span className="row-unread" title="Unread board messages">
               {member.unread} unread
             </span>
           ) : null}
         </div>
         <span className="row-meta">
           {isBackup ? (
-            <>
-              backup of @{member.backupOf} (
-              {member.tier ? (
-                <>
-                  <span className="meta-tier" data-tier={member.tier}>
-                    {member.tier}
-                  </span>{" "}
-                </>
-              ) : null}
-              <span className="meta-role">{label}</span>)
-            </>
+            <>backup of @{member.backupOf}</>
           ) : member.tier ? (
             <>
               <span className="meta-tier" data-tier={member.tier}>
@@ -620,7 +616,9 @@ function WorkerRow({
               <span className="meta-role">{label}</span>
             </>
           ) : (
-            <span className="meta-role">{label}</span>
+            <span className="meta-role" data-tierless={tierless ? "true" : undefined}>
+              {label}
+            </span>
           )}{" "}
           · {memberLine(member)}
         </span>
@@ -633,7 +631,7 @@ function WorkerRow({
         <MemberTerminals member={member} onShow={(task) => actions.onShowTerminal(member.name, task)} />
         {unsaid(problem, member) ? <span className="row-refused">{unsaid(problem, member)}</span> : null}
         <div className="row-tools">
-          {isShown ? (
+          {isLeadBackup ? null : isShown ? (
             <IconButton paths={ICONS.hide} tip="Hide terminal" label={`Hide @${member.name}'s terminal`} onClick={() => actions.onHideTerminal(member.name)} />
           ) : (
             <IconButton paths={ICONS.show} tip="Show terminal" label={`Show @${member.name}'s terminal`} onClick={() => actions.onShowTerminal(member.name)} />
@@ -692,18 +690,50 @@ export function MemberTerminals({ member, onShow }: { member: MemberView; onShow
   );
 }
 
+const noteDismissKey = (member: MemberView) => (member.paneId ? `cf4.note.dismissed.${member.paneId}` : null);
+
+function isNoteDismissed(member: MemberView): boolean {
+  const k = noteDismissKey(member);
+  if (!k) return false;
+  try {
+    return globalThis.sessionStorage?.getItem(k) === member.note;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * What the board says of a member beside its state: what was done about what an earlier
- * terminal of its left running, that it began a new conversation, and the like. As the
- * board wrote it.
+ * Subtle dismissible board callout for a running terminal (e.g. session resumed fresh or child
+ * commands stopped before restart). Dismissals persist per `paneId` in `sessionStorage` (`CCB-22`).
  */
 export function MemberNote({ member }: { member: MemberView }) {
+  const [dismissedFor, setDismissedFor] = useState<string | null>(() =>
+    member.note && isNoteDismissed(member) ? `${member.paneId ?? member.name}:${member.note}` : null,
+  );
   if (!member.note) {
     return null;
   }
+  const token = `${member.paneId ?? member.name}:${member.note}`;
+  if (dismissedFor === token || isNoteDismissed(member)) {
+    return null;
+  }
+  const dismiss = () => {
+    const k = noteDismissKey(member);
+    if (k && member.note) {
+      try {
+        globalThis.sessionStorage?.setItem(k, member.note);
+      } catch {
+        // Ignore unavailable sessionStorage.
+      }
+    }
+    setDismissedFor(token);
+  };
   return (
     <span className="row-note" role="note">
-      {member.note}
+      <span className="row-note-text">{member.note}</span>
+      <button type="button" className="note-dismiss" aria-label={`Dismiss note for @${member.name}`} title="Dismiss note" onClick={dismiss}>
+        ×
+      </button>
     </span>
   );
 }
@@ -753,7 +783,7 @@ export function hasTerminal(holder: MemberView, task: TaskView): boolean {
  * sent back (`holder`: the member whose row it is in).
  */
 export function TaskCard({ task, holder, onOpen }: { task: TaskView; holder?: MemberView | null | undefined; onOpen: () => void }) {
-  const route = task.assignee || task.routed ? null : "nobody yet";
+  const route = task.assignee || task.routed ? null : "unassigned";
   const whose = task.state === "checked" || task.state === "reopened" || task.state === "lined" || task.state === "cancelled" || (task.state === "finished" && holder?.role === "lead");
   return (
     <button type="button" className="card" data-state={task.state} onClick={onOpen}>

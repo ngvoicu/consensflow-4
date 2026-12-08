@@ -5,8 +5,8 @@ import { FoldButton } from "./parts";
 import { TerminalCard } from "./TerminalCard";
 
 /**
- * Dedicated Chief of Staff terminal column.
- * Collapsed or auto-railed state uses CSS `display: none` on `.col-body` so the Chief's
+ * Permanent Chief of Staff terminal column.
+ * Collapsed or auto-railed state hides `.col-body` with CSS `display: none` so the Chief's
  * mounted PTY pane never unmounts or replays (`#17`, `#30`).
  */
 export function ChiefColumn({
@@ -25,12 +25,13 @@ export function ChiefColumn({
   onToggle,
   onFocusColumn,
   onLit,
+  onOpenSettings,
   onChanged,
 }: {
   bridge: Bridge;
   project: string;
   paused?: boolean | undefined;
-  chief: MemberView;
+  chief: MemberView | null;
   since: number;
   hostId?: string | undefined;
   bootId?: string | undefined;
@@ -42,18 +43,19 @@ export function ChiefColumn({
   onToggle: () => void;
   onFocusColumn: () => void;
   onLit: () => void;
+  onOpenSettings?: (() => void) | undefined;
   onChanged: () => void;
 }) {
   const bodyRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!reveal || collapsed || reveal.member !== chief.name) return;
+    if (!chief || !reveal || collapsed || reveal.member !== chief.name) return;
     const frame = requestAnimationFrame(() => {
       bodyRef.current?.querySelector<HTMLElement>(".xterm-helper-textarea")?.focus({ preventScroll: true });
     });
     return () => cancelAnimationFrame(frame);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reveal?.n, collapsed]);
+  }, [reveal?.n, collapsed, chief?.name]);
 
   return (
     <section
@@ -74,23 +76,34 @@ export function ChiefColumn({
         </button>
       ) : null}
       <div className="col-body chief-body" ref={bodyRef}>
-        <TerminalCard
-          bridge={bridge}
-          project={project}
-          paused={paused}
-          member={chief}
-          inHand
-          since={since}
-          hostId={hostId}
-          bootId={bootId}
-          isRemote={isRemote}
-          lit={lit}
-          onKeys={() => {
-            onFocusColumn();
-            onLit();
-          }}
-          onChanged={onChanged}
-        />
+        {chief ? (
+          <TerminalCard
+            bridge={bridge}
+            project={project}
+            paused={paused}
+            member={chief}
+            since={since}
+            hostId={hostId}
+            bootId={bootId}
+            isRemote={isRemote}
+            lit={lit}
+            onKeys={() => {
+              onFocusColumn();
+              onLit();
+            }}
+            onChanged={onChanged}
+          />
+        ) : (
+          <div className="terminal-card terminal-off">
+            <div className="terminal-off-what">No Chief of Staff yet.</div>
+            <div className="terminal-off-why">Every project needs a Chief before it can resume.</div>
+            {onOpenSettings ? (
+              <button type="button" className="primary-button" onClick={onOpenSettings}>
+                Hire Chief in Project settings
+              </button>
+            ) : null}
+          </div>
+        )}
       </div>
     </section>
   );

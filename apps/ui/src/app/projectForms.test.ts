@@ -18,8 +18,10 @@ describe("a member in a dialog", () => {
     expect(specOf({ ...draft, model: "" }, "chief")).toMatchObject({ role: "chief", model: null, effort: null, tier: null });
     // The harness's own effort.
     expect(specOf({ ...draft, effort: "" }, "taking")).toMatchObject({ effort: null });
-    // Own hands is a Chief's or a lead's: a worker's is never sent as on. A tier is never a lead's.
-    expect(specOf({ ...draft, tier: "" }, "lead")).toMatchObject({ ownHands: true, tier: null });
+    // Own hands belongs strictly to the Chief; leads and workers never send ownHands: true.
+    expect(specOf({ ...draft, tier: "" }, "chief")).toMatchObject({ ownHands: true, tier: null });
+    expect(specOf({ ...draft, tier: "" }, "lead")).toMatchObject({ ownHands: false, tier: null });
+    expect(specOf({ ...draft, tier: "" }, "counsel")).toMatchObject({ ownHands: false, tier: null });
   });
 });
 

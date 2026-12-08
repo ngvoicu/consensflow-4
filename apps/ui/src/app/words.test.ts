@@ -20,28 +20,32 @@ const member = (over: Partial<MemberView>): MemberView => ({
 });
 
 describe("what the window says of an accept and of a member it was asked to change", () => {
-  it("says under a terminal that is not running what it waits for, and not that something will come when nothing will", () => {
-    const off = (over: Partial<MemberView>) => notRunningWords(member({ running: false, paneId: null, ...over }));
-    expect(off({})).toEqual(["Its terminal is not running.", "It is started when there is something for it to read."]);
-    expect(off({ stopped: true })).toEqual(["You stopped it.", "It is not started for a message until you start it."]);
-    // The board's own reason comes first: nothing waits to be read, so nothing would start it.
+  it("says under a terminal that is not running what it waits for, across every off state and role", () => {
+    const off = (over: Partial<MemberView>, paused = false) => notRunningWords(member({ running: false, paneId: null, ...over }), paused);
+    expect(off({ off: "ended" })).toEqual(["Terminal closed.", "Starts automatically when a message arrives."]);
+    expect(off({ stopped: true, off: "stopped" })).toEqual(["Stopped.", "Start it to resume delivery."]);
     const gone = "its terminal is gone while T-1 is under way; start it again with: cf4 team start w1";
-    expect(off({ held: gone })).toEqual(["Its terminal is not running.", gone]);
-    expect(off({ held: "no such folder" })).toEqual(["Its terminal is not running.", "no such folder"]);
-    // A worker with no task has nowhere to work: that is said, not that a message would start it.
-    expect(notRunningWords(member({ running: false, paneId: null }), false)).toEqual(["It holds no task.", "Its terminal is started when it is given one."]);
-    expect(notRunningWords(member({ running: false, paneId: null, role: "chief" }), false)[0]).toBe("Its terminal is not running.");
+    expect(off({ off: "ended", held: gone })).toEqual(["Terminal closed.", gone]);
+    expect(off({ off: "ended", held: "no such folder" })).toEqual(["Terminal closed.", "no such folder"]);
+    expect(off({ off: "ready" })).toEqual(["No active task.", "Starts automatically when assigned a task."]);
+    expect(off({ role: "lead", off: "ready" })).toEqual(["Ready on demand.", "Starts automatically on its first feature or message."]);
+    expect(off({ role: "lead", backupOf: "lead1", off: "ready" })[0]).toBe("Standby backup.");
+    expect(off({ role: "chief", off: "ready" })[0]).toBe("Terminal closed.");
+    expect(off({ role: "counsel", off: "ready" })[0]).toBe("Terminal closed.");
+    expect(off({ role: "counsel", off: "paused" }, true)[0]).toBe("Project paused.");
+    expect(off({ role: "lead", off: "ready" }, true)[0]).toBe("Ready on demand.");
+    expect(off({ stopped: true, off: "stopped" }, true)[0]).toBe("Stopped.");
   });
 
   it("says when a start failed, and when a stop could not end everything", () => {
     const shown = member({ running: false });
     expect(stoppedOrStartedBut({ reply: "memberStarted", member: shown, failed: "no such folder" })).toBe(
-      "it could not be started: no such folder",
+      "failed to start: no such folder",
     );
     expect(stoppedOrStartedBut({ reply: "memberStarted", member: member({}), failed: null })).toBeNull();
     expect(stoppedOrStartedBut({ reply: "memberStopped", member: shown, all_ended: true })).toBeNull();
     expect(stoppedOrStartedBut({ reply: "memberStopped", member: shown, all_ended: false })).toBe(
-      "it is stopped, but not everything its terminal started is seen to be gone",
+      "stopped, but some child processes could not be confirmed closed",
     );
   });
 });
@@ -63,7 +67,7 @@ describe("the window's words", () => {
   });
 
   it("says what a member is doing from what its harness reports, and nothing it does not", () => {
-    expect(memberNow(member({})).text).toBe("Reports nothing");
+    expect(memberNow(member({})).text).toBe("No status");
     expect(memberNow(member({ status: { state: "working", msg: "Reading board inbox" } })).text).toBe("Working: Reading board inbox");
     expect(memberNow(member({ status: { state: "working" } })).text).toBe("Working");
     expect(memberNow(member({ status: { state: "blocked", kind: "permission", msg: "approve Bash: ls" } }))).toEqual({
@@ -71,19 +75,18 @@ describe("the window's words", () => {
       lamp: "waiting",
     });
     expect(memberNow(member({ status: { state: "error", msg: "rate limit" } }))).toEqual({ text: "Error: rate limit", lamp: "out" });
-    expect(memberNow(member({ status: { state: "done" } }))).toEqual({ text: "Turn ended", lamp: "idle" });
+    expect(memberNow(member({ status: { state: "done" } }))).toEqual({ text: "Idle", lamp: "idle" });
     expect(memberNow(member({ status: { state: "idle" } }))).toEqual({ text: "Idle", lamp: "idle" });
   });
 
-  it("says of a member with no terminal whether it was stopped, is free, or lost its terminal", () => {
+  it("maps every non-running host off state to its exact lamp state", () => {
     const off = { running: false, paneId: null };
-    expect(memberNow(member({ ...off, stopped: true }))).toEqual({ text: "Stopped by you", lamp: "closed" });
-    // A worker that holds no task has no terminal, and wants none.
-    expect(memberNow(member(off), false)).toEqual({ text: "Ready for a task", lamp: "closed" });
-    expect(memberNow(member({ ...off, stopped: true }), false).text).toBe("Stopped by you");
-    // With a task in hand, or the Chief: its terminal is what is missing.
-    expect(memberNow(member(off), true)).toEqual({ text: "Terminal closed", lamp: "closed" });
-    expect(memberNow(member({ ...off, role: "chief" }), false).text).toBe("Terminal closed");
+    expect(memberNow(member({ ...off, stopped: true, off: "stopped" }))).toEqual({ text: "Stopped", lamp: "stopped" });
+    expect(memberNow(member({ ...off, off: "paused" }))).toEqual({ text: "Paused", lamp: "paused" });
+    expect(memberNow(member({ ...off, off: "ready" }))).toEqual({ text: "Ready", lamp: "ready" });
+    expect(memberNow(member({ ...off, off: "ended" }))).toEqual({ text: "Terminal closed", lamp: "out" });
+    expect(memberNow(member({ ...off, role: "lead", off: "ready" }))).toEqual({ text: "Ready", lamp: "ready" });
+    expect(memberNow(member({ ...off, role: "chief", off: "ended" }))).toEqual({ text: "Terminal closed", lamp: "out" });
   });
 
   it("lights a lamp for each thing a member can be doing", () => {
@@ -106,20 +109,23 @@ describe("the window's words", () => {
     // What it reports is the running terminal's: beside the new harness alone it would say
     // that one is idle before it has run.
     const changed = member({ harness: "pi", model: "big", startedOn: "codex (small)", status: { state: "idle" } });
-    expect(memberLine(changed)).toBe("Pi · big, from its next start");
-    expect(runsNow(changed)).toBe("Its terminal runs Codex · small");
-    expect(runsNow(member({ harness: "pi", startedOn: "claude" }))).toBe("Its terminal runs Claude Code");
+    expect(memberLine(changed)).toBe("Pi · big (from next start)");
+    expect(runsNow(changed)).toBe("Running Codex · small");
+    expect(runsNow(member({ harness: "pi", startedOn: "claude" }))).toBe("Running Claude Code");
     // A member that runs what it is set to says nothing of it.
     expect(runsNow(member({}))).toBeNull();
     // A Chief or a lead changed within its harness: its terminal is started again once at rest.
     const atRest = member({ harness: "pi", model: "big", effort: "high", startedOn: "pi (small · low)", restartsAtRest: true });
-    expect(memberLine(atRest)).toBe("Pi · big · high, as soon as its terminal is at rest");
-    expect(runsNow(atRest)).toBe("Its terminal runs Pi · small · low");
+    expect(memberLine(atRest)).toBe("Pi · big · high (restarts after turn)");
+    expect(runsNow(atRest)).toBe("Running Pi · small · low");
     expect(memberLine(member({ harness: "pi", model: "big" }))).toBe("Pi · big");
   });
 
   it("says of an accept that the task is finished and that nothing in the project's folder was changed", () => {
-    expect(acceptedAs("T-1")).toEqual(["T-1 is accepted: it is finished.", "Nothing in the project's folder was changed by accepting it."]);
+    expect(acceptedAs("T-1")).toEqual([
+      "T-1 accepted.",
+      "Project files were already updated and were not changed by accepting.",
+    ]);
   });
 });
 
@@ -127,8 +133,9 @@ describe("a task given by role and tier", () => {
   const task = (over: Partial<TaskView>): TaskView => ({ id: "T-2", title: "Review B", brief: "", state: "lined", assignee: null, result: null, changedAtMs: 0, checked: null, routed: null, ...over });
 
   it("waits, while its slot's member is busy, in the slot's line, and says whose: the one member of the slot", () => {
-    expect(stateWords(task({ routed: { role: "reviewer", tier: "complex", asked: "critical" } }))).toBe("In line for the complex reviewer");
-    expect(stateWords(task({ assignee: "w1" }), member({ name: "w1" }))).toBe("In line for @w1");
-    expect(stateWords(task({}))).toBe("In line");
+    expect(stateWords(task({ routed: { role: "reviewer", tier: "complex", asked: "critical" } }))).toBe("Queued for complex reviewer");
+    expect(stateWords(task({ routed: { role: "lead", tier: null, asked: null } }))).toBe("Queued for lead");
+    expect(stateWords(task({ assignee: "w1" }), member({ name: "w1" }))).toBe("Queued for @w1");
+    expect(stateWords(task({}))).toBe("Queued");
   });
 });

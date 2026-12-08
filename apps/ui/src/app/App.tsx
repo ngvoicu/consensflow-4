@@ -49,7 +49,7 @@ import {
   toggled,
   type WorkspaceColumn,
 } from "./layout";
-import { LeadsColumn } from "./LeadsColumn";
+import { CounselColumn } from "./CounselColumn";
 import { MachineSwitcher } from "./MachineSwitcher";
 import { FoldButton, Problem } from "./parts";
 import { DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RemoveProjectDialog, RenameDialog, SpecsDialog, SpecsSettingsDialog } from "./ProjectDialogs";
@@ -57,12 +57,12 @@ import { isMenuKey, projectToShow, takesTasks } from "./projectForms";
 import { type Back, type ProjectAction, ProjectMenu } from "./ProjectMenu";
 import { TaskDrawer } from "./TaskDrawer";
 import { cardAsked, cardsOf } from "./TerminalCard";
+import { TerminalsColumn } from "./TerminalsColumn";
 import { showsUpdatesBanners, UpdatesBanner } from "./UpdatesBanner";
-import { WorkersColumn } from "./WorkersColumn";
 
 /**
- * The window: projects sidebar on the left and a 2/3/4-column resizable, collapsible workspace:
- *   [Board (always)] | [Leads (when >= 1)] | [Chief (when staffed)] | [Workers (when shown)]
+ * The window: projects sidebar on the left and a resizable, collapsible workspace:
+ *   [Counsel (0..2)] | [Chief (always)] | [Board (always)] | [Terminals (closed until clicked)]
  * Columns collapse via CSS `display: none` so mounted terminals never unmount or replay (`#17`).
  */
 export function App({
@@ -302,12 +302,13 @@ export function App({
     }
   }, [projects, project]);
 
-  const chief = useMemo(() => board?.members.find((m) => m.role === "chief") ?? null, [board]);
-  const leads = useMemo(
-    () => [
-      ...(board?.members.filter((m) => m.role === "lead") ?? []),
-      ...(board?.members.filter((m) => m.role === "counsel") ?? []),
-    ],
+  const chief = useMemo(() => board?.members.find((m) => m.role === "chief" && m.backupOf === null) ?? null, [board]);
+  const counsels = useMemo(
+    () => board?.members.filter((m) => m.role === "counsel" && m.backupOf === null) ?? [],
+    [board],
+  );
+  const standingLeads = useMemo(
+    () => board?.members.filter((m) => m.role === "lead" && m.backupOf === null) ?? [],
     [board],
   );
   const shown = (project && shownIn[project]) || [];
@@ -320,15 +321,21 @@ export function App({
         : [],
     [board, shown],
   );
+  const hasShownLeads = useMemo(
+    () => standingLeads.some((lead) => shown.includes(lead.name)),
+    [standingLeads, shown],
+  );
+  const hasShownTerminals = hasShownLeads || shownWorkers.length > 0;
 
-  const present = useMemo(
+  const present = useMemo<WorkspaceColumn[]>(
     () =>
-      presentColumns({
-        hasLeads: leads.length > 0,
-        hasChief: chief !== null,
-        hasShownWorkers: shownWorkers.length > 0,
-      }),
-    [leads.length, chief, shownWorkers.length],
+      board
+        ? presentColumns({
+            hasCounsel: counsels.length > 0,
+            hasShownTerminals,
+          })
+        : ["board"],
+    [board, counsels.length, hasShownTerminals],
   );
   const presentKey = shareStorageKey(present);
   const activeShares = sharesByKey[presentKey] ?? keptShares(present);
@@ -411,7 +418,7 @@ export function App({
       onPointerMove: (event: PointerEvent<HTMLDivElement>) => {
         const drag = dragRef.current;
         if (!drag) return;
-        const next = dragAdjacentShares(drag.startResolved, drag.leftId, drag.rightId, event.clientX - drag.startX);
+        const next = dragAdjacentShares(drag.startResolved, drag.leftId, drag.rightId, event.clientX - drag.startX, activeShares);
         setSharesByKey((prev) => ({ ...prev, [presentKey]: next }));
       },
       onPointerUp: (event: PointerEvent<HTMLDivElement>) => {
@@ -419,7 +426,7 @@ export function App({
         if (!drag) return;
         dragRef.current = null;
         setResizing(false);
-        const next = dragAdjacentShares(drag.startResolved, drag.leftId, drag.rightId, event.clientX - drag.startX);
+        const next = dragAdjacentShares(drag.startResolved, drag.leftId, drag.rightId, event.clientX - drag.startX, activeShares);
         setSharesByKey((prev) => ({ ...prev, [presentKey]: next }));
         keepShares(present, next);
       },
@@ -432,7 +439,7 @@ export function App({
         const step = event.key === "ArrowLeft" ? -32 : event.key === "ArrowRight" ? 32 : null;
         if (step === null) return;
         event.preventDefault();
-        const next = dragAdjacentShares(resolved, leftExpanded.id, rightExpanded.id, step);
+        const next = dragAdjacentShares(resolved, leftExpanded.id, rightExpanded.id, step, activeShares);
         setSharesByKey((prev) => ({ ...prev, [presentKey]: next }));
         keepShares(present, next);
       },
@@ -476,7 +483,7 @@ export function App({
   };
   const ofDialog = dialog && "slug" in dialog ? projects?.find((one) => one.slug === dialog.slug) : undefined;
   const task: TaskView | undefined = board?.tasks.find((one) => one.id === openTask);
-  const waiting = board ? waitingForYou(board).unread + waitingForYou(board).pendingApprovals.length : 0;
+  const waiting = board ? waitingForYou(board).inboxCount : 0;
 
   const showTerminal = (member: string, taskId: string | null = null) => {
     if (!board) return;
@@ -485,14 +492,20 @@ export function App({
     if (role === "chief") {
       unfoldColumn("chief");
       setLit(member);
-    } else if (role === "lead" || role === "counsel") {
-      unfoldColumn("leads");
+    } else if (role === "counsel") {
+      unfoldColumn("counsel");
+      setLit(member);
+    } else if (role === "lead" && found?.backupOf === null) {
+      if (!shown.includes(member)) {
+        setShownIn((was) => ({ ...was, [board.project.slug]: [...(was[board.project.slug] ?? []), member] }));
+      }
+      unfoldColumn("terminals");
       setLit(member);
     } else if (role !== undefined && takesTasks(role)) {
       if (!shown.includes(member)) {
         setShownIn((was) => ({ ...was, [board.project.slug]: [...(was[board.project.slug] ?? []), member] }));
       }
-      unfoldColumn("workers");
+      unfoldColumn("terminals");
       const nextCards = cardsOf(found ? [found] : []);
       setLit(cardAsked(nextCards, member, taskId));
     }
@@ -542,6 +555,7 @@ export function App({
       : [];
 
   const boardCol = resolved.find((c) => c.id === "board");
+  const terminalsCol = resolved.find((c) => c.id === "terminals");
 
   return (
     <div className="shell" data-projects={folds.projects ? "hidden" : "shown"}>
@@ -645,7 +659,7 @@ export function App({
                   </button>
                 </>
               ) : (
-                "This window asks again by itself."
+                "Reconnecting automatically…"
               )}
             </p>
           ) : state.kind === "connecting" ? (
@@ -801,13 +815,13 @@ export function App({
                   onKeyDown={divider.onKeyDown}
                 />
               ) : null}
-              {col.id === "leads" && board ? (
-                <LeadsColumn
-                  key={`${sessionScope}:${board.project.slug}:leads`}
+              {col.id === "counsel" && board ? (
+                <CounselColumn
+                  key={`${sessionScope}:${board.project.slug}:counsel`}
                   bridge={link}
                   project={board.project.slug}
                   paused={board.project.paused}
-                  leads={leads}
+                  counsels={counsels}
                   since={since ?? 0}
                   hostId={connectedHost?.hostId}
                   bootId={connectedHost?.bootId}
@@ -817,11 +831,11 @@ export function App({
                   autoRailed={col.autoRailed}
                   reveal={reveal}
                   onToggle={() => toggleWorkspaceColumn(col)}
-                  onFocusColumn={() => setFocusedColumn("leads")}
+                  onFocusColumn={() => setFocusedColumn("counsel")}
                   onLit={setLit}
                   onChanged={refresh}
                 />
-              ) : col.id === "chief" && board && chief ? (
+              ) : col.id === "chief" && board ? (
                 <ChiefColumn
                   key={`${sessionScope}:${board.project.slug}:chief`}
                   bridge={link}
@@ -832,13 +846,14 @@ export function App({
                   hostId={connectedHost?.hostId}
                   bootId={connectedHost?.bootId}
                   isRemote={isRemote}
-                  lit={lit === chief.name}
+                  lit={chief !== null && lit === chief.name}
                   collapsed={col.collapsed}
                   autoRailed={col.autoRailed}
                   reveal={reveal}
                   onToggle={() => toggleWorkspaceColumn(col)}
                   onFocusColumn={() => setFocusedColumn("chief")}
-                  onLit={() => setLit(chief.name)}
+                  onLit={() => chief && setLit(chief.name)}
+                  onOpenSettings={() => setDialog({ kind: "settings", slug: board.project.slug, fromMenu: false })}
                   onChanged={refresh}
                 />
               ) : col.id === "board" ? (
@@ -881,34 +896,38 @@ export function App({
                         }}
                       />
                     ) : (
-                      <p className="board-empty">{project && state.kind === "connected" ? "Reading the board…" : ""}</p>
+                      <p className="board-empty">{project && state.kind === "connected" ? "Loading board…" : ""}</p>
                     )}
                   </div>
                 </section>
-              ) : col.id === "workers" && board ? (
-                <WorkersColumn
-                  key={`${sessionScope}:${board.project.slug}:workers`}
-                  bridge={link}
-                  board={board}
-                  workers={shownWorkers}
-                  since={since ?? 0}
-                  hostId={connectedHost?.hostId}
-                  bootId={connectedHost?.bootId}
-                  isRemote={isRemote}
-                  lit={lit}
-                  collapsed={col.collapsed}
-                  autoRailed={col.autoRailed}
-                  reveal={reveal}
-                  onToggle={() => toggleWorkspaceColumn(col)}
-                  onFocusColumn={() => setFocusedColumn("workers")}
-                  onLit={setLit}
-                  onHide={hideTerminal}
-                  onChanged={refresh}
-                />
               ) : null}
             </Fragment>
           );
         })}
+        {board ? (
+          <TerminalsColumn
+            key={`${sessionScope}:${board.project.slug}:terminals`}
+            bridge={link}
+            board={board}
+            leads={standingLeads}
+            shown={shown}
+            workers={shownWorkers}
+            open={hasShownTerminals}
+            since={since ?? 0}
+            hostId={connectedHost?.hostId}
+            bootId={connectedHost?.bootId}
+            isRemote={isRemote}
+            lit={lit}
+            collapsed={terminalsCol?.collapsed ?? false}
+            autoRailed={terminalsCol?.autoRailed ?? false}
+            reveal={reveal}
+            onToggle={() => terminalsCol && toggleWorkspaceColumn(terminalsCol)}
+            onFocusColumn={() => setFocusedColumn("terminals")}
+            onLit={setLit}
+            onHide={hideTerminal}
+            onChanged={refresh}
+          />
+        ) : null}
 
         {board && task ? (
           <TaskDrawer key={task.id} bridge={link} board={board} task={task} onShowTerminal={showTerminal} onSaid={setSaid} onClose={() => setOpenTask(null)} onChanged={refresh} />

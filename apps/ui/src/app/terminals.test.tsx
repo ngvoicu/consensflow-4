@@ -22,7 +22,7 @@ import { App } from "./App";
 import { type BoardActions, BoardPage } from "./Board";
 import { ChiefColumn } from "./ChiefColumn";
 import { cardAsked, cardsOf, TerminalCard } from "./TerminalCard";
-import { WorkersColumn } from "./WorkersColumn";
+import { TerminalsColumn } from "./TerminalsColumn";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 // jsdom lacks ResizeObserver; provide a harmless stub for App and TerminalPane.
@@ -158,12 +158,12 @@ afterEach(() => {
 });
 
 describe("the workspace columns with Chief and task terminals", () => {
-  it("renders Chief in ChiefColumn and each worker task terminal as directly interactive in WorkersColumn", () => {
+  it("renders Chief in ChiefColumn and each worker task terminal as directly interactive in TerminalsColumn", () => {
     const view = board([chief, w1, member("w2")], []);
     const page = drawn(
       <>
         <ChiefColumn bridge={bridge} project="p" chief={chief} since={1} lit={false} collapsed={false} autoRailed={false} reveal={null} onToggle={nothing} onFocusColumn={nothing} onLit={nothing} onChanged={nothing} />
-        <WorkersColumn bridge={bridge} board={view} workers={[w1, member("w2")]} since={1} lit={null} collapsed={false} autoRailed={false} reveal={null} onToggle={nothing} onFocusColumn={nothing} onLit={nothing} onHide={nothing} onChanged={nothing} />
+        <TerminalsColumn bridge={bridge} board={view} leads={[]} shown={["w1", "w2"]} workers={[w1, member("w2")]} open since={1} lit={null} collapsed={false} autoRailed={false} reveal={null} onToggle={nothing} onFocusColumn={nothing} onLit={nothing} onHide={nothing} onChanged={nothing} />
       </>,
     );
     const cards = [...page.querySelectorAll(".terminal-card")];
@@ -203,7 +203,7 @@ describe("the workspace columns with Chief and task terminals", () => {
         return { kind: "ok" };
       },
     };
-    const page = live(<TerminalCard bridge={mockBridge} project="p" member={chief} inHand since={1} lit={false} onKeys={nothing} onChanged={nothing} />);
+    const page = live(<TerminalCard bridge={mockBridge} project="p" member={chief} since={1} lit={false} onKeys={nothing} onChanged={nothing} />);
     press(page, "New session");
     expect(sent).toEqual([]);
     await act(async () => {
@@ -211,8 +211,31 @@ describe("the workspace columns with Chief and task terminals", () => {
     });
     expect(sent).toEqual([{ call: "memberNewSession", name: "chief" }]);
     // Workers have no New session button.
-    const workerDoc = drawn(<TerminalCard bridge={bridge} project="p" member={w1} inHand since={1} lit={false} onKeys={nothing} onChanged={nothing} />);
+    const workerDoc = drawn(<TerminalCard bridge={bridge} project="p" member={w1} since={1} lit={false} onKeys={nothing} onChanged={nothing} />);
     expect([...workerDoc.querySelectorAll("button")].some((b) => b.textContent === "New session")).toBe(false);
+  });
+
+  it("dismisses MemberNote per paneId in sessionStorage without swallowing a new pane's note", () => {
+    sessionStorage.clear();
+    const withNote = member("lead1", { role: "lead", tier: null, paneId: "pane-a", running: true, note: "Started on a fresh conversation." });
+    const page = live(<BoardPage bridge={bridge} board={board([chief, withNote], [])} actions={{ shown: [], onShowTerminal: nothing, onHideTerminal: nothing, onOpenTask: nothing, onOpenStack: nothing, onInbox: nothing, onChanged: nothing }} />);
+    expect(page.querySelector("tr[data-member='lead1'] .row-note")).not.toBeNull();
+    press(page, "Dismiss note for @lead1");
+    expect(page.querySelector("tr[data-member='lead1'] .row-note")).toBeNull();
+    expect(sessionStorage.getItem("cf4.note.dismissed.pane-a")).toBe("Started on a fresh conversation.");
+
+    // A fresh pane with a new paneId displays its note cleanly.
+    act(() =>
+      root?.render(
+        <BoardPage
+          bridge={bridge}
+          board={board([chief, { ...withNote, paneId: "pane-b" }], [])}
+          actions={{ shown: [], onShowTerminal: nothing, onHideTerminal: nothing, onOpenTask: nothing, onOpenStack: nothing, onInbox: nothing, onChanged: nothing }}
+        />,
+      ),
+    );
+    expect(page.querySelector("tr[data-member='lead1'] .row-note")).not.toBeNull();
+    sessionStorage.clear();
   });
 });
 
@@ -264,10 +287,26 @@ describe("a task's terminal, from the board", () => {
 });
 
 describe("zero unmount / exactly 1 paneAttach per pane across workspace changes (#17, #30)", () => {
-  it("keeps Lead and Chief panes mounted (1 attach each) across collapse/expand, worker show/hide, hire/fire, and transient reconnect", async () => {
-    let currentBoard: BoardView = board([chief, lead1, w1], [task(1, "working", "w1")]);
+  it("keeps 2 Counsels, Chief, and hidden running Leads mounted (1 attach / 0 detach each) across Show/Hide, Terminals open/close, collapses, hire/fire, and reconnect", async () => {
+    const counsel1 = member("counsel1", {
+      role: "counsel",
+      tier: null,
+      paneId: "pane-c1",
+      running: true,
+      status: { state: "idle" },
+      terminals: [terminal(null, "pane-c1", { status: { state: "idle" } })],
+    });
+    const counsel2 = member("counsel2", {
+      role: "counsel",
+      tier: null,
+      paneId: "pane-c2",
+      running: true,
+      status: { state: "idle" },
+      terminals: [terminal(null, "pane-c2", { status: { state: "idle" } })],
+    });
+    let currentBoard: BoardView = board([chief, counsel1, counsel2, lead1, w1], [task(1, "working", "w1")]);
     const hostInfo = { hostId: "h1", bootId: "b1", os: "macos", arch: "aarch64", hostname: "local", homeDir: "/Users/test", pathSep: "/", capabilities: [] as string[] };
-    let linkState: LinkState = { kind: "connected", hostVersion: "4.0.0-alpha.2", since: 1, host: hostInfo };
+    let linkState: LinkState = { kind: "connected", hostVersion: "4.0.0-alpha.10", since: 1, host: hostInfo };
     const stateListeners = new Set<() => void>();
     const eventListeners = new Set<(event: HostEvent) => void>();
     const attaches: Record<string, number> = {};
@@ -285,7 +324,6 @@ describe("zero unmount / exactly 1 paneAttach per pane across workspace changes 
       },
       request: async (req: HostRequest): Promise<HostResponse> => {
         if (req.op === "paneAttach") {
-          // Only count fresh mounts (`since_seq === null`), not incremental resyncs (`since_seq !== null`).
           if (req.since_seq === null) {
             attaches[req.pane_id] = (attaches[req.pane_id] ?? 0) + 1;
           }
@@ -330,18 +368,55 @@ describe("zero unmount / exactly 1 paneAttach per pane across workspace changes 
       });
     };
 
+    const visibleCols = (page: HTMLElement) =>
+      [...page.querySelectorAll<HTMLElement>(".workspace-col")]
+        .filter((el) => !el.hidden)
+        .map((el) => el.getAttribute("data-column"));
+
     const page = live(<App link={fakeLink} />);
     await flush();
     await flush();
 
-    // Initial mount: Leads | Chief | Board left-to-right; 1 fresh attach for pane-chief and pane-lead1.
-    expect([...page.querySelectorAll(".workspace-col")].map((el) => el.getAttribute("data-column"))).toEqual(["leads", "chief", "board"]);
+    // Initial mount: Counsel | Chief | Board visible; Terminals mounted in DOM with hidden=true so running Lead attaches once immediately!
+    expect(visibleCols(page)).toEqual(["counsel", "chief", "board"]);
+    expect(page.querySelector<HTMLElement>(".workspace-col[data-column='terminals']")?.hidden).toBe(true);
+    expect(attaches["pane-c1"]).toBe(1);
+    expect(attaches["pane-c2"]).toBe(1);
     expect(attaches["pane-chief"]).toBe(1);
     expect(attaches["pane-lead1"]).toBe(1);
-    expect(detaches["pane-chief"] ?? 0).toBe(0);
     expect(detaches["pane-lead1"] ?? 0).toBe(0);
 
-    // 1. Collapse and expand Projects, Chief, and Leads: vertical rail label appears & CSS display:none ONLY, zero unmount/remount!
+    // 1. Reveal Lead (opens Terminals column), then reveal worker alongside it, then hide Lead, then hide worker (closes Terminals column).
+    press(page, "Show @lead1's terminal");
+    await flush();
+    expect(visibleCols(page)).toEqual(["counsel", "chief", "board", "terminals"]);
+    expect(page.querySelector<HTMLElement>(".terminal-card[data-member='lead1']")?.hidden).toBe(false);
+    expect(page.querySelector(".terminal-card[data-member='lead1'] .hands-switch")).toBeNull();
+
+    press(page, "Show @w1's terminal");
+    await flush();
+    expect(attaches["pane-1"]).toBe(1);
+
+    // Collapse & expand Terminals column while both are open.
+    press(page, "Hide terminals");
+    await flush();
+    press(page, "Show terminals");
+    await flush();
+
+    // Hide Lead via its card Hide button (stays mounted, hidden=true).
+    const leadHideBtn = page.querySelector<HTMLButtonElement>(".terminal-card[data-member='lead1'] button[aria-label=\"Hide @lead1's terminal\"]");
+    expect(leadHideBtn).not.toBeNull();
+    act(() => leadHideBtn?.click());
+    await flush();
+    expect(page.querySelector<HTMLElement>(".terminal-card[data-member='lead1']")?.hidden).toBe(true);
+
+    // Hide worker -> closes Terminals column back to hidden=true without unmounting Lead.
+    press(page, "Hide @w1's terminals");
+    await flush();
+    expect(visibleCols(page)).toEqual(["counsel", "chief", "board"]);
+    expect(page.querySelector<HTMLElement>(".workspace-col[data-column='terminals']")?.hidden).toBe(true);
+
+    // 2. Collapse & expand Projects, Chief, and Counsel (while 3 columns are open).
     press(page, "Hide projects");
     await flush();
     expect(page.querySelector(".shell")?.getAttribute("data-projects")).toBe("hidden");
@@ -349,63 +424,48 @@ describe("zero unmount / exactly 1 paneAttach per pane across workspace changes 
     expect(projectsRail?.textContent).toBe("Projects");
     act(() => projectsRail?.click());
     await flush();
-    expect(page.querySelector(".shell")?.getAttribute("data-projects")).toBe("shown");
-    expect(page.querySelector(".sidebar .col-rail-label")).toBeNull();
 
     press(page, "Hide Chief");
     await flush();
     expect(page.querySelector(".workspace-col[data-column='chief']")?.getAttribute("data-collapsed")).toBe("true");
     press(page, "Show Chief");
     await flush();
-    press(page, "Hide leads");
+    press(page, "Hide Counsel");
     await flush();
-    press(page, "Show leads");
-    await flush();
-
-    // 2. Show worker terminal (opens 4th column Workers), collapse/expand it, then hide it!
-    press(page, "Show @w1's terminal");
-    await flush();
-    expect(page.querySelector(".workspace-col[data-column='workers']")).not.toBeNull();
-    expect([...page.querySelectorAll(".workspace-col")].map((el) => el.getAttribute("data-column"))).toEqual([
-      "leads",
-      "chief",
-      "board",
-      "workers",
-    ]);
-    expect(attaches["pane-1"]).toBe(1);
-    press(page, "Hide workers");
-    await flush();
-    press(page, "Show workers");
-    await flush();
-    press(page, "Hide @w1's terminals");
+    press(page, "Show Counsel");
     await flush();
 
-    // 3. Hire a second lead and fire it via live board updates: existing Chief & lead1 stay mounted!
+    // Re-reveal Lead a second time -> opens 4th column again (still 1 attach / 0 detach!).
+    press(page, "Show @lead1's terminal");
+    await flush();
+    expect(visibleCols(page)).toEqual(["counsel", "chief", "board", "terminals"]);
+
+    // 3. Hire a second lead and fire it via live board updates: existing panes stay untouched!
     const lead2 = member("lead2", { role: "lead", tier: null, paneId: "pane-lead2", running: true, terminals: [terminal(null, "pane-lead2")] });
-    currentBoard = { ...board([chief, lead1, lead2, w1], [task(1, "working", "w1")]), change: 2 };
+    currentBoard = { ...board([chief, counsel1, counsel2, lead1, lead2, w1], [task(1, "working", "w1")]), change: 2 };
     act(() => {
       for (const fn of eventListeners) fn({ event: "boardChanged", project: "p", change: 2, listed: false });
     });
     await flush();
     expect(attaches["pane-lead2"]).toBe(1);
 
-    currentBoard = { ...board([chief, lead1, w1], [task(1, "working", "w1")]), change: 3 };
+    currentBoard = { ...board([chief, counsel1, counsel2, lead1, w1], [task(1, "working", "w1")]), change: 3 };
     act(() => {
       for (const fn of eventListeners) fn({ event: "boardChanged", project: "p", change: 3, listed: false });
     });
     await flush();
 
-    // 4. Transient reconnect (`since` increments with same hostId/bootId): board stays mounted, zero fresh remount!
-    linkState = { kind: "connected", hostVersion: "4.0.0-alpha.2", since: 2, host: hostInfo };
+    // 4. Transient reconnect (`since` increments with same hostId/bootId).
+    linkState = { kind: "connected", hostVersion: "4.0.0-alpha.10", since: 2, host: hostInfo };
     act(() => {
       for (const fn of stateListeners) fn();
     });
     await flush();
 
-    // Verify exact stability invariant: 1 fresh paneAttach & 0 detaches for both Chief and Lead 1!
-    expect(attaches["pane-chief"]).toBe(1);
-    expect(attaches["pane-lead1"]).toBe(1);
-    expect(detaches["pane-chief"] ?? 0).toBe(0);
-    expect(detaches["pane-lead1"] ?? 0).toBe(0);
+    // Exact stability invariant: 1 fresh paneAttach & 0 detaches across every single standing pane!
+    for (const id of ["pane-c1", "pane-c2", "pane-chief", "pane-lead1"]) {
+      expect(attaches[id]).toBe(1);
+      expect(detaches[id] ?? 0).toBe(0);
+    }
   });
 });

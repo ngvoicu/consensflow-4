@@ -281,7 +281,7 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
     const at = await page(() => <SwitchDialog bridge={pi.bridge} project="p" member={lead} onSaid={() => undefined} onClose={() => undefined} />);
     set(field(at, "Harness for the switch of lead1"), "pi");
     // The list's default at its default effort: what it runs on now.
-    expect(said(at)).toContain("It runs on that now: pick another harness or model.");
+    expect(said(at)).toContain("Already running that model — pick another harness or model.");
     await send(at);
     expect(sent(pi.calls, "memberSwitch")).toEqual([]);
     set(field(at, "Model for the switch of lead1"), "anthropic/fable");
@@ -299,7 +299,7 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
     await act(async () => button(at, "Edit lead1").click());
     expect((field(at, "Harness for lead1") as HTMLSelectElement).disabled).toBe(true);
     await act(async () => button(at, "Switch").click());
-    expect(at.querySelector("#switch-title")?.textContent).toBe("Switch lead1");
+    expect(at.querySelector("#switch-title")?.textContent).toBe("Switch @lead1");
   });
 
   it("closes only itself when it is closed (Esc) inside Project settings", async () => {

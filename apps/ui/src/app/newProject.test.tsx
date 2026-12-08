@@ -123,6 +123,47 @@ describe("the New project form and hiring from a slot", () => {
       ["t1", "tester", "complex"],
     ]);
   });
+
+  it("supports up to 2 Counsels with model-wait gating and per-instance backups on 2× Leads", async () => {
+    const page = document.createElement("div");
+    document.body.append(page);
+    root = createRoot(page);
+    await act(async () => root?.render(<NewProjectDialog bridge={bridge} onStarted={() => undefined} onClose={() => undefined} />));
+    set(field(page, "directory"), "/work/p");
+    set(field(page, "Harness for the Chief"), "pi");
+
+    // Hire 2 Counsels; empty well disappears at cap (2/2).
+    press(page, "Hire Counsel");
+    press(page, "Hire Counsel");
+    expect([...page.querySelectorAll(".leader-empty button")].length).toBe(0);
+    // Counsel on agy (stale/unusable models) must block submission until fixed.
+    set(field(page, "Harness for Counsel 1"), "agy");
+    set(field(page, "Harness for Counsel 2"), "pi");
+    const startBtn = [...page.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Start project")!;
+    expect(startBtn.disabled).toBe(true);
+    set(field(page, "Harness for Counsel 1"), "pi");
+    expect(startBtn.disabled).toBe(false);
+
+    // Hire 2× Leads in Team slots and attach a backup specifically to lead2.
+    act(() => page.querySelector<HTMLButtonElement>("button[aria-label='Hire lead']")!.click());
+    set(field(page, "Harness for lead 1"), "pi");
+    const countBtns = page.querySelectorAll<HTMLButtonElement>('[aria-label="Instances for lead 1"] .slot-count-btn');
+    act(() => countBtns[1]!.click());
+    act(() => page.querySelector<HTMLButtonElement>("button[aria-label='Add a backup for lead2']")!.click());
+    set(field(page, "Harness for the backup of lead2"), "pi");
+
+    press(page, "Start project");
+    await act(async () => undefined);
+    const started = calls.find((call) => call.call === "projectStart");
+    expect(started && started.call === "projectStart" ? started.members.map((m) => [m.name, m.role, m.tier, m.backupOf]) : null).toEqual([
+      ["chief", "chief", null, null],
+      ["counsel", "counsel", null, null],
+      ["counsel2", "counsel", null, null],
+      ["lead1", "lead", null, null],
+      ["lead2", "lead", null, null],
+      ["lead2-backup", "lead", null, "lead2"],
+    ]);
+  });
 });
 
 const options = (page: HTMLElement, label: string) => [...field(page, label).querySelectorAll("option")].map((one) => one.textContent);

@@ -4,10 +4,11 @@ import type { TerminalView } from "../bindings/TerminalView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { TerminalPane } from "../terminal/TerminalPane";
+import { MemberNote } from "./Board";
 import { useStopStart } from "./hooks";
 import { Icon, ICONS, IconButton, Lamp } from "./parts";
-import { takesTasks } from "./projectForms";
 import { HistoryDialog, SwitchDialog } from "./ProjectDialogs";
+import { hasOwnHands, outlivesTasks, takesTasks } from "./roles";
 import { asTerminal, memberLine, memberNow, notRunningWords, runsNow, taskTerminals, terminalTitle, unsaid } from "./words";
 
 /** A card in a terminal column: a member's one terminal, or one task's terminal of a taking member. */
@@ -18,11 +19,7 @@ export interface Card {
   terminal: TerminalView | null;
 }
 
-/**
- * The cards of these members, in their order: the Chief's and a lead's one terminal; for a
- * member that takes tasks, a card for each task's terminal, oldest task first, or one card for
- * the member while none of its tasks has a terminal.
- */
+/** Cards for `members` in order: one per standing seat; one per task terminal for taking members. */
 export function cardsOf(members: MemberView[]): Card[] {
   return members.flatMap((member): Card[] => {
     const terminals = takesTasks(member.role) ? taskTerminals(member) : [];
@@ -33,15 +30,16 @@ export function cardsOf(members: MemberView[]): Card[] {
   });
 }
 
-/** The card asked for: a task's terminal's by its task, or a member's first card. */
+/** Key of the requested card (task-specific when `task` matches, otherwise the member's first card). */
 export function cardAsked(cards: Card[], member: string, task: string | null): string {
   const asked = cards.find((card) => card.member.name === member && card.terminal?.task === task && task !== null);
   return (asked ?? cards.find((card) => card.member.name === member))?.key ?? member;
 }
 
 /**
- * One terminal in its card: who it is (the member, and the task for a task's terminal), what it
- * reports, what holds it, and its actions (Own hands, Switch, New session, History, Stop, Hide).
+ * One terminal card: identity, live status lamp, actions (`Own hands` on Chief only, `Switch`,
+ * `New session`, `History`, `Stop`, `Hide` on revealed Leads and workers), dismissible `MemberNote`,
+ * and mounted `TerminalPane`.
  */
 export function TerminalCard({
   bridge,
@@ -49,13 +47,12 @@ export function TerminalCard({
   paused = false,
   member: whole,
   terminal = null,
-  inHand,
+  hidden = false,
   since,
   hostId,
   bootId,
   isRemote,
   lit,
-  leadIndex,
   collapsed = false,
   onToggleCollapse,
   onKeys,
@@ -64,24 +61,18 @@ export function TerminalCard({
 }: {
   bridge: Bridge;
   project: string;
-  /** When true, the whole project is paused and no terminal offers an individual Start button. */
   paused?: boolean | undefined;
   member: MemberView;
-  /** The task's terminal it shows, for a member that takes tasks; none for its one terminal. */
   terminal?: TerminalView | null;
-  /** Whether it has somewhere to work: a coordinator always, a worker with a task in hand. */
-  inHand: boolean;
+  /** CSS-hides unshown running Lead cards without unmounting `TerminalPane` (`#17`, `#30`). */
+  hidden?: boolean | undefined;
   since: number;
   hostId?: string | undefined;
   bootId?: string | undefined;
   isRemote?: boolean | undefined;
   lit: boolean;
-  /** Optional 0..2 index styling Lead cards to match Leadership settings. */
-  leadIndex?: number | undefined;
-  /** Horizontally collapses the card into a single title bar while keeping the PTY mounted. */
   collapsed?: boolean | undefined;
   onToggleCollapse?: (() => void) | undefined;
-  /** The keyboard went into this card. */
   onKeys: () => void;
   onHide?: (() => void) | undefined;
   onChanged: () => void;
@@ -90,8 +81,8 @@ export function TerminalCard({
   const task = terminal?.task ?? null;
   const isChief = member.role === "chief";
   const isCounsel = member.role === "counsel";
-  const coordinates = member.role === "chief" || member.role === "lead";
-  const standing = !takesTasks(member.role);
+  const standing = outlivesTasks(member.role) && member.backupOf === null;
+  const canOwnHands = hasOwnHands(member.role) && member.backupOf === null;
   const [handsProblem, setHandsProblem] = useState<string | null>(null);
   const [switching, setSwitching] = useState(false);
   const [switchSaid, setSwitchSaid] = useState<string | null>(null);
@@ -129,17 +120,23 @@ export function TerminalCard({
       setSessionNote(
         answer.reply.member.switchingTo
           ? "Starting a new session once this turn ends."
-          : "Started a fresh session; earlier conversation kept in History.",
+          : "Started a fresh session; earlier conversation saved in History.",
       );
     }
     onChanged();
   };
 
-  const now = memberNow(member, inHand);
-  const [what, why] = notRunningWords(member, inHand, paused);
-  const canStart = !paused && (standing ? member.stopped || member.held !== null : member.stopped || inHand);
+  const now = memberNow(member);
+  const [what, why] = notRunningWords(member, paused);
+  const canStart =
+    !paused &&
+    !member.running &&
+    (member.role === "lead" && member.backupOf === null
+      ? member.stopped || member.off === "ended" || member.off === "ready" || member.held !== null
+      : member.stopped || member.off === "ended" || member.held !== null);
   const title = isChief ? "Chief of Staff" : task !== null ? terminalTitle(member, task) : `@${member.name}`;
   const all = task !== null && taskTerminals(whole).length > 1;
+  const canHide = !isChief && !isCounsel && onHide !== undefined;
 
   return (
     <article
@@ -147,9 +144,9 @@ export function TerminalCard({
       data-role={member.role}
       data-member={member.name}
       data-task={task ?? undefined}
-      data-lead-index={leadIndex !== undefined ? String(leadIndex) : undefined}
       data-focused={lit ? "true" : undefined}
       data-collapsed={collapsed ? "true" : undefined}
+      hidden={hidden || undefined}
       aria-label={`${title}'s terminal`}
       onFocusCapture={onKeys}
     >
@@ -179,7 +176,7 @@ export function TerminalCard({
         <Lamp state={now.lamp} />
         <span className="terminal-name">{title}</span>
         {isCounsel ? (
-          <span className="terminal-chip" data-tone="counsel" title="Your read-only advisor. Messages to Chief or leads wait for your approval.">
+          <span className="terminal-chip" data-tone="counsel" title="Private read-only advisor. Drafts to Chief wait for your approval.">
             Counsel
           </span>
         ) : null}
@@ -190,17 +187,17 @@ export function TerminalCard({
         ) : null}
         <span className="terminal-tools">
           {member.unread > 0 ? (
-            <span className="terminal-chip" data-tone="unread" title="Messages it has not read">
+            <span className="terminal-chip" data-tone="unread" title="Unread board messages">
               {member.unread} unread
             </span>
           ) : null}
-          {coordinates ? (
+          {canOwnHands ? (
             <button
               type="button"
               role="switch"
               aria-checked={member.ownHands}
               className="quiet-button hands-switch"
-              title="On: it does the work itself. Off: it gives the work to workers, as tasks. It is told when you change it."
+              title="On: does the work directly. Off: delegates work as board tasks."
               onClick={() => void turnHands()}
             >
               {member.ownHands ? "Own hands: on" : "Own hands: off"}
@@ -210,7 +207,7 @@ export function TerminalCard({
             <button
               type="button"
               className="quiet-button"
-              title={`Switch ${title} to another harness or model, on a new conversation handed what is open`}
+              title={`Switch ${title} to another harness or model with a handover`}
               onClick={() => setSwitching(true)}
             >
               Switch
@@ -237,7 +234,7 @@ export function TerminalCard({
                 type="button"
                 className="quiet-button"
                 disabled={sessionBusy}
-                title={`Start a fresh session for ${title} on its current harness and model, keeping earlier conversations in History`}
+                title={`Start a fresh session for ${title} on its current harness and model`}
                 onClick={() => setConfirmNewSession(true)}
               >
                 New session
@@ -247,7 +244,7 @@ export function TerminalCard({
           <button
             type="button"
             className="quiet-button"
-            title={`What you and ${title} said in each of its conversations, kept by the board, with what was written on the board`}
+            title={`View ${title}'s saved conversation history`}
             onClick={() => setReading(true)}
           >
             History
@@ -259,32 +256,32 @@ export function TerminalCard({
                   type="button"
                   className="danger-button"
                   disabled={busy}
-                  title="Its terminal is ended, with whatever it is doing now"
+                  title="End this terminal immediately"
                   onClick={() => {
                     setStopping(false);
                     void stopOrStart("memberStop");
                   }}
                 >
-                  Yes, stop it
+                  Yes, stop
                 </button>
                 <button type="button" className="quiet-button" onClick={() => setStopping(false)}>
-                  No
+                  Cancel
                 </button>
               </>
             ) : (
               <button
                 type="button"
                 className="quiet-button"
-                title={all ? `End each of @${member.name}'s terminals; none is started again until you start it` : "End its terminal; it is not started again until you start it"}
+                title={all ? `Stop all of @${member.name}'s terminals until manually started` : "Stop this terminal until manually started"}
                 onClick={() => setStopping(true)}
               >
                 Stop
               </button>
             )
           ) : null}
-          {!coordinates && onHide ? (
+          {canHide ? (
             all ? (
-              <IconButton paths={ICONS.hide} tip="Hide its terminals" label={`Hide @${member.name}'s terminals`} onClick={onHide} />
+              <IconButton paths={ICONS.hide} tip="Hide terminals" label={`Hide @${member.name}'s terminals`} onClick={onHide} />
             ) : (
               <IconButton paths={ICONS.hide} tip="Hide terminal" label={`Hide ${title}'s terminal`} onClick={onHide} />
             )
@@ -297,11 +294,12 @@ export function TerminalCard({
           <span className="terminal-meta">{runsNow(member) ?? memberLine(member)}</span>
           {runsNow(member) ? <span className="terminal-meta">{memberLine(member)}</span> : null}
           {member.held && member.running ? <span className="terminal-note">Held: {member.held}</span> : null}
+          <MemberNote member={member} />
           {notSent ? <span className="terminal-note" data-tone="bad">{notSent}</span> : null}
           {handsProblem ? <span className="terminal-note" data-tone="bad">{handsProblem}</span> : null}
           {sessionProblem ? <span className="terminal-note" data-tone="bad">{sessionProblem}</span> : null}
           {member.switchingTo ? (
-            <span className="terminal-note">Switched to {member.switchingTo} once its turn ends</span>
+            <span className="terminal-note">Switching to {member.switchingTo} after this turn</span>
           ) : switchSaid ? (
             <span className="terminal-note">{switchSaid}</span>
           ) : sessionNote ? (
@@ -339,7 +337,7 @@ export function TerminalCard({
           <div className="terminal-off-why">{why}</div>
           {canStart ? (
             <button type="button" className="primary-button" disabled={busy} onClick={() => void stopOrStart("memberStart")}>
-              Start it
+              Start
             </button>
           ) : null}
         </div>

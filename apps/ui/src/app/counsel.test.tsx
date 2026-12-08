@@ -12,9 +12,9 @@ import type { MemberView } from "../bindings/MemberView";
 import type { MessageView } from "../bindings/MessageView";
 import type { Bridge } from "../host/bridge";
 import { type BoardActions, BoardPage } from "./Board";
+import { CounselColumn } from "./CounselColumn";
 import { ProjectSettingsDialog } from "./dialogs/ProjectSettingsDialog";
-import { LEAD_DIVIDER } from "./layout";
-import { LeadsColumn } from "./LeadsColumn";
+import { COUNSEL_DIVIDER } from "./layout";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
@@ -132,14 +132,14 @@ async function mount(element: React.ReactElement): Promise<HTMLElement> {
   return page;
 }
 
-describe("Counsel in LeadsColumn", () => {
-  it("stacks up to 2 Leads plus Counsel, labels separately, and omits Own hands on Counsel", async () => {
+describe("Counsel in CounselColumn", () => {
+  it("stacks up to 2 Counsels independently, omits Own hands, and collapses individual panes cleanly", async () => {
     const { bridge } = makeHost();
     const page = await mount(
-      <LeadsColumn
+      <CounselColumn
         bridge={bridge}
         project="p"
-        leads={[makeMember("lead1", "lead"), makeMember("lead2", "lead"), makeMember("counsel", "counsel")]}
+        counsels={[makeMember("counsel", "counsel"), makeMember("counsel2", "counsel")]}
         since={1}
         lit={null}
         collapsed={false}
@@ -151,56 +151,47 @@ describe("Counsel in LeadsColumn", () => {
         onChanged={() => undefined}
       />,
     );
-    expect(page.querySelector(".col-title")?.textContent).toBe("Leads & Counsel (3)");
-    const lead1Card = page.querySelector('.terminal-card[data-member="lead1"]');
-    const counselCard = page.querySelector('.terminal-card[data-member="counsel"]');
-    expect(lead1Card?.getAttribute("data-lead-index")).toBe("0");
-    expect(lead1Card?.querySelector(".hands-switch")).not.toBeNull();
-    expect(counselCard?.getAttribute("data-role")).toBe("counsel");
-    expect(counselCard?.getAttribute("data-lead-index")).toBeNull();
-    expect(counselCard?.querySelector('.terminal-chip[data-tone="counsel"]')?.textContent).toBe("Counsel");
-    expect(counselCard?.querySelector(".hands-switch")).toBeNull();
-    expect([...(counselCard?.querySelectorAll("button") ?? [])].map((b) => b.textContent)).toContain("Switch");
-    expect([...(counselCard?.querySelectorAll("button") ?? [])].map((b) => b.textContent)).toContain("New session");
+    expect(page.querySelector(".col-title")?.textContent).toBe("Counsel (2)");
+    const counsel1Card = page.querySelector('.terminal-card[data-member="counsel"]');
+    const counsel2Card = page.querySelector('.terminal-card[data-member="counsel2"]');
+    expect(counsel1Card?.getAttribute("data-role")).toBe("counsel");
+    expect(counsel2Card?.getAttribute("data-role")).toBe("counsel");
+    expect(counsel1Card?.querySelector('.terminal-chip[data-tone="counsel"]')?.textContent).toBe("Counsel");
+    expect(counsel1Card?.querySelector(".hands-switch")).toBeNull();
+    expect(counsel2Card?.querySelector(".hands-switch")).toBeNull();
+    expect([...(counsel1Card?.querySelectorAll("button") ?? [])].map((b) => b.textContent)).toContain("Switch");
+    expect([...(counsel1Card?.querySelectorAll("button") ?? [])].map((b) => b.textContent)).toContain("New session");
 
-    // Individual Leads and Counsel panes collapse into compact max-content title bars while
-    // re-normalizing open panes' fr tracks to 100fr (>= 1) so open panes reclaim all free height.
-    const stack = page.querySelector<HTMLElement>(".lead-stack");
+    const stack = page.querySelector<HTMLElement>(".counsel-stack");
     const frSum = () =>
       [...(stack?.style.gridTemplateRows.matchAll(/([0-9.]+)fr/g) ?? [])].reduce((sum, m) => sum + Number(m[1]), 0);
     expect(frSum()).toBeCloseTo(100, 1);
 
-    const foldCounsel = counselCard?.querySelector<HTMLButtonElement>('button[aria-label="Collapse @counsel"]');
-    expect(foldCounsel).not.toBeNull();
+    const foldCounsel2 = counsel2Card?.querySelector<HTMLButtonElement>('button[aria-label="Collapse @counsel2"]');
+    expect(foldCounsel2).not.toBeNull();
     await act(async () => {
-      foldCounsel?.click();
+      foldCounsel2?.click();
     });
-    expect(counselCard?.getAttribute("data-collapsed")).toBe("true");
-    expect(lead1Card?.getAttribute("data-collapsed")).toBeNull();
-    expect(stack?.style.gridTemplateRows).toBe(`minmax(0px, 50fr) ${LEAD_DIVIDER}px minmax(0px, 50fr) 6px max-content`);
+    expect(counsel2Card?.getAttribute("data-collapsed")).toBe("true");
+    expect(counsel1Card?.getAttribute("data-collapsed")).toBeNull();
+    expect(stack?.style.gridTemplateRows).toBe("minmax(0px, 100fr) 6px max-content");
     expect(frSum()).toBeCloseTo(100, 1);
 
-    const foldLead1 = lead1Card?.querySelector<HTMLButtonElement>('button[aria-label="Collapse @lead1"]');
+    const foldCounsel1 = counsel1Card?.querySelector<HTMLButtonElement>('button[aria-label="Collapse @counsel"]');
     await act(async () => {
-      foldLead1?.click();
-    });
-    expect(stack?.style.gridTemplateRows).toBe("max-content 6px minmax(0px, 100fr) 6px max-content");
-    expect(frSum()).toBeCloseTo(100, 1);
-
-    const foldLead2 = page.querySelector<HTMLButtonElement>('button[aria-label="Collapse @lead2"]');
-    await act(async () => {
-      foldLead2?.click();
+      foldCounsel1?.click();
     });
     expect(stack?.getAttribute("data-all-collapsed")).toBe("true");
-    expect(stack?.style.gridTemplateRows).toBe("max-content 6px max-content 6px max-content");
+    expect(stack?.style.gridTemplateRows).toBe("max-content 6px max-content");
 
     await act(async () => {
-      page.querySelector<HTMLButtonElement>('button[aria-label="Expand @lead1"]')?.click();
-      page.querySelector<HTMLButtonElement>('button[aria-label="Expand @lead2"]')?.click();
-      counselCard?.querySelector<HTMLButtonElement>('button[aria-label="Expand @counsel"]')?.click();
+      counsel1Card?.querySelector<HTMLButtonElement>('button[aria-label="Expand @counsel"]')?.click();
+      counsel2Card?.querySelector<HTMLButtonElement>('button[aria-label="Expand @counsel2"]')?.click();
     });
-    expect(counselCard?.getAttribute("data-collapsed")).toBeNull();
+    expect(counsel1Card?.getAttribute("data-collapsed")).toBeNull();
+    expect(counsel2Card?.getAttribute("data-collapsed")).toBeNull();
     expect(stack?.getAttribute("data-all-collapsed")).toBeNull();
+    expect(stack?.style.gridTemplateRows).toBe(`minmax(0px, 50fr) ${COUNSEL_DIVIDER}px minmax(0px, 50fr)`);
     expect(frSum()).toBeCloseTo(100, 1);
   });
 });
@@ -260,7 +251,7 @@ describe("Counsel approval gate in ForYou", () => {
 });
 
 describe("Counsel in ProjectSettingsDialog", () => {
-  it("keeps Fire Chief disabled when only Chief + Counsel exist, while allowing Fire Counsel", async () => {
+  it("omits Fire Chief completely (Chief is mandatory) and supports up to 2 Counsels", async () => {
     const { calls, bridge } = makeHost();
     const board: BoardView = {
       project: { slug: "p", name: "Proj", dir: "/p", description: null, paused: false },
@@ -270,7 +261,9 @@ describe("Counsel in ProjectSettingsDialog", () => {
       change: 1,
     };
     const page = await mount(<ProjectSettingsDialog bridge={bridge} board={board} onChanged={() => undefined} onClose={() => undefined} />);
-    expect(page.querySelector<HTMLButtonElement>('button[aria-label="Fire chief"]')?.disabled).toBe(true);
+    expect(page.querySelector<HTMLButtonElement>('button[aria-label="Fire chief"]')).toBeNull();
+    // Second Counsel slot is still available (1/2).
+    expect(page.textContent).toContain("Hire Counsel");
     const fireCounsel = page.querySelector<HTMLButtonElement>('button[aria-label="Fire counsel"]');
     expect(fireCounsel?.disabled).toBe(false);
 

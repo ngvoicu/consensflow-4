@@ -1,9 +1,11 @@
 import { type CSSProperties, Fragment, type KeyboardEvent, type PointerEvent, useEffect, useRef, useState } from "react";
 import type { MemberView } from "../bindings/MemberView";
 import type { Bridge } from "../host/bridge";
-import { dragLeadSplit, keep, keepLeadSplits, kept, keptLeadSplits, LEAD_DIVIDER } from "./layout";
+import { COUNSEL_DIVIDER, dragCounselSplit, keep, keepCounselSplits, kept, keptCounselSplits } from "./layout";
+import { FoldButton } from "./parts";
+import { TerminalCard } from "./TerminalCard";
 
-const foldedKey = (project: string) => `leads.folded.${project}`;
+const foldedKey = (project: string) => `counsel.folded.${project}`;
 
 function readFoldedPanes(project: string): Set<string> {
   const raw = kept(foldedKey(project));
@@ -18,19 +20,17 @@ function readFoldedPanes(project: string): Set<string> {
   }
   return new Set();
 }
-import { FoldButton } from "./parts";
-import { TerminalCard } from "./TerminalCard";
 
 /**
- * Far-left stacked Leads column (1..3 Leads with vertical resize dividers).
- * When collapsed or auto-railed, hides `.col-body` via CSS `display: none` so mounted
- * Lead PTY panes never unmount or replay (`#17`, `#30`).
+ * Optional far-left stacked Counsel column (1..2 independent read-only advisors with a vertical
+ * resize divider and per-pane collapse). Collapsing hides `.col-body` via CSS `display: none` so
+ * mounted Counsel PTY panes never unmount or replay (`#17`, `#30`, `CCB-20`).
  */
-export function LeadsColumn({
+export function CounselColumn({
   bridge,
   project,
   paused = false,
-  leads,
+  counsels,
   since,
   hostId,
   bootId,
@@ -47,7 +47,7 @@ export function LeadsColumn({
   bridge: Bridge;
   project: string;
   paused?: boolean | undefined;
-  leads: MemberView[];
+  counsels: MemberView[];
   since: number;
   hostId?: string | undefined;
   bootId?: string | undefined;
@@ -62,17 +62,15 @@ export function LeadsColumn({
   onChanged: () => void;
 }) {
   const stackRef = useRef<HTMLDivElement>(null);
-  const [splits, setSplits] = useState<number[]>(() => keptLeadSplits(leads.length));
+  const [splits, setSplits] = useState<number[]>(() => keptCounselSplits(project, counsels.length));
   const [foldedPanes, setFoldedPanes] = useState<Set<string>>(() => readFoldedPanes(project));
   const dragRef = useRef<{ index: number; startY: number; startSplits: number[] } | null>(null);
   const [dragging, setDragging] = useState(false);
 
-  // Reload saved vertical splits when lead count changes.
   useEffect(() => {
-    setSplits(keptLeadSplits(leads.length));
-  }, [leads.length]);
+    setSplits(keptCounselSplits(project, counsels.length));
+  }, [project, counsels.length]);
 
-  // Reload folded individual panes when switching projects.
   useEffect(() => {
     setFoldedPanes(readFoldedPanes(project));
   }, [project]);
@@ -87,10 +85,9 @@ export function LeadsColumn({
     });
   };
 
-  // Focus a revealed lead terminal (auto-unfolding it if collapsed into a horizontal bar).
   useEffect(() => {
     if (!reveal || collapsed) return;
-    if (!leads.some((lead) => lead.name === reveal.member)) return;
+    if (!counsels.some((c) => c.name === reveal.member)) return;
     setFoldedPanes((was) => {
       if (!was.has(reveal.member)) return was;
       const next = new Set(was);
@@ -106,33 +103,29 @@ export function LeadsColumn({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reveal?.n, collapsed]);
 
-  const effectiveSplits = splits.length === leads.length ? splits : keptLeadSplits(leads.length);
-  const openCount = leads.reduce((count, lead) => count + (foldedPanes.has(lead.name) ? 0 : 1), 0);
-  const allCollapsed = leads.length > 0 && openCount === 0;
-  const openSplitSum = leads.reduce(
-    (sum, lead, idx) => sum + (foldedPanes.has(lead.name) ? 0 : (effectiveSplits[idx] ?? 1 / leads.length)),
+  const effectiveSplits = splits.length === counsels.length ? splits : keptCounselSplits(project, counsels.length);
+  const openCount = counsels.reduce((count, c) => count + (foldedPanes.has(c.name) ? 0 : 1), 0);
+  const allCollapsed = counsels.length > 0 && openCount === 0;
+  const openSplitSum = counsels.reduce(
+    (sum, c, idx) => sum + (foldedPanes.has(c.name) ? 0 : (effectiveSplits[idx] ?? 1 / counsels.length)),
     0,
   );
-  // Normalize open `fr` tracks to sum to 100fr (always >> 1): in CSS Grid, when flexible
-  // factors sum to < 1.0 (e.g. collapsing one of two 0.5fr panes), the open pane only gets
-  // a fraction of leftover height and CSS Grid stretches `auto` collapsed rows into the rest.
-  // Using `max-content` for collapsed rows also prevents track stretching.
   const rowTracks: string[] = [];
-  leads.forEach((lead, idx) => {
-    const isFolded = foldedPanes.has(lead.name);
+  counsels.forEach((counsel, idx) => {
+    const isFolded = foldedPanes.has(counsel.name);
     if (isFolded) {
       rowTracks.push("max-content");
     } else {
       const weight =
         openSplitSum > 0
-          ? ((effectiveSplits[idx] ?? 1 / leads.length) / openSplitSum) * 100
+          ? ((effectiveSplits[idx] ?? 1 / counsels.length) / openSplitSum) * 100
           : 100 / Math.max(1, openCount);
       rowTracks.push(`minmax(0, ${weight.toFixed(4)}fr)`);
     }
-    if (idx < leads.length - 1) {
-      const nextLead = leads[idx + 1];
-      const bothOpen = !isFolded && nextLead !== undefined && !foldedPanes.has(nextLead.name);
-      rowTracks.push(bothOpen ? `${LEAD_DIVIDER}px` : "6px");
+    if (idx < counsels.length - 1) {
+      const next = counsels[idx + 1];
+      const bothOpen = !isFolded && next !== undefined && !foldedPanes.has(next.name);
+      rowTracks.push(bothOpen ? `${COUNSEL_DIVIDER}px` : "6px");
     }
   });
   const rowsTemplate = rowTracks.join(" ");
@@ -153,12 +146,12 @@ export function LeadsColumn({
       if (!drag || drag.index !== index) return;
       const height = stackRef.current?.getBoundingClientRect().height ?? 0;
       if (height <= 0) return;
-      const dragOpenSum = leads.reduce(
-        (sum, lead, idx) => sum + (foldedPanes.has(lead.name) ? 0 : (drag.startSplits[idx] ?? 0)),
+      const dragOpenSum = counsels.reduce(
+        (sum, c, idx) => sum + (foldedPanes.has(c.name) ? 0 : (drag.startSplits[idx] ?? 0)),
         0,
       );
       const scale = dragOpenSum > 0 ? dragOpenSum : 1;
-      setSplits(dragLeadSplit(drag.startSplits, index, (event.clientY - drag.startY) * scale, height));
+      setSplits(dragCounselSplit(drag.startSplits, index, (event.clientY - drag.startY) * scale, height));
     },
     onPointerUp: (event: PointerEvent<HTMLDivElement>) => {
       const drag = dragRef.current;
@@ -167,14 +160,14 @@ export function LeadsColumn({
       setDragging(false);
       const height = stackRef.current?.getBoundingClientRect().height ?? 0;
       if (height <= 0) return;
-      const dragOpenSum = leads.reduce(
-        (sum, lead, idx) => sum + (foldedPanes.has(lead.name) ? 0 : (drag.startSplits[idx] ?? 0)),
+      const dragOpenSum = counsels.reduce(
+        (sum, c, idx) => sum + (foldedPanes.has(c.name) ? 0 : (drag.startSplits[idx] ?? 0)),
         0,
       );
       const scale = dragOpenSum > 0 ? dragOpenSum : 1;
-      const next = dragLeadSplit(drag.startSplits, index, (event.clientY - drag.startY) * scale, height);
+      const next = dragCounselSplit(drag.startSplits, index, (event.clientY - drag.startY) * scale, height);
       setSplits(next);
-      keepLeadSplits(leads.length, next);
+      keepCounselSplits(project, counsels.length, next);
     },
     onPointerCancel: () => {
       dragRef.current = null;
@@ -185,82 +178,70 @@ export function LeadsColumn({
       if (step === null) return;
       event.preventDefault();
       const height = stackRef.current?.getBoundingClientRect().height ?? 600;
-      const next = dragLeadSplit(effectiveSplits, index, step, height);
+      const next = dragCounselSplit(effectiveSplits, index, step, height);
       setSplits(next);
-      keepLeadSplits(leads.length, next);
+      keepCounselSplits(project, counsels.length, next);
     },
   });
 
-  const hasLead = leads.some((m) => m.role === "lead");
-  const hasCounsel = leads.some((m) => m.role === "counsel");
-  const heading =
-    hasLead && hasCounsel
-      ? `Leads & Counsel (${leads.length})`
-      : hasCounsel
-        ? "Counsel"
-        : `Leads${leads.length > 1 ? ` (${leads.length})` : ""}`;
-  const railLabel = hasLead && hasCounsel ? "Leads & Counsel" : hasCounsel ? "Counsel" : "Leads";
-  let leadCounter = 0;
+  const heading = counsels.length > 1 ? `Counsel (${counsels.length})` : "Counsel";
 
   return (
     <section
-      className="workspace-col leads-col"
-      data-column="leads"
+      className="workspace-col counsel-col"
+      data-column="counsel"
       data-collapsed={collapsed ? "true" : undefined}
       data-autorailed={autoRailed ? "true" : undefined}
       data-resizing={dragging ? "true" : undefined}
-      aria-label={hasCounsel && !hasLead ? "Counsel terminal" : "Leads terminals"}
+      aria-label={counsels.length > 1 ? "Counsel terminals" : "Counsel terminal"}
       onFocusCapture={onFocusColumn}
     >
       <div className="panel-head col-head">
         <h2 className="col-title">{heading}</h2>
-        <FoldButton pressed={!collapsed} what="leads" to="left" onClick={onToggle} />
+        <FoldButton pressed={!collapsed} what="Counsel" to="left" onClick={onToggle} />
       </div>
       {collapsed ? (
-        <button type="button" className="col-rail-label" onClick={onToggle} title={`Expand ${railLabel}`}>
-          {railLabel}
+        <button type="button" className="col-rail-label" onClick={onToggle} title={`Expand ${heading}`}>
+          {heading}
         </button>
       ) : null}
       <div
-        className="col-body lead-stack"
+        className="col-body counsel-stack"
         data-all-collapsed={allCollapsed ? "true" : undefined}
         ref={stackRef}
         style={{ gridTemplateRows: rowsTemplate } as CSSProperties}
       >
-        {leads.map((lead, idx) => {
-          const seatIdx = lead.role === "lead" ? leadCounter++ : undefined;
-          const isFolded = foldedPanes.has(lead.name);
-          const nextLead = leads[idx + 1];
-          const dividerEnabled = !isFolded && nextLead !== undefined && !foldedPanes.has(nextLead.name);
+        {counsels.map((counsel, idx) => {
+          const isFolded = foldedPanes.has(counsel.name);
+          const next = counsels[idx + 1];
+          const dividerEnabled = !isFolded && next !== undefined && !foldedPanes.has(next.name);
           return (
-            <Fragment key={lead.name}>
+            <Fragment key={counsel.name}>
               <TerminalCard
                 bridge={bridge}
                 project={project}
                 paused={paused}
-                member={lead}
-                inHand
+                member={counsel}
                 since={since}
                 hostId={hostId}
                 bootId={bootId}
                 isRemote={isRemote}
-                lit={lit === lead.name}
-                leadIndex={seatIdx}
+                lit={lit === counsel.name}
                 collapsed={isFolded}
-                onToggleCollapse={() => togglePane(lead.name)}
+                onToggleCollapse={() => togglePane(counsel.name)}
                 onKeys={() => {
                   onFocusColumn();
-                  onLit(lead.name);
+                  onLit(counsel.name);
                 }}
                 onChanged={onChanged}
               />
-              {idx < leads.length - 1 ? (
+              {idx < counsels.length - 1 ? (
                 <div
-                  className="lead-divider"
+                  className="counsel-divider"
                   data-disabled={dividerEnabled ? undefined : "true"}
                   role="separator"
                   aria-orientation="horizontal"
-                  aria-label={`Resize @${lead.name} and @${nextLead?.name ?? "member"}`}
+                  aria-label={`Resize @${counsel.name} and @${next?.name ?? "counsel"}`}
                   tabIndex={dividerEnabled ? 0 : -1}
                   {...(dividerEnabled ? startDrag(idx) : {})}
                 />

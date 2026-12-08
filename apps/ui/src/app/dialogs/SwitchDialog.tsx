@@ -19,9 +19,9 @@ export function SwitchDialog({ bridge, project, member, onSaid, onClose }: { bri
   const [now, setNow] = useState(false);
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
-  const who = member.role === "chief" ? "the Chief" : member.name;
+  const who = member.role === "chief" ? "Chief of Staff" : `@${member.name}`;
   const same = draft.harness === member.harness && draft.model === (member.modelName ?? member.model ?? "") && draft.effort === (member.effort ?? "");
-  const waits = same && draft.harness !== "" ? "It runs on that now: pick another harness or model." : pickWaits(draft, models.reads[draft.harness], null);
+  const waits = same && draft.harness !== "" ? "Already running that model — pick another harness or model." : pickWaits(draft, models.reads[draft.harness], null);
   const send = async () => {
     if (waits) {
       return;
@@ -38,8 +38,8 @@ export function SwitchDialog({ bridge, project, member, onSaid, onClose }: { bri
       const switched = answer.reply.member;
       onSaid(
         switched.switchingTo
-          ? `${switched.name} is switched to ${switched.switchingTo} once its turn ends: a new conversation, handed what is open.`
-          : `${switched.name} is switched to ${runsOnWords(switched)}: a new conversation, handed what is open.`,
+          ? `Switching @${switched.name} to ${switched.switchingTo} after the current turn ends.`
+          : `Switched @${switched.name} to ${runsOnWords(switched)} on a fresh session.`,
       );
     }
     onClose();
@@ -55,7 +55,7 @@ export function SwitchDialog({ bridge, project, member, onSaid, onClose }: { bri
       >
         <h2 id="switch-title">Switch {who}</h2>
         <p className="dialog-help">
-          {member.name} runs on {runsOnWords(member)}. Switched, it starts on a new conversation on what you pick here, and the board hands it what is open: its work, what waits for it, your last words on the board. It reads its earlier conversations with cf4 history. Switching back is the same.
+          @{member.name} currently runs {runsOnWords(member)}. Switching opens a fresh session with a board handover; earlier conversations stay in History.
         </p>
         <MemberFields draft={draft} harnesses={harnesses} models={models} onChange={setDraft} about={`the switch of ${member.name}`} />
         <fieldset className="switch-when">

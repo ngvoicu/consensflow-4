@@ -3,9 +3,9 @@
 import { type ReactNode, useEffect, useRef } from "react";
 import type { Lamp as LampState } from "./words";
 
-/** A member's lamp: lit by what its harness reports. */
+/** A member's lamp: decorative status dot paired with visible text. */
 export function Lamp({ state }: { state: LampState }) {
-  return <span className="lamp" data-state={state} />;
+  return <span className="lamp" data-state={state} aria-hidden="true" />;
 }
 
 /** Line icons, as path data on a 24-unit grid. */

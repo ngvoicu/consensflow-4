@@ -54,11 +54,11 @@ export function InboxDialog({
     <Dialog labelledBy="inbox-title" onClose={onClose}>
       <div className="dialog-form">
         <h2 id="inbox-title">Inbox</h2>
-        <p className="dialog-help">What was written to you on the board. Opening this reads it, as cf4 inbox does.</p>
+        <p className="dialog-help">Board messages addressed to you. Opening Inbox marks unread messages as read.</p>
         {pendingApprovals.length > 0 ? (
           <div className="inbox-approvals">
             <p className="dialog-help">
-              <strong>Awaiting your approval ({pendingApprovals.length}):</strong> Counsel drafts to Chief or leads are held until you approve them.
+              <strong>Awaiting your approval ({pendingApprovals.length}):</strong> Counsel drafts to the Chief are held until you approve them.
             </p>
             <ul className="strips">
               {pendingApprovals.map((pending) => (

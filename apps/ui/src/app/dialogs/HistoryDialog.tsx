@@ -142,7 +142,6 @@ export function HistoryDialog({
   member: MemberView;
   onClose: () => void;
 }) {
-  const who = member.role === "chief" ? "the Chief" : member.name;
   const [words, setWords] = useState("");
   const [query, setQuery] = useState<{ find: string | null; tools: boolean; seq: number }>({
     find: null,
@@ -245,7 +244,7 @@ export function HistoryDialog({
         <header className="history-header">
           <div className="history-title-group">
             <h2 id="history-title">History</h2>
-            <span className="history-member-badge">@{who}</span>
+            <span className="history-member-badge">@{member.name}</span>
             <span className="history-role-tag">{roleName(member.role)}</span>
           </div>
           <div className="history-controls">
@@ -314,7 +313,7 @@ export function HistoryDialog({
           </p>
         ) : null}
 
-        <div ref={streamRef} className="history-stream" role="log" aria-label={`History stream of ${who}`}>
+        <div ref={streamRef} className="history-stream" role="log" aria-label={`History stream of @${member.name}`}>
           {earlier !== null ? (
             <button
               type="button"
@@ -329,7 +328,7 @@ export function HistoryDialog({
             <p className="history-empty">Reading…</p>
           ) : items.length === 0 && !refusal ? (
             <p className="history-empty">
-              {query.find ? `No history entries matched "${query.find}".` : `No history recorded for ${who} yet.`}
+              {query.find ? `No history entries matched "${query.find}".` : `No history recorded for @${member.name} yet.`}
             </p>
           ) : (
             items.map((item) => <HistoryBlock key={item.id} item={item} />)

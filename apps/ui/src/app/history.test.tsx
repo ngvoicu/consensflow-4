@@ -12,10 +12,10 @@ import type { HostResponse } from "../bindings/HostResponse";
 import type { MemberView } from "../bindings/MemberView";
 import type { Bridge } from "../host/bridge";
 import { ChiefColumn } from "./ChiefColumn";
-import { LeadsColumn } from "./LeadsColumn";
+import { CounselColumn } from "./CounselColumn";
 import { SafeMarkdown } from "./markdown";
 import { HistoryDialog } from "./ProjectDialogs";
-import { WorkersColumn } from "./WorkersColumn";
+import { TerminalsColumn } from "./TerminalsColumn";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
@@ -164,15 +164,16 @@ const button = (at: ParentNode, words: string) => {
 const histories = (calls: BoardCall[]) => calls.filter((call) => call.call === "history");
 
 describe("CF3-style History viewer (A2-17)", () => {
-  it("shows a History button on the Chief, Lead, AND Worker cards", () => {
+  it("shows a History button on Counsel, Chief, Lead, AND Worker cards", () => {
     const bridge: Bridge = { request: async () => ({ kind: "ok" }), onEvent: () => () => undefined };
+    const counsel = member("counsel", { role: "counsel", running: true, paneId: "pane-counsel" });
     const drawn = new DOMParser().parseFromString(
       renderToStaticMarkup(
         <>
-          <LeadsColumn
+          <CounselColumn
             bridge={bridge}
             project="p"
-            leads={[lead]}
+            counsels={[counsel]}
             since={1}
             lit={null}
             collapsed={false}
@@ -197,10 +198,13 @@ describe("CF3-style History viewer (A2-17)", () => {
             onLit={() => undefined}
             onChanged={() => undefined}
           />
-          <WorkersColumn
+          <TerminalsColumn
             bridge={bridge}
-            board={board([chief, lead, worker])}
+            board={board([chief, counsel, lead, worker])}
+            leads={[lead]}
+            shown={["lead1", "w1"]}
             workers={[worker]}
+            open
             since={1}
             lit={null}
             collapsed={false}
@@ -220,7 +224,7 @@ describe("CF3-style History viewer (A2-17)", () => {
       [...(drawn.querySelector(`.terminal-card[data-member='${name}']`)?.querySelectorAll("button") ?? [])].some(
         (one) => one.textContent === "History",
       );
-    expect([has("chief"), has("lead1"), has("w1")]).toEqual([true, true, true]);
+    expect([has("counsel"), has("chief"), has("lead1"), has("w1")]).toEqual([true, true, true, true]);
   });
 
   it("renders a single continuous stream, prepends earlier cursor pages without duplicates, and searches", async () => {
@@ -361,7 +365,7 @@ describe("CF3-style History viewer (A2-17)", () => {
       request: async () => ({ kind: "error", code: "refused", message: "no home folder is known to this host" }),
     };
     const at = await page(() => <HistoryDialog bridge={refusing} project="p" member={chief} onClose={() => undefined} />);
-    expect(at.querySelector(".history-member-badge")?.textContent).toBe("@the Chief");
+    expect(at.querySelector(".history-member-badge")?.textContent).toBe("@chief");
     expect(at.querySelector("[role=alert]")?.textContent).toBe("no home folder is known to this host");
   });
 

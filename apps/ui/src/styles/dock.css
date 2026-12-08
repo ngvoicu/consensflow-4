@@ -1,4 +1,4 @@
-/* Terminal cards inside Leads, Chief, and Workers workspace columns. */
+/* Terminal cards inside Counsel, Chief, and Terminals workspace columns. */
 .terminal-card {
   min-width: 0;
   min-height: 0;
@@ -13,7 +13,8 @@
   border-radius: 8px;
   overflow: hidden;
 }
-.terminal-card[data-role="counsel"] .terminal-name { color: #f0abfc; }
+.terminal-card[data-role="counsel"] .terminal-name { color: #e879f9; }
+.terminal-card[data-role="lead"] .terminal-name { color: #34d399; }
 /* The terminal typed into is lit. */
 .terminal-card[data-focused="true"] {
   border-color: rgba(167, 139, 250, .7);
@@ -86,7 +87,7 @@
    and what it runs on, which wrap on a narrow card. */
 .terminal-card[data-role="chief"] .terminal-head { padding: 6px 10px; }
 .terminal-tools { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 3px 8px; margin-left: auto; }
-.terminal-tools > :is(.quiet-button, .danger-button) { padding: 2px 9px; font: 12px var(--ui); }
+.terminal-tools > :is(.quiet-button, .primary-button, .danger-button) { padding: 2px 9px; font: 12px var(--ui); }
 /* A Chief's or a lead's "do with your own hands": on, it does the work itself. */
 .terminal-tools > .hands-switch[aria-checked="true"] { background: var(--violet); border-color: var(--violet); color: var(--ink); font-weight: 650; }
 /* The same, asked for in a form, with what it means under it. */
@@ -97,9 +98,10 @@
 .terminal-status { font-weight: 600; color: var(--muted); }
 .terminal-note { color: var(--amber); overflow-wrap: anywhere; }
 .terminal-note[data-tone="bad"] { color: var(--danger); }
+.terminal-about .row-note { flex: 1 0 100%; margin-top: 2px; padding: 2px 6px; }
 .terminal-chip { padding: 0 7px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); white-space: nowrap; }
 .terminal-chip[data-tone="unread"] { border-color: rgba(165, 180, 252, .45); color: var(--accent); }
-.terminal-chip[data-tone="counsel"] { border-color: rgba(232, 121, 249, .45); color: #f0abfc; background: rgba(232, 121, 249, .1); text-transform: uppercase; letter-spacing: .08em; font-size: 9.5px; }
+.terminal-chip[data-tone="counsel"] { border-color: rgba(232, 121, 249, .45); color: #e879f9; background: rgba(232, 121, 249, .1); text-transform: uppercase; letter-spacing: .08em; font-size: 9.5px; }
 /* The terminal's room is the host's content box: xterm's fit reads its parent's `height`
    and `width`, which under border-box take in the padding, and so would the rows: the last
    row would go under the card's edge, the live prompt with it. */

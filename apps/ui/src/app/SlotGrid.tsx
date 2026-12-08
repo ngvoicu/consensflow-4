@@ -1,23 +1,25 @@
 import { type CSSProperties, Fragment, type ReactNode, useState } from "react";
 import type { Tier } from "../bindings/Tier";
-import { roleName, SLOT_INSTANCES_MOST, TAKING_ROLES, type TakingRole, TIERS } from "./projectForms";
+import { roleName, SLOT_ROLES, type SlotRole, TIERS } from "./projectForms";
+import { allowsBackup, hasTier, slotCap } from "./roles";
 
-/** One member in one slot, as its card shows it. */
+/** One primary member card inside `SlotGrid` (Lead or taking role). */
 export interface SlotCard {
   name: string;
-  /** The slot's role: one of the member's roles. */
-  role: TakingRole;
-  /** The slot's tier; none for the image designer's one slot. */
+  role: SlotRole;
+  /** `null` for tier-less roles (`lead`, `designer`). */
   tier: Tier | null;
-  /** Its own part (Edit, its backup's) is shown here: where it holds its first role. */
-  own: boolean;
   runsOn: string;
   state: string;
   backup: string | null;
+  /** Whether a running terminal may be mid-turn (offers After turn / Now on Switch to backup). */
+  running?: boolean;
   /** Active cooldown reason bypassing this member for its backup (`TEAM-34`). */
   cooldown?: string | null;
   /** Exact board refusal reason disabling Fire while the member (or its backup) holds an active task. */
   fireDisabledReason?: string | null;
+  /** Whether clicking Fire uses the caller's custom handover panel (Leads) instead of inline confirm. */
+  customFire?: boolean;
 }
 
 /** An inline form opened inside a role's row, optionally aligned to a tier column. */
@@ -26,11 +28,12 @@ export interface SlotOpenForm {
   tier?: Tier | null;
 }
 
-/** "standard reviewer", or "image designer" for its one slot. */
-export const slotWords = (role: TakingRole, tier: Tier | null) => (role === "designer" || tier === null ? roleName(role) : `${tier} ${roleName(role)}`);
+/** `"standard reviewer"`, or `"lead"` / `"image designer"` for tier-less slots. */
+export const slotWords = (role: SlotRole, tier: Tier | null) =>
+  !hasTier(role) || tier === null ? roleName(role) : `${tier} ${roleName(role)}`;
 
-function caretPosition(role: TakingRole, tier?: Tier | null): string {
-  if (role === "designer" || tier == null) {
+function caretPosition(role: SlotRole, tier?: Tier | null): string {
+  if (!hasTier(role) || tier == null) {
     return "calc(var(--slots-role-col, 156px) + (100% - var(--slots-role-col, 156px)) * 0.5)";
   }
   const idx = TIERS.indexOf(tier);
@@ -42,10 +45,8 @@ function caretPosition(role: TakingRole, tier?: Tier | null): string {
 }
 
 /**
- * The team's slots: a row for each role that takes tasks, in the team's order, and a column
- * for each tier; the image designer's one slot spans them. A held slot is a raised card with a
- * top-right Fire action; an empty slot is a dashed well with a Hire action. A form opened from
- * a slot expands inline in `<tr class="slot-open-row">` beneath its role's row.
+ * Team slot grid: tier-less Leads (`1×–5×`) first spanning all tier columns, then tiered
+ * task-taking roles (`1×–5×` per tier), then tier-less Image designer (`1×`).
  */
 export function SlotGrid({
   cards,
@@ -54,127 +55,189 @@ export function SlotGrid({
   onFire,
   confirmFire = false,
   onEdit,
+  onSwitch,
   onBackup,
+  onUseBackup,
   onTryAgain,
 }: {
   cards: SlotCard[];
-  /** What is open in a role's row: a hire/edit form, or a backup's form. */
-  forms: Partial<Record<TakingRole, SlotOpenForm>>;
-  onHire: (role: TakingRole, tier: Tier | null) => void;
-  /** Fires the member holding this slot. */
+  forms: Partial<Record<SlotRole, SlotOpenForm>>;
+  onHire: (role: SlotRole, tier: Tier | null) => void;
   onFire: (card: SlotCard) => void;
-  /** Ask for inline confirmation inside the card before firing (live project settings). */
   confirmFire?: boolean;
-  /** None where every form is drawn open (New project): no Edit, nor Change backup. */
   onEdit?: (name: string) => void;
+  /** Opens the harness Switch dialog for standing Leads. */
+  onSwitch?: (name: string) => void;
   onBackup: (name: string, act: "add" | "change" | "remove") => void;
-  /** Clears an active quota/credit/unavailable-model cooldown early (`TEAM-34`). */
+  /** Switches a backed-up Lead or worker to its backup (`memberToBackup`). */
+  onUseBackup?: (name: string, now: boolean) => void;
+  /** Clears an active cooldown early (`memberStart`). */
   onTryAgain?: (name: string) => void;
 }) {
   const [confirming, setConfirming] = useState<string | null>(null);
+  const [switchingBackup, setSwitchingBackup] = useState<string | null>(null);
 
-  const cell = (role: TakingRole, tier: Tier | null) => {
-    const here = cards.filter((card) => card.role === role && (role === "designer" || card.tier === tier));
-    const slot = slotWords(role, tier);
-    const limit = role === "designer" ? 1 : SLOT_INSTANCES_MOST;
+  const renderCard = (card: SlotCard, role: SlotRole, tier: Tier | null) => {
+    const cardKey = `${role}:${tier ?? "one"}:${card.name}`;
+    const isConfirming = confirmFire && !card.customFire && confirming === cardKey;
+    const isSwitchingBackup = switchingBackup === cardKey;
     return (
-      <td key={tier ?? "one"} aria-label={`the ${slot} slot`} colSpan={role === "designer" ? TIERS.length : undefined}>
+      <div key={card.name} className="slot-card slot-holder" data-member={card.name} data-role={role}>
+        <div className="slot-card-head">
+          <span className="member-name">@{card.name}</span>
+          <button
+            type="button"
+            className="slot-fire"
+            aria-label={`Fire ${card.name}`}
+            disabled={Boolean(card.fireDisabledReason)}
+            title={card.fireDisabledReason ?? `Fire @${card.name}`}
+            onClick={() => {
+              if (confirmFire && !card.customFire) {
+                setSwitchingBackup(null);
+                setConfirming((was) => (was === cardKey ? null : cardKey));
+              } else {
+                onFire(card);
+              }
+            }}
+          >
+            Fire
+          </button>
+        </div>
+        <span className="member-meta">{card.runsOn}</span>
+        <span className="member-meta">{card.state}</span>
+        {card.cooldown ? <span className="member-meta member-cooldown">cooldown: {card.cooldown}</span> : null}
+        {card.backup ? <span className="member-meta">backup @{card.backup}</span> : null}
+        {isConfirming ? (
+          <div className="slot-fire-confirm" role="group" aria-label={`Confirm firing ${card.name}`}>
+            <span>Fire @{card.name}?</span>
+            <button
+              type="button"
+              className="danger-button"
+              aria-label={`Confirm fire ${card.name}`}
+              onClick={() => {
+                setConfirming(null);
+                onFire(card);
+              }}
+            >
+              Yes, fire
+            </button>
+            <button type="button" className="quiet-button" onClick={() => setConfirming(null)}>
+              Cancel
+            </button>
+          </div>
+        ) : isSwitchingBackup && onUseBackup ? (
+          <div className="slot-fire-confirm" role="group" aria-label={`Switch ${card.name} to backup`}>
+            <span>Switch to @{card.backup}?</span>
+            <button
+              type="button"
+              className="primary-button"
+              onClick={() => {
+                setSwitchingBackup(null);
+                onUseBackup(card.name, false);
+              }}
+            >
+              After turn
+            </button>
+            <button
+              type="button"
+              className="danger-button"
+              onClick={() => {
+                setSwitchingBackup(null);
+                onUseBackup(card.name, true);
+              }}
+            >
+              Now
+            </button>
+            <button type="button" className="quiet-button" onClick={() => setSwitchingBackup(null)}>
+              Cancel
+            </button>
+          </div>
+        ) : (
+          <span className="slot-tools">
+            {card.cooldown && onTryAgain ? (
+              <button type="button" className="quiet-button" aria-label={`Try ${card.name} again now`} onClick={() => onTryAgain(card.name)}>
+                Try again now
+              </button>
+            ) : null}
+            {onEdit ? (
+              <button type="button" className="quiet-button" aria-label={`Edit ${card.name}`} onClick={() => onEdit(card.name)}>
+                Edit
+              </button>
+            ) : null}
+            {role === "lead" && onSwitch ? (
+              <button type="button" className="quiet-button" aria-label={`Switch ${card.name}`} onClick={() => onSwitch(card.name)}>
+                Switch
+              </button>
+            ) : null}
+            {allowsBackup(role) && card.backup === null ? (
+              <button type="button" className="quiet-button" aria-label={`Add a backup for ${card.name}`} onClick={() => onBackup(card.name, "add")}>
+                Add backup
+              </button>
+            ) : null}
+            {card.backup !== null ? (
+              <>
+                {onUseBackup ? (
+                  <button
+                    type="button"
+                    className="quiet-button"
+                    aria-label={`Switch ${card.name} to backup`}
+                    onClick={() => {
+                      if (card.running) {
+                        setConfirming(null);
+                        setSwitchingBackup(cardKey);
+                      } else {
+                        onUseBackup(card.name, true);
+                      }
+                    }}
+                  >
+                    Switch to backup
+                  </button>
+                ) : null}
+                {onEdit ? (
+                  <button type="button" className="quiet-button" aria-label={`Change the backup of ${card.name}`} onClick={() => onBackup(card.name, "change")}>
+                    Change backup
+                  </button>
+                ) : null}
+                <button type="button" className="quiet-button" aria-label={`Fire the backup of ${card.name}`} onClick={() => onBackup(card.name, "remove")}>
+                  Fire backup
+                </button>
+              </>
+            ) : null}
+          </span>
+        )}
+      </div>
+    );
+  };
+
+  const cell = (role: SlotRole, tier: Tier | null) => {
+    const tierless = !hasTier(role);
+    const here = cards.filter((card) => card.role === role && (tierless || card.tier === tier));
+    const slot = slotWords(role, tier);
+    const limit = slotCap(role);
+    const multiGrid = tierless && limit > 1;
+    return (
+      <td key={tier ?? "one"} aria-label={`the ${slot} slot`} colSpan={tierless ? TIERS.length : undefined}>
         {here.length > 1 && limit > 1 ? (
-          <div className="slot-count" title={`${here.length} of ${limit} parallel instances in this slot`}>
+          <div className="slot-count" title={`${here.length} of ${limit} instances in this slot`}>
             <span>{here.length}×</span>{" "}
             <span className="slot-count-cap">
               {here.length}/{limit}
             </span>
           </div>
         ) : null}
-        {here.map((card) => {
-          const cardKey = `${role}:${tier ?? "one"}:${card.name}`;
-          const isConfirming = confirmFire && confirming === cardKey;
-          return (
-            <div key={card.name} className="slot-card slot-holder" data-member={card.name}>
-              <div className="slot-card-head">
-                <span className="member-name">@{card.name}</span>
-                <button
-                  type="button"
-                  className="slot-fire"
-                  aria-label={`Fire ${card.name}`}
-                  disabled={Boolean(card.fireDisabledReason)}
-                  title={card.fireDisabledReason ?? `Fire @${card.name}`}
-                  onClick={() => {
-                    if (confirmFire) {
-                      setConfirming((was) => (was === cardKey ? null : cardKey));
-                    } else {
-                      onFire(card);
-                    }
-                  }}
-                >
-                  Fire
-                </button>
-              </div>
-              <span className="member-meta">{card.runsOn}</span>
-              <span className="member-meta">{card.state}</span>
-              {card.cooldown ? <span className="member-meta member-cooldown">on cooldown: {card.cooldown}</span> : null}
-              {card.backup ? <span className="member-meta">backup @{card.backup}</span> : null}
-              {isConfirming ? (
-                <div className="slot-fire-confirm" role="group" aria-label={`Confirm firing ${card.name}`}>
-                  <span>Fire @{card.name}?</span>
-                  <button
-                    type="button"
-                    className="danger-button"
-                    aria-label={`Confirm fire ${card.name}`}
-                    onClick={() => {
-                      setConfirming(null);
-                      onFire(card);
-                    }}
-                  >
-                    Yes, fire
-                  </button>
-                  <button type="button" className="quiet-button" onClick={() => setConfirming(null)}>
-                    Cancel
-                  </button>
-                </div>
-              ) : (
-                <span className="slot-tools">
-                  {card.own && card.cooldown && onTryAgain ? (
-                    <button type="button" className="quiet-button" aria-label={`Try ${card.name} again now`} onClick={() => onTryAgain(card.name)}>
-                      Try again now
-                    </button>
-                  ) : null}
-                  {card.own && onEdit ? (
-                    <button type="button" className="quiet-button" aria-label={`Edit ${card.name}`} onClick={() => onEdit(card.name)}>
-                      Edit
-                    </button>
-                  ) : null}
-                  {card.own && role !== "designer" && card.backup === null ? (
-                    <button type="button" className="quiet-button" aria-label={`Add a backup for ${card.name}`} onClick={() => onBackup(card.name, "add")}>
-                      Add backup
-                    </button>
-                  ) : null}
-                  {card.own && card.backup !== null ? (
-                    <>
-                      {onEdit ? (
-                        <button type="button" className="quiet-button" aria-label={`Change the backup of ${card.name}`} onClick={() => onBackup(card.name, "change")}>
-                          Change backup
-                        </button>
-                      ) : null}
-                      <button type="button" className="quiet-button" aria-label={`Fire the backup of ${card.name}`} onClick={() => onBackup(card.name, "remove")}>
-                        Fire backup
-                      </button>
-                    </>
-                  ) : null}
-                </span>
-              )}
-            </div>
-          );
-        })}
+        {multiGrid && here.length > 0 ? (
+          <div className="slot-cards-grid">{here.map((card) => renderCard(card, role, tier))}</div>
+        ) : (
+          here.map((card) => renderCard(card, role, tier))
+        )}
         {here.length > limit ? (
           <p className="dialog-note">
-            This slot holds more than {limit} team {limit === 1 ? "member" : "members"}: fire the extras.
+            This slot exceeds {limit} {limit === 1 ? "member" : "members"}: fire the extras.
           </p>
         ) : null}
         {here.length === 0 ? (
           <div className="slot-empty">
-            <button type="button" className="quiet-button" aria-label={`Hire ${slot}`} onClick={() => onHire(role, role === "designer" ? null : tier)}>
+            <button type="button" className="quiet-button" aria-label={`Hire ${slot}`} onClick={() => onHire(role, tierless ? null : tier)}>
               Hire
             </button>
           </div>
@@ -183,7 +246,7 @@ export function SlotGrid({
             type="button"
             className="quiet-button slot-add-more"
             aria-label={`Hire another ${slot}`}
-            onClick={() => onHire(role, tier)}
+            onClick={() => onHire(role, tierless ? null : tier)}
           >
             + Hire ({here.length}/{limit})
           </button>
@@ -206,13 +269,17 @@ export function SlotGrid({
           </tr>
         </thead>
         <tbody>
-          {TAKING_ROLES.map(({ role }) => {
+          {SLOT_ROLES.map(({ role }) => {
             const openForm = forms[role];
+            const tierless = !hasTier(role);
             return (
               <Fragment key={role}>
                 <tr data-role={role}>
-                  <th scope="row">{roleName(role)}</th>
-                  {role === "designer" ? cell(role, null) : TIERS.map((tier) => cell(role, tier))}
+                  <th scope="row">
+                    {role === "lead" ? "Leads" : roleName(role)}
+                    {role === "lead" ? <span className="slot-role-hint">no tier · long-lived</span> : null}
+                  </th>
+                  {tierless ? cell(role, null) : TIERS.map((tier) => cell(role, tier))}
                 </tr>
                 {openForm ? (
                   <tr className="slot-open-row">

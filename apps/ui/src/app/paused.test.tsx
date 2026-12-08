@@ -15,7 +15,37 @@ import { type BoardActions, BoardPage } from "./Board";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const board = (paused: boolean): BoardView => ({ project: { slug: "p", name: "p", dir: "/p", description: null, paused }, members: [], tasks: [], unreadForYou: 0, change: 1 });
+const chiefMember = {
+  name: "chief",
+  role: "chief" as const,
+  ownHands: false,
+  tier: null,
+  backupOf: null,
+  harness: "codex",
+  model: null,
+  effort: null,
+  modelName: null,
+  args: [],
+  paneId: null,
+  running: false,
+  status: null,
+  unread: 0,
+  held: null,
+  stopped: false,
+  startedOn: null,
+  restartsAtRest: false,
+  switchingTo: null,
+  note: null,
+  terminals: [],
+};
+
+const board = (paused: boolean, withChief = true): BoardView => ({
+  project: { slug: "p", name: "p", dir: "/p", description: null, paused },
+  members: withChief ? [chiefMember] : [],
+  tasks: [],
+  unreadForYou: 0,
+  change: 1,
+});
 
 /** A host that resumes its project, and says which members it did not start. */
 function host(notStarted: NotStarted[], refuses: string | null = null) {
@@ -43,11 +73,11 @@ let root: Root | null = null;
 let changed = 0;
 const actions = (): BoardActions => ({ shown: [], onShowTerminal: () => undefined, onHideTerminal: () => undefined, onOpenTask: () => undefined, onOpenStack: () => undefined, onInbox: () => undefined, onChanged: () => (changed += 1) });
 
-function drawn(bridge: Bridge, paused: boolean): HTMLElement {
+function drawn(bridge: Bridge, paused: boolean, withChief = true): HTMLElement {
   const page = document.createElement("div");
   document.body.append(page);
   root = createRoot(page);
-  act(() => root?.render(<BoardPage bridge={bridge} board={board(paused)} actions={actions()} />));
+  act(() => root?.render(<BoardPage bridge={bridge} board={board(paused, withChief)} actions={actions()} />));
   return page;
 }
 
@@ -61,11 +91,18 @@ afterEach(() => {
 describe("a paused project on the board", () => {
   it("says that it is paused and offers Resume; a project that is not paused has neither", () => {
     const paused = drawn(host([]).bridge, true);
-    expect(paused.querySelector("section[aria-label=Paused]")?.textContent).toContain("No team member is started until you resume this project.");
-    expect(paused.querySelector(".paused button")?.textContent).toBe("Resume");
+    expect(paused.querySelector("section[aria-label=Paused]")?.textContent).toContain("No terminals run while paused.");
+    expect(paused.querySelector<HTMLButtonElement>(".paused button")?.textContent).toBe("Resume");
+    expect(paused.querySelector<HTMLButtonElement>(".paused button")?.disabled).toBe(false);
     act(() => root?.unmount());
     const open = drawn(host([]).bridge, false);
     expect(open.querySelector(".paused")).toBeNull();
+  });
+
+  it("disables Resume on a legacy paused project with no Chief", () => {
+    const legacy = drawn(host([]).bridge, true, false);
+    expect(legacy.querySelector("section[aria-label=Paused]")?.textContent).toContain("no Chief yet");
+    expect(legacy.querySelector<HTMLButtonElement>(".paused button")?.disabled).toBe(true);
   });
 
   it("resumes with one press, and the board is read again", async () => {

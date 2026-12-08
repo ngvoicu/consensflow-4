@@ -5,7 +5,7 @@ import type { Tier } from "../../bindings/Tier";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
 import { CONTRIBUTOR_WARNING, defaultModel, modelOf, optionText, type Own, readWords, revalidated, useModels } from "../models";
-import { designerHarness, type MemberDraft, TAKING_ROLES, type TakingRole, TIERS } from "../projectForms";
+import { designerHarness, hasTier, type MemberDraft, TAKING_ROLES, type TakingRole, TIERS } from "../projectForms";
 import { harnessName } from "../words";
 
 /** Each harness's models as the dialog read them, and a Refresh of one. */
@@ -265,7 +265,7 @@ export function RoleAndTier({ draft, onChange, about, tierOnly = false }: { draf
           </select>
         </label>
       )}
-      {draft.role === "designer" ? null : (
+      {!hasTier(draft.role) ? null : (
         <label>
           Tier
           <select aria-label={`Tier of ${about}`} value={draft.tier} onChange={(event) => onChange({ ...draft, tier: event.target.value as Tier | "" })} required>
@@ -282,13 +282,13 @@ export function RoleAndTier({ draft, onChange, about, tierOnly = false }: { draf
   );
 }
 
-/** A Chief's or a lead's "do with your own hands", as a form asks for it. */
+/** Chief's "do with your own hands" toggle. */
 export function OwnHands({ draft, onChange, about }: { draft: MemberDraft; onChange: (draft: MemberDraft) => void; about: string }) {
   return (
     <label className="own-hands">
       <input type="checkbox" aria-label={`Do with its own hands: ${about}`} checked={draft.ownHands} onChange={(event) => onChange({ ...draft, ownHands: event.target.checked })} />
-      Do with its own hands
-      <span className="dialog-help">On: it does the work itself. Off: it gives the work to workers, as tasks. You can change it at any time on its terminal; it is told.</span>
+      Do with your own hands
+      <span className="dialog-help">On: does the work directly. Off: delegates work as tasks on the board. Toggle anytime on its terminal.</span>
     </label>
   );
 }

@@ -3,7 +3,7 @@ import type { BoardView } from "../bindings/BoardView";
 import type { MemberView } from "../bindings/MemberView";
 import type { TaskState } from "../bindings/TaskState";
 import type { TaskView } from "../bindings/TaskView";
-import { CELL_HOLDS, cellOf, groupMarks, holdsTask, lanesOf, waitingForYou } from "./lanes";
+import { CELL_HOLDS, cellOf, groupMarks, holdsTask, laneGroupsOf, lanesOf, waitingForYou } from "./lanes";
 
 const member = (name: string, role: MemberView["role"]): MemberView => ({
   name,
@@ -162,9 +162,34 @@ describe("what a folded group says beside its name", () => {
     );
     expect(groupMarks(view, lanesOf(view).workers)).toEqual([
       { mark: "working", text: "2 working" },
-      { mark: "waiting", text: "1 waiting for you" },
-      { mark: "attention", text: "2 need you" },
+      { mark: "waiting", text: "1 waiting" },
+      { mark: "attention", text: "2 need attention" },
       { mark: "done", text: "2 done" },
+    ]);
+  });
+
+  it("omits Counsel from Kanban lanes and matches a backup's shade to its primary", () => {
+    const view = board(
+      [
+        member("chief", "chief"),
+        member("counsel1", "counsel"),
+        member("lead1", "lead"),
+        { ...member("lead1-b", "lead"), backupOf: "lead1" },
+        member("lead2", "lead"),
+        member("w1", "worker"),
+        { ...member("w1-b", "worker"), backupOf: "w1" },
+      ],
+      [],
+    );
+    const rows = lanesOf(view);
+    expect(rows.workers.find((l) => l.member.role === "counsel")).toBeUndefined();
+    const grouped = laneGroupsOf(rows.workers).flatMap((g) => g.lanes.map((l) => [l.member.name, l.shade]));
+    expect(grouped).toEqual([
+      ["lead1", "odd"],
+      ["lead1-b", "odd"],
+      ["lead2", "even"],
+      ["w1", "odd"],
+      ["w1-b", "odd"],
     ]);
   });
 
@@ -184,6 +209,7 @@ describe("what waits for the person", () => {
     const view = { ...board([asks, member("w1", "worker")], []), unreadForYou: 2 };
     const waits = waitingForYou(view);
     expect(waits.inTerminal.map((one) => one.member.name)).toEqual(["chief"]);
+    expect(waits.inboxCount).toBe(2);
     expect(waits.count).toBe(3);
   });
 
