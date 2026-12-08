@@ -12,8 +12,7 @@
 //! the session with the agent's first call, and takes it up with `muse resume`.
 
 use crate::{
-    DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, HarnessTiming, InstallPaths, LastReply, LaunchSpec,
-    MemberLaunch, StatusSource,
+    DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, InstallPaths, LaunchSpec, MemberLaunch, StatusSource,
 };
 
 pub mod record;
@@ -299,8 +298,33 @@ impl Harness for Muse {
         "muse"
     }
 
-    fn resolve_executable(&self, found: std::path::PathBuf) -> std::path::PathBuf {
-        pinned_binary(&found, cfg!(windows)).unwrap_or(found)
+    fn resolve_executable(&self, found: std::path::PathBuf) -> Result<std::path::PathBuf, String> {
+        resolved_launcher(found, cfg!(windows))
+    }
+
+    /// Its sessions' folders, by the day each began, each with its log and its lock; whose a
+    /// session is, by the process of `muse-bin` its log or its lock names ([`record`]).
+    fn session_scan(&self) -> Option<crate::scan::SessionScan> {
+        Some(crate::scan::SessionScan {
+            sessions_dir: record::sessions_dir,
+            layout: crate::scan::SessionLayout::Folder { files: &[record::SESSION_LOG, record::SESSION_LOCK] },
+            owner: crate::scan::SessionOwner::Pid,
+            named: |name| {
+                record::uuidv7_ms(name)
+                    .map(|began_ms| crate::scan::SessionName { id: name.to_owned(), began_ms: Some(began_ms) })
+            },
+            facts: |heads| {
+                let head = |at: usize| heads.get(at).and_then(Option::as_deref);
+                let pid = head(0).and_then(record::route_facts_pid).or_else(|| head(1).and_then(record::lock_pid));
+                Some(crate::scan::SessionFacts { pid, ..Default::default() })
+            },
+        })
+    }
+
+    /// On Windows its builds send no status of their own (`1.4.25` and earlier): its session's
+    /// log says it ([`record::log_status`]).
+    fn status_in_record(&self) -> Option<crate::StatusInRecord> {
+        cfg!(windows).then_some(record::log_status as crate::StatusInRecord)
     }
 
     fn meta(&self) -> HarnessMeta {
@@ -308,31 +332,25 @@ impl Harness for Muse {
             id: "muse",
             display_name: "Muse Code",
             program: "muse",
-            capabilities: HarnessCapabilities {
-                can_generate_images: false,
-                supports_mcp: true,
-                has_model_listing: true,
-                has_history_record: true,
-                has_last_used_model: true,
-                has_refusal_detection: true,
-            },
-            // Muse Code occasionally absorbs a typed line without taking its first Enter;
-            // keeping enter_again = 3 inside Muse's zone avoids applying that retry count globally.
-            timing: HarnessTiming { settle_ms: 500, enter_again: 3, sign_in_stands_ms: 4_000 },
+            capabilities: HarnessCapabilities { can_generate_images: false, supports_mcp: true },
             install: InstallPaths {
                 home_dirs: &[&[".local", "bin"]],
                 windows_local_dir: Some(&["Programs", "muse"]),
                 managed_bin_env: None,
             },
-            session_env_exact: &[
-                "MUSE_SESSION_ID",
-                "MUSE_THREAD_ID",
-                "MUSE_CURRENT_SESSION_LOG",
-                "MUSE_HUMAN_CONFIRMATION",
-                "MUSE_RELEASE_INFO",
-                "MUSE_TOOL_USE_ID",
-            ],
+            asks_folder_trust: false,
+            login_args: &["login"],
         }
+    }
+
+    /// Its own, in its config folder and in its dot folder, and the one agents share.
+    fn skill_roots(&self, env: &crate::HostEnv<'_>) -> Vec<std::path::PathBuf> {
+        let home = env.profile_or_home();
+        vec![
+            env.config_home().join("muse").join("skills"),
+            home.join(".muse").join("skills"),
+            home.join(".agents").join("skills"),
+        ]
     }
 
     fn flags(&self) -> &'static [Flag] {
@@ -481,7 +499,6 @@ impl Harness for Muse {
             files,
             door: DeliveryDoor::TypedLine { enter_after_ms: 300 },
             status: StatusSource { settle_ms: 500 },
-            last_reply: Some(LastReply::FromRecord),
         }
     }
 }
@@ -520,6 +537,20 @@ fn is_valid_pinned_version(line: &str) -> bool {
         Some((rel, sub)) => all_digits(rel) && all_digits(sub),
         None => all_digits(rest),
     }
+}
+
+/// Muse Code's launcher as the board runs it: its pinned native binary where there is one
+/// ([`pinned_binary`]). On Windows, a batch launcher with none beside it is refused: `cmd.exe`
+/// and PowerShell strip the quotes out of the JSON in its `-c` settings.
+pub fn resolved_launcher(found: std::path::PathBuf, windows: bool) -> Result<std::path::PathBuf, String> {
+    let program = pinned_binary(&found, windows).unwrap_or(found);
+    if windows && crate::is_batch_shim(&program) {
+        return Err(format!(
+            "Muse Code's Windows launcher ({}) is a batch file with no pinned muse-bin-<version>.exe beside it (cmd.exe/PowerShell strip JSON quotes from -c flags): run `muse --version` once to finish its install or update",
+            program.display()
+        ));
+    }
+    Ok(program)
 }
 
 /// Resolves Muse Code's launcher (`muse` on Unix, `muse.cmd` on Windows) to the pinned native
@@ -1110,6 +1141,9 @@ mod tests {
         // No `.muse-version` -> falls back to launcher unchanged.
         assert_eq!(pinned_binary(&win_launcher, true), None);
         assert_eq!(pinned_binary(&unix_launcher, false), None);
+        // With none, Windows's batch launcher is refused, and a Unix launcher is run as it is.
+        assert!(resolved_launcher(win_launcher.clone(), true).is_err_and(|why| why.contains("batch file")));
+        assert_eq!(resolved_launcher(unix_launcher.clone(), false), Ok(unix_launcher.clone()));
 
         // Valid pin with UTF-8 BOM + CRLF on Windows & plain line on Unix.
         let win_bin = dir.join("muse-bin-1.4.25-R9361.1.exe");
@@ -1126,7 +1160,7 @@ mod tests {
         // Top-level `resolve_executable` resolves Muse only and leaves other programs alone.
         let other = dir.join("codex.cmd");
         std::fs::write(&other, "").unwrap();
-        assert_eq!(crate::resolve_executable("codex", other.clone()), other);
+        assert_eq!(crate::resolve_executable("codex", other.clone()), Ok(other));
         let expected_muse = if cfg!(windows) {
             canonical.join("muse-bin-1.4.25-R9361.1.exe")
         } else {
@@ -1134,8 +1168,10 @@ mod tests {
         };
         assert_eq!(
             crate::resolve_executable("muse", if cfg!(windows) { win_launcher.clone() } else { unix_launcher.clone() },),
-            expected_muse
+            Ok(expected_muse)
         );
+        // Pinned, Windows's batch launcher resolves to the binary.
+        assert_eq!(resolved_launcher(win_launcher.clone(), true), Ok(canonical.join("muse-bin-1.4.25-R9361.1.exe")));
 
         // Release without minor patch suffix (`1.4.25-R9361`) is valid.
         let no_sub = dir.join("muse-bin-1.4.25-R9361.exe");

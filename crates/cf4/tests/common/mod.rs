@@ -53,7 +53,8 @@ turn() {
       record agent "$(tr '\n' '\037' < "$SAY")"
       rm -f "$SAY"
     fi
-  else
+  elif [ -z "$STANDIN_SAYS_WITH_REPORT" ]; then
+    # One that says only with its report keeps none of what the agent said in its record.
     record agent "turn $turn_no"
   fi
   if [ -n "$STANDIN_SAYS_WITH_REPORT" ] && [ -f "$SAY" ]; then
@@ -234,10 +235,12 @@ impl Scripted {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Says {
+    /// Its record says only that a turn was had (`turn <n>`), and its report says nothing.
     Nothing,
     /// Read from the harness's own transcript record as the turn ends (`ARCH-14`).
     FromRecord,
-    /// Sent with its own report that the turn ended.
+    /// Sent with its own report that the turn ended, and not in its record: what the board
+    /// reads where a record has no reply yet.
     WithItsReport,
 }
 
@@ -472,17 +475,11 @@ impl Harness for Scripted {
                 }
             }
         };
-        let last_reply = match self.says {
-            Says::Nothing => None,
-            Says::FromRecord => {
-                env.push(("STANDIN_RECORDS_SAID".to_owned(), "1".to_owned()));
-                Some(cf_harness::LastReply::FromRecord)
-            }
-            Says::WithItsReport => {
-                env.push(("STANDIN_SAYS_WITH_REPORT".to_owned(), "1".to_owned()));
-                Some(cf_harness::LastReply::WithReport)
-            }
-        };
+        match self.says {
+            Says::Nothing => {}
+            Says::FromRecord => env.push(("STANDIN_RECORDS_SAID".to_owned(), "1".to_owned())),
+            Says::WithItsReport => env.push(("STANDIN_SAYS_WITH_REPORT".to_owned(), "1".to_owned())),
+        }
         // It is started on the conversation it is asked for, and says which, as Claude Code
         // and Pi do with a name they are given.
         // With a door that is a command of its own it names its own session, as Codex does,
@@ -542,7 +539,6 @@ impl Harness for Scripted {
             door,
             status: StatusSource { settle_ms: 100 },
             briefed: self.briefed,
-            last_reply,
         }
     }
 }

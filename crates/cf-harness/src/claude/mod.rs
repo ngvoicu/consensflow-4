@@ -9,8 +9,8 @@
 mod record;
 
 use crate::{
-    Conversation, DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, HarnessTiming, InstallPaths,
-    LastReply, LaunchFile, LaunchSpec, MemberLaunch, Named, StatusSource,
+    Conversation, DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, InstallPaths, LaunchFile, LaunchSpec,
+    MemberLaunch, Named, StatusSource,
 };
 
 const FLAGS: &[Flag] = &[
@@ -194,35 +194,21 @@ impl Harness for Claude {
             id: "claude",
             display_name: "Claude Code",
             program: "claude",
-            capabilities: HarnessCapabilities {
-                can_generate_images: false,
-                supports_mcp: true,
-                has_model_listing: true,
-                has_history_record: true,
-                has_last_used_model: true,
-                has_refusal_detection: true,
-            },
-            timing: HarnessTiming { settle_ms: 500, enter_again: 2, sign_in_stands_ms: 4_000 },
+            capabilities: HarnessCapabilities { can_generate_images: false, supports_mcp: true },
             install: InstallPaths {
                 home_dirs: &[&[".local", "bin"], &[".claude", "local"]],
                 windows_local_dir: None,
                 managed_bin_env: None,
             },
-            session_env_exact: &[
-                "CLAUDECODE",
-                "CLAUDE_CODE_ENTRYPOINT",
-                "CLAUDE_CODE_SESSION_ID",
-                "CLAUDE_CODE_CHILD_SESSION",
-                "CLAUDE_CODE_SESSION_ATTENDED",
-                "CLAUDE_CODE_MESSAGING_SOCKET",
-                "CLAUDE_CODE_MESSAGING_TOKEN",
-                "CLAUDE_CODE_BRIDGE_SESSION_ID",
-                "CLAUDE_CODE_EXECPATH",
-                "CLAUDE_PID",
-                "CLAUDE_EFFORT",
-                "CLAUDE_CODE_TOOL_USE_ID",
-            ],
+            asks_folder_trust: true,
+            login_args: &["auth", "login"],
         }
+    }
+
+    /// Its skills folder, in its config folder.
+    fn skill_roots(&self, env: &crate::HostEnv<'_>) -> Vec<std::path::PathBuf> {
+        let home = env.profile_or_home();
+        vec![env.path("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude")).join("skills")]
     }
 
     fn flags(&self) -> &'static [Flag] {
@@ -389,7 +375,6 @@ impl Harness for Claude {
             door: DeliveryDoor::TypedLine { enter_after_ms: 300 },
             status: StatusSource { settle_ms: 500 },
             briefed,
-            last_reply: Some(LastReply::FromRecord),
         }
     }
 }
@@ -453,7 +438,6 @@ mod tests {
         assert_eq!(mode, Some("bypassPermissions"), "{:?}", spec.args);
         let settings = spec.args.iter().position(|arg| arg == "--settings").map(|at| spec.args[at + 1].as_str());
         assert_eq!(settings, Some(BYPASS_SETTINGS));
-        assert_eq!(spec.last_reply, Some(LastReply::FromRecord));
         // A member's own old arguments that would make it ask, or replace the settings, are
         // dropped before the launch: what is left is passed on as it was.
         for own in [
@@ -502,7 +486,6 @@ mod tests {
                 "--verbose",
             ]
         );
-        assert_eq!(spec.last_reply, Some(LastReply::FromRecord));
         assert_eq!(spec.files.len(), 1);
         assert_eq!(spec.files[0].path, Path::new("/launch/w1/mcp.json"));
         let config: serde_json::Value = serde_json::from_str(&spec.files[0].contents).unwrap();

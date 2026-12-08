@@ -12,7 +12,7 @@ impl BoardRuntime {
         let now = pane.snapshot();
         if let Some(root) = now.root_status {
             self.signs_in(key, &pane_id, &pane, &root);
-            self.claude_trust_notice(key, &pane_id, &pane, &root);
+            self.folder_trust_notice(key, &pane_id, &pane, &root);
             let (me, pid) = (Arc::clone(&self), pane_id.clone());
             let _ = tokio::task::spawn_blocking(move || me.reported(key, &pid, Some((root.state, root.msg)))).await;
         }
@@ -23,7 +23,7 @@ impl BoardRuntime {
                 Ok(PaneLifecycleEvent::StatusChanged { root, .. }) => {
                     if let Some(root) = &root {
                         self.signs_in(key, &pane_id, &pane, root);
-                        self.claude_trust_notice(key, &pane_id, &pane, root);
+                        self.folder_trust_notice(key, &pane_id, &pane, root);
                     }
                     let (me, pid) = (Arc::clone(&self), pane_id.clone());
                     let report = root.map(|root| (root.state, root.msg));
@@ -74,15 +74,9 @@ impl BoardRuntime {
                 return;
             }
         }
-        let wait_ms = self
-            .slots()
-            .get(&key)
-            .and_then(|slot| slot.live.as_ref())
-            .and_then(|live| self.harnesses.get(live.started_on.0.as_str()))
-            .map_or(SIGN_IN_STANDS.as_millis() as u64, |h| h.meta().timing.sign_in_stands_ms);
         let (me, pane_id, pane) = (Arc::clone(self), pane_id.to_owned(), Arc::clone(pane));
         self.rt.spawn(async move {
-            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            tokio::time::sleep(SIGN_IN_STANDS).await;
             let _ = tokio::task::spawn_blocking(move || {
                 let still = pane.snapshot().root_status.is_some_and(|root| {
                     root.state == ProgramState::Blocked && root.kind == Some(cf_proto::BlockedKind::Auth)
@@ -106,16 +100,18 @@ impl BoardRuntime {
         });
     }
 
-    /// Detects a Claude Code pane blocked on one-time folder trust via OSC 7501 alone (zero
-    /// screen-scraping, zero writes to `~/.claude`) and notifies the person once (`TEAM-35`).
-    pub(super) fn claude_trust_notice(
+    /// Detects a pane blocked on one-time folder trust, of a harness that asks it where no
+    /// launch can say so (Claude Code: [`cf_harness::HarnessMeta::asks_folder_trust`]), via OSC
+    /// 7501 alone (zero screen-scraping, zero writes to `~/.claude`), and notifies the person
+    /// once (`TEAM-35`).
+    pub(super) fn folder_trust_notice(
         self: &Arc<Self>,
         key: PaneKey,
         pane_id: &str,
         pane: &Arc<PaneHandle>,
         root: &cf_proto::Osc7501Record,
     ) {
-        if !Self::is_claude_trust_block(root, self.claude_trust_eligible(key, pane_id)) {
+        if !Self::is_folder_trust_block(root, self.folder_trust_eligible(key, pane_id)) {
             return;
         }
         let (me, pane_id, pane) = (Arc::clone(self), pane_id.to_owned(), Arc::clone(pane));
@@ -126,32 +122,37 @@ impl BoardRuntime {
                     root.state == ProgramState::Blocked && root.kind == Some(cf_proto::BlockedKind::Permission)
                 });
                 if still {
-                    me.notify_claude_trust_once(key, &pane_id);
+                    me.notify_folder_trust_once(key, &pane_id);
                 }
             })
             .await;
         });
     }
 
-    /// Returns `(is_claude_harness, before_idle_seen, already_told)` for `key`/`pane_id`.
-    pub(super) fn claude_trust_eligible(&self, key: PaneKey, pane_id: &str) -> (bool, bool, bool) {
+    /// Whether a harness started on `harness` asks about a folder's trust itself.
+    fn asks_folder_trust(&self, harness: &str) -> bool {
+        self.harnesses.get(harness).is_some_and(|h| h.meta().asks_folder_trust)
+    }
+
+    /// Returns `(asks_folder_trust, before_idle_seen, already_told)` for `key`/`pane_id`.
+    pub(super) fn folder_trust_eligible(&self, key: PaneKey, pane_id: &str) -> (bool, bool, bool) {
         self.slots()
             .get(&key)
             .and_then(|slot| slot.live.as_ref())
             .filter(|live| live.pane_id == pane_id)
             .map_or((false, false, true), |live| {
-                (live.started_on.0 == "claude", !live.telling.idle_seen(), live.told_trust)
+                (self.asks_folder_trust(&live.started_on.0), !live.telling.idle_seen(), live.told_trust)
             })
     }
 
-    /// Pure predicate for whether an OSC 7501 report on a Claude Code pane indicates a folder
-    /// trust prompt (either a `Permission` block before first idle or one whose OSC message
-    /// mentions trust/folder/workspace).
-    pub(super) fn is_claude_trust_block(
+    /// Pure predicate for whether an OSC 7501 report on a pane whose harness asks about folder
+    /// trust indicates that prompt (either a `Permission` block before first idle or one whose
+    /// OSC message mentions trust/folder/workspace).
+    pub(super) fn is_folder_trust_block(
         root: &cf_proto::Osc7501Record,
-        (is_claude, before_idle, already_told): (bool, bool, bool),
+        (asks_trust, before_idle, already_told): (bool, bool, bool),
     ) -> bool {
-        if !is_claude || already_told {
+        if !asks_trust || already_told {
             return false;
         }
         if root.state != ProgramState::Blocked || root.kind != Some(cf_proto::BlockedKind::Permission) {
@@ -166,16 +167,14 @@ impl BoardRuntime {
         })
     }
 
-    /// Sends the one-time Claude Code folder trust board note to the person if not yet sent on
-    /// this terminal (`TEAM-35`).
-    pub(super) fn notify_claude_trust_once(&self, key: PaneKey, pane_id: &str) -> bool {
+    /// Sends the one-time folder trust board note to the person if not yet sent on this
+    /// terminal (`TEAM-35`).
+    pub(super) fn notify_folder_trust_once(&self, key: PaneKey, pane_id: &str) -> bool {
         {
             let mut slots = self.slots();
-            let Some(live) = slots
-                .get_mut(&key)
-                .and_then(|slot| slot.live.as_mut())
-                .filter(|live| live.pane_id == pane_id && live.started_on.0 == "claude" && !live.told_trust)
-            else {
+            let Some(live) = slots.get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| {
+                live.pane_id == pane_id && self.asks_folder_trust(&live.started_on.0) && !live.told_trust
+            }) else {
                 return false;
             };
             live.told_trust = true;
@@ -215,12 +214,10 @@ impl BoardRuntime {
         let mut named_in_record = None;
         // A turn of such a harness began: the same, for the name its log gives.
         let mut named_in_log = None;
-        // Fallback read-only rollout discovery for a Codex pane on turn start/end when no
-        // session has been reported yet via MCP, CLI, or `-c notify`.
-        let mut codex_discover = None;
-        // Fallback read-only session discovery for a Muse Code pane on initial idle and turn
-        // start/end (notably on Windows where `-c hooks=` `SessionStart` is disabled).
-        let mut muse_discover = None;
+        // Fallback read-only session discovery for a pane whose harness names its own session
+        // and has not been heard to (MCP, CLI, a hook): on its first idle and as each turn begins
+        // and ends ([`cf_harness::Harness::session_scan`]).
+        let mut discover = None;
         // Actions that touch SQLite/board state collected under `self.slots()` and executed AFTER
         // dropping `slots` so lock order is strictly `ledger -> slots()` everywhere (never AB-BA).
         let mut to_keep_record = None;
@@ -253,16 +250,7 @@ impl BoardRuntime {
                     to_keep_record = Some((of_task, harness, name, runs.model.clone(), runs.effort.clone()));
                 }
                 if !was_idle_seen {
-                    if let Some((of_task, harness)) = &live.named_by_the_agent {
-                        if harness == "muse" {
-                            muse_discover = Some((
-                                *of_task,
-                                live.launched_at_ms,
-                                live.started_on.1.model.clone(),
-                                live.started_on.1.effort.clone(),
-                            ));
-                        }
-                    }
+                    discover = self.to_discover(live);
                 }
             }
             if live.telling.in_turn() && !was_in_turn {
@@ -274,23 +262,7 @@ impl BoardRuntime {
                 named_in_log = live.named_by_its_record.clone().map(|(of_task, harness)| {
                     (of_task, harness, live.started_on.1.model.clone(), live.started_on.1.effort.clone())
                 });
-                if let Some((of_task, harness)) = &live.named_by_the_agent {
-                    if harness == "codex" {
-                        codex_discover = Some((
-                            *of_task,
-                            live.launched_at_ms,
-                            live.started_on.1.model.clone(),
-                            live.started_on.1.effort.clone(),
-                        ));
-                    } else if harness == "muse" && muse_discover.is_none() {
-                        muse_discover = Some((
-                            *of_task,
-                            live.launched_at_ms,
-                            live.started_on.1.model.clone(),
-                            live.started_on.1.effort.clone(),
-                        ));
-                    }
-                }
+                discover = discover.or_else(|| self.to_discover(live));
             }
             // A turn that ended (not as the host itself ends): a harness that names its
             // conversation in its record has written it there by now.
@@ -298,23 +270,7 @@ impl BoardRuntime {
                 named_in_record = live.named_by_its_record.clone().map(|(of_task, harness)| {
                     (of_task, harness, live.started_on.1.model.clone(), live.started_on.1.effort.clone())
                 });
-                if let Some((of_task, harness)) = &live.named_by_the_agent {
-                    if codex_discover.is_none() && harness == "codex" {
-                        codex_discover = Some((
-                            *of_task,
-                            live.launched_at_ms,
-                            live.started_on.1.model.clone(),
-                            live.started_on.1.effort.clone(),
-                        ));
-                    } else if muse_discover.is_none() && harness == "muse" {
-                        muse_discover = Some((
-                            *of_task,
-                            live.launched_at_ms,
-                            live.started_on.1.model.clone(),
-                            live.started_on.1.effort.clone(),
-                        ));
-                    }
-                }
+                discover = discover.or_else(|| self.to_discover(live));
             }
             // Persist turn transitions for both coordinators and workers (after dropping `slots`)
             // so a host crash or Store MSIX `WM_ENDSESSION` restart knows what was in flight (`REL-04`).
@@ -345,14 +301,13 @@ impl BoardRuntime {
                 live.read_this_turn = None;
                 live.refusal_seq = live.refusal_seq.wrapping_add(1);
                 live.refusal_check = true;
-                worker_turn_ended =
-                    Some((live.last_reply.clone(), live.turn_began_ms, live.refusal_seq, live.last_seen_reply));
+                worker_turn_ended = Some((live.turn_began_ms, live.refusal_seq, live.last_seen_reply));
             } else if turn_ended {
                 live.read_this_turn = None;
                 if key.task.is_none() && !closing {
                     coordinator_refusal = Some((live.turn_began_ms, live.refusal_seq));
                 }
-                non_worker_turn_ended = Some((live.last_reply.clone(), live.turn_began_ms, live.last_seen_reply));
+                non_worker_turn_ended = Some((live.turn_began_ms, live.last_seen_reply));
             }
             // A turn that ended well (idle or done), once it had read: two such, and a fresh
             // conversation of a Chief's, a lead's or a Counsel's is shown to be well.
@@ -392,9 +347,9 @@ impl BoardRuntime {
                 }
             }
         }
-        if let Some((last_reply, began, refusal_seq, prev)) = worker_turn_ended {
+        if let Some((began, refusal_seq, prev)) = worker_turn_ended {
             if self.board.work_under_way(member_id, key.task).unwrap_or(false) {
-                refusal_first = Some((last_reply, began, refusal_seq, prev));
+                refusal_first = Some((began, refusal_seq, prev));
             } else {
                 // Task already finished/not under way: clear temporary refusal_check guard and apply
                 // regular turn-end handling.
@@ -408,36 +363,10 @@ impl BoardRuntime {
                         live.refusal_check = false;
                     }
                 }
-                match last_reply {
-                    None => {
-                        warn_err("board_turn_ended_worker", self.board.turn_ended(member_id, key.task));
-                    }
-                    Some(LastReply::WithReport) => {
-                        warn_err(
-                            "board_turn_ended_worker_line",
-                            self.board.turn_ended_saying_its_first_line(member_id, key.task, line.as_deref()),
-                        );
-                    }
-                    Some(LastReply::FromRecord) => {
-                        from_record_turn_end = Some((began, prev));
-                    }
-                }
+                from_record_turn_end = Some((began, prev));
             }
-        } else if let Some((last_reply, began, prev)) = non_worker_turn_ended {
-            match last_reply {
-                None => {
-                    warn_err("board_turn_ended_coord", self.board.turn_ended(member_id, key.task));
-                }
-                Some(LastReply::WithReport) => {
-                    warn_err(
-                        "board_turn_ended_coord_line",
-                        self.board.turn_ended_saying_its_first_line(member_id, key.task, line.as_deref()),
-                    );
-                }
-                Some(LastReply::FromRecord) => {
-                    from_record_turn_end = Some((began, prev));
-                }
-            }
+        } else if let Some((began, prev)) = non_worker_turn_ended {
+            from_record_turn_end = Some((began, prev));
         }
         if let Some((began, prev)) = from_record_turn_end {
             self.rt.spawn(Arc::clone(self).turn_ended_from_record(key, pane_id.to_owned(), line.clone(), began, prev));
@@ -451,17 +380,13 @@ impl BoardRuntime {
         if let Some((of_task, harness, model, effort)) = named_in_record {
             self.name_from_its_record_soon(key, of_task, harness, (model, effort), NamedIn::Record);
         }
-        if let Some((of_task, launched_at_ms, model, effort)) = codex_discover {
-            self.discover_codex_thread_soon(key, of_task, launched_at_ms, (model, effort));
+        if let Some((of_task, harness, launched_at_ms, runs)) = discover {
+            self.discover_session_soon(key, of_task, harness, launched_at_ms, runs);
         }
-        if let Some((of_task, launched_at_ms, model, effort)) = muse_discover {
-            self.discover_muse_session_soon(key, of_task, launched_at_ms, (model, effort));
-        }
-        if let Some((last_reply, began, refusal_seq, prev)) = refusal_first {
+        if let Some((began, refusal_seq, prev)) = refusal_first {
             self.rt.spawn(Arc::clone(self).turn_ended_unless_refused(
                 key,
                 pane_id.to_owned(),
-                last_reply,
                 line.clone(),
                 began,
                 refusal_seq,
@@ -485,6 +410,23 @@ impl BoardRuntime {
         }
         self.wake.notify_one();
         self.announce(member_id);
+    }
+
+    /// What to look for a session by, read-only on disk, for a live terminal whose harness names
+    /// its own session (heard from the agent) in a way the host can find it
+    /// ([`BoardRuntime::discover_session`]): whose conversation, its harness, when the terminal
+    /// was launched, and the model and effort it was started on.
+    #[allow(clippy::type_complexity, reason = "what one discovery is started with")]
+    fn to_discover(&self, live: &LivePane) -> Option<(Option<i64>, String, u64, (Option<String>, Option<String>))> {
+        let (of_task, harness) = live.named_by_the_agent.as_ref()?;
+        self.scans_sessions(harness).then(|| {
+            (
+                *of_task,
+                harness.clone(),
+                live.launched_at_ms,
+                (live.started_on.1.model.clone(), live.started_on.1.effort.clone()),
+            )
+        })
     }
 
     /// Tells of a harness's own error once it has stood for a moment: the same terminal
@@ -627,7 +569,6 @@ impl BoardRuntime {
         self: Arc<Self>,
         key: PaneKey,
         pane_id: String,
-        last_reply: Option<LastReply>,
         line: Option<String>,
         began: Option<u64>,
         refusal_seq: u64,
@@ -644,12 +585,12 @@ impl BoardRuntime {
             let me = Arc::clone(&self);
             refusal = tokio::task::spawn_blocking(move || me.refusal_of(key, began)).await.ok().flatten();
         }
-        // When not refused and configured for `LastReply::FromRecord`, read the agent's last
-        // reply directly from its transcript (`ARCH-14`), with at most one brief retry if the
-        // harness flushes slightly after reporting turn-end.
+        // When not refused, read the agent's last reply directly from its transcript
+        // (`ARCH-14`), with at most one brief retry if the harness flushes slightly after
+        // reporting turn-end.
         let mut from_record: Option<String> = None;
         let mut cursor = prev_reply;
-        if refusal.is_none() && last_reply == Some(LastReply::FromRecord) {
+        if refusal.is_none() {
             let me = Arc::clone(&self);
             let (said, next_cursor) =
                 tokio::task::spawn_blocking(move || me.last_reply_from_record(key, began, prev_reply))
@@ -680,16 +621,7 @@ impl BoardRuntime {
         }
         let (me, pid) = (Arc::clone(&self), pane_id.clone());
         let _ = tokio::task::spawn_blocking(move || {
-            me.turn_ended_as_known(
-                key,
-                &pid,
-                refusal,
-                last_reply,
-                from_record.as_deref(),
-                line.as_deref(),
-                refusal_seq,
-                cursor,
-            );
+            me.turn_ended_as_known(key, &pid, refusal, from_record.as_deref(), line.as_deref(), refusal_seq, cursor);
             // Known, and done: clear `refusal_check` ONLY if this check's `refusal_seq` is still
             // current so a newer turn's check is never cleared early (`ARCH-09`).
             if let Some(live) = me
@@ -715,7 +647,6 @@ impl BoardRuntime {
         key: PaneKey,
         pane_id: &str,
         refusal: Option<cf_harness::record::Refusal>,
-        last_reply: Option<LastReply>,
         from_record: Option<&str>,
         line: Option<&str>,
         refusal_seq: u64,
@@ -754,33 +685,46 @@ impl BoardRuntime {
         if let Some(slot) = self.slots().get_mut(&key) {
             slot.attention_until_ms = None;
         }
-        match last_reply {
-            None => {
-                warn_err("turn_ended_known", self.board.turn_ended(key.member, key.task));
+        self.turn_ended_saying_what_is_known(key, pane_id, from_record, line);
+    }
+
+    /// The board's rule for a turn's end, with what the agent said: its last reply read from
+    /// its harness's record, else the line of text its harness's report of the turn's end
+    /// carried (a first line, said to be one), else nothing. A turn with neither is taken to
+    /// hand its words over as the terminal's last turn that had any did: both turns of a round
+    /// end in the same terminal, and what was said in the first is said as it came.
+    fn turn_ended_saying_what_is_known(
+        &self,
+        key: PaneKey,
+        pane_id: &str,
+        from_record: Option<&str>,
+        line: Option<&str>,
+    ) {
+        let with_its_report = {
+            let mut slots = self.slots();
+            let live = slots.get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| live.pane_id == pane_id);
+            match (from_record, line, live) {
+                (Some(_), _, Some(live)) => {
+                    live.said_with_its_report = false;
+                    false
+                }
+                (None, Some(_), Some(live)) => {
+                    live.said_with_its_report = true;
+                    true
+                }
+                (None, Some(_), None) => true,
+                (None, None, Some(live)) => live.said_with_its_report,
+                (Some(_), _, None) | (None, None, None) => false,
             }
-            Some(LastReply::WithReport) => {
-                warn_err(
-                    "turn_ended_saying_first_line",
-                    self.board.turn_ended_saying_its_first_line(key.member, key.task, line),
-                );
-            }
-            Some(LastReply::FromRecord) => match from_record {
-                Some(said) => {
-                    warn_err(
-                        "turn_ended_saying_record",
-                        self.board.turn_ended_saying(key.member, key.task, Some(said)),
-                    );
-                }
-                None if line.is_some() => {
-                    warn_err(
-                        "turn_ended_saying_first_line_fallback",
-                        self.board.turn_ended_saying_its_first_line(key.member, key.task, line),
-                    );
-                }
-                None => {
-                    warn_err("turn_ended_saying_none", self.board.turn_ended_saying(key.member, key.task, None));
-                }
-            },
+        };
+        let said = from_record.or(line);
+        if with_its_report {
+            warn_err(
+                "turn_ended_saying_first_line",
+                self.board.turn_ended_saying_its_first_line(key.member, key.task, said),
+            );
+        } else {
+            warn_err("turn_ended_saying", self.board.turn_ended_saying(key.member, key.task, said));
         }
     }
 
@@ -900,7 +844,7 @@ impl BoardRuntime {
         .await;
     }
 
-    /// Off-lock turn-end reply reader for non-refusal-checked turns (`LastReply::FromRecord`).
+    /// Off-lock turn-end reply reader for non-refusal-checked turns (`ARCH-14`).
     pub(super) async fn turn_ended_from_record(
         self: Arc<Self>,
         key: PaneKey,
@@ -948,20 +892,7 @@ impl BoardRuntime {
                     live.last_seen_reply = cursor;
                 }
             }
-            match said.as_deref() {
-                Some(said) => {
-                    warn_err("board_turn_ended_saying", me.board.turn_ended_saying(key.member, key.task, Some(said)));
-                }
-                None if line.is_some() => {
-                    warn_err(
-                        "board_turn_ended_saying_line",
-                        me.board.turn_ended_saying_its_first_line(key.member, key.task, line.as_deref()),
-                    );
-                }
-                None => {
-                    warn_err("board_turn_ended_saying_none", me.board.turn_ended_saying(key.member, key.task, None));
-                }
-            }
+            me.turn_ended_saying_what_is_known(key, &pane_id, said.as_deref(), line.as_deref());
             me.wake.notify_one();
             me.announce(key.member);
         })
@@ -1096,58 +1027,68 @@ impl BoardRuntime {
         self.announce(member_id);
     }
 
-    /// Captures the resumed Muse session ID and current `session.jsonl` byte length right before
-    /// spawning `muse-bin` on Windows so fallback tailing never replays prior turns.
-    #[cfg(windows)]
-    pub(super) fn muse_log_seed(&self, member: &Member, key: PaneKey) -> (Option<String>, u64) {
-        if member.harness != "muse" {
-            return (None, 0);
+    /// For a harness that sends no status of its own on this system
+    /// ([`cf_harness::Harness::status_in_record`]), what to follow its status by, taken right
+    /// before its terminal is started so that what its record held before is never replayed: the
+    /// conversation the terminal takes up, where the board knows it, and the length of its record
+    /// now. None for every other harness.
+    pub(super) fn record_status_seed(&self, member: &Member, key: PaneKey) -> Option<(Option<String>, u64)> {
+        let harness = self.harnesses.get(member.harness.as_str())?;
+        harness.status_in_record()?;
+        if harness.names_a_conversation(&member.args) {
+            return Some((None, 0));
         }
-        if cf_harness::by_id("muse").is_some_and(|h| h.names_a_conversation(&member.args)) {
-            return (None, 0);
-        }
-        let Some((harness, name)) = self.board.ledger().conversation_of(member.id, key.task).ok().flatten() else {
-            return (None, 0);
+        let Some((on, name)) = self.board.ledger().conversation_of(member.id, key.task).ok().flatten() else {
+            return Some((None, 0));
         };
-        if harness != "muse" {
-            return (None, 0);
+        if on != member.harness {
+            return Some((None, 0));
         }
-        let start_offset = crate::history::Folders::of(&self.cfg.env)
-            .and_then(|folders| {
-                let dir = cf_harness::muse::record::sessions_dir(&folders.host_env());
-                crate::history::muse_session_log(&dir, &name)
-            })
-            .and_then(|path| std::fs::metadata(path).ok())
-            .map_or(0, |meta| meta.len());
-        (Some(name), start_offset)
+        let length = self.record_path_of(key, harness.as_ref(), &name).and_then(|path| std::fs::metadata(path).ok());
+        Some((Some(name), length.map_or(0, |meta| meta.len())))
     }
 
-    /// Fallback structured lifecycle watcher for Muse Code on Windows.
+    /// The file of the record of conversation `name` of the terminal of `key`, where it is
+    /// found now.
+    fn record_path_of(&self, key: PaneKey, harness: &dyn Harness, name: &str) -> Option<PathBuf> {
+        let ledger = self.board.ledger();
+        let member = ledger.member(key.member).ok().flatten()?;
+        let project = ledger.project(member.project_id).ok().flatten()?;
+        let folders = crate::history::Folders::of(&self.cfg.env)?;
+        let cwd = cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
+        let launch_dir = self.launch_dir(&project, &member, key);
+        crate::history::record_path(harness, &folders.place(&cwd, Some(&launch_dir)), name)
+    }
+
+    /// Follows the status of a terminal whose harness sends none of its own on this system in
+    /// its record ([`cf_harness::Harness::status_in_record`]; Muse Code on Windows, whose builds
+    /// `1.4.25` and earlier send no OSC 7501 over ConPTY), as if the harness had sent it.
     ///
-    /// Upstream Windows builds of Muse Code (`1.4.25` and earlier) omit the Unix startup terminal
-    /// color/OSC 7501 probe and emit no OSC 7501 sequences over ConPTY. Tails the pane's durable
-    /// `session.jsonl` read-only (zero screen-scraping, zero file handle held between polls) and
-    /// stops permanently the moment the pane exits or emits any native OSC 7501 status.
-    #[cfg(windows)]
-    pub(super) async fn watch_muse_session_log(
+    /// The conversation is the one it takes up, or the one the board hears of or finds
+    /// ([`BoardRuntime::discover_session`]); its record is read from its end as the terminal
+    /// started, read-only, with no file held open between looks (zero screen-scraping). Stops
+    /// for good the moment the pane ends, is no longer the member's, or sends a status of its own.
+    pub(super) async fn follow_status_in_record(
         self: Arc<Self>,
         key: PaneKey,
         pane: Arc<PaneHandle>,
+        harness_id: String,
         seed: (Option<String>, u64),
         launched_at_ms: u64,
         runs: (Option<String>, Option<String>),
     ) {
         const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-        let pane_id = pane.pane_id().to_owned();
-        let Some(sessions_dir) = crate::history::Folders::of(&self.cfg.env)
-            .map(|folders| cf_harness::muse::record::sessions_dir(&folders.host_env()))
-        else {
+        let Some(harness) = self.harnesses.get(harness_id.as_str()).map(Arc::clone) else {
             return;
         };
+        let Some(status_of) = harness.status_in_record() else {
+            return;
+        };
+        let pane_id = pane.pane_id().to_owned();
         let (mut session_id, start_offset) = seed;
-        let mut log_path: Option<PathBuf> = None;
-        let mut tailer = MuseLogTailer::new(start_offset);
+        let mut record: Option<PathBuf> = None;
+        let mut tailer = RecordTailer::new(start_offset);
 
         loop {
             tokio::time::sleep(POLL_INTERVAL).await;
@@ -1159,45 +1100,42 @@ impl BoardRuntime {
                 return;
             }
             if session_id.is_none() {
-                let me = Arc::clone(&self);
-                let runs_clone = runs.clone();
+                let (me, harness_id, runs) = (Arc::clone(&self), harness_id.clone(), runs.clone());
                 session_id = tokio::task::spawn_blocking(move || {
-                    if let Some((harness, id)) = me.board.ledger().conversation_of(key.member, key.task).ok().flatten()
-                    {
-                        if harness == "muse" {
-                            return Some(id);
+                    let named = || {
+                        me.board
+                            .ledger()
+                            .conversation_of(key.member, key.task)
+                            .ok()
+                            .flatten()
+                            .and_then(|(on, id)| (on == harness_id).then_some(id))
+                    };
+                    named().or_else(|| {
+                        if !me.discover_session(key, key.task, &harness_id, launched_at_ms, &runs) {
+                            tracing::debug!(member_id = key.member, task_id = key.task, "session not discovered yet");
                         }
-                    }
-                    if !me.discover_muse_session(key, key.task, launched_at_ms, &runs_clone) {
-                        tracing::debug!(member_id = key.member, task_id = key.task, "muse session not discovered yet");
-                    }
-                    me.board
-                        .ledger()
-                        .conversation_of(key.member, key.task)
-                        .ok()
-                        .flatten()
-                        .and_then(|(harness, id)| (harness == "muse").then_some(id))
+                        named()
+                    })
                 })
                 .await
                 .ok()
                 .flatten();
             }
-            if log_path.is_none() {
-                if let Some(ref id) = session_id {
-                    let dir = sessions_dir.clone();
-                    let id_clone = id.clone();
-                    log_path = tokio::task::spawn_blocking(move || crate::history::muse_session_log(&dir, &id_clone))
+            if record.is_none() {
+                if let Some(id) = session_id.clone() {
+                    let (me, harness) = (Arc::clone(&self), Arc::clone(&harness));
+                    record = tokio::task::spawn_blocking(move || me.record_path_of(key, harness.as_ref(), &id))
                         .await
                         .ok()
                         .flatten();
                 }
             }
-            let Some(path) = log_path.clone() else {
+            let Some(path) = record.clone() else {
                 continue;
             };
             let Ok((next_tailer, updates)) = tokio::task::spawn_blocking(move || {
                 let mut t = tailer;
-                let updates = t.poll(&path);
+                let updates = t.poll(&path, status_of);
                 (t, updates)
             })
             .await
@@ -1206,15 +1144,15 @@ impl BoardRuntime {
             };
             tailer = next_tailer;
             for (state, msg) in updates {
-                let record = cf_proto::Osc7501Record {
+                let report = cf_proto::Osc7501Record {
                     state,
                     kind: None,
-                    app: Some("muse".to_owned()),
+                    app: Some(harness_id.clone()),
                     id: None,
                     progress: None,
                     msg,
                 };
-                if !pane.inject_fallback_status(record) {
+                if !pane.inject_fallback_status(report) {
                     return;
                 }
             }
@@ -1222,21 +1160,20 @@ impl BoardRuntime {
     }
 }
 
-/// Bounded incremental reader of complete newline-terminated lines from a Muse `session.jsonl`.
+/// Bounded incremental reader of complete newline-terminated lines of a harness's record, each
+/// read for the status it says ([`cf_harness::StatusInRecord`]).
 ///
 /// Opens and closes the file on each `poll` so no handle is held open between ticks on Windows,
 /// holds partial trailing lines until `\n` arrives, skips lines exceeding [`MAX_LINE_BYTES`]
 /// without losing alignment, and resets if the file shrinks.
-#[cfg_attr(not(windows), allow(dead_code, reason = "used on Windows; tested on all targets"))]
 #[derive(Debug, Default)]
-pub(crate) struct MuseLogTailer {
+pub(crate) struct RecordTailer {
     offset: u64,
     pending: Vec<u8>,
     discarding: bool,
 }
 
-#[cfg_attr(not(windows), allow(dead_code, reason = "used on Windows; tested on all targets"))]
-impl MuseLogTailer {
+impl RecordTailer {
     const MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
     const MAX_READ_PER_POLL: usize = 8 * 1024 * 1024;
 
@@ -1244,7 +1181,11 @@ impl MuseLogTailer {
         Self { offset: start_offset, pending: Vec::new(), discarding: false }
     }
 
-    pub(crate) fn poll(&mut self, path: &Path) -> Vec<(ProgramState, Option<String>)> {
+    pub(crate) fn poll(
+        &mut self,
+        path: &Path,
+        status_of: cf_harness::StatusInRecord,
+    ) -> Vec<(ProgramState, Option<String>)> {
         use std::io::{Read as _, Seek as _, SeekFrom};
 
         let Ok(mut file) = std::fs::File::open(path) else {
@@ -1274,12 +1215,17 @@ impl MuseLogTailer {
             }
             self.offset = self.offset.saturating_add(n as u64);
             read_total += n;
-            self.feed_bytes(&chunk[..n], &mut updates);
+            self.feed_bytes(&chunk[..n], status_of, &mut updates);
         }
         updates
     }
 
-    fn feed_bytes(&mut self, mut slice: &[u8], updates: &mut Vec<(ProgramState, Option<String>)>) {
+    fn feed_bytes(
+        &mut self,
+        mut slice: &[u8],
+        status_of: cf_harness::StatusInRecord,
+        updates: &mut Vec<(ProgramState, Option<String>)>,
+    ) {
         while !slice.is_empty() {
             if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
                 let part = &slice[..nl];
@@ -1294,7 +1240,7 @@ impl MuseLogTailer {
                 }
                 self.pending.extend_from_slice(part);
                 if let Ok(line) = std::str::from_utf8(&self.pending) {
-                    if let Some(status) = cf_harness::muse::record::log_status(line) {
+                    if let Some(status) = status_of(line) {
                         updates.push(status);
                     }
                 }
@@ -1316,7 +1262,7 @@ impl MuseLogTailer {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod muse_tailer_tests {
+mod record_tailer_tests {
     use std::io::Write as _;
 
     use super::*;
@@ -1333,34 +1279,35 @@ mod muse_tailer_tests {
         // Prior turn already on disk before resume must be skipped when seeded at EOF.
         let prior = format!("{idle}\n{start}\n{done}\n");
         std::fs::write(&path, &prior).unwrap();
-        let mut tailer = MuseLogTailer::new(prior.len() as u64);
-        assert_eq!(tailer.poll(&path), Vec::new());
+        let mut tailer = RecordTailer::new(prior.len() as u64);
+        let muse = cf_harness::muse::record::log_status as cf_harness::StatusInRecord;
+        assert_eq!(tailer.poll(&path, muse), Vec::new());
 
         // Partial line written without trailing newline waits until completed.
         let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
         let (head, tail) = idle.split_at(idle.len() / 2);
         f.write_all(head.as_bytes()).unwrap();
         f.flush().unwrap();
-        assert_eq!(tailer.poll(&path), Vec::new());
+        assert_eq!(tailer.poll(&path, muse), Vec::new());
 
         f.write_all(format!("{tail}\r\n{start}\n").as_bytes()).unwrap();
         f.flush().unwrap();
-        assert_eq!(tailer.poll(&path), vec![(ProgramState::Idle, None), (ProgramState::Working, None)]);
+        assert_eq!(tailer.poll(&path, muse), vec![(ProgramState::Idle, None), (ProgramState::Working, None)]);
 
         // Oversized (> 2 MiB) line is dropped without breaking following lines.
         let huge =
-            format!("{{\"payload_type\":\"noise\",\"blob\":\"{}\"}}\n", "x".repeat(MuseLogTailer::MAX_LINE_BYTES + 64));
+            format!("{{\"payload_type\":\"noise\",\"blob\":\"{}\"}}\n", "x".repeat(RecordTailer::MAX_LINE_BYTES + 64));
         f.write_all(huge.as_bytes()).unwrap();
         f.write_all(format!("{done}\n{start}\n{failed}\n").as_bytes()).unwrap();
         f.flush().unwrap();
         assert_eq!(
-            tailer.poll(&path),
+            tailer.poll(&path, muse),
             vec![
                 (ProgramState::Done, None),
                 (ProgramState::Working, None),
                 (ProgramState::Error, Some("quota hit".to_owned())),
             ]
         );
-        assert_eq!(tailer.poll(&path), Vec::new());
+        assert_eq!(tailer.poll(&path, muse), Vec::new());
     }
 }

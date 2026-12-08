@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use cf_base::env::Env;
 use cf_harness::{
-    DeliveryDoor, Harness, HarnessCapabilities, HarnessMeta, HarnessTiming, InstallPaths, LaunchFile, LaunchSpec,
-    MemberLaunch, StatusSource,
+    DeliveryDoor, Harness, HarnessCapabilities, HarnessMeta, InstallPaths, LaunchFile, LaunchSpec, MemberLaunch,
+    StatusSource,
 };
 use cf_host::{BoardConfig, HostClient, HostServer, Leftovers};
 use cf_ledger::Ledger;
@@ -34,9 +34,9 @@ impl IdleHarness {
                 display_name: id,
                 program: "sh",
                 capabilities: HarnessCapabilities { supports_mcp, ..HarnessCapabilities::default() },
-                timing: HarnessTiming { settle_ms: 50, enter_again: 1, sign_in_stands_ms: 4_000 },
                 install: InstallPaths::default(),
-                session_env_exact: &[],
+                asks_folder_trust: false,
+                login_args: &[],
             },
         })
     }
@@ -74,7 +74,6 @@ impl Harness for IdleHarness {
             door: DeliveryDoor::TypedLine { enter_after_ms: 50 },
             status: StatusSource { settle_ms: 50 },
             briefed: true,
-            last_reply: None,
             conversation: cf_harness::Named::NotKept,
         }
     }

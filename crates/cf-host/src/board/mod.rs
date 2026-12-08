@@ -16,7 +16,7 @@ use cf_base::env::Env;
 use cf_base::time::{Clock as _, SystemClock};
 use cf_engine::text::{TEAM_CHANGED_ROLES_NOTE, TEAM_CHANGED_ROSTER_NOTE};
 use cf_engine::{text, Board, BoardError, Caller, GaveUp, Hold, Step, Telling, Trouble, Way};
-use cf_harness::{Conversation, DeliveryDoor, Harness, LastReply, McpServer, MemberLaunch, Named};
+use cf_harness::{Conversation, DeliveryDoor, Harness, McpServer, MemberLaunch, Named};
 use cf_ledger::{Ledger, Member, Party, Project};
 use cf_panes::{PaneConfig, PaneHandle, PaneLifecycleEvent};
 use cf_proto::board::{parse_label, HarnessView};
@@ -169,8 +169,9 @@ struct LivePane {
     /// Whether this terminal's harness has the `cf-board` MCP server attached, selecting the
     /// MCP-aware inbox pointer (`ARCH-19`).
     supports_mcp: bool,
-    /// How its harness hands over the agent's last reply as a turn ends, when it has a way.
-    last_reply: Option<LastReply>,
+    /// Whether the last turn of this terminal whose words were handed over had them from its
+    /// harness's report of the turn's end (a first line) rather than from its record.
+    said_with_its_report: bool,
     /// Cursor of the last `Who::Agent` entry already seen in this terminal's transcript record
     /// (`(agent_entry_count, at_ms, fnv1a_text_hash)`), preventing an earlier turn's transcript
     /// entry from ever being re-reported as a later silent turn's reply (`ARCH-14`).
@@ -194,7 +195,7 @@ struct LivePane {
     /// export), and the board reads the name there as each turn ends: whose conversation it
     /// is, and the harness, for writing the name down then.
     named_by_its_record: Option<(Option<i64>, String)>,
-    /// Epoch milliseconds when this terminal was spawned (bounds read-only Codex rollout fallback).
+    /// Epoch milliseconds when this terminal was spawned (bounds read-only session discovery).
     launched_at_ms: u64,
     /// When the turn it is in, or was last in, began, by the time of day: what the agent
     /// said counts for a turn only when it was left since that turn began. Whether a turn
@@ -913,114 +914,20 @@ impl BoardRuntime {
         }
     }
 
-    /// Best-effort read-only rollout fallback for an unnamed Codex pane (e.g. paused mid-turn
-    /// before `-c notify` fires, or user kept their own `notify` in `config.toml`). Refuses to
-    /// claim any rollout when another live Codex pane in the same project is also unnamed or when
-    /// more than one new unclaimed rollout matches the project's folder.
-    fn discover_codex_thread_soon(
+    /// Whether `harness` names its own session in a way the host can find, read-only, on disk
+    /// ([`cf_harness::Harness::session_scan`]).
+    pub(super) fn scans_sessions(&self, harness: &str) -> bool {
+        self.harnesses.get(harness).is_some_and(|h| h.session_scan().is_some())
+    }
+
+    /// Finds the session an unnamed terminal's harness began on its own
+    /// ([`BoardRuntime::discover_session`]), off the board's own work: a moment from now, and
+    /// twice more a little later, until it is found.
+    fn discover_session_soon(
         self: &Arc<Self>,
         key: PaneKey,
         of_task: Option<i64>,
-        launched_at_ms: u64,
-        runs: (Option<String>, Option<String>),
-    ) {
-        let runtime = Arc::clone(self);
-        self.rt.spawn(async move {
-            for wait in [Duration::from_millis(400), SAID_COPY_AGAIN] {
-                tokio::time::sleep(wait).await;
-                let (rt, runs) = (Arc::clone(&runtime), runs.clone());
-                let captured =
-                    tokio::task::spawn_blocking(move || rt.discover_codex_thread(key, of_task, launched_at_ms, &runs))
-                        .await
-                        .unwrap_or(false);
-                if captured {
-                    break;
-                }
-            }
-        });
-    }
-
-    fn discover_codex_thread(
-        &self,
-        key: PaneKey,
-        of_task: Option<i64>,
-        launched_at_ms: u64,
-        (model, effort): &(Option<String>, Option<String>),
-    ) -> bool {
-        let ledger = self.board.ledger();
-        let Ok(Some(member)) = ledger.member(key.member) else { return true };
-        if member.harness != "codex" {
-            return true;
-        }
-        if ledger.conversation_of(member.id, of_task).ok().flatten().is_some() {
-            return true;
-        }
-        let Ok(Some(project)) = ledger.project(member.project_id) else { return true };
-        let project_members = ledger.members(project.id).unwrap_or_default();
-        let member_ids: std::collections::HashSet<i64> = project_members.iter().map(|m| m.id).collect();
-        // Collect sibling live Codex panes in the same project before querying SQLite (`slots` dropped first).
-        let sibling_codex_keys: Vec<(PaneKey, Option<i64>)> = {
-            let slots = self.slots();
-            let Some(live) = slots.get(&key).and_then(|s| s.live.as_ref()) else {
-                return true;
-            };
-            if live.launched_at_ms != launched_at_ms {
-                return true;
-            }
-            slots
-                .iter()
-                .filter(|(other_key, _)| **other_key != key && member_ids.contains(&other_key.member))
-                .filter_map(|(other_key, slot)| {
-                    let live = slot.live.as_ref()?;
-                    let (task_id, harness) = live.named_by_the_agent.as_ref()?;
-                    (harness == "codex").then_some((*other_key, *task_id))
-                })
-                .collect()
-        };
-        if sibling_codex_keys
-            .iter()
-            .any(|(other, task_id)| ledger.conversation_of(other.member, *task_id).ok().flatten().is_none())
-        {
-            return false;
-        }
-        let Some(folders) = crate::history::Folders::of(&self.cfg.env) else { return false };
-        let sessions_dir = cf_harness::codex::record::sessions_dir(&folders.host_env());
-        let Ok(known) = ledger.known_conversation_names("codex") else { return false };
-        let cwd = cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
-        let Some(thread_id) = crate::history::unclaimed_codex_thread(&sessions_dir, &cwd, launched_at_ms, &known)
-        else {
-            return false;
-        };
-        // Re-check under the transaction so an authoritative MCP/CLI/`notify` call always wins.
-        let now = SystemClock.now_ms();
-        let saved = ledger.atomic(|| -> Result<bool, cf_ledger::LedgerError> {
-            if ledger.conversation_of(member.id, of_task)?.is_some() {
-                return Ok(false);
-            }
-            ledger.conversation_set(member.id, of_task, "codex", &thread_id, now)?;
-            ledger.conversation_launched(member.id, of_task, model.as_deref(), effort.as_deref(), now)?;
-            Ok(true)
-        });
-        if matches!(saved, Ok(true)) {
-            if let Some(live) =
-                self.slots().get_mut(&key).and_then(|s| s.live.as_mut()).filter(|l| l.launched_at_ms == launched_at_ms)
-            {
-                live.telling.session(&thread_id);
-            }
-            return true;
-        }
-        ledger.conversation_of(member.id, of_task).ok().flatten().is_some()
-    }
-
-    /// Best-effort read-only session discovery for an unnamed Muse Code pane (notably on Windows,
-    /// where `-c hooks=` `SessionStart` is disabled, or if a Unix hook was skipped). Matches the
-    /// exact `muse-bin` PID first (via `route_facts` / `.session.lock`), falling back to a unique
-    /// fresh unclaimed UUIDv7 session folder only when no other live Muse pane on the host is
-    /// unnamed.
-    fn discover_muse_session_soon(
-        self: &Arc<Self>,
-        key: PaneKey,
-        of_task: Option<i64>,
+        harness: String,
         launched_at_ms: u64,
         runs: (Option<String>, Option<String>),
     ) {
@@ -1028,11 +935,12 @@ impl BoardRuntime {
         self.rt.spawn(async move {
             for wait in [Duration::from_millis(400), Duration::from_millis(1_500), SAID_COPY_AGAIN] {
                 tokio::time::sleep(wait).await;
-                let (rt, runs) = (Arc::clone(&runtime), runs.clone());
-                let captured =
-                    tokio::task::spawn_blocking(move || rt.discover_muse_session(key, of_task, launched_at_ms, &runs))
-                        .await
-                        .unwrap_or(false);
+                let (rt, harness, runs) = (Arc::clone(&runtime), harness.clone(), runs.clone());
+                let captured = tokio::task::spawn_blocking(move || {
+                    rt.discover_session(key, of_task, &harness, launched_at_ms, &runs)
+                })
+                .await
+                .unwrap_or(false);
                 if captured {
                     break;
                 }
@@ -1040,24 +948,41 @@ impl BoardRuntime {
         });
     }
 
-    fn discover_muse_session(
+    /// Best-effort read-only discovery of the session the terminal of `key` (launched at
+    /// `launched_at_ms`) is in, where its harness names its own and the board has not heard the
+    /// name: Codex paused mid-turn before `-c notify` fires, or the person kept their own
+    /// `notify`; Muse Code on Windows, where no `SessionStart` hook is added. Whose a session is
+    /// is the adapter's to say ([`cf_harness::scan::SessionOwner`]): by the folder it runs in,
+    /// unsure while another unnamed terminal of the harness runs in the same project; or by the
+    /// harness's process, exact anywhere on the host. A name heard from the agent, or from its
+    /// hook, always wins. Says whether there is nothing more to look for.
+    fn discover_session(
         &self,
         key: PaneKey,
         of_task: Option<i64>,
+        harness_id: &str,
         launched_at_ms: u64,
         (model, effort): &(Option<String>, Option<String>),
     ) -> bool {
+        use cf_harness::scan::SessionOwner;
         let ledger = self.board.ledger();
         let Ok(Some(member)) = ledger.member(key.member) else { return true };
-        if member.harness != "muse" {
+        if member.harness != harness_id {
             return true;
         }
+        let Some(scan) = self.harnesses.get(harness_id).and_then(|h| h.session_scan()) else { return true };
         if ledger.conversation_of(member.id, of_task).ok().flatten().is_some() {
             return true;
         }
-        // Snapshot pane_id + sibling live Muse panes under `slots()`, then drop `slots()` before
-        // taking `programs()` or calling SQLite (canonical lock order, never nested).
-        let (pane_id, other_muse_keys): (String, Vec<(PaneKey, Option<i64>)>) = {
+        let Ok(Some(project)) = ledger.project(member.project_id) else { return true };
+        // Who else may own a session found: the project's members, or anyone's on the host.
+        let in_reach: Option<HashSet<i64>> = match scan.owner {
+            SessionOwner::Cwd => Some(ledger.members(project.id).unwrap_or_default().iter().map(|m| m.id).collect()),
+            SessionOwner::Pid => None,
+        };
+        // Its pane and the other live terminals of the harness within reach, under `slots()`,
+        // dropped before `programs()` or SQLite (canonical lock order, never nested).
+        let (pane_id, others): (String, Vec<(PaneKey, Option<i64>)>) = {
             let slots = self.slots();
             let Some(live) = slots.get(&key).and_then(|s| s.live.as_ref()) else {
                 return true;
@@ -1067,37 +992,49 @@ impl BoardRuntime {
             }
             let others = slots
                 .iter()
-                .filter(|(other_key, _)| **other_key != key)
-                .filter_map(|(other_key, slot)| {
-                    let other_live = slot.live.as_ref()?;
-                    let (task_id, harness) = other_live.named_by_the_agent.as_ref()?;
-                    (harness == "muse").then_some((*other_key, *task_id))
+                .filter(|(other, _)| {
+                    **other != key && in_reach.as_ref().is_none_or(|members| members.contains(&other.member))
+                })
+                .filter_map(|(other, slot)| {
+                    let (task_id, harness) = slot.live.as_ref()?.named_by_the_agent.as_ref()?;
+                    (harness == harness_id).then_some((*other, *task_id))
                 })
                 .collect();
             (live.pane_id.clone(), others)
         };
-        let pid = {
-            let programs = self.programs();
-            programs.known.iter().find(|entry| entry.pane_id == pane_id).map(|entry| entry.program.pid)
-        };
-        let allow_unique_fallback = !other_muse_keys
+        let others_unnamed = others
             .iter()
             .any(|(other, task_id)| ledger.conversation_of(other.member, *task_id).ok().flatten().is_none());
+        let cwd = cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
+        let owner = match scan.owner {
+            SessionOwner::Cwd => crate::history::Owner::Cwd(&cwd),
+            SessionOwner::Pid => crate::history::Owner::Pid(
+                self.programs()
+                    .known
+                    .iter()
+                    .find(|entry| entry.pane_id == pane_id)
+                    .map(|entry| u64::from(entry.program.pid)),
+            ),
+        };
         let Some(folders) = crate::history::Folders::of(&self.cfg.env) else { return false };
-        let sessions_dir = cf_harness::muse::record::sessions_dir(&folders.host_env());
-        let Ok(known) = ledger.known_conversation_names("muse") else { return false };
-        let Some(session_id) =
-            crate::history::unclaimed_muse_session(&sessions_dir, pid, launched_at_ms, allow_unique_fallback, &known)
-        else {
+        let Ok(known) = ledger.known_conversation_names(harness_id) else { return false };
+        let Some(session_id) = crate::history::unclaimed_session(
+            &scan,
+            &folders.host_env(),
+            owner,
+            launched_at_ms,
+            others_unnamed,
+            &known,
+        ) else {
             return false;
         };
-        // Re-check under the transaction so an authoritative `SessionStart` hook or MCP call always wins.
+        // Re-check under the transaction so an authoritative MCP/CLI/hook call always wins.
         let now = SystemClock.now_ms();
         let saved = ledger.atomic(|| -> Result<bool, cf_ledger::LedgerError> {
             if ledger.conversation_of(member.id, of_task)?.is_some() {
                 return Ok(false);
             }
-            ledger.conversation_set(member.id, of_task, "muse", &session_id, now)?;
+            ledger.conversation_set(member.id, of_task, harness_id, &session_id, now)?;
             ledger.conversation_launched(member.id, of_task, model.as_deref(), effort.as_deref(), now)?;
             Ok(true)
         });

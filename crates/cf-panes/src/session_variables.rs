@@ -9,6 +9,9 @@
 //!
 //! ConsensFlow 3's list, as it read it from each harness's binary and held it live
 //! (`cf-proto/src/agents.rs`, `Harness::session_variables`, T-971 and T-1024).
+//!
+//! The one list of them, for every harness: the adapters (`cf-harness`) keep none of their own,
+//! and the host strips these from a model listing's and a login terminal's environment too.
 
 use std::ffi::OsStr;
 

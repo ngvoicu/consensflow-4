@@ -50,7 +50,6 @@ impl Harness for MockHarness {
             door: DeliveryDoor::TypedLine { enter_after_ms: 250 },
             status: StatusSource { settle_ms: 400 },
             briefed: true,
-            last_reply: None,
             conversation: Named::NotKept,
         }
     }
@@ -62,7 +61,8 @@ fn make_runtime(tmp: &Path, clock: Arc<ManualClock>) -> Arc<BoardRuntime> {
         launches_root: tmp.join("launches"),
         cf4: PathBuf::from("/usr/bin/true"),
         env: Env::from_pairs([("HOME", tmp.as_os_str().to_os_string())]),
-        harnesses: vec![Arc::new(MockHarness("mock"))],
+        // Claude Code's own adapter too, for what it says of itself (it asks about folder trust).
+        harnesses: vec![Arc::new(MockHarness("mock")), Arc::new(cf_harness::Claude)],
         leftovers: Leftovers::End,
         #[cfg(feature = "fault-inject")]
         crash_at: None,
@@ -97,7 +97,7 @@ fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> LivePane {
         had_person_input: false,
         started_on: ("mock".to_owned(), RunsOn { model: None, model_name: None, effort: None, args: Vec::new() }),
         supports_mcp: false,
-        last_reply: None,
+        said_with_its_report: false,
         last_seen_reply: None,
         read_this_turn: None,
         took_up: None,
@@ -455,9 +455,9 @@ async fn claude_folder_trust_osc_notifies_person_once_without_screen_scraping() 
         progress: None,
         msg: Some("Do you trust the files in this folder?".to_owned()),
     };
-    assert!(BoardRuntime::is_claude_trust_block(&perm_block, rt.claude_trust_eligible(key, "p-claude")));
-    // Non-claude harness and auth blocks are never misclassified as Claude folder trust.
-    assert!(!BoardRuntime::is_claude_trust_block(&perm_block, (false, true, false)));
+    assert!(BoardRuntime::is_folder_trust_block(&perm_block, rt.folder_trust_eligible(key, "p-claude")));
+    // A harness that does not ask, and auth blocks, are never misclassified as folder trust.
+    assert!(!BoardRuntime::is_folder_trust_block(&perm_block, (false, true, false)));
     let auth_block = cf_proto::Osc7501Record {
         state: ProgramState::Blocked,
         kind: Some(cf_proto::BlockedKind::Auth),
@@ -466,11 +466,11 @@ async fn claude_folder_trust_osc_notifies_person_once_without_screen_scraping() 
         progress: None,
         msg: None,
     };
-    assert!(!BoardRuntime::is_claude_trust_block(&auth_block, (true, true, false)));
+    assert!(!BoardRuntime::is_folder_trust_block(&auth_block, (true, true, false)));
 
     // First call sends exactly one board note to the person naming the project directory; second is a no-op.
-    assert!(rt.notify_claude_trust_once(key, "p-claude"));
-    assert!(!rt.notify_claude_trust_once(key, "p-claude"));
+    assert!(rt.notify_folder_trust_once(key, "p-claude"));
+    assert!(!rt.notify_folder_trust_once(key, "p-claude"));
     let for_you = rt.board.ledger().unread_for_person(1).unwrap();
     assert_eq!(for_you.len(), 1);
     assert!(for_you[0].body.contains("one-time folder trust"), "{}", for_you[0].body);
@@ -758,7 +758,6 @@ async fn a2_04_after_task_launch_takes_up_archived_conversation_and_persists_it_
                 door: DeliveryDoor::TypedLine { enter_after_ms: 250 },
                 status: StatusSource { settle_ms: 400 },
                 briefed: true,
-                last_reply: None,
                 conversation: Named::AsAsked,
             }
         }

@@ -1246,9 +1246,11 @@ fn a_line_that_cannot_help_a_stuck_worker_brings_no_second_note() {
     assert!(told.contains("Delivery is paused until the user interacts with its terminal"), "{told}");
     assert!(!told.contains("cf4 say w1 "), "{told}");
     // Its line changed nothing, and nothing is said a second time: no note, turn, line,
-    // note, at a turn each.
+    // note, at a turn each. (With Enter pressed three times, the note comes late enough for the
+    // board's own note that the team changed, as the scene added its members, to come too.)
     std::thread::sleep(Duration::from_secs(4));
-    assert_eq!(notes_from_the_board(&scene.out("chief-read.txt")), 1, "{}", scene.out("chief-read.txt"));
+    let read = scene.out("chief-read.txt");
+    assert_eq!(read.matches("has not reached worker w1").count(), 1, "{read}");
 }
 
 #[test]

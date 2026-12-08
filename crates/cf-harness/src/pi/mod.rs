@@ -4,8 +4,8 @@
 //! typed, and adds an MCP server for one session from the same extension.
 
 use crate::{
-    Conversation, DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, HarnessTiming, InstallPaths,
-    LastReply, LaunchFile, LaunchSpec, MemberLaunch, Named, StatusSource,
+    Conversation, DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, InstallPaths, LaunchFile, LaunchSpec,
+    MemberLaunch, Named, StatusSource,
 };
 
 mod models;
@@ -61,29 +61,24 @@ impl Harness for Pi {
             id: "pi",
             display_name: "Pi",
             program: "pi",
-            capabilities: HarnessCapabilities {
-                can_generate_images: false,
-                supports_mcp: true,
-                has_model_listing: true,
-                has_history_record: true,
-                has_last_used_model: true,
-                has_refusal_detection: true,
-            },
-            timing: HarnessTiming { settle_ms: 500, enter_again: 2, sign_in_stands_ms: 4_000 },
+            capabilities: HarnessCapabilities { can_generate_images: false, supports_mcp: true },
             install: InstallPaths {
                 home_dirs: &[&[".pi", "bin"], &[".local", "bin"]],
                 windows_local_dir: None,
                 managed_bin_env: Some(("PI_CODING_AGENT_DIR", &[".pi", "agent"])),
             },
-            session_env_exact: &[
-                "PI_CODING_AGENT",
-                "PI_SESSION_ID",
-                "PI_SESSION_FILE",
-                "PI_PROVIDER",
-                "PI_MODEL",
-                "PI_REASONING_LEVEL",
-            ],
+            asks_folder_trust: false,
+            login_args: &[],
         }
+    }
+
+    /// Its agent folder's skills, and the one agents share.
+    fn skill_roots(&self, env: &crate::HostEnv<'_>) -> Vec<std::path::PathBuf> {
+        let home = env.profile_or_home();
+        vec![
+            env.path("PI_CODING_AGENT_DIR").unwrap_or_else(|| home.join(".pi").join("agent")).join("skills"),
+            home.join(".agents").join("skills"),
+        ]
     }
 
     fn flags(&self) -> &'static [Flag] {
@@ -203,7 +198,6 @@ impl Harness for Pi {
             status: StatusSource { settle_ms: 500 },
             briefed: true,
             // Unified last reply from Pi's own session transcript (`ARCH-14`).
-            last_reply: Some(LastReply::FromRecord),
         }
     }
 }
@@ -258,7 +252,6 @@ mod tests {
         assert_eq!(spec.files[0].path, ext);
         assert!(spec.files[0].contents.contains("pi.sendUserMessage"));
         // Replies are read directly from Pi's session transcript (`ARCH-14`).
-        assert_eq!(spec.last_reply, Some(LastReply::FromRecord));
         assert!(!spec.env.iter().any(|(k, _)| k == "CF4_LAST_REPLY"));
         assert!(spec.files[0].contents.contains(".taking"));
         assert_eq!(spec.door, DeliveryDoor::File { path: door.clone() });

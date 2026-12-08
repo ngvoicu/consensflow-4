@@ -23,8 +23,7 @@ use cf_proto::models::{ModelChoice, ModelListing};
 use serde_json::Value;
 
 use crate::{
-    DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, HarnessTiming, InstallPaths, LastReply, LaunchSpec,
-    MemberLaunch, StatusSource,
+    DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, InstallPaths, LaunchSpec, MemberLaunch, StatusSource,
 };
 
 /// How Devin's models are read, as the person could run it: the account's list, fetched from
@@ -212,28 +211,25 @@ impl Harness for Devin {
             id: "devin",
             display_name: "Devin",
             program: "devin",
-            capabilities: HarnessCapabilities {
-                can_generate_images: false,
-                supports_mcp: false,
-                has_model_listing: true,
-                has_history_record: true,
-                has_last_used_model: false,
-                has_refusal_detection: true,
-            },
-            timing: HarnessTiming { settle_ms: 500, enter_again: 2, sign_in_stands_ms: 4_000 },
+            capabilities: HarnessCapabilities { can_generate_images: false, supports_mcp: false },
             install: InstallPaths {
                 home_dirs: &[&[".local", "bin"]],
                 windows_local_dir: Some(&["devin", "cli", "bin"]),
                 managed_bin_env: None,
             },
-            session_env_exact: &[
-                "WINDSURF_CASCADE_TERMINAL",
-                "DEVIN_DISABLE_HISTEXPAND",
-                "DEVIN_TRACEPARENT",
-                "CHISEL_SESSION_DB",
-                "CHISEL_PURE_ACP_WIRE_LOG",
-            ],
+            asks_folder_trust: false,
+            login_args: &["--process-model", "in-process", "auth", "login"],
         }
+    }
+
+    /// As `devin skills paths` lists them: its own, Cognition's, and the one agents share.
+    fn skill_roots(&self, env: &crate::HostEnv<'_>) -> Vec<std::path::PathBuf> {
+        let home = env.profile_or_home();
+        vec![
+            env.config_home().join("devin").join("skills"),
+            env.config_home().join("cognition").join("skills"),
+            home.join(".agents").join("skills"),
+        ]
     }
 
     fn flags(&self) -> &'static [Flag] {
@@ -307,7 +303,6 @@ impl Harness for Devin {
             files: Vec::new(),
             door: DeliveryDoor::TypedLine { enter_after_ms: 300 },
             status: StatusSource { settle_ms: 500 },
-            last_reply: Some(LastReply::FromRecord),
         }
     }
 }

@@ -175,7 +175,7 @@ pub fn resolve(
     // custom folders always get ConsensFlow's own rewritten copy without editing user files.
     if folder == DEFAULT_SPECS_FOLDER {
         if let Some(env) = host_env {
-            let roots = global_skill_roots(harness_id, env);
+            let roots = crate::by_id(harness_id).map(|harness| harness.skill_roots(env)).unwrap_or_default();
             if let Some(skill_file) = find_installed(&roots, variant) {
                 return Ok(PlacedSpecmint { variant, folder: folder.to_owned(), skill_file, own_root: None });
             }
@@ -187,7 +187,8 @@ pub fn resolve(
     } else {
         format!("{}-{commit}-{}", variant.as_str(), folder_key(folder))
     };
-    let safe_harness = harness_dir_name(harness_id);
+    // A folder named for a harness there is an adapter for; one of no such harness, "other".
+    let safe_harness = crate::by_id(harness_id).map_or("other", |harness| harness.id());
     let root = cf_home.join("integrations").join("specmint").join(safe_harness).join(dir_name);
     let skill_dir = root.join(".claude").join("skills").join(variant.skill_name());
     let skill_file = skill_dir.join("SKILL.md");
@@ -244,45 +245,6 @@ pub fn resolve_and_place(
     let placed = resolve(cf_home, host_env, harness_id, variant, folder)?;
     ensure_placed(&placed)?;
     Ok(placed)
-}
-
-fn harness_dir_name(harness_id: &str) -> &str {
-    match harness_id {
-        "claude" | "codex" | "pi" | "devin" | "muse" | "agy" => harness_id,
-        _ => "other",
-    }
-}
-
-/// User-level skill directories searched by each harness (read-only).
-fn global_skill_roots(harness_id: &str, env: &HostEnv<'_>) -> Vec<PathBuf> {
-    let home = env.profile_or_home();
-    match harness_id {
-        "claude" => vec![env.path("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude")).join("skills")],
-        "codex" => vec![
-            env.path("CODEX_HOME").unwrap_or_else(|| home.join(".codex")).join("skills"),
-            home.join(".agents").join("skills"),
-        ],
-        "pi" => vec![
-            env.path("PI_CODING_AGENT_DIR").unwrap_or_else(|| home.join(".pi").join("agent")).join("skills"),
-            home.join(".agents").join("skills"),
-        ],
-        "devin" => vec![
-            env.config_home().join("devin").join("skills"),
-            home.join(".devin").join("skills"),
-            home.join(".agents").join("skills"),
-        ],
-        "muse" => vec![
-            env.config_home().join("muse").join("skills"),
-            home.join(".muse").join("skills"),
-            home.join(".agents").join("skills"),
-        ],
-        "agy" => vec![
-            home.join(".gemini").join("config").join("skills"),
-            home.join(".gemini").join("antigravity").join("skills"),
-            home.join(".agents").join("skills"),
-        ],
-        _ => Vec::new(),
-    }
 }
 
 fn find_installed(roots: &[PathBuf], variant: SpecVariant) -> Option<PathBuf> {

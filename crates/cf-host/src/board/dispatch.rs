@@ -309,7 +309,7 @@ impl BoardRuntime {
                         .values()
                         .map(|harness| {
                             let meta = harness.meta();
-                            let probe = crate::readiness::probe_harness(&self.cfg.env, meta.id, meta.program);
+                            let probe = crate::readiness::probe_harness(&self.cfg.env, meta.program);
                             HarnessView {
                                 id: meta.id.to_owned(),
                                 display_name: meta.display_name.to_owned(),

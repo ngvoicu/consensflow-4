@@ -208,17 +208,4 @@ mod tests {
             (Some(pi), Some(muse), Some(agy))
         );
     }
-
-    #[test]
-    fn every_harness_session_env_var_is_stripped_by_cf_panes() {
-        for meta in cf_harness::all_meta() {
-            for var in meta.session_env_exact {
-                assert!(
-                    cf_panes::session_variables::is_session_variable(std::ffi::OsStr::new(var)),
-                    "harness {} declares session env var {var} missing from cf-panes::session_variables",
-                    meta.id
-                );
-            }
-        }
-    }
 }

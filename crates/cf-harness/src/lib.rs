@@ -23,6 +23,7 @@ pub mod pi;
 pub mod pick;
 pub mod record;
 pub mod redact;
+pub mod scan;
 pub mod session_role;
 pub mod specmint;
 
@@ -49,13 +50,14 @@ pub fn all_meta() -> Vec<HarnessMeta> {
 }
 
 /// Resolves a discovered harness launcher (such as Muse Code's `muse` / `muse.cmd`) to its
-/// pinned native binary when the adapter defines one, otherwise returns `found` unchanged
+/// pinned native binary when the adapter defines one, otherwise returns `found` unchanged; why
+/// not where the adapter refuses what it found (Muse Code's bare Windows batch launcher)
 /// (`ARCH-13`).
-pub fn resolve_executable(program: &str, found: PathBuf) -> PathBuf {
-    all()
-        .into_iter()
-        .find(|h| h.program() == program || h.id() == program)
-        .map_or(found.clone(), |h| h.resolve_executable(found))
+pub fn resolve_executable(program: &str, found: PathBuf) -> Result<PathBuf, String> {
+    match all().into_iter().find(|h| h.program() == program || h.id() == program) {
+        Some(h) => h.resolve_executable(found),
+        None => Ok(found),
+    }
 }
 
 /// Pure environment lookup implemented by the host so `cf-harness` stays pure
@@ -134,26 +136,6 @@ impl<'a> HostEnv<'a> {
 pub struct HarnessCapabilities {
     pub can_generate_images: bool,
     pub supports_mcp: bool,
-    pub has_model_listing: bool,
-    pub has_history_record: bool,
-    pub has_last_used_model: bool,
-    pub has_refusal_detection: bool,
-}
-
-/// Per-harness delivery & auth timing owned by each adapter (`ARCH-13`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HarnessTiming {
-    pub settle_ms: u64,
-    /// Number of Enter retries when a typed line starts no turn (e.g. Muse = 3).
-    pub enter_again: u32,
-    /// How long a harness may stay in `Blocked(Auth)` before triggering failover.
-    pub sign_in_stands_ms: u64,
-}
-
-impl Default for HarnessTiming {
-    fn default() -> Self {
-        Self { settle_ms: 500, enter_again: 2, sign_in_stands_ms: 4_000 }
-    }
 }
 
 /// Installer search locations owned by each harness adapter (`ARCH-13`), eliminating hardcoded
@@ -168,17 +150,23 @@ pub struct InstallPaths {
     pub managed_bin_env: Option<(&'static str, &'static [&'static str])>,
 }
 
-/// Complete declarative metadata for one harness zone (`ARCH-13`).
+/// Complete declarative metadata for one harness zone (`ARCH-13`). The variables a harness's
+/// own session sets, which no terminal is handed, are listed once, in
+/// `cf_panes::session_variables`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HarnessMeta {
     pub id: &'static str,
     pub display_name: &'static str,
     pub program: &'static str,
     pub capabilities: HarnessCapabilities,
-    pub timing: HarnessTiming,
     pub install: InstallPaths,
-    /// Session environment variables owned by this harness that must be stripped from child panes.
-    pub session_env_exact: &'static [&'static str],
+    /// Whether the harness asks, once, whether to trust a folder it has not run in, and no
+    /// launch can say so for it (Claude Code): the person is told of that question.
+    pub asks_folder_trust: bool,
+    /// The arguments [`HarnessMeta::program`] signs in with, run in a terminal of its own.
+    /// None where the harness signs in from its own screen as it starts (Pi's `auth login`
+    /// asks for a provider; agy has no command for it).
+    pub login_args: &'static [&'static str],
 }
 
 /// The board's MCP server, added beside the person's own servers for one launch.
@@ -312,13 +300,21 @@ pub enum DeliveryDoor {
 }
 
 /// How the harness's status is read. All six report it themselves (OSC 7501); what differs
-/// is how long a harness must stay idle before it is taken to be idle.
+/// is how long a harness must stay idle before it is taken to be idle. Where a harness sends
+/// none of its own on a system (Muse Code on Windows), the host follows its status in its
+/// record instead, until it sends one ([`Harness::status_in_record`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatusSource {
     pub settle_ms: u64,
 }
 
-/// One launch, complete.
+/// What one line of a harness's record says of its status: its state, and the line of text
+/// it would have sent with it ([`Harness::status_in_record`]).
+pub type StatusInRecord = fn(&str) -> Option<(cf_proto::ProgramState, Option<String>)>;
+
+/// One launch, complete. What the agent said as a turn ends is read from the harness's own
+/// record ([`Harness::record_entries`]), and, where the record has none yet, is the line of
+/// text its report of the turn's end carried.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchSpec {
     pub program: String,
@@ -330,24 +326,8 @@ pub struct LaunchSpec {
     /// Whether this launch put the member's role text into the harness's own instructions. An
     /// agent that was not told so reads it with its first inbox.
     pub briefed: bool,
-    /// How the harness hands over what the agent said as a turn of the agent's ends. `None`
-    /// where it has no way to that adds to the person's own setup, reads none of it and
-    /// switches nothing off; the board then says what happened without the agent's words.
-    pub last_reply: Option<LastReply>,
     /// How the host knows what this launch's conversation is called.
     pub conversation: Named,
-}
-
-/// Where the agent's last reply is found as a turn ends (`ARCH-14`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LastReply {
-    /// Read the last `Who::Agent` entry from the harness's own conversation record via
-    /// `Harness::record_entries`, falling back to the OSC 7501 status line when the conversation
-    /// id is not yet known (e.g. turn 1 before session capture).
-    FromRecord,
-    /// In the harness's own report that the turn ended, as that report's line of text:
-    /// the first line of what the agent said.
-    WithReport,
 }
 
 /// Whether `arg` is `option`, written alone or with its value after an equals sign.
@@ -387,22 +367,42 @@ pub trait Harness: Send + Sync {
     }
     /// Resolves a launcher script (for example Muse Code's `muse.cmd` on Windows, where
     /// `cmd.exe` / PowerShell 5.1 strip quotes inside JSON `-c` arguments) to the pinned native
-    /// binary beside it when present; returns `found` unchanged otherwise (`ARCH-13`).
-    fn resolve_executable(&self, found: PathBuf) -> PathBuf {
-        found
+    /// binary beside it when present; returns `found` unchanged otherwise, and why not where
+    /// what was found cannot run this harness as the board starts it (`ARCH-13`).
+    fn resolve_executable(&self, found: PathBuf) -> Result<PathBuf, String> {
+        Ok(found)
     }
-    /// Static metadata for this harness zone (display name, capabilities, timing, install paths,
-    /// and session env vars). Real adapters override this; mock/test harnesses get neutral defaults.
+    /// Static metadata for this harness zone (display name, capabilities, install paths, folder
+    /// trust and sign-in). Real adapters override this; mock/test harnesses get neutral defaults.
     fn meta(&self) -> HarnessMeta {
         HarnessMeta {
             id: self.id(),
             display_name: self.id(),
             program: self.program(),
             capabilities: HarnessCapabilities::default(),
-            timing: HarnessTiming::default(),
             install: InstallPaths::default(),
-            session_env_exact: &[],
+            asks_folder_trust: false,
+            login_args: &[],
         }
+    }
+    /// The folders the harness itself finds the person's own skills in, first to last: a
+    /// Specmint skill installed there is used as it is (read only, never written).
+    fn skill_roots(&self, _env: &HostEnv<'_>) -> Vec<PathBuf> {
+        Vec::new()
+    }
+    /// How the host finds, read-only, the session an unnamed terminal of this harness is in
+    /// ([`Named::FromTheAgent`] before the agent's first call, or where no hook says it). None
+    /// where the adapter knows no such way.
+    fn session_scan(&self) -> Option<scan::SessionScan> {
+        None
+    }
+    /// Where the harness sends no status of its own (OSC 7501) on this system: what one line
+    /// of its record says of its status. The host then follows the record of the session the
+    /// terminal is in ([`Harness::record_at`]), from its end as the terminal starts, until a
+    /// status of its own arrives. None where it sends its own (all six but Muse Code on
+    /// Windows).
+    fn status_in_record(&self) -> Option<StatusInRecord> {
+        None
     }
     /// Everything this adapter adds to a launch, listed in one place.
     fn flags(&self) -> &'static [Flag];
@@ -875,41 +875,46 @@ mod tests {
     }
 
     #[test]
-    fn all_six_adapters_satisfy_uniform_registry_and_last_reply_contract() {
+    fn all_six_adapters_satisfy_uniform_registry_contract() {
         let adapters = all();
         assert_eq!(adapters.len(), 6);
-        let agent_env = vec![("CF4_MEMBER".to_owned(), "grant-1".to_owned())];
         for harness in adapters {
             let meta = harness.meta();
             assert_eq!(meta.id, harness.id());
             assert_eq!(meta.program, harness.program());
             assert!(!meta.display_name.is_empty());
             assert!(by_id(meta.id).is_some(), "by_id lookup failed for {}", meta.id);
-            assert!(meta.capabilities.has_model_listing, "{} lists models", meta.id);
-            assert!(meta.capabilities.has_history_record, "{} reads history records", meta.id);
-            assert!(meta.capabilities.has_refusal_detection, "{} detects quota/credit refusals", meta.id);
             assert_eq!(meta.capabilities.can_generate_images, meta.id == "codex");
-            let spec = harness.launch(&MemberLaunch {
-                conversation: Some(Conversation::New { name: "sess-1" }),
-                model: None,
-                effort: None,
-                args: &[],
-                cwd: Path::new("/work/demo"),
-                launch_dir: Path::new("/launch/w1"),
-                cf4: Path::new("/bin/cf4"),
-                agent_env: &agent_env,
-                mcp: None,
-                role_brief: "You are a worker.",
-                own_settings: OwnSettings::None,
-                via_batch_shim: false,
-                specmint: None,
-            });
-            assert_eq!(
-                spec.last_reply,
-                Some(LastReply::FromRecord),
-                "{} must use unified LastReply::FromRecord",
-                meta.id
-            );
+            // Only Claude Code asks about a folder's trust where no launch can say so.
+            assert_eq!(meta.asks_folder_trust, meta.id == "claude", "{}", meta.id);
+            let login: &[&str] = match meta.id {
+                "claude" => &["auth", "login"],
+                "codex" | "muse" => &["login"],
+                "devin" => &["--process-model", "in-process", "auth", "login"],
+                _ => &[],
+            };
+            assert_eq!(meta.login_args, login, "{}", meta.id);
         }
+    }
+
+    #[test]
+    fn each_harness_says_where_it_finds_the_persons_own_skills() {
+        let home = Path::new("/made/up/home");
+        let env = HostEnv::empty(home).with_windows(false);
+        let roots = |id: &str| by_id(id).map(|h| h.skill_roots(&env)).unwrap_or_default();
+        let at = |parts: &[&str]| parts.iter().fold(home.to_path_buf(), |path, part| path.join(part));
+        assert_eq!(roots("claude"), [at(&[".claude", "skills"])]);
+        assert_eq!(roots("codex"), [at(&[".codex", "skills"]), at(&[".agents", "skills"])]);
+        assert_eq!(roots("pi"), [at(&[".pi", "agent", "skills"]), at(&[".agents", "skills"])]);
+        // As `devin skills paths` lists them.
+        assert_eq!(
+            roots("devin"),
+            [at(&[".config", "devin", "skills"]), at(&[".config", "cognition", "skills"]), at(&[".agents", "skills"])]
+        );
+        assert_eq!(
+            roots("muse"),
+            [at(&[".config", "muse", "skills"]), at(&[".muse", "skills"]), at(&[".agents", "skills"])]
+        );
+        assert_eq!(roots("agy"), [at(&[".gemini", "config", "skills"]), at(&[".agents", "skills"])]);
     }
 }

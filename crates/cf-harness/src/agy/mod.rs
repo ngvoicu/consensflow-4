@@ -12,8 +12,7 @@
 mod record;
 
 use crate::{
-    DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, HarnessTiming, InstallPaths, LastReply, LaunchSpec,
-    MemberLaunch, StatusSource,
+    DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, InstallPaths, LaunchSpec, MemberLaunch, StatusSource,
 };
 
 const FLAGS: &[Flag] = &[
@@ -103,22 +102,21 @@ impl Harness for Agy {
             id: "agy",
             display_name: "Antigravity",
             program: "agy",
-            capabilities: HarnessCapabilities {
-                can_generate_images: false,
-                supports_mcp: false,
-                has_model_listing: true,
-                has_history_record: true,
-                has_last_used_model: true,
-                has_refusal_detection: true,
-            },
-            timing: HarnessTiming { settle_ms: 1_500, enter_again: 2, sign_in_stands_ms: 4_000 },
+            capabilities: HarnessCapabilities { can_generate_images: false, supports_mcp: false },
             install: InstallPaths {
                 home_dirs: &[&[".local", "bin"]],
                 windows_local_dir: Some(&["agy", "bin"]),
                 managed_bin_env: None,
             },
-            session_env_exact: &["GEMINI_CLI", "ANTIGRAVITY_CONVERSATION_ID"],
+            asks_folder_trust: false,
+            login_args: &[],
         }
+    }
+
+    /// Its config folder's skills (it reads no `antigravity/skills`), and the one agents share.
+    fn skill_roots(&self, env: &crate::HostEnv<'_>) -> Vec<std::path::PathBuf> {
+        let home = env.profile_or_home();
+        vec![home.join(".gemini").join("config").join("skills"), home.join(".agents").join("skills")]
     }
 
     fn flags(&self) -> &'static [Flag] {
@@ -237,7 +235,6 @@ impl Harness for Agy {
             briefed: true,
             // Unified last reply from agy's transcript, falling back to the OSC 7501 status line
             // when the conversation id is not yet known on turn 1 (`ARCH-14`, `ARCH-16`).
-            last_reply: Some(LastReply::FromRecord),
         }
     }
 }
@@ -402,7 +399,6 @@ mod tests {
     fn what_the_agent_said_is_taken_from_agys_own_report_and_nothing_is_added_for_it() {
         // No hook, no file, no flag: the reply is in the report that the turn ended.
         let spec = launch(None, &[]);
-        assert_eq!(spec.last_reply, Some(LastReply::FromRecord));
         // Its one file is the role's rule.
         assert!(
             spec.files.iter().all(|file| file.path.ends_with(".agents/rules/consensflow-role.md")),

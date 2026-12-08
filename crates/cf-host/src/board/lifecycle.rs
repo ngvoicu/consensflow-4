@@ -704,8 +704,8 @@ impl BoardRuntime {
         if self.slots().get(&key).is_some_and(|slot| slot.failed_starts >= START_TRIES) {
             return;
         }
-        #[cfg(windows)]
-        let muse_seed = self.muse_log_seed(member, key);
+        // Taken before the start, so that what its record held before is never replayed.
+        let record_status_seed = self.record_status_seed(member, key);
         let started = self.try_start(member, key, pre_seen, &pre_conv);
         // Recover any unacted message read right before a host crash / restart (`CutBy::Host`)
         // and consume `turns_under_way` atomically before locking `slots` (maintains strict
@@ -766,9 +766,13 @@ impl BoardRuntime {
                     live.ended_at_start = ended;
                 }
                 live.cut_turn_at_start = slot.cut_turn_before.take().or(cut_turn_notice);
-                #[cfg(windows)]
-                let muse_watch = (member.harness == "muse").then(|| {
-                    (live.launched_at_ms, (live.started_on.1.model.clone(), live.started_on.1.effort.clone()))
+                let follow_record = record_status_seed.map(|seed| {
+                    (
+                        live.started_on.0.clone(),
+                        seed,
+                        live.launched_at_ms,
+                        (live.started_on.1.model.clone(), live.started_on.1.effort.clone()),
+                    )
                 });
                 slot.live = Some(live);
                 drop(slots);
@@ -777,9 +781,16 @@ impl BoardRuntime {
                 }
                 self.drop_ended_pane(old);
                 self.rt.spawn(Arc::clone(self).watch(key, Arc::clone(&pane)));
-                #[cfg(windows)]
-                if let Some((launched_at_ms, runs)) = muse_watch {
-                    self.rt.spawn(Arc::clone(self).watch_muse_session_log(key, pane, muse_seed, launched_at_ms, runs));
+                // A harness that sends no status of its own here is followed in its record.
+                if let Some((harness, seed, launched_at_ms, runs)) = follow_record {
+                    self.rt.spawn(Arc::clone(self).follow_status_in_record(
+                        key,
+                        pane,
+                        harness,
+                        seed,
+                        launched_at_ms,
+                        runs,
+                    ));
                 }
             }
             Err(why) => {
@@ -1060,7 +1071,7 @@ impl BoardRuntime {
         let pre_resolved = (!meta_program.is_empty())
             .then(|| find_program(&self.cfg.env, meta_program).map(|p| harness.resolve_executable(p)))
             .flatten();
-        let via_batch_shim = pre_resolved.as_deref().is_some_and(cf_harness::is_batch_shim);
+        let via_batch_shim = pre_resolved.as_ref().is_some_and(|p| p.as_deref().is_ok_and(cf_harness::is_batch_shim));
         let spec = harness.launch(&MemberLaunch {
             conversation,
             model: runs.model.as_deref(),
@@ -1081,17 +1092,17 @@ impl BoardRuntime {
         } else {
             find_program(&self.cfg.env, &spec.program).map(|p| cf_harness::resolve_executable(&spec.program, p))
         };
-        let Some(program) = resolved else {
-            warn_err("revoke_grant_missing_program", ledger.run_grant_revoke_token(&grant, SystemClock.now_ms()));
-            return Err(format!("{} is not installed", spec.program));
+        let program = match resolved {
+            Some(Ok(program)) => program,
+            Some(Err(why)) => {
+                warn_err("revoke_grant_refused_program", ledger.run_grant_revoke_token(&grant, SystemClock.now_ms()));
+                return Err(why);
+            }
+            None => {
+                warn_err("revoke_grant_missing_program", ledger.run_grant_revoke_token(&grant, SystemClock.now_ms()));
+                return Err(format!("{} is not installed", spec.program));
+            }
         };
-        if cfg!(windows) && harness.id() == "muse" && cf_harness::is_batch_shim(&program) {
-            warn_err("revoke_grant_muse_batch", ledger.run_grant_revoke_token(&grant, SystemClock.now_ms()));
-            return Err(format!(
-                "Muse Code's Windows launcher ({}) is a batch file with no pinned muse-bin-<version>.exe beside it (cmd.exe/PowerShell strip JSON quotes from -c flags): run `muse --version` once to finish its install or update",
-                program.display()
-            ));
-        }
         // The launch's own files, written fresh each time, its owner's alone (a copy of the
         // person's settings may be among them). A file may be in a folder of the launch
         // folder's (agy's role rule is).
@@ -1204,12 +1215,7 @@ impl BoardRuntime {
             LivePane {
                 pane_id,
                 grant,
-                telling: Telling::with_enter_again(
-                    way_of(&spec.door),
-                    spec.status.settle_ms,
-                    harness.meta().timing.enter_again,
-                    self.now_ms(),
-                ),
+                telling: Telling::new(way_of(&spec.door), spec.status.settle_ms, self.now_ms()),
                 door: spec.door,
                 command_running: false,
                 refusal_check: false,
@@ -1224,7 +1230,7 @@ impl BoardRuntime {
                 had_person_input: false,
                 started_on: (member.harness.clone(), runs),
                 supports_mcp,
-                last_reply: spec.last_reply,
+                said_with_its_report: false,
                 last_seen_reply: None,
                 read_this_turn: None,
                 to_keep,

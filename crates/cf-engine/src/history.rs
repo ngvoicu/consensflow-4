@@ -14,8 +14,14 @@ const FRAME_LINES: usize = 6;
 /// "2026-12-02 10:01 UTC".
 pub fn utc(ms: u64) -> String {
     let secs = ms / 1000;
-    let days = i64::try_from(secs / 86_400).unwrap_or(0);
     let (hour, minute) = ((secs % 86_400) / 3600, (secs % 3600) / 60);
+    let (year, month, day) = utc_ymd(ms);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
+}
+
+/// The UTC day `ms` falls on: year, month, day.
+pub fn utc_ymd(ms: u64) -> (i64, i64, i64) {
+    let days = i64::try_from(ms / 1000 / 86_400).unwrap_or(0);
     // Days since 1970-01-01 to a date (Howard Hinnant's civil_from_days).
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -26,7 +32,7 @@ pub fn utc(ms: u64) -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
+    (year, month, day)
 }
 
 /// One conversation as it is told: its heading, and what was said in it, oldest first,

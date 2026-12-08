@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use cf_base::env::Env;
 use cf_engine::history::{utc, Told};
 use cf_harness::record::{RecordAt, RecordPlace};
+use cf_harness::scan::{SessionFacts, SessionLayout, SessionName, SessionScan};
 use cf_harness::Harness;
 use cf_ledger::{EarlierConversation, Message, Party, SaidConversation, SaidLine, Sayer};
 use cf_proto::board::{message_label, task_label, HistoryItemKind, HistoryItemMeta, HistoryItemView};
@@ -362,17 +363,15 @@ pub(crate) fn name_in_log(harness: &dyn Harness, launch_dir: &Path) -> Option<St
     harness.session_in_log(&text)
 }
 
-/// Reads at most the first line (bounded to `SESSION_META_MAX_BYTES`) of a rollout JSONL file.
-const SESSION_META_MAX_BYTES: u64 = 64 * 1024;
-
-fn read_first_line(path: &Path) -> Option<String> {
-    use std::io::BufRead as _;
-    let file = std::fs::File::open(path).ok()?;
-    let mut reader = std::io::BufReader::new(file.take(SESSION_META_MAX_BYTES));
-    let mut line = String::new();
-    let n = reader.read_line(&mut line).ok()?;
-    (n > 0).then_some(line)
-}
+/// The most of the beginning of a session's file read to tell whose the session is.
+const SESSION_HEAD_MOST: u64 = 64 * 1024;
+/// How much earlier than its terminal's launch a session may say it began, for a clock that
+/// is not the host's.
+const SESSION_CLOCK_SLACK_MS: u64 = 5_000;
+/// How much earlier than its terminal's launch the day folder a session is filed under may be:
+/// a harness files it by a day of its own clock, and a day (UTC-12 to UTC+14, with midnight
+/// between) covers every one.
+const DAY_MS: u64 = 86_400_000;
 
 fn same_folder(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| cf_base::paths::canonical(p).unwrap_or_else(|_| p.to_path_buf());
@@ -384,83 +383,6 @@ fn same_folder(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Fallback read-only Codex thread discovery for when a terminal still has no recorded thread ID
-/// (e.g. closed mid-turn before `notify` fires, or user kept their own `notify` in `config.toml`).
-///
-/// Scans `sessions_dir` (up to `cf_harness::record::DEPTH` levels deep, bounded at `LOOK_MOST`
-/// entries) for unclaimed root `rollout-YYYY-MM-DDTHH-MM-SS-<id>.jsonl` files whose `session_meta`
-/// `cwd` matches `cwd` and whose creation/mtime is at or after `since_ms` (with a small clock
-/// slack). Returns `Some(id)` **only** when **exactly one** candidate matches, refusing to guess
-/// when two or more rollouts are ambiguous.
-pub(crate) fn unclaimed_codex_thread(
-    sessions_dir: &Path,
-    cwd: &Path,
-    since_ms: u64,
-    known: &std::collections::HashSet<String>,
-) -> Option<String> {
-    if !sessions_dir.is_dir() {
-        return None;
-    }
-    let slack_ms = since_ms.saturating_sub(5_000);
-    let slack_i64 = i64::try_from(slack_ms).unwrap_or(i64::MAX);
-    let mut looked = 0usize;
-    let mut folders = vec![(sessions_dir.to_path_buf(), 0usize)];
-    let mut found: Option<String> = None;
-    while let Some((folder, down)) = folders.pop() {
-        let Ok(entries) = std::fs::read_dir(&folder) else { continue };
-        for entry in entries.flatten() {
-            looked += 1;
-            if looked > LOOK_MOST {
-                return None;
-            }
-            let path = entry.path();
-            if down < cf_harness::record::DEPTH && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                folders.push((path, down + 1));
-                continue;
-            }
-            let Some(file_name) = path.file_name().and_then(std::ffi::OsStr::to_str) else {
-                continue;
-            };
-            let Some(file_id) = cf_harness::codex::record::rollout_thread_id(file_name) else {
-                continue;
-            };
-            if known.contains(file_id) {
-                continue;
-            }
-            let modified_ms = entry
-                .metadata()
-                .ok()
-                .and_then(|meta| meta.modified().ok())
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-            if modified_ms.is_some_and(|m| m < slack_ms) {
-                continue;
-            }
-            let Some(first_line) = read_first_line(&path) else {
-                continue;
-            };
-            let Some((meta_id, meta_cwd, meta_ts)) = cf_harness::codex::record::session_meta(&first_line) else {
-                continue;
-            };
-            if meta_id != file_id || known.contains(&meta_id) {
-                continue;
-            }
-            if meta_ts.is_some_and(|ts| ts < slack_i64) {
-                continue;
-            }
-            if !same_folder(Path::new(&meta_cwd), cwd) {
-                continue;
-            }
-            match &found {
-                None => found = Some(meta_id),
-                Some(prev) if prev == &meta_id => {}
-                Some(_) => return None,
-            }
-        }
-    }
-    found
-}
-
 /// Reads up to `most` bytes from the beginning of `path` as lossy UTF-8.
 fn read_head(path: &Path, most: u64) -> Option<String> {
     let file = std::fs::File::open(path).ok()?;
@@ -469,117 +391,157 @@ fn read_head(path: &Path, most: u64) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Lists immediate child directories of `folder` whose names are exactly `digits` ASCII digits,
-/// sorted lexicographically ascending (`YYYY`, `MM`, `DD`).
-fn dated_dirs(folder: &Path, digits: usize) -> Vec<PathBuf> {
+/// The immediate child folders of `folder` named by exactly `digits` ASCII digits, with the
+/// number each names, in ascending order (`YYYY`, `MM`, `DD`).
+fn dated_dirs(folder: &Path, digits: usize) -> Vec<(i64, PathBuf)> {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return Vec::new();
     };
-    let mut out: Vec<PathBuf> = entries
+    let mut out: Vec<(i64, PathBuf)> = entries
         .flatten()
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .filter(|entry| {
+        .filter_map(|entry| {
             let name = entry.file_name();
-            let text = name.to_string_lossy();
-            text.len() == digits && text.bytes().all(|b| b.is_ascii_digit())
+            let text = name.to_str()?;
+            if text.len() != digits || !text.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some((text.parse().ok()?, entry.path()))
         })
-        .map(|entry| entry.path())
         .collect();
     out.sort();
     out
 }
 
-/// Reads `pid=<n>` from a Muse `.session.lock` file when readable (on Windows, Muse locks the
-/// file exclusively while running, so `open`/`read` returns `None`).
-fn muse_lock_pid(lock: &Path) -> Option<u64> {
-    let text = read_head(lock, 256)?;
-    text.lines().find_map(|line| line.trim().strip_prefix("pid=")).and_then(|raw| raw.trim().parse().ok())
-}
-
-/// Locates the uncompressed `session.jsonl` file of Muse Code session `session_id` under
-/// `sessions_dir/YYYY/MM/DD/<session_id>/session.jsonl`, or `None` if invalid or absent.
-#[cfg_attr(not(windows), allow(dead_code, reason = "used by Windows Muse log-status fallback; tested everywhere"))]
-pub(crate) fn muse_session_log(sessions_dir: &Path, session_id: &str) -> Option<PathBuf> {
-    let valid_segment =
-        !session_id.is_empty() && session_id != "." && session_id != ".." && !session_id.contains(['/', '\\', '\0']);
-    if !valid_segment || !sessions_dir.is_dir() {
-        return None;
-    }
-    let found = find_under(sessions_dir, 4, &format!("/{session_id}/session.jsonl")).ok()?;
-    (found.extension().and_then(|ext| ext.to_str()) == Some("jsonl")).then_some(found)
-}
-
-/// Best-effort read-only session discovery for an unnamed Muse Code pane (especially on Windows,
-/// where Muse Code does not receive a `-c hooks=` `SessionStart` hook).
-///
-/// Walks `sessions_dir/YYYY/MM/DD/<uuidv7>` folders begun at or after `since_ms` (with a 5 s
-/// clock slack), never descending into `subagent/`. Excludes any ID already in `known`.
-///
-/// 1. If `pid` is known, prefers an exact PID match against `route_facts` in the first 64 KiB of
-///    `session.jsonl` or a readable `.session.lock` (safe even with 5 parallel Muse instances).
-/// 2. Otherwise, when `allow_unique_fallback` is true (no other live Muse pane on the host is
-///    unnamed), returns `Some(id)` **only** when **exactly one** fresh unclaimed session folder
-///    exists; returns `None` when ambiguous.
-pub(crate) fn unclaimed_muse_session(
-    sessions_dir: &Path,
-    pid: Option<u32>,
-    since_ms: u64,
-    allow_unique_fallback: bool,
-    known: &std::collections::HashSet<String>,
-) -> Option<String> {
-    const HEAD_BYTES: u64 = 64 * 1024;
-    if !sessions_dir.is_dir() {
-        return None;
-    }
-    let slack_ms = since_ms.saturating_sub(5_000);
-    let mut looked = 0usize;
-    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
-    for year in dated_dirs(sessions_dir, 4) {
-        for month in dated_dirs(&year, 2) {
-            for day in dated_dirs(&month, 2) {
-                let Ok(entries) = std::fs::read_dir(&day) else { continue };
-                for entry in entries.flatten() {
-                    looked += 1;
-                    if looked > LOOK_MOST {
-                        return None;
-                    }
-                    if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                        continue;
-                    }
-                    let id = entry.file_name().to_string_lossy().into_owned();
-                    if known.contains(&id) {
-                        continue;
-                    }
-                    if cf_harness::muse::record::uuidv7_ms(&id).is_none_or(|ms| ms < slack_ms) {
-                        continue;
-                    }
-                    let dir = entry.path();
-                    if dir.join("session.jsonl").is_file() || dir.join(".session.lock").exists() {
-                        candidates.push((id, dir));
-                    }
+/// The day folders (`YYYY/MM/DD`) under `dir` of the UTC day `from_ms` falls on and after,
+/// oldest first: a year, a month or a day before it is not looked into.
+fn days_from(dir: &Path, from_ms: u64) -> Vec<PathBuf> {
+    let from = cf_engine::history::utc_ymd(from_ms);
+    let mut days = Vec::new();
+    for (year, year_dir) in dated_dirs(dir, 4) {
+        if year < from.0 {
+            continue;
+        }
+        for (month, month_dir) in dated_dirs(&year_dir, 2) {
+            if (year, month) < (from.0, from.1) {
+                continue;
+            }
+            for (day, day_dir) in dated_dirs(&month_dir, 2) {
+                if (year, month, day) >= from {
+                    days.push(day_dir);
                 }
             }
         }
     }
-    if candidates.is_empty() {
+    days
+}
+
+/// Whose session [`unclaimed_session`] looks for ([`SessionOwner`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Owner<'a> {
+    /// The one that runs in this folder.
+    Cwd(&'a Path),
+    /// The one this process of the harness's program runs, where it is known.
+    Pid(Option<u64>),
+}
+
+/// Read-only discovery of the session an unnamed terminal's harness began on its own
+/// ([`cf_harness::Harness::session_scan`]), for a terminal still with no name for its
+/// conversation (a turn paused before Codex's `notify` ran, or the person's own `notify` kept;
+/// Muse Code on Windows, which is given no `SessionStart` hook).
+///
+/// Walks the harness's day folders from the day before `since_ms` on (UTC), never further down
+/// than a day's own entries (a child agent's session is not looked at), for a session begun at or
+/// after `since_ms` (with a few seconds' slack) that is not in `known`. Exact where the owner is
+/// (Muse Code's process): that one. Otherwise only the one candidate there is, and only while
+/// no other terminal of the harness within the owner's reach (`others_unnamed`) is unnamed too;
+/// none where that is not sure.
+pub(crate) fn unclaimed_session(
+    scan: &SessionScan,
+    env: &cf_harness::HostEnv<'_>,
+    owner: Owner<'_>,
+    since_ms: u64,
+    others_unnamed: bool,
+    known: &std::collections::HashSet<String>,
+) -> Option<String> {
+    let exact = matches!(owner, Owner::Pid(Some(_)));
+    if others_unnamed && !exact {
         return None;
     }
-    candidates.sort_by(|a, b| a.0.cmp(&b.0));
-    if let Some(target_pid) = pid.map(u64::from) {
-        for (id, dir) in candidates.iter().rev() {
-            let log_pid = read_head(&dir.join("session.jsonl"), HEAD_BYTES)
-                .as_deref()
-                .and_then(cf_harness::muse::record::route_facts_pid);
-            let owner = log_pid.or_else(|| muse_lock_pid(&dir.join(".session.lock")));
-            if owner == Some(target_pid) {
-                return Some(id.clone());
+    let sessions_dir = (scan.sessions_dir)(env);
+    let slack_ms = since_ms.saturating_sub(SESSION_CLOCK_SLACK_MS);
+    let mut looked = 0usize;
+    let mut candidates: Vec<(String, SessionFacts)> = Vec::new();
+    for day in days_from(&sessions_dir, since_ms.saturating_sub(DAY_MS)) {
+        let Ok(entries) = std::fs::read_dir(&day) else { continue };
+        for entry in entries.flatten() {
+            looked += 1;
+            if looked > LOOK_MOST {
+                return None;
             }
+            let Some(SessionName { id, began_ms: named_ms }) = entry.file_name().to_str().and_then(scan.named) else {
+                continue;
+            };
+            if known.contains(&id) || named_ms.is_some_and(|ms| ms < slack_ms) {
+                continue;
+            }
+            let path = entry.path();
+            let heads: Vec<Option<String>> = match scan.layout {
+                SessionLayout::File => {
+                    let Ok(meta) = entry.metadata() else { continue };
+                    let modified_ms = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                    if !meta.is_file() || modified_ms.is_some_and(|ms| ms < slack_ms) {
+                        continue;
+                    }
+                    vec![read_head(&path, SESSION_HEAD_MOST)]
+                }
+                SessionLayout::Folder { files } => {
+                    if !entry.file_type().is_ok_and(|kind| kind.is_dir())
+                        || !files.iter().any(|file| path.join(file).exists())
+                    {
+                        continue;
+                    }
+                    files.iter().map(|file| read_head(&path.join(file), SESSION_HEAD_MOST)).collect()
+                }
+            };
+            let Some(facts) = (scan.facts)(&heads) else { continue };
+            if facts.id.as_ref().is_some_and(|said| *said != id) || facts.began_ms.is_some_and(|ms| ms < slack_ms) {
+                continue;
+            }
+            if let Owner::Cwd(cwd) = owner {
+                if !facts.cwd.as_deref().is_some_and(|ran_in| same_folder(Path::new(ran_in), cwd)) {
+                    continue;
+                }
+            }
+            candidates.push((id, facts));
         }
     }
-    if allow_unique_fallback && candidates.len() == 1 {
-        return Some(candidates[0].0.clone());
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    candidates.dedup_by(|a, b| a.0 == b.0);
+    if let Owner::Pid(Some(pid)) = owner {
+        if let Some((id, _)) = candidates.iter().rev().find(|(_, facts)| facts.pid == Some(pid)) {
+            return Some(id.clone());
+        }
+        if others_unnamed {
+            return None;
+        }
     }
-    None
+    match candidates.as_slice() {
+        [(id, _)] => Some(id.clone()),
+        _ => None,
+    }
+}
+
+/// The file of a harness's record of the conversation it calls `name`, where it is found now.
+pub(crate) fn record_path(harness: &dyn Harness, place: &RecordPlace<'_>, name: &str) -> Option<PathBuf> {
+    match harness.record_at(place, name).ok()? {
+        RecordAt::File(path) => path.is_file().then_some(path),
+        RecordAt::Under { dir, depth, path_ends_with } => find_under(&dir, depth, &path_ends_with).ok(),
+    }
 }
 
 /// One assembled entry: carries BOTH the structured UI view and the plain CLI/MCP text line
@@ -1551,70 +1513,78 @@ mod tests {
         assert!(cap_cursor.is_some());
     }
 
+    /// The day folder `ms` is filed under, as `YYYY/MM/DD`.
+    fn day_of(ms: u64) -> String {
+        let (year, month, day) = cf_engine::history::utc_ymd(ms);
+        format!("{year:04}/{month:02}/{day:02}")
+    }
+
+    fn scan_of(id: &str) -> SessionScan {
+        cf_harness::by_id(id).and_then(|harness| harness.session_scan()).unwrap()
+    }
+
     #[test]
-    fn unclaimed_codex_thread_matches_only_when_unique_and_excludes_known_wrong_cwd_old_and_subagents() {
+    fn a_codex_thread_is_claimed_by_its_folder_only_when_unique_and_never_a_known_old_or_childs() {
         let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
         let project = tmp.path().join("project-a");
         let other = tmp.path().join("project-b");
-        let day = tmp.path().join("sessions/2026/12/06");
         std::fs::create_dir_all(&project).unwrap();
         std::fs::create_dir_all(&other).unwrap();
-        std::fs::create_dir_all(&day).unwrap();
-        let sessions = tmp.path().join("sessions");
-
+        let env = cf_harness::HostEnv::empty(&home);
+        let codex = scan_of("codex");
         let now_ms = cf_base::time::Clock::now_ms(&cf_base::time::SystemClock);
+        let day = home.join(".codex/sessions").join(day_of(now_ms));
+        std::fs::create_dir_all(&day).unwrap();
         let fresh_ts = "2099-01-01T00:00:00Z";
         let old_ts = "2020-01-01T00:00:00Z";
 
         let write_rollout = |id: &str, cwd: &Path, ts: &str, extra: &str| {
             let path = day.join(format!("rollout-2026-12-06T20-00-00-{id}.jsonl"));
-            let line = serde_json::json!({
-                "timestamp": ts,
-                "type": "session_meta",
-                "payload": { "id": id, "cwd": cwd.to_string_lossy() }
-            });
-            let text = if extra.is_empty() {
-                format!("{line}\n")
-            } else {
-                format!(
-                    "{{\"timestamp\":\"{ts}\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"cwd\":{},{extra}}}}}\n",
-                    serde_json::to_string(&cwd.to_string_lossy().as_ref()).unwrap()
-                )
-            };
+            let text = format!(
+                "{{\"timestamp\":\"{ts}\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"cwd\":{}{extra}}}}}\n",
+                serde_json::to_string(&cwd.to_string_lossy().as_ref()).unwrap()
+            );
             std::fs::write(path, text).unwrap();
+        };
+        let found = |others_unnamed: bool, known: &std::collections::HashSet<String>| {
+            unclaimed_session(&codex, &env, Owner::Cwd(&project), now_ms, others_unnamed, known)
         };
 
         // Noise: wrong cwd, old session, and sub-agent rollout are all ignored.
         write_rollout("t-other", &other, fresh_ts, "");
         write_rollout("t-old", &project, old_ts, "");
-        write_rollout("t-sub", &project, fresh_ts, r#""source":"subagent""#);
+        write_rollout("t-sub", &project, fresh_ts, r#","source":"subagent""#);
         let mut known = std::collections::HashSet::new();
-        assert_eq!(unclaimed_codex_thread(&sessions, &project, now_ms, &known), None);
+        assert_eq!(found(false, &known), None);
 
-        // Single matching root rollout -> captured cleanly.
+        // Single matching root rollout -> captured cleanly; not while another unnamed Codex
+        // terminal of the project could own it.
         write_rollout("t-one", &project, fresh_ts, "");
-        assert_eq!(unclaimed_codex_thread(&sessions, &project, now_ms, &known).as_deref(), Some("t-one"));
+        assert_eq!(found(false, &known).as_deref(), Some("t-one"));
+        assert_eq!(found(true, &known), None);
 
         // Second matching unclaimed rollout -> ambiguous, refuses to guess!
         write_rollout("t-two", &project, fresh_ts, "");
-        assert_eq!(unclaimed_codex_thread(&sessions, &project, now_ms, &known), None);
+        assert_eq!(found(false, &known), None);
 
         // Once t-one is claimed by another pane/history row, t-two resolves uniquely.
         known.insert("t-one".to_owned());
-        assert_eq!(unclaimed_codex_thread(&sessions, &project, now_ms, &known).as_deref(), Some("t-two"));
+        assert_eq!(found(false, &known).as_deref(), Some("t-two"));
     }
 
     #[test]
-    fn unclaimed_muse_session_matches_pid_or_unique_fresh_unclaimed_folder() {
+    fn a_muse_session_is_claimed_by_its_process_or_as_the_one_fresh_unclaimed_folder() {
         let uuidv7 = |ms: u64, tail: u16| {
             format!("{:08x}-{:04x}-7000-8000-00000000{:04x}", (ms >> 16) & 0xffff_ffff, ms & 0xffff, tail)
         };
         let tmp = tempfile::tempdir().unwrap();
-        let sessions = tmp.path().join("sessions");
-        let day = sessions.join("2026/12/07");
+        let env = cf_harness::HostEnv::empty(tmp.path());
+        let muse = scan_of("muse");
+        let launched_ms: u64 = 1_796_630_000_000;
+        let day = tmp.path().join(".local/share/muse/sessions").join(day_of(launched_ms));
         std::fs::create_dir_all(&day).unwrap();
 
-        let launched_ms: u64 = 1_796_630_000_000;
         let old_id = uuidv7(launched_ms - 60_000, 1);
         let s1 = uuidv7(launched_ms + 200, 2);
         let s2 = uuidv7(launched_ms + 500, 3);
@@ -1627,40 +1597,78 @@ mod tests {
                 std::fs::write(dir.join(".session.lock"), lock_text).unwrap();
             }
         };
+        let found = |pid: Option<u64>, others_unnamed: bool, known: &std::collections::HashSet<String>| {
+            unclaimed_session(&muse, &env, Owner::Pid(pid), launched_ms, others_unnamed, known)
+        };
 
         // Old session & nested subagent folder are ignored.
         make(&day.join(&old_id), "", Some("pid=4242\n"));
         make(&day.join(&old_id).join("subagent").join(&sub_id), "", Some("pid=4242\n"));
         let mut known = std::collections::HashSet::new();
-        assert_eq!(unclaimed_muse_session(&sessions, Some(4242), launched_ms, true, &known), None);
+        assert_eq!(found(Some(4242), false, &known), None);
 
         // Single fresh session with no readable PID (e.g. locked Windows `.session.lock`):
-        // captured only when `allow_unique_fallback` is true.
+        // captured only when no other Muse pane on the host is unnamed.
         make(&day.join(&s1), "{\"retained_frame\":true}\n", None);
-        assert_eq!(unclaimed_muse_session(&sessions, Some(4242), launched_ms, false, &known), None);
-        assert_eq!(
-            unclaimed_muse_session(&sessions, Some(4242), launched_ms, true, &known).as_deref(),
-            Some(s1.as_str())
-        );
+        assert_eq!(found(Some(4242), true, &known), None);
+        assert_eq!(found(Some(4242), false, &known).as_deref(), Some(s1.as_str()));
+        assert_eq!(found(None, true, &known), None);
 
         // Second fresh session with no PID -> ambiguous, refuses to guess.
         make(&day.join(&s2), "{\"retained_frame\":true}\n", None);
-        assert_eq!(unclaimed_muse_session(&sessions, Some(4242), launched_ms, true, &known), None);
+        assert_eq!(found(Some(4242), false, &known), None);
 
         // Exact `route_facts` PID match resolves cleanly even with multiple unnamed sessions.
         let rf = "{\"payload\":{\"kind\":\"route_facts\",\"record\":{\"pid\":4242}}}\n";
         std::fs::write(day.join(&s2).join("session.jsonl"), rf).unwrap();
-        assert_eq!(
-            unclaimed_muse_session(&sessions, Some(4242), launched_ms, false, &known).as_deref(),
-            Some(s2.as_str())
-        );
+        assert_eq!(found(Some(4242), true, &known).as_deref(), Some(s2.as_str()));
 
         // Claiming s2 leaves s1 unique again; `.session.lock` PID match also works.
         known.insert(s2);
         std::fs::write(day.join(&s1).join(".session.lock"), "pid=9001\n").unwrap();
-        assert_eq!(
-            unclaimed_muse_session(&sessions, Some(9001), launched_ms, false, &known).as_deref(),
-            Some(s1.as_str())
-        );
+        assert_eq!(found(Some(9001), true, &known).as_deref(), Some(s1.as_str()));
+    }
+
+    #[test]
+    fn day_folders_before_the_day_ahead_of_a_launch_are_not_looked_into() {
+        const DAY: u64 = 86_400_000;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let env = cf_harness::HostEnv::empty(&home);
+        let codex = scan_of("codex");
+        let sessions = home.join(".codex/sessions");
+        // Just after a UTC midnight: the day before is a day of its own.
+        let since_ms: u64 = 1_796_601_600_000 + 60_000;
+        let made = |ms: u64| {
+            let dir = sessions.join(day_of(ms));
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        let (today, yesterday, two_days_ago) = (made(since_ms), made(since_ms - DAY), made(since_ms - 2 * DAY));
+        let last_month = made(since_ms - 40 * DAY);
+        let last_year = made(since_ms - 400 * DAY);
+        assert_eq!(days_from(&sessions, since_ms - DAY), [yesterday.clone(), today.clone()]);
+        assert!(!days_from(&sessions, since_ms - DAY)
+            .iter()
+            .any(|day| [&two_days_ago, &last_month, &last_year].contains(&day)));
+
+        // A rollout that would match, filed in a day folder too old for it, is never looked at;
+        // one filed the day before the launch (a clock west of UTC) is.
+        let rollout = |dir: &Path, id: &str| {
+            let text = format!(
+                "{{\"timestamp\":\"2099-01-01T00:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"cwd\":{}}}}}\n",
+                serde_json::to_string(&project.to_string_lossy().as_ref()).unwrap()
+            );
+            std::fs::write(dir.join(format!("rollout-2026-12-06T20-00-00-{id}.jsonl")), text).unwrap();
+        };
+        let known = std::collections::HashSet::new();
+        let found = || unclaimed_session(&codex, &env, Owner::Cwd(&project), since_ms, false, &known);
+        rollout(&two_days_ago, "t-filed-long-ago");
+        rollout(&last_year, "t-filed-last-year");
+        assert_eq!(found(), None);
+        rollout(&yesterday, "t-west-of-utc");
+        assert_eq!(found().as_deref(), Some("t-west-of-utc"));
     }
 }

@@ -31,6 +31,17 @@ pub fn sessions_dir(env: &crate::HostEnv<'_>) -> std::path::PathBuf {
     env.data_home().join("muse").join("sessions")
 }
 
+/// Its session's log, in the session's own folder.
+pub const SESSION_LOG: &str = "session.jsonl";
+/// The lock Muse Code holds on a session it runs, in the session's own folder: it names the
+/// process (`pid=<n>`), where it can be read (on Windows, Muse locks it while it runs).
+pub const SESSION_LOCK: &str = ".session.lock";
+
+/// The process a session's lock names (`pid=<n>`).
+pub fn lock_pid(text: &str) -> Option<u64> {
+    text.lines().find_map(|line| line.trim().strip_prefix("pid=")).and_then(|raw| raw.trim().parse().ok())
+}
+
 /// Extracts the creation timestamp (milliseconds since Unix epoch) from a hyphenated UUIDv7
 /// session folder name, returning `None` for any other string.
 pub fn uuidv7_ms(id: &str) -> Option<u64> {

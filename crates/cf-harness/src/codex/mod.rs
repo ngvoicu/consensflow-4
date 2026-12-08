@@ -9,8 +9,8 @@
 //! names; until then the board's one line is typed.
 
 use crate::{
-    Conversation, DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, HarnessTiming, InstallPaths,
-    LastReply, LaunchSpec, MemberLaunch, Named, StatusSource,
+    Conversation, DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, InstallPaths, LaunchSpec,
+    MemberLaunch, Named, StatusSource,
 };
 
 pub mod record;
@@ -334,33 +334,24 @@ impl Harness for Codex {
             id: "codex",
             display_name: "Codex",
             program: "codex",
-            capabilities: HarnessCapabilities {
-                can_generate_images: true,
-                supports_mcp: true,
-                has_model_listing: true,
-                has_history_record: true,
-                has_last_used_model: true,
-                has_refusal_detection: true,
-            },
-            timing: HarnessTiming { settle_ms: 500, enter_again: 2, sign_in_stands_ms: 4_000 },
+            capabilities: HarnessCapabilities { can_generate_images: true, supports_mcp: true },
             install: InstallPaths {
                 home_dirs: &[&[".codex", "bin"], &[".local", "bin"]],
                 windows_local_dir: None,
                 managed_bin_env: None,
             },
-            session_env_exact: &[
-                "CODEX_SANDBOX",
-                "CODEX_SANDBOX_NETWORK_DISABLED",
-                "CODEX_THREAD_ID",
-                "CODEX_SESSION_ID",
-                "CODEX_TOOL_CALL_ID",
-                "CODEX_CI",
-                "CODEX_VERSION",
-                "CODEX_NETWORK_PROXY_ACTIVE",
-                "CODEX_PERMISSION_PROFILE",
-                "CODEX_PLUGIN_METRICS_OUTPUT",
-            ],
+            asks_folder_trust: false,
+            login_args: &["login"],
         }
+    }
+
+    /// Its skills folder, in its home, and the one agents share.
+    fn skill_roots(&self, env: &crate::HostEnv<'_>) -> Vec<std::path::PathBuf> {
+        let home = env.profile_or_home();
+        vec![
+            env.path("CODEX_HOME").unwrap_or_else(|| home.join(".codex")).join("skills"),
+            home.join(".agents").join("skills"),
+        ]
     }
 
     fn flags(&self) -> &'static [Flag] {
@@ -413,6 +404,30 @@ impl Harness for Codex {
 
     fn own_settings(&self, env: &crate::HostEnv<'_>) -> Option<std::path::PathBuf> {
         Some(env.path("CODEX_HOME").unwrap_or_else(|| env.home.join(".codex")).join("config.toml"))
+    }
+
+    /// Its rollouts, a file each in the folder of the day its thread began; whose a thread is,
+    /// by the folder its first line (`session_meta`) says it runs in. A child agent's is none.
+    fn session_scan(&self) -> Option<crate::scan::SessionScan> {
+        Some(crate::scan::SessionScan {
+            sessions_dir: record::sessions_dir,
+            layout: crate::scan::SessionLayout::File,
+            owner: crate::scan::SessionOwner::Cwd,
+            named: |name| {
+                record::rollout_thread_id(name).map(|id| crate::scan::SessionName { id: id.to_owned(), began_ms: None })
+            },
+            facts: |heads| {
+                let first_line = heads.first()?.as_deref()?.lines().next()?;
+                let (id, cwd, began) = record::session_meta(first_line)?;
+                Some(crate::scan::SessionFacts {
+                    id: Some(id),
+                    cwd: Some(cwd),
+                    pid: None,
+                    // One said to begin before the epoch began long before the launch.
+                    began_ms: began.map(|ms| u64::try_from(ms).unwrap_or(0)),
+                })
+            },
+        })
     }
 
     /// The rollout of the thread the agent's calls named, as ConsensFlow 3 finds and reads it
@@ -531,7 +546,6 @@ impl Harness for Codex {
             // Role identity is injected directly via `-c developer_instructions=...` (`A2-05`);
             // thread_id capture remains `Named::FromTheAgent` via `cf-board` MCP `_meta.openai/session`
             // and `CODEX_THREAD_ID`.
-            last_reply: Some(LastReply::FromRecord),
         }
     }
 }
