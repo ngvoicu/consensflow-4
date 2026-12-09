@@ -2,8 +2,8 @@
 # The tests that hold on Windows, built on this Mac and run on a Windows machine you reach by
 # ssh. No harness is started: these are the crates' own tests.
 #
-#   scripts/windows-tests.sh                the machine named zeewin2 in your ssh settings
-#   WINDOWS_HOST=<ssh host> scripts/windows-tests.sh
+#   scripts/live/windows-tests.sh                the machine named zeewin2 in your ssh settings
+#   WINDOWS_HOST=<ssh host> scripts/live/windows-tests.sh
 #
 # What runs there: cf-base's and cf-host's tests, whole; cf-process's Windows tests
 # (`windows::`); cf-panes' Windows tests (`windows_tests`), with Microsoft's newer ConPTY beside
@@ -12,7 +12,7 @@
 set -eu
 
 WINDOWS_HOST="${WINDOWS_HOST:-zeewin2}"
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 TARGET=x86_64-pc-windows-gnu
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
 
@@ -30,9 +30,9 @@ for line in sys.stdin:
 }
 
 DIR="$(ssh -o BatchMode=yes "$WINDOWS_HOST" '$d = Join-Path $env:LOCALAPPDATA "Temp\cf4-win-demo\tests"; New-Item -ItemType Directory -Force $d | Out-Null; $d.Replace("\", "/")' | tr -d '\r')"
-# Microsoft's newer ConPTY beside the test programs (scripts/windows-conpty.sh): cf-panes' test
+# Microsoft's newer ConPTY beside the test programs (scripts/live/windows-conpty.sh): cf-panes' test
 # of a harness's status question needs it, as the host does.
-. "$ROOT/scripts/windows-conpty.sh"
+. "$ROOT/scripts/live/windows-conpty.sh"
 put_conpty "$WINDOWS_HOST" "$DIR"
 failed=0
 for spec in "cf-base:" "cf-host:" "cf-process:windows::" "cf-panes:windows_tests"; do

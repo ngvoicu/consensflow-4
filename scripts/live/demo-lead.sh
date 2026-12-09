@@ -4,13 +4,13 @@
 # back to the Lead while B is under way; the Lead fixes A beside B, and the Chief checks both.
 # A Chief, a lead and two workers, on your own login, on small models.
 #
-#   scripts/demo-lead.sh pi                   pi | codex | claude | devin | muse | agy
-#   MODEL=<model> EFFORT=<effort> scripts/demo-lead.sh pi   from `cf4 models pi`; EFFORT= for
+#   scripts/live/demo-lead.sh pi                   pi | codex | claude | devin | muse | agy
+#   MODEL=<model> EFFORT=<effort> scripts/live/demo-lead.sh pi   from `cf4 models pi`; EFFORT= for
 #                                             the harness's own
-#   WINDOW=0 scripts/demo-lead.sh pi          no window: the lead is briefed for you, and the
+#   WINDOW=0 scripts/live/demo-lead.sh pi          no window: the lead is briefed for you, and the
 #                                             board is printed at the end
-#   LIMIT=<seconds> scripts/demo-lead.sh pi   how long each half may take (900 by default)
-#   WINDOW=pages scripts/demo-lead.sh pi      the window's pages in a browser instead of the
+#   LIMIT=<seconds> scripts/live/demo-lead.sh pi   how long each half may take (900 by default)
+#   WINDOW=pages scripts/live/demo-lead.sh pi      the window's pages in a browser instead of the
 #                                             app, through the dev server's bridge to this run
 #
 # What happens:
@@ -47,7 +47,7 @@
 set -eu
 
 HARNESS="${1:-}"
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 case "$HARNESS" in
     pi)     MODEL="${MODEL:-openai/gpt-5.6-luna}"; EFFORT="${EFFORT-low}" ;;
     codex)  MODEL="${MODEL:-gpt-5.6-luna}"; EFFORT="${EFFORT-low}" ;;

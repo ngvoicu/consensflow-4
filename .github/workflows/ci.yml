@@ -74,7 +74,7 @@ jobs:
             scripts/package-host.sh \
             scripts/publish-feed.sh \
             scripts/sign-macos.sh
-          shellcheck --severity=error scripts/*.sh
+          shellcheck --severity=error scripts/*.sh scripts/live/*.sh
       - name: Actionlint (pinned, SHA-256 verified)
         run: |
           set -eu

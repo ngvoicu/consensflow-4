@@ -1,26 +1,26 @@
 # shellcheck shell=sh
-# The Windows layer of scripts/app-run.sh, sourced by it when WINDOWS_HOST names a Windows
+# The Windows layer of scripts/live/app-run.sh, sourced by it when WINDOWS_HOST names a Windows
 # machine in your ssh settings: the same run, in the ConsensFlow 4 window on that machine, driven
 # from this Mac.
 #
-#   WINDOWS_HOST=zeewin2 scripts/app-run.sh pi
+#   WINDOWS_HOST=zeewin2 scripts/live/app-run.sh pi
 #
 # It builds cf-desktop.exe (with the test door), cf-host.exe and cf4.exe here for 64-bit Windows
 # with mingw-w64, and copies them, WebView2Loader.dll, Microsoft's console host
-# (scripts/windows-conpty.sh) and scripts/windows-app/*.ps1 into
+# (scripts/live/windows-conpty.sh) and scripts/live/windows-app/*.ps1 into
 # %LOCALAPPDATA%\Temp\cf4-win-app\bin there. Each run has a folder of its own beside it, with
 # the window's home and the project.
 #
 # How the window is reached: ssh lands in the machine's session 0, where WebView2 cannot make the
 # window's view ("Invalid window handle", HRESULT 0x80070578): the window needs the desktop. Once,
 # on the Windows desktop, in PowerShell, start the agent that opens windows there when asked
-# (scripts/windows-app/desktop-agent.ps1; it is copied there by the first run, which stops and
+# (scripts/live/windows-app/desktop-agent.ps1; it is copied there by the first run, which stops and
 # says so when no agent is running):
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Temp\cf4-win-app\bin\desktop-agent.ps1"
 #
-# Each window is asked of it by a file (scripts/windows-app/ask-open.ps1), and every press goes
-# through the window's door, a named pipe (scripts/windows-app/door.ps1), from this Mac over ssh.
+# Each window is asked of it by a file (scripts/live/windows-app/ask-open.ps1), and every press goes
+# through the window's door, a named pipe (scripts/live/windows-app/door.ps1), from this Mac over ssh.
 # The window is started as from Explorer, in its run's home rather than its own folder, and is
 # not told where cf-host.exe is: it finds it beside itself. What differs from a double-click:
 # the build has the test door, and the window is given its run's home and its door's name.
@@ -36,7 +36,7 @@ WIN=$WINDOWS_HOST
 WTARGET=x86_64-pc-windows-gnu
 # A PowerShell command on the Windows machine; its output with Windows' line ends taken out, and
 # its exit code kept: without pipefail a pipeline ends with its last command's code (tr's 0), and
-# a host that was gone seemed to answer (scripts/tests/app-run-windows.sh). In a subshell, so
+# a host that was gone seemed to answer (scripts/live/tests/app-run-windows.sh). In a subshell, so
 # pipefail holds for this pipeline only.
 win() ( set -o pipefail; ssh -o BatchMode=yes "$WIN" "$1" | tr -d '\r' )
 
@@ -49,7 +49,7 @@ PIPE=cf4-door-$(basename "$RUN" | tr -dc 'a-zA-Z0-9')
 printf 'on %s: %s\n' "$WIN" "$WRUN"
 
 case "$HARNESS" in
-  # As scripts/e2e-windows.ps1 runs Pi: at low effort, picked in the form.
+  # As scripts/live/e2e-windows.ps1 runs Pi: at low effort, picked in the form.
   pi) EFFORT=${EFFORT:-low} ;;
 esac
 
@@ -72,8 +72,8 @@ make_project() {
   scp -q "$ROOT/target/$WTARGET/release/cf-host.exe" "$ROOT/target/$WTARGET/release/cf4.exe" \
     "$ROOT/apps/desktop/target/test-door/$WTARGET/release/cf-desktop.exe" \
     "$ROOT/apps/desktop/target/test-door/$WTARGET/release/WebView2Loader.dll" \
-    "$ROOT/scripts/windows-app/door.ps1" "$ROOT/scripts/windows-app/ask-open.ps1" "$ROOT/scripts/windows-app/desktop-agent.ps1" "$WIN:$wbin/"
-  . "$ROOT/scripts/windows-conpty.sh"
+    "$ROOT/scripts/live/windows-app/door.ps1" "$ROOT/scripts/live/windows-app/ask-open.ps1" "$ROOT/scripts/live/windows-app/desktop-agent.ps1" "$WIN:$wbin/"
+  . "$ROOT/scripts/live/windows-conpty.sh"
   put_conpty "$WIN" "$wbin" > /dev/null
   PROJECT=$WRUN\\project
   win "Set-Content -NoNewline -Path '$PROJECT\\README.md' -Value 'demo'"

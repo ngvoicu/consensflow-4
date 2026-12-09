@@ -3,7 +3,7 @@
 feature and started with CF4_TEST_DOOR=<socket> (apps/desktop/src/test_door.rs), and prints
 what it said back. For tests only: no build the person runs has the door.
 
-    scripts/mac-app/door.py <socket> '<script body: its value is returned>'
+    scripts/live/mac-app/door.py <socket> '<script body: its value is returned>'
 """
 import json, socket, sys
 

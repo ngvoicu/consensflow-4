@@ -2,10 +2,10 @@
 # ConsensFlow 4: one small feature from start to end with no click from you. A Chief and one
 # worker on any of the six harnesses, on your own login, on small models.
 #
-#   scripts/demo-unattended.sh codex          claude | codex | pi | devin | muse | agy
-#   MODEL=<model> scripts/demo-unattended.sh codex
-#   WINDOW=0 scripts/demo-unattended.sh codex     no window: it prints the board and ends
-#   LIMIT=<seconds> scripts/demo-unattended.sh codex   how long it may take (600 by default)
+#   scripts/live/demo-unattended.sh codex          claude | codex | pi | devin | muse | agy
+#   MODEL=<model> scripts/live/demo-unattended.sh codex
+#   WINDOW=0 scripts/live/demo-unattended.sh codex     no window: it prints the board and ends
+#   LIMIT=<seconds> scripts/live/demo-unattended.sh codex   how long it may take (600 by default)
 #
 # It fails, with the reason, when T-1 is not finished in time, when it was accepted with
 # hello.txt missing or not holding exactly the word hi (its bytes are compared: one line end
@@ -37,7 +37,7 @@
 set -eu
 
 HARNESS="${1:-}"
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 case "$HARNESS" in
     pi)     MODEL="${MODEL:-openai/gpt-5.6-luna}"; set -- --no-session --thinking low ;;
     codex)  MODEL="${MODEL:-gpt-5.6-luna}"; set -- -a never -s workspace-write -c 'model_reasoning_effort="low"' ;;

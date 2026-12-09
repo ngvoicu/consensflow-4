@@ -1,7 +1,7 @@
-"""The whole-team scenario's checks over the board (scripts/app-run-team.sh): what reached whom.
+"""The whole-team scenario's checks over the board (scripts/live/app-run-team.sh): what reached whom.
 
-    python3 scripts/team-checks.py <messages.json> <board.json> <lead> [<lead> ...] [--own-hands <lead>] [--shared]
-    python3 scripts/team-checks.py --self-test
+    python3 scripts/live/team-checks.py <messages.json> <board.json> <lead> [<lead> ...] [--own-hands <lead>] [--shared]
+    python3 scripts/live/team-checks.py --self-test
 
 Reads `cf4 --json messages --all` and `cf4 --json board`, and prints a PASS line for each
 invariant that holds, or the first that does not, with a FAIL line and exit 1:

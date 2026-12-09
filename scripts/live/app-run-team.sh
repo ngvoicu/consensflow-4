@@ -1,5 +1,5 @@
 # shellcheck shell=sh
-# The whole-team scenario of scripts/app-run.sh (SCENARIO=team), sourced by it in place of its
+# The whole-team scenario of scripts/live/app-run.sh (SCENARIO=team), sourced by it in place of its
 # step 1, and ended here (the team spec's TEAM-39). A Chief, two leads and two team members on
 # four harnesses, made in New project, build a small Python package of two features from one
 # brief typed to the Chief, as a person would:
@@ -13,13 +13,13 @@
 #   W5  both features finished, each with its one result to the Chief, and checked by it;
 #   W6  the package does what was asked, as this script checks it (not the agents' tests), and
 #       the tests the team wrote pass;
-#   W7  what reached whom, over every message (scripts/team-checks.py): each question to whoever
+#   W7  what reached whom, over every message (scripts/live/team-checks.py): each question to whoever
 #       gave its task, each answer back to whoever asked, a question at each hop, the leads'
 #       tasks by role and tier, nothing written twice;
 #   W8  closed, quit, stopped and opened again: the messages, the tasks and the team the same.
 # Any other question to you is answered "your call" and noted. The brief keeps the team to this
 # folder and the board. Run it in the folder Claude Code was trusted in once:
-#   SCENARIO=team PROJECT_DIR=~/cf4-claude-check scripts/app-run.sh claude
+#   SCENARIO=team PROJECT_DIR=~/cf4-claude-check scripts/live/app-run.sh claude
 #
 # SCENARIO=leads (the candidate spec's CAND-19): the same with three leads and a third feature.
 #   - lead3 has "do with its own hands" on, writes its feature itself, and gives out no task;
@@ -29,7 +29,7 @@
 #     waiting in the inbox while the project is paused, answered after Resume;
 #   - W6 checks lead3's caesar and __version__ too; W7 checks lead3 gave out no task, and that a
 #     team member took tasks from two leads.
-#   SCENARIO=leads PROJECT_DIR=~/cf4-claude-check scripts/app-run.sh claude
+#   SCENARIO=leads PROJECT_DIR=~/cf4-claude-check scripts/live/app-run.sh claude
 # The functions it uses are app-run.sh's.
 
 json() { printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))'; }
@@ -418,7 +418,7 @@ pass "W6 the package does what was asked, as this run checks it ($NAME.slug.slug
 # W7. What reached whom.
 sleep 10
 save_board "end"
-python3 -I "$ROOT/scripts/team-checks.py" "$OUT/messages-end.json" "$OUT/board-end.json" $LEADS \
+python3 -I "$ROOT/scripts/live/team-checks.py" "$OUT/messages-end.json" "$OUT/board-end.json" $LEADS \
   ${OWN_HANDS:+--own-hands $OWN_HANDS} $([ "${SCENARIO:-team}" = leads ] && echo --shared) > "$OUT/team-checks.txt" 2>&1 \
   || fail "what reached whom: $(grep FAIL "$OUT/team-checks.txt")"
 pass "W7 what reached whom, over $(python3 -c "import json; print(len(json.load(open('$OUT/messages-end.json'))['messages']))") messages: $(sed 's/^PASS  //' "$OUT/team-checks.txt" | tr '\n' ';')"

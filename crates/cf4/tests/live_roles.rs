@@ -1,6 +1,6 @@
 //! Tier 2 (`A2-23`): Opt-in real-harness live role tests (`#[ignore]`).
 //!
-//! Run via `scripts/test-live-roles.sh [codex|claude|pi|devin|muse|agy ...]` or directly with:
+//! Run via `scripts/live/test-live-roles.sh [codex|claude|pi|devin|muse|agy ...]` or directly with:
 //!   cargo test -p cf4 --test live_roles -- --ignored --nocapture <test_name>
 //!
 //! Exercises real installed harnesses across core role archetypes:
@@ -164,7 +164,7 @@ fn run_worker_reviewer_and_advisor(
 /// turn (`--after T-1` -> T-2 using `codex resume`, `#27`), with recall depending strictly on the
 /// resumed session's memory (the codeword is neither written to disk nor repeated in Turn 2's prompt).
 #[test]
-#[ignore = "real Codex turns on owner's login; run via scripts/test-live-roles.sh codex"]
+#[ignore = "real Codex turns on owner's login; run via scripts/live/test-live-roles.sh codex"]
 fn live_codex_developer_instructions_fresh_and_resumed_turn() {
     let model = live_model("CF4_LIVE_CODEX_MODEL", "gpt-5.6-luna");
     let extra = ["-c", "model_reasoning_effort=\"low\""];
@@ -231,7 +231,7 @@ fn live_codex_developer_instructions_fresh_and_resumed_turn() {
 /// Verifies Codex as Chief obeys `own_hands=off` (delegates task creation to worker without editing
 /// files itself) vs `own_hands=on` (can create files directly after live toggle).
 #[test]
-#[ignore = "real Codex turns on owner's login; run via scripts/test-live-roles.sh codex"]
+#[ignore = "real Codex turns on owner's login; run via scripts/live/test-live-roles.sh codex"]
 fn live_codex_chief_own_hands_off_delegates_vs_on_works_directly() {
     let model = live_model("CF4_LIVE_CODEX_MODEL", "gpt-5.6-luna");
     let extra = ["-c", "model_reasoning_effort=\"low\""];
@@ -280,7 +280,7 @@ fn live_codex_chief_own_hands_off_delegates_vs_on_works_directly() {
 /// Verifies Codex as Lead obeys `own_hands=off` (delegates task creation to worker without editing
 /// files itself) vs `own_hands=on` (creates files directly after live toggle).
 #[test]
-#[ignore = "real Codex turns on owner's login; run via scripts/test-live-roles.sh codex"]
+#[ignore = "real Codex turns on owner's login; run via scripts/live/test-live-roles.sh codex"]
 fn live_codex_lead_own_hands_off_delegates_vs_on_works_directly() {
     let model = live_model("CF4_LIVE_CODEX_MODEL", "gpt-5.6-luna");
     let extra = ["-c", "model_reasoning_effort=\"low\""];
@@ -331,7 +331,7 @@ fn live_codex_lead_own_hands_off_delegates_vs_on_works_directly() {
 
 /// Verifies Codex across Worker (write + finish), Reviewer (read-only), and Advisor (read-only advice).
 #[test]
-#[ignore = "real Codex turns on owner's login; run via scripts/test-live-roles.sh codex"]
+#[ignore = "real Codex turns on owner's login; run via scripts/live/test-live-roles.sh codex"]
 fn live_codex_roles_worker_reviewer_and_advisor() {
     let model = live_model("CF4_LIVE_CODEX_MODEL", "gpt-5.6-luna");
     let extra = ["-c", "model_reasoning_effort=\"low\""];
@@ -339,7 +339,7 @@ fn live_codex_roles_worker_reviewer_and_advisor() {
 }
 
 #[test]
-#[ignore = "real Claude turns on owner's login; run via scripts/test-live-roles.sh claude"]
+#[ignore = "real Claude turns on owner's login; run via scripts/live/test-live-roles.sh claude"]
 fn live_claude_roles_worker_reviewer_and_advisor() {
     let repo = std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
     let model = Env::from_process().text("CF4_LIVE_CLAUDE_MODEL").map(str::to_owned);
@@ -347,7 +347,7 @@ fn live_claude_roles_worker_reviewer_and_advisor() {
 }
 
 #[test]
-#[ignore = "real Pi turns on owner's login; run via scripts/test-live-roles.sh pi"]
+#[ignore = "real Pi turns on owner's login; run via scripts/live/test-live-roles.sh pi"]
 fn live_pi_roles_worker_reviewer_and_advisor() {
     let model = live_model("CF4_LIVE_PI_MODEL", "openai/gpt-5.6-luna");
     run_worker_reviewer_and_advisor(
@@ -359,19 +359,19 @@ fn live_pi_roles_worker_reviewer_and_advisor() {
 }
 
 #[test]
-#[ignore = "real Devin turns on owner's login; run via scripts/test-live-roles.sh devin"]
+#[ignore = "real Devin turns on owner's login; run via scripts/live/test-live-roles.sh devin"]
 fn live_devin_roles_worker_reviewer_and_advisor() {
     run_worker_reviewer_and_advisor(None, Arc::new(cf_harness::Devin), None, &[]);
 }
 
 #[test]
-#[ignore = "real Muse turns on owner's login; run via scripts/test-live-roles.sh muse"]
+#[ignore = "real Muse turns on owner's login; run via scripts/live/test-live-roles.sh muse"]
 fn live_muse_roles_worker_reviewer_and_advisor() {
     run_worker_reviewer_and_advisor(None, Arc::new(cf_harness::Muse), None, &[]);
 }
 
 #[test]
-#[ignore = "real Agy turns on owner's login; run via scripts/test-live-roles.sh agy"]
+#[ignore = "real Agy turns on owner's login; run via scripts/live/test-live-roles.sh agy"]
 fn live_agy_roles_worker_reviewer_and_advisor() {
     run_worker_reviewer_and_advisor(None, Arc::new(cf_harness::Agy), None, &[]);
 }

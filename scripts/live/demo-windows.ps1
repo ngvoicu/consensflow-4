@@ -3,7 +3,7 @@
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File demo-windows.ps1 -Bin <folder with cf-host.exe and cf4.exe> [-Harness pi|codex]
 #
-# Usually run from the Mac with scripts/demo-windows.sh, which builds the two programs, copies
+# Usually run from the Mac with scripts/live/demo-windows.sh, which builds the two programs, copies
 # them and this script to the Windows machine, and runs it there.
 #
 # Codex runs with its own sandbox on (-s workspace-write) and asks nothing (-a never), the

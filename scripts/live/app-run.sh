@@ -12,15 +12,15 @@
 #
 # The window is a build with the test door (apps/desktop/src/test_door.rs), which no build the
 # person runs has; each press is refused where a person could not make it
-# (scripts/mac-app/page-helpers.js). Neither the pointer, the keyboard nor the screen is used.
+# (scripts/live/mac-app/page-helpers.js). Neither the pointer, the keyboard nor the screen is used.
 #
-#   scripts/app-run.sh [harness]          pi (the default), codex, claude, devin, muse, agy
-#   WINDOWS_HOST=<ssh host> scripts/app-run.sh [harness]
+#   scripts/live/app-run.sh [harness]          pi (the default), codex, claude, devin, muse, agy
+#   WINDOWS_HOST=<ssh host> scripts/live/app-run.sh [harness]
 #                                         the same, in the Windows window on that machine
-#                                         (scripts/app-run-windows.sh)
-#   REMOTE_HOST=<ssh host> scripts/app-run.sh [harness]
+#                                         (scripts/live/app-run-windows.sh)
+#   REMOTE_HOST=<ssh host> scripts/live/app-run.sh [harness]
 #                                         this Mac's window on a host on that Windows machine,
-#                                         through cf4 remote (scripts/app-run-remote.sh)
+#                                         through cf4 remote (scripts/live/app-run-remote.sh)
 #
 #   MODEL=<words>   the model for both: the first in its harness's list whose name holds these
 #                   words (pi: openai/gpt-5.6-luna; claude: haiku); else the list's default
@@ -28,29 +28,29 @@
 #   LIMIT=<s>       how long each wait may take (default 600)
 #   BUILD=0         use what is already built
 #   ROLE=<role>     the second team member's role (worker by default; researcher, …)
-#   SCENARIO=tasks  after the team, the two-task scenario instead (scripts/app-run-tasks.sh):
+#   SCENARIO=tasks  after the team, the two-task scenario instead (scripts/live/app-run-tasks.sh):
 #                   two tasks for one team member at once, a restart mid-work, each finished and
 #                   accepted apart
 #   BROWSER=1       with SCENARIO=tasks: the first task also reads a word from a page this run
 #                   serves, with the browser tool of the person's own Playwright plugin
-#   SCENARIO=slots  the team's slots instead (scripts/app-run-slots.sh): hire/fire/backup/edit-tier in the
+#   SCENARIO=slots  the team's slots instead (scripts/live/app-run-slots.sh): hire/fire/backup/edit-tier in the
 #                   New project form, checked against cf4 team suggested and on the board; in
 #                   Project settings a second role from the grid, a held slot refused, a backup
 #                   added, changed and removed, a role removed and a member edited. No task is
 #                   given: no model turn is spent
-#   SCENARIO=backup after the team, a task moved to w1's backup (scripts/app-run-backup.sh): a
+#   SCENARIO=backup after the team, a task moved to w1's backup (scripts/live/app-run-backup.sh): a
 #                   task to w1's slot, done, sent back, and a question of w1's about it waiting;
 #                   w1 given an argument of its own its harness does not know; the task moves to
 #                   the backup with the note that sent it back; your answer goes there; you are
 #                   told once
-#   SCENARIO=team   a whole team instead (scripts/app-run-team.sh): a Chief on Claude Code, leads
+#   SCENARIO=team   a whole team instead (scripts/live/app-run-team.sh): a Chief on Claude Code, leads
 #                   on Codex and Pi, team members on Muse Code and Claude Code, building a small
 #                   package from one brief to the Chief, with a restart mid-work; run it with
 #                   PROJECT_DIR=~/cf4-claude-check and the harness claude
-#   SCENARIO=leads  the whole team with three leads (scripts/app-run-team.sh): lead3 with its own
+#   SCENARIO=leads  the whole team with three leads (scripts/live/app-run-team.sh): lead3 with its own
 #                   hands on, two team members shared by lead1 and lead2, and the restart while
 #                   the Chief's question of the version waits for you; run it as SCENARIO=team
-#   SCENARIO=memory a Chief and a lead instead (scripts/app-run-memory.sh): a decision typed into
+#   SCENARIO=memory a Chief and a lead instead (scripts/live/app-run-memory.sh): a decision typed into
 #                   each one's terminal, both switched to another harness (TO=codex), a restart,
 #                   their old records moved aside (and put back); each new one finds its decision
 #                   with cf4 history and tells you, and both histories say what is missing
@@ -72,7 +72,7 @@
 # messages and boards at each reopen, the Lead's last screen. It ends 0 only when every step passed.
 set -eu
 
-ROOT=$(cd "$(dirname "$0")/.." && pwd)
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 HARNESS=${1:-pi}
 case "$HARNESS" in
   pi) MODEL=${MODEL:-openai/gpt-5.6-luna} ;;
@@ -86,7 +86,7 @@ mkdir -p "$OUT"
 echo "run: $RUN"
 
 # ---- The platform: what differs between this Mac and a Windows machine. --------------------
-# PROJECT is the project's folder as the window and the host see it. scripts/app-run-windows.sh
+# PROJECT is the project's folder as the window and the host see it. scripts/live/app-run-windows.sh
 # defines each of these again for a Windows machine.
 
 # The harnesses' own settings files: names and change times only, nothing read.
@@ -127,7 +127,7 @@ build_all() {
   (cd "$ROOT/apps/desktop" && CARGO_TARGET_DIR=target/test-door cargo build -q --features pages-inside,test-door)
 }
 # Runs a piece of script in the window's page, and prints its value.
-door() { python3 "$ROOT/scripts/mac-app/door.py" "$RUN/door.sock" "$1"; }
+door() { python3 "$ROOT/scripts/live/mac-app/door.py" "$RUN/door.sock" "$1"; }
 cf() { CF4_SOCKET="$RUN/home/host.sock" "$ROOT/target/debug/cf4" --project "$PROJECT" "$@"; }
 # Opens the window on the run's home, and waits for its door.
 open_window() {
@@ -170,10 +170,10 @@ HOST_ENDED=
 # Remote: this Mac's window on a host on that machine. Its host side is the Windows layer's.
 if [ -n "${REMOTE_HOST:-}" ]; then WINDOWS_HOST=$REMOTE_HOST; fi
 if [ -n "${WINDOWS_HOST:-}" ]; then
-  . "$ROOT/scripts/app-run-windows.sh"
+  . "$ROOT/scripts/live/app-run-windows.sh"
 fi
 if [ -n "${REMOTE_HOST:-}" ]; then
-  . "$ROOT/scripts/app-run-remote.sh"
+  . "$ROOT/scripts/live/app-run-remote.sh"
 fi
 # ---------------------------------------------------------------------------------------------
 
@@ -356,7 +356,7 @@ wait_for() {
 window_up() {
   open_window
   sleep 3
-  door "$(cat "$ROOT/scripts/mac-app/page-helpers.js")" > /dev/null || fail "the helpers did not load in the page"
+  door "$(cat "$ROOT/scripts/live/mac-app/page-helpers.js")" > /dev/null || fail "the helpers did not load in the page"
   # The window starts the host: the board answers once the host has opened (after a stop, once it
   # has looked at what the one before it left).
   n=0
@@ -428,11 +428,11 @@ ROLE=${ROLE:-worker}
 
 # The whole team instead, or three leads: a scenario of its own from its own team, which ends the run.
 if [ "${SCENARIO:-}" = team ] || [ "${SCENARIO:-}" = leads ]; then
-  . "$ROOT/scripts/app-run-team.sh"
+  . "$ROOT/scripts/live/app-run-team.sh"
 fi
 # What you said to a Chief and a lead, kept by the board: its own team too, and it ends the run.
 if [ "${SCENARIO:-}" = memory ]; then
-  . "$ROOT/scripts/app-run-memory.sh"
+  . "$ROOT/scripts/live/app-run-memory.sh"
 fi
 
 # 1. The team, from the New project form.
@@ -464,7 +464,7 @@ PICKED=$(door "const t = window.__t; const listed = [...document.querySelector('
   || fail "the model could not be picked: $PICKED"
 log "picked from $HARNESS's list: $PICKED"
 if [ "${SCENARIO:-}" = slots ]; then
-  . "$ROOT/scripts/app-run-slots.sh"
+  . "$ROOT/scripts/live/app-run-slots.sh"
   slots_checked_in_the_form
 fi
 door "window.__t.btn('Start project', 'dialog'); return 1" > /dev/null || fail "Start project was not pressed"
@@ -511,10 +511,10 @@ if [ -n "${SLASH:-}" ]; then
 fi
 
 if [ "${SCENARIO:-}" = tasks ]; then
-  . "$ROOT/scripts/app-run-tasks.sh"
+  . "$ROOT/scripts/live/app-run-tasks.sh"
 fi
 if [ "${SCENARIO:-}" = backup ]; then
-  . "$ROOT/scripts/app-run-backup.sh"
+  . "$ROOT/scripts/live/app-run-backup.sh"
 fi
 if [ "${SCENARIO:-}" = slots ]; then
   slots_on_the_board

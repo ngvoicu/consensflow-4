@@ -3,9 +3,9 @@
 # harness. The new conversation is handed what is open, and finds the word with cf4 history,
 # read from the first harness's own record of the conversation. Then it is switched back.
 #
-#   scripts/live-switch.sh                    Pi (openai/gpt-5.6-luna, low) to Codex (gpt-5.6-luna, low)
-#   FROM=pi FROM_MODEL=… TO=codex TO_MODEL=… EFFORT=low scripts/live-switch.sh
-#   BIN=<folder with cf4 and cf-host> scripts/live-switch.sh
+#   scripts/live/live-switch.sh                    Pi (openai/gpt-5.6-luna, low) to Codex (gpt-5.6-luna, low)
+#   FROM=pi FROM_MODEL=… TO=codex TO_MODEL=… EFFORT=low scripts/live/live-switch.sh
+#   BIN=<folder with cf4 and cf-host> scripts/live/live-switch.sh
 #
 # A scratch host and project in /tmp; your own logins. Your harness settings files' times are
 # noted before and after. Verdict in <run>/verdict.txt.
@@ -15,7 +15,7 @@ FROM_MODEL=${FROM_MODEL:-openai/gpt-5.6-luna}
 TO=${TO:-codex}
 TO_MODEL=${TO_MODEL:-gpt-5.6-luna}
 EFFORT=${EFFORT:-low}
-ROOT=$(cd "$(dirname "$0")/.." && pwd)
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 RUN=$(mktemp -d /tmp/cf4-live-switch.XXXXXX)
 export CONSENSFLOW4_HOME="$RUN/home" CF4_SOCKET="$RUN/host.sock"
 BIN=${BIN:-}

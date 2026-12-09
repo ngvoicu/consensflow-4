@@ -4,8 +4,8 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File e2e-windows.ps1 -Bin <folder with cf-host.exe and cf4.exe>
 #       [-Harness pi|claude] [-Limit <seconds a step may take>] [-Project <folder>]
 #
-# Usually run from the Mac with scripts/e2e-windows.sh, which builds the programs and copies
-# them, Microsoft's console host (scripts/windows-conpty.sh) and this script there.
+# Usually run from the Mac with scripts/live/e2e-windows.sh, which builds the programs and copies
+# them, Microsoft's console host (scripts/live/windows-conpty.sh) and this script there.
 #
 # The steps, each checked from the board's own record (cf4 messages --all, cf4 board) and the
 # folder:
@@ -25,7 +25,7 @@
 #      reading anything, it says hi.
 #
 # Pi needs nothing. Claude Code asks to trust a new folder, which is not answered here: give
-# -Project a folder you have trusted in Claude Code (see scripts/e2e-windows.sh). Every team
+# -Project a folder you have trusted in Claude Code (see scripts/live/e2e-windows.sh). Every team
 # member runs in the project's folder; in it, Claude Code edits without asking
 # (--permission-mode acceptEdits). Harness settings files: names and times only, before and
 # after. Nothing of anyone else's is read: no command line, no settings file's contents.

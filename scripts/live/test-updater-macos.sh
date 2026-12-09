@@ -2,9 +2,9 @@
 # The in-app updater of the packaged macOS app, end to end (UPD-21): a real `ConsensFlow 4.app`
 # (release build with the `test-door` feature, ad-hoc signed) is installed in a temporary folder,
 # fed by a loopback HTTPS server with a throwaway TLS root and a throwaway Ed25519 feed key, and
-# driven through its own window (scripts/mac-app/door.py) and its own buttons.
+# driven through its own window (scripts/live/mac-app/door.py) and its own buttons.
 #
-#   scripts/test-updater-macos.sh [--keep]
+#   scripts/live/test-updater-macos.sh [--keep]
 #
 #   --keep    keep the run's folder (it is kept anyway when a scenario fails)
 #   BUILD=0   use what target/updater-e2e already holds
@@ -38,7 +38,7 @@
 # ~/Library/{WebKit,Caches}/dev.ngvoicu.consensflow4.updater-e2e are removed too.
 set -eu
 
-ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
+ROOT=$(cd "$(dirname "$0")/../.." && pwd -P)
 KEEP=0
 for arg in "$@"; do
   case "$arg" in
@@ -419,7 +419,7 @@ start_app() {
 # Runs a piece of script in the window's page (with I = invoke); prints its value, a string
 # as it is, anything else as JSON.
 js() {
-  python3 "$ROOT/scripts/mac-app/door.py" "$DOOR" "const I = (c, a) => window.__TAURI_INTERNALS__.invoke(c, a || {}); $1" |
+  python3 "$ROOT/scripts/live/mac-app/door.py" "$DOOR" "const I = (c, a) => window.__TAURI_INTERNALS__.invoke(c, a || {}); $1" |
     python3 -c 'import json, sys
 t = sys.stdin.read().strip()
 if t.startswith("FAILED"):
@@ -451,7 +451,7 @@ wait_new_window() {
   until js "await I('host_request', { request: { op: 'board', member: null, project: null, call: { call: 'projectList' }, session: null } }); return 'ok';" > /dev/null 2>&1; do
     n=$((n + 1)); [ $n -lt 300 ] || fail "the window did not connect to its local host"; sleep 0.2
   done
-  js "$(cat "$ROOT/scripts/mac-app/page-helpers.js")" > /dev/null
+  js "$(cat "$ROOT/scripts/live/mac-app/page-helpers.js")" > /dev/null
 }
 host_pid() { get "$(inv local_host_status)" 's["pid"] if s["running"] else ""'; }
 projects() { js "return JSON.stringify(await I('host_request', { request: { op: 'board', member: null, project: null, call: { call: 'projectList' }, session: null } }));"; }

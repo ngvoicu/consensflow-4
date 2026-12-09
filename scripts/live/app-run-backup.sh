@@ -1,5 +1,5 @@
 # shellcheck shell=sh
-# The backup scenario of scripts/app-run.sh (SCENARIO=backup), sourced by it after step 1 (the
+# The backup scenario of scripts/live/app-run.sh (SCENARIO=backup), sourced by it after step 1 (the
 # team: one Lead and one standard team member of ROLE, w1). A task moves to a member's backup
 # only when the member cannot run it (the team spec's TEAM-29); here, with real harnesses, after
 # you sent it back once and while a question of w1's about it waits for you (the candidate spec's

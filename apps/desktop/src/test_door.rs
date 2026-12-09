@@ -5,7 +5,7 @@
 //! it refuses other machines). Each line written there is a piece of script, run in the window's
 //! page as it is; its value (or why it failed) comes back as one line of JSON. A test drives the
 //! built window with it through the page's own buttons, fields and terminals
-//! (`scripts/mac-app/page-helpers.js`, `scripts/app-run.sh`), without the person's pointer,
+//! (`scripts/live/mac-app/page-helpers.js`, `scripts/live/app-run.sh`), without the person's pointer,
 //! keyboard or screen. ConsensFlow 3 tests its page in a browser and judges its product through
 //! processes, files and HTTP; driving the built window itself is new here.
 

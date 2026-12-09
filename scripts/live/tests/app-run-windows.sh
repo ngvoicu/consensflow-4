@@ -1,17 +1,17 @@
 #!/bin/sh
-# Tests of scripts/app-run-windows.sh, the Windows layer of scripts/app-run.sh: what a command run
+# Tests of scripts/live/app-run-windows.sh, the Windows layer of scripts/live/app-run.sh: what a command run
 # on the Windows machine said reaches the run whole, and its exit code with it. The run judges the
 # host stopped by `cf4 project list` failing; through a layer that lost the exit code, a host that
 # was gone still seemed to answer (2026-12-02: 2 on the machine, 0 through the layer).
 #
-#   scripts/tests/app-run-windows.sh                  a stand-in for ssh: no machine needed
-#   WINDOWS_HOST=zeewin2 scripts/tests/app-run-windows.sh
+#   scripts/live/tests/app-run-windows.sh                  a stand-in for ssh: no machine needed
+#   WINDOWS_HOST=zeewin2 scripts/live/tests/app-run-windows.sh
 #                                                     and on that machine, with no host running
 #
 # Exits 1 when any check fails.
 set -u
 
-ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 SCRATCH=$(mktemp -d /tmp/cf4-app-run-windows-test.XXXXXX)
 trap 'rm -rf "$SCRATCH"' EXIT
 FAILED=0
@@ -22,8 +22,8 @@ expect() {
   if [ "$CODE" = "$1" ] && printf '%s' "$SAID" | grep -qF -- "$2"; then ok "$3"; else not_ok "$3: exit $CODE, said: $SAID"; fi
 }
 
-# The layer, loaded as scripts/app-run.sh loads it: its functions, on a run's folder of its own.
-# What it needs of scripts/app-run.sh is set here.
+# The layer, loaded as scripts/live/app-run.sh loads it: its functions, on a run's folder of its own.
+# What it needs of scripts/live/app-run.sh is set here.
 load_layer() {
   RUN=$(mktemp -d "$SCRATCH/cf4-app-run.XXXXXX")
   OUT=$RUN/out
@@ -31,7 +31,7 @@ load_layer() {
   HARNESS=pi
   log() { :; }
   fail() { not_ok "the layer failed: $*"; exit 1; }
-  . "$ROOT/scripts/app-run-windows.sh" > /dev/null
+  . "$ROOT/scripts/live/app-run-windows.sh" > /dev/null
   PROJECT=$WRUN\\project
 }
 
@@ -77,7 +77,7 @@ if [ -n "${WINDOWS_HOST:-}" ]; then
   (
     load_layer
     if [ -z "$(win "if (Test-Path -LiteralPath '$WBIN\\cf4.exe') { 'there' }")" ]; then
-      not_ok "cf4.exe is in $WBIN on $WIN (a run of scripts/app-run.sh copies it there)"
+      not_ok "cf4.exe is in $WBIN on $WIN (a run of scripts/live/app-run.sh copies it there)"
       exit 1
     fi
     # cf4 there, straight over ssh, not through the layer.

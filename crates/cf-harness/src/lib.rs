@@ -767,7 +767,7 @@ mod tests {
     fn each_adapter_reads_a_model_and_an_effort_out_of_a_members_own_arguments_and_keeps_the_rest() {
         let words = |line: &str| line.split(' ').map(str::to_owned).collect::<Vec<_>>();
         // As each harness's own --help spells them, and as members were given them before
-        // models were picked from lists (scripts/demo-lead.sh: Pi's --thinking, Codex's -c).
+        // models were picked from lists (scripts/live/demo-lead.sh: Pi's --thinking, Codex's -c).
         for (harness, own, model, effort, rest) in [
             (
                 &claude::Claude as &dyn Harness,

@@ -1,12 +1,12 @@
 # shellcheck shell=sh
-# The remote layer of scripts/app-run.sh (`RM-16`), sourced by it after the Windows layer when
+# The remote layer of scripts/live/app-run.sh (`RM-16`), sourced by it after the Windows layer when
 # REMOTE_HOST names a remote machine in your ssh settings. The window is this machine's; the host,
 # the project, and every team member's terminal live on the remote machine over one persistent
 # multiplexed `ssh -T` session owned by the desktop shell (zero network listeners).
 #
-#   REMOTE_HOST=zeewin2 scripts/app-run.sh pi
-#   REMOTE_HOST=zeewin2 SCENARIO=team scripts/app-run.sh pi
-#   REMOTE_LEGACY_WMI=1 REMOTE_HOST=zeewin2 scripts/app-run.sh pi   # legacy WMI spike mode
+#   REMOTE_HOST=zeewin2 scripts/live/app-run.sh pi
+#   REMOTE_HOST=zeewin2 SCENARIO=team scripts/live/app-run.sh pi
+#   REMOTE_LEGACY_WMI=1 REMOTE_HOST=zeewin2 scripts/live/app-run.sh pi   # legacy WMI spike mode
 #
 # In default product mode (`REMOTE_LEGACY_WMI` unset):
 #   1. Packages a signed `windows-x64` host-only bundle (including pinned ConPTY) into
@@ -55,7 +55,7 @@ make_project() {
   if [ "${REMOTE_LEGACY_WMI:-0}" = "1" ]; then
     wbin=$(printf '%s' "$WBIN" | tr '\\' '/')
     scp -q "$ROOT/target/$WTARGET/release/cf-host.exe" "$ROOT/target/$WTARGET/release/cf4.exe" "$WIN:$wbin/"
-    . "$ROOT/scripts/windows-conpty.sh"
+    . "$ROOT/scripts/live/windows-conpty.sh"
     put_conpty "$WIN" "$wbin" > /dev/null
   fi
   PROJECT=$WRUN\\project
@@ -84,7 +84,7 @@ remove_project() {
   fi
 }
 
-door() { python3 "$ROOT/scripts/mac-app/door.py" "$RUN/door.sock" "$1"; }
+door() { python3 "$ROOT/scripts/live/mac-app/door.py" "$RUN/door.sock" "$1"; }
 
 cf_here() {
   if [ "${REMOTE_LEGACY_WMI:-0}" = "1" ]; then
@@ -177,7 +177,7 @@ open_window() {
   sleep 2
 
   if [ "${REMOTE_LEGACY_WMI:-0}" != "1" ]; then
-    door "$(cat "$ROOT/scripts/mac-app/page-helpers.js")" > /dev/null || fail "page helpers failed to load"
+    door "$(cat "$ROOT/scripts/live/mac-app/page-helpers.js")" > /dev/null || fail "page helpers failed to load"
     if [ "$OPENS" -eq 1 ]; then
       # Drive the real UI Add Machine wizard (Install A over SSH).
       n=0

@@ -7,7 +7,7 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File status-check-windows.ps1 -Harness agy|claude|muse
 #     [-Conpty system]   use Windows' own ConPTY instead of the newer one beside the probe
 #
-# Usually set up from the Mac with scripts/status-check-windows.sh, which builds the probe and
+# Usually set up from the Mac with scripts/live/status-check-windows.sh, which builds the probe and
 # copies it, Microsoft's newer ConPTY and this script to the Windows machine.
 #
 # The folder is trusted for this launch only: agy by a settings file of this launch's

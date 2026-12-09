@@ -1,6 +1,6 @@
 # Asks the desktop agent (desktop-agent.ps1, started by the person on the Windows desktop) to open
 # a ConsensFlow 4 window with the test door, and waits for it and its door. Run by the Mac's
-# scripts/app-run-windows.sh over ssh. Writes "pid <n>" and "session <n>" when the window's door is
+# scripts/live/app-run-windows.sh over ssh. Writes "pid <n>" and "session <n>" when the window's door is
 # up; "no agent" when none is running on the desktop; "refused" or "no door" otherwise.
 #
 #   powershell -NoProfile -File ask-open.ps1 -HomeDir <home> -Pipe <pipe name>

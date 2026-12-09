@@ -3,8 +3,8 @@
 # turn is not cut; once it is at rest its terminal is started again on its own conversation,
 # at the new effort; and it still knows what was said before the restart.
 #
-#   scripts/live-change-in-place.sh            Pi, openai/gpt-5.6-luna, low then medium
-#   MODEL=<model> FROM=<effort> TO=<effort> scripts/live-change-in-place.sh pi
+#   scripts/live/live-change-in-place.sh            Pi, openai/gpt-5.6-luna, low then medium
+#   MODEL=<model> FROM=<effort> TO=<effort> scripts/live/live-change-in-place.sh pi
 #
 # A scratch host and project in /tmp; your own Pi login. Nothing of your harness settings is
 # changed: their times are noted before and after. Verdict in <run>/verdict.txt.
@@ -13,7 +13,7 @@ HARNESS=${1:-pi}
 MODEL=${MODEL:-openai/gpt-5.6-luna}
 FROM=${FROM:-low}
 TO=${TO:-medium}
-ROOT=$(cd "$(dirname "$0")/.." && pwd)
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 RUN=$(mktemp -d /tmp/cf4-live-change.XXXXXX)
 export CONSENSFLOW4_HOME="$RUN/home" CF4_SOCKET="$RUN/host.sock"
 # The binaries: built here, or BIN=<folder> holding cf4 and cf-host already built.

@@ -17,7 +17,7 @@
 # masked.
 # Run it from a copy: sh reads a script as it goes.
 set -u
-ROOT=${ROOT:-$(cd "$(dirname "$0")/.." && pwd -P)}
+ROOT=${ROOT:-$(cd "$(dirname "$0")/../.." && pwd -P)}
 BIN=${BIN:-$ROOT/target/debug}
 ASKS_ON=${ASKS_ON:-pi}
 REFUSED_HARNESS=${REFUSED_HARNESS:-muse}

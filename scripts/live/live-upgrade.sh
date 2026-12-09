@@ -19,7 +19,7 @@
 # OUT, with the run's folder written <run>, the home ~, the user's name <user>, and any email
 # masked. Run it from a copy, with ROOT set to this repository: sh reads a script as it goes.
 set -u
-ROOT=${ROOT:-$(cd "$(dirname "$0")/.." && pwd -P)}
+ROOT=${ROOT:-$(cd "$(dirname "$0")/../.." && pwd -P)}
 OLD_APP=${OLD_APP:-/Applications/ConsensFlow4 Candidate.app}
 OUT=${OUT:-$ROOT/proofs/CANDIDATE/runs/upgrade-conversations}
 TURN_LIMIT=${TURN_LIMIT:-300}

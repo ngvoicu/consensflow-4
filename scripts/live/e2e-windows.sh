@@ -1,14 +1,14 @@
 #!/bin/sh
-# ConsensFlow 4 on Windows, end to end, run from this Mac (scripts/e2e-windows.ps1 says the
+# ConsensFlow 4 on Windows, end to end, run from this Mac (scripts/live/e2e-windows.ps1 says the
 # steps): a Chief and a worker give, ask and answer, change a file, have a wrong file sent back
 # and corrected, and come back whole after the host is started again. No click from you.
 #
-#   scripts/e2e-windows.sh                    Pi, on the machine named zeewin2 in your ssh settings
-#   scripts/e2e-windows.sh claude             Claude Code, in a folder you trusted (below)
-#   WINDOWS_HOST=<ssh host> LIMIT=<seconds a step may take> scripts/e2e-windows.sh [pi|claude]
+#   scripts/live/e2e-windows.sh                    Pi, on the machine named zeewin2 in your ssh settings
+#   scripts/live/e2e-windows.sh claude             Claude Code, in a folder you trusted (below)
+#   WINDOWS_HOST=<ssh host> LIMIT=<seconds a step may take> scripts/live/e2e-windows.sh [pi|claude]
 #
 # It builds cf-host.exe and cf4.exe here for 64-bit Windows (with mingw-w64), copies them,
-# Microsoft's console host (scripts/windows-conpty.sh) and the PowerShell script into
+# Microsoft's console host (scripts/live/windows-conpty.sh) and the PowerShell script into
 # %LOCALAPPDATA%\Temp\cf4-win-e2e on that machine, and runs the script there. The exit code is
 # the run's verdict.
 #
@@ -25,7 +25,7 @@ case "$HARNESS" in
 esac
 WINDOWS_HOST="${WINDOWS_HOST:-zeewin2}"
 LIMIT="${LIMIT:-300}"
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 TARGET=x86_64-pc-windows-gnu
 
 echo "Building cf-host.exe and cf4.exe for Windows..."
@@ -35,8 +35,8 @@ echo "Building cf-host.exe and cf4.exe for Windows..."
 DIR="$(ssh -o BatchMode=yes "$WINDOWS_HOST" '$d = Join-Path $env:LOCALAPPDATA "Temp\cf4-win-e2e"; New-Item -ItemType Directory -Force "$d\bin" | Out-Null; $d.Replace("\", "/")' | tr -d '\r')"
 echo "Copying them to $WINDOWS_HOST:$DIR ..."
 scp -q "$ROOT/target/$TARGET/release/cf-host.exe" "$ROOT/target/$TARGET/release/cf4.exe" "$WINDOWS_HOST:$DIR/bin/"
-scp -q "$ROOT/scripts/e2e-windows.ps1" "$WINDOWS_HOST:$DIR/e2e-windows.ps1"
-. "$ROOT/scripts/windows-conpty.sh"
+scp -q "$ROOT/scripts/live/e2e-windows.ps1" "$WINDOWS_HOST:$DIR/e2e-windows.ps1"
+. "$ROOT/scripts/live/windows-conpty.sh"
 put_conpty "$WINDOWS_HOST" "$DIR/bin"
 
 PROJECT=""

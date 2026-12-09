@@ -14,7 +14,7 @@
 # masked.
 # Run it from a copy: sh reads a script as it goes.
 set -u
-ROOT=${ROOT:-$(cd "$(dirname "$0")/.." && pwd -P)}
+ROOT=${ROOT:-$(cd "$(dirname "$0")/../.." && pwd -P)}
 BIN=${BIN:-$ROOT/target/debug}
 HARNESS=${HARNESS:-pi}
 HARNESS_MODEL=${HARNESS_MODEL:-}

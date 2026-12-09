@@ -1,4 +1,4 @@
-# The desktop-session agent of scripts/test-updater-windows.sh: starts the programs of one
+# The desktop-session agent of scripts/live/test-updater-windows.sh: starts the programs of one
 # updater test run in the interactive session (session 1), where WebView2 can make its view,
 # when the Mac asks. ssh lands in session 0 ("Invalid window handle"), so the Mac starts this
 # agent there through a one-run scheduled task (interactive, for the signed-in account) that it

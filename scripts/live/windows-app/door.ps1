@@ -1,7 +1,7 @@
 # Sends one line to the test door of a ConsensFlow 4 window built with the `test-door` feature
 # (apps/desktop/src/test_door.rs), on this Windows machine, and writes the one line it answers.
-# The Mac's scripts/app-run-windows.sh runs it over ssh; it is the Windows side of
-# scripts/mac-app/door.py.
+# The Mac's scripts/live/app-run-windows.sh runs it over ssh; it is the Windows side of
+# scripts/live/mac-app/door.py.
 #
 #   powershell -NoProfile -File door.ps1 -Pipe <pipe name, without \\.\pipe\> -Line64 <the line, UTF-8, base64>
 #

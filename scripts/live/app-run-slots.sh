@@ -1,5 +1,5 @@
 # shellcheck shell=sh
-# The slot scenario of scripts/app-run.sh (SCENARIO=slots): the team's slots, a role and tier
+# The slot scenario of scripts/live/app-run.sh (SCENARIO=slots): the team's slots, a role and tier
 # each, in the built window. Sourced by it in step 1, before Start project; its functions run
 # there and after step 1. No task is given to anyone: no model turn is spent.
 #   S1  in the New project form, verify Leadership + slot grid have no Suggest a team or Give-to;

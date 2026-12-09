@@ -6,7 +6,7 @@
 # its view), fed by a loopback HTTPS server on that machine with a throwaway TLS root and a
 # throwaway Ed25519 feed key, and driven through the windows' own doors and buttons.
 #
-#   WINDOWS_HOST=zeewin2 scripts/test-updater-windows.sh [--keep]
+#   WINDOWS_HOST=zeewin2 scripts/live/test-updater-windows.sh [--keep]
 #
 #   --keep        keep the run's folders here and there (they are kept anyway when a scenario
 #                 fails); processes, the scheduled task, registry and shortcuts are always restored
@@ -39,7 +39,7 @@
 # outside that folder (HKCU\Software\ConsensFlow4, its Uninstall key, the Start menu folder and
 # the desktop shortcut) is saved first and put back as it was; portable.exe's
 # %LOCALAPPDATA%\ConsensFlow4\portable keeps whatever it held before. The windows are started in
-# session 1 by scripts/windows-app/updater-agent.ps1, started by a one-run scheduled task that is
+# session 1 by scripts/live/windows-app/updater-agent.ps1, started by a one-run scheduled task that is
 # unregistered as soon as the agent answers. No team member is ever started: no model is called.
 #
 # On exit, whatever the outcome: the agent is told to stop, every process run from the run's
@@ -48,7 +48,7 @@
 # window's WebView2 folders removed, and the run's folder removed unless kept.
 set -eu
 
-ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
+ROOT=$(cd "$(dirname "$0")/../.." && pwd -P)
 KEEP=0
 for arg in "$@"; do
   case "$arg" in
@@ -354,7 +354,7 @@ EOF
 sha12() { shasum -a 256 "$1" | cut -c1-12; }
 # The setup of the real installer, with one section after it that puts the marker in place.
 cat > "$T/stage/e2e-installer.nsi" <<EOF
-; scripts/test-updater-windows.sh: scripts/windows-installer.nsi as it is, and the run's marker.
+; scripts/live/test-updater-windows.sh: scripts/windows-installer.nsi as it is, and the run's marker.
 !include "$ROOT/scripts/windows-installer.nsi"
 Section "-e2e marker"
   SetOutPath "\$INSTDIR"
@@ -566,7 +566,7 @@ else:
     for row in c.execute("SELECT member_id, task_id, harness, name, began_at_ms, launched_model, launched_effort, launched_at_ms FROM conversations WHERE member_id = ?", (int(sys.argv[3]),)):
         print("|".join("" if v is None else str(v) for v in row))
 EOF
-cp "$ROOT/scripts/windows-app/updater-agent.ps1" "$ROOT/scripts/mac-app/page-helpers.js" "$T/bin/"
+cp "$ROOT/scripts/live/windows-app/updater-agent.ps1" "$ROOT/scripts/live/mac-app/page-helpers.js" "$T/bin/"
 cp "$T/stage/$VERSION/cf4.exe" "$T/bin/"
 mkdir -p "$T/up/tls" "$T/up/keys"
 cp "$T/tls/ca.pem" "$T/tls/chain.pem" "$T/tls/leaf.key" "$T/up/tls/"

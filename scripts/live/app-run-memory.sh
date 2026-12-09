@@ -1,5 +1,5 @@
 # shellcheck shell=sh
-# The memory scenario of scripts/app-run.sh (SCENARIO=memory), sourced by it in place of its
+# The memory scenario of scripts/live/app-run.sh (SCENARIO=memory), sourced by it in place of its
 # step 1, and ended here (the candidate spec's CAND-06). What you type into the Chief's or a
 # lead's terminal, and what it replies, are kept by the board: a new Chief and a new lead find a
 # decision in them after a Switch and a restart, with the old conversations' records gone.

@@ -1,4 +1,4 @@
-// Helpers for driving the window's own page through the test door (scripts/mac-app/door.py,
+// Helpers for driving the window's own page through the test door (scripts/live/mac-app/door.py,
 // apps/desktop/src/test_door.rs). Sent once as a piece of script; it leaves `window.__t`.
 //
 // Each press, field and terminal is refused where a person could not reach it: not shown,
