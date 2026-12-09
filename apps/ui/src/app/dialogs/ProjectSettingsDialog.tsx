@@ -9,6 +9,7 @@ import { type Own, pickWaits, useModels } from "../models";
 import { Dialog } from "../parts";
 import {
   COUNSEL_CAP,
+  designerHarness,
   draftOf,
   expandInstanceNames,
   hasOwnHands,
@@ -296,6 +297,7 @@ export function ProjectSettingsDialog({
           : open.role === "counsel"
             ? "counsel"
             : "lead",
+      designerHarness(harnesses),
     );
     if (open.member === null && open.backupOf === undefined && hireCount > 1) {
       const targetNames = expandInstanceNames(spec.name, hireCount, board.members.map((member) => member.name));
@@ -579,9 +581,13 @@ export function ProjectSettingsDialog({
       ) : !isStandingEdit ? (
         (() => {
           const otherTaken = board.members.filter((member) => member.name !== open.member).map((member) => member.name);
-          const modelSuggestion = suggestedModelName(open.draft.harness, open.draft.model, open.draft.effort, otherTaken, {
-            backup: isBackup,
-          });
+          // An image designer draws with its harness's own image model: no model name to take.
+          const modelSuggestion =
+            open.role === "designer" && !isBackup
+              ? ""
+              : suggestedModelName(open.draft.harness, open.draft.model, open.draft.effort, otherTaken, {
+                  backup: isBackup,
+                });
           return (
             <label>
               Name

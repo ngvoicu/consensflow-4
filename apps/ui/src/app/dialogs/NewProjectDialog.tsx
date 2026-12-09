@@ -174,7 +174,7 @@ export function NewProjectDialog({
           role: draft.role,
           tier: hasTier(draft.role) ? (draft.tier as Tier) : null,
           runsOn: [
-            harnessName(draft.role === "designer" ? draft.harness || designerId : draft.harness),
+            harnessName(draft.role === "designer" ? draft.harness || designerId : draft.harness, harnesses ?? undefined),
             draft.role === "designer" ? null : draft.model,
             draft.role === "designer" ? null : draft.effort,
           ]
@@ -379,11 +379,11 @@ export function NewProjectDialog({
         ...expandedSlots.flatMap(({ draft, backups, names }) => {
           const kind = draft.role === "lead" ? "lead" : "taking";
           return [
-            ...names.map((instanceName) => ({ ...specOf(draft, kind), name: instanceName })),
+            ...names.map((instanceName) => ({ ...specOf(draft, kind, designerId), name: instanceName })),
             ...names.flatMap((instanceName, at) => {
               const bk = backups[at];
               return bk
-                ? [{ ...specOf({ ...bk, name: backupName(bk, instanceName), role: draft.role, tier: "" }, kind), backupOf: instanceName, tier: null }]
+                ? [{ ...specOf({ ...bk, name: backupName(bk, instanceName), role: draft.role, tier: "" }, kind, designerId), backupOf: instanceName, tier: null }]
                 : [];
             }),
           ];

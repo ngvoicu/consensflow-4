@@ -34,11 +34,15 @@ const PI: HarnessView = { id: "pi", displayName: "Pi", installed: true, canGener
 
 /**
  * A host whose Pi lists `lists[n]` on its n-th read (the last again after them), each read
- * answered when the test lets it go, or at once.
+ * answered when the test lets it go, or at once; its harnesses likewise, when `harnessesHeld`.
  */
-function host(lists: Listed[], { held = false, harnesses = [PI] }: { held?: boolean; harnesses?: HarnessView[] } = {}) {
+function host(
+  lists: Listed[],
+  { held = false, harnesses = [PI], harnessesHeld = false }: { held?: boolean; harnesses?: HarnessView[]; harnessesHeld?: boolean } = {},
+) {
   const calls: BoardCall[] = [];
   const waiting: Array<() => void> = [];
+  const harnessesWaiting: Array<() => void> = [];
   let reads = 0;
   const bridge: Bridge = {
     onEvent: () => () => undefined,
@@ -48,6 +52,9 @@ function host(lists: Listed[], { held = false, harnesses = [PI] }: { held?: bool
       }
       calls.push(request.call);
       if (request.call.call === "harnesses") {
+        if (harnessesHeld) {
+          await new Promise<void>((go) => harnessesWaiting.push(go));
+        }
         return { kind: "board", reply: { reply: "harnesses", harnesses } };
       }
       if (request.call.call === "models") {
@@ -79,6 +86,14 @@ function host(lists: Listed[], { held = false, harnesses = [PI] }: { held?: bool
     answer: async () => {
       await act(async () => {
         for (const go of waiting.splice(0)) {
+          go();
+        }
+      });
+    },
+    /** Lets every ask for the host's harnesses so far be answered. */
+    answerHarnesses: async () => {
+      await act(async () => {
+        for (const go of harnessesWaiting.splice(0)) {
           go();
         }
       });
@@ -446,5 +461,72 @@ describe("the image designer's harness", () => {
     expect(at.textContent).toContain("Runs on Codex, which cannot generate images here: pick Antigravity to draw. No model, effort or tier to pick.");
     await send(at);
     expect(sent(pi.calls, "memberChange")).toMatchObject([{ name: "d1", harness: "codex", model: null, effort: null }]);
+  });
+
+  it("clears a designer's own arguments on asking, and keeps its harness", async () => {
+    const pi = host([[luna]], { harnesses: both });
+    const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board([d1])} onChanged={() => undefined} onClose={() => undefined} />);
+    await act(async () => button(at, "Edit d1").click());
+    expect(at.querySelector(".member-args code")?.textContent).toBe("--image-size 1024");
+    await act(async () => button(at, "Clear the arguments of d1").click());
+    expect(at.querySelector(".member-args")).toBeNull();
+    expect(value(at, "Harness for d1")).toBe("codex");
+    await send(at);
+    expect(sent(pi.calls, "memberChange")).toEqual([
+      expect.objectContaining({ name: "d1", harness: "codex", model: null, effort: null, read: null, args: [] }),
+    ]);
+  });
+
+  it("offers no model name to an image designer being changed, as it does to a member with a model", async () => {
+    const w1: MemberView = { ...d1, name: "w1", role: "worker", harness: "pi", model: "openai/gpt-5.6-luna", modelName: "openai/gpt-5.6-luna", effort: "low", args: [], tier: "standard" };
+    const pi = host([[luna]], { harnesses: both });
+    const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board([d1, w1])} onChanged={() => undefined} onClose={() => undefined} />);
+    const useModelName = () => [...at.querySelectorAll("button")].filter((one) => one.textContent === "Use model name");
+    await act(async () => button(at, "Edit w1").click());
+    await pi.answer();
+    expect(useModelName()).toHaveLength(1);
+    await act(async () => button(at, "Edit d1").click());
+    expect(field(at, "Name for d1")).toBeTruthy();
+    expect(useModelName()).toHaveLength(0);
+  });
+});
+
+describe("a new image designer while the host has not yet said which harnesses it runs", () => {
+  const drawing = (id: string, displayName: string, canGenerateImages: boolean, installed = true): HarnessView => ({ id, displayName, installed, canGenerateImages, supportsMcp: true });
+  const card = (at: HTMLElement, name: string) => at.querySelector(`.slot-card[data-member='${name}'] .member-meta`)?.textContent;
+  /** A New project form with an image designer hired before the host has named its harnesses. */
+  const hiredEarly = async (harnesses: HarnessView[]) => {
+    const pi = host([[luna]], { harnessesHeld: true, harnesses });
+    const at = await page(() => <NewProjectDialog bridge={pi.bridge} onStarted={() => undefined} onClose={() => undefined} />);
+    set(field(at, "directory"), "/work/p");
+    await act(async () => button(at, "Hire image designer").click());
+    return { pi, at };
+  };
+  /** The Chief on Pi, its models read, and the project started. */
+  const start = async (pi: ReturnType<typeof host>, at: HTMLElement) => {
+    set(field(at, "Harness for the Chief"), "pi");
+    await pi.answer();
+    await send(at);
+  };
+
+  it("is not put on Codex while it waits, and goes on Antigravity where only Antigravity can draw, its panel closed meanwhile", async () => {
+    const { pi, at } = await hiredEarly([PI, drawing("codex", "Codex", false), drawing("agy", "Antigravity CLI", true)]);
+    // Closed before the host answers: nothing is left to settle its harness when it does.
+    await act(async () => at.querySelector<HTMLButtonElement>(".slot-panel-close")?.click());
+    expect(at.querySelector("select[aria-label='Harness for worker 1']")).toBeNull();
+    await pi.answerHarnesses();
+    // Named on its card as the host names it.
+    expect(card(at, "d1")).toBe("Antigravity CLI");
+    await start(pi, at);
+    expect(sent(pi.calls, "projectStart")).toMatchObject([{ members: [{ name: "chief" }, { name: "d1", role: "designer", harness: "agy", model: null, effort: null, read: null, tier: null }] }]);
+  });
+
+  it("goes on Antigravity once the host says Codex is not on this computer and Antigravity is", async () => {
+    const { pi, at } = await hiredEarly([PI, drawing("codex", "Codex", true, false), drawing("agy", "Antigravity", true)]);
+    await pi.answerHarnesses();
+    expect(value(at, "Harness for worker 1")).toBe("agy");
+    expect(card(at, "d1")).toBe("Antigravity");
+    await start(pi, at);
+    expect(sent(pi.calls, "projectStart")).toMatchObject([{ members: [{ name: "chief" }, { name: "d1", role: "designer", harness: "agy", model: null, effort: null, read: null, tier: null }] }]);
   });
 });

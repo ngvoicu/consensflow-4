@@ -30,6 +30,10 @@ describe("a member in a dialog", () => {
     expect(specOf({ ...draft, harness: "codex" }, "taking")).toMatchObject({ harness: "codex", model: null, effort: null, read: null, tier: null });
     // None picked yet: Codex.
     expect(specOf({ ...draft, harness: "" }, "taking")).toMatchObject({ harness: "codex", model: null, effort: null, read: null, tier: null });
+    // None picked yet, on a host whose pick is Antigravity: Antigravity.
+    expect(specOf({ ...draft, harness: "" }, "taking", "agy")).toMatchObject({ harness: "agy", model: null, effort: null, read: null, tier: null });
+    // The fallback is the designer's only: no other member is moved onto it.
+    expect(specOf({ ...draft, role: "worker", harness: "" }, "taking", "agy")).toMatchObject({ harness: "" });
   });
 });
 
@@ -46,6 +50,24 @@ describe("the harnesses an image designer may run on", () => {
     expect(designerHarness([h("codex", false), h("agy", true)])).toBe("agy");
     expect(designerHarness([h("claude", false)])).toBe("codex");
     expect(designerHarness(undefined)).toBe("codex");
+  });
+
+  it("prefer one on this computer: Codex when it is, else the first that is, else as if none were", () => {
+    const at = (id: string, canGenerateImages: boolean, installed: boolean) => ({ id, canGenerateImages, installed });
+    // Codex on this computer.
+    expect(designerHarness([at("agy", true, true), at("codex", true, true)])).toBe("codex");
+    expect(designerHarness([at("agy", true, false), at("codex", true, true)])).toBe("codex");
+    // Codex not on this computer, Antigravity is: Antigravity, whatever the host's order.
+    expect(designerHarness([at("codex", true, false), at("agy", true, true)])).toBe("agy");
+    expect(designerHarness([at("agy", true, true), at("codex", true, false)])).toBe("agy");
+    // Neither on this computer: Codex, as when the host says nothing of either.
+    expect(designerHarness([at("agy", true, false), at("codex", true, false)])).toBe("codex");
+    expect(designerHarness([h("agy", true), h("codex", true)])).toBe("codex");
+    // Only Antigravity can draw: Antigravity, on this computer or not.
+    expect(designerHarness([at("codex", false, true), at("agy", true, true)])).toBe("agy");
+    expect(designerHarness([at("codex", false, true), at("agy", true, false)])).toBe("agy");
+    // One on this computer that cannot draw does not count.
+    expect(designerHarness([at("claude", false, true), at("agy", true, false), at("codex", true, false)])).toBe("codex");
   });
 });
 

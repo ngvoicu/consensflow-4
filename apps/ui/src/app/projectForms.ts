@@ -36,12 +36,20 @@ export function imageHarnesses<H extends Pick<HarnessView, "id" | "canGenerateIm
 }
 
 /**
- * The harness a new image designer starts on: Codex when the host says it can draw, else the
- * first harness that can, else Codex.
+ * The harness a new image designer starts on, among those the host says can draw: Codex when
+ * it is on this computer, else the first that is; failing those, Codex when it can draw, else
+ * the first that can; else Codex. A harness the host does not say is installed is not counted
+ * as on this computer.
  */
-export function designerHarness(harnesses?: ReadonlyArray<Pick<HarnessView, "id" | "canGenerateImages">> | null): string {
+export function designerHarness(
+  harnesses?: ReadonlyArray<Pick<HarnessView, "id" | "canGenerateImages"> & { installed?: boolean }> | null,
+): string {
   const able = imageHarnesses(harnesses);
-  return (able.find((h) => h.id === DEFAULT_DESIGNER_HARNESS) ?? able[0])?.id ?? DEFAULT_DESIGNER_HARNESS;
+  const here = able.filter((h) => h.installed === true);
+  return (
+    (here.find((h) => h.id === DEFAULT_DESIGNER_HARNESS) ?? here[0] ?? able.find((h) => h.id === DEFAULT_DESIGNER_HARNESS) ?? able[0])?.id ??
+    DEFAULT_DESIGNER_HARNESS
+  );
 }
 
 /** A role's display label: "frontend designer" for frontend, "image designer" for designer, else its word. */
@@ -136,14 +144,18 @@ export function draftOf(member: MemberView): MemberDraft {
   };
 }
 
-/** Builds a wire `MemberSpec` from a form draft. */
-export function specOf(draft: MemberDraft, kind: "chief" | "lead" | "counsel" | "taking"): MemberSpec {
+/**
+ * Builds a wire `MemberSpec` from a form draft. An image designer with no harness picked yet
+ * (sent before its form settled on one) goes on `designerFallback`: the host's own pick from
+ * `designerHarness`, where the dialog has it.
+ */
+export function specOf(draft: MemberDraft, kind: "chief" | "lead" | "counsel" | "taking", designerFallback: string = DEFAULT_DESIGNER_HARNESS): MemberSpec {
   const role: MemberRole = kind === "taking" ? draft.role : kind;
   const designer = role === "designer";
   return {
     name: draft.name.trim(),
     role,
-    harness: designer ? draft.harness || DEFAULT_DESIGNER_HARNESS : draft.harness,
+    harness: designer ? draft.harness || designerFallback : draft.harness,
     model: designer || draft.model === "" ? null : draft.model,
     effort: designer || draft.model === "" || draft.effort === "" ? null : draft.effort,
     read: designer ? null : draft.read,

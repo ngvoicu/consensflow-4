@@ -79,14 +79,17 @@ export function MemberFields({
   latest.current = { draft, onChange };
 
   // The image designer runs on a harness that can generate images, with that harness's own
-  // image model: nothing to pick. A new one starts on the default; one on the board keeps its
-  // harness (and its arguments), only a model or effort it should not have is cleared.
+  // image model: nothing to pick. A new one starts on the host's pick once the host has said
+  // which harnesses it runs (until then its harness stays unpicked, and is shown as the
+  // default); one on the board keeps its harness (and its arguments), only a model or effort
+  // it should not have is cleared.
+  const pending = harnesses === null;
   useEffect(() => {
     if (!designer) {
       return;
     }
     const cur = latest.current.draft;
-    const misplaced = cur.harness === "" || (fresh && drawingIds !== "" && !drawingIds.split(" ").includes(cur.harness));
+    const misplaced = !pending && (cur.harness === "" || (fresh && drawingIds !== "" && !drawingIds.split(" ").includes(cur.harness)));
     const next = misplaced
       ? { ...cur, harness: designerId, model: "", effort: "", read: null, args: [] }
       : cur.model !== "" || cur.effort !== ""
@@ -96,7 +99,7 @@ export function MemberFields({
       latest.current.draft = next;
       latest.current.onChange(next);
     }
-  }, [designer, designerId, drawingIds, fresh]);
+  }, [designer, designerId, drawingIds, fresh, pending]);
 
   // What a member already on the board runs on, as the form was opened on it: kept as it is
   // until another is picked, its harness's own model too.
