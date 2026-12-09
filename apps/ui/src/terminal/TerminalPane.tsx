@@ -1,6 +1,6 @@
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import type { Bridge } from "../host/bridge";
 import { openExternalLink } from "../host/tauriShell";
 import { MIN_COLS, MIN_ROWS, PaneSession, usableGrid } from "./paneSession";
@@ -98,7 +98,6 @@ export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, 
   notSent.current = onNotSent;
   const exitedRef = useRef(onExited);
   exitedRef.current = onExited;
-  const [partialRestored, setPartialRestored] = useState(false);
 
   useEffect(() => {
     const element = holder.current;
@@ -160,7 +159,6 @@ export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, 
       return true;
     };
 
-    setPartialRestored(false);
     const shown = new PaneSession({
       bridge,
       paneId,
@@ -180,7 +178,6 @@ export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, 
       },
       onNotSent: (why) => notSent.current?.(why),
       onExited: (code) => exitedRef.current?.(code),
-      onTruncated: () => setPartialRestored(true),
     });
     session.current = shown;
 
@@ -274,14 +271,6 @@ export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, 
 
   return (
     <div className="terminal-wrap">
-      {partialRestored ? (
-        <div className="partial-scrollback-badge" role="status">
-          <span>Partial scrollback restored</span>
-          <button type="button" className="badge-dismiss" aria-label="Dismiss partial scrollback notice" onClick={() => setPartialRestored(false)}>
-            ×
-          </button>
-        </div>
-      ) : null}
       <div ref={holder} className="terminal-host" />
     </div>
   );

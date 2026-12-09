@@ -21,6 +21,19 @@ export function formatUtcTime(ms: number): string {
   return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
 }
 
+/**
+ * Formats epoch milliseconds as `YYYY-MM-DD HH:MM` in this computer's own time zone, or
+ * {@link UNKNOWN_TIME}. Built from the date's local parts, so it reads the same in every locale.
+ */
+export function formatLocalTime(ms: number): string {
+  const d = new Date(ms);
+  if (!Number.isFinite(d.getTime())) {
+    return UNKNOWN_TIME;
+  }
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 /** Where a message stands on its way to its recipient. */
 export type DeliveryStatus = "pending" | "declined" | "replaced" | "read" | "unreached" | "unread";
 

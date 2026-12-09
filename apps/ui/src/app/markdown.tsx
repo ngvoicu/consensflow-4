@@ -219,6 +219,93 @@ function isBlockStart(lines: readonly string[], at: number): boolean {
   );
 }
 
+/** A list line: its indent, its marker (`-`, `*`, `+`, or a number and a dot), and its words. */
+const LIST_ITEM = /^(\s*)([-*+]|(\d+)\.)\s+(.*)$/;
+
+interface ListItem {
+  text: string;
+  children: MdList[];
+}
+interface MdList {
+  ordered: boolean;
+  /** The number its first item has: an ordered list goes on counting from there. */
+  start: number;
+  indent: number;
+  items: ListItem[];
+}
+
+/**
+ * The lists a run of list lines holds. An item indented past the item above it is nested in
+ * that item; one back at an earlier indent goes on that level's list; a change between numbered
+ * and bulleted at the same indent starts a list beside the last.
+ */
+function parseLists(run: readonly string[]): MdList[] {
+  const roots: MdList[] = [];
+  const open: Array<{ list: MdList; parent: ListItem | null }> = [];
+  for (const raw of run) {
+    const match = LIST_ITEM.exec(raw);
+    if (!match) continue;
+    const indent = (match[1] ?? "").replace(/\t/g, "    ").length;
+    const ordered = match[3] !== undefined;
+    const item: ListItem = { text: match[4] ?? "", children: [] };
+    const fresh = (): MdList => ({ ordered, start: ordered ? Number(match[3]) : 1, indent, items: [item] });
+    while (open.length > 0 && indent < (open.at(-1)?.list.indent ?? 0)) {
+      open.pop();
+    }
+    const top = open.at(-1);
+    if (!top) {
+      const list = fresh();
+      roots.push(list);
+      open.push({ list, parent: null });
+    } else if (indent > top.list.indent) {
+      const parent = top.list.items.at(-1) ?? null;
+      const list = fresh();
+      parent?.children.push(list);
+      open.push({ list, parent });
+    } else if (top.list.ordered === ordered) {
+      top.list.items.push(item);
+    } else {
+      const list = fresh();
+      (top.parent ? top.parent.children : roots).push(list);
+      open[open.length - 1] = { list, parent: top.parent };
+    }
+  }
+  return roots;
+}
+
+function renderList(list: MdList, key: string, resolveLink?: InternalLinkResolver): ReactNode {
+  const items = list.items.map((item, idx) => {
+    const itemKey = `${key}-${idx}`;
+    const nested = item.children.map((child, at) => renderList(child, `${itemKey}-l${at}`, resolveLink));
+    const taskMatch = list.ordered ? null : /^\[([ xX])\]\s+(.*)$/.exec(item.text);
+    if (taskMatch) {
+      const checked = (taskMatch[1] ?? "").toLowerCase() === "x";
+      return (
+        <li key={itemKey} className="md-task">
+          <input type="checkbox" checked={checked} readOnly tabIndex={-1} aria-label={checked ? "Done" : "Not done"} />
+          <span>{renderInline(taskMatch[2] ?? "", `${itemKey}-i`, resolveLink)}</span>
+          {nested}
+        </li>
+      );
+    }
+    return (
+      <li key={itemKey}>
+        {renderInline(item.text, `${itemKey}-i`, resolveLink)}
+        {nested}
+      </li>
+    );
+  });
+  return list.ordered ? (
+    <ol key={key} className="md-list" start={list.start !== 1 ? list.start : undefined}>
+      {items}
+    </ol>
+  ) : (
+    <ul key={key} className="md-list">
+      {items}
+    </ul>
+  );
+}
+
 /** Safe Markdown renderer for assistant prose, compaction summaries, and spec documents (`A2-17`). */
 export function SafeMarkdown({
   text,
@@ -355,49 +442,16 @@ export function SafeMarkdown({
       continue;
     }
 
-    // Unordered list (with GFM task-list checkboxes)
-    if (/^\s*[-*+]\s+/.test(line)) {
-      const items: string[] = [];
-      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i] ?? "")) {
-        items.push((lines[i] ?? "").replace(/^\s*[-*+]\s+/, ""));
+    // Lists, ordered and unordered (with GFM task-list checkboxes): a run of list lines, items
+    // indented under an item nested in it.
+    if (LIST_ITEM.test(line)) {
+      const run: string[] = [];
+      while (i < lines.length && LIST_ITEM.test(lines[i] ?? "")) {
+        run.push(lines[i] ?? "");
         i += 1;
       }
-      const key = `ul-${blockId++}`;
-      blocks.push(
-        <ul key={key} className="md-list">
-          {items.map((item, idx) => {
-            const taskMatch = /^\[([ xX])\]\s+(.*)$/.exec(item);
-            if (taskMatch) {
-              const checked = (taskMatch[1] ?? "").toLowerCase() === "x";
-              return (
-                <li key={`${key}-${idx}`} className="md-task">
-                  <input type="checkbox" checked={checked} readOnly tabIndex={-1} aria-label={checked ? "Done" : "Not done"} />
-                  <span>{renderInline(taskMatch[2] ?? "", `${key}-i${idx}`, resolveLink)}</span>
-                </li>
-              );
-            }
-            return <li key={`${key}-${idx}`}>{renderInline(item, `${key}-i${idx}`, resolveLink)}</li>;
-          })}
-        </ul>,
-      );
-      continue;
-    }
-
-    // Ordered list
-    if (/^\s*\d+\.\s+/.test(line)) {
-      const items: string[] = [];
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i] ?? "")) {
-        items.push((lines[i] ?? "").replace(/^\s*\d+\.\s+/, ""));
-        i += 1;
-      }
-      const key = `ol-${blockId++}`;
-      blocks.push(
-        <ol key={key} className="md-list">
-          {items.map((item, idx) => (
-            <li key={`${key}-${idx}`}>{renderInline(item, `${key}-i${idx}`, resolveLink)}</li>
-          ))}
-        </ol>,
-      );
+      const at = blockId++;
+      parseLists(run).forEach((list, idx) => blocks.push(renderList(list, `l-${at}-${idx}`, resolveLink)));
       continue;
     }
 

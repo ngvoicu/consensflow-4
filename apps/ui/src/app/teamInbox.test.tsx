@@ -23,6 +23,7 @@ import {
   deliverySummary,
   filterBoardMessages,
   filtersActive,
+  formatLocalTime,
   formatUtcTime,
   KIND_LABELS,
   LOG_PAGE_LIMIT,
@@ -204,8 +205,11 @@ const settle = async () => {
   });
 };
 
-const ids = (scope: ParentNode) => [...scope.querySelectorAll(".board-message")].map((one) => one.getAttribute("data-id"));
-const statuses = (scope: ParentNode) => [...scope.querySelectorAll(".board-message")].map((one) => one.getAttribute("data-delivery"));
+// A message is an `li[data-id]`: a dense row in the Team inbox, a conversation entry in a task's drawer.
+const ids = (scope: ParentNode) => [...scope.querySelectorAll("li[data-id]")].map((one) => one.getAttribute("data-id"));
+const statuses = (scope: ParentNode) => [...scope.querySelectorAll("li[data-id]")].map((one) => one.getAttribute("data-delivery"));
+/** The drawer's Messages tab, its words and its count: `Messages 7`. */
+const messagesTab = (scope: ParentNode) => [...scope.querySelectorAll("[role='tab']")].find((one) => one.textContent?.startsWith("Messages"));
 const button = (scope: ParentNode, words: string) => [...scope.querySelectorAll<HTMLButtonElement>("button")].find((one) => one.textContent?.trim() === words);
 
 function choose(select: HTMLSelectElement | null, value: string) {
@@ -360,20 +364,37 @@ describe("a task's message thread in its drawer", () => {
 
     expect(host.calls).toEqual([{ call: "logPage", task_id: "T-1", limit: LOG_PAGE_LIMIT }]);
     const section = page.querySelector("[data-section='messages']")!;
-    expect(section.querySelector(".drawer-section-head")?.textContent).toBe("Messages (7)");
+    expect(messagesTab(page)?.textContent).toBe("Messages 7");
     expect(ids(section)).toEqual(["m-1", "m-2", "m-3", "m-4", "m-7", "m-8", "m-9"]);
     expect(statuses(section)).toEqual(["read", "read", "unread", "unreached", "replaced", "declined", "read"]);
-    expect([...section.querySelectorAll(".board-message-status")].map((one) => one.textContent)).toEqual(["Read", "Read", "Unread", "Unreached", "Replaced", "Declined", "Read"]);
-    expect([...section.querySelectorAll(".board-message-kind")].map((one) => one.textContent)).toEqual(["task", "question", "answer", "note", "result", "reminder", "result"]);
+    expect([...section.querySelectorAll(".thread-status")].map((one) => one.textContent)).toEqual(["Read", "Read", "Unread", "Unreached", "Replaced", "Declined", "Read"]);
+    // Every kind is on its entry; the thread names it when it is more than a note.
+    expect([...section.querySelectorAll("li[data-id]")].map((one) => one.getAttribute("data-kind"))).toEqual(["task", "question", "answer", "note", "result", "nudge", "result"]);
+    expect([...section.querySelectorAll(".thread-kind")].map((one) => one.textContent)).toEqual(["task", "question", "answer", "result", "reminder", "result"]);
 
+    // Who spoke, to whom: the task's holder apart from those who coordinate it, and the person.
     const answer = section.querySelector("[data-id='m-3']")!;
-    expect(answer.querySelector(".board-message-route")?.textContent).toBe("chief → w1");
-    expect(answer.querySelector(".board-message-reply")?.textContent).toBe("reply to m-2");
-    expect(section.querySelector("[data-id='m-1'] .board-message-reply")).toBeNull();
-    // When it was sent, and read.
-    expect(section.querySelector("[data-id='m-1'] time")?.textContent).toBe("2026-12-09 14:01");
-    expect(section.querySelector("[data-id='m-1'] time")?.getAttribute("title")).toBe("Sent 2026-12-09 14:01 UTC · read 2026-12-09 14:01 UTC");
-    expect(section.querySelector("[data-id='m-1'] .board-message-status")?.getAttribute("title")).toBe("Read 2026-12-09 14:01 UTC");
+    expect(answer.getAttribute("data-speaker")).toBe("chief");
+    expect(answer.querySelector(".thread-author")?.textContent).toBe("@chief");
+    expect(answer.querySelector(".thread-to")?.textContent).toBe("to @w1");
+    expect(answer.querySelector(".thread-to")?.getAttribute("title")).toBe("chief → w1");
+    expect(answer.querySelector(".thread-reply")?.textContent).toBe("reply to m-2");
+    expect(answer.querySelector(".thread-id")?.textContent).toBe("m-3");
+    expect(section.querySelector("[data-id='m-1'] .thread-reply")).toBeNull();
+    expect(section.querySelector("[data-id='m-2']")?.getAttribute("data-speaker")).toBe("assignee");
+    expect(section.querySelector("[data-id='m-2'] .thread-role")?.textContent).toMatch(/· assignee$/);
+    expect(section.querySelector("[data-id='m-4']")?.getAttribute("data-speaker")).toBe("you");
+    expect(section.querySelector("[data-id='m-4'] .thread-author")?.textContent).toBe("You");
+    expect(section.querySelector("[data-id='m-8']")?.getAttribute("data-speaker")).toBe("board");
+    // When it was sent, in local time; local and UTC, sent and read, when pointed at.
+    const sent = BASE + 60_000;
+    const read = BASE + 90_000;
+    const time = section.querySelector("[data-id='m-1'] time");
+    expect(time?.textContent).toBe(formatLocalTime(sent).slice(11));
+    expect(time?.getAttribute("dateTime")).toBe(new Date(sent).toISOString());
+    expect(time?.getAttribute("title")).toBe(`Sent ${formatLocalTime(sent)} local · 2026-12-09 14:01 UTC\nRead ${formatLocalTime(read)} local · 2026-12-09 14:01 UTC`);
+    expect(section.querySelector("[data-id='m-1'] .thread-status")?.getAttribute("title")).toBe(`Read ${formatLocalTime(read)} local · 2026-12-09 14:01 UTC`);
+    expect(section.querySelector("[data-id='m-3'] .thread-status")?.getAttribute("title")).toBe("Not read yet");
     // Links in its words are links; no task badge in a task's own thread.
     expect(section.querySelector("[data-id='m-2'] a.md-link")?.getAttribute("href")).toBe("https://example.com/spec");
     expect(section.querySelector(".board-message-task")).toBeNull();
@@ -386,7 +407,7 @@ describe("a task's message thread in its drawer", () => {
     const host = makeHost();
     const page = mount(<TaskDrawer bridge={host.bridge} board={makeBoard([task("T-3")])} task={task("T-3")} onClose={() => undefined} onChanged={() => undefined} />);
     await settle();
-    expect(page.querySelector("[data-section='messages'] .drawer-section-head")?.textContent).toBe("Messages (0)");
+    expect(messagesTab(page)?.textContent).toBe("Messages 0");
     expect(page.querySelector("[data-section='messages'] .drawer-hint")?.textContent).toBe("No board messages recorded for this task yet.");
   });
 
@@ -407,7 +428,7 @@ describe("a task's message thread in its drawer", () => {
     await act(async () => host.pending[0]?.resolve(answerLog([...LOG, msg(11, { body: "one more", readAtMs: BASE })])));
     await settle();
     expect(ids(page)).toHaveLength(8);
-    expect(page.querySelector("[data-section='messages'] .drawer-section-head")?.textContent).toBe("Messages (8)");
+    expect(messagesTab(page)?.textContent).toBe("Messages 8");
   });
 
   it("says a failed read inside the thread only, and the task's buttons go on working", async () => {
@@ -508,7 +529,7 @@ describe("a task's long thread, a page at a time", () => {
   const drawer = (host: ReturnType<typeof makeHost>, one: TaskView, change = 1) => (
     <TaskDrawer bridge={host.bridge} board={makeBoard([task("T-1"), task("T-2")], change)} task={one} onClose={() => undefined} onChanged={() => undefined} />
   );
-  const head = (page: HTMLElement) => page.querySelector("[data-section='messages'] .drawer-section-head")?.textContent;
+  const head = (page: HTMLElement) => messagesTab(page)?.textContent;
   const more = (page: HTMLElement) => page.querySelector("[data-section='messages'] .board-messages-more");
 
   it("reads only the task's latest page, says older ones are left, and puts them in front on asking", async () => {
@@ -517,12 +538,12 @@ describe("a task's long thread, a page at a time", () => {
     const page = mount(drawer(host, task("T-1")));
     await settle();
     expect(host.calls).toEqual([{ call: "logPage", task_id: "T-1", limit: LOG_PAGE_LIMIT }]);
-    expect(head(page)).toBe("Messages (200+)");
+    expect(head(page)).toBe("Messages 200+");
     expect(ids(page)[0]).toBe("m-51");
     expect(ids(page).at(-1)).toBe("m-250");
     // The way to earlier messages is above the oldest-first thread.
     expect(more(page)?.getAttribute("data-at")).toBe("top");
-    expect(more(page)?.nextElementSibling?.classList.contains("board-messages")).toBe(true);
+    expect(more(page)?.nextElementSibling?.classList.contains("thread-day")).toBe(true);
 
     host.setLog("defer");
     act(() => button(page, "Load earlier messages")?.click());
@@ -533,7 +554,7 @@ describe("a task's long thread, a page at a time", () => {
     await act(async () => host.pending[0]?.resolve(answerPage(long, host.pending[0]?.call)));
     await settle();
     expect(ids(page)).toEqual(long.map((one) => one.id));
-    expect(head(page)).toBe("Messages (250)");
+    expect(head(page)).toBe("Messages 250");
     expect(more(page)).toBeNull();
   });
 
@@ -555,7 +576,7 @@ describe("a task's long thread, a page at a time", () => {
     expect(ids(page)).toEqual(longLog(251).map((each) => each.id));
     expect(page.querySelector("[data-id='m-250']")?.getAttribute("data-delivery")).toBe("read");
     expect(page.querySelector("[data-id='m-251']")?.getAttribute("data-delivery")).toBe("unread");
-    expect(head(page)).toBe("Messages (251)");
+    expect(head(page)).toBe("Messages 251");
     expect(more(page)).toBeNull();
 
     // More new messages than a page came since: nothing joins them up, so the latest page is all there is.
@@ -564,7 +585,7 @@ describe("a task's long thread, a page at a time", () => {
     await settle();
     expect(ids(page)[0]).toBe("m-301");
     expect(ids(page)).toHaveLength(200);
-    expect(head(page)).toBe("Messages (200+)");
+    expect(head(page)).toBe("Messages 200+");
     expect(button(page, "Load earlier messages")?.disabled).toBe(false);
   });
 
@@ -586,7 +607,7 @@ describe("a task's long thread, a page at a time", () => {
     await act(async () => host.pending[0]?.resolve(answerPage(newer, host.pending[0]?.call)));
     await settle();
     expect(ids(page)).toEqual(newer.map((each) => each.id));
-    expect(head(page)).toBe("Messages (251)");
+    expect(head(page)).toBe("Messages 251");
   });
 
   it("says an earlier page that failed beside its button, keeps the thread, and may be pressed again", async () => {
@@ -628,7 +649,7 @@ describe("a task's long thread, a page at a time", () => {
     await settle();
     expect(ids(page)).toHaveLength(200);
     expect(ids(page).every((id) => Number(id?.slice(2)) % 2 === 0)).toBe(true);
-    expect(head(page)).toBe("Messages (200+)");
+    expect(head(page)).toBe("Messages 200+");
     expect(button(page, "Load earlier messages")?.disabled).toBe(false);
   });
 

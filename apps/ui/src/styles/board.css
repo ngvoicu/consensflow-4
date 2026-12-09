@@ -638,22 +638,76 @@ tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), tran
 
 /* One task and its story. */
 .drawer:focus { outline: none; }
+/* A comfortable reading width by default; wider on asking (the choice is kept), and never wider
+   than the room it opens over. */
 .drawer {
   position: absolute;
   inset: 0 0 0 auto;
-  width: min(640px, 100%);
+  width: min(720px, 100%);
   background: var(--panel);
   border-left: 1px solid var(--line);
   box-shadow: -18px 0 40px var(--shadow);
   display: flex;
   flex-direction: column;
   z-index: 5;
+  transition: width .18s ease;
 }
-/* The task's head (its title, how it stands, its buttons) stays at the drawer's top, as the
-   board's column heads do on the board: the rest scrolls under its hairline. */
-.drawer-top { flex: none; padding: 16px 18px 12px; border-bottom: 1px solid var(--line-soft); }
+.drawer[data-wide="true"] { width: min(1120px, 100%); }
+/* The task's head (its title, how it stands, its buttons) and its two views' tabs stay at the
+   drawer's top, as the board's column heads do on the board: each view scrolls under them. */
+.drawer-top { flex: none; padding: 16px 18px 4px; }
 .drawer-body { flex: 1; min-height: 0; overflow: auto; padding: 14px 18px 28px; }
-.drawer-head { display: flex; align-items: center; gap: 10px; }
+.drawer-panel:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.drawer-head { display: flex; align-items: center; gap: 8px; }
+.drawer-head .drawer-width { flex: none; width: 30px; height: 28px; border-radius: 6px; }
+.drawer-head .drawer-width .icon { width: 15px; height: 15px; }
+.drawer-width[aria-pressed="true"] { color: var(--text); border-color: var(--violet); background: rgba(124, 58, 237, .18); }
+.drawer-head .icon-button[data-tip]:is(:hover, :focus-visible)::after { left: auto; right: 0; }
+/* Where the room is narrower than the drawer, wide or not is the same: nothing to press. */
+@media (max-width: 760px) { .drawer-head .drawer-width { display: none; } }
+
+/* Details and Messages: underlined tabs on the head's hairline; the chosen one lit violet. */
+.drawer-tabs { flex: none; display: flex; gap: 2px; padding: 0 10px; border-bottom: 1px solid var(--line-soft); }
+.drawer-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 10px 10px 11px;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: 600 12.5px/1 var(--ui);
+  cursor: pointer;
+}
+.drawer-tab::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: transparent;
+  transition: background .15s, box-shadow .15s;
+}
+.drawer-tab:hover { color: var(--text); }
+.drawer-tab[aria-selected="true"] { color: var(--text); }
+.drawer-tab[aria-selected="true"]::after { background: var(--violet); box-shadow: 0 0 10px var(--glow); }
+.drawer-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; border-radius: 6px; }
+.drawer-tab-count {
+  min-width: 20px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line-soft);
+  background: var(--panel-raised);
+  font: 600 10.5px/1.2 var(--mono);
+  color: var(--muted);
+  text-align: center;
+}
+.drawer-tab[aria-selected="true"] .drawer-tab-count { color: var(--text); border-color: var(--line); }
+.drawer-tab .drawer-tab-count[data-tone="pending"] { color: #e879f9; border-color: rgba(232, 121, 249, .5); background: rgba(232, 121, 249, .1); }
+.drawer-tab .drawer-tab-count[data-tone="unreached"] { color: var(--danger); border-color: rgba(248, 113, 113, .5); background: rgba(248, 113, 113, .1); }
 .drawer-title { margin: 0; flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
 .drawer-title .card-number {
   flex: none;
@@ -671,6 +725,8 @@ tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), tran
 .drawer-meta { margin: 8px 0 0; font: 11px var(--mono); color: var(--muted); overflow-wrap: anywhere; }
 /* Its buttons under the line that says how it stands. */
 .drawer-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+.drawer-actions[data-actions="views"] { margin-top: 10px; }
+.drawer-actions[data-actions="views"] .quiet-button { padding: 4px 10px; }
 .drawer-actions > .danger-button { margin-left: auto; }
 .drawer-actions select, .drawer-section select {
   padding: 5px 9px;
@@ -723,6 +779,7 @@ details.drawer-section:not([open]) > summary { margin-bottom: 0; }
 details.drawer-section:not([open]) > summary::before { content: '▸'; }
 details.drawer-section > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 2px; }
 .drawer-text { margin: 0; font-size: 13px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.drawer-markdown { min-width: 0; font-size: 13.5px; line-height: 1.6; white-space: normal; }
 .drawer-section textarea {
   display: block;
   width: 100%;
@@ -736,18 +793,46 @@ details.drawer-section > summary:focus-visible { outline: 2px solid var(--accent
 .drawer-section .drawer-actions { margin-top: 8px; }
 
 
-/* A task's messages: its own panel, last in the drawer, under what may be done with the task. */
-.drawer-section[data-section="messages"] { border-left-color: var(--accent-dim); }
-.drawer-section-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 0 0 8px; }
-.drawer-section-bar > .drawer-section-head { margin: 0; }
+/* Markdown in the drawer: the Brief, the Result, what was verified, and each message's words.
+   Prose keeps a readable measure in a wide drawer; code and tables take the full width and
+   scroll sideways inside it, never past it. */
+:is(.drawer-markdown, .thread-body) .md-p { margin: 0 0 8px; max-width: 82ch; }
+:is(.drawer-markdown, .thread-body) .md-list { margin: 4px 0 8px; padding-left: 20px; max-width: 82ch; }
+:is(.drawer-markdown, .thread-body) .md-list li { margin: 3px 0; }
+:is(.drawer-markdown, .thread-body) .md-list .md-list { margin: 2px 0 4px; }
+:is(.drawer-markdown, .thread-body) li.md-task { list-style: none; display: flex; align-items: flex-start; gap: 8px; margin-left: -18px; }
+:is(.drawer-markdown, .thread-body) li.md-task > input { margin: 5px 0 0; accent-color: var(--violet); pointer-events: none; flex: none; }
+:is(.drawer-markdown, .thread-body) .md-quote { margin: 6px 0 8px; max-width: 82ch; }
+:is(.drawer-markdown, .thread-body) .md-heading { margin: 14px 0 6px; line-height: 1.3; }
+:is(.drawer-markdown, .thread-body) h3.md-heading { font-size: 14.5px; }
+:is(.drawer-markdown, .thread-body) h4.md-heading { font-size: 13.5px; }
+:is(.drawer-markdown, .thread-body) .md-code { max-width: 100%; margin: 8px 0; overflow-x: auto; white-space: pre; overflow-wrap: normal; }
+:is(.drawer-markdown, .thread-body) .md-code code { font: inherit; }
+:is(.drawer-markdown, .thread-body) .md-inline-code { overflow-wrap: anywhere; }
+:is(.drawer-markdown, .thread-body) .md-table {
+  max-width: 100%;
+  margin: 8px 0 10px;
+  overflow-x: auto;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+}
+:is(.drawer-markdown, .thread-body) .md-table table { min-width: 100%; border-collapse: collapse; font-size: 12.5px; line-height: 1.45; }
+:is(.drawer-markdown, .thread-body) .md-table :is(th, td) { padding: 6px 10px; border-bottom: 1px solid var(--line-soft); text-align: left; vertical-align: top; overflow-wrap: normal; }
+:is(.drawer-markdown, .thread-body) .md-table th { background: var(--deep); color: var(--muted); font-weight: 600; font-size: 11.5px; white-space: nowrap; }
+:is(.drawer-markdown, .thread-body) .md-table tr:last-child td { border-bottom: 0; }
+:is(.drawer-markdown, .thread-body) > .md-root > :last-child { margin-bottom: 0; }
+
+/* A task's messages: a conversation, oldest first, in runs of the same day. */
+.thread-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 0 0 14px; }
+.thread-bar-hint { font-size: 11.5px; color: var(--muted); }
 .drawer-section-link { padding: 3px 9px; font-size: 11.5px; }
-.drawer-section .board-messages { margin-top: 2px; }
+.drawer-thread .board-messages-more { margin: 0 0 14px; }
 .drawer-thread-problem {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  margin: 0 0 8px;
+  margin: 0 0 12px;
   padding: 7px 10px;
   border: 1px solid rgba(248, 113, 113, .35);
   border-radius: 6px;
@@ -757,9 +842,140 @@ details.drawer-section > summary:focus-visible { outline: 2px solid var(--accent
   overflow-wrap: anywhere;
 }
 .drawer-thread-problem .quiet-button { flex: none; padding: 3px 9px; font-size: 11.5px; color: var(--text); }
+.thread-day + .thread-day { margin-top: 18px; }
+.thread-day-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 12px;
+  font: 600 10.5px/1.2 var(--mono);
+  letter-spacing: .1em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.thread-day-head::before,
+.thread-day-head::after { content: ""; flex: 1; border-top: 1px solid var(--line-soft); }
+.thread { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
 
-/* One board message, in a task's thread and in the Team inbox: a rail in its kind's colour, a
-   head saying who wrote to whom and how it stands on its way, and its words under the head. */
+/* One message: a round mark in its speaker's colour beside a bubble with who wrote to whom,
+   what kind of message (when more than a note), when, and how it stands on its way; its words;
+   and, small at the foot, its number and what it answers. The task's holder is violet, as work
+   under way is on the board; the Chief lavender, a lead sky, a counsel green, the person amber,
+   the board itself a dashed grey. */
+.thread-message {
+  --speaker: #d4d4d8;
+  --speaker-ink: var(--ink);
+  --kind: var(--muted);
+  --kind-wash: rgba(161, 161, 170, .08);
+  --delivery: var(--muted);
+  --delivery-edge: var(--line-soft);
+  --delivery-wash: transparent;
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+}
+.thread-message[data-speaker="assignee"] { --speaker: var(--violet); }
+.thread-message[data-speaker="chief"] { --speaker: var(--accent); }
+.thread-message[data-speaker="lead"] { --speaker: var(--sky); }
+.thread-message[data-speaker="counsel"] { --speaker: var(--ok); }
+.thread-message[data-speaker="you"] { --speaker: var(--amber); }
+.thread-message[data-kind="task"] { --kind: var(--violet); --kind-wash: rgba(167, 139, 250, .1); }
+.thread-message[data-kind="result"] { --kind: var(--ok); --kind-wash: rgba(110, 231, 183, .08); }
+.thread-message[data-kind="question"] { --kind: var(--amber); --kind-wash: rgba(252, 211, 77, .08); }
+.thread-message[data-kind="answer"] { --kind: var(--accent); --kind-wash: rgba(165, 180, 252, .08); }
+.thread-message[data-kind="handover"] { --kind: var(--sky); --kind-wash: rgba(147, 197, 253, .08); }
+.thread-mark {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  margin-top: 3px;
+  border-radius: 50%;
+  background: var(--speaker);
+  color: var(--speaker-ink);
+  font: 700 10.5px/1 var(--mono);
+  letter-spacing: -.02em;
+}
+.thread-message[data-speaker="you"] .thread-mark { font-size: 8.5px; letter-spacing: 0; }
+.thread-message[data-speaker="assignee"] .thread-mark { box-shadow: 0 0 0 3px rgba(167, 139, 250, .18); }
+.thread-message[data-speaker="board"] .thread-mark { background: var(--panel-raised); border: 1px dashed var(--line); color: var(--muted); }
+.thread-bubble {
+  min-width: 0;
+  padding: 8px 12px 6px;
+  border: 1px solid var(--line-soft);
+  border-radius: 4px 10px 10px 10px;
+  background: var(--strip);
+}
+.thread-message[data-speaker="assignee"] .thread-bubble { border-color: rgba(167, 139, 250, .26); background: linear-gradient(rgba(167, 139, 250, .06), rgba(167, 139, 250, .06)), var(--strip); }
+.thread-message[data-speaker="board"] .thread-bubble { border-style: dashed; background: transparent; }
+.thread-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; font-size: 11.5px; color: var(--muted); }
+.thread-author { font-size: 12.5px; font-weight: 650; color: var(--text); }
+.thread-message[data-speaker="assignee"] .thread-author { color: #c4b5fd; }
+.thread-role { font-size: 11px; }
+.thread-kind {
+  align-self: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--kind) 40%, transparent);
+  background: var(--kind-wash);
+  color: var(--kind);
+  font: 700 9.5px/1.4 var(--mono);
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+.thread-end { margin-left: auto; display: inline-flex; align-items: baseline; gap: 8px; }
+.thread-time { font: 11px var(--mono); white-space: nowrap; cursor: default; }
+.thread-status {
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--delivery-edge);
+  background: var(--delivery-wash);
+  font: 600 10.5px/1.6 var(--ui);
+  color: var(--delivery);
+  white-space: nowrap;
+}
+/* How it stands: read is a quiet tick; unread waits, sky; unreached failed to arrive, red;
+   pending waits for the person's yes, fuchsia; declined and replaced were never delivered. */
+.thread-message[data-delivery="read"] .thread-status { padding: 0; border: 0; font-weight: 500; }
+.thread-message[data-delivery="read"] .thread-status::before { content: "✓ "; color: var(--ok); }
+.thread-message[data-delivery="unread"] { --delivery: var(--sky); --delivery-edge: rgba(147, 197, 253, .45); --delivery-wash: rgba(147, 197, 253, .08); }
+.thread-message[data-delivery="unreached"] { --delivery: var(--danger); --delivery-edge: rgba(248, 113, 113, .55); --delivery-wash: rgba(248, 113, 113, .12); }
+.thread-message[data-delivery="pending"] { --delivery: #e879f9; --delivery-edge: rgba(232, 121, 249, .5); --delivery-wash: rgba(232, 121, 249, .1); }
+.thread-message:is([data-delivery="unreached"], [data-delivery="pending"]) .thread-bubble { border-color: var(--delivery-edge); box-shadow: inset 3px 0 0 var(--delivery); }
+.thread-message:is([data-delivery="declined"], [data-delivery="replaced"]) { --delivery-edge: var(--line); }
+.thread-message:is([data-delivery="declined"], [data-delivery="replaced"]) .thread-status { border-style: dashed; }
+.thread-message:is([data-delivery="declined"], [data-delivery="replaced"]) .thread-body { color: var(--muted); }
+.thread-body { min-width: 0; margin-top: 5px; font-size: 13.5px; line-height: 1.6; color: var(--text); overflow-wrap: anywhere; }
+/* A long message, folded: its first lines, fading out over the way to the rest. */
+.thread-body[data-folded="true"] {
+  max-height: 15em;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(#000 62%, transparent);
+  mask-image: linear-gradient(#000 62%, transparent);
+}
+.thread-foot { display: flex; align-items: center; gap: 10px; min-height: 18px; margin-top: 4px; }
+.thread-fold {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: 999px;
+  background: var(--deep);
+  color: var(--accent);
+  font: 600 11px/1.4 var(--ui);
+  cursor: pointer;
+}
+.thread-fold::after { content: "▾"; font-size: 10px; }
+.thread-fold[aria-expanded="true"]::after { content: "▴"; }
+.thread-fold:hover { color: var(--text); border-color: var(--accent); }
+.thread-ref { margin-left: auto; display: inline-flex; gap: 8px; font: 10.5px/1.4 var(--mono); color: var(--muted); opacity: .75; }
+.thread-message:hover .thread-ref { opacity: 1; }
+
+/* One board message in the Team inbox, as a dense audit row: a rail in its kind's colour, a head
+   saying who wrote to whom and how it stands on its way, and its words under the head. A task's
+   drawer tells its thread as a conversation instead (`.thread-message`, above). */
 .board-messages { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
 /* The way to older messages than those loaded: a quiet button on a dashed rule, where they would
    come in the list; a read of them that failed is said under it. */
@@ -769,7 +985,6 @@ details.drawer-section > summary:focus-visible { outline: 2px solid var(--accent
 .board-messages-more::after { order: 1; }
 .board-messages-more > .quiet-button { flex: none; padding: 3px 11px; font-size: 11.5px; }
 .board-messages-more-problem { order: 2; flex-basis: 100%; text-align: center; font-size: 12px; color: var(--danger); overflow-wrap: anywhere; }
-.drawer-section .board-messages-more { margin: 0 0 8px; }
 .board-message {
   --kind: var(--line);
   --delivery: var(--muted);

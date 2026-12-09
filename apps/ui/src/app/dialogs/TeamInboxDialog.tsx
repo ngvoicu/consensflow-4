@@ -7,6 +7,7 @@ import type { Bridge } from "../../host/bridge";
 import {
   type BoardLog,
   DELIVERY_LABELS,
+  type DeliveryStatus,
   deliveryStatusOf,
   deliverySummary,
   filterBoardMessages,
@@ -32,8 +33,30 @@ export interface MessageTaskLink {
 }
 
 /**
- * One board message as a row: its number, kind, who to whom, what it answers, when, and how it
- * stands on its way (`data-delivery`), over its words. Shared by a task's thread and the Team inbox.
+ * What a message's delivery status says when pointed at. `read` is when it was read, already in
+ * words (in UTC here, in local time in a task's thread); only a read message has one.
+ */
+export function deliveryStatusTitle(status: DeliveryStatus, read: string | null): string {
+  switch (status) {
+    case "read":
+      return read ? `Read ${read}` : "Read";
+    case "unreached":
+      return "Not read yet, and the board noted it did not arrive at the recipient's terminal";
+    case "unread":
+      return "Not read yet";
+    case "pending":
+      return "Withheld: waits for your approval";
+    case "declined":
+      return "Withheld: declined, never delivered";
+    case "replaced":
+      return "Withheld: replaced by a later message, never delivered";
+  }
+}
+
+/**
+ * One board message as a dense audit row: its number, kind, who to whom, what it answers, when,
+ * and how it stands on its way (`data-delivery`), over its words. The Team inbox's; a task's
+ * drawer tells its own thread as a conversation.
  */
 export function BoardMessageEntry({ message, taskLink }: { message: MessageView; taskLink?: MessageTaskLink | undefined }) {
   const status = deliveryStatusOf(message);
@@ -42,18 +65,7 @@ export function BoardMessageEntry({ message, taskLink }: { message: MessageView;
   const sent = formatUtcTime(message.createdAtMs);
   const read = message.readAtMs !== undefined ? formatUtcTime(message.readAtMs) : null;
   const utc = (stamp: string) => (stamp === UNKNOWN_TIME ? "at an unknown time" : `${stamp} UTC`);
-  const statusTitle =
-    status === "read" && read
-      ? `Read ${utc(read)}`
-      : status === "unreached"
-        ? "Not read yet, and the board noted it did not arrive at the recipient's terminal"
-        : status === "unread"
-          ? "Not read yet"
-          : status === "pending"
-            ? "Withheld: waits for your approval"
-            : status === "declined"
-              ? "Withheld: declined, never delivered"
-              : "Withheld: replaced by a later message, never delivered";
+  const statusTitle = deliveryStatusTitle(status, read ? utc(read) : null);
   return (
     <li className="board-message" data-kind={message.kind} data-delivery={status} data-id={message.id}>
       <div className="board-message-head">
