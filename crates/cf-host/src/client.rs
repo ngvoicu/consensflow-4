@@ -1043,7 +1043,9 @@ mod tests {
         // Wait for output to accumulate in scrollback.
         for _ in 0..100 {
             if let Ok(HostResponse::PaneList { panes }) = session.request(HostRequest::PaneList).await {
-                if panes.iter().any(|p| p.pane_id == pane_id && p.seq >= 400_000) {
+                // 400,000 `A` bytes plus `DONE_BIG\n`: waiting only for the `A`s can attach before
+                // `echo DONE_BIG` lands (on an ONLCR PTY the line is 10 bytes, so this still holds).
+                if panes.iter().any(|p| p.pane_id == pane_id && p.seq >= 400_000 + b"DONE_BIG\n".len() as u64) {
                     break;
                 }
             }
