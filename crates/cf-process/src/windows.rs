@@ -20,8 +20,9 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectBasicAccountingInformation,
-    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
-    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JobObjectExtendedLimitInformation, OpenJobObjectW, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessTimes, OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -35,6 +36,8 @@ const GONE_WITHIN: Duration = Duration::from_secs(5);
 const LOOK: Duration = Duration::from_millis(50);
 /// What the system says of a process that has not ended.
 const STILL_ACTIVE: u32 = 259;
+/// Win32 `JOB_OBJECT_QUERY` access right (`winnt.h`).
+const JOB_OBJECT_QUERY: u32 = 0x0004;
 
 /// A handle the system gave, closed when dropped.
 struct Handle(HANDLE);
@@ -100,6 +103,33 @@ pub(crate) fn listed() -> Option<Vec<(u32, u32)>> {
 
 /// The job each terminal's program was put in, by its number and when it started.
 static JOBS: Mutex<Vec<(u32, u64, Handle)>> = Mutex::new(Vec::new());
+/// Host-scoped named Job Object (`Local\consensflow4-host-<pid>-<started>`) holding every
+/// terminal program started by this host so a separate proxy process (such as `LocalCliProxy`)
+/// can confirm ancestry via `OpenJobObjectW` + `IsProcessInJob` even after an intermediate parent
+/// exits (`T-134 F-02`). Nested jobs are supported natively on Windows 8 / Server 2012 and newer.
+static HOST_JOB: Mutex<Option<Handle>> = Mutex::new(None);
+
+fn host_job_name(pid: u32, started_at: &str) -> Vec<u16> {
+    format!("Local\\consensflow4-host-{pid}-{started_at}\0").encode_utf16().collect()
+}
+
+fn assign_to_host_job(process: &Handle) {
+    let mut slot = HOST_JOB.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot.is_none() {
+        let Some(me_started) = started(std::process::id()) else {
+            return;
+        };
+        let name = host_job_name(std::process::id(), &me_started.to_string());
+        // SAFETY: `name` is NUL-terminated UTF-16; default security attributes scope `Local\` to
+        // the calling logon session. No kill-on-close limit is placed here because each terminal
+        // carries its own kill-on-close nested job in `JOBS`.
+        *slot = Handle::opened(unsafe { CreateJobObjectW(std::ptr::null(), name.as_ptr()) });
+    }
+    if let Some(job) = slot.as_ref() {
+        // SAFETY: both handles remain open for this call (`slot` guards `job`).
+        let _ = unsafe { AssignProcessToJobObject(job.0, process.0) };
+    }
+}
 
 fn with_jobs<T>(f: impl FnOnce(&mut Vec<(u32, u64, Handle)>) -> T) -> T {
     let mut jobs = JOBS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -131,6 +161,7 @@ pub fn known_terminal_program(pid: u32) -> Option<Root> {
             root_alive || active > 0
         });
     });
+    assign_to_host_job(&process);
     if let Some(job) = new_job() {
         // SAFETY: both handles are open for this call.
         if unsafe { AssignProcessToJobObject(job.0, process.0) } != 0 {
@@ -213,6 +244,25 @@ fn in_a_job_of(pid: u32, roots: &[Root]) -> bool {
     })
 }
 
+/// Whether `pid` belongs to the named host-scoped job of any process in `roots`, allowing
+/// cross-process ancestry checks (from `LocalCliProxy`) to survive exited intermediate parents.
+fn in_named_host_job(pid: u32, roots: &[Root]) -> bool {
+    let Some(process) = open(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
+        return false;
+    };
+    roots.iter().any(|root| {
+        let name = host_job_name(root.pid, &root.started);
+        // SAFETY: `name` is NUL-terminated UTF-16; the returned handle is closed on drop.
+        let Some(job) = Handle::opened(unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, 0, name.as_ptr()) }) else {
+            return false;
+        };
+        let mut inside = 0;
+        // SAFETY: both handles are open for this call; the answer is written into a local.
+        let told = unsafe { IsProcessInJob(process.0, job.0, &mut inside) };
+        told != 0 && inside != 0
+    })
+}
+
 /// Whether the process `pid` was started by one of the roots, however far down: it is in a
 /// root's job, or each one that started it, up to a root, is still there and started before
 /// it. `None` when the system's list of processes could not be read, or `pid` is not in it.
@@ -221,7 +271,7 @@ pub fn is_under(pid: u32, roots: &[Root]) -> Option<bool> {
     if !all.iter().any(|(p, _)| *p == pid) {
         return None;
     }
-    if in_a_job_of(pid, roots) {
+    if in_a_job_of(pid, roots) || in_named_host_job(pid, roots) {
         return Some(true);
     }
     let parents: HashMap<u32, u32> = all.into_iter().collect();
@@ -451,5 +501,17 @@ mod tests {
         let _ = child.wait();
         let root = Root { pid: child.id(), started: "1".to_owned(), tty: None, group: child.id(), session: child.id() };
         assert!(matches!(end(&root), Ending::Nothing));
+    }
+
+    #[test]
+    fn a_terminal_program_is_visible_in_its_hosts_named_job_object() {
+        let mut child = started_apart("ping -n 30 127.0.0.1 > nul");
+        let term = known_terminal_program(child.id()).expect("terminal registered");
+        let host = known(std::process::id()).expect("current host root");
+        assert!(in_named_host_job(child.id(), &[host.clone()]));
+        assert!(!in_named_host_job(std::process::id(), &[host]));
+        let Ending::Under(done) = end(&term) else { panic!("not ended") };
+        assert!(done.join().unwrap());
+        let _ = child.wait();
     }
 }

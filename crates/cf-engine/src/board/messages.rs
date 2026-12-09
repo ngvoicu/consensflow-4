@@ -472,8 +472,8 @@ impl Board {
         let mut to = question.from;
         let mut said = body.to_owned();
         if let Party::Member(asker) = question.from {
-            let worker = self.ledger.member(asker)?.filter(|member| member.role.takes_tasks());
-            if let Some(worker) = worker {
+            let member = self.ledger.member(asker)?;
+            if let Some(worker) = member.as_ref().filter(|member| member.role.takes_tasks()) {
                 let task = match question.task_id {
                     Some(id) => self.ledger.task(id)?,
                     None => None,
@@ -513,6 +513,37 @@ impl Board {
                          sent. If it still matters, put it into the brief of a new task given to {name}",
                         name = worker.name
                     ));
+                }
+            } else if let Some(lead) = member.as_ref().filter(|m| m.role == MemberRole::Lead && m.left) {
+                // A removed lead cannot read an answer; route it to whichever standing lead now
+                // holds the active feature, or refuse instead of writing onto the departed row
+                // (`T-132 #4` / `T-134 F-05`).
+                let task = match question.task_id {
+                    Some(id) => self.ledger.task(id)?,
+                    None => None,
+                };
+                let current_holder = match &task {
+                    Some(task) if in_hand(task.state) => match task.assignee {
+                        Some(id) => self.ledger.member(id)?.filter(|m| !m.left && m.standing()),
+                        None => None,
+                    },
+                    _ => None,
+                };
+                if let (Some(holder), Some(task)) = (&current_holder, &task) {
+                    to = Party::Member(holder.id);
+                    said = text::moved_question_answer(
+                        &message_label(question.id),
+                        &lead.name,
+                        &task_label(task.id),
+                        question.body.trim(),
+                        body,
+                    );
+                } else {
+                    let about = match &task {
+                        Some(task) => format!("{} has no active lead assigned", task_label(task.id)),
+                        None => "it was not attached to an active feature".to_owned(),
+                    };
+                    return refused(format!("{} has left the team and {about}. Nothing was sent.", lead.name));
                 }
             }
         }

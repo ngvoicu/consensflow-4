@@ -90,7 +90,7 @@ fn closes_a_screen(bytes: &[u8]) -> bool {
     matches!(bytes, b"\x1b" | b"\x1b\x1b" | b"\x1b[27u" | b"\x03")
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Telling {
     way: Way,
     settle_ms: u64,

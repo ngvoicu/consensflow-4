@@ -588,6 +588,21 @@ impl Board {
         if let Some(note) = latest {
             body.push_str(&text::sent_back_before(&note));
         }
+        let current_assignee = self.ledger.task(task.id)?.and_then(|t| t.assignee);
+        for question in self.ledger.unanswered_questions_on_task(task.id)? {
+            if let Party::Member(asker_id) = question.from {
+                if Some(asker_id) == current_assignee {
+                    continue;
+                }
+                if let Some(asker) = self.ledger.member(asker_id)?.filter(|m| m.role == MemberRole::Lead) {
+                    body.push_str(&text::open_question_before(
+                        &cf_proto::board::message_label(question.id),
+                        &asker.name,
+                        &question.body,
+                    ));
+                }
+            }
+        }
         Ok(body)
     }
 

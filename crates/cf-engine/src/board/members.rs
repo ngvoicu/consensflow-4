@@ -570,6 +570,11 @@ impl Board {
                 continue;
             }
             if task.state != TaskState::Lined {
+                // Reset a waiting feature to `Queued` so the incoming lead's inbox read transitions
+                // it into `Working` instead of leaving it stranded in `Waiting` (`T-134 F-05`).
+                if task.state == TaskState::Waiting {
+                    self.ledger.task_set_state(task.id, TaskState::Queued, now)?;
+                }
                 self.send(
                     &NewMessage {
                         project_id: task.project_id,

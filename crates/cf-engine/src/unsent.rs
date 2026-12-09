@@ -86,7 +86,7 @@ enum Seq {
     Ss3,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UnsentInput {
     text: Vec<char>,
     cursor: usize,

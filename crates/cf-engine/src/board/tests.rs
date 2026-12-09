@@ -4900,3 +4900,52 @@ fn a_member_cannot_take_one_of_the_persons_names() {
         assert!(board.member_add(&you, &project, name, MemberRole::Worker, "pi", None, &[], "p").is_err(), "{name}");
     }
 }
+
+#[test]
+fn removing_lead_with_waiting_feature_resets_to_queued_includes_open_question_and_routes_answer() {
+    let demo = demo();
+    let you = Caller::Person;
+    let lead1_m =
+        demo.board.member_add(&you, &demo.project, "lead1", MemberRole::Lead, "pi", None, &[], "p-l1").unwrap();
+    let lead2_m =
+        demo.board.member_add(&you, &demo.project, "lead2", MemberRole::Lead, "pi", None, &[], "p-l2").unwrap();
+    let lead1 = Caller::Member(lead1_m.clone());
+    let lead2 = Caller::Member(lead2_m.clone());
+
+    let f1 = give_feature(&demo.board, &demo.chief, &demo.project, &lead1, "Auth flow", "Implement login");
+    let q1 = demo.board.ask(&lead1, Some(f1.id), "OAuth or magic link?").unwrap();
+    assert_eq!(demo.board.reread(f1.id).unwrap().state, TaskState::Waiting);
+
+    // Hand over to idle lead2: feature resets from Waiting -> Queued and brief carries open question.
+    demo.board.member_remove_with(&you, &demo.project, "lead1", Some("lead2")).unwrap();
+    let f1_after = demo.board.reread(f1.id).unwrap();
+    assert_eq!((f1_after.state, f1_after.assignee), (TaskState::Queued, Some(lead2_m.id)));
+    let l2_unread = demo.board.ledger().unread_for_member(lead2_m.id).unwrap();
+    let task_msg = l2_unread.iter().find(|m| m.kind == MessageKind::Task && m.task_id == Some(f1.id)).unwrap();
+    assert!(task_msg.body.contains("OAuth or magic link?"), "{}", task_msg.body);
+
+    // Reading inbox delivers the handover note and task instruction (1 message per turn),
+    // advancing lead2's handed-over feature from Queued -> Working.
+    for _ in 0..l2_unread.len() {
+        demo.board.inbox(&lead2, &demo.project).unwrap();
+    }
+    assert_eq!(demo.board.reread(f1.id).unwrap().state, TaskState::Working);
+
+    // Answering lead1's question redirects to lead2 (never the departed lead1 row).
+    demo.board.answer(&demo.chief, &demo.project, q1.id, "Magic link.").unwrap();
+    assert!(demo.board.ledger().unread_for_member(lead1_m.id).unwrap().is_empty());
+    let redirected = demo.board.ledger().unread_for_member(lead2_m.id).unwrap();
+    assert!(
+        redirected.iter().any(|m| m.kind == MessageKind::Answer
+            && m.body.contains("Magic link.")
+            && m.body.contains("OAuth or magic link?")),
+        "{redirected:?}"
+    );
+
+    // Removing the last lead with a waiting feature puts it in backlog; answering its question is refused cleanly.
+    let q2 = demo.board.ask(&lead2, Some(f1.id), "Token TTL?").unwrap();
+    demo.board.member_remove_with(&you, &demo.project, "lead2", None).unwrap();
+    assert_eq!(demo.board.reread(f1.id).unwrap().state, TaskState::Backlog);
+    assert!(matches!(demo.board.answer(&demo.chief, &demo.project, q2.id, "24h"), Err(BoardError::Refused(_))));
+    assert!(demo.board.ledger().unread_for_member(lead2_m.id).unwrap().is_empty());
+}

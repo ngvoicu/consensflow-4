@@ -404,7 +404,7 @@ impl BoardRuntime {
             }
         };
         let now = self.now_ms();
-        let write = {
+        let (before, read_before, after, write) = {
             let mut slots = self.slots();
             let Some(live) =
                 slots.get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| live.pane_id == pane_id)
@@ -416,7 +416,9 @@ impl BoardRuntime {
             }
             let door_full = matches!(&live.door, DeliveryDoor::File { path } if path.exists());
             let pointer = text::pointer(live.supports_mcp);
-            match live.telling.next(now, newest, door_full) {
+            let before = live.telling.clone();
+            let read_before = live.read_this_turn.clone();
+            let write = match live.telling.next(now, newest, door_full) {
                 Step::Nothing => return,
                 Step::TypeLine { upto } => {
                     live.telling.line_typed(now, upto);
@@ -477,7 +479,8 @@ impl BoardRuntime {
                     self.announce(key.member);
                     return;
                 }
-            }
+            };
+            (before, read_before, live.telling.clone(), write)
         };
         let written = match write {
             Write::Pane(pane, bytes) => pane.is_some_and(|pane| pane.write_input(bytes).is_ok()),
@@ -492,7 +495,12 @@ impl BoardRuntime {
             if let Some(live) =
                 slots.get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| live.pane_id == pane_id)
             {
-                live.telling.failed();
+                // Restore the exact pre-write snapshot only if nothing else (such as OSC 7501
+                // `Working`) advanced `telling` while `slots()` was released (`T-132 #2`).
+                if live.telling == after {
+                    live.telling = before;
+                    live.read_this_turn = read_before;
+                }
             }
         }
         drop(_held);

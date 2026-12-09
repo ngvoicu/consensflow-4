@@ -400,6 +400,7 @@ mod tests {
         let mut add = |what: &str, body: String| bodies.push((what.to_owned(), body));
         add("task_body", task_body("T-1", "Title", "Do it"));
         add("sent_back_before", sent_back_before("fix the bug"));
+        add("open_question_before", open_question_before("m-2", "lead1", "which port?"));
         add("result_body", result_body("T-1", "done"));
         add("feature_result_body", feature_result_body("T-1", "lead1", "done"));
         add("feature_rework_body", feature_rework_body("T-1", "chief", "bug", None));

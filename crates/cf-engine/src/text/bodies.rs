@@ -18,6 +18,11 @@ pub fn sent_back_before(note: &str) -> String {
     format!("\n\nIt was sent back to whoever held it before; the latest note that sent it back:\n{}", note.trim())
 }
 
+/// Added to a handed-over feature when a previous lead left an unanswered question on it.
+pub fn open_question_before(question: &str, asker: &str, asked: &str) -> String {
+    format!("\n\nOpen question {question} asked earlier by @{asker} (still awaiting an answer):\n{}", asked.trim())
+}
+
 pub fn result_body(task: &str, result: &str) -> String {
     format!("{task} is done: {result}")
 }

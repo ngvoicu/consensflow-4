@@ -2042,13 +2042,17 @@ async fn a11_08_an_enter_is_recorded_before_its_write_and_a_failed_write_is_undo
     }
     rt.panes.kill(&pane_id);
 
-    // A pane that is gone takes no Enter: what was recorded for it is undone.
+    // A pane that is gone takes no Enter: the exact pre-write snapshot is restored (avoiding
+    // double-typing the line, exhausting `TOLD_AGAIN`, or setting `command_failed`, `T-132 #2`).
     let gone = PaneKey::own(2);
+    let initial = a_line_waiting_for_enter("gone-pane").telling;
     rt.slots().insert(gone, TerminalSlot { live: Some(a_line_waiting_for_enter("gone-pane")), ..Default::default() });
+    rt.step(gone);
     rt.step(gone);
     let mut slots = rt.slots();
     let live = slots.get_mut(&gone).unwrap().live.as_mut().unwrap();
-    assert_eq!(live.telling.next(rt.now_ms(), Some(1), false), Step::TypeLine { upto: 1 }, "told afresh");
+    assert_eq!(live.telling, initial, "failed Enter restores exact snapshot across retries");
+    assert_eq!(live.telling.next(rt.now_ms(), Some(1), false), Step::PressEnter, "retries Enter, not TypeLine");
 }
 
 /// `A11-06`: a rest that holds work back in line wakes delivery when it ends, measured on the

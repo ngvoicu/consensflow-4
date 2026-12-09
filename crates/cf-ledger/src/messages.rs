@@ -109,6 +109,20 @@ impl Ledger {
         )
     }
 
+    /// The questions put about `task_id` that nobody has answered yet, oldest first.
+    pub fn unanswered_questions_on_task(&self, task_id: i64) -> Result<Vec<Message>, LedgerError> {
+        self.many(
+            &format!(
+                "SELECT {MESSAGE_COLS} FROM messages AS q
+                 WHERE q.task_id = ?1 AND q.kind = 'question'
+                   AND NOT EXISTS (SELECT 1 FROM messages AS a WHERE a.reply_to = q.id AND a.kind = 'answer')
+                 ORDER BY q.id"
+            ),
+            [task_id],
+            message_row,
+        )
+    }
+
     /// The questions put to a member that nobody has answered yet (whether already read or not),
     /// oldest first (`LEAD-15`).
     pub fn unanswered_questions_to(&self, member_id: i64) -> Result<Vec<Message>, LedgerError> {
