@@ -124,6 +124,48 @@ impl BoardRuntime {
         }
     }
 
+    /// The person's "Try again now" (`MemberStart`): `member_id`'s rest ends, and where it runs
+    /// on a quota bucket, so does that of each member of its project that rests on the same
+    /// harness and bucket ([`Self::record_refusal_cooldown`] rests them together): topping up
+    /// credit, or a limit that reset early, frees them all. Each cleared is given what waits for
+    /// it in line (`Board::clear_cooldown`). A harness with no bucket (`None`) clears the
+    /// member alone. Says whose rests it cleared: the member's first.
+    pub(super) fn clear_bucket_cooldown(&self, member_id: i64) -> Vec<i64> {
+        warn_err("clear_cooldown", self.board.clear_cooldown(member_id));
+        let mut cleared = vec![member_id];
+        let ledger = self.board.ledger();
+        let Ok(Some(source)) = ledger.member(member_id) else {
+            return cleared;
+        };
+        let Some(bucket) = self.quota_bucket_of(&source) else {
+            return cleared;
+        };
+        let siblings = ledger.members(source.project_id).unwrap_or_default();
+        // Any role: a Chief or Counsel a refusal of its own rested on the same bucket is freed
+        // with it too; one that rests not is left alone.
+        for sibling in siblings.iter().filter(|m| !m.left && m.id != source.id && m.harness == source.harness) {
+            let resting = self.board.active_cooldown(sibling.id).ok().flatten().is_some();
+            if resting && self.quota_bucket_of(sibling) == Some(bucket) {
+                let done = self.board.clear_cooldown(sibling.id);
+                if done.is_ok() {
+                    tracing::info!(
+                        member_id = sibling.id,
+                        from_member = source.id,
+                        harness = %source.harness,
+                        bucket,
+                        "quota bucket cooldown cleared"
+                    );
+                    cleared.push(sibling.id);
+                }
+                warn_err("clear_bucket_cooldown", done);
+            }
+        }
+        if cleared.len() > 1 {
+            self.announce(source.id);
+        }
+        cleared
+    }
+
     /// Rests `member` until `cooldown.until_ms` unless it already rests longer. Whether it did.
     fn rest_at_least(&self, member: &Member, cooldown: Cooldown<'_>) -> bool {
         let existing = self.board.active_cooldown(member.id).ok().flatten().map_or(0, |c| c.until_ms);
@@ -244,7 +286,10 @@ impl BoardRuntime {
         if ledger.switch_set(member.id, &switch).is_err() {
             return FailoverOutcome::NotEligible;
         }
-        match self.switch_member_with(member.id, Some(failed_until)) {
+        // The backup row takes the failed runs, and the rest they are on: never shorter than a
+        // longer one the seat already rests (a weekly limit's, say), which the exchange clears.
+        let existing = self.board.active_cooldown(member.id).ok().flatten().map_or(0, |c| c.until_ms);
+        match self.switch_member_with(member.id, Some(failed_until.max(existing))) {
             Ok(()) => {
                 tracing::info!(
                     member_id = member.id,

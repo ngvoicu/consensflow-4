@@ -283,6 +283,12 @@ impl BoardRuntime {
                 }
                 _ => {}
             }
+            // A harness that reports anything but an error is over its spent quota's error, or
+            // the person had a hand in it: no recovery waits for it.
+            if state.is_some_and(|state| state != ProgramState::Error) {
+                live.quota_error_until_ms = None;
+                live.quota_recover_on_unread = false;
+            }
             if state == Some(ProgramState::Error) {
                 if before_state != Some(ProgramState::Error) {
                     live.error_seq = live.error_seq.wrapping_add(1);
@@ -513,6 +519,10 @@ impl BoardRuntime {
                         && live.telling.state() == Some(ProgramState::Error)
                 }) {
                     live.error_check = false;
+                    // Its work stays here (no backup took it): on a spent quota, it is started
+                    // again on its conversation once its rest ends, to read what waits for it.
+                    live.quota_error_until_ms = quota_recovery_at(refusal.as_ref(), cooldown);
+                    live.quota_recover_on_unread = false;
                     let ended_turn = live.telling.error_stood(refused.is_none());
                     if ended_turn {
                         live.read_this_turn = None;

@@ -13,6 +13,7 @@ fn only_looks(call: &BoardCall) -> bool {
             | BoardCall::ForYou
             | BoardCall::Started
             | BoardCall::Log
+            | BoardCall::LogPage { .. }
             | BoardCall::History { .. }
             | BoardCall::RoleBrief
             | BoardCall::SpecsGet
@@ -924,11 +925,15 @@ impl BoardRuntime {
                     )));
                 }
                 board.ledger().member_set_stopped(member.id, false)?;
-                // Manual start clears any active quota cooldown early (`ARCH-21`).
-                warn_err("clear_cooldown", board.clear_cooldown(member.id));
+                // Manual start clears any active quota cooldown early (`ARCH-21`), its own and that
+                // of each member resting with it on the same harness and quota bucket.
+                let cleared = self.clear_bucket_cooldown(member.id);
                 if let Some(slot) = self.slots().get_mut(&PaneKey::own(member.id)) {
                     slot.attention_until_ms = None;
                 }
+                // A terminal of theirs left in a spent quota's error, which a start here does not
+                // touch (its pane runs), is started again on its conversation by the next pass.
+                self.quota_recovery_now(&cleared);
                 // It takes what waits in line for it: what was given by its tier while each of
                 // the tier was stopped.
                 board.member_started(member.id)?;
@@ -1163,6 +1168,19 @@ impl BoardRuntime {
                 let raw = board.log(caller, project)?;
                 let messages = board.message_views(project.id, &raw)?;
                 Ok(BoardReply::Log { messages })
+            }
+            BoardCall::LogPage { task_id, before_id, limit } => {
+                let task_id = task_id.as_deref().map(Self::task_id).transpose()?;
+                let before_id = before_id
+                    .as_deref()
+                    .map(|text| {
+                        parse_label('m', text)
+                            .ok_or_else(|| BoardError::NotFound(format!("{text:?} does not name a message (m-<n>)")))
+                    })
+                    .transpose()?;
+                let (raw, has_more) = board.log_page(caller, project, task_id, before_id, limit)?;
+                let messages = board.message_views(project.id, &raw)?;
+                Ok(BoardReply::LogPage { messages, has_more })
             }
             BoardCall::Inbox => {
                 // A member is brought one message a turn. One that has read in this turn and

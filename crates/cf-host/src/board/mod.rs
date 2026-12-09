@@ -222,6 +222,20 @@ struct LivePane {
     /// Whether the person has already been notified once about a Claude Code folder-trust
     /// permission prompt on this terminal (`TEAM-35`).
     told_trust: bool,
+    /// Its harness's error stood on a provider's spent quota and no backup took its work: when
+    /// (board clock: wall-clock epoch ms) its rest ends, and the terminal is ended once so the
+    /// next pass starts it again on its conversation to read what waits for it
+    /// ([`BoardRuntime::quota_recoveries_due`]). Set only where the error stood
+    /// (`told_of_an_error_that_stands`, [`quota_recovery_at`]); forgotten when its harness
+    /// reports anything but an error, and when it falls due.
+    quota_error_until_ms: Option<u64>,
+    /// Its spent quota's rest ended while nothing waited for it to read and it held no task under
+    /// way (a Chief's or a lead's own terminal, most of all): it is started again on its
+    /// conversation by the first pass that finds something unread there, from whoever it comes
+    /// (a worker's result or question, the board's note), once. Not looked at for a deadline:
+    /// what arrives wakes the pass itself. Forgotten as `quota_error_until_ms` is, and whenever
+    /// that is set anew.
+    quota_recover_on_unread: bool,
 }
 
 /// Quiet window after the last team mutation before automatically flushing one coalesced
@@ -414,6 +428,15 @@ impl Refused {
     fn why(&self) -> String {
         format!("{}: {}", self.reason, self.said)
     }
+}
+
+/// When a terminal whose harness's error stood on `refusal`, and whose work no backup took, is
+/// started again on its conversation: as the rest it is on for a spent quota ends. None for
+/// anything else: a credit spent or a model gone waits for the person, and an error that is no
+/// provider's refusal is not one time mends.
+fn quota_recovery_at(refusal: Option<&cf_harness::record::Refusal>, cooldown: Option<Cooldown<'_>>) -> Option<u64> {
+    let quota = refusal?.refused == cf_harness::record::Refused::Quota;
+    quota.then_some(cooldown?.until_ms)
 }
 
 /// A rest recorded on a member (`TEAM-34`): until when (board clock, epoch ms), why, and

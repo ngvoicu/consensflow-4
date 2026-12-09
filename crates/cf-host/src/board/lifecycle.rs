@@ -117,8 +117,21 @@ impl BoardRuntime {
     /// the member that runs now in another terminal (another task's) started. Says whether
     /// all of it is seen to be gone.
     pub(super) fn end_pane(&self, key: PaneKey) -> bool {
-        let member_id = key.member;
         let live = self.slots().get_mut(&key).and_then(|slot| slot.live.take());
+        self.end_taken_pane(key, live)
+    }
+
+    /// As [`Self::end_pane`], only while the pane that runs there is `pane_id`: none where it is
+    /// not (the person started another in its place, or it ended by itself), and then nothing
+    /// is ended, nor any grant of the terminal revoked.
+    pub(super) fn end_pane_if(&self, key: PaneKey, pane_id: &str) -> Option<bool> {
+        let live = self.slots().get_mut(&key).and_then(|slot| slot.live.take_if(|live| live.pane_id == pane_id))?;
+        Some(self.end_taken_pane(key, Some(live)))
+    }
+
+    /// [`Self::end_pane`], once the pane (if one ran) is taken out of its slot.
+    fn end_taken_pane(&self, key: PaneKey, live: Option<LivePane>) -> bool {
+        let member_id = key.member;
         // Revoke the outgoing run's board grant immediately before signalling its process tree
         // so any late CLI/MCP call during shutdown is rejected (`ARCH-02`).
         let now = SystemClock.now_ms();
@@ -1252,6 +1265,8 @@ impl BoardRuntime {
                 others_at_start: seen_to.others,
                 left_alone_newly: seen_to.left_alone_newly,
                 told_trust: false,
+                quota_error_until_ms: None,
+                quota_recover_on_unread: false,
             },
             pane,
         ))

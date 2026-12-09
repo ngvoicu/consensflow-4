@@ -178,6 +178,50 @@ impl Ledger {
         )
     }
 
+    /// One page of a project's messages, newest first, optionally restricted to `task_id`
+    /// and to messages older than `before_id` (exclusive). The caller reverses the visible
+    /// page to oldest-first.
+    pub fn messages_page(
+        &self,
+        project_id: i64,
+        task_id: Option<i64>,
+        before_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<Message>, LedgerError> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        match (task_id, before_id) {
+            (None, None) => self.many(
+                &format!("SELECT {MESSAGE_COLS} FROM messages WHERE project_id = ?1 ORDER BY id DESC LIMIT ?2"),
+                params![project_id, limit],
+                message_row,
+            ),
+            (Some(task_id), None) => self.many(
+                &format!(
+                    "SELECT {MESSAGE_COLS} FROM messages WHERE project_id = ?1 AND task_id = ?2 \
+                     ORDER BY id DESC LIMIT ?3"
+                ),
+                params![project_id, task_id, limit],
+                message_row,
+            ),
+            (None, Some(before_id)) => self.many(
+                &format!(
+                    "SELECT {MESSAGE_COLS} FROM messages WHERE project_id = ?1 AND id < ?2 \
+                     ORDER BY id DESC LIMIT ?3"
+                ),
+                params![project_id, before_id, limit],
+                message_row,
+            ),
+            (Some(task_id), Some(before_id)) => self.many(
+                &format!(
+                    "SELECT {MESSAGE_COLS} FROM messages WHERE project_id = ?1 AND task_id = ?2 AND id < ?3 \
+                     ORDER BY id DESC LIMIT ?4"
+                ),
+                params![project_id, task_id, before_id, limit],
+                message_row,
+            ),
+        }
+    }
+
     /// Every unread message addressed to the person in a project, oldest first.
     pub fn unread_for_person(&self, project_id: i64) -> Result<Vec<Message>, LedgerError> {
         self.many(

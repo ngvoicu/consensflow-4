@@ -5111,3 +5111,156 @@ fn removing_lead_with_waiting_feature_resets_to_queued_includes_open_question_an
     assert!(matches!(demo.board.answer(&demo.chief, &demo.project, q2.id, "24h"), Err(BoardError::Refused(_))));
     assert!(demo.board.ledger().unread_for_member(lead2_m.id).unwrap().is_empty());
 }
+
+fn seed_log_message(
+    board: &Board,
+    project_id: i64,
+    to: Party,
+    from: Party,
+    task_id: Option<i64>,
+    body: &str,
+) -> Message {
+    board
+        .ledger()
+        .message_add(
+            &cf_ledger::NewMessage { project_id, to, from, task_id, kind: MessageKind::Note, body, reply_to: None },
+            1_000,
+        )
+        .unwrap()
+}
+
+#[test]
+fn log_page_is_oldest_first_paginated_by_task_and_before_and_marks_nothing_read() {
+    let demo = demo();
+    let you = Caller::Person;
+    let chief_id = member_of(&demo.chief).id;
+    let task_a = demo.board.task_new(&demo.chief, &demo.project, "A", "brief a").unwrap();
+    let task_b = demo.board.task_new(&demo.chief, &demo.project, "B", "brief b").unwrap();
+    // Five plain messages (ids ascending in creation order), two of them about task A.
+    let m1 = seed_log_message(&demo.board, demo.project.id, Party::Member(chief_id), Party::Person, None, "one");
+    let m2 =
+        seed_log_message(&demo.board, demo.project.id, Party::Member(chief_id), Party::Person, Some(task_a.id), "two");
+    let m3 = seed_log_message(&demo.board, demo.project.id, Party::Member(chief_id), Party::Person, None, "three");
+    let m4 =
+        seed_log_message(&demo.board, demo.project.id, Party::Member(chief_id), Party::Person, Some(task_a.id), "four");
+    let m5 =
+        seed_log_message(&demo.board, demo.project.id, Party::Member(chief_id), Party::Person, Some(task_b.id), "five");
+    let _ = (m1, m3);
+
+    // Newest page first, oldest-first within the page, with accurate has_more.
+    let (page, has_more) = demo.board.log_page(&you, &demo.project, None, None, Some(2)).unwrap();
+    assert_eq!(page.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(), ["four", "five"]);
+    assert!(has_more);
+    let (page2, has_more2) = demo.board.log_page(&you, &demo.project, None, Some(page[0].id), Some(2)).unwrap();
+    assert_eq!(page2.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(), ["two", "three"]);
+    assert!(has_more2);
+    let (page3, has_more3) = demo.board.log_page(&you, &demo.project, None, Some(page2[0].id), Some(2)).unwrap();
+    assert_eq!(page3.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(), ["one"]);
+    assert!(!has_more3);
+
+    // Restricted to a task.
+    let (only_a, has_more_a) = demo.board.log_page(&you, &demo.project, Some(task_a.id), None, Some(10)).unwrap();
+    assert_eq!(only_a.iter().map(|m| m.id).collect::<Vec<_>>(), [m2.id, m4.id]);
+    assert!(!has_more_a);
+    let (only_b, _) = demo.board.log_page(&you, &demo.project, Some(task_b.id), None, Some(10)).unwrap();
+    assert_eq!(only_b.iter().map(|m| m.id).collect::<Vec<_>>(), [m5.id]);
+
+    // Limit clamping: 0 and None mean the default (all five fit), a huge limit is capped but still returns all.
+    for limit in [None, Some(0), Some(u32::MAX)] {
+        let (all, more) = demo.board.log_page(&you, &demo.project, None, None, limit).unwrap();
+        assert_eq!(all.len(), 5, "limit {limit:?}");
+        assert!(!more, "limit {limit:?}");
+        assert_eq!(all.first().map(|m| m.body.as_str()), Some("one"));
+        assert_eq!(all.last().map(|m| m.body.as_str()), Some("five"));
+    }
+
+    // Nothing was marked read, and a worker may not read the project log page.
+    assert!(demo.board.ledger().message(m5.id).unwrap().unwrap().read_at_ms.is_none());
+    assert!(matches!(
+        demo.board.log_page(&demo.worker, &demo.project, None, None, Some(2)),
+        Err(BoardError::NotAllowed(_))
+    ));
+    assert!(matches!(
+        demo.board.log_page(&demo.chief, &demo.project, None, None, Some(2)),
+        Err(BoardError::NotAllowed(_))
+    ));
+}
+
+#[test]
+fn log_page_for_counsel_skips_sibling_counsels_without_a_short_page_or_wrong_has_more() {
+    let demo = demo();
+    let you = Caller::Person;
+    let chief_id = member_of(&demo.chief).id;
+    let c1 = demo.board.member_add(&you, &demo.project, "c1", MemberRole::Counsel, "pi", None, &[], "p-c1").unwrap();
+    let c2 = demo.board.member_add(&you, &demo.project, "c2", MemberRole::Counsel, "pi", None, &[], "p-c2").unwrap();
+    let counsel1 = Caller::Member(c1.clone());
+    // Visible and sibling-private messages interleaved, newest sibling-private included:
+    // a naive newest-3 raw page would filter to a short page with a wrong has_more.
+    seed_log_message(&demo.board, demo.project.id, Party::Member(chief_id), Party::Person, None, "v1");
+    seed_log_message(&demo.board, demo.project.id, Party::Member(c2.id), Party::Person, None, "private-to-c2");
+    seed_log_message(&demo.board, demo.project.id, Party::Member(chief_id), Party::Person, None, "v2");
+    seed_log_message(
+        &demo.board,
+        demo.project.id,
+        Party::Member(chief_id),
+        Party::Member(c2.id),
+        None,
+        "private-from-c2",
+    );
+    seed_log_message(&demo.board, demo.project.id, Party::Member(chief_id), Party::Person, None, "v3");
+    seed_log_message(&demo.board, demo.project.id, Party::Member(c2.id), Party::Person, None, "private-newest");
+
+    let (page, has_more) = demo.board.log_page(&counsel1, &demo.project, None, None, Some(2)).unwrap();
+    assert_eq!(page.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(), ["v2", "v3"], "{page:?}");
+    assert!(has_more, "older visible v1 remains");
+    let (older, older_more) = demo.board.log_page(&counsel1, &demo.project, None, Some(page[0].id), Some(2)).unwrap();
+    assert_eq!(older.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(), ["v1"]);
+    assert!(!older_more);
+    // The person sees everything, including the sibling-private rows.
+    let (all, _) = demo.board.log_page(&you, &demo.project, None, None, Some(10)).unwrap();
+    assert_eq!(all.len(), 6);
+}
+
+#[test]
+fn slot_wait_resting_when_primary_and_backup_rest_and_when_primary_rests_alone() {
+    // Both the primary and its backup rest: the routed task stays lined and reports Resting.
+    let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
+    let you = Caller::Person;
+    let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+    let backup = board.member_backup(&you, &project, "w1", None, &runs_on("codex"), "p-b1").unwrap();
+    board.record_cooldown(w1.id, 70_000, "quota").unwrap();
+    board.record_cooldown(backup.id, 70_000, "quota").unwrap();
+    let lined = board.task_new_routed(&lead, &project, "Work", "", MemberRole::Worker, Tier::Standard).unwrap();
+    assert_eq!((lined.state, lined.assignee), (TaskState::Lined, None));
+    assert_eq!(
+        board.task_view(&lined).unwrap().slot_wait,
+        Some(cf_proto::SlotWait::Resting { member: "w1".to_owned() })
+    );
+    let all = board.ledger().tasks(project.id).unwrap();
+    let shown = board.task_views(project.id, &all).unwrap();
+    assert_eq!(
+        shown.iter().find(|t| t.id == task_label(lined.id)).unwrap().slot_wait,
+        Some(cf_proto::SlotWait::Resting { member: "w1".to_owned() })
+    );
+
+    // A primary resting with no backup also reports Resting.
+    let (board2, project2, lead2) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
+    let w1_alone = board2.ledger().member_by_name(project2.id, "w1").unwrap().unwrap();
+    board2.record_cooldown(w1_alone.id, 70_000, "quota").unwrap();
+    let lined2 = board2.task_new_routed(&lead2, &project2, "Work", "", MemberRole::Worker, Tier::Standard).unwrap();
+    assert_eq!((lined2.state, lined2.assignee), (TaskState::Lined, None));
+    assert_eq!(
+        board2.task_view(&lined2).unwrap().slot_wait,
+        Some(cf_proto::SlotWait::Resting { member: "w1".to_owned() })
+    );
+
+    // A primary resting while its backup is healthy: the backup takes the task, so there
+    // is no resting wait (slot_wait is None and the task is not lined).
+    let (board3, project3, lead3) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
+    let w1_third = board3.ledger().member_by_name(project3.id, "w1").unwrap().unwrap();
+    board3.member_backup(&you, &project3, "w1", None, &runs_on("codex"), "p-b3").unwrap();
+    board3.record_cooldown(w1_third.id, 70_000, "quota").unwrap();
+    let given = board3.task_new_routed(&lead3, &project3, "Work", "", MemberRole::Worker, Tier::Standard).unwrap();
+    assert_eq!((given.state, holder(&board3, &given).as_deref()), (TaskState::Queued, Some("w1-backup")));
+    assert_eq!(board3.task_view(&given).unwrap().slot_wait, None);
+}

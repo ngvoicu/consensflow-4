@@ -62,6 +62,7 @@ fn slot_wait_from(
     };
     let mut busy_names: Vec<String> = Vec::new();
     let mut holding: Vec<String> = Vec::new();
+    let mut resting_names: Vec<String> = Vec::new();
     for holder in &unstopped {
         let direct = active_of(holder.id);
         if !direct.is_empty() {
@@ -70,23 +71,31 @@ fn slot_wait_from(
             continue;
         }
         let backup = active_members.iter().copied().find(|m| m.backup_of == Some(holder.id));
-        if let Some(backup) = backup {
-            let backup_holding = active_of(backup.id);
+        if let Some(backup_member) = backup {
+            let backup_holding = active_of(backup_member.id);
             if !backup_holding.is_empty() {
-                busy_names.push(backup.name.clone());
+                busy_names.push(backup_member.name.clone());
                 holding.extend(backup_holding);
                 continue;
             }
         }
-        // A routed task skips a resting holder: its unstopped backup runs it, or nobody does.
+        // A routed task skips a resting holder: its unstopped, non-resting backup runs it, or nobody does.
         let rests = task.assignee.is_none() && resting.contains(&holder.id);
-        if rests && !(holder.role.takes_tasks() && backup.is_some_and(|b| !b.stopped)) {
+        let backup_free = holder.role.takes_tasks() && backup.is_some_and(|b| !b.stopped && !resting.contains(&b.id));
+        if rests && !backup_free {
+            resting_names.push(holder.name.clone());
             continue;
         }
         // At least one unstopped instance is free (e.g. task is waiting on `--needs` dependencies).
         return None;
     }
-    (!holding.is_empty()).then(|| SlotWait::Busy { member: busy_names.join(", "), holding })
+    if !holding.is_empty() {
+        Some(SlotWait::Busy { member: busy_names.join(", "), holding })
+    } else if !resting_names.is_empty() {
+        Some(SlotWait::Resting { member: resting_names.join(", ") })
+    } else {
+        None
+    }
 }
 
 impl Board {

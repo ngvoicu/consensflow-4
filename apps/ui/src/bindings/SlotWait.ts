@@ -3,4 +3,4 @@
 /**
  * Why a `Lined` task waiting on a role/tier slot (or assigned member) has not started yet.
  */
-export type SlotWait = { "reason": "empty" } | { "reason": "stopped", member: string, } | { "reason": "busy", member: string, holding: Array<string>, };
+export type SlotWait = { "reason": "empty" } | { "reason": "stopped", member: string, } | { "reason": "busy", member: string, holding: Array<string>, } | { "reason": "resting", member: string, };

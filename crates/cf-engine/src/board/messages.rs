@@ -5,6 +5,9 @@ use cf_proto::{MemberRole, MessageKind, TaskState};
 use super::{in_hand, is_person_target, refused, Board, BoardError, Caller};
 use crate::text;
 
+pub(crate) const DEFAULT_LOG_PAGE_LIMIT: usize = 200;
+pub(crate) const MAX_LOG_PAGE_LIMIT: usize = 500;
+
 impl Board {
     // Messages
 
@@ -678,6 +681,57 @@ impl Board {
             ));
         }
         self.without_sibling_counsels(caller, project.id, self.ledger.messages_of(project.id)?)
+    }
+
+    /// One page of a project's messages, oldest first within the page, reading backwards
+    /// from `before_id` (exclusive) and optionally restricted to `task_id`. Marks nothing
+    /// read. Allowed for the person and for Counsel (filtering sibling Counsels, without
+    /// ever returning a prematurely short page or a wrong `has_more`).
+    pub fn log_page(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        task_id: Option<i64>,
+        before_id: Option<i64>,
+        limit: Option<u32>,
+    ) -> Result<(Vec<Message>, bool), BoardError> {
+        let allowed = match caller {
+            Caller::Person => true,
+            Caller::Member(m) => m.role.is_counsel() && m.project_id == project.id,
+        };
+        if !allowed {
+            return Err(BoardError::NotAllowed(
+                "only the user or Counsel may read every message of the project".to_owned(),
+            ));
+        }
+        let want = match limit {
+            None | Some(0) => DEFAULT_LOG_PAGE_LIMIT,
+            Some(n) => usize::try_from(n).unwrap_or(MAX_LOG_PAGE_LIMIT).min(MAX_LOG_PAGE_LIMIT),
+        };
+        let batch_size = want + 1;
+        let mut visible: Vec<Message> = Vec::new();
+        let mut cursor = before_id;
+        loop {
+            let raw = self.ledger.messages_page(project.id, task_id, cursor, batch_size)?;
+            let raw_len = raw.len();
+            let Some(oldest_raw_id) = raw.last().map(|message| message.id) else {
+                break;
+            };
+            let filtered = self.without_sibling_counsels(caller, project.id, raw)?;
+            let dropped = raw_len.saturating_sub(filtered.len());
+            visible.extend(filtered);
+            if visible.len() > want {
+                break;
+            }
+            if raw_len < batch_size || dropped == 0 {
+                break;
+            }
+            cursor = Some(oldest_raw_id);
+        }
+        let has_more = visible.len() > want;
+        visible.truncate(want);
+        visible.reverse();
+        Ok((visible, has_more))
     }
 
     /// `messages` of a project as a Counsel caller may read them: none to or from another

@@ -626,6 +626,8 @@ pub enum SlotWait {
     Stopped { member: String },
     /// The slot's member is actively busy holding one or more in-hand tasks.
     Busy { member: String, holding: Vec<String> },
+    /// The slot's eligible member(s) are resting on an active cooldown.
+    Resting { member: String },
 }
 
 /// The role and tier a task was given by.
@@ -995,6 +997,20 @@ pub enum BoardCall {
     /// Every message in the project, to anyone and from anyone, read or not, oldest first.
     /// Marks nothing read. The person's alone.
     Log,
+    /// One page of project messages, oldest first within the page, reading backwards from
+    /// `before_id` (exclusive) and optionally restricted to `task_id`. Marks nothing read.
+    /// Allowed for the person and for Counsel (filtering sibling Counsels).
+    LogPage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        task_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        before_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        limit: Option<u32>,
+    },
     /// A question about the work the caller holds: `task_id`, or with none the one in its
     /// hand. A lead names the feature when one was sent back to it beside another.
     Ask {
@@ -1216,6 +1232,12 @@ pub enum BoardReply {
     /// What [`BoardCall::Log`] lists.
     Log {
         messages: Vec<MessageView>,
+    },
+    /// What [`BoardCall::LogPage`] lists: messages in chronological (oldest-first) order, and
+    /// whether older matching messages exist before the first item returned.
+    LogPage {
+        messages: Vec<MessageView>,
+        has_more: bool,
     },
     Inbox {
         messages: Vec<MessageView>,

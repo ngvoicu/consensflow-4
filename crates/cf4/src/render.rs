@@ -227,6 +227,9 @@ fn task_line(task: &TaskView, members: &[MemberView], tasks: &[TaskView]) -> Str
                     cf_proto::SlotWait::Stopped { member } => {
                         waits.push(format!("{member} is paused"));
                     }
+                    cf_proto::SlotWait::Resting { member } => {
+                        waits.push(format!("{member} is cooling down"));
+                    }
                     cf_proto::SlotWait::Empty => {
                         if let Some(route) = &task.routed {
                             waits.push(format!("empty {} slot", route_slot_label(route)));
@@ -290,6 +293,9 @@ fn route_line(task: &TaskView) -> Option<String> {
             Some(cf_proto::SlotWait::Stopped { member }) => format!(
                 "It waits for the {slot} slot: {member} holds the slot, and is stopped. It goes to {member} once started again."
             ),
+            Some(cf_proto::SlotWait::Resting { member }) => format!(
+                "It waits for the {slot} slot: {member} is cooling down. It goes to the slot as soon as cooldown ends."
+            ),
             Some(cf_proto::SlotWait::Empty) => format!(
                 "It waits for the {slot} slot: no team member holds this slot yet. It goes to the slot's member as soon as one is added."
             ),
@@ -305,6 +311,9 @@ fn route_line(task: &TaskView) -> Option<String> {
             }
             Some(cf_proto::SlotWait::Stopped { member }) => {
                 format!("It waits in line for {member} ({member} is stopped).")
+            }
+            Some(cf_proto::SlotWait::Resting { member }) => {
+                format!("It waits in line for {member} ({member} is cooling down).")
             }
             None => match task.needs.as_deref().filter(|needs| !needs.is_empty()) {
                 Some(needs) => format!("It waits on {}, then goes to {name}.", needs.join(", ")),
@@ -626,6 +635,17 @@ pub fn reply_for_call(
     render(channel, Reader::of(caller_role, channel), !changes_a_task(call), reply)
 }
 
+fn log_text(messages: &[MessageView]) -> String {
+    messages.iter().fold(String::new(), |mut out, m| {
+        let _ = write!(out, "{} · {} from {} to {}", m.id, kind_word(m.kind), m.from, m.to);
+        if let Some(task) = &m.task_id {
+            let _ = write!(out, " · {task}");
+        }
+        let _ = write!(out, "\n{}\n---\n", m.body);
+        out
+    })
+}
+
 fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardReply) -> String {
     match reply {
         BoardReply::Heard => String::new(),
@@ -635,14 +655,15 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
         }
         BoardReply::Log { messages } if messages.is_empty() => "Nothing was written here yet.\n".to_owned(),
         // Every message, with who it went to: the log is the person's, of everyone's.
-        BoardReply::Log { messages } => messages.iter().fold(String::new(), |mut out, m| {
-            let _ = write!(out, "{} · {} from {} to {}", m.id, kind_word(m.kind), m.from, m.to);
-            if let Some(task) = &m.task_id {
-                let _ = write!(out, " · {task}");
+        BoardReply::Log { messages } => log_text(messages),
+        BoardReply::LogPage { messages, .. } if messages.is_empty() => "Nothing was written here yet.\n".to_owned(),
+        BoardReply::LogPage { messages, has_more } => {
+            let mut out = log_text(messages);
+            if *has_more {
+                out.push_str("Older messages remain before these.\n");
             }
-            let _ = write!(out, "\n{}\n---\n", m.body);
             out
-        }),
+        }
         BoardReply::Projects { projects } if projects.is_empty() => {
             "No projects yet. Add the folder you are in with: cf4 project add\n".to_owned()
         }
@@ -1338,6 +1359,45 @@ mod tests {
         let empty = reply(&BoardReply::Task { task: TaskView { slot_wait: Some(cf_proto::SlotWait::Empty), ..task } });
         assert!(empty.contains("(empty complex reviewer slot)"), "{empty}");
         assert!(empty.contains("no team member holds this slot yet"), "{empty}");
+    }
+
+    #[test]
+    fn a_task_waiting_for_a_resting_slot_says_cooling_down() {
+        let route = RouteView { role: MemberRole::Reviewer, tier: Some(cf_proto::Tier::Complex), asked: None };
+        let routed = TaskView {
+            routed: Some(route),
+            id: "T-2".to_owned(),
+            title: "Review".to_owned(),
+            brief: String::new(),
+            state: TaskState::Lined,
+            assignee: None,
+            assignee_role: None,
+            parent_feature_id: None,
+            needs: None,
+            continue_from: None,
+            slot_wait: Some(cf_proto::SlotWait::Resting { member: "r1".to_owned() }),
+            result: None,
+            changed_at_ms: 0,
+            checked: None,
+        };
+        let said = reply(&BoardReply::Task { task: routed.clone() });
+        assert!(said.contains("(r1 is cooling down)"), "{said}");
+        assert!(
+            said.contains("It waits for the complex reviewer slot: r1 is cooling down. It goes to the slot as soon as cooldown ends."),
+            "{said}"
+        );
+
+        let assigned = reply(&BoardReply::Task { task: TaskView { assignee: Some("r1".to_owned()), ..routed } });
+        assert!(assigned.contains("It waits in line for r1 (r1 is cooling down)."), "{assigned}");
+
+        // A paged log renders like the full log, with a note when older messages remain.
+        let page =
+            reply(&BoardReply::LogPage { messages: vec![note(MessageKind::Note, "chief", None)], has_more: true });
+        assert!(page.contains("m-4 · note from chief to chief"), "{page}");
+        assert!(page.contains("Older messages remain before these."), "{page}");
+        let last_page =
+            reply(&BoardReply::LogPage { messages: vec![note(MessageKind::Note, "chief", None)], has_more: false });
+        assert!(!last_page.contains("Older messages remain"), "{last_page}");
     }
 
     fn a_member(name: &str, role: MemberRole) -> MemberView {

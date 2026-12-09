@@ -52,6 +52,9 @@ impl BoardRuntime {
         };
         let mut any_in_turn = false;
         let mut any_door_file_full = false;
+        // The earliest end of a spent quota's rest that a terminal left in its error waits for
+        // (board clock), whether or not anything waits in line for it.
+        let mut quota_error_until: Option<u64> = None;
         {
             let slots = self.slots();
             for slot in slots.values() {
@@ -60,6 +63,9 @@ impl BoardRuntime {
                 };
                 if live.telling.in_turn() {
                     any_in_turn = true;
+                }
+                if let Some(at) = live.quota_error_until_ms {
+                    quota_error_until = Some(quota_error_until.map_or(at, |was| was.min(at)));
                 }
                 if let Some(deadline_ms) = live.telling.next_deadline_ms(pass_now) {
                     let delta = deadline_ms.saturating_sub(pass_now);
@@ -102,7 +108,186 @@ impl BoardRuntime {
             let wait_ms = until_ms.saturating_sub(self.board.now());
             consider(Instant::now() + Duration::from_millis(wait_ms));
         }
+        // Kept by the board's wall clock too. Each pass takes every one that is due
+        // ([`Self::quota_recoveries_due`]), so one in the past never wakes a pass again.
+        if let Some(until_ms) = quota_error_until {
+            let wait_ms = until_ms.saturating_sub(self.board.now());
+            consider(Instant::now() + Duration::from_millis(wait_ms));
+        }
         earliest
+    }
+
+    /// The terminals left in a spent quota's error whose rest has ended, to be started again on
+    /// their conversations now ([`Self::recover_after_quota_rest`]): each with something to
+    /// read, or holding a task under way (a worker cut off in the middle of its turn, which is
+    /// written one line as it starts again). Each that is due (or waits for something unread,
+    /// `quota_recover_on_unread`) is taken here, whatever comes of it, so it is tried once for
+    /// the refusal that set it. Passed over (and forgotten): a terminal no longer in its error,
+    /// and one of a member gone, stopped or of a paused project. One whose member still rests
+    /// (a later refusal on the same quota bucket made the rest longer) is looked at again when
+    /// that rest ends; one with nothing to read and no task under way (a Chief's or a lead's,
+    /// whose workers' results and questions come later) waits for the first thing that arrives.
+    pub(super) fn quota_recoveries_due(&self) -> Vec<(PaneKey, String)> {
+        let now = self.board.now();
+        let due: Vec<(PaneKey, String)> = {
+            let mut slots = self.slots();
+            slots
+                .iter_mut()
+                .filter_map(|(key, slot)| {
+                    let live = slot.live.as_mut()?;
+                    let due = live.quota_error_until_ms.is_some_and(|at| at <= now) || live.quota_recover_on_unread;
+                    if !due {
+                        return None;
+                    }
+                    live.quota_error_until_ms = None;
+                    live.quota_recover_on_unread = false;
+                    (live.telling.state() == Some(ProgramState::Error)).then(|| (*key, live.pane_id.clone()))
+                })
+                .collect()
+        };
+        if due.is_empty() || self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Vec::new();
+        }
+        // Looked at outside `slots()`: the ledger first, never under it.
+        let mut recover = Vec::new();
+        for (key, pane_id) in due {
+            let Ok(Some(member)) = self.board.ledger().member(key.member) else {
+                continue;
+            };
+            if member.left || member.stopped || self.is_paused(member.project_id) {
+                continue;
+            }
+            match self.board.active_cooldown(member.id) {
+                Ok(None) => {}
+                Ok(Some(rest)) => {
+                    self.quota_rearm(key, &pane_id, rest.until_ms);
+                    continue;
+                }
+                Err(err) => {
+                    tracing::warn!(member_id = member.id, error = %err, "quota recovery: cooldown unread");
+                    continue;
+                }
+            }
+            if self.next_unread(key).is_some() || self.holds_working_task(&member, key) {
+                recover.push((key, pane_id));
+                continue;
+            }
+            let mut slots = self.slots();
+            let live = slots.get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| {
+                live.pane_id == pane_id
+                    && live.quota_error_until_ms.is_none()
+                    && live.telling.state() == Some(ProgramState::Error)
+            });
+            if let Some(live) = live {
+                live.quota_recover_on_unread = true;
+            }
+        }
+        recover
+    }
+
+    /// Sets `key`'s terminal, while it is still `pane_id` and nothing set it anew, to be looked
+    /// at again as its member's rest ends at `until_ms`.
+    fn quota_rearm(&self, key: PaneKey, pane_id: &str, until_ms: u64) {
+        let mut slots = self.slots();
+        let live = slots
+            .get_mut(&key)
+            .and_then(|slot| slot.live.as_mut())
+            .filter(|live| live.pane_id == pane_id && live.quota_error_until_ms.is_none());
+        if let Some(live) = live {
+            live.quota_error_until_ms = Some(until_ms);
+            live.quota_recover_on_unread = false;
+        }
+    }
+
+    /// Whether `key` is a task's terminal of a member that takes tasks, and that task is held by
+    /// the member and under way (`Working`): cut off in the middle of its turn, with nothing to
+    /// read there, it is what `Board::started_again` writes a line for.
+    pub(super) fn holds_working_task(&self, member: &Member, key: PaneKey) -> bool {
+        let Some(task_id) = key.task else {
+            return false;
+        };
+        member.role.takes_tasks()
+            && self
+                .board
+                .ledger()
+                .task(task_id)
+                .ok()
+                .flatten()
+                .is_some_and(|task| task.assignee == Some(member.id) && task.state == cf_proto::TaskState::Working)
+    }
+
+    /// Ends a terminal left in a spent quota's error once its rest is over, so that the next
+    /// pass starts it again on its conversation ([`Self::start_for`]) and it reads what waits
+    /// for it; a worker cut off in the middle of its task, with nothing to read there, is
+    /// written one line about it (`Board::started_again`) once its terminal is ended. Looked at
+    /// again under a short hold of the board's turn (nothing the person does comes between the
+    /// look and itself), then ended with the turn let go, and only while `pane_id` is still the
+    /// pane there: a terminal the person started again meanwhile is never ended, nor written
+    /// to. A member that rests again is looked at again when that rest ends. Says whether it
+    /// was ended.
+    pub(super) fn recover_after_quota_rest(&self, key: PaneKey, pane_id: &str) -> bool {
+        {
+            let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+                return false;
+            }
+            let still = self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| {
+                live.pane_id == pane_id && !live.command_running && live.telling.state() == Some(ProgramState::Error)
+            });
+            let Ok(Some(member)) = self.board.ledger().member(key.member) else {
+                return false;
+            };
+            if !still || member.left || member.stopped || self.is_paused(member.project_id) {
+                return false;
+            }
+            match self.board.active_cooldown(member.id) {
+                Ok(None) => {}
+                Ok(Some(rest)) => {
+                    self.quota_rearm(key, pane_id, rest.until_ms);
+                    return false;
+                }
+                Err(_) => return false,
+            }
+            if self.next_unread(key).is_none() && !self.holds_working_task(&member, key) {
+                return false;
+            }
+        }
+        if self.end_pane_if(key, pane_id).is_none() {
+            return false;
+        }
+        tracing::info!(
+            member_id = key.member,
+            task_id = key.task,
+            pane_id,
+            "quota rest over: terminal ended to start again on its conversation"
+        );
+        if let Some(slot) = self.slots().get_mut(&key) {
+            slot.failed_starts = 0;
+            slot.start_error = None;
+            slot.told_unread = false;
+            slot.attention_until_ms = None;
+        }
+        // Cut off in the middle of its task with nothing to read: the line that has it read
+        // its task as it stands, and that the next pass starts its terminal for.
+        if self.next_unread(key).is_none() {
+            warn_err("started_again", self.board.started_again(key.member, key.task));
+        }
+        self.wake.notify_one();
+        self.announce(key.member);
+        true
+    }
+
+    /// The person's "Try again now" (`MemberStart`) for `members`, their rests just cleared: a
+    /// terminal of theirs left in a spent quota's error is started again by the next pass, not
+    /// at its rest's old end.
+    pub(super) fn quota_recovery_now(&self, members: &[i64]) {
+        let mut slots = self.slots();
+        for (key, slot) in slots.iter_mut().filter(|(key, _)| members.contains(&key.member)) {
+            if let Some(live) = slot.live.as_mut().filter(|live| live.quota_error_until_ms.is_some()) {
+                tracing::debug!(member_id = key.member, task_id = key.task, "quota recovery due now");
+                live.quota_error_until_ms = Some(0);
+            }
+        }
     }
 
     /// A cooldown that held work back in line has ended: each free slot is given what waits
@@ -225,6 +410,22 @@ impl BoardRuntime {
         self.write_down_those_in_a_turn();
         self.flush_due_team_notices();
         self.give_after_rest();
+        // A terminal left in a spent quota's error, its rest over, is ended off this pass and
+        // the board's turn, and a later pass starts it again on its conversation. Not told
+        // anything by this pass meanwhile. One that was not ended after all, with something to
+        // read, has a pass of its own: what this one passed over is not left waiting.
+        let mut recovering = HashSet::new();
+        for (key, pane_id) in self.quota_recoveries_due() {
+            recovering.insert(key);
+            let me = Arc::clone(self);
+            self.rt.spawn_blocking(move || {
+                let ended = me.recover_after_quota_rest(key, &pane_id);
+                let closing = me.closing.load(std::sync::atomic::Ordering::SeqCst);
+                if !ended && !closing && me.next_unread(key).is_some() {
+                    me.wake.notify_one();
+                }
+            });
+        }
         // A terminal of a task its member no longer holds (accepted, or given to another by a
         // path that did not end it) is ended, and forgotten.
         self.end_what_is_held_no_more();
@@ -272,7 +473,7 @@ impl BoardRuntime {
                 continue;
             };
             for key in self.keys_of(&member) {
-                if self.next_unread(key).is_none() {
+                if recovering.contains(&key) || self.next_unread(key).is_none() {
                     continue;
                 }
                 let has_pane = self.slots().get(&key).is_some_and(|slot| slot.live.is_some());
