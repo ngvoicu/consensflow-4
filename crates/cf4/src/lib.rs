@@ -215,14 +215,19 @@ impl Line {
         }
     }
 
-    /// Sends `request`. A durable call (one with an `op_id`) whose connection closes under it is
-    /// sent once more, as it was and with its `op_id`, on a connection made anew, which every
-    /// later call then takes: the host does what one `op_id` asks once, and answers a call it has
-    /// done again with what it answered (`RM-04`). Nothing else is sent again: not a call that
-    /// only looks, not a refusal, not a timeout, and not a durable call closed under twice.
+    /// Sends `request`. A durable call (one with an `op_id`) or a call that only looks
+    /// ([`BoardCall::is_read_only`]) whose connection closes under it is sent once more, as it
+    /// was, on a connection made anew, which every later call then takes: the host does what one
+    /// `op_id` asks once, and answers a call it has done again with what it answered (`RM-04`);
+    /// a call that only looks changes nothing, and is sent with no `op_id` again. Nothing else is
+    /// sent again: not a call that changes the board with no `op_id` (a member stopped or
+    /// started, a team notice), not a refusal, not a timeout, and nothing closed under twice.
     async fn send(&self, request: HostRequest) -> Result<HostResponse, String> {
         let again = match (&request, &self.reconnect) {
             (HostRequest::Board { op_id: Some(_), .. }, Some(reconnect)) => Some((request.clone(), reconnect)),
+            (HostRequest::Board { call, .. }, Some(reconnect)) if call.is_read_only() => {
+                Some((request.clone(), reconnect))
+            }
             _ => None,
         };
         let client = self.client();
@@ -991,7 +996,7 @@ mod tests {
             BoardCall::ProjectList,
         ];
         for call in &looks {
-            assert!(!call.is_durable_mutation(), "{call:?} only looks");
+            assert!(!call.is_durable_mutation() && call.is_read_only(), "{call:?} only looks");
         }
     }
 
@@ -1114,12 +1119,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_call_that_only_looks_or_is_refused_is_never_sent_again() {
-        // Closed under a call that only looks: no `op_id`, so not asked again.
+    async fn a_call_that_only_looks_closed_under_is_sent_once_more_with_no_op_id() {
         let (line, made, mut heard) = line_on(Does::Drops, Does::Answers).await;
+        assert_eq!(within(&line, BoardCall::Show).await, Ok(BoardReply::Heard));
+        assert_eq!(made.get(), 1);
+        let asked = all(&mut heard);
+        assert!(
+            matches!(
+                &asked[..],
+                [
+                    HostRequest::Board { call: BoardCall::Show, op_id: None, .. },
+                    HostRequest::Board { call: BoardCall::Show, op_id: None, .. }
+                ]
+            ),
+            "{asked:?}"
+        );
+        assert_eq!(asked[0], asked[1]);
+        // Closed under twice: not asked a third time.
+        let (line, made, mut heard) = line_on(Does::Drops, Does::Drops).await;
         assert!(within(&line, BoardCall::Show).await.unwrap_err().contains("host connection closed"));
+        assert_eq!(made.get(), 1);
+        assert_eq!(all(&mut heard).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_call_that_changes_the_board_with_no_op_id_or_is_refused_is_never_sent_again() {
+        // Closed under a call that changes the board and keeps no receipt: not asked again.
+        let (line, made, mut heard) = line_on(Does::Drops, Does::Answers).await;
+        assert!(within(&line, BoardCall::TeamNotify).await.unwrap_err().contains("host connection closed"));
         assert_eq!(made.get(), 0);
-        assert!(matches!(&all(&mut heard)[..], [HostRequest::Board { call: BoardCall::Show, op_id: None, .. }]));
+        assert!(matches!(&all(&mut heard)[..], [HostRequest::Board { call: BoardCall::TeamNotify, op_id: None, .. }]));
         // A durable call the host refuses: its refusal, as it is.
         let (line, made, mut heard) = line_on(Does::Refuses, Does::Answers).await;
         assert_eq!(within(&line, BoardCall::Inbox).await, Err("not yours".to_owned()));

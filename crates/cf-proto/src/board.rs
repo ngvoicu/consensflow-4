@@ -838,10 +838,14 @@ pub enum BoardCall {
         now: bool,
     },
     /// Starts a fresh conversation for a Chief or lead on its current harness/model/effort,
-    /// archiving the ended conversation for History and waiting for any in-flight turn to finish
-    /// (`A2-04`). The person's alone.
+    /// archiving the ended conversation for History; it waits until the terminal is at rest,
+    /// unless asked for `now` (`A2-04`). The person's alone.
     MemberNewSession {
         name: String,
+        /// At once, cutting off a turn under way; else after it is at rest.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        now: bool,
     },
     /// A Chief's or a lead's conversations, the earlier ones (each ended by a Switch) and the one
     /// it is in: what the person and it said, from the board's copy of each harness's own record,
@@ -1148,6 +1152,65 @@ impl BoardCall {
             | Self::SpecsTree
             | Self::SpecsFile { .. }
             | Self::Screen { .. } => false,
+        }
+    }
+
+    /// Whether the call only looks: it changes nothing on the board and announces nothing, so it
+    /// carries no `op_id`, and the host may be asked it again as it is. The one list: the host
+    /// asks this, and `cf4` sends such a call once more on a connection closed under it. A call
+    /// added to [`BoardCall`] is decided here.
+    pub const fn is_read_only(&self) -> bool {
+        match self {
+            Self::Show
+            | Self::ProjectList
+            | Self::Harnesses
+            | Self::Models { .. }
+            | Self::TaskShow { .. }
+            | Self::ForYou
+            | Self::Started
+            | Self::LogPage { .. }
+            | Self::History { .. }
+            | Self::RoleBrief
+            | Self::SpecsGet
+            | Self::SpecsTree
+            | Self::SpecsFile { .. }
+            | Self::Screen { .. } => true,
+            Self::ProjectAdd { .. }
+            | Self::ProjectStart { .. }
+            | Self::ProjectClose
+            | Self::ProjectResume
+            | Self::ProjectRename { .. }
+            | Self::ProjectDescribe { .. }
+            | Self::ProjectRemove
+            | Self::SpecsSet { .. }
+            | Self::ProjectSpecsSet { .. }
+            | Self::MemberAdd { .. }
+            | Self::MemberChange { .. }
+            | Self::MemberSwitch { .. }
+            | Self::MemberToBackup { .. }
+            | Self::MemberNewSession { .. }
+            | Self::MemberTier { .. }
+            | Self::MemberBackup { .. }
+            | Self::MemberHands { .. }
+            | Self::MemberRemove { .. }
+            | Self::MemberStop { .. }
+            | Self::MemberStart { .. }
+            | Self::TaskNew { .. }
+            | Self::TaskAssign { .. }
+            | Self::TaskAccept { .. }
+            | Self::TaskRework { .. }
+            | Self::TaskCheck { .. }
+            | Self::TaskFinish { .. }
+            | Self::TaskCancel { .. }
+            | Self::TaskDelete { .. }
+            | Self::TasksDeleteFinished
+            | Self::TeamNotify
+            | Self::Inbox
+            | Self::Say { .. }
+            | Self::Ask { .. }
+            | Self::Answer { .. }
+            | Self::MessageApprove { .. }
+            | Self::MessageDecline { .. } => false,
         }
     }
 }
@@ -1471,7 +1534,7 @@ mod tests {
             },
             BoardCall::MemberSwitch { name: s(), harness: s(), model: None, effort: None, read: None, now: false },
             BoardCall::MemberToBackup { name: s(), now: false },
-            BoardCall::MemberNewSession { name: s() },
+            BoardCall::MemberNewSession { name: s(), now: false },
             BoardCall::History { of: None, page: None, find: None, tools: false, before: None, limit: None },
             BoardCall::MemberTier { name: s(), tier: Tier::Standard },
             BoardCall::MemberBackup {
@@ -1563,6 +1626,20 @@ mod tests {
             .unwrap_or_else(|| panic!("no DURABLE_BOARD_MUTATIONS in {path}"));
         let windows: BTreeSet<String> = set.split('"').skip(1).step_by(2).map(str::to_owned).collect();
         assert_eq!(windows, durable, "DURABLE_BOARD_MUTATIONS in {path} differs from BoardCall::is_durable_mutation");
+    }
+
+    /// A call that only looks never changes the board, so none is both; and what is neither
+    /// is just the three calls that change the board and keep no receipt.
+    #[test]
+    fn a_call_only_looks_or_changes_the_board_never_both() {
+        let calls = one_call_of_each_kind();
+        for call in &calls {
+            assert!(!(call.is_read_only() && call.is_durable_mutation()), "{call:?} is both");
+        }
+        let neither: Vec<String> =
+            calls.iter().filter(|call| !call.is_read_only() && !call.is_durable_mutation()).map(wire_tag).collect();
+        assert_eq!(neither, ["memberStop", "memberStart", "teamNotify"]);
+        assert_eq!(calls.iter().filter(|call| call.is_read_only()).count(), 14);
     }
 
     #[test]

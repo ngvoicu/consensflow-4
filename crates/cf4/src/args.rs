@@ -227,7 +227,7 @@ fn shape_of(verb: &[&str]) -> Shape {
         ["team", "switch"] => {
             Shape { values: &["--harness", "--model", "--effort"], switches: &["--now"], ..Shape::default() }
         }
-        ["team", "use-backup"] => Shape { switches: &["--now"], ..Shape::default() },
+        ["team", "use-backup" | "new-session"] => Shape { switches: &["--now"], ..Shape::default() },
         ["task", "new"] => Shape {
             values: &["--brief", "--file", "--to", "--tier", "--role", "--needs", "--after"],
             text_from: Some(2),
@@ -918,9 +918,11 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             })
         }
         ["team", "new-session"] => {
+            let now = line.switch("--now");
             no_more(&all, 3, &written)?;
             Command::Call(BoardCall::MemberNewSession {
                 name: one(&all, 2, "the Chief's or the lead's name")?.to_owned(),
+                now,
             })
         }
         ["team", "hands"] => {
@@ -1436,6 +1438,20 @@ mod tests {
         assert_eq!(call(&["models", "pi", "--refresh"]), BoardCall::Models { harness: "pi".to_owned(), refresh: true });
         assert!(parsed(&["models"]).is_err());
         assert!(parsed(&["models", "pi", "codex"]).is_err());
+    }
+
+    #[test]
+    fn a_new_session_waits_for_rest_unless_asked_for_now() {
+        assert_eq!(
+            call(&["team", "new-session", "lead1"]),
+            BoardCall::MemberNewSession { name: "lead1".to_owned(), now: false }
+        );
+        assert_eq!(
+            call(&["team", "new-session", "lead1", "--now"]),
+            BoardCall::MemberNewSession { name: "lead1".to_owned(), now: true }
+        );
+        assert!(parsed(&["team", "new-session"]).is_err());
+        assert!(parsed(&["team", "new-session", "lead1", "chief"]).is_err());
     }
 
     #[test]

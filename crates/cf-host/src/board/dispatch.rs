@@ -3,23 +3,7 @@ use super::*;
 /// Whether a call only looks. A call that only looks changes nothing on the board and announces
 /// nothing (a history told copies what was said first: `crate::said`).
 fn only_looks(call: &BoardCall) -> bool {
-    matches!(
-        call,
-        BoardCall::Show
-            | BoardCall::ProjectList
-            | BoardCall::Harnesses
-            | BoardCall::Models { .. }
-            | BoardCall::TaskShow { .. }
-            | BoardCall::ForYou
-            | BoardCall::Started
-            | BoardCall::LogPage { .. }
-            | BoardCall::History { .. }
-            | BoardCall::RoleBrief
-            | BoardCall::SpecsGet
-            | BoardCall::SpecsTree
-            | BoardCall::SpecsFile { .. }
-            | BoardCall::Screen { .. }
-    )
+    call.is_read_only()
 }
 
 /// Whether a call is a pure SQLite board mutation (no pane spawn/kill I/O) so its
@@ -739,7 +723,7 @@ impl BoardRuntime {
                 Ok(BoardReply::MemberSwitched { member: self.member_view(&member, Viewer::Person)? })
             }
             BoardCall::MemberToBackup { name, now } => self.member_to_backup_call(caller, project, &name, now),
-            BoardCall::MemberNewSession { name } => {
+            BoardCall::MemberNewSession { name, now } => {
                 // Reuses `switch_member` on the member's current runs, lifting only the same-runs
                 // refusal so turn-end waiting, History archiving, and `copy_said_soon` all stay unified (`A2-04`).
                 let member = board.member_to_switch(caller, project, &name)?;
@@ -759,14 +743,14 @@ impl BoardRuntime {
                 warn_err("clear_cooldown_new_session", board.clear_cooldown(member.id));
                 // At rest as `switch_when_at_rest` sees it, which does the Switch otherwise: no
                 // command of its harness's running, between turns, nothing being told to it.
-                let now = self.uptime_ms();
+                let uptime = self.uptime_ms();
                 let waits = {
                     let mut slots = self.slots();
                     let slot = slots.entry(PaneKey::own(member.id)).or_default();
                     slot.change_at_rest = false;
-                    slot.live.as_ref().is_some_and(|live| !live.is_at_rest(now))
+                    slot.live.as_ref().is_some_and(|live| !live.is_at_rest(uptime))
                 };
-                if !waits {
+                if now || !waits {
                     self.switch_member(member.id)?;
                 } else {
                     self.wake.notify_one();

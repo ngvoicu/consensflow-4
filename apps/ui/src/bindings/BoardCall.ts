@@ -49,7 +49,11 @@ now: boolean, } | { "call": "memberToBackup", name: string,
 /**
  * At once, cutting off a turn under way; else after its turn.
  */
-now: boolean, } | { "call": "memberNewSession", name: string, } | { "call": "history", of: string | null, 
+now: boolean, } | { "call": "memberNewSession", name: string, 
+/**
+ * At once, cutting off a turn under way; else after it is at rest.
+ */
+now?: boolean, } | { "call": "history", of: string | null, 
 /**
  * 1 for the most recent (CLI/MCP plain-text pagination).
  */

@@ -51,7 +51,9 @@ async fn a2_04_member_new_session_reuses_switch_and_preserves_history() {
 
     // `MemberNewSession` archives `sess-old` into `earlier_conversations` and clears the active pointer
     // on the same harness/model/effort (no same-runs refusal!).
-    let reply = rt.handle(None, Some("p"), None, None, BoardCall::MemberNewSession { name: "chief".into() }).unwrap();
+    let reply = rt
+        .handle(None, Some("p"), None, None, BoardCall::MemberNewSession { name: "chief".into(), now: false })
+        .unwrap();
     assert!(matches!(reply, BoardReply::MemberSwitched { .. }), "{reply:?}");
     assert_eq!(rt.board.ledger().conversation_of(chief.id, None).unwrap(), None);
     let earlier = rt.board.ledger().earlier_conversations(chief.id).unwrap();
@@ -514,7 +516,9 @@ async fn a_new_session_waits_while_a_command_of_its_harness_runs_between_turns()
     assert!(!live.telling.in_turn() && live.telling.at_rest(rt.uptime_ms().as_u64()));
     rt.slots().insert(PaneKey::own(chief.id), TerminalSlot { live: Some(live), ..Default::default() });
 
-    let reply = rt.handle(None, Some("p"), None, None, BoardCall::MemberNewSession { name: "chief".into() }).unwrap();
+    let reply = rt
+        .handle(None, Some("p"), None, None, BoardCall::MemberNewSession { name: "chief".into(), now: false })
+        .unwrap();
     assert!(matches!(reply, BoardReply::MemberSwitched { .. }), "{reply:?}");
     // Waits: the Switch is kept, the pane runs on, its conversation is not left yet.
     assert_eq!(rt.board.ledger().switches().unwrap().iter().map(|(id, _)| *id).collect::<Vec<_>>(), [chief.id]);
@@ -523,4 +527,34 @@ async fn a_new_session_waits_while_a_command_of_its_harness_runs_between_turns()
         Some("chief-pane".to_owned())
     );
     assert_eq!(rt.board.ledger().conversation_of(chief.id, None).unwrap(), Some(("mock".into(), "sess-old".into())));
+}
+
+/// A new session asked for `now` does not wait for the terminal to be at rest: begun at once
+/// while a command of its harness's runs, as a Switch `now` is.
+#[tokio::test]
+async fn a_new_session_now_begins_at_once_while_a_command_of_its_harness_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    rt.board.ledger().conversation_set(chief.id, None, "mock", "sess-old", 1_000).unwrap();
+    let mut telling = Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0);
+    telling.status(0, Some(ProgramState::Idle));
+    let mut live = dummy_live_pane("chief-pane", "rg-chief", telling);
+    live.command_running = true;
+    rt.slots().insert(PaneKey::own(chief.id), TerminalSlot { live: Some(live), ..Default::default() });
+
+    let reply = rt
+        .handle(None, Some("p"), None, None, BoardCall::MemberNewSession { name: "chief".into(), now: true })
+        .unwrap();
+    assert!(matches!(reply, BoardReply::MemberSwitched { .. }), "{reply:?}");
+    // Done: no Switch left waiting, the pane ended, its conversation left for History.
+    assert!(rt.board.ledger().switches().unwrap().is_empty());
+    assert_ne!(
+        rt.slots().get(&PaneKey::own(chief.id)).and_then(|slot| slot.live.as_ref()).map(|live| live.pane_id.clone()),
+        Some("chief-pane".to_owned())
+    );
+    assert_eq!(rt.board.ledger().conversation_of(chief.id, None).unwrap(), None);
+    let earlier = rt.board.ledger().earlier_conversations(chief.id).unwrap();
+    assert_eq!(earlier.iter().filter_map(|one| one.name.as_deref()).collect::<Vec<_>>(), ["sess-old"]);
 }
