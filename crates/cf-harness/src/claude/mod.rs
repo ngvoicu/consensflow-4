@@ -532,6 +532,7 @@ mod tests {
             env: vec![("CF4_MEMBER".to_owned(), "pass".to_owned())],
         };
         let mcp_path = Path::new("/launch/w1").join("mcp.json");
+        let role_path = Path::new("/launch/w1").join("role.md");
         let spec = launch(Some("haiku"), &["--verbose".to_owned()], Some(&mcp));
         assert_eq!(spec.program, "claude");
         assert_eq!(
@@ -543,7 +544,7 @@ mod tests {
                 "mcp__cf-board,Bash(cf4 inbox),Bash(cf4 task *),Bash(cf4 history *),\
                  Bash(cf4 ask *),Bash(cf4 answer *),Bash(cf4 say *),Bash(cf4 board)",
                 "--append-system-prompt-file",
-                "/launch/w1/role.md",
+                role_path.to_string_lossy().as_ref(),
                 "--system-prompt-snapshot",
                 "off",
                 // Without asking first; no Stop hooks injected (`ARCH-14`).
@@ -580,6 +581,7 @@ mod tests {
     fn no_flag_trusts_a_folder_and_the_line_is_typed() {
         // Claude Code has no flag that trusts a folder for one launch: the person trusts the
         // project's folder in it once.
+        let role_path = Path::new("/launch/w1").join("role.md");
         let spec = launch(None, &[], None);
         assert_eq!(
             spec.args,
@@ -588,7 +590,7 @@ mod tests {
                 "Bash(cf4 inbox),Bash(cf4 task *),Bash(cf4 history *),\
                  Bash(cf4 ask *),Bash(cf4 answer *),Bash(cf4 say *),Bash(cf4 board)",
                 "--append-system-prompt-file",
-                "/launch/w1/role.md",
+                role_path.to_string_lossy().as_ref(),
                 "--system-prompt-snapshot",
                 "off",
                 "--permission-mode",
