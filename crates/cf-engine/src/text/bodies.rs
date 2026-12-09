@@ -80,14 +80,24 @@ pub fn lead_silent_escalation_body(lead: &str, features: &[String]) -> String {
 ///
 /// About a lead it goes to the Chief (agent-facing, channel-neutral); about the Chief or Counsel
 /// it goes to the user alone, who reads the `cf4` commands it names.
-pub fn coordinator_attention_body(role: MemberRole, name: &str, why: &str, said: Option<&str>) -> String {
+pub fn coordinator_attention_body(
+    role: MemberRole,
+    name: &str,
+    why: &str,
+    said: Option<&str>,
+    has_backup: bool,
+) -> String {
     let who = role_subject(role, name);
     let head = format!("Coordinator needs attention: {who} cannot continue ({why}).");
     let tail = if role == MemberRole::Lead {
-        format!(
-            "Switch @{name} to its backup now, or ask the user to inspect its terminal or switch its \
-             harness or model."
-        )
+        if has_backup {
+            format!(
+                "Switch @{name} to its backup now, or ask the user to inspect its terminal or switch its \
+                 harness or model."
+            )
+        } else {
+            format!("Ask the user to inspect @{name}'s terminal or switch its harness or model.")
+        }
     } else {
         format!(
             "Inspect its terminal with: cf4 screen {name}, or switch its harness/model with: \

@@ -926,6 +926,8 @@ impl Board {
             } else {
                 Party::Person
             };
+            let has_backup = member.role == MemberRole::Lead
+                && self.ledger.backup_of(member.id)?.is_some_and(|b| !b.left && !b.stopped);
             self.send(
                 &NewMessage {
                     project_id: member.project_id,
@@ -933,7 +935,7 @@ impl Board {
                     from: Party::Board,
                     task_id: None,
                     kind: MessageKind::Note,
-                    body: &text::coordinator_attention_body(member.role, &member.name, why, said),
+                    body: &text::coordinator_attention_body(member.role, &member.name, why, said, has_backup),
                     reply_to: None,
                 },
                 self.now(),

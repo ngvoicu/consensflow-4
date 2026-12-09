@@ -778,3 +778,58 @@ fn removing_lead_with_waiting_feature_resets_to_queued_includes_open_question_an
     assert!(matches!(demo.board.answer(&demo.chief, &demo.project, q2.id, "24h"), Err(BoardError::Refused(_))));
     assert!(demo.board.ledger().unread_for_member(lead2_m.id).unwrap().is_empty());
 }
+
+#[test]
+fn coordinator_attention_for_a_lead_offers_a_backup_switch_only_with_an_active_backup() {
+    // No backup at all: the backup CTA is omitted.
+    let l = leads(true);
+    let lead_id = member_of(&l.lead).id;
+    assert!(l.board.tell_coordinator_attention(lead_id, "quota reached", Some("quota")).unwrap());
+    let told = l.unread_for(l.chief());
+    assert_eq!(told.len(), 1);
+    assert!(!told[0].body.contains("Switch @lead1 to its backup now"), "{}", told[0].body);
+    assert!(
+        told[0].body.contains("Ask the user to inspect @lead1's terminal or switch its harness or model."),
+        "{}",
+        told[0].body
+    );
+
+    // An active backup: the backup CTA is included.
+    let l = leads(true);
+    let lead_id = member_of(&l.lead).id;
+    l.board.member_backup(&Caller::Person, &l.project, "lead1", None, &runs_on("codex"), "p-b1").unwrap();
+    assert!(l.board.tell_coordinator_attention(lead_id, "quota reached", None).unwrap());
+    let told = l.unread_for(l.chief());
+    assert_eq!(told.len(), 1);
+    assert!(told[0].body.contains("Switch @lead1 to its backup now"), "{}", told[0].body);
+
+    // Only a stopped backup: the backup CTA is omitted again.
+    let l = leads(true);
+    let lead_id = member_of(&l.lead).id;
+    let backup = l.board.member_backup(&Caller::Person, &l.project, "lead1", None, &runs_on("codex"), "p-b1").unwrap();
+    l.board.ledger().member_set_stopped(backup.id, true).unwrap();
+    assert!(l.board.tell_coordinator_attention(lead_id, "quota reached", None).unwrap());
+    let told = l.unread_for(l.chief());
+    assert_eq!(told.len(), 1);
+    assert!(!told[0].body.contains("Switch @lead1 to its backup now"), "{}", told[0].body);
+    assert!(
+        told[0].body.contains("Ask the user to inspect @lead1's terminal or switch its harness or model."),
+        "{}",
+        told[0].body
+    );
+
+    // Only a removed backup: the backup CTA is omitted again.
+    let l = leads(true);
+    let lead_id = member_of(&l.lead).id;
+    l.board.member_backup(&Caller::Person, &l.project, "lead1", None, &runs_on("codex"), "p-b1").unwrap();
+    l.board.member_remove(&Caller::Person, &l.project, "lead1-backup").unwrap();
+    assert!(l.board.tell_coordinator_attention(lead_id, "quota reached", None).unwrap());
+    let told = l.unread_for(l.chief());
+    assert_eq!(told.len(), 1);
+    assert!(!told[0].body.contains("Switch @lead1 to its backup now"), "{}", told[0].body);
+    assert!(
+        told[0].body.contains("Ask the user to inspect @lead1's terminal or switch its harness or model."),
+        "{}",
+        told[0].body
+    );
+}

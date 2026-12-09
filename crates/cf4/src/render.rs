@@ -140,7 +140,10 @@ fn time_left(until_ms: Option<u64>, now_ms: u64) -> Option<String> {
 /// A cooldown's reason, with how long it has left when it is to end.
 fn cooldown_words(reason: &str, until_ms: Option<u64>, now_ms: u64) -> String {
     match time_left(until_ms, now_ms) {
-        Some(left) => format!("{reason}, {left}"),
+        Some(left) => {
+            let base = reason.split_once("; resets in about ").map_or(reason, |(head, _)| head);
+            format!("{base}, {left}")
+        }
         None => reason.to_owned(),
     }
 }
@@ -1823,6 +1826,20 @@ mod tests {
         assert_eq!(time_left(Some(now + 2 * DAY + 3 * HOUR + 7 * MIN), now).as_deref(), Some("~2d 3h left"));
         assert_eq!(time_left(Some(now + 2 * DAY + 30 * MIN), now).as_deref(), Some("~2d left"));
         assert!(time_left(Some(u64::MAX), 0).is_some_and(|left| left.starts_with('~') && left.ends_with("h left")));
+    }
+
+    #[test]
+    fn cooldown_words_does_not_repeat_the_static_reset_hint_when_a_live_countdown_exists() {
+        const MIN: u64 = 60_000;
+        let now = 1_700_000_000_000;
+        let reason = "quota reached; resets in about 3 h 54 min";
+        // 3h 53m left (233 minutes): the static reset hint is dropped, not duplicated.
+        assert_eq!(cooldown_words(reason, Some(now + 233 * MIN), now), "quota reached, ~3h 53m left");
+        // No live countdown: the reason is unchanged, static hint retained.
+        assert_eq!(cooldown_words(reason, None, now), reason);
+        assert_eq!(cooldown_words(reason, Some(now), now), reason);
+        // A reason without the static suffix still gets the live countdown.
+        assert_eq!(cooldown_words("quota reached", Some(now + 233 * MIN), now), "quota reached, ~3h 53m left");
     }
 
     #[test]

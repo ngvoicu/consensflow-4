@@ -419,10 +419,12 @@ mod tests {
         add("finished_yet_body many", finished_yet_body(&["T-1".to_owned(), "T-2".to_owned()], "the user"));
         add("lead_silent_escalation_body", lead_silent_escalation_body("lead1", &["T-1".to_owned()]));
         for said in [None, Some("quota")] {
-            add(
-                "coordinator_attention_body lead",
-                coordinator_attention_body(MemberRole::Lead, "lead1", "error", said),
-            );
+            for has_backup in [true, false] {
+                add(
+                    "coordinator_attention_body lead",
+                    coordinator_attention_body(MemberRole::Lead, "lead1", "error", said, has_backup),
+                );
+            }
         }
         add("moved_question_answer", moved_question_answer("m-1", "w1", "T-1", "which?", "this"));
         add("rework_body", rework_body("T-1", "change it"));
@@ -498,6 +500,24 @@ mod tests {
         for (what, body) in &bodies {
             assert_eq!(leaks_how(body), None, "{what} says how, not what:\n{body}");
             assert!(!body.contains("the person"), "{what} says 'the person':\n{body}");
+        }
+    }
+
+    #[test]
+    fn coordinator_attention_body_only_offers_a_backup_switch_when_the_lead_has_one() {
+        let with_backup = coordinator_attention_body(MemberRole::Lead, "lead1", "error", None, true);
+        assert!(with_backup.contains("Switch @lead1 to its backup now"), "{with_backup}");
+        let without_backup = coordinator_attention_body(MemberRole::Lead, "lead1", "error", None, false);
+        assert!(!without_backup.contains("Switch @lead1 to its backup now"), "{without_backup}");
+        assert!(
+            without_backup.contains("Ask the user to inspect @lead1's terminal or switch its harness or model."),
+            "{without_backup}"
+        );
+        // Non-Lead coordinators are unchanged regardless of `has_backup`.
+        for has_backup in [true, false] {
+            let chief = coordinator_attention_body(MemberRole::Chief, "chief", "error", None, has_backup);
+            assert!(chief.contains("cf4 screen chief"), "{chief}");
+            assert!(!chief.contains("Switch @chief to its backup"), "{chief}");
         }
     }
 
