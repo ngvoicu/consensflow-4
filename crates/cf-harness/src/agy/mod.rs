@@ -271,7 +271,9 @@ fn rule_text(cwd: &std::path::Path, role_brief: &str) -> String {
     format!(
         "---\ntrigger: always_on\ndescription: \"This team member's role on the ConsensFlow board\"\n---\n\n\
          You work in `{}`: run every command there (`cd` into it first, or give whole paths), because agy may \
-         start a command in another folder.\n\n{role_brief}\n",
+         start a command in another folder.\n\nNever use `schedule` to poll the board, and pass `IsDaemon: true` on \
+         any standing recurring `schedule` cron, so agy still returns to idle between ticks instead of blocking inbox \
+         wake-ups.\n\n{role_brief}\n",
         cwd.display()
     )
 }
@@ -636,7 +638,9 @@ gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
                 path: Path::new("/launch/w1/role/.agents/rules/consensflow-role.md").to_path_buf(),
                 contents: "---\ntrigger: always_on\ndescription: \"This team member's role on the ConsensFlow board\"\n---\n\n\
                     You work in `/copies/demo/T-1`: run every command there (`cd` into it first, or give whole paths), \
-                    because agy may start a command in another folder.\n\nYou are a worker.\n"
+                    because agy may start a command in another folder.\n\nNever use `schedule` to poll the board, \
+                    and pass `IsDaemon: true` on any standing recurring `schedule` cron, so agy still returns to idle \
+                    between ticks instead of blocking inbox wake-ups.\n\nYou are a worker.\n"
                     .to_owned(),
             }]
         );

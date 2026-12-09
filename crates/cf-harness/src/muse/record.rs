@@ -339,13 +339,32 @@ pub(super) fn refusal(text: &str) -> Option<crate::record::Refusal> {
                     refused,
                     said: crate::record::one_line(words),
                     at_ms: recorded_ms(&line),
-                    resets_at_ms: None,
+                    resets_at_ms: if refused == crate::record::Refused::Quota { resets_at_ms(words) } else { None },
                 });
             }
             _ => {}
         }
     }
     last
+}
+
+/// When a limit's words say it resets, as Muse Code writes it ("Your usage window resets at
+/// 2026-12-09T17:27:57Z."): the first RFC 3339 time that is the word after a whole word `reset`
+/// or `resets` (or after an `at` that follows one), stripped of the sentence's closing marks.
+/// None where no such word is followed by one, or the time is before the epoch.
+fn resets_at_ms(words: &str) -> Option<u64> {
+    let said: Vec<&str> = words.split_whitespace().collect();
+    said.iter().enumerate().find_map(|(at, word)| {
+        if !(word.eq_ignore_ascii_case("reset") || word.eq_ignore_ascii_case("resets")) {
+            return None;
+        }
+        let mut next = *said.get(at + 1)?;
+        if next.eq_ignore_ascii_case("at") {
+            next = said.get(at + 2)?;
+        }
+        let time = next.trim_end_matches(['.', ',', ';', ')', ']']);
+        crate::record::rfc3339_ms(time).and_then(|ms| u64::try_from(ms).ok())
+    })
 }
 
 #[cfg(test)]
@@ -711,6 +730,44 @@ mod tests {
         // An answer of the agent's after it: none.
         let later = run(json!({"kind": "assistant_message_committed", "message_id": "m9", "text": "Done."}));
         assert_eq!(refusal(&format!("{recorded}\n{later}")), None);
+    }
+
+    /// A Muse Code run that ended on its subscription's quota says when the window resets
+    /// (`w3`'s `m-231`, live); a credit refusal resets with nothing, whatever time it names.
+    #[test]
+    fn a_quota_refusal_says_when_its_window_resets_and_a_credit_one_does_not() {
+        use crate::record::Refused;
+        let refused = |reason: &str| {
+            let line = run(json!({"kind": "model_failure_terminal_intent", "reason": reason}));
+            let read = refusal(&line.to_string()).unwrap();
+            (read.refused, read.resets_at_ms)
+        };
+        // 2026-12-09T17:27:57Z.
+        let resets = Some(1_796_837_277_000);
+        let live = "API error 429 [request_id=[masked]]: Subscription quota exhausted. Your usage window resets at 2026-12-09T17:27:57Z. (rate_limit_error)";
+        assert_eq!(refused(live), (Refused::Quota, resets));
+        // The same time with an offset, and without `at`.
+        assert_eq!(
+            refused("API error 429: Usage limit reached; resets 2026-12-09T19:27:57+02:00, try later"),
+            (Refused::Quota, resets)
+        );
+        // A later `reset` is read when an earlier one names no time.
+        assert_eq!(
+            refused("API error 429: Usage limit, reset soon. It resets at 2026-12-09T17:27:57Z."),
+            (Refused::Quota, resets)
+        );
+        for words in [
+            "API error 429: Subscription quota exhausted. (rate_limit_error)",
+            "API error 429: Usage limit reached. Your usage window resets at 17:27 tomorrow.",
+            "API error 429: Usage limit reached. Your usage window resets at 2026-12-09.",
+            "API error 429: Usage limit reached. It presets at 2026-12-09T17:27:57Z.",
+            "API error 429: Usage limit reached. Your usage window resets at 1969-12-31T23:59:59Z.",
+        ] {
+            assert_eq!(refused(words), (Refused::Quota, None), "{words}");
+        }
+        let credits =
+            "API error 402: Your credit balance is too low; it resets at 2026-12-09T17:27:57Z. (billing_error)";
+        assert_eq!(refused(credits), (Refused::Credits, None));
     }
 
     /// Each entry's who, and its words.
