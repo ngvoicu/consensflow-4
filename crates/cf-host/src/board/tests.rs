@@ -113,6 +113,7 @@ fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> LivePane {
         named_by_the_agent: None,
         named_by_its_record: None,
         launched_at_ms: 0,
+        launch_dir: PathBuf::new(),
         turn_began_ms: None,
         left: None,
         ended_at_start: Vec::new(),
@@ -649,7 +650,7 @@ async fn a2_03_post_creation_coordinator_own_hands_auto_start_and_brief_revision
     )
     .unwrap();
     // Debounce registers an exact wakeup deadline, and flushing while unread never stacks duplicates.
-    let now_before = rt.now_ms();
+    let now_before = rt.uptime_ms();
     assert!(rt.next_delivery_deadline(now_before, Instant::now()).is_some());
     rt.flush_due_team_notices_at(now_before + TEAM_CHANGE_DEBOUNCE_MS + 1);
     assert_eq!(rt.board.ledger().unread_for_member(chief.id).unwrap().len(), 1);
@@ -685,7 +686,7 @@ async fn a2_03_post_creation_coordinator_own_hands_auto_start_and_brief_revision
     rt.handle(None, Some("p"), None, None, BoardCall::MemberTier { name: "t1".into(), tier: Tier::Complex }).unwrap();
     rt.flush_due_team_notices();
     assert!(rt.board.ledger().unread_for_member(chief.id).unwrap().is_empty());
-    let after_tier = rt.now_ms();
+    let after_tier = rt.uptime_ms();
     rt.flush_due_team_notices_at(after_tier + TEAM_CHANGE_DEBOUNCE_MS + 1);
     assert_eq!(rt.board.ledger().unread_for_member(chief.id).unwrap().len(), 1);
     assert_eq!(rt.board.ledger().unread_for_member(lead.id).unwrap().len(), 1);
@@ -728,6 +729,15 @@ async fn a2_04_member_new_session_reuses_switch_and_preserves_history() {
     .unwrap();
     let chief = rt.board.ledger().member_by_name(1, "chief").unwrap().unwrap();
     rt.board.ledger().conversation_set(chief.id, None, "mock", "sess-old", 1_000).unwrap();
+    // Its terminal, started as it was added, is at rest (idle seen, between turns, no command of
+    // its harness's running): the new session is begun at once, as `switch_when_at_rest` would.
+    {
+        let mut slots = rt.slots();
+        let live = slots.get_mut(&PaneKey::own(chief.id)).and_then(|slot| slot.live.as_mut()).unwrap();
+        let mut telling = Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0);
+        telling.status(0, Some(ProgramState::Idle));
+        live.telling = telling;
+    }
 
     // `MemberNewSession` archives `sess-old` into `earlier_conversations` and clears the active pointer
     // on the same harness/model/effort (no same-runs refusal!).
@@ -1667,7 +1677,7 @@ async fn update_readiness_lists_busy_live_terminals_and_open_or_live_projects() 
     let mut in_turn = at_rest();
     in_turn.status(0, Some(ProgramState::Working));
     let settling = Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0);
-    assert!(at_rest().at_rest(rt.now_ms()) && !settling.at_rest(rt.now_ms()) && in_turn.in_turn());
+    assert!(at_rest().at_rest(rt.uptime_ms()) && !settling.at_rest(rt.uptime_ms()) && in_turn.in_turn());
 
     let mut spawned = Vec::new();
     let mut put = |member: &Member, task: Option<i64>, telling: Telling, command_running: bool, alive: bool| {
@@ -2038,7 +2048,7 @@ async fn a11_08_an_enter_is_recorded_before_its_write_and_a_failed_write_is_undo
         let mut slots = rt.slots();
         let live = slots.get_mut(&key).unwrap().live.as_mut().unwrap();
         let mut untouched = live.telling.clone();
-        assert_eq!(untouched.next(rt.now_ms(), None, false), Step::PressEnter, "nothing was written");
+        assert_eq!(untouched.next(rt.uptime_ms(), None, false), Step::PressEnter, "nothing was written");
     }
 
     // The Enter goes in; the turn it starts is heard: the telling is over, and no second Enter.
@@ -2046,10 +2056,10 @@ async fn a11_08_an_enter_is_recorded_before_its_write_and_a_failed_write_is_undo
     {
         let mut slots = rt.slots();
         let live = slots.get_mut(&key).unwrap().live.as_mut().unwrap();
-        live.telling.status(rt.now_ms(), Some(ProgramState::Working));
+        live.telling.status(rt.uptime_ms(), Some(ProgramState::Working));
         assert!(live.telling.in_turn());
-        live.telling.status(rt.now_ms(), Some(ProgramState::Idle));
-        assert_eq!(live.telling.next(rt.now_ms() + 60_000, None, false), Step::Nothing, "no second Enter");
+        live.telling.status(rt.uptime_ms(), Some(ProgramState::Idle));
+        assert_eq!(live.telling.next(rt.uptime_ms() + 60_000, None, false), Step::Nothing, "no second Enter");
     }
     rt.panes.kill(&pane_id);
 
@@ -2063,7 +2073,7 @@ async fn a11_08_an_enter_is_recorded_before_its_write_and_a_failed_write_is_undo
     let mut slots = rt.slots();
     let live = slots.get_mut(&gone).unwrap().live.as_mut().unwrap();
     assert_eq!(live.telling, initial, "failed Enter restores exact snapshot across retries");
-    assert_eq!(live.telling.next(rt.now_ms(), Some(1), false), Step::PressEnter, "retries Enter, not TypeLine");
+    assert_eq!(live.telling.next(rt.uptime_ms(), Some(1), false), Step::PressEnter, "retries Enter, not TypeLine");
 }
 
 /// `A11-06`: a rest that holds work back in line wakes delivery when it ends, measured on the
@@ -2076,7 +2086,7 @@ async fn a11_06_a_rest_holding_work_back_wakes_delivery_when_it_ends_and_the_wor
     let rt = make_runtime(tmp.path(), Arc::clone(&clock));
     // The first pass gives whatever a rest that ended while no host ran held back.
     rt.give_after_rest();
-    assert_eq!(rt.next_delivery_deadline(rt.now_ms(), Instant::now()), None);
+    assert_eq!(rt.next_delivery_deadline(rt.uptime_ms(), Instant::now()), None);
 
     let you = Caller::Person;
     let project = rt.board.project_add(&you, "/work/rest", None).unwrap();
@@ -2100,7 +2110,7 @@ async fn a11_06_a_rest_holding_work_back_wakes_delivery_when_it_ends_and_the_wor
     rt.give_after_rest();
     let given = rt.board.ledger().task(feature.id).unwrap().unwrap();
     assert_eq!((given.state, given.assignee), (cf_proto::TaskState::Queued, Some(lead.id)));
-    assert_eq!(rt.next_delivery_deadline(rt.now_ms(), Instant::now()), None);
+    assert_eq!(rt.next_delivery_deadline(rt.uptime_ms(), Instant::now()), None);
 }
 
 /// `A11-08`: no terminal outlives the host that started it: a grant an earlier host issued is
@@ -2242,10 +2252,11 @@ async fn a_session_heard_again_under_the_same_name_is_not_written_again() {
     let (first, launched) = heard("s-1");
     assert_eq!(first, Some(("mock".to_owned(), "s-1".to_owned())));
     assert!(launched.is_some());
-    std::thread::sleep(Duration::from_millis(5));
+    // The board clock (injected) moves on: the launch time it writes is the board's.
+    clock.advance(5);
     // The same name again: nothing written, the launch's time kept.
     assert_eq!(heard("s-1"), (first.clone(), launched));
-    std::thread::sleep(Duration::from_millis(5));
+    clock.advance(5);
     // Another: written, and the one left kept among the earlier ones.
     let (second, relaunched) = heard("s-2");
     assert_eq!(second, Some(("mock".to_owned(), "s-2".to_owned())));
@@ -3076,4 +3087,235 @@ async fn a_worker_cut_off_in_its_task_is_recovered_with_one_line_to_read_once_it
     assert_eq!(rt.quota_recoveries_due(), [(started, pane(started))]);
     assert!(rt.recover_after_quota_rest(started, &pane(started)));
     assert_eq!(waiting(started), 1);
+}
+
+/// `task`'s conversation, written down as one its acceptance left (`earlier_conversations`).
+fn archived(rt: &BoardRuntime, member: &cf_ledger::Member, task: i64, harness: &str, name: &str) {
+    let earlier = cf_ledger::EarlierConversation {
+        harness: harness.to_owned(),
+        name: Some(name.to_owned()),
+        model: None,
+        effort: None,
+        began_at_ms: None,
+        ended_at_ms: 1,
+        cut: false,
+        task_id: Some(task),
+    };
+    rt.board.ledger().earlier_conversation_add(member.id, &earlier).unwrap();
+}
+
+/// A task of `p`'s that continues `after` (`--after`), when it does.
+fn task_after(rt: &BoardRuntime, p: &cf_ledger::Project, after: Option<i64>) -> i64 {
+    let task = rt.board.ledger().task_add(p.id, "round", "go on", 1).unwrap();
+    rt.board.ledger().task_set_continue_from(task.id, after).unwrap();
+    task.id
+}
+
+/// agy keeps its role rule's folder (`<launch_dir>/role`) in its saved conversation: a task that
+/// takes up an agy conversation an earlier task began is started in the launch folder of the
+/// first task of its `--after` chain that had it, and in its own for anything else.
+#[tokio::test]
+async fn an_agy_conversation_taken_up_after_an_earlier_task_starts_in_the_launch_folder_that_began_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let w = member_on(&rt, &p, "w1", MemberRole::Worker, "agy", None, None);
+    let c = member_on(&rt, &p, "c1", MemberRole::Worker, "claude", None, None);
+    let dir_of = |member: &cf_ledger::Member, task: i64| {
+        tmp.path().join("launches").join("p").join(format!("{}.{}", member.name, cf_proto::board::task_label(task)))
+    };
+    let start_in = |member: &cf_ledger::Member, task: i64, kept: Option<&str>| {
+        rt.launch_dir_for_start(&p, member, PaneKey { member: member.id, task: Some(task) }, kept)
+    };
+
+    // One continuation: T-1 (accepted, its conversation archived) -> T-2.
+    let t1 = task_after(&rt, &p, None);
+    let t2 = task_after(&rt, &p, Some(t1));
+    archived(&rt, &w, t1, "agy", "conv-a");
+    assert_eq!(start_in(&w, t2, Some("conv-a")), dir_of(&w, t1));
+    // A new conversation, and another harness, keep their own.
+    assert_eq!(start_in(&w, t2, None), dir_of(&w, t2));
+    archived(&rt, &c, t1, "claude", "conv-a");
+    assert_eq!(start_in(&c, t2, Some("conv-a")), dir_of(&c, t2));
+
+    // Two hops: T-1 archived, T-2 still holding it, T-3 taking it up.
+    let t3 = task_after(&rt, &p, Some(t2));
+    rt.board.ledger().conversation_set(w.id, Some(t2), "agy", "conv-a", 1).unwrap();
+    assert_eq!(start_in(&w, t3, Some("conv-a")), dir_of(&w, t1));
+
+    // The walk stops at the task that began the conversation: T-4 had another one, T-5 began
+    // `conv-b`, T-6 takes it up.
+    let t4 = task_after(&rt, &p, None);
+    let t5 = task_after(&rt, &p, Some(t4));
+    let t6 = task_after(&rt, &p, Some(t5));
+    archived(&rt, &w, t4, "agy", "conv-a");
+    archived(&rt, &w, t5, "agy", "conv-b");
+    assert_eq!(start_in(&w, t6, Some("conv-b")), dir_of(&w, t5));
+    // ... and so for one of another harness: T-7's `conv-c` was claude's.
+    let t7 = task_after(&rt, &p, None);
+    let t8 = task_after(&rt, &p, Some(t7));
+    let t9 = task_after(&rt, &p, Some(t8));
+    archived(&rt, &w, t7, "claude", "conv-c");
+    archived(&rt, &w, t8, "agy", "conv-c");
+    assert_eq!(start_in(&w, t9, Some("conv-c")), dir_of(&w, t8));
+    // A chain that comes round again (T-9 -> T-8 -> T-7 -> T-9) is walked once.
+    rt.board.ledger().task_set_continue_from(t7, Some(t9)).unwrap();
+    archived(&rt, &w, t7, "agy", "conv-c");
+    assert_eq!(start_in(&w, t9, Some("conv-c")), dir_of(&w, t7));
+
+    // Another terminal uses T-1's folder: running in it, or making it as it starts. Its own then.
+    let other = PaneKey { member: w.id, task: Some(99) };
+    let mut live = dummy_live_pane("p-other", "rg-other", Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0));
+    live.launch_dir = dir_of(&w, t1);
+    rt.slots().insert(other, TerminalSlot { live: Some(live), ..Default::default() });
+    assert_eq!(start_in(&w, t2, Some("conv-a")), dir_of(&w, t2));
+    rt.slots().insert(other, TerminalSlot { launching_dir: Some(dir_of(&w, t1)), ..Default::default() });
+    assert_eq!(start_in(&w, t2, Some("conv-a")), dir_of(&w, t2));
+    rt.slots().remove(&other);
+    // Its own slot's start making it is no other terminal's.
+    rt.slots().insert(
+        PaneKey { member: w.id, task: Some(t2) },
+        TerminalSlot { launching_dir: Some(dir_of(&w, t1)), ..Default::default() },
+    );
+    assert_eq!(start_in(&w, t2, Some("conv-a")), dir_of(&w, t1));
+}
+
+/// A finished terminal's launch folder is deleted only while no terminal uses it: one running
+/// in it, or one whose start is making it.
+#[tokio::test]
+async fn a_launch_folder_a_terminal_uses_is_not_deleted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let dir = tmp.path().join("launches").join("p").join("w1.T-1");
+    std::fs::create_dir_all(dir.join("role")).unwrap();
+    std::fs::write(dir.join("role").join("rule.md"), "the role").unwrap();
+    let key = PaneKey { member: 1, task: Some(2) };
+
+    let mut live = dummy_live_pane("p-2", "rg-2", Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0));
+    live.launch_dir = dir.clone();
+    rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+    assert!(!rt.remove_launch_dir_if_unused(&dir));
+    assert!(dir.join("role").join("rule.md").is_file());
+
+    rt.slots().insert(key, TerminalSlot { launching_dir: Some(dir.clone()), ..Default::default() });
+    assert!(!rt.remove_launch_dir_if_unused(&dir));
+    assert!(dir.is_dir());
+
+    rt.slots().get_mut(&key).unwrap().launching_dir = None;
+    assert!(rt.remove_launch_dir_if_unused(&dir));
+    assert!(!dir.exists());
+    // Gone already: nothing to do.
+    assert!(!rt.remove_launch_dir_if_unused(&dir));
+}
+
+/// A task taking up an agy conversation an earlier task began is started in that task's launch
+/// folder, made again; nothing holds it as being made once its pane is in its slot; and its
+/// acceptance deletes the folder it ran in, not one it never made.
+#[tokio::test]
+async fn a_continued_agy_task_runs_in_the_folder_that_began_its_conversation_and_its_accept_deletes_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(10_000)), vec![Arc::new(MockHarness("agy"))]);
+    let p = project_of(&rt, tmp.path(), "p");
+    let w = member_on(&rt, &p, "w1", MemberRole::Worker, "agy", None, None);
+    let new_task = |after: Option<&str>| {
+        rt.handle(
+            None,
+            Some("p"),
+            None,
+            None,
+            BoardCall::TaskNew {
+                title: "Round".into(),
+                brief: "Go".into(),
+                assignee: after.is_none().then(|| "w1".into()),
+                tier: None,
+                role: None,
+                needs: None,
+                after: after.map(str::to_owned),
+            },
+        )
+        .unwrap();
+    };
+    new_task(None);
+    rt.board.ledger().conversation_set(w.id, Some(1), "agy", "conv-a", 10_000).unwrap();
+    rt.board.task_finish(&Caller::Member(w.clone()), Some(1), "done 1").unwrap();
+    rt.board.accepted(1).unwrap();
+    new_task(Some("T-1"));
+
+    let launches = tmp.path().join("launches").join("p");
+    let key = PaneKey { member: w.id, task: Some(2) };
+    rt.start_pane_with(&w, key, None, lifecycle::ConvCheck::Checked("conv-a".to_owned(), true));
+    {
+        let slots = rt.slots();
+        let slot = slots.get(&key).unwrap();
+        assert_eq!(slot.live.as_ref().map(|live| live.launch_dir.clone()), Some(launches.join("w1.T-1")));
+        assert_eq!(slot.launching_dir, None);
+    }
+    assert!(launches.join("w1.T-1").is_dir());
+    assert!(!launches.join("w1.T-2").exists());
+
+    // Accepted with no conversation of its own to copy: its folder is deleted at once.
+    rt.board.task_finish(&Caller::Member(w.clone()), Some(2), "done 2").unwrap();
+    rt.board.ledger().conversation_forget(w.id, Some(2)).unwrap();
+    rt.accept(&Caller::Person, &p, 2).unwrap();
+    assert!(!launches.join("w1.T-1").exists());
+}
+
+/// Operation receipts are kept for `RECEIPT_TTL_MS` by the board clock: older ones are
+/// deleted, on the first delivery pass of a host and then at most once an hour.
+#[tokio::test]
+async fn operation_receipts_older_than_their_ttl_are_pruned_by_the_board_clock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let now = RECEIPT_TTL_MS + 1_000_000;
+    let clock = Arc::new(ManualClock::at(now));
+    let rt = make_runtime(tmp.path(), Arc::clone(&clock));
+    let ledger = rt.board.ledger();
+    let put = |op: &str, at: u64| ledger.operation_receipt_put("scope", op, "digest", "{}", at).unwrap();
+    let kept = |op: &str| ledger.operation_receipt_get("scope", op).unwrap().is_some();
+    let cutoff = now - RECEIPT_TTL_MS;
+    put("older", cutoff - 1);
+    put("at-the-ttl", cutoff);
+    put("new", now);
+
+    assert_eq!(rt.prune_expired_receipts(), 1);
+    assert!(!kept("older"));
+    assert!(kept("at-the-ttl") && kept("new"));
+    clock.advance(1);
+    assert_eq!(rt.prune_expired_receipts(), 1);
+    assert!(!kept("at-the-ttl") && kept("new"));
+
+    // The first pass of this host prunes; the next, within the hour, does not.
+    put("old-1", 1);
+    rt.prune_receipts_when_due();
+    assert!(!kept("old-1"));
+    put("old-2", 1);
+    rt.prune_receipts_when_due();
+    assert!(kept("old-2"));
+}
+
+/// A new session asked for while a command of its harness's runs waits for the terminal to be
+/// at rest, as a Switch does (`switch_when_at_rest`): its turn is not under way, and yet it is
+/// not at rest.
+#[tokio::test]
+async fn a_new_session_waits_while_a_command_of_its_harness_runs_between_turns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    rt.board.ledger().conversation_set(chief.id, None, "mock", "sess-old", 1_000).unwrap();
+    let mut telling = Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0);
+    telling.status(0, Some(ProgramState::Idle));
+    let mut live = dummy_live_pane("chief-pane", "rg-chief", telling);
+    live.command_running = true;
+    assert!(!live.telling.in_turn() && live.telling.at_rest(rt.uptime_ms()));
+    rt.slots().insert(PaneKey::own(chief.id), TerminalSlot { live: Some(live), ..Default::default() });
+
+    let reply = rt.handle(None, Some("p"), None, None, BoardCall::MemberNewSession { name: "chief".into() }).unwrap();
+    assert!(matches!(reply, BoardReply::MemberSwitched { .. }), "{reply:?}");
+    // Waits: the Switch is kept, the pane runs on, its conversation is not left yet.
+    assert_eq!(rt.board.ledger().switches().unwrap().iter().map(|(id, _)| *id).collect::<Vec<_>>(), [chief.id]);
+    assert_eq!(
+        rt.slots().get(&PaneKey::own(chief.id)).and_then(|slot| slot.live.as_ref()).map(|live| live.pane_id.clone()),
+        Some("chief-pane".to_owned())
+    );
+    assert_eq!(rt.board.ledger().conversation_of(chief.id, None).unwrap(), Some(("mock".into(), "sess-old".into())));
 }

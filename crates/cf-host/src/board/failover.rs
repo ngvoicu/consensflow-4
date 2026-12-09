@@ -63,7 +63,7 @@ impl BoardRuntime {
         said: Option<&str>,
         until_ms: u64,
     ) {
-        let now = SystemClock.now_ms();
+        let now = self.board.now();
         {
             let mut slots = self.slots();
             let slot = slots.entry(key).or_default();
@@ -185,7 +185,7 @@ impl BoardRuntime {
 
     /// Executes a deferred manual worker backup move once its terminal is at rest.
     pub(super) fn move_worker_to_backup_at_rest(self: &Arc<Self>, key: PaneKey) {
-        let now = self.now_ms();
+        let now = self.uptime_ms();
         let why = {
             let mut slots = self.slots();
             let Some(slot) = slots.get_mut(&key) else {
@@ -272,7 +272,7 @@ impl BoardRuntime {
         let Ok(Some(backup)) = self.board.backup_to_use(&member) else {
             return FailoverOutcome::NotEligible;
         };
-        let now = SystemClock.now_ms();
+        let now = self.board.now();
         let failed_until = cooldown.map_or_else(|| now.saturating_add(DEFAULT_QUOTA_COOLDOWN_MS), |c| c.until_ms);
         let switch = cf_ledger::Switch {
             harness: backup.harness.clone(),
@@ -350,7 +350,7 @@ impl BoardRuntime {
             let Some(backup) = candidate else {
                 return FailoverOutcome::NotEligible;
             };
-            let now = SystemClock.now_ms();
+            let now = self.board.now();
             let staged = ledger.atomic(|| -> Result<(), cf_ledger::LedgerError> {
                 ledger.pending_handoff_set(task, key.member, backup.id, why, now)?;
                 ledger.run_grant_revoke_for(key.member, Some(task), now)
@@ -414,7 +414,7 @@ impl BoardRuntime {
         }
         // Capture active worker task conversation before archiving so we copy its record off-turn (`A2-16`).
         let ended_conv = ledger.conversation_of(key.member, Some(task)).ok().flatten();
-        let now = SystemClock.now_ms();
+        let now = self.board.now();
         let committed = ledger.atomic(|| -> Result<Option<Member>, BoardError> {
             let moved = self.board.moved_to_backup_with(key.member, task, why, allow_named)?;
             if moved.is_some() && !allow_named {
@@ -461,7 +461,7 @@ impl BoardRuntime {
     ) -> Result<BoardReply, BoardError> {
         let board = &self.board;
         let (member, backup) = board.member_to_backup(caller, project, name)?;
-        let now_ms = SystemClock.now_ms();
+        let now_ms = self.board.now();
         if member.standing() {
             // Lead: atomic run+args exchange via `switch_member` (immediately when `now`,
             // paused, or unstarted; otherwise at the end of the current turn).
@@ -518,7 +518,7 @@ impl BoardRuntime {
                     .slots()
                     .get(&key)
                     .and_then(|s| s.live.as_ref())
-                    .is_some_and(|live| live.command_running || !live.telling.at_rest(self.now_ms()));
+                    .is_some_and(|live| live.command_running || !live.telling.at_rest(self.uptime_ms()));
                 if now || !busy || self.is_paused(project.id) {
                     self.move_worker_to_backup_manual(key, &by_text, true);
                 } else {

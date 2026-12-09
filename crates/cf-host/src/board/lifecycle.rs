@@ -11,6 +11,44 @@ pub(super) enum ConvCheck {
     ForceNew,
 }
 
+/// A start of `key`'s terminal is making and writing `dir`, its launch folder: its slot says so
+/// ([`TerminalSlot::launching_dir`]) from [`Launching::new`] on, so that no cleanup deletes the
+/// folder meanwhile ([`BoardRuntime::remove_launch_dir_if_unused`]). Dropped where the start
+/// fails, it takes that back, where its slot still holds this start's folder; once
+/// [`Launching::started`], the slot holds it until the pane is put in its slot, which takes it
+/// back in the same lock ([`BoardRuntime::start_pane_with`]).
+struct Launching<'a> {
+    runtime: &'a BoardRuntime,
+    key: PaneKey,
+    /// `None` once started.
+    dir: Option<PathBuf>,
+}
+
+impl<'a> Launching<'a> {
+    fn new(runtime: &'a BoardRuntime, key: PaneKey, dir: &Path) -> Self {
+        runtime.slots().entry(key).or_default().launching_dir = Some(dir.to_path_buf());
+        Self { runtime, key, dir: Some(dir.to_path_buf()) }
+    }
+
+    /// The start went through: what its slot holds stays until its pane is put in the slot.
+    fn started(mut self) {
+        self.dir = None;
+    }
+}
+
+impl Drop for Launching<'_> {
+    fn drop(&mut self) {
+        let Some(dir) = self.dir.take() else {
+            return;
+        };
+        if let Some(slot) = self.runtime.slots().get_mut(&self.key) {
+            if slot.launching_dir.as_deref() == Some(dir.as_path()) {
+                slot.launching_dir = None;
+            }
+        }
+    }
+}
+
 impl From<Option<(String, bool)>> for ConvCheck {
     fn from(value: Option<(String, bool)>) -> Self {
         match value {
@@ -134,7 +172,7 @@ impl BoardRuntime {
         let member_id = key.member;
         // Revoke the outgoing run's board grant immediately before signalling its process tree
         // so any late CLI/MCP call during shutdown is rejected (`ARCH-02`).
-        let now = SystemClock.now_ms();
+        let now = self.board.now();
         if let Some(live) = &live {
             warn_err("revoke_live_grant", self.board.ledger().run_grant_revoke_token(&live.grant, now));
         }
@@ -148,7 +186,7 @@ impl BoardRuntime {
                     "turn_cut",
                     self.board.ledger().turn_cut(
                         member_id,
-                        live.turn_began_ms.unwrap_or_else(|| SystemClock.now_ms()),
+                        live.turn_began_ms.unwrap_or_else(|| self.board.now()),
                         live.read_this_turn.as_ref().and_then(|brought| brought.message),
                         text::CutBy::Person.code(),
                     ),
@@ -344,7 +382,7 @@ impl BoardRuntime {
         let cause = if live_backup.is_some() {
             match switch.why.as_deref() {
                 Some(why) => {
-                    let now = SystemClock.now_ms();
+                    let now = self.board.now();
                     let cooldown_until_ms =
                         failed_cooldown_until_ms.unwrap_or_else(|| now.saturating_add(DEFAULT_QUOTA_COOLDOWN_MS));
                     cf_engine::SwitchCause::Failed { why: why.to_owned(), cooldown_until_ms }
@@ -438,7 +476,7 @@ impl BoardRuntime {
                 return;
             }
         };
-        let now = self.now_ms();
+        let now = self.uptime_ms();
         let waits = self
             .slots()
             .get(&PaneKey::own(member_id))
@@ -502,7 +540,7 @@ impl BoardRuntime {
     pub(super) fn change_at_rest(self: &Arc<Self>, member_id: i64) {
         let key = PaneKey::own(member_id);
         let ready = {
-            let now = self.now_ms();
+            let now = self.uptime_ms();
             self.slots()
                 .get(&key)
                 .and_then(|slot| slot.live.as_ref())
@@ -521,7 +559,7 @@ impl BoardRuntime {
                 return;
             }
         };
-        let now = self.now_ms();
+        let now = self.uptime_ms();
         let Ok(Some(member)) = self.board.ledger().member(member_id) else {
             return;
         };
@@ -699,6 +737,64 @@ impl BoardRuntime {
         self.cfg.launches_root.join(&project.slug).join(name)
     }
 
+    /// Where a terminal's launch writes its own files as it starts on `kept`, the conversation it
+    /// takes up (none for a new one): [`Self::launch_dir`], but for agy taking up a conversation an
+    /// earlier task began. agy keeps the folder of its role rule (`--add-dir <launch_dir>/role`)
+    /// in its saved conversation as a workspace it starts commands in; the earlier task's
+    /// launch folder is deleted as that task ends, and every command of a later task that took
+    /// the conversation up (`--after`) found no such directory. So such a task is started in the
+    /// launch folder of the first task of its `--after` chain that had the same conversation
+    /// (each walked once), made again as it starts. Its own folder where another terminal uses
+    /// that one ([`LivePane::launch_dir`], [`TerminalSlot::launching_dir`]).
+    pub(super) fn launch_dir_for_start(
+        &self,
+        project: &Project,
+        member: &Member,
+        key: PaneKey,
+        kept: Option<&str>,
+    ) -> PathBuf {
+        let own = self.launch_dir(project, member, key);
+        let (Some(task_id), Some(name)) = (key.task, kept) else {
+            return own;
+        };
+        if member.harness != Harness::id(&cf_harness::Agy) {
+            return own;
+        }
+        // The ledger first, then `slots()`: never the ledger with `slots()` held.
+        let ledger = self.board.ledger();
+        let shares = |task: i64| {
+            ledger.earlier_conversation_for_task(member.id, task, &member.harness).ok().flatten().as_deref()
+                == Some(name)
+                || ledger
+                    .conversation_of(member.id, Some(task))
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(on, was)| on == member.harness && was == name)
+        };
+        let mut root_id = task_id;
+        let mut walked = HashSet::from([task_id]);
+        while let Some(prev_id) = ledger.task(root_id).ok().flatten().and_then(|task| task.continue_from_task_id) {
+            if !walked.insert(prev_id) || !shares(prev_id) {
+                break;
+            }
+            root_id = prev_id;
+        }
+        if root_id == task_id {
+            return own;
+        }
+        let candidate = self.launch_dir(project, member, PaneKey { member: member.id, task: Some(root_id) });
+        let taken = self.slots().iter().any(|(k, slot)| {
+            *k != key
+                && (slot.launching_dir.as_deref() == Some(candidate.as_path())
+                    || slot.live.as_ref().is_some_and(|live| live.launch_dir == candidate))
+        });
+        if taken {
+            own
+        } else {
+            candidate
+        }
+    }
+
     pub(super) fn start_pane(self: &Arc<Self>, member: &Member, key: PaneKey) {
         self.start_pane_with(member, key, None, ConvCheck::Unchecked);
     }
@@ -779,6 +875,11 @@ impl BoardRuntime {
                     live.ended_at_start = ended;
                 }
                 live.cut_turn_at_start = slot.cut_turn_before.take().or(cut_turn_notice);
+                // The pane holds its launch folder from here, in this same lock: not a moment
+                // without one holding it ([`Launching`]).
+                if slot.launching_dir.as_deref() == Some(live.launch_dir.as_path()) {
+                    slot.launching_dir = None;
+                }
                 let follow_record = record_status_seed.map(|seed| {
                     (
                         live.started_on.0.clone(),
@@ -970,7 +1071,7 @@ impl BoardRuntime {
         }
         if prev_task.is_some() {
             ledger
-                .conversation_set(member.id, of_task, &member.harness, &name, SystemClock.now_ms())
+                .conversation_set(member.id, of_task, &member.harness, &name, self.board.now())
                 .map_err(|e| e.to_string())?;
         }
         Ok(Some(name))
@@ -996,8 +1097,6 @@ impl BoardRuntime {
             .get(member.harness.as_str())
             .ok_or_else(|| format!("this host has no harness named {}", member.harness))?;
 
-        let launch_dir = self.launch_dir(&project, member, key);
-
         let socket = self.socket_path.to_string_lossy().into_owned();
         let cf4_dir = self.cfg.cf4.parent().unwrap_or(Path::new("/"));
         let path = cf_base::paths::with_first(cf4_dir, Some(&crate::found::programs_path(&self.cfg.env)));
@@ -1011,7 +1110,7 @@ impl BoardRuntime {
         // its terminal is accepted, stopped, or failed over.
         let run_gen = self.run_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let grant = format!("{GRANT_PREFIX}{}", Uuid::new_v4());
-        let grant_now = SystemClock.now_ms();
+        let grant_now = self.board.now();
         ledger
             .atomic(|| -> Result<(), cf_ledger::LedgerError> {
                 ledger.run_grant_revoke_for(member.id, key.task, grant_now)?;
@@ -1059,6 +1158,9 @@ impl BoardRuntime {
         } else {
             self.conversation_to_take_up(&project, member, of_task, &cwd, harness.as_ref(), pre_checked)?
         };
+        // Known once the conversation it takes up is: an agy one an earlier task began is taken
+        // up in that task's launch folder.
+        let launch_dir = self.launch_dir_for_start(&project, member, key, kept.as_deref());
         let conversation = if harness.names_a_conversation(&member.args) {
             None
         } else {
@@ -1108,29 +1210,31 @@ impl BoardRuntime {
         let program = match resolved {
             Some(Ok(program)) => program,
             Some(Err(why)) => {
-                warn_err("revoke_grant_refused_program", ledger.run_grant_revoke_token(&grant, SystemClock.now_ms()));
+                warn_err("revoke_grant_refused_program", ledger.run_grant_revoke_token(&grant, self.board.now()));
                 return Err(why);
             }
             None => {
-                warn_err("revoke_grant_missing_program", ledger.run_grant_revoke_token(&grant, SystemClock.now_ms()));
+                warn_err("revoke_grant_missing_program", ledger.run_grant_revoke_token(&grant, self.board.now()));
                 return Err(format!("{} is not installed", spec.program));
             }
         };
         // The launch's own files, written fresh each time, its owner's alone (a copy of the
         // person's settings may be among them). A file may be in a folder of the launch
-        // folder's (agy's role rule is).
+        // folder's (agy's role rule is). In use from here until its pane is in its slot, or
+        // the start failed: no cleanup deletes it meanwhile.
+        let launching = Launching::new(self, key, &launch_dir);
         if let Err(err) = std::fs::remove_dir_all(&launch_dir) {
             if err.kind() != std::io::ErrorKind::NotFound {
                 tracing::warn!(op = "remove_launch_dir", error = %err, "board side-effect failed");
             }
         }
         if let Err(e) = crate::launch_files::make_folder(&launch_dir) {
-            warn_err("revoke_grant_make_folder", ledger.run_grant_revoke_token(&grant, SystemClock.now_ms()));
+            warn_err("revoke_grant_make_folder", ledger.run_grant_revoke_token(&grant, self.board.now()));
             return Err(format!("its launch folder could not be made: {e}"));
         }
         for file in &spec.files {
             if let Err(e) = crate::launch_files::write_file(&file.path, &file.contents) {
-                warn_err("revoke_grant_write_file", ledger.run_grant_revoke_token(&grant, SystemClock.now_ms()));
+                warn_err("revoke_grant_write_file", ledger.run_grant_revoke_token(&grant, self.board.now()));
                 return Err(format!("{} could not be written: {e}", file.path.display()));
             }
         }
@@ -1154,13 +1258,13 @@ impl BoardRuntime {
             Ok(id) => id,
             Err(e) => {
                 drop(programs);
-                warn_err("revoke_grant_spawn", ledger.run_grant_revoke_token(&grant, SystemClock.now_ms()));
+                warn_err("revoke_grant_spawn", ledger.run_grant_revoke_token(&grant, self.board.now()));
                 return Err(e.to_string());
             }
         };
         let Some(pane) = self.panes.get(&pane_id) else {
             drop(programs);
-            warn_err("revoke_grant_gone", ledger.run_grant_revoke_token(&grant, SystemClock.now_ms()));
+            warn_err("revoke_grant_gone", ledger.run_grant_revoke_token(&grant, self.board.now()));
             return Err("its pane ended at once".to_owned());
         };
         let mut started_as = None;
@@ -1220,18 +1324,21 @@ impl BoardRuntime {
                     of_task,
                     runs.model.as_deref(),
                     runs.effort.as_deref(),
-                    SystemClock.now_ms(),
+                    self.board.now(),
                 ),
             );
         }
         // Said on this terminal's line, which is shown from now: what of it was left alone is
         // not said again at the member's next starts while it runs.
         self.left_alone_said(member.id, &seen_to.left_alone_newly);
+        // Started: its slot holds the folder until the pane is put in it, in the same lock
+        // ([`Self::start_pane_with`]).
+        launching.started();
         Ok((
             LivePane {
                 pane_id,
                 grant,
-                telling: Telling::new(way_of(&spec.door), spec.status.settle_ms, self.now_ms()),
+                telling: Telling::new(way_of(&spec.door), spec.status.settle_ms, self.uptime_ms()),
                 door: spec.door,
                 command_running: false,
                 refusal_check: false,
@@ -1254,7 +1361,8 @@ impl BoardRuntime {
                     .then(|| (of_task, member.harness.clone())),
                 named_by_its_record: (spec.conversation == Named::FromItsRecord && conversation.is_some())
                     .then(|| (of_task, member.harness.clone())),
-                launched_at_ms: SystemClock.now_ms(),
+                launched_at_ms: self.board.now(),
+                launch_dir,
                 took_up: (spec.conversation != Named::NotKept
                     && matches!(conversation, Some(Conversation::TakeUp { .. })))
                 .then_some(of_task),

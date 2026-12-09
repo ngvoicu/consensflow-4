@@ -183,7 +183,7 @@ impl BoardRuntime {
                 )
             });
             if let Some(((of_task, harness), runs)) = to_keep {
-                let now = SystemClock.now_ms();
+                let now = self.board.now();
                 let written = ledger.conversation_of(member.id, of_task).ok().flatten();
                 let began_at_ms = ledger.conversation_began(member.id, of_task).ok().flatten();
                 warn_err(
@@ -425,15 +425,14 @@ impl BoardRuntime {
                     let reply = execute()?;
                     let reply_json = serde_json::to_string(&reply)
                         .map_err(|e| BoardError::Refused(format!("failed to serialize receipt: {e}")))?;
-                    self.board.ledger().operation_receipt_put(scope, id, digest, &reply_json, SystemClock.now_ms())?;
+                    self.board.ledger().operation_receipt_put(scope, id, digest, &reply_json, self.board.now())?;
                     Ok(reply)
                 })?
             }
             (Some((scope, id, digest)), false) => {
                 let reply = execute()?;
                 if let Ok(reply_json) = serde_json::to_string(&reply) {
-                    let _ =
-                        self.board.ledger().operation_receipt_put(scope, id, digest, &reply_json, SystemClock.now_ms());
+                    let _ = self.board.ledger().operation_receipt_put(scope, id, digest, &reply_json, self.board.now());
                 }
                 reply
             }
@@ -502,7 +501,7 @@ impl BoardRuntime {
                 Board::may_resume_or_close(caller, "remove a project")?;
                 // Pause first so the delivery loop starts nothing while terminals are being ended.
                 self.set_paused(project.id, true);
-                let now = SystemClock.now_ms();
+                let now = self.board.now();
                 let (mut ended, mut all_ended) = (Vec::new(), true);
                 let members = board.ledger().members(project.id)?;
                 for member in &members {
@@ -699,7 +698,7 @@ impl BoardRuntime {
                         model,
                         effort,
                         model_name,
-                        asked_at_ms: SystemClock.now_ms(),
+                        asked_at_ms: self.board.now(),
                         swap: false,
                         why: None,
                     },
@@ -736,19 +735,22 @@ impl BoardRuntime {
                         model: was.model,
                         effort: was.effort,
                         model_name: was.model_name,
-                        asked_at_ms: SystemClock.now_ms(),
+                        asked_at_ms: self.board.now(),
                         swap: false,
                         why: None,
                     },
                 )?;
                 warn_err("clear_cooldown_new_session", board.clear_cooldown(member.id));
-                let in_turn = {
+                // At rest as `switch_when_at_rest` sees it, which does the Switch otherwise: no
+                // command of its harness's running, between turns, nothing being told to it.
+                let now = self.uptime_ms();
+                let waits = {
                     let mut slots = self.slots();
                     let slot = slots.entry(PaneKey::own(member.id)).or_default();
                     slot.change_at_rest = false;
-                    slot.live.as_ref().is_some_and(|live| live.telling.in_turn())
+                    slot.live.as_ref().is_some_and(|live| live.command_running || !live.telling.at_rest(now))
                 };
-                if !in_turn {
+                if !waits {
                     self.switch_member(member.id)?;
                 } else {
                     self.wake.notify_one();
@@ -793,7 +795,7 @@ impl BoardRuntime {
                     .flatten();
                 let removal = board.member_remove_with(caller, project, &name, handover_to.as_deref())?;
                 // What its terminals left on the screen goes with it, and all grants are revoked.
-                let now = SystemClock.now_ms();
+                let now = self.board.now();
                 for gone in std::iter::once(&removal.member).chain(backup.as_ref()) {
                     warn_err("revoke_member_grants", board.ledger().run_grant_revoke_all_for_member(gone.id, now));
                     self.end_panes_of(gone.id);
@@ -846,7 +848,7 @@ impl BoardRuntime {
                 board.ledger().member_set_stopped(member.id, true)?;
                 warn_err(
                     "revoke_member_grants_stop",
-                    board.ledger().run_grant_revoke_all_for_member(member.id, SystemClock.now_ms()),
+                    board.ledger().run_grant_revoke_all_for_member(member.id, self.board.now()),
                 );
                 // Its terminals are ended (each task's, for a member that takes tasks), with
                 // everything they started. That is the person's doing, and does not count as a
@@ -898,7 +900,7 @@ impl BoardRuntime {
                 // Paused first: nothing is started again for what is unread while its
                 // terminals are being ended.
                 self.set_paused(project.id, true);
-                let now = SystemClock.now_ms();
+                let now = self.board.now();
                 let (mut ended, mut all_ended) = (Vec::new(), true);
                 for member in board.ledger().members(project.id)? {
                     warn_err(
@@ -1064,23 +1066,33 @@ impl BoardRuntime {
                         .member(assignee_id)?
                         .is_some_and(|member| member.standing() && member.role.coordinates());
                     if !is_coordinator {
-                        let now = SystemClock.now_ms();
+                        let now = self.board.now();
                         warn_err(
                             "revoke_grant_cancel",
                             board.ledger().run_grant_revoke_for(assignee_id, Some(cancelled.id), now),
                         );
                         let key = PaneKey { member: assignee_id, task: Some(cancelled.id) };
+                        // The folder its pane ran in, read before the pane is ended: a task that
+                        // took up an earlier task's agy conversation ran in that task's.
+                        let live_dir = self.live_launch_dir(key);
                         let gone = self.end_pane(key);
                         self.forget_slot(key);
                         let cleanup = if gone {
-                            board.ledger().member(assignee_id).ok().flatten().map(|m| self.launch_dir(project, &m, key))
+                            live_dir.or_else(|| {
+                                board
+                                    .ledger()
+                                    .member(assignee_id)
+                                    .ok()
+                                    .flatten()
+                                    .map(|m| self.launch_dir(project, &m, key))
+                            })
                         } else {
                             None
                         };
                         if let Some(conv) = pre_conv {
                             self.copy_said_soon_with_cleanup(vec![conv], cleanup);
                         } else if let Some(dir) = cleanup {
-                            let _ = std::fs::remove_dir_all(dir);
+                            self.remove_launch_dir_if_unused(&dir);
                         }
                     }
                 }
@@ -1514,6 +1526,9 @@ impl BoardRuntime {
         // A task's terminal was started for it and ends with it. A lead's is its own across
         // its features, as the Chief's is, and goes on.
         if let Some(key) = key.filter(|key| key.task.is_some()) {
+            // The folder its pane ran in, read before the pane is ended: a task that took up an
+            // earlier task's agy conversation ran in that task's.
+            let live_dir = self.live_launch_dir(key);
             // No new terminal is started for the task meanwhile: that is a change of the
             // board, and this call holds the board's turn.
             let gone = self.end_pane(key);
@@ -1523,19 +1538,21 @@ impl BoardRuntime {
             // Schedule off-turn copy BEFORE deleting the task's launch dir so exports beside it
             // (e.g. Devin) are preserved for Worker History (`A2-16`, `#9`).
             let cleanup = if gone {
-                self.board
-                    .ledger()
-                    .member(key.member)
-                    .ok()
-                    .flatten()
-                    .map(|member| self.launch_dir(project, &member, key))
+                live_dir.or_else(|| {
+                    self.board
+                        .ledger()
+                        .member(key.member)
+                        .ok()
+                        .flatten()
+                        .map(|member| self.launch_dir(project, &member, key))
+                })
             } else {
                 None
             };
             if let Some(conv) = pre_conv {
                 self.copy_said_soon_with_cleanup(vec![conv], cleanup);
             } else if let Some(dir) = cleanup {
-                let _ = std::fs::remove_dir_all(dir);
+                self.remove_launch_dir_if_unused(&dir);
             }
         }
         Ok(BoardReply::Accept { task: self.board.task_view(&finished)? })

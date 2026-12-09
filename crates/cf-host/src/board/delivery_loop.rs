@@ -12,7 +12,7 @@ impl BoardRuntime {
                 let me = Arc::clone(&self);
                 match tokio::task::spawn_blocking(move || {
                     let pass_instant = Instant::now();
-                    let pass_now = me.now_ms();
+                    let pass_now = me.uptime_ms();
                     me.deliver();
                     me.next_delivery_deadline(pass_now, pass_instant)
                 })
@@ -335,7 +335,7 @@ impl BoardRuntime {
                 slots.values_mut().filter_map(|slot| slot.live.as_mut()).find(|live| live.pane_id == pane_id)
             {
                 live.had_person_input = true;
-                live.telling.keys(self.now_ms(), bytes);
+                live.telling.keys(self.uptime_ms(), bytes);
             }
             drop(slots);
             self.wake.notify_one();
@@ -408,6 +408,8 @@ impl BoardRuntime {
     /// is. What to do is the telling's to say; this only does it.
     pub(super) fn deliver(self: &Arc<Self>) {
         self.write_down_those_in_a_turn();
+        // Expired operation receipts: on the first pass, then once an hour of uptime.
+        self.prune_receipts_when_due();
         self.flush_due_team_notices();
         self.give_after_rest();
         // A terminal left in a spent quota's error, its rest over, is ended off this pass and
@@ -517,7 +519,7 @@ impl BoardRuntime {
             let gave_up = match &slot.live {
                 Some(live) => live
                     .telling
-                    .held(self.now_ms(), newest)
+                    .held(self.uptime_ms(), newest)
                     .and_then(|hold| Some((hold.reason().to_owned(), hold.gave_up()?))),
                 None if stopped => Some((String::new(), GaveUp::Stopped)),
                 // Its task is on its way to the backup, whose giver is told of that instead.
@@ -604,7 +606,7 @@ impl BoardRuntime {
                 return;
             }
         };
-        let now = self.now_ms();
+        let now = self.uptime_ms();
         let (before, read_before, after, write) = {
             let mut slots = self.slots();
             let Some(live) =
@@ -721,9 +723,9 @@ impl BoardRuntime {
             };
             live.command_running = false;
             match ended_well {
-                Some(true) => live.telling.handed_in(self.now_ms(), upto),
+                Some(true) => live.telling.handed_in(self.uptime_ms(), upto),
                 Some(false) => live.telling.failed(),
-                None => live.telling.handed_in_unsure(self.now_ms(), upto),
+                None => live.telling.handed_in_unsure(self.uptime_ms(), upto),
             }
         }
         self.wake.notify_one();

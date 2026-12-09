@@ -88,7 +88,7 @@ impl BoardRuntime {
                     .is_some_and(|live| live.pane_id == pane_id);
                 if still && its {
                     let why = "harness is waiting to be signed in";
-                    let until = SystemClock.now_ms().saturating_add(DEFAULT_QUOTA_COOLDOWN_MS);
+                    let until = me.board.now().saturating_add(DEFAULT_QUOTA_COOLDOWN_MS);
                     if me.moved_to_backup_for(key, why, Some(&pane_id), None) == FailoverOutcome::NotEligible
                         && key.task.is_none()
                     {
@@ -241,7 +241,7 @@ impl BoardRuntime {
             let before_state = live.telling.state();
             let was_idle_seen = live.telling.idle_seen();
             let was_in_turn = live.telling.in_turn();
-            let turn_ended = live.telling.status(self.now_ms(), state);
+            let turn_ended = live.telling.status(self.uptime_ms(), state);
             // Its harness is up: the conversation it was started on is one to come back to.
             // Kept in the store (after dropping `slots`), for a host that comes after this one.
             if live.telling.idle_seen() {
@@ -254,7 +254,7 @@ impl BoardRuntime {
                 }
             }
             if live.telling.in_turn() && !was_in_turn {
-                live.turn_began_ms = Some(SystemClock.now_ms());
+                live.turn_began_ms = Some(self.board.now());
                 live.read_this_turn = None;
                 live.refusal_seq = live.refusal_seq.wrapping_add(1);
                 live.refusal_check = false;
@@ -276,7 +276,7 @@ impl BoardRuntime {
             // so a host crash or Store MSIX `WM_ENDSESSION` restart knows what was in flight (`REL-04`).
             match (was_in_turn, live.telling.in_turn()) {
                 (false, true) => {
-                    turn_began_ms = Some(live.turn_began_ms.unwrap_or_else(|| SystemClock.now_ms()));
+                    turn_began_ms = Some(live.turn_began_ms.unwrap_or_else(|| self.board.now()));
                 }
                 (true, false) if !closing => {
                     turn_ended_row = true;
@@ -335,7 +335,7 @@ impl BoardRuntime {
         // All ledger / board mutations run strictly outside `self.slots()` (canonical lock order).
         if let Some((of_task, harness, name, model, effort)) = to_keep_record {
             let ledger = self.board.ledger();
-            let now = SystemClock.now_ms();
+            let now = self.board.now();
             warn_err("conversation_set", ledger.conversation_set(member_id, of_task, &harness, &name, now));
             warn_err(
                 "conversation_launched",
@@ -484,7 +484,7 @@ impl BoardRuntime {
             if !still {
                 return;
             }
-            let now_ms = SystemClock.now_ms();
+            let now_ms = me.board.now();
             let refused = refusal.as_ref().map(|refusal| Refused::of(refusal, now_ms));
             let cooldown = refusal
                 .as_ref()
@@ -675,7 +675,7 @@ impl BoardRuntime {
             }
         }
         if let Some(refusal) = refusal {
-            let now_ms = SystemClock.now_ms();
+            let now_ms = self.board.now();
             let refused = Refused::of(&refusal, now_ms);
             let cooldown = Refused::cooldown(&refusal, now_ms, &refused.reason);
             if self.moved_to_backup_for(key, &refused.why(), Some(pane_id), Some(cooldown))
@@ -835,7 +835,7 @@ impl BoardRuntime {
             if !still {
                 return;
             }
-            let now_ms = SystemClock.now_ms();
+            let now_ms = me.board.now();
             let refused = Refused::of(&refusal, now_ms);
             let cooldown = Refused::cooldown(&refusal, now_ms, &refused.reason);
             let until = cooldown.until_ms;
@@ -965,7 +965,7 @@ impl BoardRuntime {
                     harness.program(),
                     probe,
                     model.as_deref(),
-                    SystemClock.now_ms(),
+                    self.board.now(),
                     QUOTA_PROBE_BOUND,
                 );
             }
@@ -1044,7 +1044,7 @@ impl BoardRuntime {
             warn_err("conversation_forget_restart", self.board.ledger().conversation_forget(member_id, of_task));
             warn_err(
                 "revoke_grant_restart",
-                self.board.ledger().run_grant_revoke_token(&revoked_grant, SystemClock.now_ms()),
+                self.board.ledger().run_grant_revoke_token(&revoked_grant, self.board.now()),
             );
             self.input_owner.forget(pane_id);
             self.drop_ended_pane(old_ended);
@@ -1054,7 +1054,7 @@ impl BoardRuntime {
         }
         warn_err(
             "revoke_grant_on_pane_end",
-            self.board.ledger().run_grant_revoke_token(&revoked_grant, SystemClock.now_ms()),
+            self.board.ledger().run_grant_revoke_token(&revoked_grant, self.board.now()),
         );
         tracing::info!(member_id, task_id = key.task, pane_id, "member terminal ended");
         self.input_owner.forget(pane_id);

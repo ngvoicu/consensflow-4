@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cf_base::env::Env;
-use cf_base::time::{Clock as _, SystemClock};
+use cf_base::time::SystemClock;
 use cf_engine::text::{TEAM_CHANGED_ROLES_NOTE, TEAM_CHANGED_ROSTER_NOTE};
 use cf_engine::{text, Board, BoardError, Caller, GaveUp, Hold, Step, Telling, Trouble, Way};
 use cf_harness::{Conversation, DeliveryDoor, Harness, McpServer, MemberLaunch, Named};
@@ -197,6 +197,10 @@ struct LivePane {
     named_by_its_record: Option<(Option<i64>, String)>,
     /// Epoch milliseconds when this terminal was spawned (bounds read-only session discovery).
     launched_at_ms: u64,
+    /// The folder its launch wrote its own files in ([`BoardRuntime::launch_dir_for_start`]):
+    /// deleted with its task's end, and by nobody while it runs
+    /// ([`BoardRuntime::remove_launch_dir_if_unused`]).
+    launch_dir: PathBuf,
     /// When the turn it is in, or was last in, began, by the time of day: what the agent
     /// said counts for a turn only when it was left since that turn began. Whether a turn
     /// is under way is the telling's to know (`Telling::in_turn`): it begins when work is
@@ -249,6 +253,15 @@ const RECORD_FLUSH_WAIT: Duration = Duration::from_millis(300);
 /// What a coordinator said is copied as its turn ends, and once more this much later: a harness
 /// may write the turn's last words to its record after it says the turn ended.
 const SAID_COPY_AGAIN: Duration = Duration::from_secs(3);
+
+/// How long an operation's receipt (`operation_receipts`, `ARCH-08`) is kept, by the board
+/// clock: a call retried with the same operation id within it gets its first reply again.
+const RECEIPT_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// How often (host uptime) the receipts older than [`RECEIPT_TTL_MS`] are deleted: on the first
+/// delivery pass, then on the first pass after each of these.
+const RECEIPT_PRUNE_EVERY_MS: u64 = 60 * 60 * 1000;
+/// [`BoardRuntime::receipts_pruned_at`] before the first prune of this host.
+const NEVER_PRUNED: u64 = u64::MAX;
 
 /// Where the name of a conversation its harness names itself is read
 /// ([`Named::FromItsRecord`]).
@@ -543,6 +556,10 @@ struct TerminalSlot {
     /// Earliest wall-clock timestamp (ms) when another coordinator attention note may be sent
     /// for this slot (rule B3: at most once per rest window).
     attention_until_ms: Option<u64>,
+    /// The launch folder a start of this terminal is making and writing, from just before it
+    /// is made until the pane is in `live` (which then holds it), or the start failed: no cleanup
+    /// deletes it meanwhile ([`BoardRuntime::remove_launch_dir_if_unused`]).
+    launching_dir: Option<PathBuf>,
 }
 
 /// What a restart of this host would cut now ([`BoardRuntime::update_readiness`], `UPD-17`).
@@ -590,7 +607,7 @@ pub struct BoardRuntime {
     /// Set whenever a delivery pass deferred a `try_lock()` on `self.turn` so `run()` schedules a
     /// short retry instead of sleeping indefinitely with pending starts/switches.
     turn_contended: std::sync::atomic::AtomicBool,
-    /// When (board clock: wall-clock epoch ms, never `now_ms`) the earliest cooldown that holds
+    /// When (board clock: wall-clock epoch ms, never `uptime_ms`) the earliest cooldown that holds
     /// work back in line ends: the pass after it gives that work (`A11-06`). `Some(0)` at open,
     /// so a rest that ended while no host ran lets its work go on the first pass.
     rest_ends_at: Mutex<Option<u64>>,
@@ -607,7 +624,7 @@ pub struct BoardRuntime {
     rt: tokio::runtime::Handle,
     /// Each harness's model lists, as read when asked.
     models: crate::models::ModelReads,
-    /// Per-project deadline (`now_ms`) to flush a single coalesced team-change notice to running
+    /// Per-project deadline (`uptime_ms`) to flush a single coalesced team-change notice to running
     /// coordinators (Chief and leads) after a quiet window following edits.
     pending_team_notice: Mutex<HashMap<i64, u64>>,
     /// By member: what its earlier terminals left that is left alone (left by a terminal a host
@@ -616,6 +633,9 @@ pub struct BoardRuntime {
     /// said once, not at each start of the member's. Held alone: no other lock is taken while
     /// it is held.
     left_alone_said: Mutex<HashMap<i64, HashSet<(u64, u32)>>>,
+    /// When (host uptime, [`BoardRuntime::uptime_ms`]) expired operation receipts were last
+    /// deleted ([`BoardRuntime::prune_receipts_when_due`]); [`NEVER_PRUNED`] before the first.
+    receipts_pruned_at: std::sync::atomic::AtomicU64,
 }
 
 /// A member's model as its launch passes it, its effort, and the model as its harness's list
@@ -752,6 +772,7 @@ impl BoardRuntime {
             models: crate::models::ModelReads::new(),
             pending_team_notice: Mutex::new(HashMap::new()),
             left_alone_said: Mutex::new(HashMap::new()),
+            receipts_pruned_at: std::sync::atomic::AtomicU64::new(NEVER_PRUNED),
             closing: std::sync::atomic::AtomicBool::new(false),
             changed,
             changes: std::sync::atomic::AtomicU64::new(0),
@@ -833,13 +854,7 @@ impl BoardRuntime {
             let launch_dir = self.launch_dir(&project, &member, key);
             warn_err(
                 "said_copy",
-                said::copy(
-                    ledger,
-                    harness.as_deref(),
-                    &folders.place(&cwd, Some(&launch_dir)),
-                    one,
-                    SystemClock.now_ms(),
-                ),
+                said::copy(ledger, harness.as_deref(), &folders.place(&cwd, Some(&launch_dir)), one, self.board.now()),
             );
         }
     }
@@ -858,8 +873,9 @@ impl BoardRuntime {
         cleanup_dir: Option<PathBuf>,
     ) {
         if conversations.is_empty() {
+            // Called with the board's turn held (a task accepted or cancelled): no start meanwhile.
             if let Some(dir) = cleanup_dir {
-                let _ = std::fs::remove_dir_all(dir);
+                self.remove_launch_dir_if_unused(&dir);
             }
             return;
         }
@@ -874,7 +890,10 @@ impl BoardRuntime {
             }
             if let Some(dir) = cleanup_dir {
                 let _ = tokio::task::spawn_blocking(move || {
-                    let _ = std::fs::remove_dir_all(dir);
+                    // Off the board's turn by now: taken, so that no start makes this folder
+                    // between the look and the delete ([`BoardRuntime::remove_launch_dir_if_unused`]).
+                    let _turn = runtime.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    runtime.remove_launch_dir_if_unused(&dir);
                 })
                 .await;
             }
@@ -945,7 +964,7 @@ impl BoardRuntime {
         };
         let written = ledger.conversation_of(member.id, of_task).ok().flatten();
         if written.as_ref().is_none_or(|(on, was)| on != harness_id || *was != name) {
-            let now = SystemClock.now_ms();
+            let now = self.board.now();
             let began_at_ms = ledger.conversation_began(member.id, of_task).ok().flatten();
             warn_err(
                 "record_conversation_set",
@@ -1090,7 +1109,7 @@ impl BoardRuntime {
             return false;
         };
         // Re-check under the transaction so an authoritative MCP/CLI/hook call always wins.
-        let now = SystemClock.now_ms();
+        let now = self.board.now();
         let saved = ledger.atomic(|| -> Result<bool, cf_ledger::LedgerError> {
             if ledger.conversation_of(member.id, of_task)?.is_some() {
                 return Ok(false);
@@ -1129,7 +1148,7 @@ impl BoardRuntime {
     /// them all, so an updater never takes a host with blockers to be ready. Open projects are
     /// those not paused, with any paused project that still has a live terminal.
     pub fn update_readiness(&self) -> Result<UpdateReadiness, BoardError> {
-        let now = self.now_ms();
+        let now = self.uptime_ms();
         // Taken from the terminals under their lock alone; the panes and the store are asked
         // once it is let go.
         let live: Vec<(PaneKey, String, Option<&'static str>)> = self
@@ -1375,7 +1394,7 @@ impl BoardRuntime {
     /// Schedules (or extends) a single debounced team-change notification for `project_id` so a
     /// burst of edits notifies the Chief and running leads only once after the changes finish.
     pub(super) fn schedule_team_notice(&self, project_id: i64) {
-        let due = self.now_ms().saturating_add(TEAM_CHANGE_DEBOUNCE_MS);
+        let due = self.uptime_ms().saturating_add(TEAM_CHANGE_DEBOUNCE_MS);
         self.pending_team_notice.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(project_id, due);
         self.wake.notify_one();
     }
@@ -1392,7 +1411,7 @@ impl BoardRuntime {
 
     /// Flushes every project whose debounced team-change quiet window has elapsed.
     pub(super) fn flush_due_team_notices(&self) {
-        self.flush_due_team_notices_at(self.now_ms());
+        self.flush_due_team_notices_at(self.uptime_ms());
     }
 
     pub(super) fn flush_due_team_notices_at(&self, now: u64) {
@@ -1448,7 +1467,7 @@ impl BoardRuntime {
         if to_notify.is_empty() {
             return Vec::new();
         }
-        let now = SystemClock.now_ms();
+        let now = self.board.now();
         let mut notified = Vec::new();
         for (coord_id, coord_name, brief_changed) in to_notify {
             let body = if brief_changed { TEAM_CHANGED_ROLES_NOTE } else { TEAM_CHANGED_ROSTER_NOTE };
@@ -1614,7 +1633,7 @@ impl BoardRuntime {
         if to_notify.is_empty() {
             return Vec::new();
         }
-        let now = SystemClock.now_ms();
+        let now = self.board.now();
         let mut notified = Vec::new();
         for (coord_id, coord_name, body) in to_notify {
             let already_waiting = self
@@ -1690,7 +1709,7 @@ impl BoardRuntime {
             return (cf_proto::ModelListing::failed(format!("ConsensFlow 4 reads no model list of {harness}")), None);
         };
         self.models.read(harness, refresh, || {
-            let wall = i64::try_from(SystemClock.now_ms()).unwrap_or(i64::MAX);
+            let wall = i64::try_from(self.board.now()).unwrap_or(i64::MAX);
             crate::models::run(env, read, wall)
         })
     }
@@ -1898,8 +1917,75 @@ impl BoardRuntime {
         programs.unknown.retain(|(_, id)| id != pane_id);
     }
 
-    fn now_ms(&self) -> u64 {
+    /// Milliseconds since this host began (monotonic): what the telling of panes counts its time
+    /// by. Never a time of day: that is the board clock's ([`Board::now`]).
+    fn uptime_ms(&self) -> u64 {
         u64::try_from(self.began.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Deletes the expired operation receipts ([`Self::prune_expired_receipts`]) on this host's
+    /// first call, then at most once every [`RECEIPT_PRUNE_EVERY_MS`] of its uptime. Run by each
+    /// delivery pass, never with `slots()` held.
+    fn prune_receipts_when_due(&self) {
+        use std::sync::atomic::Ordering;
+        let now = self.uptime_ms();
+        let last = self.receipts_pruned_at.load(Ordering::Acquire);
+        if last != NEVER_PRUNED && now.saturating_sub(last) < RECEIPT_PRUNE_EVERY_MS {
+            return;
+        }
+        // One of two passes that looked at once prunes.
+        if self.receipts_pruned_at.compare_exchange(last, now, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            self.prune_expired_receipts();
+        }
+    }
+
+    /// Deletes every operation receipt written more than [`RECEIPT_TTL_MS`] before now, by the
+    /// board clock: one written exactly that long ago is kept. Says how many were deleted.
+    fn prune_expired_receipts(&self) -> usize {
+        let cutoff = self.board.now().saturating_sub(RECEIPT_TTL_MS);
+        match self.board.ledger().operation_receipts_prune(cutoff) {
+            Ok(deleted) => {
+                if deleted > 0 {
+                    tracing::debug!(deleted, cutoff, "expired operation receipts pruned");
+                }
+                deleted
+            }
+            Err(err) => {
+                warn_err("operation_receipts_prune", Err::<(), _>(err));
+                0
+            }
+        }
+    }
+
+    /// The launch folder the pane that runs in `key`'s terminal was started in, if one runs.
+    fn live_launch_dir(&self, key: PaneKey) -> Option<PathBuf> {
+        self.slots().get(&key).and_then(|slot| slot.live.as_ref()).map(|live| live.launch_dir.clone())
+    }
+
+    /// Deletes a finished terminal's launch folder, unless a terminal uses it now: one that runs
+    /// in it ([`LivePane::launch_dir`]), or one whose start is making it
+    /// ([`TerminalSlot::launching_dir`]). A task that takes up an agy conversation is started in
+    /// the launch folder of the task that began it ([`Self::launch_dir_for_start`]), which the
+    /// earlier task's cleanup would otherwise delete under it. The folder is deleted with
+    /// `slots()` let go. Starts run with the board's turn held: a caller that does not hold it
+    /// (a cleanup off the board's own work) takes it around this call, so that no start makes the
+    /// folder between the look and the delete. Says whether it was deleted.
+    fn remove_launch_dir_if_unused(&self, dir: &Path) -> bool {
+        let used = self.slots().values().any(|slot| {
+            slot.launching_dir.as_deref() == Some(dir) || slot.live.as_ref().is_some_and(|live| live.launch_dir == dir)
+        });
+        if used {
+            tracing::debug!(dir = %dir.display(), "launch folder kept: a terminal uses it");
+            return false;
+        }
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                tracing::warn!(op = "remove_launch_dir", error = %err, "board side-effect failed");
+                false
+            }
+        }
     }
 
     fn slots(&self) -> std::sync::MutexGuard<'_, HashMap<PaneKey, TerminalSlot>> {
