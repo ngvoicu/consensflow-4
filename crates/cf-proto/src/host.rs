@@ -42,8 +42,10 @@ use crate::osc7501::Osc7501Record;
 // Chief, up to 2 Counsel, up to 5 Leads (with optional backups), Chief-only `own_hands`.
 // 19: `v4.0.0-alpha.16`: added `SlotWait::Resting { member }` in `BoardView`, and task-scoped
 // cursor-paginated `BoardCall::LogPage` / `BoardReply::LogPage`.
-pub const PROTOCOL_VERSION: u32 = 19;
-pub const MIN_PROTOCOL_VERSION: u32 = 19;
+// 20: `v4.0.0-alpha.18`: removed the unpaginated `BoardCall::Log` / `BoardReply::Log` in favor of
+// `BoardCall::LogPage` / `BoardReply::LogPage`.
+pub const PROTOCOL_VERSION: u32 = 20;
+pub const MIN_PROTOCOL_VERSION: u32 = 20;
 /// Hard ceiling on a single client request or chunked replay wire frame (1 MiB, `RM-01`/`RM-02`).
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// Maximum raw byte payload inside a single `PaneAttached` / `PaneReplayChunk` replay frame (256 KiB).

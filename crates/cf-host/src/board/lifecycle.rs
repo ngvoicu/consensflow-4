@@ -186,7 +186,7 @@ impl BoardRuntime {
                     "turn_cut",
                     self.board.ledger().turn_cut(
                         member_id,
-                        live.turn_began_ms.unwrap_or_else(|| self.board.now()),
+                        live.turn_began_ms.unwrap_or_else(|| self.wall_now()).as_u64(),
                         live.read_this_turn.as_ref().and_then(|brought| brought.message),
                         text::CutBy::Person.code(),
                     ),
@@ -330,7 +330,7 @@ impl BoardRuntime {
     pub(super) fn switch_member_with(
         self: &Arc<Self>,
         member_id: i64,
-        failed_cooldown_until_ms: Option<u64>,
+        failed_cooldown_until_ms: Option<EpochMs>,
     ) -> Result<(), BoardError> {
         let ledger = self.board.ledger();
         let Some(switch) = ledger.switch_of(member_id)? else {
@@ -371,7 +371,7 @@ impl BoardRuntime {
         let (cut, cut_began_ms, read_in_cut_turn, cut_by) = match live_cut {
             Some((cut, began, read)) => (cut, began, read, text::CutBy::Switch),
             None => match ledger.turn_under_way(member_id)? {
-                Some((began, read, by)) => (true, Some(began), read, text::CutBy::from_code(by)),
+                Some((began, read, by)) => (true, Some(EpochMs::from_raw(began)), read, text::CutBy::from_code(by)),
                 None => (false, None, None, text::CutBy::Host),
             },
         };
@@ -382,10 +382,13 @@ impl BoardRuntime {
         let cause = if live_backup.is_some() {
             match switch.why.as_deref() {
                 Some(why) => {
-                    let now = self.board.now();
+                    let now = self.wall_now();
                     let cooldown_until_ms =
-                        failed_cooldown_until_ms.unwrap_or_else(|| now.saturating_add(DEFAULT_QUOTA_COOLDOWN_MS));
-                    cf_engine::SwitchCause::Failed { why: why.to_owned(), cooldown_until_ms }
+                        failed_cooldown_until_ms.unwrap_or_else(|| now.saturating_add_ms(DEFAULT_QUOTA_COOLDOWN_MS));
+                    cf_engine::SwitchCause::Failed {
+                        why: why.to_owned(),
+                        cooldown_until_ms: cooldown_until_ms.as_u64(),
+                    }
                 }
                 None => cf_engine::SwitchCause::ToBackup { by: swap_by },
             }
@@ -438,7 +441,7 @@ impl BoardRuntime {
                 from_model: was.model_name.as_deref().or(was.model.as_deref()),
                 from_effort: was.effort.as_deref(),
                 cut,
-                cut_began_ms,
+                cut_began_ms: cut_began_ms.map(EpochMs::as_u64),
                 cut_by,
                 read_in_cut_turn,
                 cause: &cause,
@@ -481,7 +484,7 @@ impl BoardRuntime {
             .slots()
             .get(&PaneKey::own(member_id))
             .and_then(|slot| slot.live.as_ref())
-            .is_some_and(|live| live.command_running || !live.telling.at_rest(now));
+            .is_some_and(|live| !live.is_at_rest(now));
         if !waits {
             if let Err(why) = self.switch_member(member_id) {
                 tracing::error!(member_id, error = %why, "deferred member switch failed; clearing pending switch");
@@ -541,10 +544,7 @@ impl BoardRuntime {
         let key = PaneKey::own(member_id);
         let ready = {
             let now = self.uptime_ms();
-            self.slots()
-                .get(&key)
-                .and_then(|slot| slot.live.as_ref())
-                .is_some_and(|live| !live.command_running && live.telling.at_rest(now))
+            self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| live.is_at_rest(now))
         };
         if !ready {
             return;
@@ -580,7 +580,7 @@ impl BoardRuntime {
                 slot.change_at_rest = false;
                 return;
             };
-            if live.command_running || !live.telling.at_rest(now) {
+            if !live.is_at_rest(now) {
                 return;
             }
             slot.change_at_rest = false;
@@ -1338,7 +1338,7 @@ impl BoardRuntime {
             LivePane {
                 pane_id,
                 grant,
-                telling: Telling::new(way_of(&spec.door), spec.status.settle_ms, self.uptime_ms()),
+                telling: Telling::new(way_of(&spec.door), spec.status.settle_ms, self.uptime_ms().as_u64()),
                 door: spec.door,
                 command_running: false,
                 refusal_check: false,
@@ -1361,7 +1361,7 @@ impl BoardRuntime {
                     .then(|| (of_task, member.harness.clone())),
                 named_by_its_record: (spec.conversation == Named::FromItsRecord && conversation.is_some())
                     .then(|| (of_task, member.harness.clone())),
-                launched_at_ms: self.board.now(),
+                launched_at_ms: self.wall_now(),
                 launch_dir,
                 took_up: (spec.conversation != Named::NotKept
                     && matches!(conversation, Some(Conversation::TakeUp { .. })))

@@ -668,21 +668,6 @@ impl Board {
         Ok(self.ledger.pending_approvals(project.id)?)
     }
 
-    /// Every message of a project, to anyone, read or not, oldest first. Nothing is marked
-    /// read. Allowed for the person and for Counsel (read-only advisor).
-    pub fn log(&self, caller: &Caller, project: &Project) -> Result<Vec<Message>, BoardError> {
-        let allowed = match caller {
-            Caller::Person => true,
-            Caller::Member(m) => m.role.is_counsel() && m.project_id == project.id,
-        };
-        if !allowed {
-            return Err(BoardError::NotAllowed(
-                "only the user or Counsel may read every message of the project".to_owned(),
-            ));
-        }
-        self.without_sibling_counsels(caller, project.id, self.ledger.messages_of(project.id)?)
-    }
-
     /// One page of a project's messages, oldest first within the page, reading backwards
     /// from `before_id` (exclusive) and optionally restricted to `task_id`. Marks nothing
     /// read. Allowed for the person and for Counsel (filtering sibling Counsels, without

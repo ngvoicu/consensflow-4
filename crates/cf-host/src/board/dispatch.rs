@@ -12,7 +12,6 @@ fn only_looks(call: &BoardCall) -> bool {
             | BoardCall::TaskShow { .. }
             | BoardCall::ForYou
             | BoardCall::Started
-            | BoardCall::Log
             | BoardCall::LogPage { .. }
             | BoardCall::History { .. }
             | BoardCall::RoleBrief
@@ -55,7 +54,7 @@ fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
 }
 
 /// Stable scope key for caller-scoped `op_id` receipts (`ARCH-08`).
-fn caller_scope(caller: &Caller) -> String {
+pub(super) fn caller_scope(caller: &Caller) -> String {
     match caller {
         Caller::Person => "person".to_owned(),
         Caller::Member(member) => match member.scope {
@@ -66,7 +65,7 @@ fn caller_scope(caller: &Caller) -> String {
 }
 
 /// SHA-256 hex digest of `(project, call)` so reusing an `op_id` for a different request is refused.
-fn request_digest(project: Option<&str>, call: &BoardCall) -> String {
+pub(super) fn request_digest(project: Option<&str>, call: &BoardCall) -> String {
     use sha2::{Digest, Sha256};
     use std::fmt::Write as _;
     let mut hasher = Sha256::new();
@@ -131,14 +130,28 @@ impl BoardRuntime {
         // subprocesses and disk checks never stall concurrent board calls.
         let prefetched = self.prefetch_models(&caller, project, &call);
         let pre_convs = self.prefetch_conversations(&caller, project, &call);
+        // A pre-turn refusal of a call that carries an `op_id`, held until the receipt is looked
+        // at again under `self.turn`: the first try of the same call may hold the turn still.
+        let mut refused_before_turn: Option<BoardError> = None;
         if let BoardCall::TaskAccept { task_id, .. } = &call {
             // Whether the caller may accept this task at all comes first: one who may not is
             // told so at once. Then the member's turn is waited for, before the board's own
             // turn is taken: a member that is finishing its turn makes board calls of its own.
-            let named = project.map(str::to_owned);
-            let in_project = self.project_for(&caller, named.as_deref())?;
-            let task = self.board.may_accept(&caller, &in_project, Self::task_id(task_id)?)?;
-            self.wait_for_the_terminal_to_rest(self.key_of_task(&task), task_id)?;
+            let may_accept = || -> Result<(), BoardError> {
+                let named = project.map(str::to_owned);
+                let in_project = self.project_for(&caller, named.as_deref())?;
+                let task = self.board.may_accept(&caller, &in_project, Self::task_id(task_id)?)?;
+                self.wait_for_the_terminal_to_rest(self.key_of_task(&task), task_id)
+            };
+            if let Err(err) = may_accept() {
+                // An accept retried with its `op_id` while the first try still ends the task's
+                // terminal (the task is finished, its receipt not yet written) waits for that
+                // try's turn and is given its reply.
+                if receipt_key.is_none() {
+                    return Err(err);
+                }
+                refused_before_turn = Some(err);
+            }
         }
         // One change at a time. A call that only looks waits for nobody.
         let _turn = (!looks).then(|| self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
@@ -147,6 +160,9 @@ impl BoardRuntime {
             if let Some(reply) = self.replay_receipt(scope, id, digest)? {
                 return Ok(reply);
             }
+        }
+        if let Some(err) = refused_before_turn {
+            return Err(err);
         }
         if let (Caller::Member(member), false) = (&caller, looks) {
             // A member's call that changes something comes from that member's terminal (for a
@@ -748,7 +764,7 @@ impl BoardRuntime {
                     let mut slots = self.slots();
                     let slot = slots.entry(PaneKey::own(member.id)).or_default();
                     slot.change_at_rest = false;
-                    slot.live.as_ref().is_some_and(|live| live.command_running || !live.telling.at_rest(now))
+                    slot.live.as_ref().is_some_and(|live| !live.is_at_rest(now))
                 };
                 if !waits {
                     self.switch_member(member.id)?;
@@ -1175,11 +1191,6 @@ impl BoardRuntime {
                 let raw = board.for_you(caller, project)?;
                 let messages = board.message_views(project.id, &raw)?;
                 Ok(BoardReply::ForYou { messages })
-            }
-            BoardCall::Log => {
-                let raw = board.log(caller, project)?;
-                let messages = board.message_views(project.id, &raw)?;
-                Ok(BoardReply::Log { messages })
             }
             BoardCall::LogPage { task_id, before_id, limit } => {
                 let task_id = task_id.as_deref().map(Self::task_id).transpose()?;

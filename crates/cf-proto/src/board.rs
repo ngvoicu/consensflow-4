@@ -994,9 +994,6 @@ pub enum BoardCall {
     /// board hears the session before the agent calls it at all (Muse Code starts its servers
     /// as it starts). Nothing else is done. Only looks.
     Started,
-    /// Every message in the project, to anyone and from anyone, read or not, oldest first.
-    /// Marks nothing read. The person's alone.
-    Log,
     /// One page of project messages, oldest first within the page, reading backwards from
     /// `before_id` (exclusive) and optionally restricted to `task_id`. Marks nothing read.
     /// Allowed for the person and for Counsel (filtering sibling Counsels).
@@ -1089,6 +1086,70 @@ pub enum BoardCall {
         #[ts(optional)]
         task_id: Option<String>,
     },
+}
+
+impl BoardCall {
+    /// Whether the call changes the board, so that its caller sends an `op_id` with it and the
+    /// host keeps its receipt (`operation_receipts`): a call sent twice is done once. The one
+    /// list: `cf4` asks this, and a test holds `DURABLE_BOARD_MUTATIONS` in the app's
+    /// `apps/ui/src/host/link.ts` to it. A call added to [`BoardCall`] is decided here.
+    pub const fn is_durable_mutation(&self) -> bool {
+        match self {
+            Self::ProjectAdd { .. }
+            | Self::ProjectStart { .. }
+            | Self::ProjectClose
+            | Self::ProjectResume
+            | Self::ProjectRename { .. }
+            | Self::ProjectDescribe { .. }
+            | Self::ProjectRemove
+            | Self::SpecsSet { .. }
+            | Self::ProjectSpecsSet { .. }
+            | Self::MemberAdd { .. }
+            | Self::MemberChange { .. }
+            | Self::MemberSwitch { .. }
+            | Self::MemberToBackup { .. }
+            | Self::MemberNewSession { .. }
+            | Self::MemberTier { .. }
+            | Self::MemberBackup { .. }
+            | Self::MemberHands { .. }
+            | Self::MemberRemove { .. }
+            | Self::TaskNew { .. }
+            | Self::TaskAssign { .. }
+            | Self::TaskAccept { .. }
+            | Self::TaskRework { .. }
+            | Self::TaskCheck { .. }
+            | Self::TaskFinish { .. }
+            | Self::TaskCancel { .. }
+            | Self::TaskDelete { .. }
+            | Self::TasksDeleteFinished
+            | Self::Inbox
+            | Self::Say { .. }
+            | Self::Ask { .. }
+            | Self::Answer { .. }
+            | Self::MessageApprove { .. }
+            | Self::MessageDecline { .. } => true,
+            // Change the board, yet keep no receipt: each leaves the board as it finds it when
+            // sent again (a stopped member stays stopped, a started one started, and a flushed
+            // team notice has nothing left to send), and a stop's or start's reply says how the
+            // member's terminals stand now, which a replayed receipt would say stale.
+            Self::MemberStop { .. } | Self::MemberStart { .. } | Self::TeamNotify => false,
+            // Only look.
+            Self::ProjectList
+            | Self::Harnesses
+            | Self::Models { .. }
+            | Self::History { .. }
+            | Self::Show
+            | Self::TaskShow { .. }
+            | Self::ForYou
+            | Self::Started
+            | Self::LogPage { .. }
+            | Self::RoleBrief
+            | Self::SpecsGet
+            | Self::SpecsTree
+            | Self::SpecsFile { .. }
+            | Self::Screen { .. } => false,
+        }
+    }
 }
 
 fn default_one_page() -> u32 {
@@ -1229,10 +1290,6 @@ pub enum BoardReply {
     },
     /// What [`BoardCall::Started`] says: the board heard the session. Nothing else is done.
     Heard,
-    /// What [`BoardCall::Log`] lists.
-    Log {
-        messages: Vec<MessageView>,
-    },
     /// What [`BoardCall::LogPage`] lists: messages in chronological (oldest-first) order, and
     /// whether older matching messages exist before the first item returned.
     LogPage {
@@ -1376,6 +1433,136 @@ mod tests {
             seen += 1;
         }
         assert_eq!(seen, 12);
+    }
+
+    /// One call of every kind [`BoardCall`] has; a test below fails when a kind is missing.
+    fn one_call_of_each_kind() -> Vec<BoardCall> {
+        let s = || "x".to_owned();
+        vec![
+            BoardCall::ProjectAdd { dir: s(), name: None },
+            BoardCall::ProjectList,
+            BoardCall::ProjectResume,
+            BoardCall::ProjectClose,
+            BoardCall::ProjectStart { dir: s(), name: None, members: Vec::new(), specs: None },
+            BoardCall::ProjectRename { name: s() },
+            BoardCall::ProjectDescribe { description: s() },
+            BoardCall::ProjectRemove,
+            BoardCall::Harnesses,
+            BoardCall::Models { harness: s(), refresh: false },
+            BoardCall::MemberAdd {
+                name: s(),
+                role: MemberRole::Worker,
+                tier: None,
+                harness: s(),
+                model: None,
+                effort: None,
+                read: None,
+                args: Vec::new(),
+                own_hands: None,
+            },
+            BoardCall::MemberChange {
+                name: s(),
+                new_name: None,
+                harness: s(),
+                model: None,
+                effort: None,
+                read: None,
+                args: Vec::new(),
+            },
+            BoardCall::MemberSwitch { name: s(), harness: s(), model: None, effort: None, read: None, now: false },
+            BoardCall::MemberToBackup { name: s(), now: false },
+            BoardCall::MemberNewSession { name: s() },
+            BoardCall::History { of: None, page: None, find: None, tools: false, before: None, limit: None },
+            BoardCall::MemberTier { name: s(), tier: Tier::Standard },
+            BoardCall::MemberBackup {
+                of: s(),
+                name: None,
+                harness: s(),
+                model: None,
+                effort: None,
+                read: None,
+                args: Vec::new(),
+            },
+            BoardCall::MemberRemove { name: s(), handover_to: None },
+            BoardCall::MemberStop { name: s() },
+            BoardCall::MemberStart { name: s() },
+            BoardCall::MemberHands { name: s(), own_hands: true },
+            BoardCall::Show,
+            BoardCall::Say { to: s(), body: s(), task_id: None },
+            BoardCall::TaskNew {
+                title: s(),
+                brief: s(),
+                assignee: None,
+                tier: None,
+                role: None,
+                needs: None,
+                after: None,
+            },
+            BoardCall::TaskAssign { task_id: s(), member: s() },
+            BoardCall::TaskShow { task_id: None },
+            BoardCall::TaskAccept { task_id: s() },
+            BoardCall::TaskRework { task_id: s(), note: s() },
+            BoardCall::TaskCheck { task_id: s(), what: s() },
+            BoardCall::TaskFinish { task_id: None, result: s() },
+            BoardCall::TaskCancel { task_id: s(), reason: None },
+            BoardCall::Inbox,
+            BoardCall::ForYou,
+            BoardCall::Started,
+            BoardCall::LogPage { task_id: None, before_id: None, limit: None },
+            BoardCall::Ask { question: s(), task_id: None },
+            BoardCall::Answer { message_id: s(), body: s() },
+            BoardCall::RoleBrief,
+            BoardCall::TaskDelete { task_id: s() },
+            BoardCall::TasksDeleteFinished,
+            BoardCall::TeamNotify,
+            BoardCall::SpecsGet,
+            BoardCall::SpecsSet { on: true, folder: None, variant: None },
+            BoardCall::ProjectSpecsSet { on: None, folder: None, variant: None },
+            BoardCall::SpecsTree,
+            BoardCall::SpecsFile { path: s() },
+            BoardCall::MessageApprove { message_id: s(), body: None },
+            BoardCall::MessageDecline { message_id: s(), reason: None },
+            BoardCall::Screen { member: s(), task_id: None },
+        ]
+    }
+
+    /// The `"call"` tag a call goes by on the wire.
+    fn wire_tag(call: &BoardCall) -> String {
+        let value = serde_json::to_value(call).unwrap();
+        value["call"].as_str().unwrap_or_else(|| panic!("{call:?} has no call tag: {value}")).to_owned()
+    }
+
+    /// The app's `DURABLE_BOARD_MUTATIONS` (`apps/ui/src/host/link.ts`) names the very calls
+    /// [`BoardCall::is_durable_mutation`] says change the board: the app and `cf4` send an
+    /// `op_id` with the same calls.
+    #[test]
+    fn windows_durable_mutations_match_rust() {
+        use std::collections::BTreeSet;
+
+        // Every kind of call the type has, as its own TypeScript says them (read from the type,
+        // not from a binding on disk, which `scripts/check-bindings.sh` writes afresh).
+        let declared: BTreeSet<String> = BoardCall::inline(&ts_rs::Config::new())
+            .split("\"call\": \"")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next().map(str::to_owned))
+            .collect();
+        let calls = one_call_of_each_kind();
+        let sampled: BTreeSet<String> = calls.iter().map(wire_tag).collect();
+        assert_eq!(sampled.len(), calls.len(), "one call of each kind, each once");
+        assert_eq!(sampled, declared, "one_call_of_each_kind must hold one call of every kind BoardCall has");
+
+        let durable: BTreeSet<String> = calls.iter().filter(|call| call.is_durable_mutation()).map(wire_tag).collect();
+
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/ui/src/host/link.ts");
+        let text = std::fs::read_to_string(path).unwrap();
+        let start = "const DURABLE_BOARD_MUTATIONS = new Set([";
+        let set = text
+            .split_once(start)
+            .and_then(|(_, rest)| rest.split_once("]);"))
+            .map(|(set, _)| set)
+            .unwrap_or_else(|| panic!("no DURABLE_BOARD_MUTATIONS in {path}"));
+        let windows: BTreeSet<String> = set.split('"').skip(1).step_by(2).map(str::to_owned).collect();
+        assert_eq!(windows, durable, "DURABLE_BOARD_MUTATIONS in {path} differs from BoardCall::is_durable_mutation");
     }
 
     #[test]

@@ -1,0 +1,526 @@
+//! Conversations: a new session, one taken up after a task, a session's name heard again, and the
+//! launch folder an agy conversation began in.
+
+use super::*;
+
+#[tokio::test]
+async fn a2_04_member_new_session_reuses_switch_and_preserves_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::at(10_000));
+    let rt = make_runtime(tmp.path(), Arc::clone(&clock));
+
+    let project_dir = tmp.path().join("a204-proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    rt.handle(
+        None,
+        None,
+        None,
+        None,
+        BoardCall::ProjectAdd { dir: project_dir.to_string_lossy().into_owned(), name: Some("p".into()) },
+    )
+    .unwrap();
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        None,
+        BoardCall::MemberAdd {
+            name: "chief".into(),
+            role: MemberRole::Chief,
+            tier: None,
+            harness: "mock".into(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+            own_hands: None,
+        },
+    )
+    .unwrap();
+    let chief = rt.board.ledger().member_by_name(1, "chief").unwrap().unwrap();
+    rt.board.ledger().conversation_set(chief.id, None, "mock", "sess-old", 1_000).unwrap();
+    // Its terminal, started as it was added, is at rest (idle seen, between turns, no command of
+    // its harness's running): the new session is begun at once, as `switch_when_at_rest` would.
+    {
+        let mut slots = rt.slots();
+        let live = slots.get_mut(&PaneKey::own(chief.id)).and_then(|slot| slot.live.as_mut()).unwrap();
+        let mut telling = Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0);
+        telling.status(0, Some(ProgramState::Idle));
+        live.telling = telling;
+    }
+
+    // `MemberNewSession` archives `sess-old` into `earlier_conversations` and clears the active pointer
+    // on the same harness/model/effort (no same-runs refusal!).
+    let reply = rt.handle(None, Some("p"), None, None, BoardCall::MemberNewSession { name: "chief".into() }).unwrap();
+    assert!(matches!(reply, BoardReply::MemberSwitched { .. }), "{reply:?}");
+    assert_eq!(rt.board.ledger().conversation_of(chief.id, None).unwrap(), None);
+    let earlier = rt.board.ledger().earlier_conversations(chief.id).unwrap();
+    assert_eq!(earlier.len(), 1);
+    assert_eq!(earlier[0].name.as_deref(), Some("sess-old"));
+    assert_eq!(earlier[0].task_id, None);
+}
+
+#[tokio::test]
+async fn a2_04_after_task_launch_takes_up_archived_conversation_and_persists_it_for_chaining() {
+    use std::sync::Mutex as StdMutex;
+
+    struct RecordingHarness {
+        seen: Arc<StdMutex<Vec<String>>>,
+    }
+    impl Harness for RecordingHarness {
+        fn id(&self) -> &'static str {
+            "rec"
+        }
+        fn flags(&self) -> &'static [Flag] {
+            &[]
+        }
+        fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
+            let tag = match member.conversation {
+                Some(Conversation::TakeUp { name }) => format!("takeup:{name}"),
+                Some(Conversation::New { name }) => format!("new:{name}"),
+                None => "none".to_owned(),
+            };
+            self.seen.lock().unwrap().push(tag);
+            LaunchSpec {
+                program: noop_program(),
+                args: noop_args(),
+                env: Vec::new(),
+                files: Vec::new(),
+                door: DeliveryDoor::TypedLine { enter_after_ms: 250 },
+                status: StatusSource { settle_ms: 400 },
+                briefed: true,
+                conversation: Named::AsAsked,
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let seen = Arc::new(StdMutex::new(Vec::new()));
+    let cfg = BoardConfig {
+        ledger_path: tmp.path().join("unused.sqlite3"),
+        launches_root: tmp.path().join("launches"),
+        cf4: PathBuf::from("/usr/bin/true"),
+        env: Env::from_pairs([("HOME", tmp.path().as_os_str().to_os_string())]),
+        harnesses: vec![Arc::new(RecordingHarness { seen: Arc::clone(&seen) })],
+        leftovers: Leftovers::End,
+        #[cfg(feature = "fault-inject")]
+        crash_at: None,
+    };
+    let rt = BoardRuntime::open_with(
+        Ledger::in_memory().unwrap(),
+        Arc::new(ManualClock::at(10_000)),
+        cfg,
+        &tmp.path().join("host.sock"),
+        Arc::new(PaneRegistry::new()),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+
+    let project_dir = tmp.path().join("after-proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    rt.handle(
+        None,
+        None,
+        None,
+        None,
+        BoardCall::ProjectAdd { dir: project_dir.to_string_lossy().into_owned(), name: Some("p".into()) },
+    )
+    .unwrap();
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        None,
+        BoardCall::MemberAdd {
+            name: "w1".into(),
+            role: MemberRole::Worker,
+            tier: Some(Tier::Standard),
+            harness: "rec".into(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+            own_hands: None,
+        },
+    )
+    .unwrap();
+    let w1 = rt.board.ledger().member_by_name(1, "w1").unwrap().unwrap();
+    // Create T-1, record its conversation `sess-t1`, finish and accept T-1 -> archives into `earlier_conversations`.
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        None,
+        BoardCall::TaskNew {
+            title: "Round 1".into(),
+            brief: "First".into(),
+            assignee: Some("w1".into()),
+            tier: None,
+            role: None,
+            needs: None,
+            after: None,
+        },
+    )
+    .unwrap();
+    rt.board.ledger().conversation_set(w1.id, Some(1), "rec", "sess-t1", 10_000).unwrap();
+    rt.board.task_finish(&Caller::Member(w1.clone()), Some(1), "done 1").unwrap();
+    rt.board.accepted(1).unwrap();
+
+    // Create T-2 with `--after T-1` and start its pane -> must TakeUp `sess-t1` and persist it onto T-2!
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        None,
+        BoardCall::TaskNew {
+            title: "Round 2".into(),
+            brief: "Continue".into(),
+            assignee: None,
+            tier: None,
+            role: None,
+            needs: None,
+            after: Some("T-1".into()),
+        },
+    )
+    .unwrap();
+    rt.start_pane(&w1, PaneKey { member: w1.id, task: Some(2) });
+    assert_eq!(seen.lock().unwrap().as_slice(), ["takeup:sess-t1"]);
+    assert_eq!(
+        rt.board.ledger().conversation_of(w1.id, Some(2)).unwrap(),
+        Some(("rec".to_owned(), "sess-t1".to_owned())),
+        "persisted onto T-2 before launch so chained --after T-2 works with zero chain walk"
+    );
+
+    // Accept T-2 -> archives `sess-t1` under task_id=2; T-3 with `--after T-2` takes up `sess-t1` in O(1)!
+    rt.board.task_finish(&Caller::Member(w1.clone()), Some(2), "done 2").unwrap();
+    rt.board.accepted(2).unwrap();
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        None,
+        BoardCall::TaskNew {
+            title: "Round 3".into(),
+            brief: "Continue again".into(),
+            assignee: None,
+            tier: None,
+            role: None,
+            needs: None,
+            after: Some("T-2".into()),
+        },
+    )
+    .unwrap();
+    rt.start_pane(&w1, PaneKey { member: w1.id, task: Some(3) });
+    assert_eq!(seen.lock().unwrap().as_slice(), ["takeup:sess-t1", "takeup:sess-t1"]);
+}
+
+/// `A11-07` (`T-125 F-08`): a fresh conversation's note goes once it is shown to be well: two
+/// turns that end well after it has read; and a stop says nothing of it any more.
+#[tokio::test]
+async fn a11_07_a_fresh_conversations_note_goes_after_two_healthy_turns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let key = PaneKey::own(77);
+    let mut telling = Telling::new(Way::Typed { enter_after_ms: 300 }, 0, 0);
+    telling.status(0, Some(ProgramState::Idle));
+    rt.slots().insert(
+        key,
+        TerminalSlot {
+            live: Some(dummy_live_pane("p-fresh", "rg-fresh", telling)),
+            note: Some(NEW_CONVERSATION.to_owned()),
+            ..Default::default()
+        },
+    );
+    let turn = |rt: &Arc<BoardRuntime>| {
+        rt.reported(key, "p-fresh", Some((ProgramState::Working, None)));
+        rt.reported(key, "p-fresh", Some((ProgramState::Idle, None)));
+    };
+    let note = |rt: &Arc<BoardRuntime>| rt.slots().get(&key).unwrap().note.clone();
+    // Turns before it has read prove nothing.
+    turn(&rt);
+    turn(&rt);
+    assert_eq!(note(&rt).as_deref(), Some(NEW_CONVERSATION));
+    rt.slots().get_mut(&key).unwrap().live.as_mut().unwrap().has_read = true;
+    turn(&rt);
+    assert_eq!(note(&rt).as_deref(), Some(NEW_CONVERSATION), "one turn is not two");
+    turn(&rt);
+    assert_eq!(note(&rt), None);
+
+    // Ended by the person, what was said of its terminal is over; not where the start on a new
+    // conversation it is said for still waits.
+    rt.slots().get_mut(&key).unwrap().note = Some("Kept model picked via /model: x".to_owned());
+    rt.end_panes_of(77);
+    assert_eq!(rt.slots().get(&key).unwrap().note, None);
+    {
+        let mut slots = rt.slots();
+        let slot = slots.get_mut(&key).unwrap();
+        slot.note = Some(NEW_CONVERSATION.to_owned());
+        slot.start_as_new = true;
+    }
+    rt.end_panes_of(77);
+    assert_eq!(rt.slots().get(&key).unwrap().note.as_deref(), Some(NEW_CONVERSATION));
+}
+
+/// Every call of an agent's carries what its harness calls its session, and agy's hook says it
+/// again at each turn's first model call: once written down, the same name is not written again,
+/// and when its terminal was started on it stays the launch's (`A11-17`). Another name is.
+#[tokio::test]
+async fn a_session_heard_again_under_the_same_name_is_not_written_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::at(10_000));
+    let rt = make_runtime(tmp.path(), Arc::clone(&clock));
+    let project_dir = tmp.path().join("same-session");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    rt.handle(
+        None,
+        None,
+        None,
+        None,
+        BoardCall::ProjectAdd { dir: project_dir.to_string_lossy().into_owned(), name: Some("p".into()) },
+    )
+    .unwrap();
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        None,
+        BoardCall::MemberAdd {
+            name: "chief".into(),
+            role: MemberRole::Chief,
+            tier: None,
+            harness: "mock".into(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+            own_hands: None,
+        },
+    )
+    .unwrap();
+    let chief = rt.board.ledger().member_by_name(1, "chief").unwrap().unwrap();
+    rt.board.ledger().run_grant_issue("rg-chief", chief.id, None, 1, 50_000).unwrap();
+    let mut live = dummy_live_pane("chief-pane", "rg-chief", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
+    live.named_by_the_agent = Some((None, "mock".to_owned()));
+    rt.slots().insert(PaneKey::own(chief.id), TerminalSlot { live: Some(live), ..Default::default() });
+    let heard = |session: &str| {
+        rt.handle(Some("rg-chief"), Some("p"), Some(session), None, BoardCall::Show).unwrap();
+        let ledger = rt.board.ledger();
+        (
+            ledger.conversation_of(chief.id, None).unwrap(),
+            ledger.conversation_launched_on(chief.id, None).unwrap().map(|launched| launched.at_ms),
+        )
+    };
+    let (first, launched) = heard("s-1");
+    assert_eq!(first, Some(("mock".to_owned(), "s-1".to_owned())));
+    assert!(launched.is_some());
+    // The board clock (injected) moves on: the launch time it writes is the board's.
+    clock.advance(5);
+    // The same name again: nothing written, the launch's time kept.
+    assert_eq!(heard("s-1"), (first.clone(), launched));
+    clock.advance(5);
+    // Another: written, and the one left kept among the earlier ones.
+    let (second, relaunched) = heard("s-2");
+    assert_eq!(second, Some(("mock".to_owned(), "s-2".to_owned())));
+    assert!(relaunched > launched, "{relaunched:?} {launched:?}");
+    let earlier = rt.board.ledger().earlier_conversations(chief.id).unwrap();
+    assert_eq!(earlier.iter().map(|e| e.name.as_deref()).collect::<Vec<_>>(), [Some("s-1")]);
+}
+
+/// `task`'s conversation, written down as one its acceptance left (`earlier_conversations`).
+fn archived(rt: &BoardRuntime, member: &cf_ledger::Member, task: i64, harness: &str, name: &str) {
+    let earlier = cf_ledger::EarlierConversation {
+        harness: harness.to_owned(),
+        name: Some(name.to_owned()),
+        model: None,
+        effort: None,
+        began_at_ms: None,
+        ended_at_ms: 1,
+        cut: false,
+        task_id: Some(task),
+    };
+    rt.board.ledger().earlier_conversation_add(member.id, &earlier).unwrap();
+}
+
+/// A task of `p`'s that continues `after` (`--after`), when it does.
+fn task_after(rt: &BoardRuntime, p: &cf_ledger::Project, after: Option<i64>) -> i64 {
+    let task = rt.board.ledger().task_add(p.id, "round", "go on", 1).unwrap();
+    rt.board.ledger().task_set_continue_from(task.id, after).unwrap();
+    task.id
+}
+
+/// agy keeps its role rule's folder (`<launch_dir>/role`) in its saved conversation: a task that
+/// takes up an agy conversation an earlier task began is started in the launch folder of the
+/// first task of its `--after` chain that had it, and in its own for anything else.
+#[tokio::test]
+async fn an_agy_conversation_taken_up_after_an_earlier_task_starts_in_the_launch_folder_that_began_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let w = member_on(&rt, &p, "w1", MemberRole::Worker, "agy", None, None);
+    let c = member_on(&rt, &p, "c1", MemberRole::Worker, "claude", None, None);
+    let dir_of = |member: &cf_ledger::Member, task: i64| {
+        tmp.path().join("launches").join("p").join(format!("{}.{}", member.name, cf_proto::board::task_label(task)))
+    };
+    let start_in = |member: &cf_ledger::Member, task: i64, kept: Option<&str>| {
+        rt.launch_dir_for_start(&p, member, PaneKey { member: member.id, task: Some(task) }, kept)
+    };
+
+    // One continuation: T-1 (accepted, its conversation archived) -> T-2.
+    let t1 = task_after(&rt, &p, None);
+    let t2 = task_after(&rt, &p, Some(t1));
+    archived(&rt, &w, t1, "agy", "conv-a");
+    assert_eq!(start_in(&w, t2, Some("conv-a")), dir_of(&w, t1));
+    // A new conversation, and another harness, keep their own.
+    assert_eq!(start_in(&w, t2, None), dir_of(&w, t2));
+    archived(&rt, &c, t1, "claude", "conv-a");
+    assert_eq!(start_in(&c, t2, Some("conv-a")), dir_of(&c, t2));
+
+    // Two hops: T-1 archived, T-2 still holding it, T-3 taking it up.
+    let t3 = task_after(&rt, &p, Some(t2));
+    rt.board.ledger().conversation_set(w.id, Some(t2), "agy", "conv-a", 1).unwrap();
+    assert_eq!(start_in(&w, t3, Some("conv-a")), dir_of(&w, t1));
+
+    // The walk stops at the task that began the conversation: T-4 had another one, T-5 began
+    // `conv-b`, T-6 takes it up.
+    let t4 = task_after(&rt, &p, None);
+    let t5 = task_after(&rt, &p, Some(t4));
+    let t6 = task_after(&rt, &p, Some(t5));
+    archived(&rt, &w, t4, "agy", "conv-a");
+    archived(&rt, &w, t5, "agy", "conv-b");
+    assert_eq!(start_in(&w, t6, Some("conv-b")), dir_of(&w, t5));
+    // ... and so for one of another harness: T-7's `conv-c` was claude's.
+    let t7 = task_after(&rt, &p, None);
+    let t8 = task_after(&rt, &p, Some(t7));
+    let t9 = task_after(&rt, &p, Some(t8));
+    archived(&rt, &w, t7, "claude", "conv-c");
+    archived(&rt, &w, t8, "agy", "conv-c");
+    assert_eq!(start_in(&w, t9, Some("conv-c")), dir_of(&w, t8));
+    // A chain that comes round again (T-9 -> T-8 -> T-7 -> T-9) is walked once.
+    rt.board.ledger().task_set_continue_from(t7, Some(t9)).unwrap();
+    archived(&rt, &w, t7, "agy", "conv-c");
+    assert_eq!(start_in(&w, t9, Some("conv-c")), dir_of(&w, t7));
+
+    // Another terminal uses T-1's folder: running in it, or making it as it starts. Its own then.
+    let other = PaneKey { member: w.id, task: Some(99) };
+    let mut live = dummy_live_pane("p-other", "rg-other", Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0));
+    live.launch_dir = dir_of(&w, t1);
+    rt.slots().insert(other, TerminalSlot { live: Some(live), ..Default::default() });
+    assert_eq!(start_in(&w, t2, Some("conv-a")), dir_of(&w, t2));
+    rt.slots().insert(other, TerminalSlot { launching_dir: Some(dir_of(&w, t1)), ..Default::default() });
+    assert_eq!(start_in(&w, t2, Some("conv-a")), dir_of(&w, t2));
+    rt.slots().remove(&other);
+    // Its own slot's start making it is no other terminal's.
+    rt.slots().insert(
+        PaneKey { member: w.id, task: Some(t2) },
+        TerminalSlot { launching_dir: Some(dir_of(&w, t1)), ..Default::default() },
+    );
+    assert_eq!(start_in(&w, t2, Some("conv-a")), dir_of(&w, t1));
+}
+
+/// A finished terminal's launch folder is deleted only while no terminal uses it: one running
+/// in it, or one whose start is making it.
+#[tokio::test]
+async fn a_launch_folder_a_terminal_uses_is_not_deleted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let dir = tmp.path().join("launches").join("p").join("w1.T-1");
+    std::fs::create_dir_all(dir.join("role")).unwrap();
+    std::fs::write(dir.join("role").join("rule.md"), "the role").unwrap();
+    let key = PaneKey { member: 1, task: Some(2) };
+
+    let mut live = dummy_live_pane("p-2", "rg-2", Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0));
+    live.launch_dir = dir.clone();
+    rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+    assert!(!rt.remove_launch_dir_if_unused(&dir));
+    assert!(dir.join("role").join("rule.md").is_file());
+
+    rt.slots().insert(key, TerminalSlot { launching_dir: Some(dir.clone()), ..Default::default() });
+    assert!(!rt.remove_launch_dir_if_unused(&dir));
+    assert!(dir.is_dir());
+
+    rt.slots().get_mut(&key).unwrap().launching_dir = None;
+    assert!(rt.remove_launch_dir_if_unused(&dir));
+    assert!(!dir.exists());
+    // Gone already: nothing to do.
+    assert!(!rt.remove_launch_dir_if_unused(&dir));
+}
+
+/// A task taking up an agy conversation an earlier task began is started in that task's launch
+/// folder, made again; nothing holds it as being made once its pane is in its slot; and its
+/// acceptance deletes the folder it ran in, not one it never made.
+#[tokio::test]
+async fn a_continued_agy_task_runs_in_the_folder_that_began_its_conversation_and_its_accept_deletes_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(10_000)), vec![Arc::new(MockHarness("agy"))]);
+    let p = project_of(&rt, tmp.path(), "p");
+    let w = member_on(&rt, &p, "w1", MemberRole::Worker, "agy", None, None);
+    let new_task = |after: Option<&str>| {
+        rt.handle(
+            None,
+            Some("p"),
+            None,
+            None,
+            BoardCall::TaskNew {
+                title: "Round".into(),
+                brief: "Go".into(),
+                assignee: after.is_none().then(|| "w1".into()),
+                tier: None,
+                role: None,
+                needs: None,
+                after: after.map(str::to_owned),
+            },
+        )
+        .unwrap();
+    };
+    new_task(None);
+    rt.board.ledger().conversation_set(w.id, Some(1), "agy", "conv-a", 10_000).unwrap();
+    rt.board.task_finish(&Caller::Member(w.clone()), Some(1), "done 1").unwrap();
+    rt.board.accepted(1).unwrap();
+    new_task(Some("T-1"));
+
+    let launches = tmp.path().join("launches").join("p");
+    let key = PaneKey { member: w.id, task: Some(2) };
+    rt.start_pane_with(&w, key, None, lifecycle::ConvCheck::Checked("conv-a".to_owned(), true));
+    {
+        let slots = rt.slots();
+        let slot = slots.get(&key).unwrap();
+        assert_eq!(slot.live.as_ref().map(|live| live.launch_dir.clone()), Some(launches.join("w1.T-1")));
+        assert_eq!(slot.launching_dir, None);
+    }
+    assert!(launches.join("w1.T-1").is_dir());
+    assert!(!launches.join("w1.T-2").exists());
+
+    // Accepted with no conversation of its own to copy: its folder is deleted at once.
+    rt.board.task_finish(&Caller::Member(w.clone()), Some(2), "done 2").unwrap();
+    rt.board.ledger().conversation_forget(w.id, Some(2)).unwrap();
+    rt.accept(&Caller::Person, &p, 2).unwrap();
+    assert!(!launches.join("w1.T-1").exists());
+}
+
+/// A new session asked for while a command of its harness's runs waits for the terminal to be
+/// at rest, as a Switch does (`switch_when_at_rest`): its turn is not under way, and yet it is
+/// not at rest.
+#[tokio::test]
+async fn a_new_session_waits_while_a_command_of_its_harness_runs_between_turns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    rt.board.ledger().conversation_set(chief.id, None, "mock", "sess-old", 1_000).unwrap();
+    let mut telling = Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0);
+    telling.status(0, Some(ProgramState::Idle));
+    let mut live = dummy_live_pane("chief-pane", "rg-chief", telling);
+    live.command_running = true;
+    assert!(!live.telling.in_turn() && live.telling.at_rest(rt.uptime_ms().as_u64()));
+    rt.slots().insert(PaneKey::own(chief.id), TerminalSlot { live: Some(live), ..Default::default() });
+
+    let reply = rt.handle(None, Some("p"), None, None, BoardCall::MemberNewSession { name: "chief".into() }).unwrap();
+    assert!(matches!(reply, BoardReply::MemberSwitched { .. }), "{reply:?}");
+    // Waits: the Switch is kept, the pane runs on, its conversation is not left yet.
+    assert_eq!(rt.board.ledger().switches().unwrap().iter().map(|(id, _)| *id).collect::<Vec<_>>(), [chief.id]);
+    assert_eq!(
+        rt.slots().get(&PaneKey::own(chief.id)).and_then(|slot| slot.live.as_ref()).map(|live| live.pane_id.clone()),
+        Some("chief-pane".to_owned())
+    );
+    assert_eq!(rt.board.ledger().conversation_of(chief.id, None).unwrap(), Some(("mock".into(), "sess-old".into())));
+}

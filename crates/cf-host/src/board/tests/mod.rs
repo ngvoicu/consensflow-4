@@ -1,0 +1,233 @@
+//! Fast unit tests for `BoardRuntime` using in-memory `Ledger`, mock `Harness`, and `ManualClock`
+//! (`ARCH-23`).
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use cf_base::env::Env;
+use cf_base::time::ManualClock;
+use cf_engine::{Step, Telling, Way};
+use cf_harness::{DeliveryDoor, Flag, Harness, LaunchSpec, MemberLaunch, Named, StatusSource};
+use cf_ledger::Ledger;
+use cf_proto::{BoardCall, BoardReply, MemberRole, ProgramState, Tier};
+
+use super::*;
+
+mod delivery;
+mod failover;
+mod history;
+mod projects;
+mod recovery;
+mod sessions;
+mod terminals;
+
+fn noop_program() -> String {
+    if cfg!(windows) {
+        Env::from_process().text("COMSPEC").unwrap_or(r"C:\Windows\System32\cmd.exe").to_owned()
+    } else {
+        "/usr/bin/true".to_owned()
+    }
+}
+
+fn noop_args() -> Vec<String> {
+    if cfg!(windows) {
+        vec!["/C".to_owned(), "exit".to_owned(), "0".to_owned()]
+    } else {
+        Vec::new()
+    }
+}
+
+struct MockHarness(&'static str);
+
+impl Harness for MockHarness {
+    fn id(&self) -> &'static str {
+        self.0
+    }
+
+    fn flags(&self) -> &'static [Flag] {
+        &[]
+    }
+
+    fn launch(&self, _member: &MemberLaunch<'_>) -> LaunchSpec {
+        LaunchSpec {
+            program: noop_program(),
+            args: noop_args(),
+            env: Vec::new(),
+            files: Vec::new(),
+            door: DeliveryDoor::TypedLine { enter_after_ms: 250 },
+            status: StatusSource { settle_ms: 400 },
+            briefed: true,
+            conversation: Named::NotKept,
+        }
+    }
+}
+
+fn make_runtime(tmp: &Path, clock: Arc<ManualClock>) -> Arc<BoardRuntime> {
+    // Claude Code's own adapter too, for what it says of itself (it asks about folder trust).
+    make_runtime_with(tmp, clock, vec![Arc::new(MockHarness("mock")), Arc::new(cf_harness::Claude)])
+}
+
+pub(super) fn make_runtime_with(
+    tmp: &Path,
+    clock: Arc<ManualClock>,
+    harnesses: Vec<Arc<dyn Harness>>,
+) -> Arc<BoardRuntime> {
+    let cfg = BoardConfig {
+        ledger_path: tmp.join("unused.sqlite3"),
+        launches_root: tmp.join("launches"),
+        cf4: PathBuf::from("/usr/bin/true"),
+        env: Env::from_pairs([("HOME", tmp.as_os_str().to_os_string())]),
+        harnesses,
+        leftovers: Leftovers::End,
+        #[cfg(feature = "fault-inject")]
+        crash_at: None,
+    };
+    BoardRuntime::open_with(
+        Ledger::in_memory().unwrap(),
+        clock,
+        cfg,
+        &tmp.join("host.sock"),
+        Arc::new(PaneRegistry::new()),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap()
+}
+
+fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> LivePane {
+    LivePane {
+        pane_id: pane_id.to_owned(),
+        grant: grant.to_owned(),
+        door: DeliveryDoor::TypedLine { enter_after_ms: 250 },
+        telling,
+        command_running: false,
+        refusal_check: false,
+        refusal_seq: 0,
+        error_check: false,
+        error_seq: 0,
+        briefed: true,
+        brief_revision: 0,
+        roster_revision: 0,
+        has_read: false,
+        healthy_turns: 0,
+        had_person_input: false,
+        started_on: ("mock".to_owned(), RunsOn { model: None, model_name: None, effort: None, args: Vec::new() }),
+        supports_mcp: false,
+        said_with_its_report: false,
+        last_seen_reply: None,
+        read_this_turn: None,
+        took_up: None,
+        to_keep: None,
+        named_by_the_agent: None,
+        named_by_its_record: None,
+        launched_at_ms: EpochMs::from_raw(0),
+        launch_dir: PathBuf::new(),
+        turn_began_ms: None,
+        left: None,
+        ended_at_start: Vec::new(),
+        cut_turn_at_start: None,
+        others_at_start: Vec::new(),
+        left_alone_newly: Vec::new(),
+        told_trust: false,
+        quota_error_until_ms: None,
+        quota_recover_on_unread: false,
+    }
+}
+
+/// A harness whose members share one quota bucket, or none (a BYOK harness's many providers).
+struct BucketHarness(&'static str, Option<&'static str>);
+
+impl Harness for BucketHarness {
+    fn id(&self) -> &'static str {
+        self.0
+    }
+
+    fn flags(&self) -> &'static [Flag] {
+        &[]
+    }
+
+    fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
+        MockHarness(self.0).launch(member)
+    }
+
+    fn quota_bucket(&self, _model: Option<&str>) -> Option<&'static str> {
+        self.1
+    }
+}
+
+const NOW: u64 = 1_000_000;
+/// [`NOW`] as a time of day of the board's.
+const NOW_EPOCH: EpochMs = EpochMs::from_raw(NOW);
+
+fn bucket_runtime(tmp: &Path) -> Arc<BoardRuntime> {
+    make_runtime_with(
+        tmp,
+        Arc::new(ManualClock::at(NOW)),
+        vec![
+            Arc::new(BucketHarness("shared", Some("default"))),
+            Arc::new(BucketHarness("other", Some("default"))),
+            Arc::new(BucketHarness("byok", None)),
+            Arc::new(cf_harness::Agy),
+        ],
+    )
+}
+
+fn project_of(rt: &BoardRuntime, tmp: &Path, slug: &str) -> cf_ledger::Project {
+    let dir = tmp.join(slug);
+    std::fs::create_dir_all(&dir).unwrap();
+    rt.board.ledger().project_add(slug, slug, &dir.to_string_lossy(), 1).unwrap()
+}
+
+fn member_on(
+    rt: &BoardRuntime,
+    project: &cf_ledger::Project,
+    name: &str,
+    role: MemberRole,
+    harness: &str,
+    model: Option<&str>,
+    backup_of: Option<i64>,
+) -> cf_ledger::Member {
+    let pass = format!("p-{}-{name}", project.slug);
+    rt.board
+        .ledger()
+        .member_add(
+            &cf_ledger::NewMember {
+                project_id: project.id,
+                name,
+                role,
+                roles: &[],
+                tier: role.has_tier().then_some(Tier::Standard),
+                harness,
+                model,
+                model_name: None,
+                effort: None,
+                args: &[],
+                pass: &pass,
+                backup_of,
+                own_hands: false,
+            },
+            1,
+        )
+        .unwrap()
+}
+
+fn refusal(refused: cf_harness::record::Refused) -> cf_harness::record::Refusal {
+    cf_harness::record::Refusal {
+        refused,
+        said: "limit".to_owned(),
+        at_ms: Some(NOW),
+        resets_at_ms: Some(NOW + 3_600_000),
+    }
+}
+
+/// A routed task under way on `member`, as the board gives one.
+fn routed_task_on(rt: &BoardRuntime, p: &cf_ledger::Project, member: &cf_ledger::Member) -> PaneKey {
+    let ledger = rt.board.ledger();
+    let task = ledger.task_add(p.id, "Build", "Build it.", 2).unwrap();
+    ledger
+        .task_set_route(task.id, Some(cf_ledger::Route { role: member.role, tier: member.tier, asked: None }))
+        .unwrap();
+    ledger.task_set_assignee(task.id, Some(member.id), 3).unwrap();
+    ledger.task_set_state(task.id, cf_proto::TaskState::Working, 3).unwrap();
+    PaneKey { member: member.id, task: Some(task.id) }
+}

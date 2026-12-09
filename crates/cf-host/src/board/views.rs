@@ -277,7 +277,7 @@ impl BoardRuntime {
                 .slots()
                 .get(&key)
                 .and_then(|slot| slot.live.as_ref())
-                .map(|live| live.telling.held(self.uptime_ms(), newest));
+                .map(|live| live.telling.held(self.uptime_ms().as_u64(), newest));
             let look = |why: &str| {
                 if viewer.sees_screen() {
                     format!("{why}; see: {screen}")

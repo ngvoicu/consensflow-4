@@ -1,0 +1,416 @@
+//! Projects paused, removed and readied for an update; operation receipts, a retried accept, and
+//! the board's clocks.
+
+use super::*;
+
+#[tokio::test]
+async fn member_start_refuses_chief_and_lead_while_project_is_paused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let project_dir = tmp.path().join("paused-proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    rt.handle(
+        None,
+        None,
+        None,
+        None,
+        BoardCall::ProjectAdd { dir: project_dir.to_string_lossy().into_owned(), name: Some("p".into()) },
+    )
+    .unwrap();
+    rt.handle(None, Some("p"), None, None, BoardCall::ProjectClose).unwrap();
+    for (name, role) in [("chief", MemberRole::Chief), ("lead1", MemberRole::Lead)] {
+        rt.handle(
+            None,
+            Some("p"),
+            None,
+            None,
+            BoardCall::MemberAdd {
+                name: name.into(),
+                role,
+                tier: None,
+                harness: "mock".into(),
+                model: None,
+                effort: None,
+                read: None,
+                args: Vec::new(),
+                own_hands: None,
+            },
+        )
+        .unwrap();
+    }
+    let lead = rt.board.ledger().member_by_name(1, "lead1").unwrap().unwrap();
+    rt.board.ledger().member_set_stopped(lead.id, true).unwrap();
+
+    for name in ["chief", "lead1"] {
+        let err = rt
+            .handle(None, Some("p"), None, None, BoardCall::MemberStart { name: name.into() })
+            .expect_err("coordinators must not be individually startable while the project is paused");
+        assert!(err.to_string().contains("paused"), "{name}: {err}");
+    }
+    // Stopped flag on lead1 must remain untouched after refusal, and no panes spawned.
+    assert!(rt.board.ledger().member(lead.id).unwrap().unwrap().stopped);
+    assert!(rt.slots().values().all(|slot| slot.live.is_none()));
+}
+
+#[tokio::test]
+async fn project_remove_clears_all_rows_and_launches_without_touching_project_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(20_000)));
+    let dir_a = tmp.path().join("proj-a");
+    let dir_b = tmp.path().join("proj-b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let keep_file = dir_a.join("keep.txt");
+    std::fs::write(&keep_file, "important code").unwrap();
+
+    rt.handle(
+        None,
+        None,
+        None,
+        None,
+        BoardCall::ProjectAdd { dir: dir_a.to_string_lossy().into_owned(), name: Some("alpha".into()) },
+    )
+    .unwrap();
+    rt.handle(
+        None,
+        None,
+        None,
+        None,
+        BoardCall::ProjectAdd { dir: dir_b.to_string_lossy().into_owned(), name: Some("beta".into()) },
+    )
+    .unwrap();
+    for (name, role, tier) in [("chief", MemberRole::Chief, None), ("w1", MemberRole::Worker, Some(Tier::Standard))] {
+        rt.handle(
+            None,
+            Some("alpha"),
+            None,
+            None,
+            BoardCall::MemberAdd {
+                name: name.into(),
+                role,
+                tier,
+                harness: "mock".into(),
+                model: None,
+                effort: None,
+                read: None,
+                args: Vec::new(),
+                own_hands: None,
+            },
+        )
+        .unwrap();
+    }
+    rt.handle(
+        None,
+        Some("alpha"),
+        None,
+        None,
+        BoardCall::MemberBackup {
+            of: "w1".into(),
+            name: Some("w1-bak".into()),
+            harness: "mock".into(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+        },
+    )
+    .unwrap();
+    let w1 = rt.board.ledger().member_by_name(1, "w1").unwrap().unwrap();
+    // Create T-1, archive conversation + said line, create continued T-2 (--after T-1), plus a threaded message.
+    rt.handle(
+        None,
+        Some("alpha"),
+        None,
+        None,
+        BoardCall::TaskNew {
+            title: "First".into(),
+            brief: "Do first".into(),
+            assignee: Some("w1".into()),
+            tier: None,
+            role: None,
+            needs: None,
+            after: None,
+        },
+    )
+    .unwrap();
+    rt.board.ledger().conversation_set(w1.id, Some(1), "mock", "sess-a1", 20_100).unwrap();
+    rt.board
+        .ledger()
+        .said_copy(
+            &cf_ledger::SaidCopy {
+                member_id: w1.id,
+                harness: "mock",
+                conversation: "sess-a1",
+                lines: Some(&[cf_ledger::SaidLine {
+                    id: 0,
+                    who: cf_ledger::Sayer::Agent,
+                    text: "hello".into(),
+                    at_ms: Some(20_150),
+                }]),
+                from_start: true,
+                missing: None,
+            },
+            20_160,
+        )
+        .unwrap();
+    rt.board.task_finish(&Caller::Member(w1.clone()), Some(1), "done 1").unwrap();
+    rt.board.accepted(1).unwrap();
+    rt.handle(
+        None,
+        Some("alpha"),
+        None,
+        None,
+        BoardCall::TaskNew {
+            title: "Second".into(),
+            brief: "Continue".into(),
+            assignee: None,
+            tier: None,
+            role: None,
+            needs: None,
+            after: Some("T-1".into()),
+        },
+    )
+    .unwrap();
+    let q = rt.board.ask(&Caller::Member(w1.clone()), Some(2), "Question?").unwrap();
+    let alpha = rt.board.ledger().project_by_slug("alpha").unwrap().unwrap();
+    rt.board.answer(&Caller::Person, &alpha, q.id, "Answer.").unwrap();
+
+    // Seed per-project launches folder to confirm host cleans it up.
+    let launch_alpha = tmp.path().join("launches").join("alpha").join("w1.T-2");
+    std::fs::create_dir_all(&launch_alpha).unwrap();
+    std::fs::write(launch_alpha.join("role.md"), "brief").unwrap();
+
+    // A team member (non-person) cannot remove a project.
+    let denied = rt.board.project_remove(&Caller::Member(w1.clone()), &alpha);
+    assert!(denied.is_err(), "members must not be allowed to remove projects");
+
+    // Person removes `alpha`: succeeds, removes launch dir & all ledger rows, leaves `dir_a` and `beta` intact.
+    let reply = rt.handle(None, Some("alpha"), None, None, BoardCall::ProjectRemove).unwrap();
+    let BoardReply::ProjectRemoved { project, all_ended, .. } = reply else {
+        panic!("expected ProjectRemoved, got {reply:?}");
+    };
+    assert_eq!(project.slug, "alpha");
+    assert!(all_ended);
+    let remaining: Vec<String> = rt.board.ledger().projects().unwrap().into_iter().map(|p| p.slug).collect();
+    assert_eq!(remaining, vec!["beta"]);
+    assert!(!tmp.path().join("launches").join("alpha").exists(), "host launch folder should be removed");
+    assert_eq!(std::fs::read_to_string(&keep_file).unwrap(), "important code", "project folder on disk untouched");
+}
+
+/// `UPD-17`: what a restart of the host would cut, over every project, from live terminals only.
+#[cfg(unix)]
+#[tokio::test]
+async fn update_readiness_lists_busy_live_terminals_and_open_or_live_projects() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    for slug in ["demo", "shut", "shut-live"] {
+        let dir = tmp.path().join(slug);
+        std::fs::create_dir_all(&dir).unwrap();
+        rt.handle(
+            None,
+            None,
+            None,
+            None,
+            BoardCall::ProjectAdd { dir: dir.to_string_lossy().into_owned(), name: Some(slug.into()) },
+        )
+        .unwrap();
+    }
+    rt.handle(None, Some("shut"), None, None, BoardCall::ProjectClose).unwrap();
+    rt.handle(None, Some("shut-live"), None, None, BoardCall::ProjectClose).unwrap();
+    let add = |project: &str, name: &str| {
+        rt.handle(
+            None,
+            Some(project),
+            None,
+            None,
+            BoardCall::MemberAdd {
+                name: name.into(),
+                role: MemberRole::Worker,
+                tier: Some(Tier::Standard),
+                harness: "mock".into(),
+                model: None,
+                effort: None,
+                read: None,
+                args: Vec::new(),
+                own_hands: None,
+            },
+        )
+        .unwrap();
+        let project = rt.board.ledger().project_by_slug(project).unwrap().unwrap();
+        rt.board.ledger().member_by_name(project.id, name).unwrap().unwrap()
+    };
+    let members: Vec<Member> = ["idle", "turn", "cmd", "settling", "dead"].iter().map(|n| add("demo", n)).collect();
+    let parked = add("shut-live", "parked");
+
+    // Nothing live yet: no blockers; only the projects that are not paused are open.
+    let ready = rt.update_readiness().unwrap();
+    assert_eq!(ready, UpdateReadiness { active_turns: 0, blockers: Vec::new(), open_projects: vec!["demo".into()] });
+
+    let alive_pane = || {
+        let mut cfg = PaneConfig::new("/bin/sleep", tmp.path().to_string_lossy().into_owned());
+        cfg.args = vec!["30".to_owned()];
+        cfg.inherit = Some(Vec::new());
+        rt.panes.spawn(cfg).unwrap()
+    };
+    let at_rest = || {
+        let mut telling = Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0);
+        telling.status(0, Some(ProgramState::Idle));
+        telling
+    };
+    let mut in_turn = at_rest();
+    in_turn.status(0, Some(ProgramState::Working));
+    let settling = Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0);
+    let now = rt.uptime_ms().as_u64();
+    assert!(at_rest().at_rest(now) && !settling.at_rest(now) && in_turn.in_turn());
+
+    let mut spawned = Vec::new();
+    let mut put = |member: &Member, task: Option<i64>, telling: Telling, command_running: bool, alive: bool| {
+        let pane_id = if alive { alive_pane() } else { format!("gone-{}", member.name) };
+        spawned.push(pane_id.clone());
+        let mut live = dummy_live_pane(&pane_id, &format!("g-{}", member.name), telling);
+        live.command_running = command_running;
+        rt.slots().insert(PaneKey { member: member.id, task }, TerminalSlot { live: Some(live), ..Default::default() });
+    };
+    put(&members[0], Some(1), at_rest(), false, true);
+    put(&members[1], Some(2), in_turn, false, true);
+    put(&members[2], Some(3), at_rest(), true, true);
+    put(&members[3], Some(4), settling, false, true);
+    // A terminal whose pane is no longer held: nothing of it is cut by a restart.
+    put(&members[4], Some(5), Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0), false, false);
+    // A paused project's terminal still runs, at rest: the project is still open.
+    put(&parked, None, at_rest(), false, true);
+
+    let ready = rt.update_readiness().unwrap();
+    let blocker = |member: &str, task: &str, reason: &str| cf_proto::UpdateBlocker {
+        project_slug: "demo".into(),
+        project_name: "demo".into(),
+        member: member.into(),
+        task: Some(task.into()),
+        reason: reason.into(),
+    };
+    assert_eq!(
+        ready,
+        UpdateReadiness {
+            active_turns: 3,
+            blockers: vec![
+                blocker("cmd", "T-3", "command running"),
+                blocker("settling", "T-4", "settling / not at rest"),
+                blocker("turn", "T-2", "turn in progress"),
+            ],
+            open_projects: vec!["demo".into(), "shut-live".into()],
+        }
+    );
+    assert_eq!(ready.active_turns as usize, ready.blockers.len());
+
+    // Its pane ended: the paused project is no longer open.
+    let parked_pane = spawned.last().unwrap().clone();
+    assert!(rt.panes.kill(&parked_pane));
+    let ready = rt.update_readiness().unwrap();
+    assert_eq!(ready.open_projects, vec!["demo".to_owned()]);
+    for pane_id in spawned {
+        rt.panes.kill(&pane_id);
+    }
+}
+
+/// Operation receipts are kept for `RECEIPT_TTL_MS` by the board clock: older ones are
+/// deleted, on the first delivery pass of a host and then at most once an hour.
+#[tokio::test]
+async fn operation_receipts_older_than_their_ttl_are_pruned_by_the_board_clock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let now = RECEIPT_TTL_MS + 1_000_000;
+    let clock = Arc::new(ManualClock::at(now));
+    let rt = make_runtime(tmp.path(), Arc::clone(&clock));
+    let ledger = rt.board.ledger();
+    let put = |op: &str, at: u64| ledger.operation_receipt_put("scope", op, "digest", "{}", at).unwrap();
+    let kept = |op: &str| ledger.operation_receipt_get("scope", op).unwrap().is_some();
+    let cutoff = now - RECEIPT_TTL_MS;
+    put("older", cutoff - 1);
+    put("at-the-ttl", cutoff);
+    put("new", now);
+
+    assert_eq!(rt.prune_expired_receipts(), 1);
+    assert!(!kept("older"));
+    assert!(kept("at-the-ttl") && kept("new"));
+    clock.advance(1);
+    assert_eq!(rt.prune_expired_receipts(), 1);
+    assert!(!kept("at-the-ttl") && kept("new"));
+
+    // The first pass of this host prunes; the next, within the hour, does not.
+    put("old-1", 1);
+    rt.prune_receipts_when_due();
+    assert!(!kept("old-1"));
+    put("old-2", 1);
+    rt.prune_receipts_when_due();
+    assert!(kept("old-2"));
+}
+
+/// The board's two clocks saturate rather than wrap: a span from a later time is none, and a time
+/// pushed past the end stays at it.
+#[test]
+fn epoch_and_uptime_ms_saturate_at_both_ends() {
+    let (early, late) = (EpochMs::from_raw(1_000), EpochMs::from_raw(4_000));
+    assert_eq!(late.saturating_sub(early), 3_000);
+    assert_eq!(early.saturating_sub(late), 0);
+    assert_eq!(early.saturating_sub_ms(5_000), EpochMs::from_raw(0));
+    assert_eq!(EpochMs::from_raw(u64::MAX - 1).saturating_add_ms(10).as_u64(), u64::MAX);
+    assert!(early < late && EpochMs::default() == EpochMs::from_raw(0));
+
+    let (early, late) = (UptimeMs::from_raw(10), UptimeMs::from_raw(25));
+    assert_eq!(late.saturating_sub(early), 15);
+    assert_eq!(early.saturating_sub(late), 0);
+    assert_eq!(early.saturating_sub_ms(11), UptimeMs::from_raw(0));
+    assert_eq!(late.saturating_add_ms(u64::MAX), UptimeMs::from_raw(u64::MAX));
+}
+
+/// An accept retried with its `op_id` while the first try still holds the board's turn (the task
+/// finished, its terminal being ended, its receipt not yet written) waits for that turn and is
+/// given the first try's reply, where the look before the turn alone would refuse it as finished.
+/// Without an `op_id`, or with another, it is refused.
+#[tokio::test]
+async fn an_accept_retried_with_its_op_id_while_the_first_holds_the_turn_gets_the_first_reply() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let w = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let task_new = BoardCall::TaskNew {
+        title: "Build".into(),
+        brief: "Go".into(),
+        assignee: Some("w1".into()),
+        tier: None,
+        role: None,
+        needs: None,
+        after: None,
+    };
+    rt.handle(None, Some("p"), None, None, task_new).unwrap();
+    rt.board.task_finish(&Caller::Member(w.clone()), Some(1), "done").unwrap();
+    let accept = BoardCall::TaskAccept { task_id: "T-1".into() };
+
+    // The first try, under the board's turn: the task is finished, and its terminal is being ended.
+    let turn = rt.turn.lock().unwrap();
+    let finished = rt.board.accepted(1).unwrap();
+    let retried = {
+        let (rt, accept) = (Arc::clone(&rt), accept.clone());
+        std::thread::spawn(move || rt.handle(None, Some("p"), None, Some("op-1"), accept))
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!retried.is_finished(), "the retry waits for the first try's turn, not refused as finished");
+    // The first try's receipt, written before it lets the turn go.
+    let first = BoardReply::Accept { task: rt.board.task_view(&finished).unwrap() };
+    rt.board
+        .ledger()
+        .operation_receipt_put(
+            &dispatch::caller_scope(&Caller::Person),
+            "op-1",
+            &dispatch::request_digest(Some("p"), &accept),
+            &serde_json::to_string(&first).unwrap(),
+            rt.board.now(),
+        )
+        .unwrap();
+    drop(turn);
+    assert_eq!(retried.join().unwrap().unwrap(), first);
+
+    for op_id in [None, Some("op-2")] {
+        let again = rt.handle(None, Some("p"), None, op_id, accept.clone());
+        assert!(matches!(&again, Err(BoardError::Refused(why)) if why.contains("is finished")), "{op_id:?}: {again:?}");
+    }
+}

@@ -45,7 +45,7 @@ impl BoardRuntime {
     /// transition may become due without any external event (`ARCH-23`), or a cooldown that
     /// holds work back in line ends (`A11-06`). Returns `None` when the host is idle so `run()`
     /// sleeps indefinitely on `Notify`.
-    pub(super) fn next_delivery_deadline(&self, pass_now: u64, pass_instant: Instant) -> Option<Instant> {
+    pub(super) fn next_delivery_deadline(&self, pass_now: UptimeMs, pass_instant: Instant) -> Option<Instant> {
         let mut earliest: Option<Instant> = None;
         let mut consider = |at: Instant| {
             earliest = Some(earliest.map_or(at, |cur| cur.min(at)));
@@ -54,7 +54,7 @@ impl BoardRuntime {
         let mut any_door_file_full = false;
         // The earliest end of a spent quota's rest that a terminal left in its error waits for
         // (board clock), whether or not anything waits in line for it.
-        let mut quota_error_until: Option<u64> = None;
+        let mut quota_error_until: Option<EpochMs> = None;
         {
             let slots = self.slots();
             for slot in slots.values() {
@@ -67,8 +67,8 @@ impl BoardRuntime {
                 if let Some(at) = live.quota_error_until_ms {
                     quota_error_until = Some(quota_error_until.map_or(at, |was| was.min(at)));
                 }
-                if let Some(deadline_ms) = live.telling.next_deadline_ms(pass_now) {
-                    let delta = deadline_ms.saturating_sub(pass_now);
+                if let Some(deadline_ms) = live.telling.next_deadline_ms(pass_now.as_u64()) {
+                    let delta = UptimeMs::from_raw(deadline_ms).saturating_sub(pass_now);
                     consider(pass_instant + Duration::from_millis(delta));
                 }
                 if matches!(&live.door, DeliveryDoor::File { path } if path.exists()) {
@@ -94,24 +94,24 @@ impl BoardRuntime {
         // host's start. Always schedule from the merged `rest_ends_at` so a timer wakeup just
         // before `until_ms` that crosses `until_ms` during `deliver()` is never dropped (`T-134 F-03`).
         let next_until = {
-            let found = self.board.next_cooldown_expiry().ok().flatten();
+            let found = self.board.next_cooldown_expiry().ok().flatten().map(EpochMs::from_raw);
             let mut rest_ends_at = self.rest_ends_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(until_ms) = found {
                 *rest_ends_at = Some(match *rest_ends_at {
-                    Some(at) if at > 0 => at.min(until_ms),
+                    Some(at) if at > EpochMs::from_raw(0) => at.min(until_ms),
                     _ => until_ms,
                 });
             }
-            rest_ends_at.filter(|&at| at > 0)
+            rest_ends_at.filter(|&at| at > EpochMs::from_raw(0))
         };
         if let Some(until_ms) = next_until {
-            let wait_ms = until_ms.saturating_sub(self.board.now());
+            let wait_ms = until_ms.saturating_sub(self.wall_now());
             consider(Instant::now() + Duration::from_millis(wait_ms));
         }
         // Kept by the board's wall clock too. Each pass takes every one that is due
         // ([`Self::quota_recoveries_due`]), so one in the past never wakes a pass again.
         if let Some(until_ms) = quota_error_until {
-            let wait_ms = until_ms.saturating_sub(self.board.now());
+            let wait_ms = until_ms.saturating_sub(self.wall_now());
             consider(Instant::now() + Duration::from_millis(wait_ms));
         }
         earliest
@@ -128,7 +128,7 @@ impl BoardRuntime {
     /// that rest ends; one with nothing to read and no task under way (a Chief's or a lead's,
     /// whose workers' results and questions come later) waits for the first thing that arrives.
     pub(super) fn quota_recoveries_due(&self) -> Vec<(PaneKey, String)> {
-        let now = self.board.now();
+        let now = self.wall_now();
         let due: Vec<(PaneKey, String)> = {
             let mut slots = self.slots();
             slots
@@ -160,7 +160,7 @@ impl BoardRuntime {
             match self.board.active_cooldown(member.id) {
                 Ok(None) => {}
                 Ok(Some(rest)) => {
-                    self.quota_rearm(key, &pane_id, rest.until_ms);
+                    self.quota_rearm(key, &pane_id, EpochMs::from_raw(rest.until_ms));
                     continue;
                 }
                 Err(err) => {
@@ -187,7 +187,7 @@ impl BoardRuntime {
 
     /// Sets `key`'s terminal, while it is still `pane_id` and nothing set it anew, to be looked
     /// at again as its member's rest ends at `until_ms`.
-    fn quota_rearm(&self, key: PaneKey, pane_id: &str, until_ms: u64) {
+    fn quota_rearm(&self, key: PaneKey, pane_id: &str, until_ms: EpochMs) {
         let mut slots = self.slots();
         let live = slots
             .get_mut(&key)
@@ -243,7 +243,7 @@ impl BoardRuntime {
             match self.board.active_cooldown(member.id) {
                 Ok(None) => {}
                 Ok(Some(rest)) => {
-                    self.quota_rearm(key, pane_id, rest.until_ms);
+                    self.quota_rearm(key, pane_id, EpochMs::from_raw(rest.until_ms));
                     return false;
                 }
                 Err(_) => return false,
@@ -285,7 +285,7 @@ impl BoardRuntime {
         for (key, slot) in slots.iter_mut().filter(|(key, _)| members.contains(&key.member)) {
             if let Some(live) = slot.live.as_mut().filter(|live| live.quota_error_until_ms.is_some()) {
                 tracing::debug!(member_id = key.member, task_id = key.task, "quota recovery due now");
-                live.quota_error_until_ms = Some(0);
+                live.quota_error_until_ms = Some(EpochMs::from_raw(0));
             }
         }
     }
@@ -295,7 +295,7 @@ impl BoardRuntime {
     pub(super) fn give_after_rest(&self) {
         let due = {
             let rest_ends_at = self.rest_ends_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            rest_ends_at.is_some_and(|at| at <= self.board.now())
+            rest_ends_at.is_some_and(|at| at <= self.wall_now())
         };
         if !due {
             return;
@@ -335,7 +335,7 @@ impl BoardRuntime {
                 slots.values_mut().filter_map(|slot| slot.live.as_mut()).find(|live| live.pane_id == pane_id)
             {
                 live.had_person_input = true;
-                live.telling.keys(self.uptime_ms(), bytes);
+                live.telling.keys(self.uptime_ms().as_u64(), bytes);
             }
             drop(slots);
             self.wake.notify_one();
@@ -519,7 +519,7 @@ impl BoardRuntime {
             let gave_up = match &slot.live {
                 Some(live) => live
                     .telling
-                    .held(self.uptime_ms(), newest)
+                    .held(self.uptime_ms().as_u64(), newest)
                     .and_then(|hold| Some((hold.reason().to_owned(), hold.gave_up()?))),
                 None if stopped => Some((String::new(), GaveUp::Stopped)),
                 // Its task is on its way to the backup, whose giver is told of that instead.
@@ -621,15 +621,15 @@ impl BoardRuntime {
             let pointer = text::pointer(live.supports_mcp);
             let before = live.telling.clone();
             let read_before = live.read_this_turn.clone();
-            let write = match live.telling.next(now, newest, door_full) {
+            let write = match live.telling.next(now.as_u64(), newest, door_full) {
                 Step::Nothing => return,
                 Step::TypeLine { upto } => {
-                    live.telling.line_typed(now, upto);
+                    live.telling.line_typed(now.as_u64(), upto);
                     live.read_this_turn = None;
                     Write::Pane(self.panes.get(&live.pane_id), pointer.as_bytes())
                 }
                 Step::PressEnter => {
-                    live.telling.enter_pressed(now);
+                    live.telling.enter_pressed(now.as_u64());
                     Write::Pane(self.panes.get(&live.pane_id), b"\r")
                 }
                 Step::HandIn { upto } => {
@@ -637,7 +637,7 @@ impl BoardRuntime {
                         return;
                     };
                     let path = path.clone();
-                    live.telling.handed_in(now, upto);
+                    live.telling.handed_in(now.as_u64(), upto);
                     live.read_this_turn = None;
                     Write::File(path, pointer)
                 }
@@ -723,9 +723,9 @@ impl BoardRuntime {
             };
             live.command_running = false;
             match ended_well {
-                Some(true) => live.telling.handed_in(self.uptime_ms(), upto),
+                Some(true) => live.telling.handed_in(self.uptime_ms().as_u64(), upto),
                 Some(false) => live.telling.failed(),
-                None => live.telling.handed_in_unsure(self.uptime_ms(), upto),
+                None => live.telling.handed_in_unsure(self.uptime_ms().as_u64(), upto),
             }
         }
         self.wake.notify_one();

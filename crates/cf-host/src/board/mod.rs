@@ -60,6 +60,48 @@ const ENDED_AS_IT_STARTED: &str = "harness exited during startup";
 /// its turn, so whoever accepts at once arrives a moment before that turn is over.
 const ACCEPT_WAIT: Duration = Duration::from_secs(30);
 
+/// A time of day by the board's clock ([`Board::now`], [`BoardRuntime::wall_now`]): wall-clock
+/// epoch milliseconds. Of another clock than [`UptimeMs`]: neither is ever taken for the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub(super) struct EpochMs(u64);
+
+/// Milliseconds since this host began ([`BoardRuntime::uptime_ms`]), monotonic: what the telling
+/// of panes and the host's own timers count by. Never a time of day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub(super) struct UptimeMs(u64);
+
+/// The same explicit constructor, reading and arithmetic for each clock: no `From<u64>` and no
+/// `Deref`, so a raw number becomes one only where it is named as one.
+macro_rules! clock_ms {
+    ($clock:ident) => {
+        impl $clock {
+            pub(super) const fn from_raw(ms: u64) -> Self {
+                Self(ms)
+            }
+
+            pub(super) const fn as_u64(self) -> u64 {
+                self.0
+            }
+
+            pub(super) const fn saturating_add_ms(self, delta_ms: u64) -> Self {
+                Self(self.0.saturating_add(delta_ms))
+            }
+
+            #[allow(dead_code, reason = "beside `saturating_add_ms`: no board time is moved back yet")]
+            pub(super) const fn saturating_sub_ms(self, delta_ms: u64) -> Self {
+                Self(self.0.saturating_sub(delta_ms))
+            }
+
+            /// Milliseconds from `earlier` to this, none where `earlier` is later.
+            pub(super) const fn saturating_sub(self, earlier: Self) -> u64 {
+                self.0.saturating_sub(earlier.0)
+            }
+        }
+    };
+}
+clock_ms!(EpochMs);
+clock_ms!(UptimeMs);
+
 /// Outcome of a two-phase stop-confirmed backup failover attempt (`ARCH-03`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FailoverOutcome {
@@ -196,7 +238,7 @@ struct LivePane {
     /// is, and the harness, for writing the name down then.
     named_by_its_record: Option<(Option<i64>, String)>,
     /// Epoch milliseconds when this terminal was spawned (bounds read-only session discovery).
-    launched_at_ms: u64,
+    launched_at_ms: EpochMs,
     /// The folder its launch wrote its own files in ([`BoardRuntime::launch_dir_for_start`]):
     /// deleted with its task's end, and by nobody while it runs
     /// ([`BoardRuntime::remove_launch_dir_if_unused`]).
@@ -206,7 +248,7 @@ struct LivePane {
     /// is under way is the telling's to know (`Telling::in_turn`): it begins when work is
     /// reported after idle, done or nothing, and a question in the middle of it is the
     /// same turn.
-    turn_began_ms: Option<u64>,
+    turn_began_ms: Option<EpochMs>,
     /// What was done, as this terminal was started, about what the member's terminals before
     /// it left running; said on the member's line while this one runs.
     left: Option<String>,
@@ -232,7 +274,7 @@ struct LivePane {
     /// ([`BoardRuntime::quota_recoveries_due`]). Set only where the error stood
     /// (`told_of_an_error_that_stands`, [`quota_recovery_at`]); forgotten when its harness
     /// reports anything but an error, and when it falls due.
-    quota_error_until_ms: Option<u64>,
+    quota_error_until_ms: Option<EpochMs>,
     /// Its spent quota's rest ended while nothing waited for it to read and it held no task under
     /// way (a Chief's or a lead's own terminal, most of all): it is started again on its
     /// conversation by the first pass that finds something unread there, from whoever it comes
@@ -240,6 +282,15 @@ struct LivePane {
     /// what arrives wakes the pass itself. Forgotten as `quota_error_until_ms` is, and whenever
     /// that is set anew.
     quota_recover_on_unread: bool,
+}
+
+impl LivePane {
+    /// At rest, as a change that waits for rest takes it: no command of its harness's running,
+    /// and its telling at rest ([`Telling::at_rest`]): between turns, nothing being told to it,
+    /// the person away from it.
+    pub(super) fn is_at_rest(&self, uptime: UptimeMs) -> bool {
+        !self.command_running && self.telling.at_rest(uptime.as_u64())
+    }
 }
 
 /// Quiet window after the last team mutation before automatically flushing one coalesced
@@ -308,7 +359,7 @@ fn keep_the_conversation_left(
 }
 /// Cursor of the last `Who::Agent` entry already seen in a terminal's transcript record
 /// (`(agent_entry_count, at_ms, fnv1a_text_hash)`), preventing stale earlier-turn replies.
-type ReplyCursor = (usize, Option<u64>, u64);
+type ReplyCursor = (usize, Option<EpochMs>, u64);
 /// The board's channel for a terminal whose harness does (or does not) get `cf-board` over MCP.
 pub(super) fn channel_of(supports_mcp: bool) -> text::Channel {
     if supports_mcp {
@@ -395,15 +446,17 @@ struct Refused {
 }
 
 impl Refused {
-    fn of(refusal: &cf_harness::record::Refusal, now_ms: u64) -> Self {
+    fn of(refusal: &cf_harness::record::Refusal, now: EpochMs) -> Self {
         let reason = match refusal.refused {
-            cf_harness::record::Refused::Quota => match refusal.resets_at_ms.filter(|at| *at > now_ms) {
-                Some(at) => {
-                    let minutes = (at - now_ms).div_ceil(60_000);
-                    format!("quota reached; resets in about {} h {} min", minutes / 60, minutes % 60)
+            cf_harness::record::Refused::Quota => {
+                match refusal.resets_at_ms.map(EpochMs::from_raw).filter(|at| *at > now) {
+                    Some(at) => {
+                        let minutes = at.saturating_sub(now).div_ceil(60_000);
+                        format!("quota reached; resets in about {} h {} min", minutes / 60, minutes % 60)
+                    }
+                    None => "quota reached".to_owned(),
                 }
-                None => "quota reached".to_owned(),
-            },
+            }
             cf_harness::record::Refused::Credits => "account out of credit".to_owned(),
             cf_harness::record::Refused::ModelUnavailable => "model unavailable or moved".to_owned(),
         };
@@ -411,14 +464,15 @@ impl Refused {
     }
 
     /// Epoch timestamp until which routed tasks should bypass this member for its backup (`TEAM-34`).
-    fn cooldown_until(refusal: &cf_harness::record::Refusal, now_ms: u64) -> u64 {
+    fn cooldown_until(refusal: &cf_harness::record::Refusal, now: EpochMs) -> EpochMs {
         match refusal.refused {
             cf_harness::record::Refused::Quota => refusal
                 .resets_at_ms
-                .filter(|at| *at > now_ms)
-                .unwrap_or_else(|| now_ms.saturating_add(DEFAULT_QUOTA_COOLDOWN_MS)),
+                .map(EpochMs::from_raw)
+                .filter(|at| *at > now)
+                .unwrap_or_else(|| now.saturating_add_ms(DEFAULT_QUOTA_COOLDOWN_MS)),
             cf_harness::record::Refused::Credits | cf_harness::record::Refused::ModelUnavailable => {
-                now_ms.saturating_add(MANUAL_COOLDOWN_MS)
+                now.saturating_add_ms(MANUAL_COOLDOWN_MS)
             }
         }
     }
@@ -426,9 +480,9 @@ impl Refused {
     /// The rest a refusal puts its member on, said as `reason`: a spent quota or credit is the
     /// account's, and the members running the same harness on the same quota bucket rest with
     /// it; a model that is unavailable or moved is the member's alone.
-    fn cooldown<'a>(refusal: &cf_harness::record::Refusal, now_ms: u64, reason: &'a str) -> Cooldown<'a> {
+    fn cooldown<'a>(refusal: &cf_harness::record::Refusal, now: EpochMs, reason: &'a str) -> Cooldown<'a> {
         Cooldown {
-            until_ms: Self::cooldown_until(refusal, now_ms),
+            until_ms: Self::cooldown_until(refusal, now),
             reason,
             share_bucket: matches!(
                 refusal.refused,
@@ -447,7 +501,7 @@ impl Refused {
 /// started again on its conversation: as the rest it is on for a spent quota ends. None for
 /// anything else: a credit spent or a model gone waits for the person, and an error that is no
 /// provider's refusal is not one time mends.
-fn quota_recovery_at(refusal: Option<&cf_harness::record::Refusal>, cooldown: Option<Cooldown<'_>>) -> Option<u64> {
+fn quota_recovery_at(refusal: Option<&cf_harness::record::Refusal>, cooldown: Option<Cooldown<'_>>) -> Option<EpochMs> {
     let quota = refusal?.refused == cf_harness::record::Refused::Quota;
     quota.then_some(cooldown?.until_ms)
 }
@@ -458,7 +512,7 @@ fn quota_recovery_at(refusal: Option<&cf_harness::record::Refusal>, cooldown: Op
 /// credit refusal; never for a model that is gone, nor for the person's `use-backup`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Cooldown<'a> {
-    until_ms: u64,
+    until_ms: EpochMs,
     reason: &'a str,
     share_bucket: bool,
 }
@@ -555,7 +609,7 @@ struct TerminalSlot {
     move_to_backup_at_rest: Option<String>,
     /// Earliest wall-clock timestamp (ms) when another coordinator attention note may be sent
     /// for this slot (rule B3: at most once per rest window).
-    attention_until_ms: Option<u64>,
+    attention_until_ms: Option<EpochMs>,
     /// The launch folder a start of this terminal is making and writing, from just before it
     /// is made until the pane is in `live` (which then holds it), or the start failed: no cleanup
     /// deletes it meanwhile ([`BoardRuntime::remove_launch_dir_if_unused`]).
@@ -610,7 +664,7 @@ pub struct BoardRuntime {
     /// When (board clock: wall-clock epoch ms, never `uptime_ms`) the earliest cooldown that holds
     /// work back in line ends: the pass after it gives that work (`A11-06`). `Some(0)` at open,
     /// so a rest that ended while no host ran lets its work go on the first pass.
-    rest_ends_at: Mutex<Option<u64>>,
+    rest_ends_at: Mutex<Option<EpochMs>>,
     /// What the telling of panes counts its time from.
     began: Instant,
     /// The host is ending, and its terminals with it: a terminal that ends now did not end
@@ -626,7 +680,7 @@ pub struct BoardRuntime {
     models: crate::models::ModelReads,
     /// Per-project deadline (`uptime_ms`) to flush a single coalesced team-change notice to running
     /// coordinators (Chief and leads) after a quiet window following edits.
-    pending_team_notice: Mutex<HashMap<i64, u64>>,
+    pending_team_notice: Mutex<HashMap<i64, UptimeMs>>,
     /// By member: what its earlier terminals left that is left alone (left by a terminal a host
     /// ended itself, or not seen while its terminal lived) and was said on its line, by unique
     /// id and version, while it runs. A build daemon that outlives its terminal by hours is
@@ -767,7 +821,7 @@ impl BoardRuntime {
             paused: Mutex::new(paused),
             wake: Notify::new(),
             turn_contended: std::sync::atomic::AtomicBool::new(false),
-            rest_ends_at: Mutex::new(Some(0)),
+            rest_ends_at: Mutex::new(Some(EpochMs::from_raw(0))),
             began: Instant::now(),
             models: crate::models::ModelReads::new(),
             pending_team_notice: Mutex::new(HashMap::new()),
@@ -1008,7 +1062,7 @@ impl BoardRuntime {
         key: PaneKey,
         of_task: Option<i64>,
         harness: String,
-        launched_at_ms: u64,
+        launched_at_ms: EpochMs,
         runs: (Option<String>, Option<String>),
     ) {
         let runtime = Arc::clone(self);
@@ -1041,7 +1095,7 @@ impl BoardRuntime {
         key: PaneKey,
         of_task: Option<i64>,
         harness_id: &str,
-        launched_at_ms: u64,
+        launched_at_ms: EpochMs,
         (model, effort): &(Option<String>, Option<String>),
     ) -> bool {
         use cf_harness::scan::SessionOwner;
@@ -1102,7 +1156,7 @@ impl BoardRuntime {
             &scan,
             &folders.host_env(),
             owner,
-            launched_at_ms,
+            launched_at_ms.as_u64(),
             others_unnamed,
             &known,
         ) else {
@@ -1160,7 +1214,7 @@ impl BoardRuntime {
                     Some("turn in progress")
                 } else if live.command_running {
                     Some("command running")
-                } else if !live.telling.at_rest(now) {
+                } else if !live.telling.at_rest(now.as_u64()) {
                     Some("settling / not at rest")
                 } else {
                     None
@@ -1394,7 +1448,7 @@ impl BoardRuntime {
     /// Schedules (or extends) a single debounced team-change notification for `project_id` so a
     /// burst of edits notifies the Chief and running leads only once after the changes finish.
     pub(super) fn schedule_team_notice(&self, project_id: i64) {
-        let due = self.uptime_ms().saturating_add(TEAM_CHANGE_DEBOUNCE_MS);
+        let due = self.uptime_ms().saturating_add_ms(TEAM_CHANGE_DEBOUNCE_MS);
         self.pending_team_notice.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(project_id, due);
         self.wake.notify_one();
     }
@@ -1405,7 +1459,7 @@ impl BoardRuntime {
     }
 
     /// Earliest pending debounced team-change notification timestamp across all projects.
-    pub(super) fn earliest_team_notice_ms(&self) -> Option<u64> {
+    pub(super) fn earliest_team_notice_ms(&self) -> Option<UptimeMs> {
         self.pending_team_notice.lock().unwrap_or_else(std::sync::PoisonError::into_inner).values().copied().min()
     }
 
@@ -1414,7 +1468,7 @@ impl BoardRuntime {
         self.flush_due_team_notices_at(self.uptime_ms());
     }
 
-    pub(super) fn flush_due_team_notices_at(&self, now: u64) {
+    pub(super) fn flush_due_team_notices_at(&self, now: UptimeMs) {
         let due: Vec<i64> = {
             let pending = self.pending_team_notice.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             pending.iter().filter_map(|(&pid, &at)| (at <= now).then_some(pid)).collect()
@@ -1919,8 +1973,14 @@ impl BoardRuntime {
 
     /// Milliseconds since this host began (monotonic): what the telling of panes counts its time
     /// by. Never a time of day: that is the board clock's ([`Board::now`]).
-    fn uptime_ms(&self) -> u64 {
-        u64::try_from(self.began.elapsed().as_millis()).unwrap_or(u64::MAX)
+    fn uptime_ms(&self) -> UptimeMs {
+        UptimeMs::from_raw(u64::try_from(self.began.elapsed().as_millis()).unwrap_or(u64::MAX))
+    }
+
+    /// The time of day by the board's clock ([`Board::now`]). Never the host's uptime: that is
+    /// [`Self::uptime_ms`].
+    fn wall_now(&self) -> EpochMs {
+        EpochMs::from_raw(self.board.now())
     }
 
     /// Deletes the expired operation receipts ([`Self::prune_expired_receipts`]) on this host's
@@ -1930,11 +1990,11 @@ impl BoardRuntime {
         use std::sync::atomic::Ordering;
         let now = self.uptime_ms();
         let last = self.receipts_pruned_at.load(Ordering::Acquire);
-        if last != NEVER_PRUNED && now.saturating_sub(last) < RECEIPT_PRUNE_EVERY_MS {
+        if last != NEVER_PRUNED && now.saturating_sub(UptimeMs::from_raw(last)) < RECEIPT_PRUNE_EVERY_MS {
             return;
         }
         // One of two passes that looked at once prunes.
-        if self.receipts_pruned_at.compare_exchange(last, now, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        if self.receipts_pruned_at.compare_exchange(last, now.as_u64(), Ordering::AcqRel, Ordering::Acquire).is_ok() {
             self.prune_expired_receipts();
         }
     }

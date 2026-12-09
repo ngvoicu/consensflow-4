@@ -61,9 +61,9 @@ impl BoardRuntime {
         key: PaneKey,
         why: &str,
         said: Option<&str>,
-        until_ms: u64,
+        until_ms: EpochMs,
     ) {
-        let now = self.board.now();
+        let now = self.wall_now();
         {
             let mut slots = self.slots();
             let slot = slots.entry(key).or_default();
@@ -111,7 +111,7 @@ impl BoardRuntime {
                         from_member = source.id,
                         harness = %source.harness,
                         bucket,
-                        until_ms = cooldown.until_ms,
+                        until_ms = cooldown.until_ms.as_u64(),
                         "quota bucket cooldown shared"
                     );
                     rested = true;
@@ -169,10 +169,10 @@ impl BoardRuntime {
     /// Rests `member` until `cooldown.until_ms` unless it already rests longer. Whether it did.
     fn rest_at_least(&self, member: &Member, cooldown: Cooldown<'_>) -> bool {
         let existing = self.board.active_cooldown(member.id).ok().flatten().map_or(0, |c| c.until_ms);
-        if cooldown.until_ms <= existing {
+        if cooldown.until_ms <= EpochMs::from_raw(existing) {
             return false;
         }
-        let recorded = self.board.record_cooldown(member.id, cooldown.until_ms, cooldown.reason);
+        let recorded = self.board.record_cooldown(member.id, cooldown.until_ms.as_u64(), cooldown.reason);
         let ok = recorded.is_ok();
         warn_err("record_cooldown", recorded);
         ok
@@ -191,7 +191,7 @@ impl BoardRuntime {
             let Some(slot) = slots.get_mut(&key) else {
                 return;
             };
-            let busy = slot.live.as_ref().is_some_and(|live| live.command_running || !live.telling.at_rest(now));
+            let busy = slot.live.as_ref().is_some_and(|live| !live.is_at_rest(now));
             if busy {
                 return;
             }
@@ -272,14 +272,14 @@ impl BoardRuntime {
         let Ok(Some(backup)) = self.board.backup_to_use(&member) else {
             return FailoverOutcome::NotEligible;
         };
-        let now = self.board.now();
-        let failed_until = cooldown.map_or_else(|| now.saturating_add(DEFAULT_QUOTA_COOLDOWN_MS), |c| c.until_ms);
+        let now = self.wall_now();
+        let failed_until = cooldown.map_or_else(|| now.saturating_add_ms(DEFAULT_QUOTA_COOLDOWN_MS), |c| c.until_ms);
         let switch = cf_ledger::Switch {
             harness: backup.harness.clone(),
             model: backup.model.clone(),
             effort: backup.effort.clone(),
             model_name: backup.model_name.clone(),
-            asked_at_ms: now,
+            asked_at_ms: now.as_u64(),
             swap: true,
             why: Some(why.to_owned()),
         };
@@ -289,7 +289,7 @@ impl BoardRuntime {
         // The backup row takes the failed runs, and the rest they are on: never shorter than a
         // longer one the seat already rests (a weekly limit's, say), which the exchange clears.
         let existing = self.board.active_cooldown(member.id).ok().flatten().map_or(0, |c| c.until_ms);
-        match self.switch_member_with(member.id, Some(failed_until.max(existing))) {
+        match self.switch_member_with(member.id, Some(failed_until.max(EpochMs::from_raw(existing)))) {
             Ok(()) => {
                 tracing::info!(
                     member_id = member.id,
@@ -414,16 +414,16 @@ impl BoardRuntime {
         }
         // Capture active worker task conversation before archiving so we copy its record off-turn (`A2-16`).
         let ended_conv = ledger.conversation_of(key.member, Some(task)).ok().flatten();
-        let now = self.board.now();
+        let now = self.wall_now();
         let committed = ledger.atomic(|| -> Result<Option<Member>, BoardError> {
             let moved = self.board.moved_to_backup_with(key.member, task, why, allow_named)?;
             if moved.is_some() && !allow_named {
                 // Rule B2: every automatic move rests the failed primary runs at least `target_until`.
-                let (target_until, reason) =
-                    cooldown.map_or((now.saturating_add(DEFAULT_QUOTA_COOLDOWN_MS), why), |c| (c.until_ms, c.reason));
-                let existing = ledger.member_cooldown_active(key.member, now)?.map_or(0, |c| c.until_ms);
-                if target_until > existing {
-                    ledger.member_cooldown_set(key.member, target_until, reason)?;
+                let (target_until, reason) = cooldown
+                    .map_or((now.saturating_add_ms(DEFAULT_QUOTA_COOLDOWN_MS), why), |c| (c.until_ms, c.reason));
+                let existing = ledger.member_cooldown_active(key.member, now.as_u64())?.map_or(0, |c| c.until_ms);
+                if target_until > EpochMs::from_raw(existing) {
+                    ledger.member_cooldown_set(key.member, target_until.as_u64(), reason)?;
                 }
             }
             ledger.pending_handoff_clear(task)?;
@@ -461,7 +461,7 @@ impl BoardRuntime {
     ) -> Result<BoardReply, BoardError> {
         let board = &self.board;
         let (member, backup) = board.member_to_backup(caller, project, name)?;
-        let now_ms = self.board.now();
+        let now_ms = self.wall_now();
         if member.standing() {
             // Lead: atomic run+args exchange via `switch_member` (immediately when `now`,
             // paused, or unstarted; otherwise at the end of the current turn).
@@ -472,7 +472,7 @@ impl BoardRuntime {
                     model: backup.model.clone(),
                     effort: backup.effort.clone(),
                     model_name: backup.model_name.clone(),
-                    asked_at_ms: now_ms,
+                    asked_at_ms: now_ms.as_u64(),
                     swap: true,
                     why: None,
                 },
@@ -501,7 +501,11 @@ impl BoardRuntime {
             };
             self.record_refusal_cooldown(
                 member.id,
-                Cooldown { until_ms: now_ms.saturating_add(MANUAL_COOLDOWN_MS), reason: &by_text, share_bucket: false },
+                Cooldown {
+                    until_ms: now_ms.saturating_add_ms(MANUAL_COOLDOWN_MS),
+                    reason: &by_text,
+                    share_bucket: false,
+                },
             );
             warn_err("clear_backup_cooldown", board.clear_cooldown(backup.id));
             let open = board.ledger().open_tasks_of(member.id)?;
@@ -518,7 +522,7 @@ impl BoardRuntime {
                     .slots()
                     .get(&key)
                     .and_then(|s| s.live.as_ref())
-                    .is_some_and(|live| live.command_running || !live.telling.at_rest(self.uptime_ms()));
+                    .is_some_and(|live| !live.is_at_rest(self.uptime_ms()));
                 if now || !busy || self.is_paused(project.id) {
                     self.move_worker_to_backup_manual(key, &by_text, true);
                 } else {

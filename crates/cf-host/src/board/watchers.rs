@@ -88,7 +88,7 @@ impl BoardRuntime {
                     .is_some_and(|live| live.pane_id == pane_id);
                 if still && its {
                     let why = "harness is waiting to be signed in";
-                    let until = me.board.now().saturating_add(DEFAULT_QUOTA_COOLDOWN_MS);
+                    let until = me.wall_now().saturating_add_ms(DEFAULT_QUOTA_COOLDOWN_MS);
                     if me.moved_to_backup_for(key, why, Some(&pane_id), None) == FailoverOutcome::NotEligible
                         && key.task.is_none()
                     {
@@ -241,7 +241,7 @@ impl BoardRuntime {
             let before_state = live.telling.state();
             let was_idle_seen = live.telling.idle_seen();
             let was_in_turn = live.telling.in_turn();
-            let turn_ended = live.telling.status(self.uptime_ms(), state);
+            let turn_ended = live.telling.status(self.uptime_ms().as_u64(), state);
             // Its harness is up: the conversation it was started on is one to come back to.
             // Kept in the store (after dropping `slots`), for a host that comes after this one.
             if live.telling.idle_seen() {
@@ -254,7 +254,7 @@ impl BoardRuntime {
                 }
             }
             if live.telling.in_turn() && !was_in_turn {
-                live.turn_began_ms = Some(self.board.now());
+                live.turn_began_ms = Some(self.wall_now());
                 live.read_this_turn = None;
                 live.refusal_seq = live.refusal_seq.wrapping_add(1);
                 live.refusal_check = false;
@@ -276,7 +276,7 @@ impl BoardRuntime {
             // so a host crash or Store MSIX `WM_ENDSESSION` restart knows what was in flight (`REL-04`).
             match (was_in_turn, live.telling.in_turn()) {
                 (false, true) => {
-                    turn_began_ms = Some(live.turn_began_ms.unwrap_or_else(|| self.board.now()));
+                    turn_began_ms = Some(live.turn_began_ms.unwrap_or_else(|| self.wall_now()));
                 }
                 (true, false) if !closing => {
                     turn_ended_row = true;
@@ -343,7 +343,7 @@ impl BoardRuntime {
             );
         }
         if let Some(began_ms) = turn_began_ms {
-            warn_err("turn_began", self.board.ledger().turn_began(member_id, began_ms));
+            warn_err("turn_began", self.board.ledger().turn_began(member_id, began_ms.as_u64()));
         }
         if turn_ended_row {
             warn_err("turn_ended", self.board.ledger().turn_ended(member_id));
@@ -423,7 +423,7 @@ impl BoardRuntime {
     /// ([`BoardRuntime::discover_session`]): whose conversation, its harness, when the terminal
     /// was launched, and the model and effort it was started on.
     #[allow(clippy::type_complexity, reason = "what one discovery is started with")]
-    fn to_discover(&self, live: &LivePane) -> Option<(Option<i64>, String, u64, (Option<String>, Option<String>))> {
+    fn to_discover(&self, live: &LivePane) -> Option<(Option<i64>, String, EpochMs, (Option<String>, Option<String>))> {
         let (of_task, harness) = live.named_by_the_agent.as_ref()?;
         self.scans_sessions(harness).then(|| {
             (
@@ -484,7 +484,7 @@ impl BoardRuntime {
             if !still {
                 return;
             }
-            let now_ms = me.board.now();
+            let now_ms = me.wall_now();
             let refused = refusal.as_ref().map(|refusal| Refused::of(refusal, now_ms));
             let cooldown = refusal
                 .as_ref()
@@ -500,7 +500,8 @@ impl BoardRuntime {
             }
             if key.task.is_none() {
                 let attention_said = refused.as_ref().map(|r| r.said.as_str()).or(said.as_deref());
-                let until = cooldown.map_or_else(|| now_ms.saturating_add(DEFAULT_QUOTA_COOLDOWN_MS), |c| c.until_ms);
+                let until =
+                    cooldown.map_or_else(|| now_ms.saturating_add_ms(DEFAULT_QUOTA_COOLDOWN_MS), |c| c.until_ms);
                 me.notify_coordinator_attention("tell_coordinator_attention_error", key, &why, attention_said, until);
             }
             let trouble = match &refused {
@@ -580,7 +581,7 @@ impl BoardRuntime {
         key: PaneKey,
         pane_id: String,
         line: Option<String>,
-        began: Option<u64>,
+        began: Option<EpochMs>,
         refusal_seq: u64,
         prev_reply: Option<ReplyCursor>,
     ) {
@@ -675,7 +676,7 @@ impl BoardRuntime {
             }
         }
         if let Some(refusal) = refusal {
-            let now_ms = self.board.now();
+            let now_ms = self.wall_now();
             let refused = Refused::of(&refusal, now_ms);
             let cooldown = Refused::cooldown(&refusal, now_ms, &refused.reason);
             if self.moved_to_backup_for(key, &refused.why(), Some(pane_id), Some(cooldown))
@@ -743,7 +744,7 @@ impl BoardRuntime {
     pub(super) fn last_reply_from_record(
         &self,
         key: PaneKey,
-        since_ms: Option<u64>,
+        since_ms: Option<EpochMs>,
         prev: Option<ReplyCursor>,
     ) -> (Option<String>, Option<ReplyCursor>) {
         let ledger = self.board.ledger();
@@ -792,7 +793,7 @@ impl BoardRuntime {
         };
         let trimmed = entry.text.trim();
         let hash = fnv1a_64(trimmed.as_bytes());
-        let cursor = Some((agent_count, entry.at_ms, hash));
+        let cursor = Some((agent_count, entry.at_ms.map(EpochMs::from_raw), hash));
         if let Some((prev_count, _prev_at, _prev_hash)) = prev {
             if !cut && agent_count <= prev_count {
                 return (None, cursor);
@@ -800,7 +801,7 @@ impl BoardRuntime {
         } else if let (Some(since), Some(at)) = (since_ms, entry.at_ms) {
             // For harnesses with whole-second timestamps (at % 1000 == 0), allow up to 999ms rounding.
             let slack = if at % 1000 == 0 { 999 } else { 0 };
-            if at.saturating_add(slack) < since {
+            if EpochMs::from_raw(at).saturating_add_ms(slack) < since {
                 return (None, cursor);
             }
         }
@@ -813,7 +814,7 @@ impl BoardRuntime {
         self: Arc<Self>,
         key: PaneKey,
         pane_id: String,
-        began: Option<u64>,
+        began: Option<EpochMs>,
         refusal_seq: u64,
     ) {
         tokio::time::sleep(REFUSAL_LOOK).await;
@@ -835,7 +836,7 @@ impl BoardRuntime {
             if !still {
                 return;
             }
-            let now_ms = me.board.now();
+            let now_ms = me.wall_now();
             let refused = Refused::of(&refusal, now_ms);
             let cooldown = Refused::cooldown(&refusal, now_ms, &refused.reason);
             let until = cooldown.until_ms;
@@ -861,7 +862,7 @@ impl BoardRuntime {
         key: PaneKey,
         pane_id: String,
         line: Option<String>,
-        began: Option<u64>,
+        began: Option<EpochMs>,
         prev_reply: Option<ReplyCursor>,
     ) {
         let me = Arc::clone(&self);
@@ -913,7 +914,7 @@ impl BoardRuntime {
     /// The refusal its provider ended the last turn in the terminal of `key` with (quota or
     /// credit), as its harness's record says it: one written since `since_ms`, where that is
     /// known. None where it ended otherwise, or the record cannot be read.
-    pub(super) fn refusal_of(&self, key: PaneKey, since_ms: Option<u64>) -> Option<cf_harness::record::Refusal> {
+    pub(super) fn refusal_of(&self, key: PaneKey, since_ms: Option<EpochMs>) -> Option<cf_harness::record::Refusal> {
         self.refusal_read(key, since_ms, false)
     }
 
@@ -924,7 +925,7 @@ impl BoardRuntime {
     pub(super) fn settled_refusal_of(
         &self,
         key: PaneKey,
-        since_ms: Option<u64>,
+        since_ms: Option<EpochMs>,
     ) -> Option<cf_harness::record::Refusal> {
         self.refusal_read(key, since_ms, true)
     }
@@ -932,7 +933,7 @@ impl BoardRuntime {
     fn refusal_read(
         &self,
         key: PaneKey,
-        since_ms: Option<u64>,
+        since_ms: Option<EpochMs>,
         ask_reset: bool,
     ) -> Option<cf_harness::record::Refusal> {
         let ledger = self.board.ledger();
@@ -949,7 +950,7 @@ impl BoardRuntime {
         let mut refusal = harness.record_refusal(&text)?;
         // An earlier turn's is not this one's.
         let this_turns = match (since_ms, refusal.at_ms) {
-            (Some(since), Some(at)) => at.saturating_add(REFUSAL_CLOCK_SLACK_MS) >= since,
+            (Some(since), Some(at)) => EpochMs::from_raw(at).saturating_add_ms(REFUSAL_CLOCK_SLACK_MS) >= since,
             _ => true,
         };
         if !this_turns {
@@ -1129,7 +1130,7 @@ impl BoardRuntime {
         pane: Arc<PaneHandle>,
         harness_id: String,
         seed: (Option<String>, u64),
-        launched_at_ms: u64,
+        launched_at_ms: EpochMs,
         runs: (Option<String>, Option<String>),
     ) {
         const POLL_INTERVAL: Duration = Duration::from_millis(250);
