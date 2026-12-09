@@ -6,7 +6,7 @@ use rusqlite::Row;
 use crate::{Check, LedgerError, Member, Message, Party, Project, Route, Task};
 
 /// The store's layout as this code reads and writes it, made whole when the store is new.
-pub const SCHEMA_VERSION: i64 = 34;
+pub const SCHEMA_VERSION: i64 = 35;
 
 /// The first layout a store is brought up from (the owner, 2026-12-01: "preserve the previous
 /// board layout before asking me to put a real project on it"). A store of it or of a later
@@ -30,6 +30,7 @@ pub(crate) const UPGRADES: &[&str] = &[
     include_str!("../upgrades/32.sql"),
     include_str!("../upgrades/33.sql"),
     include_str!("../upgrades/34.sql"),
+    include_str!("../upgrades/35.sql"),
 ];
 
 pub(crate) const SCHEMA: &str = "
@@ -242,6 +243,8 @@ CREATE INDEX tasks_by_first_given_to ON tasks (first_given_to);
 CREATE INDEX messages_of_project_to ON messages (project_id, to_member, id);
 CREATE INDEX messages_from_kind ON messages (from_member, kind, id);
 CREATE INDEX messages_by_reply_to ON messages (reply_to);
+CREATE INDEX messages_of_project ON messages (project_id, id);
+CREATE INDEX messages_of_project_task ON messages (project_id, task_id, id);
 CREATE INDEX members_by_backup_of ON members (backup_of);
 CREATE INDEX earlier_conversations_of_member ON earlier_conversations (member_id, id);
 CREATE INDEX earlier_conversations_by_task ON earlier_conversations (member_id, task_id, id);
@@ -259,6 +262,7 @@ CREATE TABLE operation_receipts (
     created_at_ms  INTEGER NOT NULL,
     PRIMARY KEY (caller_scope, op_id)
 );
+CREATE INDEX operation_receipts_created_at ON operation_receipts (created_at_ms);
 CREATE TABLE pending_handoffs (
     task_id       INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
     from_member   INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,

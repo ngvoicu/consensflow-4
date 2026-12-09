@@ -42,6 +42,16 @@ impl Ledger {
         )
     }
 
+    /// Deletes every receipt written before `before_ms`, returning how many were deleted:
+    /// the TTL prune for `operation_receipts` (its `created_at_ms` index is layout 35's).
+    pub fn operation_receipts_prune(&self, before_ms: u64) -> Result<usize, LedgerError> {
+        let conn = self.conn();
+        let deleted = conn
+            .prepare_cached("DELETE FROM operation_receipts WHERE created_at_ms < ?1")?
+            .execute(params![ms(before_ms)])?;
+        Ok(deleted)
+    }
+
     pub fn run_grant_issue(
         &self,
         token: &str,

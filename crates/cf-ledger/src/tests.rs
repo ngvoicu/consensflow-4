@@ -991,3 +991,51 @@ fn a_store_of_layout_33_upgrades_cleanly_to_34() {
     assert_eq!(waiting.len(), 1);
     assert_eq!(waiting[0].route, Some(Route { role: MemberRole::Lead, tier: None, asked: None }));
 }
+
+#[test]
+fn operation_receipts_prune_deletes_only_what_is_older_than_the_cutoff() {
+    let ledger = Ledger::in_memory().unwrap();
+    ledger.operation_receipt_put("person", "op-old", "sha256:old", "{}", 100).unwrap();
+    ledger.operation_receipt_put("person", "op-edge", "sha256:edge", "{}", 200).unwrap();
+    ledger.operation_receipt_put("person", "op-new", "sha256:new", "{}", 300).unwrap();
+    // Nothing is strictly older than the oldest row, and the row at the cutoff is kept.
+    assert_eq!(ledger.operation_receipts_prune(100).unwrap(), 0);
+    assert!(ledger.operation_receipt_get("person", "op-old").unwrap().is_some());
+    assert_eq!(ledger.operation_receipts_prune(200).unwrap(), 1);
+    assert!(ledger.operation_receipt_get("person", "op-old").unwrap().is_none());
+    assert_eq!(
+        ledger.operation_receipt_get("person", "op-edge").unwrap().map(|r| r.created_at_ms),
+        Some(200),
+        "the row at the cutoff is kept"
+    );
+    assert!(ledger.operation_receipt_get("person", "op-new").unwrap().is_some());
+    // Nothing left older than the cutoff: nothing is deleted.
+    assert_eq!(ledger.operation_receipts_prune(200).unwrap(), 0);
+    assert_eq!(ledger.operation_receipts_prune(301).unwrap(), 2);
+    assert!(ledger.operation_receipt_get("person", "op-edge").unwrap().is_none());
+    assert!(ledger.operation_receipt_get("person", "op-new").unwrap().is_none());
+}
+
+#[test]
+fn the_pagination_and_receipt_indexes_are_on_a_new_store_and_on_one_brought_up_from_34() {
+    let want = [
+        "index messages_of_project CREATE INDEX messages_of_project ON messages (project_id, id)",
+        "index messages_of_project_task CREATE INDEX messages_of_project_task ON messages (project_id, task_id, id)",
+        "index operation_receipts_created_at CREATE INDEX operation_receipts_created_at ON operation_receipts (created_at_ms)",
+    ];
+    let fresh = Ledger::in_memory().unwrap();
+    let fresh_layout = layout_of(&fresh.conn());
+    for index in want {
+        assert!(fresh_layout.iter().any(|line| line == index), "new store lacks {index}");
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    a_store_of_layout(&path, 34);
+    let store = Ledger::open(&path).unwrap();
+    assert!(tmp.path().join("board.sqlite3.layout-34").exists(), "a copy of it as it was");
+    let brought_up = layout_of(&store.conn());
+    for index in want {
+        assert!(brought_up.iter().any(|line| line == index), "layout 34 brought up lacks {index}");
+    }
+    assert_eq!(brought_up, fresh_layout, "layout 34 brought up is the layout a new store has");
+}
