@@ -17,7 +17,7 @@ members = [
 exclude = ["apps/desktop"]
 
 [workspace.package]
-version = "4.0.0-alpha.11"
+version = "4.0.0-alpha.12"
 edition = "2021"
 rust-version = "1.95"
 license = "MIT"
