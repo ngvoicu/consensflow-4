@@ -631,6 +631,37 @@ describe("a task's long thread, a page at a time", () => {
     expect(head(page)).toBe("Messages (200+)");
     expect(button(page, "Load earlier messages")?.disabled).toBe(false);
   });
+
+  it("lets an earlier page still on its way through the last bridge land nowhere, and asks the new bridge again", async () => {
+    const long = longLog(250);
+    const first = makeHost({ log: long });
+    const next = makeHost({ log: long });
+    const one = task("T-1");
+    const page = mount(drawer(first, one));
+    await settle();
+    first.setLog("defer");
+    act(() => button(page, "Load earlier messages")?.click());
+    expect(button(page, "Loading…")?.disabled).toBe(true);
+    expect(first.pending).toHaveLength(1);
+
+    // The same task, through another bridge.
+    act(() => root?.render(drawer(next, one)));
+    await settle();
+    expect(next.calls).toEqual([{ call: "logPage", task_id: "T-1", limit: LOG_PAGE_LIMIT }]);
+    expect(button(page, "Load earlier messages")?.disabled).toBe(false);
+
+    // The last bridge's answer comes late, one that would show if it landed.
+    await act(async () => first.pending[0]?.resolve(answerLog([msg(7)], false)));
+    await settle();
+    expect(ids(page)).toHaveLength(200);
+    expect(ids(page)[0]).toBe("m-51");
+    expect(button(page, "Load earlier messages")?.disabled).toBe(false);
+
+    await act(async () => button(page, "Load earlier messages")?.click());
+    await settle();
+    expect(next.calls.at(-1)).toEqual({ call: "logPage", task_id: "T-1", before_id: "m-51", limit: LOG_PAGE_LIMIT });
+    expect(ids(page)).toEqual(long.map((each) => each.id));
+  });
 });
 
 // --- The Team inbox ----------------------------------------------------------------------------
@@ -1138,6 +1169,35 @@ describe("the last project removed from elsewhere", () => {
     expect(heading(page)).toBe("No project");
     expect(page.querySelector(".drawer")).toBeNull();
     expect(page.querySelector("dialog h2")?.textContent).toBe("New project");
+  });
+
+  it("closes a project's menu when that project goes, shown or not, and keeps it open while it stays", async () => {
+    const host = hostWith(["p", "q", "r"]);
+    const page = mount(<App link={host.link} />);
+    await settle();
+    await settle();
+    expect(heading(page)).toBe("P");
+    const openMenu = (slug: string) =>
+      act(() => {
+        page.querySelector(`.project[data-slug='${slug}']`)?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 10 }));
+      });
+    const menuOf = () => page.querySelector(".project-menu")?.getAttribute("aria-label") ?? null;
+
+    // q's menu, not the shown project's: another project going leaves it open.
+    openMenu("q");
+    expect(menuOf()).toBe("Q");
+    await host.relist(["p", "q"]);
+    expect(menuOf()).toBe("Q");
+    // q goes: its menu with it.
+    await host.relist(["p"]);
+    expect(menuOf()).toBeNull();
+
+    // The shown project's menu goes with it too.
+    openMenu("p");
+    expect(menuOf()).toBe("P");
+    await host.relist([]);
+    expect(heading(page)).toBe("No project");
+    expect(menuOf()).toBeNull();
   });
 
   it("keeps a project only just started that the list has yet to name, and lets it go once named and removed", async () => {

@@ -236,12 +236,13 @@ export function useBoardLog(bridge: Bridge, project: string, change: number, opt
   const older = useRef(0);
   const olderInFlight = useRef(false);
 
-  // Another log: an older page still on its way for the last one lands nowhere.
+  // Another log, or the same one through another bridge: an older page still on its way for
+  // the last one lands nowhere.
   useEffect(() => {
     older.current += 1;
     olderInFlight.current = false;
     setLoadingOlder(false);
-  }, [key]);
+  }, [bridge, key]);
 
   useEffect(() => {
     const seq = ++latest.current;

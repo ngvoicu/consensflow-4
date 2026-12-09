@@ -273,6 +273,10 @@ export function App({
       setOpenTask(null);
       setDialog((was) => (was && dialogOfProject(was, gone) ? null : was));
     }
+    // A project's menu goes with its project, shown or not, unless it was only just started.
+    if (listed !== null) {
+      setMenu((was) => (was !== null && !listed.includes(was.slug) && was.slug !== justStarted.current ? null : was));
+    }
     const next = projectToShow(listed, project, justStarted.current);
     if (next !== null) {
       setProject(next);

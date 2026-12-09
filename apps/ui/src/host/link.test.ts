@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { BoardCall } from "../bindings/BoardCall";
 import type { HostEvent } from "../bindings/HostEvent";
 import type { HostRequest } from "../bindings/HostRequest";
 import type { HostResponse } from "../bindings/HostResponse";
@@ -216,6 +217,36 @@ describe("the window's connection to the host", () => {
     expect(seen[0]?.op === "board" && typeof seen[0].op_id === "string" && seen[0].op_id.length > 0).toBe(true);
     link.dispose();
     link2.dispose();
+  });
+
+  it("gives every board change an op_id, as cf4 does, and no read one", async () => {
+    const seen: HostRequest[] = [];
+    const link = new ShellLink(
+      {
+        connect: async () => hello,
+        request: async (req) => {
+          seen.push(req);
+          return { kind: "ok" };
+        },
+      },
+      10,
+    );
+    await settle();
+    const calls: BoardCall[] = [
+      { call: "projectRemove" },
+      { call: "taskDelete", task_id: "T-1" },
+      { call: "memberHands", name: "w1", own_hands: true },
+      { call: "messageApprove", message_id: "m-1" },
+      { call: "inbox" },
+      { call: "show" },
+      { call: "logPage", limit: 10 },
+    ];
+    for (const call of calls) await link.request({ op: "board", member: null, project: "demo", session: null, call });
+    const opIds = seen.map((req) => (req.op === "board" ? req.op_id : undefined));
+    for (const [at, opId] of opIds.slice(0, 5).entries()) expect(typeof opId === "string" && opId.length > 0, calls[at]?.call).toBe(true);
+    expect(opIds.slice(5)).toEqual([undefined, undefined]);
+    expect(new Set(opIds.slice(0, 5)).size).toBe(5);
+    link.dispose();
   });
 
   it("surfaces active heartbeat degraded and unreachable health states on connected links", async () => {
