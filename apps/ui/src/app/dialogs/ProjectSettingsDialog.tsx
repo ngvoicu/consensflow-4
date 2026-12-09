@@ -199,7 +199,9 @@ export function ProjectSettingsDialog({
         return null;
       }
       const editingBackup = board.members.some((member) => member.name === was.member && member.backupOf !== null);
-      const editingTaking = was.member !== null && (takesTasks(was.role) || editingBackup);
+      // An image designer draws with its harness's own image model: its name is never a model
+      // name to follow (as "Use model name" is not offered it), only a backup's is.
+      const editingTaking = was.member !== null && ((takesTasks(was.role) && was.role !== "designer") || editingBackup);
       const runsChanged =
         draft.harness !== was.draft.harness || draft.model !== was.draft.model || draft.effort !== was.draft.effort;
       const baseRuns = was.initialRuns ?? { harness: was.draft.harness, model: was.draft.model, effort: was.draft.effort };

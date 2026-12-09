@@ -8,9 +8,15 @@ import type { MessageView } from "../bindings/MessageView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 
-/** Formats epoch milliseconds as `YYYY-MM-DD HH:MM` UTC. */
+/** What a time that cannot be placed reads as: not a number, or past the last day a Date holds. */
+export const UNKNOWN_TIME = "—";
+
+/** Formats epoch milliseconds as `YYYY-MM-DD HH:MM` UTC, or {@link UNKNOWN_TIME}. */
 export function formatUtcTime(ms: number): string {
   const d = new Date(ms);
+  if (!Number.isFinite(d.getTime())) {
+    return UNKNOWN_TIME;
+  }
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
 }

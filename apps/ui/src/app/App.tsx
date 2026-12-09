@@ -34,6 +34,39 @@ import { TerminalsColumn } from "./TerminalsColumn";
 import { useWorkspaceLayout } from "./useWorkspaceLayout";
 import { showsUpdatesBanners, UpdatesBanner } from "./UpdatesBanner";
 
+/** A dialog open over the window. */
+type WindowDialog =
+  | { kind: "stack"; title: string; tasks: string[] }
+  | { kind: "newProject" }
+  | { kind: "specs" }
+  | { kind: "specsSettings" }
+  | { kind: "addMachine" }
+  | { kind: "machineSettings" }
+  | { kind: "updates" }
+  | { kind: "teamInbox"; taskId?: string | undefined }
+  | { kind: "rename" | "describe" | "settings" | "remove"; slug: string; fromMenu: boolean };
+
+/**
+ * Whether a dialog is about the project `slug` while it is the one shown: its stack, specs and
+ * Team inbox, and what was opened for it by name. The window's own (machines, updates, a new
+ * project, the specs defaults) are not.
+ */
+function dialogOfProject(dialog: WindowDialog, slug: string): boolean {
+  switch (dialog.kind) {
+    case "stack":
+    case "specs":
+    case "teamInbox":
+      return true;
+    case "rename":
+    case "describe":
+    case "settings":
+    case "remove":
+      return dialog.slug === slug;
+    default:
+      return false;
+  }
+}
+
 /**
  * The window: projects sidebar on the left and a resizable, collapsible workspace:
  *   [Counsel (0..2)] | [Chief (always)] | [Board (always)] | [Terminals (closed until clicked)]
@@ -82,18 +115,7 @@ export function App({
   const [reveal, setReveal] = useState<{ member: string; task: string | null; n: number } | null>(null);
   const [lit, setLit] = useState<string | null>(null);
   const [openTask, setOpenTask] = useState<string | null>(null);
-  const [dialog, setDialog] = useState<
-    | { kind: "stack"; title: string; tasks: string[] }
-    | { kind: "newProject" }
-    | { kind: "specs" }
-    | { kind: "specsSettings" }
-    | { kind: "addMachine" }
-    | { kind: "machineSettings" }
-    | { kind: "updates" }
-    | { kind: "teamInbox"; taskId?: string | undefined }
-    | { kind: "rename" | "describe" | "settings" | "remove"; slug: string; fromMenu: boolean }
-    | null
-  >(null);
+  const [dialog, setDialog] = useState<WindowDialog | null>(null);
   const [menu, setMenu] = useState<{ slug: string; x: number; y: number } | null>(null);
   const [said, setSaid] = useState<string | null>(null);
   useEffect(() => {
@@ -245,6 +267,13 @@ export function App({
     }
     const next = projectToShow(listed, project, justStarted.current);
     if (next !== null) {
+      if (project !== null) {
+        // The shown project is gone from the list (removed elsewhere): what was open on it goes
+        // too, and the window's own dialogs (machines, updates, a new project) stay.
+        const gone = project;
+        setOpenTask(null);
+        setDialog((was) => (was && dialogOfProject(was, gone) ? null : was));
+      }
       setProject(next);
     }
   }, [projects, project]);
@@ -757,7 +786,7 @@ export function App({
 
         {board && task ? (
           <TaskDrawer
-            key={task.id}
+            key={`${board.project.slug}:${task.id}`}
             bridge={link}
             board={board}
             task={task}
@@ -896,6 +925,7 @@ export function App({
       ) : null}
       {board && dialog?.kind === "teamInbox" ? (
         <TeamInboxDialog
+          key={`${board.project.slug}:${dialog.taskId ?? ""}`}
           bridge={link}
           board={board}
           initialTaskId={dialog.taskId}

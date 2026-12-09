@@ -27,7 +27,7 @@ import {
   NO_FILTERS,
   sortTaskIds,
 } from "./boardMessages";
-import { TeamInboxDialog } from "./ProjectDialogs";
+import { BoardMessageEntry, TeamInboxDialog } from "./ProjectDialogs";
 import { TaskDrawer } from "./TaskDrawer";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -227,6 +227,44 @@ describe("how a board message stands", () => {
 
   it("formats times as UTC minutes", () => {
     expect(formatUtcTime(BASE)).toBe("2026-12-09 14:00");
+    expect(formatUtcTime(0)).toBe("1970-01-01 00:00");
+  });
+
+  it("says a time it cannot place as a dash, never as NaN", () => {
+    expect(formatUtcTime(Number.NaN)).toBe("—");
+    expect(formatUtcTime(Number.POSITIVE_INFINITY)).toBe("—");
+    expect(formatUtcTime(Number.NEGATIVE_INFINITY)).toBe("—");
+    // Past the last day a Date can hold (±8.64e15 ms).
+    expect(formatUtcTime(1e16)).toBe("—");
+  });
+});
+
+describe("a board message whose times cannot be placed", () => {
+  it("still shows, with no machine time and no dash called UTC", () => {
+    const page = mount(
+      <ol>
+        <BoardMessageEntry message={msg(1, { createdAtMs: Number.NaN, readAtMs: 1e16 })} />
+        <BoardMessageEntry message={msg(2, { createdAtMs: 1e16 })} />
+      </ol>,
+    );
+    const times = [...page.querySelectorAll("time")];
+    expect(times.map((one) => one.textContent)).toEqual(["—", "—"]);
+    expect(times.every((one) => !one.hasAttribute("datetime"))).toBe(true);
+    expect(times.map((one) => one.getAttribute("title"))).toEqual(["Sent at an unknown time · read at an unknown time", "Sent at an unknown time"]);
+    expect(page.querySelector("[data-id='m-1'] .board-message-status")?.getAttribute("title")).toBe("Read at an unknown time");
+    expect(page.textContent).not.toContain("— UTC");
+  });
+
+  it("keeps the machine time and UTC words for a time it can place, the epoch included", () => {
+    const page = mount(
+      <ol>
+        <BoardMessageEntry message={msg(1, { createdAtMs: 0, readAtMs: BASE })} />
+      </ol>,
+    );
+    const time = page.querySelector("time");
+    expect(time?.getAttribute("datetime")).toBe("1970-01-01T00:00:00.000Z");
+    expect(time?.getAttribute("title")).toBe("Sent 1970-01-01 00:00 UTC · read 2026-12-09 14:00 UTC");
+    expect(page.querySelector(".board-message-status")?.getAttribute("title")).toBe("Read 2026-12-09 14:00 UTC");
   });
 });
 
@@ -592,6 +630,33 @@ describe("the Team inbox", () => {
     expect(host.calls.every((one) => one.call === "log")).toBe(true);
   });
 
+  it("keeps its filters while its key stands, and starts afresh under a new project's key", async () => {
+    const host = makeHost();
+    const board = makeBoard([task("T-1"), task("T-2")]);
+    const other: BoardView = { ...makeBoard([task("T-1")], 5), project: { slug: "q", name: "Other", dir: "/q", description: null, paused: false } };
+    const draw = (shown: BoardView, initialTaskId?: string) => (
+      <TeamInboxDialog key={`${shown.project.slug}:${initialTaskId ?? ""}`} bridge={host.bridge} board={shown} initialTaskId={initialTaskId} onClose={() => undefined} />
+    );
+    const page = mount(draw(board, "T-1"));
+    await settle();
+    choose(select(page, "Filter by member"), "w2");
+    type(page.querySelector<HTMLInputElement>("input[aria-label='Search messages']"), "docs");
+
+    // The same key, a newer board: what was picked stays.
+    act(() => root?.render(draw({ ...board, change: 2 }, "T-1")));
+    await settle();
+    expect(select(page, "Filter by member")?.value).toBe("w2");
+    expect(select(page, "Filter by task")?.value).toBe("T-1");
+
+    // Another project's key: nothing of the last project's picks is carried over.
+    act(() => root?.render(draw(other)));
+    await settle();
+    expect(select(page, "Filter by member")?.value).toBe("all");
+    expect(select(page, "Filter by task")?.value).toBe("all");
+    expect(page.querySelector<HTMLInputElement>("input[aria-label='Search messages']")?.value).toBe("");
+    expect(ids(page)).toHaveLength(10);
+  });
+
   it("says why it could not read, and what it holds when only a refresh failed", async () => {
     const host = makeHost({ log: "no board" });
     const { page } = open(host);
@@ -659,5 +724,104 @@ describe("the Team inbox on the top bar", () => {
     await settle();
     expect(page.querySelector<HTMLSelectElement>("dialog select[aria-label='Filter by task']")?.value).toBe("T-2");
     expect(ids(page.querySelector("dialog")!)).toEqual(["m-5"]);
+  });
+});
+
+// --- When the shown project goes away ----------------------------------------------------------
+
+describe("the shown project removed from elsewhere", () => {
+  it("shows the next project with neither the gone project's task drawer nor its Team inbox", async () => {
+    const proj = (slug: string): BoardView["project"] => ({ slug, name: slug.toUpperCase(), dir: `/${slug}`, description: null, paused: false });
+    const boards: Record<string, BoardView> = {
+      p: { ...makeBoard([task("T-1"), task("T-2")]), project: proj("p") },
+      // The next project has a task of the same number: a drawer left open would show it.
+      q: { ...makeBoard([task("T-1"), task("T-2")], 7), project: proj("q") },
+    };
+    let listed = ["p", "q"];
+    const listeners = new Set<(event: HostEvent) => void>();
+    const state: LinkState = { kind: "connected", hostVersion: "4.0.0-alpha.14", since: 1 };
+    const link: Link = {
+      state: () => state,
+      onState: () => () => undefined,
+      onEvent: (fn: (event: HostEvent) => void) => {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+      request: async (request: HostRequest): Promise<HostResponse> => {
+        if (request.op !== "board") return { kind: "ok" };
+        if (request.call.call === "projectList") return { kind: "board", reply: { reply: "projects", projects: listed.map((slug) => boards[slug]!.project) } };
+        if (request.call.call === "show") {
+          const shown = request.project ? boards[request.project] : undefined;
+          return shown ? { kind: "board", reply: { reply: "board", board: shown } } : { kind: "error", code: "refused", message: "no such project" };
+        }
+        if (request.call.call === "log") return answerLog(LOG);
+        return { kind: "ok" };
+      },
+    };
+    const page = mount(<App link={link} />);
+    await settle();
+    await settle();
+    const current = () => page.querySelector(".project-select[aria-current='true']")?.closest(".project")?.getAttribute("data-slug");
+    expect(current()).toBe("p");
+
+    // On p: a task's drawer, and the Team inbox opened from it.
+    await act(async () => button(page.querySelector(".command-bar")!, "Team inbox")?.click());
+    await settle();
+    await act(async () => page.querySelector<HTMLButtonElement>("dialog [data-id='m-5'] button.board-message-task")?.click());
+    await settle();
+    expect(page.querySelector(".drawer")?.getAttribute("aria-label")).toBe("Task T-2");
+    await act(async () => button(page.querySelector(".drawer")!, "Open in Team inbox")?.click());
+    await settle();
+    expect(page.querySelector<HTMLSelectElement>("dialog select[aria-label='Filter by task']")?.value).toBe("T-2");
+
+    // p is removed elsewhere; the host says the list changed.
+    listed = ["q"];
+    await act(async () => {
+      for (const fn of listeners) fn({ event: "boardChanged", project: "q", change: 8, listed: true });
+    });
+    await settle();
+    await settle();
+    expect(current()).toBe("q");
+    expect(page.querySelector(".drawer")).toBeNull();
+    expect(page.querySelector("dialog")).toBeNull();
+
+    // The top bar goes on working on the project now shown, its Team inbox opening afresh.
+    await act(async () => button(page.querySelector(".command-bar")!, "Team inbox")?.click());
+    await settle();
+    expect(page.querySelector<HTMLSelectElement>("dialog select[aria-label='Filter by task']")?.value).toBe("all");
+  });
+});
+
+// --- The preview's made-up host ----------------------------------------------------------------
+
+describe("the standalone preview's made-up host", () => {
+  it("answers log with its board's messages, oldest first, every delivery status among them", async () => {
+    const { FIXTURE_BOARD, fixtureLink } = await import("../host/fixture");
+    const answer = await fixtureLink().request({ op: "board", member: null, project: FIXTURE_BOARD.project.slug, call: { call: "log" }, session: null });
+    expect(answer.kind).toBe("board");
+    if (answer.kind !== "board" || answer.reply.reply !== "log") throw new Error("no log");
+    const messages = answer.reply.messages;
+    expect(messages.length).toBeGreaterThan(3);
+    // Oldest first, by number and time alike.
+    const numbers = messages.map((one) => Number(one.id.slice(2)));
+    expect(numbers).toEqual([...numbers].sort((a, b) => a - b));
+    expect(messages.map((one) => one.createdAtMs)).toEqual([...messages.map((one) => one.createdAtMs)].sort((a, b) => a - b));
+    expect(messages.every((one) => one.createdAtMs > 0)).toBe(true);
+    // Every status the screens show.
+    const shown = new Set(messages.map(deliveryStatusOf));
+    for (const status of ["read", "unread", "unreached", "pending"] as const) expect(shown, status).toContain(status);
+    // A turn and its answer.
+    const answered = messages.find((one) => one.replyTo !== null);
+    expect(messages.some((one) => one.id === answered?.replyTo)).toBe(true);
+    // Only the made-up team and its tasks, and the inbox's own question to you is among them.
+    const names = new Set([...FIXTURE_BOARD.members.map((one) => one.name), "you", "board"]);
+    expect(messages.every((one) => names.has(one.from) && names.has(one.to))).toBe(true);
+    const tasks = new Set(FIXTURE_BOARD.tasks.map((one) => one.id));
+    expect(messages.every((one) => one.taskId === null || tasks.has(one.taskId))).toBe(true);
+    expect(messages.find((one) => one.id === "m-11")).toMatchObject({ from: "chief", to: "you", taskId: "T-6", kind: "question" });
+    // Its numbers agree with the board's own unread counts.
+    const unreadTo = (name: string) => messages.filter((one) => one.to === name && ["unread", "unreached"].includes(deliveryStatusOf(one))).length;
+    expect(unreadTo("you")).toBe(FIXTURE_BOARD.unreadForYou);
+    expect(unreadTo("w1")).toBe(FIXTURE_BOARD.members.find((one) => one.name === "w1")?.unread);
   });
 });

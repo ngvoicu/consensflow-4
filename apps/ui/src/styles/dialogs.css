@@ -1014,9 +1014,11 @@ dialog.dialog-wide:has(> .team-inbox)[open] { display: flex; flex-direction: col
 .team-inbox-search:focus, .team-inbox-field select:focus { border-color: var(--accent); outline: none; }
 .team-inbox-order { min-width: 104px; }
 .team-inbox-selects { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
-.team-inbox-field { display: grid; gap: 4px; min-width: 0; }
+/* `minmax(0, 1fr)` and a nowrap, clipped select (as `.dialog-form` does): WKWebView otherwise
+   sizes a <select> to its longest option ("T-12 · a long title"), widening its column. */
+.team-inbox-field { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; min-width: 0; }
 .team-inbox-field > span { font: 700 9.5px/1.2 var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--muted); }
-.team-inbox-field select { width: 100%; text-overflow: ellipsis; }
+.team-inbox-field select { width: 100%; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* A filter that narrows the list is lit, so a narrowed list never passes for the whole one. */
 .team-inbox-field[data-active="true"] > span { color: var(--violet); }
 .team-inbox-field[data-active="true"] select { border-color: rgba(167, 139, 250, .6); background: rgba(124, 58, 237, .08); }

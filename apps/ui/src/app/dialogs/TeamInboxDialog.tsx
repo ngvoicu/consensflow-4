@@ -18,6 +18,7 @@ import {
   STATUS_FILTERS,
   type StatusFilter,
   sortTaskIds,
+  UNKNOWN_TIME,
   useBoardLog,
 } from "../boardMessages";
 import { LinkifiedText } from "../markdown";
@@ -35,11 +36,14 @@ export interface MessageTaskLink {
  */
 export function BoardMessageEntry({ message, taskLink }: { message: MessageView; taskLink?: MessageTaskLink | undefined }) {
   const status = deliveryStatusOf(message);
+  const sentDate = new Date(message.createdAtMs);
+  const sentIso = Number.isFinite(sentDate.getTime()) ? sentDate.toISOString() : undefined;
   const sent = formatUtcTime(message.createdAtMs);
   const read = message.readAtMs !== undefined ? formatUtcTime(message.readAtMs) : null;
+  const utc = (stamp: string) => (stamp === UNKNOWN_TIME ? "at an unknown time" : `${stamp} UTC`);
   const statusTitle =
     status === "read" && read
-      ? `Read ${read} UTC`
+      ? `Read ${utc(read)}`
       : status === "unreached"
         ? "Not read yet, and the board noted it did not arrive at the recipient's terminal"
         : status === "unread"
@@ -62,8 +66,8 @@ export function BoardMessageEntry({ message, taskLink }: { message: MessageView;
         <span className="board-message-end">
           <time
             className="board-message-time"
-            dateTime={new Date(message.createdAtMs).toISOString()}
-            title={read ? `Sent ${sent} UTC · read ${read} UTC` : `Sent ${sent} UTC`}
+            dateTime={sentIso}
+            title={read ? `Sent ${utc(sent)} · read ${utc(read)}` : `Sent ${utc(sent)}`}
           >
             {sent}
           </time>

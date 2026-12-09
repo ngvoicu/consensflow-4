@@ -477,6 +477,20 @@ describe("the image designer's harness", () => {
     ]);
   });
 
+  it("keeps a designer's own name when its harness changes, even a name that starts like a harness", async () => {
+    const art: MemberView = { ...d1, name: "codex-art", args: [] };
+    const pi = host([[luna]], { harnesses: both });
+    const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board([art])} onChanged={() => undefined} onClose={() => undefined} />);
+    await act(async () => button(at, "Edit codex-art").click());
+    expect(field(at, "Name for codex-art").value).toBe("codex-art");
+    set(field(at, "Harness for codex-art"), "agy");
+    expect(value(at, "Harness for codex-art")).toBe("agy");
+    expect(field(at, "Name for codex-art").value).toBe("codex-art");
+    await send(at);
+    expect(sent(pi.calls, "memberChange").at(-1)).toMatchObject({ name: "codex-art", harness: "agy" });
+    expect(sent(pi.calls, "memberChange").at(-1)).not.toHaveProperty("new_name");
+  });
+
   it("offers no model name to an image designer being changed, as it does to a member with a model", async () => {
     const w1: MemberView = { ...d1, name: "w1", role: "worker", harness: "pi", model: "openai/gpt-5.6-luna", modelName: "openai/gpt-5.6-luna", effort: "low", args: [], tier: "standard" };
     const pi = host([[luna]], { harnesses: both });

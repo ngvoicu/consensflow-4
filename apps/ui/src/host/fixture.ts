@@ -6,6 +6,7 @@ import type { BoardView } from "../bindings/BoardView";
 import type { HostEvent } from "../bindings/HostEvent";
 import type { HostRequest } from "../bindings/HostRequest";
 import type { HostResponse } from "../bindings/HostResponse";
+import type { MessageView } from "../bindings/MessageView";
 import claudeUrl from "../terminal/replays/claude.bin?url";
 import codexUrl from "../terminal/replays/codex.bin?url";
 import piUrl from "../terminal/replays/pi.bin?url";
@@ -34,6 +35,32 @@ const BOARD: BoardView = {
 };
 /** The made-up board, for a test to look at: its team holds each slot once. */
 export const FIXTURE_BOARD = BOARD;
+
+const AT = Date.UTC(2026, 11, 8, 9, 0);
+const minute = (n: number) => AT + n * 60_000;
+
+/** The Chief's question waiting in your inbox: the one message unread for you. */
+const ASKED_YOU: MessageView = { id: "m-11", from: "chief", fromRole: "chief", to: "you", taskId: "T-6", kind: "question", body: "Should reminders go out at 08:00 local time, or at one fixed hour for everyone?", replyTo: null, createdAtMs: minute(140) };
+
+/**
+ * Every message on the made-up board, oldest first, as `log` tells them: read ones, a question
+ * and its answer, one waiting for your approval, one declined, and the two unread the board counts
+ * (yours, and w1's, noted as not having reached its terminal).
+ */
+const LOG: MessageView[] = [
+  { id: "m-1", from: "chief", fromRole: "chief", to: "w1", taskId: "T-2", kind: "task", body: "Shopping list API: add, check off, clear. Keep the routes beside the pantry ones.", replyTo: null, createdAtMs: minute(0), readAtMs: minute(1) },
+  { id: "m-2", from: "w1", fromRole: "worker", to: "chief", taskId: "T-2", kind: "result", body: "Done: three routes, 64 tests pass.", replyTo: null, createdAtMs: minute(48), readAtMs: minute(49) },
+  { id: "m-3", from: "chief", fromRole: "chief", to: "w2", taskId: "T-5", kind: "task", body: "Quantities with decimals round to whole numbers: find where the page formats them and fix it.", replyTo: null, createdAtMs: minute(52), readAtMs: minute(52) },
+  { id: "m-4", from: "chief", fromRole: "chief", to: "w1", taskId: "T-4", kind: "task", body: "Shopping list page: add, check off, clear done, against the list API.", replyTo: null, createdAtMs: minute(55), readAtMs: minute(56) },
+  { id: "m-5", from: "w1", fromRole: "worker", to: "chief", taskId: "T-4", kind: "question", body: "Should \"Clear done\" ask before it clears?", replyTo: null, createdAtMs: minute(71), readAtMs: minute(72) },
+  { id: "m-6", from: "chief", fromRole: "chief", to: "w1", taskId: "T-4", kind: "answer", body: "No: clear at once, and offer Undo for a few seconds.", replyTo: "m-5", createdAtMs: minute(74), readAtMs: minute(75) },
+  { id: "m-7", from: "w2", fromRole: "worker", to: "chief", taskId: "T-5", kind: "result", body: "Formatting keeps one decimal; 3 tests added.", replyTo: null, createdAtMs: minute(96), readAtMs: minute(98) },
+  { id: "m-8", from: "board", fromRole: null, to: "w1", taskId: "T-4", kind: "nudge", body: "Still on T-4? Say where it stands.", replyTo: null, createdAtMs: minute(110), withheld: "declined" },
+  { id: "m-9", from: "chief", fromRole: "chief", to: "w3", taskId: "T-6", kind: "task", body: "Store each household's time zone: add households.time_zone (an IANA name) and fill it at sign-up.", replyTo: null, createdAtMs: minute(124), withheld: "pending" },
+  { id: "m-10", from: "w1", fromRole: "worker", to: "chief", taskId: "T-4", kind: "note", body: "The page is up; checking off works. Running the tests next.", replyTo: null, createdAtMs: minute(131), readAtMs: minute(133) },
+  ASKED_YOU,
+  { id: "m-12", from: "you", fromRole: null, to: "w1", taskId: "T-4", kind: "note", body: "Use the pantry page's buttons on this page too.", replyTo: null, createdAtMs: minute(146), unreached: true },
+];
 
 /** Whether the made-up project is paused: Close in the preview pauses it, Resume opens it. */
 let paused = false;
@@ -86,9 +113,12 @@ class FixtureLink implements Link {
                 reply: "inbox",
                 brief: null,
                 standing: null, more: 0, again: false,
-                messages: [{ id: "m-11", from: "chief", fromRole: "chief", to: "you", taskId: "T-6", kind: "question", body: "Should reminders go out at 08:00 local time, or at one fixed hour for everyone?", replyTo: null, createdAtMs: 0 }],
+                messages: [ASKED_YOU],
               },
             };
+          // Every message, read or not, for a task's thread and the Team inbox; marks nothing read.
+          case "log":
+            return { kind: "board", reply: { reply: "log", messages: LOG } };
           default:
             return { kind: "error", code: "made-up", message: "this is a preview with made-up data: nothing is changed" };
         }
