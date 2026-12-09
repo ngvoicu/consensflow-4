@@ -3622,19 +3622,76 @@ fn member_change_runs_enforces_image_designer_invariants_in_engine() {
     demo.board
         .member_add_runs(&you, &demo.project, "art", MemberRole::Designer, None, &designer_runs, "pass-art")
         .unwrap();
-    // Changing to a non-codex harness or adding model/effort must be rejected by cf-engine directly.
+    // Changing to an unsupported harness or adding model/effort must be rejected by cf-engine directly.
     let wrong_harness = Runs { harness: "pi", model: None, effort: None, model_name: None, args: &[] };
-    assert!(matches!(
-        demo.board.member_change_runs(&you, &demo.project, "art", &wrong_harness),
-        Err(BoardError::Refused(_))
-    ));
+    let wrong = demo.board.member_change_runs(&you, &demo.project, "art", &wrong_harness).unwrap_err();
+    assert!(matches!(wrong, BoardError::Refused(_)), "{wrong}");
+    assert!(wrong.to_string().contains("Codex or Antigravity"), "{wrong}");
     let with_model = Runs { harness: "codex", model: Some("gpt-5"), effort: None, model_name: None, args: &[] };
     assert!(matches!(
         demo.board.member_change_runs(&you, &demo.project, "art", &with_model),
         Err(BoardError::Refused(_))
     ));
+    // Switching an existing designer between Codex and Antigravity is allowed.
+    let agy_runs = Runs { harness: "agy", model: None, effort: None, model_name: None, args: &["--fast".into()] };
+    let switched = demo.board.member_change_runs(&you, &demo.project, "art", &agy_runs).unwrap();
+    assert_eq!((switched.harness.as_str(), switched.args), ("agy", vec!["--fast".to_owned()]));
     let ok_runs = Runs { harness: "codex", model: None, effort: None, model_name: None, args: &["--fast".into()] };
     assert_eq!(demo.board.member_change_runs(&you, &demo.project, "art", &ok_runs).unwrap().args, vec!["--fast"]);
+}
+
+#[test]
+fn image_designer_accepts_codex_and_agy_and_rejects_model_effort_and_a_second_across_harnesses() {
+    assert_eq!(IMAGE_DESIGNER_HARNESSES, ["codex", "agy"]);
+    for harness in ["codex", "agy"] {
+        assert!(image_designer_runs(harness, None, None).is_ok(), "{harness}");
+        for (model, effort) in [(Some("m-1"), None), (None, Some("low")), (Some("m-1"), Some("low"))] {
+            let refused = image_designer_runs(harness, model, effort).unwrap_err();
+            assert!(refused.to_string().contains("no model or effort"), "{harness}: {refused}");
+        }
+    }
+    let unsupported = image_designer_runs("pi", None, None).unwrap_err();
+    assert!(
+        unsupported.to_string().contains("Codex or Antigravity") && unsupported.to_string().contains("not on pi"),
+        "{unsupported}"
+    );
+
+    // Hiring on either harness works; a second designer is refused across harnesses (slot cap 1).
+    for (first, second_harness) in [("codex", "agy"), ("agy", "codex")] {
+        let demo = demo();
+        let you = Caller::Person;
+        let first_runs = Runs { harness: first, model: None, effort: None, model_name: None, args: &[] };
+        demo.board.member_add_runs(&you, &demo.project, "d1", MemberRole::Designer, None, &first_runs, "p-d1").unwrap();
+        let second_runs = Runs { harness: second_harness, model: None, effort: None, model_name: None, args: &[] };
+        let second =
+            demo.board.member_add_runs(&you, &demo.project, "d2", MemberRole::Designer, None, &second_runs, "p-d2");
+        let refused = second.unwrap_err();
+        assert_eq!(refused.code(), "slot-taken", "{first} -> {second_harness}");
+        assert!(refused.to_string().contains("a project has one image designer: @d1"), "{refused}");
+        // Adding with a model on Antigravity is refused by `member_add_runs` itself.
+        let add_with_model = Runs { harness: "agy", model: Some("m-1"), effort: None, model_name: None, args: &[] };
+        assert!(demo
+            .board
+            .member_add_runs(&you, &demo.project, "d3", MemberRole::Designer, None, &add_with_model, "p-d3")
+            .unwrap_err()
+            .to_string()
+            .contains("no model or effort"));
+        // Model/effort on Antigravity are refused at change time too.
+        let with_model = Runs { harness: "agy", model: Some("m-1"), effort: None, model_name: None, args: &[] };
+        assert!(demo
+            .board
+            .member_change_runs(&you, &demo.project, "d1", &with_model)
+            .unwrap_err()
+            .to_string()
+            .contains("no model or effort"));
+        let with_effort = Runs { harness: "agy", model: None, effort: Some("low"), model_name: None, args: &[] };
+        assert!(demo
+            .board
+            .member_change_runs(&you, &demo.project, "d1", &with_effort)
+            .unwrap_err()
+            .to_string()
+            .contains("no model or effort"));
+    }
 }
 
 #[test]

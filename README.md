@@ -23,7 +23,7 @@ From left to right, the resizable, collapsible workspace contains:
 | **Counsel** | `0–2` (optional) | No | No | Isolated, standing, read-only private advisor on the left. Cannot message another Counsel or a Lead; draft `say` messages go strictly to the Chief and wait for your approval. |
 | **Lead** | `0–5` (optional) | No | Yes | Long-lived, on-demand feature coordinator fed from a shared FIFO `--role lead` queue. Spawns lazily and stays open; delegates tasks to taking roles; backup swaps in place. |
 | **Taking roles (8)** — `worker`, `frontend` designer, `architect`, `researcher`, `advisor`, `reviewer`, `tester`, `integrator` | `1×–5×` per `(role, tier)` | Yes (`critical`, `complex`, `standard`, `light`) | Yes | Task-scoped concurrent terminals across any supported harness/model. Missing tiers fall back via nearest non-`critical` tier first (`critical` only as a last resort). |
-| **Image designer (`designer`)** | `0–1` | No | No | Codex-only image generation role (no tier, model, or effort picker). |
+| **Image designer (`designer`)** | `0–1` | No | No | Codex or Antigravity image generation role (no tier, model, or effort picker). |
 
 **Backups and failover:** While a taking role's primary rests on an active cooldown after a classified quota, credit, or unavailable-model refusal, new routed tasks automatically dispatch to its unstopped backup (a manually stopped primary holds its slot offline for new routed tasks). Operators can also run manual `cf4 team use-backup` handover for in-flight work (preserving chronological notes and answers, and swapping Leads in place).
 

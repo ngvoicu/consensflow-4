@@ -618,7 +618,7 @@ describe("a project's menu and its dialogs", () => {
       "reviewer: reviews finished work and reports numbered findings",
       "tester: runs checks and writes requested tests",
       "integrator: combines accepted work and runs checks",
-      "image designer: generates images with Codex (no tier; max 1)",
+      "image designer: generates images with Codex or Antigravity (no tier; max 1)",
     ]);
     const tier = page.querySelector<HTMLSelectElement>("select[aria-label='Tier of worker 1']");
     expect(tier?.hasAttribute("required")).toBe(true);

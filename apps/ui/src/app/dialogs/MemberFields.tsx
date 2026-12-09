@@ -5,7 +5,7 @@ import type { Tier } from "../../bindings/Tier";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
 import { CONTRIBUTOR_WARNING, defaultModel, modelOf, optionText, type Own, readWords, revalidated, useModels } from "../models";
-import { designerHarness, hasTier, type MemberDraft, TAKING_ROLES, type TakingRole, TIERS } from "../projectForms";
+import { designerHarness, hasTier, imageHarnesses, type MemberDraft, TAKING_ROLES, type TakingRole, TIERS } from "../projectForms";
 import { harnessName } from "../words";
 
 /** Each harness's models as the dialog read them, and a Refresh of one. */
@@ -66,25 +66,37 @@ export function MemberFields({
   fresh?: boolean;
   /** A Chief or a lead being changed: another harness is a Switch, not a change. */
   harnessLocked?: boolean;
-  /** The image designer: on Codex, with no model or effort to pick. */
+  /** The image designer: on a harness that can generate images, with no model or effort to pick. */
   designer?: boolean;
 }) {
   const known = harnesses ?? [];
   const designerId = designerHarness(known);
+  const drawing = imageHarnesses(known);
+  const drawingIds = drawing.map((one) => one.id).join(" ");
   // Keep latest draft and callback in a ref so effects never capture stale closures without
   // re-triggering on every unrelated field edit (`ARCH-27`).
   const latest = useRef({ draft, onChange });
   latest.current = { draft, onChange };
 
-  // The image designer runs on the image-capable harness with its own image model: nothing to pick.
+  // The image designer runs on a harness that can generate images, with that harness's own
+  // image model: nothing to pick. A new one starts on the default; one on the board keeps its
+  // harness (and its arguments), only a model or effort it should not have is cleared.
   useEffect(() => {
+    if (!designer) {
+      return;
+    }
     const cur = latest.current.draft;
-    if (designer && (cur.harness !== designerId || cur.model !== "" || cur.effort !== "")) {
-      const next = { ...cur, harness: designerId, model: "", effort: "", read: null, args: [] };
+    const misplaced = cur.harness === "" || (fresh && drawingIds !== "" && !drawingIds.split(" ").includes(cur.harness));
+    const next = misplaced
+      ? { ...cur, harness: designerId, model: "", effort: "", read: null, args: [] }
+      : cur.model !== "" || cur.effort !== ""
+        ? { ...cur, model: "", effort: "", read: null }
+        : null;
+    if (next) {
       latest.current.draft = next;
       latest.current.onChange(next);
     }
-  }, [designer, designerId]);
+  }, [designer, designerId, drawingIds, fresh]);
 
   // What a member already on the board runs on, as the form was opened on it: kept as it is
   // until another is picked, its harness's own model too.
@@ -137,8 +149,53 @@ export function MemberFields({
   const unlisted = draft.model !== "" && !chosen;
   const itsOwn = own !== null && own.harness === draft.harness && own.model === draft.model;
   const said = draft.harness === "" ? null : readWords(draft.harness, read);
+  const argsLine =
+    draft.args.length > 0 ? (
+      <p className="member-args">
+        Its own arguments, given before: <code>{draft.args.join(" ")}</code>{" "}
+        <button type="button" className="quiet-button" aria-label={`Clear the arguments of ${about}`} onClick={() => onChange({ ...draft, args: [] })}>
+          Clear
+        </button>
+      </p>
+    ) : null;
   if (designer) {
-    return <p className="dialog-note">Runs on {harnessName(designerId, known)}, which draws with its own image model: no model, effort or tier to pick.</p>;
+    const runsOn = draft.harness || designerId;
+    // A designer already on a harness the host does not say can draw is still shown as it is.
+    const choices: Array<{ id: string; why: string }> = [
+      ...drawing.map((one) => ({ id: one.id, why: one.installed ? "" : " (not found on this computer)" })),
+      ...(drawing.some((one) => one.id === runsOn)
+        ? []
+        : [{ id: runsOn, why: drawing.length === 0 ? "" : known.some((one) => one.id === runsOn) ? " (cannot generate images here)" : " (not found on this computer)" }]),
+    ];
+    return (
+      <>
+        {choices.length > 1 ? (
+          <label>
+            Harness
+            <select
+              aria-label={`Harness for ${about}`}
+              value={runsOn}
+              disabled={harnessLocked}
+              onChange={(event) => onChange({ ...draft, harness: event.target.value, model: "", effort: "", read: null, args: [] })}
+              required
+            >
+              {choices.map((one) => (
+                <option key={one.id} value={one.id}>
+                  {harnessName(one.id, known)}
+                  {one.why}
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : null}
+        <p className="dialog-note">
+          {drawing.length === 0 || drawing.some((one) => one.id === runsOn)
+            ? `Runs on ${harnessName(runsOn, known)}, which draws with its own image model: no model, effort or tier to pick.`
+            : `Runs on ${harnessName(runsOn, known)}, which cannot generate images here: pick ${drawing.map((one) => harnessName(one.id, known)).join(" or ")} to draw. No model, effort or tier to pick.`}
+        </p>
+        {argsLine}
+      </>
+    );
   }
   return (
     <>
@@ -226,14 +283,7 @@ export function MemberFields({
           ))}
         </select>
       </label>
-      {draft.args.length > 0 ? (
-        <p className="member-args">
-          Its own arguments, given before: <code>{draft.args.join(" ")}</code>{" "}
-          <button type="button" className="quiet-button" aria-label={`Clear the arguments of ${about}`} onClick={() => onChange({ ...draft, args: [] })}>
-            Clear
-          </button>
-        </p>
-      ) : null}
+      {argsLine}
     </>
   );
 }

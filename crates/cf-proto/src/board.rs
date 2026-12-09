@@ -46,8 +46,9 @@ pub enum MemberRole {
     /// Brings accepted work together in the project's folder and runs its checks; changes no
     /// behaviour. No git: ConsensFlow does none, and tells no agent to.
     Integrator,
-    /// The image designer: draws exactly the image a drawing order asks, with Codex's image
-    /// tool. On Codex only, with no model, effort or tier; one a project.
+    /// The image designer: draws exactly the image a drawing order asks, with the harness's
+    /// built-in image generation. On Codex or Antigravity only, with no model, effort or tier;
+    /// one a project.
     Designer,
 }
 

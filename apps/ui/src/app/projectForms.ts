@@ -20,18 +20,28 @@ export const TAKING_ROLES: Array<{ role: TakingRole; name: string; does: string 
   { role: "reviewer", name: "reviewer", does: "reviews finished work and reports numbered findings" },
   { role: "tester", name: "tester", does: "runs checks and writes requested tests" },
   { role: "integrator", name: "integrator", does: "combines accepted work and runs checks" },
-  { role: "designer", name: "image designer", does: "generates images with Codex (no tier; max 1)" },
+  { role: "designer", name: "image designer", does: "generates images with Codex or Antigravity (no tier; max 1)" },
 ];
 export const SLOT_ROLES: Array<{ role: SlotRole; name: string; does: string }> = [
   { role: "lead", name: "lead", does: "owns features end-to-end and delegates subtasks (no tier; up to 5)" },
   ...TAKING_ROLES,
 ];
 
-const DEFAULT_DESIGNER_HARNESS = "codex";
+/** The image designer's harness when the host names none that can draw. */
+export const DEFAULT_DESIGNER_HARNESS = "codex";
 
-/** Returns the harness id capable of generating images, derived from host metadata with fallback. */
-export function designerHarness(harnesses?: ReadonlyArray<Pick<HarnessView, "id" | "canGenerateImages">>): string {
-  return harnesses?.find((h) => h.canGenerateImages)?.id ?? DEFAULT_DESIGNER_HARNESS;
+/** Every harness the host says can generate images, in the host's order. */
+export function imageHarnesses<H extends Pick<HarnessView, "id" | "canGenerateImages">>(harnesses?: ReadonlyArray<H> | null): H[] {
+  return (harnesses ?? []).filter((h) => h.canGenerateImages);
+}
+
+/**
+ * The harness a new image designer starts on: Codex when the host says it can draw, else the
+ * first harness that can, else Codex.
+ */
+export function designerHarness(harnesses?: ReadonlyArray<Pick<HarnessView, "id" | "canGenerateImages">> | null): string {
+  const able = imageHarnesses(harnesses);
+  return (able.find((h) => h.id === DEFAULT_DESIGNER_HARNESS) ?? able[0])?.id ?? DEFAULT_DESIGNER_HARNESS;
 }
 
 /** A role's display label: "frontend designer" for frontend, "image designer" for designer, else its word. */
@@ -133,7 +143,7 @@ export function specOf(draft: MemberDraft, kind: "chief" | "lead" | "counsel" | 
   return {
     name: draft.name.trim(),
     role,
-    harness: designer ? DEFAULT_DESIGNER_HARNESS : draft.harness,
+    harness: designer ? draft.harness || DEFAULT_DESIGNER_HARNESS : draft.harness,
     model: designer || draft.model === "" ? null : draft.model,
     effort: designer || draft.model === "" || draft.effort === "" ? null : draft.effort,
     read: designer ? null : draft.read,

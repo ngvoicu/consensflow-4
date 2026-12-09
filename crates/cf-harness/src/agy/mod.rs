@@ -113,7 +113,7 @@ impl Harness for Agy {
             id: "agy",
             display_name: "Antigravity",
             program: "agy",
-            capabilities: HarnessCapabilities { can_generate_images: false, supports_mcp: false },
+            capabilities: HarnessCapabilities { can_generate_images: true, supports_mcp: false },
             install: InstallPaths {
                 home_dirs: &[&[".local", "bin"]],
                 windows_local_dir: Some(&["agy", "bin"]),

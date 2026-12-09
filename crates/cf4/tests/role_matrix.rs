@@ -334,9 +334,9 @@ fn standin_board_lifecycle_exercises_all_11_roles_own_hands_fifo_after_ask_rewor
         let step = format!("cf4 inbox && cf4 task finish '{handle} verified'");
         scene.member(handle, role, &[&step]);
     }
-    // Designer enforces harness == "codex".
+    // Designer enforces harness is Codex or Antigravity.
     let designer_err = scene.cf4_fails(&["team", "add", "des1", "--role", "designer", "--harness", "scripted"]);
-    assert!(designer_err.contains("Codex") || designer_err.contains("codex"), "{designer_err}");
+    assert!(designer_err.contains("Codex or Antigravity"), "{designer_err}");
 
     // Assign feature T-1 to lead1 so it moves to Working when lead1 reads its inbox.
     scene.cf4_as_chief(&["task", "new", "Ship Alpha 2", "--brief", "Coordinate all roles.", "--to", "lead1"]);

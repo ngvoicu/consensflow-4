@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { MemberView } from "../bindings/MemberView";
-import { COUNSEL_CAP, draftOf, hireCountFor, isMenuKey, menuItemAfter, nameFromFolder, nextCounselName, placedWithin, specOf, projectToShow } from "./projectForms";
+import { COUNSEL_CAP, designerHarness, draftOf, hireCountFor, imageHarnesses, isMenuKey, menuItemAfter, nameFromFolder, nextCounselName, placedWithin, specOf, projectToShow } from "./projectForms";
 
 describe("a member in a dialog", () => {
   const member: MemberView = { name: "w1", role: "worker", harness: "codex", model: null, effort: null, modelName: null, args: ["-a", "never"], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, backupOf: null, terminals: [], tier: "complex" };
@@ -22,6 +22,30 @@ describe("a member in a dialog", () => {
     expect(specOf({ ...draft, tier: "" }, "chief")).toMatchObject({ ownHands: true, tier: null });
     expect(specOf({ ...draft, tier: "" }, "lead")).toMatchObject({ ownHands: false, tier: null });
     expect(specOf({ ...draft, tier: "" }, "counsel")).toMatchObject({ ownHands: false, tier: null });
+  });
+
+  it("is sent, as an image designer, on the harness picked with no model, effort, read or tier", () => {
+    const draft = { name: "d1", harness: "agy", model: "gemini-3", effort: "high", read: "abc.1", args: [], ownHands: false, role: "designer" as const, tier: "light" as const };
+    expect(specOf(draft, "taking")).toEqual({ name: "d1", role: "designer", harness: "agy", model: null, effort: null, read: null, args: [], ownHands: false, tier: null, backupOf: null });
+    expect(specOf({ ...draft, harness: "codex" }, "taking")).toMatchObject({ harness: "codex", model: null, effort: null, read: null, tier: null });
+    // None picked yet: Codex.
+    expect(specOf({ ...draft, harness: "" }, "taking")).toMatchObject({ harness: "codex", model: null, effort: null, read: null, tier: null });
+  });
+});
+
+describe("the harnesses an image designer may run on", () => {
+  const h = (id: string, canGenerateImages: boolean) => ({ id, canGenerateImages });
+
+  it("are those the host says can generate images, in its order", () => {
+    expect(imageHarnesses([h("claude", false), h("agy", true), h("pi", false), h("codex", true)]).map((one) => one.id)).toEqual(["agy", "codex"]);
+    expect(imageHarnesses(null)).toEqual([]);
+  });
+
+  it("start a new designer on Codex when it can draw, else the first that can, else Codex", () => {
+    expect(designerHarness([h("agy", true), h("codex", true)])).toBe("codex");
+    expect(designerHarness([h("codex", false), h("agy", true)])).toBe("agy");
+    expect(designerHarness([h("claude", false)])).toBe("codex");
+    expect(designerHarness(undefined)).toBe("codex");
   });
 });
 

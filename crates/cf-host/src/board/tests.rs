@@ -2242,3 +2242,16 @@ async fn a_session_heard_again_under_the_same_name_is_not_written_again() {
     let earlier = rt.board.ledger().earlier_conversations(chief.id).unwrap();
     assert_eq!(earlier.iter().map(|e| e.name.as_deref()).collect::<Vec<_>>(), [Some("s-1")]);
 }
+
+#[test]
+fn image_designer_harnesses_match_harnesses_that_can_generate_images() {
+    let mut capable: Vec<&str> = cf_harness::all()
+        .iter()
+        .filter(|harness| harness.meta().capabilities.can_generate_images)
+        .map(|harness| harness.id())
+        .collect();
+    capable.sort_unstable();
+    let mut expected: Vec<&str> = cf_engine::board::IMAGE_DESIGNER_HARNESSES.to_vec();
+    expected.sort_unstable();
+    assert_eq!(capable, expected);
+}

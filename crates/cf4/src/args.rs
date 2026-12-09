@@ -96,8 +96,9 @@ You only, from a terminal of your own
                [--effort <effort>] [-- <your own arguments for the harness>]
                                       role: chief, lead, counsel (your read-only advisor), worker (the default), frontend,
                                       architect, researcher, advisor, reviewer, tester,
-                                      integrator, designer (the image designer: on Codex, with
-                                      no model, effort or tier; one a project); each other but
+                                      integrator, designer (the image designer: on Codex
+                                      or Antigravity, with no model, effort or tier; one
+                                      a project); each other but
                                       the Chief and a lead has a tier (standard unless named)
   cf4 team tier <name> <tier>         a member's work tier, from now; a tiered (role, tier) slot
                                       holds up to 5 parallel instances

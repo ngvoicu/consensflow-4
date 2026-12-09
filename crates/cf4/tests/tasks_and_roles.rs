@@ -273,13 +273,23 @@ fn a_project_is_started_with_its_staff_and_its_chief_at_once_or_not_at_all() {
 #[test]
 fn the_harnesses_a_host_runs_are_listed_with_whether_each_is_installed() {
     let scene = Scene::new(Door::TypedLine);
-    assert_eq!(scene.cf4(&["harnesses"]), "codex  installed\nother  installed\nscripted  installed\n");
+    assert_eq!(scene.cf4(&["harnesses"]), "agy  installed\ncodex  installed\nother  installed\nscripted  installed\n");
     let listed = asked(&scene, cf_proto::BoardCall::Harnesses);
     let HostResponse::Board { reply } = listed else { panic!("{listed:?}") };
     assert_eq!(
         *reply,
         BoardReply::Harnesses {
             harnesses: vec![
+                cf_proto::board::HarnessView {
+                    id: "agy".to_owned(),
+                    display_name: "agy".to_owned(),
+                    installed: true,
+                    can_generate_images: false,
+                    supports_mcp: false,
+                    version: None,
+                    readiness: Some(cf_proto::HarnessReadiness::Unknown),
+                    detail: None,
+                },
                 cf_proto::board::HarnessView {
                     id: "codex".to_owned(),
                     display_name: "codex".to_owned(),
@@ -895,7 +905,10 @@ fn the_image_designer_runs_on_codex_alone_takes_its_task_with_no_tier_and_its_re
     .unwrap();
     let file = file.to_string_lossy().into_owned();
     for (line, why) in [
-        (vec!["team", "add", "d1", "--role", "designer", "--harness", "scripted", "--", &file], "runs on Codex"),
+        (
+            vec!["team", "add", "d1", "--role", "designer", "--harness", "scripted", "--", &file],
+            "runs on Codex or Antigravity",
+        ),
         (
             vec!["team", "add", "d1", "--role", "designer", "--harness", "codex", "--model", "m-1", "--", &file],
             "no model or effort",
@@ -925,6 +938,58 @@ fn the_image_designer_runs_on_codex_alone_takes_its_task_with_no_tier_and_its_re
     assert!(scene
         .cf4_fails(&["task", "new", "Logo", "--brief", "Draw it.", "--role", "designer", "--tier", "light"])
         .contains("has no tier"));
+    scene.wait_task("T-1", TaskState::Done);
+    let shown = scene.cf4(&["task", "show", "T-1"]);
+    assert!(shown.contains("· images/logo.png: a PNG image, 512 × 256, 24 bytes"), "{shown}");
+}
+
+#[test]
+fn the_image_designer_also_runs_on_antigravity_with_no_model_or_tier_and_takes_its_task() {
+    let scene = Scene::new(Door::TypedLine);
+    let file = scene.root.join("d1.steps");
+    std::fs::write(
+        &file,
+        "cf4 inbox > /dev/null && mkdir -p images && printf '\\211PNG\\r\\n\\032\\n\\0\\0\\0\\rIHDR\\0\\0\\2\\0\\0\\0\\1\\0' > images/logo.png && cf4 task finish 'images/logo.png' > /dev/null\n",
+    )
+    .unwrap();
+    let file = file.to_string_lossy().into_owned();
+    // No model or tier on Antigravity, as on Codex.
+    for (line, why) in [
+        (
+            vec!["team", "add", "d1", "--role", "designer", "--harness", "agy", "--model", "m-1", "--", &file],
+            "no model or effort",
+        ),
+        (
+            vec!["team", "add", "d1", "--role", "designer", "--harness", "agy", "--tier", "light", "--", &file],
+            "has no work tier",
+        ),
+    ] {
+        let said = scene.cf4_fails(&line);
+        assert!(said.contains(why), "{why:?} in {said}");
+    }
+    scene.cf4(&["team", "add", "d1", "--role", "designer", "--harness", "agy", "--", &file]);
+    assert_eq!(member_shown(&scene, "d1").harness, "agy");
+    // A second designer is refused across harnesses: the slot is one a project.
+    assert!(scene.cf4_fails(&["team", "add", "d2", "--role", "designer", "--harness", "codex"]).contains("designer"));
+    // Changing between Codex and Antigravity keeps the designer invariants.
+    assert!(scene
+        .cf4_fails(&["team", "change", "d1", "--harness", "agy", "--model", "m-1"])
+        .contains("no model or effort"));
+    assert!(scene.cf4_fails(&["team", "change", "d1", "--harness", "scripted"]).contains("Codex or Antigravity"));
+    scene.cf4(&["team", "change", "d1", "--harness", "codex", "--", &file]);
+    assert_eq!(member_shown(&scene, "d1").harness, "codex");
+    scene.cf4(&["team", "change", "d1", "--harness", "agy", "--", &file]);
+    assert_eq!(member_shown(&scene, "d1").harness, "agy");
+    // A tier-less `--role designer` task on Antigravity completes with image metadata appended.
+    scene.cf4(&[
+        "task",
+        "new",
+        "Logo",
+        "--brief",
+        "A 512 by 256 logo, saved to images/logo.png.",
+        "--role",
+        "designer",
+    ]);
     scene.wait_task("T-1", TaskState::Done);
     let shown = scene.cf4(&["task", "show", "T-1"]);
     assert!(shown.contains("· images/logo.png: a PNG image, 512 × 256, 24 bytes"), "{shown}");

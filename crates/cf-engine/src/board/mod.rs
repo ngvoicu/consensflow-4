@@ -183,14 +183,23 @@ fn member_name_is_plain(name: &str) -> bool {
         && name != "human"
 }
 
-/// What an image designer runs on: Codex, whose image tool draws, on its own default model;
-/// it is given no model or effort (ConsensFlow 3's).
+/// The harnesses an image designer may run on: Codex and Antigravity, whose built-in image
+/// generation draws. Kept in step with `cf_harness::all()`'s `can_generate_images` by a
+/// drift-guard test in `cf-host`.
+pub const IMAGE_DESIGNER_HARNESSES: &[&str] = &["codex", "agy"];
+
+/// What an image designer runs on: Codex or Antigravity, whose built-in image generation
+/// draws, on its own default model; it is given no model or effort.
 pub fn image_designer_runs(harness: &str, model: Option<&str>, effort: Option<&str>) -> Result<(), BoardError> {
-    if harness != "codex" {
-        return refused(format!("an image designer runs on Codex, whose image tool draws: not on {harness}"));
+    if !IMAGE_DESIGNER_HARNESSES.contains(&harness) {
+        return refused(format!(
+            "an image designer runs on Codex or Antigravity, whose built-in image generation draws: not on {harness}"
+        ));
     }
     if model.is_some() || effort.is_some() {
-        return refused("an image designer is given no model or effort: Codex draws with its own image model");
+        return refused(
+            "an image designer is given no model or effort: the harness draws with its own image generation",
+        );
     }
     Ok(())
 }

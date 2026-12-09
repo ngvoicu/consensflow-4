@@ -550,7 +550,7 @@ pub fn record_beside(launch_dir: &Path) -> PathBuf {
 }
 
 /// The stand-in as another harness, by another name: "other", what a Switch moves a Chief or a
-/// lead to; "codex", where the image designer runs.
+/// lead to; "codex" and "agy", where the image designer runs.
 pub struct Other(pub &'static str, pub Scripted);
 
 impl Harness for Other {
@@ -660,6 +660,7 @@ pub fn run_host_as_a_process_of_its_own() {
             harness,
             Arc::new(Other("other", Scripted::from_words(&words))),
             Arc::new(Other("codex", Scripted::from_words(&words))),
+            Arc::new(Other("agy", Scripted::from_words(&words))),
         ],
     };
     let mut config = board_config(&root, harnesses, members_env);
@@ -679,7 +680,8 @@ impl Host {
     pub fn start(root: &Path, harness: Scripted) -> Self {
         let other = Other("other", Scripted::from_words(&harness.words()));
         let codex = Other("codex", Scripted::from_words(&harness.words()));
-        Self::start_all(root, vec![Arc::new(harness), Arc::new(other), Arc::new(codex)], scene_env(root))
+        let agy = Other("agy", Scripted::from_words(&harness.words()));
+        Self::start_all(root, vec![Arc::new(harness), Arc::new(other), Arc::new(codex), Arc::new(agy)], scene_env(root))
     }
 
     /// A host that is a process of its own, as the app's is. It is this test program

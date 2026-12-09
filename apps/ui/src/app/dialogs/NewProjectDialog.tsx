@@ -174,7 +174,7 @@ export function NewProjectDialog({
           role: draft.role,
           tier: hasTier(draft.role) ? (draft.tier as Tier) : null,
           runsOn: [
-            harnessName(draft.role === "designer" ? designerId : draft.harness),
+            harnessName(draft.role === "designer" ? draft.harness || designerId : draft.harness),
             draft.role === "designer" ? null : draft.model,
             draft.role === "designer" ? null : draft.effort,
           ]
