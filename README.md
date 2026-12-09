@@ -1,30 +1,68 @@
 # ConsensFlow 4
 
-Real PTY terminals for six unmodified coding-agent harnesses (**Claude Code**, **Codex**, **Pi**, **Devin**, **Muse Code**, and **agy**), backed by a decoupled Rust host daemon (`cf-host` + `cf4`), SQLite coordination board, SSH Remote Machines, and a typed React/Tauri desktop app (`cf-desktop`).
+Orchestrate a team of AI coding agents inside their real terminals. ConsensFlow 4 coordinates **Claude Code**, **Codex**, **Pi**, **Devin**, **Muse Code**, and **Antigravity (`agy`)** through a **Chief** and a local SQLite task board — running each CLI's unmodified interactive TUI inside a decoupled Rust PTY daemon (`cf-host` + `cf4`) with a React/Tauri desktop app (`cf-desktop`), instead of wrapping harnesses behind an ACP or chat interface.
 
-## Architecture
+## Key Characteristics
 
-- **Decoupled Server (`cf-host` + `cf4`):** Standalone headless Rust daemon owning the SQLite board, PTY sessions, revocable per-run task grants, single per-pane ordered input gate, and OSC 7501 lifecycle tracking. Closing, crashing, or upgrading the desktop UI kills zero agent terminals.
-- **Desktop UI (`apps/ui` + `apps/desktop`):** Typed React + TypeScript UI embedded in a thin Tauri shell (`cf-desktop`) that connects to a local `cf-host` over Unix domain socket / Windows named pipe, or to any remote macOS, Linux, or Windows `cf-host` over SSH (`cf4 relay`) with zero inbound TCP ports.
-- **Six Harnesses Without Screen-Scraping:** Each harness runs unmodified on your own login in a real terminal. ConsensFlow passes per-launch trust and role flags without writing to user harness config folders (`~/.claude`, `~/.codex`, `~/.pi`, `~/.gemini`, `~/.config/devin`, `~/.config/muse`) and without reading or copying credentials.
-- **Multi-Lead Coordination & Slot Grid:** Supports solo Chief, leads-only, and Chief + up to 3 leads with shared workers, nine specialized roles across four work tiers, per-task concurrent worker terminals, backup failover on quota/credit/unavailable-model refusals, and explicit atomic coordinator handover.
+- **Real interactive terminals, no screen-scraping:** Each harness binary runs unmodified on your own account so its native TUI, slash commands, hooks, settings, extensions, skills, connectors, and MCP servers remain intact. Turn lifecycle uses out-of-band **OSC 7501** rev 0.4 signaling (Muse Code on Windows also tails `session.jsonl` until native Windows OSC 7501 arrives; Devin receives `CHISEL_PURE_ACP_WIRE_LOG` inside its ephemeral launch folder solely to recover the turn-1 session ID after a crash).
+- **Zero writes to user harness configs:** ConsensFlow injects per-launch board access additively — ephemeral `cf-board` MCP wiring for **Claude Code**, **Codex**, **Pi**, and **Muse Code**, and the `cf4` CLI for **Antigravity (`agy`)** and **Devin** — without writing to `~/.claude`, `~/.codex`, `~/.pi`, `~/.gemini`, `~/.config/devin`, or `~/.config/muse`, and without reading or copying credentials.
+- **One folder, no git worktrees:** Every team member works directly in the project directory. ConsensFlow runs zero git commands and creates no worktrees; coordinators order overlapping edits with task dependencies (`needs`) while read-only verification roles inspect the live integrated workspace in place.
+- **Decoupled Rust host daemon (`cf-host` + `cf4`):** Owns the SQLite board, PTY sessions, revocable per-run task grants, single per-pane ordered input gate, and crash recovery. Closing, crashing, or upgrading the desktop UI kills zero running agent terminals.
+- **Zero-port SSH Remote Machines:** The desktop UI connects locally over a Unix domain socket (macOS) or Windows named pipe, or to any remote macOS, Linux, or Windows `cf-host` over a single persistent `ssh -T` stream (`cf4 relay`) with no inbound TCP ports.
+- **Specs & History built in:** Includes bundled Specmint support with an interactive `.specs/` viewer (including offline Mermaid diagrams) and a unified cross-harness History viewer.
+- **Separate local data folder:** Stores all state under `~/.consensflow4/` (`%USERPROFILE%\.consensflow4\` on Windows) and never modifies ConsensFlow 3's `~/.consensflow/`.
 
-## Downloads (GitHub Releases)
+## Workspace & Team Model
 
-Each tagged release (`v*`) publishes:
+From left to right, the resizable, collapsible workspace contains:
+**Projects sidebar** | **Counsel (`0–2`, hidden when `0`)** | **Chief** | **Board** | **Terminals (opens on demand)**
+
+| Role | Count | Tiered | Backup | Notes |
+|---|---|---|---|---|
+| **Chief** | `1` (required) | No | No | Standing main coordinator. Sole role with the *"Do with your own hands"* toggle (`own_hands`). |
+| **Counsel** | `0–2` (optional) | No | No | Isolated, standing, read-only private advisor on the left. Cannot message another Counsel or a Lead; draft `say` messages go strictly to the Chief and wait for your approval. |
+| **Lead** | `0–5` (optional) | No | Yes | Long-lived, on-demand feature coordinator fed from a shared FIFO `--role lead` queue. Spawns lazily and stays open; delegates tasks to taking roles; backup swaps in place. |
+| **Taking roles (8)** — `worker`, `frontend` designer, `architect`, `researcher`, `advisor`, `reviewer`, `tester`, `integrator` | `1×–5×` per `(role, tier)` | Yes (`critical`, `complex`, `standard`, `light`) | Yes | Task-scoped concurrent terminals across any supported harness/model. Missing tiers fall back via nearest non-`critical` tier first (`critical` only as a last resort). |
+| **Image designer (`designer`)** | `0–1` | No | No | Codex-only image generation role (no tier, model, or effort picker). |
+
+**Backups and failover:** While a taking role's primary rests on an active cooldown after a classified quota, credit, or unavailable-model refusal, new routed tasks automatically dispatch to its unstopped backup (a manually stopped primary holds its slot offline for new routed tasks). Operators can also run manual `cf4 team use-backup` handover for in-flight work (preserving chronological notes and answers, and swapping Leads in place).
+
+## Requirements & Downloads
+
+- **Desktop app:** `macOS 11.0+` (Apple Silicon or Intel) or `Windows 10 build 19041+` / Windows 11 (`x64`), plus at least one supported harness CLI installed and signed in.
+- **Headless remote host:** macOS (`arm64` / `x64`), Linux static musl (`x64` / `arm64`), or Windows (`x64`).
+
+Pre-release builds are published on **[GitHub Releases](https://github.com/ngvoicu/consensflow-4/releases)**:
 
 - **macOS (Developer ID signed & Apple notarized):**
   - `ConsensFlow4-<version>-macos-arm64.dmg`, `ConsensFlow4-<version>-macos-x64.dmg`
-  - `ConsensFlow4-<version>-macos-arm64.app.tar.gz`, `ConsensFlow4-<version>-macos-x64.app.tar.gz` *(in-app updater archives)*
+  - `ConsensFlow4-<version>-macos-arm64.app.tar.gz`, `ConsensFlow4-<version>-macos-x64.app.tar.gz` *(signed in-app updater archives)*
 - **Windows x64:**
-  - `ConsensFlow4-<version>-x64.msix` *(unsigned package for Microsoft Partner Center upload, where Microsoft re-signs it for the Microsoft Store)*
-  - `ConsensFlow4-<version>-x64-setup.exe` *(per-user NSIS installer with signed in-app updates)*
+  - `ConsensFlow4-<version>-x64-setup.exe` *(per-user NSIS installer with signed in-app update checks)*
   - `ConsensFlow4-<version>-x64-portable.exe` *(single-file self-extracting portable launcher)*
   - `ConsensFlow4-<version>-x64-portable.zip` *(unpacked portable folder)*
-- **Standalone Headless Server / Host Archives** (Ed25519 signed, used by Remote Machines Install A):
+  - `ConsensFlow4-<version>-x64.msix` *(unsigned build intended only for Microsoft Partner Center upload, where Microsoft re-signs it for the Microsoft Store — not for direct install)*
+- **Standalone headless host archives** *(Ed25519 signed; auto-installed over SSH by Remote Machines)*:
   - `consensflow4-host-darwin-arm64.tar.gz`, `consensflow4-host-darwin-x64.tar.gz`
-  - `consensflow4-host-linux-x64.tar.gz`, `consensflow4-host-linux-arm64.tar.gz` (static musl)
-  - `consensflow4-host-windows-x64.zip` (includes SHA-256-verified ConPTY `1.25.260930003`)
+  - `consensflow4-host-linux-x64.tar.gz`, `consensflow4-host-linux-arm64.tar.gz` *(static musl)*
+  - `consensflow4-host-windows-x64.zip` *(bundles SHA-256-verified ConPTY `1.25.260930003`)*
+
+## Before You Start (Permissions & Security)
+
+To keep unattended background panes from stalling on hidden confirmation prompts, ConsensFlow launches harnesses in act-without-asking / trusted-workspace mode under your OS user, inheriting each harness's own tools, skills, and MCP servers. Use version control on your projects, and run untrusted repositories on an isolated host or VM over SSH Remote Machines.
+
+- [Privacy Policy](docs/PRIVACY.md) — zero app telemetry, local-first storage, and user-directed network activity.
+- [Code Signing Policy](docs/CODE_SIGNING_POLICY.md) — build provenance, verification keys, current macOS notarization status, and pending SignPath Foundation Windows onboarding.
+
+Current GitHub alpha Windows `.exe` artifacts are not Authenticode-signed; verify downloads against `SHA256SUMS.txt` attached to each release.
+
+## Optional Companion Tools for Pi (MIT, same author)
+
+None of these are required — every harness works directly with its own login or API key, and ConsensFlow 4 never proxies model traffic. If you run **Pi**, these optional open-source tools fit beside it:
+
+- **[pi-cache-keeper](https://pi-cache-keeper.providers.dev)** *(standalone Pi extension)* — keeps prompt caches paying off: cache warming timed by `providers.dev` published lifetimes, compacting from the warm cache before expiry, compacting at a context threshold, plus optional guarded Claude Messages keeper-pinning when paired with Provimux via `pi-provimux`.
+- **[Provimux](https://provimux.providers.dev)** + **[pi-provimux](https://github.com/ngvoicu/pi-provimux)** — self-hosted AI gateway built on CLIProxyAPI (*"One key for every AI account"*): one local OpenAI-compatible endpoint for your AI API keys, with routing, fallbacks, session affinity, virtual models, web console, and which account answered. Provimux can also route supported local subscription logins; users are responsible for complying with each provider's terms.
+- **[providers.dev](https://providers.dev)** — open, read-only JSON API (`/api/v2/*`) and catalog of model context windows, prices, and prompt-cache lifetimes per provider and access method.
 
 ## Building & Checking From Source
 
@@ -43,13 +81,6 @@ sh scripts/package-macos-release.sh --arch arm64
 sh scripts/package-host.sh --target darwin-arm64
 ```
 
-## Privacy, Security & Code Signing
+## License & Author
 
-- [Privacy Policy](docs/PRIVACY.md) — zero app telemetry, local-first data storage, and the exact user-directed network activity.
-- [Code signing policy](docs/CODE_SIGNING_POLICY.md) — build provenance, maintainer approval rules, current macOS signing status, and the pending SignPath Foundation Windows onboarding.
-
-Current GitHub alpha Windows `.exe` artifacts are not Authenticode-signed; the linked code signing policy tracks the prepared SignPath Foundation onboarding without claiming otherwise.
-
-## License
-
-[MIT](LICENSE)
+[MIT](LICENSE) — created and maintained by [Gabriel Voicu](https://ngvoicu.dev/).
