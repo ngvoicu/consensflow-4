@@ -25,6 +25,8 @@ dialog.settings { width: min(560px, calc(100vw - 48px)); }
 dialog.dialog-wide { width: min(1440px, calc(100vw - 40px)); }
 dialog.history-viewer { width: min(1100px, calc(100vw - 48px)); }
 dialog.specs-viewer { width: min(1260px, calc(100vw - 48px)); overflow: hidden; }
+dialog.login-terminal { width: min(1040px, calc(100vw - 48px)); height: min(760px, calc(100vh - 48px)); overflow: hidden; }
+dialog.login-terminal[open] { display: flex; flex-direction: column; }
 .dialog-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; padding: 22px 26px 24px; }
 dialog.dialog-wide > .dialog-form { gap: 18px; padding: 24px 28px 26px; }
 .dialog-header { display: grid; gap: 4px; min-width: 0; }
@@ -110,6 +112,29 @@ dialog.dialog-wide .project-section { padding: 14px 18px 16px; gap: 12px; }
 }
 .staff-add-title { font: 700 10.5px/1 var(--mono); letter-spacing: .14em; text-transform: uppercase; }
 .staff-add > .staff-add-title { flex-basis: 100%; }
+.slot-panel-close {
+  margin: -2px -4px -2px auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  flex: none;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font: 400 18px/1 var(--ui);
+  cursor: pointer;
+}
+.slot-panel-close:hover {
+  color: var(--text);
+  border-color: var(--line);
+  background: rgba(255, 255, 255, .06);
+}
+.staff-add-lead-fire > .dialog-help { order: 0; }
+.staff-add-lead-fire > label { flex: 0 1 260px; }
 .staff-add label { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; font-size: 12px; color: var(--muted); flex: 0 1 156px; min-width: 122px; max-width: 100%; }
 .staff-add label.model-field { flex: 1 1 250px; min-width: 210px; max-width: min(440px, 100%); }
 .staff-add label:has(.name-edit-row) { flex: 0 1 286px; min-width: 220px; max-width: 100%; }
@@ -500,16 +525,36 @@ dialog.dialog-wide > .dialog-form > .dialog-actions {
 }
 .folder-picker-entry:hover { background: var(--panel-raised); }
 .folder-picker-empty { padding: 10px 8px; color: var(--muted); font-size: 12px; }
-.login-terminal-dialog { width: min(760px, 88vw); }
+.login-terminal-dialog {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.login-terminal-dialog > :not(.login-terminal-box) { flex: none; }
+.login-terminal-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.login-terminal-head h2 { min-width: 0; overflow-wrap: anywhere; }
 .login-terminal-box {
-  height: 360px;
+  flex: 1;
+  min-width: 0;
+  min-height: 200px;
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: var(--deep);
+  background: var(--term-background);
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   overflow: hidden;
 }
+.login-terminal-dialog > .dialog-actions { margin-top: auto; }
 /* Add Machine wizard & Machine Settings diagnostics (`RM-14`). */
 .machine-probe-box {
   padding: 8px 10px;

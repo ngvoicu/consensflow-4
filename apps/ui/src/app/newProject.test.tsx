@@ -196,11 +196,14 @@ describe("a group of instances and its backups (R2, R3)", () => {
   it("removing the middle @lead2 of three takes it and its backup; @lead3 moves up with its own", async () => {
     const page = await opened();
     byLabel(page, "Hire lead");
+    set(field(page, "Harness for lead 1"), "pi");
     instances(page, "lead 1", 3);
     byLabel(page, "Add a backup for lead1");
-    byLabel(page, "Add a backup for lead2");
-    byLabel(page, "Add a backup for lead3");
     set(field(page, "Name of the backup of lead1"), "spare");
+    set(field(page, "Harness for the backup of lead1"), "pi");
+    byLabel(page, "Add a backup for lead2");
+    set(field(page, "Harness for the backup of lead2"), "pi");
+    byLabel(page, "Add a backup for lead3");
     // Unedited, a backup's name is its instance's, worked out when shown.
     expect((field(page, "Name of the backup of lead3") as HTMLInputElement).value).toBe("");
     expect((field(page, "Name of the backup of lead3") as HTMLInputElement).placeholder).toBe("lead3-backup");
@@ -208,7 +211,7 @@ describe("a group of instances and its backups (R2, R3)", () => {
 
     byLabel(page, "Remove lead2");
     expect([...page.querySelectorAll(".slot-card .member-name")].map((one) => one.textContent)).toEqual(["@lead1", "@lead2"]);
-    // What was lead3's backup, with the harness picked for it, is now lead2's.
+    // What was lead3's backup, with the harness picked for it, stays open and is now lead2's.
     expect((field(page, "Harness for the backup of lead2") as HTMLSelectElement).value).toBe("pi");
     expect(await startedTeam(page)).toEqual([
       ["chief", null],
@@ -222,9 +225,13 @@ describe("a group of instances and its backups (R2, R3)", () => {
   it("keeps each backup with its instance when the group is renamed", async () => {
     const page = await opened();
     byLabel(page, "Hire lead");
+    set(field(page, "Harness for lead 1"), "pi");
     instances(page, "lead 1", 2);
     byLabel(page, "Add a backup for lead2");
+    set(field(page, "Harness for the backup of lead2"), "pi");
+    byLabel(page, "Edit lead1");
     set(field(page, "Name of lead 1"), "boss1");
+    byLabel(page, "Change the backup of boss2");
     expect(page.querySelector("[aria-label='Name of the backup of boss2']")).not.toBeNull();
     expect(await startedTeam(page)).toEqual([
       ["chief", null],
@@ -237,12 +244,17 @@ describe("a group of instances and its backups (R2, R3)", () => {
   it("keeps each backup with its instance when an earlier group is counted again", async () => {
     const page = await opened();
     byLabel(page, "Hire lead");
+    set(field(page, "Harness for lead 1"), "pi");
     byLabel(page, "Hire another lead");
+    set(field(page, "Harness for lead 2"), "pi");
     instances(page, "lead 2", 2);
     // The second group is lead2, lead3; the backup is its second's.
     byLabel(page, "Add a backup for lead3");
+    set(field(page, "Harness for the backup of lead3"), "pi");
+    byLabel(page, "Edit lead1");
     instances(page, "lead 1", 3);
     // The first group takes lead1..lead3; the second moves on to lead4, lead5, its backup with it.
+    byLabel(page, "Change the backup of lead5");
     expect(page.querySelector("[aria-label='Name of the backup of lead5']")).not.toBeNull();
     expect(await startedTeam(page)).toEqual([
       ["chief", null],
@@ -259,9 +271,45 @@ describe("a group of instances and its backups (R2, R3)", () => {
     const page = await opened();
     byLabel(page, "Hire standard worker");
     byLabel(page, "Hire lead");
+    // Only the newly opened lead hire panel stays open.
+    expect(page.querySelectorAll(".slot-open-row").length).toBe(1);
     expect(page.querySelector("[aria-label='Name of lead 1']")).not.toBeNull();
-    expect(page.querySelector("[aria-label='Name of worker 1']")).not.toBeNull();
+    expect(page.querySelector("[aria-label='Name of worker 1']")).toBeNull();
     expect(page.querySelector("[aria-label='Name of lead 2']")).toBeNull();
+    byLabel(page, "Edit w1");
+    expect(page.querySelector("[aria-label='Name of worker 1']")).not.toBeNull();
+    expect(page.querySelector("[aria-label='Name of lead 1']")).toBeNull();
+  });
+
+  it("closes the open hire panel on another hire or the top-right × button without removing the draft", async () => {
+    const page = await opened();
+    byLabel(page, "Hire lead");
+    set(field(page, "Harness for lead 1"), "pi");
+    expect(page.querySelectorAll(".slot-open-row").length).toBe(1);
+
+    byLabel(page, "Hire critical worker");
+    expect(page.querySelectorAll(".slot-open-row").length).toBe(1);
+    expect(page.querySelector("[aria-label='Name of lead 1']")).toBeNull();
+    expect(page.querySelector("[aria-label='Name of worker 1']")).not.toBeNull();
+    set(field(page, "Harness for worker 1"), "pi");
+
+    // Top-right × closes the editor while keeping both drafted cards intact.
+    byLabel(page, "Close critical worker panel");
+    expect(page.querySelectorAll(".slot-open-row").length).toBe(0);
+    expect([...page.querySelectorAll(".slot-card .member-name")].map((one) => one.textContent)).toEqual(["@lead1", "@w1"]);
+
+    // Backup panel also opens exclusively and closes via × without deleting the backup.
+    byLabel(page, "Add a backup for w1");
+    set(field(page, "Harness for the backup of w1"), "pi");
+    expect(page.querySelectorAll(".slot-open-row").length).toBe(1);
+    byLabel(page, "Close backup panel for w1");
+    expect(page.querySelectorAll(".slot-open-row").length).toBe(0);
+    expect(await startedTeam(page)).toEqual([
+      ["chief", null],
+      ["lead1", null],
+      ["w1", null],
+      ["w1-backup", "w1"],
+    ]);
   });
 });
 
@@ -390,6 +438,8 @@ describe("Project settings and a member's model", () => {
     await act(async () => undefined);
     expect((field(page, "Model for w1") as HTMLSelectElement).value).toBe("anthropic/fable");
     expect((field(page, "Effort for w1") as HTMLSelectElement).value).toBe("high");
+    byLabel(page, "Close panel");
+    expect(page.querySelector(".slot-open-row")).toBeNull();
   });
 });
 

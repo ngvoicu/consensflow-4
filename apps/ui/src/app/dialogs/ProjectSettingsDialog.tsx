@@ -540,6 +540,18 @@ export function ProjectSettingsDialog({
         {open.member !== null && open.slotRole && !isBackup ? (
           <span className="slot-badge">Role: {roleName(open.slotRole)}</span>
         ) : null}
+        <button
+          type="button"
+          className="slot-panel-close"
+          aria-label="Close panel"
+          title="Close"
+          onClick={() => {
+            setRefusal(null);
+            setOpen(null);
+          }}
+        >
+          ×
+        </button>
       </div>
       {open.member === null ? (
         <>
@@ -664,13 +676,27 @@ export function ProjectSettingsDialog({
   const firingBackup = firingLead ? backupOf(firingLead.name) : null;
   const leadFirePanel = firingLead ? (
     <form
-      className="staff-add"
+      className="staff-add staff-add-lead-fire"
       onSubmit={(event) => {
         event.preventDefault();
         void confirmFireLead();
       }}
     >
-      <span className="staff-add-title">Fire @{firingLead.name}</span>
+      <div className="staff-add-head">
+        <span className="staff-add-title">Fire @{firingLead.name}</span>
+        <button
+          type="button"
+          className="slot-panel-close"
+          aria-label={`Close fire panel for ${firingLead.name}`}
+          title="Close"
+          onClick={() => {
+            setRefusal(null);
+            setFiringLead(null);
+          }}
+        >
+          ×
+        </button>
+      </div>
       <p className="dialog-help">
         {otherLeads.length > 0
           ? "By default, open features go back to the shared Lead queue (or the backlog), and pending worker tasks and messages go to the Chief. Or hand its open work to another Lead:"

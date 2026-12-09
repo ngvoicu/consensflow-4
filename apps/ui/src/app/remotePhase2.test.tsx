@@ -127,7 +127,9 @@ describe("Remote Machines Phase 2 dialogs (RM-07, RM-08)", () => {
     await act(async () => {
       root?.render(<LoginTerminalDialog bridge={bridge} harnessId="codex" hostLabel="zeewin2" onClose={() => undefined} />);
     });
-    expect(seen.some((r) => r.op === "loginPaneSpawn" && r.harness === "codex")).toBe(true);
+    expect(seen.some((r) => r.op === "loginPaneSpawn" && r.harness === "codex" && r.cols === 120 && r.rows === 36)).toBe(true);
+    expect(at.querySelector("dialog.login-terminal")).not.toBeNull();
+    expect(at.querySelector("button[aria-label='Close sign-in terminal']")).not.toBeNull();
     await act(async () => {
       root?.unmount();
       root = null;

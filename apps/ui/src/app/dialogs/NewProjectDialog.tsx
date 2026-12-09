@@ -1,4 +1,4 @@
-import { Fragment, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import type { ProjectView } from "../../bindings/ProjectView";
 import type { SpecsOverride } from "../../bindings/SpecsOverride";
 import type { Tier } from "../../bindings/Tier";
@@ -20,7 +20,6 @@ import {
   nextCounselName,
   nextName,
   SLOT_INSTANCES_MOST,
-  SLOT_ROLES,
   slotCap,
   type SlotRole,
   specOf,
@@ -47,6 +46,8 @@ interface KeyedSlot {
    */
   backups: Array<MemberDraft | null>;
 }
+
+type OpenEditor = { kind: "slot"; id: number } | { kind: "backup"; id: number; at: number } | null;
 
 /** The name a backup goes by: the one the person typed, or `<instance>-backup` (truncated before the suffix so 32-char handles never collide). */
 const backupName = (backup: MemberDraft, instanceName: string) => {
@@ -110,6 +111,7 @@ export function NewProjectDialog({
   const [chief, setChief] = useState<MemberDraft>(emptyDraft("chief"));
   const [counsels, setCounsels] = useState<KeyedCounsel[]>([]);
   const [slots, setSlots] = useState<KeyedSlot[]>([]);
+  const [openEditor, setOpenEditor] = useState<OpenEditor>(null);
   const setSlotById = (id: number, change: (was: KeyedSlot) => KeyedSlot) =>
     setSlots((was) => was.map((one) => (one.id === id ? change(one) : one)));
   const [busy, setBusy] = useState(false);
@@ -208,31 +210,45 @@ export function NewProjectDialog({
           )
         : was.filter((one) => one.id !== match.id),
     );
+    setOpenEditor((cur) => {
+      if (!cur || cur.id !== match.id) return cur;
+      if (match.count <= 1) return null;
+      if (cur.kind !== "backup") return cur;
+      if (cur.at === at) return null;
+      return cur.at > at ? { ...cur, at: cur.at - 1 } : cur;
+    });
   };
 
   const newForms: Partial<Record<SlotRole, SlotOpenForm>> = {};
-  for (const { role } of SLOT_ROLES) {
-    const here = expandedSlots.flatMap((entry, at) => (entry.draft.role === role ? [{ ...entry, at }] : []));
-    if (here.length === 0) {
-      continue;
-    }
-    const last = here[here.length - 1];
-    const tierless = !hasTier(role);
-    newForms[role] = {
-      tier: last && !tierless && last.draft.tier !== "" ? (last.draft.tier as Tier) : null,
-      content: here.map(({ id, draft, backups, count, names }) => {
-        const slot = slotWords(draft.role, tierless || draft.tier === "" ? null : (draft.tier as Tier));
+  if (openEditor !== null) {
+    const entry = expandedSlots.find((one) => one.id === openEditor.id);
+    if (entry) {
+      const { id, draft, backups, count, names } = entry;
+      const tierless = !hasTier(draft.role);
+      const slotTier = !tierless && draft.tier !== "" ? (draft.tier as Tier) : null;
+      const slot = slotWords(draft.role, slotTier);
+      if (openEditor.kind === "slot") {
         const otherInSlot = expandedSlots
           .filter((w) => w.id !== id && w.draft.role === draft.role && (tierless || w.draft.tier === draft.tier))
           .reduce((sum, w) => sum + w.count, 0);
         const { most } = hireCountFor(draft.role, count, otherInSlot);
         const aboutLabel = aboutOf.get(id) ?? "worker";
-        return (
-          <Fragment key={id}>
-            <fieldset className="staff-add">
+        newForms[draft.role] = {
+          tier: slotTier,
+          content: (
+            <fieldset key={id} className="staff-add">
               <legend>Hire {slot}</legend>
               <div className="staff-add-head">
                 <span className="slot-badge">Slot: {slot}</span>
+                <button
+                  type="button"
+                  className="slot-panel-close"
+                  aria-label={`Close ${slot} panel`}
+                  title="Close"
+                  onClick={() => setOpenEditor(null)}
+                >
+                  ×
+                </button>
               </div>
               <label>
                 Name
@@ -251,7 +267,10 @@ export function NewProjectDialog({
                 count={count}
                 most={most}
                 label={`Instances for ${aboutLabel}`}
-                onCount={(n) => setSlotById(id, (one) => ({ ...one, count: n, backups: one.backups.slice(0, n) }))}
+                onCount={(n) => {
+                  setSlotById(id, (one) => ({ ...one, count: n, backups: one.backups.slice(0, n) }));
+                  setOpenEditor((cur) => (cur?.kind === "backup" && cur.id === id && cur.at >= n ? null : cur));
+                }}
               />
               <MemberFields
                 draft={draft}
@@ -265,56 +284,83 @@ export function NewProjectDialog({
                 <p className="dialog-note slot-names-preview">Creates: {names.map((n) => `@${n}`).join(", ")}</p>
               ) : null}
               <div className="staff-add-actions">
-                <button type="button" className="quiet-button" onClick={() => setSlots((was) => was.filter((one) => one.id !== id))}>
+                <button
+                  type="button"
+                  className="quiet-button"
+                  onClick={() => {
+                    setSlots((was) => was.filter((one) => one.id !== id));
+                    setOpenEditor((cur) => (cur?.id === id ? null : cur));
+                  }}
+                >
                   Remove
                 </button>
               </div>
             </fieldset>
-            {names.map((instanceName, at) => {
-              const backup = backups[at];
-              if (!backup) return null;
-              return (
-                <fieldset key={`${id}:bk:${at}`} className="staff-add">
-                  <legend>Backup for @{instanceName}</legend>
-                  <label>
-                    Name
-                    <input
-                      aria-label={`Name of the backup of ${instanceName}`}
-                      value={backup.name}
-                      placeholder={backupName({ ...backup, name: "" }, instanceName)}
-                      onChange={(event) =>
-                        setSlotById(id, (one) => ({
-                          ...one,
-                          backups: withBackup(one.backups, at, { ...backup, name: event.target.value }),
-                        }))
-                      }
-                      autoComplete="off"
-                      spellCheck={false}
-                    />
-                  </label>
-                  <MemberFields
-                    draft={backup}
-                    harnesses={harnesses}
-                    models={models}
-                    onChange={(now) => setSlotById(id, (one) => ({ ...one, backups: withBackup(one.backups, at, now) }))}
-                    about={`the backup of ${instanceName}`}
+          ),
+        };
+      } else {
+        const { at } = openEditor;
+        const instanceName = names[at];
+        const backup = backups[at];
+        if (instanceName && backup) {
+          newForms[draft.role] = {
+            tier: slotTier,
+            content: (
+              <fieldset key={`${id}:bk:${at}`} className="staff-add">
+                <legend>Backup for @{instanceName}</legend>
+                <div className="staff-add-head">
+                  <span className="slot-badge">Backup: @{instanceName}</span>
+                  <button
+                    type="button"
+                    className="slot-panel-close"
+                    aria-label={`Close backup panel for ${instanceName}`}
+                    title="Close"
+                    onClick={() => setOpenEditor(null)}
+                  >
+                    ×
+                  </button>
+                </div>
+                <label>
+                  Name
+                  <input
+                    aria-label={`Name of the backup of ${instanceName}`}
+                    value={backup.name}
+                    placeholder={backupName({ ...backup, name: "" }, instanceName)}
+                    onChange={(event) =>
+                      setSlotById(id, (one) => ({
+                        ...one,
+                        backups: withBackup(one.backups, at, { ...backup, name: event.target.value }),
+                      }))
+                    }
+                    autoComplete="off"
+                    spellCheck={false}
                   />
-                  <div className="staff-add-actions">
-                    <button
-                      type="button"
-                      className="quiet-button"
-                      onClick={() => setSlotById(id, (one) => ({ ...one, backups: withBackup(one.backups, at, null) }))}
-                    >
-                      Remove backup
-                    </button>
-                  </div>
-                </fieldset>
-              );
-            })}
-          </Fragment>
-        );
-      }),
-    };
+                </label>
+                <MemberFields
+                  draft={backup}
+                  harnesses={harnesses}
+                  models={models}
+                  onChange={(now) => setSlotById(id, (one) => ({ ...one, backups: withBackup(one.backups, at, now) }))}
+                  about={`the backup of ${instanceName}`}
+                />
+                <div className="staff-add-actions">
+                  <button
+                    type="button"
+                    className="quiet-button"
+                    onClick={() => {
+                      setSlotById(id, (one) => ({ ...one, backups: withBackup(one.backups, at, null) }));
+                      setOpenEditor((cur) => (cur?.kind === "backup" && cur.id === id && cur.at === at ? null : cur));
+                    }}
+                  >
+                    Remove backup
+                  </button>
+                </div>
+              </fieldset>
+            ),
+          };
+        }
+      }
+    }
   }
 
   const start = async () => {
@@ -499,45 +545,58 @@ export function NewProjectDialog({
           <SlotGrid
             cards={newCards}
             forms={newForms}
-            onHire={(role, tier) =>
-              setSlots((was) => {
-                const limit = slotCap(role);
-                const tierless = !hasTier(role);
-                const currentInSlot = was
+            onHire={(role, tier) => {
+              const limit = slotCap(role);
+              const tierless = !hasTier(role);
+              const countIn = (list: KeyedSlot[]) =>
+                list
                   .filter((one) => one.draft.role === role && (tierless || one.draft.tier === (tier ?? "")))
                   .reduce((sum, one) => sum + (limit <= 1 ? 1 : one.count), 0);
-                if (currentInSlot >= limit) {
-                  return was;
-                }
-                return [
-                  ...was,
-                  {
-                    id: allocId(),
-                    draft: {
-                      ...emptyDraft(nextName(NAME_PREFIX[role], usedNamesSoFar)),
-                      role,
-                      tier: tier ?? "",
-                    },
-                    count: 1,
-                    backups: [],
-                  },
-                ];
-              })
-            }
+              if (countIn(slots) >= limit) {
+                return;
+              }
+              const id = allocId();
+              setSlots((was) =>
+                countIn(was) >= limit
+                  ? was
+                  : [
+                      ...was,
+                      {
+                        id,
+                        draft: {
+                          ...emptyDraft(nextName(NAME_PREFIX[role], usedNamesSoFar)),
+                          role,
+                          tier: tier ?? "",
+                        },
+                        count: 1,
+                        backups: [],
+                      },
+                    ],
+              );
+              setOpenEditor({ kind: "slot", id });
+            }}
+            onEdit={(memberName) => {
+              const found = instanceOf(memberName);
+              if (found) {
+                setOpenEditor({ kind: "slot", id: found.entry.id });
+              }
+            }}
             onFire={fireNew}
             drafts
             onBackup={(memberName, what) => {
               const found = instanceOf(memberName);
               if (!found) return;
               const { entry, at } = found;
+              if (what === "remove") {
+                setSlotById(entry.id, (one) => ({ ...one, backups: withBackup(one.backups, at, null) }));
+                setOpenEditor((cur) => (cur?.kind === "backup" && cur.id === entry.id && cur.at === at ? null : cur));
+                return;
+              }
               setSlotById(entry.id, (one) => ({
                 ...one,
-                backups: withBackup(
-                  one.backups,
-                  at,
-                  what === "remove" ? null : (one.backups[at] ?? { ...emptyDraft(""), role: one.draft.role }),
-                ),
+                backups: withBackup(one.backups, at, one.backups[at] ?? { ...emptyDraft(""), role: one.draft.role }),
               }));
+              setOpenEditor({ kind: "backup", id: entry.id, at });
             }}
           />
         </fieldset>

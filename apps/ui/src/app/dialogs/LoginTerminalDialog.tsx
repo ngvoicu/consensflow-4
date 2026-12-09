@@ -33,7 +33,7 @@ export function LoginTerminalDialog({
     let active = true;
     void (async () => {
       try {
-        const res = await bridge.request({ op: "loginPaneSpawn", harness: harnessId, cols: 100, rows: 28 });
+        const res = await bridge.request({ op: "loginPaneSpawn", harness: harnessId, cols: 120, rows: 36 });
         if (!active) {
           if (res.kind === "paneSpawned") {
             void bridge.request({ op: "paneKill", pane_id: res.pane_id }).catch(() => undefined);
@@ -68,12 +68,17 @@ export function LoginTerminalDialog({
   };
 
   return (
-    <Dialog labelledBy="login-terminal-title" onClose={finish}>
+    <Dialog kind="terminal" labelledBy="login-terminal-title" onClose={finish}>
       <div className="dialog-form login-terminal-dialog">
-        <h2 id="login-terminal-title">
-          Sign in to {harnessName(harnessId)}
-          {hostLabel ? ` on ${hostLabel}` : ""}
-        </h2>
+        <div className="login-terminal-head">
+          <h2 id="login-terminal-title">
+            Sign in to {harnessName(harnessId)}
+            {hostLabel ? ` on ${hostLabel}` : ""}
+          </h2>
+          <button type="button" className="slot-panel-close" aria-label="Close sign-in terminal" title="Close" onClick={finish}>
+            ×
+          </button>
+        </div>
         <p className="dialog-help">
           This private terminal runs directly on {hostLabel ?? "this host"} and is never stored in ConsensFlow history or logs.
         </p>
