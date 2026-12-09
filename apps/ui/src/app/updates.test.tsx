@@ -923,7 +923,7 @@ describe("install kinds", () => {
     const updates = stubUpdates(s);
     const el = await mountApp(updates);
     expect(el.querySelector(".shell-banners")).toBeNull();
-    await click(button(el, "Updates"));
+    await act(async () => updates.emitOpenDialog());
     expect(el.querySelector(".updates-kind")?.textContent).toBe("Managed by Microsoft Store");
     expect(el.textContent).toContain("Updates come through the Microsoft Store; this window does not check for them.");
     expect(el.querySelector(".updates-channel")).toBeNull();
@@ -945,7 +945,7 @@ describe("install kinds", () => {
     });
     const updates = stubUpdates(s);
     const el = await mountApp(updates);
-    await click(button(el, "Updates"));
+    await act(async () => updates.emitOpenDialog());
     expect(el.querySelector(".updates-kind")?.textContent).toBe("Disabled in development/candidate build");
     expect(el.textContent).toContain("Built with `cargo tauri dev`.");
     expect(el.textContent).toContain("This build does not check for updates.");
@@ -1207,21 +1207,16 @@ describe("App entry points and the resume toast", () => {
     expect(el.querySelector("#updates-dialog-title")?.textContent).toBe("Updates");
   });
 
-  it("the command bar's Updates button carries the status dot and opens the dialog", async () => {
+  it("omits an Updates button from the command bar; the banner's View update opens the dialog", async () => {
     const updates = stubUpdates(snap({ phase: available() }));
     const el = await mountApp(updates);
-    const bar = el.querySelector<HTMLButtonElement>(".updates-button");
-    expect(bar?.getAttribute("data-update-state")).toBe("available");
-    expect(bar?.getAttribute("aria-label")).toBe("Updates (update available)");
-    expect(bar?.querySelector(".updates-dot")?.getAttribute("data-update-state")).toBe("available");
-    await click(bar);
-    expect(el.querySelector('.updates-phase[data-phase="available"]')).not.toBeNull();
+    expect(el.querySelector(".updates-button")).toBeNull();
 
-    // The banner's View update opens the same dialog.
+    // The banner's View update opens the Updates dialog.
     const fresh = stubUpdates(snap({ phase: ready() }));
     await act(async () => root?.unmount());
     const again = await mountApp(fresh);
-    expect(again.querySelector(".updates-button")?.getAttribute("data-update-state")).toBe("ready");
+    expect(again.querySelector(".updates-button")).toBeNull();
     await click(button(updateLine(again) as HTMLElement, "View update"));
     expect(again.querySelector('.updates-phase[data-phase="ready"]')).not.toBeNull();
   });

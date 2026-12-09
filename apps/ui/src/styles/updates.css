@@ -1,5 +1,5 @@
-/* The window's own updates (`UPD-19`): the lines under the command bar, the command bar's
-   Updates button and its dot, and the Updates dialog. Quiet by default, violet for the act. */
+/* The window's own updates (`UPD-19`): the lines under the command bar, the menu status dot,
+   and the Updates dialog. Quiet by default, violet for the act. */
 
 /* A line under the command bar, at the density of `.host-down`: words, then its buttons,
    wrapping to a second row on a narrow window. */
@@ -42,8 +42,7 @@
 }
 .update-banner-dismiss:hover { color: var(--text); background: rgba(255, 255, 255, .08); }
 
-/* The command bar's Updates button, and the dot that says something waits there. */
-.updates-button { display: inline-flex; align-items: center; gap: 6px; }
+/* The dot that says an update notice waits in the machine menu. */
 .updates-dot {
   display: inline-block;
   flex: none;

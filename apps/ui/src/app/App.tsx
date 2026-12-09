@@ -10,7 +10,6 @@ import {
   FIRST_QUIET_CHECK_MS,
   nextQuietDelay,
   updateBadge,
-  updateBadgeLabel,
   type UpdateSnapshot,
   type UpdatesApi,
 } from "../host/updates";
@@ -439,19 +438,6 @@ export function App({
         </div>
         {note ? <span className="bar-note">{note}</span> : null}
         <span className="spacer" />
-        {updates ? (
-          <button
-            type="button"
-            className="quiet-button updates-button"
-            data-update-state={updateDot ?? undefined}
-            aria-label={updateDot ? `Updates (${updateBadgeLabel(updateDot)})` : "Updates"}
-            title={updateDot ? `Updates: ${updateBadgeLabel(updateDot)}` : "Updates"}
-            onClick={() => setDialog({ kind: "updates" })}
-          >
-            Updates
-            {updateDot ? <span className="updates-dot" data-update-state={updateDot} aria-hidden="true" /> : null}
-          </button>
-        ) : null}
         <button type="button" className="quiet-button" data-waiting={waiting > 0 ? "true" : undefined} disabled={!board} onClick={openInbox}>
           Inbox{waiting > 0 ? ` (${waiting})` : ""}
         </button>

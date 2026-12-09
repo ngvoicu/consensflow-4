@@ -1,6 +1,6 @@
 // The Updates dialog (`UPD-19`): the window's version and how it was installed, the channel,
 // where an update stands, and what installing it would do to the local host and its agents.
-// Opened from the command bar, the machine menu, a banner, or the native "Check for Updates…".
+// Opened from the machine menu, a banner, or the native "Check for Updates…".
 
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import type { Link } from "../../host/link";
