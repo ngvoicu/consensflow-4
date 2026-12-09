@@ -24,6 +24,68 @@ export interface TerminalPaneProps {
   onExited?: ((exitCode: number | null) => void) | undefined;
 }
 
+/** What keeping one on the live prompt needs of a terminal. */
+export interface PinnableTerminal {
+  readonly buffer: { readonly active: { readonly viewportY: number; readonly baseY: number } };
+  write(data: string | Uint8Array, callback?: () => void): void;
+  reset(): void;
+  scrollToBottom(): void;
+}
+
+/**
+ * Keeps one reading the live prompt on it when the terminal is refitted while xterm.js still
+ * holds writes it has not drawn. Where one stood is taken when a run of writes begins and
+ * holds until the last of them is drawn: a refit in between goes by it, not by a viewport
+ * read part way through the drawing, and the last write puts one back on the prompt if a
+ * refit moved it. Without a refit xterm.js keeps to the bottom by itself, and one who
+ * scrolls up while the writes are drawn is left where they scrolled to.
+ */
+export function bottomPin(terminal: PinnableTerminal, ended: () => boolean) {
+  const isAtBottom = () => terminal.buffer.active.viewportY >= terminal.buffer.active.baseY;
+  /** Counts up with each write and each reset: only the latest write's callback acts. */
+  let writeSeq = 0;
+  /** Whether one was at the bottom when the queued writes began; `null` with none queued. */
+  let pendingAtBottom: boolean | null = null;
+  let refitWhilePending = false;
+  return {
+    write(data: Uint8Array) {
+      const seq = ++writeSeq;
+      if (pendingAtBottom === null) {
+        pendingAtBottom = isAtBottom();
+      }
+      terminal.write(data, () => {
+        if (ended() || seq !== writeSeq) {
+          return;
+        }
+        const putBack = pendingAtBottom === true && refitWhilePending;
+        pendingAtBottom = null;
+        refitWhilePending = false;
+        if (putBack) {
+          terminal.scrollToBottom();
+        }
+      });
+    },
+    reset() {
+      // Callbacks of writes queued before the reset still run; they find a later `writeSeq`.
+      writeSeq += 1;
+      pendingAtBottom = null;
+      refitWhilePending = false;
+      terminal.reset();
+    },
+    /** Refits with `fit`: one reading the live prompt stays on it; one scrolled up stays put. */
+    refit(fit: () => void) {
+      const wasAtBottom = pendingAtBottom ?? isAtBottom();
+      if (pendingAtBottom !== null) {
+        refitWhilePending = true;
+      }
+      fit();
+      if (wasAtBottom) {
+        terminal.scrollToBottom();
+      }
+    },
+  };
+}
+
 /**
  * One of the host's panes as a terminal in the window. The terminal shows what the pane
  * writes and sends what the person types; it answers none of the program's questions.
@@ -82,6 +144,7 @@ export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, 
 
     let ended = false;
     let sized = "";
+    const pin = bottomPin(terminal, () => ended);
     /** Fits the terminal to its box, when the box holds a usable grid of at least 20 × 4. */
     const fitOnly = () => {
       if (ended || element.clientWidth === 0 || element.clientHeight === 0) {
@@ -92,14 +155,7 @@ export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, 
         return false;
       }
       if (proposed.cols !== terminal.cols || proposed.rows !== terminal.rows) {
-        // One reading the live prompt stays on it through the reflow; one scrolled up to read
-        // stays where it was.
-        const buffer = terminal.buffer.active;
-        const wasAtBottom = buffer.viewportY >= buffer.baseY;
-        fit.fit();
-        if (wasAtBottom) {
-          terminal.scrollToBottom();
-        }
+        pin.refit(() => fit.fit());
       }
       return true;
     };
@@ -112,8 +168,8 @@ export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, 
       bootId,
       maxInFlight: isRemote ? 8 : 1,
       screen: {
-        write: (data) => terminal.write(data),
-        reset: () => terminal.reset(),
+        write: (data) => pin.write(data),
+        reset: () => pin.reset(),
         // A terminal with no usable box of its own (hidden, or squeezed below 20 × 4) takes
         // the pane's size, so its history is not wrapped into a grid it was never drawn for.
         size: (cols, rows) => {
