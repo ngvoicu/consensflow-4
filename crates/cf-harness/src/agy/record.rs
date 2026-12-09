@@ -38,7 +38,16 @@ pub(super) fn at(place: &RecordPlace<'_>, name: &str) -> Result<RecordAt, String
 pub(super) fn entries(text: &str) -> Vec<Entry> {
     let mut ordered: Vec<Vec<Draft>> = Vec::new();
     let mut steps: HashMap<u64, usize> = HashMap::new();
+    let mut max_step: Option<u64> = None;
     for (index, step) in lines(text).enumerate() {
+        let step_index = step.get("step_index").and_then(Value::as_u64);
+        if let Some(step_index) = step_index {
+            if step_index == 0 && max_step.is_some_and(|max| max > 0) {
+                steps.clear();
+                max_step = None;
+            }
+            max_step = Some(max_step.map_or(step_index, |max| max.max(step_index)));
+        }
         let at_ms = text_of(Some(&step), "created_at").and_then(iso_ms);
         let step_drafts = match text_of(Some(&step), "type") {
             Some("USER_INPUT") => {
@@ -66,7 +75,7 @@ pub(super) fn entries(text: &str) -> Vec<Entry> {
             }
             _ => continue,
         };
-        let place = step.get("step_index").and_then(Value::as_u64).unwrap_or(u64::MAX - index as u64);
+        let place = step_index.unwrap_or(u64::MAX - index as u64);
         match steps.get(&place) {
             Some(&at) => ordered[at] = step_drafts,
             None => {

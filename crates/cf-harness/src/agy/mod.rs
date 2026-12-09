@@ -271,9 +271,9 @@ fn rule_text(cwd: &std::path::Path, role_brief: &str) -> String {
     format!(
         "---\ntrigger: always_on\ndescription: \"This team member's role on the ConsensFlow board\"\n---\n\n\
          You work in `{}`: run every command there (`cd` into it first, or give whole paths), because agy may \
-         start a command in another folder.\n\nNever use `schedule` to poll the board, and pass `IsDaemon: true` on \
-         any standing recurring `schedule` cron, so agy still returns to idle between ticks instead of blocking inbox \
-         wake-ups.\n\n{role_brief}\n",
+         start a command in another folder.\n\nPrefer not to use `schedule` to monitor or poll the board unless explicitly \
+         asked or investigating a problem; whenever you set a standing recurring `schedule` cron, pass `IsDaemon: true` \
+         so agy still returns to idle between ticks instead of blocking inbox wake-ups.\n\n{role_brief}\n",
         cwd.display()
     )
 }
@@ -422,6 +422,67 @@ mod tests {
         let refusal = Agy.record_refusal(&format!("{text}\n{quota}")).expect("quota refusal");
         assert_eq!(refusal.refused, Refused::Quota);
         assert!(refusal.said.contains("429"));
+    }
+
+    /// A fresh trajectory that resets `step_index` to `0` appends after the prior one instead
+    /// of overwriting its front: the in-place `0` update before the reset still replaces, a
+    /// reset on a skipped step type still counts, and a non-zero out-of-order update still
+    /// replaces in place.
+    #[test]
+    fn a_reset_step_index_appends_a_fresh_trajectory_instead_of_overwriting_the_prior_one() {
+        use crate::record::Who;
+        let planner = |step: u64, status: &str, content: &str| {
+            serde_json::json!({
+                "step_index": step, "type": "PLANNER_RESPONSE", "status": status,
+                "created_at": "2026-12-03T10:00:00Z", "content": content,
+            })
+            .to_string()
+        };
+        let agent_words = |text: &str| {
+            Agy.record_entries(text)
+                .iter()
+                .filter(|entry| entry.who == Who::Agent)
+                .map(|entry| entry.text.clone())
+                .collect::<Vec<_>>()
+        };
+
+        // First run `0, 1, 2` (with `0 RUNNING` -> `0 DONE` replaced in place), then a reset
+        // to `0, 1`: both runs stay in chronological order, the new run appended at the end.
+        let reset = [
+            planner(0, "RUNNING", "first-zero-running"),
+            planner(0, "DONE", "first-zero"),
+            planner(1, "DONE", "first-one"),
+            planner(2, "DONE", "first-two"),
+            planner(0, "DONE", "second-zero"),
+            planner(1, "DONE", "second-one"),
+        ]
+        .join("\n");
+        assert_eq!(agent_words(&reset), ["first-zero", "first-one", "first-two", "second-zero", "second-one"]);
+
+        // A reset whose `step_index: 0` line is a skipped `SYSTEM_MESSAGE`, followed by
+        // `step_index: 1`: the new step `1` appends after the prior trajectory.
+        let skipped_reset = [
+            planner(0, "DONE", "old-zero"),
+            planner(1, "DONE", "old-one"),
+            serde_json::json!({
+                "step_index": 0, "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-12-03T10:00:00Z", "content": "system",
+            })
+            .to_string(),
+            planner(1, "DONE", "new-one"),
+        ]
+        .join("\n");
+        assert_eq!(agent_words(&skipped_reset), ["old-zero", "old-one", "new-one"]);
+
+        // A non-zero out-of-order snapshot update still replaces in place.
+        let out_of_order = [
+            planner(0, "DONE", "zero"),
+            planner(1, "DONE", "one"),
+            planner(2, "DONE", "two"),
+            planner(1, "DONE", "one-updated"),
+        ]
+        .join("\n");
+        assert_eq!(agent_words(&out_of_order), ["zero", "one-updated", "two"]);
     }
 
     fn launch(model: Option<&str>, own: &[String]) -> LaunchSpec {
@@ -638,9 +699,9 @@ gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
                 path: Path::new("/launch/w1/role/.agents/rules/consensflow-role.md").to_path_buf(),
                 contents: "---\ntrigger: always_on\ndescription: \"This team member's role on the ConsensFlow board\"\n---\n\n\
                     You work in `/copies/demo/T-1`: run every command there (`cd` into it first, or give whole paths), \
-                    because agy may start a command in another folder.\n\nNever use `schedule` to poll the board, \
-                    and pass `IsDaemon: true` on any standing recurring `schedule` cron, so agy still returns to idle \
-                    between ticks instead of blocking inbox wake-ups.\n\nYou are a worker.\n"
+                    because agy may start a command in another folder.\n\nPrefer not to use `schedule` to monitor or poll the board unless explicitly \
+                    asked or investigating a problem; whenever you set a standing recurring `schedule` cron, pass `IsDaemon: true` \
+                    so agy still returns to idle between ticks instead of blocking inbox wake-ups.\n\nYou are a worker.\n"
                     .to_owned(),
             }]
         );
