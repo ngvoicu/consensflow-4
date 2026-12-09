@@ -508,8 +508,8 @@ mod tests {
         let mut child = started_apart("ping -n 30 127.0.0.1 > nul");
         let term = known_terminal_program(child.id()).expect("terminal registered");
         let host = known(std::process::id()).expect("current host root");
-        assert!(in_named_host_job(child.id(), &[host.clone()]));
-        assert!(!in_named_host_job(std::process::id(), &[host]));
+        assert!(in_named_host_job(child.id(), std::slice::from_ref(&host)));
+        assert!(!in_named_host_job(std::process::id(), std::slice::from_ref(&host)));
         let Ending::Under(done) = end(&term) else { panic!("not ended") };
         assert!(done.join().unwrap());
         let _ = child.wait();
