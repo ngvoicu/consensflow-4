@@ -1236,11 +1236,13 @@ describe("the last project removed from elsewhere", () => {
 // --- The preview's made-up host ----------------------------------------------------------------
 
 describe("the standalone preview's made-up host", () => {
-  it("answers log with its board's messages, oldest first, every delivery status among them", async () => {
+  it("answers logPage with all its board's messages, oldest first, every delivery status among them", async () => {
     const { FIXTURE_BOARD, fixtureLink } = await import("../host/fixture");
-    const answer = await fixtureLink().request({ op: "board", member: null, project: FIXTURE_BOARD.project.slug, call: { call: "log" }, session: null });
+    const answer = await fixtureLink().request({ op: "board", member: null, project: FIXTURE_BOARD.project.slug, call: { call: "logPage", limit: LOG_PAGE_LIMIT }, session: null });
     expect(answer.kind).toBe("board");
-    if (answer.kind !== "board" || answer.reply.reply !== "log") throw new Error("no log");
+    if (answer.kind !== "board" || answer.reply.reply !== "logPage") throw new Error("no log");
+    // The whole board fits in one page: nothing older is left.
+    expect(answer.reply.has_more).toBe(false);
     const messages = answer.reply.messages;
     expect(messages.length).toBeGreaterThan(3);
     // Oldest first, by number and time alike.
@@ -1274,9 +1276,8 @@ describe("the standalone preview's made-up host", () => {
       if (answer.kind !== "board" || answer.reply.reply !== "logPage") throw new Error("no page");
       return { ids: answer.reply.messages.map((one) => one.id), more: answer.reply.has_more, tasks: new Set(answer.reply.messages.map((one) => one.taskId)) };
     };
-    const whole = await link.request({ op: "board", member: null, project: FIXTURE_BOARD.project.slug, call: { call: "log" }, session: null });
-    if (whole.kind !== "board" || whole.reply.reply !== "log") throw new Error("no log");
-    const all = whole.reply.messages.map((one) => one.id);
+    // Every message on the made-up board, oldest first.
+    const all = Array.from({ length: 12 }, (_, at) => `m-${at + 1}`);
 
     // The whole board in one page, as the screens ask for it.
     expect(await page({ limit: LOG_PAGE_LIMIT })).toMatchObject({ ids: all, more: false });

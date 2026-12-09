@@ -113,6 +113,29 @@ function classifyTerminalError(why: string): TerminalLinkCode | null {
   return null;
 }
 
+/**
+ * How long a board change cut off by a dropped connection waits for the same host to be connected
+ * again before it fails with the drop's own error.
+ */
+const OP_REPLAY_WAIT_MS = 10_000;
+
+/** What a request's failure says when the connection itself went, the request perhaps unanswered. */
+const TRANSPORT_DROPS = [
+  "host connection closed",
+  "this window is not connected to the host",
+  "broken pipe",
+  "connection reset",
+  "unexpected eof",
+] as const;
+
+function isTransportDrop(error: unknown): boolean {
+  const why = (error instanceof Error ? error.message : String(error)).toLowerCase();
+  if (why.includes("timed out") || classifyTerminalError(why) !== null) {
+    return false;
+  }
+  return TRANSPORT_DROPS.some((drop) => why.includes(drop));
+}
+
 function nextOpId(): string {
   if (typeof globalThis.crypto?.randomUUID === "function") {
     return globalThis.crypto.randomUUID();
@@ -126,6 +149,10 @@ export class ShellLink implements Link {
   private readonly retryMs: number | null;
   private current: LinkState = { kind: "connecting" };
   private since = 0;
+  /** How many hellos were answered: a new connection, which `behind` (unlike `since`) does not count. */
+  private connections = 0;
+  /** The machine of the latest connection, when its hello named one. */
+  private hostId: string | undefined;
   private tries = 0;
   private consecutiveFailures = 0;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -133,6 +160,8 @@ export class ShellLink implements Link {
   private disposed = false;
   private readonly stateListeners = new Set<() => void>();
   private readonly eventListeners = new Set<(event: HostEvent) => void>();
+  /** Board changes waiting to be sent again: each looks at the link whenever it changed. */
+  private readonly replayWaits = new Set<() => void>();
 
   constructor(shell: ShellCalls, retryMs?: number) {
     this.shell = shell;
@@ -155,10 +184,84 @@ export class ShellLink implements Link {
   }
 
   request(request: HostRequest): Promise<HostResponse> {
-    if (request.op === "board" && !request.op_id && DURABLE_BOARD_MUTATIONS.has(request.call.call)) {
-      return this.shell.request({ ...request, op_id: nextOpId() });
+    const outgoing: HostRequest =
+      request.op === "board" && !request.op_id && DURABLE_BOARD_MUTATIONS.has(request.call.call)
+        ? { ...request, op_id: nextOpId() }
+        : request;
+    if (outgoing.op !== "board" || !outgoing.op_id) {
+      return this.shell.request(outgoing);
     }
-    return this.shell.request(request);
+    return this.requestKeyed(outgoing);
+  }
+
+  /**
+   * Sends a board change keyed by its `op_id`. When the connection drops before it is answered, it
+   * is sent once more, with the same `op_id` (which the host applies only once), as soon as the link
+   * is connected anew to the same host; otherwise it fails with the drop's own error. An answer,
+   * the host's error among them, is never sent again.
+   */
+  private async requestKeyed(outgoing: HostRequest): Promise<HostResponse> {
+    const connectionBefore = this.connections;
+    const hostIdBefore = this.hostId;
+    try {
+      return await this.shell.request(outgoing);
+    } catch (error) {
+      if (this.disposed || this.reconnectPaused || !isTransportDrop(error)) {
+        throw error;
+      }
+      await this.connectedAgain(connectionBefore, hostIdBefore, error);
+      return this.shell.request(outgoing);
+    }
+  }
+
+  /**
+   * Settles when the link is connected anew (after connection `connectionBefore`) to the host
+   * `hostIdBefore`. Rejects with `error` when it will not be in time: disposed, paused, refused for
+   * good, connected to another machine, or not back within {@link OP_REPLAY_WAIT_MS}.
+   */
+  private connectedAgain(connectionBefore: number, hostIdBefore: string | undefined, error: unknown): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const verdict = (): "wait" | "send" | "fail" => {
+        if (this.disposed || this.reconnectPaused) {
+          return "fail";
+        }
+        const state = this.current;
+        if (state.kind === "noHost") {
+          // A drop shows as "stopped" until the link has connected again by itself.
+          return state.reason === "terminal" ? "fail" : "wait";
+        }
+        if (state.kind !== "connected" || this.connections <= connectionBefore) {
+          return "wait";
+        }
+        const hostIdNow = state.host?.hostId;
+        return hostIdBefore && hostIdNow && hostIdNow !== hostIdBefore ? "fail" : "send";
+      };
+      const look = () => {
+        const now = verdict();
+        if (now === "wait") {
+          return;
+        }
+        this.replayWaits.delete(look);
+        clearTimeout(timer);
+        if (now === "send") {
+          resolve();
+        } else {
+          reject(error);
+        }
+      };
+      const timer = setTimeout(() => {
+        this.replayWaits.delete(look);
+        reject(error);
+      }, OP_REPLAY_WAIT_MS);
+      this.replayWaits.add(look);
+      look();
+    });
+  }
+
+  private lookAgainForReplays(): void {
+    for (const look of [...this.replayWaits]) {
+      look();
+    }
   }
 
   /** Immediately retries after a terminal or transient failure (`RM-04`). */
@@ -183,6 +286,8 @@ export class ShellLink implements Link {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
     }
+    // A board change cut off meanwhile is not sent again to a host stopped on purpose.
+    this.lookAgainForReplays();
   }
 
   /** Reconnects as before; at once when the host went (or could not be reached) meanwhile. */
@@ -199,7 +304,7 @@ export class ShellLink implements Link {
     }
   }
 
-  /** Stops all reconnect timers and drops listeners (`ARCH-27`). */
+  /** Stops all reconnect timers and drops listeners (`ARCH-27`); board changes waiting to be sent again fail at once. */
   dispose(): void {
     this.disposed = true;
     this.tries += 1;
@@ -209,6 +314,7 @@ export class ShellLink implements Link {
     }
     this.stateListeners.clear();
     this.eventListeners.clear();
+    this.lookAgainForReplays();
   }
 
   private set(state: LinkState): void {
@@ -219,6 +325,7 @@ export class ShellLink implements Link {
     for (const listener of this.stateListeners) {
       listener();
     }
+    this.lookAgainForReplays();
   }
 
   private scheduleRetry(): void {
@@ -270,6 +377,7 @@ export class ShellLink implements Link {
       }
       this.consecutiveFailures = 0;
       this.since += 1;
+      this.connections += 1;
       const host: HostIdentityInfo | undefined =
         hello.kind === "hello" && (hello.host_id || hello.boot_id || hello.os)
           ? {
@@ -283,6 +391,7 @@ export class ShellLink implements Link {
               capabilities: hello.capabilities,
             }
           : undefined;
+      this.hostId = host?.hostId || undefined;
       this.set({
         kind: "connected",
         hostVersion: hello.kind === "hello" ? hello.host_version : "",

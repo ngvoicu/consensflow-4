@@ -43,7 +43,7 @@ const minute = (n: number) => AT + n * 60_000;
 const ASKED_YOU: MessageView = { id: "m-11", from: "chief", fromRole: "chief", to: "you", taskId: "T-6", kind: "question", body: "Should reminders go out at 08:00 local time, or at one fixed hour for everyone?", replyTo: null, createdAtMs: minute(140) };
 
 /**
- * Every message on the made-up board, oldest first, as `log` tells them: read ones, a question
+ * Every message on the made-up board, oldest first, as `logPage` tells them: read ones, a question
  * and its answer, one waiting for your approval, one declined, and the two unread the board counts
  * (yours, and w1's, noted as not having reached its terminal).
  */
@@ -133,10 +133,7 @@ class FixtureLink implements Link {
                 messages: [ASKED_YOU],
               },
             };
-          // Every message, read or not, for a task's thread and the Team inbox; marks nothing read.
-          case "log":
-            return { kind: "board", reply: { reply: "log", messages: LOG } };
-          // The same, a page at a time, for one task or the whole board.
+          // Every message, read or not, a page at a time, for a task's thread or the whole board; marks nothing read.
           case "logPage":
             return { kind: "board", reply: { reply: "logPage", ...fixtureLogPage(request.call) } };
           default:

@@ -223,7 +223,7 @@ describe("deleting a single finished task from TaskDrawer", () => {
     await act(async () => confirmBtn?.click());
 
     // The drawer also reads its task's page of the board's log for its message thread; that read changes nothing.
-    expect(calls.filter((one) => one.call !== "log" && one.call !== "logPage")).toEqual([{ call: "taskDelete", task_id: "T-7" }]);
+    expect(calls.filter((one) => one.call !== "logPage")).toEqual([{ call: "taskDelete", task_id: "T-7" }]);
     expect(said).toBe("Deleted T-7.");
     expect(closed).toBe(1);
     expect(changed).toBe(1);

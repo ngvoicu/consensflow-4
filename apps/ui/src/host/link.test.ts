@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BoardCall } from "../bindings/BoardCall";
 import type { HostEvent } from "../bindings/HostEvent";
 import type { HostRequest } from "../bindings/HostRequest";
@@ -342,6 +342,200 @@ describe("the window's connection to the host", () => {
     link.resumeReconnect();
     await settle(20);
     expect(fake.connects()).toBe(2);
+    link.dispose();
+  });
+});
+
+/**
+ * A shell whose hellos name a machine (the next of `hostIds` at each connection) and whose requests
+ * are recorded, each answered by the next of `answers` (`ok` when none is left).
+ */
+function machine(hostIds: string[], refuse?: () => string | null) {
+  let say: ((message: Message) => void) | null = null;
+  let connects = 0;
+  const sent: HostRequest[] = [];
+  const answers: Array<() => Promise<HostResponse>> = [];
+  const calls: ShellCalls = {
+    async connect(onMessage) {
+      const hostId = hostIds[Math.min(connects, hostIds.length - 1)] ?? "";
+      connects += 1;
+      const why = refuse?.();
+      if (why) throw new Error(why);
+      say = onMessage;
+      return { ...hello, host_id: hostId, boot_id: `boot-${connects}` };
+    },
+    request(request) {
+      sent.push(request);
+      return answers.shift()?.() ?? Promise.resolve({ kind: "ok" });
+    },
+  };
+  return {
+    calls,
+    sent,
+    answer: (...next: Array<() => Promise<HostResponse>>) => answers.push(...next),
+    say: (message: Message) => say?.(message),
+  };
+}
+
+const board = (call: BoardCall): HostRequest => ({ op: "board", member: null, project: "demo", session: null, call });
+const opIdOf = (request: HostRequest | undefined) => (request?.op === "board" ? request.op_id : undefined);
+/** Settles a request without leaving its failure unhandled meanwhile. */
+const outcome = (pending: Promise<HostResponse>) =>
+  pending.then(
+    (answer) => ({ answer, error: undefined as unknown }),
+    (error: unknown) => ({ answer: undefined, error }),
+  );
+
+describe("a board change cut off by a dropped connection", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("is sent once more, with the same op_id, when the link is connected again to the same host", async () => {
+    const fake = machine(["mac-a"]);
+    const link = new ShellLink(fake.calls, 5);
+    await settle();
+    const drop = new Error("host connection closed");
+    let sentAgainWhile: unknown;
+    fake.answer(
+      () => {
+        // Some of what the host said was missed first: that is no new connection.
+        fake.say({ kind: "behind" });
+        setTimeout(() => fake.say({ kind: "gone" }), 2);
+        return Promise.reject(drop);
+      },
+      () => {
+        sentAgainWhile = link.state();
+        return Promise.resolve({ kind: "ok" });
+      },
+    );
+    const done = outcome(link.request(board({ call: "taskDelete", task_id: "T-1" })));
+    await settle();
+    // Not sent again on the connection that is going.
+    expect(fake.sent).toHaveLength(1);
+    expect(await done).toEqual({ answer: { kind: "ok" }, error: undefined });
+    expect(fake.sent).toHaveLength(2);
+    expect(opIdOf(fake.sent[0])).toMatch(/.+/);
+    expect(opIdOf(fake.sent[1])).toBe(opIdOf(fake.sent[0]));
+    expect(sentAgainWhile).toMatchObject({ kind: "connected", since: 3, host: { hostId: "mac-a" } });
+    link.dispose();
+  });
+
+  it("is not sent again when the host answered, even with an error", async () => {
+    const fake = machine(["mac-a"]);
+    const link = new ShellLink(fake.calls, 5);
+    await settle();
+    const refused: HostResponse = { kind: "error", code: "io", message: "host connection closed" };
+    fake.answer(() => Promise.resolve(refused));
+    expect(await link.request(board({ call: "inbox" }))).toEqual(refused);
+    await settle(30);
+    expect(fake.sent).toHaveLength(1);
+    link.dispose();
+  });
+
+  it("leaves a read alone: it has no op_id and is not sent again", async () => {
+    const fake = machine(["mac-a"]);
+    const link = new ShellLink(fake.calls, 5);
+    await settle();
+    const drop = new Error("host connection closed");
+    fake.answer(() => {
+      fake.say({ kind: "gone" });
+      return Promise.reject(drop);
+    });
+    expect(await outcome(link.request(board({ call: "show" })))).toEqual({ answer: undefined, error: drop });
+    await settle(30);
+    expect(link.state().kind).toBe("connected");
+    expect(fake.sent).toEqual([board({ call: "show" })]);
+    link.dispose();
+  });
+
+  it("fails with the drop's own error, unsent, when the link comes back to another machine, is refused for good, paused or disposed", async () => {
+    const drop = new Error("host connection closed");
+    const dropping = (fake: ReturnType<typeof machine>) =>
+      fake.answer(() => {
+        fake.say({ kind: "gone" });
+        return Promise.reject(drop);
+      });
+
+    // Another machine.
+    const switched = machine(["mac-a", "mac-b"]);
+    const one = new ShellLink(switched.calls, 5);
+    await settle();
+    dropping(switched);
+    expect(await outcome(one.request(board({ call: "inbox" })))).toEqual({ answer: undefined, error: drop });
+    expect(one.state()).toMatchObject({ kind: "connected", host: { hostId: "mac-b" } });
+    expect(switched.sent).toHaveLength(1);
+    one.dispose();
+
+    // Refused for good.
+    let refuse: string | null = null;
+    const locked = machine(["mac-a"], () => refuse);
+    const two = new ShellLink(locked.calls, 5);
+    await settle();
+    refuse = "SSH host key is unknown or changed: Host key verification failed";
+    dropping(locked);
+    expect(await outcome(two.request(board({ call: "inbox" })))).toEqual({ answer: undefined, error: drop });
+    expect(two.state()).toMatchObject({ kind: "noHost", reason: "terminal" });
+    expect(locked.sent).toHaveLength(1);
+    two.dispose();
+
+    // Paused while it waits (a host stopped on purpose): at once.
+    const restarting = machine(["mac-a"]);
+    const paused = new ShellLink(restarting.calls, 5);
+    await settle();
+    restarting.answer(() => Promise.reject(drop));
+    const held = outcome(paused.request(board({ call: "inbox" })));
+    await settle();
+    paused.pauseReconnect();
+    expect(await held).toEqual({ answer: undefined, error: drop });
+    expect(restarting.sent).toHaveLength(1);
+    paused.dispose();
+
+    // Disposed while it waits: at once, not after the wait.
+    const closing = machine(["mac-a"]);
+    const three = new ShellLink(closing.calls, 5);
+    await settle();
+    closing.answer(() => Promise.reject(drop));
+    const done = outcome(three.request(board({ call: "inbox" })));
+    await settle();
+    three.dispose();
+    expect(await done).toEqual({ answer: undefined, error: drop });
+    expect(closing.sent).toHaveLength(1);
+  });
+
+  it("is sent again only once: a second drop fails it", async () => {
+    const fake = machine(["mac-a"]);
+    const link = new ShellLink(fake.calls, 5);
+    await settle();
+    const first = new Error("host connection closed");
+    const second = new Error("Host connection closed");
+    const dropping = (error: Error) => () => {
+      fake.say({ kind: "gone" });
+      return Promise.reject(error);
+    };
+    fake.answer(dropping(first), dropping(second));
+    expect(await outcome(link.request(board({ call: "taskDelete", task_id: "T-1" })))).toEqual({ answer: undefined, error: second });
+    await settle(30);
+    expect(link.state().kind).toBe("connected");
+    expect(fake.sent).toHaveLength(2);
+    expect(opIdOf(fake.sent[1])).toBe(opIdOf(fake.sent[0]));
+    link.dispose();
+  });
+
+  it("fails with the drop's own error when the host is not back within ten seconds", async () => {
+    vi.useFakeTimers();
+    const fake = machine(["mac-a"]);
+    const link = new ShellLink(fake.calls, 5);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(link.state().kind).toBe("connected");
+    const drop = new Error("this window is not connected to the host");
+    fake.answer(() => Promise.reject(drop));
+    const done = outcome(link.request(board({ call: "inbox" })));
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(fake.sent).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await done).toEqual({ answer: undefined, error: drop });
+    expect(fake.sent).toHaveLength(1);
     link.dispose();
   });
 });
