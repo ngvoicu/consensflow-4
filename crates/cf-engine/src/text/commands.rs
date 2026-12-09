@@ -150,7 +150,11 @@ pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
                 cli: "cf4 ask [T-n] \"<question>\"",
                 what: "Ask the Chief a blocking question about a feature.",
             },
-            _ => Command { op: "ask", cli: "cf4 ask \"<question>\"", what: "Ask your delegator when blocked." },
+            _ => Command {
+                op: "ask",
+                cli: "cf4 ask \"<question>\"",
+                what: "Ask your delegator when blocked, then end your turn to wait for the answer.",
+            },
         });
     }
     out.push(match role {
@@ -210,9 +214,13 @@ pub fn from_the_person(channel: Channel) -> &'static str {
 pub(super) fn finish_or_ask(channel: Channel, task: &str) -> String {
     match channel {
         Channel::Cli => {
-            format!("When done, run: cf4 task finish {task} \"<result>\". If blocked, run: cf4 ask \"<question>\".")
+            format!(
+                "When done, run: cf4 task finish {task} \"<result>\". If blocked, run: cf4 ask \"<question>\" and end your turn to wait for the answer."
+            )
         }
-        Channel::Mcp => format!("When done, call `task_finish` (for {task}). If blocked, call `ask`."),
+        Channel::Mcp => {
+            format!("When done, call `task_finish` (for {task}). If blocked, call `ask` and end your turn to wait for the answer.")
+        }
     }
 }
 

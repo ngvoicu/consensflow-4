@@ -106,6 +106,41 @@ fn what_the_person_wrote_goes_ahead_of_what_waited_and_a_task_ahead_of_everythin
 }
 
 #[test]
+fn an_answer_goes_ahead_of_notes_a_nudge_behind_them_and_the_person_ahead_of_an_answer() {
+    let demo = demo();
+    let chief = member_of(&demo.chief).id;
+    let worker = member_of(&demo.worker).id;
+    // Queued in this order on purpose: the nudge first, the answer after the notes,
+    // and the person's lines last, so only the queue's order can bring them as below.
+    for (from, kind, body) in [
+        (Party::Board, MessageKind::Nudge, "nudge"),
+        (Party::Member(chief), MessageKind::Note, "note one"),
+        (Party::Member(chief), MessageKind::Note, "note two"),
+        (Party::Member(chief), MessageKind::Answer, "answer"),
+        (Party::Person, MessageKind::Note, "person one"),
+        (Party::Person, MessageKind::Note, "person two"),
+    ] {
+        demo.board
+            .ledger()
+            .message_add(
+                &NewMessage {
+                    project_id: demo.project.id,
+                    to: Party::Member(worker),
+                    from,
+                    task_id: None,
+                    kind,
+                    body,
+                    reply_to: None,
+                },
+                1_000,
+            )
+            .unwrap();
+    }
+    let order: Vec<String> = read(&demo, &demo.worker).into_iter().map(|m| m.body).collect();
+    assert_eq!(order, ["person one", "person two", "answer", "note one", "note two", "nudge"]);
+}
+
+#[test]
 fn a_worker_with_more_waiting_is_not_reminded_until_it_has_read_it_all() {
     // Its turn ends with its task unfinished and a line still waiting: it is not silent,
     // it has not been brought everything. The reminder comes when nothing waits.

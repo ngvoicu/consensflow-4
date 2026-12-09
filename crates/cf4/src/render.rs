@@ -679,6 +679,16 @@ fn reply_at(
             let _ = writeln!(out, "The user was told {} is checked.", task.id);
         }
     }
+    if let (Some(role), BoardCall::Ask { .. }, BoardReply::Message { message }) = (caller_role, call, reply) {
+        if message.withheld.is_none() {
+            if role.takes_tasks() {
+                let _ =
+                    writeln!(out, "End your turn now and wait — the answer arrives on your next turn once you stop.");
+            } else {
+                let _ = writeln!(out, "The reply will arrive in your inbox after your current turn ends.");
+            }
+        }
+    }
     out
 }
 
@@ -1112,6 +1122,33 @@ mod tests {
             again: false,
         });
         assert!(first.starts_with("You are a worker.\n---\nm-4 · task from chief"), "{first}");
+    }
+
+    #[test]
+    fn an_ask_says_to_end_the_turn_and_wait_by_role_and_a_say_says_no_more() {
+        let sent = BoardReply::Message { message: note(MessageKind::Question, "chief", None) };
+        let ask = BoardCall::Ask { question: "Which greeting?".to_owned(), task_id: None };
+        for channel in [Channel::Cli, Channel::Mcp] {
+            let text = reply_for_call(channel, Some(MemberRole::Worker), &ask, &sent);
+            let mut lines = text.lines();
+            assert_eq!(lines.next(), Some("m-4 is sent to chief."));
+            assert_eq!(
+                lines.next(),
+                Some("End your turn now and wait — the answer arrives on your next turn once you stop.")
+            );
+            assert_eq!(lines.next(), None, "{text}");
+
+            for role in [MemberRole::Chief, MemberRole::Lead] {
+                let text = reply_for_call(channel, Some(role), &ask, &sent);
+                let mut lines = text.lines();
+                assert_eq!(lines.next(), Some("m-4 is sent to chief."));
+                assert_eq!(lines.next(), Some("The reply will arrive in your inbox after your current turn ends."));
+                assert_eq!(lines.next(), None, "{text}");
+            }
+        }
+
+        let say = BoardCall::Say { to: "chief".to_owned(), body: "Halfway there.".to_owned(), task_id: None };
+        assert_eq!(reply_for_call(Channel::Cli, Some(MemberRole::Worker), &say, &sent), "m-4 is sent to chief.\n");
     }
 
     #[test]

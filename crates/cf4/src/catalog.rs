@@ -329,9 +329,11 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         }),
         "ask" => {
             let description = match role {
-                MemberRole::Chief => "Ask the user a question.",
-                MemberRole::Lead => "Ask the Chief a question when you are blocked.",
-                _ => "Ask whoever gave you your task a question when you are blocked.",
+                MemberRole::Chief => "Ask the user a question. The reply arrives in your inbox after your current turn ends.",
+                MemberRole::Lead => {
+                    "Ask the Chief a question when you are blocked. The reply arrives in your inbox after your current turn ends."
+                }
+                _ => "Ask whoever gave you your task a question when you are blocked, then end your turn to wait for the answer.",
             };
             let schema = if role == MemberRole::Lead {
                 json!({

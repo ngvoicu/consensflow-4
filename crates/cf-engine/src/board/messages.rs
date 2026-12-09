@@ -254,12 +254,15 @@ impl Board {
     pub(super) fn queue_of(&self, member: &Member) -> Result<Vec<Message>, BoardError> {
         let mut waiting = self.unread_in(member)?;
         // Kept in the order they came within each kind: the sort is a stable one.
-        // A Switch's hand-over goes ahead of all: it says what the rest is.
+        // A Switch's hand-over goes ahead of all: it says what the rest is. An answer
+        // goes ahead of the rest, and a nudge behind it: it only repeats what waited.
         waiting.sort_by_key(|message| match (message.kind, message.from) {
             (MessageKind::Handover, _) => 0,
             (MessageKind::Task, _) => 1,
             (_, Party::Person) => 2,
-            _ => 3,
+            (MessageKind::Answer, _) => 3,
+            (MessageKind::Nudge, _) => 5,
+            _ => 4,
         });
         Ok(waiting)
     }
