@@ -660,14 +660,14 @@ fn a_job_a_dispatcher_started_for_the_person_after_the_host_was_killed_is_left_a
     };
     scene.wait_task("T-1", TaskState::Done);
     assert_eq!(gone_of(&picture), Vec::<String>::new(), "ended, and written down for no team member");
-    let said = member_shown(&scene, "w1").note.unwrap_or_default();
-    assert_eq!(
-        said,
-        format!(
-            "started by a process seen under an earlier terminal of its, but not seen itself while that terminal lived, so whose it is is not known, and it is left alone: perl (pid {})",
-            job.pid
-        )
+    let expected = format!(
+        "started by a process seen under an earlier terminal of its, but not seen itself while that terminal lived, so whose it is is not known, and it is left alone: perl (pid {})",
+        job.pid
     );
+    // The note is written as w1's terminal ends, which may come a moment after its task is done.
+    wait(10, "w1's note of the job left alone", || {
+        member_shown(&scene, "w1").note.as_deref() == Some(expected.as_str())
+    });
 }
 
 #[cfg(target_os = "macos")]

@@ -171,6 +171,9 @@ impl Line {
     }
 }
 
+/// Whether a call changes the board, so that the host keeps its receipt (`operation_receipts`)
+/// and a call sent twice is done once. The same calls as `DURABLE_BOARD_MUTATIONS` in the app's
+/// `apps/ui/src/host/link.ts`.
 fn is_durable_mutation(call: &BoardCall) -> bool {
     matches!(
         call,
@@ -178,10 +181,19 @@ fn is_durable_mutation(call: &BoardCall) -> bool {
             | BoardCall::ProjectStart { .. }
             | BoardCall::ProjectClose
             | BoardCall::ProjectResume
+            | BoardCall::ProjectRename { .. }
+            | BoardCall::ProjectDescribe { .. }
+            | BoardCall::ProjectRemove
+            | BoardCall::SpecsSet { .. }
+            | BoardCall::ProjectSpecsSet { .. }
             | BoardCall::MemberAdd { .. }
+            | BoardCall::MemberChange { .. }
             | BoardCall::MemberSwitch { .. }
             | BoardCall::MemberToBackup { .. }
             | BoardCall::MemberNewSession { .. }
+            | BoardCall::MemberTier { .. }
+            | BoardCall::MemberBackup { .. }
+            | BoardCall::MemberHands { .. }
             | BoardCall::MemberRemove { .. }
             | BoardCall::TaskNew { .. }
             | BoardCall::TaskAssign { .. }
@@ -190,9 +202,14 @@ fn is_durable_mutation(call: &BoardCall) -> bool {
             | BoardCall::TaskCheck { .. }
             | BoardCall::TaskFinish { .. }
             | BoardCall::TaskCancel { .. }
+            | BoardCall::TaskDelete { .. }
+            | BoardCall::TasksDeleteFinished
+            | BoardCall::Inbox
             | BoardCall::Say { .. }
             | BoardCall::Ask { .. }
             | BoardCall::Answer { .. }
+            | BoardCall::MessageApprove { .. }
+            | BoardCall::MessageDecline { .. }
     )
 }
 
@@ -722,9 +739,59 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
-    use cf_proto::{BoardView, MemberRole, ProjectView, TaskState, TaskView};
+    use cf_proto::{BoardView, MemberRole, ProjectView, TaskState, TaskView, Tier};
 
     use super::*;
+
+    #[test]
+    fn a_call_that_changes_the_board_carries_an_op_id_and_one_that_only_looks_does_not() {
+        let name = || "w1".to_owned();
+        let changes = [
+            BoardCall::ProjectRename { name: name() },
+            BoardCall::ProjectDescribe { description: "Mine".to_owned() },
+            BoardCall::ProjectRemove,
+            BoardCall::SpecsSet { on: true, folder: None, variant: None },
+            BoardCall::ProjectSpecsSet { on: None, folder: None, variant: None },
+            BoardCall::MemberChange {
+                name: name(),
+                new_name: None,
+                harness: "claude".to_owned(),
+                model: None,
+                effort: None,
+                read: None,
+                args: Vec::new(),
+            },
+            BoardCall::MemberTier { name: name(), tier: Tier::Standard },
+            BoardCall::MemberBackup {
+                of: name(),
+                name: None,
+                harness: "claude".to_owned(),
+                model: None,
+                effort: None,
+                read: None,
+                args: Vec::new(),
+            },
+            BoardCall::MemberHands { name: name(), own_hands: true },
+            BoardCall::TaskDelete { task_id: "T-1".to_owned() },
+            BoardCall::TasksDeleteFinished,
+            BoardCall::Inbox,
+            BoardCall::MessageApprove { message_id: "m-1".to_owned(), body: None },
+            BoardCall::MessageDecline { message_id: "m-1".to_owned(), reason: None },
+        ];
+        for call in &changes {
+            assert!(is_durable_mutation(call), "{call:?} changes the board");
+        }
+        let looks = [
+            BoardCall::Show,
+            BoardCall::Log,
+            BoardCall::LogPage { task_id: None, before_id: None, limit: None },
+            BoardCall::ForYou,
+            BoardCall::ProjectList,
+        ];
+        for call in &looks {
+            assert!(!is_durable_mutation(call), "{call:?} only looks");
+        }
+    }
 
     #[test]
     fn the_boards_json_leaves_out_briefs_and_results_and_still_reads_as_a_reply() {
