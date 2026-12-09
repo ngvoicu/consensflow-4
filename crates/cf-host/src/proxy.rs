@@ -157,13 +157,36 @@ impl LocalSide {
     }
 }
 
+/// Returns `true` only when neither `<socket>.lock` nor its sibling `board.sqlite3.lock` is held
+/// by a live host (`T-132 #3`). Missing files are treated as free without creating them; any
+/// contention or unexpected open/lock error fails closed (`false`).
+async fn socket_lock_is_free(socket: &Path) -> bool {
+    let mut sock_lock = socket.to_path_buf().into_os_string();
+    sock_lock.push(".lock");
+    let mut candidates = vec![PathBuf::from(sock_lock)];
+    if let Some(dir) = socket.parent() {
+        candidates.push(dir.join("board.sqlite3.lock"));
+    }
+    tokio::task::spawn_blocking(move || {
+        candidates.into_iter().all(|path| match std::fs::OpenOptions::new().write(true).open(&path) {
+            Ok(file) => file.try_lock().is_ok(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        })
+    })
+    .await
+    .unwrap_or(false)
+}
+
 /// Whether `peer` was started, however far down, by the `cf-host` that answers on `socket`:
-/// `Some(false)` when no host answers there (none runs, so no team terminal does); `None` when
-/// one runs and that cannot be told (its greeting, its process, or the caller's not known).
+/// `Some(false)` when no host answers there and neither its socket nor store lock is held;
+/// `None` when one runs (or appears locked) and that cannot be told.
 pub(crate) async fn peer_under_local_host(socket: &Path, peer: Option<u32>) -> Option<bool> {
     let stream = match wire::connect(socket).await {
         Ok(stream) => stream,
-        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => return Some(false),
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
+            return if socket_lock_is_free(socket).await { Some(false) } else { None };
+        }
         Err(_) => return None,
     };
     let greeted = tokio::time::timeout(
@@ -360,20 +383,20 @@ async fn handle_proxy_client(
     let _ = writer.await;
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use std::io::BufRead as _;
-
     use cf_proto::{HostResponse, MAX_FRAME_BYTES, PROTOCOL_VERSION};
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
     use super::peer_under_local_host;
     use crate::server::WireFrame;
+    use crate::wire::Listener;
 
-    /// A stand-in for this machine's own host: it greets as a host whose process is `host_pid`.
+    /// A stand-in for this machine's own host over [`Listener`] (Unix socket or Windows named
+    /// pipe, `T-134 F-08`): it greets as a host whose process is `host_pid`.
     #[allow(clippy::unwrap_used, reason = "a test's stand-in host: a failure here is the test's answer")]
-    async fn a_local_host(sock: &std::path::Path, host_pid: u32) {
-        let listener = tokio::net::UnixListener::bind(sock).unwrap();
+    fn a_local_host(sock: &std::path::Path, host_pid: u32) {
+        let mut listener = Listener::bind(sock).unwrap();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 tokio::spawn(async move {
@@ -393,7 +416,7 @@ mod tests {
                             arch: std::env::consts::ARCH.to_owned(),
                             hostname: String::new(),
                             home_dir: String::new(),
-                            path_sep: "/".to_owned(),
+                            path_sep: std::path::MAIN_SEPARATOR_STR.to_owned(),
                             capabilities: Vec::new(),
                             max_frame_bytes: MAX_FRAME_BYTES as u64,
                         };
@@ -409,40 +432,51 @@ mod tests {
         });
     }
 
-    /// A program that stays a while, and one it started: what it says first is that one's pid.
-    #[allow(clippy::unwrap_used, reason = "a test's stand-in processes: a failure here is the test's answer")]
-    fn a_tree() -> (std::process::Child, u32) {
-        let mut parent =
-            cf_process::Program::new("/bin/sh").args(["-c", "sleep 30 & echo $!; wait"]).spawn_piped().unwrap();
-        let mut first = String::new();
-        std::io::BufReader::new(parent.stdout.take().unwrap()).read_line(&mut first).unwrap();
-        (parent, first.trim().parse().unwrap())
+    #[allow(clippy::unwrap_used, reason = "a test's stand-in child: a failure here is the test's answer")]
+    fn a_sleeper() -> std::process::Child {
+        #[cfg(unix)]
+        let cmd = cf_process::Program::new("/bin/sh").args(["-c", "sleep 30"]);
+        #[cfg(windows)]
+        let cmd = cf_process::Program::new("cmd").args(["/C", "ping -n 30 127.0.0.1 > nul"]);
+        cmd.spawn_piped().unwrap()
     }
 
-    fn end(mut tree: (std::process::Child, u32)) {
-        let _ = cf_process::Program::new("kill").args([tree.1.to_string()]).output();
-        let _ = tree.0.kill();
-        let _ = tree.0.wait();
-    }
-
-    /// `A11-08` (`T-125 F-02`): a proxy with no board of its own refuses a person-only request
-    /// from a process this machine's host started (a team member's terminal), takes one from
-    /// a process outside it, and with no local host running takes it from anyone; where the
-    /// caller cannot be told, it is refused.
+    /// `A11-08` (`T-125 F-02`, `T-132 #3`, `T-134 F-08`): a proxy without a board refuses a
+    /// person-only request from a process started by this machine's host, allows one outside it,
+    /// allows requests only when neither the socket answers nor its lock is held, and fails
+    /// closed when the lock is held or the caller PID is unknown.
     #[tokio::test]
     async fn a_proxy_without_a_board_tells_a_local_team_terminal_by_the_local_host() {
         let tmp = tempfile::tempdir().unwrap();
         let sock = tmp.path().join("host.sock");
         assert_eq!(peer_under_local_host(&sock, Some(std::process::id())).await, Some(false), "no host runs");
         assert_eq!(peer_under_local_host(&sock, None).await, Some(false), "no host runs");
+        assert!(!tmp.path().join("host.sock.lock").exists(), "probing must not create lock files");
 
-        let host = a_tree();
-        let outside = a_tree();
-        a_local_host(&sock, host.0.id()).await;
-        assert_eq!(peer_under_local_host(&sock, Some(host.1)).await, Some(true), "started by the host");
-        assert_eq!(peer_under_local_host(&sock, Some(outside.1)).await, Some(false), "not the host's");
-        assert_eq!(peer_under_local_host(&sock, None).await, None, "the caller is not known");
-        end(host);
-        end(outside);
+        // Holding either `<socket>.lock` or `board.sqlite3.lock` while the socket is absent fails closed.
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(tmp.path().join("host.sock.lock"))
+            .unwrap();
+        lock_file.try_lock().unwrap();
+        assert_eq!(peer_under_local_host(&sock, Some(std::process::id())).await, None, "held socket lock fails closed");
+        drop(lock_file);
+        assert_eq!(peer_under_local_host(&sock, Some(std::process::id())).await, Some(false), "released lock allows");
+
+        let mut child = a_sleeper();
+        let mut sibling = a_sleeper();
+        let host_sock = tmp.path().join("host-self.sock");
+        let other_sock = tmp.path().join("host-sibling.sock");
+        a_local_host(&host_sock, std::process::id());
+        a_local_host(&other_sock, sibling.id());
+        assert_eq!(peer_under_local_host(&host_sock, Some(child.id())).await, Some(true), "started by the host");
+        assert_eq!(peer_under_local_host(&other_sock, Some(child.id())).await, Some(false), "not the host's");
+        assert_eq!(peer_under_local_host(&host_sock, None).await, None, "the caller is not known");
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = sibling.kill();
+        let _ = sibling.wait();
     }
 }

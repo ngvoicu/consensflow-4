@@ -102,6 +102,27 @@ fn is_file(path: &Path) -> Option<bool> {
     }
 }
 
+/// Whether descending into `folder` (at `down` hops beneath the scan root, out of at most `depth`)
+/// can possibly reach a file whose `/`-normalized path ends with `ends_with` (`T-132 #7`).
+/// At `down == depth`, any match must sit directly inside `folder`, so any parent directory
+/// segment named in `ends_with` (such as `/<session>/session.jsonl`) must match `folder`.
+fn dir_could_match(folder: &Path, down: usize, depth: usize, ends_with: &str) -> bool {
+    if down == 0 || down < depth {
+        return true;
+    }
+    let normalized = ends_with.trim_start_matches('/');
+    let Some((dir_part, _file_part)) = normalized.rsplit_once('/') else {
+        return true;
+    };
+    let required: Vec<&str> = dir_part.split('/').filter(|seg| !seg.is_empty()).collect();
+    if required.is_empty() {
+        return true;
+    }
+    let shown = folder.to_string_lossy().replace('\\', "/");
+    let actual: Vec<&str> = shown.split('/').filter(|seg| !seg.is_empty()).collect();
+    actual.len() >= required.len() && actual[actual.len() - required.len()..] == required[..]
+}
+
 /// The one file under `dir`, at most `depth` folders down, whose path ends with `ends_with`
 /// (preferring an uncompressed match, and falling back to `<ends_with>.zst` when present).
 fn find_under(dir: &Path, depth: usize, ends_with: &str) -> Result<PathBuf, NotFound> {
@@ -147,8 +168,12 @@ fn find_under(dir: &Path, depth: usize, ends_with: &str) -> Result<PathBuf, NotF
                     None => unsure = true,
                 }
             }
-            if down < depth && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                folders.push((path, down + 1));
+            if down < depth && dir_could_match(&path, down + 1, depth, ends_with) {
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => folders.push((path, down + 1)),
+                    Ok(_) => {}
+                    Err(_) => unsure = true,
+                }
             }
         }
     }
@@ -1458,6 +1483,23 @@ mod tests {
         }
         assert!(matches!(found, Err(NotFound::Unsure(_))), "{found:?}");
         assert!(matches!(find_under(&tmp.path().join("gone"), 3, "-abc.jsonl"), Err(NotFound::Absent(_))));
+
+        // An unreadable sibling folder whose name cannot satisfy `ends_with`'s directory segment
+        // leaves the lookup `Absent`; an unreadable folder matching that segment stays `Unsure`
+        // (`T-132 #7`).
+        let root = tmp.path().join("sessions");
+        let other = root.join("other-session");
+        let target = root.join("want-session");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let miss = find_under(&root, 1, "/want-session/session.jsonl");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let blocked = find_under(&root, 1, "/want-session/session.jsonl");
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(miss, Err(NotFound::Absent(_))), "{miss:?}");
+        assert!(matches!(blocked, Err(NotFound::Unsure(_))), "{blocked:?}");
     }
 
     /// Why a record was not read names where it was looked for, the home folder as `~`: what a
