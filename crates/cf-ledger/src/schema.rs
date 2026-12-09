@@ -6,12 +6,12 @@ use rusqlite::Row;
 use crate::{Check, LedgerError, Member, Message, Party, Project, Route, Task};
 
 /// The store's layout as this code reads and writes it, made whole when the store is new.
-pub const SCHEMA_VERSION: i64 = 35;
+pub const SCHEMA_VERSION: i64 = 36;
 
 /// The first layout a store is brought up from (the owner, 2026-12-01: "preserve the previous
 /// board layout before asking me to put a real project on it"). A store of it or of a later
-/// one is copied aside and brought up to [`SCHEMA_VERSION`] by [`UPGRADES`], in one change; one
-/// of an earlier layout of this alpha is refused. Each kept layout is in `layouts/`, as it
+/// one is brought up in-place to [`SCHEMA_VERSION`] by [`UPGRADES`], inside one transaction;
+/// one of an earlier layout of this alpha is refused. Each kept layout is in `layouts/`, as it
 /// was made new, never changed: a test brings each up and compares it with a new store.
 pub(crate) const KEPT_FROM: i64 = 21;
 
@@ -31,6 +31,7 @@ pub(crate) const UPGRADES: &[&str] = &[
     include_str!("../upgrades/33.sql"),
     include_str!("../upgrades/34.sql"),
     include_str!("../upgrades/35.sql"),
+    include_str!("../upgrades/36.sql"),
 ];
 
 pub(crate) const SCHEMA: &str = "
@@ -240,14 +241,18 @@ CREATE INDEX tasks_of_project ON tasks (project_id, id);
 CREATE INDEX tasks_by_assignee_state ON tasks (assignee, state);
 CREATE INDEX tasks_by_given_by ON tasks (given_by);
 CREATE INDEX tasks_by_first_given_to ON tasks (first_given_to);
+CREATE INDEX tasks_by_parent_feature ON tasks (parent_feature_id);
+CREATE INDEX tasks_by_continue_from ON tasks (continue_from_task_id);
 CREATE INDEX messages_of_project_to ON messages (project_id, to_member, id);
 CREATE INDEX messages_from_kind ON messages (from_member, kind, id);
 CREATE INDEX messages_by_reply_to ON messages (reply_to);
 CREATE INDEX messages_of_project ON messages (project_id, id);
 CREATE INDEX messages_of_project_task ON messages (project_id, task_id, id);
+CREATE INDEX messages_by_task ON messages (task_id);
 CREATE INDEX members_by_backup_of ON members (backup_of);
 CREATE INDEX earlier_conversations_of_member ON earlier_conversations (member_id, id);
 CREATE INDEX earlier_conversations_by_task ON earlier_conversations (member_id, task_id, id);
+CREATE INDEX earlier_conversations_by_task_id ON earlier_conversations (task_id);
 CREATE TABLE task_dependencies (
     task_id       INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
     needs_task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -270,6 +275,8 @@ CREATE TABLE pending_handoffs (
     why           TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL
 );
+CREATE INDEX pending_handoffs_by_from_member ON pending_handoffs (from_member);
+CREATE INDEX pending_handoffs_by_to_member ON pending_handoffs (to_member);
 CREATE TABLE member_cooldowns (
     member_id INTEGER PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
     until_ms  INTEGER NOT NULL,
@@ -284,6 +291,7 @@ CREATE TABLE run_grants (
     revoked_at_ms INTEGER
 );
 CREATE INDEX run_grants_by_member_task ON run_grants (member_id, task_id);
+CREATE INDEX run_grants_by_task ON run_grants (task_id);
 CREATE TABLE app_settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL

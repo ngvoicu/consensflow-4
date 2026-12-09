@@ -398,7 +398,7 @@ fn layout_of(conn: &Connection) -> Vec<String> {
 }
 
 #[test]
-fn a_store_of_a_kept_layout_is_brought_up_whole_and_a_copy_of_it_is_kept_beside_it() {
+fn a_store_of_a_kept_layout_is_brought_up_whole_without_leaving_a_backup() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
     a_store_of_layout(&path, 21);
@@ -414,12 +414,9 @@ fn a_store_of_a_kept_layout_is_brought_up_whole_and_a_copy_of_it_is_kept_beside_
     // order they were written in.
     assert_eq!(store.next_in_line(1).unwrap().map(|t| t.id), Some(2));
     drop(store);
-    // A copy of the store as it was, beside it, untouched.
-    let kept = tmp.path().join("board.sqlite3.layout-21");
-    let old = Connection::open(&kept).unwrap();
-    assert_eq!(old.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 21);
-    assert_eq!(old.query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get::<_, i64>(0)).unwrap(), 3);
-    // Opened again, it is the current layout, and nothing is brought up or copied twice.
+    // No backup of the store as it was is left beside it.
+    assert!(!tmp.path().join("board.sqlite3.layout-21").exists());
+    // Opened again, it is the current layout, and nothing is brought up twice.
     let again = Connection::open(&path).unwrap();
     assert_eq!(again.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
     drop(again);
@@ -443,7 +440,6 @@ fn a_store_of_layout_27_brought_up_takes_a_workers_second_open_task_beside_the_f
     store.task_set_state(2, TaskState::Queued, 5).unwrap();
     let open: Vec<i64> = store.open_tasks_of(1).unwrap().iter().map(|task| task.id).collect();
     assert_eq!(open, [1, 2]);
-    assert!(tmp.path().join("board.sqlite3.layout-27").exists(), "a copy of it as it was");
 }
 
 /// The owner's installed build is of layout 28, where several members may share a role and
@@ -505,7 +501,6 @@ fn a_store_of_layout_28_brought_up_keeps_its_team_and_two_members_of_one_slot_as
     );
     assert_eq!(store.unread_for_member(2).unwrap().iter().map(|m| m.task_id).collect::<Vec<_>>(), [Some(4)]);
     assert_eq!(store.tasks(1).unwrap().len(), 5);
-    assert!(tmp.path().join("board.sqlite3.layout-28").exists(), "a copy of it as it was");
 }
 
 #[test]
@@ -582,7 +577,6 @@ fn a_store_of_either_build_of_layout_26_is_brought_up_with_its_messages_intact()
             unread.contains(&"Waiting for approval.".to_owned()) && !unread.contains(&"Declined.".to_owned()),
             "{file}: {unread:?}"
         );
-        assert!(tmp.path().join("board.sqlite3.layout-26").exists(), "{file}: a copy of it as it was");
     }
 }
 
@@ -771,7 +765,6 @@ fn a_store_of_layout_29_brought_up_keeps_its_team_and_copies_what_its_coordinato
     assert_eq!(store.said_of(1).unwrap(), []);
     let lines = [said(Sayer::Person, "Decided.", Some(1))];
     assert_eq!(store.said_copy(&copy(1, Some(&lines), true, None), 2).unwrap(), 1);
-    assert!(tmp.path().join("board.sqlite3.layout-29").exists(), "a copy of it as it was");
 }
 
 #[test]
@@ -798,8 +791,6 @@ fn layout_31_tables_and_pragmas_work() {
     let path = tmp.path().join("board.sqlite3");
     a_store_of_layout(&path, 30);
     let store = Ledger::open(&path).unwrap();
-    assert!(tmp.path().join("board.sqlite3.layout-30").exists());
-    assert!(!tmp.path().join("board.sqlite3.layout-30.tmp").exists());
     let timeout: i64 = store.conn().query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
     assert_eq!(timeout, 5000);
 
@@ -859,7 +850,6 @@ fn layout_31_upgrades_to_32_flattening_multi_role_members_and_archiving_task_con
         .unwrap();
     }
     let store = Ledger::open(&path).unwrap();
-    assert!(tmp.path().join("board.sqlite3.layout-31").exists());
     let w1 = store.member(1).unwrap().unwrap();
     assert_eq!(w1.role, MemberRole::Worker);
     assert_eq!(w1.roles, vec![MemberRole::Worker], "multi-role flattened to primary role");
@@ -936,7 +926,6 @@ fn a_store_of_layout_33_upgrades_cleanly_to_34() {
         .unwrap();
     }
     let store = Ledger::open(&path).unwrap();
-    assert!(tmp.path().join("board.sqlite3.layout-33").exists());
     // Chief keeps own_hands; leads have own_hands cleared.
     let chief = store.member(2).unwrap().unwrap();
     let lead1 = store.member(3).unwrap().unwrap();
@@ -1032,10 +1021,200 @@ fn the_pagination_and_receipt_indexes_are_on_a_new_store_and_on_one_brought_up_f
     let path = tmp.path().join("board.sqlite3");
     a_store_of_layout(&path, 34);
     let store = Ledger::open(&path).unwrap();
-    assert!(tmp.path().join("board.sqlite3.layout-34").exists(), "a copy of it as it was");
     let brought_up = layout_of(&store.conn());
     for index in want {
         assert!(brought_up.iter().any(|line| line == index), "layout 34 brought up lacks {index}");
     }
     assert_eq!(brought_up, fresh_layout, "layout 34 brought up is the layout a new store has");
+}
+
+#[test]
+fn every_foreign_key_is_the_leading_part_of_a_non_partial_index_or_the_primary_key() {
+    let ledger = Ledger::in_memory().unwrap();
+    let conn = ledger.conn();
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(!tables.is_empty(), "no tables found");
+    for table in &tables {
+        // The table's primary key columns, in key order.
+        let mut pk_rows: Vec<(i64, String)> = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .unwrap()
+            .query_map([], |row| Ok((row.get::<_, i64>(5)?, row.get::<_, String>(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|(pk, _)| *pk > 0)
+            .collect();
+        pk_rows.sort_by_key(|(pk, _)| *pk);
+        let pk_cols: Vec<String> = pk_rows.into_iter().map(|(_, name)| name).collect();
+        // The key columns of each non-partial index on the table, in index order.
+        // A partial index (WHERE ...) cannot serve every foreign-key lookup, so it
+        // never counts here.
+        let indexes: Vec<(String, i64)> = conn
+            .prepare(&format!("PRAGMA index_list({table})"))
+            .unwrap()
+            .query_map([], |row| Ok((row.get::<_, String>(1)?, row.get::<_, i64>(4)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let mut index_cols: Vec<Vec<Option<String>>> = Vec::new();
+        for (index, partial) in &indexes {
+            if *partial != 0 {
+                continue;
+            }
+            let mut key_rows: Vec<(i64, Option<String>)> = conn
+                .prepare(&format!("PRAGMA index_xinfo({index})"))
+                .unwrap()
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                })
+                .unwrap()
+                .map(Result::unwrap)
+                .filter(|(_, _, _, _, key)| *key == 1)
+                .map(|(seqno, cid, name, coll, _)| {
+                    let usable = if cid < 0 || !coll.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("BINARY")) {
+                        None
+                    } else {
+                        name
+                    };
+                    (seqno, usable)
+                })
+                .collect();
+            key_rows.sort_by_key(|(seqno, _)| *seqno);
+            index_cols.push(key_rows.into_iter().map(|(_, name)| name).collect());
+        }
+        // Each foreign key's child columns, grouped by key and in key order.
+        let fk_rows: Vec<(i64, i64, String)> = conn
+            .prepare(&format!("PRAGMA foreign_key_list({table})"))
+            .unwrap()
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(3)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let mut by_id: std::collections::BTreeMap<i64, Vec<(i64, String)>> = std::collections::BTreeMap::new();
+        for (id, seq, column) in fk_rows {
+            by_id.entry(id).or_default().push((seq, column));
+        }
+        for (fk_id, mut columns) in by_id {
+            columns.sort_by_key(|(seq, _)| *seq);
+            let fk_cols: Vec<String> = columns.into_iter().map(|(_, name)| name).collect();
+            let is_prefix = |cols: &[String]| {
+                fk_cols.len() <= cols.len()
+                    && cols[..fk_cols.len()].iter().zip(&fk_cols).all(|(col, fk)| col.eq_ignore_ascii_case(fk))
+            };
+            let is_index_prefix = |cols: &[Option<String>]| {
+                fk_cols.len() <= cols.len()
+                    && cols[..fk_cols.len()]
+                        .iter()
+                        .zip(&fk_cols)
+                        .all(|(col, fk)| col.as_deref().is_some_and(|col| col.eq_ignore_ascii_case(fk)))
+            };
+            let covered = is_prefix(&pk_cols) || index_cols.iter().any(|cols| is_index_prefix(cols));
+            assert!(
+                covered,
+                "table {table} foreign key {fk_id} ({}) has no leading non-partial index or primary-key prefix",
+                fk_cols.join(", ")
+            );
+        }
+    }
+}
+
+#[test]
+fn removing_a_project_and_deleting_a_task_scan_no_table_and_build_no_autoindex() {
+    let ledger = Ledger::in_memory().unwrap();
+    let conn = ledger.conn();
+    let foreign_keys: i64 = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0)).unwrap();
+    assert_eq!(foreign_keys, 1, "foreign keys must be on for this check");
+    // Every statement `Ledger::project_remove` runs, verbatim, plus a single task delete.
+    let statements = [
+        "UPDATE messages SET reply_to = NULL WHERE project_id = ?1",
+        "DELETE FROM messages WHERE project_id = ?1",
+        "DELETE FROM earlier_conversations WHERE member_id IN (SELECT id FROM members WHERE project_id = ?1)",
+        "UPDATE tasks SET parent_feature_id = NULL, continue_from_task_id = NULL WHERE project_id = ?1",
+        "DELETE FROM tasks WHERE project_id = ?1",
+        "UPDATE members SET backup_of = NULL WHERE project_id = ?1",
+        "DELETE FROM members WHERE project_id = ?1",
+        "DELETE FROM projects WHERE id = ?1",
+        "DELETE FROM tasks WHERE id = ?1",
+    ];
+    for statement in statements {
+        let rows: Vec<(i64, String, i64, i64, Option<String>)> = conn
+            .prepare(&format!("EXPLAIN {statement}"))
+            .unwrap()
+            .query_map([1_i64], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let dump = || {
+            rows.iter()
+                .map(|(id, opcode, p1, p2, p4)| format!("{id} {opcode} {p1} {p2} {p4:?}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        // Walk the plan in order: each `ON DELETE CASCADE` trigger sub-program restarts
+        // at address 0 and reuses cursor ids, so the set of real cursors must be reset
+        // there and updated as cursors are opened and closed along the way.
+        let mut real_cursors: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        let mut autoindexes: Vec<&(i64, String, i64, i64, Option<String>)> = Vec::new();
+        let mut scans: Vec<&(i64, String, i64, i64, Option<String>)> = Vec::new();
+        for row in &rows {
+            let (addr, opcode, p1, _, _) = row;
+            if *addr == 0 {
+                real_cursors.clear();
+            }
+            match opcode.as_str() {
+                "OpenRead" | "OpenWrite" | "OpenDup" => {
+                    real_cursors.insert(*p1);
+                }
+                "OpenEphemeral" | "OpenPseudo" | "SorterOpen" | "Close" => {
+                    real_cursors.remove(p1);
+                }
+                "OpenAutoindex" => {
+                    autoindexes.push(row);
+                    real_cursors.remove(p1);
+                }
+                "Rewind" | "Last" if real_cursors.contains(p1) => {
+                    scans.push(row);
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            autoindexes.is_empty(),
+            "statement builds an autoindex: {statement}\n{}\nautoindex rows: {autoindexes:?}",
+            dump()
+        );
+        assert!(
+            scans.is_empty(),
+            "statement scans a table or index in full: {statement}\n{}\nscanning rows: {scans:?}",
+            dump()
+        );
+    }
+}
+
+#[test]
+fn a_file_backed_store_uses_a_32_mib_page_cache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open(&tmp.path().join("board.sqlite3")).unwrap();
+    let cache_size: i64 = ledger.conn().query_row("PRAGMA cache_size", [], |row| row.get(0)).unwrap();
+    assert_eq!(cache_size, -32768);
 }

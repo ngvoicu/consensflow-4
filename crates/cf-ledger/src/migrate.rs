@@ -1,4 +1,4 @@
-//! Database opening, atomic migration backups, layout upgrades, and read-only diagnostics (`ARCH-25`).
+//! Database opening, layout upgrades, and read-only diagnostics (`ARCH-25`).
 
 use std::cell::Cell;
 use std::path::Path;
@@ -97,25 +97,7 @@ impl Ledger {
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        // A store of a kept layout is copied aside, as it is, before it is brought up: staged
-        // via a temporary file and atomically renamed to `<file>.layout-<n>` so an interrupted
-        // backup never leaves a corrupt partial snapshot.
-        let found: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if (KEPT_FROM..SCHEMA_VERSION).contains(&found) {
-            let mut kept = path.as_os_str().to_owned();
-            kept.push(format!(".layout-{found}"));
-            let kept = std::path::PathBuf::from(kept);
-            if !kept.exists() {
-                let mut tmp = kept.as_os_str().to_owned();
-                tmp.push(".tmp");
-                let tmp = std::path::PathBuf::from(tmp);
-                if tmp.exists() {
-                    let _ = std::fs::remove_file(&tmp);
-                }
-                conn.execute("VACUUM INTO ?1", [tmp.to_string_lossy()])?;
-                std::fs::rename(&tmp, &kept)?;
-            }
-        }
+        conn.pragma_update(None, "cache_size", -32768)?;
         Self::prepared(conn)
     }
 

@@ -1,4 +1,4 @@
--- Layout 33 -> 34 (2026-12-08, v4.0.0-alpha.10):
+-- Layout 33 -> 34 (2026-12-08):
 -- 1. switches.swap + switches.why for atomic Lead <-> backup exchange and SwitchCause tracking.
 -- 2. Clear own_hands on all leads (Chief is the sole holder of own_hands).
 -- 3. Clear legacy tier-less route_role (named_role) so (route_role, NULL) is a true tier-less route.

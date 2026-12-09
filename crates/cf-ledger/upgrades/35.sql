@@ -1,4 +1,4 @@
--- Layout 34 -> 35 (2026-12-09, v4.0.0-alpha.17):
+-- Layout 34 -> 35 (2026-12-09):
 -- 1. messages_of_project + messages_of_project_task for Ledger::messages_page pagination.
 -- 2. operation_receipts_created_at for TTL pruning of operation_receipts.
 CREATE INDEX IF NOT EXISTS messages_of_project ON messages (project_id, id);
