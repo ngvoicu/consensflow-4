@@ -104,7 +104,9 @@ fn a_read_whose_answer_was_lost_is_answered_again_with_the_same_message() {
 fn a_leads_finish_and_its_result_are_kept_whole_or_not_at_all() {
     let mut scene = Scene::apart_crashing_at("a task reported, its result not yet queued");
     let (first, again) = (scene.o("finish-1.txt"), scene.o("finish-2.txt"));
-    scene.member("chief", "chief", &["cf4 inbox > /dev/null"]);
+    // Keep the Chief's stand-in silent (no `cf4 inbox`) so `team start chief` below cannot
+    // race ahead of `team stop chief` and mark `Result(T-1)` read before `waiting_for`.
+    scene.member("chief", "chief", &[]);
     scene.member(
         "lead1",
         "lead",
