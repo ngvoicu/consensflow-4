@@ -37,7 +37,7 @@ jobs:
         run: |
           echo "::error::feeds.yml promotes only from main (this run is on ${GITHUB_REF})" >&2
           exit 1
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -59,7 +59,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/signer"
           cp target/release/cf-host "$RUNNER_TEMP/signer/cf-host"
           echo "sha256=$(sha256sum "$RUNNER_TEMP/signer/cf-host" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: feeds-signer
           path: ${{ runner.temp }}/signer/cf-host
@@ -99,7 +99,7 @@ jobs:
           mkdir -p "$WORK/assets"
           { echo "WORK=$WORK"; echo "CF_HOST=$RUNNER_TEMP/signer/cf-host"; } >> "$GITHUB_ENV"
           echo "promoting $VERSION (dry_run=$DRY_RUN)"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: feeds-signer
           path: ${{ runner.temp }}/signer
@@ -117,7 +117,7 @@ jobs:
             echo "::error::cf-host release without a subcommand should refuse" >&2; exit 1
           fi
           grep -q 'usage: cf-host release' "$WORK/probe.txt"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           path: feed-publisher

@@ -32,7 +32,7 @@ jobs:
       notes_sha256: ${{ steps.notes.outputs.notes_sha256 }}
       pub_date: ${{ steps.notes.outputs.pub_date }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - id: meta
@@ -164,7 +164,7 @@ jobs:
           echo "feed pubDate: $PUB_DATE"
           echo "----- release notes body -----"
           cat "$OUT/release-notes-body.md"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           # Not `release-*`: publish downloads that pattern as release assets.
           name: meta-release-notes
@@ -192,7 +192,7 @@ jobs:
             host_target: darwin-x64
             digest_key: sha_darwin_x64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Setup pinned Rust + target
@@ -208,7 +208,7 @@ jobs:
           workspaces: |
             . -> target
             apps/desktop -> apps/desktop/target
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
       - name: Setup pnpm
@@ -278,7 +278,7 @@ jobs:
           [ -n "$DIGEST" ] || { echo "::error::nothing to hand over" >&2; exit 1; }
           echo "$DIGEST_KEY=$DIGEST" >> "$GITHUB_OUTPUT"
           echo "$DIGEST" | tr ',' '\n'
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-macos-${{ matrix.arch }}
           path: ${{ runner.temp }}/out/*
@@ -293,7 +293,7 @@ jobs:
       sha_windows_x64: ${{ steps.digest.outputs.sha_windows_x64 }}
       unsigned_binaries_artifact_id: ${{ steps.unsigned-binaries.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Setup pinned Rust
@@ -309,7 +309,7 @@ jobs:
           workspaces: |
             . -> target
             apps/desktop -> apps/desktop/target
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
       - name: Setup pnpm
@@ -369,7 +369,7 @@ jobs:
           [ -n "$DIGEST" ] || { echo "::error::nothing to hand over" >&2; exit 1; }
           echo "$DIGEST_KEY=$DIGEST" >> "$GITHUB_OUTPUT"
           echo "$DIGEST" | tr ',' '\n'
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-windows-x64
           path: ${{ runner.temp }}/out/*
@@ -380,7 +380,7 @@ jobs:
       - name: Upload unsigned cf-desktop.exe, cf-host.exe and cf4.exe for SignPath (signing tag pushes only)
         id: unsigned-binaries
         if: github.event_name == 'push' && vars.SIGNPATH_ORG_ID != '' && vars.SIGNPATH_PROJECT_SLUG != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-unsigned-binaries
           path: |
@@ -432,7 +432,7 @@ jobs:
             echo "::error::the windows job uploaded no windows-unsigned-binaries artifact" >&2
             exit 1
           fi
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # The packager stamps RELEASE-INFO.json and the portable exe from git (revision, commit count).
           fetch-depth: 0
@@ -440,7 +440,7 @@ jobs:
       - name: Install NSIS (makensis)
         shell: pwsh
         run: choco install -y nsis --version="$env:NSIS_VERSION" --no-progress
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: release-windows-x64
           path: ${{ runner.temp }}/unsigned
@@ -610,7 +610,7 @@ jobs:
           PY
       - name: Upload the unsigned portable exe and setup exe for SignPath
         id: unsigned-installers
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-unsigned-installers
           path: |
@@ -692,7 +692,7 @@ jobs:
           [ -n "$DIGEST" ] || { echo "::error::nothing to hand over" >&2; exit 1; }
           echo "$DIGEST_KEY=$DIGEST" >> "$GITHUB_OUTPUT"
           echo "$DIGEST" | tr ',' '\n'
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-windows-x64-signed
           path: ${{ runner.temp }}/out/*
@@ -723,7 +723,7 @@ jobs:
             runner: ubuntu-24.04-arm
             digest_key: sha_linux_arm64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install musl toolchain
         run: |
           sudo apt-get update -qq
@@ -775,7 +775,7 @@ jobs:
           [ -n "$DIGEST" ] || { echo "::error::nothing to hand over" >&2; exit 1; }
           echo "$DIGEST_KEY=$DIGEST" >> "$GITHUB_OUTPUT"
           echo "$DIGEST" | tr ',' '\n'
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.host_target }}
           path: ${{ runner.temp }}/out/*
@@ -807,11 +807,11 @@ jobs:
       PRERELEASE: ${{ needs.verify-tag.outputs.prerelease }}
       PUB_DATE: ${{ needs.verify-tag.outputs.pub_date }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: ${{ runner.temp }}/artifacts
           pattern: release-*
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: meta-release-notes
           path: ${{ runner.temp }}/meta-release-notes
@@ -1208,7 +1208,7 @@ jobs:
           echo "published $TAG"
       - name: Fetch the feed publisher from this exact commit (tag pushes only)
         if: github.event_name == 'push'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           path: feed-publisher
