@@ -435,6 +435,46 @@ describe("what the person types", () => {
     expect(truncatedCount).toBeGreaterThanOrEqual(1);
   });
 
+  it("writes a chunked replay to the screen once, every byte in order, even a character cut between chunks", async () => {
+    const host = new FakeHost();
+    const screen = new Shown();
+    const session = new PaneSession({ bridge: host, paneId: "p1", screen });
+    const attaching = session.attach();
+    host.answer({ kind: "paneAttached", pane: pane(11), replay_base64: "", replay_end_seq: 11, truncated: false, attach: 4, replay_chunked: true });
+    await attaching;
+    // "é" is two bytes; the host cuts the history between them.
+    const history = text("one-two-é!");
+    const pieces = [history.subarray(0, 4), history.subarray(4, 9), history.subarray(9)];
+    let start = 0;
+    pieces.forEach((piece, at) => {
+      host.say({ event: "paneReplayChunk", pane_id: "p1", attach: 4, start_seq: start, end_seq: start + piece.length, data_base64: toBase64(piece), done: at === pieces.length - 1, truncated: false });
+      start += piece.length;
+    });
+    expect(screen.log).toEqual(["one-two-é!"]);
+    // What comes after is written after it, once.
+    host.say(output(12, "+"));
+    expect(screen.log).toEqual(["one-two-é!", "+"]);
+  });
+
+  it("writes a replay of one chunk as it came, and an empty one not at all", async () => {
+    const host = new FakeHost();
+    const screen = new Shown();
+    const session = new PaneSession({ bridge: host, paneId: "p1", screen });
+    const attaching = session.attach();
+    host.answer({ kind: "paneAttached", pane: pane(4), replay_base64: "", replay_end_seq: 4, truncated: false, attach: 2, replay_chunked: true });
+    await attaching;
+    host.say({ event: "paneReplayChunk", pane_id: "p1", attach: 2, start_seq: 0, end_seq: 4, data_base64: b64("only"), done: true, truncated: false });
+    expect(screen.log).toEqual(["only"]);
+
+    const again = new Shown();
+    const empty = new PaneSession({ bridge: host, paneId: "p1", screen: again });
+    const reattaching = empty.attach();
+    host.answer({ kind: "paneAttached", pane: pane(0), replay_base64: "", replay_end_seq: 0, truncated: false, attach: 3, replay_chunked: true });
+    await reattaching;
+    host.say({ event: "paneReplayChunk", pane_id: "p1", attach: 3, start_seq: 0, end_seq: 0, data_base64: "", done: true, truncated: false });
+    expect(again.log).toEqual([]);
+  });
+
   it("resumes incrementally when (hostId, bootId) match and resets cleanly when bootId rotates", async () => {
     const host = new FakeHost();
     const screen = new Shown();

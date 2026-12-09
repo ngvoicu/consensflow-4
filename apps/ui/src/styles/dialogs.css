@@ -1033,6 +1033,8 @@ dialog.dialog-wide:has(> .team-inbox)[open] { display: flex; flex-direction: col
   color: var(--muted);
 }
 .team-inbox-count { font: 11.5px var(--mono); margin-right: 4px; }
+/* Said when older messages are not loaded yet: the counts and filters are of what is. */
+.team-inbox-partial { margin-left: auto; font-size: 11.5px; color: var(--muted); }
 .team-inbox-chip {
   padding: 1px 9px;
   border-radius: 999px;

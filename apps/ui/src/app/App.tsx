@@ -265,16 +265,20 @@ export function App({
     if (project !== null && listed?.includes(project) && justStarted.current === project) {
       justStarted.current = null;
     }
+    // The shown project is gone from the list (removed elsewhere), unless it was only just
+    // started and the list has yet to name it: what was open on it goes too, and the window's
+    // own dialogs (machines, updates, a new project, the specs defaults) stay.
+    const gone = project !== null && listed !== null && !listed.includes(project) && project !== justStarted.current ? project : null;
+    if (gone !== null) {
+      setOpenTask(null);
+      setDialog((was) => (was && dialogOfProject(was, gone) ? null : was));
+    }
     const next = projectToShow(listed, project, justStarted.current);
     if (next !== null) {
-      if (project !== null) {
-        // The shown project is gone from the list (removed elsewhere): what was open on it goes
-        // too, and the window's own dialogs (machines, updates, a new project) stay.
-        const gone = project;
-        setOpenTask(null);
-        setDialog((was) => (was && dialogOfProject(was, gone) ? null : was));
-      }
       setProject(next);
+    } else if (gone !== null) {
+      // It was the last one: no project is shown.
+      setProject(null);
     }
   }, [projects, project]);
 

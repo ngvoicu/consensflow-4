@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
-// A task's message thread in its drawer, and the Team inbox: every board message, read with
-// `log` (which marks nothing read), with how each stands on its way to its recipient.
+// A task's message thread in its drawer, and the Team inbox: every board message, read a page
+// at a time with `logPage` (which marks nothing read), with how each stands on its way to its
+// recipient.
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -24,6 +25,8 @@ import {
   filtersActive,
   formatUtcTime,
   KIND_LABELS,
+  LOG_PAGE_LIMIT,
+  mergeLatestPage,
   NO_FILTERS,
   sortTaskIds,
 } from "./boardMessages";
@@ -113,9 +116,20 @@ const LOG: MessageView[] = [
   msg(10, { kind: "handover", from: "board", to: "lead1", taskId: "T-10", body: "Hand-over of T-10" }),
 ];
 
-// --- A host that answers `log`, now or when told -----------------------------------------------
+// --- A host that answers `logPage`, now or when told -------------------------------------------
 
 type Pending = { call: BoardCall; resolve: (response: HostResponse) => void };
+type LogPageCall = Extract<BoardCall, { call: "logPage" }>;
+
+/** One page of `messages` as the host reads it: the task's only when named, those before `before_id`, the latest `limit` of them oldest first. */
+function pageOf(messages: readonly MessageView[], call: BoardCall): { messages: MessageView[]; has_more: boolean } {
+  if (call.call !== "logPage") throw new Error(`not a page: ${call.call}`);
+  const { task_id, before_id, limit = LOG_PAGE_LIMIT }: LogPageCall = call;
+  const number = (id: string) => Number(id.slice(2));
+  const before = before_id === undefined ? Number.POSITIVE_INFINITY : number(before_id);
+  const left = messages.filter((one) => (task_id === undefined || one.taskId === task_id) && number(one.id) < before);
+  return { messages: left.slice(Math.max(0, left.length - limit)), has_more: left.length > limit };
+}
 
 function makeHost(options: { log?: MessageView[] | "defer" | string } = {}) {
   const calls: BoardCall[] = [];
@@ -128,7 +142,7 @@ function makeHost(options: { log?: MessageView[] | "defer" | string } = {}) {
         return Promise.resolve({ kind: "ok" });
       }
       calls.push(request.call);
-      if (request.call.call === "log") {
+      if (request.call.call === "logPage") {
         if (log === "defer") {
           const call = request.call;
           return new Promise((resolve) => pending.push({ call, resolve }));
@@ -136,7 +150,7 @@ function makeHost(options: { log?: MessageView[] | "defer" | string } = {}) {
         if (typeof log === "string") {
           return Promise.resolve({ kind: "error", code: "refused", message: log });
         }
-        return Promise.resolve({ kind: "board", reply: { reply: "log", messages: log } });
+        return Promise.resolve({ kind: "board", reply: { reply: "logPage", ...pageOf(log, request.call) } });
       }
       if (request.call.call === "taskAccept") {
         return Promise.resolve({ kind: "board", reply: { reply: "accept", task: request.call.task_id } as never });
@@ -151,11 +165,23 @@ function makeHost(options: { log?: MessageView[] | "defer" | string } = {}) {
     setLog: (next: MessageView[] | "defer" | string) => {
       log = next;
     },
-    logCalls: () => calls.filter((one) => one.call === "log").length,
+    logCalls: () => calls.filter((one) => one.call === "logPage").length,
   };
 }
 
-const answerLog = (messages: MessageView[]): HostResponse => ({ kind: "board", reply: { reply: "log", messages } });
+const answerLog = (messages: MessageView[], has_more = false): HostResponse => ({ kind: "board", reply: { reply: "logPage", messages, has_more } });
+/** The page `call` asks of `messages`, as the host would answer it. */
+const answerPage = (messages: readonly MessageView[], call: BoardCall | undefined): HostResponse => {
+  if (!call) throw new Error("no call waits");
+  return { kind: "board", reply: { reply: "logPage", ...pageOf(messages, call) } };
+};
+
+/** A long log of `count` messages numbered from 1, each on the task `taskOf` gives; read up to `readUpTo`, unread after. */
+const longLog = (count: number, readUpTo = count - 1, taskOf: (n: number) => string | null = () => "T-1"): MessageView[] =>
+  Array.from({ length: count }, (_, at) => {
+    const n = at + 1;
+    return n <= readUpTo ? msg(n, { taskId: taskOf(n), readAtMs: BASE }) : msg(n, { taskId: taskOf(n) });
+  });
 
 let root: Root | null = null;
 afterEach(() => {
@@ -326,13 +352,13 @@ describe("filtering board messages", () => {
 // --- A task's thread in its drawer -------------------------------------------------------------
 
 describe("a task's message thread in its drawer", () => {
-  it("reads the log and shows only this task's messages, oldest first, with how each stands", async () => {
+  it("reads this task's page of the log and shows only its messages, oldest first, with how each stands", async () => {
     const host = makeHost();
     const page = mount(<TaskDrawer bridge={host.bridge} board={makeBoard([task("T-1"), task("T-2")])} task={task("T-1")} onClose={() => undefined} onChanged={() => undefined} />);
     expect(page.querySelector("[data-section='messages'] .drawer-hint")?.textContent).toBe("Reading messages…");
     await settle();
 
-    expect(host.calls).toEqual([{ call: "log" }]);
+    expect(host.calls).toEqual([{ call: "logPage", task_id: "T-1", limit: LOG_PAGE_LIMIT }]);
     const section = page.querySelector("[data-section='messages']")!;
     expect(section.querySelector(".drawer-section-head")?.textContent).toBe("Messages (7)");
     expect(ids(section)).toEqual(["m-1", "m-2", "m-3", "m-4", "m-7", "m-8", "m-9"]);
@@ -456,6 +482,157 @@ describe("a task's message thread in its drawer", () => {
   });
 });
 
+// --- A long thread, a page at a time --------------------------------------------------------------
+
+describe("a fresh latest page over what is loaded", () => {
+  const run = (from: number, to: number, over: Partial<MessageView> = {}) => Array.from({ length: to - from + 1 }, (_, at) => msg(from + at, over));
+  const idsOf = (messages: MessageView[]) => messages.map((one) => one.id);
+
+  it("keeps the earlier pages in front and takes the page's receipts for the messages it shares", () => {
+    const merged = mergeLatestPage({ messages: run(1, 6), hasMore: true, extended: true }, [msg(4, { readAtMs: 9 }), ...run(5, 7)], false);
+    expect(idsOf(merged.messages)).toEqual(["m-1", "m-2", "m-3", "m-4", "m-5", "m-6", "m-7"]);
+    expect(merged.messages[3]?.readAtMs).toBe(9);
+    // Whether more are older is the oldest page's word, not the latest's.
+    expect(merged.hasMore).toBe(true);
+    expect(merged.extended).toBe(true);
+  });
+
+  it("is the page alone when nothing earlier was loaded, nothing is shared, or it reaches back past all", () => {
+    expect(mergeLatestPage({ messages: run(1, 3), hasMore: false, extended: false }, run(2, 4), true)).toEqual({ messages: run(2, 4), hasMore: true, extended: false });
+    expect(mergeLatestPage({ messages: run(1, 3), hasMore: false, extended: true }, run(300, 302), true)).toEqual({ messages: run(300, 302), hasMore: true, extended: false });
+    expect(mergeLatestPage({ messages: run(2, 3), hasMore: true, extended: true }, run(1, 4), false)).toEqual({ messages: run(1, 4), hasMore: false, extended: false });
+  });
+});
+
+describe("a task's long thread, a page at a time", () => {
+  const drawer = (host: ReturnType<typeof makeHost>, one: TaskView, change = 1) => (
+    <TaskDrawer bridge={host.bridge} board={makeBoard([task("T-1"), task("T-2")], change)} task={one} onClose={() => undefined} onChanged={() => undefined} />
+  );
+  const head = (page: HTMLElement) => page.querySelector("[data-section='messages'] .drawer-section-head")?.textContent;
+  const more = (page: HTMLElement) => page.querySelector("[data-section='messages'] .board-messages-more");
+
+  it("reads only the task's latest page, says older ones are left, and puts them in front on asking", async () => {
+    const long = longLog(250);
+    const host = makeHost({ log: long });
+    const page = mount(drawer(host, task("T-1")));
+    await settle();
+    expect(host.calls).toEqual([{ call: "logPage", task_id: "T-1", limit: LOG_PAGE_LIMIT }]);
+    expect(head(page)).toBe("Messages (200+)");
+    expect(ids(page)[0]).toBe("m-51");
+    expect(ids(page).at(-1)).toBe("m-250");
+    // The way to earlier messages is above the oldest-first thread.
+    expect(more(page)?.getAttribute("data-at")).toBe("top");
+    expect(more(page)?.nextElementSibling?.classList.contains("board-messages")).toBe(true);
+
+    host.setLog("defer");
+    act(() => button(page, "Load earlier messages")?.click());
+    expect(host.calls.at(-1)).toEqual({ call: "logPage", task_id: "T-1", before_id: "m-51", limit: LOG_PAGE_LIMIT });
+    expect(button(page, "Loading…")?.disabled).toBe(true);
+    expect(host.pending).toHaveLength(1);
+
+    await act(async () => host.pending[0]?.resolve(answerPage(long, host.pending[0]?.call)));
+    await settle();
+    expect(ids(page)).toEqual(long.map((one) => one.id));
+    expect(head(page)).toBe("Messages (250)");
+    expect(more(page)).toBeNull();
+  });
+
+  it("keeps the earlier pages when the board changes, the newer messages with fresh receipts", async () => {
+    const host = makeHost({ log: longLog(250) });
+    const one = task("T-1");
+    const page = mount(drawer(host, one, 1));
+    await settle();
+    await act(async () => button(page, "Load earlier messages")?.click());
+    await settle();
+    expect(ids(page)).toHaveLength(250);
+    expect(page.querySelector("[data-id='m-250']")?.getAttribute("data-delivery")).toBe("unread");
+
+    // m-250 is read, and m-251 comes: the latest page now starts at m-52.
+    host.setLog(longLog(251, 250));
+    act(() => root?.render(drawer(host, one, 2)));
+    await settle();
+    expect(host.calls.at(-1)).toEqual({ call: "logPage", task_id: "T-1", limit: LOG_PAGE_LIMIT });
+    expect(ids(page)).toEqual(longLog(251).map((each) => each.id));
+    expect(page.querySelector("[data-id='m-250']")?.getAttribute("data-delivery")).toBe("read");
+    expect(page.querySelector("[data-id='m-251']")?.getAttribute("data-delivery")).toBe("unread");
+    expect(head(page)).toBe("Messages (251)");
+    expect(more(page)).toBeNull();
+
+    // More new messages than a page came since: nothing joins them up, so the latest page is all there is.
+    host.setLog(longLog(500));
+    act(() => root?.render(drawer(host, one, 3)));
+    await settle();
+    expect(ids(page)[0]).toBe("m-301");
+    expect(ids(page)).toHaveLength(200);
+    expect(head(page)).toBe("Messages (200+)");
+    expect(button(page, "Load earlier messages")?.disabled).toBe(false);
+  });
+
+  it("joins an earlier page up with a newer latest page that landed while it was on its way", async () => {
+    const host = makeHost({ log: longLog(250) });
+    const one = task("T-1");
+    const page = mount(drawer(host, one, 1));
+    await settle();
+    host.setLog("defer");
+    act(() => button(page, "Load earlier messages")?.click());
+    act(() => root?.render(drawer(host, one, 2)));
+    expect(host.pending.map((each) => each.call)).toEqual([
+      { call: "logPage", task_id: "T-1", before_id: "m-51", limit: LOG_PAGE_LIMIT },
+      { call: "logPage", task_id: "T-1", limit: LOG_PAGE_LIMIT },
+    ]);
+    // m-251 came: the latest page lands first, then the earlier one.
+    const newer = longLog(251);
+    await act(async () => host.pending[1]?.resolve(answerPage(newer, host.pending[1]?.call)));
+    await act(async () => host.pending[0]?.resolve(answerPage(newer, host.pending[0]?.call)));
+    await settle();
+    expect(ids(page)).toEqual(newer.map((each) => each.id));
+    expect(head(page)).toBe("Messages (251)");
+  });
+
+  it("says an earlier page that failed beside its button, keeps the thread, and may be pressed again", async () => {
+    const long = longLog(250);
+    const host = makeHost({ log: long });
+    const page = mount(drawer(host, task("T-1")));
+    await settle();
+    host.setLog("the board is busy");
+    await act(async () => button(page, "Load earlier messages")?.click());
+    await settle();
+    expect(more(page)?.querySelector("[role='alert']")?.textContent).toBe("Could not load them: the board is busy");
+    expect(ids(page)).toHaveLength(200);
+    // Not a failed read of the thread itself.
+    expect(page.querySelector(".drawer-thread-problem")).toBeNull();
+
+    host.setLog(long);
+    await act(async () => button(page, "Load earlier messages")?.click());
+    await settle();
+    expect(ids(page)).toHaveLength(250);
+    expect(page.querySelector("[data-section='messages'] [role='alert']")).toBeNull();
+  });
+
+  it("lets an earlier page still on its way land nowhere when another task is shown", async () => {
+    // Odd messages are T-1's, even ones T-2's: 250 each.
+    const long = longLog(500, 499, (n) => (n % 2 === 1 ? "T-1" : "T-2"));
+    const host = makeHost({ log: long });
+    const page = mount(drawer(host, task("T-1")));
+    await settle();
+    host.setLog("defer");
+    act(() => button(page, "Load earlier messages")?.click());
+    act(() => root?.render(drawer(host, task("T-2"))));
+    expect(host.pending.map((one) => one.call)).toEqual([
+      { call: "logPage", task_id: "T-1", before_id: "m-101", limit: LOG_PAGE_LIMIT },
+      { call: "logPage", task_id: "T-2", limit: LOG_PAGE_LIMIT },
+    ]);
+
+    await act(async () => host.pending[1]?.resolve(answerPage(long, host.pending[1]?.call)));
+    await act(async () => host.pending[0]?.resolve(answerPage(long, host.pending[0]?.call)));
+    await settle();
+    expect(ids(page)).toHaveLength(200);
+    expect(ids(page).every((id) => Number(id?.slice(2)) % 2 === 0)).toBe(true);
+    expect(head(page)).toBe("Messages (200+)");
+    expect(button(page, "Load earlier messages")?.disabled).toBe(false);
+  });
+});
+
 // --- The Team inbox ----------------------------------------------------------------------------
 
 describe("the Team inbox", () => {
@@ -469,11 +646,11 @@ describe("the Team inbox", () => {
     return { page, host, board };
   }
 
-  it("reads the log, never the inbox, and shows every message newest first", async () => {
+  it("reads the whole board's page of the log, never the inbox, and shows every message newest first", async () => {
     const { page, host } = open();
     expect(page.querySelector(".team-inbox-empty")?.textContent).toBe("Reading…");
     await settle();
-    expect(host.calls).toEqual([{ call: "log" }]);
+    expect(host.calls).toEqual([{ call: "logPage", limit: LOG_PAGE_LIMIT }]);
     expect(host.calls.some((one) => one.call === "inbox")).toBe(false);
     expect(dialogOf(page).querySelector("h2")?.textContent).toBe("Team inbox");
     // The search takes the keyboard as the dialog opens.
@@ -627,7 +804,7 @@ describe("the Team inbox", () => {
     await settle();
     expect(host.logCalls()).toBe(3);
     expect(ids(page)).toEqual(["m-12"]);
-    expect(host.calls.every((one) => one.call === "log")).toBe(true);
+    expect(host.calls.every((one) => one.call === "logPage" && one.task_id === undefined && one.before_id === undefined)).toBe(true);
   });
 
   it("keeps its filters while its key stands, and starts afresh under a new project's key", async () => {
@@ -676,6 +853,74 @@ describe("the Team inbox", () => {
   });
 });
 
+describe("the Team inbox over a long log", () => {
+  const count = (page: HTMLElement) => page.querySelector(".team-inbox-count")?.textContent;
+  const list = (page: HTMLElement) => page.querySelector(".team-inbox-list")!;
+  const partial = (page: HTMLElement) => page.querySelector(".team-inbox-partial");
+
+  it("reads the whole board's latest page even narrowed to a task, and loads older ones where the list goes back in time", async () => {
+    // m-1 to m-100 are T-1's, m-101 to m-230 T-2's.
+    const long = longLog(230, 229, (n) => (n <= 100 ? "T-1" : "T-2"));
+    const host = makeHost({ log: long });
+    const page = mount(<TeamInboxDialog bridge={host.bridge} board={makeBoard([task("T-1"), task("T-2")])} initialTaskId="T-1" onClose={() => undefined} />);
+    await settle();
+    expect(host.calls).toEqual([{ call: "logPage", limit: LOG_PAGE_LIMIT }]);
+    // The latest page is m-31 to m-230: 70 of them T-1's.
+    expect(count(page)).toBe("70 of 200+ messages");
+    expect(partial(page)?.textContent).toBe("Filters and counts cover loaded messages only");
+    // Newest first, older ones come last; oldest first, they come first.
+    expect(list(page).lastElementChild?.getAttribute("data-at")).toBe("bottom");
+    expect(list(page).lastElementChild?.textContent).toBe("Load older messages");
+    act(() => button(page, "Newest first")?.click());
+    expect(list(page).firstElementChild?.getAttribute("data-at")).toBe("top");
+    expect(list(page).lastElementChild?.classList.contains("board-messages")).toBe(true);
+    act(() => button(page, "Oldest first")?.click());
+
+    // Narrowed past what is loaded (T-1's m-12 is older), it still offers the older ones.
+    type(page.querySelector<HTMLInputElement>("input[aria-label='Search messages']"), "body 12");
+    expect(page.querySelector(".team-inbox-empty p")?.textContent).toBe("No loaded messages match these filters.");
+    expect(button(page, "Load older messages")).toBeDefined();
+    type(page.querySelector<HTMLInputElement>("input[aria-label='Search messages']"), "");
+
+    host.setLog("defer");
+    act(() => button(page, "Load older messages")?.click());
+    expect(host.calls.at(-1)).toEqual({ call: "logPage", before_id: "m-31", limit: LOG_PAGE_LIMIT });
+    expect(button(page, "Loading…")?.disabled).toBe(true);
+    await act(async () => host.pending[0]?.resolve(answerPage(long, host.pending[0]?.call)));
+    await settle();
+    expect(count(page)).toBe("100 of 230 messages");
+    expect(ids(page)[0]).toBe("m-100");
+    expect(ids(page).at(-1)).toBe("m-1");
+    expect(partial(page)).toBeNull();
+    expect(button(page, "Load older messages")).toBeUndefined();
+  });
+
+  it("lets an older page still on its way land nowhere when another project is shown", async () => {
+    const long = longLog(230);
+    const host = makeHost({ log: long });
+    const other: BoardView = { ...makeBoard([task("T-1")], 5), project: { slug: "q", name: "Other", dir: "/q", description: null, paused: false } };
+    const page = mount(<TeamInboxDialog bridge={host.bridge} board={makeBoard([task("T-1")])} onClose={() => undefined} />);
+    await settle();
+    host.setLog("defer");
+    act(() => button(page, "Load older messages")?.click());
+    act(() => root?.render(<TeamInboxDialog bridge={host.bridge} board={other} onClose={() => undefined} />));
+    expect(host.pending.map((one) => one.call)).toEqual([
+      { call: "logPage", before_id: "m-31", limit: LOG_PAGE_LIMIT },
+      { call: "logPage", limit: LOG_PAGE_LIMIT },
+    ]);
+
+    // The other project's short log lands first; the last project's older page after it.
+    await act(async () => host.pending[1]?.resolve(answerLog([msg(1, { body: "q's only" })])));
+    await act(async () => host.pending[0]?.resolve(answerPage(long, host.pending[0]?.call)));
+    await settle();
+    expect(ids(page)).toEqual(["m-1"]);
+    expect(page.textContent).toContain("q's only");
+    expect(count(page)).toBe("1 of 1 messages");
+    expect(button(page, "Load older messages")).toBeUndefined();
+    expect(button(page, "Loading…")).toBeUndefined();
+  });
+});
+
 // --- The top bar -------------------------------------------------------------------------------
 
 describe("the Team inbox on the top bar", () => {
@@ -692,7 +937,7 @@ describe("the Team inbox on the top bar", () => {
         calls.push(request.call);
         if (request.call.call === "projectList") return { kind: "board", reply: { reply: "projects", projects: [current.project] } };
         if (request.call.call === "show") return { kind: "board", reply: { reply: "board", board: current } };
-        if (request.call.call === "log") return answerLog(LOG);
+        if (request.call.call === "logPage") return answerPage(LOG, request.call);
         return { kind: "ok" };
       },
     };
@@ -754,7 +999,7 @@ describe("the shown project removed from elsewhere", () => {
           const shown = request.project ? boards[request.project] : undefined;
           return shown ? { kind: "board", reply: { reply: "board", board: shown } } : { kind: "error", code: "refused", message: "no such project" };
         }
-        if (request.call.call === "log") return answerLog(LOG);
+        if (request.call.call === "logPage") return answerPage(LOG, request.call);
         return { kind: "ok" };
       },
     };
@@ -792,6 +1037,142 @@ describe("the shown project removed from elsewhere", () => {
   });
 });
 
+describe("the last project removed from elsewhere", () => {
+  const proj = (slug: string): BoardView["project"] => ({ slug, name: slug.toUpperCase(), dir: `/${slug}`, description: null, paused: false });
+
+  /** A host whose project list the test sets, telling the window when it changes; it starts projects too. */
+  function hostWith(first: string[]) {
+    let listed = first;
+    const listeners = new Set<(event: HostEvent) => void>();
+    const shown: Array<string | null> = [];
+    const state: LinkState = { kind: "connected", hostVersion: "4.0.0-alpha.16", since: 1 };
+    const link: Link = {
+      state: () => state,
+      onState: () => () => undefined,
+      onEvent: (fn: (event: HostEvent) => void) => {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+      request: async (request: HostRequest): Promise<HostResponse> => {
+        if (request.op !== "board") return { kind: "ok" };
+        const call = request.call;
+        if (call.call === "projectList") return { kind: "board", reply: { reply: "projects", projects: listed.map(proj) } };
+        if (call.call === "show") {
+          shown.push(request.project);
+          return { kind: "board", reply: { reply: "board", board: { ...makeBoard([task("T-1"), task("T-2")]), project: proj(request.project ?? "?") } } };
+        }
+        if (call.call === "logPage") return answerPage(LOG, call);
+        if (call.call === "harnesses") {
+          return { kind: "board", reply: { reply: "harnesses", harnesses: [{ id: "pi", displayName: "Pi", installed: true, canGenerateImages: false, supportsMcp: true }] } };
+        }
+        if (call.call === "models") {
+          return {
+            kind: "board",
+            reply: {
+              reply: "models",
+              harness: "pi",
+              listing: { models: [{ id: "luna", provider: "openai", label: "Luna", efforts: [], markedDefault: true }], readAt: 1, freshness: { state: "fresh" }, how: "pi --mode rpc" },
+              read: "r.1",
+            },
+          };
+        }
+        if (call.call === "projectStart") {
+          return { kind: "board", reply: { reply: "projectStarted", project: proj("fresh"), chief_failed: null, not_started: [] } };
+        }
+        return { kind: "ok" };
+      },
+    };
+    // The list changed: said of no project shown, whose board would then be asked for until it reached the change.
+    const relist = async (next: string[]) => {
+      listed = next;
+      await act(async () => {
+        for (const fn of listeners) fn({ event: "boardChanged", project: "elsewhere", change: 9, listed: true });
+      });
+      await settle();
+      await settle();
+    };
+    return { link, relist, shown };
+  }
+
+  const heading = (page: HTMLElement) => page.querySelector(".command-bar h1")?.textContent;
+  const bar = (page: HTMLElement) => page.querySelector(".command-bar")!;
+
+  /** Opens T-2's drawer from the Team inbox's badge. */
+  async function openDrawer(page: HTMLElement) {
+    await act(async () => button(bar(page), "Team inbox")?.click());
+    await settle();
+    await act(async () => page.querySelector<HTMLButtonElement>("dialog [data-id='m-5'] button.board-message-task")?.click());
+    await settle();
+    expect(page.querySelector(".drawer")?.getAttribute("aria-label")).toBe("Task T-2");
+  }
+
+  it("shows no project, with neither its task drawer nor its Team inbox", async () => {
+    const host = hostWith(["p"]);
+    const page = mount(<App link={host.link} />);
+    await settle();
+    await settle();
+    expect(heading(page)).toBe("P");
+    await openDrawer(page);
+    await act(async () => button(page.querySelector(".drawer")!, "Open in Team inbox")?.click());
+    await settle();
+    expect(page.querySelector("dialog h2")?.textContent).toBe("Team inbox");
+
+    await host.relist([]);
+    expect(heading(page)).toBe("No project");
+    expect(page.querySelector(".drawer")).toBeNull();
+    expect(page.querySelector("dialog")).toBeNull();
+    expect(button(bar(page), "Team inbox")?.disabled).toBe(true);
+  });
+
+  it("keeps the window's own dialog open as its task drawer goes", async () => {
+    const host = hostWith(["p"]);
+    const page = mount(<App link={host.link} />);
+    await settle();
+    await settle();
+    await openDrawer(page);
+    await act(async () => button(bar(page), "New project")?.click());
+    await settle();
+    expect(page.querySelector("dialog h2")?.textContent).toBe("New project");
+
+    await host.relist([]);
+    expect(heading(page)).toBe("No project");
+    expect(page.querySelector(".drawer")).toBeNull();
+    expect(page.querySelector("dialog h2")?.textContent).toBe("New project");
+  });
+
+  it("keeps a project only just started that the list has yet to name, and lets it go once named and removed", async () => {
+    const host = hostWith([]);
+    const page = mount(<App link={host.link} />);
+    await settle();
+    await settle();
+    expect(heading(page)).toBe("No project");
+    expect(button(bar(page), "Team inbox")?.disabled).toBe(true);
+
+    await act(async () => button(bar(page), "New project")?.click());
+    await settle();
+    const dialog = page.querySelector("dialog")!;
+    const directory = dialog.querySelector<HTMLInputElement>("input[name='directory']");
+    type(directory, "/fresh");
+    choose(dialog.querySelector<HTMLSelectElement>("select[aria-label='Harness for the Chief']"), "pi");
+    await settle();
+    await act(async () => button(dialog, "Start project")?.click());
+    await settle();
+    await settle();
+    expect(host.shown).toContain("fresh");
+    expect(button(bar(page), "Team inbox")?.disabled).toBe(false);
+
+    // The list is read again before it names the new project: the project stays shown.
+    await host.relist([]);
+    expect(button(bar(page), "Team inbox")?.disabled).toBe(false);
+
+    await host.relist(["fresh"]);
+    expect(heading(page)).toBe("FRESH");
+    await host.relist([]);
+    expect(heading(page)).toBe("No project");
+    expect(button(bar(page), "Team inbox")?.disabled).toBe(true);
+  });
+});
+
 // --- The preview's made-up host ----------------------------------------------------------------
 
 describe("the standalone preview's made-up host", () => {
@@ -823,5 +1204,37 @@ describe("the standalone preview's made-up host", () => {
     const unreadTo = (name: string) => messages.filter((one) => one.to === name && ["unread", "unreached"].includes(deliveryStatusOf(one))).length;
     expect(unreadTo("you")).toBe(FIXTURE_BOARD.unreadForYou);
     expect(unreadTo("w1")).toBe(FIXTURE_BOARD.members.find((one) => one.name === "w1")?.unread);
+  });
+
+  it("answers logPage a page at a time, for a task or the whole board, as the host does", async () => {
+    const { FIXTURE_BOARD, fixtureLink } = await import("../host/fixture");
+    const link = fixtureLink();
+    const page = async (call: Omit<LogPageCall, "call">) => {
+      const answer = await link.request({ op: "board", member: null, project: FIXTURE_BOARD.project.slug, call: { call: "logPage", ...call }, session: null });
+      if (answer.kind !== "board" || answer.reply.reply !== "logPage") throw new Error("no page");
+      return { ids: answer.reply.messages.map((one) => one.id), more: answer.reply.has_more, tasks: new Set(answer.reply.messages.map((one) => one.taskId)) };
+    };
+    const whole = await link.request({ op: "board", member: null, project: FIXTURE_BOARD.project.slug, call: { call: "log" }, session: null });
+    if (whole.kind !== "board" || whole.reply.reply !== "log") throw new Error("no log");
+    const all = whole.reply.messages.map((one) => one.id);
+
+    // The whole board in one page, as the screens ask for it.
+    expect(await page({ limit: LOG_PAGE_LIMIT })).toMatchObject({ ids: all, more: false });
+    // None or 0 asks for the host's own 200.
+    expect(await page({})).toMatchObject({ ids: all, more: false });
+    expect(await page({ limit: 0 })).toMatchObject({ ids: all, more: false });
+
+    // One task's, the latest first, then those before.
+    const t4 = await page({ task_id: "T-4" });
+    expect(t4.tasks).toEqual(new Set(["T-4"]));
+    expect(t4.ids).toEqual(["m-4", "m-5", "m-6", "m-8", "m-10", "m-12"]);
+    expect(await page({ task_id: "T-4", limit: 2 })).toMatchObject({ ids: ["m-10", "m-12"], more: true });
+    expect(await page({ task_id: "T-4", before_id: "m-10", limit: 2 })).toMatchObject({ ids: ["m-6", "m-8"], more: true });
+    expect(await page({ task_id: "T-4", before_id: "m-6", limit: 2 })).toMatchObject({ ids: ["m-4", "m-5"], more: false });
+    // The whole board's, before a message.
+    expect(await page({ before_id: "m-3", limit: 5 })).toMatchObject({ ids: ["m-1", "m-2"], more: false });
+    expect(await page({ before_id: "m-12", limit: 3 })).toMatchObject({ ids: ["m-9", "m-10", "m-11"], more: true });
+    // A task with no messages.
+    expect(await page({ task_id: "T-7" })).toMatchObject({ ids: [], more: false });
   });
 });

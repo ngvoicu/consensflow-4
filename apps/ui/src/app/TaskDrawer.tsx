@@ -5,7 +5,7 @@ import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { finishedTaskKeepReason } from "./Board";
 import { useBoardLog } from "./boardMessages";
-import { BoardMessageEntry } from "./dialogs/TeamInboxDialog";
+import { BoardMessageEntry, LoadOlderMessages } from "./dialogs/TeamInboxDialog";
 import { LinkifiedText } from "./markdown";
 import { Problem } from "./parts";
 import { takesTasks } from "./roles";
@@ -222,8 +222,9 @@ export function TaskDrawer({
 /**
  * Every board message tied to the task, oldest first, each with how it stands on its way:
  * the brief that sent it, questions and answers, notes, send-backs, results, reminders,
- * hand-overs, and what was withheld. Read with `log`, so nothing is marked read; what fails
- * to read is said here, and the task's own buttons above go on working.
+ * hand-overs, and what was withheld. Read with `logPage` for this task only, its latest page
+ * first and earlier ones on asking, so nothing is marked read; what fails to read is said
+ * here, and the task's own buttons above go on working.
  */
 function TaskMessages({
   bridge,
@@ -236,13 +237,14 @@ function TaskMessages({
   taskId: string;
   onOpenTeamInbox?: ((taskId: string) => void) | undefined;
 }) {
-  const log = useBoardLog(bridge, board.project.slug, board.change);
+  const log = useBoardLog(bridge, board.project.slug, board.change, { taskId });
   const thread = useMemo(() => (log.messages ?? []).filter((message) => message.taskId === taskId), [log.messages, taskId]);
   const loaded = log.messages !== null;
+  const more = loaded && log.hasMore;
   return (
     <section className="drawer-section" data-section="messages" aria-busy={log.loading}>
       <div className="drawer-section-bar">
-        <h3 className="drawer-section-head">{loaded ? `Messages (${thread.length})` : "Messages"}</h3>
+        <h3 className="drawer-section-head">{loaded ? `Messages (${thread.length}${more ? "+" : ""})` : "Messages"}</h3>
         {onOpenTeamInbox ? (
           <button type="button" className="quiet-button drawer-section-link" onClick={() => onOpenTeamInbox(taskId)}>
             Open in Team inbox
@@ -259,14 +261,19 @@ function TaskMessages({
       ) : null}
       {!loaded ? (
         log.problem ? null : <p className="drawer-hint">Reading messages…</p>
-      ) : thread.length === 0 ? (
+      ) : thread.length === 0 && !more ? (
         <p className="drawer-hint">No board messages recorded for this task yet.</p>
       ) : (
-        <ol className="board-messages">
-          {thread.map((message) => (
-            <BoardMessageEntry key={message.id} message={message} />
-          ))}
-        </ol>
+        <>
+          {more ? <LoadOlderMessages log={log} label="Load earlier messages" at="top" /> : null}
+          {thread.length > 0 ? (
+            <ol className="board-messages">
+              {thread.map((message) => (
+                <BoardMessageEntry key={message.id} message={message} />
+              ))}
+            </ol>
+          ) : null}
+        </>
       )}
     </section>
   );

@@ -87,10 +87,20 @@ export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, 
       if (ended || element.clientWidth === 0 || element.clientHeight === 0) {
         return false;
       }
-      if (!usableGrid(fit.proposeDimensions())) {
+      const proposed = fit.proposeDimensions();
+      if (!usableGrid(proposed)) {
         return false;
       }
-      fit.fit();
+      if (proposed.cols !== terminal.cols || proposed.rows !== terminal.rows) {
+        // One reading the live prompt stays on it through the reflow; one scrolled up to read
+        // stays where it was.
+        const buffer = terminal.buffer.active;
+        const wasAtBottom = buffer.viewportY >= buffer.baseY;
+        fit.fit();
+        if (wasAtBottom) {
+          terminal.scrollToBottom();
+        }
+      }
       return true;
     };
 

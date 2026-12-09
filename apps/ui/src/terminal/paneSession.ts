@@ -27,6 +27,20 @@ export function usableGrid(grid: { cols: number; rows: number } | undefined): gr
   return grid !== undefined && grid.cols >= MIN_COLS && grid.rows >= MIN_ROWS;
 }
 
+/** The pieces as one, in their order. */
+function joined(pieces: readonly Uint8Array[]): Uint8Array | undefined {
+  if (pieces.length === 0) {
+    return undefined;
+  }
+  const whole = new Uint8Array(pieces.reduce((sum, piece) => sum + piece.length, 0));
+  let at = 0;
+  for (const piece of pieces) {
+    whole.set(piece, at);
+    at += piece.length;
+  }
+  return whole;
+}
+
 /** What a session needs of the terminal that shows the pane. */
 export interface Screen {
   write(data: Uint8Array): void;
@@ -286,8 +300,10 @@ export class PaneSession {
           }
           this.options.onTruncated?.();
         }
-        for (const piece of chunks) {
-          this.screen.write(piece);
+        // One write for the whole history, so the screen is never painted part way through it.
+        const whole = chunks.length === 1 ? chunks[0] : joined(chunks);
+        if (whole !== undefined) {
+          this.screen.write(whole);
         }
         this.shownUpTo = event.end_seq;
         if (wasInitial && this.early.length > 0) {

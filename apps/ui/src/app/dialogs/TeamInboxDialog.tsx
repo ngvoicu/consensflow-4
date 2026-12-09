@@ -5,6 +5,7 @@ import type { MessageView } from "../../bindings/MessageView";
 import type { TaskView } from "../../bindings/TaskView";
 import type { Bridge } from "../../host/bridge";
 import {
+  type BoardLog,
   DELIVERY_LABELS,
   deliveryStatusOf,
   deliverySummary,
@@ -83,6 +84,25 @@ export function BoardMessageEntry({ message, taskLink }: { message: MessageView;
   );
 }
 
+/**
+ * The way to older messages than those loaded, where they would come: above an oldest-first
+ * list, below a newest-first one. A read that failed is said beside it, and it may be pressed again.
+ */
+export function LoadOlderMessages({ log, label, at }: { log: Pick<BoardLog, "loadingOlder" | "olderProblem" | "loadOlder">; label: string; at: "top" | "bottom" }) {
+  return (
+    <div className="board-messages-more" data-at={at}>
+      <button type="button" className="quiet-button" disabled={log.loadingOlder} aria-busy={log.loadingOlder} onClick={log.loadOlder}>
+        {log.loadingOlder ? "Loading…" : label}
+      </button>
+      {log.olderProblem ? (
+        <span className="board-messages-more-problem" role="alert">
+          Could not load them: {log.olderProblem}
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
 function TaskBadge({ taskId, link }: { taskId: string; link: MessageTaskLink }) {
   if (link.task && link.onOpen) {
     const open = link.onOpen;
@@ -101,7 +121,8 @@ function TaskBadge({ taskId, link }: { taskId: string; link: MessageTaskLink }) 
 
 /**
  * Every message on the board, read, unread, unreached and withheld, to be looked over and
- * narrowed down. Read with the board's `log` call: nothing here marks a message read.
+ * narrowed down. Read with the board's `logPage` call, the latest page first and older ones on
+ * asking: nothing here marks a message read. Filters and counts look at what is loaded.
  */
 export function TeamInboxDialog({
   bridge,
@@ -153,6 +174,8 @@ export function TeamInboxDialog({
 
   const narrowed = filtersActive(filters);
   const loaded = log.messages !== null;
+  // Older messages come where the list goes back in time: last when newest first, first when oldest first.
+  const more = loaded && log.hasMore ? <LoadOlderMessages log={log} label="Load older messages" at={filters.order === "newest" ? "bottom" : "top"} /> : null;
   const quick: Array<{ status: StatusFilter; count: number; words: string }> = [
     { status: "unread", count: summary.unread, words: "unread" },
     { status: "unreached", count: summary.unreached, words: "unreached" },
@@ -256,7 +279,7 @@ export function TeamInboxDialog({
         </div>
 
         <div className="team-inbox-summary" aria-live="polite">
-          <span className="team-inbox-count">{loaded ? `${shown.length} of ${summary.total} messages` : "Reading the board's messages…"}</span>
+          <span className="team-inbox-count">{loaded ? `${shown.length} of ${summary.total}${log.hasMore ? "+" : ""} messages` : "Reading the board's messages…"}</span>
           {quick
             .filter((one) => one.count > 0)
             .map((one) => (
@@ -272,6 +295,11 @@ export function TeamInboxDialog({
                 {one.count} {one.words}
               </button>
             ))}
+          {loaded && log.hasMore ? (
+            <span className="team-inbox-partial" title="Older messages are on the board but not loaded yet. Load older messages to look through them too.">
+              Filters and counts cover loaded messages only
+            </span>
+          ) : null}
         </div>
 
         <div className="team-inbox-list" role="region" aria-label="Board messages" tabIndex={0}>
@@ -282,21 +310,27 @@ export function TeamInboxDialog({
           ) : null}
           {!loaded ? (
             log.problem ? null : <p className="team-inbox-empty">Reading…</p>
-          ) : all.length === 0 ? (
+          ) : all.length === 0 && !log.hasMore ? (
             <p className="team-inbox-empty">No messages on this board yet.</p>
-          ) : shown.length === 0 ? (
-            <div className="team-inbox-empty">
-              <p>No messages match these filters.</p>
-              <button type="button" className="quiet-button" onClick={() => setFilters((was) => ({ ...NO_FILTERS, order: was.order }))}>
-                Clear filters
-              </button>
-            </div>
           ) : (
-            <ol className="board-messages">
-              {shown.map((message) => (
-                <BoardMessageEntry key={message.id} message={message} taskLink={{ task: message.taskId ? tasks.get(message.taskId) : undefined, onOpen: onOpenTask }} />
-              ))}
-            </ol>
+            <>
+              {filters.order === "oldest" ? more : null}
+              {shown.length === 0 ? (
+                <div className="team-inbox-empty">
+                  <p>{log.hasMore ? "No loaded messages match these filters." : "No messages match these filters."}</p>
+                  <button type="button" className="quiet-button" onClick={() => setFilters((was) => ({ ...NO_FILTERS, order: was.order }))}>
+                    Clear filters
+                  </button>
+                </div>
+              ) : (
+                <ol className="board-messages">
+                  {shown.map((message) => (
+                    <BoardMessageEntry key={message.id} message={message} taskLink={{ task: message.taskId ? tasks.get(message.taskId) : undefined, onOpen: onOpenTask }} />
+                  ))}
+                </ol>
+              )}
+              {filters.order === "newest" ? more : null}
+            </>
           )}
         </div>
       </div>

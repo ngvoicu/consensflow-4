@@ -130,7 +130,8 @@ describe("a pane's history shown on a hidden terminal", () => {
     order.length = 0;
     await new PaneSession({ bridge: new Replaying(new Uint8Array([104, 105]), true), paneId: "p1", screen }).attach();
     await settle();
-    expect(order).toEqual(["size 120x40", "write", "write"]);
+    // Its two chunks are written as one piece.
+    expect(order).toEqual(["size 120x40", "write"]);
 
     order.length = 0;
     const session = new PaneSession({ bridge: new Replaying(new Uint8Array([104, 105]), false), paneId: "p1", screen, hostId: "h", bootId: "b1" });

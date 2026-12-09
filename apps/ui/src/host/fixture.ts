@@ -62,6 +62,23 @@ const LOG: MessageView[] = [
   { id: "m-12", from: "you", fromRole: null, to: "w1", taskId: "T-4", kind: "note", body: "Use the pantry page's buttons on this page too.", replyTo: null, createdAtMs: minute(146), unreached: true },
 ];
 
+/** The host's own bounds on a page of the log: none or 0 asks for 200, and no page is over 500. */
+const LOG_PAGE_DEFAULT = 200;
+const LOG_PAGE_MOST = 500;
+const messageNumber = (id: string) => Number(/^m-(\d+)$/.exec(id)?.[1] ?? Number.NaN);
+
+/**
+ * One page of {@link LOG} as the host reads it: the task's messages only when one is named,
+ * those before `before_id` only when it is given, the latest `limit` of them oldest first, and
+ * whether older ones are left.
+ */
+export function fixtureLogPage(call: { task_id?: string; before_id?: string; limit?: number }): { messages: MessageView[]; has_more: boolean } {
+  const want = call.limit === undefined || call.limit === 0 ? LOG_PAGE_DEFAULT : Math.min(call.limit, LOG_PAGE_MOST);
+  const before = call.before_id === undefined ? Number.POSITIVE_INFINITY : messageNumber(call.before_id);
+  const candidates = LOG.filter((message) => (call.task_id === undefined || message.taskId === call.task_id) && messageNumber(message.id) < before);
+  return { messages: candidates.slice(Math.max(0, candidates.length - want)), has_more: candidates.length > want };
+}
+
 /** Whether the made-up project is paused: Close in the preview pauses it, Resume opens it. */
 let paused = false;
 
@@ -119,6 +136,9 @@ class FixtureLink implements Link {
           // Every message, read or not, for a task's thread and the Team inbox; marks nothing read.
           case "log":
             return { kind: "board", reply: { reply: "log", messages: LOG } };
+          // The same, a page at a time, for one task or the whole board.
+          case "logPage":
+            return { kind: "board", reply: { reply: "logPage", ...fixtureLogPage(request.call) } };
           default:
             return { kind: "error", code: "made-up", message: "this is a preview with made-up data: nothing is changed" };
         }
