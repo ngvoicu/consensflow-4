@@ -29,7 +29,7 @@ pub struct LocalCliProxy {
     socket_path: PathBuf,
     session: Arc<HostSession>,
     local_board: Option<Arc<BoardRuntime>>,
-    local_host_socket: Option<PathBuf>,
+    local_host_sockets: Vec<PathBuf>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -40,7 +40,7 @@ impl LocalCliProxy {
             socket_path: socket_path.as_ref().to_path_buf(),
             session,
             local_board: None,
-            local_host_socket: None,
+            local_host_sockets: Vec::new(),
             shutdown_tx,
         }
     }
@@ -52,13 +52,16 @@ impl LocalCliProxy {
         self
     }
 
-    /// The socket of this machine's own `cf-host`, for a proxy that runs without its board (in
-    /// the window, or `cf4 remote start`): a person-only request from a process that host
+    /// Registers a socket of this machine's own `cf-host`, for a proxy that runs without its
+    /// board (in the window, or `cf4 remote start`): a person-only request from a process that host
     /// started (one of its team's terminals) is refused; with no local host running, there is
-    /// no such terminal. Where the host runs and the caller's ancestry cannot be told, it is
-    /// refused (`A11-08`).
+    /// no such terminal. Where a host runs and the caller's ancestry cannot be told, it is
+    /// refused (`A11-08`). May be called multiple times to check distinct sockets.
     pub fn with_local_host_socket(mut self, socket: impl AsRef<Path>) -> Self {
-        self.local_host_socket = Some(socket.as_ref().to_path_buf());
+        let path = socket.as_ref().to_path_buf();
+        if !self.local_host_sockets.contains(&path) {
+            self.local_host_sockets.push(path);
+        }
         self
     }
 
@@ -76,6 +79,13 @@ impl LocalCliProxy {
             std::fs::create_dir_all(parent)?;
         }
         if self.socket_path.exists() {
+            // Never unlink a live host or proxy socket (`T-134 F-02`).
+            if wire::connect(&self.socket_path).await.is_ok() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!("a live server is already listening on {}", self.socket_path.display()),
+                ));
+            }
             let _ = std::fs::remove_file(&self.socket_path);
         }
         let mut listener = Listener::bind(&self.socket_path)?;
@@ -96,7 +106,7 @@ impl LocalCliProxy {
                             let session = Arc::clone(&self.session);
                             let local = LocalSide {
                                 board: self.local_board.clone(),
-                                host_socket: self.local_host_socket.clone(),
+                                host_sockets: self.local_host_sockets.clone(),
                             };
                             let hello = hello.clone();
                             let shutdown = self.shutdown_tx.subscribe();
@@ -125,17 +135,25 @@ impl LocalCliProxy {
 /// its team's terminals.
 struct LocalSide {
     board: Option<Arc<BoardRuntime>>,
-    host_socket: Option<PathBuf>,
+    host_sockets: Vec<PathBuf>,
 }
 
 impl LocalSide {
     /// Whether `peer` runs inside a local team member's terminal: `None` when that cannot be told.
     async fn peer_inside_pane(&self, cached: Option<bool>, peer: Option<u32>) -> Option<bool> {
-        match (&self.board, &self.host_socket, cached) {
-            (_, _, Some(known)) => Some(known),
-            (None, Some(socket), None) => peer_under_local_host(socket, peer).await,
-            (board, _, None) => check_peer_inside_pane(None, peer, board.as_ref()).await,
+        if let Some(known) = cached {
+            return Some(known);
         }
+        if self.board.is_none() && !self.host_sockets.is_empty() {
+            for socket in &self.host_sockets {
+                match peer_under_local_host(socket, peer).await {
+                    Some(false) => continue,
+                    other => return other,
+                }
+            }
+            return Some(false);
+        }
+        check_peer_inside_pane(None, peer, self.board.as_ref()).await
     }
 }
 

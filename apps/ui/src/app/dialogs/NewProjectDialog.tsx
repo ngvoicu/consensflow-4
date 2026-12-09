@@ -48,9 +48,13 @@ interface KeyedSlot {
   backups: Array<MemberDraft | null>;
 }
 
-/** The name a backup goes by: the one the person typed, or `<instance>-backup`. */
-const backupName = (backup: MemberDraft, instanceName: string) =>
-  backup.name.trim() || `${instanceName}-backup`.slice(0, 32);
+/** The name a backup goes by: the one the person typed, or `<instance>-backup` (truncated before the suffix so 32-char handles never collide). */
+const backupName = (backup: MemberDraft, instanceName: string) => {
+  const typed = backup.name.trim();
+  if (typed) return typed;
+  const stem = instanceName.slice(0, 25).replace(/-+$/, "") || "member";
+  return `${stem}-backup`;
+};
 
 /** The group's backups without the one at `at`; those after it move up one place. */
 const withoutBackup = (backups: Array<MemberDraft | null>, at: number) => backups.filter((_, idx) => idx !== at);

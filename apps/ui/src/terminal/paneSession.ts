@@ -188,6 +188,8 @@ export class PaneSession {
     this.replayChunks = [];
     this.waitingReplayChunks = reply.replay_chunked;
     this.replaySize = { cols: reply.pane.cols, rows: reply.pane.rows };
+    // Size even when the replay is empty so live output written into a hidden pane never lands in 80×24 (`B1`).
+    this.sizeForHistory();
     if (reply.truncated) {
       if (incremental) {
         this.screen.reset();
@@ -197,7 +199,6 @@ export class PaneSession {
     if (!reply.replay_chunked) {
       const bytes = fromBase64(reply.replay_base64);
       if (bytes.length > 0) {
-        this.sizeForHistory();
         this.screen.write(bytes);
       }
       this.shownUpTo = reply.replay_end_seq;
@@ -281,11 +282,9 @@ export class PaneSession {
         if (event.truncated) {
           if (!wasInitial) {
             this.screen.reset();
+            this.sizeForHistory();
           }
           this.options.onTruncated?.();
-        }
-        if (chunks.length > 0) {
-          this.sizeForHistory();
         }
         for (const piece of chunks) {
           this.screen.write(piece);

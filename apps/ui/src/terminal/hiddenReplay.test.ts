@@ -137,6 +137,11 @@ describe("a pane's history shown on a hidden terminal", () => {
     await session.attach();
     await session.resyncFor("h", "b2");
     expect(order).toEqual(["size 120x40", "write", "reset", "size 120x40", "write"]);
+
+    // Hidden pane attached before the harness has printed anything still receives the pane's size (`T-133 #1`).
+    order.length = 0;
+    await new PaneSession({ bridge: new Replaying(new Uint8Array(0), false), paneId: "p1", screen }).attach();
+    expect(order).toEqual(["size 120x40"]);
   });
 });
 

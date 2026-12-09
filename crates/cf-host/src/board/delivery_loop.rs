@@ -8,21 +8,21 @@ impl BoardRuntime {
             if *shutdown.borrow() {
                 break;
             }
-            let (pass_now, pass_instant) = {
+            let deadline = {
                 let me = Arc::clone(&self);
                 match tokio::task::spawn_blocking(move || {
                     let pass_instant = Instant::now();
                     let pass_now = me.now_ms();
                     me.deliver();
-                    (pass_now, pass_instant)
+                    me.next_delivery_deadline(pass_now, pass_instant)
                 })
                 .await
                 {
-                    Ok(pair) => pair,
+                    Ok(deadline) => deadline,
                     Err(_) => break,
                 }
             };
-            match self.next_delivery_deadline(pass_now, pass_instant) {
+            match deadline {
                 Some(until) => {
                     let sleep_at = tokio::time::Instant::from_std(until);
                     tokio::select! {
@@ -85,11 +85,20 @@ impl BoardRuntime {
             consider(Instant::now() + Duration::from_millis(25));
         }
         // A cooldown is kept by the board's wall clock (epoch ms); `pass_now` counts from this
-        // host's start. The wait is measured on the board's clock alone.
-        if let Ok(Some(until_ms)) = self.board.next_cooldown_expiry() {
+        // host's start. Always schedule from the merged `rest_ends_at` so a timer wakeup just
+        // before `until_ms` that crosses `until_ms` during `deliver()` is never dropped (`T-134 F-03`).
+        let next_until = {
+            let found = self.board.next_cooldown_expiry().ok().flatten();
             let mut rest_ends_at = self.rest_ends_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            *rest_ends_at = Some(rest_ends_at.map_or(until_ms, |at| at.min(until_ms)));
-            drop(rest_ends_at);
+            if let Some(until_ms) = found {
+                *rest_ends_at = Some(match *rest_ends_at {
+                    Some(at) if at > 0 => at.min(until_ms),
+                    _ => until_ms,
+                });
+            }
+            rest_ends_at.filter(|&at| at > 0)
+        };
+        if let Some(until_ms) = next_until {
             let wait_ms = until_ms.saturating_sub(self.board.now());
             consider(Instant::now() + Duration::from_millis(wait_ms));
         }
@@ -114,10 +123,12 @@ impl BoardRuntime {
                 return;
             }
         };
-        *self.rest_ends_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let given = self.board.give_all_in_line();
-        for project in given.iter().flatten() {
-            self.touched(project);
+        if let Ok(projects) = &given {
+            *self.rest_ends_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            for project in projects {
+                self.touched(project);
+            }
         }
         warn_err("give_after_rest", given);
     }

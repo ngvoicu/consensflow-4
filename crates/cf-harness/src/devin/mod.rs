@@ -241,7 +241,7 @@ impl Harness for Devin {
     fn pick_flags(&self) -> crate::pick::PickFlags {
         crate::pick::PickFlags {
             model: &["--model"],
-            fixed: &["--permission-mode", "--respect-workspace-trust", "--export"],
+            fixed: &["--permission-mode", "--respect-workspace-trust", "--export", "--process-model"],
             ..Default::default()
         }
     }

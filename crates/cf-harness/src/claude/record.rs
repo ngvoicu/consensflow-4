@@ -348,27 +348,36 @@ pub(super) fn refusal(text: &str) -> Option<crate::record::Refusal> {
         let words = claude_text(field(field(line, "message"), "content"));
         let status =
             field(line, "apiErrorStatus").and_then(Value::as_u64).and_then(|status| u16::try_from(status).ok());
-        last =
-            crate::record::refused_for(status, text_of(line, "error"), &words).map(|refused| crate::record::Refusal {
+        last = crate::record::refused_for(status, text_of(line, "error"), &words).map(|refused| {
+            let (shown, resets_at_ms) = if refused == crate::record::Refused::Quota {
+                match trailing_reset(&words) {
+                    Some((prefix, ms)) => (prefix, Some(ms)),
+                    None => (words.as_str(), None),
+                }
+            } else {
+                (words.as_str(), None)
+            };
+            crate::record::Refusal {
                 refused,
-                said: crate::record::one_line(&words),
+                said: crate::record::one_line(shown),
                 at_ms: text_of(line, "timestamp").and_then(iso_ms),
-                resets_at_ms: if refused == crate::record::Refused::Quota { trailing_reset(&words) } else { None },
-            });
+                resets_at_ms,
+            }
+        });
     }
     last
 }
 
 /// When a subscription's usage limit resets, where Claude Code's words end in it: `…|<seconds
-/// since the epoch>` ("Claude AI usage limit reached|1793640000"), in milliseconds. None for any
-/// other ending, or a time of no sense (none, or past what milliseconds hold).
-fn trailing_reset(words: &str) -> Option<u64> {
-    let (_, seconds) = words.trim_end().rsplit_once('|')?;
+/// since the epoch>` ("Claude AI usage limit reached|1793640000"), returning the human-readable
+/// text before `|` and the reset timestamp in milliseconds.
+fn trailing_reset(words: &str) -> Option<(&str, u64)> {
+    let (prefix, seconds) = words.trim_end().rsplit_once('|')?;
     if seconds.is_empty() || seconds.len() > 12 || !seconds.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let seconds: u64 = seconds.parse().ok().filter(|seconds| *seconds > 0)?;
-    seconds.checked_mul(1000)
+    Some((prefix.trim_end(), seconds.checked_mul(1000)?))
 }
 
 #[cfg(test)]
@@ -804,6 +813,7 @@ mod tests {
         let limit = refused(429, "rate_limit", "Claude AI usage limit reached|1793640000", at);
         let read = refusal(&text(&[limit])).unwrap();
         assert_eq!((read.refused, read.resets_at_ms), (Refused::Quota, Some(1_793_640_000_000)));
+        assert_eq!(read.said, "Claude AI usage limit reached");
         // No time, a time of no sense, or a time not at the end: no reset.
         for words in [
             "Claude AI usage limit reached",
@@ -818,7 +828,7 @@ mod tests {
             assert_eq!((read.refused, read.resets_at_ms), (Refused::Quota, None), "{words}");
         }
         // A line's end after it is no matter.
-        assert_eq!(trailing_reset("limit|1793640000\n"), Some(1_793_640_000_000));
+        assert_eq!(trailing_reset("limit|1793640000\n"), Some(("limit", 1_793_640_000_000)));
         // A credit refusal carries none, whatever its words end in.
         let credit = refused(400, "billing_error", "You're out of usage credits|1793640000", at);
         let read = refusal(&text(&[credit])).unwrap();

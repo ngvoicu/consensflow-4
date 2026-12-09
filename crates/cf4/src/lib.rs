@@ -386,11 +386,18 @@ fn remote_start(
         cf_host::session::DEFAULT_HEARTBEAT_INTERVAL,
         cf_host::session::DEFAULT_HEARTBEAT_MAX_MISSES,
     );
-    // This machine's own host: a person-only request from inside its team's terminals is
-    // refused (`A11-08`).
-    let local_host =
-        env.path("CF4_SOCKET").filter(|socket| *socket != proxy_sock).unwrap_or_else(|| cf_home.join("host.sock"));
-    let proxy = LocalCliProxy::new(&proxy_sock, session).with_local_host_socket(local_host);
+    // Never bind the remote proxy over this machine's own host socket, and check both the
+    // default `host.sock` and any distinct `CF4_SOCKET` override (`A11-08`, `T-134 F-02`).
+    let default_host_sock = cf_home.join("host.sock");
+    let env_host_sock = env.path("CF4_SOCKET");
+    if proxy_sock == default_host_sock || env_host_sock.as_deref() == Some(proxy_sock.as_path()) {
+        let _ = writeln!(err, "cf4: proxy socket {} cannot be the local host socket", proxy_sock.display());
+        return 2;
+    }
+    let mut proxy = LocalCliProxy::new(&proxy_sock, session).with_local_host_socket(default_host_sock);
+    if let Some(extra) = env_host_sock {
+        proxy = proxy.with_local_host_socket(extra);
+    }
     let _ = writeln!(
         err,
         "cf4: {} ({}/{}, host {}) served via persistent SSH on {}",

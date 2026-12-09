@@ -1992,6 +1992,7 @@ async fn recover_cut_turn_requeues_worker_message_only_when_task_matches_and_wor
 }
 
 /// A pane whose board line waits for its Enter, due now (`enter_after_ms: 0`).
+#[cfg(unix)]
 fn a_line_waiting_for_enter(pane_id: &str) -> LivePane {
     let mut telling = Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0);
     telling.status(0, Some(ProgramState::Idle));

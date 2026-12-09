@@ -242,7 +242,13 @@ impl Harness for Claude {
         crate::pick::PickFlags {
             model: &["--model"],
             effort: &["--effort"],
-            fixed: &["--permission-mode", "--settings"],
+            fixed: &[
+                "--permission-mode",
+                "--settings",
+                "--append-system-prompt-file",
+                "--append-system-prompt",
+                "--system-prompt-snapshot",
+            ],
             // `--restricted` would take away the tools a member works with.
             fixed_flags: &["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--restricted"],
             ..Default::default()

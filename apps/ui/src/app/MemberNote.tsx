@@ -16,7 +16,10 @@ const keyOf = (member: MemberView) => `cf4.note.dismissed.${member.paneId ?? `@$
 
 function dismissedNote(key: string): string | null {
   try {
-    if (globalThis.sessionStorage) return globalThis.sessionStorage.getItem(key);
+    if (globalThis.sessionStorage) {
+      const stored = globalThis.sessionStorage.getItem(key);
+      if (stored !== null) return stored;
+    }
   } catch {
     // Unavailable storage: what was dismissed here is still known.
   }

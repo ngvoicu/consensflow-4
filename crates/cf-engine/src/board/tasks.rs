@@ -650,11 +650,11 @@ impl Board {
         let now = self.now();
         // Prevent silently closing a task when mid-turn follow-up messages (`say --task` notes or
         // answers to the member's question) are still unread for this task (`A1`).
-        let unread_followups: Vec<String> = self
-            .ledger
-            .unread_for_member(member.id)?
-            .into_iter()
-            .filter(|m| m.task_id == Some(task.id) && matches!(m.kind, MessageKind::Note | MessageKind::Answer))
+        let task_unread: Vec<_> =
+            self.ledger.unread_for_member(member.id)?.into_iter().filter(|m| m.task_id == Some(task.id)).collect();
+        let unread_followups: Vec<String> = task_unread
+            .iter()
+            .filter(|m| matches!(m.kind, MessageKind::Note | MessageKind::Answer))
             .map(|m| cf_proto::board::message_label(m.id))
             .collect();
         if !unread_followups.is_empty() {
@@ -666,9 +666,10 @@ impl Board {
                 unread_followups.join(", "),
             )));
         }
-        // What else waits for it on the task (a nudge of the board's) is over with the task: it
-        // never stays unread on a member that is done, nor wakes it.
-        self.ledger.mark_task_messages_read(member.id, task.id, now)?;
+        // Only clear unread board reminders (`Nudge`) so a concurrent rework instruction (`Task`)
+        // is never swallowed silently (`T-132 #1`).
+        let nudge_ids: Vec<i64> = task_unread.iter().filter(|m| m.kind == MessageKind::Nudge).map(|m| m.id).collect();
+        self.ledger.mark_read(&nudge_ids, now)?;
         self.ledger.task_set_result(task.id, result.trim(), now)?;
         // A coordinator's explicit finish is the feature's: it is finished, and the coordinator
         // is free for its next at once. A worker's is a report, for whoever gave it to accept.

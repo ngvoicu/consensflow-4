@@ -250,15 +250,22 @@ impl Marks {
     }
 }
 
-/// `found`, with everything its members started and every process in a group one of them
-/// leads, however far down.
+/// `found`, with everything its members started and every process in a group or session one of
+/// them leads, however far down.
 fn with_what_they_started(all: &[Listed], mut found: HashSet<u32>, me: u32) -> Vec<Listed> {
     loop {
         let leaders: HashSet<u32> =
             all.iter().filter(|p| found.contains(&p.pid) && p.group == p.pid).map(|p| p.pid).collect();
+        let sessions: HashSet<u32> =
+            all.iter().filter(|p| found.contains(&p.pid) && p.session == Some(p.pid)).map(|p| p.pid).collect();
         let before = found.len();
         for p in all {
-            if p.pid > 1 && p.pid != me && (found.contains(&p.parent) || leaders.contains(&p.group)) {
+            if p.pid > 1
+                && p.pid != me
+                && (found.contains(&p.parent)
+                    || leaders.contains(&p.group)
+                    || p.session.is_some_and(|sid| sessions.contains(&sid)))
+            {
                 found.insert(p.pid);
             }
         }
