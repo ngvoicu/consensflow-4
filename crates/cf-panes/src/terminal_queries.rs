@@ -101,6 +101,7 @@ enum ParserState {
 #[derive(Debug)]
 pub struct QueryScanner {
     state: ParserState,
+    synchronized_output: bool,
 }
 
 impl Default for QueryScanner {
@@ -111,7 +112,7 @@ impl Default for QueryScanner {
 
 impl QueryScanner {
     pub fn new() -> Self {
-        Self { state: ParserState::Ground }
+        Self { state: ParserState::Ground, synchronized_output: false }
     }
 
     pub fn feed(&mut self, bytes: &[u8]) -> ScanOutcome {
@@ -135,6 +136,10 @@ impl QueryScanner {
                 ParserState::Esc => match b {
                     b']' => ParserState::Osc(Vec::new()),
                     b'[' => ParserState::Csi(Vec::new()),
+                    b'c' => {
+                        self.synchronized_output = false;
+                        ParserState::Ground
+                    }
                     0x1b => ParserState::Esc,
                     _ => ParserState::Ground,
                 },
@@ -187,7 +192,7 @@ impl QueryScanner {
                 },
                 ParserState::Csi(mut buf) => {
                     if (0x40..=0x7e).contains(&b) {
-                        handle_csi(&buf, b, &mut outcome, || cursor_at(idx));
+                        handle_csi(&buf, b, &mut outcome, &mut self.synchronized_output, || cursor_at(idx));
                         ParserState::Ground
                     } else if b == 0x1b {
                         ParserState::Esc
@@ -243,7 +248,13 @@ fn handle_osc(payload: &[u8], cut: bool, term: Terminator, out: &mut ScanOutcome
     }
 }
 
-fn handle_csi(params: &[u8], final_byte: u8, out: &mut ScanOutcome, cursor: impl FnOnce() -> (u16, u16)) {
+fn handle_csi(
+    params: &[u8],
+    final_byte: u8,
+    out: &mut ScanOutcome,
+    synchronized_output: &mut bool,
+    cursor: impl FnOnce() -> (u16, u16),
+) {
     match (params, final_byte) {
         (b"6", b'n') => {
             out.dsr_queries_seen += 1;
@@ -259,6 +270,21 @@ fn handle_csi(params: &[u8], final_byte: u8, out: &mut ScanOutcome, cursor: impl
         (b">" | b">0", b'c') => {
             let reply = b"\x1b[>0;0;0c".to_vec();
             out.replies.push(reply);
+        }
+        (b"?2026$", b'p') => {
+            let reply: &[u8] = if *synchronized_output { b"\x1b[?2026;1$y" } else { b"\x1b[?2026;2$y" };
+            out.replies.push(reply.to_vec());
+        }
+        (_, b'h' | b'l') => {
+            if let Some(rest) = params.strip_prefix(b"?") {
+                if !rest.is_empty() && rest.iter().all(|c| c.is_ascii_digit() || *c == b';') {
+                    for part in rest.split(|c| *c == b';') {
+                        if part == b"2026" {
+                            *synchronized_output = final_byte == b'h';
+                        }
+                    }
+                }
+            }
         }
         _ => {}
     }
@@ -473,6 +499,56 @@ mod tests {
         }
         assert!(table.subs().is_empty());
         assert!(table.root().is_some());
+    }
+
+    #[test]
+    fn answers_decrqm_for_synchronized_output() {
+        let mut scanner = QueryScanner::new();
+        let out = scanner.feed(b"\x1b[?2026$p");
+        assert_eq!(out.replies, vec![b"\x1b[?2026;2$y".to_vec()]);
+
+        let out = scanner.feed(b"\x1b[?2026h");
+        assert!(out.replies.is_empty());
+        let out = scanner.feed(b"\x1b[?2026$p");
+        assert_eq!(out.replies, vec![b"\x1b[?2026;1$y".to_vec()]);
+
+        let out = scanner.feed(b"\x1b[?2026l");
+        assert!(out.replies.is_empty());
+        let out = scanner.feed(b"\x1b[?2026$p");
+        assert_eq!(out.replies, vec![b"\x1b[?2026;2$y".to_vec()]);
+    }
+
+    #[test]
+    fn decrqm_tracks_multi_param_private_modes_and_ignores_unrelated() {
+        let mut scanner = QueryScanner::new();
+        let out = scanner.feed(b"\x1b[?25;2026h");
+        assert!(out.replies.is_empty());
+        let out = scanner.feed(b"\x1b[?2026$p");
+        assert_eq!(out.replies, vec![b"\x1b[?2026;1$y".to_vec()]);
+
+        let out = scanner.feed(b"\x1b[?2026;25l");
+        assert!(out.replies.is_empty());
+        let out = scanner.feed(b"\x1b[?2026$p");
+        assert_eq!(out.replies, vec![b"\x1b[?2026;2$y".to_vec()]);
+
+        let out = scanner.feed(b"\x1b[?2004$p");
+        assert!(out.replies.is_empty());
+        let out = scanner.feed(b"\x1b[?2004;2026h\x1b[?2026$p");
+        assert_eq!(out.replies, vec![b"\x1b[?2026;1$y".to_vec()]);
+    }
+
+    #[test]
+    fn decrqm_split_across_chunks_and_reset_by_ris() {
+        let mut scanner = QueryScanner::new();
+        assert!(scanner.feed(b"\x1b[?20").replies.is_empty());
+        assert!(scanner.feed(b"26h").replies.is_empty());
+        assert!(scanner.feed(b"\x1b[?2026").replies.is_empty());
+        let out = scanner.feed(b"$p");
+        assert_eq!(out.replies, vec![b"\x1b[?2026;1$y".to_vec()]);
+
+        assert!(scanner.feed(b"\x1bc").replies.is_empty());
+        let out = scanner.feed(b"\x1b[?2026$p");
+        assert_eq!(out.replies, vec![b"\x1b[?2026;2$y".to_vec()]);
     }
 
     #[test]
