@@ -13,3 +13,4 @@ export { SpecsDialog } from "./dialogs/SpecsDialog";
 export { SpecsSection } from "./dialogs/SpecsSection";
 export { SpecsSettingsDialog } from "./dialogs/SpecsSettingsDialog";
 export { SwitchDialog } from "./dialogs/SwitchDialog";
+export { BoardMessageEntry, TeamInboxDialog } from "./dialogs/TeamInboxDialog";

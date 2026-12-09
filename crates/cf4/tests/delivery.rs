@@ -399,7 +399,7 @@ fn a_chief_whose_harness_ends_as_it_starts_says_so_with_nothing_to_read() {
     );
     assert!(matches!(started, HostResponse::Board { .. }), "{started:?}");
     let chief = || {
-        let done = Program::new(env!("CARGO_BIN_EXE_cf4"))
+        let done = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")))
             .args(["--project", "fresh", "--json", "board"])
             .cwd(&scene.root)
             .env("CF4_SOCKET", &scene.host.socket)

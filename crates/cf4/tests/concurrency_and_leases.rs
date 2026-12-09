@@ -154,7 +154,7 @@ fn at_once(scene: &Scene, calls: Vec<Vec<String>>) -> Vec<(bool, String)> {
             let (project, socket) = (scene.project.clone(), scene.host.socket.clone());
             std::thread::spawn(move || {
                 start.wait();
-                let done = Program::new(env!("CARGO_BIN_EXE_cf4"))
+                let done = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")))
                     .args(args)
                     .cwd(&project)
                     .env("CF4_SOCKET", &socket)

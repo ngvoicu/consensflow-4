@@ -3731,6 +3731,61 @@ fn batch_task_views_and_message_views_match_single_item_views_including_departed
 }
 
 #[test]
+fn message_views_report_delivery_receipts_via_log() {
+    let demo = demo();
+    let you = Caller::Person;
+
+    // A message its recipient has read (via inbox): receipt set, never unreached.
+    // The Chief is the recipient: a member with a terminal that needs no held task.
+    let read_msg = demo.board.say(&you, &demo.project, "chief", "read me").unwrap();
+    let inbox = demo.board.inbox(&demo.chief, &demo.project).unwrap();
+    assert!(inbox.iter().any(|m| m.id == read_msg.id), "chief inbox should read the message");
+
+    // An unread message, and an unread message noted unreached.
+    let unread_msg = demo.board.say(&you, &demo.project, "chief", "still waiting").unwrap();
+    let unreached_msg = demo.board.say(&you, &demo.project, "chief", "did not arrive").unwrap();
+    demo.board.ledger().message_set_said_unreached(unreached_msg.id, true).unwrap();
+
+    // A withheld message is never unreached, even if `said_unreached` were set.
+    let withheld_msg = demo.board.say(&you, &demo.project, "chief", "held back").unwrap();
+    demo.board.ledger().message_set_withheld(withheld_msg.id, Some(cf_proto::Withheld::Pending)).unwrap();
+    demo.board.ledger().message_set_said_unreached(withheld_msg.id, true).unwrap();
+
+    // `Board::log` as the person returns all of them and marks nothing read.
+    let logged = demo.board.log(&you, &demo.project).unwrap();
+    assert!(demo.board.ledger().message(unread_msg.id).unwrap().unwrap().read_at_ms.is_none());
+    assert!(demo.board.ledger().message(unreached_msg.id).unwrap().unwrap().read_at_ms.is_none());
+
+    let batched = demo.board.message_views(demo.project.id, &logged).unwrap();
+    // Both renderers agree on every message.
+    for message in &logged {
+        let single = demo.board.message_view(message).unwrap();
+        let batch = batched.iter().find(|v| v.id == single.id).unwrap();
+        assert_eq!(&single, batch);
+    }
+    let view = |id: i64| batched.iter().find(|v| v.id == message_label(id)).unwrap().clone();
+
+    let unread = view(unread_msg.id);
+    assert_eq!(unread.read_at_ms, None);
+    assert!(!unread.unreached);
+    assert_eq!(unread.withheld, None);
+
+    let unreached = view(unreached_msg.id);
+    assert_eq!(unreached.read_at_ms, None);
+    assert!(unreached.unreached);
+    assert_eq!(unreached.withheld, None);
+
+    let read = view(read_msg.id);
+    assert!(read.read_at_ms.is_some(), "read message must carry its receipt: {read:?}");
+    assert!(!read.unreached);
+
+    let withheld = view(withheld_msg.id);
+    assert_eq!(withheld.withheld, Some(cf_proto::Withheld::Pending));
+    assert_eq!(withheld.read_at_ms, None);
+    assert!(!withheld.unreached);
+}
+
+#[test]
 fn adding_a_chief_to_a_legacy_leads_only_project_takes_no_existing_work_from_leads() {
     let l = leads(false);
     let you = Caller::Person;

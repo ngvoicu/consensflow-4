@@ -735,3 +735,117 @@ details.drawer-section > summary:focus-visible { outline: 2px solid var(--accent
 }
 .drawer-section .drawer-actions { margin-top: 8px; }
 
+
+/* A task's messages: its own panel, last in the drawer, under what may be done with the task. */
+.drawer-section[data-section="messages"] { border-left-color: var(--accent-dim); }
+.drawer-section-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 0 0 8px; }
+.drawer-section-bar > .drawer-section-head { margin: 0; }
+.drawer-section-link { padding: 3px 9px; font-size: 11.5px; }
+.drawer-section .board-messages { margin-top: 2px; }
+.drawer-thread-problem {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0 0 8px;
+  padding: 7px 10px;
+  border: 1px solid rgba(248, 113, 113, .35);
+  border-radius: 6px;
+  background: rgba(248, 113, 113, .06);
+  font-size: 12px;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+.drawer-thread-problem .quiet-button { flex: none; padding: 3px 9px; font-size: 11.5px; color: var(--text); }
+
+/* One board message, in a task's thread and in the Team inbox: a rail in its kind's colour, a
+   head saying who wrote to whom and how it stands on its way, and its words under the head. */
+.board-messages { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.board-message {
+  --kind: var(--line);
+  --delivery: var(--muted);
+  --delivery-edge: var(--line-soft);
+  --delivery-wash: transparent;
+  min-width: 0;
+  border: 1px solid var(--line-soft);
+  border-left: 3px solid var(--kind);
+  border-radius: 6px;
+  background: var(--strip);
+}
+.board-message[data-kind="task"] { --kind: var(--violet); }
+.board-message[data-kind="result"] { --kind: var(--ok); }
+.board-message[data-kind="question"] { --kind: var(--amber); }
+.board-message[data-kind="answer"] { --kind: var(--accent); }
+.board-message[data-kind="note"] { --kind: var(--line); }
+.board-message[data-kind="nudge"] { --kind: var(--muted); }
+.board-message[data-kind="handover"] { --kind: var(--sky); }
+.board-message-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  padding: 7px 10px 0;
+  font: 11px/1.5 var(--mono);
+  color: var(--muted);
+}
+.board-message-id {
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--ink);
+  border: 1px solid var(--line-soft);
+  font-weight: 700;
+  color: var(--text);
+}
+.board-message-kind { font-weight: 700; letter-spacing: .08em; text-transform: uppercase; font-size: 10px; color: var(--kind); }
+.board-message[data-kind="note"] .board-message-kind { color: var(--muted); }
+.board-message-route { color: var(--text); overflow-wrap: anywhere; }
+.board-message-reply { color: var(--muted); }
+.board-message-task {
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: transparent;
+  font: 700 11px/1.5 var(--mono);
+  color: var(--accent);
+}
+button.board-message-task { cursor: pointer; }
+button.board-message-task:hover { border-color: var(--accent); background: rgba(165, 180, 252, .08); }
+.board-message-task[data-gone="true"] { color: var(--muted); border-style: dashed; }
+.board-message-end { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; }
+.board-message-time { color: var(--muted); white-space: nowrap; }
+.board-message-status {
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--delivery-edge);
+  background: var(--delivery-wash);
+  font: 600 10.5px/1.6 var(--ui);
+  color: var(--delivery);
+  white-space: nowrap;
+}
+/* How it stands: read is quiet; unread waits; unreached failed to arrive; pending waits for the
+   person's yes; declined and replaced were never delivered. */
+.board-message[data-delivery="unread"] { --delivery: var(--sky); --delivery-edge: rgba(147, 197, 253, .45); --delivery-wash: rgba(147, 197, 253, .08); }
+.board-message[data-delivery="unreached"] {
+  --delivery: var(--danger);
+  --delivery-edge: rgba(248, 113, 113, .55);
+  --delivery-wash: rgba(248, 113, 113, .12);
+  background: linear-gradient(90deg, rgba(248, 113, 113, .06), transparent 45%), var(--strip);
+}
+.board-message[data-delivery="pending"] {
+  --delivery: #e879f9;
+  --delivery-edge: rgba(232, 121, 249, .5);
+  --delivery-wash: rgba(232, 121, 249, .1);
+  background: linear-gradient(90deg, rgba(232, 121, 249, .06), transparent 45%), var(--strip);
+}
+.board-message:is([data-delivery="declined"], [data-delivery="replaced"]) { --delivery-edge: var(--line); }
+.board-message:is([data-delivery="declined"], [data-delivery="replaced"]) .board-message-status { border-style: dashed; }
+.board-message:is([data-delivery="declined"], [data-delivery="replaced"]) .board-message-body { color: var(--muted); }
+.board-message-body {
+  padding: 5px 10px 9px;
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 260px;
+  overflow: auto;
+}

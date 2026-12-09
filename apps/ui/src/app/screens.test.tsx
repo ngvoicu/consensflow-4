@@ -444,7 +444,8 @@ describe("a task's drawer", () => {
 
   it("omits Record what you verified and Send it back to @lead forms on a lead's finished feature", () => {
     const finished = drawer(task(1, "finished", "lead1", { result: "hello.txt holds hi" }), [member("lead1", { role: "lead" }), member("w1")]);
-    expect(texts(finished, ".drawer-section-head")).toEqual(["Brief", "Result"]);
+    // The task's message thread (read with `log`) is drawn last, under its own head.
+    expect(texts(finished, ".drawer-section-head")).toEqual(["Brief", "Result", "Messages"]);
     expect(finished.querySelector("[data-section='check']")).toBeNull();
     expect(finished.querySelector("[data-section='rework']")).toBeNull();
     // A worker's accepted task offers neither as well.

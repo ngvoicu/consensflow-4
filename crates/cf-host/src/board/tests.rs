@@ -2243,6 +2243,115 @@ async fn a_session_heard_again_under_the_same_name_is_not_written_again() {
     assert_eq!(earlier.iter().map(|e| e.name.as_deref()).collect::<Vec<_>>(), [Some("s-1")]);
 }
 
+#[tokio::test]
+async fn designer_validation_precedes_model_validation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::at(10_000));
+    let cfg = BoardConfig {
+        ledger_path: tmp.path().join("unused.sqlite3"),
+        launches_root: tmp.path().join("launches"),
+        cf4: PathBuf::from("/usr/bin/true"),
+        env: Env::from_pairs([("HOME", tmp.path().as_os_str().to_os_string())]),
+        harnesses: vec![Arc::new(MockHarness("mock")), Arc::new(MockHarness("codex"))],
+        leftovers: Leftovers::End,
+        #[cfg(feature = "fault-inject")]
+        crash_at: None,
+    };
+    let rt = BoardRuntime::open_with(
+        Ledger::in_memory().unwrap(),
+        clock,
+        cfg,
+        &tmp.path().join("host.sock"),
+        Arc::new(PaneRegistry::new()),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    let project_dir = tmp.path().join("proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let designer = |name: &str, harness: &str, model: Option<&str>| cf_proto::board::MemberSpec {
+        name: name.into(),
+        role: MemberRole::Designer,
+        harness: harness.into(),
+        model: model.map(str::to_owned),
+        effort: None,
+        read: None,
+        args: Vec::new(),
+        own_hands: false,
+        tier: None,
+        backup_of: None,
+    };
+    // An explicit model is refused with the Designer invariant, before any model-list check.
+    let err = rt
+        .handle(
+            None,
+            None,
+            None,
+            None,
+            BoardCall::ProjectStart {
+                dir: project_dir.to_string_lossy().into_owned(),
+                name: None,
+                members: vec![designer("des1", "codex", Some("no-such-model"))],
+                specs: None,
+            },
+        )
+        .unwrap_err();
+    assert!(format!("{err}").contains("no model or effort"), "{err}");
+    // An unsupported harness is likewise refused before model-list validation.
+    let err = rt
+        .handle(
+            None,
+            None,
+            None,
+            None,
+            BoardCall::ProjectStart {
+                dir: project_dir.to_string_lossy().into_owned(),
+                name: None,
+                members: vec![designer("des1", "mock", None)],
+                specs: None,
+            },
+        )
+        .unwrap_err();
+    assert!(format!("{err}").contains("runs on Codex or Antigravity"), "{err}");
+
+    let project = match rt
+        .handle(
+            None,
+            None,
+            None,
+            None,
+            BoardCall::ProjectAdd { dir: project_dir.to_string_lossy().into_owned(), name: Some("Demo".into()) },
+        )
+        .unwrap()
+    {
+        BoardReply::Project { project } => project,
+        other => panic!("unexpected reply: {other:?}"),
+    };
+    let add = |harness: &str, model: Option<&str>| {
+        rt.handle(
+            None,
+            Some(&project.slug),
+            None,
+            None,
+            BoardCall::MemberAdd {
+                name: "des1".into(),
+                role: MemberRole::Designer,
+                tier: None,
+                harness: harness.into(),
+                model: model.map(str::to_owned),
+                effort: None,
+                read: None,
+                args: Vec::new(),
+                own_hands: None,
+            },
+        )
+        .unwrap_err()
+    };
+    let err = add("codex", Some("no-such-model"));
+    assert!(format!("{err}").contains("no model or effort"), "{err}");
+    let err = add("mock", None);
+    assert!(format!("{err}").contains("runs on Codex or Antigravity"), "{err}");
+}
+
 #[test]
 fn image_designer_harnesses_match_harnesses_that_can_generate_images() {
     let mut capable: Vec<&str> = cf_harness::all()

@@ -15,4 +15,12 @@ fromRole: MemberRole | null, to: string, taskId: string | null, kind: MessageKin
 /**
  * Kept, and never brought to its member, and why; none for every other message.
  */
-withheld?: Withheld, };
+withheld?: Withheld, 
+/**
+ * When its recipient read this message (the delivery receipt); none while unread or withheld.
+ */
+readAtMs?: number, 
+/**
+ * True while the board has noted that this unread, non-withheld message did not arrive at its recipient's terminal.
+ */
+unreached?: boolean, };

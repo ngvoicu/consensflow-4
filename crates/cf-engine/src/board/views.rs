@@ -14,6 +14,10 @@ fn party_name_from_map(party: Party, members: &HashMap<i64, Member>) -> String {
     }
 }
 
+fn message_unreached(message: &Message) -> bool {
+    message.said_unreached && message.read_at_ms.is_none() && message.withheld.is_none()
+}
+
 fn is_in_hand_task(state: TaskState) -> bool {
     matches!(state, TaskState::Queued | TaskState::Working | TaskState::Waiting | TaskState::Done)
 }
@@ -247,6 +251,8 @@ impl Board {
             reply_to: message.reply_to.map(message_label),
             created_at_ms: message.created_at_ms,
             withheld: message.withheld,
+            read_at_ms: message.read_at_ms,
+            unreached: message_unreached(message),
         })
     }
 
@@ -274,6 +280,8 @@ impl Board {
                 reply_to: message.reply_to.map(message_label),
                 created_at_ms: message.created_at_ms,
                 withheld: message.withheld,
+                read_at_ms: message.read_at_ms,
+                unreached: message_unreached(message),
             });
         }
         Ok(out)

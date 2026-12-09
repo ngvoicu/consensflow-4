@@ -239,6 +239,16 @@ impl BoardRuntime {
                     let mut model_names = Vec::with_capacity(members.len());
                     for member in members {
                         self.known_harness(&member.harness)?;
+                        Self::validate_member_runs(
+                            member.role,
+                            &member.harness,
+                            member.model.as_deref(),
+                            member.effort.as_deref(),
+                        )
+                        .map_err(|why| match why {
+                            BoardError::Refused(why) => refused(format!("{}: {why}", member.name)),
+                            other => other,
+                        })?;
                         let (model, effort, model_name) = self
                             .checked(
                                 &member.harness,
@@ -524,8 +534,8 @@ impl BoardRuntime {
             BoardCall::MemberChange { name, new_name, harness, model, effort, read, args } => {
                 self.known_harness(&harness)?;
                 let was = board.ledger().member_by_name(project.id, &name)?;
-                if was.as_ref().is_some_and(|was| was.role == MemberRole::Designer) {
-                    cf_engine::board::image_designer_runs(&harness, model.as_deref(), effort.as_deref())?;
+                if let Some(was) = &was {
+                    Self::validate_member_runs(was.role, &harness, model.as_deref(), effort.as_deref())?;
                 }
                 // A Chief or a lead goes to another harness by a Switch alone, which hands its
                 // work over to the new conversation; a change would leave it with none.
@@ -801,6 +811,7 @@ impl BoardRuntime {
             }
             BoardCall::MemberAdd { name, role, tier, harness, model, effort, read, args, own_hands } => {
                 self.known_harness(&harness)?;
+                Self::validate_member_runs(role, &harness, model.as_deref(), effort.as_deref())?;
                 let (model, effort, model_name) = self.checked(
                     &harness,
                     model.as_deref(),

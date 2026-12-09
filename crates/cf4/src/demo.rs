@@ -359,6 +359,8 @@ mod tests {
             reply_to: None,
             created_at_ms: at,
             withheld: None,
+            read_at_ms: None,
+            unreached: false,
         }
     }
 
@@ -440,6 +442,8 @@ mod tests {
             reply_to: None,
             created_at_ms: at,
             withheld: None,
+            read_at_ms: None,
+            unreached: false,
         }
     }
 

@@ -3,19 +3,13 @@ import type { HistoryItemView } from "../../bindings/HistoryItemView";
 import type { MemberView } from "../../bindings/MemberView";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
+import { formatUtcTime } from "../boardMessages";
 import { SafeMarkdown } from "../markdown";
 import { Dialog } from "../parts";
 import { roleName } from "../projectForms";
 
 const CURSOR_LIMIT = 120;
 const MAX_SEARCH_CHARS = 1000;
-
-/** Formats epoch milliseconds as `YYYY-MM-DD HH:MM` UTC for hover timestamps (`A2-17`). */
-function formatUtcTime(ms: number): string {
-  const d = new Date(ms);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
-}
 
 /** Classifies a tool name for subtle visual color coding (call-only: no outputs/diffs, `#11`). */
 function toolTone(name: string): "read" | "edit" | "exec" | "board" | "other" {

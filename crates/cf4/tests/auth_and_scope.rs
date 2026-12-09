@@ -30,7 +30,7 @@ fn demo_verdict_after(first: Option<&str>, worker: &str, chief: &[&str], secs: u
         wait(10, "the Chief's first turn", || scene.board().unread_for_you > 0);
     }
     scene.cf4(&["task", "new", "Say hi", "--brief", "Write the single word hi into hello.txt.", "--to", "w1"]);
-    let done = Program::new(env!("CARGO_BIN_EXE_cf4-demo-verdict"))
+    let done = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4-demo-verdict")))
         .args([scene.project.as_os_str()])
         .args([secs.to_string()])
         .env("CF4_SOCKET", &scene.host.socket)
@@ -201,7 +201,7 @@ fn a_project_named_by_its_short_name_is_that_project_whatever_folders_there_are(
     a_folder(&other);
     scene.cf4(&["project", "add", &other.to_string_lossy(), "--name", "src"]);
     let from = |cwd: &Path, args: &[&str]| {
-        let done = Program::new(env!("CARGO_BIN_EXE_cf4"))
+        let done = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")))
             .args(args.iter().copied())
             .cwd(cwd)
             .env("CF4_SOCKET", &scene.host.socket)
@@ -251,7 +251,7 @@ fn a_folder_names_the_project_it_is_in_after_it_is_followed_to_where_it_leads() 
     scene.cf4(&["project", "add", &third.to_string_lossy()]);
     std::os::unix::fs::symlink(&third, inner.join("to-third")).unwrap();
     let from = |cwd: &Path, folder: &str, text: &str| {
-        let done = Program::new(env!("CARGO_BIN_EXE_cf4"))
+        let done = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")))
             .args(["--project", folder, "project", "describe", text])
             .cwd(cwd)
             .env("CF4_SOCKET", &scene.host.socket)
@@ -287,7 +287,7 @@ fn a_folder_names_the_project_it_is_in_after_it_is_followed_to_where_it_leads() 
     // path that crosses a file. Each of these, read as it is written, named the project it
     // is written in.
     let refused = |cwd: &Path, folder: &str| {
-        let done = Program::new(env!("CARGO_BIN_EXE_cf4"))
+        let done = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")))
             .args(["--project", folder, "project", "describe", "must not be written"])
             .cwd(cwd)
             .env("CF4_SOCKET", &scene.host.socket)
@@ -330,7 +330,7 @@ fn a_folder_under_the_persons_home_is_under_their_home_however_it_is_written() {
     a_folder(&docs);
     scene.cf4(&["project", "add", &docs.to_string_lossy()]);
     let describe = |folder: &str, text: &str| {
-        let done = Program::new(env!("CARGO_BIN_EXE_cf4"))
+        let done = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")))
             .args(["--project", folder, "project", "describe", text])
             .cwd(&scene.project)
             .env("CF4_SOCKET", &scene.host.socket)
@@ -378,7 +378,7 @@ fn a_folder_under_the_persons_home_is_under_their_home_however_it_is_written() {
     let fresh = home.join("Fresh Repo");
     a_folder(&fresh);
     std::fs::create_dir_all(scene.project.join("~/Fresh Repo")).unwrap();
-    let added = Program::new(env!("CARGO_BIN_EXE_cf4"))
+    let added = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")))
         .args(["project", "add", "~/Fresh Repo"])
         .cwd(&scene.project)
         .env("CF4_SOCKET", &scene.host.socket)
@@ -507,7 +507,7 @@ fn the_session_start_hook_answers_with_the_role_for_a_session_of_the_terminals_o
     let handed_in = tmp.path().join("handed.json");
     let hook = |args: &[&str], handed: &str| -> String {
         std::fs::write(&handed_in, handed).unwrap();
-        let done = Program::new("/bin/sh")
+        let done = without_inherited_cf4(Program::new("/bin/sh"))
             .args(["-c", "\"$0\" \"$@\" < \"$HANDED\"", env!("CARGO_BIN_EXE_cf4")])
             .args(args.iter().copied())
             .env("HANDED", &handed_in)
@@ -728,8 +728,10 @@ fn cf4_relay_carries_a_hello_to_the_host_and_its_answer_back_as_they_come() {
     use std::io::{BufRead as _, BufReader};
     let scene = Scene::new(Door::TypedLine);
     let socket = scene.host.socket.to_string_lossy().into_owned();
-    let mut relay =
-        Program::new(env!("CARGO_BIN_EXE_cf4")).args(["--socket", socket.as_str(), "relay"]).spawn_piped().unwrap();
+    let mut relay = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")))
+        .args(["--socket", socket.as_str(), "relay"])
+        .spawn_piped()
+        .unwrap();
     let mut to_relay = relay.stdin.take().unwrap();
     let from_relay = relay.stdout.take().unwrap();
     writeln!(
@@ -844,7 +846,7 @@ fn a_chief_is_never_started_anywhere_but_in_its_projects_folder() {
     let away = scene.root.join("demo-moved");
     std::fs::rename(&scene.project, &away).unwrap();
     let cf4 = |args: &[&str]| {
-        let done = Program::new(env!("CARGO_BIN_EXE_cf4"))
+        let done = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")))
             .args(["--project", "demo"])
             .args(args.iter().copied())
             .cwd(&scene.root)

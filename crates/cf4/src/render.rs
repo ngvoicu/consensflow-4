@@ -275,10 +275,10 @@ fn route_line(task: &TaskView) -> Option<String> {
             Some(cf_proto::SlotWait::Empty) => format!(
                 "It waits for the {slot} slot: no team member holds this slot yet. It goes to the slot's member as soon as one is added."
             ),
-            None => format!(
-                "It waits for the {slot} slot: no team member there is free to take it (none holds the \
-                 slot, or its member is stopped). It goes to the slot's member as soon as there is one."
-            ),
+            None => match task.needs.as_deref().filter(|needs| !needs.is_empty()) {
+                Some(needs) => format!("It waits on {}, then goes to the {slot} slot.", needs.join(", ")),
+                None => format!("It waits in line for the {slot} slot."),
+            },
         },
         (Some(name), TaskState::Lined) => match &task.slot_wait {
             Some(cf_proto::SlotWait::Busy { member, holding }) => {
@@ -287,7 +287,11 @@ fn route_line(task: &TaskView) -> Option<String> {
             Some(cf_proto::SlotWait::Stopped { member }) => {
                 format!("It waits in line for {member} ({member} is stopped).")
             }
-            _ => format!("It waits in line for {name}."),
+            None => match task.needs.as_deref().filter(|needs| !needs.is_empty()) {
+                Some(needs) => format!("It waits on {}, then goes to {name}.", needs.join(", ")),
+                None => format!("It waits in line for {name}."),
+            },
+            Some(_) => format!("It waits in line for {name}."),
         },
         (Some(name), _) => match route.tier {
             Some(_) => format!("Given by role and tier to {name}, a {slot}."),
@@ -959,6 +963,8 @@ mod tests {
             reply_to: None,
             created_at_ms: 1,
             withheld: None,
+            read_at_ms: None,
+            unreached: false,
         }
     }
 
@@ -1264,10 +1270,19 @@ mod tests {
             checked: None,
         };
         let said = reply(&BoardReply::Task { task: task.clone() });
+        assert!(said.contains("It waits in line for the complex reviewer slot."), "{said}");
+
+        let waiting_on_needs =
+            reply(&BoardReply::Task { task: TaskView { needs: Some(vec!["T-1".to_owned()]), ..task.clone() } });
         assert!(
-            said.contains("It waits for the complex reviewer slot: no team member there is free to take it"),
-            "{said}"
+            waiting_on_needs.contains("It waits on T-1, then goes to the complex reviewer slot."),
+            "{waiting_on_needs}"
         );
+
+        let assigned_waiting_on_needs = reply(&BoardReply::Task {
+            task: TaskView { assignee: Some("r1".to_owned()), needs: Some(vec!["T-1".to_owned()]), ..task.clone() },
+        });
+        assert!(assigned_waiting_on_needs.contains("It waits on T-1, then goes to r1."), "{assigned_waiting_on_needs}");
 
         let busy = reply(&BoardReply::Task {
             task: TaskView {

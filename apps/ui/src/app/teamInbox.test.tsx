@@ -1,0 +1,663 @@
+// @vitest-environment jsdom
+// A task's message thread in its drawer, and the Team inbox: every board message, read with
+// `log` (which marks nothing read), with how each stands on its way to its recipient.
+
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, describe, expect, it } from "vitest";
+import type { BoardCall } from "../bindings/BoardCall";
+import type { BoardView } from "../bindings/BoardView";
+import type { HostEvent } from "../bindings/HostEvent";
+import type { HostRequest } from "../bindings/HostRequest";
+import type { HostResponse } from "../bindings/HostResponse";
+import type { MemberView } from "../bindings/MemberView";
+import type { MessageView } from "../bindings/MessageView";
+import type { TaskView } from "../bindings/TaskView";
+import type { Bridge } from "../host/bridge";
+import type { Link, LinkState } from "../host/link";
+import { App } from "./App";
+import {
+  compareTaskIds,
+  deliveryStatusOf,
+  deliverySummary,
+  filterBoardMessages,
+  filtersActive,
+  formatUtcTime,
+  KIND_LABELS,
+  NO_FILTERS,
+  sortTaskIds,
+} from "./boardMessages";
+import { TeamInboxDialog } from "./ProjectDialogs";
+import { TaskDrawer } from "./TaskDrawer";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
+  this.open = true;
+};
+HTMLDialogElement.prototype.close ??= function (this: HTMLDialogElement) {
+  this.open = false;
+};
+
+const BASE = Date.UTC(2026, 11, 9, 14, 0);
+
+const msg = (n: number, over: Partial<MessageView> = {}): MessageView => ({
+  id: `m-${n}`,
+  from: "chief",
+  fromRole: "chief",
+  to: "w1",
+  taskId: "T-1",
+  kind: "note",
+  body: `body ${n}`,
+  replyTo: null,
+  createdAtMs: BASE + n * 60_000,
+  ...over,
+});
+
+const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
+  name,
+  role: "worker",
+  harness: "codex",
+  model: null,
+  effort: null,
+  modelName: null,
+  args: [],
+  paneId: null,
+  running: false,
+  status: null,
+  unread: 0,
+  held: null,
+  stopped: false,
+  startedOn: null,
+  restartsAtRest: false,
+  switchingTo: null,
+  note: null,
+  ownHands: false,
+  backupOf: null,
+  tier: over.role === "chief" || over.role === "lead" ? null : "standard",
+  terminals: [],
+  ...over,
+});
+
+const task = (id: string, state: TaskView["state"] = "working", over: Partial<TaskView> = {}): TaskView => ({
+  id,
+  title: `Title of ${id}`,
+  brief: `Brief for ${id}`,
+  state,
+  assignee: "w1",
+  result: null,
+  changedAtMs: 1,
+  checked: null,
+  routed: null,
+  ...over,
+});
+
+const makeBoard = (tasks: TaskView[], change = 1, members: MemberView[] = [member("chief", { role: "chief" }), member("w1"), member("w2")]): BoardView => ({
+  project: { slug: "p", name: "Proj", dir: "/p", description: null, paused: false },
+  members,
+  tasks,
+  unreadForYou: 0,
+  change,
+});
+
+/** A mixed log, oldest first: a multi-turn T-1 thread with every delivery status, plus other traffic. */
+const LOG: MessageView[] = [
+  msg(1, { kind: "task", from: "chief", to: "w1", body: "Build the parser", readAtMs: BASE + 90_000 }),
+  msg(2, { kind: "question", from: "w1", to: "chief", body: "Which grammar? See https://example.com/spec", readAtMs: BASE + 200_000 }),
+  msg(3, { kind: "answer", from: "chief", to: "w1", body: "The ABNF one", replyTo: "m-2" }),
+  msg(4, { kind: "note", from: "you", to: "w1", body: "Remember the tests", unreached: true }),
+  msg(5, { kind: "task", from: "chief", to: "w2", taskId: "T-2", body: "Write docs", readAtMs: BASE + 400_000 }),
+  msg(6, { kind: "note", from: "counsel", to: "chief", taskId: null, body: "Draft advice", withheld: "pending" }),
+  msg(7, { kind: "result", from: "w1", to: "chief", body: "Parser done, first cut", withheld: "replaced", readAtMs: BASE + 1 }),
+  msg(8, { kind: "nudge", from: "board", to: "w1", body: "Still working?", withheld: "declined", unreached: true }),
+  msg(9, { kind: "result", from: "w1", to: "chief", body: "Parser done, final", readAtMs: BASE + 700_000 }),
+  msg(10, { kind: "handover", from: "board", to: "lead1", taskId: "T-10", body: "Hand-over of T-10" }),
+];
+
+// --- A host that answers `log`, now or when told -----------------------------------------------
+
+type Pending = { call: BoardCall; resolve: (response: HostResponse) => void };
+
+function makeHost(options: { log?: MessageView[] | "defer" | string } = {}) {
+  const calls: BoardCall[] = [];
+  const pending: Pending[] = [];
+  let log: MessageView[] | "defer" | string = options.log ?? LOG;
+  const bridge: Bridge = {
+    onEvent: () => () => undefined,
+    request: (request): Promise<HostResponse> => {
+      if (request.op !== "board") {
+        return Promise.resolve({ kind: "ok" });
+      }
+      calls.push(request.call);
+      if (request.call.call === "log") {
+        if (log === "defer") {
+          const call = request.call;
+          return new Promise((resolve) => pending.push({ call, resolve }));
+        }
+        if (typeof log === "string") {
+          return Promise.resolve({ kind: "error", code: "refused", message: log });
+        }
+        return Promise.resolve({ kind: "board", reply: { reply: "log", messages: log } });
+      }
+      if (request.call.call === "taskAccept") {
+        return Promise.resolve({ kind: "board", reply: { reply: "accept", task: request.call.task_id } as never });
+      }
+      return Promise.resolve({ kind: "ok" });
+    },
+  };
+  return {
+    bridge,
+    calls,
+    pending,
+    setLog: (next: MessageView[] | "defer" | string) => {
+      log = next;
+    },
+    logCalls: () => calls.filter((one) => one.call === "log").length,
+  };
+}
+
+const answerLog = (messages: MessageView[]): HostResponse => ({ kind: "board", reply: { reply: "log", messages } });
+
+let root: Root | null = null;
+afterEach(() => {
+  act(() => root?.unmount());
+  root = null;
+  document.body.replaceChildren();
+});
+
+function mount(element: React.ReactElement): HTMLElement {
+  const page = document.createElement("div");
+  document.body.append(page);
+  root = createRoot(page);
+  act(() => root?.render(element));
+  return page;
+}
+
+const settle = async () => {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+};
+
+const ids = (scope: ParentNode) => [...scope.querySelectorAll(".board-message")].map((one) => one.getAttribute("data-id"));
+const statuses = (scope: ParentNode) => [...scope.querySelectorAll(".board-message")].map((one) => one.getAttribute("data-delivery"));
+const button = (scope: ParentNode, words: string) => [...scope.querySelectorAll<HTMLButtonElement>("button")].find((one) => one.textContent?.trim() === words);
+
+function choose(select: HTMLSelectElement | null, value: string) {
+  if (!select) throw new Error("no such select");
+  act(() => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+    setter?.call(select, value);
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
+
+function type(input: HTMLInputElement | null, value: string) {
+  if (!input) throw new Error("no such input");
+  act(() => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    setter?.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+// --- The pure helpers --------------------------------------------------------------------------
+
+describe("how a board message stands", () => {
+  it("puts withheld before read and unreached, and read before unreached", () => {
+    expect(deliveryStatusOf(msg(1, { withheld: "pending", readAtMs: 5, unreached: true }))).toBe("pending");
+    expect(deliveryStatusOf(msg(1, { withheld: "declined", readAtMs: 5 }))).toBe("declined");
+    expect(deliveryStatusOf(msg(1, { withheld: "replaced", unreached: true }))).toBe("replaced");
+    expect(deliveryStatusOf(msg(1, { readAtMs: 5, unreached: true }))).toBe("read");
+    expect(deliveryStatusOf(msg(1, { readAtMs: 0 }))).toBe("read");
+    expect(deliveryStatusOf(msg(1, { unreached: true }))).toBe("unreached");
+    expect(deliveryStatusOf(msg(1, { unreached: false }))).toBe("unread");
+    expect(deliveryStatusOf(msg(1))).toBe("unread");
+  });
+
+  it("names kinds as the board does", () => {
+    expect(KIND_LABELS.nudge).toBe("reminder");
+    expect(KIND_LABELS.handover).toBe("hand-over");
+    expect(KIND_LABELS.question).toBe("question");
+  });
+
+  it("counts unread, unreached and withheld apart", () => {
+    expect(deliverySummary(LOG)).toEqual({ total: 10, unread: 2, unreached: 1, withheld: 3 });
+    expect(deliverySummary([])).toEqual({ total: 0, unread: 0, unreached: 0, withheld: 0 });
+  });
+
+  it("formats times as UTC minutes", () => {
+    expect(formatUtcTime(BASE)).toBe("2026-12-09 14:00");
+  });
+});
+
+describe("filtering board messages", () => {
+  const of = (filters: Parameters<typeof filterBoardMessages>[1]) => filterBoardMessages(LOG, { order: "oldest", ...filters }).map((one) => one.id);
+
+  it("narrows by delivery status", () => {
+    expect(of({ status: "undelivered" })).toEqual(["m-3", "m-4", "m-6", "m-7", "m-8", "m-10"]);
+    expect(of({ status: "read" })).toEqual(["m-1", "m-2", "m-5", "m-9"]);
+    expect(of({ status: "unread" })).toEqual(["m-3", "m-10"]);
+    expect(of({ status: "unreached" })).toEqual(["m-4"]);
+    expect(of({ status: "withheld" })).toEqual(["m-6", "m-7", "m-8"]);
+    expect(of({ status: "pending" })).toEqual(["m-6"]);
+    expect(of({ status: "declined" })).toEqual(["m-8"]);
+    expect(of({ status: "replaced" })).toEqual(["m-7"]);
+    expect(of({ status: "all" })).toHaveLength(10);
+  });
+
+  it("narrows by member on either end, by task, and by kind", () => {
+    expect(of({ member: "w2" })).toEqual(["m-5"]);
+    expect(of({ member: "you" })).toEqual(["m-4"]);
+    expect(of({ member: "counsel" })).toEqual(["m-6"]);
+    expect(of({ task: "none" })).toEqual(["m-6"]);
+    expect(of({ task: "T-2" })).toEqual(["m-5"]);
+    expect(of({ task: "T-1" })).toEqual(["m-1", "m-2", "m-3", "m-4", "m-7", "m-8", "m-9"]);
+    expect(of({ kind: "result" })).toEqual(["m-7", "m-9"]);
+    expect(of({ kind: "nudge" })).toEqual(["m-8"]);
+    expect(of({ member: "w1", kind: "result", status: "read" })).toEqual(["m-9"]);
+  });
+
+  it("searches number, words, names and task, trimmed and in any case", () => {
+    expect(of({ query: "  PARSER  " })).toEqual(["m-1", "m-7", "m-9"]);
+    expect(of({ query: "m-10" })).toEqual(["m-10"]);
+    expect(of({ query: "lead1" })).toEqual(["m-10"]);
+    expect(of({ query: "t-2" })).toEqual(["m-5"]);
+    expect(of({ query: "   " })).toHaveLength(10);
+  });
+
+  it("orders newest first by default, and oldest first on asking, keeping the log's sequence", () => {
+    const same = [msg(1, { createdAtMs: 5 }), msg(2, { createdAtMs: 5 }), msg(3, { createdAtMs: 5 })];
+    expect(filterBoardMessages(same).map((one) => one.id)).toEqual(["m-3", "m-2", "m-1"]);
+    expect(filterBoardMessages(same, { order: "oldest" }).map((one) => one.id)).toEqual(["m-1", "m-2", "m-3"]);
+    expect(same.map((one) => one.id)).toEqual(["m-1", "m-2", "m-3"]);
+  });
+
+  it("knows when any filter narrows the list, the order aside", () => {
+    expect(filtersActive(NO_FILTERS)).toBe(false);
+    expect(filtersActive({ ...NO_FILTERS, order: "oldest" })).toBe(false);
+    expect(filtersActive({ ...NO_FILTERS, query: "  " })).toBe(false);
+    expect(filtersActive({ ...NO_FILTERS, kind: "task" })).toBe(true);
+  });
+
+  it("sorts task ids by their numbers", () => {
+    expect(sortTaskIds(["T-10", "T-2", "T-1", "T-2", "X"])).toEqual(["T-1", "T-2", "T-10", "X"]);
+    expect(compareTaskIds("T-9", "T-11")).toBeLessThan(0);
+  });
+});
+
+// --- A task's thread in its drawer -------------------------------------------------------------
+
+describe("a task's message thread in its drawer", () => {
+  it("reads the log and shows only this task's messages, oldest first, with how each stands", async () => {
+    const host = makeHost();
+    const page = mount(<TaskDrawer bridge={host.bridge} board={makeBoard([task("T-1"), task("T-2")])} task={task("T-1")} onClose={() => undefined} onChanged={() => undefined} />);
+    expect(page.querySelector("[data-section='messages'] .drawer-hint")?.textContent).toBe("Reading messages…");
+    await settle();
+
+    expect(host.calls).toEqual([{ call: "log" }]);
+    const section = page.querySelector("[data-section='messages']")!;
+    expect(section.querySelector(".drawer-section-head")?.textContent).toBe("Messages (7)");
+    expect(ids(section)).toEqual(["m-1", "m-2", "m-3", "m-4", "m-7", "m-8", "m-9"]);
+    expect(statuses(section)).toEqual(["read", "read", "unread", "unreached", "replaced", "declined", "read"]);
+    expect([...section.querySelectorAll(".board-message-status")].map((one) => one.textContent)).toEqual(["Read", "Read", "Unread", "Unreached", "Replaced", "Declined", "Read"]);
+    expect([...section.querySelectorAll(".board-message-kind")].map((one) => one.textContent)).toEqual(["task", "question", "answer", "note", "result", "reminder", "result"]);
+
+    const answer = section.querySelector("[data-id='m-3']")!;
+    expect(answer.querySelector(".board-message-route")?.textContent).toBe("chief → w1");
+    expect(answer.querySelector(".board-message-reply")?.textContent).toBe("reply to m-2");
+    expect(section.querySelector("[data-id='m-1'] .board-message-reply")).toBeNull();
+    // When it was sent, and read.
+    expect(section.querySelector("[data-id='m-1'] time")?.textContent).toBe("2026-12-09 14:01");
+    expect(section.querySelector("[data-id='m-1'] time")?.getAttribute("title")).toBe("Sent 2026-12-09 14:01 UTC · read 2026-12-09 14:01 UTC");
+    expect(section.querySelector("[data-id='m-1'] .board-message-status")?.getAttribute("title")).toBe("Read 2026-12-09 14:01 UTC");
+    // Links in its words are links; no task badge in a task's own thread.
+    expect(section.querySelector("[data-id='m-2'] a.md-link")?.getAttribute("href")).toBe("https://example.com/spec");
+    expect(section.querySelector(".board-message-task")).toBeNull();
+    // Others' messages are not here.
+    expect(page.textContent).not.toContain("Write docs");
+    expect(page.textContent).not.toContain("Draft advice");
+  });
+
+  it("says when the task has no messages", async () => {
+    const host = makeHost();
+    const page = mount(<TaskDrawer bridge={host.bridge} board={makeBoard([task("T-3")])} task={task("T-3")} onClose={() => undefined} onChanged={() => undefined} />);
+    await settle();
+    expect(page.querySelector("[data-section='messages'] .drawer-section-head")?.textContent).toBe("Messages (0)");
+    expect(page.querySelector("[data-section='messages'] .drawer-hint")?.textContent).toBe("No board messages recorded for this task yet.");
+  });
+
+  it("reads again when the board changes, keeping what it shows until the new answer comes", async () => {
+    const host = makeHost();
+    const one = task("T-1");
+    const page = mount(<TaskDrawer bridge={host.bridge} board={makeBoard([one], 1)} task={one} onClose={() => undefined} onChanged={() => undefined} />);
+    await settle();
+    expect(ids(page)).toHaveLength(7);
+
+    host.setLog("defer");
+    act(() => root?.render(<TaskDrawer bridge={host.bridge} board={makeBoard([one], 2)} task={one} onClose={() => undefined} onChanged={() => undefined} />));
+    expect(host.logCalls()).toBe(2);
+    // Still shown while the read is under way.
+    expect(ids(page)).toHaveLength(7);
+    expect(page.querySelector("[data-section='messages']")?.getAttribute("aria-busy")).toBe("true");
+
+    await act(async () => host.pending[0]?.resolve(answerLog([...LOG, msg(11, { body: "one more", readAtMs: BASE })])));
+    await settle();
+    expect(ids(page)).toHaveLength(8);
+    expect(page.querySelector("[data-section='messages'] .drawer-section-head")?.textContent).toBe("Messages (8)");
+  });
+
+  it("says a failed read inside the thread only, and the task's buttons go on working", async () => {
+    const host = makeHost({ log: "the board is busy" });
+    const done = task("T-1", "done", { result: "it works" });
+    const page = mount(<TaskDrawer bridge={host.bridge} board={makeBoard([done])} task={done} onClose={() => undefined} onChanged={() => undefined} />);
+    await settle();
+
+    const failed = page.querySelector("[data-section='messages'] .drawer-thread-problem");
+    expect(failed?.getAttribute("role")).toBe("alert");
+    expect(failed?.textContent).toContain("Could not read the messages: the board is busy");
+    expect(page.querySelector(".drawer-top .problem")).toBeNull();
+    expect(page.querySelector("[data-section='result'] .drawer-text")?.textContent).toBe("it works");
+
+    const accept = page.querySelector<HTMLButtonElement>("[data-accept] .primary-button");
+    expect(accept?.disabled).toBe(false);
+    await act(async () => accept?.click());
+    expect(host.calls.some((one) => one.call === "taskAccept")).toBe(true);
+    expect(page.querySelector(".drawer-top .problem")).toBeNull();
+
+    // Trying again reads again, and an answer then shows the thread.
+    host.setLog(LOG);
+    await act(async () => button(page, "Try again")?.click());
+    await settle();
+    expect(page.querySelector(".drawer-thread-problem")).toBeNull();
+    expect(ids(page)).toHaveLength(7);
+  });
+
+  it("keeps the thread shown when a later read fails, and says so beside it", async () => {
+    const host = makeHost();
+    const one = task("T-1");
+    const page = mount(<TaskDrawer bridge={host.bridge} board={makeBoard([one], 1)} task={one} onClose={() => undefined} onChanged={() => undefined} />);
+    await settle();
+    host.setLog("gone");
+    act(() => root?.render(<TaskDrawer bridge={host.bridge} board={makeBoard([one], 2)} task={one} onClose={() => undefined} onChanged={() => undefined} />));
+    await settle();
+    expect(ids(page)).toHaveLength(7);
+    expect(page.querySelector(".drawer-thread-problem")?.textContent).toContain("Could not refresh the messages: gone");
+  });
+
+  it("lets a stale answer that comes late land nowhere when the task is switched", async () => {
+    const host = makeHost({ log: "defer" });
+    const first = task("T-1");
+    const second = task("T-2");
+    const tasks = [first, second];
+    const page = mount(<TaskDrawer bridge={host.bridge} board={makeBoard(tasks, 1)} task={first} onClose={() => undefined} onChanged={() => undefined} />);
+    act(() => root?.render(<TaskDrawer bridge={host.bridge} board={makeBoard(tasks, 2)} task={second} onClose={() => undefined} onChanged={() => undefined} />));
+    expect(host.pending).toHaveLength(2);
+
+    // The newer read answers first; the older one comes after, with what was then the log.
+    await act(async () => host.pending[1]?.resolve(answerLog([msg(5, { taskId: "T-2", body: "fresh" }), msg(6, { taskId: "T-2", body: "fresher" })])));
+    await act(async () => host.pending[0]?.resolve(answerLog([msg(5, { taskId: "T-2", body: "stale" })])));
+    await settle();
+    expect(ids(page)).toEqual(["m-5", "m-6"]);
+    expect(page.textContent).toContain("fresh");
+    expect(page.textContent).not.toContain("stale");
+  });
+
+  it("opens the Team inbox narrowed to this task when asked, and offers it only when it can", async () => {
+    const host = makeHost();
+    const one = task("T-1");
+    const opened: string[] = [];
+    const page = mount(
+      <TaskDrawer bridge={host.bridge} board={makeBoard([one])} task={one} onClose={() => undefined} onChanged={() => undefined} onOpenTeamInbox={(id) => opened.push(id)} />,
+    );
+    await settle();
+    act(() => button(page, "Open in Team inbox")?.click());
+    expect(opened).toEqual(["T-1"]);
+
+    act(() => root?.render(<TaskDrawer bridge={host.bridge} board={makeBoard([one])} task={one} onClose={() => undefined} onChanged={() => undefined} />));
+    expect(button(page, "Open in Team inbox")).toBeUndefined();
+  });
+});
+
+// --- The Team inbox ----------------------------------------------------------------------------
+
+describe("the Team inbox", () => {
+  const dialogOf = (page: HTMLElement) => page.querySelector("dialog")!;
+  const select = (page: HTMLElement, label: string) => page.querySelector<HTMLSelectElement>(`select[aria-label='${label}']`);
+  const count = (page: HTMLElement) => page.querySelector(".team-inbox-count")?.textContent;
+
+  function open(host = makeHost(), extra: { initialTaskId?: string; onOpenTask?: (id: string) => void; board?: BoardView } = {}) {
+    const board = extra.board ?? makeBoard([task("T-1"), task("T-2"), task("T-3")]);
+    const page = mount(<TeamInboxDialog bridge={host.bridge} board={board} initialTaskId={extra.initialTaskId} onOpenTask={extra.onOpenTask} onClose={() => undefined} />);
+    return { page, host, board };
+  }
+
+  it("reads the log, never the inbox, and shows every message newest first", async () => {
+    const { page, host } = open();
+    expect(page.querySelector(".team-inbox-empty")?.textContent).toBe("Reading…");
+    await settle();
+    expect(host.calls).toEqual([{ call: "log" }]);
+    expect(host.calls.some((one) => one.call === "inbox")).toBe(false);
+    expect(dialogOf(page).querySelector("h2")?.textContent).toBe("Team inbox");
+    // The search takes the keyboard as the dialog opens.
+    expect(document.activeElement?.getAttribute("aria-label")).toBe("Search messages");
+    expect(dialogOf(page).querySelector(".dialog-help")?.textContent).toContain("marks nothing as read");
+    expect(ids(page)).toEqual(["m-10", "m-9", "m-8", "m-7", "m-6", "m-5", "m-4", "m-3", "m-2", "m-1"]);
+    expect(count(page)).toBe("10 of 10 messages");
+    expect([...page.querySelectorAll(".team-inbox-chip")].map((one) => one.textContent)).toEqual(["2 unread", "1 unreached", "3 withheld"]);
+
+    act(() => button(page, "Newest first")?.click());
+    expect(ids(page)).toEqual(["m-1", "m-2", "m-3", "m-4", "m-5", "m-6", "m-7", "m-8", "m-9", "m-10"]);
+    expect(button(page, "Oldest first")).toBeDefined();
+  });
+
+  it("filters by every status", async () => {
+    const { page } = open();
+    await settle();
+    const statusSelect = select(page, "Filter by status");
+    expect([...statusSelect!.options].map((one) => one.textContent)).toEqual([
+      "All statuses",
+      "Not read / withheld",
+      "Read",
+      "Unread",
+      "Unreached",
+      "Withheld (all)",
+      "Pending approval",
+      "Declined",
+      "Replaced",
+    ]);
+    const cases: Array<[string, string[]]> = [
+      ["undelivered", ["m-10", "m-8", "m-7", "m-6", "m-4", "m-3"]],
+      ["read", ["m-9", "m-5", "m-2", "m-1"]],
+      ["unread", ["m-10", "m-3"]],
+      ["unreached", ["m-4"]],
+      ["withheld", ["m-8", "m-7", "m-6"]],
+      ["pending", ["m-6"]],
+      ["declined", ["m-8"]],
+      ["replaced", ["m-7"]],
+    ];
+    for (const [value, expected] of cases) {
+      choose(statusSelect, value);
+      expect(ids(page), value).toEqual(expected);
+    }
+    expect(count(page)).toBe("1 of 10 messages");
+    // A narrowing select is lit.
+    expect(statusSelect?.closest(".team-inbox-field")?.getAttribute("data-active")).toBe("true");
+  });
+
+  it("filters by member, task, kind and words, and clears them", async () => {
+    const { page } = open();
+    await settle();
+    const clear = () => [...page.querySelectorAll<HTMLButtonElement>(".team-inbox-filter-row button")].find((one) => one.textContent === "Clear filters")!;
+    expect(clear().disabled).toBe(true);
+
+    const members = [...select(page, "Filter by member")!.options].map((one) => one.value);
+    expect(members).toEqual(["all", "board", "chief", "counsel", "lead1", "w1", "w2", "you"]);
+    choose(select(page, "Filter by member"), "w2");
+    expect(ids(page)).toEqual(["m-5"]);
+    expect(clear().disabled).toBe(false);
+    choose(select(page, "Filter by member"), "all");
+
+    const taskOptions = [...select(page, "Filter by task")!.options].map((one) => one.textContent);
+    expect(taskOptions).toEqual(["All tasks", "No task", "T-1 · Title of T-1", "T-2 · Title of T-2", "T-3 · Title of T-3", "T-10"]);
+    choose(select(page, "Filter by task"), "none");
+    expect(ids(page)).toEqual(["m-6"]);
+    choose(select(page, "Filter by task"), "T-2");
+    expect(ids(page)).toEqual(["m-5"]);
+    choose(select(page, "Filter by task"), "all");
+
+    expect([...select(page, "Filter by kind")!.options].map((one) => one.textContent)).toEqual(["All kinds", "task", "result", "question", "answer", "note", "reminder", "hand-over"]);
+    choose(select(page, "Filter by kind"), "handover");
+    expect(ids(page)).toEqual(["m-10"]);
+    choose(select(page, "Filter by kind"), "all");
+
+    type(page.querySelector<HTMLInputElement>("input[aria-label='Search messages']"), "PARSER");
+    expect(ids(page)).toEqual(["m-9", "m-7", "m-1"]);
+    choose(select(page, "Filter by status"), "read");
+    expect(ids(page)).toEqual(["m-9", "m-1"]);
+
+    type(page.querySelector<HTMLInputElement>("input[aria-label='Search messages']"), "nothing like this");
+    expect(page.querySelector(".team-inbox-empty p")?.textContent).toBe("No messages match these filters.");
+    act(() => clear().click());
+    expect(ids(page)).toHaveLength(10);
+    expect(select(page, "Filter by status")?.value).toBe("all");
+    expect(page.querySelector<HTMLInputElement>("input[aria-label='Search messages']")?.value).toBe("");
+    expect(clear().disabled).toBe(true);
+  });
+
+  it("narrows by a status from its count, and back", async () => {
+    const { page } = open();
+    await settle();
+    const chip = () => [...page.querySelectorAll<HTMLButtonElement>(".team-inbox-chip")].find((one) => one.textContent === "1 unreached")!;
+    act(() => chip().click());
+    expect(ids(page)).toEqual(["m-4"]);
+    expect(chip().getAttribute("aria-pressed")).toBe("true");
+    expect(select(page, "Filter by status")?.value).toBe("unreached");
+    act(() => chip().click());
+    expect(ids(page)).toHaveLength(10);
+  });
+
+  it("opens narrowed to a task, and holds that pick while the log is still being read", async () => {
+    const host = makeHost({ log: "defer" });
+    const { page } = open(host, { initialTaskId: "T-1" });
+    expect(select(page, "Filter by task")?.value).toBe("T-1");
+    await act(async () => host.pending[0]?.resolve(answerLog(LOG)));
+    await settle();
+    expect(select(page, "Filter by task")?.value).toBe("T-1");
+    expect(ids(page)).toEqual(["m-9", "m-8", "m-7", "m-4", "m-3", "m-2", "m-1"]);
+    expect(count(page)).toBe("7 of 10 messages");
+  });
+
+  it("keeps a task gone from the board pickable when opened narrowed to it", async () => {
+    const { page } = open(makeHost({ log: [] }), { initialTaskId: "T-99" });
+    await settle();
+    expect(select(page, "Filter by task")?.value).toBe("T-99");
+    expect(page.querySelector(".team-inbox-empty")?.textContent).toBe("No messages on this board yet.");
+  });
+
+  it("opens a task still on the board from its badge, and only names one that is gone", async () => {
+    const opened: string[] = [];
+    const { page } = open(makeHost(), { onOpenTask: (id) => opened.push(id) });
+    await settle();
+    const live = page.querySelector<HTMLButtonElement>("[data-id='m-5'] button.board-message-task");
+    expect(live?.textContent).toBe("T-2");
+    act(() => live?.click());
+    expect(opened).toEqual(["T-2"]);
+
+    const gone = page.querySelector("[data-id='m-10'] .board-message-task");
+    expect(gone?.tagName).toBe("SPAN");
+    expect(gone?.getAttribute("data-gone")).toBe("true");
+    expect(gone?.textContent).toBe("T-10");
+    // A message with no task has no badge.
+    expect(page.querySelector("[data-id='m-6'] .board-message-task")).toBeNull();
+  });
+
+  it("reads again on Refresh and when the board changes", async () => {
+    const host = makeHost();
+    const board = makeBoard([task("T-1")], 1);
+    const page = mount(<TeamInboxDialog bridge={host.bridge} board={board} onClose={() => undefined} />);
+    await settle();
+    expect(host.logCalls()).toBe(1);
+
+    host.setLog([...LOG, msg(11, { taskId: null, body: "newer" })]);
+    await act(async () => button(page, "Refresh")?.click());
+    await settle();
+    expect(host.logCalls()).toBe(2);
+    expect(ids(page)[0]).toBe("m-11");
+
+    host.setLog([msg(12, { body: "only this" })]);
+    act(() => root?.render(<TeamInboxDialog bridge={host.bridge} board={{ ...board, change: 2 }} onClose={() => undefined} />));
+    await settle();
+    expect(host.logCalls()).toBe(3);
+    expect(ids(page)).toEqual(["m-12"]);
+    expect(host.calls.every((one) => one.call === "log")).toBe(true);
+  });
+
+  it("says why it could not read, and what it holds when only a refresh failed", async () => {
+    const host = makeHost({ log: "no board" });
+    const { page } = open(host);
+    await settle();
+    expect(page.querySelector(".team-inbox-list [role='alert']")?.textContent).toBe("Could not read the board's messages: no board");
+    expect(page.querySelector(".board-message")).toBeNull();
+
+    host.setLog(LOG);
+    await act(async () => button(page, "Refresh")?.click());
+    await settle();
+    expect(ids(page)).toHaveLength(10);
+    host.setLog("flaky");
+    await act(async () => button(page, "Refresh")?.click());
+    await settle();
+    expect(ids(page)).toHaveLength(10);
+    expect(page.querySelector(".team-inbox-list [role='alert']")?.textContent).toBe("Could not refresh the messages: flaky");
+  });
+});
+
+// --- The top bar -------------------------------------------------------------------------------
+
+describe("the Team inbox on the top bar", () => {
+  it("sits beside the person's own Inbox and opens over the board without reading the inbox", async () => {
+    const current = makeBoard([task("T-1"), task("T-2")]);
+    const calls: BoardCall[] = [];
+    const state: LinkState = { kind: "connected", hostVersion: "4.0.0-alpha.13", since: 1 };
+    const link: Link = {
+      state: () => state,
+      onState: () => () => undefined,
+      onEvent: (_fn: (event: HostEvent) => void) => () => undefined,
+      request: async (request: HostRequest): Promise<HostResponse> => {
+        if (request.op !== "board") return { kind: "ok" };
+        calls.push(request.call);
+        if (request.call.call === "projectList") return { kind: "board", reply: { reply: "projects", projects: [current.project] } };
+        if (request.call.call === "show") return { kind: "board", reply: { reply: "board", board: current } };
+        if (request.call.call === "log") return answerLog(LOG);
+        return { kind: "ok" };
+      },
+    };
+    const page = mount(<App link={link} />);
+    await settle();
+    await settle();
+
+    const bar = page.querySelector(".command-bar")!;
+    const words = [...bar.querySelectorAll("button")].map((one) => one.textContent?.trim());
+    const inboxAt = words.indexOf("Inbox");
+    expect(inboxAt).toBeGreaterThanOrEqual(0);
+    expect(words[inboxAt + 1]).toBe("Team inbox");
+
+    await act(async () => button(bar, "Team inbox")?.click());
+    await settle();
+    const dialog = page.querySelector("dialog");
+    expect(dialog?.querySelector("h2")?.textContent).toBe("Team inbox");
+    expect(ids(dialog!)).toHaveLength(10);
+    expect(calls.some((one) => one.call === "inbox")).toBe(false);
+
+    // A badge opens its task's drawer, and the dialog goes.
+    await act(async () => dialog?.querySelector<HTMLButtonElement>("[data-id='m-5'] button.board-message-task")?.click());
+    await settle();
+    expect(page.querySelector("dialog")).toBeNull();
+    expect(page.querySelector(".drawer")?.getAttribute("aria-label")).toBe("Task T-2");
+
+    // From the drawer, the Team inbox opens narrowed to that task.
+    await act(async () => button(page.querySelector(".drawer")!, "Open in Team inbox")?.click());
+    await settle();
+    expect(page.querySelector<HTMLSelectElement>("dialog select[aria-label='Filter by task']")?.value).toBe("T-2");
+    expect(ids(page.querySelector("dialog")!)).toEqual(["m-5"]);
+  });
+});

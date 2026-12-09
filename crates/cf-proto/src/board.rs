@@ -681,6 +681,14 @@ pub struct MessageView {
     #[serde(default)]
     #[ts(optional)]
     pub withheld: Option<Withheld>,
+    /// When its recipient read this message (the delivery receipt); none while unread or withheld.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub read_at_ms: Option<u64>,
+    /// True while the board has noted that this unread, non-withheld message did not arrive at its recipient's terminal.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub unreached: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1346,5 +1354,44 @@ mod tests {
             seen += 1;
         }
         assert_eq!(seen, 12);
+    }
+
+    #[test]
+    fn message_view_delivery_receipt_fields_are_additive_and_omitted_when_empty() {
+        let base = MessageView {
+            id: "m-1".to_owned(),
+            from: "chief".to_owned(),
+            from_role: None,
+            to: "w1".to_owned(),
+            task_id: None,
+            kind: MessageKind::Note,
+            body: "hi".to_owned(),
+            reply_to: None,
+            created_at_ms: 1_000,
+            withheld: None,
+            read_at_ms: None,
+            unreached: false,
+        };
+        let value = serde_json::to_value(&base).unwrap();
+        assert!(value.get("readAtMs").is_none(), "{value}");
+        assert!(value.get("unreached").is_none(), "{value}");
+
+        let read = MessageView { read_at_ms: Some(2_000), unreached: true, ..base.clone() };
+        let value = serde_json::to_value(&read).unwrap();
+        assert_eq!(value["readAtMs"], serde_json::json!(2_000));
+        assert_eq!(value["unreached"], serde_json::json!(true));
+        let back: MessageView = serde_json::from_value(value).unwrap();
+        assert_eq!(back.read_at_ms, Some(2_000));
+        assert!(back.unreached);
+
+        // Legacy JSON without either field deserializes to the empty receipt.
+        let legacy = serde_json::json!({
+            "id": "m-1", "from": "chief", "fromRole": null, "to": "w1", "taskId": null,
+            "kind": "note", "body": "hi", "replyTo": null, "createdAtMs": 1000
+        });
+        let back: MessageView = serde_json::from_value(legacy).unwrap();
+        assert_eq!(back.read_at_ms, None);
+        assert!(!back.unreached);
+        assert_eq!(back.withheld, None);
     }
 }

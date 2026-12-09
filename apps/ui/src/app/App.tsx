@@ -25,7 +25,7 @@ import { waitingForYou } from "./lanes";
 import { CounselColumn } from "./CounselColumn";
 import { MachineSwitcher } from "./MachineSwitcher";
 import { FoldButton, Problem } from "./parts";
-import { DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RemoveProjectDialog, RenameDialog, SpecsDialog, SpecsSettingsDialog } from "./ProjectDialogs";
+import { DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RemoveProjectDialog, RenameDialog, SpecsDialog, SpecsSettingsDialog, TeamInboxDialog } from "./ProjectDialogs";
 import { isMenuKey, projectToShow, takesTasks } from "./projectForms";
 import { type Back, type ProjectAction, ProjectMenu } from "./ProjectMenu";
 import { TaskDrawer } from "./TaskDrawer";
@@ -90,6 +90,7 @@ export function App({
     | { kind: "addMachine" }
     | { kind: "machineSettings" }
     | { kind: "updates" }
+    | { kind: "teamInbox"; taskId?: string | undefined }
     | { kind: "rename" | "describe" | "settings" | "remove"; slug: string; fromMenu: boolean }
     | null
   >(null);
@@ -441,6 +442,9 @@ export function App({
         <button type="button" className="quiet-button" data-waiting={waiting > 0 ? "true" : undefined} disabled={!board} onClick={openInbox}>
           Inbox{waiting > 0 ? ` (${waiting})` : ""}
         </button>
+        <button type="button" className="quiet-button" disabled={!board} onClick={() => setDialog({ kind: "teamInbox" })}>
+          Team inbox
+        </button>
         <button type="button" className="quiet-button" disabled={!board} onClick={() => setDialog({ kind: "specs" })}>
           Specs
         </button>
@@ -752,7 +756,17 @@ export function App({
         ) : null}
 
         {board && task ? (
-          <TaskDrawer key={task.id} bridge={link} board={board} task={task} onShowTerminal={showTerminal} onSaid={setSaid} onClose={() => setOpenTask(null)} onChanged={refresh} />
+          <TaskDrawer
+            key={task.id}
+            bridge={link}
+            board={board}
+            task={task}
+            onShowTerminal={showTerminal}
+            onSaid={setSaid}
+            onClose={() => setOpenTask(null)}
+            onChanged={refresh}
+            onOpenTeamInbox={(taskId) => setDialog({ kind: "teamInbox", taskId })}
+          />
         ) : null}
         {said ? (
           <div className="status" role="status" aria-live="polite">
@@ -878,6 +892,18 @@ export function App({
           onSaid={setSaid}
           onClose={() => inboxRead.current?.shut()}
           onChanged={refresh}
+        />
+      ) : null}
+      {board && dialog?.kind === "teamInbox" ? (
+        <TeamInboxDialog
+          bridge={link}
+          board={board}
+          initialTaskId={dialog.taskId}
+          onOpenTask={(taskId) => {
+            setDialog(null);
+            setOpenTask(taskId);
+          }}
+          onClose={closeDialog}
         />
       ) : null}
       {board && dialog?.kind === "specs" ? (

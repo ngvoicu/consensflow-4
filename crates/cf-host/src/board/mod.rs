@@ -1636,6 +1636,20 @@ impl BoardRuntime {
         })
     }
 
+    /// Refuses a `Designer` given a model/effort or an unsupported harness, before any
+    /// model-list validation: a Designer draws with its harness's own image generation.
+    fn validate_member_runs(
+        role: MemberRole,
+        harness: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<(), BoardError> {
+        if role == MemberRole::Designer {
+            cf_engine::board::image_designer_runs(harness, model, effort)?;
+        }
+        Ok(())
+    }
+
     /// A member's model and effort, checked as its harness lists them: against the read the
     /// pick was made from while it is kept, else against a new read; what its launch passes,
     /// its effort, and the model's listed name. None of them is the harness's own. A harness
@@ -1706,13 +1720,20 @@ impl BoardRuntime {
         match call {
             BoardCall::ProjectStart { members, .. } => {
                 for m in members {
+                    if m.role == MemberRole::Designer {
+                        continue;
+                    }
                     if needs_read(&m.harness, m.model.as_deref(), m.read.as_deref()) {
                         needed.push(m.harness.clone());
                     }
                 }
             }
-            BoardCall::MemberAdd { harness, model, read, .. }
-            | BoardCall::MemberBackup { harness, model, read, .. }
+            BoardCall::MemberAdd { role, harness, model, read, .. }
+                if *role != MemberRole::Designer && needs_read(harness, model.as_deref(), read.as_deref()) =>
+            {
+                needed.push(harness.clone());
+            }
+            BoardCall::MemberBackup { harness, model, read, .. }
             | BoardCall::MemberSwitch { harness, model, read, .. }
                 if needs_read(harness, model.as_deref(), read.as_deref()) =>
             {
@@ -1721,19 +1742,23 @@ impl BoardRuntime {
             BoardCall::MemberChange { name, harness, model, effort, read, .. }
                 if needs_read(harness, model.as_deref(), read.as_deref()) =>
             {
-                // Skip probing if the member already runs on this exact model & effort.
-                let unchanged = self
+                // A Designer is refused before any model-list validation, so it is never probed.
+                let was = self
                     .project_for(caller, project)
                     .ok()
-                    .and_then(|p| self.board.ledger().member_by_name(p.id, name).ok().flatten())
-                    .filter(|was| was.harness == *harness)
-                    .is_some_and(|was| {
+                    .and_then(|p| self.board.ledger().member_by_name(p.id, name).ok().flatten());
+                if was.as_ref().is_some_and(|was| was.role == MemberRole::Designer) {
+                    // Skip probing for a Designer.
+                } else {
+                    // Skip probing if the member already runs on this exact model & effort.
+                    let unchanged = was.filter(|was| was.harness == *harness).is_some_and(|was| {
                         let runs = self.runs_on(&was);
                         let named = runs.model_name.as_deref().or(runs.model.as_deref());
                         named == model.as_deref() && runs.effort.as_deref() == effort.as_deref()
                     });
-                if !unchanged {
-                    needed.push(harness.clone());
+                    if !unchanged {
+                        needed.push(harness.clone());
+                    }
                 }
             }
             _ => {}

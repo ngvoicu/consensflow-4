@@ -972,3 +972,85 @@ button.registry-row:hover:not(:disabled) { border-color: rgba(167, 139, 250, .5)
   .sidebar { border-right: 0; border-bottom: 1px solid var(--line); max-height: 30vh; }
   .board { padding: 12px 12px 48px; }
 }
+
+/* The Team inbox: its head and filters stay put, and the messages scroll under them. */
+dialog.dialog-wide:has(> .team-inbox) {
+  width: min(1120px, calc(100vw - 40px));
+  height: min(88vh, 920px);
+  overflow: hidden;
+}
+dialog.dialog-wide:has(> .team-inbox)[open] { display: flex; flex-direction: column; }
+.team-inbox { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.team-inbox-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 20px 24px 14px;
+}
+.team-inbox-head h2 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -.015em; line-height: 1.25; }
+.team-inbox-head .dialog-help { max-width: 80ch; }
+.team-inbox-head-actions { flex: none; display: flex; gap: 8px; }
+.team-inbox-filters {
+  display: grid;
+  gap: 10px;
+  padding: 12px 24px;
+  border-top: 1px solid var(--line-soft);
+  border-bottom: 1px solid var(--line-soft);
+  background: var(--deep);
+}
+.team-inbox-filter-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.team-inbox-search, .team-inbox-field select {
+  min-width: 0;
+  padding: 6px 10px;
+  min-height: 31px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--ink);
+  color: var(--text);
+  font-size: 12px;
+}
+.team-inbox-search { flex: 1 1 280px; }
+.team-inbox-search:focus, .team-inbox-field select:focus { border-color: var(--accent); outline: none; }
+.team-inbox-order { min-width: 104px; }
+.team-inbox-selects { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.team-inbox-field { display: grid; gap: 4px; min-width: 0; }
+.team-inbox-field > span { font: 700 9.5px/1.2 var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--muted); }
+.team-inbox-field select { width: 100%; text-overflow: ellipsis; }
+/* A filter that narrows the list is lit, so a narrowed list never passes for the whole one. */
+.team-inbox-field[data-active="true"] > span { color: var(--violet); }
+.team-inbox-field[data-active="true"] select { border-color: rgba(167, 139, 250, .6); background: rgba(124, 58, 237, .08); }
+.team-inbox-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 9px 24px;
+  border-bottom: 1px solid var(--line-soft);
+  font-size: 12px;
+  color: var(--muted);
+}
+.team-inbox-count { font: 11.5px var(--mono); margin-right: 4px; }
+.team-inbox-chip {
+  padding: 1px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: transparent;
+  font: 600 11px/1.6 var(--ui);
+  color: var(--muted);
+  cursor: pointer;
+}
+.team-inbox-chip[data-status="unread"] { color: var(--sky); border-color: rgba(147, 197, 253, .45); }
+.team-inbox-chip[data-status="unreached"] { color: var(--danger); border-color: rgba(248, 113, 113, .55); background: rgba(248, 113, 113, .08); }
+.team-inbox-chip[data-status="withheld"] { color: #e879f9; border-color: rgba(232, 121, 249, .5); }
+.team-inbox-chip:hover { background: rgba(255, 255, 255, .05); }
+.team-inbox-chip[aria-pressed="true"] { background: rgba(124, 58, 237, .22); border-color: var(--violet); color: var(--text); }
+.team-inbox-list { flex: 1; min-height: 0; overflow: auto; padding: 14px 24px 24px; display: grid; align-content: start; gap: 10px; background: var(--deep); scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+.team-inbox-list:focus-visible { outline-offset: -2px; }
+.team-inbox-empty { margin: 0; padding: 28px 0; display: grid; justify-items: center; gap: 10px; font-size: 12.5px; color: var(--muted); text-align: center; }
+.team-inbox-empty > p { margin: 0; }
+@media (max-width: 760px) {
+  .team-inbox-head, .team-inbox-filters, .team-inbox-summary, .team-inbox-list { padding-left: 14px; padding-right: 14px; }
+  .team-inbox-head { flex-direction: column; }
+  .team-inbox-selects { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

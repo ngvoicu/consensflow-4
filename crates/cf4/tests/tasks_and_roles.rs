@@ -90,7 +90,7 @@ fn a_project_is_renamed_and_described_and_is_still_found_by_its_short_name() {
     let board = scene.board();
     assert_eq!((board.project.slug.as_str(), board.project.name.as_str()), ("demo", "The demo"));
     assert_eq!(board.project.description.as_deref(), Some("what it is for"));
-    let elsewhere = Program::new(env!("CARGO_BIN_EXE_cf4"))
+    let elsewhere = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")))
         .args(["--project", "demo", "board"])
         .cwd(&scene.root)
         .env("CF4_SOCKET", &scene.host.socket)
@@ -244,7 +244,7 @@ fn a_project_is_started_with_its_staff_and_its_chief_at_once_or_not_at_all() {
     assert_eq!((project.slug.as_str(), project.name.as_str()), ("fresh-start", "Fresh start"));
     assert_eq!(chief_failed, None);
     let board = || {
-        let done = Program::new(env!("CARGO_BIN_EXE_cf4"))
+        let done = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")))
             .args(["--project", "fresh-start", "--json", "board"])
             .cwd(&scene.root)
             .env("CF4_SOCKET", &scene.host.socket)
@@ -589,7 +589,7 @@ fn a_lead_finishes_a_and_starts_b_while_the_chief_is_away_and_the_chief_sends_a_
 
     // Away: A finished, B in hand, A's one result waiting for the Chief, said by the demo's
     // own first look.
-    let away = Program::new(env!("CARGO_BIN_EXE_cf4-demo-verdict"))
+    let away = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4-demo-verdict")))
         .args(["--lead-away", "lead1"])
         .args([scene.project.as_os_str()])
         .args(["30"])
@@ -629,7 +629,7 @@ fn a_lead_finishes_a_and_starts_b_while_the_chief_is_away_and_the_chief_sends_a_
     let for_you = scene.cf4(&["messages"]);
     assert!(for_you.contains("T-1, finished by lead1, is checked. Verified: read hello.txt: it holds hi"), "{for_you}");
 
-    let done = Program::new(env!("CARGO_BIN_EXE_cf4-demo-verdict"))
+    let done = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4-demo-verdict")))
         .args(["--lead-demo", "lead1"])
         .args([scene.project.as_os_str()])
         .args(["30", "T-1", "hello.txt", "hi", "T-3", "bye.txt", "bye"])
@@ -764,7 +764,7 @@ fn a_project_starts_with_mandatory_chief_and_on_demand_lead() {
     let BoardReply::ProjectStarted { chief_failed, not_started, .. } = *reply else { panic!("{reply:?}") };
     assert_eq!((chief_failed, not_started), (None, Vec::new()));
     let cf4_raw = |args: &[&str]| {
-        Program::new(env!("CARGO_BIN_EXE_cf4"))
+        without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")))
             .args(["--project", "solo"])
             .args(args)
             .cwd(&scene.root)

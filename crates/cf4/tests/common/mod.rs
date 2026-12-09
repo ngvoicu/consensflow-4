@@ -627,6 +627,17 @@ pub fn scene_env(root: &Path) -> Env {
     Env::from_pairs([("PATH", "/usr/bin:/bin:/usr/sbin:/sbin".into()), ("HOME", root.join("home").into_os_string())])
 }
 
+/// A `Program` with every inherited `CF4_*` variable removed, so a test's `cf4` (or test host)
+/// does not inherit the outer ConsensFlow session's socket/member/etc. The test's own
+/// `CF4_*`/`CF4_TEST_*` values are attached afterwards via `env`, which wins over `without`
+/// (`Program` applies removals before additions).
+pub fn without_inherited_cf4(program: Program) -> Program {
+    let env = Env::from_process();
+    env.iter()
+        .filter(|(key, _)| key.to_string_lossy().starts_with("CF4_"))
+        .fold(program, |program, (key, _)| program.without(key))
+}
+
 /// Whether a process is there.
 pub fn is_running(pid: u32) -> bool {
     Program::new("kill").args(["-0", &pid.to_string()]).output().is_ok_and(|done| done.success())
@@ -722,7 +733,7 @@ impl Host {
         let socket = root.join("host.sock");
         let path = Env::from_process().text("PATH").unwrap_or_default().to_owned();
         let path = first.map_or(path.clone(), |first| format!("{}:{path}", first.display()));
-        let started = Program::new("/bin/sh")
+        let started = without_inherited_cf4(Program::new("/bin/sh"))
             .args([
                 "-c",
                 "unset CLAUDE_CODE_CHILD_SESSION; \
@@ -743,7 +754,7 @@ impl Host {
             .unwrap_or_else(|_| panic!("the host was not started: {started:?}"));
         // The socket's file may be one a killed host left: the host is there when it answers.
         wait(20, "the host to answer", || {
-            Program::new(env!("CARGO_BIN_EXE_cf4"))
+            without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")))
                 .args(["harnesses"])
                 .env("CF4_SOCKET", &socket)
                 .output()
@@ -793,8 +804,10 @@ impl Host {
         // A process of its own is asked to stop as the person asks it; one that does not
         // is ended, so that no test leaves a host behind.
         if let Some((pid, _)) = self.apart.take() {
-            let _ =
-                Program::new(env!("CARGO_BIN_EXE_cf4")).args(["host", "stop"]).env("CF4_SOCKET", &self.socket).output();
+            let _ = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")))
+                .args(["host", "stop"])
+                .env("CF4_SOCKET", &self.socket)
+                .output();
             let deadline = Instant::now() + Duration::from_secs(10);
             while is_running(pid) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(50));
@@ -994,7 +1007,7 @@ impl Scene {
     pub fn cf4_raw(&self, args: &[&str]) -> (bool, String, String) {
         // In the project's folder, as the person is. Where a test has moved that folder
         // away, from the scene's own folder, with the project named.
-        let run = Program::new(env!("CARGO_BIN_EXE_cf4"));
+        let run = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")));
         let run = if self.project.is_dir() {
             run.args(args.iter().copied()).cwd(&self.project)
         } else {
@@ -1023,7 +1036,7 @@ impl Scene {
             .member_by_name(project_id, name)
             .unwrap()
             .unwrap_or_else(|| panic!("no member named {name} in test store"));
-        let run = Program::new(env!("CARGO_BIN_EXE_cf4"));
+        let run = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")));
         let run = if self.project.is_dir() {
             run.args(args.iter().copied()).cwd(&self.project)
         } else {
@@ -1361,7 +1374,7 @@ pub fn cf4_meanwhile(scene: &Scene, args: &[&str]) -> std::thread::JoinHandle<(b
     let args: Vec<String> = args.iter().map(|&arg| arg.to_owned()).collect();
     let (project, socket) = (scene.project.clone(), scene.host.socket.clone());
     std::thread::spawn(move || {
-        let done = Program::new(env!("CARGO_BIN_EXE_cf4"))
+        let done = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")))
             .args(args)
             .cwd(&project)
             .env("CF4_SOCKET", &socket)

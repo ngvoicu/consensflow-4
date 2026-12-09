@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { BoardView } from "../bindings/BoardView";
 import type { TaskView } from "../bindings/TaskView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { finishedTaskKeepReason } from "./Board";
+import { useBoardLog } from "./boardMessages";
+import { BoardMessageEntry } from "./dialogs/TeamInboxDialog";
 import { LinkifiedText } from "./markdown";
 import { Problem } from "./parts";
 import { takesTasks } from "./roles";
@@ -21,6 +23,7 @@ export function TaskDrawer({
   onSaid,
   onClose,
   onChanged,
+  onOpenTeamInbox,
 }: {
   bridge: Bridge;
   board: BoardView;
@@ -30,6 +33,8 @@ export function TaskDrawer({
   onSaid?: ((words: string) => void) | undefined;
   onClose: () => void;
   onChanged: () => void;
+  /** Opens the Team inbox narrowed to this task. */
+  onOpenTeamInbox?: ((taskId: string) => void) | undefined;
 }) {
   const project = board.project.slug;
   const [busy, setBusy] = useState(false);
@@ -207,7 +212,62 @@ export function TaskDrawer({
             </div>
           </section>
         ) : null}
+
+        <TaskMessages bridge={bridge} board={board} taskId={task.id} onOpenTeamInbox={onOpenTeamInbox} />
       </div>
     </aside>
+  );
+}
+
+/**
+ * Every board message tied to the task, oldest first, each with how it stands on its way:
+ * the brief that sent it, questions and answers, notes, send-backs, results, reminders,
+ * hand-overs, and what was withheld. Read with `log`, so nothing is marked read; what fails
+ * to read is said here, and the task's own buttons above go on working.
+ */
+function TaskMessages({
+  bridge,
+  board,
+  taskId,
+  onOpenTeamInbox,
+}: {
+  bridge: Bridge;
+  board: BoardView;
+  taskId: string;
+  onOpenTeamInbox?: ((taskId: string) => void) | undefined;
+}) {
+  const log = useBoardLog(bridge, board.project.slug, board.change);
+  const thread = useMemo(() => (log.messages ?? []).filter((message) => message.taskId === taskId), [log.messages, taskId]);
+  const loaded = log.messages !== null;
+  return (
+    <section className="drawer-section" data-section="messages" aria-busy={log.loading}>
+      <div className="drawer-section-bar">
+        <h3 className="drawer-section-head">{loaded ? `Messages (${thread.length})` : "Messages"}</h3>
+        {onOpenTeamInbox ? (
+          <button type="button" className="quiet-button drawer-section-link" onClick={() => onOpenTeamInbox(taskId)}>
+            Open in Team inbox
+          </button>
+        ) : null}
+      </div>
+      {log.problem ? (
+        <div className="drawer-thread-problem" role="alert">
+          <span>{loaded ? `Could not refresh the messages: ${log.problem}` : `Could not read the messages: ${log.problem}`}</span>
+          <button type="button" className="quiet-button" disabled={log.loading} onClick={log.refresh}>
+            Try again
+          </button>
+        </div>
+      ) : null}
+      {!loaded ? (
+        log.problem ? null : <p className="drawer-hint">Reading messages…</p>
+      ) : thread.length === 0 ? (
+        <p className="drawer-hint">No board messages recorded for this task yet.</p>
+      ) : (
+        <ol className="board-messages">
+          {thread.map((message) => (
+            <BoardMessageEntry key={message.id} message={message} />
+          ))}
+        </ol>
+      )}
+    </section>
   );
 }
