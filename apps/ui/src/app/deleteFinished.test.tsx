@@ -11,7 +11,7 @@ import type { KeptTask } from "../bindings/KeptTask";
 import type { MemberView } from "../bindings/MemberView";
 import type { TaskView } from "../bindings/TaskView";
 import type { Bridge } from "../host/bridge";
-import { type BoardActions, BoardPage } from "./Board";
+import { type BoardActions, BoardPage, finishedTaskKeepReason } from "./Board";
 import { TaskDrawer } from "./TaskDrawer";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -102,6 +102,24 @@ function mount(element: React.ReactElement): HTMLElement {
   act(() => root?.render(element));
   return page;
 }
+
+describe("finishedTaskKeepReason", () => {
+  // Mirrors the host's keep rule: a finished task stays while any continuation of it is unfinished.
+  it.each(["backlog", "lined", "queued", "working", "waiting", "done", "reopened"] as const)(
+    "keeps a finished ancestor while its continuation is %s",
+    (state) => {
+      const ancestor = task("T-1", "finished");
+      expect(finishedTaskKeepReason(ancestor, [ancestor, task("T-2", state, { continueFrom: "T-1" })])).toBe(
+        "pending continuation by T-2",
+      );
+    },
+  );
+
+  it.each(["finished", "checked", "cancelled"] as const)("lets a finished ancestor go once its continuation is %s", (state) => {
+    const ancestor = task("T-1", "finished");
+    expect(finishedTaskKeepReason(ancestor, [ancestor, task("T-2", state, { continueFrom: "T-1" })])).toBeNull();
+  });
+});
 
 describe("deleting finished tasks from the board header", () => {
   it("hides the header trash button when there are no finished tasks", () => {

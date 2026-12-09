@@ -552,6 +552,36 @@ fn tasks_delete_finished_clears_terminal_states_and_keeps_referenced_ones() {
     assert_eq!(remaining.len(), 5, "{remaining:?}");
 }
 
+/// A finished task stays on the board while a task continuing it (`--after`) is unfinished, under
+/// way or done as much as not started: the continuation, if sent back, still finds the task whose
+/// conversation it took up. Once the continuation is finished, the earlier task can go.
+#[test]
+fn a_finished_task_stays_while_its_continuation_is_unfinished_even_under_way() {
+    let demo = demo();
+    let you = Caller::Person;
+    let t1 = given(&demo);
+    demo.board.task_finish(&demo.worker, Some(t1.id), "part 1").unwrap();
+    demo.board.accepted(demo.board.may_accept(&demo.chief, &demo.project, t1.id).unwrap().id).unwrap();
+    let t2 = demo.board.task_new_after(&demo.chief, &demo.project, "Part 2", "Continue", t1.id, None, &[]).unwrap();
+    demo.board.inbox(&demo.worker, &demo.project).unwrap();
+    assert_eq!(demo.board.reread(t2.id).unwrap().state, TaskState::Working);
+    let kept_for = format!("pending continuation by T-{}", t2.id);
+
+    let refused = demo.board.task_delete(&you, &demo.project, t1.id).unwrap_err();
+    assert!(refused.to_string().contains(&kept_for), "{refused}");
+    let (deleted, kept) = demo.board.tasks_delete_finished(&you, &demo.project).unwrap();
+    assert!(deleted.is_empty(), "{deleted:?}");
+    assert!(kept.iter().any(|k| k.id == format!("T-{}", t1.id) && k.why == kept_for), "{kept:?}");
+
+    // Done, and not yet accepted: still unfinished.
+    demo.board.task_finish(&demo.worker, Some(t2.id), "part 2").unwrap();
+    let refused = demo.board.task_delete(&you, &demo.project, t1.id).unwrap_err();
+    assert!(refused.to_string().contains(&kept_for), "{refused}");
+
+    demo.board.accepted(demo.board.may_accept(&demo.chief, &demo.project, t2.id).unwrap().id).unwrap();
+    assert_eq!(demo.board.task_delete(&you, &demo.project, t1.id).unwrap(), format!("T-{}", t1.id));
+}
+
 /// `A11-07`: a finish takes what else waits on the task with it (a board's nudge): nothing
 /// stays unread on a member that is done; and a task deleted reads what waited on it, so it
 /// never comes back as a message of no task.

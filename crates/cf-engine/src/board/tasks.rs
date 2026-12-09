@@ -1044,9 +1044,7 @@ impl Board {
         let continuers: Vec<String> = all_tasks
             .iter()
             .filter(|other| {
-                other.id != task.id
-                    && other.continue_from_task_id == Some(task.id)
-                    && matches!(other.state, TaskState::Backlog | TaskState::Lined | TaskState::Queued)
+                other.id != task.id && other.continue_from_task_id == Some(task.id) && !is_terminal(other.state)
             })
             .map(|other| task_label(other.id))
             .collect();

@@ -53,7 +53,7 @@ export function finishedTaskKeepReason(task: TaskView, allTasks: readonly TaskVi
       (other) =>
         other.id !== task.id &&
         other.continueFrom === task.id &&
-        (other.state === "backlog" || other.state === "lined" || other.state === "queued"),
+        columnOf(other.state) !== "finished",
     )
     .map((other) => other.id)
     .sort((a, b) => taskNumber(a) - taskNumber(b));
