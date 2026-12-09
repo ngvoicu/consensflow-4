@@ -481,7 +481,8 @@ pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<Board
             before: None,
             limit: None,
         },
-        "messages_log" => BoardCall::Log,
+        // The whole log, as `cf4 messages --all` reads it: a page at a time (`crate::read_whole_log`).
+        "messages_log" => crate::whole_log(),
         "screen_read" => BoardCall::Screen { member: need("member")?, task_id: may("task_id")? },
         "task_new" => BoardCall::TaskNew {
             title: need("title")?,

@@ -612,7 +612,8 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         ["messages", ..] => {
             no_more(&all, 1, "messages")?;
             if line.switch("--all") {
-                Command::Call(BoardCall::Log)
+                // The whole log: read a page at a time, back to its start (`crate::read_whole_log`).
+                Command::Call(crate::whole_log())
             } else {
                 Command::Call(BoardCall::ForYou)
             }
@@ -1306,7 +1307,7 @@ mod tests {
     fn an_agents_commands_read_as_their_calls() {
         assert_eq!(call(&["inbox"]), BoardCall::Inbox);
         assert_eq!(call(&["messages"]), BoardCall::ForYou);
-        assert_eq!(call(&["messages", "--all"]), BoardCall::Log);
+        assert_eq!(call(&["messages", "--all"]), crate::whole_log());
         assert!(parsed(&["messages", "--some"]).is_err());
         assert!(parsed(&["feature", "open", "Say", "hi"]).is_err());
         assert_eq!(

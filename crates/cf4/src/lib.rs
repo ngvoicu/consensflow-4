@@ -3,8 +3,12 @@
 //! Who is calling is said by `CF4_MEMBER`, the pass a member's pane is handed at launch; without
 //! it the caller is the person. Every command is one call on the host over its socket.
 
+use std::cell::RefCell;
+use std::future::Future;
 use std::io::{BufRead, Read as _, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::rc::Rc;
 
 use cf_base::env::Env;
 use cf_host::{HelloOptions, HostClient, HostSession, LocalCliProxy, MachineRegistry, SshConfig};
@@ -79,9 +83,41 @@ fn apply_text_source(invocation: &mut Invocation, cwd: &Path, input: &mut dyn Bu
     Ok(())
 }
 
+/// Makes the line to the host anew, as it was first made: the local socket, or the saved remote
+/// machine. Asked when the line closes under a durable call ([`Line::send`]).
+type Reconnect = Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<HostClient, String>>>>>;
+
+/// A [`Reconnect`] to the host on `socket`: of this protocol, or of any where `any` (`cf4 host stop`).
+fn reconnect_local(socket: &Path, any: bool) -> Reconnect {
+    let socket = socket.to_path_buf();
+    Box::new(move || {
+        let socket = socket.clone();
+        Box::pin(async move {
+            let connected = if any {
+                HostClient::connect_any(&socket, "cf4").await
+            } else {
+                HostClient::connect(&socket, "cf4").await
+            };
+            connected.map(|(client, _hello)| client).map_err(|e| e.to_string())
+        })
+    })
+}
+
+/// A [`Reconnect`] to a saved remote machine, the way it was first reached.
+fn reconnect_remote(machine: RemoteMachine) -> Reconnect {
+    Box::new(move || {
+        let machine = machine.clone();
+        Box::pin(async move { machine.connect().await.map(|(client, _hello)| client) })
+    })
+}
+
 /// Where a call goes and who it is from.
 struct Line {
-    client: HostClient,
+    /// The host's connection: made anew, and kept for every later call, when it closes under a
+    /// durable call. Taken out as an `Rc` for each use, so that nothing borrows it across an await.
+    client: RefCell<Rc<HostClient>>,
+    /// How the connection is made anew; none where it is not.
+    reconnect: Option<Reconnect>,
     member: Option<String>,
     project: Option<String>,
     /// What the harness calls the agent's session, when this command was told where to look.
@@ -89,12 +125,22 @@ struct Line {
 }
 
 impl Line {
+    fn new(client: HostClient, reconnect: Option<Reconnect>) -> Self {
+        Self { client: RefCell::new(Rc::new(client)), reconnect, member: None, project: None, session: None }
+    }
+
+    /// The host's connection as it is now.
+    fn client(&self) -> Rc<HostClient> {
+        Rc::clone(&self.client.borrow())
+    }
+
     /// What a member's terminal shows now, as text: its oldest task's, or the one of `task`.
     async fn screen(&self, member: &str, task: Option<&str>) -> Result<String, String> {
         use base64::Engine as _;
         let BoardReply::Board { board } = self.call(BoardCall::Show).await? else {
             return Err("the host did not show the board".to_owned());
         };
+        let client = self.client();
         let shown = board
             .members
             .iter()
@@ -109,9 +155,9 @@ impl Line {
                 .map(|terminal| terminal.pane_id.clone())
                 .ok_or_else(|| format!("{member} has no terminal of {task}"))?,
         };
-        let mut events = self.client.subscribe();
+        let mut events = client.subscribe();
         let attach_req = HostRequest::PaneAttach { pane_id: pane_id.clone(), since_seq: None };
-        let shown = match self.client.request(attach_req).await {
+        let shown = match client.request(attach_req).await {
             Ok(HostResponse::PaneAttached { pane, replay_base64, replay_chunked, attach, .. }) => {
                 let bytes = if replay_chunked {
                     let mut buf = Vec::new();
@@ -143,7 +189,7 @@ impl Line {
             Ok(other) => return Err(format!("the host answered something else: {other:?}")),
             Err(e) => return Err(format!("the host did not answer: {e}")),
         };
-        let _ = self.client.request(HostRequest::PaneDetach { pane_id, attach: None }).await;
+        let _ = client.request(HostRequest::PaneDetach { pane_id, attach: None }).await;
         Ok(shown)
     }
 
@@ -154,7 +200,7 @@ impl Line {
     /// One call, with the session the harness named for it, when it named one.
     /// Attaches a caller-scoped UUID `op_id` on durable mutations (`RM-04`).
     async fn call_from(&self, call: BoardCall, session: Option<String>) -> Result<BoardReply, String> {
-        let op_id = is_durable_mutation(&call).then(|| uuid::Uuid::new_v4().to_string());
+        let op_id = call.is_durable_mutation().then(|| uuid::Uuid::new_v4().to_string());
         let request = HostRequest::Board {
             member: self.member.clone(),
             project: self.project.clone(),
@@ -162,55 +208,93 @@ impl Line {
             session: session.or_else(|| self.session.clone()),
             op_id,
         };
-        match self.client.request(request).await {
-            Ok(HostResponse::Board { reply }) => Ok(*reply),
-            Ok(HostResponse::Error { message, .. }) => Err(message),
-            Ok(other) => Err(format!("the host answered something else: {other:?}")),
-            Err(e) => Err(format!("the host did not answer: {e}")),
+        match self.send(request).await? {
+            HostResponse::Board { reply } => Ok(*reply),
+            HostResponse::Error { message, .. } => Err(message),
+            other => Err(format!("the host answered something else: {other:?}")),
+        }
+    }
+
+    /// Sends `request`. A durable call (one with an `op_id`) whose connection closes under it is
+    /// sent once more, as it was and with its `op_id`, on a connection made anew, which every
+    /// later call then takes: the host does what one `op_id` asks once, and answers a call it has
+    /// done again with what it answered (`RM-04`). Nothing else is sent again: not a call that
+    /// only looks, not a refusal, not a timeout, and not a durable call closed under twice.
+    async fn send(&self, request: HostRequest) -> Result<HostResponse, String> {
+        let again = match (&request, &self.reconnect) {
+            (HostRequest::Board { op_id: Some(_), .. }, Some(reconnect)) => Some((request.clone(), reconnect)),
+            _ => None,
+        };
+        let client = self.client();
+        match (client.request(request).await, again) {
+            (Err(cf_host::ClientError::Closed), Some((request, reconnect))) => {
+                drop(client);
+                let fresh = match reconnect().await {
+                    Ok(fresh) => Rc::new(fresh),
+                    Err(why) => {
+                        return Err(format!(
+                            "the host did not answer: {}; and it could not be reached again: {why}",
+                            cf_host::ClientError::Closed
+                        ))
+                    }
+                };
+                if let Ok(mut kept) = self.client.try_borrow_mut() {
+                    *kept = Rc::clone(&fresh);
+                }
+                fresh
+                    .request(request)
+                    .await
+                    .map_err(|e| format!("the host did not answer: {e} (asked once more, on a new connection)"))
+            }
+            (answered, _) => answered.map_err(|e| format!("the host did not answer: {e}")),
         }
     }
 }
 
-/// Whether a call changes the board, so that the host keeps its receipt (`operation_receipts`)
-/// and a call sent twice is done once. The same calls as `DURABLE_BOARD_MUTATIONS` in the app's
-/// `apps/ui/src/host/link.ts`.
-fn is_durable_mutation(call: &BoardCall) -> bool {
-    matches!(
-        call,
-        BoardCall::ProjectAdd { .. }
-            | BoardCall::ProjectStart { .. }
-            | BoardCall::ProjectClose
-            | BoardCall::ProjectResume
-            | BoardCall::ProjectRename { .. }
-            | BoardCall::ProjectDescribe { .. }
-            | BoardCall::ProjectRemove
-            | BoardCall::SpecsSet { .. }
-            | BoardCall::ProjectSpecsSet { .. }
-            | BoardCall::MemberAdd { .. }
-            | BoardCall::MemberChange { .. }
-            | BoardCall::MemberSwitch { .. }
-            | BoardCall::MemberToBackup { .. }
-            | BoardCall::MemberNewSession { .. }
-            | BoardCall::MemberTier { .. }
-            | BoardCall::MemberBackup { .. }
-            | BoardCall::MemberHands { .. }
-            | BoardCall::MemberRemove { .. }
-            | BoardCall::TaskNew { .. }
-            | BoardCall::TaskAssign { .. }
-            | BoardCall::TaskAccept { .. }
-            | BoardCall::TaskRework { .. }
-            | BoardCall::TaskCheck { .. }
-            | BoardCall::TaskFinish { .. }
-            | BoardCall::TaskCancel { .. }
-            | BoardCall::TaskDelete { .. }
-            | BoardCall::TasksDeleteFinished
-            | BoardCall::Inbox
-            | BoardCall::Say { .. }
-            | BoardCall::Ask { .. }
-            | BoardCall::Answer { .. }
-            | BoardCall::MessageApprove { .. }
-            | BoardCall::MessageDecline { .. }
-    )
+/// What `cf4 messages --all` and Counsel's `messages_log` ask: the project's whole log. The host
+/// gives a log a page at a time, the newest page first; `cf4` reads this one back to its first
+/// page ([`read_whole_log`]), and asks no single page of its own.
+pub fn whole_log() -> BoardCall {
+    BoardCall::LogPage { task_id: None, before_id: None, limit: None }
+}
+
+/// Reads the project's whole message log with `page`, one call a page: the newest page first,
+/// then each one older, from before the oldest message of the page before it, until the host
+/// says no older one remains. Oldest first, as one page is, and said as one page with nothing
+/// older left. A host that says older messages remain and gives an empty page, or a page that
+/// does not reach further back than the one before, is not asked again: the read is refused,
+/// never looped for ever, nor given with a gap.
+pub fn read_whole_log(mut page: impl FnMut(BoardCall) -> Result<BoardReply, String>) -> Result<BoardReply, String> {
+    let mut pages: Vec<Vec<cf_proto::MessageView>> = Vec::new();
+    // The oldest message read so far: its id, the page cursor, and its number.
+    let mut before: Option<(String, i64)> = None;
+    loop {
+        let call =
+            BoardCall::LogPage { task_id: None, before_id: before.as_ref().map(|(id, _)| id.clone()), limit: None };
+        let (messages, has_more) = match page(call)? {
+            BoardReply::LogPage { messages, has_more } => (messages, has_more),
+            other => return Err(format!("the host answered something else: {other:?}")),
+        };
+        let oldest = messages.first().map(|message| message.id.clone());
+        pages.push(messages);
+        if !has_more {
+            break;
+        }
+        let Some(oldest) = oldest else {
+            return Err("the host says older messages remain, and gave an empty page".to_owned());
+        };
+        let number = cf_proto::board::parse_label('m', &oldest)
+            .ok_or_else(|| format!("the host gave a message cf4 cannot read back from: {oldest:?}"))?;
+        if let Some((earlier, earlier_number)) = &before {
+            if number >= *earlier_number {
+                return Err(format!(
+                    "the host's page before {earlier} began at {oldest}, which is not older; the log was not read whole"
+                ));
+            }
+        }
+        before = Some((oldest, number));
+    }
+    Ok(BoardReply::LogPage { messages: pages.into_iter().rev().flatten().collect(), has_more: false })
 }
 
 /// Whether a reply says the board did not do what was asked: a member whose terminal could
@@ -328,7 +412,7 @@ fn live_role_brief(env: &Env, invocation: &Invocation, cwd: &Path, session: Opti
     runtime.block_on(async move {
         let work = async {
             let (client, _hello) = HostClient::connect(&socket, "cf4-session-role").await.ok()?;
-            let line = Line { client, member: Some(member), session, project: Some(project) };
+            let line = Line { member: Some(member), session, project: Some(project), ..Line::new(client, None) };
             match line.call(BoardCall::RoleBrief).await.ok()? {
                 BoardReply::RoleBrief { brief, .. } if !brief.trim().is_empty() => Some(brief),
                 _ => None,
@@ -433,27 +517,44 @@ fn remote_start(
     }
 }
 
-/// Connects to a saved remote machine: reuses its running local proxy socket if available,
-/// otherwise opens a direct hardened SSH session (`RM-05`).
-fn connect_remote_machine(
-    machine_query: &str,
-    env: &Env,
-    runtime: &tokio::runtime::Runtime,
-) -> Result<(HostClient, cf_proto::HostResponse), String> {
-    let cf_home = env.cf_home().ok_or_else(|| "no home folder is known (HOME or CONSENSFLOW4_HOME)".to_owned())?;
-    let registry = MachineRegistry::load(&cf_home).map_err(|e| format!("could not read machines.json: {e}"))?;
-    let profile = registry
-        .find(machine_query)
-        .ok_or_else(|| format!("no saved machine matches {machine_query:?} in machines.json"))?;
-    let proxy_sock = cf_host::machines::proxy_socket_path(&cf_home, &profile.id);
-    if let Ok((client, hello)) = runtime.block_on(HostClient::connect(&proxy_sock, "cf4")) {
-        return Ok((client, hello));
+/// A saved remote machine, and how it is reached (`RM-05`).
+#[derive(Clone)]
+struct RemoteMachine {
+    label: String,
+    ssh_target: String,
+    /// Its running local proxy's socket, tried first.
+    proxy_sock: PathBuf,
+    /// A direct hardened SSH session, where no proxy serves it.
+    ssh: SshConfig,
+}
+
+impl RemoteMachine {
+    /// The saved machine `machine_query` names in `machines.json`.
+    fn find(machine_query: &str, env: &Env) -> Result<Self, String> {
+        let cf_home = env.cf_home().ok_or_else(|| "no home folder is known (HOME or CONSENSFLOW4_HOME)".to_owned())?;
+        let registry = MachineRegistry::load(&cf_home).map_err(|e| format!("could not read machines.json: {e}"))?;
+        let profile = registry
+            .find(machine_query)
+            .ok_or_else(|| format!("no saved machine matches {machine_query:?} in machines.json"))?;
+        Ok(Self {
+            label: profile.label.clone(),
+            ssh_target: profile.ssh_target.clone(),
+            proxy_sock: cf_host::machines::proxy_socket_path(&cf_home, &profile.id),
+            ssh: SshConfig::for_relay(&profile.ssh_target, profile.relay_command()),
+        })
     }
-    let ssh_cfg = SshConfig::for_relay(&profile.ssh_target, profile.relay_command());
-    let (session, info) = runtime
-        .block_on(HostSession::connect_ssh(&ssh_cfg, HelloOptions::remote_cli("cf4")))
-        .map_err(|e| format!("could not reach {} ({}): {e}", profile.label, profile.ssh_target))?;
-    Ok((HostClient::from_session(session), info.to_response()))
+
+    /// Connects: reuses its running local proxy socket if available, otherwise opens a direct
+    /// hardened SSH session.
+    async fn connect(&self) -> Result<(HostClient, cf_proto::HostResponse), String> {
+        if let Ok((client, hello)) = HostClient::connect(&self.proxy_sock, "cf4").await {
+            return Ok((client, hello));
+        }
+        let (session, info) = HostSession::connect_ssh(&self.ssh, HelloOptions::remote_cli("cf4"))
+            .await
+            .map_err(|e| format!("could not reach {} ({}): {e}", self.label, self.ssh_target))?;
+        Ok((HostClient::from_session(session), info.to_response()))
+    }
 }
 
 fn socket_of(invocation: &Invocation, env: &Env) -> Result<PathBuf, String> {
@@ -552,18 +653,23 @@ pub fn run(
     }
     // Stopping is asked of a host whatever ConsensFlow 4 it is of, so that one of another can
     // be ended and started anew; nothing else is asked of one.
-    let connected = if let Some(machine_name) = remote_machine.as_deref() {
-        match connect_remote_machine(machine_name, env, &runtime) {
-            Ok(pair) => Ok(pair),
+    let (connected, reconnect) = if let Some(machine_name) = remote_machine.as_deref() {
+        let machine = RemoteMachine::find(machine_name, env);
+        match machine.and_then(|machine| Ok((runtime.block_on(machine.connect())?, machine))) {
+            Ok((pair, machine)) => (Ok(pair), reconnect_remote(machine)),
             Err(why) => {
                 let _ = writeln!(err, "cf4: {why}");
                 return 2;
             }
         }
-    } else if invocation.command == Command::HostStop {
-        runtime.block_on(HostClient::connect_any(&socket, "cf4"))
     } else {
-        runtime.block_on(HostClient::connect(&socket, "cf4"))
+        let any = invocation.command == Command::HostStop;
+        let connected = if any {
+            runtime.block_on(HostClient::connect_any(&socket, "cf4"))
+        } else {
+            runtime.block_on(HostClient::connect(&socket, "cf4"))
+        };
+        (connected, reconnect_local(&socket, any))
     };
     let line = match connected {
         Err(cf_host::ClientError::Protocol(why)) => {
@@ -576,7 +682,6 @@ pub fn run(
             return 2;
         }
         Ok((client, _hello)) => Line {
-            client,
             member: env.text("CF4_MEMBER").map(str::to_owned),
             // A harness that names the agent's session in a variable of its own says which.
             session: session_from_env(env),
@@ -585,6 +690,7 @@ pub fn run(
             } else {
                 Some(project_named(invocation.project.as_deref(), cwd, env.user_home().as_deref()))
             },
+            ..Line::new(client, Some(reconnect))
         },
         Err(_) if env.text("CF4_MEMBER").is_some() => {
             // An agent in a member: its host runs, or it would not have been started. A harness
@@ -623,6 +729,14 @@ pub fn run(
             render::reply_for_call(cf_engine::text::Channel::Cli, caller_role, call, reply)
         }
     };
+    // One call, and its reply; the whole log is read a page at a time.
+    let ask = |call: BoardCall, session: Option<String>| {
+        if call == whole_log() {
+            read_whole_log(|page| runtime.block_on(line.call_from(page, session.clone())))
+        } else {
+            runtime.block_on(line.call_from(call, session))
+        }
+    };
     match invocation.command {
         // Each was done above, with no line of cf4's own to the host.
         Command::Help
@@ -641,7 +755,7 @@ pub fn run(
                 let _ = runtime.block_on(line.call_from(BoardCall::Started, None));
             }
             mcp::serve_as(input, out, &served, &mut |call, session| {
-                let reply = runtime.block_on(line.call_from(call.clone(), session))?;
+                let reply = ask(call.clone(), session)?;
                 let text = render::reply_for_call(cf_engine::text::Channel::Mcp, Some(role), &call, &reply);
                 if not_done(&reply) {
                     Err(text)
@@ -650,7 +764,7 @@ pub fn run(
                 }
             })
         }
-        Command::HostStop => match runtime.block_on(line.client.request(HostRequest::Shutdown)) {
+        Command::HostStop => match runtime.block_on(line.client().request(HostRequest::Shutdown)) {
             Ok(HostResponse::Error { message, .. }) => {
                 let _ = writeln!(err, "cf4: {message}");
                 1
@@ -686,7 +800,7 @@ pub fn run(
                 }
             }
         }
-        Command::Call(ref call) => match runtime.block_on(line.call(call.clone())) {
+        Command::Call(ref call) => match ask(call.clone(), None) {
             Ok(reply) if not_done(&reply) => {
                 let _ = write!(err, "{}", show(call, &reply));
                 1
@@ -701,7 +815,7 @@ pub fn run(
             }
         },
         Command::Board { watch } => {
-            let mut events = line.client.subscribe();
+            let mut events = line.client().subscribe();
             let mut last = String::new();
             loop {
                 match runtime.block_on(line.call(BoardCall::Show)) {
@@ -743,6 +857,95 @@ mod tests {
 
     use super::*;
 
+    fn message(n: i64) -> cf_proto::MessageView {
+        cf_proto::MessageView {
+            id: cf_proto::board::message_label(n),
+            from: "chief".to_owned(),
+            from_role: None,
+            to: "w1".to_owned(),
+            task_id: None,
+            kind: cf_proto::MessageKind::Note,
+            body: format!("body {n}"),
+            reply_to: None,
+            created_at_ms: 0,
+            withheld: None,
+            read_at_ms: None,
+            unreached: false,
+        }
+    }
+
+    /// A host's log of `m-1`..`m-<count>`, paged `size` at a time as `Board::log_page` pages it.
+    fn paged_host(count: i64, size: usize) -> impl FnMut(BoardCall) -> Result<BoardReply, String> {
+        move |call| {
+            let BoardCall::LogPage { task_id: None, before_id, limit: None } = call else {
+                return Err(format!("not a whole-log page: {call:?}"));
+            };
+            let before = before_id.map_or(count + 1, |id| cf_proto::board::parse_label('m', &id).unwrap());
+            let older: Vec<i64> = (1..before.min(count + 1)).collect();
+            let page = &older[older.len().saturating_sub(size)..];
+            Ok(BoardReply::LogPage {
+                messages: page.iter().copied().map(message).collect(),
+                has_more: older.len() > page.len(),
+            })
+        }
+    }
+
+    fn ids(reply: &BoardReply) -> Vec<String> {
+        let BoardReply::LogPage { messages, has_more: false } = reply else {
+            panic!("not one whole page: {reply:?}");
+        };
+        messages.iter().map(|m| m.id.clone()).collect()
+    }
+
+    #[test]
+    fn the_whole_log_is_read_page_by_page_back_to_its_start_oldest_first() {
+        let mut asked = Vec::new();
+        let mut host = paged_host(5, 2);
+        let whole = read_whole_log(|call| {
+            if let BoardCall::LogPage { before_id, .. } = &call {
+                asked.push(before_id.clone());
+            }
+            host(call)
+        })
+        .unwrap();
+        assert_eq!(ids(&whole), ["m-1", "m-2", "m-3", "m-4", "m-5"]);
+        assert_eq!(asked, [None, Some("m-4".to_owned()), Some("m-2".to_owned())]);
+        // One page, or none written yet: one call.
+        assert_eq!(ids(&read_whole_log(paged_host(3, 50)).unwrap()), ["m-1", "m-2", "m-3"]);
+        assert!(ids(&read_whole_log(paged_host(0, 50)).unwrap()).is_empty());
+        // What `cf4 messages --all` and `messages_log` ask is the first of those pages.
+        assert_eq!(whole_log(), BoardCall::LogPage { task_id: None, before_id: None, limit: None });
+    }
+
+    #[test]
+    fn a_host_that_pages_badly_is_refused_never_looped_on() {
+        // Older messages remain, and the page is empty.
+        let empty = read_whole_log(|_| Ok(BoardReply::LogPage { messages: Vec::new(), has_more: true }));
+        assert!(empty.unwrap_err().contains("empty page"));
+        // The same page again and again: asked twice, then refused.
+        let mut calls = 0;
+        let stuck = read_whole_log(|_| {
+            calls += 1;
+            Ok(BoardReply::LogPage { messages: vec![message(4), message(5)], has_more: true })
+        });
+        assert!(stuck.unwrap_err().contains("not older"));
+        assert_eq!(calls, 2);
+        // Older is said by number, not text: `m-9` after `m-10` is read on, `m-11` after it refused.
+        let mut pages = vec![vec![message(10)], vec![message(9)], vec![message(11)]].into_iter();
+        let forward = read_whole_log(|_| Ok(BoardReply::LogPage { messages: pages.next().unwrap(), has_more: true }));
+        assert!(forward.unwrap_err().contains("began at m-11"));
+        // An id that is no message's, another reply, or a refusal: given back as it is.
+        let odd = read_whole_log(|_| {
+            Ok(BoardReply::LogPage {
+                messages: vec![cf_proto::MessageView { id: "x".to_owned(), ..message(1) }],
+                has_more: true,
+            })
+        });
+        assert!(odd.unwrap_err().contains("\"x\""));
+        assert!(read_whole_log(|_| Ok(BoardReply::Heard)).unwrap_err().contains("something else"));
+        assert_eq!(read_whole_log(|_| Err("not allowed".to_owned())).unwrap_err(), "not allowed");
+    }
+
     #[test]
     fn a_call_that_changes_the_board_carries_an_op_id_and_one_that_only_looks_does_not() {
         let name = || "w1".to_owned();
@@ -779,18 +982,149 @@ mod tests {
             BoardCall::MessageDecline { message_id: "m-1".to_owned(), reason: None },
         ];
         for call in &changes {
-            assert!(is_durable_mutation(call), "{call:?} changes the board");
+            assert!(call.is_durable_mutation(), "{call:?} changes the board");
         }
         let looks = [
             BoardCall::Show,
-            BoardCall::Log,
             BoardCall::LogPage { task_id: None, before_id: None, limit: None },
             BoardCall::ForYou,
             BoardCall::ProjectList,
         ];
         for call in &looks {
-            assert!(!is_durable_mutation(call), "{call:?} only looks");
+            assert!(!call.is_durable_mutation(), "{call:?} only looks");
         }
+    }
+
+    /// What a made-up host does with each board call it reads.
+    #[derive(Clone, Copy)]
+    enum Does {
+        /// Closes the whole connection, the call unanswered.
+        Drops,
+        Refuses,
+        Answers,
+    }
+
+    /// A made-up host on an in-memory connection: it greets, hands each board call to `heard`,
+    /// then does with it what `does` says.
+    async fn made_up_host(
+        does: Does,
+        heard: tokio::sync::mpsc::UnboundedSender<HostRequest>,
+    ) -> Result<HostClient, String> {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(theirs);
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(cf_host::server::WireFrame::Request { id, req }) = serde_json::from_str(&line) else {
+                    return;
+                };
+                let res = match req {
+                    HostRequest::Hello { .. } => serde_json::from_value(serde_json::json!({
+                        "kind": "hello",
+                        "protocol_version": cf_proto::PROTOCOL_VERSION,
+                        "min_protocol": cf_proto::PROTOCOL_VERSION,
+                        "max_protocol": cf_proto::PROTOCOL_VERSION,
+                        "host_id": "h1",
+                        "boot_id": "b1",
+                        "host_version": "4.0.0",
+                        "host_pid": 1,
+                    }))
+                    .unwrap(),
+                    req @ HostRequest::Board { .. } => {
+                        let _ = heard.send(req);
+                        match does {
+                            Does::Drops => return,
+                            Does::Refuses => {
+                                HostResponse::Error { code: "refused".to_owned(), message: "not yours".to_owned() }
+                            }
+                            Does::Answers => HostResponse::Board { reply: Box::new(BoardReply::Heard) },
+                        }
+                    }
+                    other => HostResponse::Error { code: "unknown".to_owned(), message: format!("{other:?}") },
+                };
+                let frame = serde_json::to_string(&cf_host::server::WireFrame::Response { id, res }).unwrap() + "\n";
+                if write.write_all(frame.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let (session, _hello) =
+            HostSession::from_stream(ours, HelloOptions::local("cf4-test")).await.map_err(|e| e.to_string())?;
+        Ok(HostClient::from_session(session))
+    }
+
+    /// A line on a host that does `first`, made anew on one that does `then`; how many times it
+    /// was made anew; and every board call either host heard.
+    async fn line_on(
+        first: Does,
+        then: Does,
+    ) -> (Line, Rc<std::cell::Cell<u32>>, tokio::sync::mpsc::UnboundedReceiver<HostRequest>) {
+        let (tell, heard) = tokio::sync::mpsc::unbounded_channel();
+        let made = Rc::new(std::cell::Cell::new(0));
+        let counted = Rc::clone(&made);
+        let client = made_up_host(first, tell.clone()).await.unwrap();
+        let reconnect: Reconnect = Box::new(move || {
+            counted.set(counted.get() + 1);
+            Box::pin(made_up_host(then, tell.clone()))
+        });
+        let line = Line {
+            member: Some("w1".to_owned()),
+            project: Some("demo".to_owned()),
+            ..Line::new(client, Some(reconnect))
+        };
+        (line, made, heard)
+    }
+
+    /// One call on `line`, failing the test rather than hanging it.
+    async fn within(line: &Line, call: BoardCall) -> Result<BoardReply, String> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), line.call(call)).await.unwrap()
+    }
+
+    fn all(heard: &mut tokio::sync::mpsc::UnboundedReceiver<HostRequest>) -> Vec<HostRequest> {
+        std::iter::from_fn(|| heard.try_recv().ok()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_durable_call_closed_under_is_sent_once_more_as_it_was_on_a_new_connection_kept_after() {
+        let (line, made, mut heard) = line_on(Does::Drops, Does::Answers).await;
+        assert_eq!(within(&line, BoardCall::Inbox).await, Ok(BoardReply::Heard));
+        assert_eq!(made.get(), 1);
+        let asked = all(&mut heard);
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(matches!(&asked[0], HostRequest::Board { call: BoardCall::Inbox, op_id: Some(_), .. }), "{asked:?}");
+        // The very same request, its `op_id` with it.
+        assert_eq!(asked[0], asked[1]);
+        // A later call goes on the new connection, made no more.
+        assert_eq!(within(&line, BoardCall::Show).await, Ok(BoardReply::Heard));
+        assert_eq!(made.get(), 1);
+        assert!(matches!(&all(&mut heard)[..], [HostRequest::Board { call: BoardCall::Show, op_id: None, .. }]));
+    }
+
+    #[tokio::test]
+    async fn a_durable_call_closed_under_twice_is_not_sent_a_third_time() {
+        let (line, made, mut heard) = line_on(Does::Drops, Does::Drops).await;
+        let failed = within(&line, BoardCall::MemberHands { name: "w1".to_owned(), own_hands: true }).await;
+        assert!(failed.unwrap_err().contains("host connection closed"));
+        assert_eq!(made.get(), 1);
+        let asked = all(&mut heard);
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(matches!(&asked[0], HostRequest::Board { op_id: Some(_), .. }), "{asked:?}");
+        assert_eq!(asked[0], asked[1]);
+    }
+
+    #[tokio::test]
+    async fn a_call_that_only_looks_or_is_refused_is_never_sent_again() {
+        // Closed under a call that only looks: no `op_id`, so not asked again.
+        let (line, made, mut heard) = line_on(Does::Drops, Does::Answers).await;
+        assert!(within(&line, BoardCall::Show).await.unwrap_err().contains("host connection closed"));
+        assert_eq!(made.get(), 0);
+        assert!(matches!(&all(&mut heard)[..], [HostRequest::Board { call: BoardCall::Show, op_id: None, .. }]));
+        // A durable call the host refuses: its refusal, as it is.
+        let (line, made, mut heard) = line_on(Does::Refuses, Does::Answers).await;
+        assert_eq!(within(&line, BoardCall::Inbox).await, Err("not yours".to_owned()));
+        assert_eq!(made.get(), 0);
+        assert!(matches!(&all(&mut heard)[..], [HostRequest::Board { op_id: Some(_), .. }]));
     }
 
     #[test]

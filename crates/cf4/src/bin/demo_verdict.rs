@@ -71,7 +71,8 @@ fn main() -> ExitCode {
 /// The board and every message of the project, read at one look.
 fn board_and_log(env: &Env, project: &Path) -> Result<(cf_proto::BoardView, Vec<cf_proto::MessageView>), String> {
     match (call(env, project, &["board"])?, call(env, project, &["messages", "--all"])?) {
-        (BoardReply::Board { board }, BoardReply::Log { messages }) => Ok((board, messages)),
+        // `cf4 messages --all` reads the log back to its start: one page, nothing older left.
+        (BoardReply::Board { board }, BoardReply::LogPage { messages, has_more: false }) => Ok((board, messages)),
         _ => Err("the board answered something else".to_owned()),
     }
 }

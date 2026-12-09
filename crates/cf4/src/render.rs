@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 
+use cf_base::time::{Clock as _, SystemClock};
 use cf_engine::text::{from_the_person, guidance_for, Channel};
 use cf_proto::board::PERSON;
 use cf_proto::{
@@ -69,7 +70,7 @@ fn kind_word(kind: MessageKind) -> &'static str {
     }
 }
 
-fn member_status(member: &MemberView, held_tasks: &[&str], reader: Reader) -> String {
+fn member_status(member: &MemberView, held_tasks: &[&str], reader: Reader, now_ms: u64) -> String {
     if member.role.takes_tasks() {
         // Strict worker status precedence (`A2-07`):
         // 1. active task held -> busy on <T-n> (live status or starting/held)
@@ -113,11 +114,35 @@ fn member_status(member: &MemberView, held_tasks: &[&str], reader: Reader) -> St
             return "paused by person".to_owned();
         }
         if let Some(reason) = &member.cooldown_reason {
-            return format!("cooling down ({reason})");
+            return format!("cooling down ({})", cooldown_words(reason, member.cooldown_until_ms, now_ms));
         }
         return "available".to_owned();
     }
     terminal_status(member, member.running, member.status.as_ref(), None, reader)
+}
+
+/// How long a cooldown that ends at `until_ms` has left at `now_ms`, roughly: `<1m left`,
+/// `~14m left`, `~2h 5m left`, `~2d 3h left`. Nothing for one with no end, or one already over.
+fn time_left(until_ms: Option<u64>, now_ms: u64) -> Option<String> {
+    let left_ms = until_ms?.checked_sub(now_ms).filter(|left| *left > 0)?;
+    let minutes = left_ms / 60_000;
+    let (days, hours, minutes) = (minutes / (24 * 60), minutes / 60 % 24, minutes % 60);
+    Some(match (days, hours, minutes) {
+        (0, 0, 0) => "<1m left".to_owned(),
+        (0, 0, m) => format!("~{m}m left"),
+        (0, h, 0) => format!("~{h}h left"),
+        (0, h, m) => format!("~{h}h {m}m left"),
+        (d, 0, _) => format!("~{d}d left"),
+        (d, h, _) => format!("~{d}d {h}h left"),
+    })
+}
+
+/// A cooldown's reason, with how long it has left when it is to end.
+fn cooldown_words(reason: &str, until_ms: Option<u64>, now_ms: u64) -> String {
+    match time_left(until_ms, now_ms) {
+        Some(left) => format!("{reason}, {left}"),
+        None => reason.to_owned(),
+    }
 }
 
 fn reports_nothing(screen: Option<String>) -> String {
@@ -346,10 +371,11 @@ pub fn board(view: &BoardView) -> String {
 /// shown what only the person does (start, resume, add) nor the person's unread count; Counsel
 /// alone is shown how to read a screen, in its own channel (`T-123 F11`).
 pub fn board_for(view: &BoardView, caller_role: Option<MemberRole>, channel: Channel) -> String {
-    board_as(view, Reader::of(caller_role, channel))
+    board_as(view, Reader::of(caller_role, channel), SystemClock.now_ms())
 }
 
-fn board_as(view: &BoardView, reader: Reader) -> String {
+/// The board as `reader` reads it at `now_ms`, which says how long each cooldown has left.
+fn board_as(view: &BoardView, reader: Reader, now_ms: u64) -> String {
     let mut out = format!("{} ({})\n", view.project.name, view.project.dir);
     if view.project.paused {
         // Said first: nothing below is started by the board until it is resumed.
@@ -434,7 +460,7 @@ fn board_as(view: &BoardView, reader: Reader) -> String {
             member.name,
             role,
             runs_on,
-            member_status(member, &held, reader),
+            member_status(member, &held, reader, now_ms),
             holds
         );
         if member.unread > 0 {
@@ -445,7 +471,9 @@ fn board_as(view: &BoardView, reader: Reader) -> String {
         }
         if let Some(why) = &member.cooldown_reason {
             let free = member.role.takes_tasks() && held.is_empty() && !member.stopped;
+            let why = cooldown_words(why, member.cooldown_until_ms, now_ms);
             match (free, reader.person) {
+                // A free member's status says the cooldown already, with its time left.
                 (true, true) => {
                     let _ = write!(out, "  (clear with: cf4 team start {})", member.name);
                 }
@@ -606,7 +634,7 @@ pub fn reply(reply: &BoardReply) -> String {
 /// Renders a [`BoardReply`] tailored for either the CLI (`cf4 ...`) or MCP (`task_finish`, etc.)
 /// channel (`ARCH-18`), for the person, with every task's brief and result in full.
 pub fn reply_for(channel: Channel, reply: &BoardReply) -> String {
-    render(channel, Reader::of(None, channel), true, reply)
+    render(channel, Reader::of(None, channel), true, reply, SystemClock.now_ms())
 }
 
 /// Whether `call` changes a task: its reply then confirms it in a few lines, without the brief
@@ -632,7 +660,26 @@ pub fn reply_for_call(
     call: &BoardCall,
     reply: &BoardReply,
 ) -> String {
-    render(channel, Reader::of(caller_role, channel), !changes_a_task(call), reply)
+    reply_at(channel, caller_role, call, reply, SystemClock.now_ms())
+}
+
+/// [`reply_for_call`] at `now_ms`.
+fn reply_at(
+    channel: Channel,
+    caller_role: Option<MemberRole>,
+    call: &BoardCall,
+    reply: &BoardReply,
+    now_ms: u64,
+) -> String {
+    let mut out = render(channel, Reader::of(caller_role, channel), !changes_a_task(call), reply, now_ms);
+    // A member's check is written to the user as a note (`Board::task_check`); the person's own
+    // check is written to nobody.
+    if let (Some(_), BoardCall::TaskCheck { .. }, BoardReply::Task { task }) = (caller_role, call, reply) {
+        if task.state == TaskState::Checked {
+            let _ = writeln!(out, "The user was told {} is checked.", task.id);
+        }
+    }
+    out
 }
 
 fn log_text(messages: &[MessageView]) -> String {
@@ -646,17 +693,15 @@ fn log_text(messages: &[MessageView]) -> String {
     })
 }
 
-fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardReply) -> String {
+fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardReply, now_ms: u64) -> String {
     match reply {
         BoardReply::Heard => String::new(),
         BoardReply::ForYou { messages } if messages.is_empty() => "Nothing was written to you here.\n".to_owned(),
         BoardReply::ForYou { messages } => {
             messages.iter().map(|m| message_for(channel, m)).collect::<Vec<_>>().join("\n---\n")
         }
-        BoardReply::Log { messages } if messages.is_empty() => "Nothing was written here yet.\n".to_owned(),
-        // Every message, with who it went to: the log is the person's, of everyone's.
-        BoardReply::Log { messages } => log_text(messages),
         BoardReply::LogPage { messages, .. } if messages.is_empty() => "Nothing was written here yet.\n".to_owned(),
+        // Every message, with who it went to: the log is the person's, of everyone's.
         BoardReply::LogPage { messages, has_more } => {
             let mut out = log_text(messages);
             if *has_more {
@@ -827,7 +872,7 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
         BoardReply::MemberStarted { member, .. } => {
             format!("{} is not stopped. It holds no task: its terminal comes up when it is given one.\n", member.name)
         }
-        BoardReply::Board { board: view } => board_as(view, reader),
+        BoardReply::Board { board: view } => board_as(view, reader, now_ms),
         BoardReply::Task { task } => {
             // Shown alone, without the team: `task.assignee_role` still preserves Lead labels.
             let mut out = task_line(task, &[], &[]);
@@ -1635,24 +1680,24 @@ mod tests {
     fn member_status_names_paused_error_and_held_holders_not_busy() {
         let mut paused = worker_member();
         paused.stopped = true;
-        assert_eq!(member_status(&paused, &["T-1"], Reader::PERSON), "paused on T-1 (paused by person)");
+        assert_eq!(member_status(&paused, &["T-1"], Reader::PERSON, 0), "paused on T-1 (paused by person)");
 
         let mut errored = worker_member();
         errored.status = Some(osc(ProgramState::Error, None));
-        assert_eq!(member_status(&errored, &["T-1"], Reader::PERSON), "error on T-1");
+        assert_eq!(member_status(&errored, &["T-1"], Reader::PERSON, 0), "error on T-1");
         errored.status = Some(osc(ProgramState::Error, Some("boom")));
-        assert_eq!(member_status(&errored, &["T-1"], Reader::PERSON), "error on T-1 (error: boom)");
+        assert_eq!(member_status(&errored, &["T-1"], Reader::PERSON, 0), "error on T-1 (error: boom)");
 
         let mut held = worker_member();
         held.held = Some("you have unsent text in its terminal".to_owned());
-        assert_eq!(member_status(&held, &["T-1"], Reader::PERSON), "held on T-1");
+        assert_eq!(member_status(&held, &["T-1"], Reader::PERSON, 0), "held on T-1");
         held.status = Some(osc(ProgramState::Idle, None));
-        assert_eq!(member_status(&held, &["T-1"], Reader::PERSON), "held on T-1 (idle)");
+        assert_eq!(member_status(&held, &["T-1"], Reader::PERSON, 0), "held on T-1 (idle)");
 
         let mut working = worker_member();
         working.held = Some("you have unsent text in its terminal".to_owned());
         working.status = Some(osc(ProgramState::Working, None));
-        assert_eq!(member_status(&working, &["T-1"], Reader::PERSON), "busy on T-1 (working)");
+        assert_eq!(member_status(&working, &["T-1"], Reader::PERSON, 0), "busy on T-1 (working)");
     }
 
     #[test]
@@ -1721,5 +1766,76 @@ mod tests {
             route_line(&TaskView { state: TaskState::Lined, needs: Some(vec!["T-1".to_owned()]), ..base }).as_deref(),
             Some("It waits on T-1, then goes to the complex reviewer slot.")
         );
+    }
+
+    #[test]
+    fn a_cooldowns_time_left_is_said_roughly_and_only_while_it_lasts() {
+        const MIN: u64 = 60_000;
+        const HOUR: u64 = 60 * MIN;
+        const DAY: u64 = 24 * HOUR;
+        let now = 1_000 * DAY;
+        assert_eq!(time_left(None, now), None);
+        assert_eq!(time_left(Some(now - MIN), now), None, "over already");
+        assert_eq!(time_left(Some(now), now), None, "over just now");
+        assert_eq!(time_left(Some(now + 1), now).as_deref(), Some("<1m left"));
+        assert_eq!(time_left(Some(now + MIN - 1), now).as_deref(), Some("<1m left"));
+        assert_eq!(time_left(Some(now + MIN), now).as_deref(), Some("~1m left"));
+        assert_eq!(time_left(Some(now + 14 * MIN + 59_000), now).as_deref(), Some("~14m left"));
+        assert_eq!(time_left(Some(now + 2 * HOUR), now).as_deref(), Some("~2h left"));
+        assert_eq!(time_left(Some(now + 2 * HOUR + 5 * MIN), now).as_deref(), Some("~2h 5m left"));
+        assert_eq!(time_left(Some(now + 2 * DAY + 3 * HOUR + 7 * MIN), now).as_deref(), Some("~2d 3h left"));
+        assert_eq!(time_left(Some(now + 2 * DAY + 30 * MIN), now).as_deref(), Some("~2d left"));
+        assert!(time_left(Some(u64::MAX), 0).is_some_and(|left| left.starts_with('~') && left.ends_with("h left")));
+    }
+
+    #[test]
+    fn the_board_says_how_long_a_cooldown_has_left() {
+        const MIN: u64 = 60_000;
+        let now = 1_700_000_000_000;
+        let mut view = a_board();
+        // The Chief, and w1, which holds T-1: the cooldown is said beside the status.
+        view.members[0].cooldown_until_ms = Some(now + 14 * MIN + 30_000);
+        view.members[1].cooldown_until_ms = Some(now - MIN);
+        // A free worker: the status says it.
+        let mut free = a_member("w2", MemberRole::Worker);
+        free.cooldown_until_ms = Some(now + 125 * MIN);
+        view.members.push(free);
+        let person = board_as(&view, Reader::PERSON, now);
+        assert!(
+            person.contains("  cooldown: quota exhausted, ~14m left (clear with: cf4 team start chief)"),
+            "{person}"
+        );
+        assert!(person.contains("  cooldown: quota exhausted (clear with: cf4 team start w1)"), "{person}");
+        assert!(
+            person.contains("cooling down (quota exhausted, ~2h 5m left)  (clear with: cf4 team start w2)"),
+            "{person}"
+        );
+        let agent = board_as(&view, Reader::of(Some(MemberRole::Chief), Channel::Mcp), now);
+        assert!(agent.contains("  cooldown: quota exhausted, ~14m left\n"), "{agent}");
+        assert!(agent.contains("cooling down (quota exhausted, ~2h 5m left)\n"), "{agent}");
+        let shown = reply_at(Channel::Cli, None, &BoardCall::Show, &BoardReply::Board { board: view }, now);
+        assert_eq!(shown, person);
+    }
+
+    #[test]
+    fn a_members_check_says_the_user_was_told_and_the_persons_does_not() {
+        let checked = TaskView {
+            state: TaskState::Checked,
+            checked: Some(cf_proto::CheckView { by: "chief".to_owned(), what: "ran it".to_owned() }),
+            ..a_task()
+        };
+        let call = BoardCall::TaskCheck { task_id: "T-1".to_owned(), what: "ran it".to_owned() };
+        let reply = BoardReply::Task { task: checked };
+        for channel in [Channel::Cli, Channel::Mcp] {
+            let chief = reply_at(channel, Some(MemberRole::Chief), &call, &reply, 0);
+            assert!(chief.ends_with("Checked by chief: ran it\nThe user was told T-1 is checked.\n"), "{chief}");
+        }
+        // The person checked it: nothing is written to anyone.
+        let person = reply_at(Channel::Cli, None, &call, &reply, 0);
+        assert!(person.ends_with("Checked by chief: ran it\n"), "{person}");
+        assert!(!person.contains("was told"), "{person}");
+        // Shown, not checked: nothing is said of who was told.
+        let shown = reply_at(Channel::Cli, Some(MemberRole::Chief), &BoardCall::TaskShow { task_id: None }, &reply, 0);
+        assert!(!shown.contains("was told"), "{shown}");
     }
 }
