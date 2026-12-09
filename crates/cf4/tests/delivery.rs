@@ -227,7 +227,7 @@ fn a_member_the_person_stopped_is_not_started_until_they_start_it_again() {
     assert!(!now.running, "a stopped team member was started for a message");
     assert_eq!(now.held.as_deref(), Some("stopped by you; start again with: cf4 team start w1"));
     assert!(
-        scene.cf4(&["board"]).contains("  w1  standard worker  scripted  busy on T-1 (paused by person)"),
+        scene.cf4(&["board"]).contains("  w1  standard worker  scripted  paused on T-1 (paused by person)"),
         "{}",
         scene.cf4(&["board"])
     );

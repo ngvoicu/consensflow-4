@@ -295,6 +295,10 @@ impl Harness for Claude {
     fn record_refusal(&self, text: &str) -> Option<crate::record::Refusal> {
         record::refusal(text)
     }
+    /// One account's quota and credit, whatever model a member runs on.
+    fn quota_bucket(&self, _model: Option<&str>) -> Option<&'static str> {
+        Some("default")
+    }
 
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
         let mut args = Vec::new();

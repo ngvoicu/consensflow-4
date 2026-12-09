@@ -264,6 +264,16 @@ mod tests {
     }
 
     #[test]
+    fn staffed_roles_heading_says_this_team_only_and_points_cli_to_help() {
+        let held = &[MemberRole::Chief, MemberRole::Worker];
+        let cli = role_brief("chief", MemberRole::Chief, false, held, Channel::Cli);
+        assert!(cli.contains("Staffed roles (this team only; other roles in --help are not staffed here):"), "{cli}");
+        let mcp = role_brief("chief", MemberRole::Chief, false, held, Channel::Mcp);
+        assert!(mcp.contains("Staffed roles (this team only):"), "{mcp}");
+        assert!(!mcp.contains("--help"), "{mcp}");
+    }
+
+    #[test]
     fn channel_aware_guidance_and_pointers_match_cli_vs_mcp() {
         assert_eq!(pointer(false), POINTER);
         assert_eq!(pointer(true), POINTER_MCP);

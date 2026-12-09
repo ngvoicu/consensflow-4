@@ -47,7 +47,7 @@ fn state_word(state: TaskState) -> &'static str {
         TaskState::Backlog => "backlog",
         TaskState::Queued => "queued",
         TaskState::Working => "working",
-        TaskState::Waiting => "waiting",
+        TaskState::Waiting => "waiting for answer",
         TaskState::Lined => "in line",
         TaskState::Done => "done",
         TaskState::Finished => "finished",
@@ -89,6 +89,24 @@ fn member_status(member: &MemberView, held_tasks: &[&str], reader: Reader) -> St
             } else {
                 "starting".to_owned()
             };
+            if member.stopped {
+                return format!("paused on {tasks} ({detail})");
+            }
+            if member.status.as_ref().is_some_and(|status| status.state == ProgramState::Error) {
+                return if detail == "error" {
+                    format!("error on {tasks}")
+                } else {
+                    format!("error on {tasks} ({detail})")
+                };
+            }
+            if member.held.is_some() && member.status.as_ref().map(|status| status.state) != Some(ProgramState::Working)
+            {
+                return if detail == "held" {
+                    format!("held on {tasks}")
+                } else {
+                    format!("held on {tasks} ({detail})")
+                };
+            }
             return format!("busy on {tasks} ({detail})");
         }
         if member.stopped {
@@ -264,7 +282,7 @@ fn route_line(task: &TaskView) -> Option<String> {
     let route = task.routed.as_ref()?;
     let slot = route_slot_label(route);
     let went = match (&task.assignee, task.state) {
-        (None, _) => match &task.slot_wait {
+        (None, TaskState::Lined) => match &task.slot_wait {
             Some(cf_proto::SlotWait::Busy { member, holding }) => format!(
                 "It waits for the {slot} slot: waits for {member} holding {}. It goes to {member} as soon as it is free.",
                 holding.join(", ")
@@ -280,6 +298,7 @@ fn route_line(task: &TaskView) -> Option<String> {
                 None => format!("It waits in line for the {slot} slot."),
             },
         },
+        (None, _) => return None,
         (Some(name), TaskState::Lined) => match &task.slot_wait {
             Some(cf_proto::SlotWait::Busy { member, holding }) => {
                 format!("It waits in line for {member} holding {}.", holding.join(", "))
@@ -391,7 +410,15 @@ fn board_as(view: &BoardView, reader: Reader) -> String {
             Some(to) => format!("{runs_on}; switched to {to} once its turn ends"),
             None => runs_on,
         };
-        let hands = if member.own_hands { " (own hands)" } else { "" };
+        let hands = if member.role.has_own_hands() {
+            if member.own_hands {
+                " (own hands: on)"
+            } else {
+                " (own hands: off)"
+            }
+        } else {
+            ""
+        };
         let _ = write!(
             out,
             "  {}  {}{hands}  {}  {}{}",
@@ -1160,10 +1187,10 @@ mod tests {
             change: 0,
             pending_approvals: None,
         });
-        assert!(text.contains("  chief  chief  pi  not started\n"), "{text}");
+        assert!(text.contains("  chief  chief (own hands: off)  pi  not started\n"), "{text}");
         assert!(
             text.contains(
-                "  w1  standard worker  pi  busy on T-1 (held)  1 unread  held: you have unsent text in its terminal\n"
+                "  w1  standard worker  pi  held on T-1  1 unread  held: you have unsent text in its terminal\n"
             ),
             "{text}"
         );
@@ -1524,5 +1551,115 @@ mod tests {
         assert_eq!(runs_on(&member(Some("swe-2-1-low"), Some("swe-2-1"), Some("low"))), "devin (swe-2-1 · low)");
         assert_eq!(runs_on(&member(Some("swe-2-1"), None, None)), "devin (swe-2-1)");
         assert_eq!(runs_on(&member(None, None, None)), "devin");
+    }
+
+    fn osc(state: ProgramState, msg: Option<&str>) -> cf_proto::Osc7501Record {
+        cf_proto::Osc7501Record { state, kind: None, app: None, id: None, progress: None, msg: msg.map(str::to_owned) }
+    }
+
+    fn worker_member() -> MemberView {
+        let mut member = a_member("w1", MemberRole::Worker);
+        member.cooldown_reason = None;
+        member.running = false;
+        member
+    }
+
+    #[test]
+    fn a_waiting_task_says_waiting_for_answer() {
+        assert_eq!(state_word(TaskState::Waiting), "waiting for answer");
+        let shown = reply(&BoardReply::Task { task: TaskView { state: TaskState::Waiting, ..a_task() } });
+        assert!(shown.contains("T-1  waiting for answer  w1  Say hi"), "{shown}");
+    }
+
+    #[test]
+    fn member_status_names_paused_error_and_held_holders_not_busy() {
+        let mut paused = worker_member();
+        paused.stopped = true;
+        assert_eq!(member_status(&paused, &["T-1"], Reader::PERSON), "paused on T-1 (paused by person)");
+
+        let mut errored = worker_member();
+        errored.status = Some(osc(ProgramState::Error, None));
+        assert_eq!(member_status(&errored, &["T-1"], Reader::PERSON), "error on T-1");
+        errored.status = Some(osc(ProgramState::Error, Some("boom")));
+        assert_eq!(member_status(&errored, &["T-1"], Reader::PERSON), "error on T-1 (error: boom)");
+
+        let mut held = worker_member();
+        held.held = Some("you have unsent text in its terminal".to_owned());
+        assert_eq!(member_status(&held, &["T-1"], Reader::PERSON), "held on T-1");
+        held.status = Some(osc(ProgramState::Idle, None));
+        assert_eq!(member_status(&held, &["T-1"], Reader::PERSON), "held on T-1 (idle)");
+
+        let mut working = worker_member();
+        working.held = Some("you have unsent text in its terminal".to_owned());
+        working.status = Some(osc(ProgramState::Working, None));
+        assert_eq!(member_status(&working, &["T-1"], Reader::PERSON), "busy on T-1 (working)");
+    }
+
+    #[test]
+    fn the_board_shows_a_chiefs_own_hands_setting_and_no_one_elses() {
+        let board_with = |chief_hands: bool| {
+            let mut chief = a_member("chief", MemberRole::Chief);
+            chief.cooldown_reason = None;
+            chief.own_hands = chief_hands;
+            let mut worker = a_member("w1", MemberRole::Worker);
+            worker.cooldown_reason = None;
+            worker.own_hands = true;
+            board(&BoardView {
+                project: ProjectView {
+                    slug: "demo".to_owned(),
+                    name: "Demo".to_owned(),
+                    dir: "/work/demo".to_owned(),
+                    description: None,
+                    paused: false,
+                    specs: None,
+                },
+                members: vec![chief, worker],
+                tasks: Vec::new(),
+                unread_for_you: 0,
+                change: 0,
+                pending_approvals: None,
+            })
+        };
+        let on = board_with(true);
+        assert!(on.contains("  chief  chief (own hands: on)  pi"), "{on}");
+        let off = board_with(false);
+        assert!(off.contains("  chief  chief (own hands: off)  pi"), "{off}");
+        for text in [&on, &off] {
+            let worker_line = text.lines().find(|line| line.contains("w1")).expect("worker line");
+            assert!(!worker_line.contains("own hands"), "{worker_line}");
+        }
+    }
+
+    #[test]
+    fn an_unassigned_routed_task_that_is_not_in_line_has_no_route_line() {
+        let route = RouteView { role: MemberRole::Reviewer, tier: Some(cf_proto::Tier::Complex), asked: None };
+        let base = TaskView {
+            routed: Some(route),
+            id: "T-2".to_owned(),
+            title: "Review".to_owned(),
+            brief: String::new(),
+            state: TaskState::Cancelled,
+            assignee: None,
+            assignee_role: None,
+            parent_feature_id: None,
+            needs: None,
+            continue_from: None,
+            slot_wait: None,
+            result: None,
+            changed_at_ms: 0,
+            checked: None,
+        };
+        assert_eq!(route_line(&base), None);
+        assert_eq!(route_line(&TaskView { state: TaskState::Backlog, ..base.clone() }), None);
+        let cancelled = reply(&BoardReply::Task { task: base.clone() });
+        assert!(!cancelled.contains("It waits in line"), "{cancelled}");
+        assert_eq!(
+            route_line(&TaskView { state: TaskState::Lined, ..base.clone() }).as_deref(),
+            Some("It waits in line for the complex reviewer slot.")
+        );
+        assert_eq!(
+            route_line(&TaskView { state: TaskState::Lined, needs: Some(vec!["T-1".to_owned()]), ..base }).as_deref(),
+            Some("It waits on T-1, then goes to the complex reviewer slot.")
+        );
     }
 }

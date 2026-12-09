@@ -491,6 +491,13 @@ pub trait Harness: Send + Sync {
     fn quota_reset_probe(&self) -> Option<QuotaResetProbe> {
         None
     }
+    /// Quota bucket key shared by members running this harness on the same machine, so a
+    /// quota/credit refusal on one cools down its siblings using the same bucket. `None` keeps
+    /// cooldowns scoped strictly to the individual member (e.g. multi-provider BYOK harnesses
+    /// or unknown default model on a multi-bucket harness).
+    fn quota_bucket(&self, _model: Option<&str>) -> Option<&'static str> {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -912,6 +919,17 @@ mod tests {
                 _ => &[],
             };
             assert_eq!(meta.login_args, login, "{}", meta.id);
+            // One account's quota on each harness but agy, whose Gemini and other models are
+            // counted apart, and pi, whose providers are the person's own, many.
+            let buckets: [Option<&str>; 4] = match meta.id {
+                "claude" | "codex" | "muse" | "devin" => [Some("default"); 4],
+                "agy" => [None, Some("gemini-"), Some("gemini-"), Some("3p-")],
+                _ => [None; 4],
+            };
+            let models = [None, Some("gemini-3.1-pro-high"), Some("agent-orchestrator"), Some("claude-opus-4-6")];
+            for (model, bucket) in models.into_iter().zip(buckets) {
+                assert_eq!(harness.quota_bucket(model), bucket, "{} on {model:?}", meta.id);
+            }
         }
     }
 

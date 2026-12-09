@@ -483,7 +483,7 @@ impl BoardRuntime {
             let cooldown = refusal
                 .as_ref()
                 .zip(refused.as_ref())
-                .map(|(raw, r)| (Refused::cooldown_until(raw, now_ms), r.reason.as_str()));
+                .map(|(raw, r)| Refused::cooldown(raw, now_ms, r.reason.as_str()));
             let why = match (&refused, said.as_deref()) {
                 (Some(refused), _) => refused.why(),
                 (None, Some(said)) => format!("harness reported an error: {said}"),
@@ -494,7 +494,7 @@ impl BoardRuntime {
             }
             if key.task.is_none() {
                 let attention_said = refused.as_ref().map(|r| r.said.as_str()).or(said.as_deref());
-                let until = cooldown.map_or_else(|| now_ms.saturating_add(DEFAULT_QUOTA_COOLDOWN_MS), |(u, _)| u);
+                let until = cooldown.map_or_else(|| now_ms.saturating_add(DEFAULT_QUOTA_COOLDOWN_MS), |c| c.until_ms);
                 me.notify_coordinator_attention("tell_coordinator_attention_error", key, &why, attention_said, until);
             }
             let trouble = match &refused {
@@ -667,8 +667,8 @@ impl BoardRuntime {
         if let Some(refusal) = refusal {
             let now_ms = SystemClock.now_ms();
             let refused = Refused::of(&refusal, now_ms);
-            let until = Refused::cooldown_until(&refusal, now_ms);
-            if self.moved_to_backup_for(key, &refused.why(), Some(pane_id), Some((until, &refused.reason)))
+            let cooldown = Refused::cooldown(&refusal, now_ms, &refused.reason);
+            if self.moved_to_backup_for(key, &refused.why(), Some(pane_id), Some(cooldown))
                 == FailoverOutcome::NotEligible
             {
                 warn_err(
@@ -827,8 +827,9 @@ impl BoardRuntime {
             }
             let now_ms = SystemClock.now_ms();
             let refused = Refused::of(&refusal, now_ms);
-            let until = Refused::cooldown_until(&refusal, now_ms);
-            if me.moved_to_backup_for(key, &refused.why(), Some(&pane_id), Some((until, &refused.reason)))
+            let cooldown = Refused::cooldown(&refusal, now_ms, &refused.reason);
+            let until = cooldown.until_ms;
+            if me.moved_to_backup_for(key, &refused.why(), Some(&pane_id), Some(cooldown))
                 != FailoverOutcome::NotEligible
             {
                 return;
@@ -979,6 +980,11 @@ impl BoardRuntime {
             let Some(live) = slot.live.take_if(|live| live.pane_id == pane_id) else {
                 return;
             };
+            // Ended before it got as far as idle: what its line said first of what was left
+            // alone is said again, once, by the start that follows.
+            if !live.telling.idle_seen() {
+                self.left_alone_unsaid(member_id, &live.left_alone_newly);
+            }
             revoked_grant = live.grant;
             // A terminal that was started to take a conversation up and ended before it got
             // as far as idle could not take it up (the harness has no conversation by that

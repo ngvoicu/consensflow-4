@@ -64,17 +64,23 @@ impl Board {
 
     /// Who executes the next routed task for `primary`'s slot right now: `None` when the primary
     /// is stopped/left or the slot (primary or backup) already holds an active task; while the
-    /// primary rests (an active cooldown), its unstopped backup, or `None` when it has none (a
-    /// lead, or a worker without a backup: the task waits in line for the rest to end); else
-    /// the primary (`A2-01`, `ARCH-21`, `A11-06`).
+    /// primary rests (an active cooldown), its unstopped, un-resting backup, or `None` when it
+    /// has none (a lead, or a worker without a backup: the task waits in line for the rest to
+    /// end); else the primary (`A2-01`, `ARCH-21`, `A11-06`).
     fn slot_runner(&self, primary: &Member) -> Result<Option<Member>, BoardError> {
         if primary.left || primary.stopped || !self.slot_is_free(primary)? {
             return Ok(None);
         }
-        if self.ledger.member_cooldown_active(primary.id, self.now())?.is_some() {
+        let now = self.now();
+        if self.ledger.member_cooldown_active(primary.id, now)?.is_some() {
             // Only taking roles route tasks to a separate backup member row; Leads swap runs in place.
             let backup = if primary.role.takes_tasks() {
-                self.ledger.backup_of(primary.id)?.filter(|b| !b.stopped && !b.left)
+                match self.ledger.backup_of(primary.id)? {
+                    Some(b) if !b.stopped && !b.left && self.ledger.member_cooldown_active(b.id, now)?.is_none() => {
+                        Some(b)
+                    }
+                    _ => None,
+                }
             } else {
                 None
             };

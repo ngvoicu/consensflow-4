@@ -53,7 +53,7 @@ pub(crate) fn quota_resets_at(stdout: &str, model: Option<&str>, now_ms: u64) ->
 
 /// The bucket family a model's quota is counted in: Gemini's own (and agy's orchestrator), or
 /// the others' (Claude, GPT).
-fn family(model: &str) -> &'static str {
+pub(crate) fn family(model: &str) -> &'static str {
     let model = model.to_ascii_lowercase();
     if model.contains("gemini") || model.contains("orchestrator") {
         "gemini-"

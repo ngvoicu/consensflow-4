@@ -417,6 +417,10 @@ impl Harness for Muse {
     fn record_refusal(&self, text: &str) -> Option<crate::record::Refusal> {
         record::refusal(text)
     }
+    /// One account's quota and credit, whatever model a member runs on.
+    fn quota_bucket(&self, _model: Option<&str>) -> Option<&'static str> {
+        Some("default")
+    }
 
     /// `muse/settings.json` in the person's config folder: its hooks are read at each launch and
     /// carried in the run's. Not on Windows, where no hook is added.

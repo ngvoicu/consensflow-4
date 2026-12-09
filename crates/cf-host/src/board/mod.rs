@@ -215,6 +215,10 @@ struct LivePane {
     cut_turn_at_start: Option<String>,
     /// The rest of what was said of it.
     others_at_start: Vec<String>,
+    /// What this terminal's line said first of what is left alone, by unique id and version:
+    /// not said again while it runs ([`BoardRuntime::left_alone_said`]), unless this terminal
+    /// ends before it got as far as idle.
+    left_alone_newly: Vec<(u64, u32)>,
     /// Whether the person has already been notified once about a Claude Code folder-trust
     /// permission prompt on this terminal (`TEAM-35`).
     told_trust: bool,
@@ -392,10 +396,35 @@ impl Refused {
         }
     }
 
+    /// The rest a refusal puts its member on, said as `reason`: a spent quota or credit is the
+    /// account's, and the members running the same harness on the same quota bucket rest with
+    /// it; a model that is unavailable or moved is the member's alone.
+    fn cooldown<'a>(refusal: &cf_harness::record::Refusal, now_ms: u64, reason: &'a str) -> Cooldown<'a> {
+        Cooldown {
+            until_ms: Self::cooldown_until(refusal, now_ms),
+            reason,
+            share_bucket: matches!(
+                refusal.refused,
+                cf_harness::record::Refused::Quota | cf_harness::record::Refused::Credits
+            ),
+        }
+    }
+
     /// Both, on one line, for a task moved to a backup.
     fn why(&self) -> String {
         format!("{}: {}", self.reason, self.said)
     }
+}
+
+/// A rest recorded on a member (`TEAM-34`): until when (board clock, epoch ms), why, and
+/// whether the members of its project running the same harness on the same quota bucket
+/// ([`cf_harness::Harness::quota_bucket`]) rest with it. Shared only for a provider's quota or
+/// credit refusal; never for a model that is gone, nor for the person's `use-backup`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Cooldown<'a> {
+    until_ms: u64,
+    reason: &'a str,
+    share_bucket: bool,
 }
 
 /// How long a harness may wait to be signed in before its member is taken not to be able to
@@ -558,6 +587,12 @@ pub struct BoardRuntime {
     /// Per-project deadline (`now_ms`) to flush a single coalesced team-change notice to running
     /// coordinators (Chief and leads) after a quiet window following edits.
     pending_team_notice: Mutex<HashMap<i64, u64>>,
+    /// By member: what its earlier terminals left that is left alone (left by a terminal a host
+    /// ended itself, or not seen while its terminal lived) and was said on its line, by unique
+    /// id and version, while it runs. A build daemon that outlives its terminal by hours is
+    /// said once, not at each start of the member's. Held alone: no other lock is taken while
+    /// it is held.
+    left_alone_said: Mutex<HashMap<i64, HashSet<(u64, u32)>>>,
 }
 
 /// A member's model as its launch passes it, its effort, and the model as its harness's list
@@ -693,6 +728,7 @@ impl BoardRuntime {
             began: Instant::now(),
             models: crate::models::ModelReads::new(),
             pending_team_notice: Mutex::new(HashMap::new()),
+            left_alone_said: Mutex::new(HashMap::new()),
             closing: std::sync::atomic::AtomicBool::new(false),
             changed,
             changes: std::sync::atomic::AtomicU64::new(0),

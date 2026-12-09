@@ -56,13 +56,21 @@ impl Harness for MockHarness {
 }
 
 fn make_runtime(tmp: &Path, clock: Arc<ManualClock>) -> Arc<BoardRuntime> {
+    // Claude Code's own adapter too, for what it says of itself (it asks about folder trust).
+    make_runtime_with(tmp, clock, vec![Arc::new(MockHarness("mock")), Arc::new(cf_harness::Claude)])
+}
+
+pub(super) fn make_runtime_with(
+    tmp: &Path,
+    clock: Arc<ManualClock>,
+    harnesses: Vec<Arc<dyn Harness>>,
+) -> Arc<BoardRuntime> {
     let cfg = BoardConfig {
         ledger_path: tmp.join("unused.sqlite3"),
         launches_root: tmp.join("launches"),
         cf4: PathBuf::from("/usr/bin/true"),
         env: Env::from_pairs([("HOME", tmp.as_os_str().to_os_string())]),
-        // Claude Code's own adapter too, for what it says of itself (it asks about folder trust).
-        harnesses: vec![Arc::new(MockHarness("mock")), Arc::new(cf_harness::Claude)],
+        harnesses,
         leftovers: Leftovers::End,
         #[cfg(feature = "fault-inject")]
         crash_at: None,
@@ -110,6 +118,7 @@ fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> LivePane {
         ended_at_start: Vec::new(),
         cut_turn_at_start: None,
         others_at_start: Vec::new(),
+        left_alone_newly: Vec::new(),
         told_trust: false,
     }
 }
@@ -2363,4 +2372,275 @@ fn image_designer_harnesses_match_harnesses_that_can_generate_images() {
     let mut expected: Vec<&str> = cf_engine::board::IMAGE_DESIGNER_HARNESSES.to_vec();
     expected.sort_unstable();
     assert_eq!(capable, expected);
+}
+
+/// A harness whose members share one quota bucket, or none (a BYOK harness's many providers).
+struct BucketHarness(&'static str, Option<&'static str>);
+
+impl Harness for BucketHarness {
+    fn id(&self) -> &'static str {
+        self.0
+    }
+
+    fn flags(&self) -> &'static [Flag] {
+        &[]
+    }
+
+    fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
+        MockHarness(self.0).launch(member)
+    }
+
+    fn quota_bucket(&self, _model: Option<&str>) -> Option<&'static str> {
+        self.1
+    }
+}
+
+const NOW: u64 = 1_000_000;
+
+fn bucket_runtime(tmp: &Path) -> Arc<BoardRuntime> {
+    make_runtime_with(
+        tmp,
+        Arc::new(ManualClock::at(NOW)),
+        vec![
+            Arc::new(BucketHarness("shared", Some("default"))),
+            Arc::new(BucketHarness("other", Some("default"))),
+            Arc::new(BucketHarness("byok", None)),
+            Arc::new(cf_harness::Agy),
+        ],
+    )
+}
+
+fn project_of(rt: &BoardRuntime, tmp: &Path, slug: &str) -> cf_ledger::Project {
+    let dir = tmp.join(slug);
+    std::fs::create_dir_all(&dir).unwrap();
+    rt.board.ledger().project_add(slug, slug, &dir.to_string_lossy(), 1).unwrap()
+}
+
+fn member_on(
+    rt: &BoardRuntime,
+    project: &cf_ledger::Project,
+    name: &str,
+    role: MemberRole,
+    harness: &str,
+    model: Option<&str>,
+    backup_of: Option<i64>,
+) -> cf_ledger::Member {
+    let pass = format!("p-{}-{name}", project.slug);
+    rt.board
+        .ledger()
+        .member_add(
+            &cf_ledger::NewMember {
+                project_id: project.id,
+                name,
+                role,
+                roles: &[],
+                tier: role.has_tier().then_some(Tier::Standard),
+                harness,
+                model,
+                model_name: None,
+                effort: None,
+                args: &[],
+                pass: &pass,
+                backup_of,
+                own_hands: false,
+            },
+            1,
+        )
+        .unwrap()
+}
+
+fn rest_of(rt: &BoardRuntime, member: &cf_ledger::Member) -> Option<(u64, String)> {
+    rt.board.active_cooldown(member.id).unwrap().map(|c| (c.until_ms, c.reason))
+}
+
+fn refusal(refused: cf_harness::record::Refused) -> cf_harness::record::Refusal {
+    cf_harness::record::Refusal {
+        refused,
+        said: "limit".to_owned(),
+        at_ms: Some(NOW),
+        resets_at_ms: Some(NOW + 3_600_000),
+    }
+}
+
+#[test]
+fn only_a_spent_quota_or_credit_is_shared_with_the_bucket() {
+    use cf_harness::record::Refused as R;
+    for (refused, shared) in [(R::Quota, true), (R::Credits, true), (R::ModelUnavailable, false)] {
+        let refusal = refusal(refused);
+        let cooldown = Refused::cooldown(&refusal, NOW, "why");
+        assert_eq!(cooldown.share_bucket, shared, "{refused:?}");
+        assert_eq!(cooldown.until_ms, Refused::cooldown_until(&refusal, NOW), "{refused:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_spent_quota_rests_every_member_that_holds_work_on_the_same_harness_and_bucket_and_no_other() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = bucket_runtime(tmp.path());
+    let p = project_of(&rt, tmp.path(), "p");
+    let elsewhere = project_of(&rt, tmp.path(), "q");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "shared", None, None);
+    let counsel = member_on(&rt, &p, "counsel", MemberRole::Counsel, "shared", None, None);
+    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "shared", None, None);
+    let lead_backup = member_on(&rt, &p, "lead1-b", MemberRole::Lead, "shared", None, Some(lead.id));
+    let source = member_on(&rt, &p, "w2", MemberRole::Worker, "shared", None, None);
+    let source_backup = member_on(&rt, &p, "w2-b", MemberRole::Worker, "shared", None, Some(source.id));
+    let idle = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None, None);
+    let fe = member_on(&rt, &p, "fe1", MemberRole::Frontend, "shared", None, None);
+    let longer = member_on(&rt, &p, "w3", MemberRole::Worker, "shared", None, None);
+    let gone = member_on(&rt, &p, "w4", MemberRole::Worker, "shared", None, None);
+    let other_harness = member_on(&rt, &p, "w5", MemberRole::Worker, "other", None, None);
+    let other_backup = member_on(&rt, &p, "w1-b", MemberRole::Worker, "other", None, Some(idle.id));
+    let other_project = member_on(&rt, &elsewhere, "w1", MemberRole::Worker, "shared", None, None);
+    rt.board.ledger().member_leave(gone.id, 2).unwrap();
+    // A longer rest already on a sibling (a weekly limit, say) is kept, with its reason.
+    let weekly = NOW + 7 * MANUAL_COOLDOWN_MS;
+    rt.board.record_cooldown(longer.id, weekly, "weekly limit").unwrap();
+
+    for refused in [cf_harness::record::Refused::Quota, cf_harness::record::Refused::Credits] {
+        let refusal = refusal(refused);
+        let until = Refused::cooldown_until(&refusal, NOW);
+        rt.record_refusal_cooldown(source.id, Refused::cooldown(&refusal, NOW, "spent"));
+        for rests in [&source, &source_backup, &idle, &fe, &lead, &lead_backup] {
+            assert_eq!(rest_of(&rt, rests), Some((until, "spent".to_owned())), "{} on {refused:?}", rests.name);
+        }
+        assert_eq!(rest_of(&rt, &longer), Some((weekly, "weekly limit".to_owned())));
+        for free in [&chief, &counsel, &gone, &other_harness, &other_backup, &other_project] {
+            assert_eq!(rest_of(&rt, free), None, "{} on {refused:?}", free.name);
+        }
+        for member in [&source, &source_backup, &idle, &fe, &lead, &lead_backup] {
+            rt.board.clear_cooldown(member.id).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_spent_gemini_quota_on_agy_rests_its_gemini_siblings_and_no_member_on_another_bucket() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = bucket_runtime(tmp.path());
+    let p = project_of(&rt, tmp.path(), "p");
+    let gemini = member_on(&rt, &p, "g1", MemberRole::Worker, "agy", Some("gemini-3.1-pro-high"), None);
+    let gemini_too = member_on(&rt, &p, "g2", MemberRole::Reviewer, "agy", Some("gemini-3-flash"), None);
+    let on_claude = member_on(&rt, &p, "c1", MemberRole::Worker, "agy", Some("claude-opus-4-6"), None);
+    let on_default = member_on(&rt, &p, "d1", MemberRole::Worker, "agy", None, None);
+    let quota = refusal(cf_harness::record::Refused::Quota);
+
+    rt.record_refusal_cooldown(
+        gemini.id,
+        Cooldown { until_ms: NOW + 1_000, reason: "gemini spent", share_bucket: true },
+    );
+    assert_eq!(rest_of(&rt, &gemini_too), Some((NOW + 1_000, "gemini spent".to_owned())));
+    assert_eq!(rest_of(&rt, &on_claude), None);
+    assert_eq!(rest_of(&rt, &on_default), None);
+
+    // On the harness's own default model the bucket is not known: the rest is the member's.
+    rt.record_refusal_cooldown(on_default.id, Refused::cooldown(&quota, NOW, "spent"));
+    assert!(rest_of(&rt, &on_default).is_some());
+    assert_eq!(rest_of(&rt, &gemini_too), Some((NOW + 1_000, "gemini spent".to_owned())));
+    assert_eq!(rest_of(&rt, &on_claude), None);
+}
+
+#[tokio::test]
+async fn a_rest_with_no_bucket_an_unavailable_model_or_the_persons_use_backup_is_the_members_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = bucket_runtime(tmp.path());
+    let p = project_of(&rt, tmp.path(), "p");
+    let byok = member_on(&rt, &p, "pi1", MemberRole::Worker, "byok", None, None);
+    let byok_too = member_on(&rt, &p, "pi2", MemberRole::Worker, "byok", None, None);
+    let source = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None, None);
+    let backup = member_on(&rt, &p, "w1-b", MemberRole::Worker, "shared", None, Some(source.id));
+    let sibling = member_on(&rt, &p, "w2", MemberRole::Worker, "shared", None, None);
+
+    rt.record_refusal_cooldown(byok.id, Refused::cooldown(&refusal(cf_harness::record::Refused::Quota), NOW, "spent"));
+    assert!(rest_of(&rt, &byok).is_some());
+    assert_eq!(rest_of(&rt, &byok_too), None);
+
+    let gone_model = refusal(cf_harness::record::Refused::ModelUnavailable);
+    rt.record_refusal_cooldown(source.id, Refused::cooldown(&gone_model, NOW, "model unavailable or moved"));
+    assert_eq!(rest_of(&rt, &source).map(|(until, _)| until), Some(NOW + MANUAL_COOLDOWN_MS));
+    assert_eq!(rest_of(&rt, &sibling), None);
+    assert_eq!(rest_of(&rt, &backup), None);
+    rt.board.clear_cooldown(source.id).unwrap();
+
+    // The person's `use-backup`: the primary rests, its backup is cleared, nobody else rests.
+    rt.board.record_cooldown(backup.id, NOW + 5_000, "spent").unwrap();
+    rt.handle(None, Some("p"), None, None, BoardCall::MemberToBackup { name: "w1".to_owned(), now: true }).unwrap();
+    assert_eq!(rest_of(&rt, &source).map(|(_, why)| why), Some("switched to backup by you".to_owned()));
+    assert_eq!(rest_of(&rt, &backup), None);
+    assert_eq!(rest_of(&rt, &sibling), None);
+}
+
+/// A routed task under way on `member`, as the board gives one.
+fn routed_task_on(rt: &BoardRuntime, p: &cf_ledger::Project, member: &cf_ledger::Member) -> PaneKey {
+    let ledger = rt.board.ledger();
+    let task = ledger.task_add(p.id, "Build", "Build it.", 2).unwrap();
+    ledger
+        .task_set_route(task.id, Some(cf_ledger::Route { role: member.role, tier: member.tier, asked: None }))
+        .unwrap();
+    ledger.task_set_assignee(task.id, Some(member.id), 3).unwrap();
+    ledger.task_set_state(task.id, cf_proto::TaskState::Working, 3).unwrap();
+    PaneKey { member: member.id, task: Some(task.id) }
+}
+
+#[tokio::test]
+async fn a_spent_quota_moves_a_task_to_a_backup_on_another_bucket_and_not_onto_the_same_spent_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = bucket_runtime(tmp.path());
+    let p = project_of(&rt, tmp.path(), "p");
+    let same = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None, None);
+    let same_backup = member_on(&rt, &p, "w1-b", MemberRole::Worker, "shared", None, Some(same.id));
+    let apart = member_on(&rt, &p, "w2", MemberRole::Researcher, "shared", None, None);
+    let apart_backup = member_on(&rt, &p, "w2-b", MemberRole::Researcher, "other", None, Some(apart.id));
+    let quota = refusal(cf_harness::record::Refused::Quota);
+    let until = Refused::cooldown_until(&quota, NOW);
+
+    // Its backup runs on the same spent bucket: it rests too, and the task stays.
+    let key = routed_task_on(&rt, &p, &same);
+    let outcome = rt.moved_to_backup_for(key, "quota reached", None, Some(Refused::cooldown(&quota, NOW, "spent")));
+    assert_eq!(outcome, FailoverOutcome::NotEligible);
+    assert_eq!(rest_of(&rt, &same_backup), Some((until, "spent".to_owned())));
+    assert_eq!(rt.board.ledger().task(key.task.unwrap()).unwrap().unwrap().assignee, Some(same.id));
+    // The sibling on the same bucket rested with it; its backup on another harness did not.
+    assert_eq!(rest_of(&rt, &apart), Some((until, "spent".to_owned())));
+    assert_eq!(rest_of(&rt, &apart_backup), None);
+
+    // Its backup runs on another harness: the task moves to it, and the backup does not rest.
+    let key = routed_task_on(&rt, &p, &apart);
+    let outcome = rt.moved_to_backup_for(key, "quota reached", None, Some(Refused::cooldown(&quota, NOW, "spent")));
+    assert_eq!(outcome, FailoverOutcome::Moved);
+    assert_eq!(rt.board.ledger().task(key.task.unwrap()).unwrap().unwrap().assignee, Some(apart_backup.id));
+    assert_eq!(rest_of(&rt, &apart_backup), None);
+    assert_eq!(rest_of(&rt, &apart), Some((until, "spent".to_owned())));
+}
+
+#[tokio::test]
+async fn a_lead_on_a_spent_quota_is_not_exchanged_onto_a_backup_on_the_same_bucket() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = bucket_runtime(tmp.path());
+    let p = project_of(&rt, tmp.path(), "p");
+    let same = member_on(&rt, &p, "lead1", MemberRole::Lead, "shared", None, None);
+    let same_backup = member_on(&rt, &p, "lead1-b", MemberRole::Lead, "shared", None, Some(same.id));
+    let apart = member_on(&rt, &p, "lead2", MemberRole::Lead, "shared", None, None);
+    let apart_backup = member_on(&rt, &p, "lead2-b", MemberRole::Lead, "other", None, Some(apart.id));
+    let quota = refusal(cf_harness::record::Refused::Quota);
+    let until = Refused::cooldown_until(&quota, NOW);
+    let cooldown = Refused::cooldown(&quota, NOW, "spent");
+
+    let outcome = rt.moved_to_backup_for(PaneKey::own(same.id), "quota reached", None, Some(cooldown));
+    assert_eq!(outcome, FailoverOutcome::NotEligible);
+    assert_eq!(rest_of(&rt, &same), Some((until, "spent".to_owned())));
+    assert_eq!(rest_of(&rt, &same_backup), Some((until, "spent".to_owned())));
+    assert_eq!(rt.board.ledger().member(same.id).unwrap().unwrap().harness, "shared");
+    // The other lead on the bucket rested with it, before its own turn was refused.
+    assert_eq!(rest_of(&rt, &apart), Some((until, "spent".to_owned())));
+
+    // Its backup on another harness: the runs are exchanged in place, and the backup row, now
+    // on the spent runs, rests; the lead runs on the backup's and rests no more.
+    let outcome = rt.moved_to_backup_for(PaneKey::own(apart.id), "quota reached", None, Some(cooldown));
+    assert_eq!(outcome, FailoverOutcome::Moved);
+    let ledger = rt.board.ledger();
+    assert_eq!(ledger.member(apart.id).unwrap().unwrap().harness, "other");
+    assert_eq!(ledger.member(apart_backup.id).unwrap().unwrap().harness, "shared");
+    assert_eq!(rest_of(&rt, &apart), None);
+    assert_eq!(rest_of(&rt, &apart_backup).map(|(until_ms, _)| until_ms), Some(until));
 }

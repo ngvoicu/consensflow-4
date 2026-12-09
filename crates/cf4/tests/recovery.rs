@@ -2222,7 +2222,7 @@ fn own_hands_is_kept_across_a_host_that_was_killed() {
     scene.cf4(&["team", "hands", "chief", "on"]);
     scene.kill_host();
     scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
-    assert!(scene.cf4(&["board"]).contains("chief  chief (own hands)"), "{}", scene.cf4(&["board"]));
+    assert!(scene.cf4(&["board"]).contains("chief  chief (own hands: on)"), "{}", scene.cf4(&["board"]));
 }
 
 #[test]

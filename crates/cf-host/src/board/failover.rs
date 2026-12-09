@@ -19,13 +19,13 @@ impl BoardRuntime {
     }
 
     /// Automatic failover for a live pane trigger, verifying `expected_pane_id` and applying any
-    /// refusal `cooldown` `(until_ms, reason)` atomically under `self.turn`.
+    /// refusal `cooldown` atomically under `self.turn` ([`Self::record_refusal_cooldown`]).
     pub(super) fn moved_to_backup_for(
         self: &Arc<Self>,
         key: PaneKey,
         why: &str,
         expected_pane_id: Option<&str>,
-        cooldown: Option<(u64, &str)>,
+        cooldown: Option<Cooldown<'_>>,
     ) -> FailoverOutcome {
         let outcome = self.move_to_backup_core(key, why, false, expected_pane_id, cooldown);
         self.finish_failover_slot(key, outcome);
@@ -84,6 +84,63 @@ impl BoardRuntime {
         }
     }
 
+    /// Rests `member_id` until `cooldown.until_ms`, never shortening a longer rest it is on.
+    /// Where the rest is the account's (`share_bucket`: a provider's quota or credit refusal),
+    /// the members of its project running the same harness on the same quota bucket
+    /// ([`cf_harness::Harness::quota_bucket`], by the model each runs on) rest with it, each
+    /// to the later of the two: they would be refused the same. Of those, only the members a
+    /// rest holds work back from: a lead, a member that takes tasks, and a backup of either;
+    /// the Chief and Counsel are given nothing by a rest (`slot_runner`, `backup_to_use`).
+    /// A harness with no bucket (`None`) keeps the rest to the member.
+    pub(super) fn record_refusal_cooldown(&self, member_id: i64, cooldown: Cooldown<'_>) {
+        let ledger = self.board.ledger();
+        let Ok(Some(source)) = ledger.member(member_id) else {
+            return;
+        };
+        let mut rested = self.rest_at_least(&source, cooldown);
+        let bucket = if cooldown.share_bucket { self.quota_bucket_of(&source) } else { None };
+        if let Some(bucket) = bucket {
+            let siblings = ledger.members(source.project_id).unwrap_or_default();
+            for sibling in siblings
+                .iter()
+                .filter(|m| !m.left && m.id != source.id && m.harness == source.harness && m.role.holds_work())
+            {
+                if self.quota_bucket_of(sibling) == Some(bucket) && self.rest_at_least(sibling, cooldown) {
+                    tracing::info!(
+                        member_id = sibling.id,
+                        from_member = source.id,
+                        harness = %source.harness,
+                        bucket,
+                        until_ms = cooldown.until_ms,
+                        "quota bucket cooldown shared"
+                    );
+                    rested = true;
+                }
+            }
+        }
+        if rested {
+            // Shown on the board at once, and the delivery loop wakes for when the rest ends.
+            self.announce(source.id);
+        }
+    }
+
+    /// Rests `member` until `cooldown.until_ms` unless it already rests longer. Whether it did.
+    fn rest_at_least(&self, member: &Member, cooldown: Cooldown<'_>) -> bool {
+        let existing = self.board.active_cooldown(member.id).ok().flatten().map_or(0, |c| c.until_ms);
+        if cooldown.until_ms <= existing {
+            return false;
+        }
+        let recorded = self.board.record_cooldown(member.id, cooldown.until_ms, cooldown.reason);
+        let ok = recorded.is_ok();
+        warn_err("record_cooldown", recorded);
+        ok
+    }
+
+    /// The quota bucket `member` runs on: its harness's, by the model it runs on.
+    fn quota_bucket_of(&self, member: &Member) -> Option<&'static str> {
+        self.harnesses.get(member.harness.as_str())?.quota_bucket(self.runs_on(member).model.as_deref())
+    }
+
     /// Executes a deferred manual worker backup move once its terminal is at rest.
     pub(super) fn move_worker_to_backup_at_rest(self: &Arc<Self>, key: PaneKey) {
         let now = self.now_ms();
@@ -120,7 +177,7 @@ impl BoardRuntime {
         why: &str,
         holds_turn: bool,
         expected_pane_id: Option<&str>,
-        cooldown: Option<(u64, &str)>,
+        cooldown: Option<Cooldown<'_>>,
     ) -> FailoverOutcome {
         match key.task {
             None => self.exchange_lead_with_backup(key, why, holds_turn, expected_pane_id, cooldown),
@@ -141,7 +198,7 @@ impl BoardRuntime {
         why: &str,
         holds_turn: bool,
         expected_pane_id: Option<&str>,
-        cooldown: Option<(u64, &str)>,
+        cooldown: Option<Cooldown<'_>>,
     ) -> FailoverOutcome {
         let ledger = self.board.ledger();
         let _turn = (!holds_turn).then(|| self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
@@ -156,28 +213,25 @@ impl BoardRuntime {
         let Ok(Some(member)) = ledger.member(key.member) else {
             return FailoverOutcome::NotEligible;
         };
-        let record_standing_cooldown = || {
-            if let Some((until, reason)) = cooldown {
-                warn_err("record_cooldown_standing", self.board.record_cooldown(member.id, until, reason));
-            }
-        };
+        // The seat rests for what refused it, before its backup is looked at: where the refusal
+        // is the account's, a backup running on the same quota bucket rests with it, and is not
+        // exchanged onto the spent limit. An exchange made clears the seat's rest and puts its
+        // backup row, which then holds the failed runs, on it (`Board::member_switch`).
+        if let Some(cooldown) = cooldown.filter(|_| member.standing()) {
+            self.record_refusal_cooldown(member.id, cooldown);
+        }
         if !member.standing() || member.role != MemberRole::Lead || member.stopped || self.is_paused(member.project_id)
         {
-            if member.standing() {
-                record_standing_cooldown();
-            }
             return FailoverOutcome::NotEligible;
         }
         if ledger.switch_of(member.id).ok().flatten().is_some() {
-            record_standing_cooldown();
             return FailoverOutcome::NotEligible;
         }
         let Ok(Some(backup)) = self.board.backup_to_use(&member) else {
-            record_standing_cooldown();
             return FailoverOutcome::NotEligible;
         };
         let now = SystemClock.now_ms();
-        let failed_until = cooldown.map_or_else(|| now.saturating_add(DEFAULT_QUOTA_COOLDOWN_MS), |(u, _)| u);
+        let failed_until = cooldown.map_or_else(|| now.saturating_add(DEFAULT_QUOTA_COOLDOWN_MS), |c| c.until_ms);
         let switch = cf_ledger::Switch {
             harness: backup.harness.clone(),
             model: backup.model.clone(),
@@ -188,7 +242,6 @@ impl BoardRuntime {
             why: Some(why.to_owned()),
         };
         if ledger.switch_set(member.id, &switch).is_err() {
-            record_standing_cooldown();
             return FailoverOutcome::NotEligible;
         }
         match self.switch_member_with(member.id, Some(failed_until)) {
@@ -204,7 +257,6 @@ impl BoardRuntime {
             Err(err) => {
                 tracing::warn!(member_id = member.id, error = %err, "lead backup exchange failed");
                 warn_err("lead_swap_clear", ledger.switch_clear(member.id));
-                record_standing_cooldown();
                 FailoverOutcome::NotEligible
             }
         }
@@ -220,7 +272,7 @@ impl BoardRuntime {
         holds_turn: bool,
         allow_named: bool,
         expected_pane_id: Option<&str>,
-        cooldown: Option<(u64, &str)>,
+        cooldown: Option<Cooldown<'_>>,
     ) -> FailoverOutcome {
         let Some(task) = key.task else {
             return FailoverOutcome::NotEligible;
@@ -237,8 +289,10 @@ impl BoardRuntime {
             if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
                 return FailoverOutcome::NotEligible;
             }
-            if let Some((until, reason)) = cooldown {
-                warn_err("record_cooldown_worker", self.board.record_cooldown(key.member, until, reason));
+            // Before the backup is looked at: one running on the same spent quota bucket rests
+            // too, and the task is not moved onto the same limit.
+            if let Some(cooldown) = cooldown {
+                self.record_refusal_cooldown(key.member, cooldown);
             }
             let Ok(Some(member)) = ledger.member(key.member) else {
                 return FailoverOutcome::NotEligible;
@@ -320,7 +374,8 @@ impl BoardRuntime {
             let moved = self.board.moved_to_backup_with(key.member, task, why, allow_named)?;
             if moved.is_some() && !allow_named {
                 // Rule B2: every automatic move rests the failed primary runs at least `target_until`.
-                let (target_until, reason) = cooldown.unwrap_or((now.saturating_add(DEFAULT_QUOTA_COOLDOWN_MS), why));
+                let (target_until, reason) =
+                    cooldown.map_or((now.saturating_add(DEFAULT_QUOTA_COOLDOWN_MS), why), |c| (c.until_ms, c.reason));
                 let existing = ledger.member_cooldown_active(key.member, now)?.map_or(0, |c| c.until_ms);
                 if target_until > existing {
                     ledger.member_cooldown_set(key.member, target_until, reason)?;
@@ -399,9 +454,9 @@ impl BoardRuntime {
                 Caller::Person => "switched to backup by you".to_owned(),
                 Caller::Member(c) => format!("switched to backup by @{}", c.name),
             };
-            warn_err(
-                "record_manual_cooldown",
-                board.record_cooldown(member.id, now_ms.saturating_add(MANUAL_COOLDOWN_MS), &by_text),
+            self.record_refusal_cooldown(
+                member.id,
+                Cooldown { until_ms: now_ms.saturating_add(MANUAL_COOLDOWN_MS), reason: &by_text, share_bucket: false },
             );
             warn_err("clear_backup_cooldown", board.clear_cooldown(backup.id));
             let open = board.ledger().open_tasks_of(member.id)?;

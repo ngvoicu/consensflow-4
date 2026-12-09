@@ -54,6 +54,10 @@ pub(super) struct SeenTo {
     /// The other sentences of the member's line: what was left alone, what still ran at the
     /// last look, or that what became of it could not be read.
     pub(super) others: Vec<String>,
+    /// What of what is left alone the line says for the first time while it runs, by unique
+    /// id and version: taken as said once the terminal it is said for is started
+    /// ([`BoardRuntime::left_alone_said`]).
+    pub(super) left_alone_newly: Vec<(u64, u32)>,
 }
 
 /// Whose a leftover is, as far as it is known: an earlier terminal of the member's left it,
@@ -136,6 +140,71 @@ fn left_as(known: &Known, ends: bool) -> Option<Left> {
     } else {
         Left::NotSeen
     })
+}
+
+/// Whether what is said as `left` was left alone (by a terminal a host ended itself, or not
+/// seen while its terminal lived): nothing is to be done about it, and it is said once while
+/// it runs. What was asked to end, or could not be, or is only listed, is said every time.
+fn left_alone(left: Left) -> bool {
+    matches!(left, Left::ByAHostsEnding | Left::NotSeen)
+}
+
+/// Takes out of `by` what was left alone and is in `said_before` in the version it runs in
+/// now (`version_of`, by unique id): the member's line said it already. A sentence none of
+/// whose processes is left goes with them. Returns the rest of what was left alone, said now
+/// for the first time, by unique id and version. One whose version cannot be read is said.
+fn unsaid_left_alone(
+    by: &mut std::collections::BTreeMap<Left, Vec<u64>>,
+    said_before: &HashSet<(u64, u32)>,
+    version_of: impl Fn(u64) -> Option<u32>,
+) -> Vec<(u64, u32)> {
+    let mut newly = Vec::new();
+    for (_, ids) in by.iter_mut().filter(|(left, _)| left_alone(**left)) {
+        ids.retain(|id| match version_of(*id) {
+            Some(version) if said_before.contains(&(*id, version)) => false,
+            Some(version) => {
+                newly.push((*id, version));
+                true
+            }
+            None => true,
+        });
+    }
+    by.retain(|_, ids| !ids.is_empty());
+    newly
+}
+
+/// The member's line, from what became of each process (`by`) and how each is said (`said`):
+/// what was asked to end and is gone, and the other sentences, in the order of [`Left`].
+fn sentences(
+    by: &std::collections::BTreeMap<Left, Vec<u64>>,
+    said: &HashMap<u64, String>,
+) -> (Vec<String>, Vec<String>) {
+    let names_of = |ids: &[u64]| -> Vec<String> { ids.iter().filter_map(|id| said.get(id).cloned()).collect() };
+    let ended = by.get(&Left::AskedAndGone).map(|ids| names_of(ids)).unwrap_or_default();
+    let others: Vec<String> = by
+        .iter()
+        .filter(|(left, _)| **left != Left::AskedAndGone)
+        .map(|(left, ids)| {
+            let names = names_of(ids).join(", ");
+            match left {
+                Left::AskedAndGone => unreachable!("said apart"),
+                Left::CouldNotBeEnded => {
+                    format!("left running {LEFT_BY}, asked to end, and still running at the last look: {names}")
+                }
+                Left::NotReached => format!(
+                    "left running {LEFT_BY}, and still running: the board's asking it to end did not reach it: {names}"
+                ),
+                Left::OnlyListed => format!("left running {LEFT_BY}, and nothing is ended here, only listed: {names}"),
+                Left::ByAHostsEnding => format!(
+                    "left running by a terminal of its that the board itself ended, or by something that terminal had started, and left alone: {names}"
+                ),
+                Left::NotSeen => format!(
+                    "started by a process seen under an earlier terminal of its, but not seen itself while that terminal lived, so whose it is is not known, and it is left alone: {names}"
+                ),
+            }
+        })
+        .collect();
+    (ended, others)
 }
 
 /// One process as it was written down for a member's terminal: what names it, what a host
@@ -388,7 +457,7 @@ impl BoardRuntime {
                         .join(", ")
                 )
             }];
-            return Some(SeenTo { ended: Vec::new(), others });
+            return Some(SeenTo { ended: Vec::new(), others, left_alone_newly: Vec::new() });
         };
         let started_by_them = identity::theirs(&live, &every, Some(identities.me), &|_| false);
         // How each is said: what still runs, as it is now; what is gone, as it was when the
@@ -423,32 +492,72 @@ impl BoardRuntime {
                 by.entry(left).or_default().push(id);
             }
         }
-        let names_of = |ids: &[u64]| -> Vec<String> { ids.iter().filter_map(|id| said.get(id).cloned()).collect() };
-        let ended = by.get(&Left::AskedAndGone).map(|ids| names_of(ids)).unwrap_or_default();
-        let others: Vec<String> = by
-            .iter()
-            .filter(|(left, _)| **left != Left::AskedAndGone)
-            .map(|(left, ids)| {
-                let names = names_of(ids).join(", ");
-                match left {
-                    Left::AskedAndGone => unreachable!("said apart"),
-                    Left::CouldNotBeEnded => {
-                        format!("left running {LEFT_BY}, asked to end, and still running at the last look: {names}")
-                    }
-                    Left::NotReached => format!(
-                        "left running {LEFT_BY}, and still running: the board's asking it to end did not reach it: {names}"
-                    ),
-                    Left::OnlyListed => format!("left running {LEFT_BY}, and nothing is ended here, only listed: {names}"),
-                    Left::ByAHostsEnding => format!(
-                        "left running by a terminal of its that the board itself ended, or by something that terminal had started, and left alone: {names}"
-                    ),
-                    Left::NotSeen => format!(
-                        "started by a process seen under an earlier terminal of its, but not seen itself while that terminal lived, so whose it is is not known, and it is left alone: {names}"
-                    ),
+        // What is left alone is said once while it runs: a build daemon that outlives its
+        // terminal by hours is not said again at each start of the member's (T-57).
+        let left_alone_newly = self.left_alone_unsaid_of(member_id, &mut by, &live);
+        let (ended, others) = sentences(&by, &said);
+        Some(SeenTo { ended, others, left_alone_newly })
+    }
+
+    /// Takes out of `by` what was left alone and the member's line said already while it ran
+    /// in the version it runs in now ([`unsaid_left_alone`]). What was said and runs no more,
+    /// or is another program now, is forgotten: it is never said again. Returns what is said
+    /// now for the first time; nothing of it is taken as said until its terminal is started.
+    fn left_alone_unsaid_of(
+        &self,
+        member_id: i64,
+        by: &mut std::collections::BTreeMap<Left, Vec<u64>>,
+        live: &[cf_process::identity::Identity],
+    ) -> Vec<(u64, u32)> {
+        let said_before = {
+            let mut said = self.left_alone_said_map();
+            let kept = match said.get_mut(&member_id) {
+                Some(said_of) => {
+                    said_of.retain(|(unique, version)| {
+                        live.iter().any(|its| its.unique == *unique && its.version == *version)
+                    });
+                    said_of.clone()
                 }
-            })
-            .collect();
-        Some(SeenTo { ended, others })
+                None => HashSet::new(),
+            };
+            if kept.is_empty() {
+                said.remove(&member_id);
+            }
+            kept
+        };
+        unsaid_left_alone(by, &said_before, |id| live.iter().find(|its| its.unique == id).map(|its| its.version))
+    }
+
+    /// What a terminal's line said first of what was left alone ([`SeenTo::left_alone_newly`])
+    /// is taken as said, once that terminal is started: the member's next starts say it no
+    /// more while it runs.
+    pub(super) fn left_alone_said(&self, member_id: i64, newly: &[(u64, u32)]) {
+        if !newly.is_empty() {
+            self.left_alone_said_map().entry(member_id).or_default().extend(newly.iter().copied());
+        }
+    }
+
+    /// A terminal that ended before it got as far as idle (one that could not take its
+    /// conversation up, or ended at once) is not taken to have said what its line said first
+    /// of what was left alone: the start that follows says it, once.
+    pub(super) fn left_alone_unsaid(&self, member_id: i64, newly: &[(u64, u32)]) {
+        if newly.is_empty() {
+            return;
+        }
+        let mut said = self.left_alone_said_map();
+        if let Some(said_of) = said.get_mut(&member_id) {
+            for pair in newly {
+                said_of.remove(pair);
+            }
+            if said_of.is_empty() {
+                said.remove(&member_id);
+            }
+        }
+    }
+
+    fn left_alone_said_map(&self) -> std::sync::MutexGuard<'_, HashMap<i64, HashSet<(u64, u32)>>> {
+        // A panic while the map was held leaves it as it was: at worst something is said again.
+        self.left_alone_said.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Writes down the processes of these members' terminals as the system tells them apart
@@ -637,5 +746,111 @@ mod tests {
             assert_eq!(left_as(&known(false, false, false, true), ends), Some(Left::NotSeen));
             assert_eq!(left_as(&known(false, false, false, false), ends), None);
         }
+    }
+
+    fn by(entries: &[(Left, &[u64])]) -> std::collections::BTreeMap<Left, Vec<u64>> {
+        entries.iter().map(|(left, ids)| (*left, ids.to_vec())).collect()
+    }
+
+    /// The member's line, each process said as a Gradle daemon is.
+    fn line(by: &std::collections::BTreeMap<Left, Vec<u64>>) -> String {
+        let said: HashMap<u64, String> = (1..=9).map(|id| (id, format!("java (pid {id})"))).collect();
+        let (ended, others) = sentences(by, &said);
+        said_line(&ended, &others).unwrap_or_default()
+    }
+
+    fn identity(unique: u64, version: u32) -> cf_process::identity::Identity {
+        let pid = u32::try_from(unique).unwrap();
+        cf_process::identity::Identity { pid, unique, starter: 1, version, forker_version: 0 }
+    }
+
+    #[test]
+    fn what_is_left_alone_is_said_once_while_it_runs_and_what_is_to_be_acted_on_each_time() {
+        let versions: HashMap<u64, u32> = HashMap::from([(7, 1), (8, 1), (9, 1)]);
+        let version_of = |id: u64| versions.get(&id).copied();
+        let mut said = HashSet::new();
+
+        // The first start: a daemon a terminal the board ended left (7), and a command that
+        // could not be ended (9). Both are said.
+        let mut first = by(&[(Left::CouldNotBeEnded, &[9]), (Left::ByAHostsEnding, &[7])]);
+        let newly = unsaid_left_alone(&mut first, &said, version_of);
+        assert_eq!(newly, vec![(7, 1)]);
+        let first = line(&first);
+        assert!(first.contains("java (pid 7)") && first.contains("java (pid 9)"), "{first}");
+        said.extend(newly);
+
+        // The next start, both still running: the daemon is not said again; what could not be
+        // ended is, every time.
+        let mut again = by(&[(Left::CouldNotBeEnded, &[9]), (Left::ByAHostsEnding, &[7])]);
+        assert!(unsaid_left_alone(&mut again, &said, version_of).is_empty());
+        assert_eq!(again.keys().copied().collect::<Vec<_>>(), vec![Left::CouldNotBeEnded]);
+        let again = line(&again);
+        assert!(again.contains("java (pid 9)") && !again.contains("pid 7") && !again.contains("left alone"), "{again}");
+
+        // A new one beside it (8, never seen while a terminal lived): it alone is said.
+        let mut more = by(&[(Left::ByAHostsEnding, &[7]), (Left::NotSeen, &[8])]);
+        let newly = unsaid_left_alone(&mut more, &said, version_of);
+        assert_eq!(newly, vec![(8, 1)]);
+        let more = line(&more);
+        assert!(more.contains("java (pid 8)") && !more.contains("pid 7"), "{more}");
+        assert!(!more.contains("the board itself ended"), "{more}");
+        said.extend(newly);
+
+        // One that became another program since it was said is another process: said again.
+        let mut exec = by(&[(Left::ByAHostsEnding, &[7])]);
+        assert_eq!(unsaid_left_alone(&mut exec, &said, |_| Some(2)), vec![(7, 2)]);
+
+        // What is to be acted on is never taken out, whatever was said before.
+        for acted in [Left::AskedAndGone, Left::CouldNotBeEnded, Left::NotReached, Left::OnlyListed] {
+            let mut acted_on = by(&[(acted, &[7, 8])]);
+            assert!(unsaid_left_alone(&mut acted_on, &said, version_of).is_empty());
+            assert_eq!(acted_on, by(&[(acted, &[7, 8])]), "{acted:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn what_is_left_alone_is_taken_as_said_once_its_terminal_starts_and_forgotten_once_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clock = Arc::new(cf_base::time::ManualClock::at(1));
+        let rt = super::super::tests::make_runtime_with(tmp.path(), clock, Vec::new());
+        let live = [identity(7, 1), identity(9, 1)];
+        let gradle = || by(&[(Left::CouldNotBeEnded, &[9]), (Left::ByAHostsEnding, &[7])]);
+
+        // A start that did not go ahead (the member could not be started after all) takes
+        // nothing as said: the next one says it.
+        let mut first = gradle();
+        assert_eq!(rt.left_alone_unsaid_of(1, &mut first, &live), vec![(7, 1)]);
+        let mut second = gradle();
+        assert_eq!(rt.left_alone_unsaid_of(1, &mut second, &live), vec![(7, 1)]);
+
+        // Its terminal started: said, and not again while it runs.
+        rt.left_alone_said(1, &[(7, 1)]);
+        let mut third = gradle();
+        assert!(rt.left_alone_unsaid_of(1, &mut third, &live).is_empty());
+        assert_eq!(third, by(&[(Left::CouldNotBeEnded, &[9])]));
+        // Another member's line is its own.
+        let mut theirs = gradle();
+        assert_eq!(rt.left_alone_unsaid_of(2, &mut theirs, &live), vec![(7, 1)]);
+
+        // A terminal that ended before it got as far as idle: said again by the start after it.
+        rt.left_alone_unsaid(1, &[(7, 1)]);
+        let mut fourth = gradle();
+        assert_eq!(rt.left_alone_unsaid_of(1, &mut fourth, &live), vec![(7, 1)]);
+        rt.left_alone_said(1, &[(7, 1)]);
+
+        // A new one beside it is said, the old one not again.
+        let live = [identity(7, 1), identity(8, 1), identity(9, 1)];
+        let mut fifth = by(&[(Left::ByAHostsEnding, &[7]), (Left::NotSeen, &[8])]);
+        assert_eq!(rt.left_alone_unsaid_of(1, &mut fifth, &live), vec![(8, 1)]);
+        assert_eq!(fifth, by(&[(Left::NotSeen, &[8])]));
+        rt.left_alone_said(1, &[(8, 1)]);
+
+        // Gone: forgotten, the rest kept; and nothing at all once nothing of it runs.
+        let mut sixth = by(&[(Left::NotSeen, &[8])]);
+        assert!(rt.left_alone_unsaid_of(1, &mut sixth, &[identity(8, 1)]).is_empty());
+        assert_eq!(rt.left_alone_said_map().get(&1), Some(&HashSet::from([(8, 1)])));
+        let mut seventh = by(&[]);
+        assert!(rt.left_alone_unsaid_of(1, &mut seventh, &[identity(9, 1)]).is_empty());
+        assert!(rt.left_alone_said_map().get(&1).is_none());
     }
 }

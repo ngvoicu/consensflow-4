@@ -183,6 +183,11 @@ impl Harness for Agy {
     fn record_refusal(&self, text: &str) -> Option<crate::record::Refusal> {
         record::refusal(text)
     }
+    /// Gemini's own bucket, or the others' (Claude, GPT), by the model a member runs on; none
+    /// where it runs on the harness's own default, whose bucket is not known.
+    fn quota_bucket(&self, model: Option<&str>) -> Option<&'static str> {
+        model.map(usage::family)
+    }
 
     /// `agy usage --json`, its buckets read for the model's family ([`usage`]).
     fn quota_reset_probe(&self) -> Option<crate::QuotaResetProbe> {

@@ -197,7 +197,10 @@ fn a_coordinator_is_told_only_of_the_roles_its_team_holds_and_when_to_ask_for_ea
     for role in [MemberRole::Chief, MemberRole::Lead] {
         let brief = text::role_brief("coord", role, false, &held, text::Channel::Cli);
         assert!(brief.contains("--role <worker|researcher|integrator>"), "{brief}");
-        assert!(brief.contains("**Staffed roles:**"), "{brief}");
+        assert!(
+            brief.contains("**Staffed roles (this team only; other roles in --help are not staffed here):**"),
+            "{brief}"
+        );
         assert!(brief.contains("**researcher:** read-only investigation"), "{brief}");
         assert!(brief.contains("**integrator:** combining accepted changes"), "{brief}");
         assert!(
@@ -213,7 +216,7 @@ fn a_coordinator_is_told_only_of_the_roles_its_team_holds_and_when_to_ask_for_ea
     assert!(
         alone_on.contains("--role <worker>")
             && alone_on.contains("Do with your own hands is on")
-            && !alone_on.contains("**Staffed roles:**"),
+            && !alone_on.contains("**Staffed roles (this team only; other roles in --help are not staffed here):**"),
         "{alone_on}"
     );
     // A Chief whose team has leads is told how to route features to --role lead or --to <lead>.
@@ -4853,6 +4856,53 @@ fn a11_06_a_resting_runner_takes_no_routed_task_and_its_slot_shows_busy_until_th
     board.clear_cooldown(w1.id).unwrap();
     let t = board.reread(t.id).unwrap();
     assert_eq!((t.state, holder(&board, &t).as_deref()), (TaskState::Queued, Some("w1")));
+}
+
+/// `T-60`: when both a primary worker and its backup rest, a routed task stays in line
+/// rather than going to the resting backup; when only the primary rests it still goes
+/// to the backup, and the backup's rest ending gives the lined task.
+#[test]
+fn a_resting_backup_takes_no_routed_task_while_its_primary_rests() {
+    let clock = Arc::new(ManualClock::at(10_000));
+    let board = Board::new(Ledger::in_memory().unwrap(), clock.clone());
+    let you = Caller::Person;
+    let project = board.project_add(&you, "/work/resting-backup", None).unwrap();
+    for (name, role, tier) in [
+        ("chief", MemberRole::Chief, None),
+        ("lead1", MemberRole::Lead, None),
+        ("w1", MemberRole::Worker, Some(Tier::Standard)),
+    ] {
+        board.member_add_tiered(&you, &project, name, role, tier, "pi", None, &[], &format!("p-{name}")).unwrap();
+    }
+    let who = |name: &str| board.caller(Some(&format!("p-{name}"))).unwrap();
+    let (chief, lead) = (who("chief"), who("lead1"));
+    give_feature(&board, &chief, &project, &lead, "The feature", "");
+    let backup = board.member_backup(&you, &project, "w1", None, &runs_on("codex"), "p-b1").unwrap();
+    let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+
+    // Both the primary and its backup rest: the routed task stays lined, not on the backup.
+    board.record_cooldown(w1.id, 70_000, "quota").unwrap();
+    board.record_cooldown(backup.id, 40_000, "quota").unwrap();
+    let lined = board.task_new_routed(&lead, &project, "Work", "", MemberRole::Worker, Tier::Standard).unwrap();
+    assert_eq!((lined.state, lined.assignee), (TaskState::Lined, None));
+    assert!(board.ledger().open_task_of(backup.id).unwrap().is_none(), "resting backup must stay idle");
+    // The earliest rest holding work back is the backup's, so the host wakes then.
+    assert_eq!(board.next_cooldown_expiry().unwrap(), Some(40_000));
+
+    // The backup's rest ends (the primary's has not): the lined task goes to the backup.
+    clock.advance(30_000);
+    let given = board.give_all_in_line().unwrap();
+    assert_eq!(given.iter().map(|p| p.id).collect::<Vec<_>>(), [project.id]);
+    let dispatched = board.reread(lined.id).unwrap();
+    assert_eq!((dispatched.state, holder(&board, &dispatched).as_deref()), (TaskState::Queued, Some("w1-backup")));
+
+    // Free the slot; the primary still rests and the backup does not: a new routed
+    // task still dispatches straight to the backup as before.
+    let backup_caller = board.caller(Some("p-b1")).unwrap();
+    board.task_finish(&backup_caller, Some(lined.id), "done").unwrap();
+    board.accepted(board.may_accept(&lead, &project, lined.id).unwrap().id).unwrap();
+    let second = board.task_new_routed(&lead, &project, "More work", "", MemberRole::Worker, Tier::Standard).unwrap();
+    assert_eq!((second.state, holder(&board, &second).as_deref()), (TaskState::Queued, Some("w1-backup")));
 }
 
 /// `A11-06`: a Switch of a member to another harness or model ends its rest, and what waited

@@ -778,7 +778,7 @@ fn a_project_starts_with_mandatory_chief_and_on_demand_lead() {
         String::from_utf8_lossy(&done.stdout).into_owned()
     };
     wait(10, "Chief terminal live", || {
-        cf4(&["board"]).lines().any(|line| line.starts_with("  chief  chief (own hands)  scripted  idle"))
+        cf4(&["board"]).lines().any(|line| line.starts_with("  chief  chief (own hands: on)  scripted  idle"))
     });
     let json_board: BoardReply = serde_json::from_str(&cf4(&["--json", "board"])).unwrap();
     let BoardReply::Board { board } = json_board else { panic!("expected Board") };

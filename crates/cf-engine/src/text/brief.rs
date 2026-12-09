@@ -224,7 +224,11 @@ fn role_uses(held: &[MemberRole], channel: Channel) -> String {
     if uses.is_empty() {
         return "\n- Your team has no task-taking members yet (add them in Project settings).".to_owned();
     }
-    format!("\n- **Staffed roles:**{}", uses.concat())
+    let heading = match channel {
+        Channel::Cli => "\n- **Staffed roles (this team only; other roles in --help are not staffed here):**",
+        Channel::Mcp => "\n- **Staffed roles (this team only):**",
+    };
+    format!("{heading}{}", uses.concat())
 }
 
 fn role_use(role: MemberRole, channel: Channel) -> &'static str {

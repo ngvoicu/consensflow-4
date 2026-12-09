@@ -1211,6 +1211,9 @@ impl BoardRuntime {
                 ),
             );
         }
+        // Said on this terminal's line, which is shown from now: what of it was left alone is
+        // not said again at the member's next starts while it runs.
+        self.left_alone_said(member.id, &seen_to.left_alone_newly);
         Ok((
             LivePane {
                 pane_id,
@@ -1247,6 +1250,7 @@ impl BoardRuntime {
                 ended_at_start: seen_to.ended,
                 cut_turn_at_start: None,
                 others_at_start: seen_to.others,
+                left_alone_newly: seen_to.left_alone_newly,
                 told_trust: false,
             },
             pane,
