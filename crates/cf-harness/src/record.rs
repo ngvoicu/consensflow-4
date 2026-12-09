@@ -186,7 +186,7 @@ pub fn day_folders(root: &std::path::Path, ms: u64) -> Vec<std::path::PathBuf> {
 }
 
 /// The day of the calendar `days` from the epoch is (Howard Hinnant's `civil_from_days`).
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
+pub(crate) fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let of_era = z - era * 146_097;
@@ -351,7 +351,7 @@ fn part(rest: &mut &str, mark: char, count: usize) -> Option<i64> {
 }
 
 /// How many days `month` (from 1) of `year` has.
-fn days_in(year: i64, month: i64) -> i64 {
+pub(crate) fn days_in(year: i64, month: i64) -> i64 {
     match month {
         2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
         2 => 28,
@@ -361,7 +361,7 @@ fn days_in(year: i64, month: i64) -> i64 {
 }
 
 /// The days from the epoch to a day of the calendar (Howard Hinnant's `days_from_civil`).
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = year.div_euclid(400);
     let of_era = year - era * 400;
@@ -460,11 +460,13 @@ const CREDIT_WORDS: [&str; 12] = [
 const QUOTA_CODES: [&str; 5] =
     ["rate_limit", "rate_limit_error", "usage_limit_exceeded", "rate_limit_exceeded", "resource_exhausted"];
 /// The same in a provider's words: Anthropic's spent extra usage (sent as a 400), a
-/// subscription's usage limit, Gemini/Devin rate-limit or quota exhaustion text, and agy's
-/// spent quota.
-const QUOTA_WORDS: [&str; 6] = [
+/// subscription's usage limit, Claude Code's individual spend limit (its five-hour window,
+/// which resets with time; its monthly one is the account's credit, read first), Gemini/Devin
+/// rate-limit or quota exhaustion text, and agy's spent quota.
+const QUOTA_WORDS: [&str; 7] = [
     "out of extra usage",
     "usage limit",
+    "individual spend limit",
     "resource_exhausted",
     "rate limit exceeded",
     "quota exceeded",
@@ -600,6 +602,9 @@ mod tests {
             (None, None, "OpenAI API error (429): slow down", Some(Quota)),
             (None, None, "You're out of extra usage. Add more at claude.ai/settings/usage", Some(Quota)),
             (None, None, "Claude AI usage limit reached|1793640000", Some(Quota)),
+            // Claude Code's five-hour spend limit resets with time; its monthly one does not.
+            (None, None, "You've hit your individual spend limit · resets 4:20pm (Europe/Bucharest)", Some(Quota)),
+            (None, None, "You've reached your monthly spend limit (individual spend limit set by your admin)", Some(Credits)),
             // The account's credit: nothing resets it.
             (Some(402), None, "Payment Required", Some(Credits)),
             (Some(429), Some("insufficient_quota"), "You exceeded your current quota", Some(Credits)),
