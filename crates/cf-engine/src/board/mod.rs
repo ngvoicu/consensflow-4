@@ -286,6 +286,9 @@ pub struct Switching<'a> {
     pub cause: &'a SwitchCause,
     /// Backup row to exchange runs + arguments with atomically (`None` for a plain Switch).
     pub exchange_with: Option<i64>,
+    /// No hand-over is written (`cf4 team switch --fresh`): all else is done as for one that
+    /// writes it. Always `false` for a board-made switch (failover, `use-backup`).
+    pub skip_history: bool,
 }
 
 /// What a team member runs on: its harness, the model its launch passes, the effort and the

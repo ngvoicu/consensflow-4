@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// Multi-column terminal workspace: task terminals, Coordinator "New session", focus-safe worker
+// Multi-column terminal workspace: task terminals, Coordinator "Switch", focus-safe worker
 // reveal, and zero unmount / exactly 1 paneAttach per pane across collapses, expands, worker
 // show/hide, hires, fires, and transient reconnects (`A2-15`, `#17`, `#30`).
 
@@ -200,30 +200,17 @@ describe("the workspace columns with Chief and task terminals", () => {
     expect(cardAsked(cards, "chief", null)).toBe("chief");
   });
 
-  it("offers New session with confirmation on Chief and Lead cards, calling MemberNewSession", async () => {
-    const sent: BoardCall[] = [];
-    const mockBridge: Bridge = {
-      onEvent: () => () => undefined,
-      request: async (req): Promise<HostResponse> => {
-        if (req.op === "board") {
-          sent.push(req.call);
-          if (req.call.call === "memberNewSession") {
-            return { kind: "board", reply: { reply: "memberSwitched", member: chief } };
-          }
-        }
-        return { kind: "ok" };
-      },
-    };
-    const page = live(<TerminalCard bridge={mockBridge} project="p" member={chief} since={1} lit={false} onKeys={nothing} onChanged={nothing} />);
-    press(page, "New session");
-    expect(sent).toEqual([]);
-    await act(async () => {
-      press(page, "Confirm new session for chief");
-    });
-    expect(sent).toEqual([{ call: "memberNewSession", name: "chief" }]);
-    // Workers have no New session button.
-    const workerDoc = drawn(<TerminalCard bridge={bridge} project="p" member={w1} since={1} lit={false} onKeys={nothing} onChanged={nothing} />);
-    expect([...workerDoc.querySelectorAll("button")].some((b) => b.textContent === "New session")).toBe(false);
+  it("offers Switch, and no New session button of its own, on Chief and Lead cards", () => {
+    const buttons = (one: MemberView) =>
+      [...drawn(<TerminalCard bridge={bridge} project="p" member={one} since={1} lit={false} onKeys={nothing} onChanged={nothing} />).querySelectorAll("button")].map((b) => b.textContent);
+    // A new session is started from Switch, by picking what the member runs on now.
+    for (const standing of [chief, member("lead1", { role: "lead", tier: null })]) {
+      expect(buttons(standing)).toContain("Switch");
+      expect(buttons(standing)).not.toContain("New session");
+    }
+    // Workers have neither.
+    expect(buttons(w1)).not.toContain("Switch");
+    expect(buttons(w1)).not.toContain("New session");
   });
 
   it("dismisses MemberNote per paneId in sessionStorage without swallowing a new pane's note", () => {
@@ -305,16 +292,18 @@ describe("a Chief or Counsel whose pane ended and is kept (R4)", () => {
 
 describe("notes in a terminal card's head (T-173)", () => {
   const PI: HarnessView = { id: "pi", displayName: "Pi", installed: true, canGenerateImages: false, supportsMcp: true };
-  const fable: ModelChoice = { id: "fable", provider: "anthropic", label: "Fable", efforts: ["low", "high"] };
+  const fable: ModelChoice = { id: "fable", provider: "anthropic", label: "Fable", efforts: [] };
+  const luna: ModelChoice = { id: "luna", provider: "openai", label: "Luna", efforts: [] };
   const settled = async () => {
     await act(async () => {
       await new Promise((done) => setTimeout(done, 0));
     });
   };
 
-  /** A host that shows any pane, holds each piece typed until the test answers it, and answers New session and Switch. */
+  /** A host that shows any pane, holds each piece typed until the test answers it, and answers Switch. */
   function cardHost() {
     const typed: Array<{ pane: string; answer: (reply: HostResponse) => void }> = [];
+    const switched: BoardCall[] = [];
     let showings = 0;
     const request = async (req: HostRequest): Promise<HostResponse> => {
       if (req.op === "paneAttach") {
@@ -334,14 +323,13 @@ describe("notes in a terminal card's head (T-173)", () => {
       }
       if (req.op === "board") {
         switch (req.call.call) {
-          case "memberNewSession":
-            return { kind: "board", reply: { reply: "memberSwitched", member: chief } };
           case "harnesses":
             return { kind: "board", reply: { reply: "harnesses", harnesses: [PI] } };
           case "models":
-            return { kind: "board", reply: { reply: "models", harness: "pi", listing: { models: [fable], readAt: 1, freshness: { state: "fresh" }, how: "pi --mode rpc" }, read: "r.1" } };
+            return { kind: "board", reply: { reply: "models", harness: "pi", listing: { models: [fable, luna], readAt: 1, freshness: { state: "fresh" }, how: "pi --mode rpc" }, read: "r.1" } };
           case "memberSwitch":
-            return { kind: "board", reply: { reply: "memberSwitched", member: { ...chief, harness: "pi", model: "anthropic/fable", modelName: "anthropic/fable" } } };
+            switched.push(req.call);
+            return { kind: "board", reply: { reply: "memberSwitched", member: { ...chief, harness: "pi", model: req.call.model, modelName: req.call.model, effort: req.call.effort } } };
           default:
             break;
         }
@@ -358,7 +346,7 @@ describe("notes in a terminal card's head (T-173)", () => {
       });
       return one.pane;
     };
-    return { bridge: { request, onEvent: () => () => undefined } satisfies Bridge, answerTyped };
+    return { bridge: { request, onEvent: () => () => undefined } satisfies Bridge, answerTyped, switched };
   }
 
   const card = (host: Bridge, paneId: string) => (
@@ -420,18 +408,14 @@ describe("notes in a terminal card's head (T-173)", () => {
     }
   });
 
-  it("lets the new session and switch notes be dismissed, each taking the other's place, and keeps them over the fresh pane", async () => {
+  it("says a switch and a new session in one note that can be dismissed, the later taking the earlier's place, and keeps it over the fresh pane", async () => {
     const host = cardHost();
-    const page = live(card(host.bridge, "pane-a"));
+    const onFable = (paneId: string) => (
+      <TerminalCard bridge={host.bridge} project="p" member={{ ...chief, harness: "pi", model: "anthropic/fable", modelName: "anthropic/fable", paneId }} since={1} lit={false} onKeys={nothing} onChanged={nothing} />
+    );
+    const page = live(onFable("pane-a"));
     await settled();
     const notes = () => [...page.querySelectorAll(".terminal-about .row-note-text")].map((one) => one.textContent);
-    const fresh = "Started a fresh session; earlier conversation saved in History.";
-    const newSession = async () => {
-      press(page, "New session");
-      await act(async () => {
-        press(page, "Confirm new session for chief");
-      });
-    };
     const field = (label: string) => {
       const found = page.querySelector<HTMLSelectElement>(`[aria-label='${label}']`);
       if (!found) throw new Error(`no ${label}`);
@@ -443,40 +427,46 @@ describe("notes in a terminal card's head (T-173)", () => {
         Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set?.call(one, value);
         one.dispatchEvent(new Event("change", { bubbles: true }));
       });
-    const switchToFable = async () => {
+    /** Through the Switch dialog, which opens on what it runs on now: to a model, or as it is when none is named. */
+    const through = async (model: string | null, { history = true }: { history?: boolean } = {}) => {
       press(page, "Switch");
       await settled();
-      pick("Harness for the switch of chief", "pi");
-      await settled();
-      pick("Model for the switch of chief", "anthropic/fable");
+      expect(field("Harness for the switch of chief").value).toBe("pi");
+      if (model !== null) pick("Model for the switch of chief", model);
+      if (!history) act(() => page.querySelector<HTMLInputElement>("[aria-label='Read earlier history: the switch of chief']")?.click());
+      expect(page.querySelector("form button[type=submit]")?.textContent).toBe(model === null ? "New session" : "Switch");
       await act(async () => page.querySelector("form")?.requestSubmit());
       await settled();
       expect(page.querySelector("#switch-title")).toBeNull();
     };
-    const switched = /^Switched @chief to .+ on a fresh session\.$/;
+    const fresh = "Started a new session for @chief on Pi · anthropic/fable.";
+    const switched = "Switched @chief to Pi · openai/luna on a fresh session.";
 
-    await newSession();
+    // No New session button on the card: it is the Switch dialog's, for what the member runs on now.
+    expect([...page.querySelectorAll("button")].map((one) => one.textContent)).not.toContain("New session");
+    await through(null);
+    expect(host.switched).toMatchObject([{ call: "memberSwitch", name: "chief", harness: "pi", model: "anthropic/fable", now: false, skip_history: false }]);
     expect(notes()).toEqual([fresh]);
     // The fresh session's pane arrives: the note stays until it is dismissed.
-    act(() => root?.render(card(host.bridge, "pane-b")));
+    act(() => root?.render(onFable("pane-b")));
     expect(notes()).toEqual([fresh]);
-    press(page, "Dismiss new session note for Chief of Staff");
-    expect(notes()).toEqual([]);
-
-    // A switch after a new session takes the note's place, and the new session's note does
-    // not come back once the switch's is dismissed.
-    await newSession();
-    await switchToFable();
-    expect(notes()).toEqual([expect.stringMatching(switched)]);
     press(page, "Dismiss switch note for Chief of Staff");
     expect(notes()).toEqual([]);
 
-    // A new session after a switch takes its note's place, likewise.
-    await switchToFable();
-    expect(notes()).toEqual([expect.stringMatching(switched)]);
-    await newSession();
-    expect(notes()).toEqual([fresh]);
-    press(page, "Dismiss new session note for Chief of Staff");
+    // A switch after a new session takes the note's place, and nothing comes back once it is dismissed.
+    await through(null);
+    await through("openai/luna");
+    expect(notes()).toEqual([switched]);
+    press(page, "Dismiss switch note for Chief of Staff");
+    expect(notes()).toEqual([]);
+
+    // A new session after a switch takes its note's place, likewise; with no handover, it says so.
+    await through("openai/luna");
+    expect(notes()).toEqual([switched]);
+    await through(null, { history: false });
+    expect(host.switched.at(-1)).toMatchObject({ model: "anthropic/fable", skip_history: true });
+    expect(notes()).toEqual(["Started a new session for @chief on Pi · anthropic/fable, with no handover."]);
+    press(page, "Dismiss switch note for Chief of Staff");
     expect(notes()).toEqual([]);
   });
 });

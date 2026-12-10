@@ -65,6 +65,8 @@ pub fn handover_body(h: &Handover<'_>) -> String {
     };
     let action = match h.cause {
         Some(why) => format!("{} was {why}, moving from {} to {}.", capitalised(&whose), h.from, h.to),
+        // A Switch onto what it runs on now: a new session on the same runs.
+        None if h.from == h.to => format!("The user started a new session for {whose} on {}.", h.to),
         None => format!("The user switched {whose} from {} to you, {}.", h.from, h.to),
     };
     let mut out = format!(

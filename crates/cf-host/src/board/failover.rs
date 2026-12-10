@@ -282,6 +282,7 @@ impl BoardRuntime {
             asked_at_ms: now.as_u64(),
             swap: true,
             why: Some(why.to_owned()),
+            skip_history: false,
         };
         if ledger.switch_set(member.id, &switch).is_err() {
             return FailoverOutcome::NotEligible;
@@ -481,6 +482,7 @@ impl BoardRuntime {
                     asked_at_ms: now_ms.as_u64(),
                     swap: true,
                     why: None,
+                    skip_history: false,
                 },
             )?;
             let has_terminal = {

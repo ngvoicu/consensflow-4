@@ -692,26 +692,20 @@ impl BoardRuntime {
                 };
                 Ok(BoardReply::History { text, page: page_num, pages: total_pages, items, earlier: earlier_cursor })
             }
-            BoardCall::MemberSwitch { name, harness, model, effort, read, now } => {
+            BoardCall::MemberSwitch { name, harness, model, effort, read, now, skip_history } => {
                 self.known_harness(&harness)?;
                 let member = board.member_to_switch(caller, project, &name)?;
+                // Onto what it runs on now, kept as it is: its list is not read again.
                 let (model, effort, model_name) = self.checked(
                     &harness,
                     model.as_deref(),
                     effort.as_deref(),
                     read.as_deref(),
-                    None,
+                    Some(&member),
                     prefetched.get(&harness),
                 )?;
-                let was = self.runs_on(&member);
-                let named =
-                    |model: &Option<String>, model_name: &Option<String>| model_name.clone().or_else(|| model.clone());
-                if harness == member.harness
-                    && named(&model, &model_name) == named(&was.model, &was.model_name)
-                    && effort == was.effort
-                {
-                    return Err(refused(format!("{name} runs on {} now", was.words(&member.harness))));
-                }
+                // Onto what it runs on now, it is a new session on the same runs (`A2-04`): no
+                // refusal, and turn-end waiting, History archiving and `copy_said_soon` stay one.
                 board.ledger().switch_set(
                     member.id,
                     &cf_ledger::Switch {
@@ -722,51 +716,12 @@ impl BoardRuntime {
                         asked_at_ms: self.board.now(),
                         swap: false,
                         why: None,
+                        skip_history,
                     },
                 )?;
                 warn_err("clear_cooldown_switch", board.clear_cooldown(member.id));
                 self.error_streaks.clear(member.id);
                 // The later of the two acts stands: a change that waited for rest is not made.
-                let has_terminal = {
-                    let mut slots = self.slots();
-                    let slot = slots.entry(PaneKey::own(member.id)).or_default();
-                    slot.change_at_rest = false;
-                    slot.live.is_some()
-                };
-                if now || !has_terminal {
-                    self.switch_member(
-                        member.id,
-                        &lifecycle::ConvCheck::from(pre_convs.get(&PaneKey::own(member.id)).cloned()),
-                    )?;
-                } else {
-                    self.wake.notify_one();
-                }
-                let member = board
-                    .ledger()
-                    .member(member.id)?
-                    .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
-                Ok(BoardReply::MemberSwitched { member: self.member_view(&member, Viewer::Person)? })
-            }
-            BoardCall::MemberToBackup { name, now } => self.member_to_backup_call(caller, project, &name, now),
-            BoardCall::MemberNewSession { name, now } => {
-                // Reuses `switch_member` on the member's current runs, lifting only the same-runs
-                // refusal so turn-end waiting, History archiving, and `copy_said_soon` all stay unified (`A2-04`).
-                let member = board.member_to_switch(caller, project, &name)?;
-                let was = self.runs_on(&member);
-                board.ledger().switch_set(
-                    member.id,
-                    &cf_ledger::Switch {
-                        harness: member.harness.clone(),
-                        model: was.model,
-                        effort: was.effort,
-                        model_name: was.model_name,
-                        asked_at_ms: self.board.now(),
-                        swap: false,
-                        why: None,
-                    },
-                )?;
-                warn_err("clear_cooldown_new_session", board.clear_cooldown(member.id));
-                self.error_streaks.clear(member.id);
                 // At rest as `switch_when_at_rest` sees it, which does the Switch otherwise: no
                 // command of its harness's running, between turns, nothing being told to it.
                 let uptime = self.uptime_ms();
@@ -790,6 +745,7 @@ impl BoardRuntime {
                     .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
                 Ok(BoardReply::MemberSwitched { member: self.member_view(&member, Viewer::Person)? })
             }
+            BoardCall::MemberToBackup { name, now } => self.member_to_backup_call(caller, project, &name, now),
             BoardCall::MemberTier { name, tier } => Ok(BoardReply::Member {
                 member: self.member_view(&board.member_tier(caller, project, &name, tier)?, Viewer::Person)?,
             }),

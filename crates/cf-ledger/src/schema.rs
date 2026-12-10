@@ -6,7 +6,7 @@ use rusqlite::Row;
 use crate::{Check, LedgerError, Member, Message, Party, Project, Route, Task};
 
 /// The store's layout as this code reads and writes it, made whole when the store is new.
-pub const SCHEMA_VERSION: i64 = 36;
+pub const SCHEMA_VERSION: i64 = 37;
 
 /// The first layout a store is brought up from (the owner, 2026-12-01: "preserve the previous
 /// board layout before asking me to put a real project on it"). A store of it or of a later
@@ -32,6 +32,7 @@ pub(crate) const UPGRADES: &[&str] = &[
     include_str!("../upgrades/34.sql"),
     include_str!("../upgrades/35.sql"),
     include_str!("../upgrades/36.sql"),
+    include_str!("../upgrades/37.sql"),
 ];
 
 pub(crate) const SCHEMA: &str = "
@@ -181,15 +182,17 @@ CREATE TABLE turns_under_way (
 );
 -- A Chief's or a lead's Switch, asked for after its turn and not yet done: kept here so that a
 -- host started again does it. model: what its launch passes; model_name: as its list names it.
+-- skip_history: no hand-over is written to the new conversation (its earlier one is still kept).
 CREATE TABLE switches (
-    member_id   INTEGER PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
-    harness     TEXT NOT NULL,
-    model       TEXT,
-    effort      TEXT,
-    model_name  TEXT,
-    asked_at_ms INTEGER NOT NULL,
-    swap        INTEGER NOT NULL DEFAULT 0 CHECK (swap IN (0, 1)),
-    why         TEXT
+    member_id    INTEGER PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
+    harness      TEXT NOT NULL,
+    model        TEXT,
+    effort       TEXT,
+    model_name   TEXT,
+    asked_at_ms  INTEGER NOT NULL,
+    swap         INTEGER NOT NULL DEFAULT 0 CHECK (swap IN (0, 1)),
+    why          TEXT,
+    skip_history INTEGER NOT NULL DEFAULT 0 CHECK (skip_history IN (0, 1))
 );
 -- The processes of a member's terminal, as the system itself tells them apart, written down
 -- while the terminal lives. A host that comes after one that was killed knows by these what

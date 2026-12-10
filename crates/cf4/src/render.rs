@@ -682,7 +682,14 @@ fn reply_at(
     reply: &BoardReply,
     now_ms: u64,
 ) -> String {
-    let mut out = render(channel, Reader::of(caller_role, channel), !changes_a_task(call), reply, now_ms);
+    let mut out = match (call, reply) {
+        (BoardCall::MemberSwitch { skip_history: true, .. }, BoardReply::MemberSwitched { member })
+            if !member.role.takes_tasks() =>
+        {
+            fresh_switched(member)
+        }
+        _ => render(channel, Reader::of(caller_role, channel), !changes_a_task(call), reply, now_ms),
+    };
     if let (Some(role), BoardCall::Ask { .. }, BoardReply::Message { message }) = (caller_role, call, reply) {
         if message.withheld.is_none() {
             if role.takes_tasks() {
@@ -694,6 +701,23 @@ fn reply_at(
         }
     }
     out
+}
+
+/// A Switch asked `--fresh` (the person's alone): its new conversation is handed nothing.
+fn fresh_switched(member: &MemberView) -> String {
+    match &member.switching_to {
+        Some(to) => format!(
+            "{} is switched to {to} once its turn ends: its terminal is then closed, and a new \
+             conversation is started there with no hand-over, idle until it is told something.\n",
+            member.name
+        ),
+        None => format!(
+            "{} is switched to {}: a new conversation with no hand-over, idle until it is told something; \
+             cf4 history reads the earlier ones.\n",
+            member.name,
+            runs_on(member)
+        ),
+    }
 }
 
 fn log_text(messages: &[MessageView]) -> String {
@@ -1720,6 +1744,28 @@ mod tests {
             &BoardReply::MemberSwitched { member: a_member("w1", MemberRole::Worker) },
         );
         assert!(text.contains("its open tasks move to the backup") && !text.contains("new conversation"), "{text}");
+    }
+
+    #[test]
+    fn a_fresh_switch_is_said_to_hand_nothing_over() {
+        let call = |skip_history| BoardCall::MemberSwitch {
+            name: "lead1".to_owned(),
+            harness: "claude".to_owned(),
+            model: None,
+            effort: None,
+            read: None,
+            now: false,
+            skip_history,
+        };
+        let done = a_member("lead1", MemberRole::Lead);
+        let waits = MemberView { switching_to: Some("claude".to_owned()), ..done.clone() };
+        for member in [done, waits] {
+            let reply = BoardReply::MemberSwitched { member };
+            let fresh = reply_for_call(Channel::Cli, None, &call(true), &reply);
+            assert!(fresh.contains("no hand-over") && !fresh.contains("handed what is open"), "{fresh}");
+            let handed = reply_for_call(Channel::Cli, None, &call(false), &reply);
+            assert!(handed.contains("handed what is open") && !handed.contains("no hand-over"), "{handed}");
+        }
     }
 
     #[test]

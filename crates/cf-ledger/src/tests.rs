@@ -967,6 +967,7 @@ fn a_store_of_layout_33_upgrades_cleanly_to_34() {
                 asked_at_ms: 99,
                 swap: true,
                 why: Some("quota exhausted".into()),
+                skip_history: false,
             },
         )
         .unwrap();
@@ -1217,4 +1218,63 @@ fn a_file_backed_store_uses_a_32_mib_page_cache() {
     let ledger = Ledger::open(&tmp.path().join("board.sqlite3")).unwrap();
     let cache_size: i64 = ledger.conn().query_row("PRAGMA cache_size", [], |row| row.get(0)).unwrap();
     assert_eq!(cache_size, -32768);
+}
+
+/// Layout 36 -> 37: a Switch waiting in a store of layout 36 is brought up with `skip_history`
+/// off (it writes its hand-over, as it was asked to), and a Switch set afterwards keeps either.
+#[test]
+fn a_store_of_layout_36_upgrades_to_37_with_a_waiting_switch_writing_its_handover() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    a_store_of_layout(&path, 36);
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms)
+               VALUES (2, 1, 'chief', 'chief', 'claude', '[]', 'p-chief', 2);
+             INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms)
+               VALUES (3, 1, 'lead1', 'lead', 'claude', '[]', 'p-lead1', 3);
+             INSERT INTO switches (member_id, harness, model, effort, model_name, asked_at_ms, swap, why)
+               VALUES (2, 'codex', 'gpt-5', 'high', 'GPT-5', 20, 0, NULL);",
+        )
+        .unwrap();
+    }
+    let store = Ledger::open(&path).unwrap();
+    assert_eq!(store.conn().query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
+    let waiting = store.switch_of(2).unwrap().unwrap();
+    assert_eq!(
+        waiting,
+        Switch {
+            harness: "codex".into(),
+            model: Some("gpt-5".into()),
+            effort: Some("high".into()),
+            model_name: Some("GPT-5".into()),
+            asked_at_ms: 20,
+            swap: false,
+            why: None,
+            skip_history: false,
+        }
+    );
+    let fresh = Switch {
+        harness: "claude".into(),
+        model: None,
+        effort: None,
+        model_name: None,
+        asked_at_ms: 30,
+        swap: false,
+        why: None,
+        skip_history: true,
+    };
+    store.switch_set(3, &fresh).unwrap();
+    assert_eq!(store.switch_of(3).unwrap(), Some(fresh.clone()));
+    // Asked again in its place, without it: the later act stands.
+    store.switch_set(3, &Switch { skip_history: false, asked_at_ms: 40, ..fresh }).unwrap();
+    assert!(!store.switch_of(3).unwrap().unwrap().skip_history);
+    store.switch_set(2, &Switch { skip_history: true, ..waiting }).unwrap();
+    assert_eq!(
+        store.switches().unwrap().iter().map(|(id, s)| (*id, s.skip_history)).collect::<Vec<_>>(),
+        [(2, true), (3, false)]
+    );
+    // Nothing but 0 or 1 is kept.
+    assert!(store.conn().execute("UPDATE switches SET skip_history = 2 WHERE member_id = 2", []).is_err());
 }

@@ -559,6 +559,7 @@ fn chief_switch_on_approved_counsel_message_redacts_cut_turn_quote_but_marks_it_
                 cut_by: text::CutBy::Switch,
                 cause: &SwitchCause::Person,
                 exchange_with: None,
+                skip_history: false,
             },
         )
         .unwrap();
@@ -609,6 +610,7 @@ fn chief_switch_cut_turn_brief_still_quotes_a_non_counsel_message() {
                 cut_by: text::CutBy::Switch,
                 cause: &SwitchCause::Person,
                 exchange_with: None,
+                skip_history: false,
             },
         )
         .unwrap();

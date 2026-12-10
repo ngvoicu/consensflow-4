@@ -50,8 +50,9 @@ function CardNote({ text, label, onDismiss }: { text: string; label: string; onD
 
 /**
  * One terminal card: identity, live status lamp, actions (`Own hands` on Chief only, `Switch`,
- * `New session`, `History`, `Stop`, `Hide` on revealed Leads and workers), dismissible `MemberNote`,
- * dismissible session, switch and input notes, and mounted `TerminalPane`.
+ * which is also where a new session on the same model is started, `History`, `Stop`, `Hide` on
+ * revealed Leads and workers), dismissible `MemberNote`, dismissible switch and input notes, and
+ * mounted `TerminalPane`.
  */
 export function TerminalCard({
   bridge,
@@ -98,10 +99,6 @@ export function TerminalCard({
   const [handsProblem, setHandsProblem] = useState<string | null>(null);
   const [switching, setSwitching] = useState(false);
   const [switchSaid, setSwitchSaid] = useState<string | null>(null);
-  const [confirmNewSession, setConfirmNewSession] = useState(false);
-  const [sessionBusy, setSessionBusy] = useState(false);
-  const [sessionNote, setSessionNote] = useState<string | null>(null);
-  const [sessionProblem, setSessionProblem] = useState<string | null>(null);
   const [reading, setReading] = useState(false);
   // What did not go into a pane, kept with that pane: on another pane, or none, it is not shown.
   const [notSent, setNotSent] = useState<{ paneId: string; text: string } | null>(null);
@@ -116,28 +113,6 @@ export function TerminalCard({
     } else {
       setHandsProblem(answer.why);
     }
-  };
-
-  const startNewSession = async () => {
-    setConfirmNewSession(false);
-    setSessionBusy(true);
-    setSessionProblem(null);
-    setSessionNote(null);
-    setSwitchSaid(null);
-    const answer = await ask(bridge, project, { call: "memberNewSession", name: member.name });
-    setSessionBusy(false);
-    if (!answer.ok) {
-      setSessionProblem(answer.why);
-      return;
-    }
-    if (answer.reply.reply === "memberSwitched") {
-      setSessionNote(
-        answer.reply.member.switchingTo
-          ? "Starting a new session once this turn ends."
-          : "Started a fresh session; earlier conversation saved in History.",
-      );
-    }
-    onChanged();
   };
 
   const now = memberNow(member);
@@ -223,39 +198,11 @@ export function TerminalCard({
             <button
               type="button"
               className="quiet-button"
-              title={`Switch ${title} to another harness or model with a handover`}
+              title={`Switch ${title} to another harness or model, or start a new session on this one`}
               onClick={() => setSwitching(true)}
             >
               Switch
             </button>
-          ) : null}
-          {standing ? (
-            confirmNewSession ? (
-              <>
-                <button
-                  type="button"
-                  className="primary-button"
-                  disabled={sessionBusy}
-                  aria-label={`Confirm new session for ${member.name}`}
-                  onClick={() => void startNewSession()}
-                >
-                  Yes, new session
-                </button>
-                <button type="button" className="quiet-button" onClick={() => setConfirmNewSession(false)}>
-                  Cancel
-                </button>
-              </>
-            ) : (
-              <button
-                type="button"
-                className="quiet-button"
-                disabled={sessionBusy}
-                title={`Start a fresh session for ${title} on its current harness and model`}
-                onClick={() => setConfirmNewSession(true)}
-              >
-                New session
-              </button>
-            )
           ) : null}
           <button
             type="button"
@@ -331,13 +278,10 @@ export function TerminalCard({
             </span>
           ) : null}
           {handsProblem ? <span className="terminal-note" data-tone="bad">{handsProblem}</span> : null}
-          {sessionProblem ? <span className="terminal-note" data-tone="bad">{sessionProblem}</span> : null}
           {member.switchingTo ? (
             <span className="terminal-note">Switching to {member.switchingTo} after this turn</span>
           ) : switchSaid ? (
             <CardNote text={switchSaid} label={`Dismiss switch note for ${title}`} onDismiss={() => setSwitchSaid(null)} />
-          ) : sessionNote ? (
-            <CardNote text={sessionNote} label={`Dismiss new session note for ${title}`} onDismiss={() => setSessionNote(null)} />
           ) : null}
           {unsaid(problem, member) ? <span className="terminal-note" data-tone="bad">{unsaid(problem, member)}</span> : null}
         </div>
@@ -348,7 +292,6 @@ export function TerminalCard({
           project={project}
           member={member}
           onSaid={(words) => {
-            setSessionNote(null);
             setSwitchSaid(words);
             onChanged();
           }}

@@ -207,11 +207,11 @@ impl Ledger {
     /// asked for in its place.
     pub fn switch_set(&self, member_id: i64, switch: &Switch) -> Result<(), LedgerError> {
         self.exec(
-            "INSERT INTO switches (member_id, harness, model, effort, model_name, asked_at_ms, swap, why)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO switches (member_id, harness, model, effort, model_name, asked_at_ms, swap, why, skip_history)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT (member_id) DO UPDATE SET harness = excluded.harness, model = excluded.model,
                  effort = excluded.effort, model_name = excluded.model_name, asked_at_ms = excluded.asked_at_ms,
-                 swap = excluded.swap, why = excluded.why",
+                 swap = excluded.swap, why = excluded.why, skip_history = excluded.skip_history",
             params![
                 member_id,
                 switch.harness,
@@ -221,6 +221,7 @@ impl Ledger {
                 ms(switch.asked_at_ms),
                 i64::from(switch.swap),
                 switch.why,
+                i64::from(switch.skip_history),
             ],
         )
     }
@@ -238,11 +239,12 @@ impl Ledger {
     fn switches_where(&self, filter: &str, args: impl rusqlite::Params) -> Result<Vec<(i64, Switch)>, LedgerError> {
         self.many(
             &format!(
-                "SELECT member_id, harness, model, effort, model_name, asked_at_ms, swap, why FROM switches {filter} ORDER BY asked_at_ms"
+                "SELECT member_id, harness, model, effort, model_name, asked_at_ms, swap, why, skip_history FROM switches {filter} ORDER BY asked_at_ms"
             ),
             args,
             |row| {
                 let swap: i64 = row.get(6)?;
+                let skip_history: i64 = row.get(8)?;
                 Ok(Ok((
                     row.get(0)?,
                     Switch {
@@ -253,6 +255,7 @@ impl Ledger {
                         asked_at_ms: from_ms(row.get(5)?),
                         swap: swap != 0,
                         why: row.get(7)?,
+                        skip_history: skip_history != 0,
                     },
                 )))
             },

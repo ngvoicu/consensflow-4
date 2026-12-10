@@ -134,6 +134,7 @@ async fn counsel_history_of_chief_holds_no_sibling_quote_after_a_chief_switch() 
                 cut_by: text::CutBy::Switch,
                 cause: &cf_engine::SwitchCause::Person,
                 exchange_with: None,
+                skip_history: false,
             },
         )
         .unwrap();

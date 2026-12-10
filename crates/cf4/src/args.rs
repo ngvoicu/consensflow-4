@@ -128,10 +128,12 @@ You only, from a terminal of your own
                                       and what was written on the board, the newest page first;
                                       --tools tells its tool calls too; a member reads its own
                                       (Counsel names any but another Counsel's), you name whose
-  cf4 team switch <name> --harness <harness> [--model <model>] [--effort <effort>] [--now]
+  cf4 team switch <name> --harness <harness> [--model <model>] [--effort <effort>] [--now] [--fresh]
                                       the Chief or a lead, to another harness or model, on a new
                                       conversation handed what is open (cf4 history reads the
-                                      earlier ones): after its turn, or --now, cutting it off
+                                      earlier ones): after its turn, or --now, cutting it off.
+                                      On what it runs on now, a new session; --fresh hands it
+                                      nothing: it starts idle, waiting for your message
   cf4 team stop <name>                end a team member's terminal; it is not started again by itself
   cf4 team start <name>               let it be started again, and start it now if it has work
   cf4 team hands <name> on|off        the Chief's \"do with your own hands\" (the Chief alone has
@@ -237,9 +239,9 @@ fn shape_of(verb: &[&str]) -> Shape {
         ["team", "remove"] => Shape { values: &["--handover"], ..Shape::default() },
         ["history", ..] => Shape { values: &["--page", "--find", "--of"], switches: &["--tools"], ..Shape::default() },
         ["team", "switch"] => {
-            Shape { values: &["--harness", "--model", "--effort"], switches: &["--now"], ..Shape::default() }
+            Shape { values: &["--harness", "--model", "--effort"], switches: &["--now", "--fresh"], ..Shape::default() }
         }
-        ["team", "use-backup" | "new-session"] => Shape { switches: &["--now"], ..Shape::default() },
+        ["team", "use-backup"] => Shape { switches: &["--now"], ..Shape::default() },
         ["task", "new"] => Shape {
             values: &["--brief", "--file", "--to", "--tier", "--role", "--needs", "--after"],
             text_from: Some(2),
@@ -896,6 +898,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             let model = line.option("--model");
             let effort = line.option("--effort");
             let now = line.switch("--now");
+            let skip_history = line.switch("--fresh");
             no_more(&all, 3, &written)?;
             Command::Call(BoardCall::MemberSwitch {
                 name: one(&all, 2, "the Chief's or the lead's name")?.to_owned(),
@@ -904,6 +907,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 effort,
                 read: None,
                 now,
+                skip_history,
             })
         }
         ["team", "use-backup"] => {
@@ -945,14 +949,6 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             Command::Call(BoardCall::MemberRemove {
                 name: one(&all, 2, "the team member's name")?.to_owned(),
                 handover_to: line.option("--handover"),
-            })
-        }
-        ["team", "new-session"] => {
-            let now = line.switch("--now");
-            no_more(&all, 3, &written)?;
-            Command::Call(BoardCall::MemberNewSession {
-                name: one(&all, 2, "the Chief's or the lead's name")?.to_owned(),
-                now,
             })
         }
         ["team", "hands"] => {
@@ -1493,11 +1489,12 @@ mod tests {
                 effort: None,
                 read: None,
                 now: true,
+                skip_history: false,
             }
         );
         assert!(matches!(
             call(&["team", "switch", "chief", "--harness", "pi"]),
-            BoardCall::MemberSwitch { now: false, model: None, .. }
+            BoardCall::MemberSwitch { now: false, model: None, skip_history: false, .. }
         ));
         assert!(parsed(&["team", "switch", "chief"]).is_err());
         assert_eq!(
@@ -1527,17 +1524,28 @@ mod tests {
     }
 
     #[test]
-    fn a_new_session_waits_for_rest_unless_asked_for_now() {
+    fn a_fresh_switch_skips_the_handover_and_new_session_is_gone() {
         assert_eq!(
-            call(&["team", "new-session", "lead1"]),
-            BoardCall::MemberNewSession { name: "lead1".to_owned(), now: false }
+            call(&["team", "switch", "lead1", "--harness", "codex", "--fresh"]),
+            BoardCall::MemberSwitch {
+                name: "lead1".to_owned(),
+                harness: "codex".to_owned(),
+                model: None,
+                effort: None,
+                read: None,
+                now: false,
+                skip_history: true,
+            }
         );
-        assert_eq!(
-            call(&["team", "new-session", "lead1", "--now"]),
-            BoardCall::MemberNewSession { name: "lead1".to_owned(), now: true }
-        );
-        assert!(parsed(&["team", "new-session"]).is_err());
-        assert!(parsed(&["team", "new-session", "lead1", "chief"]).is_err());
+        assert!(matches!(
+            call(&["team", "switch", "lead1", "--harness", "codex", "--fresh", "--now"]),
+            BoardCall::MemberSwitch { now: true, skip_history: true, .. }
+        ));
+        assert!(parsed(&["team", "switch", "lead1", "--harness", "codex", "--fresh", "--fresh"]).is_err());
+        assert!(parsed(&["team", "switch", "lead1", "--harness", "codex", "--fresh=yes"]).is_err());
+        // A new session is a Switch onto what it runs on now: `team new-session` is no command.
+        assert!(parsed(&["team", "new-session", "lead1"]).is_err());
+        assert!(parsed(&["team", "use-backup", "lead1", "--fresh"]).is_err());
     }
 
     #[test]

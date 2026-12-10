@@ -538,6 +538,7 @@ fn lead_backup_exchange_preserves_member_id_given_by_and_enforces_cooldown_and_a
                     cooldown_until_ms: 10_000 + 60_000,
                 },
                 exchange_with: Some(live_b.id),
+                skip_history: false,
             },
         )
         .unwrap();
@@ -711,6 +712,7 @@ fn a11_06_a_switch_to_another_model_ends_the_rest_and_gives_what_waited() {
                     cut_by: text::CutBy::Host,
                     cause: &super::SwitchCause::Person,
                     exchange_with: None,
+                    skip_history: false,
                 },
             )
             .unwrap()

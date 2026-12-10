@@ -45,15 +45,16 @@ read: string | null,
 /**
  * At once, cutting off a turn under way; else after its turn.
  */
-now: boolean, } | { "call": "memberToBackup", name: string, 
+now: boolean, 
+/**
+ * No hand-over is written: the earlier conversation is still kept for its history, and
+ * the new one starts idle, waiting for the person's message (or one already waiting).
+ */
+skip_history?: boolean, } | { "call": "memberToBackup", name: string, 
 /**
  * At once, cutting off a turn under way; else after its turn.
  */
-now: boolean, } | { "call": "memberNewSession", name: string, 
-/**
- * At once, cutting off a turn under way; else after it is at rest.
- */
-now?: boolean, } | { "call": "history", of: string | null, 
+now: boolean, } | { "call": "history", of: string | null, 
 /**
  * 1 for the most recent (CLI/MCP plain-text pagination).
  */

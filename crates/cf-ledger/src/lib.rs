@@ -464,6 +464,9 @@ pub struct Switch {
     pub swap: bool,
     /// Why the board initiated this switch (`None` when requested by the person or a coordinator).
     pub why: Option<String>,
+    /// When `true`, no hand-over is written to the new conversation (`cf4 team switch --fresh`):
+    /// the one it leaves is still kept for its history. Always `false` for a board-made switch.
+    pub skip_history: bool,
 }
 
 #[derive(Debug, Clone)]

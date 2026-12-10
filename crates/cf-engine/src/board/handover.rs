@@ -11,7 +11,9 @@ impl Board {
     /// conversation it leaves is kept for its history (by the harness's name for it, where it
     /// had one), it runs on what it is switched to from its next start, on a new conversation,
     /// and the first thing that conversation is brought is the board's hand-over. A message
-    /// it had read in a turn that was cut off is brought again, after the hand-over.
+    /// it had read in a turn that was cut off is brought again, after the hand-over. With
+    /// `skip_history`, no hand-over is written: all else is done as with one (an earlier unread
+    /// hand-over is still replaced, and the cut turn's message is still brought again).
     pub fn member_switch(&self, member_id: i64, switching: &Switching<'_>) -> Result<Member, BoardError> {
         let now = self.now();
         self.ledger.atomic(|| {
@@ -88,92 +90,98 @@ impl Board {
             // A hand-over an earlier Switch wrote and nobody read (switched twice while the
             // project was paused): this one is brought in its place; that one stays on the board.
             self.ledger.handovers_supersede(member.id)?;
-            let brief = match switching.read_in_cut_turn {
-                Some(read) => {
-                    self.ledger.mark_unread(read)?;
-                    match self.ledger.message(read)? {
-                        Some(message)
-                            if matches!(message.from, Party::Member(id) if self.ledger.member(id)?.is_some_and(|m| m.role.is_counsel())) =>
-                        {
-                            None
-                        }
-                        Some(message) => {
-                            let first: String =
-                                message.body.lines().next().unwrap_or_default().chars().take(200).collect();
-                            Some((
-                                message_label(read),
-                                self.party_name(message.from).map(|from| {
-                                    if from == PERSON {
-                                        "the user".to_owned()
-                                    } else {
-                                        format!("@{from}")
-                                    }
-                                }),
-                                first,
-                            ))
-                        }
-                        None => None,
-                    }
-                }
-                None => None,
-            };
-            let brief = match brief {
-                Some((label, from, first)) => Some((label, from?, first)),
-                None => None,
-            };
-            let began = switching.cut_began_ms.map(crate::history::utc);
-            let cause_text = match switching.cause {
-                SwitchCause::Person => None,
-                SwitchCause::ToBackup { by } => Some(match by {
-                    Party::Person => "switched to its backup by the user".to_owned(),
-                    Party::Member(id) => format!("switched to its backup by @{}", self.party_name(Party::Member(*id))?),
-                    Party::Board => "switched to its backup by the board".to_owned(),
-                }),
-                SwitchCause::Failed { why, .. } => Some(format!("automatically failed over to its backup ({why})")),
-            };
-            // Anything earlier on record for it, before this hand-over is sent: a cut turn, a
-            // named or cut earlier conversation (the one just kept among them), a board message
-            // to or from it that was not withheld, or lines copied of what it said.
-            let has_history = switching.cut
-                || self.ledger.earlier_conversations(member.id)?.iter().any(|row| row.name.is_some() || row.cut)
-                || self.ledger.messages_of(member.project_id)?.iter().any(|message| {
-                    message.withheld.is_none()
-                        && (message.from == Party::Member(member.id) || message.to == Party::Member(member.id))
-                })
-                || self.ledger.said_of(member.id)?.iter().any(|said| !said.lines.is_empty());
-            let body = text::handover_body(&text::Handover {
-                role: member.role,
-                name: &member.name,
-                from: switching.from_words,
-                to: switching.to_words,
-                cause: cause_text.as_deref(),
-                cut: switching.cut.then(|| text::CutTurn {
-                    began: began.as_deref(),
-                    by: switching.cut_by,
-                    brief: brief.as_ref().map(|(label, from, first)| (label.as_str(), from.as_str(), first.as_str())),
-                }),
-                last_words: self.last_words_to(&member)?.as_ref().map(|(said, answered)| (said.as_str(), *answered)),
-                open: &self.open_work_of(&member)?,
-                has_history,
-            });
-            self.send(
-                &NewMessage {
-                    project_id: member.project_id,
-                    to: Party::Member(member.id),
-                    from: Party::Board,
-                    task_id: None,
-                    kind: MessageKind::Handover,
-                    body: &body,
-                    reply_to: None,
-                },
-                now,
-            )?;
+            if let Some(read) = switching.read_in_cut_turn {
+                self.ledger.mark_unread(read)?;
+            }
+            if !switching.skip_history {
+                self.send_handover(&member, switching, now)?;
+            }
             // What waited in line while it rested goes now, after the hand-over.
             if rests_no_more {
                 self.give_next_in_line(member.id)?;
             }
             self.ledger.member(member.id)?.ok_or_else(|| BoardError::NotFound(format!("no team member {member_id}")))
         })
+    }
+
+    /// Writes the hand-over of a Switch to the member's new conversation, once its earlier one
+    /// is kept and a cut turn's message is marked unread ([`Self::member_switch`]).
+    fn send_handover(&self, member: &Member, switching: &Switching<'_>, now: u64) -> Result<(), BoardError> {
+        let brief = match switching.read_in_cut_turn {
+            Some(read) => match self.ledger.message(read)? {
+                Some(message) if matches!(message.from, Party::Member(id) if self.ledger.member(id)?.is_some_and(|m| m.role.is_counsel())) => {
+                    None
+                }
+                Some(message) => {
+                    let first: String = message.body.lines().next().unwrap_or_default().chars().take(200).collect();
+                    Some((
+                        message_label(read),
+                        self.party_name(message.from).map(|from| {
+                            if from == PERSON {
+                                "the user".to_owned()
+                            } else {
+                                format!("@{from}")
+                            }
+                        }),
+                        first,
+                    ))
+                }
+                None => None,
+            },
+            None => None,
+        };
+        let brief = match brief {
+            Some((label, from, first)) => Some((label, from?, first)),
+            None => None,
+        };
+        let began = switching.cut_began_ms.map(crate::history::utc);
+        let cause_text = match switching.cause {
+            SwitchCause::Person => None,
+            SwitchCause::ToBackup { by } => Some(match by {
+                Party::Person => "switched to its backup by the user".to_owned(),
+                Party::Member(id) => format!("switched to its backup by @{}", self.party_name(Party::Member(*id))?),
+                Party::Board => "switched to its backup by the board".to_owned(),
+            }),
+            SwitchCause::Failed { why, .. } => Some(format!("automatically failed over to its backup ({why})")),
+        };
+        // Anything earlier on record for it, before this hand-over is sent: a cut turn, a
+        // named or cut earlier conversation (the one just kept among them), a board message
+        // to or from it that was not withheld, or lines copied of what it said.
+        let has_history = switching.cut
+            || self.ledger.earlier_conversations(member.id)?.iter().any(|row| row.name.is_some() || row.cut)
+            || self.ledger.messages_of(member.project_id)?.iter().any(|message| {
+                message.withheld.is_none()
+                    && (message.from == Party::Member(member.id) || message.to == Party::Member(member.id))
+            })
+            || self.ledger.said_of(member.id)?.iter().any(|said| !said.lines.is_empty());
+        let body = text::handover_body(&text::Handover {
+            role: member.role,
+            name: &member.name,
+            from: switching.from_words,
+            to: switching.to_words,
+            cause: cause_text.as_deref(),
+            cut: switching.cut.then(|| text::CutTurn {
+                began: began.as_deref(),
+                by: switching.cut_by,
+                brief: brief.as_ref().map(|(label, from, first)| (label.as_str(), from.as_str(), first.as_str())),
+            }),
+            last_words: self.last_words_to(member)?.as_ref().map(|(said, answered)| (said.as_str(), *answered)),
+            open: &self.open_work_of(member)?,
+            has_history,
+        });
+        self.send(
+            &NewMessage {
+                project_id: member.project_id,
+                to: Party::Member(member.id),
+                from: Party::Board,
+                task_id: None,
+                kind: MessageKind::Handover,
+                body: &body,
+                reply_to: None,
+            },
+            now,
+        )?;
+        Ok(())
     }
 
     /// The last thing a standing member's principal (the Chief for a lead; the person for the

@@ -831,8 +831,9 @@ pub enum BoardCall {
     },
     /// Moves the Chief or a lead to another harness, or another model, on a new conversation
     /// that the board hands what is open, and that reads the earlier ones with `cf4 history`.
-    /// Its terminal is ended as a Close ends one: after its turn (kept until then, across a
-    /// host started again), or `now`, cutting its turn off. The person's alone.
+    /// Onto what it runs on now, it is a new session on the same runs. Its terminal is ended as
+    /// a Close ends one: once it is at rest (kept until then, across a host started again), or
+    /// `now`, cutting its turn off. The person's alone.
     MemberSwitch {
         name: String,
         harness: String,
@@ -845,6 +846,11 @@ pub enum BoardCall {
         /// At once, cutting off a turn under way; else after its turn.
         #[serde(default)]
         now: bool,
+        /// No hand-over is written: the earlier conversation is still kept for its history, and
+        /// the new one starts idle, waiting for the person's message (or one already waiting).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        skip_history: bool,
     },
     /// Moves a team member to its configured backup: a Lead's row and its backup's row exchange
     /// what they run on; a taking member rests and its active task moves to its backup.
@@ -852,16 +858,6 @@ pub enum BoardCall {
         name: String,
         /// At once, cutting off a turn under way; else after its turn.
         #[serde(default)]
-        now: bool,
-    },
-    /// Starts a fresh conversation for a Chief or lead on its current harness/model/effort,
-    /// archiving the ended conversation for History; it waits until the terminal is at rest,
-    /// unless asked for `now` (`A2-04`). The person's alone.
-    MemberNewSession {
-        name: String,
-        /// At once, cutting off a turn under way; else after it is at rest.
-        #[serde(default)]
-        #[ts(as = "Option<bool>", optional)]
         now: bool,
     },
     /// A Chief's or a lead's conversations, the earlier ones (each ended by a Switch) and the one
@@ -1133,7 +1129,6 @@ impl BoardCall {
             | Self::MemberChange { .. }
             | Self::MemberSwitch { .. }
             | Self::MemberToBackup { .. }
-            | Self::MemberNewSession { .. }
             | Self::MemberTier { .. }
             | Self::MemberBackup { .. }
             | Self::MemberHands { .. }
@@ -1209,7 +1204,6 @@ impl BoardCall {
             | Self::MemberChange { .. }
             | Self::MemberSwitch { .. }
             | Self::MemberToBackup { .. }
-            | Self::MemberNewSession { .. }
             | Self::MemberTier { .. }
             | Self::MemberBackup { .. }
             | Self::MemberHands { .. }
@@ -1553,9 +1547,16 @@ mod tests {
                 read: None,
                 args: Vec::new(),
             },
-            BoardCall::MemberSwitch { name: s(), harness: s(), model: None, effort: None, read: None, now: false },
+            BoardCall::MemberSwitch {
+                name: s(),
+                harness: s(),
+                model: None,
+                effort: None,
+                read: None,
+                now: false,
+                skip_history: false,
+            },
             BoardCall::MemberToBackup { name: s(), now: false },
-            BoardCall::MemberNewSession { name: s(), now: false },
             BoardCall::History { of: None, page: None, find: None, tools: false, before: None, limit: None },
             BoardCall::MemberTier { name: s(), tier: Tier::Standard },
             BoardCall::MemberBackup {

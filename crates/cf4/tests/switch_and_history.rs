@@ -76,6 +76,8 @@ fn a_lead_switched_after_its_turn_is_handed_what_is_open_on_a_new_conversation_a
             &format!("cf4 inbox > /dev/null && touch {} && sleep 2", scene.o("busy")),
             &format!("cf4 inbox > {}", scene.o("handover-1.txt")),
             &format!("cf4 inbox > {}", scene.o("handover-2.txt")),
+            &format!("cf4 inbox > {}", scene.o("handover-3.txt")),
+            &format!("cf4 inbox > {}", scene.o("after-fresh.txt")),
         ],
     );
     let read = |what: &str| std::fs::read_to_string(format!("{steps}.{what}")).unwrap_or_default();
@@ -117,10 +119,34 @@ fn a_lead_switched_after_its_turn_is_handed_what_is_open_on_a_new_conversation_a
     wait(30, "lead1 to be switched back", || !scene.out("handover-2.txt").is_empty());
     assert_eq!(read("harnesses").lines().collect::<Vec<_>>(), ["scripted", "other", "scripted"]);
     assert!(scene.out("handover-2.txt").contains("from other (m-2 · high) to you, scripted (m-1 · low)"));
-    // Switched to what it runs on now, it is refused.
-    assert!(scene
-        .cf4_fails(&["team", "switch", "lead1", "--harness", "scripted", "--model", "m-1", "--effort", "low"])
-        .contains("runs on scripted (m-1 · low) now"));
+    // Switched to what it runs on now: a new session on the same runs, handed what is open.
+    scene.cf4(&["team", "switch", "lead1", "--harness", "scripted", "--model", "m-1", "--effort", "low"]);
+    wait(30, "lead1 to begin a new session", || !scene.out("handover-3.txt").is_empty());
+    assert!(
+        scene.out("handover-3.txt").contains("The user started a new session for lead @lead1 on scripted (m-1 · low)."),
+        "{}",
+        scene.out("handover-3.txt")
+    );
+    assert_eq!(read("harnesses").lines().collect::<Vec<_>>(), ["scripted", "other", "scripted", "scripted"]);
+    // And --fresh: a new session handed nothing. Its terminal is started again at once, idle,
+    // and has no turn until it is told something.
+    scene.cf4(&["team", "switch", "lead1", "--harness", "scripted", "--model", "m-1", "--effort", "low", "--fresh"]);
+    wait(30, "lead1 to be started again", || read("starts").lines().count() == 5);
+    let conversations: Vec<String> = read("conversations").lines().map(str::to_owned).collect();
+    let distinct: std::collections::HashSet<&String> = conversations.iter().collect();
+    assert!(
+        conversations.len() == 5 && distinct.len() == 5 && conversations.iter().all(|one| one.starts_with("new ")),
+        "{conversations:?}"
+    );
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(read("turn").trim(), "4", "no turn: nothing was brought to it");
+    assert!(scene.out("after-fresh.txt").is_empty());
+    let lead1 = member_shown(&scene, "lead1");
+    assert!(lead1.running && lead1.unread == 0 && lead1.switching_to.is_none(), "{lead1:?}");
+    // Told something, it reads it, on its new session.
+    scene.cf4_as_chief(&["say", "lead1", "Start over."]);
+    wait(30, "lead1 to read the Chief's message", || scene.out("after-fresh.txt").contains("Start over."));
+    assert!(!scene.out("after-fresh.txt").contains("You are lead @lead1 now"), "{}", scene.out("after-fresh.txt"));
 }
 
 #[test]

@@ -160,7 +160,8 @@ describe("Counsel in CounselColumn", () => {
     expect(counsel1Card?.querySelector(".hands-switch")).toBeNull();
     expect(counsel2Card?.querySelector(".hands-switch")).toBeNull();
     expect([...(counsel1Card?.querySelectorAll("button") ?? [])].map((b) => b.textContent)).toContain("Switch");
-    expect([...(counsel1Card?.querySelectorAll("button") ?? [])].map((b) => b.textContent)).toContain("New session");
+    // A new session is started from Switch, not from a button of its own.
+    expect([...(counsel1Card?.querySelectorAll("button") ?? [])].map((b) => b.textContent)).not.toContain("New session");
 
     const stack = page.querySelector<HTMLElement>(".counsel-stack");
     const frSum = () =>

@@ -76,7 +76,6 @@ const DURABLE_BOARD_MUTATIONS = new Set([
   "memberAdd",
   "memberSwitch",
   "memberToBackup",
-  "memberNewSession",
   "memberRemove",
   "memberChange",
   "memberTier",

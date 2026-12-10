@@ -44,8 +44,10 @@ use crate::osc7501::Osc7501Record;
 // cursor-paginated `BoardCall::LogPage` / `BoardReply::LogPage`.
 // 20: `v4.0.0-alpha.18`: removed the unpaginated `BoardCall::Log` / `BoardReply::Log` in favor of
 // `BoardCall::LogPage` / `BoardReply::LogPage`.
-pub const PROTOCOL_VERSION: u32 = 20;
-pub const MIN_PROTOCOL_VERSION: u32 = 20;
+// 21: removed `BoardCall::MemberNewSession`: a `BoardCall::MemberSwitch` onto what the member runs
+// on now starts a new session, and its optional `skip_history` leaves out the hand-over.
+pub const PROTOCOL_VERSION: u32 = 21;
+pub const MIN_PROTOCOL_VERSION: u32 = 21;
 /// Hard ceiling on a single client request or chunked replay wire frame (1 MiB, `RM-01`/`RM-02`).
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// Maximum raw byte payload inside a single `PaneAttached` / `PaneReplayChunk` replay frame (256 KiB).

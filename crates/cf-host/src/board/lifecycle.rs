@@ -329,8 +329,10 @@ impl BoardRuntime {
     /// (`Board::member_switch`): the conversation it leaves kept for its history, what it runs
     /// on changed, and the hand-over written to it. The board then starts it on a new
     /// conversation for the hand-over, as for anything it is to read, unless the person stopped
-    /// it or its project is paused. Called with the board's turn held; `pre_conv` is whether
-    /// the record of its conversation is on disk, looked at before the turn was taken.
+    /// it or its project is paused. One asked with `skip_history` writes no hand-over: a
+    /// terminal that ran, or one started unasked, is started at once, idle. Called with the
+    /// board's turn held; `pre_conv` is whether the record of its conversation is on disk,
+    /// looked at before the turn was taken.
     pub(super) fn switch_member(self: &Arc<Self>, member_id: i64, pre_conv: &ConvCheck) -> Result<(), BoardError> {
         self.switch_member_with(member_id, None, pre_conv)
     }
@@ -461,7 +463,7 @@ impl BoardRuntime {
                 }
             }
         }
-        self.board.member_switch(
+        let switched = self.board.member_switch(
             member_id,
             &cf_engine::Switching {
                 to: cf_engine::Runs {
@@ -481,6 +483,7 @@ impl BoardRuntime {
                 read_in_cut_turn,
                 cause: &cause,
                 exchange_with: live_backup.as_ref().map(|b| b.id),
+                skip_history: switch.skip_history,
             },
         )?;
         if let Some((harness, name)) = ended {
@@ -494,6 +497,17 @@ impl BoardRuntime {
             slot.moving = false;
             slot.told_unread = false;
             slot.attention_until_ms = None;
+        }
+        // With no hand-over, nothing may wait for it to read, and a start waits for that
+        // (`start_for`): a terminal that ran, or one started unasked, is started again at once,
+        // on its new conversation, idle until it is told something. The board's turn is held.
+        if switch.skip_history
+            && (had_terminal || self.starts_unasked(&switched))
+            && !switched.stopped
+            && !self.is_paused(switched.project_id)
+            && self.has_place_for(&switched, key)
+        {
+            self.start_pane_with(&switched, key, None, ConvCheck::ForceNew);
         }
         self.wake.notify_one();
         self.announce(member_id);
@@ -710,7 +724,8 @@ impl BoardRuntime {
 
     /// Whether a standing seat's terminal is started unasked when its project starts or resumes,
     /// or when it is added. Chief and Counsel always start unasked; a Lead starts unasked once it
-    /// has a saved conversation, an open feature, or a reopened feature (`CCB-13`).
+    /// has a saved conversation, an open feature, or a reopened feature (`CCB-13`), or once it
+    /// has an earlier conversation that it ran (named, begun, or cut).
     pub(super) fn starts_unasked(&self, member: &Member) -> bool {
         if !member.standing() {
             return false;
@@ -722,6 +737,14 @@ impl BoardRuntime {
                 ledger.conversation_of(member.id, None).ok().flatten().is_some()
                     || ledger.open_task_of(member.id).ok().flatten().is_some()
                     || !ledger.reopened_of(member.id).unwrap_or_default().is_empty()
+                    // One that ever ran (an earlier conversation named, begun or cut) still does
+                    // once a Switch left it on a new conversation with nothing to read (`--fresh`).
+                    // One switched before it ever started (none of the three) does not.
+                    || ledger
+                        .earlier_conversations(member.id)
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|c| c.name.is_some() || c.began_at_ms.is_some() || c.cut)
             }
             _ => false,
         }
@@ -1050,7 +1073,7 @@ impl BoardRuntime {
 
     /// Prefetches on-disk conversation record existence outside `self.turn` for board calls that
     /// launch existing terminals (`ProjectResume`, `MemberStart`), or switch one off its
-    /// conversation (`MemberSwitch`, `MemberNewSession`).
+    /// conversation (`MemberSwitch`).
     pub(super) fn prefetch_conversations(
         &self,
         caller: &Caller,
@@ -1090,7 +1113,7 @@ impl BoardRuntime {
                     ks
                 })
                 .unwrap_or_default(),
-            BoardCall::MemberSwitch { name, .. } | BoardCall::MemberNewSession { name, .. } => ledger
+            BoardCall::MemberSwitch { name, .. } => ledger
                 .member_by_name(proj.id, name)
                 .ok()
                 .flatten()

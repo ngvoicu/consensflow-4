@@ -1573,7 +1573,8 @@ impl BoardRuntime {
     /// pick was made from while it is kept, else against a new read; what its launch passes,
     /// its effort, and the model's listed name. None of them is the harness's own. A harness
     /// this host reads no list of keeps what it is given, as it is. `was`: the member's own,
-    /// kept as it is when it is picked again unchanged (its list may not be readable now).
+    /// kept as it is when it is picked again unchanged (its list may not be readable now, or may
+    /// no longer list it), with no read of the list at all.
     fn checked(
         &self,
         harness: &str,
@@ -1583,20 +1584,15 @@ impl BoardRuntime {
         was: Option<&Member>,
         prefetched: Option<&cf_proto::ModelListing>,
     ) -> Result<CheckedRuns, BoardError> {
+        if let Some(kept) = was.and_then(|was| self.runs_unchanged(was, harness, model, effort)) {
+            return Ok(kept);
+        }
         let Some(model) = model else {
             if let Some(effort) = effort {
                 return Err(refused(format!("an effort ({effort}) is a model's: name the model too")));
             }
             return Ok((None, None, None));
         };
-        if let Some(was) = was.filter(|was| was.harness == harness) {
-            // As it runs: a model or an effort its own arguments name is its own too.
-            let was = self.runs_on(was);
-            let named = was.model_name.as_deref().or(was.model.as_deref());
-            if named == Some(model) && was.effort.as_deref() == effort {
-                return Ok((was.model, was.effort, was.model_name));
-            }
-        }
         let place_home = self.cfg.ledger_path.parent().unwrap_or(Path::new("."));
         let reads_none = self.harnesses.get(harness).is_none_or(|adapter| {
             adapter.model_read(&cf_harness::models::ReadPlace { home: place_home, env: None, refresh: false }).is_none()
@@ -1613,6 +1609,29 @@ impl BoardRuntime {
         };
         let checked = crate::models::check(harness, &listing, model, effort).map_err(refused)?;
         Ok((Some(checked.launch), checked.effort, Some(checked.name)))
+    }
+
+    /// What `was` runs on, where `harness`, `model` and `effort` say just that (the model by its
+    /// listed name or by what its launch passes; none where it runs on its harness's own): kept
+    /// as it is, never checked against a read of the list. As it runs: a model or an effort its
+    /// own arguments name is its own too.
+    fn runs_unchanged(
+        &self,
+        was: &Member,
+        harness: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Option<CheckedRuns> {
+        if was.harness != harness {
+            return None;
+        }
+        let runs = self.runs_on(was);
+        let named = runs.model_name.as_deref().or(runs.model.as_deref());
+        let same_model = match model {
+            Some(model) => named == Some(model) || runs.model.as_deref() == Some(model),
+            None => runs.model.is_none(),
+        };
+        (same_model && runs.effort.as_deref() == effort).then_some((runs.model, runs.effort, runs.model_name))
     }
 
     /// Runs any required `models_of` subprocess reads BEFORE `self.turn` is acquired (`ARCH-09`)
@@ -1653,10 +1672,24 @@ impl BoardRuntime {
                 needed.push(harness.clone());
             }
             BoardCall::MemberBackup { harness, model, read, .. }
-            | BoardCall::MemberSwitch { harness, model, read, .. }
                 if needs_read(harness, model.as_deref(), read.as_deref()) =>
             {
                 needed.push(harness.clone());
+            }
+            BoardCall::MemberSwitch { name, harness, model, effort, read, .. }
+                if needs_read(harness, model.as_deref(), read.as_deref()) =>
+            {
+                // Not read onto what it runs on now (a new session): kept as it is ([`Self::checked`]).
+                let was = self
+                    .project_for(caller, project)
+                    .ok()
+                    .and_then(|p| self.board.ledger().member_by_name(p.id, name).ok().flatten());
+                let unchanged = was.is_some_and(|was| {
+                    self.runs_unchanged(&was, harness, model.as_deref(), effort.as_deref()).is_some()
+                });
+                if !unchanged {
+                    needed.push(harness.clone());
+                }
             }
             BoardCall::MemberChange { name, harness, model, effort, read, .. }
                 if needs_read(harness, model.as_deref(), read.as_deref()) =>
@@ -1670,10 +1703,8 @@ impl BoardRuntime {
                     // Skip probing for a Designer.
                 } else {
                     // Skip probing if the member already runs on this exact model & effort.
-                    let unchanged = was.filter(|was| was.harness == *harness).is_some_and(|was| {
-                        let runs = self.runs_on(&was);
-                        let named = runs.model_name.as_deref().or(runs.model.as_deref());
-                        named == model.as_deref() && runs.effort.as_deref() == effort.as_deref()
+                    let unchanged = was.is_some_and(|was| {
+                        self.runs_unchanged(&was, harness, model.as_deref(), effort.as_deref()).is_some()
                     });
                     if !unchanged {
                         needed.push(harness.clone());

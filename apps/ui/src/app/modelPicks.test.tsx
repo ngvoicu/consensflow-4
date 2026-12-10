@@ -294,20 +294,119 @@ describe("a Refresh checks every pick on that harness against the new list", () 
 describe("Switch: the Chief or a lead, to another harness or model", () => {
   const lead: MemberView = { name: "lead1", role: "lead", harness: "pi", model: "openai/gpt-5.6-luna", effort: "low", modelName: "openai/gpt-5.6-luna", args: [], paneId: null, running: true, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, backupOf: null, terminals: [], tier: null };
 
-  it("sends the pick, after its turn unless asked now, and is not sent for what it runs on now", async () => {
-    const pi = host([[luna, fable]]);
+  const submit = (at: HTMLElement) => at.querySelector<HTMLButtonElement>("button[type=submit]");
+  const switches = (calls: BoardCall[]) => sent(calls, "memberSwitch");
+
+  it("opens on what it runs on now: a new session at once, waiting on no read, and a switch once another is picked", async () => {
+    const pi = host([[luna, fable]], { held: true });
     const at = await page(() => <SwitchDialog bridge={pi.bridge} project="p" member={lead} onSaid={() => undefined} onClose={() => undefined} />);
-    set(field(at, "Harness for the switch of lead1"), "pi");
-    // The list's default at its default effort: what it runs on now.
-    expect(said(at)).toContain("Already running that model — pick another harness or model.");
+    // Its models are still being read: what it runs on now is there, and is sent as it is.
+    expect(value(at, "Harness for the switch of lead1")).toBe("pi");
+    expect(value(at, "Model for the switch of lead1")).toBe("openai/gpt-5.6-luna");
+    expect((field(at, "Effort for the switch of lead1") as HTMLSelectElement).selectedOptions[0]?.textContent).toBe("low");
+    expect(at.querySelector(".model-wait")).toBeNull();
+    expect(submit(at)?.textContent).toBe("New session");
+    expect(submit(at)?.disabled).toBe(false);
+    // Its arguments are not this form's: no Clear for them.
+    expect(at.querySelector(".member-args")).toBeNull();
     await send(at);
-    expect(sent(pi.calls, "memberSwitch")).toEqual([]);
+    expect(switches(pi.calls)).toEqual([{ call: "memberSwitch", name: "lead1", harness: "pi", model: "openai/gpt-5.6-luna", effort: "low", read: null, now: false, skip_history: false }]);
+    // The list comes: still what it runs on now, at its effort.
+    await pi.answer();
+    expect(value(at, "Effort for the switch of lead1")).toBe("low");
+    expect(submit(at)?.textContent).toBe("New session");
+    // Another model: a switch, picked from the read, the history handed over unless asked not.
     set(field(at, "Model for the switch of lead1"), "anthropic/fable");
+    expect(submit(at)?.textContent).toBe("Switch");
     await send(at);
-    expect(sent(pi.calls, "memberSwitch")).toMatchObject([{ name: "lead1", harness: "pi", model: "anthropic/fable", read: "r.1", now: false }]);
+    expect(switches(pi.calls).at(-1)).toMatchObject({ name: "lead1", harness: "pi", model: "anthropic/fable", read: "r.1", now: false, skip_history: false });
     act(() => [...at.querySelectorAll<HTMLInputElement>("input[name=switch-when]")][1]?.click());
     await send(at);
-    expect(sent(pi.calls, "memberSwitch").at(-1)).toMatchObject({ now: true });
+    expect(switches(pi.calls).at(-1)).toMatchObject({ model: "anthropic/fable", now: true, skip_history: false });
+    // Back on what it runs on now: a new session again.
+    set(field(at, "Model for the switch of lead1"), "openai/gpt-5.6-luna");
+    expect(submit(at)?.textContent).toBe("New session");
+    // Another effort of the same model is a switch.
+    set(field(at, "Effort for the switch of lead1"), "high");
+    expect(submit(at)?.textContent).toBe("Switch");
+  });
+
+  it("starts a new session for one on its harness's own model, whether its list is being read, cannot be read, or is read", async () => {
+    const bare: MemberView = { ...lead, model: null, modelName: null, effort: null };
+    const asItIs = { call: "memberSwitch", name: "lead1", harness: "pi", model: null, effort: null, read: null, now: false, skip_history: false };
+    for (const pi of [host([[luna, fable]], { held: true }), host([{ failed: "pi is not signed in" }]), host([[luna, fable]])]) {
+      const at = await page(() => <SwitchDialog bridge={pi.bridge} project="p" member={bare} onSaid={() => undefined} onClose={() => undefined} />);
+      // No model is named, and none is picked for it: the harness's own is kept.
+      expect(value(at, "Model for the switch of lead1")).toBe("");
+      expect(at.querySelector(".model-wait")).toBeNull();
+      expect(submit(at)?.textContent).toBe("New session");
+      expect(submit(at)?.disabled).toBe(false);
+      await send(at);
+      expect(switches(pi.calls)).toEqual([asItIs]);
+      await pi.answer();
+      act(() => root?.unmount());
+      root = null;
+    }
+    // With its list read, a model picked from it is a switch.
+    const pi = host([[luna, fable]]);
+    const at = await page(() => <SwitchDialog bridge={pi.bridge} project="p" member={bare} onSaid={() => undefined} onClose={() => undefined} />);
+    set(field(at, "Model for the switch of lead1"), "anthropic/fable");
+    expect(submit(at)?.textContent).toBe("Switch");
+    await send(at);
+    expect(switches(pi.calls)).toMatchObject([{ model: "anthropic/fable", effort: null, read: "r.1", skip_history: false }]);
+  });
+
+  it("is a switch onto another harness, given that harness's default model", async () => {
+    const other: HarnessView = { id: "codex", displayName: "Codex", installed: true, canGenerateImages: false, supportsMcp: true };
+    const pi = host([[luna, fable]], { harnesses: [PI, other] });
+    const at = await page(() => <SwitchDialog bridge={pi.bridge} project="p" member={lead} onSaid={() => undefined} onClose={() => undefined} />);
+    expect(submit(at)?.textContent).toBe("New session");
+    set(field(at, "Harness for the switch of lead1"), "codex");
+    await act(async () => undefined);
+    expect(value(at, "Model for the switch of lead1")).toBe("openai/gpt-5.6-luna");
+    expect(submit(at)?.textContent).toBe("Switch");
+    expect(submit(at)?.disabled).toBe(false);
+    await send(at);
+    expect(switches(pi.calls)).toMatchObject([{ harness: "codex", model: "openai/gpt-5.6-luna", effort: "low", skip_history: false }]);
+    expect((switches(pi.calls)[0] as { read: string | null }).read).not.toBeNull();
+  });
+
+  it("hands the earlier history over unless that is unticked, for a new session and for a switch", async () => {
+    const pi = host([[luna, fable]]);
+    const at = await page(() => <SwitchDialog bridge={pi.bridge} project="p" member={lead} onSaid={() => undefined} onClose={() => undefined} />);
+    const history = field(at, "Read earlier history: the switch of lead1") as HTMLInputElement;
+    expect(history.checked).toBe(true);
+    act(() => history.click());
+    expect(history.checked).toBe(false);
+    // A new session on what it runs now, starting empty.
+    expect(submit(at)?.textContent).toBe("New session");
+    await send(at);
+    expect(switches(pi.calls).at(-1)).toMatchObject({ model: "openai/gpt-5.6-luna", effort: "low", now: false, skip_history: true });
+    // A switch to another model, starting empty.
+    set(field(at, "Model for the switch of lead1"), "anthropic/fable");
+    await send(at);
+    expect(switches(pi.calls).at(-1)).toMatchObject({ model: "anthropic/fable", skip_history: true });
+    act(() => history.click());
+    await send(at);
+    expect(switches(pi.calls).at(-1)).toMatchObject({ model: "anthropic/fable", skip_history: false });
+    expect(switches(pi.calls)).toHaveLength(3);
+  });
+
+  it("asks what to do mid-turn only of one that is running", async () => {
+    const pi = host([[luna, fable]]);
+    const running = await page(() => <SwitchDialog bridge={pi.bridge} project="p" member={lead} onSaid={() => undefined} onClose={() => undefined} />);
+    expect(running.querySelector("fieldset.switch-when")).not.toBeNull();
+    expect(running.querySelectorAll("input[name=switch-when]")).toHaveLength(2);
+    act(() => root?.unmount());
+    root = null;
+    // Not running: no turn to wait for or cut off, and it is done at once by the host.
+    const off = host([[luna, fable]]);
+    const at = await page(() => <SwitchDialog bridge={off.bridge} project="p" member={{ ...lead, running: false }} onSaid={() => undefined} onClose={() => undefined} />);
+    expect(at.querySelector("fieldset.switch-when")).toBeNull();
+    expect(at.querySelectorAll("input[name=switch-when]")).toHaveLength(0);
+    expect(submit(at)?.textContent).toBe("New session");
+    await send(at);
+    expect(switches(off.calls)).toMatchObject([{ name: "lead1", now: false, skip_history: false }]);
   });
 
   it("is where a lead's harness would be changed in Project settings, which keeps its harness", async () => {
