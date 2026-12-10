@@ -17,7 +17,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  RUST_TOOLCHAIN: "1.95.0"
   PNPM_VERSION: "12.25.1"
   NSIS_VERSION: "3.13.0"
 
@@ -198,6 +197,8 @@ jobs:
       - name: Setup pinned Rust + target
         run: |
           set -eu
+          RUST_TOOLCHAIN="$(tr -d '\r' < rust-toolchain.toml | sed -n 's/^channel = "\([^"]*\)"$/\1/p')"
+          test -n "$RUST_TOOLCHAIN"
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
           rustup default "$RUST_TOOLCHAIN"
           rustup target add --toolchain "$RUST_TOOLCHAIN" "${{ matrix.rust_target }}"
@@ -300,6 +301,8 @@ jobs:
         shell: bash
         run: |
           set -eu
+          RUST_TOOLCHAIN="$(tr -d '\r' < rust-toolchain.toml | sed -n 's/^channel = "\([^"]*\)"$/\1/p')"
+          test -n "$RUST_TOOLCHAIN"
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
           rustup default "$RUST_TOOLCHAIN"
           rustc --version
@@ -731,6 +734,8 @@ jobs:
       - name: Setup pinned Rust + musl target
         run: |
           set -eu
+          RUST_TOOLCHAIN="$(tr -d '\r' < rust-toolchain.toml | sed -n 's/^channel = "\([^"]*\)"$/\1/p')"
+          test -n "$RUST_TOOLCHAIN"
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
           rustup default "$RUST_TOOLCHAIN"
           rustup target add --toolchain "$RUST_TOOLCHAIN" "${{ matrix.rust_target }}"

@@ -21,7 +21,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  RUST_TOOLCHAIN: "1.95.0"
 
 jobs:
   # Builds the verifier/signer from this exact commit of main with no write token and no key.
@@ -44,6 +43,8 @@ jobs:
       - name: Setup pinned Rust
         run: |
           set -eu
+          RUST_TOOLCHAIN="$(tr -d '\r' < rust-toolchain.toml | sed -n 's/^channel = "\([^"]*\)"$/\1/p')"
+          test -n "$RUST_TOOLCHAIN"
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
           rustup default "$RUST_TOOLCHAIN"
           rustc --version

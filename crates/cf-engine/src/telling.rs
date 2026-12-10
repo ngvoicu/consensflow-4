@@ -289,7 +289,7 @@ impl Telling {
         !self.draft.pending()
             && !self.screen_open
             && !self.line_waits_for_enter()
-            && !self.keys_at_ms.is_some_and(|at| now_ms.saturating_sub(at) < PERSON_QUIET_MS)
+            && self.keys_at_ms.is_none_or(|at| now_ms.saturating_sub(at) >= PERSON_QUIET_MS)
     }
 
     /// Whether the board's line is in the prompt with no Enter pressed on it, by the board
