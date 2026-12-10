@@ -214,6 +214,8 @@ fn task_state(task: &TaskView, members: &[MemberView]) -> String {
         (TaskState::Finished, _) if by_a_lead => {
             format!("finished by {}", task.assignee.as_deref().unwrap_or("its lead"))
         }
+        // Its answer is there, unread: it turns working once its worker reads it (`AAD-05`).
+        (TaskState::Waiting, _) if task.answer_queued => "waiting (answer queued)".to_owned(),
         (state, _) => state_word(state).to_owned(),
     }
 }
@@ -1282,6 +1284,7 @@ mod tests {
                 needs: None,
                 continue_from: None,
                 slot_wait: None,
+                answer_queued: false,
                 result: None,
                 changed_at_ms: 0,
                 checked: None,
@@ -1342,6 +1345,7 @@ mod tests {
             needs: None,
             continue_from: None,
             slot_wait: None,
+            answer_queued: false,
             result: None,
             changed_at_ms: 0,
             checked: None,
@@ -1397,6 +1401,7 @@ mod tests {
             needs: None,
             continue_from: None,
             slot_wait: None,
+            answer_queued: false,
             result: None,
             changed_at_ms: 0,
             checked: None,
@@ -1460,6 +1465,7 @@ mod tests {
             needs: None,
             continue_from: None,
             slot_wait: Some(cf_proto::SlotWait::Resting { member: "r1".to_owned(), until_ms: None }),
+            answer_queued: false,
             result: None,
             changed_at_ms: 0,
             checked: None,
@@ -1585,6 +1591,7 @@ mod tests {
             needs: Some(vec!["T-0".to_owned()]),
             continue_from: None,
             slot_wait: None,
+            answer_queued: false,
             result: Some("THE WHOLE RESULT".to_owned()),
             changed_at_ms: 0,
             checked: None,
@@ -1768,6 +1775,22 @@ mod tests {
     }
 
     #[test]
+    fn a_waiting_task_with_its_answer_queued_says_so_alone_and_on_the_board() {
+        let waiting = TaskView { state: TaskState::Waiting, ..a_task() };
+        let queued = TaskView { answer_queued: true, ..waiting.clone() };
+        let alone = reply(&BoardReply::Task { task: waiting.clone() });
+        assert!(alone.contains("T-1  waiting for answer  w1  Say hi"), "{alone}");
+        let alone = reply(&BoardReply::Task { task: queued.clone() });
+        assert!(alone.contains("T-1  waiting (answer queued)  w1  Say hi"), "{alone}");
+        let on_board =
+            |task: TaskView| reply(&BoardReply::Board { board: BoardView { tasks: vec![task], ..a_board() } });
+        let board = on_board(waiting);
+        assert!(board.contains("T-1  waiting for answer  w1  Say hi"), "{board}");
+        let board = on_board(queued);
+        assert!(board.contains("T-1  waiting (answer queued)  w1  Say hi"), "{board}");
+    }
+
+    #[test]
     fn member_status_names_paused_error_and_held_holders_not_busy() {
         let mut paused = worker_member();
         paused.stopped = true;
@@ -1842,6 +1865,7 @@ mod tests {
             needs: None,
             continue_from: None,
             slot_wait: None,
+            answer_queued: false,
             result: None,
             changed_at_ms: 0,
             checked: None,

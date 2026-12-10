@@ -38,6 +38,50 @@ fn batch_task_views_and_message_views_match_single_item_views_including_departed
     assert_eq!(batched_msgs, expected_msgs);
 }
 
+/// `AAD-04`: a waiting task shows its answer queued while that answer waits unread for its
+/// worker, alone and in the batch alike; it stays waiting until the worker reads it.
+#[test]
+fn a_waiting_tasks_answer_is_shown_queued_until_its_worker_reads_it() {
+    let demo = demo();
+    let task = given(&demo);
+    let (chief, worker) = (member_of(&demo.chief).id, member_of(&demo.worker).id);
+    let shown = || {
+        let now = demo.board.ledger().task(task.id).unwrap().unwrap();
+        let alone = demo.board.task_view(&now).unwrap();
+        let tasks = demo.board.ledger().tasks(demo.project.id).unwrap();
+        let batched = demo.board.task_views(demo.project.id, &tasks).unwrap();
+        assert_eq!(batched.iter().find(|view| view.id == alone.id), Some(&alone));
+        (alone.state, alone.answer_queued)
+    };
+    let unread = |to: i64, kind: MessageKind, body: &str| {
+        let new = NewMessage {
+            project_id: demo.project.id,
+            to: Party::Member(to),
+            from: Party::Member(chief),
+            task_id: Some(task.id),
+            kind,
+            body,
+            reply_to: None,
+        };
+        demo.board.ledger().message_add(&new, 1_000).unwrap();
+    };
+    read(&demo, &demo.worker);
+    assert_eq!(shown(), (TaskState::Working, false));
+    demo.board.ask(&demo.worker, None, "Which greeting?").unwrap();
+    let asked = read(&demo, &demo.chief).into_iter().find(|m| m.kind == MessageKind::Question).unwrap();
+    assert_eq!(shown(), (TaskState::Waiting, false));
+    // An unread note to its worker, or an answer about it to somebody else, is not its answer.
+    unread(worker, MessageKind::Note, "a note");
+    unread(chief, MessageKind::Answer, "not the worker's");
+    assert_eq!(shown(), (TaskState::Waiting, false));
+    demo.board.answer(&demo.chief, &demo.project, asked.id, "Use hi.").unwrap();
+    assert_eq!(shown(), (TaskState::Waiting, true));
+    // Read (ahead of the note), it is the worker's: the task works again, nothing queued.
+    let brought = demo.board.inbox(&demo.worker, &demo.project).unwrap();
+    assert_eq!(brought.iter().map(|m| m.kind).collect::<Vec<_>>(), [MessageKind::Answer]);
+    assert_eq!(shown(), (TaskState::Working, false));
+}
+
 #[test]
 fn message_views_report_delivery_receipts_via_log() {
     let demo = demo();

@@ -46,4 +46,9 @@ continueFrom?: string,
  * Why a `Lined` task has not started yet (busy holder, stopped holder, or empty slot), so
  * standalone `task_show` / `task_new` match `board_show` accurately without the full team list.
  */
-slotWait?: SlotWait, };
+slotWait?: SlotWait, 
+/**
+ * True while the task is `Waiting` and an unread, non-withheld answer about it is already
+ * queued for its assignee: read-only, the task turns `Working` once that answer is read.
+ */
+answerQueued?: boolean, };

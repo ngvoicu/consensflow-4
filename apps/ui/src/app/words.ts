@@ -45,6 +45,9 @@ export function stateWords(task: TaskView, holder?: MemberView | null): string {
           : task.continueFrom
             ? `Queued (after ${task.continueFrom})`
             : "Queued";
+    case "waiting":
+      // Its answer is already there, unread: read-only hint, the host still says `waiting` (`AAD-05`).
+      return task.answerQueued ? "Answer queued" : "Waiting";
     case "finished":
       return holder?.role === "lead" ? "Finished by lead" : "Finished";
     case "cancelled":

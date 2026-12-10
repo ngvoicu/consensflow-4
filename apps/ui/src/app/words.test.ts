@@ -139,3 +139,13 @@ describe("a task given by role and tier", () => {
     expect(stateWords(task({}))).toBe("Queued");
   });
 });
+
+describe("a task waiting for an answer", () => {
+  const task = (over: Partial<TaskView>): TaskView => ({ id: "T-3", title: "Ask", brief: "", state: "waiting", assignee: "w1", result: null, changedAtMs: 0, checked: null, routed: null, ...over });
+
+  it("says Waiting until its answer is queued, then that the answer is queued", () => {
+    expect(stateWords(task({}))).toBe("Waiting");
+    expect(stateWords(task({ answerQueued: false }))).toBe("Waiting");
+    expect(stateWords(task({ answerQueued: true }))).toBe("Answer queued");
+  });
+});

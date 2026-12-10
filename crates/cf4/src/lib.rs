@@ -1112,6 +1112,7 @@ mod tests {
             needs: None,
             continue_from: None,
             slot_wait: None,
+            answer_queued: false,
             result: Some("A LONG RESULT".to_owned()),
             changed_at_ms: 0,
             checked: None,

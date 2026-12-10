@@ -618,6 +618,11 @@ pub struct TaskView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub slot_wait: Option<SlotWait>,
+    /// True while the task is `Waiting` and an unread, non-withheld answer about it is already
+    /// queued for its assignee: read-only, the task turns `Working` once that answer is read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub answer_queued: bool,
 }
 
 /// Why a `Lined` task waiting on a role/tier slot (or assigned member) has not started yet.
@@ -1695,5 +1700,21 @@ mod tests {
         assert_eq!(back.read_at_ms, None);
         assert!(!back.unreached);
         assert_eq!(back.withheld, None);
+    }
+
+    /// `AAD-04`: the answer-queued hint is additive, left off the wire while false.
+    #[test]
+    fn task_view_answer_queued_is_additive_and_omitted_when_false() {
+        let legacy = serde_json::json!({
+            "id": "T-1", "title": "Say hi", "state": "waiting", "assignee": "w1", "result": null,
+            "changedAtMs": 0, "checked": null, "routed": null
+        });
+        let base: TaskView = serde_json::from_value(legacy).unwrap();
+        assert!(!base.answer_queued);
+        assert!(serde_json::to_value(&base).unwrap().get("answerQueued").is_none());
+        let queued = TaskView { answer_queued: true, ..base };
+        let value = serde_json::to_value(&queued).unwrap();
+        assert_eq!(value["answerQueued"], serde_json::json!(true));
+        assert!(serde_json::from_value::<TaskView>(value).unwrap().answer_queued);
     }
 }

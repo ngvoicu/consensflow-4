@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 
 use cf_ledger::{Check, Member, Message, Party, Project, Task};
 use cf_proto::board::{message_label, task_label, BOARD, PERSON};
-use cf_proto::{CheckView, MessageView, ProjectView, RouteView, SlotWait, TaskState, TaskView};
+use cf_proto::{CheckView, MessageKind, MessageView, ProjectView, RouteView, SlotWait, TaskState, TaskView};
 
 use super::{Board, BoardError, Caller};
 
@@ -16,6 +17,16 @@ fn party_name_from_map(party: Party, members: &HashMap<i64, Member>) -> String {
 
 fn message_unreached(message: &Message) -> bool {
     message.said_unreached && message.read_at_ms.is_none() && message.withheld.is_none()
+}
+
+/// Whether `message` is the answer that unblocks `task`, waiting unread for `assignee`.
+fn answers_waiting_task(message: &Message, task: &Task, assignee: i64) -> bool {
+    message.kind == MessageKind::Answer
+        && message.project_id == task.project_id
+        && message.task_id == Some(task.id)
+        && message.to == Party::Member(assignee)
+        && message.read_at_ms.is_none()
+        && message.withheld.is_none()
 }
 
 fn is_in_hand_task(state: TaskState) -> bool {
@@ -124,6 +135,25 @@ impl Board {
         Ok(resting)
     }
 
+    /// The `Waiting` tasks among `tasks` whose answer already waits unread for their assignee
+    /// (`AAD-04`): a hint only, the task turns `Working` when that answer is read. Looks at no
+    /// message when none of them waits, and at each waiting assignee's unread ones once.
+    fn answers_queued(&self, tasks: &[Task]) -> Result<HashSet<i64>, BoardError> {
+        let mut queued = HashSet::new();
+        let mut unread: HashMap<i64, Vec<Message>> = HashMap::new();
+        for task in tasks.iter().filter(|task| task.state == TaskState::Waiting) {
+            let Some(assignee) = task.assignee else { continue };
+            let theirs = match unread.entry(assignee) {
+                Entry::Occupied(seen) => seen.into_mut(),
+                Entry::Vacant(slot) => slot.insert(self.ledger.unread_for_member(assignee)?),
+            };
+            if theirs.iter().any(|message| answers_waiting_task(message, task, assignee)) {
+                queued.insert(task.id);
+            }
+        }
+        Ok(queued)
+    }
+
     pub fn party_name(&self, party: Party) -> Result<String, BoardError> {
         Ok(match party {
             Party::Person => PERSON.to_owned(),
@@ -183,6 +213,7 @@ impl Board {
             None
         };
         let needs = (!needs_ids.is_empty()).then(|| needs_ids.into_iter().map(task_label).collect());
+        let answer_queued = self.answers_queued(std::slice::from_ref(task))?.contains(&task.id);
         Ok(TaskView {
             id: task_label(task.id),
             title: task.title.clone(),
@@ -201,6 +232,7 @@ impl Board {
             needs,
             continue_from: task.continue_from_task_id.map(task_label),
             slot_wait,
+            answer_queued,
         })
     }
 
@@ -220,6 +252,7 @@ impl Board {
         let mut active_sorted: Vec<&Member> = members.values().filter(|m| !m.left).collect();
         active_sorted.sort_by_key(|m| m.id);
         let resting = self.resting(&active_sorted)?;
+        let answers_queued = self.answers_queued(tasks)?;
         let mut out = Vec::with_capacity(tasks.len());
         for task in tasks {
             let (assignee, assignee_role) = match task.assignee {
@@ -253,6 +286,7 @@ impl Board {
                 needs,
                 continue_from: task.continue_from_task_id.map(task_label),
                 slot_wait,
+                answer_queued: answers_queued.contains(&task.id),
             });
         }
         Ok(out)
