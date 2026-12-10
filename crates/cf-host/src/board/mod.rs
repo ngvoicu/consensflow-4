@@ -622,6 +622,10 @@ struct TerminalSlot {
     /// Cut-turn standing notice preserved if the resumed conversation exits immediately and is
     /// restarted as a new conversation (`REL-04`).
     cut_turn_before: Option<String>,
+    /// The session its agent's call named while this terminal was being started (in
+    /// `launching_dir`, before its pane is in `live`): told to that pane, and written down, as
+    /// it is put in its slot ([`BoardRuntime::start_pane_with`]). Cleared where the start fails.
+    session_before: Option<String>,
     /// Caller that requested a pending manual Lead backup exchange (`MemberToBackup { now: false }`).
     swap_by: Option<Party>,
     /// Reason string for a pending deferred manual worker backup move (`MemberToBackup { now: false }`).

@@ -26,7 +26,12 @@ struct Launching<'a> {
 
 impl<'a> Launching<'a> {
     fn new(runtime: &'a BoardRuntime, key: PaneKey, dir: &Path) -> Self {
-        runtime.slots().entry(key).or_default().launching_dir = Some(dir.to_path_buf());
+        let mut slots = runtime.slots();
+        let slot = slots.entry(key).or_default();
+        slot.launching_dir = Some(dir.to_path_buf());
+        // A session heard for an earlier start is not this one's.
+        slot.session_before = None;
+        drop(slots);
         Self { runtime, key, dir: Some(dir.to_path_buf()) }
     }
 
@@ -44,6 +49,8 @@ impl Drop for Launching<'_> {
         if let Some(slot) = self.runtime.slots().get_mut(&self.key) {
             if slot.launching_dir.as_deref() == Some(dir.as_path()) {
                 slot.launching_dir = None;
+                // No pane of this start's to tell it to.
+                slot.session_before = None;
             }
         }
     }
@@ -875,6 +882,12 @@ impl BoardRuntime {
                     live.ended_at_start = ended;
                 }
                 live.cut_turn_at_start = slot.cut_turn_before.take().or(cut_turn_notice);
+                // A session its agent's call named while the pane was being started is this
+                // pane's: told to it here, and written down below, before its watch begins.
+                let session_before = slot.session_before.take().and_then(|session| {
+                    live.telling.session(&session);
+                    live.named_by_the_agent.clone().map(|named| (named, live.started_on.1.clone(), session))
+                });
                 // The pane holds its launch folder from here, in this same lock: not a moment
                 // without one holding it ([`Launching`]).
                 if slot.launching_dir.as_deref() == Some(live.launch_dir.as_path()) {
@@ -896,6 +909,9 @@ impl BoardRuntime {
                 });
                 slot.live = Some(live);
                 drop(slots);
+                if let Some((named, runs, session)) = session_before {
+                    self.keep_the_agents_session(member, key, named, &runs, &session);
+                }
                 if wake_requeued {
                     self.wake.notify_one();
                 }

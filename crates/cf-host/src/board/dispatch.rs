@@ -84,6 +84,50 @@ impl BoardRuntime {
         Ok(Some(reply))
     }
 
+    /// The session its agent's own call named for `key`'s terminal, started on `harness` for
+    /// `of_task` with `runs`. Where that is the name its conversation is taken up by (Codex), it
+    /// is written down as it is heard: kept in the store, for a host that comes after this one.
+    /// Never called with `slots()` held: the ledger is never taken under it.
+    pub(super) fn keep_the_agents_session(
+        &self,
+        member: &Member,
+        key: PaneKey,
+        (of_task, harness): (Option<i64>, String),
+        runs: &RunsOn,
+        session: &str,
+    ) {
+        let ledger = self.board.ledger();
+        // Written down already under the same name (each call of an agent's carries it, and
+        // agy's hook at each turn's first model call): nothing is written again, and the time
+        // its terminal was started on it stays the launch's.
+        if matches!(
+            ledger.conversation_of(member.id, of_task),
+            Ok(Some((on, name))) if on == harness && name == session
+        ) {
+            return;
+        }
+        let now = self.board.now();
+        let written = ledger.conversation_of(member.id, of_task).ok().flatten();
+        let began_at_ms = ledger.conversation_began(member.id, of_task).ok().flatten();
+        warn_err(
+            "agent_conversation_set",
+            ledger.atomic(|| -> Result<(), cf_ledger::LedgerError> {
+                keep_the_conversation_left(
+                    ledger,
+                    member,
+                    key,
+                    (&harness, session),
+                    written,
+                    began_at_ms,
+                    (runs.model.as_deref(), runs.effort.as_deref()),
+                    now,
+                )?;
+                ledger.conversation_set(member.id, of_task, &harness, session, now)?;
+                ledger.conversation_launched(member.id, of_task, runs.model.as_deref(), runs.effort.as_deref(), now)
+            }),
+        );
+    }
+
     pub fn handle(
         self: &Arc<Self>,
         pass: Option<&str>,
@@ -168,47 +212,23 @@ impl BoardRuntime {
             // the name its conversation is taken up by (Codex), it is written down as it is
             // heard: kept in the store, for a host that comes after this one.
             let key = self.key_of_caller(member);
-            let to_keep = self.slots().get_mut(&key).and_then(|slot| slot.live.as_mut()).and_then(|live| {
-                live.telling.session(session);
-                live.named_by_the_agent.clone().map(|named| (named, live.started_on.1.clone()))
-            });
-            let ledger = self.board.ledger();
-            // Written down already under the same name (each call of an agent's carries it, and
-            // agy's hook at each turn's first model call): nothing is written again, and the time
-            // its terminal was started on it stays the launch's.
-            let to_keep = to_keep.filter(|((of_task, harness), _)| {
-                !matches!(
-                    ledger.conversation_of(member.id, *of_task),
-                    Ok(Some((on, name))) if on == *harness && name == session
-                )
-            });
-            if let Some(((of_task, harness), runs)) = to_keep {
-                let now = self.board.now();
-                let written = ledger.conversation_of(member.id, of_task).ok().flatten();
-                let began_at_ms = ledger.conversation_began(member.id, of_task).ok().flatten();
-                warn_err(
-                    "agent_conversation_set",
-                    ledger.atomic(|| -> Result<(), cf_ledger::LedgerError> {
-                        keep_the_conversation_left(
-                            ledger,
-                            member,
-                            key,
-                            (&harness, session),
-                            written,
-                            began_at_ms,
-                            (runs.model.as_deref(), runs.effort.as_deref()),
-                            now,
-                        )?;
-                        ledger.conversation_set(member.id, of_task, &harness, session, now)?;
-                        ledger.conversation_launched(
-                            member.id,
-                            of_task,
-                            runs.model.as_deref(),
-                            runs.effort.as_deref(),
-                            now,
-                        )
-                    }),
-                );
+            // A call made while its terminal is being started (Muse Code starts the board's
+            // server as it starts, before its pane is in its slot) is kept for that pane, which
+            // is told it as it is put in its slot. With no terminal running or being started,
+            // nothing is kept.
+            let to_keep = match self.slots().get_mut(&key) {
+                Some(TerminalSlot { live: Some(live), .. }) => {
+                    live.telling.session(session);
+                    live.named_by_the_agent.clone().map(|named| (named, live.started_on.1.clone()))
+                }
+                Some(slot) if slot.launching_dir.is_some() => {
+                    slot.session_before = Some(session.to_owned());
+                    None
+                }
+                _ => None,
+            };
+            if let Some((named, runs)) = to_keep {
+                self.keep_the_agents_session(member, key, named, &runs, session);
             }
         }
         let pure_ledger = is_pure_ledger_mutation(&call);

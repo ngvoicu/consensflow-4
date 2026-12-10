@@ -558,3 +558,196 @@ async fn a_new_session_now_begins_at_once_while_a_command_of_its_harness_runs() 
     let earlier = rt.board.ledger().earlier_conversations(chief.id).unwrap();
     assert_eq!(earlier.iter().filter_map(|one| one.name.as_deref()).collect::<Vec<_>>(), ["sess-old"]);
 }
+
+/// What [`CallsWhileStarting`] is to do at the start it is armed for.
+struct Armed {
+    rt: std::sync::Weak<BoardRuntime>,
+    key: PaneKey,
+    /// A folder to remove once the call is made: the project's, so that the pane is not
+    /// started there and the start fails after its launch folder is taken.
+    remove: Option<PathBuf>,
+}
+
+/// What the slot held, and the store, as the call made while starting was heard.
+#[derive(Debug, PartialEq, Eq)]
+struct SeenWhileStarting {
+    heard: bool,
+    live: bool,
+    launching: bool,
+    session_before: Option<String>,
+    written: Option<(String, String)>,
+}
+
+/// A harness whose agent names its own session, and whose board server calls while its
+/// terminal is still being started (Muse Code starts it as it starts, before any turn).
+/// `session_log`, asked after the launch folder is taken and before the pane is in its slot,
+/// makes that call, at the one start it is armed for.
+#[derive(Default)]
+struct CallsWhileStarting {
+    grant: std::sync::Mutex<Option<String>>,
+    armed: std::sync::Mutex<Option<Armed>>,
+    seen: std::sync::Mutex<Option<SeenWhileStarting>>,
+}
+
+impl Harness for CallsWhileStarting {
+    fn id(&self) -> &'static str {
+        "names"
+    }
+
+    fn flags(&self) -> &'static [Flag] {
+        &[]
+    }
+
+    fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
+        *self.grant.lock().unwrap() =
+            member.agent_env.iter().find(|(name, _)| name == "CF4_MEMBER").map(|(_, grant)| grant.clone());
+        LaunchSpec { conversation: Named::FromTheAgent, ..MockHarness("names").launch(member) }
+    }
+
+    fn session_log(&self, _launch_dir: &Path) -> Option<PathBuf> {
+        let Armed { rt, key, remove } = self.armed.lock().unwrap().take()?;
+        let rt = rt.upgrade().unwrap();
+        let grant = self.grant.lock().unwrap().clone();
+        let heard = rt.handle(grant.as_deref(), None, Some("s-launch"), None, BoardCall::Started);
+        let slots = rt.slots();
+        let slot = slots.get(&key);
+        *self.seen.lock().unwrap() = Some(SeenWhileStarting {
+            heard: matches!(heard, Ok(BoardReply::Heard)),
+            live: slot.is_some_and(|slot| slot.live.is_some()),
+            launching: slot.is_some_and(|slot| slot.launching_dir.is_some()),
+            session_before: slot.and_then(|slot| slot.session_before.clone()),
+            written: rt.board.ledger().conversation_of(key.member, key.task).unwrap(),
+        });
+        drop(slots);
+        if let Some(folder) = remove {
+            std::fs::remove_dir_all(folder).unwrap();
+        }
+        None
+    }
+
+    fn supports_auto_answer(&self) -> bool {
+        true
+    }
+}
+
+/// A runtime with [`CallsWhileStarting`], project `p`, and its Chief on it, whose terminal
+/// started as it was added is let go of: the start under test is the next one.
+fn chief_that_names_its_session(
+    tmp: &Path,
+) -> (Arc<BoardRuntime>, Arc<CallsWhileStarting>, cf_ledger::Member, PathBuf) {
+    let harness = Arc::new(CallsWhileStarting::default());
+    let rt = make_runtime_with(
+        tmp,
+        Arc::new(ManualClock::at(10_000)),
+        vec![Arc::new(MockHarness("mock")), Arc::clone(&harness) as Arc<dyn Harness>],
+    );
+    let project_dir = tmp.join("names-proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    rt.handle(
+        None,
+        None,
+        None,
+        None,
+        BoardCall::ProjectAdd { dir: project_dir.to_string_lossy().into_owned(), name: Some("p".into()) },
+    )
+    .unwrap();
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        None,
+        BoardCall::MemberAdd {
+            name: "chief".into(),
+            role: MemberRole::Chief,
+            tier: None,
+            harness: "names".into(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+            own_hands: None,
+        },
+    )
+    .unwrap();
+    let chief = rt.board.ledger().member_by_name(1, "chief").unwrap().unwrap();
+    rt.slots().remove(&PaneKey::own(chief.id));
+    (rt, harness, chief, project_dir)
+}
+
+/// The session the agent's call names while its terminal is being started (its pane not yet in
+/// its slot) is kept for that pane: told to it, and written down, as it is put in its slot.
+#[tokio::test]
+async fn a_session_named_while_its_terminal_starts_is_told_to_its_pane_and_written_down() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (rt, harness, chief, _) = chief_that_names_its_session(tmp.path());
+    let key = PaneKey::own(chief.id);
+    *harness.armed.lock().unwrap() = Some(Armed { rt: Arc::downgrade(&rt), key, remove: None });
+
+    rt.start_pane(&chief, key);
+
+    let seen = harness.seen.lock().unwrap().take().expect("its call was made while it started");
+    assert_eq!(
+        seen,
+        SeenWhileStarting {
+            heard: true,
+            live: false,
+            launching: true,
+            session_before: Some("s-launch".to_owned()),
+            written: None,
+        }
+    );
+    let slots = rt.slots();
+    let slot = slots.get(&key).unwrap();
+    assert_eq!(slot.session_before, None);
+    let live = slot.live.as_ref().expect("its pane is in its slot");
+    // Told already: telling it the same session again changes nothing.
+    let mut told = live.telling.clone();
+    told.session("s-launch");
+    assert_eq!(told, live.telling, "its pane was told the session");
+    drop(slots);
+    let ledger = rt.board.ledger();
+    assert_eq!(ledger.conversation_of(chief.id, None).unwrap(), Some(("names".to_owned(), "s-launch".to_owned())));
+    assert!(ledger.conversation_launched_on(chief.id, None).unwrap().is_some());
+}
+
+/// A start that fails after the call was heard leaves nothing of it: its launch folder taken
+/// back, and the session with it, not told to a later start. (Its start is made to fail by
+/// removing the project's folder, which Windows refuses while a pane's program runs in it.)
+#[cfg(unix)]
+#[tokio::test]
+async fn a_session_named_while_its_terminal_starts_is_dropped_when_the_start_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (rt, harness, chief, project_dir) = chief_that_names_its_session(tmp.path());
+    let key = PaneKey::own(chief.id);
+    *harness.armed.lock().unwrap() = Some(Armed { rt: Arc::downgrade(&rt), key, remove: Some(project_dir) });
+
+    rt.start_pane(&chief, key);
+
+    let seen = harness.seen.lock().unwrap().take().expect("its call was made while it started");
+    assert_eq!(seen.session_before.as_deref(), Some("s-launch"), "{seen:?}");
+    let slots = rt.slots();
+    let slot = slots.get(&key).unwrap();
+    assert!(slot.live.is_none() && slot.start_error.is_some(), "{:?}", slot.start_error);
+    assert_eq!((slot.launching_dir.as_ref(), slot.session_before.as_ref()), (None, None));
+    drop(slots);
+    assert_eq!(rt.board.ledger().conversation_of(chief.id, None).unwrap(), None);
+}
+
+/// With no terminal running and none being started, a session heard is kept nowhere: no slot is
+/// made for it, and nothing is written down.
+#[tokio::test]
+async fn a_session_heard_with_no_terminal_running_or_starting_is_not_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (rt, _, chief, _) = chief_that_names_its_session(tmp.path());
+    let key = PaneKey::own(chief.id);
+    rt.board.ledger().run_grant_issue("rg-chief", chief.id, None, 99, 50_000).unwrap();
+    let heard = |session: &str| rt.handle(Some("rg-chief"), None, Some(session), None, BoardCall::Started).unwrap();
+
+    assert!(matches!(heard("s-1"), BoardReply::Heard));
+    assert!(rt.slots().get(&key).is_none(), "no slot is made for it");
+
+    rt.slots().insert(key, TerminalSlot::default());
+    assert!(matches!(heard("s-2"), BoardReply::Heard));
+    assert_eq!(rt.slots().get(&key).unwrap().session_before, None);
+    assert_eq!(rt.board.ledger().conversation_of(chief.id, None).unwrap(), None);
+}
