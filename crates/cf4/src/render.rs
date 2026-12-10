@@ -147,6 +147,15 @@ fn cooldown_words(reason: &str, until_ms: Option<u64>, now_ms: u64) -> String {
     }
 }
 
+/// "w1 is cooling down (~3d 16h left)": a resting member, with how long its rest has left
+/// when that is known.
+fn cooling_down_words(member: &str, until_ms: Option<u64>, now_ms: u64) -> String {
+    match time_left(until_ms, now_ms) {
+        Some(left) => format!("{member} is cooling down ({left})"),
+        None => format!("{member} is cooling down"),
+    }
+}
+
 fn reports_nothing(screen: Option<String>) -> String {
     match screen {
         Some(screen) => format!("reports nothing; see: {screen}"),
@@ -222,7 +231,7 @@ fn route_words(route: &RouteView) -> String {
     format!("{}s", route_slot_label(route))
 }
 
-fn task_line(task: &TaskView, members: &[MemberView], tasks: &[TaskView]) -> String {
+fn task_line(task: &TaskView, members: &[MemberView], tasks: &[TaskView], now_ms: u64) -> String {
     // One waiting in the line of a role and tier is nobody's yet: it is theirs.
     let holder = match (&task.assignee, &task.routed) {
         (Some(name), _) => name.clone(),
@@ -257,8 +266,8 @@ fn task_line(task: &TaskView, members: &[MemberView], tasks: &[TaskView]) -> Str
                     cf_proto::SlotWait::Stopped { member } => {
                         waits.push(format!("{member} is paused"));
                     }
-                    cf_proto::SlotWait::Resting { member } => {
-                        waits.push(format!("{member} is cooling down"));
+                    cf_proto::SlotWait::Resting { member, until_ms } => {
+                        waits.push(cooling_down_words(member, *until_ms, now_ms));
                     }
                     cf_proto::SlotWait::Empty => {
                         if let Some(route) = &task.routed {
@@ -310,14 +319,14 @@ fn task_line(task: &TaskView, members: &[MemberView], tasks: &[TaskView]) -> Str
 }
 
 /// Why a task in `name`'s line waits there.
-fn waits_in_line_for(task: &TaskView, name: &str) -> String {
+fn waits_in_line_for(task: &TaskView, name: &str, now_ms: u64) -> String {
     match &task.slot_wait {
         Some(cf_proto::SlotWait::Busy { member, holding }) => {
             format!("It waits in line for {member} holding {}.", holding.join(", "))
         }
         Some(cf_proto::SlotWait::Stopped { member }) => format!("It waits in line for {member} ({member} is stopped)."),
-        Some(cf_proto::SlotWait::Resting { member }) => {
-            format!("It waits in line for {member} ({member} is cooling down).")
+        Some(cf_proto::SlotWait::Resting { member, until_ms }) => {
+            format!("It waits in line for {member} ({}).", cooling_down_words(member, *until_ms, now_ms))
         }
         None => match task.needs.as_deref().filter(|needs| !needs.is_empty()) {
             Some(needs) => format!("It waits on {}, then goes to {name}.", needs.join(", ")),
@@ -329,10 +338,10 @@ fn waits_in_line_for(task: &TaskView, name: &str) -> String {
 
 /// How a task given by role and tier went: to whom, or into whose line; and the tier asked,
 /// when it went to the nearest one held. One given by name says only why it waits in line.
-fn route_line(task: &TaskView) -> Option<String> {
+fn route_line(task: &TaskView, now_ms: u64) -> Option<String> {
     let Some(route) = task.routed.as_ref() else {
         return match (&task.assignee, task.state) {
-            (Some(name), TaskState::Lined) => Some(waits_in_line_for(task, name)),
+            (Some(name), TaskState::Lined) => Some(waits_in_line_for(task, name, now_ms)),
             _ => None,
         };
     };
@@ -346,8 +355,9 @@ fn route_line(task: &TaskView) -> Option<String> {
             Some(cf_proto::SlotWait::Stopped { member }) => format!(
                 "It waits for the {slot} slot: {member} holds the slot, and is stopped. It goes to {member} once started again."
             ),
-            Some(cf_proto::SlotWait::Resting { member }) => format!(
-                "It waits for the {slot} slot: {member} is cooling down. It goes to the slot as soon as cooldown ends."
+            Some(cf_proto::SlotWait::Resting { member, until_ms }) => format!(
+                "It waits for the {slot} slot: {}. It goes to the slot as soon as cooldown ends.",
+                cooling_down_words(member, *until_ms, now_ms)
             ),
             Some(cf_proto::SlotWait::Empty) => format!(
                 "It waits for the {slot} slot: no team member holds this slot yet. It goes to the slot's member as soon as one is added."
@@ -358,7 +368,7 @@ fn route_line(task: &TaskView) -> Option<String> {
             },
         },
         (None, _) => return None,
-        (Some(name), TaskState::Lined) => waits_in_line_for(task, name),
+        (Some(name), TaskState::Lined) => waits_in_line_for(task, name, now_ms),
         (Some(name), _) => match route.tier {
             Some(_) => format!("Given by role and tier to {name}, a {slot}."),
             None => format!("Given by role to {name}, a {slot}."),
@@ -526,7 +536,7 @@ fn board_as(view: &BoardView, reader: Reader, now_ms: u64) -> String {
         out.push_str("  none yet\n");
     }
     for task in &view.tasks {
-        let _ = writeln!(out, "  {}", task_line(task, &view.members, &view.tasks));
+        let _ = writeln!(out, "  {}", task_line(task, &view.members, &view.tasks, now_ms));
     }
     if view.unread_for_you > 0 && reader.person {
         let _ = writeln!(out, "For you: {} unread; read with: cf4 inbox", view.unread_for_you);
@@ -882,7 +892,7 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
         BoardReply::Board { board: view } => board_as(view, reader, now_ms),
         BoardReply::Task { task } => {
             // Shown alone, without the team: `task.assignee_role` still preserves Lead labels.
-            let mut out = task_line(task, &[], &[]);
+            let mut out = task_line(task, &[], &[], now_ms);
             out.push('\n');
             if let Some(parent) = &task.parent_feature_id {
                 let _ = writeln!(out, "Feature: {parent}");
@@ -895,7 +905,7 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
                     let _ = writeln!(out, "Needs: {}", needs.join(", "));
                 }
             }
-            if let Some(route) = route_line(task) {
+            if let Some(route) = route_line(task, now_ms) {
                 let _ = writeln!(out, "{route}");
             }
             if task_in_full && !task.brief.is_empty() {
@@ -1449,7 +1459,7 @@ mod tests {
             parent_feature_id: None,
             needs: None,
             continue_from: None,
-            slot_wait: Some(cf_proto::SlotWait::Resting { member: "r1".to_owned() }),
+            slot_wait: Some(cf_proto::SlotWait::Resting { member: "r1".to_owned(), until_ms: None }),
             result: None,
             changed_at_ms: 0,
             checked: None,
@@ -1479,6 +1489,58 @@ mod tests {
         let last_page =
             reply(&BoardReply::LogPage { messages: vec![note(MessageKind::Note, "chief", None)], has_more: false });
         assert!(!last_page.contains("Older messages remain"), "{last_page}");
+    }
+
+    #[test]
+    fn a_task_waiting_for_a_resting_slot_says_how_long_the_rest_has_left_when_it_is_known() {
+        const MIN: u64 = 60_000;
+        const HOUR: u64 = 60 * MIN;
+        const DAY: u64 = 24 * HOUR;
+        let now = 1_700_000_000_000;
+        let long = Some(now + 3 * DAY + 16 * HOUR + 5 * MIN);
+        assert_eq!(cooling_down_words("r1", long, now), "r1 is cooling down (~3d 16h left)");
+        assert_eq!(cooling_down_words("r1", None, now), "r1 is cooling down");
+        assert_eq!(cooling_down_words("r1", Some(now), now), "r1 is cooling down", "over already");
+
+        let route = RouteView { role: MemberRole::Reviewer, tier: Some(cf_proto::Tier::Complex), asked: None };
+        let until_ms = Some(now + 2 * HOUR + 15 * MIN);
+        let routed = TaskView {
+            routed: Some(route),
+            state: TaskState::Lined,
+            assignee: None,
+            parent_feature_id: None,
+            needs: None,
+            slot_wait: Some(cf_proto::SlotWait::Resting { member: "r1".to_owned(), until_ms }),
+            ..a_task()
+        };
+        let shown =
+            |task: &TaskView| render(Channel::Cli, Reader::PERSON, true, &BoardReply::Task { task: task.clone() }, now);
+        let said = shown(&routed);
+        assert!(
+            said.starts_with("T-1  in line  the complex reviewers  Say hi  (r1 is cooling down (~2h 15m left))\n"),
+            "{said}"
+        );
+        assert!(
+            said.contains("It waits for the complex reviewer slot: r1 is cooling down (~2h 15m left). It goes to the slot as soon as cooldown ends."),
+            "{said}"
+        );
+        let assigned = shown(&TaskView { assignee: Some("r1".to_owned()), routed: None, ..routed.clone() });
+        assert!(assigned.contains("It waits in line for r1 (r1 is cooling down (~2h 15m left)).\n"), "{assigned}");
+        // The board's line for it says it too.
+        let mut view = a_board();
+        view.tasks = vec![routed.clone()];
+        let board = board_as(&view, Reader::PERSON, now);
+        assert!(
+            board.contains("  T-1  in line  the complex reviewers  Say hi  (r1 is cooling down (~2h 15m left))\n"),
+            "{board}"
+        );
+        // With no end known, nothing is added.
+        let unknown = TaskView {
+            slot_wait: Some(cf_proto::SlotWait::Resting { member: "r1".to_owned(), until_ms: None }),
+            ..routed
+        };
+        let said = shown(&unknown);
+        assert!(said.contains("(r1 is cooling down)\n") && !said.contains("left)"), "{said}");
     }
 
     fn a_member(name: &str, role: MemberRole) -> MemberView {
@@ -1784,16 +1846,17 @@ mod tests {
             changed_at_ms: 0,
             checked: None,
         };
-        assert_eq!(route_line(&base), None);
-        assert_eq!(route_line(&TaskView { state: TaskState::Backlog, ..base.clone() }), None);
+        assert_eq!(route_line(&base, 0), None);
+        assert_eq!(route_line(&TaskView { state: TaskState::Backlog, ..base.clone() }, 0), None);
         let cancelled = reply(&BoardReply::Task { task: base.clone() });
         assert!(!cancelled.contains("It waits in line"), "{cancelled}");
         assert_eq!(
-            route_line(&TaskView { state: TaskState::Lined, ..base.clone() }).as_deref(),
+            route_line(&TaskView { state: TaskState::Lined, ..base.clone() }, 0).as_deref(),
             Some("It waits in line for the complex reviewer slot.")
         );
         assert_eq!(
-            route_line(&TaskView { state: TaskState::Lined, needs: Some(vec!["T-1".to_owned()]), ..base }).as_deref(),
+            route_line(&TaskView { state: TaskState::Lined, needs: Some(vec!["T-1".to_owned()]), ..base }, 0)
+                .as_deref(),
             Some("It waits on T-1, then goes to the complex reviewer slot.")
         );
     }
@@ -1901,13 +1964,13 @@ mod tests {
             assignee: Some("ar1".to_owned()),
             parent_feature_id: None,
             needs: None,
-            slot_wait: Some(cf_proto::SlotWait::Resting { member: "ar1".to_owned() }),
+            slot_wait: Some(cf_proto::SlotWait::Resting { member: "ar1".to_owned(), until_ms: None }),
             ..a_task()
         };
         let said = reply(&BoardReply::Task { task: lined.clone() });
         assert!(said.contains("T-1  in line  ar1  Say hi  (ar1 is cooling down)\n"), "{said}");
         assert!(said.contains("It waits in line for ar1 (ar1 is cooling down).\n"), "{said}");
-        assert_eq!(route_line(&TaskView { state: TaskState::Queued, slot_wait: None, ..lined.clone() }), None);
+        assert_eq!(route_line(&TaskView { state: TaskState::Queued, slot_wait: None, ..lined.clone() }, 0), None);
 
         let after = TaskView {
             id: "T-2".to_owned(),
@@ -1921,6 +1984,6 @@ mod tests {
         let said = reply(&BoardReply::Task { task: after.clone() });
         assert!(said.starts_with("T-2  in line  after T-1  Say hi  (needs T-1)\n"), "{said}");
         assert!(said.contains("Continues: T-1\n") && !said.contains("nobody"), "{said}");
-        assert_eq!(route_line(&after), None);
+        assert_eq!(route_line(&after, 0), None);
     }
 }

@@ -759,24 +759,26 @@ fn a11_06_a_task_moved_to_the_backup_carries_the_notes_and_answers_written_on_it
 
 #[test]
 fn slot_wait_resting_when_primary_and_backup_rest_and_when_primary_rests_alone() {
-    // Both the primary and its backup rest: the routed task stays lined and reports Resting.
+    // Both the primary and its backup rest: the routed task stays lined and reports Resting,
+    // until the backup's rest ends, the sooner of the two: the backup then takes it.
     let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
     let you = Caller::Person;
     let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
     let backup = board.member_backup(&you, &project, "w1", None, &runs_on("codex"), "p-b1").unwrap();
-    board.record_cooldown(w1.id, 70_000, "quota").unwrap();
+    board.record_cooldown(w1.id, 90_000, "quota").unwrap();
     board.record_cooldown(backup.id, 70_000, "quota").unwrap();
     let lined = board.task_new_routed(&lead, &project, "Work", "", MemberRole::Worker, Tier::Standard).unwrap();
     assert_eq!((lined.state, lined.assignee), (TaskState::Lined, None));
-    assert_eq!(
-        board.task_view(&lined).unwrap().slot_wait,
-        Some(cf_proto::SlotWait::Resting { member: "w1".to_owned() })
-    );
+    let resting = Some(cf_proto::SlotWait::Resting { member: "w1".to_owned(), until_ms: Some(70_000) });
+    assert_eq!(board.task_view(&lined).unwrap().slot_wait, resting);
     let all = board.ledger().tasks(project.id).unwrap();
     let shown = board.task_views(project.id, &all).unwrap();
+    assert_eq!(shown.iter().find(|t| t.id == task_label(lined.id)).unwrap().slot_wait, resting);
+    // The primary waking sooner than its backup: its own rest's end is the one said.
+    board.record_cooldown(w1.id, 50_000, "quota").unwrap();
     assert_eq!(
-        shown.iter().find(|t| t.id == task_label(lined.id)).unwrap().slot_wait,
-        Some(cf_proto::SlotWait::Resting { member: "w1".to_owned() })
+        board.task_view(&lined).unwrap().slot_wait,
+        Some(cf_proto::SlotWait::Resting { member: "w1".to_owned(), until_ms: Some(50_000) })
     );
 
     // A primary resting with no backup also reports Resting.
@@ -787,7 +789,7 @@ fn slot_wait_resting_when_primary_and_backup_rest_and_when_primary_rests_alone()
     assert_eq!((lined2.state, lined2.assignee), (TaskState::Lined, None));
     assert_eq!(
         board2.task_view(&lined2).unwrap().slot_wait,
-        Some(cf_proto::SlotWait::Resting { member: "w1".to_owned() })
+        Some(cf_proto::SlotWait::Resting { member: "w1".to_owned(), until_ms: Some(70_000) })
     );
 
     // A primary resting while its backup is healthy: the backup takes the task, so there
@@ -799,6 +801,43 @@ fn slot_wait_resting_when_primary_and_backup_rest_and_when_primary_rests_alone()
     let given = board3.task_new_routed(&lead3, &project3, "Work", "", MemberRole::Worker, Tier::Standard).unwrap();
     assert_eq!((given.state, holder(&board3, &given).as_deref()), (TaskState::Queued, Some("w1-backup")));
     assert_eq!(board3.task_view(&given).unwrap().slot_wait, None);
+}
+
+/// A `Resting` wait says when its slot frees next: the earliest end among the rests holding it
+/// back, across the slot's members in parallel; a continuation's, its own member's alone, since
+/// it never goes to the backup.
+#[test]
+fn slot_wait_resting_says_the_earliest_end_among_the_rests_that_hold_the_slot_back() {
+    let (board, project, lead) =
+        tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi"), ("w2", MemberRole::Worker, Tier::Standard, "pi")]);
+    let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+    let w2 = board.ledger().member_by_name(project.id, "w2").unwrap().unwrap();
+    board.record_cooldown(w1.id, 90_000, "quota").unwrap();
+    board.record_cooldown(w2.id, 80_000, "quota").unwrap();
+    let lined = board.task_new_routed(&lead, &project, "Work", "", MemberRole::Worker, Tier::Standard).unwrap();
+    assert_eq!((lined.state, lined.assignee), (TaskState::Lined, None));
+    let resting = Some(cf_proto::SlotWait::Resting { member: "w1, w2".to_owned(), until_ms: Some(80_000) });
+    assert_eq!(board.task_view(&lined).unwrap().slot_wait, resting);
+    let all = board.ledger().tasks(project.id).unwrap();
+    let shown = board.task_views(project.id, &all).unwrap();
+    assert_eq!(shown.iter().find(|t| t.id == task_label(lined.id)).unwrap().slot_wait, resting);
+
+    let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
+    let backup = board.member_backup(&Caller::Person, &project, "w1", None, &runs_on("codex"), "p-b1").unwrap();
+    let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+    let w1_caller = board.caller(Some("p-w1")).unwrap();
+    let t1 = board.task_new_given(&lead, &project, "Part 1", "", "w1").unwrap();
+    board.task_finish(&w1_caller, Some(t1.id), "part 1").unwrap();
+    board.accepted(board.may_accept(&lead, &project, t1.id).unwrap().id).unwrap();
+    board.record_cooldown(w1.id, 90_000, "quota").unwrap();
+    board.record_cooldown(backup.id, 60_000, "quota").unwrap();
+    let t2 = board.task_new_after(&lead, &project, "Part 2", "", t1.id, None, &[]).unwrap();
+    assert_eq!((t2.state, t2.assignee), (TaskState::Lined, Some(w1.id)));
+    assert_eq!(
+        board.task_view(&t2).unwrap().slot_wait,
+        Some(cf_proto::SlotWait::Resting { member: "w1".to_owned(), until_ms: Some(90_000) }),
+        "the backup's sooner end frees nothing for a continuation"
+    );
 }
 
 /// `#3`: a task given by name to a resting member goes to its free backup at once, keeping who
@@ -830,7 +869,7 @@ fn a_task_given_by_name_to_a_resting_member_with_no_free_backup_waits_resting() 
     let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
     let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
     board.record_cooldown(w1.id, 70_000, "quota").unwrap();
-    let resting = Some(cf_proto::SlotWait::Resting { member: "w1".to_owned() });
+    let resting = Some(cf_proto::SlotWait::Resting { member: "w1".to_owned(), until_ms: Some(70_000) });
 
     // No backup at all: it waits for w1, and goes to w1 when its rest is cleared.
     let alone = board.task_new_given(&lead, &project, "Alone", "", "w1").unwrap();
@@ -893,7 +932,7 @@ fn a_continuation_waits_for_its_resting_member_and_is_never_moved_to_the_backup(
     let backup = board.member_backup(&Caller::Person, &project, "w1", None, &runs_on("codex"), "p-b1").unwrap();
     let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
     let w1_caller = board.caller(Some("p-w1")).unwrap();
-    let resting = Some(cf_proto::SlotWait::Resting { member: "w1".to_owned() });
+    let resting = Some(cf_proto::SlotWait::Resting { member: "w1".to_owned(), until_ms: Some(70_000) });
     let t1 = board.task_new_given(&lead, &project, "Part 1", "", "w1").unwrap();
     board.task_finish(&w1_caller, Some(t1.id), "part 1").unwrap();
     board.accepted(board.may_accept(&lead, &project, t1.id).unwrap().id).unwrap();

@@ -94,6 +94,55 @@ fn a_task_given_by_role_and_tier_goes_to_a_free_member_of_them_and_not_of_anothe
     assert_eq!((read.len(), read[0].task_id), (1, Some(review.id)));
 }
 
+/// A tiered role given with no tier goes to the one tier its members hold, however many of them
+/// hold it in parallel, `Critical` too; a member that left holds none. With no member of the
+/// role, or members of it at two tiers, the tier must be named: it never spills across tiers.
+#[test]
+fn a_tiered_role_given_with_no_tier_goes_to_the_one_tier_its_members_hold() {
+    let (board, project, lead) = tiered(&[
+        ("f1", MemberRole::Frontend, Tier::Complex, "pi"),
+        ("f2", MemberRole::Frontend, Tier::Complex, "pi"),
+        ("r1", MemberRole::Reviewer, Tier::Critical, "pi"),
+        ("w-light", MemberRole::Worker, Tier::Light, "pi"),
+        ("w-complex", MemberRole::Worker, Tier::Complex, "pi"),
+    ]);
+    let new = |title: &str, role| board.task_new_routed_with_needs(&lead, &project, title, "", role, None, &[]);
+    let route = |role, tier| Some(Route { role, tier: Some(tier), asked: None });
+    // Two complex frontends in parallel: the first two go to each, the third waits in their line.
+    let [one, two, three] = ["One", "Two", "Three"].map(|title| new(title, MemberRole::Frontend).unwrap());
+    assert_eq!((one.route, holder(&board, &one).as_deref()), (route(MemberRole::Frontend, Tier::Complex), Some("f1")));
+    assert_eq!((two.route, holder(&board, &two).as_deref()), (route(MemberRole::Frontend, Tier::Complex), Some("f2")));
+    assert_eq!(
+        (three.state, three.assignee, three.route),
+        (TaskState::Lined, None, route(MemberRole::Frontend, Tier::Complex))
+    );
+    // Made again, with no tier or with the tier it went to: the same task.
+    let again = new("Three", MemberRole::Frontend).unwrap_err();
+    assert!(again.to_string().contains("for the complex frontends") && again.to_string().contains("Nothing new"));
+    let named = board.task_new_routed(&lead, &project, "Three", "", MemberRole::Frontend, Tier::Complex).unwrap_err();
+    assert!(named.to_string().contains("Nothing new"), "{named}");
+    // A role held at Critical alone goes there.
+    let review = new("Review", MemberRole::Reviewer).unwrap();
+    assert_eq!(
+        (review.route, holder(&board, &review).as_deref()),
+        (route(MemberRole::Reviewer, Tier::Critical), Some("r1"))
+    );
+    // Two tiers held, or none: the tier must be named, and nothing is made.
+    let made = board.ledger().tasks(project.id).unwrap().len();
+    for role in [MemberRole::Worker, MemberRole::Tester] {
+        let Err(BoardError::Refused(why)) = new("Pick", role) else { panic!("{role:?} needs its tier named") };
+        assert!(why.contains("name the tier too"), "{why}");
+    }
+    assert_eq!(board.ledger().tasks(project.id).unwrap().len(), made);
+    // The complex worker gone, the light one's is the workers' one tier.
+    board.member_remove(&Caller::Person, &project, "w-complex").unwrap();
+    let pick = new("Pick", MemberRole::Worker).unwrap();
+    assert_eq!(
+        (pick.route, holder(&board, &pick).as_deref()),
+        (route(MemberRole::Worker, Tier::Light), Some("w-light"))
+    );
+}
+
 #[test]
 fn a_task_given_by_role_and_tier_queues_behind_a_busy_slot_without_spilling_to_another_tier() {
     let (board, project, lead) =

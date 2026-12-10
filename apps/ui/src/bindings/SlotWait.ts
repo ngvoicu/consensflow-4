@@ -3,4 +3,9 @@
 /**
  * Why a `Lined` task waiting on a role/tier slot (or assigned member) has not started yet.
  */
-export type SlotWait = { "reason": "empty" } | { "reason": "stopped", member: string, } | { "reason": "busy", member: string, holding: Array<string>, } | { "reason": "resting", member: string, };
+export type SlotWait = { "reason": "empty" } | { "reason": "stopped", member: string, } | { "reason": "busy", member: string, holding: Array<string>, } | { "reason": "resting", member: string, 
+/**
+ * Milliseconds since epoch when the earliest of those cooldowns (the one that frees
+ * the slot next) expires.
+ */
+until_ms?: number, };

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use cf_ledger::{Check, Member, Message, Party, Project, Task};
 use cf_proto::board::{message_label, task_label, BOARD, PERSON};
@@ -22,14 +22,16 @@ fn is_in_hand_task(state: TaskState) -> bool {
     matches!(state, TaskState::Queued | TaskState::Working | TaskState::Waiting | TaskState::Done)
 }
 
-/// Why a `Lined` task has not started. `resting`: the members on an active cooldown; a task
-/// does not go to a resting holder (it goes to its free backup, or waits; a continuation
-/// waits), so a resting holder is no free one (`A11-06`).
+/// Why a `Lined` task has not started. `resting`: the members on an active cooldown, with when
+/// each cooldown ends; a task does not go to a resting holder (it goes to its free backup, or
+/// waits; a continuation waits), so a resting holder is no free one (`A11-06`). A `Resting`
+/// wait carries the earliest end among the rests that hold the slot back: whichever of those
+/// members wakes first frees it.
 fn slot_wait_from(
     task: &Task,
     active_members: &[&Member],
     all_tasks: &[Task],
-    resting: &HashSet<i64>,
+    resting: &HashMap<i64, u64>,
 ) -> Option<SlotWait> {
     if task.state != TaskState::Lined {
         return None;
@@ -63,6 +65,7 @@ fn slot_wait_from(
     let mut busy_names: Vec<String> = Vec::new();
     let mut holding: Vec<String> = Vec::new();
     let mut resting_names: Vec<String> = Vec::new();
+    let mut resting_until: Option<u64> = None;
     for holder in &unstopped {
         let direct = active_of(holder.id);
         if !direct.is_empty() {
@@ -82,12 +85,16 @@ fn slot_wait_from(
         }
         // A task skips a resting holder: its unstopped, non-resting backup runs it, or nobody does.
         // A continuation waits for its own member's session, backup or not.
-        let rests = resting.contains(&holder.id);
-        let backup_free = task.continue_from_task_id.is_none()
-            && holder.role.takes_tasks()
-            && backup.is_some_and(|b| !b.stopped && !resting.contains(&b.id));
-        if rests && !backup_free {
+        let rests = resting.get(&holder.id).copied();
+        let may_go_to_backup = task.continue_from_task_id.is_none() && holder.role.takes_tasks();
+        let backup = backup.filter(|b| may_go_to_backup && !b.stopped);
+        let backup_free = backup.is_some_and(|b| !resting.contains_key(&b.id));
+        if let (Some(until), false) = (rests, backup_free) {
             resting_names.push(holder.name.clone());
+            // The holder's own rest ending frees it; so does its resting backup's.
+            let backup_until = backup.and_then(|b| resting.get(&b.id).copied());
+            let wakes = backup_until.map_or(until, |b| b.min(until));
+            resting_until = Some(resting_until.map_or(wakes, |was| was.min(wakes)));
             continue;
         }
         // At least one unstopped instance is free (e.g. task is waiting on `--needs` dependencies).
@@ -96,7 +103,7 @@ fn slot_wait_from(
     if !holding.is_empty() {
         Some(SlotWait::Busy { member: busy_names.join(", "), holding })
     } else if !resting_names.is_empty() {
-        Some(SlotWait::Resting { member: resting_names.join(", ") })
+        Some(SlotWait::Resting { member: resting_names.join(", "), until_ms: resting_until })
     } else {
         None
     }
@@ -105,13 +112,13 @@ fn slot_wait_from(
 impl Board {
     // How things are shown
 
-    /// The members among `members` on an active cooldown now.
-    fn resting(&self, members: &[&Member]) -> Result<HashSet<i64>, BoardError> {
+    /// The members among `members` on an active cooldown now, with when each one ends.
+    fn resting(&self, members: &[&Member]) -> Result<HashMap<i64, u64>, BoardError> {
         let now = self.now();
-        let mut resting = HashSet::new();
+        let mut resting = HashMap::new();
         for member in members {
-            if self.ledger.member_cooldown_active(member.id, now)?.is_some() {
-                resting.insert(member.id);
+            if let Some(cooldown) = self.ledger.member_cooldown_active(member.id, now)? {
+                resting.insert(member.id, cooldown.until_ms);
             }
         }
         Ok(resting)

@@ -1035,9 +1035,9 @@ fn work_given_by_role_and_tier_goes_to_a_member_of_them_or_waits_in_their_line_w
     let (ok, _, again) =
         scene.cf4_raw(&["task", "new", "Review B", "--brief", "Review B.", "--tier", "critical", "--role", "reviewer"]);
     assert!(!ok && again.contains("T-2 is this task, from you, with this title and brief, for the complex reviewers (it waits in line for the complex reviewers). Nothing new was made"), "{again}");
-    // A member and a tier together, or a role with no tier, are refused.
+    // A member and a tier together, or a tiered role nobody holds with no tier, are refused.
     assert!(scene.cf4_raw(&["task", "new", "X", "--to", "w1", "--tier", "light"]).2.contains("not both"));
-    assert!(scene.cf4_raw(&["task", "new", "X", "--role", "reviewer"]).2.contains("name the tier too"));
+    assert!(scene.cf4_fails(&["task", "new", "X", "--role", "tester"]).contains("name the tier too"));
     scene.wait_task("T-1", TaskState::Done);
     scene.accept("T-1");
     // Accepting T-1 dispatches T-2 to r1 automatically.
@@ -1059,9 +1059,18 @@ fn work_given_by_role_and_tier_goes_to_a_member_of_them_or_waits_in_their_line_w
         scene.board().tasks.iter().find(|t| t.id == "T-3").and_then(|t| t.assignee.clone()).as_deref(),
         Some("r1")
     );
+    // A role its members hold at one tier alone is given with no tier: it goes to that tier.
+    scene.accept("T-3");
+    let sole = scene.cf4(&["task", "new", "Review D", "--brief", "Review D.", "--role", "reviewer"]);
+    assert!(sole.contains("Given by role and tier to r1, a complex reviewer."), "{sole}");
+    scene.wait_task("T-4", TaskState::Done);
+    assert!(scene.out("r1-4.txt").contains("T-4: Review D"), "{}", scene.out("r1-4.txt"));
     // The person changes a member's tier, at once; a lead's is refused.
     assert!(scene.cf4(&["team", "tier", "w1", "complex"]).contains("w1"));
     assert!(scene.cf4(&["board"]).contains("  w1  complex worker  scripted"), "{}", scene.cf4(&["board"]));
+    // Workers at two tiers: the tier must be named.
+    scene.member_tiered("w2", "worker", "light", &["cf4 inbox > /dev/null && cf4 task finish 'did it' > /dev/null"]);
+    assert!(scene.cf4_fails(&["task", "new", "Y", "--role", "worker"]).contains("name the tier too"));
     assert!(scene
         .cf4_raw(&["team", "tier", "w1", "hard"])
         .2

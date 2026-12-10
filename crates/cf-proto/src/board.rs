@@ -632,7 +632,14 @@ pub enum SlotWait {
     /// The slot's member is actively busy holding one or more in-hand tasks.
     Busy { member: String, holding: Vec<String> },
     /// The slot's eligible member(s) are resting on an active cooldown.
-    Resting { member: String },
+    Resting {
+        member: String,
+        /// Milliseconds since epoch when the earliest of those cooldowns (the one that frees
+        /// the slot next) expires.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        until_ms: Option<u64>,
+    },
 }
 
 /// The role and tier a task was given by.

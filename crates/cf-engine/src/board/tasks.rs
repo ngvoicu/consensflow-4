@@ -378,6 +378,8 @@ impl Board {
 
     /// A task written and given by role (and tier, when `role.has_tier()`) with optional
     /// prerequisite tasks (`--needs`, `ARCH-21`). Supports tier-less roles (`lead`, `designer`).
+    /// A tiered role given with no tier goes to the one tier its members hold; with none held,
+    /// or two or more, the tier must be named.
     #[allow(clippy::too_many_arguments, reason = "routed task creation parameters with optional dependencies")]
     pub fn task_new_routed_with_needs(
         &self,
@@ -404,13 +406,18 @@ impl Board {
                 }
             }
         }
-        if role.has_tier() && asked.is_none() {
-            return refused("name the tier too (critical, complex, standard or light)");
-        }
         if !role.has_tier() && asked.is_some() {
             return refused(format!("a {}'s task has no tier: give it with role {} alone", role.name(), role.word()));
         }
         self.ledger.atomic(|| {
+            // No tier named for a tiered role: the one tier its members hold, when they hold one.
+            let asked = match asked {
+                None if role.has_tier() => match self.sole_tier_of(project.id, role)? {
+                    Some(sole) => Some(sole),
+                    None => return refused("name the tier too (critical, complex, standard or light)"),
+                },
+                asked => asked,
+            };
             let route = self.route_for(project.id, role, asked)?;
             let giver = match caller {
                 Caller::Member(member) => Some(member.id),
@@ -456,6 +463,26 @@ impl Board {
                     self.reread(task.id)
                 }
             }
+        })
+    }
+
+    /// The one tier `role` is held at in the project, by however many of its members: `None`
+    /// when no member holds `role`, or its members hold it at two tiers or more. A backup, and a
+    /// member that left, hold no tier.
+    fn sole_tier_of(&self, project_id: i64, role: MemberRole) -> Result<Option<Tier>, BoardError> {
+        let mut tiers: Vec<Tier> = self
+            .ledger
+            .members(project_id)?
+            .iter()
+            .flat_map(Member::slots)
+            .filter(|(held, _)| *held == role)
+            .filter_map(|(_, tier)| tier)
+            .collect();
+        tiers.sort_unstable();
+        tiers.dedup();
+        Ok(match tiers.as_slice() {
+            [sole] => Some(*sole),
+            _ => None,
         })
     }
 
