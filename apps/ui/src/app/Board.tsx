@@ -397,7 +397,6 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
                 <div className="group-line">
                   <button type="button" className="fold-group" aria-expanded={!isFolded} onClick={() => toggleGroup(group.role)}>
                     <Icon paths={ICONS.fold} />
-                    <span className="group-dot" aria-hidden="true" />
                     <span className="group-name">{group.label}</span>
                     <span className="group-count">
                       {count} {count === 1 ? "member" : "members"}

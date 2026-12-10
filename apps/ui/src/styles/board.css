@@ -132,13 +132,6 @@
   text-align: left;
 }
 .kanban tbody.role-group + tbody.role-group tr.group-head > th { border-top: 0; }
-.group-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--group-accent);
-  flex: none;
-}
 .group-line {
   position: sticky;
   left: 0;
