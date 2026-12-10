@@ -393,6 +393,48 @@ describe("what the person types", () => {
     expect(host.inputs()).toEqual(["a", "d"]);
   });
 
+  it("says what is typed after a failure went in, so the failure is past; not before, and not for a write already on its way", async () => {
+    const host = new FakeHost();
+    const notSent: string[] = [];
+    let sent = 0;
+    const session = new PaneSession({
+      bridge: host,
+      paneId: "p1",
+      screen: new Shown(),
+      maxInFlight: 2,
+      onNotSent: (why) => notSent.push(why),
+      onSent: () => (sent += 1),
+    });
+    const attaching = session.attach();
+    host.answer(attachedWith("history", 5));
+    await attaching;
+
+    session.typed(text("a"));
+    await settle();
+    host.answer({ kind: "ok" }, "paneInput");
+    await session.sent();
+    expect(sent).toBe(1);
+
+    // Two on their way at once; the first fails: the second landing says nothing of it.
+    session.typed(text("b"));
+    session.typed(text("c"));
+    await settle();
+    host.answer({ kind: "error", code: "write-failed", message: "pane is already closed" }, "paneInput");
+    await settle();
+    host.answer({ kind: "ok" }, "paneInput");
+    await session.sent();
+    expect(notSent).toEqual(["the terminal did not take what was typed: pane is already closed"]);
+    expect(sent).toBe(1);
+
+    // Typed after the failure, and taken: the failure is past.
+    session.typed(text("d"));
+    await settle();
+    host.answer({ kind: "ok" }, "paneInput");
+    await session.sent();
+    expect(host.inputs()).toEqual(["a", "b", "c", "d"]);
+    expect(sent).toBe(2);
+  });
+
   it("reports input delivery unknown when the host drops mid-flight without auto-retyping", async () => {
     const { host, session, notSent } = await attached();
     session.typed(text("a"));

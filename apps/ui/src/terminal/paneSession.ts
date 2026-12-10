@@ -67,6 +67,8 @@ export interface PaneSessionOptions {
   onExited?: (exitCode: number | null) => void;
   /** Input that did not go into the pane, and why. */
   onNotSent?: (why: string) => void;
+  /** Input that went into the pane with nothing given up since it was typed: an earlier `onNotSent` is past. */
+  onSent?: () => void;
   /** Called when a truncated replay/resync reset the terminal ("Partial scrollback restored", `RM-06`). */
   onTruncated?: () => void;
 }
@@ -371,6 +373,10 @@ export class PaneSession {
         .then((reply) => {
           if (reply.kind === "error") {
             this.failed(reply.message);
+          } else if (this.failures === next.failuresBefore) {
+            // Only input typed after the last failure says it is past: one already on its way
+            // when an earlier write failed (`maxInFlight` > 1) does not.
+            this.options.onSent?.();
           }
         })
         .catch((error: unknown) => {

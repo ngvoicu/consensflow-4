@@ -36,10 +36,22 @@ export function cardAsked(cards: Card[], member: string, task: string | null): s
   return (asked ?? cards.find((card) => card.member.name === member))?.key ?? member;
 }
 
+/** A note in a card's head the person can dismiss, drawn as `MemberNote` draws one. */
+function CardNote({ text, label, onDismiss }: { text: string; label: string; onDismiss: () => void }) {
+  return (
+    <span className="row-note" role="note">
+      <span className="row-note-text">{text}</span>
+      <button type="button" className="note-dismiss" aria-label={label} title="Dismiss note" onClick={onDismiss}>
+        ×
+      </button>
+    </span>
+  );
+}
+
 /**
  * One terminal card: identity, live status lamp, actions (`Own hands` on Chief only, `Switch`,
  * `New session`, `History`, `Stop`, `Hide` on revealed Leads and workers), dismissible `MemberNote`,
- * and mounted `TerminalPane`.
+ * dismissible session, switch and input notes, and mounted `TerminalPane`.
  */
 export function TerminalCard({
   bridge,
@@ -91,7 +103,8 @@ export function TerminalCard({
   const [sessionNote, setSessionNote] = useState<string | null>(null);
   const [sessionProblem, setSessionProblem] = useState<string | null>(null);
   const [reading, setReading] = useState(false);
-  const [notSent, setNotSent] = useState<string | null>(null);
+  // What did not go into a pane, kept with that pane: on another pane, or none, it is not shown.
+  const [notSent, setNotSent] = useState<{ paneId: string; text: string } | null>(null);
   const [stopping, setStopping] = useState(false);
   const { problem, busy, stopOrStart } = useStopStart(bridge, project, member.name, onChanged);
 
@@ -110,6 +123,7 @@ export function TerminalCard({
     setSessionBusy(true);
     setSessionProblem(null);
     setSessionNote(null);
+    setSwitchSaid(null);
     const answer = await ask(bridge, project, { call: "memberNewSession", name: member.name });
     setSessionBusy(false);
     if (!answer.ok) {
@@ -137,6 +151,8 @@ export function TerminalCard({
   const title = isChief ? "Chief of Staff" : task !== null ? terminalTitle(member, task) : `@${member.name}`;
   const all = task !== null && taskTerminals(whole).length > 1;
   const canHide = !isChief && !isCounsel && onHide !== undefined;
+  const paneId = member.paneId;
+  const notSentNow = notSent !== null && paneId !== null && notSent.paneId === paneId ? notSent.text : null;
 
   return (
     <article
@@ -306,15 +322,22 @@ export function TerminalCard({
           {runsNow(member) ? <span className="terminal-meta">{memberLine(member)}</span> : null}
           {member.held && member.running ? <span className="terminal-note">Held: {member.held}</span> : null}
           <MemberNote member={member} />
-          {notSent ? <span className="terminal-note" data-tone="bad">{notSent}</span> : null}
+          {notSentNow ? (
+            <span className="terminal-note" data-tone="bad">
+              {notSentNow}{" "}
+              <button type="button" className="note-dismiss" aria-label={`Dismiss input problem for ${title}`} title="Dismiss note" onClick={() => setNotSent(null)}>
+                ×
+              </button>
+            </span>
+          ) : null}
           {handsProblem ? <span className="terminal-note" data-tone="bad">{handsProblem}</span> : null}
           {sessionProblem ? <span className="terminal-note" data-tone="bad">{sessionProblem}</span> : null}
           {member.switchingTo ? (
             <span className="terminal-note">Switching to {member.switchingTo} after this turn</span>
           ) : switchSaid ? (
-            <span className="terminal-note">{switchSaid}</span>
+            <CardNote text={switchSaid} label={`Dismiss switch note for ${title}`} onDismiss={() => setSwitchSaid(null)} />
           ) : sessionNote ? (
-            <span className="terminal-note">{sessionNote}</span>
+            <CardNote text={sessionNote} label={`Dismiss new session note for ${title}`} onDismiss={() => setSessionNote(null)} />
           ) : null}
           {unsaid(problem, member) ? <span className="terminal-note" data-tone="bad">{unsaid(problem, member)}</span> : null}
         </div>
@@ -325,6 +348,7 @@ export function TerminalCard({
           project={project}
           member={member}
           onSaid={(words) => {
+            setSessionNote(null);
             setSwitchSaid(words);
             onChanged();
           }}
@@ -332,15 +356,16 @@ export function TerminalCard({
         />
       ) : null}
       {reading ? <HistoryDialog bridge={bridge} project={project} member={member} onClose={() => setReading(false)} /> : null}
-      {member.paneId ? (
+      {paneId ? (
         <TerminalPane
           bridge={bridge}
-          paneId={member.paneId}
+          paneId={paneId}
           since={since}
           hostId={hostId}
           bootId={bootId}
           isRemote={isRemote}
-          onNotSent={setNotSent}
+          onNotSent={(text) => setNotSent({ paneId, text })}
+          onSent={() => setNotSent(null)}
         />
       ) : (
         <div className="terminal-off">

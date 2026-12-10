@@ -18,8 +18,10 @@ export interface TerminalPaneProps {
   bootId?: string | undefined;
   /** Enables bounded ordered input pipelining (`maxInFlight = 8`) for WAN remote panes (`RM-06`). */
   isRemote?: boolean | undefined;
-  /** Input that did not go into the pane, and why. */
+  /** Input that did not go into the pane, and why. Told only of the pane shown now. */
   onNotSent?: ((why: string) => void) | undefined;
+  /** Input that went into the pane after anything given up before it. Told only of the pane shown now. */
+  onSent?: (() => void) | undefined;
   /** Called when the pane exits (used by ephemeral login terminals, `RM-08`). */
   onExited?: ((exitCode: number | null) => void) | undefined;
 }
@@ -90,12 +92,18 @@ export function bottomPin(terminal: PinnableTerminal, ended: () => boolean) {
  * One of the host's panes as a terminal in the window. The terminal shows what the pane
  * writes and sends what the person types; it answers none of the program's questions.
  */
-export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, onNotSent, onExited }: TerminalPaneProps) {
+export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, onNotSent, onSent, onExited }: TerminalPaneProps) {
   const holder = useRef<HTMLDivElement>(null);
   const session = useRef<PaneSession | null>(null);
   const mountedSince = useRef<number>(since);
   const notSent = useRef(onNotSent);
   notSent.current = onNotSent;
+  const sentOk = useRef(onSent);
+  sentOk.current = onSent;
+  // The pane shown now, set in the same render as the callbacks above: a write to a pane no
+  // longer shown that fails or lands after the terminal moved on is not this pane's to tell.
+  const shownPane = useRef(paneId);
+  shownPane.current = paneId;
   const exitedRef = useRef(onExited);
   exitedRef.current = onExited;
 
@@ -110,7 +118,7 @@ export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, 
       () => terminalRef?.element,
       (url) => {
         void openExternalLink(url).then((why) => {
-          if (why) {
+          if (why && shownPane.current === paneId) {
             notSent.current?.(why);
           }
         });
@@ -176,7 +184,12 @@ export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, 
           }
         },
       },
-      onNotSent: (why) => notSent.current?.(why),
+      onNotSent: (why) => {
+        if (shownPane.current === paneId) notSent.current?.(why);
+      },
+      onSent: () => {
+        if (shownPane.current === paneId) sentOk.current?.();
+      },
       onExited: (code) => exitedRef.current?.(code),
     });
     session.current = shown;

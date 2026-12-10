@@ -10,10 +10,12 @@ import { Terminal } from "@xterm/xterm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BoardCall } from "../bindings/BoardCall";
 import type { BoardView } from "../bindings/BoardView";
+import type { HarnessView } from "../bindings/HarnessView";
 import type { HostEvent } from "../bindings/HostEvent";
 import type { HostRequest } from "../bindings/HostRequest";
 import type { HostResponse } from "../bindings/HostResponse";
 import type { MemberView } from "../bindings/MemberView";
+import type { ModelChoice } from "../bindings/ModelChoice";
 import type { TaskState } from "../bindings/TaskState";
 import type { TaskView } from "../bindings/TaskView";
 import type { TerminalView } from "../bindings/TerminalView";
@@ -47,6 +49,14 @@ if (typeof window !== "undefined" && typeof window.matchMedia === "undefined") {
       dispatchEvent: () => false,
     }) as MediaQueryList;
 }
+
+// jsdom lacks modal dialogs; the Switch dialog opens as one.
+HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
+  this.open = true;
+};
+HTMLDialogElement.prototype.close ??= function (this: HTMLDialogElement) {
+  this.open = false;
+};
 
 const bridge: Bridge = {
   request: async () => ({ kind: "ok" }),
@@ -291,6 +301,184 @@ describe("a Chief or Counsel whose pane ended and is kept (R4)", () => {
       expect(now).not.toContain("Start");
     });
   }
+});
+
+describe("notes in a terminal card's head (T-173)", () => {
+  const PI: HarnessView = { id: "pi", displayName: "Pi", installed: true, canGenerateImages: false, supportsMcp: true };
+  const fable: ModelChoice = { id: "fable", provider: "anthropic", label: "Fable", efforts: ["low", "high"] };
+  const settled = async () => {
+    await act(async () => {
+      await new Promise((done) => setTimeout(done, 0));
+    });
+  };
+
+  /** A host that shows any pane, holds each piece typed until the test answers it, and answers New session and Switch. */
+  function cardHost() {
+    const typed: Array<{ pane: string; answer: (reply: HostResponse) => void }> = [];
+    let showings = 0;
+    const request = async (req: HostRequest): Promise<HostResponse> => {
+      if (req.op === "paneAttach") {
+        showings += 1;
+        return {
+          kind: "paneAttached",
+          attach: showings,
+          pane: { paneId: req.pane_id, cols: 100, rows: 30, seq: 0, alive: true, exitCode: null, rootStatus: null, subStatuses: [] },
+          replay_base64: "",
+          replay_end_seq: 0,
+          truncated: false,
+          replay_chunked: false,
+        };
+      }
+      if (req.op === "paneInput") {
+        return new Promise((answer) => typed.push({ pane: req.pane_id, answer }));
+      }
+      if (req.op === "board") {
+        switch (req.call.call) {
+          case "memberNewSession":
+            return { kind: "board", reply: { reply: "memberSwitched", member: chief } };
+          case "harnesses":
+            return { kind: "board", reply: { reply: "harnesses", harnesses: [PI] } };
+          case "models":
+            return { kind: "board", reply: { reply: "models", harness: "pi", listing: { models: [fable], readAt: 1, freshness: { state: "fresh" }, how: "pi --mode rpc" }, read: "r.1" } };
+          case "memberSwitch":
+            return { kind: "board", reply: { reply: "memberSwitched", member: { ...chief, harness: "pi", model: "anthropic/fable", modelName: "anthropic/fable" } } };
+          default:
+            break;
+        }
+      }
+      return { kind: "ok" };
+    };
+    /** Answers the oldest piece typed that waits, and says which pane it was typed into. */
+    const answerTyped = async (reply: HostResponse): Promise<string> => {
+      const one = typed.shift();
+      if (!one) throw new Error("nothing typed waits for an answer");
+      await act(async () => {
+        one.answer(reply);
+        await new Promise((done) => setTimeout(done, 0));
+      });
+      return one.pane;
+    };
+    return { bridge: { request, onEvent: () => () => undefined } satisfies Bridge, answerTyped };
+  }
+
+  const card = (host: Bridge, paneId: string) => (
+    <TerminalCard bridge={host} project="p" member={{ ...chief, paneId }} since={1} lit={false} onKeys={nothing} onChanged={nothing} />
+  );
+  const closed: HostResponse = { kind: "error", code: "write-failed", message: "pane is already closed" };
+  const notTaken = "the terminal did not take what was typed: pane is already closed";
+
+  it("keeps what did not go into a pane with that pane: gone on a new pane, when dismissed, or once typing goes in again", async () => {
+    const opened = vi.spyOn(Terminal.prototype, "open");
+    try {
+      const host = cardHost();
+      const page = live(card(host.bridge, "pane-a"));
+      await settled();
+      /** Types into the terminal shown last, as the person would. */
+      const type = async (keys: string) => {
+        const shown = opened.mock.contexts.at(-1) as Terminal | undefined;
+        if (!shown) throw new Error("no terminal shown");
+        act(() => shown.input(keys, true));
+        await settled();
+      };
+      const problem = () => text(page.querySelector(".terminal-about .terminal-note[data-tone='bad']"));
+
+      await type("a");
+      expect(await host.answerTyped(closed)).toBe("pane-a");
+      expect(problem()).toContain(notTaken);
+      // Dismissed: gone.
+      press(page, "Dismiss input problem for Chief of Staff");
+      expect(problem()).toBe("");
+
+      // Typed again and taken: the problem is past.
+      await type("b");
+      await host.answerTyped(closed);
+      expect(problem()).toContain(notTaken);
+      await type("c");
+      await host.answerTyped({ kind: "ok" });
+      expect(problem()).toBe("");
+
+      // A new pane in the card: the old pane's problem goes in the same moment.
+      await type("d");
+      await host.answerTyped(closed);
+      expect(problem()).toContain(notTaken);
+      act(() => root?.render(card(host.bridge, "pane-b")));
+      expect(problem()).toBe("");
+      await settled();
+
+      // A write to the outgoing pane that fails after the card moved on is not the new pane's.
+      await type("e");
+      act(() => root?.render(card(host.bridge, "pane-c")));
+      await settled();
+      expect(await host.answerTyped(closed)).toBe("pane-b");
+      expect(problem()).toBe("");
+      // The new pane's own problem is shown.
+      await type("f");
+      expect(await host.answerTyped(closed)).toBe("pane-c");
+      expect(problem()).toContain(notTaken);
+    } finally {
+      opened.mockRestore();
+    }
+  });
+
+  it("lets the new session and switch notes be dismissed, each taking the other's place, and keeps them over the fresh pane", async () => {
+    const host = cardHost();
+    const page = live(card(host.bridge, "pane-a"));
+    await settled();
+    const notes = () => [...page.querySelectorAll(".terminal-about .row-note-text")].map((one) => one.textContent);
+    const fresh = "Started a fresh session; earlier conversation saved in History.";
+    const newSession = async () => {
+      press(page, "New session");
+      await act(async () => {
+        press(page, "Confirm new session for chief");
+      });
+    };
+    const field = (label: string) => {
+      const found = page.querySelector<HTMLSelectElement>(`[aria-label='${label}']`);
+      if (!found) throw new Error(`no ${label}`);
+      return found;
+    };
+    const pick = (label: string, value: string) =>
+      act(() => {
+        const one = field(label);
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set?.call(one, value);
+        one.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+    const switchToFable = async () => {
+      press(page, "Switch");
+      await settled();
+      pick("Harness for the switch of chief", "pi");
+      await settled();
+      pick("Model for the switch of chief", "anthropic/fable");
+      await act(async () => page.querySelector("form")?.requestSubmit());
+      await settled();
+      expect(page.querySelector("#switch-title")).toBeNull();
+    };
+    const switched = /^Switched @chief to .+ on a fresh session\.$/;
+
+    await newSession();
+    expect(notes()).toEqual([fresh]);
+    // The fresh session's pane arrives: the note stays until it is dismissed.
+    act(() => root?.render(card(host.bridge, "pane-b")));
+    expect(notes()).toEqual([fresh]);
+    press(page, "Dismiss new session note for Chief of Staff");
+    expect(notes()).toEqual([]);
+
+    // A switch after a new session takes the note's place, and the new session's note does
+    // not come back once the switch's is dismissed.
+    await newSession();
+    await switchToFable();
+    expect(notes()).toEqual([expect.stringMatching(switched)]);
+    press(page, "Dismiss switch note for Chief of Staff");
+    expect(notes()).toEqual([]);
+
+    // A new session after a switch takes its note's place, likewise.
+    await switchToFable();
+    expect(notes()).toEqual([expect.stringMatching(switched)]);
+    await newSession();
+    expect(notes()).toEqual([fresh]);
+    press(page, "Dismiss new session note for Chief of Staff");
+    expect(notes()).toEqual([]);
+  });
 });
 
 describe("a task's terminal, from the board", () => {
