@@ -12,7 +12,7 @@ import { keep, kept } from "./layout";
 import { LinkifiedText } from "./markdown";
 import { MemberNote } from "./MemberNote";
 import { Dialog, Icon, ICONS, IconButton, Lamp, Problem } from "./parts";
-import { hasTier, outlivesTasks } from "./roles";
+import { outlivesTasks } from "./roles";
 import { asTerminal, columnOf, COLUMNS, inHand, runsNow, memberLine, memberNow, stateWords, taskTerminals, terminalTitle, unsaid } from "./words";
 import { roleName } from "./projectForms";
 
@@ -587,7 +587,6 @@ function WorkerRow({
       ? member.stopped || member.off === "ended" || member.off === "ready" || member.held !== null
       : member.stopped || member.off === "ended" || member.held !== null);
   const label = roleName(member.role);
-  const tierless = !hasTier(member.role);
   return (
     <tr
       data-shade={lane.shade}
@@ -606,21 +605,7 @@ function WorkerRow({
           ) : null}
         </div>
         <span className="row-meta">
-          {isBackup ? (
-            <>backup of @{member.backupOf}</>
-          ) : member.tier ? (
-            <>
-              <span className="meta-tier" data-tier={member.tier}>
-                {member.tier}
-              </span>{" "}
-              <span className="meta-role">{label}</span>
-            </>
-          ) : (
-            <span className="meta-role" data-tierless={tierless ? "true" : undefined}>
-              {label}
-            </span>
-          )}{" "}
-          · {memberLine(member)}
+          {isBackup ? `backup of @${member.backupOf}` : member.tier ? `${member.tier} ${label}` : label} · {memberLine(member)}
         </span>
         {runsNow(member) ? <span className="row-runs">{runsNow(member)}</span> : null}
         <span className="row-status" data-state={now.lamp}>

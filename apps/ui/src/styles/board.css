@@ -202,34 +202,8 @@ tr[data-backup="true"] > th.row-head {
   box-shadow: inset 3px 0 0 color-mix(in srgb, var(--group-accent, var(--line)) 45%, transparent);
 }
 tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), transparent 45%); }
-/* Under the name: tier dot or matching role dot for tier-less roles (lead, designer), then harness & model. */
+/* Under the name: tier and role (or backup of @name), then harness & model, all in one plain muted line. */
 .row-meta { display: block; margin-top: 5px; font: 11px/1.45 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
-.row-meta .meta-role { color: var(--text); font-weight: 600; }
-.row-meta .meta-role[data-tierless="true"]::before {
-  content: "";
-  display: inline-block;
-  width: 6px;
-  height: 6px;
-  margin-right: 5px;
-  border-radius: 50%;
-  vertical-align: 1px;
-  background: var(--group-accent, var(--slate));
-}
-.row-meta .meta-tier { color: var(--text); font-weight: 600; white-space: nowrap; }
-.row-meta .meta-tier::before {
-  content: "";
-  display: inline-block;
-  width: 6px;
-  height: 6px;
-  margin-right: 5px;
-  border-radius: 50%;
-  vertical-align: 1px;
-  background: var(--tier, var(--slate));
-}
-.row-meta .meta-tier[data-tier="critical"] { --tier: var(--danger); }
-.row-meta .meta-tier[data-tier="complex"] { --tier: var(--amber); }
-.row-meta .meta-tier[data-tier="standard"] { --tier: var(--accent); }
-.row-meta .meta-tier[data-tier="light"] { --tier: var(--sky); }
 /* A member changed while its terminal runs: what that terminal runs, over what it reports. */
 .row-runs { display: block; margin-top: 4px; font: 11px/1.45 var(--mono); color: var(--sky); overflow-wrap: anywhere; }
 .row-status { display: block; margin-top: 6px; font: 600 11px var(--mono); color: var(--muted); overflow-wrap: anywhere; }

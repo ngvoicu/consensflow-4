@@ -79,7 +79,6 @@ describe("the board", () => {
     expect(text(page.querySelector(".group-count"))).toBe("2 members");
     expect(texts(page, "tr[data-role='worker'] .row-name")).toEqual(["@w1", "@w2"]);
     expect(texts(page, "tr[data-role='worker'] .row-meta")).toEqual(["standard worker · Codex · small", "standard worker · Pi"]);
-    expect(page.querySelector("tr[data-role='worker'] .meta-tier")?.getAttribute("data-tier")).toBe("standard");
     expect(text(page.querySelector("tr[data-role='chief'] .row-name"))).toBe("Chief of Staff");
     expect([...page.querySelectorAll("tr[data-role='worker']")].map((row) => row.getAttribute("data-shade"))).toEqual(["odd", "even"]);
   });
@@ -89,7 +88,7 @@ describe("the board", () => {
     expect(text(page.querySelector(".group-count"))).toBe("1 member");
   });
 
-  it("groups distinct roles into separate bands (Leads first) with independent folding, tier dots, and backup badges", () => {
+  it("groups distinct roles into separate bands (Leads first) with independent folding and backup badges", () => {
     const team = [
       member("d1", { role: "designer", tier: null }),
       member("w-light", { role: "worker", tier: "light" }),
@@ -104,8 +103,6 @@ describe("the board", () => {
     expect(texts(page, "tbody[data-group='worker'] tr[data-member] .row-name")).toEqual(["@w-crit", "@w-crit-bk", "@w-light"]);
     expect(text(page.querySelector("tr[data-member='w-crit-bk'] .row-meta"))).toContain("backup of @w-crit");
     expect(page.querySelector("tr[data-member='lead1']")?.getAttribute("data-lead-index")).toBeNull();
-    expect(page.querySelector("tr[data-member='lead1'] .meta-role")?.getAttribute("data-tierless")).toBe("true");
-    expect(page.querySelector("tr[data-member='d1'] .meta-role")?.getAttribute("data-tierless")).toBe("true");
     // Folding only the Workers band keeps Leads/Reviewers/Image designers open.
     localStorage.setItem("cf4.layout.board.groups.p", JSON.stringify(["worker"]));
     const foldedPage = drawn(<BoardPage bridge={bridge} board={board([chief(), ...team])} actions={actions()} />);
