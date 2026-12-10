@@ -163,7 +163,9 @@ fn osc_status_words(status: &cf_proto::Osc7501Record) -> String {
         ProgramState::Error => "error",
     }
     .to_owned();
-    if let Some(msg) = status.msg.as_deref().filter(|msg| !msg.is_empty()) {
+    // What it said while working stays behind once it is idle: said only while it stands (the app's words too).
+    let stands = matches!(status.state, ProgramState::Working | ProgramState::Blocked | ProgramState::Error);
+    if let Some(msg) = status.msg.as_deref().filter(|msg| stands && !msg.is_empty()) {
         let _ = write!(word, ": {msg}");
     }
     word
@@ -225,7 +227,8 @@ fn task_line(task: &TaskView, members: &[MemberView], tasks: &[TaskView]) -> Str
     let holder = match (&task.assignee, &task.routed) {
         (Some(name), _) => name.clone(),
         (None, Some(route)) => format!("the {}", route_words(route)),
-        (None, None) => "nobody".to_owned(),
+        // Nobody's until the task it continues is accepted: then whoever ran that one.
+        (None, None) => task.continue_from.as_ref().map_or_else(|| "nobody".to_owned(), |prev| format!("after {prev}")),
     };
     let mut line = format!("{}  {}  {}  {}", task.id, task_state(task, members), holder, task.title);
     if task.state == TaskState::Lined {
@@ -306,10 +309,33 @@ fn task_line(task: &TaskView, members: &[MemberView], tasks: &[TaskView]) -> Str
     line
 }
 
+/// Why a task in `name`'s line waits there.
+fn waits_in_line_for(task: &TaskView, name: &str) -> String {
+    match &task.slot_wait {
+        Some(cf_proto::SlotWait::Busy { member, holding }) => {
+            format!("It waits in line for {member} holding {}.", holding.join(", "))
+        }
+        Some(cf_proto::SlotWait::Stopped { member }) => format!("It waits in line for {member} ({member} is stopped)."),
+        Some(cf_proto::SlotWait::Resting { member }) => {
+            format!("It waits in line for {member} ({member} is cooling down).")
+        }
+        None => match task.needs.as_deref().filter(|needs| !needs.is_empty()) {
+            Some(needs) => format!("It waits on {}, then goes to {name}.", needs.join(", ")),
+            None => format!("It waits in line for {name}."),
+        },
+        Some(_) => format!("It waits in line for {name}."),
+    }
+}
+
 /// How a task given by role and tier went: to whom, or into whose line; and the tier asked,
-/// when it went to the nearest one held.
+/// when it went to the nearest one held. One given by name says only why it waits in line.
 fn route_line(task: &TaskView) -> Option<String> {
-    let route = task.routed.as_ref()?;
+    let Some(route) = task.routed.as_ref() else {
+        return match (&task.assignee, task.state) {
+            (Some(name), TaskState::Lined) => Some(waits_in_line_for(task, name)),
+            _ => None,
+        };
+    };
     let slot = route_slot_label(route);
     let went = match (&task.assignee, task.state) {
         (None, TaskState::Lined) => match &task.slot_wait {
@@ -332,22 +358,7 @@ fn route_line(task: &TaskView) -> Option<String> {
             },
         },
         (None, _) => return None,
-        (Some(name), TaskState::Lined) => match &task.slot_wait {
-            Some(cf_proto::SlotWait::Busy { member, holding }) => {
-                format!("It waits in line for {member} holding {}.", holding.join(", "))
-            }
-            Some(cf_proto::SlotWait::Stopped { member }) => {
-                format!("It waits in line for {member} ({member} is stopped).")
-            }
-            Some(cf_proto::SlotWait::Resting { member }) => {
-                format!("It waits in line for {member} ({member} is cooling down).")
-            }
-            None => match task.needs.as_deref().filter(|needs| !needs.is_empty()) {
-                Some(needs) => format!("It waits on {}, then goes to {name}.", needs.join(", ")),
-                None => format!("It waits in line for {name}."),
-            },
-            Some(_) => format!("It waits in line for {name}."),
-        },
+        (Some(name), TaskState::Lined) => waits_in_line_for(task, name),
         (Some(name), _) => match route.tier {
             Some(_) => format!("Given by role and tier to {name}, a {slot}."),
             None => format!("Given by role to {name}, a {slot}."),
@@ -1872,5 +1883,48 @@ mod tests {
         // Shown, not checked: nothing is said of who was told.
         let shown = reply_at(Channel::Cli, Some(MemberRole::Chief), &BoardCall::TaskShow { task_id: None }, &reply, 0);
         assert!(!shown.contains("was told"), "{shown}");
+    }
+
+    #[test]
+    fn what_a_terminal_said_is_shown_only_while_it_works_waits_or_errs() {
+        for (state, shown) in [
+            (ProgramState::Working, "working: building"),
+            (ProgramState::Blocked, "blocked: building"),
+            (ProgramState::Error, "error: building"),
+            (ProgramState::Idle, "idle"),
+            (ProgramState::Done, "idle (turn ended)"),
+        ] {
+            assert_eq!(osc_status_words(&osc(state, Some("building"))), shown);
+        }
+    }
+
+    #[test]
+    fn a_task_given_by_name_says_why_it_waits_and_one_after_a_task_in_line_says_after_it() {
+        let lined = TaskView {
+            state: TaskState::Lined,
+            assignee: Some("ar1".to_owned()),
+            parent_feature_id: None,
+            needs: None,
+            slot_wait: Some(cf_proto::SlotWait::Resting { member: "ar1".to_owned() }),
+            ..a_task()
+        };
+        let said = reply(&BoardReply::Task { task: lined.clone() });
+        assert!(said.contains("T-1  in line  ar1  Say hi  (ar1 is cooling down)\n"), "{said}");
+        assert!(said.contains("It waits in line for ar1 (ar1 is cooling down).\n"), "{said}");
+        assert_eq!(route_line(&TaskView { state: TaskState::Queued, slot_wait: None, ..lined.clone() }), None);
+
+        let after = TaskView {
+            id: "T-2".to_owned(),
+            assignee: None,
+            assignee_role: None,
+            needs: Some(vec!["T-1".to_owned()]),
+            continue_from: Some("T-1".to_owned()),
+            slot_wait: None,
+            ..lined
+        };
+        let said = reply(&BoardReply::Task { task: after.clone() });
+        assert!(said.starts_with("T-2  in line  after T-1  Say hi  (needs T-1)\n"), "{said}");
+        assert!(said.contains("Continues: T-1\n") && !said.contains("nobody"), "{said}");
+        assert_eq!(route_line(&after), None);
     }
 }

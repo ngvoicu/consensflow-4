@@ -73,20 +73,35 @@ impl Board {
         }
         let now = self.now();
         if self.ledger.member_cooldown_active(primary.id, now)?.is_some() {
-            // Only taking roles route tasks to a separate backup member row; Leads swap runs in place.
-            let backup = if primary.role.takes_tasks() {
-                match self.ledger.backup_of(primary.id)? {
-                    Some(b) if !b.stopped && !b.left && self.ledger.member_cooldown_active(b.id, now)?.is_none() => {
-                        Some(b)
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            return Ok(backup);
+            return self.eligible_backup_for(primary, now);
         }
         Ok(Some(primary.clone()))
+    }
+
+    /// The backup that runs `primary`'s next task while `primary` rests: its unstopped,
+    /// un-resting backup. Only taking roles move a task to a separate backup row (a lead swaps
+    /// runs in place), and a backup has none of its own (`A11-06`).
+    pub(super) fn eligible_backup_for(&self, primary: &Member, now: u64) -> Result<Option<Member>, BoardError> {
+        if !primary.role.takes_tasks() {
+            return Ok(None);
+        }
+        match self.ledger.backup_of(primary.id)? {
+            Some(b) if !b.stopped && !b.left && self.ledger.member_cooldown_active(b.id, now)?.is_none() => Ok(Some(b)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Who runs a task given by name to `member` now, its slot being free: `member`; while
+    /// `member` rests, its eligible backup, except for a continuation (`--after`), whose
+    /// archived session is `member`'s; else nobody, and the task waits in `member`'s line.
+    pub(super) fn named_runner(&self, task: &Task, member: &Member, now: u64) -> Result<Option<Member>, BoardError> {
+        if self.ledger.member_cooldown_active(member.id, now)?.is_none() {
+            return Ok(Some(member.clone()));
+        }
+        if task.continue_from_task_id.is_some() {
+            return Ok(None);
+        }
+        self.eligible_backup_for(member, now)
     }
 
     /// Who takes a task of a role and tier now: checks every instance holding `(role, tier)` in
@@ -146,19 +161,18 @@ impl Board {
             }
         };
 
-        // 1. Named tasks lined for this slot's primary (or legacy backup line).
-        if !primary.stopped {
-            for task in self.ledger.lined_for(primary.id)? {
-                if self.ledger.task_dependencies_unfinished(task.id)?.is_empty() {
-                    consider(Candidate::Named { task, target: primary.clone() });
-                    break;
+        // 1. Named tasks lined for this slot's primary (or legacy backup line): the first that can
+        // run now. While its member rests one goes to the backup, or waits; a continuation waits
+        // for its own member, and the next behind it may go.
+        let now = self.now();
+        let lines = [Some(&primary).filter(|p| !p.stopped), backup.as_ref().filter(|b| !b.stopped && !b.left)];
+        for member in lines.into_iter().flatten() {
+            for task in self.ledger.lined_for(member.id)? {
+                if !self.ledger.task_dependencies_unfinished(task.id)?.is_empty() {
+                    continue;
                 }
-            }
-        }
-        if let Some(backup) = backup.as_ref().filter(|b| !b.stopped && !b.left) {
-            for task in self.ledger.lined_for(backup.id)? {
-                if self.ledger.task_dependencies_unfinished(task.id)?.is_empty() {
-                    consider(Candidate::Named { task, target: backup.clone() });
+                if let Some(target) = self.named_runner(&task, member, now)? {
+                    consider(Candidate::Named { task, target });
                     break;
                 }
             }
@@ -185,6 +199,10 @@ impl Board {
 
         match best {
             Some(Candidate::Named { task, target }) => {
+                // Moved to the backup while its member rests: the task keeps who it was first given to.
+                if task.assignee != Some(target.id) {
+                    self.ledger.task_set_assignee(task.id, Some(target.id), now)?;
+                }
                 let from = task.given_by.map_or(Party::Person, Party::Member);
                 let task = self.reread(task.id)?;
                 self.given_now(&task, &target, from)?;

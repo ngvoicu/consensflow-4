@@ -800,3 +800,152 @@ fn slot_wait_resting_when_primary_and_backup_rest_and_when_primary_rests_alone()
     assert_eq!((given.state, holder(&board3, &given).as_deref()), (TaskState::Queued, Some("w1-backup")));
     assert_eq!(board3.task_view(&given).unwrap().slot_wait, None);
 }
+
+/// `#3`: a task given by name to a resting member goes to its free backup at once, keeping who
+/// it was given to; the same call made again is that task, not a new one.
+#[test]
+fn a_task_given_by_name_to_a_resting_member_goes_to_its_free_backup() {
+    let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
+    let backup = board.member_backup(&Caller::Person, &project, "w1", None, &runs_on("codex"), "p-b1").unwrap();
+    let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+    board.record_cooldown(w1.id, 70_000, "quota").unwrap();
+
+    let task = board.task_new_given(&lead, &project, "Fix", "Do it.", "w1").unwrap();
+    assert_eq!((task.state, task.assignee, task.first_given_to), (TaskState::Queued, Some(backup.id), Some(w1.id)));
+    let given = board.ledger().unread_for_member(backup.id).unwrap();
+    assert_eq!(given.iter().map(|m| (m.kind, m.task_id)).collect::<Vec<_>>(), [(MessageKind::Task, Some(task.id))]);
+    assert!(board.ledger().unread_for_member(w1.id).unwrap().is_empty(), "nothing of it is w1's");
+
+    let Err(BoardError::Refused(why)) = board.task_new_given(&lead, &project, "Fix", "Do it.", "w1") else {
+        panic!("the same call made again is the same task")
+    };
+    assert!(why.contains(&task_label(task.id)) && why.contains("given to w1-backup since"), "{why}");
+    assert_eq!(board.ledger().tasks(project.id).unwrap().len(), 2, "the feature, its task, and no other");
+}
+
+/// `#3`: with no backup free to run it, a task given by name to a resting member waits in that
+/// member's line, said to wait for its rest; once its backup is free (or the rest ends) it goes.
+#[test]
+fn a_task_given_by_name_to_a_resting_member_with_no_free_backup_waits_resting() {
+    let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
+    let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+    board.record_cooldown(w1.id, 70_000, "quota").unwrap();
+    let resting = Some(cf_proto::SlotWait::Resting { member: "w1".to_owned() });
+
+    // No backup at all: it waits for w1, and goes to w1 when its rest is cleared.
+    let alone = board.task_new_given(&lead, &project, "Alone", "", "w1").unwrap();
+    assert_eq!((alone.state, alone.assignee), (TaskState::Lined, Some(w1.id)));
+    assert_eq!(board.task_view(&alone).unwrap().slot_wait, resting);
+    let all = board.ledger().tasks(project.id).unwrap();
+    let shown = board.task_views(project.id, &all).unwrap();
+    assert_eq!(shown.iter().find(|t| t.id == task_label(alone.id)).unwrap().slot_wait, resting);
+    board.clear_cooldown(w1.id).unwrap();
+    let alone = board.reread(alone.id).unwrap();
+    assert_eq!((alone.state, alone.assignee), (TaskState::Queued, Some(w1.id)));
+    let w1_caller = board.caller(Some("p-w1")).unwrap();
+    board.task_finish(&w1_caller, Some(alone.id), "done").unwrap();
+    board.accepted(board.may_accept(&lead, &project, alone.id).unwrap().id).unwrap();
+
+    // A backup resting too: it waits; the backup's rest cleared, the board moves it there.
+    let backup = board.member_backup(&Caller::Person, &project, "w1", None, &runs_on("codex"), "p-b1").unwrap();
+    board.record_cooldown(w1.id, 70_000, "quota").unwrap();
+    board.record_cooldown(backup.id, 70_000, "quota").unwrap();
+    let both = board.task_new_given(&lead, &project, "Both rest", "", "w1").unwrap();
+    assert_eq!((both.state, both.assignee), (TaskState::Lined, Some(w1.id)));
+    assert_eq!(board.task_view(&both).unwrap().slot_wait, resting);
+    board.clear_cooldown(backup.id).unwrap();
+    let both = board.reread(both.id).unwrap();
+    assert_eq!((both.state, both.assignee, both.first_given_to), (TaskState::Queued, Some(backup.id), Some(w1.id)));
+}
+
+/// `#3`: a task in line for a member by name, its member resting by the time its slot is free,
+/// goes to the member's free backup.
+#[test]
+fn a_named_task_in_line_goes_to_the_backup_when_its_member_rests_by_the_time_the_slot_frees() {
+    let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
+    let backup = board.member_backup(&Caller::Person, &project, "w1", None, &runs_on("codex"), "p-b1").unwrap();
+    let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+    let w1_caller = board.caller(Some("p-w1")).unwrap();
+    let first = board.task_new_given(&lead, &project, "First", "", "w1").unwrap();
+    let second = board.task_new_given(&lead, &project, "Second", "", "w1").unwrap();
+    assert_eq!((second.state, second.assignee), (TaskState::Lined, Some(w1.id)));
+
+    board.record_cooldown(w1.id, 70_000, "quota").unwrap();
+    let busy = cf_proto::SlotWait::Busy { member: "w1".to_owned(), holding: vec![task_label(first.id)] };
+    assert_eq!(board.task_view(&second).unwrap().slot_wait, Some(busy));
+    board.task_finish(&w1_caller, Some(first.id), "done").unwrap();
+    board.accepted(board.may_accept(&lead, &project, first.id).unwrap().id).unwrap();
+    let second = board.reread(second.id).unwrap();
+    assert_eq!(
+        (second.state, second.assignee, second.first_given_to),
+        (TaskState::Queued, Some(backup.id), Some(w1.id))
+    );
+}
+
+/// `#3 × #4`: a continuation (`--after`) is never moved to a resting member's backup: its
+/// archived session is the member's. It waits, said to wait for the rest though the backup is
+/// free, and lets a task behind it in the same line go to the backup meanwhile.
+#[test]
+fn a_continuation_waits_for_its_resting_member_and_is_never_moved_to_the_backup() {
+    // Given after a finished task while its member rests: written as a continuation before it
+    // is given, so it waits rather than going to the backup.
+    let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
+    let backup = board.member_backup(&Caller::Person, &project, "w1", None, &runs_on("codex"), "p-b1").unwrap();
+    let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+    let w1_caller = board.caller(Some("p-w1")).unwrap();
+    let resting = Some(cf_proto::SlotWait::Resting { member: "w1".to_owned() });
+    let t1 = board.task_new_given(&lead, &project, "Part 1", "", "w1").unwrap();
+    board.task_finish(&w1_caller, Some(t1.id), "part 1").unwrap();
+    board.accepted(board.may_accept(&lead, &project, t1.id).unwrap().id).unwrap();
+    board.record_cooldown(w1.id, 70_000, "quota").unwrap();
+    let t2 = board.task_new_after(&lead, &project, "Part 2", "", t1.id, None, &[]).unwrap();
+    assert_eq!((t2.state, t2.assignee, t2.continue_from_task_id), (TaskState::Lined, Some(w1.id), Some(t1.id)));
+    assert_eq!(board.task_view(&t2).unwrap().slot_wait, resting);
+    assert!(board.ledger().open_task_of(backup.id).unwrap().is_none());
+    board.clear_cooldown(w1.id).unwrap();
+    let t2 = board.reread(t2.id).unwrap();
+    assert_eq!((t2.state, t2.assignee), (TaskState::Queued, Some(w1.id)));
+
+    // In line ahead of a task by name when its member starts resting: the continuation waits,
+    // and the task behind it goes to the backup.
+    board.task_finish(&w1_caller, Some(t2.id), "part 2").unwrap();
+    let t3 = board.task_new_after(&lead, &project, "Part 3", "", t2.id, None, &[]).unwrap();
+    let other = board.task_new_given(&lead, &project, "Other", "", "w1").unwrap();
+    assert_eq!((t3.state, other.state), (TaskState::Lined, TaskState::Lined));
+    board.record_cooldown(w1.id, 70_000, "quota").unwrap();
+    board.accepted(board.may_accept(&lead, &project, t2.id).unwrap().id).unwrap();
+    let (t3, other) = (board.reread(t3.id).unwrap(), board.reread(other.id).unwrap());
+    assert_eq!((t3.state, t3.assignee), (TaskState::Lined, Some(w1.id)));
+    assert_eq!((other.state, other.assignee), (TaskState::Queued, Some(backup.id)));
+    let backup_caller = board.caller(Some("p-b1")).unwrap();
+    board.task_finish(&backup_caller, Some(other.id), "other").unwrap();
+    board.accepted(board.may_accept(&lead, &project, other.id).unwrap().id).unwrap();
+    let t3 = board.reread(t3.id).unwrap();
+    assert_eq!((t3.state, t3.assignee), (TaskState::Lined, Some(w1.id)), "the free backup does not take it");
+    assert_eq!(board.task_view(&t3).unwrap().slot_wait, resting);
+    board.clear_cooldown(w1.id).unwrap();
+    assert_eq!(board.reread(t3.id).unwrap().state, TaskState::Queued);
+}
+
+/// `#3 × #4`: a task its backup ran is continued (`--after`) by that backup, whose archived
+/// session it is; a task given by name to the backup is still refused.
+#[test]
+fn an_after_on_a_task_its_backup_ran_goes_to_the_backup_and_naming_the_backup_stays_refused() {
+    let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
+    let backup = board.member_backup(&Caller::Person, &project, "w1", None, &runs_on("codex"), "p-b1").unwrap();
+    let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+    let backup_caller = board.caller(Some("p-b1")).unwrap();
+    board.record_cooldown(w1.id, 70_000, "quota").unwrap();
+    let t1 = board.task_new_given(&lead, &project, "Part 1", "", "w1").unwrap();
+    assert_eq!(t1.assignee, Some(backup.id));
+    board.task_finish(&backup_caller, Some(t1.id), "part 1").unwrap();
+    board.accepted(board.may_accept(&lead, &project, t1.id).unwrap().id).unwrap();
+
+    let t2 = board.task_new_after(&lead, &project, "Part 2", "", t1.id, None, &[]).unwrap();
+    assert_eq!((t2.state, t2.assignee, t2.continue_from_task_id), (TaskState::Queued, Some(backup.id), Some(t1.id)));
+    let Err(BoardError::Refused(why)) = board.task_new_given_as(&lead, &project, "Other", "", "w1-backup", None, &[])
+    else {
+        panic!("a task by name to a backup is refused")
+    };
+    assert!(why.contains("w1-backup is a backup") && why.contains("Give it to w1"), "{why}");
+}

@@ -605,3 +605,80 @@ fn a11_07_a_finish_and_a_delete_leave_nothing_unread_of_the_task() {
         demo.board.ledger().unread_for_member(chief).unwrap().iter().map(|m| (m.kind, m.task_id)).collect();
     assert!(left.iter().all(|(_, task_id)| task_id.is_some()), "{left:?}");
 }
+
+/// `#4`: `--after` a task still waiting in line for a slot: the continuation waits, nobody's,
+/// chains (`T-1 → T-2 → T-3`) before T-1 starts, and on each accept follows whoever ran the task
+/// it continues. A backlog task, a lead's feature in line, or a role the slot is not, is refused.
+#[test]
+fn an_after_on_a_task_in_line_for_a_slot_waits_nobodys_then_follows_whoever_ran_it() {
+    let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
+    let chief = board.caller(Some("p-chief")).unwrap();
+    let w1_caller = board.caller(Some("p-w1")).unwrap();
+    let w1 = member_of(&w1_caller).id;
+    let routed = |title: &str| board.task_new_routed(&lead, &project, title, "", MemberRole::Worker, Tier::Standard);
+    let t0 = routed("Busy").unwrap();
+    let t1 = routed("Part 1").unwrap();
+    assert_eq!((t1.state, t1.assignee), (TaskState::Lined, None));
+
+    let t2 = board.task_new_after(&lead, &project, "Part 2", "", t1.id, None, &[]).unwrap();
+    assert_eq!((t2.state, t2.assignee, t2.route), (TaskState::Lined, None, None));
+    assert_eq!(t2.continue_from_task_id, Some(t1.id));
+    assert_eq!(board.ledger().task_dependencies_of(t2.id).unwrap(), vec![t1.id]);
+    let t3 = board.task_new_after(&lead, &project, "Part 3", "", t2.id, Some(MemberRole::Worker), &[]).unwrap();
+    assert_eq!((t3.state, t3.assignee, t3.continue_from_task_id), (TaskState::Lined, None, Some(t2.id)));
+    assert_eq!(board.ledger().task_dependencies_of(t3.id).unwrap(), vec![t2.id]);
+    let shown = board.task_view(&t2).unwrap();
+    assert_eq!((shown.assignee, shown.continue_from), (None, Some(task_label(t1.id))));
+
+    // Refused: a role its slot is not, a backlog task, a lead's feature waiting in line.
+    let wrong = board.task_new_after(&lead, &project, "No", "", t1.id, Some(MemberRole::Reviewer), &[]).unwrap_err();
+    assert!(wrong.to_string().contains("waits for the standard workers, not a reviewer"), "{wrong}");
+    let backlog = board.task_new(&lead, &project, "Backlog", "").unwrap();
+    let unheld = board.task_new_after(&lead, &project, "No", "", backlog.id, None, &[]).unwrap_err();
+    assert!(unheld.to_string().contains("has no team member assigned"), "{unheld}");
+    let feature = board.task_new_routed_with_needs(&chief, &project, "F2", "", MemberRole::Lead, None, &[]).unwrap();
+    assert_eq!((feature.state, feature.assignee), (TaskState::Lined, None));
+    let of_lead = board.task_new_after(&chief, &project, "No", "", feature.id, None, &[]).unwrap_err();
+    assert!(of_lead.to_string().contains("waits for the leads"), "{of_lead}");
+
+    // T-1 runs on w1; on its accept T-2 follows w1, and T-3 waits on, nobody's, for T-2.
+    board.task_finish(&w1_caller, Some(t0.id), "busy").unwrap();
+    board.accepted(board.may_accept(&lead, &project, t0.id).unwrap().id).unwrap();
+    assert_eq!(board.reread(t1.id).unwrap().assignee, Some(w1));
+    assert_eq!(board.reread(t2.id).unwrap().assignee, None, "nobody's until T-1 is accepted");
+    board.task_finish(&w1_caller, Some(t1.id), "part 1").unwrap();
+    board.accepted(board.may_accept(&lead, &project, t1.id).unwrap().id).unwrap();
+    let (t2, t3) = (board.reread(t2.id).unwrap(), board.reread(t3.id).unwrap());
+    assert_eq!((t2.state, t2.assignee), (TaskState::Queued, Some(w1)));
+    assert_eq!((t3.state, t3.assignee), (TaskState::Lined, None));
+    board.task_finish(&w1_caller, Some(t2.id), "part 2").unwrap();
+    board.accepted(board.may_accept(&lead, &project, t2.id).unwrap().id).unwrap();
+    let t3 = board.reread(t3.id).unwrap();
+    assert_eq!((t3.state, t3.assignee), (TaskState::Queued, Some(w1)));
+}
+
+/// `#4`: a task moved to the backup while it ran is continued by the backup: the task after
+/// it follows the backup on its accept, whose archived session it continues.
+#[test]
+fn an_after_follows_the_backup_its_task_moved_to_before_it_was_accepted() {
+    let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
+    let backup = board.member_backup(&Caller::Person, &project, "w1", None, &runs_on("codex"), "p-b1").unwrap();
+    let w1_caller = board.caller(Some("p-w1")).unwrap();
+    let w1 = member_of(&w1_caller).id;
+    let routed = |title: &str| board.task_new_routed(&lead, &project, title, "", MemberRole::Worker, Tier::Standard);
+    let t0 = routed("Busy").unwrap();
+    let t1 = routed("Part 1").unwrap();
+    let t2 = board.task_new_after(&lead, &project, "Part 2", "", t1.id, None, &[]).unwrap();
+    assert_eq!((t2.state, t2.assignee), (TaskState::Lined, None));
+
+    board.task_finish(&w1_caller, Some(t0.id), "busy").unwrap();
+    board.accepted(board.may_accept(&lead, &project, t0.id).unwrap().id).unwrap();
+    assert_eq!(board.reread(t1.id).unwrap().assignee, Some(w1));
+    board.moved_to_backup(w1, t1.id, "quota").unwrap().unwrap();
+    assert_eq!(board.reread(t1.id).unwrap().assignee, Some(backup.id));
+    let backup_caller = board.caller(Some("p-b1")).unwrap();
+    board.task_finish(&backup_caller, Some(t1.id), "part 1").unwrap();
+    board.accepted(board.may_accept(&lead, &project, t1.id).unwrap().id).unwrap();
+    let t2 = board.reread(t2.id).unwrap();
+    assert_eq!((t2.state, t2.assignee), (TaskState::Queued, Some(backup.id)));
+}

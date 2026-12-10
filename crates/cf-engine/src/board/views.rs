@@ -22,9 +22,9 @@ fn is_in_hand_task(state: TaskState) -> bool {
     matches!(state, TaskState::Queued | TaskState::Working | TaskState::Waiting | TaskState::Done)
 }
 
-/// Why a `Lined` task has not started. `resting`: the members on an active cooldown; a routed
-/// task does not go to a resting holder (it goes to its free backup, or waits), so a resting
-/// holder is no free one (`A11-06`).
+/// Why a `Lined` task has not started. `resting`: the members on an active cooldown; a task
+/// does not go to a resting holder (it goes to its free backup, or waits; a continuation
+/// waits), so a resting holder is no free one (`A11-06`).
 fn slot_wait_from(
     task: &Task,
     active_members: &[&Member],
@@ -79,9 +79,12 @@ fn slot_wait_from(
                 continue;
             }
         }
-        // A routed task skips a resting holder: its unstopped, non-resting backup runs it, or nobody does.
-        let rests = task.assignee.is_none() && resting.contains(&holder.id);
-        let backup_free = holder.role.takes_tasks() && backup.is_some_and(|b| !b.stopped && !resting.contains(&b.id));
+        // A task skips a resting holder: its unstopped, non-resting backup runs it, or nobody does.
+        // A continuation waits for its own member's session, backup or not.
+        let rests = resting.contains(&holder.id);
+        let backup_free = task.continue_from_task_id.is_none()
+            && holder.role.takes_tasks()
+            && backup.is_some_and(|b| !b.stopped && !resting.contains(&b.id));
         if rests && !backup_free {
             resting_names.push(holder.name.clone());
             continue;

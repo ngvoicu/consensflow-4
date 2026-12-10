@@ -42,7 +42,9 @@ export function stateWords(task: TaskView, holder?: MemberView | null): string {
           ? task.routed.tier
             ? `Queued for ${task.routed.tier} ${task.routed.role}`
             : `Queued for ${task.routed.role}`
-          : "Queued";
+          : task.continueFrom
+            ? `Queued (after ${task.continueFrom})`
+            : "Queued";
     case "finished":
       return holder?.role === "lead" ? "Finished by lead" : "Finished";
     case "cancelled":
