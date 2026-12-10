@@ -220,6 +220,27 @@ mod tests {
                                 "counsel must not be given ask:\n{rendered}"
                             );
                             assert!(rendered.contains("~/Music") && rendered.contains("~/Pictures"), "{rendered}");
+                            // Counsel stays strictly read-only: no git permission, no shared-folder commit rule.
+                            assert!(
+                                rendered.contains("strictly **read-only**")
+                                    && rendered.contains("never run mutating version-control commands")
+                                    && !rendered.contains("normal git operations")
+                                    && !rendered.contains("When committing"),
+                                "counsel must stay strictly read-only:\n{rendered}"
+                            );
+                        } else {
+                            // One shared-folder rule for every other role (the single place for git safety).
+                            for clause in [
+                                "per-task worktrees unless explicitly asked",
+                                "Do not switch branches while another teammate is actively editing this folder",
+                                "When committing, leave out files a teammate is still changing",
+                                "resetting, stashing, or cleaning",
+                            ] {
+                                assert!(
+                                    rendered.contains(clause),
+                                    "{role:?} missing shared-folder {clause:?}:\n{rendered}"
+                                );
+                            }
                         }
                         if role.coordinates() {
                             let effective_own = role.has_own_hands() && own_hands;
@@ -232,7 +253,19 @@ mod tests {
                                 let cmd_pos = rendered.find("## Commands").expect("missing ## Commands");
                                 assert!(rule_pos < cmd_pos, "OPERATING RULE must precede ## Commands:\n{rendered}");
                             }
-                            assert!(rendered.contains("No worktrees"), "{rendered}");
+                            // Normal git operations are the coordinator's call (do or delegate), never banned.
+                            assert!(
+                                !rendered.contains("commit, push")
+                                    && !rendered.contains("No worktrees")
+                                    && !rendered.contains("branches, or merges"),
+                                "{role:?} must not forbid normal git operations:\n{rendered}"
+                            );
+                            if !effective_own {
+                                assert!(
+                                    rendered.contains("normal git operations (branch, commit, merge, push)"),
+                                    "{role:?} must leave normal git operations to its own judgement:\n{rendered}"
+                                );
+                            }
                             let has_leads = held.contains(&MemberRole::Lead);
                             if role == MemberRole::Chief {
                                 let needle = match channel {
@@ -368,8 +401,25 @@ mod tests {
             cut: None,
             last_words: None,
             open: &[],
+            has_history: true,
         });
         assert!(counsel_ho.contains("You are Counsel @c1 now.") && !counsel_ho.contains("lead"), "{counsel_ho}");
+        assert!(counsel_ho.contains("Before you act, check your earlier conversations"), "{counsel_ho}");
+
+        // Switched before anything was on record: it is not sent to look for an earlier conversation.
+        let fresh_ho = handover_body(&Handover {
+            role: MemberRole::Counsel,
+            name: "c1",
+            from: "pi",
+            to: "claude",
+            cause: None,
+            cut: None,
+            last_words: None,
+            open: &[],
+            has_history: false,
+        });
+        assert!(fresh_ho.contains("No earlier conversation was recorded before this switch.\n"), "{fresh_ho}");
+        assert!(!fresh_ho.contains("Before you act, check your earlier conversations"), "{fresh_ho}");
     }
 
     /// What a stored body may not hold: the `cf4` command line, a backticked tool name, or an
@@ -467,10 +517,25 @@ mod tests {
                             cut: Some(CutTurn { began: Some("10:00"), by, brief }),
                             last_words: Some(("hello", false)),
                             open: &["T-1 \"Title\" is yours, working".to_owned()],
+                            has_history: true,
                         }),
                     );
                 }
             }
+            add(
+                "handover_body no history",
+                handover_body(&Handover {
+                    role,
+                    name: "c1",
+                    from: "pi",
+                    to: "claude",
+                    cause: None,
+                    cut: None,
+                    last_words: None,
+                    open: &[],
+                    has_history: false,
+                }),
+            );
         }
         let troubles = [
             Trouble::Silent { said_then: Some("then"), said_after: Some("after"), first_line: false },

@@ -19,7 +19,7 @@ pub fn role_brief(name: &str, role: MemberRole, own_hands: bool, held: &[MemberR
         }
         Channel::Mcp => {
             "- If a team member's own sub-agent started you (your prompt did not come from the user or the board), \
-             you have no board identity: never call `cf-board` tools; answer your parent directly."
+             you have no board identity: never call the board tools listed above (`cf-board` / `mcp__cf_board__*` / `mcp__cf-board__*`); answer your parent directly."
         }
     };
     let template = match role {
@@ -118,9 +118,10 @@ fn own_hands_brief(on: bool, channel: Channel) -> String {
     } else {
         format!(
             "OPERATING RULE — Do with your own hands is off: you MUST NOT edit project files, write code, \
-             commit, push, release, or deploy directly, and MUST NOT delegate project work to your harness's \
-             own sub-agents unless the user explicitly asks you to. Delegate every project change on this \
-             board with {delegate_tool}. Reading files and running targeted verification checks stays your job. {live}"
+             release, or deploy directly, and MUST NOT delegate project work to your harness's own sub-agents \
+             unless the user explicitly asks you to. Delegate every project change on this board with \
+             {delegate_tool}. Reading files, running targeted verification checks, and normal git operations \
+             (branch, commit, merge, push) remain yours to handle directly or delegate. {live}"
         )
     }
 }

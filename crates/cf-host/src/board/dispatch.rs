@@ -734,7 +734,10 @@ impl BoardRuntime {
                     slot.live.is_some()
                 };
                 if now || !has_terminal {
-                    self.switch_member(member.id)?;
+                    self.switch_member(
+                        member.id,
+                        &lifecycle::ConvCheck::from(pre_convs.get(&PaneKey::own(member.id)).cloned()),
+                    )?;
                 } else {
                     self.wake.notify_one();
                 }
@@ -774,7 +777,10 @@ impl BoardRuntime {
                     slot.live.as_ref().is_some_and(|live| !live.is_at_rest(uptime))
                 };
                 if now || !waits {
-                    self.switch_member(member.id)?;
+                    self.switch_member(
+                        member.id,
+                        &lifecycle::ConvCheck::from(pre_convs.get(&PaneKey::own(member.id)).cloned()),
+                    )?;
                 } else {
                     self.wake.notify_one();
                 }

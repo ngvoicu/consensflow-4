@@ -559,6 +559,162 @@ async fn a_new_session_now_begins_at_once_while_a_command_of_its_harness_runs() 
     assert_eq!(earlier.iter().filter_map(|one| one.name.as_deref()).collect::<Vec<_>>(), ["sess-old"]);
 }
 
+/// A Chief whose terminal is at rest on `harness`, on the conversation `sess-new`, written down
+/// (as on its first idle): `took_up` is what its terminal took up (`None`: started on it new).
+fn chief_at_rest_on(
+    rt: &Arc<BoardRuntime>,
+    tmp: &Path,
+    harness: &str,
+    took_up: Option<Option<i64>>,
+) -> (cf_ledger::Project, cf_ledger::Member) {
+    let p = project_of(rt, tmp, "p");
+    let chief = member_on(rt, &p, "chief", MemberRole::Chief, harness, None, None);
+    rt.board.ledger().conversation_set(chief.id, None, harness, "sess-new", 1_000).unwrap();
+    let mut telling = Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0);
+    telling.status(0, Some(ProgramState::Idle));
+    let mut live = dummy_live_pane("chief-pane", "rg-chief", telling);
+    live.took_up = took_up;
+    rt.slots().insert(PaneKey::own(chief.id), TerminalSlot { live: Some(live), ..Default::default() });
+    (p, chief)
+}
+
+/// How a Chief's Switch is done.
+enum SwitchBy {
+    /// A new session asked for, its record looked at before the board's turn.
+    NewSession,
+    /// One that waited for its terminal to be at rest (`switch_when_at_rest`).
+    AtRest,
+    /// Done with what was looked at of its record given.
+    Given(lifecycle::ConvCheck),
+}
+
+/// Switches `chief` onto what it runs on now, as `by` says. Says the hand-over written to it.
+fn switched(rt: &Arc<BoardRuntime>, p: &cf_ledger::Project, chief: &cf_ledger::Member, by: SwitchBy) -> String {
+    let switch = || {
+        let ledger = rt.board.ledger();
+        let to = cf_ledger::Switch {
+            harness: chief.harness.clone(),
+            model: None,
+            effort: None,
+            model_name: None,
+            asked_at_ms: 1_000,
+            swap: false,
+            why: None,
+        };
+        ledger.switch_set(chief.id, &to).unwrap();
+    };
+    match by {
+        SwitchBy::NewSession => {
+            let call = BoardCall::MemberNewSession { name: chief.name.clone(), now: false };
+            let reply = rt.handle(None, Some(&p.slug), None, None, call).unwrap();
+            assert!(matches!(reply, BoardReply::MemberSwitched { .. }), "{reply:?}");
+        }
+        SwitchBy::AtRest => {
+            switch();
+            rt.switch_when_at_rest(chief.id);
+        }
+        SwitchBy::Given(pre_conv) => {
+            switch();
+            rt.switch_member(chief.id, &pre_conv).unwrap();
+        }
+    }
+    assert!(rt.board.ledger().switches().unwrap().is_empty(), "the switch is done");
+    rt.board
+        .ledger()
+        .messages_of(p.id)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.kind == cf_proto::MessageKind::Handover && m.to == cf_ledger::Party::Member(chief.id))
+        .map(|m| m.body)
+        .next_back()
+        .expect("a hand-over")
+}
+
+/// Copies queued by the Switch run off the board's turn: waits for one of `name`, up to `most`.
+async fn said_copy_of(
+    rt: &BoardRuntime,
+    member_id: i64,
+    name: &str,
+    most: Duration,
+) -> Option<cf_ledger::SaidConversation> {
+    let until = Instant::now() + most;
+    loop {
+        let found = rt.board.ledger().said_of(member_id).unwrap().into_iter().find(|said| said.conversation == name);
+        if found.is_some() || Instant::now() >= until {
+            return found;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A standing session switched before its first turn (started on a new conversation, nothing
+/// read, typed or said, its record found not to be on disk: Claude Code keeps none under this
+/// home): its conversation, written down on its first idle, holds nothing. It is kept unnamed in
+/// its history, its record is not looked for (so no "not found" is copied), and the hand-over
+/// does not send its successor to look for an earlier conversation.
+#[tokio::test]
+async fn a_fresh_unused_session_switched_is_kept_unnamed_and_not_copied() {
+    for by in [SwitchBy::NewSession, SwitchBy::AtRest] {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+        let (p, chief) = chief_at_rest_on(&rt, tmp.path(), "claude", None);
+        let handover = switched(&rt, &p, &chief, by);
+
+        assert_eq!(rt.board.ledger().conversation_of(chief.id, None).unwrap(), None);
+        let earlier = rt.board.ledger().earlier_conversations(chief.id).unwrap();
+        assert_eq!(earlier.len(), 1, "{earlier:?}");
+        assert_eq!(earlier[0].name, None, "{earlier:?}");
+        assert!(!earlier[0].cut);
+        assert!(handover.contains("No earlier conversation was recorded before this switch."), "{handover}");
+        assert!(!handover.contains("Before you act, check your earlier conversations"), "{handover}");
+        // The cases below see their copy within this time: here none comes.
+        assert_eq!(said_copy_of(&rt, chief.id, "sess-new", Duration::from_millis(500)).await, None);
+    }
+}
+
+/// A standing session that took its conversation up (a host started again) and has had no turn
+/// in this terminal yet is not taken for an unused one: its conversation is kept by name, copied,
+/// and the hand-over sends its successor to it.
+#[tokio::test]
+async fn a_resumed_session_switched_before_a_turn_keeps_its_conversation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let (p, chief) = chief_at_rest_on(&rt, tmp.path(), "claude", Some(None));
+    let handover = switched(&rt, &p, &chief, SwitchBy::NewSession);
+
+    let earlier = rt.board.ledger().earlier_conversations(chief.id).unwrap();
+    assert_eq!(earlier.iter().map(|one| one.name.as_deref()).collect::<Vec<_>>(), [Some("sess-new")]);
+    assert!(handover.contains("Before you act, check your earlier conversations"), "{handover}");
+    assert!(!handover.contains("No earlier conversation was recorded"), "{handover}");
+    // Its record is looked for and copied (here, said to be missing).
+    assert!(said_copy_of(&rt, chief.id, "sess-new", Duration::from_secs(5)).await.is_some());
+}
+
+/// An unused standing session whose record was not found gone on disk keeps its conversation:
+/// one whose harness reads no records (taken for there), one not looked at, one found there,
+/// and one looked at under another name.
+#[tokio::test]
+async fn an_unused_session_not_found_gone_on_disk_keeps_its_conversation() {
+    use lifecycle::ConvCheck;
+    let cases = [
+        ("mock", SwitchBy::NewSession),
+        ("claude", SwitchBy::Given(ConvCheck::Unchecked)),
+        ("claude", SwitchBy::Given(ConvCheck::Checked("sess-new".into(), true))),
+        ("claude", SwitchBy::Given(ConvCheck::Checked("sess-other".into(), false))),
+    ];
+    for (harness, by) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+        let (p, chief) = chief_at_rest_on(&rt, tmp.path(), harness, None);
+        let handover = switched(&rt, &p, &chief, by);
+
+        let earlier = rt.board.ledger().earlier_conversations(chief.id).unwrap();
+        assert_eq!(earlier.iter().map(|one| one.name.as_deref()).collect::<Vec<_>>(), [Some("sess-new")], "{harness}");
+        assert!(handover.contains("Before you act, check your earlier conversations"), "{handover}");
+        assert!(said_copy_of(&rt, chief.id, "sess-new", Duration::from_secs(5)).await.is_some(), "{harness}");
+    }
+}
+
 /// What [`CallsWhileStarting`] is to do at the start it is armed for.
 struct Armed {
     rt: std::sync::Weak<BoardRuntime>,

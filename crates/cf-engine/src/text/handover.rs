@@ -51,6 +51,9 @@ pub struct Handover<'a> {
     pub cut: Option<CutTurn<'a>>,
     pub last_words: Option<(&'a str, bool)>,
     pub open: &'a [String],
+    /// Whether anything earlier is on record for it: a conversation, a cut turn, or a board
+    /// message to or from it. Without, it is not sent to look for one.
+    pub has_history: bool,
 }
 
 /// First message of a Chief's, lead's, or Counsel's new session after a switch or backup exchange.
@@ -65,9 +68,15 @@ pub fn handover_body(h: &Handover<'_>) -> String {
         None => format!("The user switched {whose} from {} to you, {}.", h.from, h.to),
     };
     let mut out = format!(
-        "You are {who} now. {action} You take over the same board, team, and work; your role instructions are loaded as usual.\n\n\
-         Before you act, check your earlier conversations in your board history (newest page first; older pages and a word search are there too). It is a record, not new requests: do not redo completed work.\n"
+        "You are {who} now. {action} You take over the same board, team, and work; your role instructions are loaded as usual.\n\n"
     );
+    if h.has_history {
+        out.push_str(
+            "Before you act, check your earlier conversations in your board history (newest page first; older pages and a word search are there too). It is a record, not new requests: do not redo completed work.\n",
+        );
+    } else {
+        out.push_str("No earlier conversation was recorded before this switch.\n");
+    }
     if let Some(cut) = &h.cut {
         let which = cut.began.map(|began| format!(" (the turn that began {began})")).unwrap_or_default();
         match cut.by {

@@ -75,7 +75,8 @@ fn a_coordinator_is_told_only_of_the_roles_its_team_holds_and_when_to_ask_for_ea
     assert!(!no_leads.contains("**Leads:**") && !no_leads.contains("{leads}"), "{no_leads}");
     assert!(!text::role_brief("lead1", MemberRole::Lead, false, &[MemberRole::Lead], text::Channel::Cli)
         .contains("**Leads:**"));
-    // Each role that takes tasks has its own text, and none of them names git.
+    // Each role that takes tasks has its own text and never names git; the shared-folder rule may
+    // still say not to switch branches while a teammate is editing (the single place for git safety).
     for role in MemberRole::TAKING {
         let brief = text::role_brief(role.word(), role, false, &[], text::Channel::Cli);
         assert!(
@@ -87,7 +88,11 @@ fn a_coordinator_is_told_only_of_the_roles_its_team_holds_and_when_to_ask_for_ea
             )),
             "{brief}"
         );
-        assert!(!brief.to_lowercase().contains("git") && !brief.contains("branch"), "{role:?}: {brief}");
+        assert!(!brief.to_lowercase().contains("git"), "{role:?}: {brief}");
+        assert!(
+            brief.contains("Do not switch branches while another teammate is actively editing this folder"),
+            "{role:?}: {brief}"
+        );
     }
 }
 

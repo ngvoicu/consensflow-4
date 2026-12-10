@@ -129,16 +129,27 @@ fn matrix_6_harnesses_x_11_roles_x_own_hands_x_batch_shim() {
                 };
                 let brief = cf_engine::text::role_brief(&name, role, own_hands, &ALL_ROLES, channel);
 
-                // 1. Prompt invariants: exact identity, explicit anti-worktree rule (`#16`), top-of-prompt own_hands rule.
-                assert!(
-                    brief.contains("Never create separate copies or worktrees of this folder"),
-                    "{id}/{role:?}: role brief must include shared-folder anti-worktree rule"
-                );
+                // 1. Prompt invariants: exact identity, the single shared-folder git-safety rule (`#16`),
+                //    top-of-prompt own_hands rule.
+                for clause in [
+                    "per-task worktrees unless explicitly asked",
+                    "Do not switch branches while another teammate is actively editing this folder",
+                    "When committing, leave out files a teammate is still changing",
+                    "resetting, stashing, or cleaning",
+                ] {
+                    assert!(brief.contains(clause), "{id}/{role:?}: role brief must include shared-folder {clause:?}");
+                }
                 if role.coordinates() {
                     assert!(
-                        brief.contains("No worktrees, branches, or merges"),
-                        "{id}/{role:?}: coordinator brief must forbid worktrees/branches/merges"
+                        !brief.contains("commit, push") && !brief.contains("No worktrees, branches, or merges"),
+                        "{id}/{role:?}/own_hands={own_hands}: coordinator brief must not forbid normal git operations"
                     );
+                    if !(role.has_own_hands() && own_hands) {
+                        assert!(
+                            brief.contains("normal git operations (branch, commit, merge, push)"),
+                            "{id}/{role:?}: delegating coordinator must keep git operations its own call"
+                        );
+                    }
                 }
                 if role != MemberRole::Chief {
                     assert!(brief.contains(&format!("@{name}")), "{id}/{role:?}: brief must name handle @{name}");

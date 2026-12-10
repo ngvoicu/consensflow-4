@@ -140,7 +140,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                             "of": text_prop("Optional team member handle whose conversation transcript to read; omit for your own"),
                             "page": { "type": "integer", "minimum": 1, "description": "Page number (1 is the most recent)" },
                             "find": text_prop("Search words to filter matching conversation entries"),
-                            "tools": { "type": "boolean", "description": "Include tool calls alongside conversation text" }
+                            "tools": { "type": "boolean", "description": "Include compact one-line tool-call summaries (tool name and arguments only; tool outputs are never included)" }
                         }
                     }
                 })
@@ -153,7 +153,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                         "properties": {
                             "page": { "type": "integer", "minimum": 1, "description": "Page number (1 is the most recent)" },
                             "find": text_prop("Search words to filter matching conversation entries"),
-                            "tools": { "type": "boolean", "description": "Include tool calls alongside conversation text" }
+                            "tools": { "type": "boolean", "description": "Include compact one-line tool-call summaries (tool name and arguments only; tool outputs are never included)" }
                         }
                     }
                 })

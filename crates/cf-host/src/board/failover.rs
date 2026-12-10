@@ -289,7 +289,11 @@ impl BoardRuntime {
         // The backup row takes the failed runs, and the rest they are on: never shorter than a
         // longer one the seat already rests (a weekly limit's, say), which the exchange clears.
         let existing = self.board.active_cooldown(member.id).ok().flatten().map_or(0, |c| c.until_ms);
-        match self.switch_member_with(member.id, Some(failed_until.max(EpochMs::from_raw(existing)))) {
+        match self.switch_member_with(
+            member.id,
+            Some(failed_until.max(EpochMs::from_raw(existing))),
+            &lifecycle::ConvCheck::Unchecked,
+        ) {
             Ok(()) => {
                 tracing::info!(
                     member_id = member.id,
@@ -490,7 +494,7 @@ impl BoardRuntime {
                 slot.live.is_some()
             };
             if now || !has_terminal || self.is_paused(project.id) {
-                self.switch_member(member.id)?;
+                self.switch_member(member.id, &lifecycle::ConvCheck::Unchecked)?;
             } else {
                 self.wake.notify_one();
             }

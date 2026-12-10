@@ -131,6 +131,16 @@ impl Board {
                 }),
                 SwitchCause::Failed { why, .. } => Some(format!("automatically failed over to its backup ({why})")),
             };
+            // Anything earlier on record for it, before this hand-over is sent: a cut turn, a
+            // named or cut earlier conversation (the one just kept among them), a board message
+            // to or from it that was not withheld, or lines copied of what it said.
+            let has_history = switching.cut
+                || self.ledger.earlier_conversations(member.id)?.iter().any(|row| row.name.is_some() || row.cut)
+                || self.ledger.messages_of(member.project_id)?.iter().any(|message| {
+                    message.withheld.is_none()
+                        && (message.from == Party::Member(member.id) || message.to == Party::Member(member.id))
+                })
+                || self.ledger.said_of(member.id)?.iter().any(|said| !said.lines.is_empty());
             let body = text::handover_body(&text::Handover {
                 role: member.role,
                 name: &member.name,
@@ -144,6 +154,7 @@ impl Board {
                 }),
                 last_words: self.last_words_to(&member)?.as_ref().map(|(said, answered)| (said.as_str(), *answered)),
                 open: &self.open_work_of(&member)?,
+                has_history,
             });
             self.send(
                 &NewMessage {

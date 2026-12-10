@@ -869,7 +869,7 @@ impl BoardRuntime {
         // A Switch that waited for a turn to end, kept across the host that ended: no terminal
         // runs now, so it is done before anything else.
         for (member_id, _) in runtime.board.ledger().switches()? {
-            if let Err(why) = runtime.switch_member(member_id) {
+            if let Err(why) = runtime.switch_member(member_id, &lifecycle::ConvCheck::Unchecked) {
                 // Said on the member's line; the host opens whatever comes of one switch.
                 let mut slots = runtime.slots();
                 let slot = slots.entry(PaneKey::own(member_id)).or_default();

@@ -329,15 +329,17 @@ impl BoardRuntime {
     /// (`Board::member_switch`): the conversation it leaves kept for its history, what it runs
     /// on changed, and the hand-over written to it. The board then starts it on a new
     /// conversation for the hand-over, as for anything it is to read, unless the person stopped
-    /// it or its project is paused. Called with the board's turn held.
-    pub(super) fn switch_member(self: &Arc<Self>, member_id: i64) -> Result<(), BoardError> {
-        self.switch_member_with(member_id, None)
+    /// it or its project is paused. Called with the board's turn held; `pre_conv` is whether
+    /// the record of its conversation is on disk, looked at before the turn was taken.
+    pub(super) fn switch_member(self: &Arc<Self>, member_id: i64, pre_conv: &ConvCheck) -> Result<(), BoardError> {
+        self.switch_member_with(member_id, None, pre_conv)
     }
 
     pub(super) fn switch_member_with(
         self: &Arc<Self>,
         member_id: i64,
         failed_cooldown_until_ms: Option<EpochMs>,
+        pre_conv: &ConvCheck,
     ) -> Result<(), BoardError> {
         let ledger = self.board.ledger();
         let Some(switch) = ledger.switch_of(member_id)? else {
@@ -368,15 +370,24 @@ impl BoardRuntime {
         let was = self.runs_on(&member);
         let live_cut = self.slots().get(&key).and_then(|slot| slot.live.as_ref()).map(|live| {
             let cut = live.telling.in_turn();
+            // Started on a new conversation and never used: no turn, nothing read, nothing typed.
+            // One it took up (a host started again) is never taken for this.
+            let unused_fresh = !cut
+                && live.took_up.is_none()
+                && live.turn_began_ms.is_none()
+                && !live.has_read
+                && !live.had_person_input;
             (
                 cut,
                 live.turn_began_ms.filter(|_| cut),
                 live.read_this_turn.as_ref().and_then(|brought| brought.message).filter(|_| cut),
+                unused_fresh,
             )
         });
         let had_terminal = live_cut.is_some();
+        let unused_fresh_live = live_cut.is_some_and(|(_, _, _, unused_fresh)| unused_fresh);
         let (cut, cut_began_ms, read_in_cut_turn, cut_by) = match live_cut {
-            Some((cut, began, read)) => (cut, began, read, text::CutBy::Switch),
+            Some((cut, began, read, _)) => (cut, began, read, text::CutBy::Switch),
             None => match ledger.turn_under_way(member_id)? {
                 Some((began, read, by)) => (true, Some(EpochMs::from_raw(began)), read, text::CutBy::from_code(by)),
                 None => (false, None, None, text::CutBy::Host),
@@ -432,7 +443,24 @@ impl BoardRuntime {
             }
         };
         // The conversation the Switch ends: what was said in it to the last is copied after.
-        let ended = ledger.conversation_of(member_id, None)?;
+        let mut ended = ledger.conversation_of(member_id, None)?;
+        // One its terminal was started on and never used, of which nothing was copied and whose
+        // record was found not to be on disk (looked at before the turn), holds nothing: it is
+        // forgotten, kept unnamed in its history, and not looked for to copy.
+        if unused_fresh_live {
+            if let Some((harness, name)) = &ended {
+                let gone = matches!(pre_conv, ConvCheck::Checked(checked, false) if checked == name);
+                if gone
+                    && !ledger
+                        .said_of(member_id)?
+                        .iter()
+                        .any(|said| &said.harness == harness && &said.conversation == name && !said.lines.is_empty())
+                {
+                    ledger.conversation_forget(member_id, None)?;
+                    ended = None;
+                }
+            }
+        }
         self.board.member_switch(
             member_id,
             &cf_engine::Switching {
@@ -478,6 +506,16 @@ impl BoardRuntime {
     /// A Switch asked for after the turn: done once the Chief's or lead's terminal is at rest,
     /// or at once where it has none (a host started again has none).
     pub(super) fn switch_when_at_rest(self: &Arc<Self>, member_id: i64) {
+        let key = PaneKey::own(member_id);
+        let waits = || {
+            let now = self.uptime_ms();
+            self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| !live.is_at_rest(now))
+        };
+        if waits() {
+            return;
+        }
+        // Whether its conversation's record is on disk, looked at outside `self.turn`.
+        let pre_conv = ConvCheck::from(self.check_conversation_off_turn(key));
         let _turn = match self.turn.try_lock() {
             Ok(turn) => turn,
             Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
@@ -486,14 +524,8 @@ impl BoardRuntime {
                 return;
             }
         };
-        let now = self.uptime_ms();
-        let waits = self
-            .slots()
-            .get(&PaneKey::own(member_id))
-            .and_then(|slot| slot.live.as_ref())
-            .is_some_and(|live| !live.is_at_rest(now));
-        if !waits {
-            if let Err(why) = self.switch_member(member_id) {
+        if !waits() {
+            if let Err(why) = self.switch_member(member_id, &pre_conv) {
                 tracing::error!(member_id, error = %why, "deferred member switch failed; clearing pending switch");
                 warn_err("switch_clear_after_failure", self.board.ledger().switch_clear(member_id));
                 {
@@ -1017,7 +1049,8 @@ impl BoardRuntime {
     }
 
     /// Prefetches on-disk conversation record existence outside `self.turn` for board calls that
-    /// launch existing terminals (`ProjectResume`, `MemberStart`).
+    /// launch existing terminals (`ProjectResume`, `MemberStart`), or switch one off its
+    /// conversation (`MemberSwitch`, `MemberNewSession`).
     pub(super) fn prefetch_conversations(
         &self,
         caller: &Caller,
@@ -1056,6 +1089,12 @@ impl BoardRuntime {
                     }
                     ks
                 })
+                .unwrap_or_default(),
+            BoardCall::MemberSwitch { name, .. } | BoardCall::MemberNewSession { name, .. } => ledger
+                .member_by_name(proj.id, name)
+                .ok()
+                .flatten()
+                .map(|m| vec![PaneKey::own(m.id)])
                 .unwrap_or_default(),
             _ => return out,
         };
