@@ -60,7 +60,7 @@ fn message_views_report_delivery_receipts_via_log() {
     demo.board.ledger().message_set_said_unreached(withheld_msg.id, true).unwrap();
 
     // `Board::log_page` as the person returns all of them on one page and marks nothing read.
-    let (logged, has_more) = demo.board.log_page(&you, &demo.project, None, None, None).unwrap();
+    let (logged, has_more) = demo.board.log_page(&you, &demo.project, None, None, None, None).unwrap();
     assert!(!has_more, "every message fits one page");
     assert!(demo.board.ledger().message(unread_msg.id).unwrap().unwrap().read_at_ms.is_none());
     assert!(demo.board.ledger().message(unreached_msg.id).unwrap().unwrap().read_at_ms.is_none());
@@ -114,9 +114,9 @@ fn counsel_is_read_only_and_gates_messages_to_chief_and_leads_for_approval() {
     assert_eq!(l.board.member_to_switch(&you, &l.project, "counsel").unwrap().id, c_member.id);
 
     // Counsel can read the full project message log (unlike workers/Chief/leads).
-    assert!(l.board.log_page(&counsel, &l.project, None, None, None).is_ok());
-    assert!(matches!(l.board.log_page(l.chief(), &l.project, None, None, None), Err(BoardError::NotAllowed(_))));
-    assert!(matches!(l.board.log_page(&l.w1, &l.project, None, None, None), Err(BoardError::NotAllowed(_))));
+    assert!(l.board.log_page(&counsel, &l.project, None, None, None, None).is_ok());
+    assert!(matches!(l.board.log_page(l.chief(), &l.project, None, None, None, None), Err(BoardError::NotAllowed(_))));
+    assert!(matches!(l.board.log_page(&l.w1, &l.project, None, None, None, None), Err(BoardError::NotAllowed(_))));
 
     // Counsel talks directly to the user via `say you`; `ask` is refused (`CCB-18`).
     assert!(matches!(l.board.ask(&counsel, None, "Should we split this PR?"), Err(BoardError::Refused(_))));
@@ -262,26 +262,26 @@ fn log_page_is_oldest_first_paginated_by_task_and_before_and_marks_nothing_read(
     let _ = (m1, m3);
 
     // Newest page first, oldest-first within the page, with accurate has_more.
-    let (page, has_more) = demo.board.log_page(&you, &demo.project, None, None, Some(2)).unwrap();
+    let (page, has_more) = demo.board.log_page(&you, &demo.project, None, None, Some(2), None).unwrap();
     assert_eq!(page.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(), ["four", "five"]);
     assert!(has_more);
-    let (page2, has_more2) = demo.board.log_page(&you, &demo.project, None, Some(page[0].id), Some(2)).unwrap();
+    let (page2, has_more2) = demo.board.log_page(&you, &demo.project, None, Some(page[0].id), Some(2), None).unwrap();
     assert_eq!(page2.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(), ["two", "three"]);
     assert!(has_more2);
-    let (page3, has_more3) = demo.board.log_page(&you, &demo.project, None, Some(page2[0].id), Some(2)).unwrap();
+    let (page3, has_more3) = demo.board.log_page(&you, &demo.project, None, Some(page2[0].id), Some(2), None).unwrap();
     assert_eq!(page3.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(), ["one"]);
     assert!(!has_more3);
 
     // Restricted to a task.
-    let (only_a, has_more_a) = demo.board.log_page(&you, &demo.project, Some(task_a.id), None, Some(10)).unwrap();
+    let (only_a, has_more_a) = demo.board.log_page(&you, &demo.project, Some(task_a.id), None, Some(10), None).unwrap();
     assert_eq!(only_a.iter().map(|m| m.id).collect::<Vec<_>>(), [m2.id, m4.id]);
     assert!(!has_more_a);
-    let (only_b, _) = demo.board.log_page(&you, &demo.project, Some(task_b.id), None, Some(10)).unwrap();
+    let (only_b, _) = demo.board.log_page(&you, &demo.project, Some(task_b.id), None, Some(10), None).unwrap();
     assert_eq!(only_b.iter().map(|m| m.id).collect::<Vec<_>>(), [m5.id]);
 
     // Limit clamping: 0 and None mean the default (all five fit), a huge limit is capped but still returns all.
     for limit in [None, Some(0), Some(u32::MAX)] {
-        let (all, more) = demo.board.log_page(&you, &demo.project, None, None, limit).unwrap();
+        let (all, more) = demo.board.log_page(&you, &demo.project, None, None, limit, None).unwrap();
         assert_eq!(all.len(), 5, "limit {limit:?}");
         assert!(!more, "limit {limit:?}");
         assert_eq!(all.first().map(|m| m.body.as_str()), Some("one"));
@@ -291,11 +291,11 @@ fn log_page_is_oldest_first_paginated_by_task_and_before_and_marks_nothing_read(
     // Nothing was marked read, and a worker may not read the project log page.
     assert!(demo.board.ledger().message(m5.id).unwrap().unwrap().read_at_ms.is_none());
     assert!(matches!(
-        demo.board.log_page(&demo.worker, &demo.project, None, None, Some(2)),
+        demo.board.log_page(&demo.worker, &demo.project, None, None, Some(2), None),
         Err(BoardError::NotAllowed(_))
     ));
     assert!(matches!(
-        demo.board.log_page(&demo.chief, &demo.project, None, None, Some(2)),
+        demo.board.log_page(&demo.chief, &demo.project, None, None, Some(2), None),
         Err(BoardError::NotAllowed(_))
     ));
 }
@@ -324,13 +324,258 @@ fn log_page_for_counsel_skips_sibling_counsels_without_a_short_page_or_wrong_has
     seed_log_message(&demo.board, demo.project.id, Party::Member(chief_id), Party::Person, None, "v3");
     seed_log_message(&demo.board, demo.project.id, Party::Member(c2.id), Party::Person, None, "private-newest");
 
-    let (page, has_more) = demo.board.log_page(&counsel1, &demo.project, None, None, Some(2)).unwrap();
+    let (page, has_more) = demo.board.log_page(&counsel1, &demo.project, None, None, Some(2), None).unwrap();
     assert_eq!(page.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(), ["v2", "v3"], "{page:?}");
     assert!(has_more, "older visible v1 remains");
-    let (older, older_more) = demo.board.log_page(&counsel1, &demo.project, None, Some(page[0].id), Some(2)).unwrap();
+    let (older, older_more) =
+        demo.board.log_page(&counsel1, &demo.project, None, Some(page[0].id), Some(2), None).unwrap();
     assert_eq!(older.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(), ["v1"]);
     assert!(!older_more);
     // The person sees everything, including the sibling-private rows.
-    let (all, _) = demo.board.log_page(&you, &demo.project, None, None, Some(10)).unwrap();
+    let (all, _) = demo.board.log_page(&you, &demo.project, None, None, Some(10), None).unwrap();
     assert_eq!(all.len(), 6);
+}
+
+#[test]
+fn log_page_with_no_limit_returns_at_most_50_and_reports_has_more() {
+    let demo = demo();
+    let you = Caller::Person;
+    let chief_id = member_of(&demo.chief).id;
+    for i in 1..=55 {
+        seed_log_message(
+            &demo.board,
+            demo.project.id,
+            Party::Member(chief_id),
+            Party::Person,
+            None,
+            &format!("msg-{i}"),
+        );
+    }
+    let (page, has_more) = demo.board.log_page(&you, &demo.project, None, None, None, None).unwrap();
+    assert_eq!(page.len(), 50);
+    assert!(has_more);
+}
+
+#[test]
+fn log_page_find_matches_case_insensitively_including_unicode_and_composes_with_task_before_and_limit() {
+    let demo = demo();
+    let you = Caller::Person;
+    let chief_id = member_of(&demo.chief).id;
+    let task_a = demo.board.task_new(&demo.chief, &demo.project, "A", "brief a").unwrap();
+    let task_b = demo.board.task_new(&demo.chief, &demo.project, "B", "brief b").unwrap();
+    // Matches interleaved with non-matching gaps; bodies vary in case and Unicode case.
+    let m1 = seed_log_message(
+        &demo.board,
+        demo.project.id,
+        Party::Member(chief_id),
+        Party::Person,
+        Some(task_a.id),
+        "Alpha NEEDLE one",
+    );
+    seed_log_message(&demo.board, demo.project.id, Party::Member(chief_id), Party::Person, None, "filler one");
+    seed_log_message(&demo.board, demo.project.id, Party::Member(chief_id), Party::Person, None, "filler two");
+    let m4 = seed_log_message(
+        &demo.board,
+        demo.project.id,
+        Party::Member(chief_id),
+        Party::Person,
+        Some(task_b.id),
+        "middle needle here",
+    );
+    seed_log_message(&demo.board, demo.project.id, Party::Member(chief_id), Party::Person, None, "filler three");
+    let m6 = seed_log_message(
+        &demo.board,
+        demo.project.id,
+        Party::Member(chief_id),
+        Party::Person,
+        Some(task_a.id),
+        "CAFÉ Needle end",
+    );
+    let _ = (m1, m4, m6);
+
+    // Case-insensitive substring: newest two matches, oldest first, with has_more across the gap.
+    let (page, has_more) = demo.board.log_page(&you, &demo.project, None, None, Some(2), Some("needle")).unwrap();
+    assert_eq!(page.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(), ["middle needle here", "CAFÉ Needle end"]);
+    assert!(has_more, "older match remains behind non-matching gap");
+    // before_id composes: strictly older matches only.
+    let (older, older_more) =
+        demo.board.log_page(&you, &demo.project, None, Some(page[0].id), Some(2), Some("NEEDLE")).unwrap();
+    assert_eq!(older.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(), ["Alpha NEEDLE one"]);
+    assert!(!older_more);
+    // task_id composes with find.
+    let (only_a, only_a_more) =
+        demo.board.log_page(&you, &demo.project, Some(task_a.id), None, Some(10), Some("needle")).unwrap();
+    assert_eq!(only_a.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(), ["Alpha NEEDLE one", "CAFÉ Needle end"]);
+    assert!(!only_a_more);
+    let (only_b, _) =
+        demo.board.log_page(&you, &demo.project, Some(task_b.id), None, Some(10), Some("needle")).unwrap();
+    assert_eq!(only_b.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(), ["middle needle here"]);
+    // Unicode case-insensitive: "café" matches "CAFÉ".
+    let (cafe, cafe_more) = demo.board.log_page(&you, &demo.project, None, None, Some(10), Some("café")).unwrap();
+    assert_eq!(cafe.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(), ["CAFÉ Needle end"]);
+    assert!(!cafe_more);
+    // No match: empty page, no has_more.
+    let (none, none_more) = demo.board.log_page(&you, &demo.project, None, None, Some(10), Some(" absent ")).unwrap();
+    assert!(none.is_empty());
+    assert!(!none_more);
+    // Empty / whitespace-only find is unfiltered.
+    for find in [Some(""), Some("   ")] {
+        let (all, more) = demo.board.log_page(&you, &demo.project, None, None, Some(10), find).unwrap();
+        assert_eq!(all.len(), 6, "find {find:?}");
+        assert!(!more, "find {find:?}");
+    }
+}
+
+#[test]
+fn log_page_find_advances_past_batches_with_no_matches() {
+    let demo = demo();
+    let you = Caller::Person;
+    let chief_id = member_of(&demo.chief).id;
+    seed_log_message(&demo.board, demo.project.id, Party::Member(chief_id), Party::Person, None, "old needle target");
+    // More than one find batch (MAX_LOG_PAGE_LIMIT) of non-matching messages, newest.
+    for i in 0..510 {
+        seed_log_message(
+            &demo.board,
+            demo.project.id,
+            Party::Member(chief_id),
+            Party::Person,
+            None,
+            &format!("filler-{i}"),
+        );
+    }
+    let (page, has_more) = demo.board.log_page(&you, &demo.project, None, None, Some(10), Some("needle")).unwrap();
+    assert_eq!(page.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(), ["old needle target"]);
+    assert!(!has_more);
+}
+
+#[test]
+fn log_page_find_excludes_sibling_counsel_matches_without_false_has_more() {
+    let demo = demo();
+    let you = Caller::Person;
+    let chief_id = member_of(&demo.chief).id;
+    let c1 = demo.board.member_add(&you, &demo.project, "c1", MemberRole::Counsel, "pi", None, &[], "p-c1").unwrap();
+    let c2 = demo.board.member_add(&you, &demo.project, "c2", MemberRole::Counsel, "pi", None, &[], "p-c2").unwrap();
+    let counsel1 = Caller::Member(c1.clone());
+    seed_log_message(&demo.board, demo.project.id, Party::Member(chief_id), Party::Person, None, "visible needle old");
+    seed_log_message(&demo.board, demo.project.id, Party::Member(chief_id), Party::Person, None, "visible filler");
+    // Sibling-Counsel matching messages, including the newest overall.
+    seed_log_message(&demo.board, demo.project.id, Party::Member(c2.id), Party::Person, None, "sibling needle secret");
+    seed_log_message(
+        &demo.board,
+        demo.project.id,
+        Party::Member(chief_id),
+        Party::Member(c2.id),
+        None,
+        "sibling needle from",
+    );
+    seed_log_message(&demo.board, demo.project.id, Party::Member(c2.id), Party::Person, None, "sibling needle newest");
+
+    // As counsel1, only the visible match is returned; sibling matches neither leak nor imply has_more.
+    let (page, has_more) = demo.board.log_page(&counsel1, &demo.project, None, None, Some(10), Some("needle")).unwrap();
+    assert_eq!(page.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(), ["visible needle old"], "{page:?}");
+    assert!(!has_more, "sibling matches must not trigger has_more");
+    // With limit 1 the same holds.
+    let (one, one_more) = demo.board.log_page(&counsel1, &demo.project, None, None, Some(1), Some("needle")).unwrap();
+    assert_eq!(one.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(), ["visible needle old"]);
+    assert!(!one_more);
+    // The person does see the sibling matches.
+    let (all, _) = demo.board.log_page(&you, &demo.project, None, None, Some(10), Some("needle")).unwrap();
+    assert_eq!(all.len(), 4);
+}
+
+#[test]
+fn chief_switch_on_approved_counsel_message_redacts_cut_turn_quote_but_marks_it_unread() {
+    let demo = demo();
+    let you = Caller::Person;
+    let counsel1 =
+        demo.board.member_add(&you, &demo.project, "counsel1", MemberRole::Counsel, "pi", None, &[], "p-c1").unwrap();
+    let counsel2 =
+        demo.board.member_add(&you, &demo.project, "counsel2", MemberRole::Counsel, "pi", None, &[], "p-c2").unwrap();
+    let counsel1_caller = Caller::Member(counsel1.clone());
+    let counsel2_caller = Caller::Member(counsel2.clone());
+    let secret = "Secret counsel idea that must not be quoted";
+    let draft = demo.board.say(&counsel1_caller, &demo.project, "chief", secret).unwrap();
+    let approved = demo.board.message_approve(&you, &demo.project, draft.id, None).unwrap();
+    // The Chief had read it in the turn that was cut.
+    let read = demo.board.inbox(&demo.chief, &demo.project).unwrap();
+    assert!(read.iter().any(|m| m.id == approved.id), "{read:?}");
+
+    demo.board
+        .member_switch(
+            member_of(&demo.chief).id,
+            &Switching {
+                to: Runs { harness: "pi", model: None, effort: None, model_name: None, args: &[] },
+                from_words: "Pi",
+                to_words: "Pi",
+                from_model: None,
+                from_effort: None,
+                cut: true,
+                cut_began_ms: Some(1_000),
+                read_in_cut_turn: Some(approved.id),
+                cut_by: text::CutBy::Switch,
+                cause: &SwitchCause::Person,
+                exchange_with: None,
+            },
+        )
+        .unwrap();
+
+    // (a) Still marked unread for the Chief, with its Counsel sender preserved in the ledger.
+    let chief_unread = demo.board.ledger().unread_for_member(member_of(&demo.chief).id).unwrap();
+    let rebrought = chief_unread.iter().find(|m| m.id == approved.id).expect("approved message marked unread");
+    assert_eq!(rebrought.from, Party::Member(counsel1.id));
+    // (b) The handover row quotes neither counsel1's name nor the message body.
+    let handovers: Vec<_> = demo
+        .board
+        .ledger()
+        .messages_of(demo.project.id)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.kind == MessageKind::Handover)
+        .collect();
+    assert_eq!(handovers.len(), 1);
+    assert!(!handovers[0].body.contains("counsel1"), "{}", handovers[0].body);
+    assert!(!handovers[0].body.contains(secret), "{}", handovers[0].body);
+    assert!(!handovers[0].body.contains("Secret counsel idea"), "{}", handovers[0].body);
+    // (c) counsel2's log page holds neither the original nor any handover mention of counsel1.
+    let (page, _) = demo.board.log_page(&counsel2_caller, &demo.project, None, None, Some(50), None).unwrap();
+    assert!(page.iter().all(|m| m.id != approved.id), "{page:?}");
+    assert!(page.iter().all(|m| !m.body.contains("counsel1") && !m.body.contains(secret)), "{page:?}");
+    let _ = counsel2;
+}
+
+#[test]
+fn chief_switch_cut_turn_brief_still_quotes_a_non_counsel_message() {
+    let demo = demo();
+    let you = Caller::Person;
+    let note = demo.board.say(&you, &demo.project, "chief", "Person brief to keep quoting").unwrap();
+    let read = demo.board.inbox(&demo.chief, &demo.project).unwrap();
+    assert!(read.iter().any(|m| m.id == note.id));
+    demo.board
+        .member_switch(
+            member_of(&demo.chief).id,
+            &Switching {
+                to: Runs { harness: "pi", model: None, effort: None, model_name: None, args: &[] },
+                from_words: "Pi",
+                to_words: "Pi",
+                from_model: None,
+                from_effort: None,
+                cut: true,
+                cut_began_ms: Some(1_000),
+                read_in_cut_turn: Some(note.id),
+                cut_by: text::CutBy::Switch,
+                cause: &SwitchCause::Person,
+                exchange_with: None,
+            },
+        )
+        .unwrap();
+    let handover = demo
+        .board
+        .ledger()
+        .messages_of(demo.project.id)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.kind == MessageKind::Handover)
+        .unwrap();
+    assert!(handover.body.contains("Person brief to keep quoting"), "{}", handover.body);
+    assert!(handover.body.contains("the user"), "{}", handover.body);
 }

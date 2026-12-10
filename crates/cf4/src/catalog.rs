@@ -41,7 +41,7 @@ pub enum Visibility {
     ChiefOnly,
     /// Standing persistent seats (Chief, Lead, and Counsel).
     Standing,
-    /// Counsel only (read-only advisor superpowers: full message log & live teammate screens).
+    /// Counsel only (read-only advisor: paged message history).
     CounselOnly,
     /// Members that hold a task or feature (Lead and all taking roles).
     Holders,
@@ -78,7 +78,6 @@ pub const OPERATIONS: &[Operation] = &[
     Operation { mcp_name: "board_show", cli_verb: &["board"], visibility: Visibility::Standing },
     Operation { mcp_name: "history", cli_verb: &["history"], visibility: Visibility::Standing },
     Operation { mcp_name: "messages_log", cli_verb: &["messages", "--all"], visibility: Visibility::CounselOnly },
-    Operation { mcp_name: "screen_read", cli_verb: &["screen"], visibility: Visibility::CounselOnly },
     Operation { mcp_name: "task_new", cli_verb: &["task", "new"], visibility: Visibility::Coordinators },
     Operation { mcp_name: "task_assign", cli_verb: &["task", "assign"], visibility: Visibility::Coordinators },
     Operation { mcp_name: "task_show", cli_verb: &["task", "show"], visibility: Visibility::All },
@@ -162,19 +161,15 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         }
         "messages_log" => json!({
             "name": "messages_log",
-            "description": "Read every message on the project's board (read-only).",
-            "inputSchema": nothing
-        }),
-        "screen_read" => json!({
-            "name": "screen_read",
-            "description": "Read the rendered plain-text snapshot of a running teammate's live terminal screen (credentials masked).",
+            "description": "Read one page of the project's message history (newest messages, rendered oldest-first; read-only). Defaults to the latest 50 messages; pass `task_id`, `before_id`, or `limit` (up to 500) to filter or paginate, or `find` for a case-insensitive substring search of message bodies.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "member": text_prop("The team member's handle (e.g. chief, lead1, w1)"),
-                    "task_id": text_prop("Optional task (T-<n>) when inspecting a worker running a task terminal")
-                },
-                "required": ["member"]
+                    "task_id": text_prop("Optional task (T-<n>) to restrict messages to"),
+                    "before_id": text_prop("Optional cursor (m-<n>) to read messages strictly older than it"),
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum messages to return (default 50, max 500)" },
+                    "find": text_prop("Optional case-insensitive text substring to filter message bodies by")
+                }
             }
         }),
         "task_new" => json!({
@@ -434,13 +429,13 @@ pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<Board
             format!("{name}'s {key} must be a boolean; got {other}. Nothing was done."),
         )),
     };
-    let may_page = |key: &str| match arguments.get(key) {
+    let may_positive = |key: &str, suffix: &str| match arguments.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Number(num)) => match num.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0) {
-            Some(page) => Ok(Some(page)),
+            Some(n) => Ok(Some(n)),
             None => Err(CatalogError::new(
                 CatalogError::INVALID_ARGUMENT,
-                format!("{name}'s {key} must be a positive integer (1 is the most recent); got {num}."),
+                format!("{name}'s {key} must be a positive integer{suffix}; got {num}."),
             )),
         },
         Some(other) => Err(CatalogError::new(
@@ -448,6 +443,8 @@ pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<Board
             format!("{name}'s {key} must be a positive integer; got {other}."),
         )),
     };
+    let may_page = |key: &str| may_positive(key, " (1 is the most recent)");
+    let may_pos_u32 = |key: &str| may_positive(key, "");
     let may_string_list = |key: &str| match arguments.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Array(items)) => {
@@ -483,9 +480,12 @@ pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<Board
             before: None,
             limit: None,
         },
-        // The whole log, as `cf4 messages --all` reads it: a page at a time (`crate::read_whole_log`).
-        "messages_log" => crate::whole_log(),
-        "screen_read" => BoardCall::Screen { member: need("member")?, task_id: may("task_id")? },
+        "messages_log" => BoardCall::LogPage {
+            task_id: may("task_id")?,
+            before_id: may("before_id")?,
+            limit: may_pos_u32("limit")?,
+            find: may("find")?,
+        },
         "task_new" => BoardCall::TaskNew {
             title: need("title")?,
             brief: need("brief")?,
@@ -515,7 +515,11 @@ pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<Board
         },
         "task_assign" => BoardCall::TaskAssign { task_id: need("task_id")?, member: need("member")? },
         "task_show" => {
-            let task_id = if role == MemberRole::Chief { Some(need("task_id")?) } else { may("task_id")? };
+            let task_id = if matches!(role, MemberRole::Chief | MemberRole::Counsel) {
+                Some(need("task_id")?)
+            } else {
+                may("task_id")?
+            };
             BoardCall::TaskShow { task_id }
         }
         "task_finish" => BoardCall::TaskFinish { task_id: may("task_id")?, result: need("result")? },
@@ -629,12 +633,6 @@ mod tests {
             ("ask", MemberRole::Worker, vec!["ask", "Which port?"], json!({ "question": "Which port?" })),
             ("messages_log", MemberRole::Counsel, vec!["messages", "--all"], json!({})),
             (
-                "screen_read",
-                MemberRole::Counsel,
-                vec!["screen", "w1", "T-1"],
-                json!({ "member": "w1", "task_id": "T-1" }),
-            ),
-            (
                 "say",
                 MemberRole::Chief,
                 vec!["say", "w1", "--task", "T-1", "Use tabs"],
@@ -658,13 +656,61 @@ mod tests {
             let cli_call = match cli_inv.command {
                 crate::args::Command::Call(call) => call,
                 crate::args::Command::Board { watch: false } => BoardCall::Show,
-                crate::args::Command::Screen { member, task } => BoardCall::Screen { member, task_id: task },
                 other => panic!("unexpected command for {mcp_name}: {other:?}"),
             };
             let mcp_call = call_for(role, mcp_name, &mcp_args)
                 .unwrap_or_else(|e| panic!("MCP call_for failed for {mcp_name}: {e:?}"));
             assert_eq!(cli_call, mcp_call, "CLI vs MCP mismatch for {mcp_name}");
         }
+
+        // `messages_log` filters paginate identically on CLI and MCP.
+        let cli_args: Vec<String> = ["messages", "--all", "--task", "T-3", "--before", "m-9", "--limit", "25"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let cli_inv = crate::args::parse(&cli_args, cwd).unwrap();
+        let crate::args::Command::Call(cli_call) = cli_inv.command else { panic!("{:?}", cli_inv.command) };
+        let mcp_call = call_for(
+            MemberRole::Counsel,
+            "messages_log",
+            &json!({ "task_id": "T-3", "before_id": "m-9", "limit": 25 }),
+        )
+        .unwrap();
+        assert_eq!(cli_call, mcp_call);
+        assert_eq!(
+            cli_call,
+            BoardCall::LogPage {
+                task_id: Some("T-3".to_owned()),
+                before_id: Some("m-9".to_owned()),
+                limit: Some(25),
+                find: None
+            }
+        );
+        // `messages_log` with `find` matches identically on CLI and MCP.
+        let cli_args: Vec<String> =
+            ["messages", "--all", "--find", "Hello World", "--limit", "5"].iter().map(|s| s.to_string()).collect();
+        let cli_inv = crate::args::parse(&cli_args, cwd).unwrap();
+        let crate::args::Command::Call(cli_call) = cli_inv.command else { panic!("{:?}", cli_inv.command) };
+        let mcp_call =
+            call_for(MemberRole::Counsel, "messages_log", &json!({ "find": "Hello World", "limit": 5 })).unwrap();
+        assert_eq!(cli_call, mcp_call);
+        assert_eq!(
+            cli_call,
+            BoardCall::LogPage { task_id: None, before_id: None, limit: Some(5), find: Some("Hello World".to_owned()) }
+        );
+        // `limit: 0` is refused on MCP with INVALID_ARGUMENT.
+        let err = call_for(MemberRole::Counsel, "messages_log", &json!({ "limit": 0 })).unwrap_err();
+        assert_eq!(err.code, CatalogError::INVALID_ARGUMENT, "{err:?}");
+        // `screen_read` is gone for every role.
+        let err = call_for(MemberRole::Counsel, "screen_read", &json!({ "member": "chief" })).unwrap_err();
+        assert_eq!(err.code, CatalogError::UNKNOWN_TOOL, "{err:?}");
+        // Counsel `task_show` requires `task_id` like the Chief does.
+        let err = call_for(MemberRole::Counsel, "task_show", &json!({})).unwrap_err();
+        assert_eq!(err.code, CatalogError::MISSING_ARGUMENT, "{err:?}");
+        assert_eq!(
+            call_for(MemberRole::Counsel, "task_show", &json!({ "task_id": "T-1" })).unwrap(),
+            BoardCall::TaskShow { task_id: Some("T-1".to_owned()) }
+        );
     }
 
     #[test]
@@ -681,23 +727,14 @@ mod tests {
                 assert!(list.iter().any(|t| t["name"] == "history"), "{role:?} missing history");
                 assert!(list.iter().any(|t| t["name"] == "task_cancel"), "{role:?} missing task_cancel");
             }
+            assert!(!list.iter().any(|t| t["name"] == "screen_read"), "{role:?} must not expose screen_read");
             if role.is_counsel() {
                 assert_eq!(
                     tool_names_for(role),
-                    vec![
-                        "inbox_read",
-                        "role_read",
-                        "board_show",
-                        "history",
-                        "messages_log",
-                        "screen_read",
-                        "task_show",
-                        "say"
-                    ]
+                    vec!["inbox_read", "role_read", "board_show", "history", "messages_log", "task_show", "say"]
                 );
             } else {
                 assert!(!list.iter().any(|t| t["name"] == "messages_log"), "{role:?} must not expose messages_log");
-                assert!(!list.iter().any(|t| t["name"] == "screen_read"), "{role:?} must not expose screen_read");
             }
             for tool in list {
                 let desc = tool["description"].as_str().unwrap();

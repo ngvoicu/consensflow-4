@@ -134,65 +134,6 @@ impl Line {
         Rc::clone(&self.client.borrow())
     }
 
-    /// What a member's terminal shows now, as text: its oldest task's, or the one of `task`.
-    async fn screen(&self, member: &str, task: Option<&str>) -> Result<String, String> {
-        use base64::Engine as _;
-        let BoardReply::Board { board } = self.call(BoardCall::Show).await? else {
-            return Err("the host did not show the board".to_owned());
-        };
-        let client = self.client();
-        let shown = board
-            .members
-            .iter()
-            .find(|shown| shown.name == member)
-            .ok_or_else(|| format!("no team member is named {member}"))?;
-        let pane_id = match task {
-            None => shown.pane_id.clone().ok_or_else(|| format!("{member} has no terminal running"))?,
-            Some(task) => shown
-                .terminals
-                .iter()
-                .find(|terminal| terminal.task.as_deref() == Some(task))
-                .map(|terminal| terminal.pane_id.clone())
-                .ok_or_else(|| format!("{member} has no terminal of {task}"))?,
-        };
-        let mut events = client.subscribe();
-        let attach_req = HostRequest::PaneAttach { pane_id: pane_id.clone(), since_seq: None };
-        let shown = match client.request(attach_req).await {
-            Ok(HostResponse::PaneAttached { pane, replay_base64, replay_chunked, attach, .. }) => {
-                let bytes = if replay_chunked {
-                    let mut buf = Vec::new();
-                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-                    while tokio::time::Instant::now() < deadline {
-                        let Ok(Ok(ev)) = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await
-                        else {
-                            break;
-                        };
-                        if let HostEvent::PaneReplayChunk { pane_id: pid, attach: a, data_base64, done, .. } = ev {
-                            if pid == pane_id && a == attach {
-                                let chunk = base64::engine::general_purpose::STANDARD
-                                    .decode(data_base64)
-                                    .map_err(|e| e.to_string())?;
-                                buf.extend_from_slice(&chunk);
-                                if done {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    buf
-                } else {
-                    base64::engine::general_purpose::STANDARD.decode(replay_base64).map_err(|e| e.to_string())?
-                };
-                render::screen(pane.rows, pane.cols, &bytes)
-            }
-            Ok(HostResponse::Error { message, .. }) => return Err(message),
-            Ok(other) => return Err(format!("the host answered something else: {other:?}")),
-            Err(e) => return Err(format!("the host did not answer: {e}")),
-        };
-        let _ = client.request(HostRequest::PaneDetach { pane_id, attach: None }).await;
-        Ok(shown)
-    }
-
     async fn call(&self, call: BoardCall) -> Result<BoardReply, String> {
         self.call_from(call, None).await
     }
@@ -256,13 +197,6 @@ impl Line {
     }
 }
 
-/// What `cf4 messages --all` and Counsel's `messages_log` ask: the project's whole log. The host
-/// gives a log a page at a time, the newest page first; `cf4` reads this one back to its first
-/// page ([`read_whole_log`]), and asks no single page of its own.
-pub fn whole_log() -> BoardCall {
-    BoardCall::LogPage { task_id: None, before_id: None, limit: None }
-}
-
 /// Reads the project's whole message log with `page`, one call a page: the newest page first,
 /// then each one older, from before the oldest message of the page before it, until the host
 /// says no older one remains. Oldest first, as one page is, and said as one page with nothing
@@ -274,8 +208,12 @@ pub fn read_whole_log(mut page: impl FnMut(BoardCall) -> Result<BoardReply, Stri
     // The oldest message read so far: its id, the page cursor, and its number.
     let mut before: Option<(String, i64)> = None;
     loop {
-        let call =
-            BoardCall::LogPage { task_id: None, before_id: before.as_ref().map(|(id, _)| id.clone()), limit: None };
+        let call = BoardCall::LogPage {
+            task_id: None,
+            before_id: before.as_ref().map(|(id, _)| id.clone()),
+            limit: None,
+            find: None,
+        };
         let (messages, has_more) = match page(call)? {
             BoardReply::LogPage { messages, has_more } => (messages, has_more),
             other => return Err(format!("the host answered something else: {other:?}")),
@@ -734,14 +672,8 @@ pub fn run(
             render::reply_for_call(cf_engine::text::Channel::Cli, caller_role, call, reply)
         }
     };
-    // One call, and its reply; the whole log is read a page at a time.
-    let ask = |call: BoardCall, session: Option<String>| {
-        if call == whole_log() {
-            read_whole_log(|page| runtime.block_on(line.call_from(page, session.clone())))
-        } else {
-            runtime.block_on(line.call_from(call, session))
-        }
-    };
+    // One call, and its reply.
+    let ask = |call: BoardCall, session: Option<String>| runtime.block_on(line.call_from(call, session));
     match invocation.command {
         // Each was done above, with no line of cf4's own to the host.
         Command::Help
@@ -784,19 +716,31 @@ pub fn run(
             }
         },
         Command::Screen { ref member, ref task } => {
-            let result = if line.member.is_some() {
-                runtime.block_on(async {
-                    match line.call(BoardCall::Screen { member: member.clone(), task_id: task.clone() }).await? {
-                        BoardReply::Screen { text, .. } => Ok(text),
-                        other => Err(format!("the host answered something else: {other:?}")),
-                    }
-                })
-            } else {
-                runtime.block_on(line.screen(member, task.as_deref()))
-            };
-            match result {
-                Ok(shown) => {
-                    let _ = write!(out, "{shown}");
+            let call = BoardCall::Screen { member: member.clone(), task_id: task.clone() };
+            match ask(call.clone(), None) {
+                Ok(reply) if not_done(&reply) => {
+                    let _ = write!(err, "{}", show(&call, &reply));
+                    1
+                }
+                Ok(reply) => {
+                    let _ = write!(out, "{}", show(&call, &reply));
+                    0
+                }
+                Err(why) => {
+                    let _ = writeln!(err, "cf4: {why}");
+                    1
+                }
+            }
+        }
+        Command::MessagesFull => {
+            let call = BoardCall::LogPage { task_id: None, before_id: None, limit: None, find: None };
+            match read_whole_log(|page| runtime.block_on(line.call_from(page, None))) {
+                Ok(reply) if not_done(&reply) => {
+                    let _ = write!(err, "{}", show(&call, &reply));
+                    1
+                }
+                Ok(reply) => {
+                    let _ = write!(out, "{}", show(&call, &reply));
                     0
                 }
                 Err(why) => {
@@ -882,7 +826,7 @@ mod tests {
     /// A host's log of `m-1`..`m-<count>`, paged `size` at a time as `Board::log_page` pages it.
     fn paged_host(count: i64, size: usize) -> impl FnMut(BoardCall) -> Result<BoardReply, String> {
         move |call| {
-            let BoardCall::LogPage { task_id: None, before_id, limit: None } = call else {
+            let BoardCall::LogPage { task_id: None, before_id, limit: None, find: None } = call else {
                 return Err(format!("not a whole-log page: {call:?}"));
             };
             let before = before_id.map_or(count + 1, |id| cf_proto::board::parse_label('m', &id).unwrap());
@@ -918,8 +862,6 @@ mod tests {
         // One page, or none written yet: one call.
         assert_eq!(ids(&read_whole_log(paged_host(3, 50)).unwrap()), ["m-1", "m-2", "m-3"]);
         assert!(ids(&read_whole_log(paged_host(0, 50)).unwrap()).is_empty());
-        // What `cf4 messages --all` and `messages_log` ask is the first of those pages.
-        assert_eq!(whole_log(), BoardCall::LogPage { task_id: None, before_id: None, limit: None });
     }
 
     #[test]
@@ -991,7 +933,7 @@ mod tests {
         }
         let looks = [
             BoardCall::Show,
-            BoardCall::LogPage { task_id: None, before_id: None, limit: None },
+            BoardCall::LogPage { task_id: None, before_id: None, limit: None, find: None },
             BoardCall::ForYou,
             BoardCall::ProjectList,
         ];

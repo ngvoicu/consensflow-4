@@ -14,6 +14,7 @@ use cf_proto::{BoardCall, BoardReply, MemberRole, ProgramState, Tier};
 
 use super::*;
 
+mod counsel;
 mod delivery;
 mod failover;
 mod history;

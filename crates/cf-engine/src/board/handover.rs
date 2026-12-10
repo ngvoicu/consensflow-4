@@ -91,20 +91,29 @@ impl Board {
             let brief = match switching.read_in_cut_turn {
                 Some(read) => {
                     self.ledger.mark_unread(read)?;
-                    self.ledger.message(read)?.map(|message| {
-                        let first: String = message.body.lines().next().unwrap_or_default().chars().take(200).collect();
-                        (
-                            message_label(read),
-                            self.party_name(message.from).map(|from| {
-                                if from == PERSON {
-                                    "the user".to_owned()
-                                } else {
-                                    format!("@{from}")
-                                }
-                            }),
-                            first,
-                        )
-                    })
+                    match self.ledger.message(read)? {
+                        Some(message)
+                            if matches!(message.from, Party::Member(id) if self.ledger.member(id)?.is_some_and(|m| m.role.is_counsel())) =>
+                        {
+                            None
+                        }
+                        Some(message) => {
+                            let first: String =
+                                message.body.lines().next().unwrap_or_default().chars().take(200).collect();
+                            Some((
+                                message_label(read),
+                                self.party_name(message.from).map(|from| {
+                                    if from == PERSON {
+                                        "the user".to_owned()
+                                    } else {
+                                        format!("@{from}")
+                                    }
+                                }),
+                                first,
+                            ))
+                        }
+                        None => None,
+                    }
                 }
                 None => None,
             };

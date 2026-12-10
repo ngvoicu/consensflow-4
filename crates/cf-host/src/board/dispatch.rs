@@ -1176,7 +1176,7 @@ impl BoardRuntime {
                 let messages = board.message_views(project.id, &raw)?;
                 Ok(BoardReply::ForYou { messages })
             }
-            BoardCall::LogPage { task_id, before_id, limit } => {
+            BoardCall::LogPage { task_id, before_id, limit, find } => {
                 let task_id = task_id.as_deref().map(Self::task_id).transpose()?;
                 let before_id = before_id
                     .as_deref()
@@ -1185,7 +1185,7 @@ impl BoardRuntime {
                             .ok_or_else(|| BoardError::NotFound(format!("{text:?} does not name a message (m-<n>)")))
                     })
                     .transpose()?;
-                let (raw, has_more) = board.log_page(caller, project, task_id, before_id, limit)?;
+                let (raw, has_more) = board.log_page(caller, project, task_id, before_id, limit, find.as_deref())?;
                 let messages = board.message_views(project.id, &raw)?;
                 Ok(BoardReply::LogPage { messages, has_more })
             }
@@ -1393,23 +1393,15 @@ impl BoardRuntime {
                 message(declined)
             }
             BoardCall::Screen { member: target_name, task_id } => {
-                let allowed = match caller {
-                    Caller::Person => true,
-                    Caller::Member(m) => m.role.is_counsel() && m.project_id == project.id,
-                };
-                if !allowed {
+                if caller != &Caller::Person {
                     return Err(BoardError::NotAllowed(
-                        "only the user or Counsel may inspect another team member's terminal screen (not allowed from inside a team member's terminal)".to_owned(),
+                        "only the user may inspect a team member's terminal screen (not allowed from inside a team member's terminal)".to_owned(),
                     ));
                 }
                 let target = board
                     .ledger()
                     .member_by_name(project.id, &target_name)?
                     .ok_or_else(|| BoardError::NotFound(format!("no team member is named {target_name}")))?;
-                if matches!(caller, Caller::Member(c) if c.role.is_counsel() && target.id != c.id && target.role.is_counsel())
-                {
-                    return Err(refused("Counsel does not read another Counsel"));
-                }
                 if target.role.outlives_tasks() && !target.standing() {
                     return Err(refused(format!("{} is a backup and has no terminal of its own", target.name)));
                 }
@@ -1418,27 +1410,42 @@ impl BoardRuntime {
                     Some(id) if !target.standing() => PaneKey { member: target.id, task: Some(id) },
                     _ => PaneKey::own(target.id),
                 };
-                let pane_id = self
-                    .slots()
-                    .get(&key)
-                    .and_then(|slot| slot.live.as_ref())
-                    .map(|live| live.pane_id.clone())
-                    .or_else(|| {
-                        if tid.is_none() && target.role.takes_tasks() {
-                            self.slots()
-                                .iter()
-                                .find(|(k, slot)| k.member == target.id && slot.live.is_some())
-                                .and_then(|(_, slot)| slot.live.as_ref().map(|live| live.pane_id.clone()))
-                        } else {
-                            None
-                        }
-                    })
-                    .ok_or_else(|| {
-                        refused(match tid {
-                            Some(id) => format!("{} has no terminal running for T-{id}", target.name),
-                            None => format!("{} has no terminal running", target.name),
+                let pane_id_of = |slot: &TerminalSlot| {
+                    slot.live.as_ref().map(|live| live.pane_id.clone()).or_else(|| slot.ended_pane.clone())
+                };
+                let task_keys =
+                    if tid.is_none() && target.role.takes_tasks() { self.keys_of(&target) } else { Vec::new() };
+                let pane_id = {
+                    let slots = self.slots();
+                    slots
+                        .get(&key)
+                        .and_then(pane_id_of)
+                        .or_else(|| task_keys.iter().find_map(|k| slots.get(k).and_then(pane_id_of)))
+                        .or_else(|| {
+                            if tid.is_none() && target.role.takes_tasks() {
+                                let live_first = slots
+                                    .iter()
+                                    .filter(|(k, slot)| k.member == target.id && slot.live.is_some())
+                                    .min_by_key(|(k, _)| k.task)
+                                    .and_then(|(_, slot)| pane_id_of(slot));
+                                live_first.or_else(|| {
+                                    slots
+                                        .iter()
+                                        .filter(|(k, slot)| k.member == target.id && slot.ended_pane.is_some())
+                                        .min_by_key(|(k, _)| k.task)
+                                        .and_then(|(_, slot)| pane_id_of(slot))
+                                })
+                            } else {
+                                None
+                            }
                         })
-                    })?;
+                }
+                .ok_or_else(|| {
+                    refused(match tid {
+                        Some(id) => format!("{} has no terminal running for T-{id}", target.name),
+                        None => format!("{} has no terminal running", target.name),
+                    })
+                })?;
                 let pane = self
                     .panes
                     .get(&pane_id)
@@ -1451,10 +1458,7 @@ impl BoardRuntime {
                 while text.ends_with('\n') {
                     text.pop();
                 }
-                if !text.is_empty() {
-                    text = cf_harness::models::masked(&text);
-                    text.push('\n');
-                }
+                text.push('\n');
                 Ok(BoardReply::Screen { member: target.name, task: tid.map(cf_proto::board::task_label), text })
             }
         }

@@ -999,7 +999,8 @@ pub enum BoardCall {
     /// as it starts). Nothing else is done. Only looks.
     Started,
     /// One page of project messages, oldest first within the page, reading backwards from
-    /// `before_id` (exclusive) and optionally restricted to `task_id`. Marks nothing read.
+    /// `before_id` (exclusive) and optionally restricted to `task_id` and to messages whose
+    /// body contains `find` (case-insensitive substring). Marks nothing read.
     /// Allowed for the person and for Counsel (filtering sibling Counsels).
     LogPage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1011,6 +1012,9 @@ pub enum BoardCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         limit: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        find: Option<String>,
     },
     /// A question about the work the caller holds: `task_id`, or with none the one in its
     /// hand. A lead names the feature when one was sent back to it beside another.
@@ -1571,7 +1575,7 @@ mod tests {
             BoardCall::Inbox,
             BoardCall::ForYou,
             BoardCall::Started,
-            BoardCall::LogPage { task_id: None, before_id: None, limit: None },
+            BoardCall::LogPage { task_id: None, before_id: None, limit: None, find: None },
             BoardCall::Ask { question: s(), task_id: None },
             BoardCall::Answer { message_id: s(), body: s() },
             BoardCall::RoleBrief,

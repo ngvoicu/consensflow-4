@@ -342,7 +342,8 @@ fn missing_record_resets_silently_without_note_for_standing_seat_and_after() {
 }
 
 /// (g) Multi-Counsel (`0..2`) isolation: 2 Counsels both start unasked, 3rd refused, cross-read
-/// `history` and `screen` refused, `say` allowed only to `person` (ungated) or `chief` (gated).
+/// `history` refused, `screen` refused for any member (only the user), board hides sibling
+/// Counsels, `say` allowed only to `person` (ungated) or `chief` (gated).
 #[test]
 fn two_counsels_are_isolated_and_draft_only_to_chief() {
     let scene = Scene::new(Door::TypedLine);
@@ -358,15 +359,41 @@ fn two_counsels_are_isolated_and_draft_only_to_chief() {
     let c3_err = scene.cf4_fails(&["team", "add", "counsel3", "--role", "counsel", "--harness", "scripted"]);
     assert!(c3_err.contains("2/2") || c3_err.to_ascii_lowercase().contains("counsel"), "{c3_err}");
 
-    // counsel1 CAN read chief's history & screen, CANNOT read counsel2's history or screen!
+    // counsel1 CAN read chief's history, CANNOT read counsel2's history; `screen` is the
+    // person's alone, refused for any member on any target.
     let (ok_ch_hist, _, err_ch_hist) = scene.cf4_as_raw("counsel1", &["history", "--of", "chief"]);
     assert!(ok_ch_hist, "{err_ch_hist}");
     let (ok_ch_scr, _, err_ch_scr) = scene.cf4_as_raw("counsel1", &["screen", "chief"]);
-    assert!(ok_ch_scr, "{err_ch_scr}");
+    assert!(!ok_ch_scr && err_ch_scr.contains("only the user") && !err_ch_scr.contains("Counsel"), "{err_ch_scr}");
     let (ok_c2_hist, _, err_c2_hist) = scene.cf4_as_raw("counsel1", &["history", "--of", "counsel2"]);
     assert!(!ok_c2_hist && err_c2_hist.contains("another Counsel"), "{err_c2_hist}");
     let (ok_c2_scr, _, err_c2_scr) = scene.cf4_as_raw("counsel1", &["screen", "counsel2"]);
-    assert!(!ok_c2_scr && err_c2_scr.contains("another Counsel"), "{err_c2_scr}");
+    assert!(!ok_c2_scr && err_c2_scr.contains("only the user") && !err_c2_scr.contains("Counsel"), "{err_c2_scr}");
+
+    // counsel1's board hides its sibling Counsel; the Chief and the person see both Counsels.
+    let board_names = |text: &str| -> Vec<String> {
+        match serde_json::from_str::<BoardReply>(text).unwrap() {
+            BoardReply::Board { board } => board.members.into_iter().map(|m| m.name).collect(),
+            other => panic!("{other:?}"),
+        }
+    };
+    let (ok_b1, out_b1, err_b1) = scene.cf4_as_raw("counsel1", &["--json", "board"]);
+    assert!(ok_b1, "{err_b1}");
+    let names_c1 = board_names(&out_b1);
+    assert!(names_c1.iter().any(|n| n == "counsel1") && names_c1.iter().any(|n| n == "chief"), "{names_c1:?}");
+    assert!(!names_c1.iter().any(|n| n == "counsel2"), "{names_c1:?}");
+    let (ok_bc, out_bc, err_bc) = scene.cf4_as_raw("chief", &["--json", "board"]);
+    assert!(ok_bc, "{err_bc}");
+    let names_chief = board_names(&out_bc);
+    assert!(
+        names_chief.iter().any(|n| n == "counsel1") && names_chief.iter().any(|n| n == "counsel2"),
+        "{names_chief:?}"
+    );
+    let names_person: Vec<String> = scene.board().members.into_iter().map(|m| m.name).collect();
+    assert!(
+        names_person.iter().any(|n| n == "counsel1") && names_person.iter().any(|n| n == "counsel2"),
+        "{names_person:?}"
+    );
 
     // counsel1 CAN read its own history.
     let (ok_self, _, err_self) = scene.cf4_as_raw("counsel1", &["history"]);
@@ -393,4 +420,103 @@ fn two_counsels_are_isolated_and_draft_only_to_chief() {
     scene.cf4(&["project", "close"]);
     scene.cf4(&["team", "switch", "lead1", "--harness", "other"]);
     assert_eq!(member_shown(&scene, "lead1").off, Some(cf_proto::Off::Paused));
+}
+
+/// Message IDs in a rendered log page, in rendered (oldest-first) order.
+fn log_ids(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| {
+            let id = line.split(' ').next()?;
+            (id.starts_with("m-") && id[2..].chars().all(|c| c.is_ascii_digit())).then(|| id.to_owned())
+        })
+        .collect()
+}
+
+/// (h) Bounded `cf4 messages --all` paging/filtering end to end: `--limit` caps with a
+/// cursor footer, `--before` walks strictly older with no overlap, `--task` restricts,
+/// sibling-Counsel messages stay hidden across paged reads without a short page, and the
+/// person reads a screen as JSON.
+#[test]
+fn counsel_messages_paging_filtering_and_person_screen_json() {
+    let scene = Scene::new(Door::TypedLine);
+    scene.member("chief", "chief", &["cf4 inbox > /dev/null"]);
+    scene.member("counsel1", "counsel", &["cf4 inbox > /dev/null"]);
+    scene.member("counsel2", "counsel", &["cf4 inbox > /dev/null"]);
+    scene.member("w1", "worker", &["cf4 inbox > /dev/null"]);
+    wait(10, "both counsels live", || {
+        member_shown(&scene, "counsel1").running && member_shown(&scene, "counsel2").running
+    });
+
+    for n in 1..=6 {
+        scene.cf4(&["say", "chief", &format!("Paging seed {n}")]);
+    }
+    // counsel1's private/draft messages sit among the newest, so a filtered page must
+    // reach past them to fill itself for counsel2.
+    let (ok_p, _, err_p) = scene.cf4_as_raw("counsel1", &["say", "person", "Counsel private marker"]);
+    assert!(ok_p, "{err_p}");
+    let (ok_d, _, err_d) = scene.cf4_as_raw("counsel1", &["say", "chief", "Counsel draft marker"]);
+    assert!(ok_d, "{err_d}");
+    scene.cf4_as_chief(&["task", "new", "Filtered job", "--brief", "Only this task", "--to", "w1"]);
+
+    // The person's full log (`--full` walks every page) is the ground truth, oldest first.
+    let full = scene.cf4(&["messages", "--all", "--full"]);
+    let all_ids = log_ids(&full);
+    assert!(all_ids.len() >= 9, "{full}\n{all_ids:?}");
+    assert!(!full.contains("Older messages remain"), "{full}");
+
+    // --limit caps the page to the newest messages and names the oldest shown.
+    let page1 = scene.cf4(&["messages", "--all", "--limit", "3"]);
+    let page1_ids = log_ids(&page1);
+    assert_eq!(page1_ids.len(), 3, "{page1}");
+    assert_eq!(page1_ids, all_ids[all_ids.len() - 3..], "{page1}\n{all_ids:?}");
+    let oldest = page1_ids[0].clone();
+    assert!(page1.contains(&format!("Older messages remain before {oldest}.")), "{page1}");
+
+    // --before fetches the strictly older page with no overlap.
+    let page2 = scene.cf4(&["messages", "--all", "--limit", "3", "--before", &oldest]);
+    let page2_ids = log_ids(&page2);
+    assert_eq!(page2_ids.len(), 3, "{page2}");
+    assert_eq!(page2_ids, all_ids[all_ids.len() - 6..all_ids.len() - 3], "{page2}\n{all_ids:?}");
+    assert!(page2_ids.iter().all(|id| !page1_ids.contains(id)), "{page2_ids:?} vs {page1_ids:?}");
+
+    // --task restricts to that task's messages only.
+    let filtered = scene.cf4(&["messages", "--all", "--task", "T-1"]);
+    let filtered_ids = log_ids(&filtered);
+    assert!(!filtered_ids.is_empty(), "{filtered}");
+    for block in filtered.split("---\n") {
+        let Some(header) = block.lines().next().filter(|line| !line.trim().is_empty()) else { continue };
+        assert!(header.contains("· T-1"), "{header}");
+    }
+    assert!(filtered.len() < full.len(), "filtered log must be smaller:\n{filtered}");
+
+    // counsel2's paged read excludes counsel1's messages and is never short-changed.
+    let (ok_c2, c2_page, err_c2) = scene.cf4_as_raw("counsel2", &["messages", "--all", "--limit", "3"]);
+    assert!(ok_c2, "{err_c2}");
+    assert_eq!(log_ids(&c2_page).len(), 3, "{c2_page}");
+    assert!(!c2_page.contains("Counsel private marker") && !c2_page.contains("Counsel draft marker"), "{c2_page}");
+    let c2_oldest = log_ids(&c2_page)[0].clone();
+    assert!(c2_page.contains(&format!("Older messages remain before {c2_oldest}.")), "{c2_page}");
+
+    // counsel1 searching with `--find` matches non-sibling text case-insensitively while
+    // NOT returning a matching message from counsel2 (sibling Counsel).
+    scene.cf4(&["say", "chief", "Needle visible report"]);
+    let (ok_sib, _, err_sib) = scene.cf4_as_raw("counsel2", &["say", "person", "Needle sibling secret"]);
+    assert!(ok_sib, "{err_sib}");
+    let (ok_find, found, err_find) = scene.cf4_as_raw("counsel1", &["messages", "--all", "--find", "needle"]);
+    assert!(ok_find, "{err_find}");
+    assert!(found.contains("Needle visible report"), "{found}");
+    assert!(!found.contains("Needle sibling secret"), "{found}");
+    assert!(!found.contains("Counsel private marker"), "{found}");
+    // Case-insensitive: upper-case query matches the mixed-case seeds.
+    let (ok_case, found_case, err_case) = scene.cf4_as_raw("counsel1", &["messages", "--all", "--find", "PAGING SEED"]);
+    assert!(ok_case, "{err_case}");
+    assert!(found_case.contains("Paging seed 1"), "{found_case}");
+
+    // The person reads a screen as JSON through the unified `BoardCall::Screen` path.
+    let (ok_scr, out_scr, err_scr) = scene.cf4_raw(&["--json", "screen", "chief"]);
+    assert!(ok_scr, "{err_scr}");
+    match serde_json::from_str::<BoardReply>(&out_scr).unwrap() {
+        BoardReply::Screen { member, .. } => assert_eq!(member, "chief"),
+        other => panic!("{other:?}\n{out_scr}"),
+    }
 }

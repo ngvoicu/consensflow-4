@@ -45,13 +45,8 @@ pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
     if role.is_counsel() {
         out.push(Command {
             op: "messages_log",
-            cli: "cf4 messages --all",
-            what: "Read the project's message history (read-only; sibling Counsel messages hidden).",
-        });
-        out.push(Command {
-            op: "screen_read",
-            cli: "cf4 screen <name> [<T-n>]",
-            what: "Read a teammate's live terminal screen snapshot (other Counsels blocked).",
+            cli: "cf4 messages --all [--task <T-n>] [--before <m-n>] [--limit <n>] [--find \"<words>\"]",
+            what: "Read one page of the project's message history, default 50 (read-only; sibling Counsel messages hidden). --find filters by case-insensitive substring search of message bodies.",
         });
     }
     if role.coordinates() {

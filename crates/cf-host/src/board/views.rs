@@ -5,31 +5,21 @@ use super::*;
 pub(super) enum Viewer {
     /// The person: told the `cf4` commands for what only the person can do.
     Person,
-    /// Counsel looking at a teammate other than another Counsel: told it can read the screen,
-    /// and that only the user starts or resumes anything (`T-123 F16`).
-    Counsel,
     /// Any other agent: told only what it can do.
     Member,
 }
 
 impl Viewer {
     /// How `caller` sees `member`.
-    pub(super) fn of(caller: &Caller, member: &Member) -> Self {
+    pub(super) fn of(caller: &Caller, _member: &Member) -> Self {
         match caller {
             Caller::Person => Self::Person,
-            Caller::Member(c) if c.role.is_counsel() && (!member.role.is_counsel() || member.id == c.id) => {
-                Self::Counsel
-            }
             Caller::Member(_) => Self::Member,
         }
     }
 
     fn for_the_person(self) -> bool {
         self == Self::Person
-    }
-
-    fn sees_screen(self) -> bool {
-        matches!(self, Self::Person | Self::Counsel)
     }
 }
 
@@ -201,19 +191,18 @@ impl BoardRuntime {
                 slot.is_some_and(|s| s.ended_unread),
             )
         };
-        // The command that shows its last screen: a task's names the task. Counsel, which
-        // reads screens in its own channel, is told only that it can.
-        let screen = match (viewer, key.task) {
-            (Viewer::Person, Some(task)) if !member.standing() => {
+        // The command that shows its last screen: a task's names the task. Only the person
+        // is told it; other viewers are told only the user can inspect the terminal.
+        let screen = match key.task {
+            Some(task) if !member.standing() => {
                 format!("cf4 screen {} {}", member.name, cf_proto::board::task_label(task))
             }
-            (Viewer::Person, _) => format!("cf4 screen {}", member.name),
-            _ => "read its screen".to_owned(),
+            _ => format!("cf4 screen {}", member.name),
         };
         let start_error = start_error.map(|why| {
             if why != ENDED_AS_IT_STARTED {
                 why
-            } else if viewer.sees_screen() {
+            } else if viewer.for_the_person() {
                 format!("{why}; last screen: {screen}")
             } else {
                 format!("{why}; only the user can inspect the terminal")
@@ -279,7 +268,7 @@ impl BoardRuntime {
                 .and_then(|slot| slot.live.as_ref())
                 .map(|live| live.telling.held(self.uptime_ms().as_u64(), newest));
             let look = |why: &str| {
-                if viewer.sees_screen() {
+                if viewer.for_the_person() {
                     format!("{why}; see: {screen}")
                 } else {
                     format!("{why}; only the user can inspect the terminal")
@@ -318,6 +307,11 @@ impl BoardRuntime {
         let ledger = self.board.ledger();
         let mut members = Vec::new();
         for member in ledger.members(project.id)? {
+            if let Caller::Member(c) = caller {
+                if c.role.is_counsel() && member.role.is_counsel() && member.id != c.id {
+                    continue;
+                }
+            }
             members.push(self.member_view(&member, Viewer::of(caller, &member))?);
         }
         let raw_tasks = ledger.tasks(project.id)?;

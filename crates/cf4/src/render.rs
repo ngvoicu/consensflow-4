@@ -10,35 +10,34 @@ use cf_proto::{
     TaskState, TaskView,
 };
 
-/// Who reads a reply, for the hints it carries: the person reads the `cf4` commands for what
-/// only the person does; Counsel reads how to see a screen in its own channel; any other agent
-/// reads neither (`T-123 F11`).
+/// Who reads a reply, for the hints it carries: only the person reads how to see a screen
+/// (`cf4 screen <member>`); any agent reads neither screen hint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Reader {
     /// The person, who starts, resumes and adds team members.
     person: bool,
-    /// The channel a screen is read in, for a reader that may read one.
-    screen: Option<Channel>,
+    /// Whether this reader may be shown how to read a screen.
+    screen: bool,
 }
 
 impl Reader {
-    const PERSON: Self = Self { person: true, screen: Some(Channel::Cli) };
+    const PERSON: Self = Self { person: true, screen: true };
 
-    fn of(caller_role: Option<MemberRole>, channel: Channel) -> Self {
+    fn of(caller_role: Option<MemberRole>, _channel: Channel) -> Self {
         match caller_role {
             None => Self::PERSON,
-            Some(role) if role.is_counsel() => Self { person: false, screen: Some(channel) },
-            Some(_) => Self { person: false, screen: None },
+            Some(_) => Self { person: false, screen: false },
         }
     }
 
     /// How this reader sees `member`'s screen (of `task`'s terminal), where it may.
     fn screen_of(self, member: &str, task: Option<&str>) -> Option<String> {
-        Some(match (self.screen?, task) {
-            (Channel::Cli, Some(task)) => format!("cf4 screen {member} {task}"),
-            (Channel::Cli, None) => format!("cf4 screen {member}"),
-            (Channel::Mcp, Some(task)) => format!("`screen_read` with member {member} and task_id {task}"),
-            (Channel::Mcp, None) => format!("`screen_read` with member {member}"),
+        if !self.screen {
+            return None;
+        }
+        Some(match task {
+            Some(task) => format!("cf4 screen {member} {task}"),
+            None => format!("cf4 screen {member}"),
         })
     }
 }
@@ -371,8 +370,7 @@ pub fn board(view: &BoardView) -> String {
 }
 
 /// The board as `caller_role` reads it in `channel` (`None`: the person). An agent is never
-/// shown what only the person does (start, resume, add) nor the person's unread count; Counsel
-/// alone is shown how to read a screen, in its own channel (`T-123 F11`).
+/// shown what only the person does (start, resume, add, screen) nor the person's unread count.
 pub fn board_for(view: &BoardView, caller_role: Option<MemberRole>, channel: Channel) -> String {
     board_as(view, Reader::of(caller_role, channel), SystemClock.now_ms())
 }
@@ -562,19 +560,6 @@ fn message_for(channel: Channel, message: &MessageView) -> String {
     out
 }
 
-/// A terminal's screen as text: everything the pane's program wrote is replayed into a
-/// terminal of the pane's size, and what is on it at the end is read off.
-pub fn screen(rows: u16, cols: u16, written: &[u8]) -> String {
-    let mut terminal = vt100::Parser::new(rows.max(1), cols.max(1), 0);
-    terminal.process(written);
-    let mut shown = terminal.screen().contents();
-    while shown.ends_with('\n') {
-        shown.pop();
-    }
-    shown.push('\n');
-    shown
-}
-
 /// A harness's models as a read listed them: one line each, as `--model` takes it, with its
 /// efforts; or why none is listed.
 fn models(harness: &str, listing: &cf_proto::ModelListing) -> String {
@@ -718,7 +703,12 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
         BoardReply::LogPage { messages, has_more } => {
             let mut out = log_text(messages);
             if *has_more {
-                out.push_str("Older messages remain before these.\n");
+                match messages.first() {
+                    Some(oldest) => {
+                        let _ = writeln!(out, "Older messages remain before {}.", oldest.id);
+                    }
+                    None => out.push_str("Older messages remain before these.\n"),
+                }
             }
             out
         }
@@ -1072,14 +1062,6 @@ mod tests {
             read_at_ms: None,
             unreached: false,
         }
-    }
-
-    #[test]
-    fn a_screen_is_what_the_terminal_shows_at_the_end_not_everything_ever_written() {
-        // Text, then the cursor moved home and the first line cleared and written again.
-        let written = b"old first line\r\nsecond line\x1b[H\x1b[2Knew first line";
-        assert_eq!(screen(5, 40, written), "new first line\nsecond line\n");
-        assert_eq!(screen(5, 40, b""), "\n");
     }
 
     #[test]
@@ -1479,7 +1461,14 @@ mod tests {
         let page =
             reply(&BoardReply::LogPage { messages: vec![note(MessageKind::Note, "chief", None)], has_more: true });
         assert!(page.contains("m-4 · note from chief to chief"), "{page}");
-        assert!(page.contains("Older messages remain before these."), "{page}");
+        assert!(page.contains("Older messages remain before m-4."), "{page}");
+        // Multi-message page cites the first (oldest) message.
+        let mut older = note(MessageKind::Note, "chief", None);
+        older.id = "m-2".to_owned();
+        let mut newer = note(MessageKind::Note, "chief", None);
+        newer.id = "m-7".to_owned();
+        let multi = reply(&BoardReply::LogPage { messages: vec![older, newer], has_more: true });
+        assert!(multi.contains("Older messages remain before m-2."), "{multi}");
         let last_page =
             reply(&BoardReply::LogPage { messages: vec![note(MessageKind::Note, "chief", None)], has_more: false });
         assert!(!last_page.contains("Older messages remain"), "{last_page}");
@@ -1600,16 +1589,8 @@ mod tests {
                     assert!(!agent.contains(hint), "{role:?}/{channel:?} {hint}: {agent}");
                 }
                 assert!(agent.contains("until the user resumes it"), "{agent}");
-                // Counsel alone is told how to read a screen, in its own channel.
-                let screen = match (role, channel) {
-                    (MemberRole::Counsel, Channel::Cli) => Some("cf4 screen chief"),
-                    (MemberRole::Counsel, Channel::Mcp) => Some("`screen_read` with member chief"),
-                    _ => None,
-                };
-                match screen {
-                    Some(screen) => assert!(agent.contains(screen), "{role:?}/{channel:?}: {agent}"),
-                    None => assert!(!agent.contains("screen"), "{role:?}/{channel:?}: {agent}"),
-                }
+                // No agent role is told how to read a screen.
+                assert!(!agent.contains("screen"), "{role:?}/{channel:?}: {agent}");
             }
         }
     }

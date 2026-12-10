@@ -5,7 +5,7 @@ use cf_proto::{MemberRole, MessageKind, TaskState};
 use super::{in_hand, is_person_target, refused, Board, BoardError, Caller};
 use crate::text;
 
-pub(crate) const DEFAULT_LOG_PAGE_LIMIT: usize = 200;
+pub(crate) const DEFAULT_LOG_PAGE_LIMIT: usize = 50;
 pub(crate) const MAX_LOG_PAGE_LIMIT: usize = 500;
 
 impl Board {
@@ -672,9 +672,11 @@ impl Board {
     }
 
     /// One page of a project's messages, oldest first within the page, reading backwards
-    /// from `before_id` (exclusive) and optionally restricted to `task_id`. Marks nothing
-    /// read. Allowed for the person and for Counsel (filtering sibling Counsels, without
-    /// ever returning a prematurely short page or a wrong `has_more`).
+    /// from `before_id` (exclusive) and optionally restricted to `task_id` and to messages
+    /// whose body contains `find` (case-insensitive substring; empty or whitespace-only
+    /// `find` is unfiltered). Marks nothing read. Allowed for the person and for Counsel
+    /// (filtering sibling Counsels, without ever returning a prematurely short page or a
+    /// wrong `has_more`).
     pub fn log_page(
         &self,
         caller: &Caller,
@@ -682,6 +684,7 @@ impl Board {
         task_id: Option<i64>,
         before_id: Option<i64>,
         limit: Option<u32>,
+        find: Option<&str>,
     ) -> Result<(Vec<Message>, bool), BoardError> {
         let allowed = match caller {
             Caller::Person => true,
@@ -696,7 +699,8 @@ impl Board {
             None | Some(0) => DEFAULT_LOG_PAGE_LIMIT,
             Some(n) => usize::try_from(n).unwrap_or(MAX_LOG_PAGE_LIMIT).min(MAX_LOG_PAGE_LIMIT),
         };
-        let batch_size = want + 1;
+        let wanted = find.map(str::trim).filter(|s| !s.is_empty()).map(str::to_lowercase);
+        let batch_size = if wanted.is_some() { (want + 1).max(MAX_LOG_PAGE_LIMIT) } else { want + 1 };
         let mut visible: Vec<Message> = Vec::new();
         let mut cursor = before_id;
         loop {
@@ -705,13 +709,20 @@ impl Board {
             let Some(oldest_raw_id) = raw.last().map(|message| message.id) else {
                 break;
             };
-            let filtered = self.without_sibling_counsels(caller, project.id, raw)?;
+            let mut filtered = self.without_sibling_counsels(caller, project.id, raw)?;
+            if let Some(ref needle) = wanted {
+                filtered.retain(|m| m.body.to_lowercase().contains(needle));
+            }
             let dropped = raw_len.saturating_sub(filtered.len());
             visible.extend(filtered);
             if visible.len() > want {
                 break;
             }
-            if raw_len < batch_size || dropped == 0 {
+            if wanted.is_some() {
+                if raw_len < batch_size {
+                    break;
+                }
+            } else if raw_len < batch_size || dropped == 0 {
                 break;
             }
             cursor = Some(oldest_raw_id);

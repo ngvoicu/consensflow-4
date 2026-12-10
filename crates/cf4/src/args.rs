@@ -91,7 +91,13 @@ You only, from a terminal of your own
                                       now; --refresh reads anew (Pi's updates its catalog)
   cf4 messages                        everything written to you in this project, read or not;
                                       nothing is marked read
-  cf4 messages --all                  every message in this project, to anyone
+  cf4 messages --all [--task <T-n>] [--before <m-n>] [--limit <n>] [--find \"<words>\"] [--full]
+                                      one page of every message in this project, to anyone
+                                      (latest 50 by default; --task restricts to one task,
+                                      --before reads strictly older messages, --limit caps the
+                                      page (max 500), --find filters by case-insensitive
+                                      substring of the message body; --full walks every
+                                      page back to the start)
   cf4 team add <name> --harness <harness> [--role <role>] [--tier <tier>] [--model <model>]
                [--effort <effort>] [-- <your own arguments for the harness>]
                                       role: chief, lead, counsel (your read-only advisor), worker (the default), frontend,
@@ -164,6 +170,8 @@ pub enum Command {
         member: String,
         task: Option<String>,
     },
+    /// CLI-only full-log read walking every page back to the start.
+    MessagesFull,
     HostStop,
     /// Content-free diagnostic report of host, SQLite store, logs, and harnesses (`ARCH-10`).
     Doctor,
@@ -212,7 +220,11 @@ fn shape_of(verb: &[&str]) -> Shape {
     match verb {
         ["board" | "status", ..] => Shape { switches: &["--watch"], ..Shape::default() },
         ["session-role", ..] => Shape { switches: &["--quiet", "--notify"], ..Shape::default() },
-        ["messages", ..] => Shape { switches: &["--all"], ..Shape::default() },
+        ["messages", ..] => Shape {
+            values: &["--task", "--before", "--limit", "--find"],
+            switches: &["--all", "--full"],
+            ..Shape::default()
+        },
         ["models", ..] => Shape { switches: &["--refresh"], ..Shape::default() },
         ["project", "add"] => Shape { values: &["--name"], ..Shape::default() },
         ["team", "add"] => Shape {
@@ -611,11 +623,29 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         }
         ["messages", ..] => {
             no_more(&all, 1, "messages")?;
-            if line.switch("--all") {
-                // The whole log: read a page at a time, back to its start (`crate::read_whole_log`).
-                Command::Call(crate::whole_log())
-            } else {
+            let all_flag = line.switch("--all");
+            let full = line.switch("--full");
+            let task_id = line.option("--task");
+            let before_id = line.option("--before");
+            let find = line.option("--find");
+            let limit = match line.option("--limit") {
+                Some(raw) => {
+                    Some(raw.parse::<u32>().ok().filter(|n| *n > 0).ok_or("--limit takes a positive integer")?)
+                }
+                None => None,
+            };
+            if !all_flag {
+                if full || task_id.is_some() || before_id.is_some() || limit.is_some() || find.is_some() {
+                    return Err("--task, --before, --limit, --find, and --full require --all".to_owned());
+                }
                 Command::Call(BoardCall::ForYou)
+            } else if full {
+                if task_id.is_some() || before_id.is_some() || limit.is_some() || find.is_some() {
+                    return Err("--full cannot be combined with --task, --before, --limit, or --find".to_owned());
+                }
+                Command::MessagesFull
+            } else {
+                Command::Call(BoardCall::LogPage { task_id, before_id, limit, find })
             }
         }
         ["ask", ..] => {
@@ -1309,7 +1339,63 @@ mod tests {
     fn an_agents_commands_read_as_their_calls() {
         assert_eq!(call(&["inbox"]), BoardCall::Inbox);
         assert_eq!(call(&["messages"]), BoardCall::ForYou);
-        assert_eq!(call(&["messages", "--all"]), crate::whole_log());
+        assert_eq!(
+            call(&["messages", "--all"]),
+            BoardCall::LogPage { task_id: None, before_id: None, limit: None, find: None }
+        );
+        assert_eq!(
+            call(&["messages", "--all", "--task", "T-3", "--before", "m-9", "--limit", "25"]),
+            BoardCall::LogPage {
+                task_id: Some("T-3".to_owned()),
+                before_id: Some("m-9".to_owned()),
+                limit: Some(25),
+                find: None
+            }
+        );
+        assert_eq!(
+            call(&["messages", "--all", "--limit", "5"]),
+            BoardCall::LogPage { task_id: None, before_id: None, limit: Some(5), find: None }
+        );
+        assert_eq!(
+            call(&["messages", "--all", "--find", "Hello World"]),
+            BoardCall::LogPage { task_id: None, before_id: None, limit: None, find: Some("Hello World".to_owned()) }
+        );
+        assert_eq!(
+            call(&["messages", "--all", "--task", "T-3", "--find", "needle", "--limit", "5"]),
+            BoardCall::LogPage {
+                task_id: Some("T-3".to_owned()),
+                before_id: None,
+                limit: Some(5),
+                find: Some("needle".to_owned())
+            }
+        );
+        assert_eq!(parsed(&["messages", "--all", "--full"]).unwrap().command, Command::MessagesFull);
+        // --limit must be a positive integer.
+        for bad in [&["messages", "--all", "--limit", "0"][..], &["messages", "--all", "--limit", "abc"]] {
+            let why = parsed(bad).unwrap_err();
+            assert!(why.contains("--limit takes a positive integer"), "{bad:?}: {why}");
+        }
+        // Flags without --all are refused.
+        for line in [
+            &["messages", "--task", "T-1"][..],
+            &["messages", "--before", "m-1"],
+            &["messages", "--limit", "5"],
+            &["messages", "--find", "needle"],
+            &["messages", "--full"],
+        ] {
+            let why = parsed(line).unwrap_err();
+            assert!(why.contains("require --all"), "{line:?}: {why}");
+        }
+        // --full cannot be combined with filters.
+        for line in [
+            &["messages", "--all", "--full", "--task", "T-1"][..],
+            &["messages", "--all", "--full", "--before", "m-1"],
+            &["messages", "--all", "--full", "--limit", "5"],
+            &["messages", "--all", "--full", "--find", "needle"],
+        ] {
+            let why = parsed(line).unwrap_err();
+            assert!(why.contains("--full cannot be combined"), "{line:?}: {why}");
+        }
         assert!(parsed(&["messages", "--some"]).is_err());
         assert!(parsed(&["feature", "open", "Say", "hi"]).is_err());
         assert_eq!(
