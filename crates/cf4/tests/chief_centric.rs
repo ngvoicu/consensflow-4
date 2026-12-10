@@ -458,17 +458,10 @@ fn counsel_messages_paging_filtering_and_person_screen_json() {
     assert!(ok_d, "{err_d}");
     scene.cf4_as_chief(&["task", "new", "Filtered job", "--brief", "Only this task", "--to", "w1"]);
 
-    // The person's full log (`--full` walks every page) is the ground truth, oldest first.
-    let full = scene.cf4(&["messages", "--all", "--full"]);
-    let all_ids = log_ids(&full);
-    assert!(all_ids.len() >= 9, "{full}\n{all_ids:?}");
-    assert!(!full.contains("Older messages remain"), "{full}");
-
     // --limit caps the page to the newest messages and names the oldest shown.
     let page1 = scene.cf4(&["messages", "--all", "--limit", "3"]);
     let page1_ids = log_ids(&page1);
     assert_eq!(page1_ids.len(), 3, "{page1}");
-    assert_eq!(page1_ids, all_ids[all_ids.len() - 3..], "{page1}\n{all_ids:?}");
     let oldest = page1_ids[0].clone();
     assert!(page1.contains(&format!("Older messages remain before {oldest}.")), "{page1}");
 
@@ -476,8 +469,21 @@ fn counsel_messages_paging_filtering_and_person_screen_json() {
     let page2 = scene.cf4(&["messages", "--all", "--limit", "3", "--before", &oldest]);
     let page2_ids = log_ids(&page2);
     assert_eq!(page2_ids.len(), 3, "{page2}");
-    assert_eq!(page2_ids, all_ids[all_ids.len() - 6..all_ids.len() - 3], "{page2}\n{all_ids:?}");
     assert!(page2_ids.iter().all(|id| !page1_ids.contains(id)), "{page2_ids:?} vs {page1_ids:?}");
+
+    // The person's full log (`--full` walks every page) is the ground truth, oldest first.
+    // Read after both pages: background board notes may append mid-test; the log is append-only.
+    let full = scene.cf4(&["messages", "--all", "--full"]);
+    let all_ids = log_ids(&full);
+    assert!(all_ids.len() >= 9, "{full}\n{all_ids:?}");
+    assert!(!full.contains("Older messages remain"), "{full}");
+    let start1 = all_ids
+        .iter()
+        .position(|id| id == &page1_ids[0])
+        .unwrap_or_else(|| panic!("page1 start missing from full log:\n{page1_ids:?}\n{all_ids:?}"));
+    assert!(start1 >= 3 && start1 + 3 <= all_ids.len(), "start1={start1}\n{page1_ids:?}\n{page2_ids:?}\n{all_ids:?}");
+    assert_eq!(page1_ids, all_ids[start1..start1 + 3], "{page1}\n{all_ids:?}");
+    assert_eq!(page2_ids, all_ids[start1 - 3..start1], "{page2}\n{all_ids:?}");
 
     // --task restricts to that task's messages only.
     let filtered = scene.cf4(&["messages", "--all", "--task", "T-1"]);
