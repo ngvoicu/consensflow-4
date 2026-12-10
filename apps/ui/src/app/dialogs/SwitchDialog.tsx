@@ -14,8 +14,26 @@ import { emptyDraft, MemberFields, runsOnWords, useHarnesses } from "./MemberFie
  * lead too) unless the person asks for none: then it starts empty and waits. Its terminal is
  * closed after its turn, or now, cutting the turn off. The earlier conversations stay readable:
  * cf4 history.
+ *
+ * `onDeferred`, where given, is told of a switch put off to the turn's end in place of `onSaid`:
+ * for where the member's own `switchingTo` says the wait while it lasts, and words kept past it
+ * would say a wait that is over.
  */
-export function SwitchDialog({ bridge, project, member, onSaid, onClose }: { bridge: Bridge; project: string; member: MemberView; onSaid: (words: string) => void; onClose: () => void }) {
+export function SwitchDialog({
+  bridge,
+  project,
+  member,
+  onSaid,
+  onDeferred,
+  onClose,
+}: {
+  bridge: Bridge;
+  project: string;
+  member: MemberView;
+  onSaid: (words: string) => void;
+  onDeferred?: (() => void) | undefined;
+  onClose: () => void;
+}) {
   const { harnesses, problem: harnessProblem } = useHarnesses(bridge);
   const models = useModels(bridge, harnesses);
   // What it runs on as the dialog was opened on it. Its arguments are not the form's to clear.
@@ -45,6 +63,11 @@ export function SwitchDialog({ bridge, project, member, onSaid, onClose }: { bri
     }
     if (answer.reply.reply === "memberSwitched") {
       const switched = answer.reply.member;
+      if (switched.switchingTo && onDeferred) {
+        onDeferred();
+        onClose();
+        return;
+      }
       const handed = readHistory ? "" : ", with no handover";
       onSaid(
         same

@@ -88,7 +88,21 @@ dialog.dialog-wide .project-section > .dialog-help { max-width: 96ch; }
   background: rgba(255, 255, 255, .012);
 }
 dialog.dialog-wide .project-section { padding: 14px 18px 16px; gap: 12px; }
-.project-section legend, .staff-add legend { padding: 0 6px; font: 700 10px/1 var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--muted); }
+.project-section legend, .staff-add legend, .switch-when legend { padding: 0 6px; font: 700 10px/1 var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--muted); }
+/* Switch: when it takes effect for one mid-turn. A quiet group, as a project's section is. */
+.switch-when {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  padding: 10px 14px 12px;
+  background: rgba(255, 255, 255, .012);
+}
+.switch-when label.own-hands > input[type="radio"] { width: 15px; height: 15px; margin: 0; padding: 0; accent-color: var(--violet); }
+.switch-when label.own-hands:has(> input:checked) { color: var(--text); }
 /* A member's form, where it was opened: lit violet, as what the person is about to add or change. */
 .staff-add {
   display: flex;

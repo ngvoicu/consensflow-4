@@ -300,8 +300,8 @@ describe("notes in a terminal card's head (T-173)", () => {
     });
   };
 
-  /** A host that shows any pane, holds each piece typed until the test answers it, and answers Switch. */
-  function cardHost() {
+  /** A host that shows any pane, holds each piece typed until the test answers it, and answers Switch: at once, or put off to the turn's end with what `deferredTo` names. */
+  function cardHost(deferredTo: () => string | null = () => null) {
     const typed: Array<{ pane: string; answer: (reply: HostResponse) => void }> = [];
     const switched: BoardCall[] = [];
     let showings = 0;
@@ -329,7 +329,7 @@ describe("notes in a terminal card's head (T-173)", () => {
             return { kind: "board", reply: { reply: "models", harness: "pi", listing: { models: [fable, luna], readAt: 1, freshness: { state: "fresh" }, how: "pi --mode rpc" }, read: "r.1" } };
           case "memberSwitch":
             switched.push(req.call);
-            return { kind: "board", reply: { reply: "memberSwitched", member: { ...chief, harness: "pi", model: req.call.model, modelName: req.call.model, effort: req.call.effort } } };
+            return { kind: "board", reply: { reply: "memberSwitched", member: { ...chief, harness: "pi", model: req.call.model, modelName: req.call.model, effort: req.call.effort, switchingTo: deferredTo() } } };
           default:
             break;
         }
@@ -466,6 +466,67 @@ describe("notes in a terminal card's head (T-173)", () => {
     await through(null, { history: false });
     expect(host.switched.at(-1)).toMatchObject({ model: "anthropic/fable", skip_history: true });
     expect(notes()).toEqual(["Started a new session for @chief on Pi · anthropic/fable, with no handover."]);
+    press(page, "Dismiss switch note for Chief of Staff");
+    expect(notes()).toEqual([]);
+  });
+
+  it("says a switch put off to the turn's end only while it waits: nothing of it, or of an earlier note, is left once it is done (T-191)", async () => {
+    let deferredTo: string | null = null;
+    const host = cardHost(() => deferredTo);
+    const onFable = (paneId: string, switchingTo: string | null = null) => (
+      <TerminalCard bridge={host.bridge} project="p" member={{ ...chief, harness: "pi", model: "anthropic/fable", modelName: "anthropic/fable", paneId, switchingTo }} since={1} lit={false} onKeys={nothing} onChanged={nothing} />
+    );
+    const page = live(onFable("pane-a"));
+    await settled();
+    const notes = () => [...page.querySelectorAll(".terminal-about .row-note-text")].map((one) => one.textContent);
+    const waiting = () => [...page.querySelectorAll(".terminal-about > .terminal-note")].map((one) => one.textContent);
+    const about = () => text(page.querySelector(".terminal-about"));
+    /** Through the Switch dialog: to a model, or as it is when none is named. */
+    const through = async (model: string | null, { history = true }: { history?: boolean } = {}) => {
+      press(page, "Switch");
+      await settled();
+      if (model !== null) {
+        act(() => {
+          const one = page.querySelector<HTMLSelectElement>("[aria-label='Model for the switch of chief']");
+          if (!one) throw new Error("no model field");
+          Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set?.call(one, model);
+          one.dispatchEvent(new Event("change", { bubbles: true }));
+        });
+      }
+      if (!history) act(() => page.querySelector<HTMLInputElement>("[aria-label='Read earlier history: the switch of chief']")?.click());
+      await act(async () => page.querySelector("form")?.requestSubmit());
+      await settled();
+      expect(page.querySelector("#switch-title")).toBeNull();
+    };
+    const fresh = "Started a new session for @chief on Pi · anthropic/fable.";
+
+    // Done at once: its note is shown.
+    await through(null);
+    expect(notes()).toEqual([fresh]);
+
+    // Put off to the turn's end, both as a switch and as a new session, with and without a handover.
+    for (const [model, history] of [["openai/luna", true], [null, false]] as const) {
+      deferredTo = "Pi · openai/luna";
+      await through(model, { history });
+      // Nothing is kept of it, and the note of what was done before is not left to come back.
+      expect(notes()).toEqual([]);
+      expect(about()).not.toContain("after the current turn ends");
+      // While it waits, the host's own line says so.
+      act(() => root?.render(onFable("pane-a", deferredTo)));
+      expect(waiting()).toEqual(["Switching to Pi · openai/luna after this turn"]);
+      expect(notes()).toEqual([]);
+      // Done: the line goes and no note of the wait, no longer true, takes its place.
+      act(() => root?.render(onFable("pane-b")));
+      expect(waiting()).toEqual([]);
+      expect(notes()).toEqual([]);
+      expect(about()).not.toContain("after the current turn ends");
+      expect(about()).not.toContain("Started a new session");
+    }
+
+    // One done at once is still said, and still dismissed with its ×.
+    deferredTo = null;
+    await through(null);
+    expect(notes()).toEqual([fresh]);
     press(page, "Dismiss switch note for Chief of Staff");
     expect(notes()).toEqual([]);
   });

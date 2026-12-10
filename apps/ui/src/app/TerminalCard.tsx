@@ -295,6 +295,12 @@ export function TerminalCard({
             setSwitchSaid(words);
             onChanged();
           }}
+          // Put off to the turn's end: `member.switchingTo` says so above while it waits, so no
+          // words are kept to show once it is done, and an earlier switch's note goes too.
+          onDeferred={() => {
+            setSwitchSaid(null);
+            onChanged();
+          }}
           onClose={() => setSwitching(false)}
         />
       ) : null}
