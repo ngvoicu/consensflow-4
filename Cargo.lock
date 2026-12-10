@@ -101,14 +101,14 @@ dependencies = [
 
 [[package]]
 name = "cf-base"
-version = "4.0.0-alpha.25"
+version = "4.0.0-alpha.26"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "cf-conpty"
-version = "4.0.0-alpha.25"
+version = "4.0.0-alpha.26"
 dependencies = [
  "cf-process",
  "flate2",
@@ -119,7 +119,7 @@ dependencies = [
 
 [[package]]
 name = "cf-engine"
-version = "4.0.0-alpha.25"
+version = "4.0.0-alpha.26"
 dependencies = [
  "cf-base",
  "cf-ledger",
@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "cf-harness"
-version = "4.0.0-alpha.25"
+version = "4.0.0-alpha.26"
 dependencies = [
  "cf-process",
  "cf-proto",
@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "cf-host"
-version = "4.0.0-alpha.25"
+version = "4.0.0-alpha.26"
 dependencies = [
  "base64 0.22.1",
  "cf-base",
@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "cf-ledger"
-version = "4.0.0-alpha.25"
+version = "4.0.0-alpha.26"
 dependencies = [
  "cf-proto",
  "parking_lot",
@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "cf-panes"
-version = "4.0.0-alpha.25"
+version = "4.0.0-alpha.26"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -206,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "cf-process"
-version = "4.0.0-alpha.25"
+version = "4.0.0-alpha.26"
 dependencies = [
  "libc",
  "rustix",
@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "cf-proto"
-version = "4.0.0-alpha.25"
+version = "4.0.0-alpha.26"
 dependencies = [
  "serde",
  "serde_json",
@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "cf4"
-version = "4.0.0-alpha.25"
+version = "4.0.0-alpha.26"
 dependencies = [
  "base64 0.22.1",
  "cf-base",
