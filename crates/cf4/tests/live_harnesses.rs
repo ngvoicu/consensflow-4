@@ -1599,6 +1599,105 @@ fn live_devin_a_worker_takes_a_task_by_a_typed_line_and_it_is_accepted() {
     live_worker(Arc::new(cf_harness::Devin), Some(&model), &["--permission-mode", "dangerous"]);
 }
 
+/// The first file named `name` under `dir`, at any depth.
+fn file_named_under(dir: &Path, name: &str) -> Option<PathBuf> {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.filter_map(|entry| Some(entry.ok()?.path())).collect();
+    entries.sort();
+    entries
+        .iter()
+        .find(|path| path.is_file() && path.file_name().is_some_and(|file| file == name))
+        .cloned()
+        .or_else(|| entries.iter().filter(|path| path.is_dir()).find_map(|path| file_named_under(path, name)))
+}
+
+/// Devin's `add_workspace_directory` tool asks before it adds a folder to the session, even in
+/// its mode that approves every tool (Devin 3000.17.16): the host reads the question in Devin's
+/// wire log and answers it once with Enter, and the person is told nothing. A worker is asked
+/// to add a folder outside the project. Run by name after each Devin CLI update:
+///
+/// ```sh
+/// cargo test -p cf4 --test live_harnesses devin_add_workspace_dir_auto_answer -- --ignored --nocapture
+/// ```
+///
+/// Fails where the person was told the answer did not clear the question, or that its shape was
+/// not known; or where the task did not end, with what the wire log shows open then. Says so
+/// where Devin added the folder without asking: the adapter's answer may then be dropped.
+#[test]
+#[ignore = "real Devin turns on the owner's login; run by name after Devin CLI updates"]
+fn devin_add_workspace_dir_auto_answer() {
+    let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1-low");
+    let scene = Scene::make(None, |root| Host::start_with(root, Arc::new(cf_harness::Devin), Env::from_process()));
+    // Beside the project, outside it.
+    let outside = scene.root.join("outside-folder");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("note.txt"), "outside\n").unwrap();
+    let trusted = trusted_for("devin", &scene.project);
+    let mut add =
+        vec!["team", "add", "w1", "--harness", "devin", "--model", &model, "--", "--permission-mode", "dangerous"];
+    add.extend(trusted.iter().map(String::as_str));
+    scene.cf4(&add);
+    let brief = format!(
+        "Call your add_workspace_directory tool once to add the folder {} to this session. Do not run \
+         any command, and do not read or change any file. Then finish the task with one short sentence.",
+        outside.display()
+    );
+    scene.cf4(&["task", "new", "Add a folder", "--brief", &brief, "--to", "w1"]);
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let done = loop {
+        if scene.task_state("T-1") == Some(TaskState::Done) {
+            break true;
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    let wire = file_named_under(&scene.root, "devin-wire.jsonl");
+    let log = wire.as_deref().and_then(|wire| std::fs::read_to_string(wire).ok()).unwrap_or_default();
+    let open = cf_harness::Devin.pending_auto_answer(&log);
+    let written = scene.cf4(&["inbox"]);
+    assert!(
+        !written.contains("still waiting on a prompt the board answered"),
+        "the answer did not clear Devin's question (drift):\n{written}"
+    );
+    assert!(
+        !written.contains("a prompt the board did not answer"),
+        "Devin's question was not in the shape the adapter knows:\n{written}"
+    );
+    if !done {
+        let (_, board, _) = scene.cf4_raw(&["board"]);
+        let (_, screen, why) = scene.cf4_raw(&["screen", "w1", "T-1"]);
+        panic!("T-1 did not end; the wire log ({wire:?}) shows open: {open:?}\n{board}\n{screen}{why}");
+    }
+    assert_eq!(open, None, "T-1 ended with a question open in {wire:?}");
+    let mut err = std::io::stderr();
+    let _ =
+        writeln!(err, "devin: the person was written {} notes from the board", written.matches("from board").count());
+    // What the test shows depends on what Devin did: a log not found, or a tool never called,
+    // shows nothing of the question.
+    let Some(wire) = wire else {
+        panic!("no devin-wire.jsonl under {}: the board keeps no wire log for this launch", scene.root.display());
+    };
+    assert!(
+        log.contains("Asked to add folder to session"),
+        "inconclusive: Devin never called add_workspace_directory ({})",
+        wire.display()
+    );
+    if log.contains("add-workspace-dir-") {
+        let _ = writeln!(
+            err,
+            "devin: auto_answer cleared Devin's add-workspace-dir prompt by itself; no drift or unrecognized-prompt note"
+        );
+    } else {
+        let _ = writeln!(
+            err,
+            "devin: Devin added the folder without asking (no add-workspace-dir prompt in {}): in its bypass mode it \
+             may no longer ask, and the adapter's answer may be reconsidered",
+            wire.display()
+        );
+    }
+}
+
 #[test]
 #[ignore = "real Muse Code turns on the owner's login; run by name"]
 fn live_muse_a_worker_takes_a_task_by_a_typed_line_and_it_is_accepted() {

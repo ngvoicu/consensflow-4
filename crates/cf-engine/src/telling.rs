@@ -282,6 +282,16 @@ impl Telling {
         self.told_upto = None;
     }
 
+    /// Whether an automated reply to an interactive harness prompt may be written to the pane
+    /// right now: never over a human's unsent draft, open slash-command screen, an already-typed
+    /// board line awaiting Enter, or recent human keystrokes (`PERSON_QUIET_MS`).
+    pub fn may_auto_answer(&self, now_ms: u64) -> bool {
+        !self.draft.pending()
+            && !self.screen_open
+            && !self.line_waits_for_enter()
+            && !self.keys_at_ms.is_some_and(|at| now_ms.saturating_sub(at) < PERSON_QUIET_MS)
+    }
+
     /// Whether the board's line is in the prompt with no Enter pressed on it, by the board
     /// or by the person.
     fn line_waits_for_enter(&self) -> bool {
@@ -798,6 +808,36 @@ mod tests {
         t.read();
         t.status(3000, Some(Done));
         assert_eq!(t.next(4000, Some(2), false), Step::PressEnter);
+    }
+
+    /// An answer to a harness's own prompt goes in only where nothing of the person's or the
+    /// board's is in the way: no draft, no screen the person opened, no line of the board's
+    /// waiting for its Enter, and the person away for [`PERSON_QUIET_MS`].
+    #[test]
+    fn a_prompt_is_answered_only_where_nothing_is_in_the_way() {
+        let t = Telling::new(TYPED, SETTLE, 0);
+        assert!(t.may_auto_answer(0));
+        assert!(idle(TYPED).may_auto_answer(1000));
+        // A draft the person left in the prompt, whenever.
+        let mut t = idle(TYPED);
+        t.keys(1000, b"half a thought");
+        assert!(!t.may_auto_answer(1000 + 10 * PERSON_QUIET_MS));
+        // A screen the person opened with a command of the harness's.
+        let mut t = idle(TYPED);
+        t.keys(1000, b"/resume");
+        t.keys(1000, b"\r");
+        assert!(!t.may_auto_answer(1000 + 10 * PERSON_QUIET_MS));
+        // The board's line in the prompt, its Enter not pressed yet.
+        let mut t = idle(TYPED);
+        t.line_typed(1000, 1);
+        assert!(!t.may_auto_answer(1000 + 10 * PERSON_QUIET_MS));
+        t.enter_pressed(1300);
+        assert!(t.may_auto_answer(1400));
+        // The person's keys a moment ago, with nothing left in the prompt.
+        let mut t = idle(TYPED);
+        t.keys(1000, b"\x1b[B");
+        assert!(!t.may_auto_answer(1000 + PERSON_QUIET_MS - 1));
+        assert!(t.may_auto_answer(1000 + PERSON_QUIET_MS));
     }
 
     #[test]

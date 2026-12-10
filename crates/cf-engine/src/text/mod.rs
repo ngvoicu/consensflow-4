@@ -521,6 +521,61 @@ mod tests {
         }
     }
 
+    /// The person's notes on a terminal that waits on a prompt say whose, on which task, what it
+    /// asks, and the command that opens it; nothing else, on any harness.
+    #[test]
+    fn person_notes_on_a_waiting_terminal_name_it_and_how_to_open_it() {
+        let stuck =
+            auto_answer_stuck_body(MemberRole::Worker, "w1", "Add the folder ../x to this session?", Some("T-3"));
+        assert!(stuck.starts_with("Worker w1 on T-3 is still waiting on a prompt the board answered"), "{stuck}");
+        assert!(stuck.contains("to this session? Its harness") && stuck.contains("(cf4 screen w1 T-3)"), "{stuck}");
+        let odd =
+            auto_answer_unrecognized_body(MemberRole::Lead, "lead1", "Add a folder", "No options were listed", None);
+        assert!(odd.starts_with("Lead lead1 is waiting on a prompt the board did not answer: Add a folder."), "{odd}");
+        assert!(
+            odd.contains("Add a folder. No options were listed. Open") && odd.contains("(cf4 screen lead1)"),
+            "{odd}"
+        );
+        let asks = member_blocked_body(
+            MemberRole::Worker,
+            "w1",
+            Some(cf_proto::BlockedKind::Permission),
+            Some("  Run\n  make test? "),
+            Some("T-1"),
+        );
+        assert_eq!(
+            asks,
+            "Worker w1 on T-1 is waiting for permission approval in its terminal: Run make test? Open its \
+             terminal (cf4 screen w1 T-1) and answer it there."
+        );
+        let question =
+            member_blocked_body(MemberRole::Chief, "boss", Some(cf_proto::BlockedKind::Question), Some("  "), None);
+        assert_eq!(
+            question,
+            "The Chief (boss) is waiting for an answer to a prompt in its terminal. Open its terminal \
+             (cf4 screen boss) and answer it there."
+        );
+        let long = member_blocked_body(
+            MemberRole::Worker,
+            "w1",
+            Some(cf_proto::BlockedKind::Question),
+            Some(&"é".repeat(500)),
+            None,
+        );
+        let said = long.split(": ").nth(1).and_then(|rest| rest.split(" Open").next()).unwrap_or_default();
+        assert_eq!(said.chars().count(), 240, "{long}");
+        assert!(said.ends_with('…'), "{long}");
+        // A block of a kind its harness did not say.
+        let other = member_blocked_body(MemberRole::Lead, "lead1", None, Some("Continue? [y/n]"), None);
+        assert!(other.starts_with("Lead lead1 is waiting for input in its terminal: Continue? [y/n]."), "{other}");
+        // The folder-trust note reads as it did.
+        assert_eq!(
+            folder_trust_body(MemberRole::Worker, "w1", "/p", Some("T-1")),
+            "Worker w1 (Claude Code) is waiting for one-time folder trust for /p. Open its terminal \
+             (cf4 screen w1 T-1) and trust this folder once so it can continue."
+        );
+    }
+
     #[test]
     fn a_reminder_is_told_how_to_finish_in_the_readers_channel() {
         let cli = guidance_for(Channel::Cli, MessageKind::Nudge, Some("T-1"), "m-1", false).unwrap();

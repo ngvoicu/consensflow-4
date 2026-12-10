@@ -27,9 +27,11 @@ use uuid::Uuid;
 use crate::registry::PaneRegistry;
 use crate::said;
 
+mod auto_answer;
 mod conversations;
 mod delivery_loop;
 mod dispatch;
+mod error_streak;
 mod failover;
 mod input_owner;
 mod lifecycle;
@@ -41,6 +43,7 @@ mod watchers;
 #[cfg(test)]
 mod tests;
 
+use error_streak::{ErrorStreaks, CONSECUTIVE_ERROR_COOLDOWN_AFTER, REPEATED_ERRORS};
 use input_owner::PaneInputOwner;
 use recovery::{said_line, Identities, SeenTo};
 
@@ -269,6 +272,21 @@ struct LivePane {
     /// Whether the person has already been notified once about a Claude Code folder-trust
     /// permission prompt on this terminal (`TEAM-35`).
     told_trust: bool,
+    /// Counts each block of this terminal's that the person may be told of, and each end of one:
+    /// a wait timed for one block tells of no other ([`BoardRuntime::blocked_notice_after`]).
+    blocked_seq: u64,
+    /// The block that stands now, as its harness reports it (its kind, and what it said with
+    /// it), and whether the person was told of it: told once while it stands, with one wait
+    /// timed for it. Forgotten once it is over.
+    blocked_state: Option<(Option<cf_proto::BlockedKind>, Option<String>, bool)>,
+    /// Where this terminal's harness's adapter answers prompts it reads in a log of its own
+    /// ([`Harness::supports_auto_answer`]): that log, and its size as the pane was started. What
+    /// was there before is not read.
+    auto_answer_log: Option<(PathBuf, u64)>,
+    /// Set while the auto-answer watcher ([`BoardRuntime::watch_auto_answer`]) has a prompt of
+    /// its harness's in hand: it answers it, or tells the person of it itself, and the board's
+    /// note of a member that waits is held back meanwhile.
+    auto_answer_suppress: Arc<std::sync::atomic::AtomicBool>,
     /// Its harness's error stood on a provider's spent quota and no backup took its work: when
     /// (board clock: wall-clock epoch ms) its rest ends, and the terminal is ended once so the
     /// next pass starts it again on its conversation to read what waits for it
@@ -521,6 +539,9 @@ const SIGN_IN_STANDS: Duration = Duration::from_secs(4);
 /// How long a Claude Code permission block stands before notifying the person once that one-time
 /// folder trust is needed (`TEAM-35`).
 const TRUST_NOTICE_STANDS: Duration = Duration::from_secs(2);
+/// How long any harness may wait on a permission, a question or other input in its own terminal
+/// before the person is told once that it waits there.
+const BLOCKED_NOTICE_STANDS: Duration = Duration::from_secs(15);
 
 fn way_of(door: &DeliveryDoor) -> Way {
     match door {
@@ -688,6 +709,9 @@ pub struct BoardRuntime {
     /// When (host uptime, [`BoardRuntime::uptime_ms`]) expired operation receipts were last
     /// deleted ([`BoardRuntime::prune_receipts_when_due`]); [`NEVER_PRUNED`] before the first.
     receipts_pruned_at: std::sync::atomic::AtomicU64,
+    /// By member: its harness's errors in a row that no backup took ([`ErrorStreaks`]). Held
+    /// alone: no other lock is taken while it is held.
+    error_streaks: ErrorStreaks,
 }
 
 /// A member's model as its launch passes it, its effort, and the model as its harness's list
@@ -825,6 +849,7 @@ impl BoardRuntime {
             pending_team_notice: Mutex::new(HashMap::new()),
             left_alone_said: Mutex::new(HashMap::new()),
             receipts_pruned_at: std::sync::atomic::AtomicU64::new(NEVER_PRUNED),
+            error_streaks: ErrorStreaks::default(),
             closing: std::sync::atomic::AtomicBool::new(false),
             changed,
             changes: std::sync::atomic::AtomicU64::new(0),

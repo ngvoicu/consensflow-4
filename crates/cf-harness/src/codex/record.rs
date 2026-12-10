@@ -344,7 +344,18 @@ fn settings_of(line: &Value) -> Option<LastUsed> {
 /// reset from the fullest window of the latest `rate_limits`. None where a later turn began or
 /// the agent answered after it, or the turn it ended in ended with no error of its own.
 pub(super) fn refusal(text: &str) -> Option<crate::record::Refusal> {
-    let mut last = None;
+    failure(text).refusal
+}
+
+/// The error the record's last turn ended in, whatever it was, as [`refusal`] reads it: an
+/// `error` event's message, or a `task_complete`'s `error`.
+pub(super) fn turn_error(text: &str) -> Option<crate::record::TurnError> {
+    failure(text).error
+}
+
+/// The refusal and the error the record's last turn ended in, in one walk.
+fn failure(text: &str) -> crate::record::TurnFailure {
+    let mut last = crate::record::TurnFailure::default();
     let mut limits: Option<Value> = None;
     // Whether an `error` event was written in the turn under way: Codex then ends the turn with
     // a `task_complete` that carries no error, which does not clear it.
@@ -359,25 +370,30 @@ pub(super) fn refusal(text: &str) -> Option<crate::record::Refusal> {
                 }
             }
             (Some("event_msg"), Some("task_started")) => {
-                last = None;
+                last = crate::record::TurnFailure::default();
                 errored_this_turn = false;
             }
             (Some("event_msg"), Some("error")) => {
+                // A refusal stands over a later error of the same turn's that is none.
                 if let Some(refusal) = refused(payload, at_ms(), limits.as_ref()) {
-                    last = Some(refusal);
-                    errored_this_turn = true;
+                    last.refusal = Some(refusal);
                 }
+                last.erred(text_of(payload, "message").unwrap_or_default(), at_ms());
+                errored_this_turn = true;
             }
             (Some("event_msg"), Some("task_complete")) => match field(payload, "error").filter(|e| !e.is_null()) {
-                Some(error) => last = refused(Some(error), at_ms(), limits.as_ref()),
+                Some(error) => {
+                    last.refusal = refused(Some(error), at_ms(), limits.as_ref());
+                    last.erred(text_of(Some(error), "message").unwrap_or_default(), at_ms());
+                }
                 None if errored_this_turn => {}
-                None => last = None,
+                None => last = crate::record::TurnFailure::default(),
             },
             // The agent said something after it: the turn went on.
             (Some("event_msg"), Some("agent_message")) | (Some("response_item"), Some("message"))
                 if text_of(payload, "role").is_none_or(|role| role == "assistant") =>
             {
-                last = None;
+                last = crate::record::TurnFailure::default();
                 errored_this_turn = false;
             }
             _ => {}
@@ -774,6 +790,43 @@ mod tests {
         let again =
             [limit, ended(None, at), started(later), error_event(json!("usage_limit_exceeded"), "Again.", later)];
         assert_eq!(refusal(&text(&again)).map(|r| r.said), Some("Again.".to_owned()));
+    }
+
+    /// An `error` event that is no refusal is the error the turn ended in, though Codex ends
+    /// the turn with a `task_complete` of no error, its words masked; a `task_complete`'s own
+    /// error is one too; a refusal stays that refusal; a later turn or the agent's answer clears
+    /// it.
+    #[test]
+    fn any_error_codex_ended_a_turn_on_is_that_turn_error_until_a_later_turn_or_answer() {
+        use crate::Harness as _;
+        let at = "2026-12-03T10:00:05.000Z";
+        let later = "2026-12-03T11:00:00.000Z";
+        let dropped = error_event(
+            json!({"http_connection_failed": {"status": 502}}),
+            "stream disconnected\n password: hunter2hunter2",
+            at,
+        );
+        let turn = [started(at), dropped.clone(), ended(None, at)];
+        let read = crate::Codex.record_turn_error(&text(&turn)).unwrap();
+        assert_eq!((read.said.as_str(), read.at_ms), ("stream disconnected password: [masked]", iso_ms(at)));
+        assert_eq!(crate::Codex.record_refusal(&text(&turn)), None);
+        let busy = ended(Some(("server_overloaded", "Selected model is at capacity.")), at);
+        assert_eq!(
+            crate::Codex.record_turn_error(&text(&[busy])).map(|e| e.said),
+            Some("Selected model is at capacity.".to_owned())
+        );
+        // A refusal, and an error after it in the same turn that is none: still that refusal.
+        let limit = error_event(json!("usage_limit_exceeded"), "You've hit your usage limit.", at);
+        let both = [started(at), limit, dropped.clone(), ended(None, at)];
+        assert_eq!(crate::Codex.record_refusal(&text(&both)).map(|r| r.refused), Some(crate::record::Refused::Quota));
+        assert_eq!(
+            crate::Codex.record_turn_error(&text(&both)).map(|e| e.said),
+            Some("stream disconnected password: [masked]".to_owned())
+        );
+        // Cleared by a later turn, the agent's answer, or a turn that ended well.
+        assert_eq!(crate::Codex.record_turn_error(&text(&[dropped.clone(), ended(None, at), started(later)])), None);
+        assert_eq!(crate::Codex.record_turn_error(&text(&[dropped.clone(), answered("Done.")])), None);
+        assert_eq!(crate::Codex.record_turn_error(&text(&[started(at), ended(None, at)])), None);
     }
 
     /// Each entry's who, and its words.

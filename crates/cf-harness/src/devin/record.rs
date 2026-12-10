@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::record::{iso_ms, one_line, refused_for, tool_call, Entry, RecordAt, RecordPlace, Refusal, Who};
+use crate::record::{
+    iso_ms, one_line, refused_for, tool_call, Entry, RecordAt, RecordPlace, Refusal, TurnError, TurnFailure, Who,
+};
 
 /// What follows the launch folder's name in its export's.
 pub(super) const EXPORT_AFTER: &str = ".devin-conversation.json";
@@ -109,19 +111,32 @@ pub(super) fn entries(text: &str) -> Vec<Entry> {
 /// Extracts a quota or credit refusal from the last turn of Devin's ATIF export (`ARCH-16`).
 /// Returns `None` if a later agent step completed normally without error.
 pub(super) fn refusal(text: &str) -> Option<Refusal> {
-    let (_, steps) = exported(text).ok()?;
-    let mut last = None;
+    failure(text).refusal
+}
+
+/// The error the last turn of Devin's export ended in, whatever it was, as [`refusal`] reads
+/// it: a step's `error`, an `error` step's words, or a `system` step's that carries a status.
+/// Devin's own text in its other `system` steps is no error.
+pub(super) fn turn_error(text: &str) -> Option<TurnError> {
+    failure(text).error
+}
+
+/// The refusal and the error the last turn of Devin's export ended in, in one walk.
+fn failure(text: &str) -> TurnFailure {
+    let mut last = TurnFailure::default();
+    let Ok((_, steps)) = exported(text) else {
+        return last;
+    };
     for step in &steps {
         let source = step.get("source").and_then(Value::as_str);
         if source == Some("user") {
-            last = None;
+            last = TurnFailure::default();
             continue;
         }
         let at_ms = step.get("timestamp").and_then(Value::as_str).and_then(iso_ms);
-        let error_str = step
-            .get("error")
-            .and_then(|e| e.as_str().or_else(|| e.get("message").and_then(Value::as_str)))
-            .or_else(|| {
+        let error = step.get("error").filter(|error| !error.is_null());
+        let error_str =
+            error.and_then(|e| e.as_str().or_else(|| e.get("message").and_then(Value::as_str))).or_else(|| {
                 (source == Some("system") || source == Some("error"))
                     .then(|| step.get("message").and_then(Value::as_str))
                     .flatten()
@@ -129,18 +144,23 @@ pub(super) fn refusal(text: &str) -> Option<Refusal> {
         if let Some(words) = error_str.filter(|w| !w.trim().is_empty()) {
             let status = step
                 .get("status_code")
-                .or_else(|| step.get("error").and_then(|e| e.get("status")))
+                .or_else(|| error.and_then(|e| e.get("status")))
                 .and_then(Value::as_u64)
                 .and_then(|s| u16::try_from(s).ok());
-            let code = step.get("error").and_then(|e| e.get("code")).and_then(Value::as_str);
-            if let Some(refused) = refused_for(status, code, words) {
-                last = Some(Refusal { refused, said: one_line(words), at_ms, resets_at_ms: None });
+            let code = error.and_then(|e| e.get("code")).and_then(Value::as_str);
+            let refused = refused_for(status, code, words);
+            // Devin's own text in a `system` step (its prompt, its reminders) is no error.
+            if error.is_some() || source == Some("error") || status.is_some() || refused.is_some() {
+                last.erred(words, at_ms);
+            }
+            if let Some(refused) = refused {
+                last.refusal = Some(Refusal { refused, said: one_line(words), at_ms, resets_at_ms: None });
                 continue;
             }
         }
         if source == Some("agent") && step.get("message").and_then(Value::as_str).is_some_and(|m| !m.trim().is_empty())
         {
-            last = None;
+            last = TurnFailure::default();
         }
     }
     last
@@ -191,5 +211,39 @@ mod tests {
         assert_eq!(refusal(&recovered), None);
         let parsed = entries(&recovered);
         assert_eq!(parsed.last().map(|e| (e.who, e.text.as_str())), Some((Who::Agent, "All done.")));
+    }
+
+    /// A step's error that is no refusal is the error the turn ended in, its words masked; a
+    /// refusal is one too, and still that refusal; Devin's own text in a `system` step is none;
+    /// an agent's reply or a new message of the person's clears it.
+    #[test]
+    fn any_error_of_a_step_is_the_turn_error_and_devins_own_system_text_is_none() {
+        use crate::Harness as _;
+        let export = |steps: Value| json!({"session_id": "s-1", "steps": steps}).to_string();
+        let user = json!({"source": "user", "message": "hello", "timestamp": "2026-12-03T10:00:00Z"});
+        let own = json!({"source": "system", "message": "(Devin's own reminder)", "timestamp": "2026-12-03T10:00:01Z"});
+        let empty = json!({"source": "agent", "error": {"message": "Empty response from model\n token: abcd_1234_efgh_5678"}, "timestamp": "2026-12-03T10:00:06Z"});
+        let read = crate::Devin.record_turn_error(&export(json!([user, own, empty]))).unwrap();
+        assert_eq!(read.said, "Empty response from model token: [masked]");
+        assert_eq!(read.at_ms, iso_ms("2026-12-03T10:00:06Z"));
+        assert_eq!(crate::Devin.record_refusal(&export(json!([user, own, empty]))), None);
+        // Devin's own text alone, after the person's message: no error.
+        assert_eq!(crate::Devin.record_turn_error(&export(json!([user, own]))), None);
+        // A `system` step with a status, and an `error` step: each an error.
+        let status = json!({"source": "system", "status_code": 500, "message": "Internal server error", "timestamp": "2026-12-03T10:00:05Z"});
+        assert_eq!(
+            crate::Devin.record_turn_error(&export(json!([user, status]))).map(|e| e.said),
+            Some("Internal server error".to_owned())
+        );
+        let errored = json!({"source": "error", "message": "Connection reset", "timestamp": "2026-12-03T10:00:05Z"});
+        assert!(crate::Devin.record_turn_error(&export(json!([user, errored]))).is_some());
+        // A refusal is still that refusal, and the turn's error.
+        let quota = json!({"source": "system", "status_code": 429, "message": "Rate limit exceeded", "timestamp": "2026-12-03T10:00:05Z"});
+        assert_eq!(crate::Devin.record_refusal(&export(json!([user, quota]))).map(|r| r.refused), Some(Refused::Quota));
+        assert!(crate::Devin.record_turn_error(&export(json!([user, quota]))).is_some());
+        // Cleared by the agent's reply, and by the person's next message.
+        let replied = json!({"source": "agent", "message": "All done.", "timestamp": "2026-12-03T10:00:10Z"});
+        assert_eq!(crate::Devin.record_turn_error(&export(json!([user, empty, replied]))), None);
+        assert_eq!(crate::Devin.record_turn_error(&export(json!([empty, user]))), None);
     }
 }

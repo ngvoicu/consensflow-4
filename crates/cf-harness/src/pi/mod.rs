@@ -128,6 +128,9 @@ impl Harness for Pi {
     fn record_refusal(&self, text: &str) -> Option<crate::record::Refusal> {
         record::refusal(text)
     }
+    fn record_turn_error(&self, text: &str) -> Option<crate::record::TurnError> {
+        record::turn_error(text)
+    }
 
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
         let extension = member.launch_dir.join("cf4-door.mjs");

@@ -321,26 +321,63 @@ fn model_id(record: Option<&Value>) -> Option<&str> {
     text_of(record, "model_id").filter(|model| !model.is_empty())
 }
 
-/// The refusal the record's last turn ended in, as Muse Code writes it: a run's `model_failure_terminal_intent`, its `reason` the provider's words. None where a
-/// later step of the agent's answered.
+/// The refusal the record's last turn ended in, as Muse Code writes it: a run's
+/// `model_failure_terminal_intent` (or, with none, its `failed` terminal), its `reason` the
+/// provider's words. None where a later step of the agent's answered, or a later run ended
+/// well.
 pub(super) fn refusal(text: &str) -> Option<crate::record::Refusal> {
-    let mut last = None;
+    failure(text).refusal
+}
+
+/// The error the record's last turn ended in, whatever it was, as [`refusal`] reads it: the
+/// `reason` of its run's `model_failure_terminal_intent`, or of its `failed` terminal.
+pub(super) fn turn_error(text: &str) -> Option<crate::record::TurnError> {
+    failure(text).error
+}
+
+/// The refusal and the error the record's last turn ended in, in one walk. A run that fails
+/// writes its intent, then its `failed` terminal with the same reason: the terminal is read
+/// only where the run wrote no intent of it.
+fn failure(text: &str) -> crate::record::TurnFailure {
+    let mut last = crate::record::TurnFailure::default();
+    // The run under way wrote a failure of its own.
+    let mut failed_this_run = false;
     for line in lines(text) {
         let payload = field(Some(&line), "payload");
         if text_of(Some(&line), "payload_type") != Some("runtime.session") || text_of(payload, "kind") != Some("run") {
             continue;
         }
         let event = field(payload, "event");
-        match text_of(event, "kind") {
-            Some("assistant_message_committed") => last = None,
-            Some("model_failure_terminal_intent") => {
-                let words = text_of(event, "reason").unwrap_or_default();
-                last = crate::record::refused_for(None, None, words).map(|refused| crate::record::Refusal {
-                    refused,
-                    said: crate::record::one_line(words),
-                    at_ms: recorded_ms(&line),
-                    resets_at_ms: if refused == crate::record::Refused::Quota { resets_at_ms(words) } else { None },
-                });
+        let failed = |last: &mut crate::record::TurnFailure| {
+            let words = text_of(event, "reason").unwrap_or_default();
+            last.erred(words, recorded_ms(&line));
+            last.refusal = crate::record::refused_for(None, None, words).map(|refused| crate::record::Refusal {
+                refused,
+                said: crate::record::one_line(words),
+                at_ms: recorded_ms(&line),
+                resets_at_ms: if refused == crate::record::Refused::Quota { resets_at_ms(words) } else { None },
+            });
+        };
+        match (text_of(event, "kind"), text_of(event, "terminal")) {
+            (Some("started"), _) => failed_this_run = false,
+            (Some("assistant_message_committed"), _) => {
+                last = crate::record::TurnFailure::default();
+                failed_this_run = false;
+            }
+            (Some("model_failure_terminal_intent"), _) => {
+                failed(&mut last);
+                failed_this_run = true;
+            }
+            (Some("terminal"), Some("failed")) => {
+                if !failed_this_run {
+                    failed(&mut last);
+                }
+                failed_this_run = true;
+            }
+            // Ended well, or the person cancelled it.
+            (Some("terminal"), Some(ended)) if !ended.is_empty() => {
+                last = crate::record::TurnFailure::default();
+                failed_this_run = false;
             }
             _ => {}
         }
@@ -730,6 +767,43 @@ mod tests {
         // An answer of the agent's after it: none.
         let later = run(json!({"kind": "assistant_message_committed", "message_id": "m9", "text": "Done."}));
         assert_eq!(refusal(&format!("{recorded}\n{later}")), None);
+        // The same failure is the turn's error, told once (its intent and its `failed` terminal).
+        assert!(turn_error(recorded).is_some_and(|e| e.said.contains("402") && e.at_ms == read.at_ms));
+        assert_eq!(turn_error(&format!("{recorded}\n{later}")), None);
+    }
+
+    /// A run's failure that is no refusal is the error the turn ended in, its words masked: its
+    /// intent, or with none its `failed` terminal (`log_status` reads both as an error); a
+    /// refusal is still that refusal; an answer or a run that ended well clears it.
+    #[test]
+    fn a_run_muse_code_ended_on_any_failure_is_that_turn_error_until_an_answer_or_a_good_end() {
+        use crate::Harness as _;
+        let lines =
+            |events: &[Value]| events.iter().map(|event| run(event.clone()).to_string()).collect::<Vec<_>>().join("\n");
+        let started = json!({"kind": "started", "prompt": "go on"});
+        let intent = json!({"kind": "model_failure_terminal_intent", "reason": "API error 500: internal\nerror"});
+        let failed = |reason: Value| json!({"kind": "terminal", "terminal": "failed", "reason": reason});
+        let turn = lines(&[started.clone(), intent.clone(), failed(json!("API error 500: internal\nerror"))]);
+        let read = crate::Muse.record_turn_error(&turn).unwrap();
+        assert_eq!(read.said, "API error 500: internal error");
+        assert!(read.at_ms.is_some());
+        assert_eq!(crate::Muse.record_refusal(&turn), None);
+        // A `failed` terminal with no intent before it, its words masked.
+        let only_failed = lines(&[started.clone(), failed(json!("tool crashed; password: hunter2hunter2"))]);
+        assert_eq!(
+            crate::Muse.record_turn_error(&only_failed).map(|e| e.said),
+            Some("tool crashed; password: [masked]".to_owned())
+        );
+        // A `failed` terminal that says nothing after a quota's intent: that refusal still.
+        let quota = json!({"kind": "model_failure_terminal_intent", "reason": "API error 429: Subscription quota exhausted. (rate_limit_error)"});
+        let refused = lines(&[started.clone(), quota, failed(Value::Null)]);
+        assert_eq!(crate::Muse.record_refusal(&refused).map(|r| r.refused), Some(crate::record::Refused::Quota));
+        assert!(crate::Muse.record_turn_error(&refused).is_some_and(|e| e.said.starts_with("API error 429")));
+        // An answer, or a later run that ended well: cleared.
+        let answered = json!({"kind": "assistant_message_committed", "message_id": "m9", "text": "Done."});
+        assert_eq!(crate::Muse.record_turn_error(&lines(&[intent.clone(), answered])), None);
+        let good = json!({"kind": "terminal", "terminal": "completed", "reason": null});
+        assert_eq!(crate::Muse.record_turn_error(&lines(&[intent, started, good])), None);
     }
 
     /// A Muse Code run that ended on its subscription's quota says when the window resets

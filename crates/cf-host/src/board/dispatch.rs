@@ -572,6 +572,7 @@ impl BoardRuntime {
                 if runs_changed {
                     board.ledger().switch_clear(member.id)?;
                     warn_err("clear_cooldown_change", board.clear_cooldown(member.id));
+                    self.error_streaks.clear(member.id);
                 }
                 if runs_changed || renamed {
                     self.schedule_team_notice(project.id);
@@ -704,6 +705,7 @@ impl BoardRuntime {
                     },
                 )?;
                 warn_err("clear_cooldown_switch", board.clear_cooldown(member.id));
+                self.error_streaks.clear(member.id);
                 // The later of the two acts stands: a change that waited for rest is not made.
                 let has_terminal = {
                     let mut slots = self.slots();
@@ -741,6 +743,7 @@ impl BoardRuntime {
                     },
                 )?;
                 warn_err("clear_cooldown_new_session", board.clear_cooldown(member.id));
+                self.error_streaks.clear(member.id);
                 // At rest as `switch_when_at_rest` sees it, which does the Switch otherwise: no
                 // command of its harness's running, between turns, nothing being told to it.
                 let uptime = self.uptime_ms();
@@ -930,6 +933,7 @@ impl BoardRuntime {
                 // Manual start clears any active quota cooldown early (`ARCH-21`), its own and that
                 // of each member resting with it on the same harness and quota bucket.
                 let cleared = self.clear_bucket_cooldown(member.id);
+                self.error_streaks.clear(member.id);
                 if let Some(slot) = self.slots().get_mut(&PaneKey::own(member.id)) {
                     slot.attention_until_ms = None;
                 }
@@ -1147,6 +1151,10 @@ impl BoardRuntime {
                 };
                 match board.task_finish(caller, id, &result) {
                     Ok(done) => {
+                        // A result: its member got over any harness errors in a row.
+                        if let Caller::Member(member) = caller {
+                            self.error_streaks.clear(member.id);
+                        }
                         // A Chief, a lead or a Counsel that finished its work on a fresh
                         // conversation is shown to be well on it.
                         if let Caller::Member(member) = caller {

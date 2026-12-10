@@ -336,21 +336,34 @@ fn fallback_to(line: &Value) -> Option<&str> {
 /// The refusal the record's last turn ended in, as Claude Code writes it: an assistant line marked `isApiErrorMessage`, with its `apiErrorStatus`, its `error` and its words. None where a
 /// later step of the agent's answered.
 pub(super) fn refusal(text: &str) -> Option<crate::record::Refusal> {
-    let mut last = None;
+    failure(text).refusal
+}
+
+/// The error the record's last turn ended in, whatever it was, as [`refusal`] reads it: the
+/// words of its last assistant line marked `isApiErrorMessage`.
+pub(super) fn turn_error(text: &str) -> Option<crate::record::TurnError> {
+    failure(text).error
+}
+
+/// The refusal and the error the record's last turn ended in, in one walk: the last API error
+/// line of the main conversation's, where no later step of the agent's answered.
+fn failure(text: &str) -> crate::record::TurnFailure {
+    let mut last = crate::record::TurnFailure::default();
     for line in lines(text) {
         let line = Some(&line);
         if text_of(line, "type") != Some("assistant") || field(line, "isSidechain") == Some(&Value::Bool(true)) {
             continue;
         }
         if field(line, "isApiErrorMessage") != Some(&Value::Bool(true)) {
-            last = None;
+            last = crate::record::TurnFailure::default();
             continue;
         }
         let words = claude_text(field(field(line, "message"), "content"));
         let status =
             field(line, "apiErrorStatus").and_then(Value::as_u64).and_then(|status| u16::try_from(status).ok());
-        last = crate::record::refused_for(status, text_of(line, "error"), &words).map(|refused| {
-            let at_ms = text_of(line, "timestamp").and_then(iso_ms);
+        let at_ms = text_of(line, "timestamp").and_then(iso_ms);
+        last.erred(&words, at_ms);
+        last.refusal = crate::record::refused_for(status, text_of(line, "error"), &words).map(|refused| {
             let (shown, resets_at_ms) = if refused == crate::record::Refused::Quota {
                 match trailing_reset(&words) {
                     Some((prefix, ms)) => (prefix, Some(ms)),
@@ -1368,6 +1381,30 @@ mod tests {
         // A refusal for a moment is not one.
         let busy = refused(529, "server_error", "API Error: 529 Overloaded", "2026-12-03T10:00:07.000Z");
         assert_eq!(refusal(&text(&[busy])), None);
+    }
+
+    /// An API error that is no refusal is the error the turn ended in, its words masked; a
+    /// refusal is one too, and is still read as that refusal; the agent's answer after either
+    /// clears it.
+    #[test]
+    fn a_turn_claude_code_ended_on_any_api_error_is_that_turn_error_until_the_agent_answers() {
+        use crate::Harness as _;
+        let at = "2026-12-03T10:00:07.000Z";
+        let busy = refused(500, "api_error", "API Error: 500\n api_key = sk-live-51HfFzKQ2vX9wT8pL3mN", at);
+        let read = crate::Claude.record_turn_error(&text(&[typed("go on"), busy.clone()])).unwrap();
+        assert_eq!((read.said.as_str(), read.at_ms), ("API Error: 500 api_key = [masked]", iso_ms(at)));
+        assert_eq!(crate::Claude.record_refusal(&text(std::slice::from_ref(&busy))), None);
+        assert_eq!(crate::Claude.record_turn_error(&text(&[busy, answered("Done.", at)])), None);
+        let limit = refused(429, "rate_limit", "API Error: 429 rate limited", at);
+        assert_eq!(
+            crate::Claude.record_refusal(&text(std::slice::from_ref(&limit))).map(|r| r.refused),
+            Some(crate::record::Refused::Quota)
+        );
+        assert_eq!(
+            crate::Claude.record_turn_error(&text(&[limit])).map(|e| e.said),
+            Some("API Error: 429 rate limited".to_owned())
+        );
+        assert_eq!(crate::Claude.record_turn_error(&text(&[typed("go on"), answered("Done.", at)])), None);
     }
 
     /// A subscription's usage limit, in the words Claude Code writes of it, ends in when it

@@ -461,6 +461,8 @@ impl BoardRuntime {
     ) -> Result<BoardReply, BoardError> {
         let board = &self.board;
         let (member, backup) = board.member_to_backup(caller, project, name)?;
+        // Its work goes to its backup: what its harness's errors in a row were is over.
+        self.error_streaks.clear(member.id);
         let now_ms = self.wall_now();
         if member.standing() {
             // Lead: atomic run+args exchange via `switch_member` (immediately when `now`,

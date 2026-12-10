@@ -888,6 +888,12 @@ impl BoardRuntime {
                         (live.started_on.1.model.clone(), live.started_on.1.effort.clone()),
                     )
                 });
+                // A harness whose adapter answers prompts it reads in the log it writes in the
+                // launch folder: that log is followed while the pane runs.
+                let auto_answered = live.auto_answer_log.clone().and_then(|(log, from)| {
+                    let harness = self.harnesses.get(live.started_on.0.as_str()).cloned()?;
+                    harness.supports_auto_answer().then(|| (harness, log, from, Arc::clone(&live.auto_answer_suppress)))
+                });
                 slot.live = Some(live);
                 drop(slots);
                 if wake_requeued {
@@ -895,6 +901,17 @@ impl BoardRuntime {
                 }
                 self.drop_ended_pane(old);
                 self.rt.spawn(Arc::clone(self).watch(key, Arc::clone(&pane)));
+                if let Some((harness, log_path, from, suppress)) = auto_answered {
+                    self.rt.spawn(Arc::clone(self).watch_auto_answer(
+                        key,
+                        Arc::clone(&pane),
+                        harness,
+                        log_path,
+                        from,
+                        suppress,
+                        super::auto_answer::AutoAnswerTiming::default(),
+                    ));
+                }
                 // A harness that sends no status of its own here is followed in its record.
                 if let Some((harness, seed, launched_at_ms, runs)) = follow_record {
                     self.rt.spawn(Arc::clone(self).follow_status_in_record(
@@ -1253,6 +1270,13 @@ impl BoardRuntime {
         if self.running_of(member.id).is_some_and(|running| running.is_empty()) {
             warn_err("member_processes_forget", self.board.ledger().member_processes_forget(member.id));
         }
+        // Where its adapter answers prompts it reads in its harness's log: that log, and how much
+        // of it is there before the pane starts, which is not read (`ARCH-13`).
+        let auto_answer_log =
+            harness.supports_auto_answer().then(|| harness.session_log(&launch_dir)).flatten().map(|log| {
+                let from = std::fs::metadata(&log).map(|meta| meta.len()).unwrap_or(0);
+                (log, from)
+            });
         let mut programs = self.programs();
         let pane_id = match self.panes.spawn(config) {
             Ok(id) => id,
@@ -1373,6 +1397,10 @@ impl BoardRuntime {
                 others_at_start: seen_to.others,
                 left_alone_newly: seen_to.left_alone_newly,
                 told_trust: false,
+                blocked_seq: 0,
+                blocked_state: None,
+                auto_answer_log,
+                auto_answer_suppress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 quota_error_until_ms: None,
                 quota_recover_on_unread: false,
             },

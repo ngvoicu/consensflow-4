@@ -363,6 +363,29 @@ pub struct QuotaResetProbe {
     pub parse: fn(stdout: &str, model: Option<&str>, now_ms: u64) -> Option<u64>,
 }
 
+/// A question a harness's own prompt asks in its terminal that the adapter knows the one answer
+/// to, as its own log shows it waiting ([`Harness::pending_auto_answer`]): answered once, by
+/// the host, with `reply` typed into the terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoAnswerPrompt {
+    /// The harness's own id for this one question: never answered twice.
+    pub id: String,
+    /// What is typed to answer it.
+    pub reply: &'static [u8],
+    /// What it asks, on one line, for the host's log and its note to the person.
+    pub summary: String,
+}
+
+/// What a harness's log says of a prompt it waits on ([`Harness::pending_auto_answer`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptSignal {
+    /// A prompt the adapter knows, with its answer.
+    Pending(AutoAnswerPrompt),
+    /// A prompt of a kind the adapter knows, in a shape it does not: nothing is typed, and the
+    /// person is told why (`reason`).
+    Unrecognized { id: String, summary: String, reason: String },
+}
+
 /// One thing an adapter adds to a launch, and why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Flag {
@@ -476,6 +499,18 @@ pub trait Harness: Send + Sync {
     fn session_in_log(&self, _end: &str) -> Option<String> {
         None
     }
+    /// The prompt the end of that log ([`Harness::session_log`]) says the harness waits on now,
+    /// where the adapter knows its answer, or knows its kind and not its shape (fail closed):
+    /// read by the host while the terminal runs. Pure: the host reads the log. None where it
+    /// waits on none, or where this adapter answers none.
+    fn pending_auto_answer(&self, _log_tail: &str) -> Option<PromptSignal> {
+        None
+    }
+    /// Whether this adapter answers any prompt of its harness's ([`Harness::pending_auto_answer`]):
+    /// the host follows the harness's log for one only where it does.
+    fn supports_auto_answer(&self) -> bool {
+        false
+    }
     /// The model the conversation whose record `text` is last ran on, where the record says it.
     fn record_last_used(&self, _text: &str) -> Option<record::LastUsed> {
         None
@@ -484,6 +519,13 @@ pub trait Harness: Send + Sync {
     /// provider refused it for quota or for credit. None where it did not, or where this
     /// adapter reads none (the refusal is then any other error of the harness's).
     fn record_refusal(&self, _text: &str) -> Option<record::Refusal> {
+        None
+    }
+    /// The error the last turn of the conversation whose record is `text` ended in, whatever it
+    /// was (a refusal among them), as one walk with [`Harness::record_refusal`] reads it: what
+    /// the board tells of where its harness reports an error and says nothing of it. None where
+    /// the turn ended well, or this adapter reads none.
+    fn record_turn_error(&self, _text: &str) -> Option<record::TurnError> {
         None
     }
     /// How the host asks the harness when its spent quota resets, where its record of a quota

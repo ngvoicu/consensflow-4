@@ -404,6 +404,46 @@ pub struct Refusal {
     pub resets_at_ms: Option<u64>,
 }
 
+/// The error the last turn of a conversation ended in, whatever it was (a refusal among them),
+/// read from its harness's record: what the board tells of where its harness reports an error
+/// and says nothing of it itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnError {
+    /// What the harness wrote of it, on one line, masked, then held to [`SAID_MOST`]
+    /// characters: masked first, so a key is never shown in part.
+    pub said: String,
+    /// When its line was written.
+    pub at_ms: Option<u64>,
+}
+
+impl TurnError {
+    /// An error told in `words`, as every reader of a record says one; none where they say
+    /// nothing.
+    pub fn of(words: &str, at_ms: Option<u64>) -> Option<Self> {
+        let said = held(&crate::models::masked(&one_spaced(words)), SAID_MOST);
+        (!said.is_empty()).then_some(Self { said, at_ms })
+    }
+}
+
+/// What the last turn of a conversation ended in, as one walk of its harness's record reads
+/// it: the refusal, where its provider refused it, and the error itself, whatever it was.
+/// Each adapter's walk keeps both, and forgets both where a later turn began or the agent
+/// went on.
+#[derive(Debug, Default)]
+pub(crate) struct TurnFailure {
+    pub(crate) refusal: Option<Refusal>,
+    pub(crate) error: Option<TurnError>,
+}
+
+impl TurnFailure {
+    /// The turn erred, in `words`: the last error that says something stands.
+    pub(crate) fn erred(&mut self, words: &str, at_ms: Option<u64>) {
+        if let Some(error) = TurnError::of(words, at_ms) {
+            self.error = Some(error);
+        }
+    }
+}
+
 /// What a refusal is, from what its line says: a status, a harness's or provider's code, and
 /// its words. Credits first (OpenAI's `insufficient_quota` comes as a 429 and resets with
 /// nothing); then a limit that resets; then a moved, deprecated, or unavailable model. A refusal
@@ -486,13 +526,12 @@ const MODEL_WORDS: [&str; 8] = [
     "invalid model",
 ];
 
-/// A refusal's words on one line, held to 300 characters.
+/// The most characters of what a harness wrote of a refusal or an error that are kept.
+pub const SAID_MOST: usize = 300;
+
+/// A refusal's words on one line, held to [`SAID_MOST`] characters.
 pub(crate) fn one_line(words: &str) -> String {
-    let line = words.split_whitespace().collect::<Vec<_>>().join(" ");
-    match line.char_indices().nth(300) {
-        Some((cut, _)) => format!("{}…", &line[..cut]),
-        None => line,
-    }
+    held(&one_spaced(words), SAID_MOST)
 }
 
 /// The status a provider's words name near their front: "429: …", "OpenAI API error (429): …",
@@ -760,6 +799,29 @@ mod tests {
                 Entry { who: Who::Summary, text: "so far".to_owned(), at_ms: Some(5) },
             ]
         );
+    }
+
+    #[test]
+    fn a_turns_error_is_said_on_one_line_masked_before_it_is_held_short_and_none_says_nothing() {
+        let read = TurnError::of("API Error: 500\n  internal  error", Some(7)).unwrap();
+        assert_eq!(read, TurnError { said: "API Error: 500 internal error".to_owned(), at_ms: Some(7) });
+        assert_eq!(
+            TurnError::of("Bad key: api_key = sk-live-51HfFzKQ2vX9wT8pL3mN", None).unwrap().said,
+            "Bad key: api_key = [masked]"
+        );
+        // A key that would be cut by the hold is masked first: none of it is shown.
+        let key = "sk-live-51HfFzKQ2vX9wT8pL3mN";
+        let long = format!("{} api_key = {key}", "x ".repeat((SAID_MOST - 10) / 2));
+        let said = TurnError::of(&long, None).unwrap().said;
+        assert!(!said.contains("sk-live") && said.chars().count() <= SAID_MOST + 1, "{said}");
+        for nothing in ["", "  \n\t "] {
+            assert_eq!(TurnError::of(nothing, None), None, "{nothing:?}");
+        }
+        // The last error of a turn that says something stands.
+        let mut failure = TurnFailure::default();
+        failure.erred("first", Some(1));
+        failure.erred(" ", Some(2));
+        assert_eq!(failure.error.map(|error| (error.said, error.at_ms)), Some(("first".to_owned(), Some(1))));
     }
 
     #[test]

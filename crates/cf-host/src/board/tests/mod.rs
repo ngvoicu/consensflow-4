@@ -14,8 +14,10 @@ use cf_proto::{BoardCall, BoardReply, MemberRole, ProgramState, Tier};
 
 use super::*;
 
+mod auto_answer;
 mod counsel;
 mod delivery;
+mod error_streaks;
 mod failover;
 mod history;
 mod projects;
@@ -130,6 +132,10 @@ fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> LivePane {
         others_at_start: Vec::new(),
         left_alone_newly: Vec::new(),
         told_trust: false,
+        blocked_seq: 0,
+        blocked_state: None,
+        auto_answer_log: None,
+        auto_answer_suppress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         quota_error_until_ms: None,
         quota_recover_on_unread: false,
     }

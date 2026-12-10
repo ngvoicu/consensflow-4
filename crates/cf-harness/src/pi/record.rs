@@ -227,19 +227,33 @@ fn answered_on(line: &Value) -> Option<LastUsed> {
 /// `stopReason` is `error`, with its `errorMessage`, on the active branch. None where a later
 /// step of the agent's answered.
 pub(super) fn refusal(text: &str) -> Option<crate::record::Refusal> {
-    let mut last = None;
+    failure(text).refusal
+}
+
+/// The error the record's last turn ended in, whatever it was, as [`refusal`] reads it: the
+/// `errorMessage` of its last assistant message, where its `stopReason` is `error`.
+pub(super) fn turn_error(text: &str) -> Option<crate::record::TurnError> {
+    failure(text).error
+}
+
+/// The refusal and the error the record's last turn ended in, in one walk: each assistant
+/// message on the active branch says anew how the turn stands.
+fn failure(text: &str) -> crate::record::TurnFailure {
+    let mut last = crate::record::TurnFailure::default();
     for line in on_active_branch(text) {
         let message = field(Some(&line), "message").filter(|message| !message.is_null());
         if text_of(Some(&line), "type") != Some("message") || text_of(message, "role") != Some("assistant") {
             continue;
         }
-        last = None;
+        last = crate::record::TurnFailure::default();
         if text_of(message, "stopReason") == Some("error") {
             let words = text_of(message, "errorMessage").unwrap_or_default();
-            last = crate::record::refused_for(None, None, words).map(|refused| crate::record::Refusal {
+            let at_ms = written_ms(&line, message);
+            last.erred(words, at_ms);
+            last.refusal = crate::record::refused_for(None, None, words).map(|refused| crate::record::Refusal {
                 refused,
                 said: crate::record::one_line(words),
-                at_ms: written_ms(&line, message),
+                at_ms,
                 resets_at_ms: None,
             });
         }
@@ -600,6 +614,30 @@ mod tests {
         // Overloaded, and an ending the person made: none.
         assert_eq!(refusal(&text(&[errored("503 overloaded_error: Overloaded", at)])), None);
         assert_eq!(refusal(&text(&[answer("openai", "gpt-5", "low", "aborted")])), None);
+    }
+
+    /// An error Pi's turn ended in that is no refusal is that turn's error, its words masked; a
+    /// refusal is one too, and still read as that refusal; an answer after either clears it.
+    #[test]
+    fn a_turn_pi_ended_on_any_error_is_that_turn_error_until_a_later_answer() {
+        use crate::Harness as _;
+        let at = "2026-12-03T10:00:05.000Z";
+        let busy = errored("503 overloaded_error: Overloaded; token: abcd_1234_efgh_5678", at);
+        let read = crate::Pi.record_turn_error(&text(&[asked("go on"), busy.clone()])).unwrap();
+        assert_eq!((read.said.as_str(), read.at_ms), ("503 overloaded_error: Overloaded; token: [masked]", iso_ms(at)));
+        assert_eq!(crate::Pi.record_refusal(&text(std::slice::from_ref(&busy))), None);
+        assert_eq!(crate::Pi.record_turn_error(&text(&[busy, answer("openai", "gpt-5", "low", "stop")])), None);
+        let limit = errored("429 Rate limit reached for requests", at);
+        assert_eq!(
+            crate::Pi.record_refusal(&text(std::slice::from_ref(&limit))).map(|r| r.refused),
+            Some(crate::record::Refused::Quota)
+        );
+        assert_eq!(
+            crate::Pi.record_turn_error(&text(&[limit])).map(|e| e.said),
+            Some("429 Rate limit reached for requests".to_owned())
+        );
+        // An error with no words says nothing.
+        assert_eq!(crate::Pi.record_turn_error(&text(&[errored("", at)])), None);
     }
 
     /// Each entry's who, and its words.

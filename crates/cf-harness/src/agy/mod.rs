@@ -183,6 +183,9 @@ impl Harness for Agy {
     fn record_refusal(&self, text: &str) -> Option<crate::record::Refusal> {
         record::refusal(text)
     }
+    fn record_turn_error(&self, text: &str) -> Option<crate::record::TurnError> {
+        record::turn_error(text)
+    }
     /// Gemini's own bucket, or the others' (Claude, GPT), by the model a member runs on; none
     /// where it runs on the harness's own default, whose bucket is not known.
     fn quota_bucket(&self, model: Option<&str>) -> Option<&'static str> {
@@ -422,6 +425,39 @@ mod tests {
         let refusal = Agy.record_refusal(&format!("{text}\n{quota}")).expect("quota refusal");
         assert_eq!(refusal.refused, Refused::Quota);
         assert!(refusal.said.contains("429"));
+    }
+
+    /// An `ERROR_MESSAGE` that is no refusal is the error the turn ended in, its words masked;
+    /// a refusal stands over a later one of the same turn's that is none; the person's next
+    /// message or a step of the model's that says something clears it.
+    #[test]
+    fn an_error_message_is_the_turn_error_until_the_person_or_the_model_goes_on() {
+        use crate::record::Refused;
+        let step = |index: u64, kind: &str, fields: serde_json::Value| {
+            let mut value =
+                serde_json::json!({"step_index": index, "type": kind, "created_at": "2026-12-03T10:00:05Z"});
+            value.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            value.to_string()
+        };
+        let user = step(1, "USER_INPUT", serde_json::json!({"content": "<USER_REQUEST>go on</USER_REQUEST>"}));
+        let broke = step(
+            2,
+            "ERROR_MESSAGE",
+            serde_json::json!({"error": "Internal error: 500 backend\n api_key = sk-live-51HfFzKQ2vX9wT8pL3mN"}),
+        );
+        let quota = step(3, "ERROR_MESSAGE", serde_json::json!({"error": "429 rate limit exceeded for quota"}));
+        let answered = step(4, "PLANNER_RESPONSE", serde_json::json!({"content": "Done."}));
+        let read = Agy.record_turn_error(&[user.as_str(), &broke].join("\n")).unwrap();
+        assert_eq!(read.said, "Internal error: 500 backend api_key = [masked]");
+        assert_eq!(read.at_ms, crate::record::iso_ms("2026-12-03T10:00:05Z"));
+        assert_eq!(Agy.record_refusal(&[user.as_str(), &broke].join("\n")), None);
+        let both = [user.as_str(), &quota, &broke].join("\n");
+        assert_eq!(Agy.record_refusal(&both).map(|r| r.refused), Some(Refused::Quota));
+        assert!(Agy.record_turn_error(&both).is_some_and(|e| e.said.starts_with("Internal error")));
+        assert_eq!(Agy.record_turn_error(&[broke.as_str(), &answered].join("\n")), None);
+        assert_eq!(Agy.record_turn_error(&[broke.as_str(), &user].join("\n")), None);
+        // The live transcript's interruption was followed by the person's next message.
+        assert_eq!(Agy.record_turn_error(include_str!("../../tests/fixtures/records/agy.jsonl")), None);
     }
 
     /// A fresh trajectory that resets `step_index` to `0` appends after the prior one instead

@@ -110,17 +110,106 @@ pub fn coordinator_attention_body(
     }
 }
 
+/// The command that opens a member's terminal for the person: the task's, for a member that
+/// takes tasks.
+fn screen_command(role: MemberRole, name: &str, task: Option<&str>) -> String {
+    match (role.takes_tasks(), task) {
+        (true, Some(task)) => format!("cf4 screen {name} {task}"),
+        _ => format!("cf4 screen {name}"),
+    }
+}
+
+/// ` on T-1`, where there is a task.
+fn on_task(task: Option<&str>) -> String {
+    task.map(|task| format!(" on {task}")).unwrap_or_default()
+}
+
+/// `words` ended as a sentence: a full stop added where it ends in none of its own.
+fn ended(words: &str) -> String {
+    let words = words.trim_end();
+    if words.ends_with(['.', '?', '!', '…']) {
+        words.to_owned()
+    } else {
+        format!("{words}.")
+    }
+}
+
+/// What a harness said, on one line, held to 240 characters; none where it said nothing.
+fn detail_line(detail: Option<&str>) -> Option<String> {
+    const MOST: usize = 240;
+    let line = detail?.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() {
+        return None;
+    }
+    Some(match line.char_indices().nth(MOST - 1) {
+        Some((cut, _)) if line.chars().count() > MOST => format!("{}…", &line[..cut]),
+        _ => line,
+    })
+}
+
 /// One-time notice sent to the user when Claude Code waits on folder trust via OSC 7501 (`TEAM-35`).
 pub fn folder_trust_body(role: MemberRole, name: &str, dir: &str, task: Option<&str>) -> String {
     let who = role_subject(role, name);
-    let screen = match (role.takes_tasks(), task) {
-        (true, Some(task)) => format!("cf4 screen {name} {task}"),
-        _ => format!("cf4 screen {name}"),
-    };
+    let screen = screen_command(role, name, task);
     format!(
         "{who} (Claude Code) is waiting for one-time folder trust for {dir}. Open its terminal \
          ({screen}) and trust this folder once so it can continue."
     )
+}
+
+/// Told to the user once when the board answered a prompt of a member's harness for it and the
+/// prompt is still open: nothing is typed again.
+pub fn auto_answer_stuck_body(role: MemberRole, name: &str, summary: &str, task: Option<&str>) -> String {
+    let who = role_subject(role, name);
+    let (on, screen) = (on_task(task), screen_command(role, name, task));
+    let summary = ended(summary);
+    format!(
+        "{who}{on} is still waiting on a prompt the board answered for it: {summary} Its harness may have \
+         changed how it asks. Open its terminal ({screen}) and answer it there."
+    )
+}
+
+/// Told to the user once when a member's harness waits on a prompt the board knows of but not in
+/// the shape it knows: nothing was typed.
+pub fn auto_answer_unrecognized_body(
+    role: MemberRole,
+    name: &str,
+    summary: &str,
+    reason: &str,
+    task: Option<&str>,
+) -> String {
+    let who = role_subject(role, name);
+    let (on, screen) = (on_task(task), screen_command(role, name, task));
+    let (summary, reason) = (ended(summary), ended(reason));
+    format!(
+        "{who}{on} is waiting on a prompt the board did not answer: {summary} {reason} Open its terminal \
+         ({screen}) and answer it there."
+    )
+}
+
+/// Told to the user once when a member's harness has waited a while on a permission, a
+/// question, or input of another kind in its own terminal, which nobody answers there.
+pub fn member_blocked_body(
+    role: MemberRole,
+    name: &str,
+    kind: Option<cf_proto::BlockedKind>,
+    detail: Option<&str>,
+    task: Option<&str>,
+) -> String {
+    let who = role_subject(role, name);
+    let (on, screen) = (on_task(task), screen_command(role, name, task));
+    let waits = match kind {
+        Some(cf_proto::BlockedKind::Permission) => "waiting for permission approval",
+        Some(cf_proto::BlockedKind::Question) => "waiting for an answer to a prompt",
+        _ => "waiting for input",
+    };
+    match detail_line(detail) {
+        Some(detail) => format!(
+            "{who}{on} is {waits} in its terminal: {} Open its terminal ({screen}) and answer it there.",
+            ended(&detail)
+        ),
+        None => format!("{who}{on} is {waits} in its terminal. Open its terminal ({screen}) and answer it there."),
+    }
 }
 
 /// Answer forwarded to a backup worker when a question was answered after failover.

@@ -15,6 +15,7 @@
 //! export is written by the time Devin reports the turn ended; a resumed launch exports the
 //! earlier turns too, and comes back in the mode it was started with.
 
+mod prompts;
 mod record;
 
 use std::path::{Path, PathBuf};
@@ -23,7 +24,8 @@ use cf_proto::models::{ModelChoice, ModelListing};
 use serde_json::Value;
 
 use crate::{
-    DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, InstallPaths, LaunchSpec, MemberLaunch, StatusSource,
+    DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, InstallPaths, LaunchSpec, MemberLaunch,
+    PromptSignal, StatusSource,
 };
 
 /// How Devin's models are read, as the person could run it: the account's list, fetched from
@@ -159,9 +161,10 @@ const FLAGS: &[Flag] = &[
     Flag {
         flag: "CHISEL_PURE_ACP_WIRE_LOG=<its launch folder>/devin-wire.jsonl",
         why: "Devin logs what it does there, naming the session it is in from the moment it is in \
-              it: the board reads the name as each turn begins, so that a terminal stopped in the \
-              middle of its first turn comes back to it (as ConsensFlow 3 learns it). Only where \
-              the board keeps the conversation",
+              it, and each question it asks in its terminal: where the board keeps the \
+              conversation, it reads the name as each turn begins, so that a terminal stopped in \
+              the middle of its first turn comes back to it (as ConsensFlow 3 learns it); always, \
+              it reads there the question its add_workspace_directory tool asks, and answers it",
     },
 ];
 
@@ -189,6 +192,9 @@ impl Harness for Devin {
     fn record_refusal(&self, text: &str) -> Option<crate::record::Refusal> {
         record::refusal(text)
     }
+    fn record_turn_error(&self, text: &str) -> Option<crate::record::TurnError> {
+        record::turn_error(text)
+    }
     /// One account's quota and credit, whatever model a member runs on.
     fn quota_bucket(&self, _model: Option<&str>) -> Option<&'static str> {
         Some("default")
@@ -200,6 +206,16 @@ impl Harness for Devin {
 
     fn session_in_log(&self, end: &str) -> Option<String> {
         record::last_session(end)
+    }
+
+    /// Its `add_workspace_directory` tool's question, which it asks even in its mode that
+    /// approves every tool (Devin 3000.17.16), as its wire log shows it open.
+    fn pending_auto_answer(&self, log_tail: &str) -> Option<PromptSignal> {
+        prompts::pending_auto_answer(log_tail)
+    }
+
+    fn supports_auto_answer(&self) -> bool {
+        true
     }
 
     /// By `devin --help` (3000.16.11): the options that say which conversation it is to be in.
@@ -278,19 +294,21 @@ impl Harness for Devin {
             args.push("--model".to_owned());
             args.push(model.to_owned());
         }
+        // Its wire log, in the launch folder, always: the board reads there the questions Devin
+        // asks in its terminal, and, where it keeps the conversation, the session's name.
+        let mut env = member.agent_env.to_vec();
+        env.push((
+            record::WIRE_LOG_IN_ENV.to_owned(),
+            member.launch_dir.join(record::WIRE_LOG).to_string_lossy().into_owned(),
+        ));
         // The conversation: exported beside the launch folder, where the board reads Devin's
         // own name for it; taken up by that name.
-        let mut env = member.agent_env.to_vec();
         let conversation = match (member.conversation, record::export_beside(member.launch_dir)) {
             (Some(conversation), Some(export)) => {
                 if let crate::Conversation::TakeUp { name } = conversation {
                     args.extend(["--resume".to_owned(), name.to_owned()]);
                 }
                 args.extend(["--export".to_owned(), export.to_string_lossy().into_owned()]);
-                env.push((
-                    record::WIRE_LOG_IN_ENV.to_owned(),
-                    member.launch_dir.join(record::WIRE_LOG).to_string_lossy().into_owned(),
-                ));
                 crate::Named::FromItsRecord
             }
             _ => crate::Named::NotKept,
@@ -429,7 +447,8 @@ mod tests {
 
     /// A conversation the board keeps: Devin is told where to export it, beside the launch
     /// folder; a new one is named by Devin, and the board reads the name there; one to come
-    /// back to is taken up by it with `--resume`. Asked for none, it adds neither.
+    /// back to is taken up by it with `--resume`. Asked for none, it adds neither. Its wire log
+    /// is in the launch folder either way.
     #[test]
     fn a_kept_conversation_is_exported_beside_the_launch_folder_and_taken_up_by_its_id() {
         let export_path = Path::new("/launch/demo").join("lead1.devin-conversation.json");
@@ -447,11 +466,14 @@ mod tests {
         let none = launched(None, &[]);
         assert_eq!(none.conversation, crate::Named::NotKept);
         assert!(!none.args.iter().any(|arg| arg == "--export" || arg == "--resume"), "{:?}", none.args);
-        // Its wire log, in the launch folder, names the session from the moment it is in it.
+        // Its wire log, in the launch folder, names the session from the moment it is in it, and
+        // shows the questions Devin asks in its terminal: there with no conversation kept too.
         let log_path = Path::new("/launch/demo/lead1").join("devin-wire.jsonl");
         let log = ("CHISEL_PURE_ACP_WIRE_LOG".to_owned(), log_path.to_string_lossy().into_owned());
-        assert!(new.env.contains(&log) && again.env.contains(&log), "{:?}", new.env);
-        assert!(!none.env.iter().any(|(name, _)| name == "CHISEL_PURE_ACP_WIRE_LOG"), "{:?}", none.env);
+        for spec in [&new, &again, &none] {
+            assert!(spec.env.contains(&log), "{:?}", spec.env);
+            assert_eq!(spec.env.iter().filter(|(name, _)| name == "CHISEL_PURE_ACP_WIRE_LOG").count(), 1);
+        }
     }
 
     /// Devin's wire log names the session it is in from the moment it is in it, and again with

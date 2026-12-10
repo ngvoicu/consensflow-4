@@ -953,9 +953,15 @@ impl Board {
         })
     }
 
-    /// Sends a one-time notice to the person when a Claude Code pane reports via OSC 7501
-    /// that it is blocked waiting for one-time folder trust (`TEAM-35`).
-    pub fn tell_folder_trust_needed(&self, member_id: i64, task_id: Option<i64>) -> Result<bool, BoardError> {
+    /// Sends the board's note about a member's terminal to the person: `body` from the member,
+    /// its project, and its task's label where there is one. False where the member or its
+    /// project is gone.
+    fn tell_person_terminal_note(
+        &self,
+        member_id: i64,
+        task_id: Option<i64>,
+        body: impl FnOnce(&Member, &Project, Option<&str>) -> String,
+    ) -> Result<bool, BoardError> {
         self.ledger.atomic(|| {
             let Some(member) = self.ledger.member(member_id)? else {
                 return Ok(false);
@@ -971,12 +977,61 @@ impl Board {
                     from: Party::Board,
                     task_id,
                     kind: MessageKind::Note,
-                    body: &text::folder_trust_body(member.role, &member.name, &project.dir, task.as_deref()),
+                    body: &body(&member, &project, task.as_deref()),
                     reply_to: None,
                 },
                 self.now(),
             )?;
             Ok(true)
+        })
+    }
+
+    /// Sends a one-time notice to the person when a Claude Code pane reports via OSC 7501
+    /// that it is blocked waiting for one-time folder trust (`TEAM-35`).
+    pub fn tell_folder_trust_needed(&self, member_id: i64, task_id: Option<i64>) -> Result<bool, BoardError> {
+        self.tell_person_terminal_note(member_id, task_id, |member, project, task| {
+            text::folder_trust_body(member.role, &member.name, &project.dir, task)
+        })
+    }
+
+    /// Tells the person that a prompt the host answered for a member's harness is still open
+    /// after its answer: it is not answered again.
+    pub fn tell_auto_answer_stuck(
+        &self,
+        member_id: i64,
+        task_id: Option<i64>,
+        summary: &str,
+    ) -> Result<bool, BoardError> {
+        self.tell_person_terminal_note(member_id, task_id, |member, _, task| {
+            text::auto_answer_stuck_body(member.role, &member.name, summary, task)
+        })
+    }
+
+    /// Tells the person that a member's harness waits on a prompt its adapter knows of but not in
+    /// the shape it knows, which the host did not answer, and why.
+    pub fn tell_auto_answer_unrecognized(
+        &self,
+        member_id: i64,
+        task_id: Option<i64>,
+        summary: &str,
+        reason: &str,
+    ) -> Result<bool, BoardError> {
+        self.tell_person_terminal_note(member_id, task_id, |member, _, task| {
+            text::auto_answer_unrecognized_body(member.role, &member.name, summary, reason, task)
+        })
+    }
+
+    /// Tells the person that a member's harness has waited a while in its own terminal (OSC 7501
+    /// `blocked`): on a permission, a question, or input of a kind it did not say.
+    pub fn tell_member_blocked(
+        &self,
+        member_id: i64,
+        task_id: Option<i64>,
+        kind: Option<cf_proto::BlockedKind>,
+        detail: Option<&str>,
+    ) -> Result<bool, BoardError> {
+        self.tell_person_terminal_note(member_id, task_id, |member, _, task| {
+            text::member_blocked_body(member.role, &member.name, kind, detail, task)
         })
     }
 

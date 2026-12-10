@@ -6,8 +6,8 @@
 //!   followed by metadata that is no one's words;
 //! - `PLANNER_RESPONSE`: the model's step — `thinking` (`Who::Reasoning`), `content` (`Who::Agent`),
 //!   `tool_calls` (`Who::Tool`), and `model` (`LastUsed`);
-//! - `ERROR_MESSAGE`: provider/quota/credit refusals (`Refusal`), while ordinary interruptions
-//!   (e.g. Escape) are ignored.
+//! - `ERROR_MESSAGE`: the error a turn ended in (`TurnError`), and a provider's quota, credit or
+//!   model refusal among them (`Refusal`); an ordinary interruption (e.g. Escape) is no refusal.
 //!
 //! A step the transcript says again as it goes on (by its `step_index`) is replaced by its latest
 //! snapshot.
@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use crate::record::{
     iso_ms, lines, one_line, plain_name, refused_for, text_of, tool_call, Draft, Entry, LastUsed, RecordAt,
-    RecordPlace, Refusal, Who,
+    RecordPlace, Refusal, TurnError, TurnFailure, Who,
 };
 
 /// Where agy keeps the transcript of conversation `name`: in its data folder, the one
@@ -106,15 +106,27 @@ pub(super) fn last_used(text: &str) -> Option<LastUsed> {
 /// Extracts a quota or credit refusal from `ERROR_MESSAGE` steps in `agy`'s transcript (`ARCH-16`).
 /// Cleared by any later `USER_INPUT` or successful `PLANNER_RESPONSE` with content or tool calls.
 pub(super) fn refusal(text: &str) -> Option<Refusal> {
-    let mut last = None;
+    failure(text).refusal
+}
+
+/// The error the transcript's last turn ended in, whatever it was, as [`refusal`] reads it:
+/// the words of its last `ERROR_MESSAGE` step, cleared the same way.
+pub(super) fn turn_error(text: &str) -> Option<TurnError> {
+    failure(text).error
+}
+
+/// The refusal and the error the transcript's last turn ended in, in one walk. A refusal
+/// stands over a later error of the same turn's that is none.
+fn failure(text: &str) -> TurnFailure {
+    let mut last = TurnFailure::default();
     for step in lines(text) {
         match text_of(Some(&step), "type") {
-            Some("USER_INPUT") => last = None,
+            Some("USER_INPUT") => last = TurnFailure::default(),
             Some("PLANNER_RESPONSE") => {
                 let has_content = text_of(Some(&step), "content").is_some_and(|c| !c.trim().is_empty());
                 let has_tools = step.get("tool_calls").and_then(Value::as_array).is_some_and(|t| !t.is_empty());
                 if has_content || has_tools {
-                    last = None;
+                    last = TurnFailure::default();
                 }
             }
             Some("ERROR_MESSAGE") => {
@@ -123,6 +135,8 @@ pub(super) fn refusal(text: &str) -> Option<Refusal> {
                     .map(str::trim)
                     .filter(|w| !w.is_empty());
                 if let Some(words) = words {
+                    let at_ms = text_of(Some(&step), "created_at").and_then(iso_ms);
+                    last.erred(words, at_ms);
                     let status = step
                         .get("status_code")
                         .or_else(|| step.get("status"))
@@ -130,12 +144,7 @@ pub(super) fn refusal(text: &str) -> Option<Refusal> {
                         .and_then(|s| u16::try_from(s).ok());
                     let code = text_of(Some(&step), "code");
                     if let Some(refused) = refused_for(status, code, words) {
-                        last = Some(Refusal {
-                            refused,
-                            said: one_line(words),
-                            at_ms: text_of(Some(&step), "created_at").and_then(iso_ms),
-                            resets_at_ms: None,
-                        });
+                        last.refusal = Some(Refusal { refused, said: one_line(words), at_ms, resets_at_ms: None });
                     }
                 }
             }
