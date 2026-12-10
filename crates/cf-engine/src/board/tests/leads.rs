@@ -130,11 +130,8 @@ fn a_feature_is_checked_only_by_its_owners_record_of_what_it_verified() {
         checked.check,
         Some(Check { what: "read hello.txt: 2 bytes, 68 69".to_owned(), by: Party::Member(member_of(l.chief()).id) })
     );
-    // And the person is told, in the Chief's words.
-    let told = l.board.ledger().unread_for_person(l.project.id).unwrap();
-    assert_eq!(told.len(), 1);
-    assert_eq!((told[0].from, told[0].task_id), (Party::Member(member_of(l.chief()).id), Some(a.id)));
-    assert!(told[0].body.contains("read hello.txt: 2 bytes, 68 69"), "{}", told[0].body);
+    // Nothing is written to the person: the Chief tells the user itself, in its own terminal.
+    assert!(l.board.ledger().unread_for_person(l.project.id).unwrap().is_empty());
 }
 
 #[test]

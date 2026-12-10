@@ -414,3 +414,118 @@ async fn an_accept_retried_with_its_op_id_while_the_first_holds_the_turn_gets_th
         assert!(matches!(&again, Err(BoardError::Refused(why)) if why.contains("is finished")), "{op_id:?}: {again:?}");
     }
 }
+
+/// A note from the board to the person in `p`, unread.
+fn note_for_person(rt: &BoardRuntime, p: &cf_ledger::Project, body: &str) -> cf_ledger::Message {
+    let note = cf_ledger::NewMessage {
+        project_id: p.id,
+        to: Party::Person,
+        from: Party::Board,
+        task_id: None,
+        kind: cf_proto::MessageKind::Note,
+        body,
+        reply_to: None,
+    };
+    rt.board.ledger().message_add(&note, NOW).unwrap()
+}
+
+/// Whether each change of `slug`'s board announced since last asked was one the list of
+/// projects shows.
+fn listed_of(rx: &mut tokio::sync::broadcast::Receiver<(String, u64, bool)>, slug: &str) -> Vec<bool> {
+    std::iter::from_fn(|| rx.try_recv().ok()).filter(|(of, _, _)| of == slug).map(|(_, _, listed)| listed).collect()
+}
+
+/// What waits for the person in a project (messages unread, Counsel drafts to approve) is shown
+/// with the project to the person alone, and not at all where nothing waits.
+#[tokio::test]
+async fn what_waits_for_the_person_in_a_project_is_shown_to_the_person_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let members = [&chief, &counsel, &w1].map(|member| Caller::Member(member.clone()));
+    assert_eq!(rt.project_shown(&p, &Caller::Person).inbox_for_you, None);
+
+    note_for_person(&rt, &p, "One for you.");
+    let draft = rt.board.say(&Caller::Member(counsel.clone()), &p, "chief", "A draft.").unwrap();
+    assert_eq!(draft.withheld, Some(cf_proto::Withheld::Pending));
+    assert_eq!(rt.project_shown(&p, &Caller::Person).inbox_for_you, Some(2));
+    for member in &members {
+        assert_eq!(rt.project_shown(&p, member).inbox_for_you, None, "{member:?}");
+    }
+    let BoardReply::Projects { projects } = rt.handle(None, None, None, None, BoardCall::ProjectList).unwrap() else {
+        panic!("expected Projects");
+    };
+    assert_eq!(projects.iter().map(|shown| shown.inbox_for_you).collect::<Vec<_>>(), vec![Some(2)]);
+}
+
+/// A change of what waits for the person in a project is announced as one the list of projects
+/// shows, both ways; a change that leaves it as it was is not. A count shown first (as after the
+/// host starts) is no change, and a look between a change and its announcement does not swallow
+/// it. A project removed is forgotten.
+#[tokio::test]
+async fn a_change_of_what_waits_for_the_person_is_one_the_list_of_projects_shows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let _chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None, None);
+    let mut rx = rt.subscribe();
+    let unchanged = |rx: &mut tokio::sync::broadcast::Receiver<(String, u64, bool)>| {
+        rt.touched(&p);
+        let listed = listed_of(rx, "p");
+        assert!(!listed.is_empty() && listed.iter().all(|listed| !listed), "{listed:?}");
+    };
+    let changed = |rx: &mut tokio::sync::broadcast::Receiver<(String, u64, bool)>| {
+        let listed = listed_of(rx, "p");
+        assert!(listed.iter().any(|listed| *listed), "{listed:?}");
+    };
+
+    // Nothing waits, as before: 0 -> 0.
+    unchanged(&mut rx);
+    // 0 -> 1: a note for the person.
+    note_for_person(&rt, &p, "One for you.");
+    rt.touched(&p);
+    changed(&mut rx);
+    unchanged(&mut rx);
+    // 1 -> 2: a Counsel draft to approve.
+    let draft = rt.board.say(&Caller::Member(counsel.clone()), &p, "chief", "A draft.").unwrap();
+    rt.touched(&p);
+    changed(&mut rx);
+    // 2 -> 1: the person reads; 1 -> 0: the person declines the draft.
+    rt.handle(None, Some("p"), None, None, BoardCall::Inbox).unwrap();
+    changed(&mut rx);
+    let decline = BoardCall::MessageDecline { message_id: cf_proto::board::message_label(draft.id), reason: None };
+    rt.handle(None, Some("p"), None, None, decline).unwrap();
+    changed(&mut rx);
+    unchanged(&mut rx);
+    // 0 -> 2 -> 0 in one change each.
+    note_for_person(&rt, &p, "Two.");
+    note_for_person(&rt, &p, "Three.");
+    rt.touched(&p);
+    changed(&mut rx);
+    rt.handle(None, Some("p"), None, None, BoardCall::Inbox).unwrap();
+    changed(&mut rx);
+
+    // A count shown first is kept: no change at the next announcement.
+    rt.last_inbox_for_you.lock().unwrap().clear();
+    note_for_person(&rt, &p, "Four.");
+    assert_eq!(rt.project_shown(&p, &Caller::Person).inbox_for_you, Some(1));
+    unchanged(&mut rx);
+    // A look between a change and its announcement shows it, and leaves it to be announced.
+    note_for_person(&rt, &p, "Five.");
+    assert_eq!(rt.project_shown(&p, &Caller::Person).inbox_for_you, Some(2));
+    rt.touched(&p);
+    changed(&mut rx);
+
+    // A project removed is forgotten.
+    let q = project_of(&rt, tmp.path(), "q");
+    note_for_person(&rt, &q, "For q.");
+    rt.touched(&q);
+    assert_eq!(rt.last_inbox_for_you.lock().unwrap().get(&q.id), Some(&1));
+    rt.handle(None, Some("q"), None, None, BoardCall::ProjectRemove).unwrap();
+    assert!(!rt.last_inbox_for_you.lock().unwrap().contains_key(&q.id));
+    assert_eq!(rt.last_inbox_for_you.lock().unwrap().get(&p.id), Some(&2));
+}

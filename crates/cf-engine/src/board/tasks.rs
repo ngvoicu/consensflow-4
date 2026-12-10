@@ -5,6 +5,17 @@ use cf_proto::{MemberRole, MessageKind, TaskState, Tier};
 use super::{refused, state_word, Board, BoardError, Caller};
 use crate::text;
 
+/// Where a task its giver asked for again stands, `holder` holding it: what the refusal of the
+/// second asking says.
+fn held_words(state: TaskState, holder: &str) -> String {
+    match state {
+        TaskState::Lined => format!("it waits in line for {holder}"),
+        TaskState::Queued => format!("{holder} has not read it yet"),
+        TaskState::Done => format!("{holder} reported it done"),
+        _ => format!("{holder} holds it"),
+    }
+}
+
 impl Board {
     // Tasks
 
@@ -202,12 +213,7 @@ impl Board {
             });
             if let Some(same) = same {
                 let holder = self.party_name(Party::Member(same.assignee.unwrap_or_default()))?;
-                let state = match same.state {
-                    TaskState::Lined => format!("it waits in line for {holder}"),
-                    TaskState::Queued => format!("{holder} has not read it yet"),
-                    TaskState::Done => format!("{holder} reported it done"),
-                    _ => format!("{holder} holds it"),
-                };
+                let state = held_words(same.state, &holder);
                 let moved = if holder == member { String::new() } else { format!(", given to {holder} since") };
                 return refused(format!(
                     "{} is this task, from you, with this title and brief{moved} ({state}). Nothing new was made",
@@ -271,7 +277,8 @@ impl Board {
             if !all_needs.contains(&prev.id) {
                 all_needs.push(prev.id);
             }
-            for earlier_followup in self.ledger.tasks_continuing_from(project.id, prev.id)? {
+            let continuing = self.ledger.tasks_continuing_from(project.id, prev.id)?;
+            for earlier_followup in &continuing {
                 if !all_needs.contains(&earlier_followup.id) {
                     all_needs.push(earlier_followup.id);
                 }
@@ -295,6 +302,30 @@ impl Board {
                 }
                 if let Some(wanted) = role.filter(|wanted| *wanted != route.role) {
                     return refused(format!("{prev_label} waits for the {waits_for}, not a {}", wanted.name()));
+                }
+                // The same task asked for again (a retry): the one already in line after it stands.
+                let giver = match caller {
+                    Caller::Member(member) => Some(member.id),
+                    Caller::Person => None,
+                };
+                let same = continuing.iter().find(|task| {
+                    task.title == title.trim()
+                        && task.brief == brief.trim()
+                        && task.given_by == giver
+                        && !matches!(
+                            task.state,
+                            TaskState::Backlog | TaskState::Finished | TaskState::Checked | TaskState::Cancelled
+                        )
+                });
+                if let Some(same) = same {
+                    let state = match same.assignee {
+                        Some(id) => held_words(same.state, &self.party_name(Party::Member(id))?),
+                        None => format!("it waits in line behind {prev_label}"),
+                    };
+                    return refused(format!(
+                        "{} is this task, from you, with this title and brief ({state}). Nothing new was made",
+                        task_label(same.id)
+                    ));
                 }
                 let task = self.task_new_with_needs(caller, project, title, brief, &all_needs)?;
                 self.ledger.task_set_continue_from(task.id, Some(prev.id))?;
@@ -825,9 +856,9 @@ impl Board {
     }
 
     /// The Chief (the person, with no Chief) records what it verified itself of a lead's
-    /// finished feature: the feature is checked, and the person is told in the Chief's
-    /// words. A check by whoever made the change is not independent: the lead's own feature
-    /// is not its to check.
+    /// finished feature: the feature is checked. Nothing is written to the person: the Chief
+    /// tells the user itself, in its own terminal. A check by whoever made the change is not
+    /// independent: the lead's own feature is not its to check.
     pub fn task_check(&self, caller: &Caller, project: &Project, task_id: i64, what: &str) -> Result<Task, BoardError> {
         // One change: kept whole, or not at all.
         self.ledger.atomic(|| self.task_check_as_one(caller, project, task_id, what))
@@ -860,20 +891,6 @@ impl Board {
         let now = self.now();
         self.ledger.task_set_check(task.id, Some((what, caller.party())), now)?;
         self.ledger.task_set_state(task.id, TaskState::Checked, now)?;
-        if let Caller::Member(member) = caller {
-            self.send(
-                &NewMessage {
-                    project_id: project.id,
-                    to: Party::Person,
-                    from: Party::Member(member.id),
-                    task_id: Some(task.id),
-                    kind: MessageKind::Note,
-                    body: &text::checked_body(&label, &lead.name, what),
-                    reply_to: None,
-                },
-                now,
-            )?;
-        }
         self.release_unblocked_dependents(task.id)?;
         self.reread(task.id)
     }

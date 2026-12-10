@@ -712,6 +712,11 @@ pub struct BoardRuntime {
     /// By member: its harness's errors in a row that no backup took ([`ErrorStreaks`]). Held
     /// alone: no other lock is taken while it is held.
     error_streaks: ErrorStreaks,
+    /// By project: what waits for the person there (unread messages and Counsel drafts to
+    /// approve) as last announced, so that a change of it is announced as one the list of
+    /// projects shows. Held alone: the ledger is read before it is taken, and nothing else is
+    /// taken while it is held.
+    last_inbox_for_you: Mutex<HashMap<i64, u32>>,
 }
 
 /// A member's model as its launch passes it, its effort, and the model as its harness's list
@@ -850,6 +855,7 @@ impl BoardRuntime {
             left_alone_said: Mutex::new(HashMap::new()),
             receipts_pruned_at: std::sync::atomic::AtomicU64::new(NEVER_PRUNED),
             error_streaks: ErrorStreaks::default(),
+            last_inbox_for_you: Mutex::new(HashMap::new()),
             closing: std::sync::atomic::AtomicBool::new(false),
             changed,
             changes: std::sync::atomic::AtomicU64::new(0),
@@ -1028,13 +1034,61 @@ impl BoardRuntime {
             .unwrap_or_default()
     }
 
+    /// A change of a board. One that changed what waits for the person there is shown in the
+    /// list of projects too.
     fn touched(&self, project: &Project) {
-        self.announce_change(project, false);
+        let inbox_changed = self.record_inbox_for_you(project.id);
+        self.announce_change(project, inbox_changed);
     }
 
-    /// A change that the list of projects shows: a project added, renamed or described.
+    /// A change that the list of projects shows: a project added, renamed or described. One
+    /// removed is forgotten.
     fn touched_in_the_list(&self, project: &Project) {
+        if matches!(self.board.ledger().project(project.id), Ok(None)) {
+            self.forget_inbox_for_you(project.id);
+        } else {
+            self.record_inbox_for_you(project.id);
+        }
         self.announce_change(project, true);
+    }
+
+    /// How many messages wait unread for the person in a project, with the Counsel drafts that
+    /// wait for the person's approval there. `None` where the ledger cannot be read: no count is
+    /// made up.
+    fn inbox_for_you_count(&self, project_id: i64) -> Option<u32> {
+        let ledger = self.board.ledger();
+        let unread = ledger.unread_for_person(project_id).ok()?.len();
+        let pending = ledger.pending_approvals(project_id).ok()?.len();
+        Some(u32::try_from(unread.saturating_add(pending)).unwrap_or(u32::MAX))
+    }
+
+    /// What waits for the person in a project, counted now and kept as the last announced:
+    /// whether it differs from the count kept before (none kept counts as none waiting).
+    fn record_inbox_for_you(&self, project_id: i64) -> bool {
+        let Some(count) = self.inbox_for_you_count(project_id) else {
+            return false;
+        };
+        let prev =
+            self.last_inbox_for_you.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(project_id, count);
+        prev.unwrap_or(0) != count
+    }
+
+    /// What waits for the person in a project as shown to them, kept where none was yet (as
+    /// after the host starts): a count shown first is no change at the next announcement. A
+    /// count already kept is left to [`Self::record_inbox_for_you`]: a look taken between a
+    /// change and its announcement does not swallow it.
+    fn seen_inbox_for_you(&self, project_id: i64) -> Option<u32> {
+        let count = self.inbox_for_you_count(project_id)?;
+        self.last_inbox_for_you
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(project_id)
+            .or_insert(count);
+        Some(count)
+    }
+
+    fn forget_inbox_for_you(&self, project_id: i64) {
+        self.last_inbox_for_you.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&project_id);
     }
 
     fn announce_change(&self, project: &Project, listed: bool) {

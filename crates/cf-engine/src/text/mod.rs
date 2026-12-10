@@ -402,7 +402,7 @@ mod tests {
 
     /// Every agent-facing body the board stores says what, not how: it reaches an agent on the
     /// command line or over MCP alike, and how is added on read in the reader's own channel
-    /// (`T-123 F14`). Bodies only the user reads (checked, folder trust, the Chief's or Counsel's
+    /// (`T-123 F14`). Bodies only the user reads (folder trust, the Chief's or Counsel's
     /// attention, notices with `Reader::Person`) are left out on purpose.
     #[test]
     fn stored_agent_facing_bodies_are_channel_neutral() {

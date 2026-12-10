@@ -172,6 +172,43 @@ async fn a_turn_that_ended_well_or_a_start_by_the_person_starts_the_count_again(
     assert_eq!(rt.error_streaks.count(w1.id), 0);
 }
 
+/// An error in a task's terminal after its task was reported done is no error of work under way:
+/// it counts toward no rest.
+#[tokio::test]
+async fn an_error_after_its_task_was_reported_done_counts_toward_no_rest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = export_runtime(tmp.path());
+    let p = project_of(&rt, tmp.path(), "p");
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None, None);
+    let key = routed_task_on(&rt, &p, &w1);
+    assert!(rt.board.work_under_way(w1.id, key.task).unwrap());
+    rt.board.ledger().task_set_state(key.task.unwrap(), cf_proto::TaskState::Done, 4).unwrap();
+    assert!(!rt.board.work_under_way(w1.id, key.task).unwrap());
+    for pane in ["p1", "p2"] {
+        in_error(&rt, key, pane);
+        rt.error_stood(key, pane, 0, Some("API Error: 500".to_owned()), (None, None));
+        assert_eq!((rt.error_streaks.count(w1.id), rest_of(&rt, w1.id)), (0, None), "after {pane}");
+    }
+}
+
+/// What a terminal's status line said of its error is masked before anyone is told of it.
+#[tokio::test]
+async fn what_a_terminal_said_of_its_error_is_masked_before_anyone_is_told() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = export_runtime(tmp.path());
+    let p = project_of(&rt, tmp.path(), "p");
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None, None);
+    let key = routed_task_on(&rt, &p, &w1);
+    in_error(&rt, key, "p1");
+    let said = "Bad key: api_key = sk-live-51HfFzKQ2vX9wT8pL3mN".to_owned();
+    rt.error_stood(key, "p1", 0, Some(said), (None, None));
+    let notes = notes_of(&rt, &p, key);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("Bad key: api_key = [masked]"), "{}", notes[0]);
+    let all = rt.board.ledger().messages_of(p.id).unwrap();
+    assert!(all.iter().all(|m| !m.body.contains("sk-live")), "{all:?}");
+}
+
 #[tokio::test]
 async fn a_refusal_or_a_member_that_takes_no_tasks_is_no_error_in_a_row() {
     let tmp = tempfile::tempdir().unwrap();

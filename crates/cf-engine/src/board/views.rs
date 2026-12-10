@@ -70,14 +70,15 @@ fn slot_wait_from(
             holding.extend(direct);
             continue;
         }
+        // A member and its backup share one slot: either one's task in hand holds it.
         let backup = active_members.iter().copied().find(|m| m.backup_of == Some(holder.id));
-        if let Some(backup_member) = backup {
-            let backup_holding = active_of(backup_member.id);
-            if !backup_holding.is_empty() {
-                busy_names.push(backup_member.name.clone());
-                holding.extend(backup_holding);
-                continue;
-            }
+        let primary = holder.backup_of.and_then(|id| active_members.iter().copied().find(|m| m.id == id));
+        let partner_busy =
+            backup.into_iter().chain(primary).map(|m| (m, active_of(m.id))).find(|(_, held)| !held.is_empty());
+        if let Some((partner, partner_holding)) = partner_busy {
+            busy_names.push(partner.name.clone());
+            holding.extend(partner_holding);
+            continue;
         }
         // A task skips a resting holder: its unstopped, non-resting backup runs it, or nobody does.
         // A continuation waits for its own member's session, backup or not.
@@ -141,6 +142,8 @@ impl Board {
                 Caller::Person => project.specs_override(),
                 Caller::Member(_) => None,
             },
+            // What waits for the person is the host's to count (`BoardRuntime::project_shown`).
+            inbox_for_you: None,
         }
     }
 

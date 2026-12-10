@@ -24,4 +24,9 @@ paused: boolean,
 /**
  * Per-project Specmint override; `None` when the project follows the app-wide setting.
  */
-specs?: SpecsOverride, };
+specs?: SpecsOverride, 
+/**
+ * Count of unread messages for the user plus pending Counsel draft approvals in this
+ * project. Populated for the person only, and omitted when zero.
+ */
+inboxForYou?: number, };

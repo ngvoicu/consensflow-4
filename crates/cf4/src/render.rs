@@ -671,13 +671,6 @@ fn reply_at(
     now_ms: u64,
 ) -> String {
     let mut out = render(channel, Reader::of(caller_role, channel), !changes_a_task(call), reply, now_ms);
-    // A member's check is written to the user as a note (`Board::task_check`); the person's own
-    // check is written to nobody.
-    if let (Some(_), BoardCall::TaskCheck { .. }, BoardReply::Task { task }) = (caller_role, call, reply) {
-        if task.state == TaskState::Checked {
-            let _ = writeln!(out, "The user was told {} is checked.", task.id);
-        }
-    }
     if let (Some(role), BoardCall::Ask { .. }, BoardReply::Message { message }) = (caller_role, call, reply) {
         if message.withheld.is_none() {
             if role.takes_tasks() {
@@ -1261,6 +1254,7 @@ mod tests {
                 description: None,
                 paused: false,
                 specs: None,
+                inbox_for_you: None,
             },
             members: vec![
                 member("chief", MemberRole::Chief, None),
@@ -1312,6 +1306,7 @@ mod tests {
                 description: None,
                 paused: false,
                 specs: None,
+                inbox_for_you: None,
             },
             members: vec![free_w, paused_w, cool_w],
             tasks: Vec::new(),
@@ -1360,6 +1355,7 @@ mod tests {
                 description: None,
                 paused: false,
                 specs: None,
+                inbox_for_you: None,
             },
             members: vec![w1],
             tasks: vec![task("T-1", TaskState::Working), task("T-2", TaskState::Done)],
@@ -1542,6 +1538,7 @@ mod tests {
                 description: None,
                 paused: true,
                 specs: None,
+                inbox_for_you: None,
             },
             members: vec![a_member("chief", MemberRole::Chief), a_member("w1", MemberRole::Worker)],
             tasks: vec![a_task()],
@@ -1749,6 +1746,7 @@ mod tests {
                     description: None,
                     paused: false,
                     specs: None,
+                    inbox_for_you: None,
                 },
                 members: vec![chief, worker],
                 tasks: Vec::new(),
@@ -1864,7 +1862,7 @@ mod tests {
     }
 
     #[test]
-    fn a_members_check_says_the_user_was_told_and_the_persons_does_not() {
+    fn a_check_says_nobody_was_told_whoever_checked_it() {
         let checked = TaskView {
             state: TaskState::Checked,
             checked: Some(cf_proto::CheckView { by: "chief".to_owned(), what: "ran it".to_owned() }),
@@ -1872,17 +1870,15 @@ mod tests {
         };
         let call = BoardCall::TaskCheck { task_id: "T-1".to_owned(), what: "ran it".to_owned() };
         let reply = BoardReply::Task { task: checked };
+        // The Chief tells the user itself, in its own terminal: the board writes nothing to anyone.
         for channel in [Channel::Cli, Channel::Mcp] {
             let chief = reply_at(channel, Some(MemberRole::Chief), &call, &reply, 0);
-            assert!(chief.ends_with("Checked by chief: ran it\nThe user was told T-1 is checked.\n"), "{chief}");
+            assert!(chief.ends_with("Checked by chief: ran it\n"), "{chief}");
+            assert!(!chief.contains("was told"), "{chief}");
         }
-        // The person checked it: nothing is written to anyone.
         let person = reply_at(Channel::Cli, None, &call, &reply, 0);
         assert!(person.ends_with("Checked by chief: ran it\n"), "{person}");
         assert!(!person.contains("was told"), "{person}");
-        // Shown, not checked: nothing is said of who was told.
-        let shown = reply_at(Channel::Cli, Some(MemberRole::Chief), &BoardCall::TaskShow { task_id: None }, &reply, 0);
-        assert!(!shown.contains("was told"), "{shown}");
     }
 
     #[test]

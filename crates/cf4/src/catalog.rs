@@ -276,7 +276,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         }),
         "task_check" => json!({
             "name": "task_check",
-            "description": "Record what you verified yourself of a lead's finished feature: it is shown checked, and the user is told.",
+            "description": "Record what you verified yourself of a lead's finished feature: it is shown checked.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

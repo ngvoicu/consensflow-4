@@ -27,6 +27,10 @@ impl BoardRuntime {
     pub(super) fn project_shown(&self, project: &Project, caller: &Caller) -> cf_proto::board::ProjectView {
         let mut shown = Board::project_view(project, caller);
         shown.paused = self.is_paused(project.id);
+        // What waits for the person is the person's alone: no member is shown it.
+        if matches!(caller, Caller::Person) {
+            shown.inbox_for_you = self.seen_inbox_for_you(project.id).filter(|count| *count > 0);
+        }
         shown
     }
 

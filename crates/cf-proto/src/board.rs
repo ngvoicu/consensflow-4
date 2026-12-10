@@ -378,6 +378,11 @@ pub struct ProjectView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub specs: Option<SpecsOverride>,
+    /// Count of unread messages for the user plus pending Counsel draft approvals in this
+    /// project. Populated for the person only, and omitted when zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub inbox_for_you: Option<u32>,
 }
 
 /// A member to be added: who it is and what it runs on.
@@ -1086,8 +1091,8 @@ pub enum BoardCall {
         #[ts(optional)]
         reason: Option<String>,
     },
-    /// Reads the rendered plain-text snapshot of a teammate's live terminal screen (with
-    /// credentials redacted). Allowed for the person and for Counsel.
+    /// Reads the rendered plain-text snapshot of a member's live terminal screen, or of its kept
+    /// ended one, unmasked. The person's alone.
     Screen {
         member: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1426,7 +1431,7 @@ pub enum BoardReply {
     SpecsFile {
         file: SpecsFileView,
     },
-    /// Rendered plain-text screen of a member's running terminal (redacted).
+    /// Rendered plain-text screen of a member's live or kept ended terminal (unmasked).
     Screen {
         member: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

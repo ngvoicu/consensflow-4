@@ -657,6 +657,38 @@ fn an_after_on_a_task_in_line_for_a_slot_waits_nobodys_then_follows_whoever_ran_
     assert_eq!((t3.state, t3.assignee), (TaskState::Queued, Some(w1)));
 }
 
+/// `#4`: the same `--after` asked for again while the task it continues waits in line for a
+/// slot (a retry) is refused, naming the one already in line; nothing new is made. Another
+/// title or brief is another task.
+#[test]
+fn an_after_asked_again_on_a_task_in_line_for_a_slot_is_refused_and_makes_nothing() {
+    let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
+    let routed = |title: &str| board.task_new_routed(&lead, &project, title, "", MemberRole::Worker, Tier::Standard);
+    let _busy = routed("Busy").unwrap();
+    let t1 = routed("Part 1").unwrap();
+    assert_eq!((t1.state, t1.assignee), (TaskState::Lined, None));
+    let t2 = board.task_new_after(&lead, &project, "Part 2", "Continue", t1.id, None, &[]).unwrap();
+    assert_eq!((t2.state, t2.assignee), (TaskState::Lined, None));
+    let count = || board.ledger().tasks(project.id).unwrap().len();
+    let before = count();
+
+    let again = board.task_new_after(&lead, &project, " Part 2 ", "Continue\n", t1.id, None, &[]).unwrap_err();
+    assert_eq!(
+        again.to_string(),
+        format!(
+            "{} is this task, from you, with this title and brief (it waits in line behind {}). Nothing new was made",
+            task_label(t2.id),
+            task_label(t1.id)
+        )
+    );
+    assert_eq!(count(), before, "nothing new was made");
+
+    let other = board.task_new_after(&lead, &project, "Part 3", "Continue", t1.id, None, &[]).unwrap();
+    let other_brief = board.task_new_after(&lead, &project, "Part 2", "Continue more", t1.id, None, &[]).unwrap();
+    assert_eq!((other.continue_from_task_id, other_brief.continue_from_task_id), (Some(t1.id), Some(t1.id)));
+    assert_eq!(count(), before + 2);
+}
+
 /// `#4`: a task moved to the backup while it ran is continued by the backup: the task after
 /// it follows the backup on its accept, whose archived session it continues.
 #[test]

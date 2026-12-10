@@ -927,6 +927,29 @@ fn a_continuation_waits_for_its_resting_member_and_is_never_moved_to_the_backup(
     assert_eq!(board.reread(t3.id).unwrap().state, TaskState::Queued);
 }
 
+/// `#3 × #4`: a continuation (`--after`) in line for the backup that ran the task it continues
+/// waits while the backup's member holds the slot they share: that member is said to be busy.
+#[test]
+fn an_after_in_line_for_a_backup_says_its_member_is_busy_while_the_member_holds_their_slot() {
+    let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
+    let backup = board.member_backup(&Caller::Person, &project, "w1", None, &runs_on("codex"), "p-b1").unwrap();
+    let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+    let backup_caller = board.caller(Some("p-b1")).unwrap();
+    board.record_cooldown(w1.id, 70_000, "quota").unwrap();
+    let t1 = board.task_new_given(&lead, &project, "Part 1", "", "w1").unwrap();
+    assert_eq!(t1.assignee, Some(backup.id));
+    board.task_finish(&backup_caller, Some(t1.id), "part 1").unwrap();
+    board.accepted(board.may_accept(&lead, &project, t1.id).unwrap().id).unwrap();
+    board.clear_cooldown(w1.id).unwrap();
+    let held = board.task_new_given(&lead, &project, "Other", "", "w1").unwrap();
+    assert_eq!((held.state, held.assignee), (TaskState::Queued, Some(w1.id)));
+
+    let t2 = board.task_new_after(&lead, &project, "Part 2", "", t1.id, None, &[]).unwrap();
+    assert_eq!((t2.state, t2.assignee), (TaskState::Lined, Some(backup.id)));
+    let busy = cf_proto::SlotWait::Busy { member: "w1".to_owned(), holding: vec![task_label(held.id)] };
+    assert_eq!(board.task_view(&t2).unwrap().slot_wait, Some(busy));
+}
+
 /// `#3 × #4`: a task its backup ran is continued (`--after`) by that backup, whose archived
 /// session it is; a task given by name to the backup is still refused.
 #[test]

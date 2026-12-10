@@ -21,6 +21,7 @@ import { AddMachineDialog } from "./dialogs/AddMachineDialog";
 import { MachineSettingsDialog } from "./dialogs/MachineSettingsDialog";
 import { UpdatesDialog } from "./dialogs/UpdatesDialog";
 import { useBoard, useLatchedConnection, useLinkState, useProjects } from "./hooks";
+import { activeInboxItems, InboxBanner } from "./InboxBanner";
 import { waitingForYou } from "./lanes";
 import { CounselColumn } from "./CounselColumn";
 import { MachineSwitcher } from "./MachineSwitcher";
@@ -204,17 +205,42 @@ export function App({
   const updateDot = updates ? updateBadge(updateSnapshot) : null;
   const showBanners = Boolean(updates && updateSnapshot && showsUpdatesBanners(updateSnapshot, dismissedUpdate));
   const hostLine = state.kind === "noHost" || state.kind === "connecting" || Boolean(state.health && state.health.status !== "connected");
+  const inboxItems = activeInboxItems(projects, board, state.kind === "connected");
   const [sidebarBusy, setSidebarBusy] = useState<string | null>(null);
 
   const [inboxShown, setInboxShown] = useState<InboxShown>(null);
   const refreshNow = useRef(refresh);
   refreshNow.current = refresh;
+  // What the inbox dialog was last told to show, at once: `open` may show another project's.
+  const inboxShownNow = useRef<InboxShown>(null);
   const inboxRead = useRef<InboxRead | null>(null);
-  inboxRead.current ??= new InboxRead({ bridge: link, onShown: setInboxShown, onRead: () => refreshNow.current() });
+  inboxRead.current ??= new InboxRead({
+    bridge: link,
+    onShown: (shown) => {
+      inboxShownNow.current = shown;
+      setInboxShown(shown);
+    },
+    onRead: () => refreshNow.current(),
+  });
   const openInbox = () => {
     if (board) {
       inboxRead.current?.open(board.project.slug);
     }
+  };
+  /**
+   * From the inbox line: that project's Inbox, over that project. A read of another project's
+   * still under way (its dialog shut meanwhile) is shown instead, as `InboxRead` does, and the
+   * window goes to that project, so the dialog and the board shown are of one project.
+   */
+  const openInboxOf = (slug: string) => {
+    inboxRead.current?.open(slug);
+    const to = inboxShownNow.current?.project ?? slug;
+    if (to !== project) {
+      setProject(to);
+      setOpenTask(null);
+    }
+    setDialog(null);
+    setMenu(null);
   };
 
   const refreshMachines = useCallback(async () => {
@@ -493,7 +519,7 @@ export function App({
         </button>
       </header>
 
-      {hostLine || showBanners ? (
+      {hostLine || showBanners || inboxItems.length > 0 ? (
         <div className="shell-banners">
           {state.kind === "noHost" ? (
             <p className="host-down" role="alert">
@@ -548,6 +574,7 @@ export function App({
               onOpenDialog={() => setDialog({ kind: "updates" })}
             />
           ) : null}
+          <InboxBanner items={inboxItems} current={project} onOpen={openInboxOf} />
         </div>
       ) : null}
 
@@ -925,7 +952,8 @@ export function App({
         <InboxDialog
           bridge={link}
           shown={inboxShown}
-          pendingApprovals={board?.pendingApprovals ?? []}
+          // Only the shown inbox's project's: another project's board may be loaded meanwhile.
+          pendingApprovals={board && board.project.slug === inboxShown.project ? (board.pendingApprovals ?? []) : []}
           onSaid={setSaid}
           onClose={() => inboxRead.current?.shut()}
           onChanged={refresh}

@@ -1125,6 +1125,7 @@ mod tests {
                     description: None,
                     paused: false,
                     specs: None,
+                    inbox_for_you: None,
                 },
                 members: Vec::new(),
                 tasks: vec![task.clone()],

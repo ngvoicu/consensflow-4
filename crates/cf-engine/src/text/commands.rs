@@ -117,7 +117,7 @@ pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
         out.push(Command {
             op: "task_check",
             cli: "cf4 task check <T-n> \"<what you verified>\"",
-            what: "Record what you verified of a lead's finished feature (notifies the user).",
+            what: "Record what you verified of a lead's finished feature.",
         });
     }
     if role.coordinates() {

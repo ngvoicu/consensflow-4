@@ -60,7 +60,7 @@ For the Chief, a lead, and for you
 For the Chief, and for you
   cf4 task check <T-n> [\"<what>\"|-|--file <path>]
                                       record what you verified yourself of a lead's finished
-                                      feature: it is shown checked, and the person is told
+                                      feature: it is shown checked
 
 You only, from a terminal of your own
   cf4 screen <name> [<T-n>]           what a team member's terminal shows now: a member that

@@ -529,9 +529,10 @@ const MODEL_WORDS: [&str; 8] = [
 /// The most characters of what a harness wrote of a refusal or an error that are kept.
 pub const SAID_MOST: usize = 300;
 
-/// A refusal's words on one line, held to [`SAID_MOST`] characters.
+/// A refusal's words on one line, masked, then held to [`SAID_MOST`] characters: a key the hold
+/// would cut is masked whole first.
 pub(crate) fn one_line(words: &str) -> String {
-    held(&one_spaced(words), SAID_MOST)
+    held(&crate::models::masked(&one_spaced(words)), SAID_MOST)
 }
 
 /// The status a provider's words name near their front: "429: …", "OpenAI API error (429): …",
@@ -811,7 +812,8 @@ mod tests {
         );
         // A key that would be cut by the hold is masked first: none of it is shown.
         let key = "sk-live-51HfFzKQ2vX9wT8pL3mN";
-        let long = format!("{} api_key = {key}", "x ".repeat((SAID_MOST - 10) / 2));
+        let long = format!("{}api_key = {key}", "x ".repeat((SAID_MOST - 20) / 2));
+        assert!(long.find(key).is_some_and(|at| at < SAID_MOST && at + key.len() > SAID_MOST), "{long}");
         let said = TurnError::of(&long, None).unwrap().said;
         assert!(!said.contains("sk-live") && said.chars().count() <= SAID_MOST + 1, "{said}");
         for nothing in ["", "  \n\t "] {
@@ -822,6 +824,20 @@ mod tests {
         failure.erred("first", Some(1));
         failure.erred(" ", Some(2));
         assert_eq!(failure.error.map(|error| (error.said, error.at_ms)), Some(("first".to_owned(), Some(1))));
+    }
+
+    #[test]
+    fn a_refusals_words_are_masked_before_they_are_held_short_so_no_key_is_cut_in_half() {
+        assert_eq!(one_line("Bad key:\n  api_key = sk-live-51HfFzKQ2vX9wT8pL3mN"), "Bad key: api_key = [masked]");
+        // A key that runs across the hold, starting just before it: none of it is shown.
+        let key = "sk-live-51HfFzKQ2vX9wT8pL3mN";
+        let long = format!("{}api_key = {key}", "x ".repeat((SAID_MOST - 20) / 2));
+        assert!(long.find(key).is_some_and(|at| at < SAID_MOST && at + key.len() > SAID_MOST), "{long}");
+        let said = one_line(&long);
+        assert!(!said.contains("sk-live") && said.contains("api_key = [masked]"), "{said}");
+        assert!(said.chars().count() <= SAID_MOST + 1, "{said}");
+        // Masked words read again are as they were.
+        assert_eq!(one_line(&said), said);
     }
 
     #[test]

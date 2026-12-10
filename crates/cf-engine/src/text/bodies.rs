@@ -36,11 +36,6 @@ pub fn feature_result_body(task: &str, lead: &str, result: &str) -> String {
     )
 }
 
-/// Summary sent to the user when the Chief records a feature check.
-pub fn checked_body(task: &str, lead: &str, what: &str) -> String {
-    format!("{task}, finished by {lead}, is checked. Verified: {what}")
-}
-
 /// Notice sent to a lead when its finished feature is reopened with a defect.
 pub fn feature_rework_body(task: &str, by: &str, defect: &str, in_hand: Option<&str>) -> String {
     let mut text = format!(

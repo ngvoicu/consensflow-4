@@ -323,6 +323,7 @@ mod tests {
                 description: None,
                 paused: false,
                 specs: None,
+                inbox_for_you: None,
             },
             members: vec![member("boss", MemberRole::Chief), member("w1", MemberRole::Worker)],
             tasks: vec![TaskView {

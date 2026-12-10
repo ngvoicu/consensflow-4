@@ -679,8 +679,11 @@ impl BoardRuntime {
         let refused = refusal.as_ref().map(|refusal| Refused::of(refusal, now_ms));
         let cooldown =
             refusal.as_ref().zip(refused.as_ref()).map(|(raw, r)| Refused::cooldown(raw, now_ms, r.reason.as_str()));
-        // What its harness said of it, else what its record says the turn ended in (masked).
-        let mut said = said.or_else(|| turn_error.filter(|_| refused.is_none()).map(|error| error.said));
+        // What its harness said of it (its terminal's status line, masked here), else what its
+        // record says the turn ended in (masked as it was read).
+        let mut said = said
+            .map(|text| cf_harness::models::masked(&text))
+            .or_else(|| turn_error.filter(|_| refused.is_none()).map(|error| error.said));
         let why = match (&refused, said.as_deref()) {
             (Some(refused), _) => refused.why(),
             (None, Some(said)) => format!("harness reported an error: {said}"),
@@ -689,7 +692,11 @@ impl BoardRuntime {
         if self.moved_to_backup_for(key, &why, Some(pane_id), cooldown) != FailoverOutcome::NotEligible {
             return;
         }
-        if cooldown.is_none() {
+        // An error in a task's terminal after its task was reported done is no error of work
+        // under way: it does not count toward a rest.
+        if cooldown.is_none()
+            && (key.task.is_none() || self.board.work_under_way(key.member, key.task).unwrap_or(false))
+        {
             if let Some(rested) = self.rested_for_errors_in_a_row(key.member, now_ms) {
                 said = Some(match said {
                     Some(said) => format!("{said}\n{rested}"),

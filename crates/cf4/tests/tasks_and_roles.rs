@@ -625,9 +625,10 @@ fn a_lead_finishes_a_and_starts_b_while_the_chief_is_away_and_the_chief_sends_a_
     assert!(brought.contains("cf4 task check T-1"), "{brought}");
     let checked = scene.cf4(&["task", "show", "T-1"]);
     assert!(checked.contains("Checked by chief: read hello.txt: it holds hi"), "{checked}");
-    // What the Chief verified is written to the person by the board, in the Chief's words.
+    // Nothing of the check is written to the person: the Chief tells the user itself, in its
+    // own terminal.
     let for_you = scene.cf4(&["messages"]);
-    assert!(for_you.contains("T-1, finished by lead1, is checked. Verified: read hello.txt: it holds hi"), "{for_you}");
+    assert!(!for_you.contains("is checked") && !for_you.contains("read hello.txt: it holds hi"), "{for_you}");
 
     let done = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4-demo-verdict")))
         .args(["--lead-demo", "lead1"])
