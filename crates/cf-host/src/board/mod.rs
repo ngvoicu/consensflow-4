@@ -195,6 +195,11 @@ struct LivePane {
     error_seq: u64,
     /// Whether the agent has been given the member's role text.
     briefed: bool,
+    /// Whether its harness carries the role text itself, from its launch, into every session it
+    /// begins in this terminal (`LaunchSpec::briefed`): set as it starts, and kept while it runs.
+    /// A terminal whose harness does not is briefed again with its first read after a session
+    /// begun anew in it ([`BoardRuntime::on_session_switched`]).
+    role_in_harness: bool,
     /// FNV-1a revision of the last role brief delivered or synced for this pane (`A2-03`).
     brief_revision: u64,
     /// FNV-1a revision of the active project team roster last delivered or synced for this pane.
@@ -237,6 +242,15 @@ struct LivePane {
     /// Its harness names its own session, and the board hears the name with the agent's
     /// calls: whose conversation it is, and the harness, for writing the name down then.
     named_by_the_agent: Option<(Option<i64>, String)>,
+    /// Whose conversation, and the harness, where the session a call or a hook names is written
+    /// down: a session its harness names itself ([`Named::FromTheAgent`]), and one it was
+    /// started on by name ([`Named::AsAsked`]), which a `/clear` or `/new` in its terminal
+    /// leaves for another (heard from its SessionStart hook or its door) (`ARCH-13`).
+    session_slot: Option<(Option<i64>, String)>,
+    /// Whether the session it is in has been used in this terminal: taken up, read in, or had a
+    /// turn. One it leaves unused, gone on disk and with nothing of it copied, is not kept for
+    /// its history ([`left_unused`]). Not the person's typing: a `/clear` typed is that.
+    session_used: bool,
     /// Its harness names its own session in the record its launch tells it to keep (Devin's
     /// export), and the board reads the name there as each turn ends: whose conversation it
     /// is, and the harness, for writing the name down then.
@@ -310,6 +324,41 @@ impl LivePane {
     pub(super) fn is_at_rest(&self, uptime: UptimeMs) -> bool {
         !self.command_running && self.telling.at_rest(uptime.as_u64())
     }
+
+    /// Its harness named the session it is in (an agent's call, a hook): told to its telling.
+    /// What is to be written down of it, where anything is ([`SessionToKeep`]). Nothing where
+    /// it names no session the board keeps, or where it is the new one it was started on, still
+    /// to be written down once its harness has got as far as idle (a start that ends before
+    /// that began no conversation). Another before that (a `/clear` typed before its first
+    /// idle): the one it was started on is not written down, this one is, now, and the pane is
+    /// told afresh in it ([`Telling::session_switched`]).
+    fn session_heard(&mut self, session: &str) -> Option<SessionToKeep> {
+        self.telling.session(session);
+        let named = self.session_slot.clone()?;
+        let mut replaced_new = false;
+        if let Some((_, _, pending)) = &self.to_keep {
+            if pending == session {
+                return None;
+            }
+            self.to_keep = None;
+            self.telling.session_switched(session);
+            replaced_new = true;
+        }
+        Some(SessionToKeep { named, runs: self.started_on.1.clone(), used: self.session_used, replaced_new })
+    }
+}
+
+/// What a session a live terminal's harness named asks of the store ([`LivePane::session_heard`]).
+struct SessionToKeep {
+    /// Whose conversation it is, and the harness.
+    named: (Option<i64>, String),
+    /// What the terminal was started on.
+    runs: RunsOn,
+    /// Whether the session it was in was used ([`LivePane::session_used`]).
+    used: bool,
+    /// It took the place of the new session the terminal was started on, before its first idle:
+    /// what waits for the pane may be told to it now.
+    replaced_new: bool,
 }
 
 /// Quiet window after the last team mutation before automatically flushing one coalesced
@@ -341,10 +390,12 @@ enum NamedIn {
 }
 
 /// A Chief's or a lead's conversation that its terminal left for another of the same harness
-/// (one begun anew in it, `/new`: heard from the agent, or read in the harness's record), kept
-/// for its history, as one a Switch ends is: by its name, on what the terminal was started on,
-/// from when it was written down to `now`. Nothing for a task's terminal, for the first name
-/// of a conversation, for the same name again, or for one of another harness.
+/// (one begun anew in it, `/clear` or `/new`: heard from the agent or its hook, or read in the
+/// harness's record), kept for its history, as one a Switch ends is: by its name, on what the
+/// terminal was started on, from when it was written down to `now`. Nothing for a task's
+/// terminal, for the first name of a conversation, for the same name again, for one of another
+/// harness, or where `skip_archive` (it held nothing: [`left_unused`]). Says the conversation
+/// kept, `(harness, name)`, when one was: what was said in it is copied after.
 #[allow(clippy::too_many_arguments, reason = "what the conversation left is kept with, each from its own place")]
 fn keep_the_conversation_left(
     ledger: &Ledger,
@@ -355,15 +406,18 @@ fn keep_the_conversation_left(
     began_at_ms: Option<u64>,
     (model, effort): (Option<&str>, Option<&str>),
     now: u64,
-) -> Result<(), cf_ledger::LedgerError> {
-    let Some((on, left)) = written.filter(|(on, left)| key.task.is_none() && on == harness && left != name) else {
-        return Ok(());
+    skip_archive: bool,
+) -> Result<Option<(String, String)>, cf_ledger::LedgerError> {
+    let Some((on, left)) =
+        written.filter(|(on, left)| !skip_archive && key.task.is_none() && on == harness && left != name)
+    else {
+        return Ok(None);
     };
     ledger.earlier_conversation_add(
         member.id,
         &cf_ledger::EarlierConversation {
-            harness: on,
-            name: Some(left),
+            harness: on.clone(),
+            name: Some(left.clone()),
             model: member.model_name.clone().or_else(|| model.map(str::to_owned)),
             effort: effort.map(str::to_owned),
             began_at_ms,
@@ -371,7 +425,35 @@ fn keep_the_conversation_left(
             cut: false,
             task_id: None,
         },
-    )
+    )?;
+    Ok(Some((on, left)))
+}
+
+/// The conversation `written` down that a terminal leaves for `name`, another of the same
+/// harness: its harness and name. None for the first name, the same again, or another harness.
+fn conversation_left(written: Option<&(String, String)>, (harness, name): (&str, &str)) -> Option<(String, String)> {
+    written.filter(|(on, left)| on == harness && left != name).cloned()
+}
+
+/// Whether the conversation `(on, left)` a terminal leaves for another of the same harness held
+/// nothing, so that its leaving is not kept for its history: its session was not used in that
+/// terminal (`session_used`), its record was found not to be on disk, looked at before the
+/// board's turn (`checked`), and nothing of it was copied. Fail-closed: whatever was not looked
+/// at, or looked at under another name, keeps it.
+fn left_unused(
+    ledger: &Ledger,
+    member_id: i64,
+    (on, left): (&str, &str),
+    session_used: bool,
+    checked: &lifecycle::ConvCheck,
+) -> Result<bool, cf_ledger::LedgerError> {
+    if session_used || !matches!(checked, lifecycle::ConvCheck::Checked(name, false) if name == left) {
+        return Ok(false);
+    }
+    Ok(!ledger
+        .said_of(member_id)?
+        .iter()
+        .any(|said| said.harness == on && said.conversation == left && !said.lines.is_empty()))
 }
 /// Cursor of the last `Who::Agent` entry already seen in a terminal's transcript record
 /// (`(agent_entry_count, at_ms, fnv1a_text_hash)`), preventing stale earlier-turn replies.
@@ -1921,6 +2003,36 @@ impl BoardRuntime {
             if let Ok(Some(project)) = self.board.ledger().project(member.project_id) {
                 self.touched(&project);
             }
+        }
+    }
+
+    /// The live terminal of `key` left the session written down for it for `session`, another
+    /// of the same harness (`/clear`, `/new`, `/resume`, `/fork` in it): what the board knew of
+    /// the session it left is forgotten. Its harness's own role text comes with every session it
+    /// begins; where it does not, the new session is briefed with its next read (and one not
+    /// briefed yet stays so). Its reply cursor is of the session left: the new one's record is
+    /// read from its start. What it was told in the session left is forgotten, and the screen
+    /// the command that began the new one was taken for is closed ([`Telling::session_switched`]):
+    /// the caller wakes the delivery loop. A turn under way (a harness that names the session as
+    /// a turn begins, or a call in the middle of one) keeps its start, and is the new session's
+    /// use. Never with the ledger in use.
+    fn on_session_switched(&self, key: PaneKey, session: &str) {
+        let mut slots = self.slots();
+        let Some(live) = slots.get_mut(&key).and_then(|slot| slot.live.as_mut()) else {
+            return;
+        };
+        live.telling.session_switched(session);
+        if !live.role_in_harness {
+            live.briefed = false;
+        }
+        live.last_seen_reply = None;
+        live.said_with_its_report = false;
+        // A switch first heard in the middle of a turn (Devin's log as a turn begins, a call
+        // in the middle of one): that turn is the new session's use.
+        live.session_used = live.telling.in_turn();
+        live.took_up = None;
+        if !live.telling.in_turn() {
+            live.turn_began_ms = None;
         }
     }
 }

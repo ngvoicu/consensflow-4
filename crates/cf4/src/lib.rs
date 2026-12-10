@@ -320,11 +320,11 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
     let session = cf_harness::session_role::session_id_of(&event).or_else(|| session_from_env(env));
     if quiet {
         if session.is_some() {
-            let _ = live_role_brief(env, invocation, cwd, session);
+            let _ = live_role_brief(env, invocation, cwd, session, true);
         }
         return;
     }
-    let live = live_role_brief(env, invocation, cwd, session);
+    let live = live_role_brief(env, invocation, cwd, session, false);
     let text = match live {
         Some(brief) => brief,
         None => {
@@ -345,9 +345,16 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
 
 /// Fetches the calling member's live role brief from the host over `CF4_SOCKET` + `CF4_MEMBER`
 /// with a short bounded timeout (`ARCH-16`), carrying any hook-reported `session` so the host
-/// persists `conversations` immediately before the agent makes its first board call. Returns
-/// `None` if offline, unauthenticated, or slow.
-fn live_role_brief(env: &Env, invocation: &Invocation, cwd: &Path, session: Option<String>) -> Option<String> {
+/// persists `conversations` immediately before the agent makes its first board call. A `quiet`
+/// hook only tells the session ([`hook_asks`]). Returns `None` if offline, unauthenticated, slow,
+/// or quiet.
+fn live_role_brief(
+    env: &Env,
+    invocation: &Invocation,
+    cwd: &Path,
+    session: Option<String>,
+    quiet: bool,
+) -> Option<String> {
     let member = env.text("CF4_MEMBER")?.to_owned();
     let socket = socket_of(invocation, env).ok()?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
@@ -356,13 +363,22 @@ fn live_role_brief(env: &Env, invocation: &Invocation, cwd: &Path, session: Opti
         let work = async {
             let (client, _hello) = HostClient::connect(&socket, "cf4-session-role").await.ok()?;
             let line = Line { member: Some(member), session, project: Some(project), ..Line::new(client, None) };
-            match line.call(BoardCall::RoleBrief).await.ok()? {
-                BoardReply::RoleBrief { brief, .. } if !brief.trim().is_empty() => Some(brief),
-                _ => None,
-            }
+            hook_asks(&line, quiet).await
         };
         tokio::time::timeout(std::time::Duration::from_secs(2), work).await.ok().flatten()
     })
+}
+
+/// What a hook asks the host on `line`, which carries its session. A quiet one (`--quiet`,
+/// `--notify`) only tells the host the session, with `Started`, which only looks: it neither
+/// stamps the pane's brief revision with a brief nobody reads nor builds one. Another asks for
+/// the live role brief it prints.
+async fn hook_asks(line: &Line, quiet: bool) -> Option<String> {
+    let call = if quiet { BoardCall::Started } else { BoardCall::RoleBrief };
+    match line.call(call).await.ok()? {
+        BoardReply::RoleBrief { brief, .. } if !brief.trim().is_empty() => Some(brief),
+        _ => None,
+    }
 }
 
 /// A reply as `--json` prints it. The board leaves out each task's `brief` and `result`, which
@@ -1096,6 +1112,31 @@ mod tests {
         assert_eq!(within(&line, BoardCall::Inbox).await, Err("not yours".to_owned()));
         assert_eq!(made.get(), 0);
         assert!(matches!(&all(&mut heard)[..], [HostRequest::Board { op_id: Some(_), .. }]));
+    }
+
+    /// A quiet hook (`cf4 session-role --quiet`, `--notify`) with a session tells the host only
+    /// the session, with `Started` (which only looks), never `RoleBrief`; a hook that prints the
+    /// role asks for it, with its session.
+    #[tokio::test]
+    async fn a_quiet_hook_tells_the_session_with_started_and_never_asks_for_the_role() {
+        for (quiet, asked) in [(true, BoardCall::Started), (false, BoardCall::RoleBrief)] {
+            let (tell, mut heard) = tokio::sync::mpsc::unbounded_channel();
+            let client = made_up_host(Does::Answers, tell).await.unwrap();
+            let line = Line {
+                member: Some("rg-w1".to_owned()),
+                project: Some("demo".to_owned()),
+                session: Some("s-new".to_owned()),
+                ..Line::new(client, None)
+            };
+            let said = tokio::time::timeout(std::time::Duration::from_secs(5), hook_asks(&line, quiet)).await.unwrap();
+            assert_eq!(said, None, "the made-up host answers `Heard`");
+            match &all(&mut heard)[..] {
+                [HostRequest::Board { call, session: Some(session), member: Some(member), op_id: None, .. }] => {
+                    assert_eq!((call, session.as_str(), member.as_str()), (&asked, "s-new", "rg-w1"), "{quiet}");
+                }
+                other => panic!("{quiet}: {other:?}"),
+            }
+        }
     }
 
     #[test]

@@ -604,7 +604,7 @@ fn quiet_capture_hooks(member: &MemberLaunch<'_>) -> Option<serde_json::Value> {
     if cfg!(windows) {
         return None;
     }
-    let group = crate::session_role::quiet_group(member.cf4);
+    let group = crate::session_role::quiet_group(member.cf4, false)?;
     crate::session_role::hooks_only_with(member.own_settings, group, true, false)
 }
 

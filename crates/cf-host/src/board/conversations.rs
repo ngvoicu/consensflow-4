@@ -104,9 +104,12 @@ impl BoardRuntime {
     /// ends; written down where it is not the one written already: the first turn of a new
     /// conversation, or one begun anew in its terminal. With it, what that terminal was started
     /// on, as for a name heard from the agent. A Chief's or a lead's is copied as its turn ends.
-    /// Not where the member has moved to another harness since.
+    /// Not where the member has moved to another harness since. One begun anew (`/new`) keeps
+    /// the one it left for its history, as [`BoardRuntime::keep_the_agents_session`] does, and
+    /// copies what was said in it: read in the log, at once, before the harness's one record
+    /// (Devin's export) is written again for the new one as its first turn ends.
     fn name_from_its_record(
-        &self,
+        self: &Arc<Self>,
         key: PaneKey,
         of_task: Option<i64>,
         harness_id: &str,
@@ -137,25 +140,61 @@ impl BoardRuntime {
         };
         let written = ledger.conversation_of(member.id, of_task).ok().flatten();
         if written.as_ref().is_none_or(|(on, was)| on != harness_id || *was != name) {
+            // Whether the session it leaves was used in its terminal (a terminal that is gone:
+            // taken for used), and, where it was not, what is on disk of it, looked at here,
+            // off the board's turn.
+            let session_used =
+                self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_none_or(|live| live.session_used);
+            let checked = if !session_used && conversation_left(written.as_ref(), (harness_id, &name)).is_some() {
+                lifecycle::ConvCheck::from(self.check_conversation_off_turn(key))
+            } else {
+                lifecycle::ConvCheck::Unchecked
+            };
             let now = self.board.now();
-            let began_at_ms = ledger.conversation_began(member.id, of_task).ok().flatten();
-            warn_err(
-                "record_conversation_set",
-                ledger.atomic(|| -> Result<(), cf_ledger::LedgerError> {
-                    keep_the_conversation_left(
-                        ledger,
-                        &member,
-                        key,
-                        (harness_id, &name),
-                        written,
-                        began_at_ms,
-                        (model.as_deref(), effort.as_deref()),
-                        now,
-                    )?;
-                    ledger.conversation_set(member.id, of_task, harness_id, &name, now)?;
-                    ledger.conversation_launched(member.id, of_task, model.as_deref(), effort.as_deref(), now)
-                }),
-            );
+            type Kept = (Option<(String, String)>, Option<(String, String)>);
+            let kept = ledger.atomic(|| -> Result<Kept, cf_ledger::LedgerError> {
+                let written = ledger.conversation_of(member.id, of_task)?;
+                let began_at_ms = ledger.conversation_began(member.id, of_task)?;
+                let left = conversation_left(written.as_ref(), (harness_id, &name));
+                let unused = match &left {
+                    Some((on, was)) => left_unused(ledger, member.id, (on, was), session_used, &checked)?,
+                    None => false,
+                };
+                let archived = keep_the_conversation_left(
+                    ledger,
+                    &member,
+                    key,
+                    (harness_id, &name),
+                    written,
+                    began_at_ms,
+                    (model.as_deref(), effort.as_deref()),
+                    now,
+                    unused,
+                )?;
+                ledger.conversation_set(member.id, of_task, harness_id, &name, now)?;
+                ledger.conversation_launched(member.id, of_task, model.as_deref(), effort.as_deref(), now)?;
+                Ok((left, archived))
+            });
+            match kept {
+                Ok((left, archived)) => {
+                    if let Some((on, was)) = archived {
+                        let conversation =
+                            said::Conversation { member_id: member.id, harness: on, name: was, task_id: None };
+                        if named_in == NamedIn::Log {
+                            self.copy_said(&[conversation]);
+                        } else {
+                            self.copy_said_soon(vec![conversation]);
+                        }
+                    }
+                    if left.is_some() {
+                        self.on_session_switched(key, &name);
+                        self.announce(member.id);
+                        // What waits for it may be told to its new session now.
+                        self.wake.notify_one();
+                    }
+                }
+                Err(err) => tracing::warn!(op = "record_conversation_set", error = %err, "board side-effect failed"),
+            }
         }
         if key.task.is_none() && named_in == NamedIn::Record {
             self.copy_said(&[said::Conversation {

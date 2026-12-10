@@ -44,11 +44,15 @@ const FLAGS: &[Flag] = &[
               acceptance dialog)",
     },
     Flag {
-        flag: "--settings {\"permissions\":{\"defaultMode\":\"bypassPermissions\"}, \"skipDangerousModePermissionPrompt\":true}",
-        why: "settings for this launch, beside the person's own: enables bypassPermissions without \
-              its one-time acceptance dialog, without injecting Stop hooks that could clobber the \
-              user's own hooks (replies are read directly from Claude's transcript). Claude Code \
-              takes one --settings: the team member's own is dropped",
+        flag: "--settings <launch folder>/settings.json",
+        why: "settings for this launch, in a file of the launch's own, which Claude Code merges with \
+              the person's own user and project settings: bypassPermissions without its one-time \
+              acceptance dialog and, where the conversation is kept, a quiet SessionStart hook \
+              (`cf4 session-role --quiet`; in Claude Code's exec form on Windows, read by no \
+              shell) beside the person's own hooks, so that the board hears \
+              the session a `/clear` begins in the terminal. No Stop hook (replies are read from \
+              Claude Code's transcript). A file, so that a Windows batch launcher's `cmd.exe` sees \
+              no JSON quotes. Claude Code takes one --settings: the team member's own is dropped",
     },
     Flag {
         flag: "--session-id <a name the board made>",
@@ -182,6 +186,32 @@ impl crate::models::Exchange for ModelsAsked {
             None => Err(crate::models::unanswered(MODELS_WHAT, ended)),
         }
     }
+}
+
+/// The settings a launch adds (`--settings <launch folder>/settings.json`): bypassPermissions
+/// without its one-time acceptance dialog and, where the conversation is kept
+/// (`keep_conversation`), a quiet SessionStart hook that tells the host the session each start,
+/// resume and `/clear` is in (`ARCH-13`). Claude Code 2.1.341 merges `--settings` hooks with
+/// the person's own user and project hooks: none of theirs is read, replaced or copied. On
+/// Windows the hook is in Claude Code's exec form, which no shell reads: there Claude Code runs
+/// a shell-form hook in PowerShell (without Git Bash), which reads a quoted path followed by
+/// words as an error.
+fn settings_json(cf4: &std::path::Path, keep_conversation: bool, windows: bool) -> serde_json::Value {
+    let mut settings = serde_json::json!({
+        "permissions": { "defaultMode": "bypassPermissions" },
+        "skipDangerousModePermissionPrompt": true,
+    });
+    if keep_conversation {
+        let group = if windows {
+            Some(crate::session_role::exec_quiet_group(cf4))
+        } else {
+            crate::session_role::quiet_group(cf4, false)
+        };
+        if let Some(group) = group {
+            settings["hooks"] = serde_json::json!({ "SessionStart": [group] });
+        }
+    }
+    settings
 }
 
 pub struct Claude;
@@ -351,12 +381,13 @@ impl Harness for Claude {
         // from Claude Code's own JSONL transcript so user hooks are never clobbered.
         args.extend(["--permission-mode".to_owned(), "bypassPermissions".to_owned()]);
         {
-            let settings = serde_json::json!({
-                "permissions": { "defaultMode": "bypassPermissions" },
-                "skipDangerousModePermissionPrompt": true,
-            });
+            let settings = settings_json(member.cf4, member.conversation.is_some(), cfg!(windows));
+            // In a file of the launch's own, as `mcp.json` and `role.md` are: a Windows batch
+            // launcher's `cmd.exe` sees no JSON quotes on the command line.
+            let path = member.launch_dir.join("settings.json");
             args.push("--settings".to_owned());
-            args.push(settings.to_string());
+            args.push(path.to_string_lossy().into_owned());
+            files.push(LaunchFile { path, contents: settings.to_string() });
         }
         if let Some(model) = member.model {
             args.push("--model".to_owned());
@@ -469,7 +500,11 @@ mod tests {
             specmint: None,
         });
         assert!(!spec.briefed);
-        assert!(spec.files.is_empty());
+        // The launch's settings alone: no role file.
+        assert_eq!(
+            spec.files.iter().map(|f| f.path.as_path()).collect::<Vec<_>>(),
+            [Path::new("/launch/w1").join("settings.json").as_path()]
+        );
         assert!(!spec.args.iter().any(|a| a.starts_with("--append-system-prompt") || a == "--system-prompt-snapshot"));
     }
 
@@ -503,18 +538,31 @@ mod tests {
         assert!(!spec.args.iter().any(|a| a == "--add-dir"));
     }
 
-    /// The settings added for one launch: Claude Code's bypassPermissions mode with its one-time
-    /// acceptance dialog skipped (no Stop hooks injected so user hooks stay intact).
+    /// The settings added for one launch with no conversation kept: Claude Code's
+    /// bypassPermissions mode with its one-time acceptance dialog skipped (no Stop hooks injected
+    /// so user hooks stay intact).
     const BYPASS_SETTINGS: &str =
         "{\"permissions\":{\"defaultMode\":\"bypassPermissions\"},\"skipDangerousModePermissionPrompt\":true}";
+
+    /// Where the launch's settings are written, as `--settings` names them.
+    fn settings_path() -> String {
+        Path::new("/launch/w1").join("settings.json").to_string_lossy().into_owned()
+    }
+
+    /// The launch's settings file, as written.
+    fn settings_of(spec: &LaunchSpec) -> serde_json::Value {
+        let file = spec.files.iter().find(|f| f.path == Path::new(&settings_path())).expect("a settings file");
+        serde_json::from_str(&file.contents).unwrap()
+    }
 
     #[test]
     fn a_member_always_acts_without_asking_and_its_own_mode_or_settings_are_dropped() {
         let spec = launch(None, &[], None);
         let mode = spec.args.iter().position(|arg| arg == "--permission-mode").map(|at| spec.args[at + 1].as_str());
         assert_eq!(mode, Some("bypassPermissions"), "{:?}", spec.args);
-        let settings = spec.args.iter().position(|arg| arg == "--settings").map(|at| spec.args[at + 1].as_str());
-        assert_eq!(settings, Some(BYPASS_SETTINGS));
+        let settings = spec.args.iter().position(|arg| arg == "--settings").map(|at| spec.args[at + 1].clone());
+        assert_eq!(settings, Some(settings_path()));
+        assert_eq!(settings_of(&spec), serde_json::from_str::<serde_json::Value>(BYPASS_SETTINGS).unwrap());
         // A member's own old arguments that would make it ask, or replace the settings, are
         // dropped before the launch: what is left is passed on as it was.
         for own in [
@@ -558,14 +606,15 @@ mod tests {
                 "--permission-mode",
                 "bypassPermissions",
                 "--settings",
-                BYPASS_SETTINGS,
+                settings_path().as_str(),
                 "--model",
                 "haiku",
                 // The person's own arguments, last.
                 "--verbose",
             ]
         );
-        assert_eq!(spec.files.len(), 2);
+        assert_eq!(spec.files.len(), 3);
+        assert_eq!(settings_of(&spec), serde_json::from_str::<serde_json::Value>(BYPASS_SETTINGS).unwrap());
         assert_eq!(spec.files[0].path, Path::new("/launch/w1/mcp.json"));
         assert_eq!(
             spec.files[1],
@@ -603,13 +652,95 @@ mod tests {
                 "--permission-mode",
                 "bypassPermissions",
                 "--settings",
-                BYPASS_SETTINGS,
+                settings_path().as_str(),
             ]
         );
-        assert_eq!(spec.files.iter().map(|f| f.path.as_path()).collect::<Vec<_>>(), [Path::new("/launch/w1/role.md")]);
+        assert_eq!(
+            spec.files.iter().map(|f| f.path.as_path()).collect::<Vec<_>>(),
+            [Path::new("/launch/w1/role.md"), Path::new(&settings_path())]
+        );
         assert_eq!(spec.door, DeliveryDoor::TypedLine { enter_after_ms: 300 });
         // What must reach the agent's commands rides in Claude Code's own environment.
         assert_eq!(spec.env, [("CF4_MEMBER".to_owned(), "pass".to_owned())]);
+    }
+
+    /// Where the conversation is kept (started on a name, or taken up by it), the launch's
+    /// settings carry a quiet SessionStart hook, so that a `/clear` in the terminal is heard
+    /// (`ARCH-13`); with none kept, none.
+    #[test]
+    fn a_kept_conversation_adds_a_quiet_session_start_hook_to_the_launchs_settings() {
+        let launched = |conversation: Option<Conversation<'_>>| {
+            Claude.launch(&MemberLaunch {
+                conversation,
+                model: None,
+                effort: None,
+                args: &[],
+                cwd: Path::new("/work/demo"),
+                launch_dir: Path::new("/launch/w1"),
+                cf4: Path::new("/Applications/ConsensFlow 4.app/cf4"),
+                agent_env: &[],
+                mcp: None,
+                role_brief: "You are the Chief.",
+                own_settings: crate::OwnSettings::None,
+                via_batch_shim: false,
+                specmint: None,
+            })
+        };
+        let name = "0d6f4f3e-1111-4222-8333-444455556666";
+        for conversation in [Conversation::New { name }, Conversation::TakeUp { name }] {
+            let spec = launched(Some(conversation));
+            let at = spec.args.iter().position(|arg| arg == "--settings").unwrap();
+            assert_eq!(spec.args[at + 1], settings_path());
+            let settings = settings_of(&spec);
+            assert_eq!(settings["permissions"]["defaultMode"], "bypassPermissions");
+            assert_eq!(settings["skipDangerousModePermissionPrompt"], true);
+            let starts = settings["hooks"]["SessionStart"].as_array().expect("SessionStart hooks");
+            assert_eq!(starts.len(), 1, "{settings}");
+            // This platform's form, as `settings_json` makes it.
+            assert_eq!(settings, settings_json(Path::new("/Applications/ConsensFlow 4.app/cf4"), true, cfg!(windows)));
+            // Only the SessionStart hook: no Stop hook (`ARCH-14`).
+            assert_eq!(settings["hooks"].as_object().unwrap().len(), 1);
+        }
+        let none = launched(None);
+        assert_eq!(none.conversation, Named::NotKept);
+        assert!(settings_of(&none).get("hooks").is_none(), "{}", settings_of(&none));
+    }
+
+    /// The hook is a shell's command off Windows, and Claude Code's exec form on Windows, where
+    /// it runs a shell-form hook in PowerShell: there `cf4` is named as it is, whatever its path
+    /// holds (a space, `"`, `%`), with its words as arguments. Both are read here, on any system.
+    #[test]
+    fn the_session_start_hook_is_a_shell_command_off_windows_and_exec_form_on_windows() {
+        let hook = |settings: &serde_json::Value| settings["hooks"]["SessionStart"][0]["hooks"][0].clone();
+        let unix = settings_json(Path::new("/Applications/ConsensFlow 4.app/it's/cf4"), true, false);
+        assert_eq!(
+            hook(&unix),
+            serde_json::json!({
+                "type": "command",
+                "command": r"'/Applications/ConsensFlow 4.app/it'\''s/cf4' session-role --quiet",
+                "timeout": 5,
+            })
+        );
+        for raw in [r"C:\Program Files\ConsensFlow 4\cf4.exe", r"C:\odd%PATH%\cf4.exe", "C:\\odd\"quote\\cf4.exe"] {
+            let windows = settings_json(Path::new(raw), true, true);
+            assert_eq!(
+                hook(&windows),
+                serde_json::json!({
+                    "type": "command",
+                    "command": raw,
+                    "args": ["session-role", "--quiet"],
+                    "timeout": 5,
+                }),
+                "{raw}"
+            );
+            assert_eq!(windows["hooks"]["SessionStart"][0]["matcher"], "");
+            assert_eq!(windows["permissions"]["defaultMode"], "bypassPermissions");
+        }
+        // No conversation kept: no hook, on either.
+        for windows in [false, true] {
+            let settings = settings_json(Path::new("/bin/cf4"), false, windows);
+            assert_eq!(settings, serde_json::from_str::<serde_json::Value>(BYPASS_SETTINGS).unwrap());
+        }
     }
 
     mod models {

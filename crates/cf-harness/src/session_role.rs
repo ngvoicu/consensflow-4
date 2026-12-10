@@ -176,11 +176,29 @@ pub fn group(cf4: &Path, role_file: &Path) -> Value {
     })
 }
 
-/// Quiet SessionStart hook group (captures the session ID without printing a role brief).
-pub fn quiet_group(cf4: &Path) -> Value {
+/// Quiet SessionStart hook group (captures the session ID without printing a role brief), its
+/// command quoted as [`capture_command`] quotes it; none where `cf4`'s path cannot be quoted
+/// for Windows `cmd.exe`.
+pub fn quiet_group(cf4: &Path, windows: bool) -> Option<Value> {
+    let command = capture_command(cf4, windows)?;
+    Some(serde_json::json!({
+        "matcher": "",
+        "hooks": [{ "type": "command", "command": command, "timeout": HOOK_SECONDS }],
+    }))
+}
+
+/// Quiet SessionStart hook group in Claude Code's exec form: `cf4` is run as it is, with its
+/// words as arguments, and no shell reads either (PowerShell or Git Bash on Windows alike), so
+/// that a path with a space, `"` or `%` in it needs no quoting.
+pub fn exec_quiet_group(cf4: &Path) -> Value {
     serde_json::json!({
         "matcher": "",
-        "hooks": [{ "type": "command", "command": format!("{} session-role --quiet", crate::sh_quoted(&cf4.to_string_lossy())), "timeout": HOOK_SECONDS }],
+        "hooks": [{
+            "type": "command",
+            "command": cf4.to_string_lossy(),
+            "args": ["session-role", "--quiet"],
+            "timeout": HOOK_SECONDS,
+        }],
     })
 }
 
@@ -502,5 +520,42 @@ mod tests {
         );
         assert_eq!(capture_command(Path::new(r"C:\bad%PATH%\cf4.exe"), true), None);
         assert_eq!(capture_command(Path::new("C:\\bad\"quote\\cf4.exe"), true), None);
+    }
+
+    #[test]
+    fn the_quiet_group_quotes_its_command_as_the_capture_command_does() {
+        let command = |group: Value| group["hooks"][0]["command"].as_str().map(str::to_owned);
+        let posix = quiet_group(Path::new("/Applications/ConsensFlow 4.app/it's/cf4"), false).unwrap();
+        assert_eq!(posix["matcher"], "");
+        assert_eq!(posix["hooks"][0]["type"], "command");
+        assert_eq!(posix["hooks"][0]["timeout"], HOOK_SECONDS);
+        assert_eq!(
+            command(posix).as_deref(),
+            Some(r"'/Applications/ConsensFlow 4.app/it'\''s/cf4' session-role --quiet")
+        );
+        let windows = quiet_group(Path::new(r"C:\Program Files\ConsensFlow 4\cf4.exe"), true).unwrap();
+        assert_eq!(
+            command(windows).as_deref(),
+            Some(r#""C:\Program Files\ConsensFlow 4\cf4.exe" session-role --quiet"#)
+        );
+        // What `cmd.exe` would read otherwise than meant: no group at all.
+        assert_eq!(quiet_group(Path::new(r"C:\bad%PATH%\cf4.exe"), true), None);
+        assert_eq!(quiet_group(Path::new("C:\\bad\"quote\\cf4.exe"), true), None);
+    }
+
+    #[test]
+    fn the_exec_form_quiet_group_names_cf4_as_it_is_with_its_words_apart() {
+        for raw in [r"C:\Program Files\ConsensFlow 4\cf4.exe", r"C:\odd%PATH%\cf4.exe", "C:\\odd\"quote\\cf4.exe"] {
+            assert_eq!(
+                exec_quiet_group(Path::new(raw)),
+                json!({ "matcher": "", "hooks": [{
+                    "type": "command",
+                    "command": raw,
+                    "args": ["session-role", "--quiet"],
+                    "timeout": HOOK_SECONDS,
+                }] }),
+                "{raw}"
+            );
+        }
     }
 }

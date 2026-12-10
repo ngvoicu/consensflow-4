@@ -47,6 +47,12 @@ const FLAGS: &[Flag] = &[
         flag: "CF4_MCP=<the board's MCP server>",
         why: "tells the door extension how to start the board's MCP server",
     },
+    Flag {
+        flag: "CF4_BIN=<the cf4 program>",
+        why: "where the conversation is kept: the door extension runs `cf4 session-role --quiet` \
+              with the session each `session_start` is in (startup, `/new`, `/resume`, `/fork`), \
+              so that the board hears a session begun in the terminal",
+    },
 ];
 
 pub struct Pi;
@@ -184,6 +190,11 @@ impl Harness for Pi {
                 "description": "The ConsensFlow board: read your inbox, finish your task, ask a question.",
             });
             env.push(("CF4_MCP".to_owned(), config.to_string()));
+        }
+        // Where the conversation is kept, the door tells the host each session Pi starts on,
+        // `/new` included (`ARCH-13`).
+        if member.conversation.is_some() {
+            env.push(("CF4_BIN".to_owned(), member.cf4.to_string_lossy().into_owned()));
         }
         // Pi hands its own environment to the commands the agent runs.
         env.extend(member.agent_env.iter().cloned());
@@ -335,6 +346,8 @@ console.log(JSON.stringify({ received, leftover: existsSync(door), taking: exist
             .env("THE_EXTENSION", format!("file://{}", extension.display()))
             .env("CF4_DOOR", &door)
             .env("CF4_MCP", "")
+            // No cf4 to tell the session to: `session_start` does nothing more (and never throws).
+            .without("CF4_BIN")
             .output()
             .unwrap();
         assert!(run.success(), "{}", String::from_utf8_lossy(&run.stderr));
@@ -342,6 +355,120 @@ console.log(JSON.stringify({ received, leftover: existsSync(door), taking: exist
             String::from_utf8_lossy(&run.stdout).trim(),
             r#"{"received":["second line"],"leftover":false,"taking":false}"#
         );
+    }
+
+    /// The extension tells the host each session Pi starts on (`/new` reloads it and starts the
+    /// session again: Pi 1.9.0 has no event for a switch), by `cf4 session-role --quiet` with
+    /// the session's id on its input; nothing for a session that is not kept, one with no id, or
+    /// no member; and a cf4 that cannot be started takes nothing down (`ARCH-13`).
+    #[cfg(unix)]
+    #[test]
+    fn the_extension_tells_each_kept_session_to_cf4_and_survives_a_missing_one() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Ok(node) = cf_process::Program::new("node").arg("--version").output() else {
+            eprintln!("node is not installed: the extension was not run");
+            return;
+        };
+        assert!(node.success());
+        let tmp = tempfile::tempdir().unwrap();
+        let extension = tmp.path().join("cf4-door.mjs");
+        std::fs::write(&extension, DOOR_EXTENSION).unwrap();
+        let told = tmp.path().join("told");
+        std::fs::create_dir(&told).unwrap();
+        // A stand-in for cf4: what each run was asked, and what it was handed, in files of its own.
+        let cf4 = tmp.path().join("cf4");
+        let dir = told.display();
+        std::fs::write(&cf4, format!("#!/bin/sh\nprintf '%s' \"$*\" > '{dir}/args-'$$\ncat > '{dir}/in-'$$\n"))
+            .unwrap();
+        std::fs::set_permissions(&cf4, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = r#"
+const handlers = {}
+const pi = { on: (name, handler) => { handlers[name] = handler }, registerMcpServer() {}, sendUserMessage() {} }
+const { default: loadDoor } = await import(process.env.THE_EXTENSION)
+loadDoor(pi)
+const ctx = (id, persisted) => ({
+  isIdle: () => false,
+  hasPendingMessages: () => false,
+  sessionManager: { getSessionId: () => id, isPersisted: () => persisted },
+})
+handlers.session_start({ reason: 'startup' }, ctx('sess-a', true))
+handlers.session_start({ reason: 'new' }, ctx('sess-unkept', false))
+handlers.session_start({ reason: 'new' }, ctx('', true))
+handlers.session_start({ reason: 'new' }, { isIdle: () => false })
+handlers.session_start({ reason: 'new' }, ctx('sess-b', true))
+await new Promise((r) => setTimeout(r, 1500))
+handlers.session_shutdown()
+console.log('done')
+"#;
+        let run = |bin: &Path, member: &str| {
+            cf_process::Program::new("node")
+                .args(["--input-type=module", "-e", script])
+                .env("THE_EXTENSION", format!("file://{}", extension.display()))
+                .env("CF4_DOOR", tmp.path().join("door.txt"))
+                .env("CF4_MCP", "")
+                .env("CF4_BIN", bin)
+                .env("CF4_MEMBER", member)
+                .output()
+                .unwrap()
+        };
+        let ran = run(&cf4, "rg-pass");
+        assert!(ran.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+        assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "done");
+        let read = |prefix: &str| {
+            let mut all: Vec<String> = std::fs::read_dir(&told)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with(prefix))
+                .map(|path| std::fs::read_to_string(path).unwrap())
+                .collect();
+            all.sort();
+            all
+        };
+        assert_eq!(read("args-"), ["session-role --quiet", "session-role --quiet"]);
+        assert_eq!(read("in-"), [r#"{"session_id":"sess-a"}"#, r#"{"session_id":"sess-b"}"#]);
+        // No member: nothing is told.
+        std::fs::remove_dir_all(&told).unwrap();
+        std::fs::create_dir(&told).unwrap();
+        let ran = run(&cf4, "");
+        assert!(ran.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+        assert!(read("").is_empty());
+        // A cf4 that is not there: Pi goes on.
+        let ran = run(&tmp.path().join("no-such-cf4"), "rg-pass");
+        assert!(ran.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+        assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "done");
+    }
+
+    /// `CF4_BIN` (the cf4 the door runs to tell the host the session) is set where the
+    /// conversation is kept, and only there.
+    #[test]
+    fn cf4_is_handed_to_the_door_only_where_the_conversation_is_kept() {
+        let launched = |conversation: Option<Conversation<'_>>| {
+            Pi.launch(&MemberLaunch {
+                conversation,
+                model: None,
+                effort: None,
+                args: &[],
+                cwd: Path::new("/work/demo"),
+                launch_dir: Path::new("/launch/w1"),
+                cf4: Path::new("/Applications/ConsensFlow 4.app/cf4"),
+                agent_env: &[],
+                mcp: None,
+                role_brief: "",
+                own_settings: crate::OwnSettings::None,
+                via_batch_shim: false,
+                specmint: None,
+            })
+        };
+        let bin = |spec: &LaunchSpec| spec.env.iter().find(|(key, _)| key == "CF4_BIN").map(|(_, value)| value.clone());
+        let name = "0d6f4f3e-1111-4222-8333-444455556666";
+        for conversation in [Conversation::New { name }, Conversation::TakeUp { name }] {
+            let spec = launched(Some(conversation));
+            assert_eq!(spec.conversation, Named::AsAsked);
+            assert_eq!(bin(&spec).as_deref(), Some("/Applications/ConsensFlow 4.app/cf4"));
+        }
+        let none = launched(None);
+        assert_eq!(none.conversation, Named::NotKept);
+        assert_eq!(bin(&none), None);
     }
 
     #[test]

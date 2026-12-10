@@ -166,15 +166,17 @@ async fn a2_no_abba_deadlock_between_task_new_and_pane_status_reports() {
     let tx_b = tx;
     let handle_b = std::thread::spawn(move || {
         b_b.wait();
-        for i in 0..ITERS {
+        for _ in 0..ITERS {
             // Re-arm `to_keep` so `conversation_set` + `conversation_launched` run on every pass.
+            // The same names each pass: the first-idle write skips a name other than the one
+            // written down already (a session begun anew), which would leave all but one undone.
             {
                 let mut slots = rt_b.slots();
                 if let Some(live) = slots.get_mut(&worker_key).and_then(|s| s.live.as_mut()) {
-                    live.to_keep = Some((Some(1), "mock".to_owned(), format!("sess-w1-{i}")));
+                    live.to_keep = Some((Some(1), "mock".to_owned(), "sess-w1".to_owned()));
                 }
                 if let Some(live) = slots.get_mut(&chief_key).and_then(|s| s.live.as_mut()) {
-                    live.to_keep = Some((None, "mock".to_owned(), format!("sess-chief-{i}")));
+                    live.to_keep = Some((None, "mock".to_owned(), "sess-chief".to_owned()));
                 }
             }
             rt_b.reported(worker_key, "pane-w1-t1", Some((ProgramState::Idle, None)));

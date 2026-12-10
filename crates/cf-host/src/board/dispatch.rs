@@ -84,17 +84,23 @@ impl BoardRuntime {
         Ok(Some(reply))
     }
 
-    /// The session its agent's own call named for `key`'s terminal, started on `harness` for
-    /// `of_task` with `runs`. Where that is the name its conversation is taken up by (Codex), it
-    /// is written down as it is heard: kept in the store, for a host that comes after this one.
-    /// Never called with `slots()` held: the ledger is never taken under it.
+    /// The session its agent's own call (or its harness's hook) named for `key`'s terminal,
+    /// started on `harness` for `of_task` with `runs`. Where that is the name its conversation is
+    /// taken up by (Codex), it is written down as it is heard: kept in the store, for a host that
+    /// comes after this one. One that replaces another of the same harness (`/clear`, `/new` in
+    /// its terminal) keeps the one left for its history and copies what was said in it, unless
+    /// it held nothing (`session_used`, and what was looked at of it on disk before the board's
+    /// turn: [`left_unused`]); and the terminal forgets what it knew of the session left
+    /// ([`BoardRuntime::on_session_switched`]). Never called with `slots()` held: the ledger is
+    /// never taken under it.
     pub(super) fn keep_the_agents_session(
-        &self,
+        self: &Arc<Self>,
         member: &Member,
         key: PaneKey,
         (of_task, harness): (Option<i64>, String),
         runs: &RunsOn,
         session: &str,
+        (session_used, checked): (bool, &lifecycle::ConvCheck),
     ) {
         let ledger = self.board.ledger();
         // Written down already under the same name (each call of an agent's carries it, and
@@ -107,25 +113,70 @@ impl BoardRuntime {
             return;
         }
         let now = self.board.now();
-        let written = ledger.conversation_of(member.id, of_task).ok().flatten();
-        let began_at_ms = ledger.conversation_began(member.id, of_task).ok().flatten();
-        warn_err(
-            "agent_conversation_set",
-            ledger.atomic(|| -> Result<(), cf_ledger::LedgerError> {
-                keep_the_conversation_left(
-                    ledger,
-                    member,
-                    key,
-                    (&harness, session),
-                    written,
-                    began_at_ms,
-                    (runs.model.as_deref(), runs.effort.as_deref()),
-                    now,
-                )?;
-                ledger.conversation_set(member.id, of_task, &harness, session, now)?;
-                ledger.conversation_launched(member.id, of_task, runs.model.as_deref(), runs.effort.as_deref(), now)
-            }),
-        );
+        type Kept = (Option<(String, String)>, Option<(String, String)>);
+        let kept = ledger.atomic(|| -> Result<Kept, cf_ledger::LedgerError> {
+            let written = ledger.conversation_of(member.id, of_task)?;
+            let began_at_ms = ledger.conversation_began(member.id, of_task)?;
+            let left = conversation_left(written.as_ref(), (&harness, session));
+            let unused = match &left {
+                Some((on, name)) => left_unused(ledger, member.id, (on, name), session_used, checked)?,
+                None => false,
+            };
+            let archived = keep_the_conversation_left(
+                ledger,
+                member,
+                key,
+                (&harness, session),
+                written,
+                began_at_ms,
+                (runs.model.as_deref(), runs.effort.as_deref()),
+                now,
+                unused,
+            )?;
+            ledger.conversation_set(member.id, of_task, &harness, session, now)?;
+            ledger.conversation_launched(member.id, of_task, runs.model.as_deref(), runs.effort.as_deref(), now)?;
+            Ok((left, archived))
+        });
+        let (left, archived) = match kept {
+            Ok(kept) => kept,
+            Err(err) => {
+                tracing::warn!(op = "agent_conversation_set", error = %err, "board side-effect failed");
+                return;
+            }
+        };
+        if let Some((on, name)) = archived {
+            self.copy_said_soon(vec![said::Conversation { member_id: member.id, harness: on, name, task_id: None }]);
+        }
+        if left.is_some() {
+            self.on_session_switched(key, session);
+            self.announce(member.id);
+            // What waits for it may be told to its new session now.
+            self.wake.notify_one();
+        }
+    }
+
+    /// What is known on disk of the conversation `member`'s terminal would leave for `session`,
+    /// looked at before the board's turn ([`left_unused`]): only where the session is another
+    /// than the one written down for it, of the same harness, and the terminal has not used the
+    /// one it is in. Each other call (an agent's calls each carry their session) looks at
+    /// nothing on disk.
+    fn checked_before_leaving(&self, member: &Member, session: &str) -> lifecycle::ConvCheck {
+        let key = self.key_of_caller(member);
+        let named = self
+            .slots()
+            .get(&key)
+            .and_then(|slot| slot.live.as_ref())
+            .filter(|live| !live.session_used)
+            .and_then(|live| live.session_slot.clone());
+        let Some((of_task, harness)) = named else {
+            return lifecycle::ConvCheck::Unchecked;
+        };
+        match self.board.ledger().conversation_of(member.id, of_task) {
+            Ok(Some((on, name))) if on == harness && name != session => {
+                lifecycle::ConvCheck::from(self.check_conversation_off_turn(key))
+            }
+            _ => lifecycle::ConvCheck::Unchecked,
+        }
     }
 
     pub fn handle(
@@ -181,6 +232,12 @@ impl BoardRuntime {
                 refused_before_turn = Some(err);
             }
         }
+        // What is on disk of a conversation the session this call names would leave, looked at
+        // before the board's turn, and only where it may be left unused.
+        let checked_before = match (&caller, session) {
+            (Caller::Member(member), Some(session)) => self.checked_before_leaving(member, session),
+            _ => lifecycle::ConvCheck::Unchecked,
+        };
         // One change at a time. A call that only looks waits for nobody.
         let _turn = (!looks).then(|| self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         // Re-check receipt under `self.turn` in case two retries with the same `op_id` raced.
@@ -213,22 +270,30 @@ impl BoardRuntime {
             // heard: kept in the store, for a host that comes after this one.
             let key = self.key_of_caller(member);
             // A call made while its terminal is being started (Muse Code starts the board's
-            // server as it starts, before its pane is in its slot) is kept for that pane, which
-            // is told it as it is put in its slot. With no terminal running or being started,
-            // nothing is kept.
+            // server as it starts, before its pane is in its slot; Claude Code's and Pi's hooks
+            // run as it starts) is kept for that pane, which is told it as it is put in its
+            // slot. With no terminal running or being started, nothing is kept.
             let to_keep = match self.slots().get_mut(&key) {
-                Some(TerminalSlot { live: Some(live), .. }) => {
-                    live.telling.session(session);
-                    live.named_by_the_agent.clone().map(|named| (named, live.started_on.1.clone()))
-                }
+                Some(TerminalSlot { live: Some(live), .. }) => live.session_heard(session),
                 Some(slot) if slot.launching_dir.is_some() => {
                     slot.session_before = Some(session.to_owned());
                     None
                 }
                 _ => None,
             };
-            if let Some((named, runs)) = to_keep {
-                self.keep_the_agents_session(member, key, named, &runs, session);
+            if let Some(heard) = to_keep {
+                self.keep_the_agents_session(
+                    member,
+                    key,
+                    heard.named,
+                    &heard.runs,
+                    session,
+                    (heard.used, &checked_before),
+                );
+                // Begun anew before its first idle: what waits for it may be told to it now.
+                if heard.replaced_new {
+                    self.wake.notify_one();
+                }
             }
         }
         let pure_ledger = is_pure_ledger_mutation(&call);
@@ -1256,6 +1321,8 @@ impl BoardRuntime {
                 let standing = match (caller, key) {
                     (Caller::Member(member), Some(key)) => {
                         let first = self.slots().get_mut(&key).and_then(|slot| slot.live.as_mut()).and_then(|live| {
+                            // Read in: the session it is in is used.
+                            live.session_used = true;
                             (!std::mem::replace(&mut live.has_read, true)).then(|| {
                                 (live.ended_at_start.clone(), live.cut_turn_at_start.clone(), live.supports_mcp)
                             })

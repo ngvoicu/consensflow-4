@@ -263,9 +263,31 @@ impl Telling {
     /// What the harness calls the agent's session, as the agent's own call said.
     pub fn session(&mut self, session: &str) {
         if self.session.as_deref() != Some(session) {
+            // Another session than the one known: the person's command that began it (`/clear`,
+            // `/new` typed in the pane, which reports no work and no idle again) opened no
+            // screen that stays.
+            if self.session.is_some() {
+                self.screen_open = false;
+            }
             self.session = Some(session.to_owned());
             // A new session of the same harness: its own command is worth one more try.
             self.command_failed = false;
+        }
+    }
+
+    /// The pane left the session it was in for `session`, another of the same harness
+    /// (`/clear`, `/new`, `/resume`, `/fork` typed in it), whether or not one was known before:
+    /// the command that did it opened no screen that stays, and what the pane was told in the
+    /// session it left is no telling of the new one's, which is told afresh. A line of the
+    /// board's in the prompt still owed its Enter, and a turn under way, keep their telling; the
+    /// person's last key still keeps the board's hands off it for its while.
+    pub fn session_switched(&mut self, session: &str) {
+        self.session(session);
+        self.screen_open = false;
+        self.told_upto = None;
+        self.told_again = 0;
+        if !self.in_turn && !self.line_waits_for_enter() {
+            self.phase = DeliveryPhase::Idle;
         }
     }
 
@@ -586,6 +608,63 @@ mod tests {
         let mut telling = Telling::new(way, SETTLE, 0);
         telling.status(0, Some(Idle));
         telling
+    }
+
+    /// A `/clear` or `/new` typed in the pane begins with `/`, which is taken for a screen the
+    /// person opened, and reports no work: another session heard closes it, and a session
+    /// switched also forgets what was told in the one left (`ARCH-13`).
+    #[test]
+    fn another_session_closes_the_screen_its_command_was_taken_for_and_a_switch_tells_afresh() {
+        // `session`: only another session than one known closes it.
+        let mut t = idle(TYPED);
+        t.session("A");
+        t.keys(100, b"/clear");
+        t.keys(100, b"\r");
+        assert!(t.screen_open);
+        t.session("A");
+        assert!(t.screen_open, "the same session again");
+        t.session("B");
+        assert!(!t.screen_open);
+        let mut first = idle(TYPED);
+        first.keys(100, b"/new");
+        first.keys(100, b"\r");
+        first.session("A");
+        assert!(first.screen_open, "the first session known is no switch");
+
+        // `session_switched`: from no session known too; what was told is forgotten, and the
+        // telling, done and not read, is over; the person's last key still holds the board off.
+        let mut t = idle(TYPED);
+        assert_eq!(t.next(1_000, Some(1), false), Step::TypeLine { upto: 1 });
+        t.line_typed(1_000, 1);
+        assert_eq!(t.next(1_300, Some(1), false), Step::PressEnter);
+        t.enter_pressed(1_300);
+        t.told_again = 1;
+        t.keys(2_000, b"/new");
+        t.keys(2_000, b"\r");
+        assert!(t.screen_open && t.told_upto == Some(1) && t.phase != DeliveryPhase::Idle);
+        t.session_switched("B");
+        assert!(!t.screen_open);
+        assert_eq!((t.told_upto, t.told_again, t.phase), (None, 0, DeliveryPhase::Idle));
+        assert_eq!(t.keys_at_ms, Some(2_000), "the person's last key is kept");
+        assert_eq!(t.session.as_deref(), Some("B"));
+        assert_eq!(t.next(5_000, Some(1), false), Step::Nothing, "the person was at it a moment ago");
+        assert_eq!(t.next(2_000 + PERSON_QUIET_MS, Some(1), false), Step::TypeLine { upto: 1 });
+
+        // A turn under way keeps its telling, and so does a line in the prompt owed its Enter.
+        let mut t = idle(TYPED);
+        t.line_typed(1_000, 1);
+        t.session_switched("B");
+        assert!(t.line_waits_for_enter());
+        let mut t = idle(TYPED);
+        t.line_typed(1_000, 1);
+        t.enter_pressed(1_300);
+        t.status(1_500, Some(Working));
+        t.line_typed(1_600, 2);
+        t.enter_pressed(1_700);
+        t.session_switched("B");
+        assert!(t.in_turn());
+        assert!(matches!(t.phase, DeliveryPhase::Entered { upto: 2, .. }), "{:?}", t.phase);
+        assert_eq!(t.told_upto, None);
     }
 
     #[test]

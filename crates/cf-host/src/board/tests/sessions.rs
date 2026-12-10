@@ -458,6 +458,7 @@ async fn a_session_heard_again_under_the_same_name_is_not_written_again() {
     rt.board.ledger().run_grant_issue("rg-chief", chief.id, None, 1, 50_000).unwrap();
     let mut live = dummy_live_pane("chief-pane", "rg-chief", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
     live.named_by_the_agent = Some((None, "mock".to_owned()));
+    live.session_slot = Some((None, "mock".to_owned()));
     rt.slots().insert(PaneKey::own(chief.id), TerminalSlot { live: Some(live), ..Default::default() });
     let heard = |session: &str| {
         rt.handle(Some("rg-chief"), Some("p"), Some(session), None, BoardCall::Show).unwrap();
@@ -1219,4 +1220,286 @@ async fn a_session_heard_with_no_terminal_running_or_starting_is_not_kept() {
     assert!(matches!(heard("s-2"), BoardReply::Heard));
     assert_eq!(rt.slots().get(&key).unwrap().session_before, None);
     assert_eq!(rt.board.ledger().conversation_of(chief.id, None).unwrap(), None);
+}
+
+/// A Chief whose live terminal (pane `chief-pane`, grant `rg-chief`) is in a session its harness
+/// was started on by name (as Claude Code and Pi are: [`Named::AsAsked`]), `written` down for it
+/// where given.
+fn chief_in_a_kept_session(
+    rt: &Arc<BoardRuntime>,
+    tmp: &Path,
+    harness: &str,
+    written: Option<&str>,
+    telling: Telling,
+) -> cf_ledger::Member {
+    let p = project_of(rt, tmp, "p");
+    let chief = member_on(rt, &p, "chief", MemberRole::Chief, harness, None, None);
+    rt.board.ledger().run_grant_issue("rg-chief", chief.id, None, 1, 50_000).unwrap();
+    if let Some(name) = written {
+        rt.board.ledger().conversation_set(chief.id, None, harness, name, 1_000).unwrap();
+    }
+    let mut live = dummy_live_pane("chief-pane", "rg-chief", telling);
+    live.started_on.0 = harness.to_owned();
+    live.session_slot = Some((None, harness.to_owned()));
+    rt.slots().insert(PaneKey::own(chief.id), TerminalSlot { live: Some(live), ..Default::default() });
+    chief
+}
+
+/// What its harness's SessionStart hook (or Pi's door) tells the host: `cf4 session-role --quiet`.
+fn hook_heard(rt: &Arc<BoardRuntime>, session: &str) {
+    let reply = rt.handle(Some("rg-chief"), None, Some(session), None, BoardCall::Started).unwrap();
+    assert!(matches!(reply, BoardReply::Heard), "{reply:?}");
+}
+
+/// `f` on `key`'s live pane.
+fn live_mut<T>(rt: &BoardRuntime, key: PaneKey, f: impl FnOnce(&mut LivePane) -> T) -> T {
+    f(rt.slots().get_mut(&key).and_then(|slot| slot.live.as_mut()).expect("a live pane"))
+}
+
+fn earlier_names(rt: &BoardRuntime, member_id: i64) -> Vec<Option<String>> {
+    rt.board.ledger().earlier_conversations(member_id).unwrap().into_iter().map(|one| one.name).collect()
+}
+
+/// The new session a terminal was started on, heard from its hook before its first idle, is
+/// written down only at that idle (a start that ends before it began no conversation); another
+/// heard before it (a `/clear` typed at once) is written down at once, and the one it was started
+/// on never is (`ARCH-13`).
+#[tokio::test]
+async fn a_new_session_heard_before_its_first_idle_waits_for_it_and_another_is_written_at_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let chief = chief_in_a_kept_session(
+        &rt,
+        tmp.path(),
+        "claude",
+        None,
+        Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0),
+    );
+    let key = PaneKey::own(chief.id);
+    let pending = Some((None, "claude".to_owned(), "sess-a".to_owned()));
+    live_mut(&rt, key, |live| live.to_keep = pending.clone());
+    let ledger = rt.board.ledger();
+
+    hook_heard(&rt, "sess-a");
+    assert_eq!(ledger.conversation_of(chief.id, None).unwrap(), None, "written only once its harness is idle");
+    assert_eq!(live_mut(&rt, key, |live| live.to_keep.clone()), pending);
+
+    hook_heard(&rt, "sess-b");
+    assert_eq!(ledger.conversation_of(chief.id, None).unwrap(), Some(("claude".to_owned(), "sess-b".to_owned())));
+    assert!(ledger.conversation_launched_on(chief.id, None).unwrap().is_some());
+    assert_eq!(live_mut(&rt, key, |live| live.to_keep.clone()), None);
+    assert!(earlier_names(&rt, chief.id).is_empty(), "the one it was started on was never written down");
+
+    // Its first idle writes nothing more down.
+    rt.reported(key, "chief-pane", Some((ProgramState::Idle, None)));
+    assert_eq!(ledger.conversation_of(chief.id, None).unwrap(), Some(("claude".to_owned(), "sess-b".to_owned())));
+}
+
+/// The new session a terminal was started on is written down at its first idle, unless another
+/// of the same harness was written down meanwhile (a `/clear` heard as that idle was being
+/// handled): the one it is in is never replaced by the one it left.
+#[tokio::test]
+async fn the_session_a_terminal_was_started_on_does_not_replace_one_begun_anew_at_its_first_idle() {
+    for (written, kept) in [(None, "sess-a"), (Some("sess-a"), "sess-a"), (Some("sess-b"), "sess-b")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+        let telling = Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0);
+        let chief = chief_in_a_kept_session(&rt, tmp.path(), "claude", written, telling);
+        let key = PaneKey::own(chief.id);
+        live_mut(&rt, key, |live| live.to_keep = Some((None, "claude".to_owned(), "sess-a".to_owned())));
+
+        rt.reported(key, "chief-pane", Some((ProgramState::Idle, None)));
+
+        assert_eq!(
+            rt.board.ledger().conversation_of(chief.id, None).unwrap(),
+            Some(("claude".to_owned(), kept.to_owned())),
+            "{written:?}"
+        );
+        assert_eq!(live_mut(&rt, key, |live| live.to_keep.clone()), None);
+    }
+}
+
+/// A session begun anew in a terminal whose session was used (`/clear`, `/new`): the one it left
+/// is kept for its history and copied, the new one is written down, and what the terminal knew of
+/// the one it left is forgotten: its reply cursor, its turn's start unless a turn is under way,
+/// and its role text where its harness does not carry it into each new session (a terminal not
+/// briefed yet is never taken for briefed).
+#[tokio::test]
+async fn a_session_begun_anew_in_a_used_terminal_keeps_the_one_left_and_forgets_what_was_known_of_it() {
+    // (its harness carries the role, briefed before, a turn under way)
+    for (role_in_harness, briefed, in_turn) in
+        [(true, true, false), (false, true, false), (false, false, false), (true, false, false), (false, true, true)]
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+        let mut telling = Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0);
+        telling.status(0, Some(ProgramState::Idle));
+        if in_turn {
+            telling.status(1, Some(ProgramState::Working));
+            assert!(telling.in_turn());
+        }
+        let chief = chief_in_a_kept_session(&rt, tmp.path(), "claude", Some("sess-a"), telling);
+        let key = PaneKey::own(chief.id);
+        live_mut(&rt, key, |live| {
+            live.role_in_harness = role_in_harness;
+            live.briefed = briefed;
+            live.has_read = true;
+            live.session_used = true;
+            live.took_up = Some(None);
+            live.last_seen_reply = Some((3, None, 42));
+            live.said_with_its_report = true;
+            live.turn_began_ms = Some(EpochMs::from_raw(9_000));
+            // The person's `/clear`, taken for a screen they opened.
+            live.telling.keys(2, b"/clear");
+            live.telling.keys(2, b"\r");
+            assert!(!live.telling.at_rest(60_000), "held by the screen its command was taken for");
+        });
+        let case = format!("role_in_harness={role_in_harness} briefed={briefed} in_turn={in_turn}");
+
+        hook_heard(&rt, "sess-b");
+
+        let ledger = rt.board.ledger();
+        assert_eq!(
+            ledger.conversation_of(chief.id, None).unwrap(),
+            Some(("claude".to_owned(), "sess-b".to_owned())),
+            "{case}"
+        );
+        let earlier = ledger.earlier_conversations(chief.id).unwrap();
+        assert_eq!(earlier.len(), 1, "{case}: {earlier:?}");
+        assert_eq!(
+            (earlier[0].harness.as_str(), earlier[0].name.as_deref(), earlier[0].task_id, earlier[0].cut),
+            ("claude", Some("sess-a"), None, false),
+            "{case}"
+        );
+        live_mut(&rt, key, |live| {
+            assert_eq!(live.briefed, briefed && role_in_harness, "{case}");
+            assert_eq!(live.role_in_harness, role_in_harness, "{case}: kept while it runs");
+            assert_eq!(live.last_seen_reply, None, "{case}");
+            assert!(!live.said_with_its_report, "{case}");
+            // A turn under way is the new session's use.
+            assert_eq!(live.session_used, in_turn, "{case}");
+            // No screen is taken for open any more: between turns, it is at rest again.
+            assert_eq!(live.telling.at_rest(60_000), !in_turn, "{case}");
+            assert_eq!(live.took_up, None, "{case}");
+            assert_eq!(live.turn_began_ms, in_turn.then_some(EpochMs::from_raw(9_000)), "{case}");
+            let mut told = live.telling.clone();
+            told.session("sess-b");
+            assert_eq!(told, live.telling, "{case}: its pane was told the session");
+        });
+        // The same session again: nothing more.
+        hook_heard(&rt, "sess-b");
+        assert_eq!(earlier_names(&rt, chief.id), [Some("sess-a".to_owned())], "{case}");
+        // What was said in the one left is copied (here, its record said to be missing).
+        assert!(said_copy_of(&rt, chief.id, "sess-a", Duration::from_secs(5)).await.is_some(), "{case}");
+    }
+}
+
+/// A session left unused (nothing read, no turn: the person's `/clear` typed in it is no use of
+/// it) is not kept for its history only where its record was found not to be on disk, looked at
+/// before the board's turn, and nothing of it was copied. Whatever else is kept: something of it
+/// copied, a harness whose records are not read (taken for there), a record found there, one not
+/// looked at, or looked at under another name.
+#[tokio::test]
+async fn a_session_left_unused_and_gone_on_disk_is_not_kept_and_any_other_is() {
+    use lifecycle::ConvCheck;
+    /// How the new session is heard: from the hook (what is on disk looked at before the
+    /// board's turn), or written down with what was looked at given.
+    enum How {
+        Hooked,
+        Given(ConvCheck),
+    }
+    let cases = [
+        // (harness, something of the one left copied, how, kept)
+        ("claude", false, How::Hooked, false),
+        ("claude", true, How::Hooked, true),
+        ("mock", false, How::Hooked, true),
+        ("claude", false, How::Given(ConvCheck::Unchecked), true),
+        ("claude", false, How::Given(ConvCheck::Checked("sess-a".into(), true)), true),
+        ("claude", false, How::Given(ConvCheck::Checked("sess-other".into(), false)), true),
+        ("claude", false, How::Given(ConvCheck::Checked("sess-a".into(), false)), false),
+    ];
+    for (n, (harness, copied, how, kept)) in cases.into_iter().enumerate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+        let mut telling = Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0);
+        telling.status(0, Some(ProgramState::Idle));
+        let chief = chief_in_a_kept_session(&rt, tmp.path(), harness, Some("sess-a"), telling);
+        let key = PaneKey::own(chief.id);
+        live_mut(&rt, key, |live| {
+            live.session_used = false;
+            live.had_person_input = true;
+        });
+        if copied {
+            let lines = [cf_ledger::SaidLine {
+                id: 0,
+                who: cf_ledger::Sayer::Person,
+                text: "hello".to_owned(),
+                at_ms: Some(2_000),
+            }];
+            let copy = cf_ledger::SaidCopy {
+                member_id: chief.id,
+                harness,
+                conversation: "sess-a",
+                lines: Some(&lines),
+                from_start: true,
+                missing: None,
+            };
+            rt.board.ledger().said_copy(&copy, 3_000).unwrap();
+        }
+
+        match how {
+            How::Hooked => hook_heard(&rt, "sess-b"),
+            How::Given(checked) => {
+                let runs = RunsOn { model: None, model_name: None, effort: None, args: Vec::new() };
+                rt.keep_the_agents_session(&chief, key, (None, harness.to_owned()), &runs, "sess-b", (false, &checked));
+            }
+        }
+
+        assert_eq!(
+            rt.board.ledger().conversation_of(chief.id, None).unwrap(),
+            Some((harness.to_owned(), "sess-b".to_owned())),
+            "case {n}"
+        );
+        let expected: Vec<Option<String>> = if kept { vec![Some("sess-a".to_owned())] } else { Vec::new() };
+        assert_eq!(earlier_names(&rt, chief.id), expected, "case {n}");
+        // Left either way: what its terminal knew of it is forgotten.
+        assert_eq!(live_mut(&rt, key, |live| (live.took_up, live.session_used)), (None, false), "case {n}");
+        if kept {
+            assert!(said_copy_of(&rt, chief.id, "sess-a", Duration::from_secs(5)).await.is_some(), "case {n}");
+        } else {
+            assert_eq!(said_copy_of(&rt, chief.id, "sess-a", Duration::from_millis(500)).await, None, "case {n}");
+        }
+    }
+}
+
+/// A Switch asked for right after a `/clear` in the terminal, the new session untouched (nothing
+/// read and no turn in it, though the person typed and the terminal read before): that session
+/// holds nothing and its record is not on disk, so it is not kept by name or copied, as one the
+/// terminal was started on and never used is not; the one the `/clear` left stays kept.
+#[tokio::test]
+async fn a_switch_right_after_a_clear_does_not_keep_the_untouched_session_it_began() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let mut telling = Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0);
+    telling.status(0, Some(ProgramState::Idle));
+    let chief = chief_in_a_kept_session(&rt, tmp.path(), "claude", Some("sess-a"), telling);
+    let key = PaneKey::own(chief.id);
+    live_mut(&rt, key, |live| {
+        live.has_read = true;
+        live.session_used = true;
+    });
+
+    hook_heard(&rt, "sess-b");
+    live_mut(&rt, key, |live| {
+        live.had_person_input = true;
+        assert!(live.has_read && !live.session_used && live.took_up.is_none() && live.turn_began_ms.is_none());
+    });
+    let p = rt.board.ledger().project(chief.project_id).unwrap().unwrap();
+    switched(&rt, &p, &chief, SwitchBy::NewSession);
+
+    assert_eq!(rt.board.ledger().conversation_of(chief.id, None).unwrap(), None);
+    // The one the `/clear` left, by name; the one the Switch ends, unnamed (newest first).
+    assert_eq!(earlier_names(&rt, chief.id), [None, Some("sess-a".to_owned())]);
+    assert!(said_copy_of(&rt, chief.id, "sess-a", Duration::from_secs(5)).await.is_some());
+    assert_eq!(said_copy_of(&rt, chief.id, "sess-b", Duration::from_millis(500)).await, None);
 }

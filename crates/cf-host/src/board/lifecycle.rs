@@ -372,13 +372,10 @@ impl BoardRuntime {
         let was = self.runs_on(&member);
         let live_cut = self.slots().get(&key).and_then(|slot| slot.live.as_ref()).map(|live| {
             let cut = live.telling.in_turn();
-            // Started on a new conversation and never used: no turn, nothing read, nothing typed.
-            // One it took up (a host started again) is never taken for this.
-            let unused_fresh = !cut
-                && live.took_up.is_none()
-                && live.turn_began_ms.is_none()
-                && !live.has_read
-                && !live.had_person_input;
+            // In a session it never used (started on it new, or begun anew in it by a `/clear`):
+            // no turn, nothing read in it. The person's typing is no use of it (a `/clear` typed
+            // is that). One it took up (a host started again) is never taken for this.
+            let unused_fresh = !cut && !live.session_used && live.took_up.is_none() && live.turn_began_ms.is_none();
             (
                 cut,
                 live.turn_began_ms.filter(|_| cut),
@@ -451,13 +448,7 @@ impl BoardRuntime {
         // forgotten, kept unnamed in its history, and not looked for to copy.
         if unused_fresh_live {
             if let Some((harness, name)) = &ended {
-                let gone = matches!(pre_conv, ConvCheck::Checked(checked, false) if checked == name);
-                if gone
-                    && !ledger
-                        .said_of(member_id)?
-                        .iter()
-                        .any(|said| &said.harness == harness && &said.conversation == name && !said.lines.is_empty())
-                {
+                if left_unused(ledger, member_id, (harness, name), false, pre_conv)? {
                     ledger.conversation_forget(member_id, None)?;
                     ended = None;
                 }
@@ -937,12 +928,12 @@ impl BoardRuntime {
                     live.ended_at_start = ended;
                 }
                 live.cut_turn_at_start = slot.cut_turn_before.take().or(cut_turn_notice);
-                // A session its agent's call named while the pane was being started is this
-                // pane's: told to it here, and written down below, before its watch begins.
-                let session_before = slot.session_before.take().and_then(|session| {
-                    live.telling.session(&session);
-                    live.named_by_the_agent.clone().map(|named| (named, live.started_on.1.clone(), session))
-                });
+                // A session its agent's call (or its harness's hook) named while the pane was
+                // being started is this pane's: told to it here, and written down below, before
+                // its watch begins; the new one it was started on, still to be written down once
+                // its harness has got as far as idle, waits for that, as it does when heard later.
+                let session_before =
+                    slot.session_before.take().and_then(|session| Some((live.session_heard(&session)?, session)));
                 // The pane holds its launch folder from here, in this same lock: not a moment
                 // without one holding it ([`Launching`]).
                 if slot.launching_dir.as_deref() == Some(live.launch_dir.as_path()) {
@@ -964,8 +955,17 @@ impl BoardRuntime {
                 });
                 slot.live = Some(live);
                 drop(slots);
-                if let Some((named, runs, session)) = session_before {
-                    self.keep_the_agents_session(member, key, named, &runs, &session);
+                // Under the board's turn: nothing on disk is looked at for a session it leaves,
+                // which is kept (fail-closed).
+                if let Some((heard, session)) = session_before {
+                    self.keep_the_agents_session(
+                        member,
+                        key,
+                        heard.named,
+                        &heard.runs,
+                        &session,
+                        (heard.used, &ConvCheck::Unchecked),
+                    );
                 }
                 if wake_requeued {
                     self.wake.notify_one();
@@ -1416,9 +1416,13 @@ impl BoardRuntime {
             }
             _ => None,
         };
+        // The conversation this terminal was started to take up, by whose it is.
+        let took_up = (spec.conversation != Named::NotKept
+            && matches!(conversation, Some(Conversation::TakeUp { .. })))
+        .then_some(of_task);
         // A conversation taken up: what this terminal is started on is written down with it, to
         // tell the person's own /model in it from the board's at the next reopen.
-        if spec.conversation != Named::NotKept && matches!(conversation, Some(Conversation::TakeUp { .. })) {
+        if took_up.is_some() {
             warn_err(
                 "conversation_launched_take_up",
                 ledger.conversation_launched(
@@ -1448,6 +1452,7 @@ impl BoardRuntime {
                 error_check: false,
                 error_seq: 0,
                 briefed: spec.briefed,
+                role_in_harness: spec.briefed,
                 brief_revision,
                 roster_revision,
                 has_read: false,
@@ -1461,13 +1466,15 @@ impl BoardRuntime {
                 to_keep,
                 named_by_the_agent: (spec.conversation == Named::FromTheAgent && conversation.is_some())
                     .then(|| (of_task, member.harness.clone())),
+                session_slot: (matches!(spec.conversation, Named::FromTheAgent | Named::AsAsked)
+                    && conversation.is_some())
+                .then(|| (of_task, member.harness.clone())),
+                session_used: took_up.is_some(),
                 named_by_its_record: (spec.conversation == Named::FromItsRecord && conversation.is_some())
                     .then(|| (of_task, member.harness.clone())),
                 launched_at_ms: self.wall_now(),
                 launch_dir,
-                took_up: (spec.conversation != Named::NotKept
-                    && matches!(conversation, Some(Conversation::TakeUp { .. })))
-                .then_some(of_task),
+                took_up,
                 turn_began_ms: None,
                 left: said_line(&seen_to.ended, &seen_to.others),
                 ended_at_start: seen_to.ended,

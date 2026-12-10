@@ -427,6 +427,8 @@ impl BoardRuntime {
             }
             if live.telling.in_turn() && !was_in_turn {
                 live.turn_began_ms = Some(self.wall_now());
+                // A turn in it: the session it is in is used.
+                live.session_used = true;
                 live.read_this_turn = None;
                 live.refusal_seq = live.refusal_seq.wrapping_add(1);
                 live.refusal_check = false;
@@ -512,10 +514,21 @@ impl BoardRuntime {
         if let Some((of_task, harness, name, model, effort)) = to_keep_record {
             let ledger = self.board.ledger();
             let now = self.board.now();
-            warn_err("conversation_set", ledger.conversation_set(member_id, of_task, &harness, &name, now));
             warn_err(
-                "conversation_launched",
-                ledger.conversation_launched(member_id, of_task, model.as_deref(), effort.as_deref(), now),
+                "conversation_set",
+                ledger.atomic(|| -> Result<(), cf_ledger::LedgerError> {
+                    // A session begun anew in its terminal (`/clear`), heard and written down
+                    // while this one waited for its first idle, is the one it is in: the one it
+                    // was started on does not take its place.
+                    if matches!(
+                        ledger.conversation_of(member_id, of_task)?,
+                        Some((on, now_in)) if on == harness && now_in != name
+                    ) {
+                        return Ok(());
+                    }
+                    ledger.conversation_set(member_id, of_task, &harness, &name, now)?;
+                    ledger.conversation_launched(member_id, of_task, model.as_deref(), effort.as_deref(), now)
+                }),
             );
         }
         if let Some(began_ms) = turn_began_ms {
