@@ -41,14 +41,17 @@ impl BoardRuntime {
     }
 
     /// Manual worker backup move (`cf4 team use-backup`), supporting both routed and named
-    /// (`--to`) tasks and permitting (while clearing) a resting backup (rule B5).
+    /// (`--to`) tasks and permitting (while clearing) a resting backup (rule B5). The task's
+    /// owner is not told of the move where it is `skip_notify` (the coordinator that moved it at
+    /// once, already told by its own reply).
     pub(super) fn move_worker_to_backup_manual(
         self: &Arc<Self>,
         key: PaneKey,
         why: &str,
         holds_turn: bool,
+        skip_notify: Option<Party>,
     ) -> FailoverOutcome {
-        let outcome = self.move_task_to_backup(key, why, holds_turn, true, None, None);
+        let outcome = self.move_task_to_backup(key, why, holds_turn, true, skip_notify, None, None);
         self.finish_failover_slot(key, outcome);
         outcome
     }
@@ -198,7 +201,8 @@ impl BoardRuntime {
             slot.move_to_backup_at_rest.take()
         };
         if let Some(why) = why {
-            self.move_worker_to_backup_manual(key, &why, false);
+            // Moved after its caller's turn: its owner is told, whoever asked.
+            self.move_worker_to_backup_manual(key, &why, false, None);
         }
     }
 
@@ -223,7 +227,7 @@ impl BoardRuntime {
     ) -> FailoverOutcome {
         match key.task {
             None => self.exchange_lead_with_backup(key, why, holds_turn, expected_pane_id, cooldown),
-            Some(_) => self.move_task_to_backup(key, why, holds_turn, false, expected_pane_id, cooldown),
+            Some(_) => self.move_task_to_backup(key, why, holds_turn, false, None, expected_pane_id, cooldown),
         }
     }
 
@@ -314,13 +318,15 @@ impl BoardRuntime {
 
     /// Two-phase stop-confirmed move of a worker's task to its backup (`ARCH-03`). `allow_named`
     /// is the manual move (`cf4 team use-backup`): named tasks move too, and a stopped or paused
-    /// primary does not hold the move back.
+    /// primary does not hold the move back. `skip_notify`: see [`Board::moved_to_backup_with`].
+    #[allow(clippy::too_many_arguments, reason = "stop-confirmed move parameters plus who is not told")]
     fn move_task_to_backup(
         self: &Arc<Self>,
         key: PaneKey,
         why: &str,
         holds_turn: bool,
         allow_named: bool,
+        skip_notify: Option<Party>,
         expected_pane_id: Option<&str>,
         cooldown: Option<Cooldown<'_>>,
     ) -> FailoverOutcome {
@@ -421,7 +427,7 @@ impl BoardRuntime {
         let ended_conv = ledger.conversation_of(key.member, Some(task)).ok().flatten();
         let now = self.wall_now();
         let committed = ledger.atomic(|| -> Result<Option<Member>, BoardError> {
-            let moved = self.board.moved_to_backup_with(key.member, task, why, allow_named)?;
+            let moved = self.board.moved_to_backup_with(key.member, task, why, allow_named, skip_notify)?;
             if moved.is_some() && !allow_named {
                 // Rule B2: every automatic move rests the failed primary runs at least `target_until`.
                 let (target_until, reason) = cooldown
@@ -516,6 +522,12 @@ impl BoardRuntime {
                 },
             );
             warn_err("clear_backup_cooldown", board.clear_cooldown(backup.id));
+            // A coordinator moving a task at once is told so by this reply: no note of the move
+            // to itself. One moved later (at rest) or by the person is told of all the same.
+            let skip_notify = match caller {
+                Caller::Person => None,
+                Caller::Member(c) => Some(Party::Member(c.id)),
+            };
             let open = board.ledger().open_tasks_of(member.id)?;
             for task in open {
                 let under_way = matches!(
@@ -532,7 +544,7 @@ impl BoardRuntime {
                     .and_then(|s| s.live.as_ref())
                     .is_some_and(|live| !live.is_at_rest(self.uptime_ms()));
                 if now || !busy || self.is_paused(project.id) {
-                    self.move_worker_to_backup_manual(key, &by_text, true);
+                    self.move_worker_to_backup_manual(key, &by_text, true, skip_notify);
                 } else {
                     self.slots().entry(key).or_default().move_to_backup_at_rest = Some(by_text.clone());
                     self.wake.notify_one();

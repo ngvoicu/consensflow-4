@@ -452,7 +452,7 @@ fn manual_failover_candidate_allows_a_stopped_primary_worker_and_named_tasks() {
     demo.board.ledger().member_set_stopped(w1_id, true).unwrap();
     assert!(demo.board.failover_candidate(w1_id, t1.id, false).unwrap().is_none());
     assert_eq!(demo.board.failover_candidate(w1_id, t1.id, true).unwrap().unwrap().name, "w1-backup");
-    let moved = demo.board.moved_to_backup_with(w1_id, t1.id, "switched to backup by you", true).unwrap();
+    let moved = demo.board.moved_to_backup_with(w1_id, t1.id, "switched to backup by you", true, None).unwrap();
     assert_eq!(moved.map(|backup| backup.name).as_deref(), Some("w1-backup"));
     let task = demo.board.ledger().task(t1.id).unwrap().unwrap();
     assert_ne!(task.assignee, Some(w1_id));
@@ -564,7 +564,7 @@ fn lead_backup_exchange_preserves_member_id_given_by_and_enforces_cooldown_and_a
     // even when backup is resting and clears the backup's cooldown.
     board.ledger().member_cooldown_set(wb_m.id, 10_000 + 60_000, "earlier quota").unwrap();
     assert!(board.moved_to_backup(w1_m.id, wt.id, "quota").unwrap().is_none());
-    let moved = board.moved_to_backup_with(w1_m.id, wt.id, "switched by @lead1", true).unwrap().unwrap();
+    let moved = board.moved_to_backup_with(w1_m.id, wt.id, "switched by @lead1", true, None).unwrap().unwrap();
     assert_eq!(moved.id, wb_m.id);
     assert_eq!(board.reread(wt.id).unwrap().assignee, Some(wb_m.id));
     assert!(board.ledger().member_cooldown_active(wb_m.id, 10_000).unwrap().is_none());

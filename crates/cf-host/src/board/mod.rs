@@ -1354,8 +1354,10 @@ impl BoardRuntime {
     /// Notifies every running, unstopped coordinator (the Chief and every active lead) at most
     /// once for all team changes since its last synced brief/roster revision. Coordinators that
     /// have not read or begun conversing yet simply have `briefed` cleared so their first inbox
-    /// read picks up the updated brief inline without an extra turn. Unread team-change notes are
-    /// deduplicated so a coordinator never accumulates stacked reminders.
+    /// read picks up the updated brief inline without an extra turn. An idle lead (no feature in
+    /// hand or sent back) is never woken for it: where its brief changed, `briefed` is cleared so
+    /// its next feature's read brings the new one. Unread team-change notes are deduplicated so a
+    /// coordinator never accumulates stacked reminders.
     pub(super) fn flush_team_notice(&self, project: &Project) -> Vec<String> {
         self.clear_team_notice(project.id);
         let Ok(members) = self.board.ledger().members(project.id) else {
@@ -1363,6 +1365,17 @@ impl BoardRuntime {
         };
         let held = self.roles_held(project.id);
         let roster_rev = self.roster_revision_of(&members);
+        // Leads with a feature in hand or sent back, asked of the ledger before `slots()` is held.
+        let ledger = self.board.ledger();
+        let busy_leads: HashSet<i64> = members
+            .iter()
+            .filter(|m| m.role == MemberRole::Lead && m.standing() && !m.stopped)
+            .filter(|m| {
+                ledger.open_task_of(m.id).ok().flatten().is_some()
+                    || !ledger.reopened_of(m.id).unwrap_or_default().is_empty()
+            })
+            .map(|m| m.id)
+            .collect();
         let mut to_notify: Vec<(i64, String, bool)> = Vec::new();
         {
             let mut slots = self.slots();
@@ -1380,7 +1393,11 @@ impl BoardRuntime {
                 }
                 live.brief_revision = brief_rev;
                 live.roster_revision = roster_rev;
-                if live.has_read || live.had_person_input {
+                if coord.role == MemberRole::Lead && !busy_leads.contains(&coord.id) {
+                    if brief_changed {
+                        live.briefed = false;
+                    }
+                } else if live.has_read || live.had_person_input {
                     to_notify.push((coord.id, coord.name.clone(), brief_changed));
                 } else {
                     live.briefed = false;

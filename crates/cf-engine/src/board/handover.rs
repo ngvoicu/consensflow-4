@@ -509,7 +509,7 @@ impl Board {
     /// and told to look for changes the member made when it had begun; and it finishes there. Whoever owns it is told, in one line. Never a task given by name,
     /// one a backup holds, or one whose member has no backup, or one the person stopped: None.
     pub fn moved_to_backup(&self, member_id: i64, task_id: i64, why: &str) -> Result<Option<Member>, BoardError> {
-        self.moved_to_backup_with(member_id, task_id, why, false)
+        self.moved_to_backup_with(member_id, task_id, why, false, None)
     }
 
     /// Moves an active task of a taking member to its configured backup.
@@ -518,12 +518,16 @@ impl Board {
     /// move and the backup must pass [`Board::backup_to_use`] (active, not stopped, not resting).
     /// When `allow_named` is `true` (manual `MemberToBackup`), named (`--to`) tasks also move,
     /// a resting backup is permitted, and its cooldown is cleared (rule B5).
+    ///
+    /// The task's owner is told of the move unless it is `skip_notify`: a coordinator whose own
+    /// `cf4 team use-backup` moved the task at once, and whose reply already said so.
     pub fn moved_to_backup_with(
         &self,
         member_id: i64,
         task_id: i64,
         why: &str,
         allow_named: bool,
+        skip_notify: Option<Party>,
     ) -> Result<Option<Member>, BoardError> {
         self.ledger.atomic(|| {
             let Some(backup) = self.failover_candidate(member_id, task_id, allow_named)? else {
@@ -640,6 +644,10 @@ impl Board {
                 },
                 now,
             )?;
+            let owner = self.owner_of(&task)?;
+            if skip_notify == Some(owner) {
+                return Ok(Some(backup));
+            }
             let notice = if allow_named {
                 format!("{label} is moved to @{}, {}'s backup ({why}). It finishes there.", backup.name, member.name)
             } else {
@@ -651,7 +659,7 @@ impl Board {
             self.send(
                 &NewMessage {
                     project_id: task.project_id,
-                    to: self.owner_of(&task)?,
+                    to: owner,
                     from: Party::Board,
                     task_id: Some(task.id),
                     kind: MessageKind::Note,

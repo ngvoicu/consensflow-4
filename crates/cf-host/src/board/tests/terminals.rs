@@ -183,7 +183,8 @@ async fn a2_03_post_creation_coordinator_own_hands_auto_start_and_brief_revision
     live.roster_revision = rt.roster_revision(1);
     rt.slots().insert(PaneKey::own(chief.id), TerminalSlot { live: Some(live), ..Default::default() });
 
-    // Also hire lead1 and mark it as actively conversing to verify BOTH Chief and Leads get notified once.
+    // Also hire lead1, holding a feature and actively conversing, to verify BOTH Chief and Leads get
+    // notified once (an idle lead is not woken: `idle_leads_are_not_woken_for_a_team_change`).
     rt.handle(
         None,
         Some("p"),
@@ -203,6 +204,9 @@ async fn a2_03_post_creation_coordinator_own_hands_auto_start_and_brief_revision
     )
     .unwrap();
     let lead = rt.board.ledger().member_by_name(1, "lead1").unwrap().unwrap();
+    let feature = rt.board.ledger().task_add(1, "F1", "Ship it.", 1).unwrap();
+    rt.board.ledger().task_set_assignee(feature.id, Some(lead.id), 1).unwrap();
+    rt.board.ledger().task_set_state(feature.id, cf_proto::TaskState::Working, 1).unwrap();
     let lead_brief = text::role_brief("lead1", MemberRole::Lead, false, &rt.roles_held(1), text::Channel::Cli);
     let mut lead_live = dummy_live_pane("p-lead1", "rg-lead1", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
     lead_live.has_read = true;
@@ -323,6 +327,55 @@ async fn a2_03_post_creation_coordinator_own_hands_auto_start_and_brief_revision
     assert_eq!(rt.board.ledger().unread_for_member(chief.id).unwrap().len(), 1);
     assert_eq!(rt.board.ledger().unread_for_member(lead.id).unwrap().len(), 1);
     assert!(rt.board.ledger().unread_for_member(chief.id).unwrap()[0].body.contains("look at the board"));
+}
+
+/// An idle lead (no feature in hand or sent back) is not woken for a team change, even having
+/// read: where its brief changed, it is briefed again with its next read. A lead holding a
+/// feature or one sent back to it, and the Chief, are told as before.
+#[tokio::test]
+async fn idle_leads_are_not_woken_for_a_team_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let idle = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None);
+    let busy = member_on(&rt, &p, "lead2", MemberRole::Lead, "mock", None, None);
+    let sent_back = member_on(&rt, &p, "lead3", MemberRole::Lead, "mock", None, None);
+    for (lead, state) in [(&busy, cf_proto::TaskState::Working), (&sent_back, cf_proto::TaskState::Reopened)] {
+        let feature = rt.board.ledger().task_add(p.id, "F", "Ship it.", 2).unwrap();
+        rt.board.ledger().task_set_assignee(feature.id, Some(lead.id), 2).unwrap();
+        rt.board.ledger().task_set_state(feature.id, state, 2).unwrap();
+    }
+    for m in [&chief, &idle, &busy, &sent_back] {
+        let brief = text::role_brief(&m.name, m.role, false, &rt.roles_held(p.id), text::Channel::Cli);
+        let telling = Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0);
+        let mut live = dummy_live_pane(&format!("pane-{}", m.name), &format!("rg-{}", m.name), telling);
+        live.has_read = true;
+        live.brief_revision = fnv1a_64(brief.as_bytes());
+        live.roster_revision = rt.roster_revision(p.id);
+        rt.slots().insert(PaneKey::own(m.id), TerminalSlot { live: Some(live), ..Default::default() });
+    }
+    let briefed = |m: &cf_ledger::Member| rt.slots()[&PaneKey::own(m.id)].live.as_ref().unwrap().briefed;
+
+    // A new role changes every coordinator's brief: the idle lead is not told, only briefed again.
+    member_on(&rt, &p, "r1", MemberRole::Reviewer, "mock", None, None);
+    let mut notified = rt.flush_team_notice(&p);
+    notified.sort();
+    assert_eq!(notified, ["chief", "lead2", "lead3"]);
+    assert!(rt.board.ledger().unread_for_member(idle.id).unwrap().is_empty());
+    assert!(!briefed(&idle));
+    for m in [&chief, &busy, &sent_back] {
+        let unread = rt.board.ledger().unread_for_member(m.id).unwrap();
+        assert_eq!(unread.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(), [text::TEAM_CHANGED_ROLES_NOTE]);
+        assert!(briefed(m));
+    }
+
+    // A roster change alone leaves the idle lead's brief as it was: still briefed, still not told.
+    rt.slots().get_mut(&PaneKey::own(idle.id)).and_then(|s| s.live.as_mut()).unwrap().briefed = true;
+    member_on(&rt, &p, "r2", MemberRole::Reviewer, "mock", None, None);
+    rt.flush_team_notice(&p);
+    assert!(rt.board.ledger().unread_for_member(idle.id).unwrap().is_empty());
+    assert!(briefed(&idle));
 }
 
 #[tokio::test]

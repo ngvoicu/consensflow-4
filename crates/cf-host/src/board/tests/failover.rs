@@ -471,3 +471,52 @@ async fn try_again_now_clears_the_rest_of_each_member_on_the_same_harness_and_bu
     assert_eq!(rt.clear_bucket_cooldown(other_project.id), [other_project.id]);
     assert_eq!(rest_of(&rt, &calm_chief), None);
 }
+
+/// A coordinator's own `use-backup --now` is answered by its reply: the move's note is not
+/// echoed back to its inbox. The owner is told all the same of a task another coordinator owns,
+/// of the person's `use-backup`, of a move made once at rest, and of an automatic failover.
+#[tokio::test]
+async fn a_coordinators_immediate_use_backup_is_not_echoed_back_to_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None);
+    // w1..w5, each with a backup and a task under way given by `giver`.
+    let mut keys = Vec::new();
+    for (n, giver) in [&chief, &lead, &chief, &chief, &chief].into_iter().enumerate() {
+        let worker = member_on(&rt, &p, &format!("w{}", n + 1), MemberRole::Worker, "mock", None, None);
+        member_on(&rt, &p, &format!("w{}-b", n + 1), MemberRole::Worker, "mock", None, Some(worker.id));
+        let key = routed_task_on(&rt, &p, &worker);
+        rt.board.ledger().task_set_given_by(key.task.unwrap(), Some(giver.id)).unwrap();
+        keys.push(key);
+    }
+    let moved_notes = |m: &cf_ledger::Member| -> Vec<Option<i64>> {
+        let unread = rt.board.ledger().unread_for_member(m.id).unwrap();
+        unread
+            .into_iter()
+            .filter(|n| n.from == Party::Board && n.body.contains(" is moved to @"))
+            .map(|n| n.task_id)
+            .collect()
+    };
+    let held_by = |key: PaneKey| rt.board.ledger().task(key.task.unwrap()).unwrap().unwrap().assignee;
+    let by_chief = Caller::Member(chief.clone());
+
+    // The Chief moves its own task at once: moved, and no note of it back to the Chief.
+    rt.member_to_backup_call(&by_chief, &p, "w1", true).unwrap();
+    assert_ne!(held_by(keys[0]), Some(keys[0].member));
+    assert!(moved_notes(&chief).is_empty());
+    // The Chief moves a lead's task at once: the lead is told.
+    rt.member_to_backup_call(&by_chief, &p, "w2", true).unwrap();
+    assert_eq!(moved_notes(&lead), [keys[1].task]);
+    // The person's `use-backup`: the Chief is told.
+    rt.member_to_backup_call(&Caller::Person, &p, "w3", true).unwrap();
+    assert_eq!(moved_notes(&chief), [keys[2].task]);
+    // Moved once at rest, after the Chief's turn: the Chief is told.
+    rt.slots().entry(keys[3]).or_default().move_to_backup_at_rest = Some("switched to backup by @chief".to_owned());
+    rt.move_worker_to_backup_at_rest(keys[3]);
+    assert_eq!(moved_notes(&chief), [keys[2].task, keys[3].task]);
+    // An automatic failover: the Chief is told.
+    assert_eq!(rt.moved_to_backup(keys[4], "quota ran out"), FailoverOutcome::Moved);
+    assert_eq!(moved_notes(&chief), [keys[2].task, keys[3].task, keys[4].task]);
+}
