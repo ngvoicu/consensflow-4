@@ -300,12 +300,19 @@ pub enum DeliveryDoor {
 }
 
 /// How the harness's status is read. All six report it themselves (OSC 7501); what differs
-/// is how long a harness must stay idle before it is taken to be idle. Where a harness sends
-/// none of its own on a system (Muse Code on Windows), the host follows its status in its
-/// record instead, until it sends one ([`Harness::status_in_record`]).
+/// is how long a harness must stay idle before it is taken to be idle, and how long its first
+/// turn may take to begin. Where a harness sends none of its own on a system (Muse Code on
+/// Windows), the host follows its status in its record instead, until it sends one
+/// ([`Harness::status_in_record`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatusSource {
     pub settle_ms: u64,
+    /// How long after the board's first Enter a terminal that has not yet had a turn may take
+    /// to begin one, before the board takes it to have not started. `0`: no longer than any
+    /// later turn (the board's Enters, about 16 s in all). Codex 0.177.x reports idle while its
+    /// thread is still starting, keeps the typed line meanwhile, and runs it once the thread
+    /// has started, up to minutes later.
+    pub first_turn_within_ms: u64,
 }
 
 /// What one line of a harness's record says of its status: its state, and the line of text
@@ -736,6 +743,9 @@ mod tests {
                     via_batch_shim: false,
                     specmint: None,
                 });
+                // Only Codex's first turn may take minutes to begin (`T-417`).
+                let first_turn = if harness.id() == "codex" { 180_000 } else { 0 };
+                assert_eq!(spec.status.first_turn_within_ms, first_turn, "{}", harness.id());
                 for addition in added(&spec, &agent_env) {
                     if !additions.contains(&addition) {
                         additions.push(addition);

@@ -577,8 +577,13 @@ impl Harness for Codex {
                 // A queued message is picked up some seconds after it is queued.
                 taken_within_ms: 30_000,
             },
-            // Starting, Codex reports idle, works for about a second, and reports idle again.
-            status: StatusSource { settle_ms: 1500 },
+            // Codex 0.177.x reports idle as soon as it draws, while its own `thread/start` is
+            // still pending, and reports no work when the thread has started. It keeps a line
+            // typed meanwhile and runs it once the thread is up. Of 32 live starts (`T-417`),
+            // 15 took 10 s or more, the longest 67 s, and one never started. So a terminal that
+            // has had no turn yet is waited for up to three minutes after the board's first
+            // Enter before it is taken to have not started; later turns begin within seconds.
+            status: StatusSource { settle_ms: 1500, first_turn_within_ms: 180_000 },
             briefed,
             // Unified last reply from Codex's rollout transcript (`ARCH-14`).
             // Role identity is injected directly via `-c developer_instructions=...` (`A2-05`);

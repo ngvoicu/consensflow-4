@@ -424,7 +424,7 @@ impl Harness for Claude {
             env: member.agent_env.to_vec(),
             files,
             door: DeliveryDoor::TypedLine { enter_after_ms: 300 },
-            status: StatusSource { settle_ms: 500 },
+            status: StatusSource { settle_ms: 500, first_turn_within_ms: 0 },
             briefed,
         }
     }

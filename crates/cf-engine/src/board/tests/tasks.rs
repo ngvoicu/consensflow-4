@@ -33,6 +33,39 @@ fn a_task_goes_from_the_chief_to_a_worker_and_back_to_be_accepted() {
     assert!(demo.board.ledger().open_task_of(member_of(&demo.worker).id).unwrap().is_none());
 }
 
+/// `T-419`: task IDs are one sequence for all projects. A prerequisite that is not on this
+/// board (counted up from another ID, or another project's) is refused with what to do
+/// instead, and nothing is written.
+#[test]
+fn a_prerequisite_not_on_this_board_is_refused_with_how_to_name_one() {
+    let demo = demo();
+    let you = Caller::Person;
+    let other = demo.board.project_add(&you, "/work/other", None).unwrap();
+    let elsewhere = demo.board.task_new(&you, &other, "Elsewhere", "Not here").unwrap();
+    for need in [elsewhere.id, elsewhere.id + 40] {
+        // Written as it is, given to a member by name, and routed by tier and role.
+        let (board, chief, project) = (&demo.board, &demo.chief, &demo.project);
+        for err in [
+            board.task_new_with_needs(chief, project, "Next", "After", &[need], None).unwrap_err(),
+            board.task_new_given_as(chief, project, "Next", "After", "w1", None, &[need], None).unwrap_err(),
+            board
+                .task_new_routed_with_needs(chief, project, "Next", "After", MemberRole::Worker, None, &[need], None)
+                .unwrap_err(),
+        ] {
+            assert!(matches!(err, BoardError::NotFound(_)), "{err:?}");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "T-{need} is not on this board (task IDs are not consecutive: create prerequisite tasks first and \
+                 pass the ID the board returned)"
+                ),
+            );
+            assert!(!err.to_string().contains("cf4 "), "{err}");
+        }
+    }
+    assert!(demo.board.ledger().tasks(demo.project.id).unwrap().is_empty());
+}
+
 #[test]
 fn a_worker_cannot_do_what_is_the_chiefs_to_do() {
     let demo = demo();

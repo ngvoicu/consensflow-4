@@ -35,7 +35,7 @@ For the Chief, a lead, and for you
   cf4 board [--watch]                 the team, its live status, and tasks
   cf4 task new \"<title>\" [--brief \"<text>\"|- | --file <path>]
                [--to <name> | --role lead | --role designer | --tier <tier> [--role <role>]]
-               [--needs <T-1,T-2>] [--after <T-n>] [--for <T-n>]
+               [--needs <T-12,T-19>] [--after <T-n>] [--for <T-n>]
                                       give it to a member by name, to the shared Lead queue
                                       (--role lead, Chief only, no tier), to the image designer
                                       (--role designer, no tier), or by tier (critical, complex,
@@ -43,7 +43,9 @@ For the Chief, a lead, and for you
                                       researcher, advisor, reviewer, tester, integrator; defaults
                                       to worker). Each slot holds up to 5 instances (1 for designer),
                                       fanning out to free instances and queuing FIFO when busy.
-                                      --needs holds the task until prerequisites finish; --after
+                                      --needs holds the task until prerequisites finish (IDs
+                                      returned by the board, which are not consecutive; create
+                                      prerequisite tasks in an earlier call); --after
                                       continues a worker's archived session; --for names the
                                       feature it is for, needed only by a lead holding two or more
   cf4 task assign <T-n> <name>        give a task to a worker
@@ -533,12 +535,12 @@ fn parse_needs(raw: Option<String>) -> Result<Option<Vec<String>>, String> {
     for part in raw.split(',') {
         let trimmed = part.trim();
         if trimmed.is_empty() {
-            return Err("--needs takes comma-separated task IDs like T-1,T-2".to_owned());
+            return Err("--needs takes comma-separated task IDs like T-12,T-19".to_owned());
         }
         ids.push(trimmed.to_owned());
     }
     if ids.is_empty() {
-        return Err("--needs takes comma-separated task IDs like T-1,T-2".to_owned());
+        return Err("--needs takes comma-separated task IDs like T-12,T-19".to_owned());
     }
     Ok(Some(ids))
 }

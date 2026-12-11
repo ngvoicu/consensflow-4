@@ -176,11 +176,13 @@ fn coordinator_team(
         return match channel {
             Channel::Cli => format!(
                 "- When asked to delegate, run `cf4 task new \"<title>\" --brief \"<text>\" \
-                 --tier <critical|complex|standard|light> --role <{roles}>` (or `--to <name>` and `--needs <T-1,T-2>`).{leads_line}"
+                 --tier <critical|complex|standard|light> --role <{roles}>` (or `--to <name>` and `--needs <T-12,T-19>`). \
+                 Task IDs are not consecutive (one sequence for all projects): always use the ID returned.{leads_line}"
             ),
             Channel::Mcp => format!(
                 "- When asked to delegate, call `task_new` with `tier` (`critical|complex|standard|light`) and \
-                 `role` (`{roles}`), or `to` and `needs`.{leads_line}"
+                 `role` (`{roles}`), or `to` and `needs`. Task IDs are not consecutive (one sequence for all projects): \
+                 always use the ID returned.{leads_line}"
             ),
         };
     }
@@ -188,7 +190,7 @@ fn coordinator_team(
         Channel::Cli => format!(
             "- Route tasks by tier and role: `--tier <critical|complex|standard|light> --role <{roles}>` \
              (defaults to `worker`). Nearest non-critical tier matches first; ask for `critical` directly when needed. \
-             Use `--to <name>` for a specific member (not with `--tier`; a `--role` it holds is fine), `--needs <T-1,T-2>` \
+             Use `--to <name>` for a specific member (not with `--tier`; a `--role` it holds is fine), `--needs <T-12,T-19>` \
              for prerequisites, and `--after <T-n>` (not with `--to` or `--tier`) to continue a worker's archived session \
              (start fresh after ~3 rounds or when switching areas). Task IDs are not consecutive (one sequence for all \
              projects): always use the ID returned."

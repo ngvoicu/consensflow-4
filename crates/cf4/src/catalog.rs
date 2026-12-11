@@ -189,7 +189,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                         "tier": { "type": "string", "enum": ["critical", "complex", "standard", "light"], "description": "The work tier it needs. Cannot be combined with `to` or `after`." },
                         "role": { "type": "string", "enum": if role == MemberRole::Chief { json!(["lead", "worker", "frontend", "architect", "researcher", "advisor", "reviewer", "tester", "integrator", "designer"]) } else { json!(["worker", "frontend", "architect", "researcher", "advisor", "reviewer", "tester", "integrator", "designer"]) }, "description": "Who does it: lead owns a feature end-to-end (Chief only, no tier); worker changes files; frontend builds UI; architect designs before building; researcher investigates; advisor answers questions; reviewer reviews and reports; tester tests; integrator combines accepted work in the shared folder and runs checks (no merges); designer generates images (no tier). Defaults to worker." },
                         "to": text_prop("A member's name, to give it to that member instead. Cannot be combined with `tier` or `after`."),
-                        "needs": { "type": "array", "items": { "type": "string" }, "description": "Optional prerequisite tasks (e.g. [\"T-1\", \"T-2\"]) that must finish before this task starts" },
+                        "needs": { "type": "array", "items": { "type": "string" }, "description": "Optional prerequisite tasks (e.g. [\"T-12\", \"T-19\"]) that must finish before this task starts: IDs returned by the board, which are not consecutive; create prerequisite tasks in an earlier call" },
                         "after": text_prop(&after)
                     },
                     "required": ["title", "brief"]

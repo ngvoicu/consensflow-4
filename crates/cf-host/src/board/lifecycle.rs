@@ -1444,7 +1444,8 @@ impl BoardRuntime {
             LivePane {
                 pane_id,
                 grant,
-                telling: Telling::new(way_of(&spec.door), spec.status.settle_ms, self.uptime_ms().as_u64()),
+                telling: Telling::new(way_of(&spec.door), spec.status.settle_ms, self.uptime_ms().as_u64())
+                    .with_first_turn_within_ms(spec.status.first_turn_within_ms),
                 door: spec.door,
                 command_running: false,
                 refusal_check: false,

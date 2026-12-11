@@ -15,7 +15,8 @@ use crate::unsent::UnsentInput;
 /// How long a pane that was handed its line by a file has to start a turn.
 pub const DOOR_GRACE_MS: u64 = 10_000;
 /// How long a harness has to start a turn after Enter. All six report work within a second
-/// or two; one that has not by now did not take the Enter.
+/// or two once they have had a turn; one that has not by now did not take the Enter. A first
+/// turn may take longer where the harness says so ([`Telling::with_first_turn_within_ms`]).
 pub const TYPED_GRACE_MS: u64 = 4_000;
 /// How many times Enter is pressed again for a typed line that started no turn. Muse Code
 /// now and then takes a line and not its Enter; with three, no live run has ended with the
@@ -75,8 +76,10 @@ enum DeliveryPhase {
     /// `person_entered` records whether the person pressed Enter (plain `\r` or Kitty
     /// `\x1b[13u`/`\x1b[13;1u`, never inside paste) after the line went in.
     LineInPrompt { upto: i64, at_ms: u64, person_entered: bool },
-    /// Enter was pressed `attempts` times; waiting `TYPED_GRACE_MS` for a turn to start.
-    Entered { upto: i64, at_ms: u64, attempts: u32 },
+    /// Enter was pressed `attempts` times, the last at `at_ms` and the first at `first_at_ms`;
+    /// waiting `TYPED_GRACE_MS` for a turn to start (a first turn: up to `first_turn_within_ms`
+    /// after the first Enter).
+    Entered { upto: i64, at_ms: u64, first_at_ms: u64, attempts: u32 },
     /// Handed in via a file or command door; waiting `grace_ms` for a turn to start.
     HandedIn { upto: i64, at_ms: u64, grace_ms: u64, unsure: bool, stuck: bool },
     /// Exhausted Enter retries with no turn started; waiting for person intervention.
@@ -121,6 +124,11 @@ pub struct Telling {
     /// `Some(false)` when its provider refused the turn for quota or credit, until whoever
     /// leads the member writes to it.
     error_stood: Option<bool>,
+    /// How long after the board's first Enter a pane that has had no turn yet may take to
+    /// begin one (`0`: no longer than later turns). See [`Telling::with_first_turn_within_ms`].
+    first_turn_within_ms: u64,
+    /// The harness has reported work since the pane started: its first turn has begun.
+    turn_seen: bool,
 }
 
 impl Telling {
@@ -141,7 +149,19 @@ impl Telling {
             command_failed: false,
             screen_open: false,
             error_stood: None,
+            first_turn_within_ms: 0,
+            turn_seen: false,
         }
+    }
+
+    /// How long after the board's first Enter a pane that has had no turn yet may take to
+    /// begin one, before it is taken to have not started (`0`, the default: no longer than
+    /// later turns). Codex 0.177.x reports idle while its thread is still starting, keeps the
+    /// line typed meanwhile and runs it once the thread is up: inside this while, nothing more
+    /// is typed or pressed, and the member is shown as starting, not as stuck.
+    pub fn with_first_turn_within_ms(mut self, ms: u64) -> Self {
+        self.first_turn_within_ms = ms;
+        self
     }
 
     /// What the harness reports now; `None` when it took its report back. Says whether a
@@ -158,6 +178,7 @@ impl Telling {
         match state {
             Some(ProgramState::Idle | ProgramState::Done) => self.idle_seen = true,
             Some(ProgramState::Working) => {
+                self.turn_seen = true;
                 // A turn began, and what was sent went with it. A line of the board's that
                 // nobody pressed Enter on was not sent: the harness started this turn by
                 // itself (a background task that ended, a hook, Codex's moment of work as it
@@ -410,6 +431,11 @@ impl Telling {
                     return Step::Nothing;
                 }
                 if attempts > ENTER_AGAIN {
+                    // A first turn that may still begin: the line is in the harness's hands,
+                    // and nothing more is typed or pressed until its while is over.
+                    if self.first_turn_until_ms().is_some_and(|until| now_ms < until) {
+                        return Step::Nothing;
+                    }
                     self.phase = DeliveryPhase::NotStarted;
                     return Step::Nothing;
                 }
@@ -495,11 +521,11 @@ impl Telling {
 
     pub fn enter_pressed(&mut self, now_ms: u64) {
         self.phase = match self.phase {
-            DeliveryPhase::Entered { upto, attempts, .. } => {
-                DeliveryPhase::Entered { upto, at_ms: now_ms, attempts: attempts + 1 }
+            DeliveryPhase::Entered { upto, first_at_ms, attempts, .. } => {
+                DeliveryPhase::Entered { upto, at_ms: now_ms, first_at_ms, attempts: attempts + 1 }
             }
             DeliveryPhase::LineInPrompt { upto, .. } | DeliveryPhase::HandedIn { upto, .. } => {
-                DeliveryPhase::Entered { upto, at_ms: now_ms, attempts: 1 }
+                DeliveryPhase::Entered { upto, at_ms: now_ms, first_at_ms: now_ms, attempts: 1 }
             }
             other => other,
         };
@@ -533,6 +559,20 @@ impl Telling {
         self.phase = DeliveryPhase::Idle;
     }
 
+    /// Until when the board waits for the pane's first turn to begin, its Enters used up: set
+    /// only while Enter was pressed as often as the board does, no turn has been seen since the
+    /// pane started, and its harness allows a first turn longer ([`Self::with_first_turn_within_ms`]).
+    fn first_turn_until_ms(&self) -> Option<u64> {
+        match self.phase {
+            DeliveryPhase::Entered { first_at_ms, attempts, .. }
+                if attempts > ENTER_AGAIN && !self.turn_seen && self.first_turn_within_ms > 0 =>
+            {
+                Some(first_at_ms.saturating_add(self.first_turn_within_ms))
+            }
+            _ => None,
+        }
+    }
+
     /// Why the member's unread messages are not getting to it, when they are not.
     pub fn held(&self, now_ms: u64, newest: Option<i64>) -> Option<Hold> {
         newest?;
@@ -540,6 +580,11 @@ impl Telling {
             DeliveryPhase::NotStarted => return Some(Hold::ToldNotStarted),
             DeliveryPhase::HandedIn { stuck: true, .. } => return Some(Hold::DoorNotTaken),
             DeliveryPhase::HandedIn { stuck: false, .. } => return None,
+            // Its first turn may still begin: starting, not stuck (whatever else holds it, a
+            // question or the person at it, is said first).
+            DeliveryPhase::Entered { .. } if self.first_turn_until_ms().is_some() => {
+                return self.may_write(now_ms).err().or(Some(Hold::Starting));
+            }
             DeliveryPhase::LineInPrompt { .. } | DeliveryPhase::Entered { .. } => {
                 return self.may_write(now_ms).err();
             }
@@ -577,6 +622,10 @@ impl Telling {
             }
             DeliveryPhase::Entered { at_ms, .. } => {
                 consider(at_ms.saturating_add(TYPED_GRACE_MS));
+                // Woken when a first turn's while is over, to take the pane to have not started.
+                if let Some(until) = self.first_turn_until_ms() {
+                    consider(until);
+                }
             }
             DeliveryPhase::HandedIn { at_ms, grace_ms, .. } => {
                 consider(at_ms.saturating_add(grace_ms));
@@ -1494,5 +1543,131 @@ mod tests {
         t.status(1200, Some(Working));
         t.status(2000, Some(Done));
         assert_eq!(t.held(2000 + PERSON_QUIET_MS, Some(1)), Some(Hold::UnsentInput));
+    }
+
+    /// Codex as `cf-harness` starts it: its line typed until its session is known.
+    const CODEX: Way = Way::Command { enter_after_ms: 300, taken_within_ms: 30_000 };
+    /// Codex's first-turn while (`StatusSource::first_turn_within_ms`).
+    const FIRST_TURN: u64 = 180_000;
+
+    /// Runs a pane as the delivery loop does, with `newest` waiting for it: woken at `from_ms`,
+    /// then at each deadline it gives and no sooner, while that is before `until_ms`; each
+    /// step done and said. The steps, with their times.
+    fn run_until(t: &mut Telling, from_ms: u64, until_ms: u64, newest: i64) -> Vec<(u64, Step)> {
+        let mut now = from_ms;
+        let mut steps = Vec::new();
+        loop {
+            let step = t.next(now, Some(newest), false);
+            match &step {
+                Step::Nothing => match t.next_deadline_ms(now) {
+                    Some(at) if at < until_ms => now = at,
+                    _ => return steps,
+                },
+                Step::TypeLine { upto } => t.line_typed(now, *upto),
+                Step::PressEnter => t.enter_pressed(now),
+                other => panic!("{other:?}"),
+            }
+            if step != Step::Nothing {
+                steps.push((now, step));
+            }
+        }
+    }
+
+    /// `T-417`: Codex 0.177.x reports idle while its thread is still starting, keeps the line,
+    /// and runs it once the thread is up (67 s after the board's Enter in a live run). A pane
+    /// that has had no turn yet is waited for: nothing is typed or pressed again, the member is
+    /// shown as starting, and the board does not give up on it.
+    #[test]
+    fn a_first_turn_that_begins_a_minute_late_is_waited_for_with_nothing_typed_again() {
+        let mut t = idle(CODEX).with_first_turn_within_ms(FIRST_TURN);
+        let first_enter = 1_300;
+        let late = first_enter + 67_000;
+        let steps = run_until(&mut t, 1_000, late, 1);
+        let enters: Vec<u64> = steps.iter().filter(|(_, step)| *step == Step::PressEnter).map(|(at, _)| *at).collect();
+        assert_eq!(steps[0], (1_000, Step::TypeLine { upto: 1 }));
+        assert_eq!(enters, [first_enter, 5_300, 9_300, 13_300], "Enter as often as the board presses it");
+        assert_eq!(steps.len(), 5, "{steps:?}");
+        // Woken next when the first turn's while is over, and not before.
+        assert_eq!(t.next_deadline_ms(17_300), Some(first_enter + FIRST_TURN));
+
+        // Whenever it is woken meanwhile, and whatever arrives: nothing, and starting.
+        for now in (17_300..late).step_by(1_000) {
+            let newest = if now < 40_000 { 1 } else { 2 };
+            if now == 40_300 {
+                t.more_arrived();
+            }
+            assert_eq!(t.next(now, Some(newest), false), Step::Nothing, "at {now}");
+            let held = t.held(now, Some(newest));
+            assert_eq!(held, Some(Hold::Starting), "at {now}");
+            assert_eq!(held.and_then(Hold::gave_up), None, "no alert at {now}");
+        }
+
+        // The thread is up: the turn runs the line it kept, and reads.
+        assert!(!t.status(late, Some(Working)));
+        t.read();
+        assert_eq!(t.held(late + 100, Some(2)), Some(Hold::Working));
+        assert!(t.status(late + 9_000, Some(Done)));
+        assert_eq!(t.next(late + 9_500, Some(2), false), Step::TypeLine { upto: 2 });
+    }
+
+    /// A first turn that never begins is still given up on, when its while is over.
+    #[test]
+    fn a_first_turn_that_never_begins_is_given_up_on_when_its_while_is_over() {
+        let mut t = idle(CODEX).with_first_turn_within_ms(FIRST_TURN);
+        let until = 1_300 + FIRST_TURN;
+        let steps = run_until(&mut t, 1_000, until, 1);
+        assert_eq!(steps.len(), 2 + ENTER_AGAIN as usize, "{steps:?}");
+        assert_eq!(t.next_deadline_ms(until - 1), Some(until));
+        assert_eq!(t.next(until - 1, Some(1), false), Step::Nothing);
+        assert_eq!(t.held(until - 1, Some(1)), Some(Hold::Starting));
+
+        assert_eq!(t.next(until, Some(1), false), Step::Nothing);
+        assert_eq!(t.held(until, Some(1)), Some(Hold::ToldNotStarted));
+        assert_eq!(Hold::ToldNotStarted.gave_up(), Some(crate::delivery::GaveUp::Stuck));
+        // Nothing more until the person has a hand in it.
+        assert_eq!(t.next_deadline_ms(until), None);
+        assert_eq!(t.next(until + 600_000, Some(2), false), Step::Nothing);
+    }
+
+    /// Once the pane has had a turn, a later one that does not begin is given up on after the
+    /// board's Enters, as with any harness: 16.3 s after its line was typed.
+    #[test]
+    fn after_its_first_turn_a_pane_is_given_up_on_after_the_boards_enters() {
+        let mut t = idle(CODEX).with_first_turn_within_ms(FIRST_TURN);
+        assert_eq!(run_until(&mut t, 1_000, 1_301, 1).len(), 2);
+        t.status(1_500, Some(Working));
+        t.read();
+        assert!(t.status(9_000, Some(Done)));
+
+        let typed = 10_000;
+        let given_up = typed + 300 + (1 + u64::from(ENTER_AGAIN)) * TYPED_GRACE_MS;
+        assert_eq!(given_up - typed, 16_300);
+        let steps = run_until(&mut t, typed, given_up, 2);
+        assert_eq!(steps[0], (typed, Step::TypeLine { upto: 2 }));
+        assert_eq!(steps.len(), 2 + ENTER_AGAIN as usize, "{steps:?}");
+        assert_eq!(t.next_deadline_ms(given_up - 1), Some(given_up), "no first-turn while");
+        assert_eq!(t.held(given_up - 1, Some(2)), None);
+        assert_eq!(t.next(given_up, Some(2), false), Step::Nothing);
+        assert_eq!(t.held(given_up, Some(2)), Some(Hold::ToldNotStarted));
+    }
+
+    /// With no first-turn while (every harness but Codex), a first turn is given up on as before.
+    #[test]
+    fn with_no_first_turn_while_a_first_turn_is_given_up_on_as_before() {
+        let mut before = idle(CODEX);
+        let mut now = idle(CODEX).with_first_turn_within_ms(0);
+        assert_eq!(before, now);
+        let given_up = 1_000 + 16_300;
+        let steps = run_until(&mut before, 1_000, u64::MAX, 1);
+        assert_eq!(steps, run_until(&mut now, 1_000, u64::MAX, 1));
+        assert_eq!(steps.len(), 2 + ENTER_AGAIN as usize, "{steps:?}");
+        assert_eq!(before, now);
+        assert_eq!(now.held(given_up, Some(1)), Some(Hold::ToldNotStarted));
+        // Given up on at the time it always was: still waiting a moment before.
+        let mut again = idle(CODEX).with_first_turn_within_ms(0);
+        run_until(&mut again, 1_000, given_up, 1);
+        assert_eq!(again.held(given_up - 1, Some(1)), None);
+        assert_eq!(again.next(given_up, Some(1), false), Step::Nothing);
+        assert_eq!(again, now);
     }
 }

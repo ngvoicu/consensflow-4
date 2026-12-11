@@ -72,7 +72,7 @@ impl Harness for IdleHarness {
             env,
             files: vec![LaunchFile { path: grant_file, contents: grant }],
             door: DeliveryDoor::TypedLine { enter_after_ms: 50 },
-            status: StatusSource { settle_ms: 50 },
+            status: StatusSource { settle_ms: 50, first_turn_within_ms: 0 },
             briefed: true,
             conversation: cf_harness::Named::NotKept,
         }

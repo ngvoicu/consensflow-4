@@ -259,7 +259,7 @@ impl Harness for Agy {
             door: DeliveryDoor::TypedLine { enter_after_ms: 300 },
             // Starting, `agy` completes OAuth/model-config init asynchronously right after the
             // banner appears; a 1.5s settle window avoids typing inbox lines into an unready backend.
-            status: StatusSource { settle_ms: 1_500 },
+            status: StatusSource { settle_ms: 1_500, first_turn_within_ms: 0 },
             briefed: true,
             // Unified last reply from agy's transcript, falling back to the OSC 7501 status line
             // when the conversation id is not yet known on turn 1 (`ARCH-14`, `ARCH-16`).

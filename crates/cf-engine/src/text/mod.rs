@@ -448,6 +448,12 @@ mod tests {
         let held = &[MemberRole::Chief, MemberRole::Lead, MemberRole::Worker];
         for channel in [Channel::Cli, Channel::Mcp] {
             for role in [MemberRole::Chief, MemberRole::Lead] {
+                // A coordinator that works with its own hands too delegates by the same IDs.
+                let own_hands = role_brief("c1", role, true, held, channel);
+                assert!(
+                    own_hands.contains("Task IDs are not consecutive (one sequence for all projects)"),
+                    "{own_hands}"
+                );
                 let brief = role_brief("c1", role, false, held, channel);
                 assert!(
                     brief.contains("has only the team members added to it (at most 5); none are spawned"),

@@ -142,7 +142,15 @@ impl Board {
             if need_id == task_id {
                 return refused(format!("{} cannot depend on itself", task_label(task_id)));
             }
-            let dep = self.task_in(project, need_id)?;
+            let dep = self.task_in(project, need_id).map_err(|err| match err {
+                // Task IDs are one sequence for all projects: a prerequisite guessed by counting
+                // up from another is not on this board, or not the task meant.
+                BoardError::NotFound(why) => BoardError::NotFound(format!(
+                    "{why} (task IDs are not consecutive: create prerequisite tasks first and pass the ID the \
+                     board returned)"
+                )),
+                other => other,
+            })?;
             if dep.state == TaskState::Cancelled {
                 return refused(format!(
                     "{} is cancelled and cannot be a prerequisite for {}",

@@ -313,3 +313,77 @@ async fn a11_06_a_rest_holding_work_back_wakes_delivery_when_it_ends_and_the_wor
     assert_eq!((given.state, given.assignee), (cf_proto::TaskState::Queued, Some(lead.id)));
     assert_eq!(rt.next_delivery_deadline(rt.uptime_ms(), Instant::now()), None);
 }
+
+/// `T-417`: a terminal whose first turn may still begin (Codex while its thread starts, its
+/// Enters used up) is shown as starting, and whoever decides on its task is not told the board
+/// stopped retrying; once that while is over and no turn began, they are.
+#[tokio::test]
+async fn no_stopped_retrying_note_is_written_while_a_first_turn_may_still_begin() {
+    const FIRST_TURN: u64 = 180_000;
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let key = routed_task_on(&rt, &p, &w1);
+    // Its brief waits for it.
+    rt.board
+        .ledger()
+        .message_add(
+            &cf_ledger::NewMessage {
+                project_id: p.id,
+                to: cf_ledger::Party::Member(w1.id),
+                from: cf_ledger::Party::Member(chief.id),
+                task_id: key.task,
+                kind: cf_proto::MessageKind::Task,
+                body: "Build it.",
+                reply_to: None,
+            },
+            NOW,
+        )
+        .unwrap();
+    let newest = rt.next_unread(key);
+    assert!(newest.is_some());
+    let stopped_retrying = || {
+        rt.board
+            .ledger()
+            .messages_of(p.id)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.from == cf_ledger::Party::Board && m.body.contains("stopped retrying"))
+            .count()
+    };
+
+    // Typed, and Enter pressed as often as the board does, by the telling's own times (the
+    // host counts them from its start, which no test clock moves).
+    let mut telling = Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0).with_first_turn_within_ms(FIRST_TURN);
+    telling.status(0, Some(ProgramState::Idle));
+    assert_eq!(telling.next(0, newest, false), Step::TypeLine { upto: newest.unwrap() });
+    telling.line_typed(0, newest.unwrap());
+    let mut presses = 0;
+    for now in (0..60_000).step_by(1_000) {
+        if telling.next(now, newest, false) == Step::PressEnter {
+            telling.enter_pressed(now);
+            presses += 1;
+        }
+    }
+    assert_eq!(presses, 1 + cf_engine::telling::ENTER_AGAIN);
+    rt.slots()
+        .insert(key, TerminalSlot { live: Some(dummy_live_pane("p-w1", "rg-w1", telling)), ..Default::default() });
+
+    // Inside its first turn's while: starting, and nobody is told anything.
+    let held = rt.slots()[&key].live.as_ref().unwrap().telling.held(rt.uptime_ms().as_u64(), newest);
+    assert_eq!(held, Some(cf_engine::Hold::Starting));
+    rt.tell_of_what_did_not_arrive(key);
+    assert_eq!(stopped_retrying(), 0);
+
+    // The while is over and no turn began: given up on, and said once.
+    {
+        let mut slots = rt.slots();
+        let live = slots.get_mut(&key).unwrap().live.as_mut().unwrap();
+        assert_eq!(live.telling.next(FIRST_TURN, newest, false), Step::Nothing);
+    }
+    rt.tell_of_what_did_not_arrive(key);
+    rt.tell_of_what_did_not_arrive(key);
+    assert_eq!(stopped_retrying(), 1);
+}

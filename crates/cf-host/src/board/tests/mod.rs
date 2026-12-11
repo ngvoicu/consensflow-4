@@ -59,7 +59,7 @@ impl Harness for MockHarness {
             env: Vec::new(),
             files: Vec::new(),
             door: DeliveryDoor::TypedLine { enter_after_ms: 250 },
-            status: StatusSource { settle_ms: 400 },
+            status: StatusSource { settle_ms: 400, first_turn_within_ms: 0 },
             briefed: true,
             conversation: Named::NotKept,
         }

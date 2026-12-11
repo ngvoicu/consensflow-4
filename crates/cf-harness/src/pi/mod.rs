@@ -209,7 +209,7 @@ impl Harness for Pi {
                 LaunchFile { path: role, contents: member.role_brief.to_owned() },
             ],
             door: DeliveryDoor::File { path: door },
-            status: StatusSource { settle_ms: 500 },
+            status: StatusSource { settle_ms: 500, first_turn_within_ms: 0 },
             briefed: true,
             // Unified last reply from Pi's own session transcript (`ARCH-14`).
         }
