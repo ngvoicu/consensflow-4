@@ -15,6 +15,10 @@ export const ICONS = {
   stack: ["M4 11h16a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1Z", "M5 7.5h14", "M7 4h10"],
   fold: ["M9 6l6 6-6 6"],
   remove: ["M4 7h16", "M9 7V4h6v3", "M6 7l1 13h10l1-13", "M10 11v6", "M14 11v6"],
+  gear: [
+    "M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2Z",
+    "M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z",
+  ],
 } as const;
 
 /** A line icon, hidden from assistive technology: the button it is on says what it is. */
@@ -75,9 +79,22 @@ export function FoldButton({ pressed, what, to, onClick }: { pressed: boolean; w
 
 /**
  * A dialog over the window, the browser's own: it holds the keyboard while it is open, and
- * Esc closes it. Closed too by a press on what is behind it.
+ * Esc closes it. Closed too by a press on what is behind it. Where `mayClose` is given it is
+ * asked first, for either: `false` keeps the dialog open, and the dialog says why itself.
  */
-export function Dialog({ kind, labelledBy, onClose, children }: { kind?: "settings" | "wide" | "history" | "specs" | "terminal"; labelledBy: string; onClose: () => void; children: ReactNode }) {
+export function Dialog({
+  kind,
+  labelledBy,
+  onClose,
+  mayClose,
+  children,
+}: {
+  kind?: "settings" | "wide" | "history" | "specs" | "terminal" | "app-settings";
+  labelledBy: string;
+  onClose: () => void;
+  mayClose?: (() => boolean) | undefined;
+  children: ReactNode;
+}) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const dialog = ref.current;
@@ -104,12 +121,29 @@ export function Dialog({ kind, labelledBy, onClose, children }: { kind?: "settin
       aria-labelledby={labelledBy}
       // React hands a dialog's close on to the dialogs around it: only its own closes it.
       onClose={(event) => {
-        if (event.target === ref.current) {
-          onClose();
+        const dialog = ref.current;
+        if (event.target !== dialog) {
+          return;
+        }
+        // A browser may close a dialog at Esc whatever `cancel` answered (Chrome does, when the
+        // page was not clicked since): where it may not close yet it is shown again, not taken
+        // as closed.
+        if (mayClose && !mayClose()) {
+          if (dialog && !dialog.open) {
+            dialog.showModal();
+          }
+          return;
+        }
+        onClose();
+      }}
+      // Esc asks to close before it closes: held here while what is unsaved is asked about.
+      onCancel={(event) => {
+        if (event.target === ref.current && mayClose && !mayClose()) {
+          event.preventDefault();
         }
       }}
       onMouseDown={(event) => {
-        if (event.target === ref.current) {
+        if (event.target === ref.current && (!mayClose || mayClose())) {
           onClose();
         }
       }}

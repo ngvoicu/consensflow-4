@@ -1,0 +1,1027 @@
+// @vitest-environment jsdom
+// Settings (the gear, GR-08/GR-09): reachable with no project open, keyed by machine and
+// connection, says which host it edits, and holds Global rules (thirteen blocks, one editor,
+// one Save of what changed) beside Specs defaults.
+
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, describe, expect, it } from "vitest";
+import type { AppSpecs } from "../bindings/AppSpecs";
+import type { BoardCall } from "../bindings/BoardCall";
+import type { GlobalRules } from "../bindings/GlobalRules";
+import type { HostRequest } from "../bindings/HostRequest";
+import type { HostResponse } from "../bindings/HostResponse";
+import type { Bridge } from "../host/bridge";
+import type { HostIdentityInfo, Link, LinkState } from "../host/link";
+import type { MachineProfile, MachinesApi, MachinesState } from "../host/machines";
+import { App } from "./App";
+import { AppSettingsDialog } from "./dialogs/AppSettingsDialog";
+import { normalizeRules, noRules, RULE_ENTRIES, rulesByKey, rulesSetCall, utf8Bytes } from "./globalRules";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
+  this.open = true;
+};
+HTMLDialogElement.prototype.close ??= function (this: HTMLDialogElement) {
+  this.open = false;
+};
+window.matchMedia ??= (() =>
+  ({
+    matches: false,
+    media: "",
+    onchange: null,
+    addListener: () => undefined,
+    removeListener: () => undefined,
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+    dispatchEvent: () => false,
+  }) as MediaQueryList);
+globalThis.ResizeObserver ??= class {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+};
+
+let root: Root | null = null;
+afterEach(() => {
+  act(() => root?.unmount());
+  root = null;
+  document.body.replaceChildren();
+});
+
+async function mount(element: React.ReactElement): Promise<HTMLElement> {
+  const page = document.createElement("div");
+  document.body.append(page);
+  root = createRoot(page);
+  await show(element);
+  return page;
+}
+
+async function show(element: React.ReactElement): Promise<void> {
+  await act(async () => {
+    root?.render(element);
+  });
+  // The dialog's first reads (rules, specs) answer a turn later.
+  await act(async () => {
+    await Promise.resolve();
+  });
+}
+
+const hostWith = (...capabilities: string[]): HostIdentityInfo => ({
+  hostId: "h1",
+  bootId: "b1",
+  os: "macos",
+  arch: "aarch64",
+  hostname: "mac",
+  homeDir: "/Users/demo",
+  pathSep: "/",
+  capabilities,
+});
+const NEW_HOST = hostWith("fs-browse", "global-rules");
+const OLD_HOST = hostWith("fs-browse");
+
+/**
+ * A host that keeps global rules as the real one does (a patch on what it holds, empty blocks
+ * left out) and specs defaults as the real one does (all three settings at each save). It can
+ * be slow to answer a call (`hold`), refuse one (`refuseNext`), and be changed by another
+ * client meanwhile (`specs`).
+ */
+function rulesHost(start: GlobalRules, opts: { blockMaxBytes?: number; notified?: string[]; refuseReads?: number } = {}) {
+  const calls: BoardCall[] = [];
+  let rules = start;
+  let specs: AppSpecs = { on: false, folder: null, variant: null };
+  let refuseReads = opts.refuseReads ?? 0;
+  const held = new Map<BoardCall["call"], Promise<void>>();
+  const refusals = new Map<BoardCall["call"], string>();
+  const specsAnswer = (): HostResponse => ({
+    kind: "board",
+    reply: {
+      reply: "specsSettings",
+      settings: { app: specs, applied: { on: specs.on, folder: specs.folder ?? ".specs", variant: specs.variant ?? "core" }, specmint: { version: "3.0.1", variants: [] } },
+    },
+  });
+  const request = async (req: HostRequest): Promise<HostResponse> => {
+    if (req.op !== "board") return { kind: "ok" };
+    const call = req.call;
+    calls.push(call);
+    // Sent, and neither applied nor answered while the host is held.
+    const gate = held.get(call.call);
+    if (gate) await gate;
+    const why = refusals.get(call.call);
+    if (why !== undefined) {
+      refusals.delete(call.call);
+      return { kind: "error", code: "refused", message: why };
+    }
+    const view = () => ({ rules, blockMaxBytes: opts.blockMaxBytes ?? 2500 });
+    if (call.call === "globalRulesGet") {
+      if (refuseReads > 0) {
+        refuseReads -= 1;
+        return { kind: "error", code: "refused", message: "global rules are not wired on this host yet" };
+      }
+      return { kind: "board", reply: { reply: "globalRules", settings: view() } };
+    }
+    if (call.call === "globalRulesSet") {
+      const roles = new Map(rules.roles.map((one) => [one.role, one.text]));
+      for (const one of call.roles ?? []) roles.set(one.role, one.text);
+      rules = { all: call.all ?? rules.all, roles: [...roles].filter(([, text]) => text !== "").map(([role, text]) => ({ role, text })) };
+      return { kind: "board", reply: { reply: "globalRules", settings: view(), ...(opts.notified ? { notified: opts.notified } : {}) } };
+    }
+    if (call.call === "specsGet") return specsAnswer();
+    if (call.call === "specsSet") {
+      specs = { on: call.on, folder: call.folder ?? null, variant: call.variant ?? null };
+      return specsAnswer();
+    }
+    if (call.call === "projectList") return { kind: "board", reply: { reply: "projects", projects: [] } };
+    return { kind: "ok" };
+  };
+  const bridge: Bridge = { onEvent: () => () => undefined, request };
+  return {
+    bridge,
+    request,
+    calls,
+    sets: () => calls.filter((call) => call.call === "globalRulesSet"),
+    reads: () => calls.filter((call) => call.call === "globalRulesGet").length,
+    /** The calls of one kind sent so far. */
+    sent: (kind: BoardCall["call"]) => calls.filter((call) => call.call === kind),
+    /** What the host holds now. */
+    rules: () => rules,
+    /** What the host holds as specs defaults, after a change by another client if one is given. */
+    specs: (change: Partial<AppSpecs> = {}) => (specs = { ...specs, ...change }),
+    /** Holds back the host's answers to this call (sent, not applied) until the returned function is called. */
+    hold: (kind: BoardCall["call"]) => {
+      let letGo = () => undefined as void;
+      held.set(
+        kind,
+        new Promise<void>((done) => {
+          letGo = () => {
+            held.delete(kind);
+            done();
+          };
+        }),
+      );
+      return () => letGo();
+    },
+    /** The host refuses this call the next time it comes. */
+    refuseNext: (kind: BoardCall["call"], why: string) => void refusals.set(kind, why),
+  };
+}
+
+const entry = (page: ParentNode, key: string) => page.querySelector<HTMLButtonElement>(`.rules-entry[data-key="${key}"]`);
+const editor = (page: ParentNode) => page.querySelector<HTMLTextAreaElement>(".rules-text");
+const button = (page: ParentNode, words: string) => [...page.querySelectorAll<HTMLButtonElement>("button")].find((one) => one.textContent?.trim() === words);
+const sizeOf = (page: ParentNode, key: string) => entry(page, key)?.querySelector(".rules-entry-bytes")?.textContent;
+
+async function press(target: HTMLElement | null | undefined): Promise<void> {
+  expect(target).toBeTruthy();
+  await act(async () => {
+    target?.click();
+  });
+}
+
+/** Lets the host's answers land, however many turns one takes: a save of specs defaults is a read and a write. */
+async function settle(): Promise<void> {
+  await act(async () => {
+    await new Promise((done) => setTimeout(done, 0));
+  });
+}
+
+const specsTab = (page: ParentNode) => page.querySelector<HTMLButtonElement>("#settings-tab-specs");
+const rulesTab = (page: ParentNode) => page.querySelector<HTMLButtonElement>("#settings-tab-rules");
+const specsOn = (page: ParentNode) => page.querySelector<HTMLInputElement>('#settings-panel-specs input[type="checkbox"]');
+const specsFolder = (page: ParentNode) => page.querySelector<HTMLInputElement>('#settings-panel-specs input[name="appSpecsFolder"]');
+
+async function fill(input: HTMLInputElement | null | undefined, text: string): Promise<void> {
+  expect(input).toBeTruthy();
+  await act(async () => {
+    if (input) {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, text);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  });
+}
+
+async function type(page: ParentNode, text: string): Promise<void> {
+  const area = editor(page);
+  expect(area).not.toBeNull();
+  await act(async () => {
+    if (area) {
+      // A textarea's own setter: React hears nothing of a value set past it.
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(area, text);
+      area.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  });
+}
+
+describe("global rules, as the dialog keeps them", () => {
+  it("normalizes a block as the host does and counts UTF-8 bytes", () => {
+    expect(normalizeRules("  \n\t Use pnpm. \r\n ")).toBe("Use pnpm.");
+    expect(normalizeRules("a\r\nb\rc")).toBe("a\nb\nc");
+    expect(normalizeRules("a\u0000b\u0007c\u001b[31md\u007fe\u0085f")).toBe("abc[31mdef");
+    expect(normalizeRules("\tkeep\ttabs\n and\nlines")).toBe("keep\ttabs\n and\nlines");
+    expect(normalizeRules(" \r\n\t\u0000 ")).toBe("");
+    expect(utf8Bytes("é")).toBe(2);
+    expect(utf8Bytes("✓")).toBe(3);
+    expect(utf8Bytes("🙂")).toBe(4);
+    expect(utf8Bytes("héllo ✓")).toBe(10);
+  });
+
+  it("builds the one save from the changed blocks alone", () => {
+    const saved = rulesByKey({ all: "A", roles: [{ role: "chief", text: "C" }] });
+    expect(rulesSetCall(saved, {})).toBeNull();
+    // Typed, then put back (or only padded): nothing to save.
+    expect(rulesSetCall(saved, { all: "A \n", chief: "C" })).toBeNull();
+    expect(rulesSetCall(noRules(), { worker: "  " })).toBeNull();
+    const onlyAll = rulesSetCall(saved, { all: "B" });
+    expect(onlyAll).toEqual({ call: "globalRulesSet", all: "B" });
+    expect(onlyAll && "roles" in onlyAll).toBe(false);
+    const onlyRoles = rulesSetCall(saved, { chief: "", lead: " L " });
+    expect(onlyRoles).toEqual({ call: "globalRulesSet", roles: [{ role: "chief", text: "" }, { role: "lead", text: "L" }] });
+    expect(onlyRoles && "all" in onlyRoles).toBe(false);
+  });
+});
+
+describe("AppSettingsDialog", () => {
+  it("says which host it edits and warns against secrets", async () => {
+    const host = rulesHost({ all: "", roles: [] });
+    const page = await mount(<AppSettingsDialog key="local:1" bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
+    expect(page.querySelector("dialog.app-settings")).not.toBeNull();
+    expect(page.querySelector("#app-settings-title")?.textContent).toBe("Settings");
+    expect(page.querySelector(".settings-host")?.textContent).toBe("Host: Local");
+    expect(page.querySelector(".settings-host")?.getAttribute("data-remote")).toBeNull();
+    expect(page.querySelector(".settings-head")?.textContent).toContain("Do not store secrets or tokens here");
+    expect([...page.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent)).toEqual(["Global rules", "Specs defaults"]);
+    expect(page.querySelector("#settings-tab-rules")?.getAttribute("aria-selected")).toBe("true");
+
+    await show(<AppSettingsDialog key="zeewin2:2" bridge={host.bridge} hostLabel="Windows Box" isRemote host={NEW_HOST} onClose={() => undefined} />);
+    expect(page.querySelector(".settings-host")?.textContent).toBe("Host: Windows Box");
+    expect(page.querySelector(".settings-host")?.getAttribute("data-remote")).toBe("true");
+    expect(page.querySelector(".settings-head")?.textContent).toContain("Do not store secrets or tokens here");
+  });
+
+  it("lists the thirteen blocks in four groups, with filled flags and UTF-8 byte counts", async () => {
+    const host = rulesHost({
+      all: "héllo ✓",
+      roles: [
+        { role: "chief", text: "日本語" },
+        { role: "reviewer", text: "🙂" },
+      ],
+    });
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
+
+    const groups = [...page.querySelectorAll(".rules-group")].map((group) => [
+      group.querySelector(".rules-group-title")?.textContent,
+      [...group.querySelectorAll(".rules-entry-label")].map((label) => label.textContent),
+    ]);
+    expect(groups).toEqual([
+      ["Shared", ["All roles"]],
+      ["Leadership", ["Chief", "Counsel", "Lead"]],
+      ["Taking roles", ["Worker", "Frontend", "Architect", "Researcher", "Advisor", "Reviewer", "Tester", "Integrator"]],
+      ["Media", ["Image designer"]],
+    ]);
+    const keys = [...page.querySelectorAll<HTMLElement>(".rules-entry")].map((one) => one.dataset.key);
+    expect(keys).toEqual(["all", "chief", "counsel", "lead", "worker", "frontend", "architect", "researcher", "advisor", "reviewer", "tester", "integrator", "designer"]);
+    expect(keys).toEqual(RULE_ENTRIES.map((one) => one.key));
+
+    const filled = [...page.querySelectorAll<HTMLElement>('.rules-entry[data-filled="true"]')].map((one) => one.dataset.key);
+    expect(filled).toEqual(["all", "chief", "reviewer"]);
+    // Bytes, not characters: 7 characters are 10 bytes, 3 are 9, 1 (two UTF-16 units) is 4.
+    expect(sizeOf(page, "all")).toBe("10 / 2,500");
+    expect(sizeOf(page, "chief")).toBe("9 / 2,500");
+    expect(sizeOf(page, "reviewer")).toBe("4 / 2,500");
+    expect(sizeOf(page, "worker")).toBe("empty");
+    expect(entry(page, "chief")?.getAttribute("aria-label")).toBe("Chief: filled, 9 B of 2,500 B");
+    expect(entry(page, "counsel")?.getAttribute("aria-label")).toBe("Counsel: empty");
+
+    // One editor, on the block picked.
+    expect(entry(page, "all")?.getAttribute("aria-current")).toBe("true");
+    expect(editor(page)?.value).toBe("héllo ✓");
+    expect(page.querySelector(".rules-meter-count")?.textContent).toBe("10 / 2,500 B");
+    await press(entry(page, "chief"));
+    expect(page.querySelectorAll(".rules-text").length).toBe(1);
+    expect(editor(page)?.value).toBe("日本語");
+    expect(editor(page)?.getAttribute("aria-label")).toBe("Rules for Chief");
+    expect(page.querySelector(".rules-meter-count")?.textContent).toBe("9 / 2,500 B");
+
+    await type(page, "日本語 ✓");
+    expect(sizeOf(page, "chief")).toBe("13 / 2,500");
+    expect(entry(page, "chief")?.getAttribute("aria-label")).toBe("Chief: filled, 13 B of 2,500 B, edited, not saved");
+  });
+
+  it("blocks a block over the host's limit, in the editor, in the list and at Save", async () => {
+    const host = rulesHost({ all: "", roles: [] });
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
+    const save = button(page, "Save");
+    expect(save?.disabled).toBe(true);
+
+    // 1,250 two-byte characters are exactly 2,500 bytes: allowed, and a new line after them is not counted.
+    await press(entry(page, "frontend"));
+    await type(page, `${"é".repeat(1250)}\n`);
+    expect(sizeOf(page, "frontend")).toBe("2,500 / 2,500");
+    expect(entry(page, "frontend")?.dataset.over).toBeUndefined();
+    expect(page.querySelector("#rules-over")).toBeNull();
+    expect(save?.disabled).toBe(false);
+
+    // One byte more is too many, though it is far under 2,500 characters.
+    await type(page, `${"é".repeat(1250)}a`);
+    expect(sizeOf(page, "frontend")).toBe("2,501 / 2,500");
+    expect(entry(page, "frontend")?.dataset.over).toBe("true");
+    expect(editor(page)?.getAttribute("aria-invalid")).toBe("true");
+    const alert = page.querySelector("#rules-over");
+    expect(alert?.getAttribute("role")).toBe("alert");
+    expect(alert?.textContent).toContain("2,501 B is 1 B over the limit of 2,500 B");
+    expect(page.querySelector(".rules-meter")?.getAttribute("data-tone")).toBe("over");
+    expect(save?.disabled).toBe(true);
+
+    // Another block edited and fine: Save stays blocked, and says by which block.
+    await press(entry(page, "chief"));
+    await type(page, "Short and fine.");
+    expect(page.querySelector("#rules-over")).toBeNull();
+    expect(save?.disabled).toBe(true);
+    const named = page.querySelector(".rules-over-list");
+    expect(named?.textContent).toContain("Over the limit: Frontend");
+    await press(named?.querySelector<HTMLButtonElement>("button"));
+    expect(entry(page, "frontend")?.getAttribute("aria-current")).toBe("true");
+    await act(async () => {
+      save?.click();
+    });
+    expect(host.sets()).toEqual([]);
+
+    await type(page, "é".repeat(1250));
+    expect(save?.disabled).toBe(false);
+  });
+
+  it("takes the limit from the host, not from a number of its own", async () => {
+    const host = rulesHost({ all: "", roles: [] }, { blockMaxBytes: 12 });
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
+    await type(page, "twelve bytes");
+    expect(page.querySelector(".rules-meter-count")?.textContent).toBe("12 / 12 B");
+    expect(button(page, "Save")?.disabled).toBe(false);
+    await type(page, "thirteen byte");
+    expect(page.querySelector("#rules-over")?.textContent).toContain("13 B is 1 B over the limit of 12 B");
+    expect(button(page, "Save")?.disabled).toBe(true);
+  });
+
+  it("keeps every draft across blocks and sections, and saves only what changed", async () => {
+    const host = rulesHost(
+      { all: "A", roles: [{ role: "chief", text: "C" }, { role: "worker", text: "W" }] },
+      { notified: ["pantry/@chief", "ledger/@lead1"] },
+    );
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
+    const save = button(page, "Save");
+    expect(save?.disabled).toBe(true);
+    expect(page.querySelector(".settings-foot-status")?.textContent).toContain("No unsaved changes.");
+
+    await press(entry(page, "lead"));
+    await type(page, "L rules  \n");
+    await press(entry(page, "worker"));
+    expect(editor(page)?.value).toBe("W");
+    await press(button(page, "Clear block"));
+    expect(editor(page)?.value).toBe("");
+    expect(page.querySelector(".rules-editor-foot")?.textContent).toContain("saving clears this block");
+    // Only padded: the host would keep the same text, so it is no edit.
+    await press(entry(page, "chief"));
+    await type(page, "C\n\n");
+
+    // Nothing typed went with the block that was left, or with a look at the other section.
+    await press(page.querySelector<HTMLButtonElement>("#settings-tab-specs"));
+    expect(page.querySelector<HTMLElement>("#settings-panel-rules")?.hidden).toBe(true);
+    expect(page.querySelector("#settings-tab-rules")?.textContent).toBe("Global rules2 unsaved");
+    await press(page.querySelector<HTMLButtonElement>("#settings-tab-rules"));
+    await press(entry(page, "lead"));
+    expect(editor(page)?.value).toBe("L rules  \n");
+    const edited = [...page.querySelectorAll<HTMLElement>('.rules-entry[data-dirty="true"]')].map((one) => one.dataset.key);
+    expect(edited).toEqual(["lead", "worker"]);
+    expect(entry(page, "lead")?.textContent).toContain("edited");
+    expect(sizeOf(page, "worker")).toBe("empty");
+    expect(page.querySelector(".settings-foot-status")?.textContent).toContain("2 blocks edited, not saved yet.");
+
+    await press(save);
+    const sets = host.sets();
+    expect(sets).toEqual([{ call: "globalRulesSet", roles: [{ role: "lead", text: "L rules" }, { role: "worker", text: "" }] }]);
+    expect(sets[0] && "all" in sets[0]).toBe(false);
+
+    // Saved: who was told, the host's own text in the editor, and nothing left to save.
+    const said = page.querySelector(".rules-saved");
+    expect(said?.getAttribute("role")).toBe("status");
+    expect(said?.textContent).toContain("Saved 2 blocks.");
+    expect([...page.querySelectorAll(".rules-seat")].map((seat) => seat.textContent)).toEqual(["pantry/@chief", "ledger/@lead1"]);
+    expect(page.querySelectorAll('.rules-entry[data-dirty="true"]').length).toBe(0);
+    expect(page.querySelector("#settings-tab-rules")?.textContent).toBe("Global rules");
+    expect(editor(page)?.value).toBe("L rules");
+    expect(sizeOf(page, "lead")).toBe("7 / 2,500");
+    expect(entry(page, "worker")?.dataset.filled).toBeUndefined();
+    expect(save?.disabled).toBe(true);
+
+    // The block for all roles alone: cleared with an empty text, and no role is named.
+    await press(entry(page, "all"));
+    await press(button(page, "Clear block"));
+    expect(button(page, "Revert to saved")).toBeTruthy();
+    await press(save);
+    const second = host.sets()[1];
+    expect(second).toEqual({ call: "globalRulesSet", all: "" });
+    expect(second && "roles" in second).toBe(false);
+    expect(entry(page, "all")?.dataset.filled).toBeUndefined();
+  });
+
+  it("puts a block back as saved, and says so when nobody needed telling", async () => {
+    const host = rulesHost({ all: "A", roles: [] });
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
+    await type(page, "A, edited");
+    expect(button(page, "Save")?.disabled).toBe(false);
+    await press(button(page, "Revert to saved"));
+    expect(editor(page)?.value).toBe("A");
+    expect(button(page, "Revert to saved")).toBeUndefined();
+    expect(button(page, "Save")?.disabled).toBe(true);
+
+    await type(page, "B");
+    await press(button(page, "Save"));
+    expect(host.sets()).toEqual([{ call: "globalRulesSet", all: "B" }]);
+    expect(page.querySelector(".rules-saved")?.textContent).toBe("Saved 1 block. No running Chief, Lead or Counsel needed a note.");
+  });
+
+  it("keeps what was typed when the host refuses a save", async () => {
+    const host = rulesHost({ all: "A", roles: [] });
+    const bridge: Bridge = {
+      onEvent: () => () => undefined,
+      request: async (req) =>
+        req.op === "board" && req.call.call === "globalRulesSet" ? { kind: "error", code: "refused", message: "only you may change the global rules" } : host.request(req),
+    };
+    const page = await mount(<AppSettingsDialog bridge={bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
+    await type(page, "B");
+    await press(button(page, "Save"));
+    expect(page.querySelector('.settings-foot-status [role="alert"]')?.textContent).toBe("Not saved: only you may change the global rules");
+    expect(editor(page)?.value).toBe("B");
+    expect(entry(page, "all")?.dataset.dirty).toBe("true");
+    expect(button(page, "Save")?.disabled).toBe(false);
+  });
+
+  it("on a host too old for global rules, says so and asks it nothing, while Specs defaults work", async () => {
+    const host = rulesHost({ all: "A", roles: [] });
+    let opened = 0;
+    const page = await mount(
+      <AppSettingsDialog bridge={host.bridge} hostLabel="Old Box" isRemote host={OLD_HOST} onOpenMachineSettings={() => (opened += 1)} onClose={() => undefined} />,
+    );
+    const rulesPanel = page.querySelector<HTMLElement>("#settings-panel-rules");
+    expect(rulesPanel?.textContent).toContain("This host is too old for global rules");
+    expect(rulesPanel?.textContent).toContain("The host on Old Box does not know global rules yet. Update it");
+    expect(page.querySelector(".rules-rail")).toBeNull();
+    expect(editor(page)).toBeNull();
+    expect(host.reads()).toBe(0);
+    await press(button(page, "Machine settings…"));
+    expect(opened).toBe(1);
+
+    // The other section is the same as on any host.
+    await press(page.querySelector<HTMLButtonElement>("#settings-tab-specs"));
+    await settle();
+    expect(page.querySelector<HTMLElement>("#settings-panel-specs")?.hidden).toBe(false);
+    expect(host.calls).toContainEqual({ call: "specsGet" });
+    await press(page.querySelector<HTMLInputElement>('#settings-panel-specs input[type="checkbox"]'));
+    await press(button(page, "Save defaults"));
+    await settle();
+    expect(host.calls).toContainEqual({ call: "specsSet", on: true, folder: null, variant: "core" });
+    expect(host.reads()).toBe(0);
+    expect(host.sets()).toEqual([]);
+  });
+
+  it("treats a host that names nothing it can do as too old", async () => {
+    const host = rulesHost({ all: "A", roles: [] });
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
+    expect(page.textContent).toContain("This host is too old for global rules");
+    expect(host.reads()).toBe(0);
+  });
+
+  it("does not call a host too old because the connection dropped for a moment", async () => {
+    const host = rulesHost({ all: "A", roles: [] });
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" connected host={NEW_HOST} onClose={() => undefined} />);
+    await type(page, "A, edited");
+    // Not connected: the window knows no host, so nothing it can do either.
+    await show(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" connected={false} onClose={() => undefined} />);
+    expect(page.textContent).not.toContain("too old");
+    expect(editor(page)?.value).toBe("A, edited");
+    expect(page.querySelector(".settings-foot-status")?.textContent).toContain("Not connected to the host");
+    expect(button(page, "Save")?.disabled).toBe(true);
+    await show(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" connected host={NEW_HOST} onClose={() => undefined} />);
+    expect(editor(page)?.value).toBe("A, edited");
+    expect(button(page, "Save")?.disabled).toBe(false);
+    expect(host.reads()).toBe(1);
+  });
+
+  it("shows why the rules could not be read, and reads them again when asked", async () => {
+    const host = rulesHost({ all: "A", roles: [] }, { refuseReads: 1 });
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
+    expect(page.textContent).toContain("The global rules could not be read");
+    expect(page.querySelector('#settings-panel-rules [role="alert"]')?.textContent).toBe("global rules are not wired on this host yet");
+    expect(page.textContent).not.toContain("too old");
+    expect(editor(page)).toBeNull();
+    expect(entry(page, "all")?.disabled).toBe(true);
+    expect(button(page, "Save")?.disabled).toBe(true);
+    // Specs defaults are not read behind it: only when they are shown.
+    expect(host.calls).not.toContainEqual({ call: "specsGet" });
+
+    await press(button(page, "Try again"));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(host.reads()).toBe(2);
+    expect(editor(page)?.value).toBe("A");
+    expect(entry(page, "all")?.disabled).toBe(false);
+  });
+
+  it("starts afresh when the machine or connection it is keyed by changes", async () => {
+    const local = rulesHost({ all: "Local rules", roles: [] });
+    const remote = rulesHost({ all: "", roles: [{ role: "tester", text: "Remote tester rules" }] });
+    const page = await mount(<AppSettingsDialog key="local:1" bridge={local.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
+    await press(entry(page, "chief"));
+    await type(page, "A draft for the local host");
+    expect(entry(page, "chief")?.dataset.dirty).toBe("true");
+
+    // The same key: the same dialog, and the draft with it.
+    await show(<AppSettingsDialog key="local:1" bridge={local.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
+    expect(editor(page)?.value).toBe("A draft for the local host");
+    expect(local.reads()).toBe(1);
+
+    // The same machine connected to anew: read again, the draft gone.
+    await show(<AppSettingsDialog key="local:2" bridge={local.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
+    expect(local.reads()).toBe(2);
+    expect(entry(page, "all")?.getAttribute("aria-current")).toBe("true");
+    expect(editor(page)?.value).toBe("Local rules");
+    expect(page.querySelectorAll('.rules-entry[data-dirty="true"]').length).toBe(0);
+
+    // Another machine: its own rules, under its own name.
+    await show(<AppSettingsDialog key="zeewin2:3" bridge={remote.bridge} hostLabel="Windows Box" isRemote host={NEW_HOST} onClose={() => undefined} />);
+    expect(remote.reads()).toBe(1);
+    expect(page.querySelector(".settings-host")?.textContent).toBe("Host: Windows Box");
+    expect(editor(page)?.value).toBe("");
+    expect([...page.querySelectorAll<HTMLElement>('.rules-entry[data-filled="true"]')].map((one) => one.dataset.key)).toEqual(["tester"]);
+  });
+
+  it("asks before closing with rules edited and not saved, and never by a browser dialog", async () => {
+    const host = rulesHost({ all: "A", roles: [] });
+    let closed = 0;
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => (closed += 1)} />);
+    const dialog = page.querySelector<HTMLDialogElement>("dialog");
+    await type(page, "A, edited");
+
+    await press(button(page, "Close"));
+    expect(closed).toBe(0);
+    expect(page.querySelector(".settings-leave")?.textContent).toContain("1 global rules block is edited and not saved.");
+    await press(button(page, "Keep editing"));
+    expect(page.querySelector(".settings-leave")).toBeNull();
+    expect(editor(page)?.value).toBe("A, edited");
+
+    // Esc and a press behind the dialog ask the same.
+    const esc = new Event("cancel", { cancelable: true });
+    await act(async () => {
+      dialog?.dispatchEvent(esc);
+    });
+    expect(esc.defaultPrevented).toBe(true);
+    expect(page.querySelector(".settings-leave")).not.toBeNull();
+    await press(button(page, "Keep editing"));
+    await act(async () => {
+      dialog?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    });
+    expect(closed).toBe(0);
+    expect(page.querySelector(".settings-leave")).not.toBeNull();
+
+    await press(button(page, "Discard and close"));
+    expect(closed).toBe(1);
+  });
+
+  it("closes at once with nothing unsaved", async () => {
+    const host = rulesHost({ all: "A", roles: [] });
+    let closed = 0;
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => (closed += 1)} />);
+    const esc = new Event("cancel", { cancelable: true });
+    await act(async () => {
+      page.querySelector("dialog")?.dispatchEvent(esc);
+    });
+    expect(esc.defaultPrevented).toBe(false);
+    await press(button(page, "Close"));
+    expect(closed).toBe(1);
+    expect(page.querySelector(".settings-leave")).toBeNull();
+  });
+
+  it("reads Specs defaults when they are first shown, so a folder edit cannot turn off what another client turned on", async () => {
+    const host = rulesHost({ all: "A", roles: [] });
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
+    await settle();
+    // Open on Global rules, with specs off: Specs defaults are neither drawn nor read behind it.
+    expect(host.sent("specsGet")).toEqual([]);
+    expect(specsFolder(page)).toBeNull();
+
+    // A second client turns specs on.
+    host.specs({ on: true });
+    await press(specsTab(page));
+    await settle();
+    expect(host.sent("specsGet").length).toBe(1);
+    expect(specsOn(page)?.checked).toBe(true);
+
+    // On this first visit, only the folder is changed.
+    await fill(specsFolder(page), "docs/specs");
+    await press(button(page, "Save defaults"));
+    await settle();
+    expect(host.sent("specsSet")).toEqual([{ call: "specsSet", on: true, folder: "docs/specs", variant: "core" }]);
+    expect(host.specs().on).toBe(true);
+  });
+
+  it("saves back only what was changed in Specs defaults: the rest goes as the host holds it at the save", async () => {
+    const host = rulesHost({ all: "A", roles: [] });
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} initialSection="specs" onClose={() => undefined} />);
+    await settle();
+    expect(specsOn(page)?.checked).toBe(false);
+    await fill(specsFolder(page), "docs/specs");
+
+    // A look at Global rules and back keeps the draft, while a second client turns specs on
+    // and picks another variant. The section still shows what it read when it was opened.
+    await press(rulesTab(page));
+    host.specs({ on: true, variant: "tdd" });
+    await press(specsTab(page));
+    await settle();
+    expect(specsFolder(page)?.value).toBe("docs/specs");
+    expect(specsOn(page)?.checked).toBe(false);
+
+    await press(button(page, "Save defaults"));
+    await settle();
+    expect(host.sent("specsSet")).toEqual([{ call: "specsSet", on: true, folder: "docs/specs", variant: "tdd" }]);
+    // The form now shows what the host holds, and none of it counts as an edit.
+    expect(specsOn(page)?.checked).toBe(true);
+    expect(specsFolder(page)?.value).toBe("docs/specs");
+    expect(page.querySelector('#settings-panel-specs [role="status"]')?.textContent).toBe("App default specs saved: on (tdd in docs/specs).");
+    expect(button(page, "Save defaults")?.disabled).toBe(true);
+
+    // What the person does change is sent as they set it.
+    await press(specsOn(page));
+    await press(button(page, "Save defaults"));
+    await settle();
+    expect(host.sent("specsSet")[1]).toEqual({ call: "specsSet", on: false, folder: "docs/specs", variant: "tdd" });
+  });
+
+  it("after a refused Specs defaults save, still counts only the person's changes as edits", async () => {
+    const host = rulesHost({ all: "A", roles: [] });
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} initialSection="specs" onClose={() => undefined} />);
+    await settle();
+    await fill(specsFolder(page), "../outside");
+    host.specs({ on: true });
+    host.refuseNext("specsSet", "the specs folder must stay inside the project");
+    await press(button(page, "Save defaults"));
+    await settle();
+    expect(page.querySelector('#settings-panel-specs [role="alert"]')?.textContent).toBe("the specs folder must stay inside the project");
+    expect(host.specs()).toEqual({ on: true, folder: null, variant: null });
+    // The draft is kept, and the checkbox follows the host: it was never the person's edit.
+    expect(specsFolder(page)?.value).toBe("../outside");
+    expect(specsOn(page)?.checked).toBe(true);
+    await fill(specsFolder(page), "");
+    expect(button(page, "Save defaults")?.disabled).toBe(true);
+
+    await fill(specsFolder(page), "docs/specs");
+    await press(button(page, "Save defaults"));
+    await settle();
+    expect(host.sent("specsSet")[1]).toEqual({ call: "specsSet", on: true, folder: "docs/specs", variant: "core" });
+  });
+
+  it("waits for a save already sent before it closes, and does not offer to discard it", async () => {
+    const host = rulesHost({ all: "A", roles: [] });
+    let closed = 0;
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => (closed += 1)} />);
+    const dialog = page.querySelector<HTMLDialogElement>("dialog");
+    await type(page, "B");
+    const answer = host.hold("globalRulesSet");
+    await press(button(page, "Save"));
+    expect(host.sets()).toEqual([{ call: "globalRulesSet", all: "B" }]);
+    expect(host.rules().all).toBe("A");
+
+    // Close, Esc, a press behind the dialog: none closes it, and none offers to discard what is on its way.
+    await press(button(page, "Close"));
+    expect(closed).toBe(0);
+    expect(button(page, "Discard and close")).toBeUndefined();
+    const strip = page.querySelector(".settings-leave");
+    expect(strip?.getAttribute("role")).toBe("status");
+    expect(strip?.textContent).toContain("Saving the global rules");
+    const esc = new Event("cancel", { cancelable: true });
+    await act(async () => {
+      dialog?.dispatchEvent(esc);
+      dialog?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    });
+    expect(esc.defaultPrevented).toBe(true);
+    // A browser that closes the dialog at a second Esc all the same: shown again, not closed.
+    await act(async () => {
+      dialog?.removeAttribute("open");
+      dialog?.dispatchEvent(new Event("close"));
+    });
+    expect(dialog?.open).toBe(true);
+    expect(closed).toBe(0);
+    expect(button(page, "Discard and close")).toBeUndefined();
+
+    // The host answers: saved, and only now closed.
+    await act(async () => {
+      answer();
+    });
+    await settle();
+    expect(host.rules().all).toBe("B");
+    expect(closed).toBe(1);
+  });
+
+  it("takes the discard question back once the edits it asked about are being saved", async () => {
+    const host = rulesHost({ all: "A", roles: [] });
+    let closed = 0;
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => (closed += 1)} />);
+    await type(page, "B");
+    await press(button(page, "Close"));
+    expect(button(page, "Discard and close")).toBeTruthy();
+
+    const answer = host.hold("globalRulesSet");
+    await press(button(page, "Save"));
+    expect(host.sets().length).toBe(1);
+    expect(button(page, "Discard and close")).toBeUndefined();
+    expect(page.querySelector(".settings-leave")).toBeNull();
+
+    // Saved as asked, and still open: the question was answered by saving, not by leaving.
+    await act(async () => {
+      answer();
+    });
+    await settle();
+    expect(closed).toBe(0);
+    expect(page.querySelector(".rules-saved")?.textContent).toContain("Saved 1 block.");
+    // A later edit does not bring the old question back.
+    await type(page, "C");
+    expect(page.querySelector(".settings-leave")).toBeNull();
+  });
+
+  it("stays open when the save it waited for is refused: back on the rules, with what was typed and the host's words", async () => {
+    const host = rulesHost({ all: "A", roles: [] });
+    let closed = 0;
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => (closed += 1)} />);
+    await type(page, "B");
+    const answer = host.hold("globalRulesSet");
+    host.refuseNext("globalRulesSet", "only you may change the global rules");
+    await press(button(page, "Save"));
+    await press(specsTab(page));
+    await press(button(page, "Close"));
+    expect(page.querySelector(".settings-leave")?.textContent).toContain("Saving the global rules");
+
+    await act(async () => {
+      answer();
+    });
+    await settle();
+    expect(closed).toBe(0);
+    expect(host.rules().all).toBe("A");
+    expect(page.querySelector(".settings-leave")).toBeNull();
+    expect(rulesTab(page)?.getAttribute("aria-selected")).toBe("true");
+    expect(editor(page)?.value).toBe("B");
+    expect(page.querySelector('#settings-panel-rules .settings-foot-status [role="alert"]')?.textContent).toBe("Not saved: only you may change the global rules");
+
+    // Nothing is on its way now, so what was not saved may be discarded.
+    await press(button(page, "Close"));
+    await press(button(page, "Discard and close"));
+    expect(closed).toBe(1);
+  });
+
+  it("waits for a Specs defaults save the same way, its read and its write, then asks about rules still only typed", async () => {
+    const host = rulesHost({ all: "A", roles: [] });
+    let closed = 0;
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => (closed += 1)} />);
+    await type(page, "B");
+    await press(specsTab(page));
+    await settle();
+    await press(specsOn(page));
+    // The save's own read is slow: the save is on its way from the press on.
+    const answer = host.hold("specsGet");
+    await press(button(page, "Save defaults"));
+    await press(button(page, "Close"));
+    expect(closed).toBe(0);
+    expect(button(page, "Discard and close")).toBeUndefined();
+    expect(page.querySelector(".settings-leave")?.textContent).toContain("Saving the specs defaults");
+
+    await act(async () => {
+      answer();
+    });
+    await settle();
+    expect(host.specs().on).toBe(true);
+    // Saved. The rules block was never sent, so it is asked about as at any close.
+    expect(closed).toBe(0);
+    expect(page.querySelector(".settings-leave")?.textContent).toContain("1 global rules block is edited and not saved.");
+    await press(button(page, "Discard and close"));
+    expect(closed).toBe(1);
+    expect(host.sets()).toEqual([]);
+  });
+
+  it("stays on Specs defaults when the save it waited for is refused, and closes after one that is saved", async () => {
+    const host = rulesHost({ all: "A", roles: [] });
+    let closed = 0;
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} initialSection="specs" onClose={() => (closed += 1)} />);
+    await settle();
+    await press(specsOn(page));
+    let answer = host.hold("specsSet");
+    host.refuseNext("specsSet", "the ledger is read-only");
+    await press(button(page, "Save defaults"));
+    await settle();
+    await press(rulesTab(page));
+    await press(button(page, "Close"));
+    expect(page.querySelector(".settings-leave")?.textContent).toContain("Saving the specs defaults");
+    await act(async () => {
+      answer();
+    });
+    await settle();
+    expect(closed).toBe(0);
+    expect(page.querySelector(".settings-leave")).toBeNull();
+    expect(specsTab(page)?.getAttribute("aria-selected")).toBe("true");
+    expect(page.querySelector('#settings-panel-specs [role="alert"]')?.textContent).toBe("the ledger is read-only");
+    expect(specsOn(page)?.checked).toBe(true);
+
+    answer = host.hold("specsSet");
+    await press(button(page, "Save defaults"));
+    await settle();
+    await press(button(page, "Close"));
+    expect(closed).toBe(0);
+    await act(async () => {
+      answer();
+    });
+    await settle();
+    expect(host.specs().on).toBe(true);
+    expect(closed).toBe(1);
+  });
+
+  it("is held open only by a refusal of the save it waited for, not by an older one still shown", async () => {
+    const host = rulesHost({ all: "A", roles: [] });
+    let closed = 0;
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} initialSection="specs" onClose={() => (closed += 1)} />);
+    await settle();
+    await press(specsOn(page));
+    host.refuseNext("specsSet", "the ledger is read-only");
+    await press(button(page, "Save defaults"));
+    await settle();
+    expect(page.querySelector('#settings-panel-specs [role="alert"]')?.textContent).toBe("the ledger is read-only");
+
+    // That refusal stays on its section while a rules save is sent, waited for, and saved.
+    await press(rulesTab(page));
+    await type(page, "B");
+    const answer = host.hold("globalRulesSet");
+    await press(button(page, "Save"));
+    await press(button(page, "Close"));
+    expect(closed).toBe(0);
+    await act(async () => {
+      answer();
+    });
+    await settle();
+    expect(host.rules().all).toBe("B");
+    expect(closed).toBe(1);
+  });
+});
+
+const zeewin2: MachineProfile = {
+  id: "zeewin2",
+  label: "Windows Box",
+  sshTarget: "gab@zeewin2",
+  runMode: "user",
+  lastHostId: "host-win-1",
+  lastOs: "windows",
+  lastArch: "x86_64",
+  lastSeenMs: Date.now() - 5000,
+};
+
+/** The two calls of the machines registry the window makes here. */
+function machinesAt(start: Pick<MachinesState, "activeMachineId" | "connectionGen">, onSelect?: (machineId: string) => void): MachinesApi {
+  let state: MachinesState = { ...start, appVersion: "4.0.0-alpha.27", minProtocol: 21, maxProtocol: 21, machines: [zeewin2] };
+  const api: Pick<MachinesApi, "list" | "select"> = {
+    list: async () => state,
+    select: async (machineId) => {
+      onSelect?.(machineId);
+      state = { ...state, activeMachineId: machineId, connectionGen: state.connectionGen + 1 };
+      return state;
+    },
+  };
+  return api as MachinesApi;
+}
+
+/** A link in one state (the same object each time it is asked), to a host that answers `request`. */
+function linkIn(state: LinkState, request: (req: HostRequest) => Promise<HostResponse>): Link {
+  return { state: () => state, onState: () => () => undefined, onEvent: () => () => undefined, request };
+}
+
+const connected = (host: HostIdentityInfo | undefined = NEW_HOST): LinkState => ({ kind: "connected", hostVersion: "4.0.0-alpha.27", since: 1, ...(host ? { host } : {}) });
+const gear = (page: ParentNode) => page.querySelector<HTMLButtonElement>('button[aria-label="Settings"]');
+
+describe("the Settings gear in the top bar", () => {
+  it("is enabled with no project open while a host is connected, and opens Settings on that host", async () => {
+    const host = rulesHost({ all: "A", roles: [] });
+    const page = await mount(<App link={linkIn(connected(), host.request)} />);
+    expect(page.textContent).toContain("None yet. Start one with New project.");
+    expect(gear(page)?.getAttribute("title")).toBe("Settings");
+    expect(gear(page)?.closest(".command-bar")).not.toBeNull();
+    expect(gear(page)?.disabled).toBe(false);
+    expect(page.querySelector("dialog.app-settings")).toBeNull();
+
+    await press(gear(page));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(page.querySelector("dialog.app-settings")).not.toBeNull();
+    expect(page.querySelector(".settings-host")?.textContent).toBe("Host: Local");
+    expect(page.querySelector("#settings-tab-rules")?.getAttribute("aria-selected")).toBe("true");
+    expect(editor(page)?.value).toBe("A");
+    expect(host.reads()).toBe(1);
+  });
+
+  it("is disabled while no host is connected", async () => {
+    const host = rulesHost({ all: "", roles: [] });
+    const page = await mount(<App link={linkIn({ kind: "connecting" }, host.request)} />);
+    expect(gear(page)?.disabled).toBe(true);
+
+    await show(<App link={linkIn({ kind: "noHost", why: "the host stopped", reason: "stopped" }, host.request)} />);
+    expect(gear(page)?.disabled).toBe(true);
+    await act(async () => {
+      gear(page)?.click();
+    });
+    expect(page.querySelector("dialog.app-settings")).toBeNull();
+  });
+
+  it("shows the old-host message through the window when the connected host lacks global rules", async () => {
+    const host = rulesHost({ all: "A", roles: [] });
+    const page = await mount(<App link={linkIn(connected(OLD_HOST), host.request)} />);
+    await press(gear(page));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(page.querySelector("dialog.app-settings")?.textContent).toContain("This host is too old for global rules");
+    expect(host.reads()).toBe(0);
+  });
+
+  it("keys Settings by the machine's connection: a new connection reads the host afresh and drops drafts", async () => {
+    const host = rulesHost({ all: "A", roles: [] });
+    const link = linkIn(connected(), host.request);
+    const page = await mount(<App link={link} machines={machinesAt({ activeMachineId: "local", connectionGen: 1 })} />);
+    await press(gear(page));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await type(page, "A draft");
+    expect(entry(page, "all")?.dataset.dirty).toBe("true");
+    const reads = host.reads();
+
+    // The registry now tells of a new connection to the same machine.
+    await show(<App link={link} machines={machinesAt({ activeMachineId: "local", connectionGen: 2 })} />);
+    expect(page.querySelector("dialog.app-settings")).not.toBeNull();
+    expect(host.reads()).toBe(reads + 1);
+    expect(editor(page)?.value).toBe("A");
+    expect(page.querySelectorAll('.rules-entry[data-dirty="true"]').length).toBe(0);
+  });
+
+  it("opens on Specs defaults from Project settings' link, where the app-wide specs settings now live", async () => {
+    const host = rulesHost({ all: "A", roles: [] });
+    const project = { slug: "pantry", name: "Pantry", dir: "/Users/demo/pantry", description: "", paused: false };
+    const link = linkIn(connected(), async (req) => {
+      if (req.op === "board" && req.call.call === "projectList") {
+        return { kind: "board", reply: { reply: "projects", projects: [project] } };
+      }
+      if (req.op === "board" && req.call.call === "show") {
+        return { kind: "board", reply: { reply: "board", board: { project, change: 1, members: [], tasks: [], unreadForYou: 0 } } };
+      }
+      return host.request(req);
+    });
+    const page = await mount(<App link={link} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await press(button(page, "Project settings"));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await press(button(page, "Edit specs defaults in Settings…"));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(page.querySelector("dialog.app-settings")).not.toBeNull();
+    expect(page.querySelector("#settings-tab-specs")?.getAttribute("aria-selected")).toBe("true");
+    expect(page.querySelector<HTMLElement>("#settings-panel-specs")?.hidden).toBe(false);
+    expect(page.querySelector<HTMLElement>("#settings-panel-rules")?.hidden).toBe(true);
+    expect(page.querySelector(".settings-host")?.textContent).toBe("Host: Local");
+    // The project's own dialog made way for it, and no separate specs settings dialog is left.
+    expect(page.querySelectorAll("dialog").length).toBe(1);
+  });
+
+  it("after a switch to another machine, opens on that machine's host", async () => {
+    let active = "local";
+    const local = rulesHost({ all: "Local rules", roles: [] });
+    const remote = rulesHost({ all: "Remote rules", roles: [] });
+    const link = linkIn(connected(), (req) => (active === "local" ? local.request(req) : remote.request(req)));
+    const page = await mount(<App link={link} machines={machinesAt({ activeMachineId: "local", connectionGen: 1 }, (id) => (active = id))} />);
+    await press(gear(page));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(page.querySelector(".settings-host")?.textContent).toBe("Host: Local");
+    expect(editor(page)?.value).toBe("Local rules");
+    await press(button(page, "Close"));
+    expect(page.querySelector("dialog.app-settings")).toBeNull();
+
+    await press(page.querySelector<HTMLButtonElement>(".machine-trigger"));
+    await press([...page.querySelectorAll<HTMLButtonElement>(".machine-option")].find((one) => one.textContent?.includes("Windows Box")));
+    await press(gear(page));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(page.querySelector(".settings-host")?.textContent).toBe("Host: Windows Box");
+    expect(page.querySelector(".settings-host")?.getAttribute("data-remote")).toBe("true");
+    expect(editor(page)?.value).toBe("Remote rules");
+  });
+});

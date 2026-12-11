@@ -136,14 +136,12 @@ export function SpecsDialog({
   projectSlug,
   projectName,
   onOpenProjectSettings,
-  onOpenSpecsSettings,
   onClose,
 }: {
   bridge: Bridge;
   projectSlug: string;
   projectName: string;
   onOpenProjectSettings: () => void;
-  onOpenSpecsSettings: () => void;
   onClose: () => void;
 }) {
   const [tree, setTree] = useState<SpecsTreeView | null>(null);
@@ -370,9 +368,6 @@ export function SpecsDialog({
             <button type="button" className="quiet-button" onClick={onOpenProjectSettings}>
               Project specs…
             </button>
-            <button type="button" className="quiet-button" onClick={onOpenSpecsSettings}>
-              Specs settings…
-            </button>
             <button type="button" className="quiet-button" onClick={onClose}>
               Close
             </button>
@@ -396,7 +391,7 @@ export function SpecsDialog({
             <p className="dialog-help">
               {tree.effective.on
                 ? `Specmint (${tree.effective.variant}) is enabled for this project. Ask your Chief to forge a spec for a feature to create your first phased plan.`
-                : "Specmint is currently off for this project. Turn it on in Project specs or Specs settings, then ask your Chief to forge a spec."}
+                : "Specmint is currently off for this project. Turn it on in Project specs, or for every project in Settings (the gear) under Specs defaults, then ask your Chief to forge a spec."}
             </p>
           </div>
         ) : tree ? (

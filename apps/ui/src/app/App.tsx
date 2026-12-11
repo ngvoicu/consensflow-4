@@ -25,8 +25,8 @@ import { activeInboxItems, InboxBanner } from "./InboxBanner";
 import { waitingForYou } from "./lanes";
 import { CounselColumn } from "./CounselColumn";
 import { MachineSwitcher } from "./MachineSwitcher";
-import { FoldButton, Problem } from "./parts";
-import { DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RemoveProjectDialog, RenameDialog, SpecsDialog, SpecsSettingsDialog, TeamInboxDialog } from "./ProjectDialogs";
+import { FoldButton, Icon, ICONS, Problem } from "./parts";
+import { AppSettingsDialog, DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RemoveProjectDialog, RenameDialog, type SettingsSection, SpecsDialog, TeamInboxDialog } from "./ProjectDialogs";
 import { isMenuKey, projectToShow, takesTasks } from "./projectForms";
 import { type Back, type ProjectAction, ProjectMenu } from "./ProjectMenu";
 import { TaskDrawer } from "./TaskDrawer";
@@ -40,7 +40,7 @@ type WindowDialog =
   | { kind: "stack"; title: string; tasks: string[] }
   | { kind: "newProject" }
   | { kind: "specs" }
-  | { kind: "specsSettings" }
+  | { kind: "appSettings"; section: SettingsSection }
   | { kind: "addMachine" }
   | { kind: "machineSettings" }
   | { kind: "updates" }
@@ -50,7 +50,7 @@ type WindowDialog =
 /**
  * Whether a dialog is about the project `slug` while it is the one shown: its stack, specs and
  * Team inbox, and what was opened for it by name. The window's own (machines, updates, a new
- * project, the specs defaults) are not.
+ * project, the app's settings) are not.
  */
 function dialogOfProject(dialog: WindowDialog, slug: string): boolean {
   switch (dialog.kind) {
@@ -293,7 +293,7 @@ export function App({
     }
     // The shown project is gone from the list (removed elsewhere), unless it was only just
     // started and the list has yet to name it: what was open on it goes too, and the window's
-    // own dialogs (machines, updates, a new project, the specs defaults) stay.
+    // own dialogs (machines, updates, a new project, the app's settings) stay.
     const gone = project !== null && listed !== null && !listed.includes(project) && project !== justStarted.current ? project : null;
     if (gone !== null) {
       setOpenTask(null);
@@ -516,6 +516,17 @@ export function App({
         </button>
         <button type="button" className="primary-button" disabled={state.kind !== "connected"} onClick={() => setDialog({ kind: "newProject" })}>
           New project
+        </button>
+        {/* The host's own settings: there with no project open, as long as a host is reached. */}
+        <button
+          type="button"
+          className="icon-button bar-gear"
+          aria-label="Settings"
+          title="Settings"
+          disabled={state.kind !== "connected"}
+          onClick={() => setDialog({ kind: "appSettings", section: "rules" })}
+        >
+          <Icon paths={ICONS.gear} />
         </button>
       </header>
 
@@ -851,7 +862,7 @@ export function App({
           board={board}
           onChanged={refresh}
           onRemove={() => setDialog({ kind: "remove", slug: board.project.slug, fromMenu: false })}
-          onOpenSpecsDefaults={() => setDialog({ kind: "specsSettings" })}
+          onOpenSpecsDefaults={() => setDialog({ kind: "appSettings", section: "specs" })}
           onRenamed={(from, to) => {
             const slug = board.project.slug;
             setShownIn((was) => {
@@ -978,13 +989,20 @@ export function App({
           projectSlug={board.project.slug}
           projectName={board.project.name}
           onOpenProjectSettings={() => setDialog({ kind: "settings", slug: board.project.slug, fromMenu: false })}
-          onOpenSpecsSettings={() => setDialog({ kind: "specsSettings" })}
           onClose={() => setDialog(null)}
         />
       ) : null}
-      {dialog?.kind === "specsSettings" ? (
-        <SpecsSettingsDialog
+      {dialog?.kind === "appSettings" ? (
+        <AppSettingsDialog
+          // Another machine, or the same one connected to anew: its own settings, read afresh.
+          key={`${activeMachineId}:${machinesState.connectionGen}`}
           bridge={link}
+          hostLabel={activeMachineLabel}
+          isRemote={isRemote}
+          connected={state.kind === "connected"}
+          host={connectedHost}
+          initialSection={dialog.section}
+          onOpenMachineSettings={machines ? () => setDialog({ kind: "machineSettings" }) : undefined}
           onSaid={setSaid}
           onClose={() => {
             setDialog(null);

@@ -670,6 +670,7 @@ dialog.dialog-wide > .dialog-form > .dialog-actions {
 .specs-variant-card {
   position: relative;
   display: grid !important;
+  align-content: start;
   gap: 6px !important;
   padding: 10px 12px;
   border: 1px solid var(--line);
@@ -1071,4 +1072,224 @@ dialog.dialog-wide:has(> .team-inbox)[open] { display: flex; flex-direction: col
   .team-inbox-head, .team-inbox-filters, .team-inbox-summary, .team-inbox-list { padding-left: 14px; padding-right: 14px; }
   .team-inbox-head { flex-direction: column; }
   .team-inbox-selects { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* Settings (the gear): what is set once for a whole host. A head that says which host, two
+   sections as tabs, and each section's own foot with its one Save. The dialog keeps its size
+   whichever section or block is shown, and only what is inside scrolls. */
+dialog.app-settings { width: min(1000px, calc(100vw - 48px)); height: min(86vh, 780px); overflow: hidden; }
+dialog.app-settings[open] { display: flex; flex-direction: column; }
+.settings-head {
+  flex: none;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 18px 24px 14px;
+}
+.settings-head-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-width: 0; }
+.settings-head h2 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -.015em; line-height: 1.25; }
+.settings-head > .dialog-help { grid-column: 1 / -1; }
+/* Which host is being set: quiet for this computer, sky for one reached over SSH. */
+.settings-host {
+  max-width: 100%;
+  padding: 2px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font: 600 11px/1.5 var(--mono);
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.settings-host[data-remote="true"] { color: var(--sky); border-color: rgba(147, 197, 253, .45); background: rgba(147, 197, 253, .07); }
+.settings-no-secrets { color: var(--amber); font-weight: 600; }
+/* Asked once, in the dialog, before edits are thrown away. */
+.settings-leave {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 24px;
+  border-top: 1px solid rgba(252, 211, 77, .3);
+  background: rgba(252, 211, 77, .07);
+  font-size: 12.5px;
+  color: var(--amber);
+}
+.settings-leave > span { flex: 1 1 260px; min-width: 0; }
+/* A save is on its way and the close waits for it: said plainly, nothing to choose. */
+.settings-leave[data-saving="true"] {
+  border-top-color: rgba(167, 139, 250, .3);
+  background: rgba(167, 139, 250, .08);
+  color: var(--text);
+}
+.settings-tabs { flex: none; display: flex; gap: 2px; padding: 0 14px; border-bottom: 1px solid var(--line-soft); }
+.settings-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px 11px;
+  border: 0;
+  border-radius: 6px 6px 0 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.settings-tab:hover { color: var(--text); }
+.settings-tab:focus-visible { outline-offset: -2px; }
+.settings-tab[aria-selected="true"] { color: var(--text); font-weight: 600; }
+.settings-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--violet);
+  box-shadow: 0 0 10px var(--glow);
+}
+.settings-tab-flag {
+  padding: 0 7px;
+  border: 1px solid rgba(252, 211, 77, .45);
+  border-radius: 999px;
+  color: var(--amber);
+  font: 600 10px/1.7 var(--mono);
+}
+.settings-tabpanel, .settings-panel { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.settings-panel { margin: 0; }
+.settings-panel-body { flex: 1; min-height: 0; overflow: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+.settings-panel-title { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -.01em; line-height: 1.3; }
+.settings-specs { max-width: 760px; padding: 18px 24px 22px; }
+/* A section with nothing to edit: the host is too old, is still read, or could not be. */
+.settings-state {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  align-content: center;
+  justify-items: start;
+  gap: 10px;
+  padding: 28px 24px;
+}
+.settings-state > * { max-width: 62ch; }
+.settings-state h3 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -.01em; }
+.settings-foot {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  min-height: 56px;
+  padding: 11px 24px 13px;
+  border-top: 1px solid var(--line-soft);
+  background: var(--panel);
+}
+.settings-foot-status { flex: 1 1 280px; min-width: 0; display: grid; gap: 4px; }
+.settings-foot-status .dialog-note[data-unsaved="true"] { color: var(--amber); }
+.settings-foot-actions { display: flex; gap: 8px; margin-left: auto; }
+.settings-foot-actions > button { min-width: 84px; padding: 6px 14px; }
+
+/* Global rules: the thirteen blocks on the left, the one picked on the right. */
+.rules-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 284px minmax(0, 1fr); }
+.rules-rail {
+  min-height: 0;
+  overflow: auto;
+  display: grid;
+  align-content: start;
+  gap: 12px;
+  padding: 14px 10px 12px;
+  border-right: 1px solid var(--line-soft);
+  background: var(--deep);
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+}
+.rules-group ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 1px; }
+.rules-group-title { margin: 0; padding: 0 9px 6px; font: 700 10px/1 var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--muted); }
+/* A block in the list: a dot lit when it holds text, its name, "edited" until it is saved,
+   and its size of the most it may hold. */
+.rules-entry {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 9px 6px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+}
+.rules-entry:hover:not(:disabled) { background: var(--strip-hover); color: var(--text); }
+.rules-entry:focus-visible { outline-offset: -2px; }
+.rules-entry[data-filled="true"] { color: var(--text); }
+.rules-entry[aria-current="true"] { background: var(--panel-raised); border-color: var(--line); color: var(--text); }
+.rules-entry[aria-current="true"] .rules-entry-label { font-weight: 600; }
+.rules-entry-dot { flex: none; width: 7px; height: 7px; border: 1.5px solid #52525b; border-radius: 50%; }
+.rules-entry[data-filled="true"] .rules-entry-dot { border-color: var(--violet); background: var(--violet); box-shadow: 0 0 8px var(--glow); }
+.rules-entry[data-over="true"] .rules-entry-dot { border-color: var(--danger); background: var(--danger); box-shadow: none; }
+.rules-entry-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rules-entry-edited { flex: none; font: 600 9.5px/1.4 var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--amber); }
+.rules-entry-bytes { flex: none; font: 10.5px/1.4 var(--mono); font-variant-numeric: tabular-nums; color: #71717a; }
+.rules-entry-bytes b { font-weight: 600; color: var(--muted); }
+.rules-entry[data-filled="true"] .rules-entry-bytes b { color: var(--text); }
+.rules-entry[data-over="true"] .rules-entry-bytes b { color: var(--danger); }
+.rules-rail-note { margin: 0; padding: 2px 9px 0; font-size: 11px; line-height: 1.45; color: #71717a; }
+.rules-editor { min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 12px; padding: 16px 24px 14px; }
+.rules-editor-head { flex: none; display: flex; align-items: flex-start; justify-content: space-between; gap: 12px 20px; }
+.rules-editor-about { min-width: 0; display: grid; gap: 3px; }
+.rules-editor-head h3 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -.01em; line-height: 1.3; }
+/* How much of the block is used: violet, amber near the end, red past it. */
+.rules-meter { flex: none; display: grid; justify-items: end; gap: 7px; padding-top: 3px; }
+.rules-meter-count { font: 600 12px/1.2 var(--mono); font-variant-numeric: tabular-nums; color: var(--muted); white-space: nowrap; }
+.rules-meter .progress-bar { flex: none; width: 148px; height: 4px; }
+.rules-meter[data-tone="near"] .rules-meter-count { color: var(--amber); }
+.rules-meter[data-tone="near"] .progress-fill { background: var(--amber); }
+.rules-meter[data-tone="over"] .rules-meter-count { color: var(--danger); }
+.rules-meter[data-tone="over"] .progress-fill { background: var(--danger); }
+.rules-text {
+  flex: 1;
+  width: 100%;
+  min-height: 140px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--ink);
+  color: var(--text);
+  font: 12.5px/1.6 var(--mono);
+  tab-size: 2;
+  resize: none;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+.rules-text::placeholder { color: #71717a; }
+.rules-text:focus-visible { outline: none; border-color: var(--violet); box-shadow: 0 0 0 3px rgba(139, 92, 246, .18); }
+.rules-text[aria-invalid="true"] { border-color: var(--danger); }
+.rules-text[aria-invalid="true"]:focus-visible { box-shadow: 0 0 0 3px rgba(248, 113, 113, .16); }
+.rules-text:disabled { opacity: .6; }
+.rules-editor-foot { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; min-height: 29px; }
+.rules-editor-foot > p { flex: 1 1 240px; min-width: 0; }
+.rules-reach { flex: none; }
+/* After a save: who was told to read their brief again, each as the board names it. */
+.rules-saved { font-size: 12px; line-height: 1.7; color: var(--muted); }
+.rules-saved strong { color: var(--ok); font-weight: 600; }
+.rules-seats { display: inline-flex; flex-wrap: wrap; gap: 4px; vertical-align: middle; }
+.rules-seat { padding: 0 7px; border: 1px solid var(--line); border-radius: 999px; background: var(--deep); font: 11px/1.7 var(--mono); color: var(--text); }
+@media (max-width: 760px) {
+  dialog.app-settings { width: calc(100vw - 24px); height: calc(100vh - 24px); }
+  .settings-head, .settings-foot, .settings-leave { padding-left: 16px; padding-right: 16px; }
+  .settings-tabs { padding: 0 8px; }
+  .settings-specs { padding: 16px; }
+  .rules-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .rules-rail { max-height: 168px; border-right: 0; border-bottom: 1px solid var(--line-soft); }
+  .rules-editor { padding: 14px 16px 12px; }
+  .rules-editor-head { flex-wrap: wrap; }
+  .settings-state { padding: 24px 16px; }
 }

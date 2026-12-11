@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// Specmint v3.0.1 settings, per-project overrides, and SpecsDialog Markdown/HTML viewer.
+// Specmint v3.0.1 app defaults (Settings → Specs defaults), per-project overrides, and SpecsDialog Markdown/HTML viewer.
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -9,9 +9,9 @@ import type { HostResponse } from "../bindings/HostResponse";
 import type { SpecsSettingsView } from "../bindings/SpecsSettingsView";
 import type { SpecsTreeView } from "../bindings/SpecsTreeView";
 import type { Bridge } from "../host/bridge";
+import { AppSettingsDialog } from "./dialogs/AppSettingsDialog";
 import { SpecsDialog } from "./dialogs/SpecsDialog";
 import { SpecsSection } from "./dialogs/SpecsSection";
-import { SpecsSettingsDialog } from "./dialogs/SpecsSettingsDialog";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
@@ -52,7 +52,7 @@ async function mount(element: React.ReactElement): Promise<HTMLElement> {
   return page;
 }
 
-describe("SpecsSettingsDialog", () => {
+describe("Settings → Specs defaults", () => {
   it("renders bundled v3.0.1 variants and saves updated app defaults", async () => {
     const calls: BoardCall[] = [];
     const bridge: Bridge = {
@@ -73,7 +73,14 @@ describe("SpecsSettingsDialog", () => {
       },
     };
     let said = "";
-    const page = await mount(<SpecsSettingsDialog bridge={bridge} onSaid={(w) => (said = w)} onClose={() => undefined} />);
+    // Opened as Project settings opens it: on Specs defaults, on a host too old for global rules.
+    const page = await mount(
+      <AppSettingsDialog bridge={bridge} hostLabel="Local" initialSection="specs" onSaid={(w) => (said = w)} onClose={() => undefined} />,
+    );
+    expect(page.querySelector("#settings-tab-specs")?.getAttribute("aria-selected")).toBe("true");
+    expect(page.querySelector<HTMLElement>("#settings-panel-specs")?.hidden).toBe(false);
+    expect(page.querySelector<HTMLElement>("#settings-panel-rules")?.hidden).toBe(true);
+    expect(calls.some((call) => call.call === "globalRulesGet")).toBe(false);
     expect(page.textContent).toContain("Specmint v3.0.1");
     expect(page.textContent).toContain("f2738c3");
     expect(page.textContent).toContain("5408018");
@@ -93,7 +100,8 @@ describe("SpecsSettingsDialog", () => {
       tddHtmlRadio?.click();
     });
 
-    const saveBtn = page.querySelector<HTMLButtonElement>('button[type="submit"]');
+    const saveBtn = page.querySelector<HTMLButtonElement>('#settings-panel-specs button[type="submit"]');
+    expect(saveBtn?.textContent).toBe("Save defaults");
     expect(saveBtn?.disabled).toBe(false);
     await act(async () => {
       saveBtn?.click();
@@ -101,6 +109,8 @@ describe("SpecsSettingsDialog", () => {
 
     expect(calls).toContainEqual({ call: "specsSet", on: true, folder: "docs/specs", variant: "tdd-html" });
     expect(said).toContain("tdd-html in docs/specs");
+    expect(page.querySelector('#settings-panel-specs [role="status"]')?.textContent).toContain("tdd-html in docs/specs");
+    expect(saveBtn?.disabled).toBe(true);
   });
 });
 
@@ -216,7 +226,6 @@ describe("SpecsDialog", () => {
         projectSlug="p"
         projectName="Proj"
         onOpenProjectSettings={() => undefined}
-        onOpenSpecsSettings={() => undefined}
         onClose={() => undefined}
       />,
     );

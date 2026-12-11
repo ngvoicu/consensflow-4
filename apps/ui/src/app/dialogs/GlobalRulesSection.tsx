@@ -1,0 +1,427 @@
+import { type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ask } from "../../host/board";
+import type { Bridge } from "../../host/bridge";
+import {
+  type BlockState,
+  blockState,
+  bytesWords,
+  noRules,
+  RULE_ENTRIES,
+  RULE_GROUPS,
+  type RuleKey,
+  type RulesByKey,
+  rulesByKey,
+  rulesSetCall,
+} from "../globalRules";
+
+/** What the last save did: how many blocks it changed, and who was told to read their brief again. */
+interface Saved {
+  blocks: number;
+  notified: string[];
+}
+
+/**
+ * The global rules of one host, as the Settings dialog edits them: what the host keeps, what
+ * the person has typed over it, and the one save of what changed. Held by the dialog, above
+ * its sections, so a look at another section loses nothing typed.
+ */
+export interface RulesModel {
+  phase: "off" | "loading" | "ready" | "failed";
+  /** Why the rules could not be read. */
+  problem: string | null;
+  /** The most one block may hold, as the host says. */
+  maxBytes: number;
+  states: Record<RuleKey, BlockState>;
+  dirty: RuleKey[];
+  over: RuleKey[];
+  busy: boolean;
+  /** Why the last save was refused. */
+  refusal: string | null;
+  saved: Saved | null;
+  edit: (key: RuleKey, text: string) => void;
+  revert: (key: RuleKey) => void;
+  save: () => Promise<void>;
+  reload: () => void;
+}
+
+/** Reads the host's global rules (only from a host that has them) and keeps the person's drafts. */
+export function useGlobalRules(bridge: Bridge, supported: boolean): RulesModel {
+  const [phase, setPhase] = useState<RulesModel["phase"]>(supported ? "loading" : "off");
+  const [problem, setProblem] = useState<string | null>(null);
+  const [kept, setKept] = useState<RulesByKey>(noRules);
+  const [maxBytes, setMaxBytes] = useState(Number.POSITIVE_INFINITY);
+  const [drafts, setDrafts] = useState<Partial<RulesByKey>>({});
+  const [busy, setBusy] = useState(false);
+  const [refusal, setRefusal] = useState<string | null>(null);
+  const [saved, setSaved] = useState<Saved | null>(null);
+  const [asked, setAsked] = useState(0);
+  const here = useRef(true);
+  useEffect(() => {
+    here.current = true;
+    return () => {
+      here.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!supported) {
+      setPhase("off");
+      return;
+    }
+    let alive = true;
+    setPhase("loading");
+    setProblem(null);
+    void ask(bridge, null, { call: "globalRulesGet" }).then((answer) => {
+      if (!alive) {
+        return;
+      }
+      if (answer.ok && answer.reply.reply === "globalRules") {
+        setKept(rulesByKey(answer.reply.settings.rules));
+        setMaxBytes(answer.reply.settings.blockMaxBytes);
+        setPhase("ready");
+      } else {
+        setProblem(answer.ok ? `the host answered ${answer.reply.reply}` : answer.why);
+        setPhase("failed");
+      }
+    });
+    return () => {
+      alive = false;
+    };
+  }, [bridge, supported, asked]);
+
+  const states = useMemo(() => {
+    const out = {} as Record<RuleKey, BlockState>;
+    for (const { key } of RULE_ENTRIES) {
+      out[key] = blockState(kept[key], drafts[key], maxBytes);
+    }
+    return out;
+  }, [kept, drafts, maxBytes]);
+  const dirty = useMemo(() => RULE_ENTRIES.filter(({ key }) => states[key].dirty).map(({ key }) => key), [states]);
+  const over = useMemo(() => RULE_ENTRIES.filter(({ key }) => states[key].over).map(({ key }) => key), [states]);
+
+  const edit = useCallback((key: RuleKey, text: string) => {
+    setDrafts((was) => ({ ...was, [key]: text }));
+    setSaved(null);
+    setRefusal(null);
+  }, []);
+  const revert = useCallback((key: RuleKey) => {
+    setDrafts((was) => {
+      if (!(key in was)) {
+        return was;
+      }
+      const next = { ...was };
+      delete next[key];
+      return next;
+    });
+    setRefusal(null);
+  }, []);
+
+  const save = async () => {
+    const call = rulesSetCall(kept, drafts);
+    if (phase !== "ready" || busy || over.length > 0 || call === null) {
+      return;
+    }
+    const blocks = (call.all === undefined ? 0 : 1) + (call.roles?.length ?? 0);
+    setBusy(true);
+    setRefusal(null);
+    setSaved(null);
+    const answer = await ask(bridge, null, call);
+    if (!here.current) {
+      return;
+    }
+    setBusy(false);
+    if (!answer.ok) {
+      setRefusal(answer.why);
+      return;
+    }
+    if (answer.reply.reply !== "globalRules") {
+      setRefusal(`the host answered ${answer.reply.reply}`);
+      return;
+    }
+    // The host's own text from here on: what it trimmed or took out is not an edit.
+    setKept(rulesByKey(answer.reply.settings.rules));
+    setMaxBytes(answer.reply.settings.blockMaxBytes);
+    setDrafts({});
+    setSaved({ blocks, notified: answer.reply.notified ?? [] });
+  };
+
+  return {
+    phase,
+    problem,
+    maxBytes,
+    states,
+    dirty,
+    over,
+    busy,
+    refusal,
+    saved,
+    edit,
+    revert,
+    save,
+    reload: () => setAsked((n) => n + 1),
+  };
+}
+
+const labelOf = (key: RuleKey) => RULE_ENTRIES.find((entry) => entry.key === key)?.label ?? key;
+const count = new Intl.NumberFormat("en-US");
+
+/**
+ * Settings → Global rules: thirteen blocks in a grouped list (which hold text, how large each
+ * is, which are edited or too large), one editor for the block picked, and one Save for all
+ * that changed. Drafts live in the model, so picking another block loses none of them.
+ */
+export function GlobalRulesSection({
+  model,
+  supported,
+  connected,
+  hostLabel,
+  onOpenMachineSettings,
+}: {
+  model: RulesModel;
+  supported: boolean;
+  connected: boolean;
+  hostLabel: string;
+  onOpenMachineSettings?: (() => void) | undefined;
+}) {
+  const [picked, setPicked] = useState<RuleKey>("all");
+  const rail = useRef<HTMLElement>(null);
+
+  if (!supported) {
+    return (
+      <div className="settings-panel">
+        <div className="settings-state">
+          <h3>This host is too old for global rules</h3>
+          <p className="dialog-help">
+            The host on {hostLabel} does not know global rules yet. Update it, then open Settings again. Specs defaults work as before.
+          </p>
+          {onOpenMachineSettings ? (
+            <button type="button" className="quiet-button" onClick={onOpenMachineSettings}>
+              Machine settings…
+            </button>
+          ) : null}
+        </div>
+      </div>
+    );
+  }
+
+  const ready = model.phase === "ready";
+  const state = model.states[picked];
+  const label = labelOf(picked);
+  const max = model.maxBytes;
+  const tone = state.over ? "over" : state.bytes > max * 0.9 ? "near" : "ok";
+  const canSave = ready && connected && !model.busy && model.dirty.length > 0 && model.over.length === 0;
+
+  const railKey = (event: KeyboardEvent<HTMLElement>) => {
+    const step = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
+    if (step === 0 && event.key !== "Home" && event.key !== "End") {
+      return;
+    }
+    const entries = [...(rail.current?.querySelectorAll<HTMLButtonElement>(".rules-entry") ?? [])];
+    const at = entries.findIndex((one) => one === document.activeElement);
+    if (at < 0) {
+      return;
+    }
+    event.preventDefault();
+    const to = event.key === "Home" ? 0 : event.key === "End" ? entries.length - 1 : Math.min(entries.length - 1, Math.max(0, at + step));
+    entries[to]?.focus();
+  };
+
+  return (
+    <div
+      className="settings-panel"
+      onKeyDown={(event) => {
+        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+          event.preventDefault();
+          if (canSave) {
+            void model.save();
+          }
+        }
+      }}
+    >
+      <div className="rules-body">
+        <nav className="rules-rail" aria-label="Rule blocks" ref={rail} onKeyDown={railKey}>
+          {RULE_GROUPS.map((group) => (
+            <section key={group.title} className="rules-group" aria-label={group.title}>
+              <h3 className="rules-group-title">{group.title}</h3>
+              <ul>
+                {group.entries.map((entry) => {
+                  const one = model.states[entry.key];
+                  const said = !ready
+                    ? entry.label
+                    : `${entry.label}: ${one.filled ? `filled, ${bytesWords(one.bytes)} of ${bytesWords(max)}` : "empty"}${one.over ? ", over the limit" : ""}${one.dirty ? ", edited, not saved" : ""}`;
+                  return (
+                    <li key={entry.key}>
+                      <button
+                        type="button"
+                        className="rules-entry"
+                        data-key={entry.key}
+                        data-filled={ready && one.filled ? "true" : undefined}
+                        data-over={ready && one.over ? "true" : undefined}
+                        data-dirty={ready && one.dirty ? "true" : undefined}
+                        aria-current={entry.key === picked ? "true" : undefined}
+                        aria-label={said}
+                        title={said}
+                        disabled={!ready}
+                        onClick={() => setPicked(entry.key)}
+                      >
+                        <span className="rules-entry-dot" aria-hidden="true" />
+                        <span className="rules-entry-label">{entry.label}</span>
+                        {ready && one.dirty ? <span className="rules-entry-edited">edited</span> : null}
+                        {ready ? (
+                          <span className="rules-entry-bytes">
+                            {one.filled ? (
+                              <>
+                                <b>{count.format(one.bytes)}</b> / {count.format(max)}
+                              </>
+                            ) : (
+                              "empty"
+                            )}
+                          </span>
+                        ) : null}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
+          ))}
+          {ready ? <p className="rules-rail-note">UTF-8 bytes used, of {count.format(max)} a block.</p> : null}
+        </nav>
+
+        {model.phase === "loading" ? (
+          <div className="settings-state" role="status">
+            <p className="dialog-help">Reading the global rules of {hostLabel}…</p>
+          </div>
+        ) : model.phase === "failed" ? (
+          <div className="settings-state">
+            <h3>The global rules could not be read</h3>
+            <p className="dialog-refusal" role="alert">
+              {model.problem}
+            </p>
+            <button type="button" className="quiet-button" onClick={model.reload}>
+              Try again
+            </button>
+          </div>
+        ) : (
+          <section className="rules-editor" aria-labelledby="rules-editor-title">
+            <header className="rules-editor-head">
+              <div className="rules-editor-about">
+                <h3 id="rules-editor-title">{label}</h3>
+                <p className="dialog-help">
+                  {picked === "all"
+                    ? "Added to the role brief of every team member on this host, ahead of their role's own block."
+                    : `Added to the role brief of every ${label} on this host, after the All roles block.`}
+                </p>
+              </div>
+              <div className="rules-meter" data-tone={tone}>
+                <span className="rules-meter-count">
+                  {count.format(state.bytes)} / {bytesWords(max)}
+                </span>
+                <span className="progress-bar" aria-hidden="true">
+                  <span className="progress-fill" style={{ width: `${Math.min(100, (state.bytes / max) * 100)}%` }} />
+                </span>
+              </div>
+            </header>
+            <textarea
+              key={picked}
+              className="rules-text"
+              aria-label={`Rules for ${label}`}
+              aria-invalid={state.over ? "true" : undefined}
+              aria-describedby={state.over ? "rules-over" : undefined}
+              value={state.text}
+              disabled={model.busy}
+              placeholder={
+                picked === "all"
+                  ? "Standing rules for every team member, in plain words.\nFor example: Use pnpm, never npm. Do not push unless asked."
+                  : `Standing rules for every ${label}, in plain words.`
+              }
+              onChange={(event) => model.edit(picked, event.target.value)}
+            />
+            <div className="rules-editor-foot">
+              <button type="button" className="quiet-button" disabled={model.busy || state.text === ""} onClick={() => model.edit(picked, "")}>
+                Clear block
+              </button>
+              {state.dirty ? (
+                <button type="button" className="quiet-button" disabled={model.busy} onClick={() => model.revert(picked)}>
+                  Revert to saved
+                </button>
+              ) : null}
+              {state.over ? (
+                <p className="dialog-refusal" id="rules-over" role="alert">
+                  {bytesWords(state.bytes)} is {bytesWords(state.bytes - max)} over the limit of {bytesWords(max)}. Shorten this block to save.
+                </p>
+              ) : state.dirty && !state.filled ? (
+                <p className="dialog-note">Empty: saving clears this block on the host.</p>
+              ) : null}
+            </div>
+            <p className="dialog-help rules-reach">
+              A running Chief, Lead or Counsel is told to re-read its role brief when you save. Task terminals already running finish with the rules
+              they started with.
+            </p>
+          </section>
+        )}
+      </div>
+
+      <footer className="settings-foot">
+        <div className="settings-foot-status">
+          {model.over.length > 0 ? (
+            <p className="dialog-refusal rules-over-list">
+              Over the limit:{" "}
+              {model.over.map((key, at) => (
+                <span key={key}>
+                  {at > 0 ? ", " : ""}
+                  <button type="button" className="link-button" onClick={() => setPicked(key)}>
+                    {labelOf(key)}
+                  </button>
+                </span>
+              ))}
+              . Nothing is saved until {model.over.length === 1 ? "it fits" : "they fit"}.
+            </p>
+          ) : null}
+          {model.refusal ? (
+            <p className="dialog-refusal" role="alert">
+              Not saved: {model.refusal}
+            </p>
+          ) : null}
+          {!connected ? (
+            <p className="dialog-note">
+              Not connected to the host.{model.dirty.length > 0 ? " What you typed is kept here until it is back." : " Nothing can be saved until it is back."}
+            </p>
+          ) : null}
+          {model.saved && model.dirty.length === 0 ? (
+            <div className="rules-saved" role="status">
+              <strong>
+                Saved {model.saved.blocks} {model.saved.blocks === 1 ? "block" : "blocks"}.
+              </strong>{" "}
+              {model.saved.notified.length > 0 ? (
+                <>
+                  Told to re-read their role brief:{" "}
+                  <span className="rules-seats">
+                    {model.saved.notified.map((seat) => (
+                      <code key={seat} className="rules-seat">
+                        {seat}
+                      </code>
+                    ))}
+                  </span>
+                </>
+              ) : (
+                "No running Chief, Lead or Counsel needed a note."
+              )}
+            </div>
+          ) : ready && model.over.length === 0 && !model.refusal ? (
+            <p className="dialog-note" data-unsaved={model.dirty.length > 0 ? "true" : undefined}>
+              {model.dirty.length === 0
+                ? "No unsaved changes."
+                : `${model.dirty.length} ${model.dirty.length === 1 ? "block" : "blocks"} edited, not saved yet.`}
+            </p>
+          ) : null}
+        </div>
+        <div className="settings-foot-actions">
+          <button type="button" className="primary-button" title="Save every edited block (Ctrl/⌘ S)" disabled={!canSave} onClick={() => void model.save()}>
+            {model.busy ? "Saving…" : "Save"}
+          </button>
+        </div>
+      </footer>
+    </div>
+  );
+}

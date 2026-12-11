@@ -148,6 +148,9 @@ button:disabled { opacity: .45; cursor: default; }
   white-space: nowrap;
 }
 .spacer { flex: 1; }
+/* The gear, last in the bar: the host's own settings, as tall as the buttons beside it. */
+.command-bar .bar-gear { flex: none; width: 29px; height: 29px; border-radius: 6px; }
+.command-bar .bar-gear:hover:not(:disabled) { background: var(--panel-raised); border-color: #52525b; }
 .quiet-button[data-waiting="true"] { border-color: var(--amber); color: var(--amber); }
 /* Said of the window itself: that what it shows is a preview, or comes through a dev server. */
 .bar-note {

@@ -186,14 +186,16 @@ describe("CF3-style Specs viewer & helpers", () => {
         projectSlug="iym"
         projectName="IYM"
         onOpenProjectSettings={() => undefined}
-        onOpenSpecsSettings={() => undefined}
         onClose={() => undefined}
       />,
     );
 
     const authRow = page.querySelector<HTMLButtonElement>('button.registry-row[data-spec="auth-flow"]');
     expect(authRow).not.toBeNull();
-    expect(page.textContent).toContain("Specs settings…");
+    // App-wide settings live under the gear alone: this dialog opens the project's, no more.
+    const actions = [...page.querySelectorAll<HTMLButtonElement>(".specs-viewer-actions button")].map((b) => b.textContent);
+    expect(actions).toEqual(["Refresh", "Project specs…", "Close"]);
+    expect(page.textContent).not.toContain("Specs settings");
     expect(page.textContent).not.toContain("App defaults");
     expect(page.textContent).toContain("3/5");
     expect(page.querySelector('[role="progressbar"]')).not.toBeNull();
@@ -510,7 +512,6 @@ describe("Offline Mermaid rendering & SVG sanitization", () => {
         projectSlug="iym"
         projectName="IYM"
         onOpenProjectSettings={() => undefined}
-        onOpenSpecsSettings={() => undefined}
         onClose={() => undefined}
       />,
     );
