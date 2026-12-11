@@ -636,6 +636,103 @@ async fn choose_folder(app: tauri::AppHandle) -> Option<String> {
     Some(path.to_string_lossy().into_owned())
 }
 
+const MAX_CLIPBOARD_BYTES: usize = 25 * 1024 * 1024;
+
+#[tauri::command]
+async fn save_clipboard_image(bytes_base64: String, ext: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        save_clipboard_image_in(&std::env::temp_dir().join("consensflow4-paste"), &bytes_base64, &ext)
+    })
+    .await
+    .map_err(|_| "Could not save the clipboard image.")?
+}
+
+fn save_clipboard_image_in(dir: &Path, encoded: &str, ext: &str) -> Result<String, String> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    if !matches!(ext, "png" | "jpg" | "webp" | "gif") {
+        return Err("Unsupported clipboard image format.".into());
+    }
+    const TOO_LARGE: &str = "The clipboard image exceeds 25 MiB.";
+    // Bound the allocation first. The last quartet can still yield one or two extra bytes.
+    if encoded.len() > MAX_CLIPBOARD_BYTES.div_ceil(3) * 4 {
+        return Err(TOO_LARGE.into());
+    }
+    let bytes = STANDARD.decode(encoded).map_err(|_| "Invalid clipboard image data.")?;
+    if bytes.len() > MAX_CLIPBOARD_BYTES {
+        return Err(TOO_LARGE.into());
+    }
+    write_clipboard_image(dir, &bytes, ext)
+        .map_err(|why| format!("Could not save the clipboard image: {why}"))?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "Could not represent the clipboard image path as text.".into())
+}
+
+fn write_clipboard_image(dir: &Path, bytes: &[u8], ext: &str) -> std::io::Result<PathBuf> {
+    #[cfg(unix)]
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+    use std::{fs, io};
+
+    #[cfg(unix)]
+    let created = fs::DirBuilder::new().mode(0o700).create(dir);
+    #[cfg(not(unix))]
+    let created = fs::create_dir(dir);
+    if let Err(why) = created {
+        if why.kind() != io::ErrorKind::AlreadyExists {
+            return Err(why);
+        }
+    }
+    // Never follow a pre-existing link or prune a directory belonging to someone else.
+    let metadata = dir.symlink_metadata()?;
+    if !metadata.is_dir() {
+        return Err(io::Error::other("invalid paste directory"));
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no arguments or preconditions.
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o777 != 0o700 {
+            return Err(io::Error::other("paste directory is not private"));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::other("invalid paste directory"));
+        }
+    }
+    prune_clipboard_images(dir);
+    let path = dir.join(format!("paste-{}.{ext}", uuid::Uuid::new_v4()));
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.write(true).create_new(true).open(&path)?;
+    if let Err(why) = file.write_all(bytes) {
+        drop(file);
+        let _ = fs::remove_file(&path);
+        return Err(why);
+    }
+    Ok(path)
+}
+
+fn prune_clipboard_images(dir: &Path) {
+    use cf_base::time::{Clock, SystemClock};
+    let now = std::time::UNIX_EPOCH + Duration::from_millis(SystemClock.now_ms());
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with("paste-") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else { continue };
+        let Ok(modified) = metadata.modified() else { continue };
+        if metadata.is_file() && now.duration_since(modified).is_ok_and(|age| age > Duration::from_secs(24 * 3600)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Updates (UPD-12): the window's own updater, as the pages ask for it. Every changed snapshot is
 // also emitted as `updates://changed`.
@@ -1109,6 +1206,7 @@ fn main() -> ExitCode {
                 host_connect,
                 host_request,
                 choose_folder,
+                save_clipboard_image,
                 link::open_link,
                 machines_list,
                 machine_select,
@@ -1153,6 +1251,7 @@ fn main() -> ExitCode {
             host_connect,
             host_request,
             choose_folder,
+            save_clipboard_image,
             link::open_link,
             machines_list,
             machine_select,
@@ -1218,6 +1317,80 @@ fn main() -> ExitCode {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    fn paste_dir() -> PathBuf {
+        std::env::temp_dir().join(format!("cf4-paste-test-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn save_clipboard_image_creates_private_unique_files() {
+        let dir = paste_dir();
+        for ext in ["png", "jpg", "webp", "gif"] {
+            let path = PathBuf::from(save_clipboard_image_in(&dir, "iVBORw==", ext).unwrap());
+            assert_eq!(path.parent(), Some(dir.as_path()));
+            assert_eq!(path.extension().unwrap(), ext);
+            let name = path.file_stem().unwrap().to_str().unwrap();
+            assert!(uuid::Uuid::parse_str(name.strip_prefix("paste-").unwrap()).is_ok());
+            assert_eq!(std::fs::read(&path).unwrap(), [0x89, b'P', b'N', b'G']);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o700);
+                assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_clipboard_image_rejects_bad_extension_and_encoding() {
+        let dir = paste_dir();
+        for ext in ["PNG", "jpeg", "svg", "../png", "png/other", ""] {
+            assert!(save_clipboard_image_in(&dir, "YQ==", ext).is_err());
+        }
+        assert!(save_clipboard_image_in(&dir, "???", "png").is_err());
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn save_clipboard_image_enforces_decoded_size() {
+        let dir = paste_dir();
+        // 25 MiB plus one byte encodes to the same length as exactly 25 MiB.
+        let mut encoded = "A".repeat(MAX_CLIPBOARD_BYTES.div_ceil(3) * 4 - 1);
+        encoded.push('=');
+        assert!(save_clipboard_image_in(&dir, &encoded, "png").unwrap_err().contains("25 MiB"));
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn save_clipboard_image_prunes_only_old_pastes() {
+        let dir = paste_dir();
+        let save = || PathBuf::from(save_clipboard_image_in(&dir, "YQ==", "png").unwrap());
+        let old = save();
+        let recent = save();
+        let unrelated = dir.join("other");
+        std::fs::write(&unrelated, b"keep").unwrap();
+        for path in [&old, &unrelated] {
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        }
+        assert!(save().exists());
+        assert!(!old.exists());
+        assert!(recent.exists() && unrelated.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_clipboard_image_refuses_a_link_to_another_directory() {
+        let dir = paste_dir();
+        let link = paste_dir();
+        std::fs::create_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(save_clipboard_image_in(&link, "YQ==", "png").is_err());
+        assert_eq!(dir.read_dir().unwrap().count(), 0);
+        std::fs::remove_file(link).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn the_hosts_program_beside_the_window_is_found_by_its_name_on_each_system() {

@@ -1,8 +1,9 @@
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Bridge } from "../host/bridge";
 import { openExternalLink } from "../host/tauriShell";
+import { attachTerminalFiles } from "./fileDrop";
 import { MIN_COLS, MIN_ROWS, PaneSession, usableGrid } from "./paneSession";
 import { plainWebLinks, terminalLinkHandler } from "./links";
 import { drawDimWords, pageTheme, TERMINAL_FONT } from "./look";
@@ -94,6 +95,9 @@ export function bottomPin(terminal: PinnableTerminal, ended: () => boolean) {
  */
 export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, onNotSent, onSent, onExited }: TerminalPaneProps) {
   const holder = useRef<HTMLDivElement>(null);
+  const [dropping, setDropping] = useState(false);
+  const remote = useRef(isRemote);
+  remote.current = isRemote;
   const session = useRef<PaneSession | null>(null);
   const mountedSince = useRef<number>(since);
   const notSent = useRef(onNotSent);
@@ -212,7 +216,13 @@ export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, 
     const typedBytes = terminal.onBinary((data) =>
       shown.typed(Uint8Array.from(data, (char) => char.charCodeAt(0) & 0xff)),
     );
-
+    const detachFiles = attachTerminalFiles(element, terminal, {
+      isRemote: () => remote.current === true,
+      notSent: (why) => {
+        if (shownPane.current === paneId) notSent.current?.(why);
+      },
+      setHovered: setDropping,
+    });
 
     const sendSize = () => {
       if (ended || element.clientWidth === 0 || element.clientHeight === 0) {
@@ -263,6 +273,7 @@ export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, 
       ended = true;
       clearTimeout(waiting);
       observer.disconnect();
+      detachFiles();
       typed.dispose();
       typedBytes.dispose();
       webLinks.dispose();
@@ -284,7 +295,7 @@ export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, 
 
   return (
     <div className="terminal-wrap">
-      <div ref={holder} className="terminal-host" />
+      <div ref={holder} className="terminal-host" data-drop={dropping ? "over" : undefined} />
     </div>
   );
 }
