@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
-// A task's drawer as a task view and a conversation: its Show terminal and History, its Details
-// and Messages tabs, its thread's long messages folded, its Markdown, its width, and the local
-// time its thread is told in.
+// A task's drawer as a task view and a conversation: its Show terminal and History, its Cancel
+// task asked in place, its Details and Messages tabs, its thread's long messages folded, its
+// Markdown, its width, and the local time its thread is told in.
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -93,13 +93,17 @@ const makeBoard = (tasks: TaskView[], members: MemberView[] = [member("chief", {
   change,
 });
 
-function makeHost(log: MessageView[] = THREAD) {
+/** The board's answer to a cancel: the task, and what it says was cancelled with it. */
+const cancelled = (of: TaskView, more: { cascaded?: string[]; already_cancelled?: boolean } = {}): HostResponse => ({ kind: "board", reply: { reply: "taskCancelled", task: of, ...more } });
+
+function makeHost(log: MessageView[] = THREAD, onCancel?: () => HostResponse | Promise<HostResponse>) {
   const calls: BoardCall[] = [];
   const bridge: Bridge = {
     onEvent: () => () => undefined,
     request: (request): Promise<HostResponse> => {
       if (request.op !== "board") return Promise.resolve({ kind: "ok" });
       calls.push(request.call);
+      if (request.call.call === "taskCancel" && onCancel) return Promise.resolve(onCancel());
       if (request.call.call === "logPage") {
         const taskId = request.call.task_id;
         return Promise.resolve({ kind: "board", reply: { reply: "logPage", messages: log.filter((one) => one.taskId === taskId), has_more: false } });
@@ -110,7 +114,8 @@ function makeHost(log: MessageView[] = THREAD) {
       return Promise.resolve({ kind: "ok" });
     },
   };
-  return { bridge, calls, logCalls: () => calls.filter((one) => one.call === "logPage").length };
+  // The drawer also reads its task's page of the board's log for its thread; that read changes nothing.
+  return { bridge, calls, logCalls: () => calls.filter((one) => one.call === "logPage").length, asked: () => calls.filter((one) => one.call !== "logPage") };
 }
 
 let root: Root | null = null;
@@ -234,6 +239,380 @@ describe("History in a task's drawer", () => {
     expect(document.activeElement).toBe(button(page, "History"));
     press(document.activeElement, "Escape");
     expect(closed).toBe(1);
+  });
+});
+
+describe("Cancel task in a task's drawer", () => {
+  const AFTER = " It cannot be undone. Files in the project's folder stay untouched.";
+  const row = (scope: ParentNode) => scope.querySelector<HTMLElement>("[data-cancel]");
+  const question = (scope: ParentNode) => row(scope)?.querySelector(".drawer-hint")?.textContent;
+  const buttons = (scope: ParentNode | null | undefined) => [...(scope?.querySelectorAll<HTMLButtonElement>("button") ?? [])];
+  const under = (id: string, state: TaskView["state"], feature = "T-4") => task(id, state, { parentFeatureId: feature });
+  const feature = (state: TaskView["state"] = "working") => task("T-4", state, { assignee: "lead1" });
+  const team = [member("chief", { role: "chief" }), member("lead1", { role: "lead" }), member("w1")];
+  // Pressed as in a window, where the button pressed takes the keyboard before it answers.
+  const hit = (scope: ParentNode, words: string) => {
+    const one = button(scope, words);
+    one?.focus();
+    one?.click();
+  };
+
+  it("is offered quietly for a task under way, asks in its place, and cancels on Confirm", async () => {
+    const one = task("T-1");
+    const host = makeHost(THREAD, () => cancelled(task("T-1", "cancelled")));
+    const said: string[] = [];
+    let closed = 0;
+    let changed = 0;
+    const page = mount(<TaskDrawer bridge={host.bridge} board={makeBoard([one])} task={one} onSaid={(words) => said.push(words)} onClose={() => (closed += 1)} onChanged={() => (changed += 1)} />);
+    await settle();
+    expect(row(page)?.getAttribute("data-cancel")).toBe("ready");
+    expect(buttons(row(page)).map((each) => [each.textContent, each.className])).toEqual([["Cancel task", "quiet-button"]]);
+
+    // Asked in its place: no dialog, nothing sent, and the two answers cannot be read as each other.
+    act(() => hit(page, "Cancel task"));
+    expect(row(page)?.getAttribute("data-cancel")).toBe("confirm");
+    expect(question(page)).toBe(`Cancel T-1?${AFTER}`);
+    expect(buttons(row(page)).map((each) => [each.textContent, each.className])).toEqual([
+      ["Confirm cancel", "danger-button"],
+      ["Keep task", "quiet-button"],
+    ]);
+    expect(page.querySelector("dialog")).toBeNull();
+    expect(host.asked()).toEqual([]);
+
+    await act(async () => hit(page, "Confirm cancel"));
+    expect(host.asked()).toStrictEqual([{ call: "taskCancel", task_id: "T-1" }]);
+    expect(said).toEqual(["Cancelled T-1."]);
+    expect(changed).toBe(1);
+    expect(closed).toBe(0);
+    // Nothing is left to cancel here, before the board is read again too; Esc still closes the drawer.
+    expect(row(page)).toBeNull();
+    expect(document.activeElement).toBe(page.querySelector(".drawer"));
+    press(document.activeElement, "Escape");
+    expect(closed).toBe(1);
+  });
+
+  it("names the open subtasks that go with a lead's feature, in their order, and no others", () => {
+    const tasks = [
+      feature(),
+      under("T-10", "working"),
+      under("T-9", "lined"),
+      under("T-5", "finished"),
+      under("T-6", "checked"),
+      under("T-7", "cancelled"),
+      under("T-8", "done"),
+      under("T-11", "reopened"),
+      // Another feature's, and one that is no feature's.
+      under("T-12", "working", "T-3"),
+      task("T-13"),
+    ];
+    const drawer = (all: TaskView[]) => <TaskDrawer bridge={makeHost().bridge} board={makeBoard(all, team)} task={feature()} onClose={() => undefined} onChanged={() => undefined} />;
+    const page = mount(drawer(tasks));
+    expect(button(page, "Cancel task")).toBeDefined();
+    act(() => hit(page, "Cancel task"));
+    expect(question(page)).toBe(`Cancel T-4 and 4 open subtasks (T-8, T-9, T-10, T-11)?${AFTER}`);
+
+    // The question follows the board while it is open: one left open is said as one.
+    act(() => root?.render(drawer([feature(), under("T-8", "finished"), under("T-9", "waiting"), under("T-10", "cancelled")])));
+    expect(question(page)).toBe(`Cancel T-4 and 1 open subtask (T-9)?${AFTER}`);
+    act(() => root?.render(drawer([feature(), under("T-9", "finished")])));
+    expect(question(page)).toBe(`Cancel T-4?${AFTER}`);
+  });
+
+  it("leaves out a subtask a lead holds: it is a feature of its own, and the board does not cancel it", () => {
+    const leads = [...team, member("lead2", { role: "lead" }), member("lead2-b", { role: "lead", backupOf: "lead2" })];
+    const lone = (all: TaskView[], of: TaskView) => <TaskDrawer bridge={makeHost().bridge} board={makeBoard(all, leads)} task={of} onClose={() => undefined} onChanged={() => undefined} />;
+    const held = [
+      // By the team's list: a lead, and a lead's backup.
+      under("T-6", "working", "T-4"),
+      under("T-7", "lined", "T-4"),
+      // By the task's own word, with its holder not on the list.
+      { ...under("T-8", "waiting"), assignee: "gone", assigneeRole: "lead" as const },
+    ];
+    held[0]!.assignee = "lead2";
+    held[1]!.assignee = "lead2-b";
+    const page = mount(lone([feature(), under("T-5", "working"), ...held], feature()));
+    act(() => hit(page, "Cancel task"));
+    expect(question(page)).toBe(`Cancel T-4 and 1 open subtask (T-5)?${AFTER}`);
+    act(() => root?.unmount());
+    document.body.replaceChildren();
+
+    // Only those left under it: the feature goes alone, and one cancelled earlier has nothing left to cancel.
+    const alone = mount(lone([feature(), ...held], feature()));
+    act(() => hit(alone, "Cancel task"));
+    expect(question(alone)).toBe(`Cancel T-4?${AFTER}`);
+    act(() => root?.unmount());
+    document.body.replaceChildren();
+    const over = mount(lone([feature("cancelled"), ...held], feature("cancelled")));
+    expect(row(over)).toBeNull();
+    expect(button(over, "Delete task")).toBeDefined();
+  });
+
+  it("is offered for every task not over, and for none that is", () => {
+    const show = () => undefined;
+    for (const state of ["backlog", "queued", "lined", "working", "waiting", "reopened", "done"] as const) {
+      const one = task("T-1", state);
+      const page = mount(<TaskDrawer bridge={makeHost().bridge} board={makeBoard([one])} task={one} onClose={show} onChanged={show} />);
+      expect(button(page, "Cancel task"), state).toBeDefined();
+      act(() => root?.unmount());
+      document.body.replaceChildren();
+    }
+    for (const state of ["finished", "checked", "cancelled"] as const) {
+      // Over, with nothing left open under it.
+      const one = task("T-4", state);
+      const page = mount(<TaskDrawer bridge={makeHost().bridge} board={makeBoard([one, under("T-5", "finished"), under("T-6", "cancelled")])} task={one} onClose={show} onChanged={show} />);
+      expect(row(page), state).toBeNull();
+      expect(buttons(page).filter((each) => each.textContent?.startsWith("Cancel")), state).toEqual([]);
+      act(() => root?.unmount());
+      document.body.replaceChildren();
+    }
+  });
+
+  it("offers a cancelled feature the subtasks an earlier cancel left open, and says it so", async () => {
+    const parent = feature("cancelled");
+    const host = makeHost(THREAD, () => cancelled(parent, { cascaded: ["T-5", "T-9"], already_cancelled: true }));
+    const said: string[] = [];
+    const page = mount(
+      <TaskDrawer bridge={host.bridge} board={makeBoard([parent, under("T-9", "working"), under("T-5", "waiting"), under("T-6", "finished")], team)} task={parent} onSaid={(words) => said.push(words)} onClose={() => undefined} onChanged={() => undefined} />,
+    );
+    await settle();
+    // Not "Cancel task": the task is cancelled already.
+    expect(buttons(row(page)).map((each) => each.textContent)).toEqual(["Cancel 2 open subtasks"]);
+    act(() => hit(page, "Cancel 2 open subtasks"));
+    expect(question(page)).toBe(`Cancel the 2 open subtasks left under T-4 (T-5, T-9)?${AFTER}`);
+    expect(buttons(row(page)).map((each) => each.textContent)).toEqual(["Confirm cancel", "Keep subtasks"]);
+
+    await act(async () => hit(page, "Confirm cancel"));
+    expect(host.asked()).toStrictEqual([{ call: "taskCancel", task_id: "T-4" }]);
+    expect(said).toEqual(["Cancelled the subtasks left under T-4: T-5, T-9."]);
+    expect(row(page)).toBeNull();
+    // It is over: Delete task is what is left to do with it.
+    expect(button(page, "Delete task")).toBeDefined();
+  });
+
+  it("says one subtask left open as one", () => {
+    const parent = feature("cancelled");
+    const page = mount(<TaskDrawer bridge={makeHost().bridge} board={makeBoard([parent, under("T-5", "lined")], team)} task={parent} onClose={() => undefined} onChanged={() => undefined} />);
+    act(() => hit(page, "Cancel 1 open subtask"));
+    expect(question(page)).toBe(`Cancel the 1 open subtask left under T-4 (T-5)?${AFTER}`);
+    expect(buttons(row(page)).map((each) => each.textContent)).toEqual(["Confirm cancel", "Keep subtask"]);
+  });
+
+  it("tells what was cancelled as the board answered it, not as it was counted here", async () => {
+    // Here one subtask is open; the board cancelled three, or none, or said the feature was cancelled before.
+    const cases: Array<[HostResponse, string]> = [
+      [cancelled(feature("cancelled"), { cascaded: ["T-5", "T-6", "T-7"] }), "Cancelled T-4 and its subtasks T-5, T-6, T-7."],
+      [cancelled(feature("cancelled"), { cascaded: ["T-6"] }), "Cancelled T-4 and its subtask T-6."],
+      [cancelled(feature("cancelled")), "Cancelled T-4."],
+      [cancelled(feature("cancelled"), { cascaded: ["T-6"], already_cancelled: true }), "Cancelled the subtask left under T-4: T-6."],
+    ];
+    for (const [answer, words] of cases) {
+      const said: string[] = [];
+      const page = mount(
+        <TaskDrawer bridge={makeHost(THREAD, () => answer).bridge} board={makeBoard([feature(), under("T-5", "working")], team)} task={feature()} onSaid={(each) => said.push(each)} onClose={() => undefined} onChanged={() => undefined} />,
+      );
+      act(() => hit(page, "Cancel task"));
+      expect(question(page)).toBe(`Cancel T-4 and 1 open subtask (T-5)?${AFTER}`);
+      await act(async () => hit(page, "Confirm cancel"));
+      expect(said, words).toEqual([words]);
+      act(() => root?.unmount());
+      document.body.replaceChildren();
+    }
+  });
+
+  it("keeps the task on Keep task: nothing is sent, and the keyboard stays in the drawer for Esc", async () => {
+    const one = task("T-1");
+    const host = makeHost(THREAD, () => cancelled(task("T-1", "cancelled")));
+    let closed = 0;
+    let changed = 0;
+    const page = mount(<TaskDrawer bridge={host.bridge} board={makeBoard([one])} task={one} onClose={() => (closed += 1)} onChanged={() => (changed += 1)} />);
+    await settle();
+    act(() => hit(page, "Cancel task"));
+    // The keyboard goes to the way out of the question, not to its Confirm.
+    expect(document.activeElement).toBe(button(page, "Keep task"));
+
+    act(() => hit(page, "Keep task"));
+    expect(row(page)?.getAttribute("data-cancel")).toBe("ready");
+    expect(document.activeElement).toBe(button(page, "Cancel task"));
+    expect(host.asked()).toEqual([]);
+    expect(changed).toBe(0);
+
+    // Asked again, Esc where the keyboard is closes the drawer, and nothing is sent then either.
+    act(() => hit(page, "Cancel task"));
+    press(document.activeElement, "Escape");
+    expect(closed).toBe(1);
+    expect(host.asked()).toEqual([]);
+  });
+
+  it("holds its buttons while the board answers, and says why when the board refuses", async () => {
+    const one = task("T-1");
+    let answer: (response: HostResponse) => void = () => undefined;
+    const host = makeHost(THREAD, () => new Promise<HostResponse>((resolve) => (answer = resolve)));
+    const said: string[] = [];
+    let changed = 0;
+    const page = mount(<TaskDrawer bridge={host.bridge} board={makeBoard([one])} task={one} onSaid={(words) => said.push(words)} onClose={() => undefined} onChanged={() => (changed += 1)} />);
+    await settle();
+    act(() => hit(page, "Cancel task"));
+    await act(async () => hit(page, "Confirm cancel"));
+    expect(buttons(row(page)).map((each) => [each.textContent, each.disabled])).toEqual([
+      ["Cancelling…", true],
+      ["Keep task", true],
+    ]);
+
+    await act(async () => answer({ kind: "error", code: "refused", message: "T-1 is already finished and cannot be cancelled" }));
+    expect(page.querySelector(".drawer-top .problem")?.textContent).toBe("T-1 is already finished and cannot be cancelled");
+    // The question stays, to be answered again or left.
+    expect(buttons(row(page)).map((each) => [each.textContent, each.disabled])).toEqual([
+      ["Confirm cancel", false],
+      ["Keep task", false],
+    ]);
+    expect(said).toEqual([]);
+    expect(changed).toBe(0);
+    expect(host.asked()).toHaveLength(1);
+  });
+
+  it("asks one question at a time: cancelling and deleting never stand open together", () => {
+    const parent = feature("cancelled");
+    const page = mount(<TaskDrawer bridge={makeHost().bridge} board={makeBoard([parent, under("T-5", "working")], team)} task={parent} onClose={() => undefined} onChanged={() => undefined} />);
+    const sweep = "Cancel 1 open subtask";
+    expect(button(page, sweep)).toBeDefined();
+    expect(button(page, "Delete task")).toBeDefined();
+
+    // Delete's question takes Cancel away, and its way out is not a "Cancel" either.
+    act(() => hit(page, "Delete task"));
+    expect(page.querySelector("[data-delete]")?.getAttribute("data-delete")).toBe("confirm");
+    expect(row(page)).toBeNull();
+    expect(buttons(page.querySelector("[data-delete]")).map((each) => each.textContent)).toEqual(["Confirm delete", "Keep task"]);
+    expect(document.activeElement).toBe(button(page, "Keep task"));
+    act(() => hit(page, "Keep task"));
+    expect(document.activeElement).toBe(button(page, "Delete task"));
+    expect(button(page, sweep)).toBeDefined();
+
+    // And Cancel's question takes Delete away.
+    act(() => hit(page, sweep));
+    expect(row(page)?.getAttribute("data-cancel")).toBe("confirm");
+    expect(page.querySelector("[data-delete]")).toBeNull();
+    act(() => hit(page, "Keep subtask"));
+    expect(button(page, "Delete task")).toBeDefined();
+    expect(document.activeElement).toBe(button(page, sweep));
+  });
+
+  it("offers Cancel again once the board has been read again and leaves something to cancel", async () => {
+    const leads = [...team, member("lead2", { role: "lead" })];
+    const host = makeHost(THREAD, () => cancelled(feature("cancelled")));
+    const drawer = (of: TaskView, child: Partial<TaskView>, members: MemberView[], change: number) => (
+      <TaskDrawer bridge={host.bridge} board={makeBoard([of, { ...under("T-5", "working"), ...child }], members, change)} task={of} onClose={() => undefined} onChanged={() => undefined} />
+    );
+    // Its one open subtask is a lead's own: the feature is cancelled alone.
+    const page = mount(drawer(feature(), { assignee: "lead2" }, leads, 1));
+    await settle();
+    act(() => hit(page, "Cancel task"));
+    await act(async () => hit(page, "Confirm cancel"));
+    // Until the board is read again, a second press would only be refused: none is offered, drawn again or not.
+    expect(row(page)).toBeNull();
+    act(() => root?.render(drawer(feature(), { assignee: "lead2" }, leads, 1)));
+    expect(row(page)).toBeNull();
+
+    // Read again, with that lead removed and its task back in the backlog: the board's tasks alone say what can be.
+    act(() => root?.render(drawer(feature("cancelled"), { state: "backlog", assignee: null }, team, 2)));
+    await settle();
+    expect(buttons(row(page)).map((each) => each.textContent)).toEqual(["Cancel 1 open subtask"]);
+  });
+
+  it("keeps the keyboard in the drawer when the board takes away the button that held it", async () => {
+    const cases: Array<[string, TaskView, TaskView]> = [
+      ["Cancel task", task("T-1", "working"), task("T-1", "finished")],
+      ["Accept its result", task("T-1", "done", { result: "built" }), task("T-1", "finished", { result: "built" })],
+      ["Give it to this worker", task("T-1", "backlog", { assignee: null }), task("T-1", "lined")],
+    ];
+    for (const [words, before, after] of cases) {
+      const host = makeHost();
+      let closed = 0;
+      const drawer = (of: TaskView, change: number) => <TaskDrawer bridge={host.bridge} board={makeBoard([of], undefined, change)} task={of} onClose={() => (closed += 1)} onChanged={() => undefined} />;
+      const page = mount(drawer(before, 1));
+      await settle();
+      button(page, words)?.focus();
+      expect(document.activeElement, words).toBe(button(page, words));
+
+      act(() => root?.render(drawer(after, 2)));
+      await settle();
+      expect(button(page, words), words).toBeUndefined();
+      expect(document.activeElement, words).toBe(page.querySelector(".drawer"));
+      press(document.activeElement, "Escape");
+      expect(closed, words).toBe(1);
+      act(() => root?.unmount());
+      document.body.replaceChildren();
+    }
+  });
+
+  it("leaves the keyboard where the person took it, elsewhere or to nothing, as the board changes", async () => {
+    const host = makeHost();
+    const drawer = (of: TaskView, change: number) => <TaskDrawer bridge={host.bridge} board={makeBoard([of], undefined, change)} task={of} onClose={() => undefined} onChanged={() => undefined} />;
+    // In another panel: the dock's terminal, say.
+    const elsewhere = document.createElement("input");
+    document.body.append(elsewhere);
+    mount(drawer(task("T-1", "working"), 1));
+    await settle();
+    elsewhere.focus();
+    act(() => root?.render(drawer(task("T-1", "finished"), 2)));
+    await settle();
+    expect(document.activeElement).toBe(elsewhere);
+    act(() => root?.unmount());
+    document.body.replaceChildren();
+
+    // To nothing (a press on an empty part of the page), after it was on a button the board then takes away.
+    const again = mount(drawer(task("T-1", "working"), 1));
+    await settle();
+    button(again, "Cancel task")?.focus();
+    button(again, "Cancel task")?.blur();
+    expect(document.activeElement).toBe(document.body);
+    act(() => root?.render(drawer(task("T-1", "finished"), 2)));
+    await settle();
+    expect(button(again, "Cancel task")).toBeUndefined();
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("drops a question the board made untrue, and does not ask it again unasked", async () => {
+    const host = makeHost();
+    const drawer = (of: TaskView, change: number) => <TaskDrawer bridge={host.bridge} board={makeBoard([of], team, change)} task={of} onClose={() => undefined} onChanged={() => undefined} />;
+    const page = mount(drawer(feature("working"), 1));
+    await settle();
+    act(() => hit(page, "Cancel task"));
+    expect(row(page)?.getAttribute("data-cancel")).toBe("confirm");
+    expect(document.activeElement).toBe(button(page, "Keep task"));
+
+    // Its lead finishes it: nothing is left to cancel, so nothing is asked; the keyboard stays in the drawer.
+    act(() => root?.render(drawer(feature("finished"), 2)));
+    await settle();
+    expect(row(page)).toBeNull();
+    expect(document.activeElement).toBe(page.querySelector(".drawer"));
+
+    // The Chief sends it back: Cancel is offered at rest. The old question is not back, and takes no keyboard.
+    act(() => root?.render(drawer(feature("reopened"), 3)));
+    await settle();
+    expect(row(page)?.getAttribute("data-cancel")).toBe("ready");
+    expect(button(page, "Keep task")).toBeUndefined();
+    expect(document.activeElement).toBe(page.querySelector(".drawer"));
+    expect(host.asked()).toEqual([]);
+  });
+
+  it("leaves the keyboard elsewhere when the board closes a question the person had walked away from", async () => {
+    const host = makeHost();
+    const drawer = (of: TaskView, change: number) => <TaskDrawer bridge={host.bridge} board={makeBoard([of], team, change)} task={of} onClose={() => undefined} onChanged={() => undefined} />;
+    const elsewhere = document.createElement("input");
+    document.body.append(elsewhere);
+    const page = mount(drawer(feature("working"), 1));
+    await settle();
+    act(() => hit(page, "Cancel task"));
+    elsewhere.focus();
+
+    act(() => root?.render(drawer(feature("finished"), 2)));
+    await settle();
+    expect(row(page)).toBeNull();
+    expect(document.activeElement).toBe(elsewhere);
+    act(() => root?.render(drawer(feature("reopened"), 3)));
+    await settle();
+    expect(row(page)?.getAttribute("data-cancel")).toBe("ready");
+    expect(document.activeElement).toBe(elsewhere);
   });
 });
 

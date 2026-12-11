@@ -59,7 +59,14 @@ export function TaskDrawer({
 }) {
   const project = board.project.slug;
   const [busy, setBusy] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState(false);
+  // One question at a time, in the place of the button that asks it: cancel it, or delete it.
+  const [confirming, setConfirming] = useState<"cancel" | "delete" | null>(null);
+  // The board said it is cancelled: nothing is left to cancel here until the board is read again
+  // (a second press would only be refused). From then on the board's tasks alone say what can be.
+  const [cancelledHere, setCancelledHere] = useState(false);
+  useEffect(() => {
+    setCancelledHere(false);
+  }, [board.change]);
   const [said, setSaid] = useState<string[] | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [note, setNote] = useState("");
@@ -70,6 +77,25 @@ export function TaskDrawer({
   const holder = board.members.find((one) => one.name === task.assignee);
   const isTerminal = columnOf(task.state) === "finished";
   const keepReason = isTerminal ? finishedTaskKeepReason(task, board.tasks) : null;
+  // A feature's subtasks still open are cancelled with it; one a lead holds is a feature of its
+  // own and stays, as the board has it. A feature cancelled earlier may have left some open:
+  // those alone can still be cancelled from it.
+  const leadHolds = (other: TaskView) => other.assigneeRole === "lead" || board.members.some((one) => one.name === other.assignee && one.role === "lead");
+  const openSubtasks = board.tasks
+    .filter((other) => other.parentFeatureId === task.id && columnOf(other.state) !== "finished" && !leadHolds(other))
+    .map((other) => other.id)
+    .sort((a, b) => taskNumber(a) - taskNumber(b));
+  const leftovers = task.state === "cancelled" && openSubtasks.length > 0;
+  const canCancel = !cancelledHere && (!isTerminal || leftovers);
+  const subtaskWords = openSubtasks.length === 1 ? "open subtask" : "open subtasks";
+  // What is open, as the board stands now: a question no longer true is not left on show, and is
+  // dropped, so that it does not open again by itself once the board makes it true again.
+  const asking = confirming === "cancel" && canCancel ? "cancel" : confirming === "delete" && isTerminal ? "delete" : null;
+  useEffect(() => {
+    if (confirming !== null && asking === null) {
+      setConfirming(null);
+    }
+  }, [confirming, asking]);
   const run = async (call: Parameters<typeof ask>[2], after?: (reply: Extract<Awaited<ReturnType<typeof ask>>, { ok: true }>["reply"]) => void) => {
     setBusy(true);
     setProblem(null);
@@ -89,6 +115,15 @@ export function TaskDrawer({
     run({ call: "taskAccept", task_id: task.id }, (reply) => {
       if (reply.reply === "accept") {
         setSaid(acceptedAs(task.id));
+      }
+    });
+  // What was cancelled is told as the board answered it, not as it was counted here.
+  const cancel = () =>
+    run({ call: "taskCancel", task_id: task.id }, (reply) => {
+      if (reply.reply === "taskCancelled") {
+        setConfirming(null);
+        setCancelledHere(true);
+        onSaid?.(cancelledAs(reply.task.id, reply.cascaded ?? [], reply.already_cancelled === true));
       }
     });
 
@@ -189,6 +224,31 @@ export function TaskDrawer({
   useEffect(() => {
     drawer.current?.focus({ preventScroll: true });
   }, []);
+  // Whether the keyboard is in the drawer, looked at before this render changes the page.
+  const hadKeyboard = drawer.current?.contains(document.activeElement) ?? false;
+  // A question takes the keyboard to its way out as it opens, and gives it back to the button
+  // that asked when that button is there again.
+  const keepButton = useRef<HTMLButtonElement>(null);
+  const cancelButton = useRef<HTMLButtonElement>(null);
+  const deleteButton = useRef<HTMLButtonElement>(null);
+  const wasAsking = useRef<typeof asking>(null);
+  useEffect(() => {
+    const was = wasAsking.current;
+    wasAsking.current = asking;
+    if (asking) {
+      keepButton.current?.focus({ preventScroll: true });
+    } else if (was) {
+      (was === "cancel" ? cancelButton.current : deleteButton.current)?.focus({ preventScroll: true });
+    }
+  }, [asking]);
+  // The keyboard stays in the drawer when what held it goes (a button the board's change took
+  // away, a question answered), so Esc goes on closing it. Only what this render dropped is
+  // picked up: a keyboard the person took elsewhere, or to nothing, is left where it is.
+  useEffect(() => {
+    if (hadKeyboard && document.activeElement === document.body) {
+      drawer.current?.focus({ preventScroll: true });
+    }
+  });
   return (
     <>
       <aside
@@ -267,9 +327,36 @@ export function TaskDrawer({
             </div>
           ) : null}
 
-          {isTerminal ? (
-            <div className="drawer-actions" data-delete={confirmDelete ? "confirm" : "ready"}>
-              {confirmDelete ? (
+          {canCancel && asking !== "delete" ? (
+            <div className="drawer-actions" data-cancel={asking === "cancel" ? "confirm" : "ready"}>
+              {asking === "cancel" ? (
+                <>
+                  <span className="drawer-hint">
+                    {leftovers
+                      ? `Cancel the ${openSubtasks.length} ${subtaskWords} left under ${task.id} (${openSubtasks.join(", ")})?`
+                      : openSubtasks.length > 0
+                        ? `Cancel ${task.id} and ${openSubtasks.length} ${subtaskWords} (${openSubtasks.join(", ")})?`
+                        : `Cancel ${task.id}?`}{" "}
+                    It cannot be undone. Files in the project's folder stay untouched.
+                  </span>
+                  <button type="button" className="danger-button" disabled={busy} onClick={() => void cancel()}>
+                    {busy ? "Cancelling…" : "Confirm cancel"}
+                  </button>
+                  <button type="button" className="quiet-button" ref={keepButton} disabled={busy} onClick={() => setConfirming(null)}>
+                    {leftovers ? (openSubtasks.length === 1 ? "Keep subtask" : "Keep subtasks") : "Keep task"}
+                  </button>
+                </>
+              ) : (
+                <button type="button" className="quiet-button" ref={cancelButton} disabled={busy} onClick={() => setConfirming("cancel")}>
+                  {leftovers ? `Cancel ${openSubtasks.length} ${subtaskWords}` : "Cancel task"}
+                </button>
+              )}
+            </div>
+          ) : null}
+
+          {isTerminal && asking !== "cancel" ? (
+            <div className="drawer-actions" data-delete={asking === "delete" ? "confirm" : "ready"}>
+              {asking === "delete" ? (
                 <>
                   <span className="drawer-hint">Delete {task.id} from the board? Files on disk and conversation history stay untouched.</span>
                   <button
@@ -285,14 +372,14 @@ export function TaskDrawer({
                   >
                     {busy ? "Deleting…" : "Confirm delete"}
                   </button>
-                  <button type="button" className="quiet-button" disabled={busy} onClick={() => setConfirmDelete(false)}>
-                    Cancel
+                  <button type="button" className="quiet-button" ref={keepButton} disabled={busy} onClick={() => setConfirming(null)}>
+                    Keep task
                   </button>
                 </>
               ) : (
                 <>
                   {keepReason ? <span className="drawer-hint">Cannot delete yet: {keepReason}.</span> : null}
-                  <button type="button" className="danger-button" disabled={busy || keepReason !== null} onClick={() => setConfirmDelete(true)}>
+                  <button type="button" className="danger-button" ref={deleteButton} disabled={busy || keepReason !== null} onClick={() => setConfirming("delete")}>
                     Delete task
                   </button>
                 </>
@@ -458,6 +545,20 @@ export function TaskDrawer({
       {readingHistory && holder ? <HistoryDialog bridge={bridge} project={project} member={holder} onClose={() => setReadingHistory(false)} /> : null}
     </>
   );
+}
+
+/** A task's number, to list tasks in their order as the board does. */
+const taskNumber = (id: string) => Number(id.replace(/^T-/i, "")) || 0;
+
+/**
+ * What a cancel did, as the board answered it: the task, and with it its subtasks left open
+ * (`cascaded`); `before` when it was cancelled earlier and only those were cancelled now.
+ */
+function cancelledAs(id: string, cascaded: readonly string[], before: boolean): string {
+  if (cascaded.length === 0) return `Cancelled ${id}.`;
+  const subtasks = cascaded.length === 1 ? "subtask" : "subtasks";
+  const named = cascaded.join(", ");
+  return before ? `Cancelled the ${subtasks} left under ${id}: ${named}.` : `Cancelled ${id} and its ${subtasks} ${named}.`;
 }
 
 /** Messages in runs of the same local day, in their order; a time that cannot be placed is a day of its own. */

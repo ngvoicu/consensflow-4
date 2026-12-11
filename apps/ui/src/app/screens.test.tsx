@@ -460,7 +460,7 @@ describe("a task's drawer", () => {
     expect(text(page.querySelector(".drawer-meta"))).toBe("Working · assigned to @w1 (Codex)");
     expect(page.querySelector(".drawer")?.getAttribute("data-state")).toBe("working");
     // Its head: how wide it is, Close, and its holder's History (no terminal to show without a dock).
-    expect(texts(page, ".drawer-top button")).toEqual(["Wide view", "Close", "History"]);
+    expect(texts(page, ".drawer-top button")).toEqual(["Wide view", "Close", "History", "Cancel task"]);
   });
 
   it("offers a done task's result to be accepted, or the task to be sent back", () => {
@@ -481,11 +481,11 @@ describe("a task's drawer", () => {
     expect(text(page.querySelector(".drawer-meta"))).toBe("Backlog · unassigned");
   });
 
-  it("offers nothing to do with a task under way, and only Delete task on a finished one", () => {
-    expect(texts(drawer(task(2, "working", "w1")), ".drawer button")).toEqual(["Wide view", "Close", "History", "Details", "Messages"]);
+  it("offers only Cancel task on a task under way, and only Delete task on a finished one", () => {
+    expect(texts(drawer(task(2, "working", "w1")), ".drawer button")).toEqual(["Wide view", "Close", "History", "Cancel task", "Details", "Messages"]);
     expect(texts(drawer(task(2, "finished", "w1")), ".drawer button")).toEqual(["Wide view", "Close", "History", "Delete task", "Details", "Messages"]);
     // Nobody holds it: no History either.
-    expect(texts(drawer(task(2, "backlog", null)), ".drawer-top button")).toEqual(["Wide view", "Close", "Give it to this worker"]);
+    expect(texts(drawer(task(2, "backlog", null)), ".drawer-top button")).toEqual(["Wide view", "Close", "Give it to this worker", "Cancel task"]);
   });
 });
 

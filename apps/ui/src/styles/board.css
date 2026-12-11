@@ -695,6 +695,9 @@ tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), tran
 .drawer-actions[data-actions="views"] { margin-top: 10px; }
 .drawer-actions[data-actions="views"] .quiet-button { padding: 4px 10px; }
 .drawer-actions > .danger-button { margin-left: auto; }
+/* Cancel task rests in the corner Delete task takes once the task is over, away from Accept and
+   Give: right under them it would read as their way out. */
+.drawer-actions[data-cancel="ready"] > .quiet-button { margin-left: auto; }
 .drawer-actions select, .drawer-section select {
   padding: 5px 9px;
   border-radius: 6px;
