@@ -579,8 +579,10 @@ mod tests {
         // resolves it.
         // And no question before acting: `--dangerously-skip-permissions`, as ConsensFlow 3
         // starts every agy window.
-        // The folder of the launch's own that holds the role's rule is added via `--add-dir`
-        // without duplicating `cwd` (which agy already puts first); both remain in trustedWorkspaces.
+        // The folder of the launch's own that holds the role's rule is added via `--add-dir`, and
+        // `cwd` is not handed again; both remain in trustedWorkspaces. agy has been seen listing
+        // `cwd` first (`--print`, agy 1.5.29, probed 2026-12-11) and after the added folders (a
+        // live window, agy 1.5.26 and 1.5.28); why is not known, hence the rule's first line.
         let role = Path::new("/launch/w1").join("role");
         let role = role.to_string_lossy();
         let trusted = |cwd: &str| serde_json::json!({ "trustedWorkspaces": [cwd, role.as_ref()] }).to_string();
