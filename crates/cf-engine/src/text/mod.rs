@@ -480,10 +480,10 @@ mod tests {
         assert!(specs_off.contains("do not edit project files directly"), "{specs_off}");
         assert!(!specs_off.contains("spec"), "{specs_off}");
 
-        let handover = |has_history| {
+        let handover_as = |role, has_history| {
             handover_body(&Handover {
-                role: MemberRole::Chief,
-                name: "chief",
+                role,
+                name: "c1",
                 from: "claude",
                 to: "codex",
                 cause: None,
@@ -493,9 +493,40 @@ mod tests {
                 has_history,
             })
         };
+        let handover = |has_history| handover_as(MemberRole::Chief, has_history);
         let open = "ends with a message the user typed in the terminal and no reply, that message is still open";
         assert!(handover(true).contains(open), "{}", handover(true));
         assert!(!handover(false).contains(open), "{}", handover(false));
+
+        // An empty board does not say "nothing waits" over a line the user typed in the
+        // terminal and that has no reply (`T-415`): with a history to look in, it says to look.
+        let plain = "\nNothing on the board waits on you.\n";
+        let still_check = "\nNothing on the board waits on you — still check the end of your history for any \
+                           unanswered message the user typed in the terminal.\n";
+        for role in [MemberRole::Chief, MemberRole::Counsel] {
+            let with = handover_as(role, true);
+            assert!(with.contains(still_check) && !with.contains(plain), "{with}");
+            let without = handover_as(role, false);
+            assert!(without.contains(plain) && !without.contains("still check"), "{without}");
+        }
+        // A lead's principal is the Chief, on the board: its empty board is said plainly.
+        for has_history in [true, false] {
+            let lead = handover_as(MemberRole::Lead, has_history);
+            assert!(lead.contains(plain) && !lead.contains("still check"), "{lead}");
+        }
+        // Something open on the board is listed, and neither line is said.
+        let listed = handover_body(&Handover {
+            role: MemberRole::Chief,
+            name: "chief",
+            from: "claude",
+            to: "codex",
+            cause: None,
+            cut: None,
+            last_words: None,
+            open: &["T-1 \"Title\" is yours, working".to_owned()],
+            has_history: true,
+        });
+        assert!(listed.contains("What is open on the board now:\n- T-1") && !listed.contains("Nothing on"), "{listed}");
     }
 
     /// What a stored body may not hold: the `cf4` command line, a backticked tool name, or an
@@ -599,20 +630,22 @@ mod tests {
                     );
                 }
             }
-            add(
-                "handover_body no history",
-                handover_body(&Handover {
-                    role,
-                    name: "c1",
-                    from: "pi",
-                    to: "claude",
-                    cause: None,
-                    cut: None,
-                    last_words: None,
-                    open: &[],
-                    has_history: false,
-                }),
-            );
+            for has_history in [false, true] {
+                add(
+                    "handover_body empty board",
+                    handover_body(&Handover {
+                        role,
+                        name: "c1",
+                        from: "pi",
+                        to: "claude",
+                        cause: None,
+                        cut: None,
+                        last_words: None,
+                        open: &[],
+                        has_history,
+                    }),
+                );
+            }
         }
         let troubles = [
             Trouble::Silent { said_then: Some("then"), said_after: Some("after"), first_line: false },

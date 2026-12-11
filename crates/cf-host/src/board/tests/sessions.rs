@@ -139,7 +139,7 @@ async fn a_fresh_switch_writes_no_handover_and_starts_its_running_pane_again_at_
     telling.status(0, Some(ProgramState::Working));
     let mut live = dummy_live_pane("chief-pane", "rg-chief", telling);
     live.turn_began_ms = Some(EpochMs::from_raw(3_000));
-    live.read_this_turn = Some(Brought { message: Some(brief.id), brief: None, standing: None });
+    live.read_this_turn = Some(Brought { messages: vec![brief.id], brief: None, standing: None });
     assert!(live.telling.in_turn());
     rt.slots().insert(PaneKey::own(chief.id), TerminalSlot { live: Some(live), ..Default::default() });
 

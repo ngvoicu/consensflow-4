@@ -173,6 +173,11 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
             }
         }),
         "task_new" => {
+            // What goes with `after` (`T-415`): the feature a task is for only where it can be named.
+            let after = format!(
+                "Optional earlier task (e.g. \"T-1\") whose active taking member and archived conversation this task continues. Cannot be combined with `to` or `tier`: use it alone, with only the optional `role` and `needs`{}",
+                if role == MemberRole::Lead { " (and `for_feature`)." } else { "." }
+            );
             let mut schema = json!({
                 "name": "task_new",
                 "description": "Create and route a task: by `tier` and `role` (defaults to `worker`, up to 5 instances per slot with automatic fan-out and FIFO queue), as a tier-less feature to leads (`role: \"lead\"`, Chief only) or image designer (`role: \"designer\"`), or directly to one member with `to`. Use `needs` for prerequisite tasks and `after` to continue a worker's archived session. Members work in the project's folder.",
@@ -181,11 +186,11 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                     "properties": {
                         "title": text_prop("A short title"),
                         "brief": text_prop("What to do, complete enough to be done alone"),
-                        "tier": { "type": "string", "enum": ["critical", "complex", "standard", "light"], "description": "The work tier it needs" },
+                        "tier": { "type": "string", "enum": ["critical", "complex", "standard", "light"], "description": "The work tier it needs. Cannot be combined with `to` or `after`." },
                         "role": { "type": "string", "enum": if role == MemberRole::Chief { json!(["lead", "worker", "frontend", "architect", "researcher", "advisor", "reviewer", "tester", "integrator", "designer"]) } else { json!(["worker", "frontend", "architect", "researcher", "advisor", "reviewer", "tester", "integrator", "designer"]) }, "description": "Who does it: lead owns a feature end-to-end (Chief only, no tier); worker changes files; frontend builds UI; architect designs before building; researcher investigates; advisor answers questions; reviewer reviews and reports; tester tests; integrator combines accepted work in the shared folder and runs checks (no merges); designer generates images (no tier). Defaults to worker." },
-                        "to": text_prop("A member's name, to give it to that member instead"),
+                        "to": text_prop("A member's name, to give it to that member instead. Cannot be combined with `tier` or `after`."),
                         "needs": { "type": "array", "items": { "type": "string" }, "description": "Optional prerequisite tasks (e.g. [\"T-1\", \"T-2\"]) that must finish before this task starts" },
-                        "after": text_prop("Optional earlier task (e.g. \"T-1\") whose active taking member and archived conversation this task continues")
+                        "after": text_prop(&after)
                     },
                     "required": ["title", "brief"]
                 }
@@ -787,6 +792,27 @@ mod tests {
                     assert!(ask.contains("whoever gave you your task"), "{role:?} ask desc: {ask}");
                 }
             }
+        }
+    }
+
+    /// `task_new`'s schema says which of its fields go together (`T-415`), so that an MCP caller
+    /// learns it before a refusal; and `for_feature` is named only where the schema has it.
+    #[test]
+    fn task_new_schema_says_what_cannot_be_combined() {
+        for role in [MemberRole::Chief, MemberRole::Lead] {
+            let schema = tool_schema(role, "task_new");
+            let props = &schema["inputSchema"]["properties"];
+            let said = |field: &str| props[field]["description"].as_str().unwrap().to_owned();
+            assert!(said("to").contains("Cannot be combined with `tier` or `after`."), "{}", said("to"));
+            assert!(said("tier").contains("Cannot be combined with `to` or `after`."), "{}", said("tier"));
+            let after = said("after");
+            assert!(after.contains("Cannot be combined with `to` or `tier`"), "{after}");
+            assert!(after.contains("optional `role` and `needs`"), "{after}");
+            let has_feature = props.get("for_feature").is_some();
+            assert_eq!(has_feature, role == MemberRole::Lead);
+            assert_eq!(after.contains("for_feature"), has_feature, "{role:?}: {after}");
+            // No CLI flag reaches the MCP schema.
+            assert!(!schema.to_string().contains("--"), "{schema}");
         }
     }
 

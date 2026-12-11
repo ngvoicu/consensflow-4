@@ -83,6 +83,181 @@ fn a_member_is_brought_one_message_at_a_time_oldest_first_and_the_rest_wait() {
     assert_eq!(demo.board.inbox(&Caller::Person, &demo.project).unwrap().len(), 2);
 }
 
+// Together (`T-415`): a coordinator is brought the notes a member sent about one task, and
+// that task's result right after them, in one read; a turn each only woke it to read on.
+
+#[test]
+fn a_coordinator_is_brought_a_members_notes_and_the_result_of_one_task_in_one_read() {
+    let demo = demo();
+    let task = given(&demo);
+    let chief = member_of(&demo.chief).id;
+    read(&demo, &demo.worker);
+    demo.board.say(&demo.worker, &demo.project, "chief", "Halfway there.").unwrap();
+    demo.board.say(&demo.worker, &demo.project, "chief", "Tests next.").unwrap();
+    demo.board.task_finish(&demo.worker, None, "Wrote hi.").unwrap();
+    assert_eq!(demo.board.waiting_for(chief, None).unwrap(), 3);
+    let next = demo.board.next_unread(chief, None).unwrap();
+    let brought = demo.board.inbox(&demo.chief, &demo.project).unwrap();
+    let got: Vec<(MessageKind, Option<i64>)> = brought.iter().map(|m| (m.kind, m.task_id)).collect();
+    assert_eq!(
+        got,
+        [(MessageKind::Note, Some(task.id)), (MessageKind::Note, Some(task.id)), (MessageKind::Result, Some(task.id))]
+    );
+    assert_eq!(brought[0].body, "Halfway there.");
+    // The head of the queue is what it was told of, and all of it is read now.
+    assert_eq!(next, Some(brought[0].id));
+    for message in &brought {
+        assert!(demo.board.ledger().message(message.id).unwrap().unwrap().read_at_ms.is_some(), "{message:?}");
+    }
+    assert_eq!(demo.board.waiting_for(chief, None).unwrap(), 0);
+    assert!(demo.board.inbox(&demo.chief, &demo.project).unwrap().is_empty());
+}
+
+#[test]
+fn a_question_has_a_turn_of_its_own_after_the_notes_before_it() {
+    let demo = demo();
+    given(&demo);
+    read(&demo, &demo.worker);
+    demo.board.say(&demo.worker, &demo.project, "chief", "Halfway there.").unwrap();
+    let asked = demo.board.ask(&demo.worker, None, "Tabs or spaces?").unwrap();
+    let first = demo.board.inbox(&demo.chief, &demo.project).unwrap();
+    assert_eq!(first.iter().map(|m| m.kind).collect::<Vec<_>>(), [MessageKind::Note]);
+    let second = demo.board.inbox(&demo.chief, &demo.project).unwrap();
+    assert_eq!(second.iter().map(|m| m.id).collect::<Vec<_>>(), [asked.id]);
+}
+
+#[test]
+fn nothing_is_brought_together_across_tasks_about_no_task_from_the_person_or_to_a_worker() {
+    let demo = demo();
+    let chief = member_of(&demo.chief).id;
+    let w1 = member_of(&demo.worker).id;
+    let one = demo.board.task_new(&demo.chief, &demo.project, "One", "").unwrap();
+    let two = demo.board.task_new(&demo.chief, &demo.project, "Two", "").unwrap();
+    let send = |from: Party, to: i64, task_id: Option<i64>, kind: MessageKind, body: &str| {
+        let new = NewMessage {
+            project_id: demo.project.id,
+            to: Party::Member(to),
+            from,
+            task_id,
+            kind,
+            body,
+            reply_to: None,
+        };
+        demo.board.ledger().message_add(&new, 1_000).unwrap();
+    };
+    let reads = |who: &Caller| {
+        let mut reads = Vec::new();
+        loop {
+            let brought: Vec<String> =
+                demo.board.inbox(who, &demo.project).unwrap().into_iter().map(|m| m.body).collect();
+            if brought.is_empty() {
+                return reads;
+            }
+            reads.push(brought.join(" "));
+        }
+    };
+    let w = Party::Member(w1);
+
+    // Two notes about T-1, then one about T-2: the first two together, the third on its own.
+    send(w, chief, Some(one.id), MessageKind::Note, "a");
+    send(w, chief, Some(one.id), MessageKind::Note, "b");
+    send(w, chief, Some(two.id), MessageKind::Note, "c");
+    assert_eq!(reads(&demo.chief), ["a b", "c"]);
+
+    // Notes about no task: one at a time.
+    send(w, chief, None, MessageKind::Note, "d");
+    send(w, chief, None, MessageKind::Note, "e");
+    assert_eq!(reads(&demo.chief), ["d", "e"]);
+
+    // A result about another task does not close a run; a result first is brought alone,
+    // and what follows it waits for a read of its own.
+    send(w, chief, Some(one.id), MessageKind::Note, "f");
+    send(w, chief, Some(two.id), MessageKind::Result, "g");
+    send(w, chief, Some(two.id), MessageKind::Note, "h");
+    assert_eq!(reads(&demo.chief), ["f", "g", "h"]);
+
+    // A run ends at its result: a note after it about the same task waits.
+    send(w, chief, Some(one.id), MessageKind::Note, "i");
+    send(w, chief, Some(one.id), MessageKind::Result, "j");
+    send(w, chief, Some(one.id), MessageKind::Note, "k");
+    assert_eq!(reads(&demo.chief), ["i j", "k"]);
+
+    // What the person wrote about a task has a turn of its own, though a result of it follows.
+    send(Party::Person, chief, Some(one.id), MessageKind::Note, "l");
+    send(w, chief, Some(one.id), MessageKind::Result, "m");
+    assert_eq!(reads(&demo.chief), ["l", "m"]);
+
+    // What the board itself wrote about a task is not run together with the team's notes.
+    send(Party::Board, chief, Some(one.id), MessageKind::Note, "board");
+    send(w, chief, Some(one.id), MessageKind::Note, "p");
+    send(w, chief, Some(one.id), MessageKind::Result, "q");
+    assert_eq!(reads(&demo.chief), ["board", "p q"]);
+    send(w, chief, Some(one.id), MessageKind::Note, "r");
+    send(Party::Board, chief, Some(one.id), MessageKind::Note, "board");
+    assert_eq!(reads(&demo.chief), ["r", "board"]);
+
+    // A worker is still brought one message at a time, notes about its task too.
+    let held = given(&demo);
+    read(&demo, &demo.worker);
+    send(Party::Member(chief), w1, Some(held.id), MessageKind::Note, "n");
+    send(Party::Member(chief), w1, Some(held.id), MessageKind::Note, "o");
+    assert_eq!(reads(&demo.worker), ["n", "o"]);
+}
+
+/// A run brought together is bounded (`T-415`): by its body bytes, so that the reply that
+/// carries it stays well under what one reply may be, and by how many it holds. What does not
+/// fit waits unread, is counted as waiting, and is brought whole by the next read.
+#[test]
+fn a_run_brought_together_stops_at_its_byte_and_count_limits_and_the_rest_waits() {
+    use crate::board::messages::{BATCH_BODY_LIMIT, BATCH_MESSAGES_LIMIT};
+    let demo = demo();
+    let chief = member_of(&demo.chief).id;
+    let w1 = member_of(&demo.worker).id;
+    let task = demo.board.task_new(&demo.chief, &demo.project, "One", "").unwrap();
+    let send = |kind: MessageKind, body: &str| {
+        let new = NewMessage {
+            project_id: demo.project.id,
+            to: Party::Member(chief),
+            from: Party::Member(w1),
+            task_id: Some(task.id),
+            kind,
+            body,
+            reply_to: None,
+        };
+        demo.board.ledger().message_add(&new, 1_000).unwrap().id
+    };
+    let read = || demo.board.inbox(&demo.chief, &demo.project).unwrap().into_iter().map(|m| m.id).collect::<Vec<_>>();
+
+    // Two halves fill the budget to the byte; one byte more does not fit, nor what follows it.
+    let half = "x".repeat(BATCH_BODY_LIMIT / 2);
+    let a = send(MessageKind::Note, &half);
+    let b = send(MessageKind::Note, &half);
+    let c = send(MessageKind::Note, "c");
+    let result = send(MessageKind::Result, "done");
+    assert_eq!(read(), [a, b]);
+    for id in [c, result] {
+        assert!(demo.board.ledger().message(id).unwrap().unwrap().read_at_ms.is_none());
+    }
+    assert_eq!(demo.board.waiting_for(chief, None).unwrap(), 2);
+    assert_eq!(read(), [c, result]);
+    assert_eq!(demo.board.waiting_for(chief, None).unwrap(), 0);
+
+    // A first message over the budget alone is still brought, and alone.
+    let big = send(MessageKind::Note, &"y".repeat(BATCH_BODY_LIMIT + 1));
+    let after = send(MessageKind::Result, "done");
+    assert_eq!(read(), [big]);
+    assert_eq!(read(), [after]);
+
+    // Many small notes: at most the count limit, then the rest with the result.
+    let notes: Vec<i64> = (0..BATCH_MESSAGES_LIMIT + 8).map(|n| send(MessageKind::Note, &n.to_string())).collect();
+    let result = send(MessageKind::Result, "done");
+    assert_eq!(read(), notes[..BATCH_MESSAGES_LIMIT]);
+    let mut rest = notes[BATCH_MESSAGES_LIMIT..].to_vec();
+    rest.push(result);
+    assert_eq!(read(), rest);
+    assert!(read().is_empty());
+}
+
 #[test]
 fn what_the_person_wrote_goes_ahead_of_what_waited_and_a_task_ahead_of_everything() {
     let demo = demo();

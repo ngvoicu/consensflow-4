@@ -194,7 +194,7 @@ impl BoardRuntime {
                     self.board.ledger().turn_cut(
                         member_id,
                         live.turn_began_ms.unwrap_or_else(|| self.wall_now()).as_u64(),
-                        live.read_this_turn.as_ref().and_then(|brought| brought.message),
+                        live.read_this_turn.as_ref().and_then(Brought::kept),
                         text::CutBy::Person.code(),
                     ),
                 );
@@ -379,7 +379,7 @@ impl BoardRuntime {
             (
                 cut,
                 live.turn_began_ms.filter(|_| cut),
-                live.read_this_turn.as_ref().and_then(|brought| brought.message).filter(|_| cut),
+                live.read_this_turn.as_ref().and_then(Brought::kept).filter(|_| cut),
                 unused_fresh,
             )
         });

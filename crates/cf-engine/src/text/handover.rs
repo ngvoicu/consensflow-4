@@ -110,7 +110,16 @@ pub fn handover_body(h: &Handover<'_>) -> String {
         out.push_str(&format!("\n{principal} last message to {earlier} on the board{not_yet}: \"{said}\"\n"));
     }
     if h.open.is_empty() {
-        out.push_str("\nNothing on the board waits on you.\n");
+        // An empty board is not all that may wait: what the user typed in the terminal is
+        // in its history, not on the board, and a Chief or Counsel is told to look there
+        // still, so as not to be told one thing above and another here.
+        if h.has_history && h.role != MemberRole::Lead {
+            out.push_str(
+                "\nNothing on the board waits on you — still check the end of your history for any unanswered message the user typed in the terminal.\n",
+            );
+        } else {
+            out.push_str("\nNothing on the board waits on you.\n");
+        }
     } else {
         out.push_str("\nWhat is open on the board now:\n");
         for line in h.open {

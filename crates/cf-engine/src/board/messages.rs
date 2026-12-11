@@ -11,6 +11,53 @@ fn task_named(to: &str) -> Option<i64> {
     to.trim().starts_with("T-").then(|| parse_label('T', to)).flatten()
 }
 
+/// The most body text one read brings together, in bytes (`T-415`): well under what one reply
+/// may be (`MAX_IPC_LINE_BYTES`, 16 MiB), with room for JSON escaping and what goes beside
+/// it. The first message is brought whatever its size, as it always was.
+pub(super) const BATCH_BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+/// The most messages one read brings together (`T-415`).
+pub(super) const BATCH_MESSAGES_LIMIT: usize = 32;
+
+/// How many of the messages at the head of a coordinator's queue are brought in one read
+/// (`T-415`): one, or a run of notes from the team about one task with the result of that
+/// task that comes right after them, if one does. Nothing else is brought with another: not
+/// a note about no task, nor one about another task, nor what the person wrote (it has a
+/// turn of its own), nor a question (it waits for its answer in a turn of its own), nor a
+/// task, a hand-over, an answer or a reminder. A run is cut short at [`BATCH_BODY_LIMIT`]
+/// bytes of body or [`BATCH_MESSAGES_LIMIT`] messages: the rest waits, unread, for the next
+/// read, which starts a run of its own.
+fn brought_together(queue: &[Message]) -> usize {
+    let Some(head) = queue.first() else {
+        return 0;
+    };
+    let from_the_team = |message: &Message| matches!(message.from, Party::Member(_));
+    let Some(task) = head.task_id.filter(|_| head.kind == MessageKind::Note && from_the_team(head)) else {
+        return 1;
+    };
+    let mut together = 1;
+    let mut bytes = head.body.len();
+    for next in &queue[1..] {
+        if next.task_id != Some(task) || !from_the_team(next) {
+            break;
+        }
+        if !matches!(next.kind, MessageKind::Note | MessageKind::Result) {
+            break;
+        }
+        let more = bytes.saturating_add(next.body.len());
+        if together >= BATCH_MESSAGES_LIMIT || more > BATCH_BODY_LIMIT {
+            break;
+        }
+        together += 1;
+        bytes = more;
+        // The result ends the run: what comes after it is brought on its own.
+        if next.kind == MessageKind::Result {
+            break;
+        }
+    }
+    together
+}
+
 /// Where an answer to a question goes ([`Board::answer_route`]).
 enum AnswerRoute {
     /// To its asker, as written.
@@ -388,7 +435,9 @@ impl Board {
 
     /// What the caller has not read, now read. Reading a task is what starts it.
     /// What is new for the caller, read now: for the person, everything; for a member, the
-    /// one message it is brought next (see [`Board::next_unread`]), or nothing.
+    /// one message it is brought next (see [`Board::next_unread`]), or nothing. A coordinator
+    /// is brought a run of notes about one task, with that task's result right after them,
+    /// together (`T-415`).
     pub fn inbox(&self, caller: &Caller, project: &Project) -> Result<Vec<Message>, BoardError> {
         // One change: kept whole, or not at all.
         self.ledger.atomic(|| self.inbox_as_one(caller, project))
@@ -462,8 +511,15 @@ impl Board {
             }
             // A member is brought one message at a time: each gets a turn of its own, and
             // none is skimmed past in a pile. The rest wait, and stay unread. A member that
-            // takes tasks reads in each task's terminal what is that task's.
-            Caller::Member(member) => self.queue_of(member)?.into_iter().take(1).collect(),
+            // takes tasks reads in each task's terminal what is that task's. A coordinator is
+            // brought the notes a member sent about one task, and the result of that task
+            // that follows them, in one turn: a turn for each would only wake it to read on
+            // (`T-415`).
+            Caller::Member(member) => {
+                let queue = self.queue_of(member)?;
+                let take = if member.role.takes_tasks() { 1 } else { brought_together(&queue) };
+                queue.into_iter().take(take).collect()
+            }
         };
         let ids: Vec<i64> = messages.iter().map(|message| message.id).collect();
         self.ledger.mark_read(&ids, now)?;

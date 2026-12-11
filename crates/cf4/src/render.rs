@@ -992,8 +992,10 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             _ => format!("{} is sent to {}.\n", message.id, message.to),
         },
         BoardReply::Inbox { messages, brief, standing, more, again } => {
-            // A member is brought one message a turn: what waits is said, so that it ends
-            // its turn to be brought the next, and does not read on for it.
+            // A member is brought one message a turn (a coordinator, a member's notes about
+            // one task with that task's result, together: each with its own next step, the
+            // result's last): what waits is said, so that it ends its turn to be brought the
+            // next, and does not read on for it.
             let waits = match more {
                 0 => String::new(),
                 1 => "1 more waits for you: end your turn, and you are brought it.\n".to_owned(),
@@ -1001,11 +1003,17 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             };
             // Given again because it was asked for again in the same turn: said, so that
             // it is not taken for a new message and done twice.
-            let same = if *again {
-                "You were brought this earlier in this turn; it is given again, and nothing \
-                 new is with it.\n"
-            } else {
-                ""
+            let same = match (*again, messages.len()) {
+                (false, _) => "",
+                (true, 0 | 1) => {
+                    "You were brought this earlier in this turn; it is given again, and nothing \
+                     new is with it.\n"
+                }
+                // A coordinator's notes about one task with its result, brought together (`T-415`).
+                (true, _) => {
+                    "You were brought this earlier in this turn; these are given again, and nothing \
+                     new is with them.\n"
+                }
             };
             let read = match (messages.is_empty(), *more, *again) {
                 (true, 0, _) => "Nothing new.\n".to_owned(),
@@ -1185,6 +1193,56 @@ mod tests {
             again: false,
         });
         assert!(first.starts_with("You are a worker.\n---\nm-4 · task from chief"), "{first}");
+    }
+
+    /// `T-415`: a coordinator brought a worker's notes about one task with its result, in one
+    /// read, sees each in turn, and is told what to do about the result after them.
+    #[test]
+    fn notes_and_a_result_brought_together_are_each_shown_and_the_result_says_what_next() {
+        let from_w1 = |id: &str, kind: MessageKind, body: &str| MessageView {
+            id: id.to_owned(),
+            from: "w1".to_owned(),
+            from_role: Some(MemberRole::Worker),
+            body: body.to_owned(),
+            ..note(kind, "chief", Some("T-1"))
+        };
+        let messages = vec![
+            from_w1("m-4", MessageKind::Note, "Halfway there."),
+            from_w1("m-5", MessageKind::Note, "Tests next."),
+            from_w1("m-6", MessageKind::Result, "Wrote hi."),
+        ];
+        for (channel, accept) in [(Channel::Cli, "cf4 task accept T-1"), (Channel::Mcp, "`task_accept`")] {
+            for (more, again) in [(0, false), (2, false), (0, true)] {
+                let text = reply_for(
+                    channel,
+                    &BoardReply::Inbox { messages: messages.clone(), brief: None, standing: None, more, again },
+                );
+                let at = |what: &str| text.find(what).unwrap_or_else(|| panic!("{what:?} not in:\n{text}"));
+                // Each in the order brought, set apart, the result last with its next step.
+                assert!(at("m-4 · note from w1 · T-1\nHalfway there.\n") < at("m-5 · note from w1 · T-1\nTests next."));
+                assert!(at("m-5 · note from w1") < at("m-6 · result from w1 · T-1\nWrote hi."));
+                assert!(at("m-6 · result from w1") < at(accept), "{text}");
+                assert_eq!(text.matches(accept).count(), 1, "{text}");
+                assert!(text.contains("Tests next.\n\n---\nm-6"), "{text}");
+                if again {
+                    assert!(text.contains("these are given again, and nothing new is with them"), "{text}");
+                } else {
+                    assert!(!text.contains("given again"), "{text}");
+                }
+                if more == 2 {
+                    assert!(text.contains("2 more wait for you"), "{text}");
+                }
+            }
+        }
+        // One given again is still "this".
+        let one = reply(&BoardReply::Inbox {
+            messages: vec![messages[2].clone()],
+            brief: None,
+            standing: None,
+            more: 0,
+            again: true,
+        });
+        assert!(one.contains("You were brought this earlier in this turn; it is given again"), "{one}");
     }
 
     #[test]

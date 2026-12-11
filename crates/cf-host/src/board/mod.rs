@@ -163,12 +163,22 @@ pub enum Leftovers {
 /// again, since the answer to a read may be lost on its way and the read is done by then.
 #[derive(Clone)]
 struct Brought {
-    /// The message, when there was one.
-    message: Option<i64>,
+    /// The messages, in the order brought: one, or a coordinator's notes about one task with
+    /// that task's result after them (`T-415`); none when there was none.
+    messages: Vec<i64>,
     /// The member's place on the board and the task it holds as it stands, when that read
     /// carried them: each is said once for a terminal, and that once was this read.
     brief: Option<String>,
     standing: Option<String>,
+}
+
+impl Brought {
+    /// The one message of the read the ledger keeps for the turn (`turn_read`, `turn_cut`):
+    /// the last brought, which is the result when a result was brought with notes before it,
+    /// so that a turn cut short brings the result again.
+    fn kept(&self) -> Option<i64> {
+        self.messages.last().copied()
+    }
 }
 
 struct LivePane {
@@ -229,8 +239,9 @@ struct LivePane {
     /// entry from ever being re-reported as a later silent turn's reply (`ARCH-14`).
     last_seen_reply: Option<ReplyCursor>,
     /// What the agent was brought since it was last told, while its turn goes on: it is
-    /// brought one message a turn, and another read in the same turn brings that one again
-    /// and no other, with whatever came beside it. Taken back whenever a turn begins or
+    /// brought one message a turn (or a coordinator's notes about one task with its result,
+    /// together: `T-415`), and another read in the same turn brings that again and nothing
+    /// else, with whatever came beside it. Taken back whenever a turn begins or
     /// ends and whenever the board tells the pane, so that nothing a harness fails to
     /// report can leave it set.
     read_this_turn: Option<Brought>,

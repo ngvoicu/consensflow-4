@@ -1067,8 +1067,9 @@ impl BoardRuntime {
                 let for_feature = for_feature.as_deref().map(Self::task_id).transpose()?;
                 if let Some(prev_label) = after {
                     if assignee.is_some() || tier.is_some() {
+                        // Said in no channel's own words: an MCP caller has no `--` flags (`T-415`).
                         return Err(refused(
-                            "use --after alone (with optional --role and --needs), not together with --to or --tier",
+                            "use after alone (with optional role and needs), not together with to or tier",
                         ));
                     }
                     let prev_id = Self::task_id(&prev_label)?;
@@ -1077,7 +1078,7 @@ impl BoardRuntime {
                     return task(given);
                 }
                 match (assignee, tier) {
-                    (Some(_), Some(_)) => Err(refused("name a member (--to), or a role and tier (--tier), not both")),
+                    (Some(_), Some(_)) => Err(refused("specify either a member (to) or a tier, not both")),
                     // Written and given in one change, optionally selecting one of the member's roles (`ARCH-21`).
                     (Some(member), None) => {
                         let given = board.task_new_given_as(
@@ -1271,9 +1272,11 @@ impl BoardRuntime {
                 Ok(BoardReply::LogPage { messages, has_more })
             }
             BoardCall::Inbox => {
-                // A member is brought one message a turn. One that has read in this turn and
-                // asks again is brought nothing more for now, and told how many wait: an
-                // agent that reads until nothing is left would have the lot in one turn.
+                // A member is brought one message a turn (a coordinator, a member's notes
+                // about one task with that task's result after them, together: `T-415`).
+                // One that has read in this turn and asks again is brought nothing more for
+                // now, and told how many wait: an agent that reads until nothing is left
+                // would have the lot in one turn.
                 // Each terminal of a member's reads in its own turn: for a member that takes
                 // tasks, the terminal of the task it calls from.
                 let key = match caller {
@@ -1286,14 +1289,19 @@ impl BoardRuntime {
                         .and_then(|slot| slot.live.as_ref())
                         .and_then(|live| live.read_this_turn.clone())
                 });
-                // Asked again in the same turn, it is given what it was brought again: the
-                // answer to its first read may never have arrived, and the message is
-                // marked read by now. Nothing new is brought with it.
-                let brought_already = earlier.as_ref().and_then(|brought| brought.message);
-                let again = brought_already.is_some();
-                let read = match brought_already {
-                    Some(brought) => board.ledger().message(brought)?.into_iter().collect(),
-                    None => board.inbox(caller, project)?,
+                // Asked again in the same turn, it is given what it was brought again, all of
+                // it: the answer to its first read may never have arrived, and the messages
+                // are marked read by now. Nothing new is brought with them.
+                let brought_already: &[i64] = earlier.as_ref().map_or(&[], |brought| brought.messages.as_slice());
+                let again = !brought_already.is_empty();
+                let read = if again {
+                    let mut read = Vec::with_capacity(brought_already.len());
+                    for id in brought_already {
+                        read.extend(board.ledger().message(*id)?);
+                    }
+                    read
+                } else {
+                    board.inbox(caller, project)?
                 };
                 let more = match caller {
                     Caller::Member(member) => {
@@ -1401,17 +1409,18 @@ impl BoardRuntime {
                 };
                 if let (Caller::Member(member), Some(key)) = (caller, key) {
                     let brought = Brought {
-                        message: read.first().map(|m| m.id),
+                        messages: read.iter().map(|m| m.id).collect(),
                         brief: brief.clone(),
                         standing: standing.clone(),
                     };
-                    let something = brought.message.is_some() || brought.brief.is_some() || brought.standing.is_some();
+                    let something =
+                        !brought.messages.is_empty() || brought.brief.is_some() || brought.standing.is_some();
                     let recorded_read = {
                         let mut slots = self.slots();
                         if let Some(live) =
                             slots.get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|_| something)
                         {
-                            let msg_id = brought.message;
+                            let msg_id = brought.kept();
                             live.read_this_turn = Some(brought);
                             msg_id
                         } else {
@@ -1419,7 +1428,9 @@ impl BoardRuntime {
                         }
                     };
                     // Record the message read in the active turn for both coordinators and workers
-                    // so Switch and host-crash recovery know what was in flight (outside `slots`).
+                    // so Switch and host-crash recovery know what was in flight (outside `slots`):
+                    // of several read together, the last, which is the result when one was read
+                    // with notes before it, so that a turn cut short brings the result again.
                     if let Some(read) = recorded_read {
                         warn_err("turn_read", self.board.ledger().turn_read(member.id, read));
                     }

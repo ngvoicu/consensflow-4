@@ -866,3 +866,84 @@ async fn a_question_left_unread_on_an_accepted_task_is_not_counted_nor_holds_bac
     );
     assert!(ledger.message(stale.id).unwrap().unwrap().read_at_ms.is_none());
 }
+
+/// `T-415`: a coordinator brought a worker's notes about one task with that task's result in
+/// one read is given all of them again if it reads again in the same turn; the ledger keeps the
+/// result as what the turn read, so that a turn cut short by the host brings the result again.
+#[tokio::test]
+async fn notes_and_a_result_read_together_are_given_again_together_and_a_cut_turn_keeps_the_result() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let ledger = rt.board.ledger();
+    ledger.run_grant_issue("rg-chief", chief.id, None, 1, 10_000).unwrap();
+    let task = ledger.task_add(p.id, "Say hi", "Write hi.", 2).unwrap();
+    ledger.task_set_state(task.id, cf_proto::TaskState::Done, 3).unwrap();
+    let from_w1 = |kind, body| {
+        ledger
+            .message_add(
+                &cf_ledger::NewMessage {
+                    project_id: p.id,
+                    to: cf_ledger::Party::Member(chief.id),
+                    from: cf_ledger::Party::Member(w1.id),
+                    task_id: Some(task.id),
+                    kind,
+                    body,
+                    reply_to: None,
+                },
+                4,
+            )
+            .unwrap()
+    };
+    let notes = [from_w1(cf_proto::MessageKind::Note, "Halfway."), from_w1(cf_proto::MessageKind::Note, "Tests.")];
+    let result = from_w1(cf_proto::MessageKind::Result, "Wrote hi.");
+    let all: Vec<String> =
+        [notes[0].id, notes[1].id, result.id].into_iter().map(cf_proto::board::message_label).collect();
+
+    // In a turn of its own.
+    let mut telling = Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0);
+    telling.status(0, Some(ProgramState::Idle));
+    telling.status(0, Some(ProgramState::Working));
+    let mut live = dummy_live_pane("chief-pane", "rg-chief", telling);
+    live.has_read = true;
+    live.briefed = true;
+    live.turn_began_ms = Some(EpochMs::from_raw(5));
+    rt.slots().insert(PaneKey::own(chief.id), TerminalSlot { live: Some(live), ..Default::default() });
+    ledger.turn_began(chief.id, 5).unwrap();
+    let read = || match rt.handle(Some("rg-chief"), Some("p"), None, None, BoardCall::Inbox).unwrap() {
+        BoardReply::Inbox { messages, again, more, .. } => {
+            (messages.into_iter().map(|m| m.id).collect::<Vec<_>>(), again, more)
+        }
+        other => panic!("expected Inbox, got {other:?}"),
+    };
+
+    // One read brings all three, and reads them all.
+    assert_eq!(read(), (all.clone(), false, 0));
+    for id in [notes[0].id, notes[1].id, result.id] {
+        assert!(ledger.message(id).unwrap().unwrap().read_at_ms.is_some());
+    }
+    // Asked again in the same turn: all three again, nothing new.
+    assert_eq!(read(), (all, true, 0));
+    // What the turn read is the result, in the pane and in the ledger.
+    let kept = rt
+        .slots()
+        .get(&PaneKey::own(chief.id))
+        .and_then(|slot| slot.live.as_ref())
+        .and_then(|live| live.read_this_turn.as_ref())
+        .and_then(Brought::kept);
+    assert_eq!(kept, Some(result.id));
+    assert_eq!(ledger.turn_under_way(chief.id).unwrap().map(|(_, read, _)| read), Some(Some(result.id)));
+
+    // The host ends in the middle of the turn: its next start brings the result again; the
+    // notes, read with it, stay read.
+    assert_eq!(
+        lifecycle::recover_cut_turn(&rt.board, chief.id, None).unwrap(),
+        Some(lifecycle::CutTurnRecovery::Requeued(result.id))
+    );
+    assert!(ledger.message(result.id).unwrap().unwrap().read_at_ms.is_none());
+    for note in &notes {
+        assert!(ledger.message(note.id).unwrap().unwrap().read_at_ms.is_some());
+    }
+}
