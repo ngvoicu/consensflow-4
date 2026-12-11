@@ -320,9 +320,101 @@ async fn a_rest_with_no_bucket_an_unavailable_model_or_the_persons_use_backup_is
     // The person's `use-backup`: the primary rests, its backup is cleared, nobody else rests.
     rt.board.record_cooldown(backup.id, NOW + 5_000, "spent").unwrap();
     rt.handle(None, Some("p"), None, None, BoardCall::MemberToBackup { name: "w1".to_owned(), now: true }).unwrap();
-    assert_eq!(rest_of(&rt, &source).map(|(_, why)| why), Some("switched to backup by you".to_owned()));
+    assert_eq!(rest_of(&rt, &source), Some((NOW + MANUAL_COOLDOWN_MS, "switched to backup by you".to_owned())));
     assert_eq!(rest_of(&rt, &backup), None);
     assert_eq!(rest_of(&rt, &sibling), None);
+}
+
+/// A spent quota with its record's reset `resets_at_ms`, refused at `now`.
+fn quota_at(now: u64, resets_at_ms: Option<u64>) -> cf_harness::record::Refusal {
+    cf_harness::record::Refusal { at_ms: Some(now), resets_at_ms, ..refusal(cf_harness::record::Refused::Quota) }
+}
+
+#[test]
+fn a_spent_quota_or_credit_rests_routed_work_at_most_an_hour_and_a_terminal_in_its_error_waits_for_the_reset() {
+    use cf_harness::record::Refused as R;
+    const HOUR: u64 = 60 * 60 * 1000;
+    let until = |refusal: &cf_harness::record::Refusal| Refused::cooldown_until(refusal, NOW_EPOCH).as_u64();
+    // A reset two days on: routed work tries the member again in an hour, while a terminal left
+    // in its error (no backup took its work) is started again only at the reset.
+    let two_days = quota_at(NOW, Some(NOW + 48 * HOUR));
+    assert_eq!(until(&two_days), NOW + MAX_ACCOUNT_COOLDOWN_MS);
+    let rest = Refused::cooldown(&two_days, NOW_EPOCH, "spent");
+    assert_eq!(rest.until_ms.as_u64(), NOW + HOUR);
+    assert_eq!(quota_recovery_at(Some(&two_days), Some(rest), NOW_EPOCH), Some(EpochMs::from_raw(NOW + 48 * HOUR)));
+    // A reset within the hour is kept as said; none said, or one already past, is the fallback.
+    assert_eq!(until(&quota_at(NOW, Some(NOW + 20 * 60_000))), NOW + 20 * 60_000);
+    assert_eq!(until(&quota_at(NOW, None)), NOW + DEFAULT_QUOTA_COOLDOWN_MS);
+    assert_eq!(until(&quota_at(NOW, Some(NOW - 1))), NOW + DEFAULT_QUOTA_COOLDOWN_MS);
+    // Credit spent is tried again in an hour too; a model gone waits for the person.
+    assert_eq!(until(&refusal(R::Credits)), NOW + HOUR);
+    assert_eq!(until(&refusal(R::ModelUnavailable)), NOW + MANUAL_COOLDOWN_MS);
+}
+
+#[tokio::test]
+async fn a_member_on_a_long_quota_reset_is_tried_again_by_the_next_task_after_an_hour_and_rests_an_hour_more() {
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::at(NOW));
+    let rt = make_runtime_with(
+        tmp.path(),
+        Arc::clone(&clock),
+        vec![Arc::new(BucketHarness("shared", Some("default"))), Arc::new(BucketHarness("other", Some("default")))],
+    );
+    let p = project_of(&rt, tmp.path(), "p");
+    let primary = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None, None);
+    let backup = member_on(&rt, &p, "w1-b", MemberRole::Worker, "other", None, Some(primary.id));
+    let sibling = member_on(&rt, &p, "w2", MemberRole::Worker, "shared", None, None);
+    let sibling_backup = member_on(&rt, &p, "w2-b", MemberRole::Worker, "shared", None, Some(sibling.id));
+    let assignee = |key: PaneKey| rt.board.ledger().task(key.task.unwrap()).unwrap().unwrap().assignee;
+
+    // Twice, an hour apart: the weekly limit refuses the member's task, which moves to its
+    // backup once; the member and its bucket rest an hour from then, not a week.
+    let mut now = NOW;
+    for round in 0..2 {
+        let at = EpochMs::from_raw(now);
+        let weekly = quota_at(now, Some(now + 7 * MANUAL_COOLDOWN_MS));
+        let key = routed_task_on(&rt, &p, &primary);
+        let cooldown = Refused::cooldown(&weekly, at, "spent");
+        assert_eq!(rt.moved_to_backup_for(key, "quota reached", None, Some(cooldown)), FailoverOutcome::Moved);
+        assert_eq!(assignee(key), Some(backup.id), "round {round}");
+        assert_eq!(rt.moved_to_backup_for(key, "quota reached", None, Some(cooldown)), FailoverOutcome::NotEligible);
+        let rested = Some((now + MAX_ACCOUNT_COOLDOWN_MS, "spent".to_owned()));
+        for rests in [&primary, &sibling, &sibling_backup] {
+            assert_eq!(rest_of(&rt, rests), rested, "{} in round {round}", rests.name);
+        }
+        assert_eq!(rest_of(&rt, &backup), None);
+        rt.board.ledger().task_set_state(key.task.unwrap(), cf_proto::TaskState::Finished, now).unwrap();
+        clock.advance(MAX_ACCOUNT_COOLDOWN_MS);
+        now += MAX_ACCOUNT_COOLDOWN_MS;
+        assert_eq!(rest_of(&rt, &primary), None, "round {round}");
+    }
+
+    // Its backup still holds the task it took an hour ago: the next task, refused again,
+    // stays with the member, which rests an hour more.
+    let taken = routed_task_on(&rt, &p, &primary);
+    let weekly = quota_at(now, Some(now + 7 * MANUAL_COOLDOWN_MS));
+    let cooldown = Refused::cooldown(&weekly, EpochMs::from_raw(now), "spent");
+    assert_eq!(rt.moved_to_backup_for(taken, "quota reached", None, Some(cooldown)), FailoverOutcome::Moved);
+    clock.advance(MAX_ACCOUNT_COOLDOWN_MS);
+    now += MAX_ACCOUNT_COOLDOWN_MS;
+    let key = routed_task_on(&rt, &p, &primary);
+    let weekly = quota_at(now, Some(now + 7 * MANUAL_COOLDOWN_MS));
+    let cooldown = Refused::cooldown(&weekly, EpochMs::from_raw(now), "spent");
+    assert_eq!(rt.moved_to_backup_for(key, "quota reached", None, Some(cooldown)), FailoverOutcome::NotEligible);
+    assert_eq!((assignee(taken), assignee(key)), (Some(backup.id), Some(primary.id)));
+    assert_eq!(rest_of(&rt, &primary), Some((now + MAX_ACCOUNT_COOLDOWN_MS, "spent".to_owned())));
+
+    // With no backup it can be moved to (its own is on the same spent bucket), the next task
+    // stays with it, and it and its bucket rest an hour more: nothing is tried meanwhile.
+    let at = EpochMs::from_raw(now);
+    let weekly = quota_at(now, Some(now + 7 * MANUAL_COOLDOWN_MS));
+    let key = routed_task_on(&rt, &p, &sibling);
+    let cooldown = Refused::cooldown(&weekly, at, "spent");
+    assert_eq!(rt.moved_to_backup_for(key, "quota reached", None, Some(cooldown)), FailoverOutcome::NotEligible);
+    assert_eq!(assignee(key), Some(sibling.id));
+    for rests in [&sibling, &sibling_backup, &primary] {
+        assert_eq!(rest_of(&rt, rests), Some((now + MAX_ACCOUNT_COOLDOWN_MS, "spent".to_owned())), "{}", rests.name);
+    }
 }
 
 #[tokio::test]

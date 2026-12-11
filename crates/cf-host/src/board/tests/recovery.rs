@@ -367,16 +367,17 @@ fn latched(rt: &BoardRuntime, key: PaneKey) -> bool {
 fn only_a_spent_quota_sets_a_recovery_for_a_terminal_whose_error_stood() {
     use cf_harness::record::Refused as R;
     let cooldown = Cooldown { until_ms: NOW_EPOCH.saturating_add_ms(5), reason: "spent", share_bucket: true };
-    assert_eq!(quota_recovery_at(Some(&refusal(R::Quota)), Some(cooldown)), Some(cooldown.until_ms));
+    // At the reset its record said, whatever the member's rest is.
+    let reset = Some(NOW_EPOCH.saturating_add_ms(3_600_000));
+    assert_eq!(quota_recovery_at(Some(&refusal(R::Quota)), Some(cooldown), NOW_EPOCH), reset);
     for refused in [R::Credits, R::ModelUnavailable] {
-        assert_eq!(quota_recovery_at(Some(&refusal(refused)), Some(cooldown)), None, "{refused:?}");
+        assert_eq!(quota_recovery_at(Some(&refusal(refused)), Some(cooldown), NOW_EPOCH), None, "{refused:?}");
     }
     // An error that is no provider's refusal.
-    assert_eq!(quota_recovery_at(None, None), None);
-    // At the reset the record said, as the member's rest is.
+    assert_eq!(quota_recovery_at(None, None, NOW_EPOCH), None);
     let quota = refusal(R::Quota);
     let rest = Refused::cooldown(&quota, NOW_EPOCH, "spent");
-    assert_eq!(quota_recovery_at(Some(&quota), Some(rest)), Some(NOW_EPOCH.saturating_add_ms(3_600_000)));
+    assert_eq!(quota_recovery_at(Some(&quota), Some(rest), NOW_EPOCH), reset);
 }
 
 #[tokio::test]
@@ -511,6 +512,44 @@ async fn a_report_other_than_an_error_forgets_a_quota_recovery_and_try_again_now
     let mut found: Vec<PaneKey> = rt.quota_recoveries_due().into_iter().map(|(key, _)| key).collect();
     found.sort_by_key(|key| key.member);
     assert_eq!(found, [keys[0], keys[1]]);
+}
+
+#[tokio::test]
+async fn try_again_now_starts_again_a_terminal_left_in_a_credit_refusal_and_no_terminal_that_is_well() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = bucket_runtime(tmp.path());
+    let p = project_of(&rt, tmp.path(), "p");
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None, None);
+    let w2 = member_on(&rt, &p, "w2", MemberRole::Worker, "shared", None, None);
+    let spent = routed_task_on(&rt, &p, &w1);
+    rt.slots().insert(spent, TerminalSlot { live: Some(errored_pane("p1", None)), ..Default::default() });
+    let well = [ProgramState::Idle, ProgramState::Working].map(|state| {
+        let key = routed_task_on(&rt, &p, &w2);
+        let mut telling = Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0);
+        telling.status(0, Some(state));
+        let live = dummy_live_pane(&format!("p2-{state:?}"), "rg-w", telling);
+        rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+        key
+    });
+
+    // Credit spent, with no backup: w1 and w2 (same bucket) rest, and w1's terminal stays in
+    // its error, never started again by itself.
+    let credits = refusal(cf_harness::record::Refused::Credits);
+    rt.error_stood(spent, "p1", 0, None, (Some(credits.clone()), None));
+    assert!(rt.board.active_cooldown(w2.id).unwrap().is_some());
+    assert_eq!(armed(&rt, spent), None);
+    assert_eq!(
+        quota_recovery_at(Some(&credits), Some(Refused::cooldown(&credits, NOW_EPOCH, "spent")), NOW_EPOCH),
+        None
+    );
+
+    // The person tops up and asks w1 to try again: its terminal is due now; w2's are left be.
+    rt.handle(None, Some("p"), None, None, BoardCall::MemberStart { name: "w1".to_owned() }).unwrap();
+    assert_eq!(armed(&rt, spent), Some(0));
+    for key in well {
+        assert_eq!(armed(&rt, key), None);
+    }
+    assert_eq!(rt.quota_recoveries_due().into_iter().map(|(key, _)| key).collect::<Vec<_>>(), [spent]);
 }
 
 #[tokio::test]

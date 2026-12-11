@@ -240,6 +240,27 @@ async fn a_refusal_or_a_member_that_takes_no_tasks_is_no_error_in_a_row() {
     assert!(rest_of(&rt, lead.id).is_none_or(|(_, reason)| reason != REPEATED_ERRORS));
 }
 
+#[tokio::test]
+async fn a_long_quota_reset_rests_the_member_an_hour_and_starts_its_terminal_again_only_at_the_reset() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = export_runtime(tmp.path());
+    let p = project_of(&rt, tmp.path(), "p");
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None, None);
+    let key = routed_task_on(&rt, &p, &w1);
+    in_error(&rt, key, "p1");
+    let reset = NOW + 48 * 60 * 60 * 1000;
+    let quota = cf_harness::record::Refusal {
+        refused: cf_harness::record::Refused::Quota,
+        said: "limit".to_owned(),
+        at_ms: Some(NOW),
+        resets_at_ms: Some(reset),
+    };
+    rt.error_stood(key, "p1", 0, None, (Some(quota), None));
+    assert_eq!(rest_of(&rt, w1.id).map(|(until, _)| until), Some(NOW + MAX_ACCOUNT_COOLDOWN_MS));
+    let armed = rt.slots().get(&key).and_then(|slot| slot.live.as_ref()).and_then(|live| live.quota_error_until_ms);
+    assert_eq!(armed, Some(EpochMs::from_raw(reset)));
+}
+
 /// Codex names its own thread: on its first turn, before the agent's first call to the board,
 /// the thread is found among its rollouts by the folder it runs in (and written down), and the
 /// error its turn ended in is read there.

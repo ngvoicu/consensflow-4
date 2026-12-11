@@ -739,8 +739,8 @@ impl BoardRuntime {
             }) {
                 live.error_check = false;
                 // Its work stays here (no backup took it): on a spent quota, it is started
-                // again on its conversation once its rest ends, to read what waits for it.
-                live.quota_error_until_ms = quota_recovery_at(refusal.as_ref(), cooldown);
+                // again on its conversation once that quota resets, to read what waits for it.
+                live.quota_error_until_ms = quota_recovery_at(refusal.as_ref(), cooldown, now_ms);
                 live.quota_recover_on_unread = false;
                 let ended_turn = live.telling.error_stood(refused.is_none());
                 if ended_turn {

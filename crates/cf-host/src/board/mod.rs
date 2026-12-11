@@ -302,7 +302,7 @@ struct LivePane {
     /// note of a member that waits is held back meanwhile.
     auto_answer_suppress: Arc<std::sync::atomic::AtomicBool>,
     /// Its harness's error stood on a provider's spent quota and no backup took its work: when
-    /// (board clock: wall-clock epoch ms) its rest ends, and the terminal is ended once so the
+    /// (board clock: wall-clock epoch ms) that quota resets, and the terminal is ended once so the
     /// next pass starts it again on its conversation to read what waits for it
     /// ([`BoardRuntime::quota_recoveries_due`]). Set only where the error stood
     /// (`told_of_an_error_that_stands`, [`quota_recovery_at`]); forgotten when its harness
@@ -532,8 +532,12 @@ const REFUSAL_CLOCK_SLACK_MS: u64 = 2_000;
 const QUOTA_PROBE_BOUND: Duration = Duration::from_secs(5);
 /// Fallback cooldown when a provider reports quota exhaustion without a reset timestamp (`TEAM-34`).
 const DEFAULT_QUOTA_COOLDOWN_MS: u64 = 15 * 60 * 1000;
-/// Cooldown for account credits or a moved/unavailable model until the person acts
-/// ("Try again now" or changing the member's model) (`TEAM-34`).
+/// The longest a spent quota or credit rests routed work off its member (`TEAM-34`): the
+/// primary is tried again on the next real task at most an hour on, so signing in with another
+/// account or topping up credit recovers it by itself, with no probe turn of the board's.
+const MAX_ACCOUNT_COOLDOWN_MS: u64 = 60 * 60 * 1000;
+/// Cooldown for a moved/unavailable model, and for the person's `use-backup`, until the person
+/// acts ("Try again now" or changing the member's model) (`TEAM-34`).
 const MANUAL_COOLDOWN_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Why a member cannot go on, from its provider's refusal, in the board's words (when a limit
@@ -561,17 +565,14 @@ impl Refused {
         Self { reason, said: cf_harness::models::masked(&refusal.said) }
     }
 
-    /// Epoch timestamp until which routed tasks should bypass this member for its backup (`TEAM-34`).
+    /// Epoch timestamp until which routed tasks should bypass this member for its backup (`TEAM-34`):
+    /// a spent quota's reset, or credit spent, no later than [`MAX_ACCOUNT_COOLDOWN_MS`] on.
     fn cooldown_until(refusal: &cf_harness::record::Refusal, now: EpochMs) -> EpochMs {
+        let most = now.saturating_add_ms(MAX_ACCOUNT_COOLDOWN_MS);
         match refusal.refused {
-            cf_harness::record::Refused::Quota => refusal
-                .resets_at_ms
-                .map(EpochMs::from_raw)
-                .filter(|at| *at > now)
-                .unwrap_or_else(|| now.saturating_add_ms(DEFAULT_QUOTA_COOLDOWN_MS)),
-            cf_harness::record::Refused::Credits | cf_harness::record::Refused::ModelUnavailable => {
-                now.saturating_add_ms(MANUAL_COOLDOWN_MS)
-            }
+            cf_harness::record::Refused::Quota => quota_resets_at(refusal, now).min(most),
+            cf_harness::record::Refused::Credits => most,
+            cf_harness::record::Refused::ModelUnavailable => now.saturating_add_ms(MANUAL_COOLDOWN_MS),
         }
     }
 
@@ -595,13 +596,28 @@ impl Refused {
     }
 }
 
+/// When a spent quota resets: where its record says, if still ahead, else
+/// [`DEFAULT_QUOTA_COOLDOWN_MS`] on. Not capped, unlike the member's rest.
+fn quota_resets_at(refusal: &cf_harness::record::Refusal, now: EpochMs) -> EpochMs {
+    refusal
+        .resets_at_ms
+        .map(EpochMs::from_raw)
+        .filter(|at| *at > now)
+        .unwrap_or_else(|| now.saturating_add_ms(DEFAULT_QUOTA_COOLDOWN_MS))
+}
+
 /// When a terminal whose harness's error stood on `refusal`, and whose work no backup took, is
-/// started again on its conversation: as the rest it is on for a spent quota ends. None for
-/// anything else: a credit spent or a model gone waits for the person, and an error that is no
-/// provider's refusal is not one time mends.
-fn quota_recovery_at(refusal: Option<&cf_harness::record::Refusal>, cooldown: Option<Cooldown<'_>>) -> Option<EpochMs> {
-    let quota = refusal?.refused == cf_harness::record::Refused::Quota;
-    quota.then_some(cooldown?.until_ms)
+/// started again on its conversation: as its spent quota resets ([`quota_resets_at`]), not at
+/// the end of the member's capped rest, so it is not started again each hour to be refused.
+/// None for anything else: a credit spent or a model gone waits for the person, and an error
+/// that is no provider's refusal is not one time mends.
+fn quota_recovery_at(
+    refusal: Option<&cf_harness::record::Refusal>,
+    cooldown: Option<Cooldown<'_>>,
+    now: EpochMs,
+) -> Option<EpochMs> {
+    let refusal = refusal.filter(|_| cooldown.is_some())?;
+    (refusal.refused == cf_harness::record::Refused::Quota).then(|| quota_resets_at(refusal, now))
 }
 
 /// A rest recorded on a member (`TEAM-34`): until when (board clock, epoch ms), why, and

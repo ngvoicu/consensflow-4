@@ -117,7 +117,7 @@ impl BoardRuntime {
         earliest
     }
 
-    /// The terminals left in a spent quota's error whose rest has ended, to be started again on
+    /// The terminals left in a spent quota's error whose quota has reset, to be started again on
     /// their conversations now ([`Self::recover_after_quota_rest`]): each with something to
     /// read, or holding a task under way (a worker cut off in the middle of its turn, which is
     /// written one line as it starts again). Each that is due (or waits for something unread,
@@ -278,12 +278,17 @@ impl BoardRuntime {
     }
 
     /// The person's "Try again now" (`MemberStart`) for `members`, their rests just cleared: a
-    /// terminal of theirs left in a spent quota's error is started again by the next pass, not
-    /// at its rest's old end.
+    /// terminal of theirs left in its error is started again by the next pass
+    /// ([`Self::quota_recoveries_due`]): one on a spent quota not at its reset, and one on credit
+    /// spent or another error, which is never started again by itself, now that the person asks.
     pub(super) fn quota_recovery_now(&self, members: &[i64]) {
         let mut slots = self.slots();
         for (key, slot) in slots.iter_mut().filter(|(key, _)| members.contains(&key.member)) {
-            if let Some(live) = slot.live.as_mut().filter(|live| live.quota_error_until_ms.is_some()) {
+            if let Some(live) = slot
+                .live
+                .as_mut()
+                .filter(|live| live.quota_error_until_ms.is_some() || live.telling.state() == Some(ProgramState::Error))
+            {
                 tracing::debug!(member_id = key.member, task_id = key.task, "quota recovery due now");
                 live.quota_error_until_ms = Some(EpochMs::from_raw(0));
             }
