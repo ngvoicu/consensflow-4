@@ -914,6 +914,10 @@ impl Board {
         // is free for its next at once. A worker's is a report, for whoever gave it to accept.
         let reported = if is_feature { TaskState::Finished } else { TaskState::Done };
         self.ledger.task_set_state(task.id, reported, now)?;
+        if is_feature {
+            // Nobody is brought a question about it any more: its asker is done with it (`T-378`).
+            self.ledger.mark_task_questions_read_by_members(task.id, now)?;
+        }
         self.step("a task reported, its result not yet queued");
         self.ledger.task_set_told(task.id, false)?;
         self.ledger.task_set_said(task.id, None)?;
@@ -1006,6 +1010,7 @@ impl Board {
         let now = self.now();
         self.ledger.task_set_check(task.id, Some((what, caller.party())), now)?;
         self.ledger.task_set_state(task.id, TaskState::Checked, now)?;
+        self.ledger.mark_task_questions_read_by_members(task.id, now)?;
         self.release_unblocked_dependents(task.id)?;
         self.reread(task.id)
     }
@@ -1049,6 +1054,8 @@ impl Board {
     fn accepted_as_one(&self, task_id: i64) -> Result<Task, BoardError> {
         let now = self.now();
         self.ledger.task_set_state(task_id, TaskState::Finished, now)?;
+        // Nobody is brought a question about it any more: its asker is done with it (`T-378`).
+        self.ledger.mark_task_questions_read_by_members(task_id, now)?;
         // Archive the task's conversation in `earlier_conversations` for `--after` reuse and Worker History (`A2-04`).
         self.ledger.conversation_archive_for_task(task_id, now, false)?;
         let task = self.reread(task_id)?;

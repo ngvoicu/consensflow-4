@@ -875,7 +875,7 @@ impl BoardRuntime {
         // terminal's first inbox call, `REL-04`).
         let mut wake_requeued = false;
         let cut_turn_notice = if started.is_ok() {
-            match recover_cut_turn(self.board.ledger(), member.id, key.task) {
+            match recover_cut_turn(&self.board, member.id, key.task) {
                 Ok(Some(CutTurnRecovery::Requeued(msg_id))) => {
                     tracing::info!(
                         member_id = member.id,
@@ -1515,10 +1515,11 @@ pub(super) enum CutTurnRecovery {
 ///   `started_again` nudge), keeps FIFO order intact and returns a single deduplicated notice
 ///   referencing `m-<n>` to attach to the terminal's first `cf4 inbox` `standing` output.
 pub(super) fn recover_cut_turn(
-    ledger: &cf_ledger::Ledger,
+    board: &Board,
     member_id: i64,
     task: Option<i64>,
-) -> Result<Option<CutTurnRecovery>, cf_ledger::LedgerError> {
+) -> Result<Option<CutTurnRecovery>, BoardError> {
+    let ledger = board.ledger();
     ledger.atomic(|| {
         let Some((_began_ms, read_msg, cut_by)) = ledger.turn_under_way(member_id)? else {
             return Ok(None);
@@ -1540,12 +1541,13 @@ pub(super) fn recover_cut_turn(
                 if msg.to == cf_ledger::Party::Member(member_id)
                     && msg.read_at_ms.is_some()
                     && msg.withheld.is_none()
-                    && message_still_needs_turn(ledger, task, &msg)?
+                    && message_still_needs_turn(board, task, &msg)?
                 {
-                    let unread = ledger.unread_for_member(member_id)?;
+                    // What is brought in this terminal: not a question that waits no more
+                    // (`T-378`).
                     let has_unread = match task {
-                        Some(tid) => unread.iter().any(|m| m.task_id == Some(tid)),
-                        None => !unread.is_empty(),
+                        Some(tid) => ledger.unread_for_member(member_id)?.iter().any(|m| m.task_id == Some(tid)),
+                        None => board.waiting_for(member_id, None)? > 0,
                     };
                     if has_unread {
                         recovery = Some(CutTurnRecovery::StandingNotice {
@@ -1581,12 +1583,18 @@ fn cut_turn_notice_body(msg: &cf_ledger::Message) -> String {
 }
 
 fn message_still_needs_turn(
-    ledger: &cf_ledger::Ledger,
+    board: &Board,
     pane_task: Option<i64>,
     msg: &cf_ledger::Message,
-) -> Result<bool, cf_ledger::LedgerError> {
+) -> Result<bool, BoardError> {
+    let ledger = board.ledger();
     if msg.kind == cf_proto::MessageKind::Nudge {
         return Ok(false);
+    }
+    // A question is brought again only while it waits for its answer: not once answered, nor
+    // once its task is over or deleted (`T-378`).
+    if msg.kind == cf_proto::MessageKind::Question {
+        return board.question_waits(msg);
     }
     if let Some(tid) = pane_task {
         // `Board::standing_task` already re-delivers every `MessageKind::Task` (the initial brief
@@ -1598,9 +1606,6 @@ fn message_still_needs_turn(
         return Ok(ledger.task(tid)?.is_some_and(|t| t.state == cf_proto::TaskState::Working));
     }
     match msg.kind {
-        cf_proto::MessageKind::Question => {
-            Ok(!ledger.answered_question_ids_for_person(msg.project_id)?.contains(&msg.id))
-        }
         cf_proto::MessageKind::Result => match msg.task_id {
             Some(tid) => Ok(ledger
                 .task(tid)?

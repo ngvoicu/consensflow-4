@@ -120,7 +120,8 @@ CREATE TABLE tasks (
 -- somebody was told it did not get to its member, and is told when it is read after all.
 -- withheld: kept, and never brought: 1 a Switch's hand-over that a later Switch replaced before
 -- it was read; 2 declined by the person, when the board still had human approval (layout 26 and
--- before).
+-- before). 4: a question about a task deleted since, closed with it: never brought nor answered
+-- again.
 CREATE TABLE messages (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id     INTEGER NOT NULL REFERENCES projects(id),
@@ -319,6 +320,11 @@ pub(crate) const TASK_COLS: &str =
      continue_from_task_id";
 pub(crate) const MESSAGE_COLS: &str = "id, project_id, to_member, from_member, from_board, task_id, kind, body, \
                                        reply_to, created_at_ms, read_at_ms, said_unreached, withheld";
+
+/// `messages.withheld` of a question about a task deleted since (`T-378`): closed with the task,
+/// kept for its history, and never brought nor answered again. It was brought to whom it was
+/// put, so it reads as asked: no [`Withheld`].
+pub(crate) const CLOSED_WITH_ITS_TASK: i64 = 4;
 
 /// A row as SQLite hands it over, before the text in it is read as this code's own types.
 pub(crate) type Raw<T> = rusqlite::Result<Result<T, LedgerError>>;
@@ -557,6 +563,7 @@ pub(crate) fn message_row(row: &Row<'_>) -> Raw<Message> {
             1 => Some(Withheld::Replaced),
             2 => Some(Withheld::Declined),
             3 => Some(Withheld::Pending),
+            // Brought; or brought, and closed with its deleted task (`CLOSED_WITH_ITS_TASK`).
             _ => None,
         },
     }))

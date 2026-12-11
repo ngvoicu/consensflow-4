@@ -90,11 +90,17 @@ impl Board {
             // A hand-over an earlier Switch wrote and nobody read (switched twice while the
             // project was paused): this one is brought in its place; that one stays on the board.
             self.ledger.handovers_supersede(member.id)?;
-            if let Some(read) = switching.read_in_cut_turn {
+            // What it read in the turn cut is brought again, unless it is a question that waits
+            // no more: answered, or its task over or deleted (`T-378`).
+            let brought_again = match switching.read_in_cut_turn.map(|read| self.ledger.message(read)).transpose()? {
+                Some(Some(read)) if read.kind != MessageKind::Question || self.question_waits(&read)? => Some(read.id),
+                _ => None,
+            };
+            if let Some(read) = brought_again {
                 self.ledger.mark_unread(read)?;
             }
             if !switching.skip_history {
-                self.send_handover(&member, switching, now)?;
+                self.send_handover(&member, switching, brought_again, now)?;
             }
             // What waited in line while it rested goes now, after the hand-over.
             if rests_no_more {
@@ -105,9 +111,16 @@ impl Board {
     }
 
     /// Writes the hand-over of a Switch to the member's new conversation, once its earlier one
-    /// is kept and a cut turn's message is marked unread ([`Self::member_switch`]).
-    fn send_handover(&self, member: &Member, switching: &Switching<'_>, now: u64) -> Result<(), BoardError> {
-        let brief = match switching.read_in_cut_turn {
+    /// is kept and the message it read in a cut turn, `brought_again`, is marked unread
+    /// ([`Self::member_switch`]).
+    fn send_handover(
+        &self,
+        member: &Member,
+        switching: &Switching<'_>,
+        brought_again: Option<i64>,
+        now: u64,
+    ) -> Result<(), BoardError> {
+        let brief = match brought_again {
             Some(read) => match self.ledger.message(read)? {
                 Some(message) if matches!(message.from, Party::Member(id) if self.ledger.member(id)?.is_some_and(|m| m.role.is_counsel())) => {
                     None
@@ -209,15 +222,11 @@ impl Board {
     /// and not answered, results waiting for its decision, the tasks it gave that are not
     /// done, its own features, and how many messages wait for it.
     fn open_work_of(&self, member: &Member) -> Result<Vec<String>, BoardError> {
-        let messages = self.ledger.messages_of(member.project_id)?;
         let mut open = Vec::new();
-        for question in messages.iter().filter(|message| {
-            message.kind == MessageKind::Question
-                && message.to == Party::Member(member.id)
-                && message.withheld.is_none()
-        }) {
-            if messages.iter().any(|answer| answer.kind == MessageKind::Answer && answer.reply_to == Some(question.id))
-            {
+        // As a lead's removal hands them over: none about a task finished, checked, cancelled
+        // or deleted (`T-378`).
+        for question in self.ledger.unanswered_questions_to(member.id)? {
+            if !self.question_waits(&question)? {
                 continue;
             }
             let on = question.task_id.map(|task| format!(" on {}", task_label(task))).unwrap_or_default();
@@ -257,7 +266,7 @@ impl Board {
             let label = task_label(task.id);
             open.push(format!("{label} \"{}\" is yours, {}", task.title, state_word(task.state)));
         }
-        let waiting = self.ledger.unread_for_member(member.id)?.len();
+        let waiting = self.unread_in(member)?.len();
         if waiting > 0 {
             open.push(format!(
                 "{waiting} message{} wait{} for you in your board inbox, brought one at a time",
@@ -1060,8 +1069,7 @@ impl Board {
     /// A lead's open features eligible for turn-end check (none unread, no delegated tasks still
     /// running, no unanswered question on them).
     fn lead_idle_features(&self, lead: &Member) -> Result<Vec<Task>, BoardError> {
-        if !self.ledger.unread_for_member(lead.id)?.is_empty() || !self.ledger.open_tasks_given_by(lead.id)?.is_empty()
-        {
+        if !self.unread_in(lead)?.is_empty() || !self.ledger.open_tasks_given_by(lead.id)?.is_empty() {
             return Ok(Vec::new());
         }
         let in_hand = self.ledger.open_task_of(lead.id)?;

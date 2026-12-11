@@ -584,7 +584,9 @@ fn message_for(channel: Channel, message: &MessageView) -> String {
         } else if message.from == PERSON && message.kind == MessageKind::Note {
             let _ = write!(out, "\n{}\n", from_the_person(channel));
         }
-    } else if message.kind == MessageKind::Question {
+    } else if message.kind == MessageKind::Question && message.read_at_ms.is_none() {
+        // A question to the person is kept unread while it waits for their answer; once read, it
+        // was answered, or its task is over or deleted, and an answer is not sent (`T-378`).
         let _ = write!(out, "\nAnswer with: cf4 answer {} \"<your answer>\"\n", message.id);
     }
     out
@@ -1125,6 +1127,19 @@ mod tests {
             read_at_ms: None,
             unreached: false,
         }
+    }
+
+    /// `T-378`: the person is told how to answer a question while it waits for their answer
+    /// (the board keeps it unread till then); not once it is read: answered, or its task over or
+    /// deleted, when an answer is not sent.
+    #[test]
+    fn the_person_is_told_how_to_answer_only_a_question_still_unread() {
+        let waiting = note(MessageKind::Question, PERSON, Some("T-1"));
+        let read =
+            MessageView { id: "m-5".to_owned(), read_at_ms: Some(2), ..note(MessageKind::Question, PERSON, None) };
+        let text = reply(&BoardReply::ForYou { messages: vec![waiting, read] });
+        assert!(text.contains("Answer with: cf4 answer m-4 "), "{text}");
+        assert!(!text.contains("cf4 answer m-5"), "{text}");
     }
 
     #[test]

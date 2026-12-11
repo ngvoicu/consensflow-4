@@ -57,7 +57,7 @@ impl BoardRuntime {
             }
             total
         } else {
-            ledger.unread_for_member(member.id)?.len()
+            self.board.waiting_for(member.id, None)?
         };
         let runs = self.runs_on(member);
         let first = keys.first().copied().unwrap_or(PaneKey::own(member.id));

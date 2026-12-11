@@ -448,10 +448,20 @@ impl Board {
     /// task of that terminal ([`Member::scope`], else its oldest open task); and in its oldest
     /// task's terminal, what is about no task it holds (the person's line, one about a task
     /// accepted since). A member that holds no task has no terminal: all of it waits there.
+    /// Never a question that waits for no answer ([`Board::question_waits`]).
     fn unread_in(&self, member: &Member) -> Result<Vec<Message>, BoardError> {
         let all = self.ledger.unread_for_member(member.id)?;
         if !member.role.takes_tasks() {
-            return Ok(all);
+            // Not a question that waits for no answer any more: about a task over or deleted,
+            // left unread by a store written before such a question was read as its task ended
+            // (`T-378`).
+            let mut waiting = Vec::with_capacity(all.len());
+            for message in all {
+                if message.kind != MessageKind::Question || self.question_waits(&message)? {
+                    waiting.push(message);
+                }
+            }
+            return Ok(waiting);
         }
         let open: Vec<i64> = self.ledger.open_tasks_of(member.id)?.iter().map(|task| task.id).collect();
         let Some(&oldest) = open.first() else {

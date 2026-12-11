@@ -499,16 +499,23 @@ impl Board {
         let is_feature_instruction = |m: &cf_ledger::Message| {
             m.kind == MessageKind::Task && m.task_id.is_some_and(|id| feature_ids.contains(&id))
         };
-        let (instructions, mut pending_msgs): (Vec<_>, Vec<_>) =
-            self.ledger.unread_for_member(member.id)?.into_iter().partition(is_feature_instruction);
+        // A question about a task finished, checked, cancelled or deleted waits for nobody, read
+        // or not: it is not handed over, nor brought back unread; one still unread is read here,
+        // with the instructions (`T-378`).
+        let mut read_here = Vec::new();
+        let mut pending_msgs = Vec::new();
+        for message in self.ledger.unread_for_member(member.id)? {
+            if is_feature_instruction(&message)
+                || (message.kind == MessageKind::Question && !self.question_waits(&message)?)
+            {
+                read_here.push(message.id);
+            } else {
+                pending_msgs.push(message);
+            }
+        }
         let mut seen_msg_ids: std::collections::HashSet<i64> = pending_msgs.iter().map(|m| m.id).collect();
         for question in self.ledger.unanswered_questions_to(member.id)? {
-            // One about a cancelled task waits for nobody: it is not brought back unread.
-            let cancelled = match question.task_id {
-                Some(id) => self.ledger.task(id)?.is_some_and(|task| task.state == TaskState::Cancelled),
-                None => false,
-            };
-            if !cancelled && seen_msg_ids.insert(question.id) {
+            if self.question_waits(&question)? && seen_msg_ids.insert(question.id) {
                 pending_msgs.push(question);
             }
         }
@@ -535,7 +542,7 @@ impl Board {
         };
 
         let now = self.now();
-        self.ledger.mark_read(&instructions.iter().map(|m| m.id).collect::<Vec<_>>(), now)?;
+        self.ledger.mark_read(&read_here, now)?;
         let has_work = !features.is_empty() || !delegated.is_empty() || !pending_msgs.is_empty();
         let removal = if !has_work {
             MemberRemoval { member, handed_over_to: None, handed_over_tasks: 0, handed_over_messages: 0 }

@@ -2,13 +2,26 @@ use cf_ledger::{Member, Message, NewMessage, Party, Project, Task};
 use cf_proto::board::{message_label, parse_label, task_label};
 use cf_proto::{MemberRole, MessageKind, TaskState};
 
-use super::{in_hand, is_person_target, refused, Board, BoardError, Caller, Said};
+use super::{in_hand, is_person_target, refused, state_word, Board, BoardError, Caller, Said};
 use crate::text;
 
 /// The task a `say` is written to: `T-<n>` alone, with its capital `T`, which no member's
 /// lowercase name can be (`member_name_is_plain`).
 fn task_named(to: &str) -> Option<i64> {
     to.trim().starts_with("T-").then(|| parse_label('T', to)).flatten()
+}
+
+/// Where an answer to a question goes ([`Board::answer_route`]).
+enum AnswerRoute {
+    /// To its asker, as written.
+    Asker,
+    /// To `to`, which holds `task` now, as the answer to `asker`'s question about it.
+    Moved { to: i64, asker: String, task: i64 },
+}
+
+/// Whether a task is over: finished, checked or cancelled.
+fn is_terminal(state: TaskState) -> bool {
+    matches!(state, TaskState::Finished | TaskState::Checked | TaskState::Cancelled)
 }
 
 pub(crate) const DEFAULT_LOG_PAGE_LIMIT: usize = 50;
@@ -430,15 +443,20 @@ impl Board {
         let messages: Vec<Message> = match caller {
             // The person reads everything written to them at once.
             Caller::Person => {
-                let messages = self.ledger.unread_for_person(project.id)?;
+                let mut messages = self.ledger.unread_for_person(project.id)?;
                 // A question to the person waits for them until they answer it: shown with the
-                // rest, and kept unread, so that it is there to answer the next time too.
-                let answered = self.ledger.answered_question_ids_for_person(project.id)?;
-                let ids: Vec<i64> = messages
-                    .iter()
-                    .filter(|message| message.kind != MessageKind::Question || answered.contains(&message.id))
-                    .map(|message| message.id)
-                    .collect();
+                // rest, and kept unread, so that it is there to answer the next time too. One that
+                // waits no more (answered, or its task over or deleted) is shown once, and is
+                // returned read, so that it is not offered to be answered (`T-378`).
+                let mut ids = Vec::new();
+                for message in &mut messages {
+                    if message.kind != MessageKind::Question {
+                        ids.push(message.id);
+                    } else if !self.question_waits(message)? {
+                        message.read_at_ms = Some(now);
+                        ids.push(message.id);
+                    }
+                }
                 self.ledger.mark_read(&ids, now)?;
                 return Ok(messages);
             }
@@ -457,9 +475,12 @@ impl Board {
                     _ => None,
                 };
                 let Some(from_state) = starts else { continue };
-                let task = match message.task_id {
-                    Some(id) => self.ledger.task(id)?,
-                    None => self.held_task(member)?,
+                let task = match (message.task_id, message.kind) {
+                    (Some(id), _) => self.ledger.task(id)?,
+                    // The answer to a question about no task frees no task: one waiting in its
+                    // hand waits for the answer to its own question (`T-378`).
+                    (None, MessageKind::Answer) => None,
+                    (None, _) => self.held_task(member)?,
                 };
                 if let Some(task) = task {
                     if task.assignee == Some(member.id) && task.state == from_state {
@@ -540,6 +561,11 @@ impl Board {
             }
             None => self.the_one_meant(member, "name the feature your question is about by its task id")?,
         };
+        // A member that takes tasks reads an answer in the terminal of the task it asked about:
+        // with none, it would have nowhere to read one (`T-378`).
+        if task.is_none() && member.role.takes_tasks() {
+            return refused(format!("{} holds no task; a question is about work it holds", member.name));
+        }
         // A question goes to whoever owns the work it is about.
         let to = self.answers_to(member, task.as_ref())?;
         if let Some(task) = &task {
@@ -564,6 +590,107 @@ impl Board {
             },
             now,
         )
+    }
+
+    /// Where an answer to `question` would go, or why none is sent: the one rule [`Board::answer`]
+    /// sends by, and [`Board::question_waits`] lists and hands over by, so that a question is
+    /// offered to be answered exactly while an answer would still reach its asker (`T-378`).
+    ///
+    /// Not after its task was deleted (the question closed with it), nor once the task is
+    /// finished, checked or cancelled: its asker is done with it. A worker that no longer holds
+    /// the task it asked about has no terminal of that task's to read the answer in: where the
+    /// task moved to the worker's backup, the answer goes there, as the answer to the worker's
+    /// question; otherwise none is sent, as it would be read at the head of other work. A worker
+    /// asks only in a task's terminal, so one of its questions about no task lost its task to a
+    /// delete made before such a question was closed. A removed lead's goes to whichever standing
+    /// lead now holds the feature (`T-132 #4` / `T-134 F-05`).
+    fn answer_route(&self, question: &Message) -> Result<Result<AnswerRoute, String>, BoardError> {
+        let label = message_label(question.id);
+        let deleted = || {
+            Ok(Err(format!(
+                "{label} was about a task deleted since, and closed with it. Nothing was sent. If it \
+                 still matters, say it as a message of its own"
+            )))
+        };
+        if self.ledger.question_closed(question.id)? {
+            return deleted();
+        }
+        let task = match question.task_id {
+            Some(id) => self.ledger.task(id)?,
+            None => None,
+        };
+        let Party::Member(asker) = question.from else {
+            return Ok(Ok(AnswerRoute::Asker));
+        };
+        let Some(asker) = self.ledger.member(asker)? else {
+            return Ok(Ok(AnswerRoute::Asker));
+        };
+        if asker.role.takes_tasks() {
+            let Some(task) = task else {
+                return deleted();
+            };
+            let holds = |member_id: i64| task.assignee == Some(member_id) && in_hand(task.state);
+            if holds(asker.id) {
+                return Ok(Ok(AnswerRoute::Asker));
+            }
+            if let Some(backup) = self.ledger.backup_of(asker.id)?.filter(|backup| holds(backup.id)) {
+                return Ok(Ok(AnswerRoute::Moved { to: backup.id, asker: asker.name, task: task.id }));
+            }
+            let about = if in_hand(task.state) {
+                format!("{}, which it no longer holds", task_label(task.id))
+            } else {
+                format!("{}, which is {}", task_label(task.id), state_word(task.state))
+            };
+            return Ok(Err(format!(
+                "{name} asked this about {about}, and that task's terminal is gone: it would read an \
+                 answer at the head of other work, or nowhere. Nothing was sent. If it still matters, \
+                 put it into the brief of a new task given to {name}",
+                name = asker.name
+            )));
+        }
+        if asker.role == MemberRole::Lead && asker.left {
+            let holder = match &task {
+                Some(task) if in_hand(task.state) => match task.assignee {
+                    Some(id) => self.ledger.member(id)?.filter(|m| !m.left && m.standing()),
+                    None => None,
+                },
+                _ => None,
+            };
+            return Ok(match (holder, &task) {
+                (Some(holder), Some(task)) => {
+                    Ok(AnswerRoute::Moved { to: holder.id, asker: asker.name, task: task.id })
+                }
+                (_, Some(task)) => Err(format!(
+                    "{} has left the team and {} has no active lead assigned. Nothing was sent.",
+                    asker.name,
+                    task_label(task.id)
+                )),
+                (_, None) => Err(format!(
+                    "{} has left the team and it was not attached to an active feature. Nothing was sent.",
+                    asker.name
+                )),
+            });
+        }
+        if let Some(task) = task.filter(|task| is_terminal(task.state)) {
+            return Ok(Err(format!(
+                "{label} is about {}, which is {}: @{} is done with it. Nothing was sent. If it still \
+                 matters, say it to @{} as a message of its own",
+                task_label(task.id),
+                state_word(task.state),
+                asker.name,
+                asker.name
+            )));
+        }
+        Ok(Ok(AnswerRoute::Asker))
+    }
+
+    /// Whether a question still waits for its answer: nobody has answered it, and an answer would
+    /// still reach its asker ([`Board::answer_route`]). One that does not is not handed over, listed
+    /// as open, kept unread for the person, nor brought again after a cut turn (`T-378`).
+    pub fn question_waits(&self, question: &Message) -> Result<bool, BoardError> {
+        Ok(question.kind == MessageKind::Question
+            && !self.ledger.question_answered(question.id)?
+            && self.answer_route(question)?.is_ok())
     }
 
     /// The answer to a question, from whoever it was put to (or from the person).
@@ -603,89 +730,20 @@ impl Board {
                 message_label(message_id)
             )));
         }
-        // A worker that no longer holds the task it asked about has no terminal of that task's to
-        // read the answer in. Where the task moved to the worker's backup, the answer goes there,
-        // as the answer to the worker's question. Otherwise (it was accepted since) it is said to
-        // whoever answers, at once; the answer is not kept where it would be read at the head of
-        // other work.
-        let mut to = question.from;
-        let mut said = body.to_owned();
-        if let Party::Member(asker) = question.from {
-            let member = self.ledger.member(asker)?;
-            if let Some(worker) = member.as_ref().filter(|member| member.role.takes_tasks()) {
-                let task = match question.task_id {
-                    Some(id) => self.ledger.task(id)?,
-                    None => None,
-                };
-                let holds = |task: &Task, member_id: i64| task.assignee == Some(member_id) && in_hand(task.state);
-                let has_terminal = match (&task, question.task_id) {
-                    (Some(task), _) => holds(task, worker.id),
-                    (None, Some(_)) => false,
-                    (None, None) => self.ledger.open_task_of(worker.id)?.is_some(),
-                };
-                let moved_to = match &task {
-                    Some(task) if !has_terminal => {
-                        self.ledger.backup_of(worker.id)?.filter(|backup| holds(task, backup.id))
-                    }
-                    _ => None,
-                };
-                if let (Some(backup), Some(task)) = (&moved_to, &task) {
-                    to = Party::Member(backup.id);
-                    said = text::moved_question_answer(
-                        &message_label(question.id),
-                        &worker.name,
-                        &task_label(task.id),
-                        question.body.trim(),
-                        body,
-                    );
-                } else if !has_terminal {
-                    let about = match &task {
-                        Some(task) if in_hand(task.state) => {
-                            format!("{}, which it no longer holds", task_label(task.id))
-                        }
-                        Some(task) => format!("{}, which is finished", task_label(task.id)),
-                        None => "a task that is finished".to_owned(),
-                    };
-                    return refused(format!(
-                        "{name} asked this about {about}, and that task's terminal is gone: it \
-                         would read an answer at the head of other work, or nowhere. Nothing was \
-                         sent. If it still matters, put it into the brief of a new task given to {name}",
-                        name = worker.name
-                    ));
-                }
-            } else if let Some(lead) = member.as_ref().filter(|m| m.role == MemberRole::Lead && m.left) {
-                // A removed lead cannot read an answer; route it to whichever standing lead now
-                // holds the active feature, or refuse instead of writing onto the departed row
-                // (`T-132 #4` / `T-134 F-05`).
-                let task = match question.task_id {
-                    Some(id) => self.ledger.task(id)?,
-                    None => None,
-                };
-                let current_holder = match &task {
-                    Some(task) if in_hand(task.state) => match task.assignee {
-                        Some(id) => self.ledger.member(id)?.filter(|m| !m.left && m.standing()),
-                        None => None,
-                    },
-                    _ => None,
-                };
-                if let (Some(holder), Some(task)) = (&current_holder, &task) {
-                    to = Party::Member(holder.id);
-                    said = text::moved_question_answer(
-                        &message_label(question.id),
-                        &lead.name,
-                        &task_label(task.id),
-                        question.body.trim(),
-                        body,
-                    );
-                } else {
-                    let about = match &task {
-                        Some(task) => format!("{} has no active lead assigned", task_label(task.id)),
-                        None => "it was not attached to an active feature".to_owned(),
-                    };
-                    return refused(format!("{} has left the team and {about}. Nothing was sent.", lead.name));
-                }
-            }
-        }
+        let (to, said) = match self.answer_route(&question)? {
+            Err(why) => return refused(why),
+            Ok(AnswerRoute::Asker) => (question.from, body.to_owned()),
+            Ok(AnswerRoute::Moved { to, asker, task }) => (
+                Party::Member(to),
+                text::moved_question_answer(
+                    &message_label(question.id),
+                    &asker,
+                    &task_label(task),
+                    question.body.trim(),
+                    body,
+                ),
+            ),
+        };
         let now = self.now();
         self.ledger.mark_read(&[question.id], now)?;
         if let Some(task_id) = question.task_id {

@@ -1319,3 +1319,153 @@ fn a_feature_put_back_when_its_lead_goes_is_part_of_no_other() {
     let two = board.reread(2).unwrap();
     assert_eq!((two.state, two.route, two.parent_feature_id), (TaskState::Backlog, None, None));
 }
+
+/// `T-378`: a worker's question to its lead about a task finished, cancelled, or deleted since
+/// (by `task delete` or `task delete --finished`) waits for nobody: the lead's Switch does not
+/// list it as open, and the lead's removal does not bring it, unread, to the lead after it. A
+/// deleted task's question stays in the log as it was asked. One about a task still under way is
+/// listed, and goes over. So does nothing of a question detached before such a one was closed.
+#[test]
+fn a_leads_switch_and_removal_leave_questions_about_finished_or_deleted_tasks_behind() {
+    let (board, project, [lead1, lead2, w1, w2, w3]) = two_leads_three_workers();
+    let chief = board.caller(Some("p-chief")).unwrap();
+    let you = Caller::Person;
+    let asked = |worker: &Caller, title: &str, question: &str| {
+        let task = board.task_new_given(&lead1, &project, title, "Do.", &member_of(worker).name).unwrap();
+        board.inbox(worker, &project).unwrap();
+        let question = board.ask(worker, Some(task.id), question).unwrap();
+        assert_eq!(question.to, Party::Member(member_of(&lead1).id));
+        (task.id, question)
+    };
+    let (cancelled, about_cancelled) = asked(&w1, "Cancelled", "Which file?");
+    let (finished, about_finished) = asked(&w2, "Finished", "Which port?");
+    board.task_cancel(&chief, &project, cancelled, None).unwrap();
+    board.task_finish(&w2, Some(finished), "done anyway").unwrap();
+    board.accepted(board.may_accept(&lead1, &project, finished).unwrap().id).unwrap();
+    assert_eq!(board.task_delete(&you, &project, cancelled).unwrap(), task_label(cancelled));
+    assert!(board.ledger().question_closed(about_cancelled.id).unwrap());
+    assert_eq!(board.tasks_delete_finished(&you, &project).unwrap().0, [finished]);
+    assert!(board.ledger().question_closed(about_finished.id).unwrap());
+    // One detached by a delete before `T-378`, which closed nothing.
+    board.ledger().message_set_withheld(about_finished.id, None).unwrap();
+    assert!(!board.ledger().question_closed(about_finished.id).unwrap());
+    // Finished, and still on the board.
+    let (kept, about_kept) = asked(&w1, "Kept", "Which name?");
+    board.task_finish(&w1, Some(kept), "named").unwrap();
+    board.accepted(board.may_accept(&lead1, &project, kept).unwrap().id).unwrap();
+    let (_live, about_live) = asked(&w3, "Live", "Which colour?");
+    while !board.inbox(&lead1, &project).unwrap().is_empty() {}
+
+    let handover = handover_after_a_switch(&board, &lead1, None);
+    assert!(handover.contains(&listed(&about_live)), "{handover}");
+    for gone in [&about_cancelled, &about_finished, &about_kept] {
+        assert!(!handover.contains(&listed(gone)), "{handover}");
+    }
+
+    // Unread on the lead when it goes: the one detached before `T-378` (an earlier removal brought
+    // it back so), and the one about a task finished since.
+    for unread in [&about_finished, &about_kept] {
+        board.ledger().mark_unread(unread.id).unwrap();
+    }
+    board.member_remove_with(&you, &project, "lead1", Some("lead2")).unwrap();
+    let unread: Vec<i64> =
+        board.ledger().unread_for_member(member_of(&lead2).id).unwrap().iter().map(|m| m.id).collect();
+    assert!(unread.contains(&about_live.id), "{unread:?}");
+    for gone in [&about_cancelled, &about_finished, &about_kept] {
+        assert!(!unread.contains(&gone.id), "{unread:?}");
+        let left = board.ledger().message(gone.id).unwrap().unwrap();
+        assert!(left.read_at_ms.is_some() && left.to == Party::Member(member_of(&lead1).id), "{left:?}");
+    }
+    // Kept in the log as it was asked: the person reads it there still.
+    let (log, _) = board.log_page(&you, &project, None, None, Some(200), None).unwrap();
+    let shown = log.iter().find(|m| m.id == about_cancelled.id).expect("the question stays in the log");
+    assert_eq!(
+        (shown.kind, shown.body.as_str(), shown.task_id, shown.withheld),
+        (MessageKind::Question, "Which file?", None, None)
+    );
+    // Nobody answers it now: not the person, for whom it waits on the departed lead.
+    for gone in [&about_cancelled, &about_finished] {
+        let refused = board.answer(&you, &project, gone.id, "Too late").unwrap_err();
+        assert!(matches!(refused, BoardError::Refused(_)) && refused.to_string().contains("deleted"), "{refused}");
+    }
+}
+
+/// `T-378`: the Chief's hand-over lists a question exactly while an answer to it would still
+/// reach its asker. Not one about a feature cancelled and deleted since, nor one about a feature
+/// checked; nor, from a store written before such questions were closed with their task, a
+/// worker's question about no task (a worker asks only in a task's terminal: its task was
+/// deleted) or a removed lead's about no feature. Each of those is refused when answered. A lead
+/// holding no feature still asks about no task, is listed and answered; and the Chief's own
+/// question about no task still goes to the person. A worker holding no task cannot ask at all.
+#[test]
+fn the_chiefs_handover_lists_questions_about_no_task_but_none_whose_task_went() {
+    let (board, project, [lead1, lead2, w1, _w2, w3]) = two_leads_three_workers();
+    let chief = board.caller(Some("p-chief")).unwrap();
+    let you = Caller::Person;
+    let add_lead = |name: &str| {
+        let pass = format!("p-{name}");
+        Caller::Member(board.member_add(&you, &project, name, MemberRole::Lead, "pi", None, &[], &pass).unwrap())
+    };
+    let (lead3, lead4) = (add_lead("lead3"), add_lead("lead4"));
+    let about_deleted = board.ask(&lead1, Some(1), "Which database?").unwrap();
+    let about_checked = board.ask(&lead2, Some(2), "Which branch?").unwrap();
+    let lead_asks = board.ask(&lead3, None, "Anything for me?").unwrap();
+    let chief_asks = board.ask(&chief, None, "Ship it tonight?").unwrap();
+    assert_eq!(chief_asks.to, Party::Person);
+    let refused = board.ask(&w3, None, "Shall I start?").unwrap_err();
+    assert!(matches!(refused, BoardError::Refused(_)) && refused.to_string().contains("holds no task"), "{refused}");
+    // Written before `T-378`: a worker's question and a lead's, each about a task deleted then,
+    // which closed nothing; the lead was removed since.
+    let old_task = board.task_new_given(&chief, &project, "Old task", "Do.", "w1").unwrap();
+    board.inbox(&w1, &project).unwrap();
+    let old_worker_asks = board.ask(&w1, Some(old_task.id), "Which file?").unwrap();
+    let old_feature = give_feature(&board, &chief, &project, &lead4, "Old feature", "Build it.");
+    let old_lead_asks = board.ask(&lead4, Some(old_feature.id), "Which port?").unwrap();
+    for (task, question) in [(old_task.id, &old_worker_asks), (old_feature.id, &old_lead_asks)] {
+        board.task_cancel(&chief, &project, task, None).unwrap();
+        board.task_delete(&you, &project, task).unwrap();
+        board.ledger().message_set_withheld(question.id, None).unwrap();
+        assert!(!board.ledger().question_closed(question.id).unwrap());
+    }
+    board.member_remove_with(&you, &project, "lead4", None).unwrap();
+    // w1 holds, and has read, a task again: an answer to its old question would be read there.
+    let new_task = board.task_new_given(&chief, &project, "New task", "Do.", "w1").unwrap();
+    let in_new_task = board.caller(Some(&format!("p-w1/{}", new_task.id))).unwrap();
+    assert_eq!(board.inbox(&in_new_task, &project).unwrap()[0].task_id, Some(new_task.id));
+    for question in [&about_deleted, &about_checked, &lead_asks, &old_worker_asks, &old_lead_asks] {
+        assert_eq!(question.to, Party::Member(member_of(&chief).id), "{question:?}");
+    }
+    assert_eq!(lead_asks.task_id, None);
+
+    board.task_cancel(&chief, &project, 1, None).unwrap();
+    board.task_delete(&you, &project, 1).unwrap();
+    board.task_finish(&lead2, Some(2), "built").unwrap();
+    board.task_check(&chief, &project, 2, "verified by hand").unwrap();
+    assert_eq!(board.reread(2).unwrap().state, TaskState::Checked);
+    while !board.inbox(&chief, &project).unwrap().is_empty() {}
+
+    let handover = handover_after_a_switch(&board, &chief, None);
+    assert!(handover.contains(&listed(&lead_asks)), "{handover}");
+    for gone in [&about_deleted, &about_checked, &old_worker_asks, &old_lead_asks] {
+        assert!(!handover.contains(&listed(gone)), "{handover}");
+        let refused = board.answer(&chief, &project, gone.id, "Too late").unwrap_err();
+        assert!(matches!(refused, BoardError::Refused(_)), "{refused}");
+    }
+    let kept = board.ledger().message(about_deleted.id).unwrap().unwrap();
+    assert_eq!((kept.task_id, kept.body.as_str(), kept.withheld), (None, "Which database?", None));
+    let refused = board.answer(&chief, &project, about_deleted.id, "Postgres").unwrap_err();
+    assert!(refused.to_string().contains("deleted"), "{refused}");
+    let refused = board.answer(&chief, &project, about_checked.id, "main").unwrap_err();
+    assert!(refused.to_string().contains("which is checked: @lead2 is done with it"), "{refused}");
+    let refused = board.answer(&chief, &project, old_worker_asks.id, "main.rs").unwrap_err();
+    assert!(refused.to_string().contains("deleted"), "{refused}");
+    assert!(board.inbox(&in_new_task, &project).unwrap().is_empty());
+    let messages = board.ledger().messages_of(project.id).unwrap();
+    assert!(!messages.iter().any(|m| m.reply_to == Some(old_worker_asks.id)), "{messages:?}");
+    let refused = board.answer(&chief, &project, old_lead_asks.id, "8080").unwrap_err();
+    assert!(refused.to_string().contains("lead4 has left the team"), "{refused}");
+    let answer = board.answer(&chief, &project, lead_asks.id, "Not yet.").unwrap();
+    assert_eq!((answer.to, answer.reply_to), (Party::Member(member_of(&lead3).id), Some(lead_asks.id)));
+    let answer = board.answer(&you, &project, chief_asks.id, "Yes.").unwrap();
+    assert_eq!((answer.to, answer.reply_to), (Party::Member(member_of(&chief).id), Some(chief_asks.id)));
+}

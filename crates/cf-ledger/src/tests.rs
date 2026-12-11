@@ -1432,3 +1432,50 @@ fn a_store_of_layout_36_upgrades_to_37_with_a_waiting_switch_writing_its_handove
     // Nothing but 0 or 1 is kept.
     assert!(store.conn().execute("UPDATE switches SET skip_history = 2 WHERE member_id = 2", []).is_err());
 }
+
+/// `T-378`: a task deleted closes each question about it, answered or not: about no task now, it
+/// is answered no more. It stays in the log as it was asked (read, about no task, no `withheld`
+/// to show), and is put to nobody as one still to answer. One about another task, and one asked
+/// about no task at all, are left as they were.
+#[test]
+fn a_deleted_task_closes_its_unanswered_questions_and_keeps_them_in_the_log() {
+    let ledger = Ledger::in_memory().unwrap();
+    let project = ledger.project_add("demo", "Demo", "/work/demo", 1).unwrap();
+    let lead = ledger.member_add(&member(project.id, "lead1", MemberRole::Lead, "pass-l"), 1).unwrap();
+    let worker = ledger.member_add(&member(project.id, "w1", MemberRole::Worker, "pass-w"), 1).unwrap();
+    let gone = ledger.task_add(project.id, "Gone", "Do.", 2).unwrap();
+    let other = ledger.task_add(project.id, "Other", "Do.", 2).unwrap();
+    let put = |task_id: Option<i64>, kind: MessageKind, body: &str, reply_to: Option<i64>| {
+        let (to, from) = match kind {
+            MessageKind::Answer => (Party::Member(worker.id), Party::Member(lead.id)),
+            _ => (Party::Member(lead.id), Party::Member(worker.id)),
+        };
+        ledger.message_add(&NewMessage { project_id: project.id, to, from, task_id, kind, body, reply_to }, 3).unwrap()
+    };
+    let open = put(Some(gone.id), MessageKind::Question, "Which file?", None);
+    let answered = put(Some(gone.id), MessageKind::Question, "Which port?", None);
+    put(Some(gone.id), MessageKind::Answer, "8080", Some(answered.id));
+    let elsewhere = put(Some(other.id), MessageKind::Question, "Which colour?", None);
+    let taskless = put(None, MessageKind::Question, "Anything for me?", None);
+
+    ledger.task_delete(gone.id, 9).unwrap();
+
+    let after = |id: i64| ledger.message(id).unwrap().unwrap();
+    let kept = after(open.id);
+    assert_eq!(
+        (kept.task_id, kept.body.as_str(), kept.read_at_ms, kept.withheld, kept.to),
+        (None, "Which file?", Some(9), None, Party::Member(lead.id))
+    );
+    for id in [open.id, answered.id] {
+        assert!(ledger.question_closed(id).unwrap(), "m-{id}");
+    }
+    for id in [elsewhere.id, taskless.id] {
+        assert!(!ledger.question_closed(id).unwrap(), "m-{id}");
+    }
+    assert_eq!((after(answered.id).task_id, after(answered.id).withheld), (None, None));
+    assert!(ledger.question_answered(answered.id).unwrap() && !ledger.question_answered(open.id).unwrap());
+    let still: Vec<i64> = ledger.unanswered_questions_to(lead.id).unwrap().iter().map(|m| m.id).collect();
+    assert_eq!(still, [elsewhere.id, taskless.id]);
+    assert!(ledger.messages_of(project.id).unwrap().iter().any(|m| m.id == open.id && m.body == "Which file?"));
+    assert!(!ledger.question_closed(i64::MAX).unwrap(), "no such message");
+}

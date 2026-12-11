@@ -73,13 +73,13 @@ async fn recover_cut_turn_requeues_coordinator_host_cut_message_once() {
 
     // First reopen after CutBy::Host with an empty inbox re-queues m-<n> and clears turns_under_way.
     assert_eq!(
-        lifecycle::recover_cut_turn(ledger, chief.id, None).unwrap(),
+        lifecycle::recover_cut_turn(&rt.board, chief.id, None).unwrap(),
         Some(lifecycle::CutTurnRecovery::Requeued(msg.id))
     );
     assert!(ledger.message(msg.id).unwrap().unwrap().read_at_ms.is_none());
     assert!(ledger.turn_under_way(chief.id).unwrap().is_none());
     // Second reopen does not loop.
-    assert_eq!(lifecycle::recover_cut_turn(ledger, chief.id, None).unwrap(), None);
+    assert_eq!(lifecycle::recover_cut_turn(&rt.board, chief.id, None).unwrap(), None);
 
     // When a newer unread message is already queued, emit a StandingNotice instead of pushing
     // m-<n> ahead of the newer message.
@@ -100,7 +100,7 @@ async fn recover_cut_turn_requeues_coordinator_host_cut_message_once() {
         .unwrap();
     ledger.turn_began(chief.id, 7).unwrap();
     ledger.turn_read(chief.id, msg.id).unwrap();
-    let notice = lifecycle::recover_cut_turn(ledger, chief.id, None).unwrap();
+    let notice = lifecycle::recover_cut_turn(&rt.board, chief.id, None).unwrap();
     match notice {
         Some(lifecycle::CutTurnRecovery::StandingNotice { message_id, notice }) => {
             assert_eq!(message_id, msg.id);
@@ -118,7 +118,7 @@ async fn recover_cut_turn_requeues_coordinator_host_cut_message_once() {
     ledger.task_set_state(task.id, cf_proto::TaskState::Checked, 11).unwrap();
     ledger.turn_began(chief.id, 10).unwrap();
     ledger.turn_read(chief.id, msg.id).unwrap();
-    assert_eq!(lifecycle::recover_cut_turn(ledger, chief.id, None).unwrap(), None);
+    assert_eq!(lifecycle::recover_cut_turn(&rt.board, chief.id, None).unwrap(), None);
     assert!(ledger.message(msg.id).unwrap().unwrap().read_at_ms.is_some());
     assert!(ledger.turn_under_way(chief.id).unwrap().is_none());
 
@@ -154,14 +154,14 @@ async fn recover_cut_turn_requeues_coordinator_host_cut_message_once() {
         .unwrap();
     ledger.turn_began(chief.id, 13).unwrap();
     ledger.turn_read(chief.id, q.id).unwrap();
-    assert_eq!(lifecycle::recover_cut_turn(ledger, chief.id, None).unwrap(), None);
+    assert_eq!(lifecycle::recover_cut_turn(&rt.board, chief.id, None).unwrap(), None);
     assert!(ledger.message(q.id).unwrap().unwrap().read_at_ms.is_some());
 
     // Switch and Person cuts are consumed without double re-queuing.
     ledger.task_set_state(task.id, cf_proto::TaskState::Done, 15).unwrap();
     for code in [cf_engine::text::CutBy::Switch.code(), cf_engine::text::CutBy::Person.code()] {
         ledger.turn_cut(chief.id, 15, Some(msg.id), code).unwrap();
-        assert_eq!(lifecycle::recover_cut_turn(ledger, chief.id, None).unwrap(), None);
+        assert_eq!(lifecycle::recover_cut_turn(&rt.board, chief.id, None).unwrap(), None);
         assert!(ledger.message(msg.id).unwrap().unwrap().read_at_ms.is_some());
         assert!(ledger.turn_under_way(chief.id).unwrap().is_none());
     }
@@ -217,7 +217,7 @@ async fn recover_cut_turn_requeues_worker_message_only_when_task_matches_and_wor
     ledger.mark_read(&[task_msg.id], 6).unwrap();
     ledger.turn_began(worker.id, 6).unwrap();
     ledger.turn_read(worker.id, task_msg.id).unwrap();
-    assert_eq!(lifecycle::recover_cut_turn(ledger, worker.id, Some(t1.id)).unwrap(), None);
+    assert_eq!(lifecycle::recover_cut_turn(&rt.board, worker.id, Some(t1.id)).unwrap(), None);
     assert!(ledger.message(task_msg.id).unwrap().unwrap().read_at_ms.is_some());
     assert!(ledger.turn_under_way(worker.id).unwrap().is_none());
 
@@ -241,12 +241,12 @@ async fn recover_cut_turn_requeues_worker_message_only_when_task_matches_and_wor
     ledger.turn_read(worker.id, msg.id).unwrap();
 
     // Starting t2's pane does not steal or drop t1's cut marker.
-    assert_eq!(lifecycle::recover_cut_turn(ledger, worker.id, Some(t2.id)).unwrap(), None);
+    assert_eq!(lifecycle::recover_cut_turn(&rt.board, worker.id, Some(t2.id)).unwrap(), None);
     assert!(ledger.turn_under_way(worker.id).unwrap().is_some());
 
     // Starting t1's pane while Working with nothing unread re-queues msg and clears turns_under_way.
     assert_eq!(
-        lifecycle::recover_cut_turn(ledger, worker.id, Some(t1.id)).unwrap(),
+        lifecycle::recover_cut_turn(&rt.board, worker.id, Some(t1.id)).unwrap(),
         Some(lifecycle::CutTurnRecovery::Requeued(msg.id))
     );
     assert!(ledger.message(msg.id).unwrap().unwrap().read_at_ms.is_none());
@@ -272,7 +272,7 @@ async fn recover_cut_turn_requeues_worker_message_only_when_task_matches_and_wor
     ledger.turn_began(worker.id, 9).unwrap();
     ledger.turn_read(worker.id, msg.id).unwrap();
     assert!(matches!(
-        lifecycle::recover_cut_turn(ledger, worker.id, Some(t1.id)).unwrap(),
+        lifecycle::recover_cut_turn(&rt.board, worker.id, Some(t1.id)).unwrap(),
         Some(lifecycle::CutTurnRecovery::StandingNotice { message_id, .. }) if message_id == msg.id
     ));
     assert!(ledger.message(msg.id).unwrap().unwrap().read_at_ms.is_some());
@@ -282,7 +282,7 @@ async fn recover_cut_turn_requeues_worker_message_only_when_task_matches_and_wor
     ledger.task_set_state(t1.id, cf_proto::TaskState::Done, 10).unwrap();
     ledger.turn_began(worker.id, 10).unwrap();
     ledger.turn_read(worker.id, msg.id).unwrap();
-    assert_eq!(lifecycle::recover_cut_turn(ledger, worker.id, Some(t1.id)).unwrap(), None);
+    assert_eq!(lifecycle::recover_cut_turn(&rt.board, worker.id, Some(t1.id)).unwrap(), None);
     assert!(ledger.message(msg.id).unwrap().unwrap().read_at_ms.is_some());
     assert!(ledger.turn_under_way(worker.id).unwrap().is_none());
 }
@@ -594,19 +594,20 @@ async fn a_terminal_ended_after_its_quota_rest_is_started_again_on_its_own_conve
     assert!(rt.slots().get(&key).unwrap().live.as_ref().is_some_and(|live| live.pane_id != "p-q"));
 }
 
-/// A message from `from` that waits in `key`'s terminal.
+/// A message from `from`, about `about`, that waits in `key`'s terminal.
 fn message_in(
     rt: &BoardRuntime,
     p: &cf_ledger::Project,
     key: PaneKey,
     from: cf_ledger::Party,
+    about: Option<i64>,
     kind: cf_proto::MessageKind,
 ) {
     let message = cf_ledger::NewMessage {
         project_id: p.id,
         to: cf_ledger::Party::Member(key.member),
         from,
-        task_id: key.task,
+        task_id: about,
         kind,
         body: "news",
         reply_to: None,
@@ -648,10 +649,11 @@ async fn a_coordinator_whose_quota_rest_ended_with_nothing_to_read_is_recovered_
     again.quota_recover_on_unread = true;
     rt.slots().get_mut(&chief_key).unwrap().live = Some(again);
 
-    // A worker's question to the lead, the board's note to the Chief: neither leads it, and
-    // each recovers its terminal, once.
-    message_in(&rt, &p, lead_key, cf_ledger::Party::Member(worker.id), cf_proto::MessageKind::Question);
-    message_in(&rt, &p, chief_key, cf_ledger::Party::Board, cf_proto::MessageKind::Note);
+    // A worker's question to the lead about the task it holds, the board's note to the Chief:
+    // neither leads it, and each recovers its terminal, once.
+    let holds = routed_task_on(&rt, &p, &worker).task;
+    message_in(&rt, &p, lead_key, cf_ledger::Party::Member(worker.id), holds, cf_proto::MessageKind::Question);
+    message_in(&rt, &p, chief_key, cf_ledger::Party::Board, None, cf_proto::MessageKind::Note);
     let mut found = rt.quota_recoveries_due();
     found.sort_by_key(|(key, _)| key.member);
     assert_eq!(found, [(lead_key, pane(lead_key)), (chief_key, "p-chief-again".to_owned())]);
@@ -717,4 +719,150 @@ async fn a_worker_cut_off_in_its_task_is_recovered_with_one_line_to_read_once_it
     assert_eq!(rt.quota_recoveries_due(), [(started, pane(started))]);
     assert!(rt.recover_after_quota_rest(started, &pane(started)));
     assert_eq!(waiting(started), 1);
+}
+
+/// `T-378`: after a host restart, a question the Chief read in the turn cut is brought again, or
+/// told of, only while it waits for an answer. Once its task is cancelled, or cancelled and
+/// deleted, it waits for none: the cut turn is consumed with no notice, and the question stays
+/// read, whether or not something else waits for the Chief. One about a task under way is
+/// brought again, as before.
+#[tokio::test]
+async fn recover_cut_turn_leaves_a_question_whose_task_is_over_or_deleted() {
+    for end in ["cancelled", "deleted", "under way"] {
+        for other_unread in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(1)));
+            let proj_dir = tmp.path().join("proj");
+            std::fs::create_dir_all(&proj_dir).unwrap();
+            let ledger = rt.board.ledger();
+            let project = ledger.project_add("demo", "Demo", &proj_dir.to_string_lossy(), 1).unwrap();
+            let add = |name: &str, role: MemberRole, tier: Option<Tier>| {
+                let pass = format!("p-{name}");
+                let new = cf_ledger::NewMember {
+                    project_id: project.id,
+                    name,
+                    role,
+                    roles: &[],
+                    tier,
+                    harness: "mock",
+                    model: None,
+                    model_name: None,
+                    effort: None,
+                    args: &[],
+                    pass: &pass,
+                    backup_of: None,
+                    own_hands: false,
+                };
+                ledger.member_add(&new, 1).unwrap()
+            };
+            let chief = add("chief", MemberRole::Chief, None);
+            let worker = add("w1", MemberRole::Worker, Some(Tier::Standard));
+            let task = ledger.task_add(project.id, "Build thing", "Details", 2).unwrap();
+            ledger.task_set_assignee(task.id, Some(worker.id), 3).unwrap();
+            ledger.task_set_state(task.id, cf_proto::TaskState::Waiting, 3).unwrap();
+            let question = ledger
+                .message_add(
+                    &cf_ledger::NewMessage {
+                        project_id: project.id,
+                        to: cf_ledger::Party::Member(chief.id),
+                        from: cf_ledger::Party::Member(worker.id),
+                        task_id: Some(task.id),
+                        kind: cf_proto::MessageKind::Question,
+                        body: "which port?",
+                        reply_to: None,
+                    },
+                    4,
+                )
+                .unwrap();
+            ledger.mark_read(&[question.id], 5).unwrap();
+            ledger.turn_began(chief.id, 5).unwrap();
+            ledger.turn_read(chief.id, question.id).unwrap();
+            if end != "under way" {
+                ledger.task_set_state(task.id, cf_proto::TaskState::Cancelled, 6).unwrap();
+            }
+            if end == "deleted" {
+                ledger.task_delete(task.id, 6).unwrap();
+            }
+            if other_unread {
+                ledger
+                    .message_add(
+                        &cf_ledger::NewMessage {
+                            project_id: project.id,
+                            to: cf_ledger::Party::Member(chief.id),
+                            from: cf_ledger::Party::Person,
+                            task_id: None,
+                            kind: cf_proto::MessageKind::Note,
+                            body: "Are you there?",
+                            reply_to: None,
+                        },
+                        7,
+                    )
+                    .unwrap();
+            }
+
+            let recovered = lifecycle::recover_cut_turn(&rt.board, chief.id, None).unwrap();
+            let read = ledger.message(question.id).unwrap().unwrap().read_at_ms;
+            let case = format!("{end}, other unread: {other_unread}");
+            assert!(ledger.turn_under_way(chief.id).unwrap().is_none(), "{case}");
+            match (end, other_unread) {
+                ("under way", false) => {
+                    assert_eq!(recovered, Some(lifecycle::CutTurnRecovery::Requeued(question.id)), "{case}");
+                    assert_eq!(read, None, "{case}");
+                }
+                ("under way", true) => {
+                    let Some(lifecycle::CutTurnRecovery::StandingNotice { message_id, .. }) = recovered else {
+                        panic!("{case}: {recovered:?}");
+                    };
+                    assert_eq!((message_id, read), (question.id, Some(5)), "{case}");
+                }
+                _ => assert_eq!((recovered, read), (None, Some(5)), "{case}"),
+            }
+        }
+    }
+}
+
+/// `T-378`: a store written before questions were read as their task ended: a worker's question to
+/// the Chief was left unread when the task was accepted. It waits for no answer, so it is not
+/// counted among what waits for the Chief in the board's view, and it does not stand in the way
+/// of a host-cut message brought again: that is brought, not told of in a notice.
+#[tokio::test]
+async fn a_question_left_unread_on_an_accepted_task_is_not_counted_nor_holds_back_a_cut_message() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(1)));
+    let project = project_of(&rt, tmp.path(), "demo");
+    let chief = member_on(&rt, &project, "chief", MemberRole::Chief, "mock", None, None);
+    let worker = member_on(&rt, &project, "w1", MemberRole::Worker, "mock", None, None);
+    let ledger = rt.board.ledger();
+    let task = ledger.task_add(project.id, "Build thing", "Details", 2).unwrap();
+    ledger.task_set_assignee(task.id, Some(worker.id), 2).unwrap();
+    ledger.task_set_state(task.id, cf_proto::TaskState::Finished, 3).unwrap();
+    let to_chief = |from: cf_ledger::Party, task_id: Option<i64>, kind: cf_proto::MessageKind, body: &str| {
+        let new = cf_ledger::NewMessage {
+            project_id: project.id,
+            to: cf_ledger::Party::Member(chief.id),
+            from,
+            task_id,
+            kind,
+            body,
+            reply_to: None,
+        };
+        ledger.message_add(&new, 4).unwrap()
+    };
+    let stale =
+        to_chief(cf_ledger::Party::Member(worker.id), Some(task.id), cf_proto::MessageKind::Question, "Which port?");
+    let note = to_chief(cf_ledger::Party::Person, None, cf_proto::MessageKind::Note, "Hello.");
+    let unread = |rt: &BoardRuntime| rt.member_view(&chief, crate::board::views::Viewer::Person).unwrap().unread;
+    assert_eq!(ledger.unread_for_member(chief.id).unwrap().len(), 2);
+    assert_eq!(unread(&rt), 1);
+
+    // The note is read in a turn the host cut: it is brought again, with nothing ahead of it.
+    ledger.mark_read(&[note.id], 5).unwrap();
+    assert_eq!(unread(&rt), 0);
+    ledger.turn_began(chief.id, 5).unwrap();
+    ledger.turn_read(chief.id, note.id).unwrap();
+    assert_eq!(
+        lifecycle::recover_cut_turn(&rt.board, chief.id, None).unwrap(),
+        Some(lifecycle::CutTurnRecovery::Requeued(note.id))
+    );
+    assert!(ledger.message(stale.id).unwrap().unwrap().read_at_ms.is_none());
 }

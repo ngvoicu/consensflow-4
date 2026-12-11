@@ -170,6 +170,38 @@ fn two_leads_three_workers() -> (Board, Project, [Caller; 5]) {
     (board, project, callers)
 }
 
+/// Switches a Chief or a lead to what it runs on already, and reads the hand-over it is brought.
+/// `cut`: the turn it was in was cut, as it read that message.
+fn handover_after_a_switch(board: &Board, who: &Caller, cut: Option<i64>) -> String {
+    let id = member_of(who).id;
+    board
+        .member_switch(
+            id,
+            &Switching {
+                to: Runs { harness: "pi", model: None, effort: None, model_name: None, args: &[] },
+                from_words: "Pi",
+                to_words: "Pi",
+                from_model: None,
+                from_effort: None,
+                cut: cut.is_some(),
+                cut_began_ms: cut.map(|_| 1_000),
+                read_in_cut_turn: cut,
+                cut_by: text::CutBy::Switch,
+                cause: &SwitchCause::Person,
+                exchange_with: None,
+                skip_history: false,
+            },
+        )
+        .unwrap();
+    let unread = board.ledger().unread_for_member(id).unwrap();
+    unread.into_iter().rev().find(|m| m.kind == MessageKind::Handover).expect("a hand-over").body
+}
+
+/// How a hand-over lists a question still to answer.
+fn listed(question: &Message) -> String {
+    format!("(question {}, to answer)", message_label(question.id))
+}
+
 /// A project with a Chief, a lead, and members of roles and tiers, each `(name, role, tier, harness)`.
 fn tiered(staff: &[(&str, MemberRole, Tier, &str)]) -> (Board, Project, Caller) {
     let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));

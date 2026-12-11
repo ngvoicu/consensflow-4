@@ -2,7 +2,7 @@
 
 use rusqlite::params;
 
-use crate::schema::{kind_text, message_row, ms, MESSAGE_COLS};
+use crate::schema::{kind_text, message_row, ms, CLOSED_WITH_ITS_TASK, MESSAGE_COLS};
 use crate::{Ledger, LedgerError, Message, NewMessage, Party};
 
 impl Ledger {
@@ -124,7 +124,7 @@ impl Ledger {
     }
 
     /// The questions put to a member that nobody has answered yet (whether already read or not),
-    /// oldest first (`LEAD-15`).
+    /// oldest first (`LEAD-15`); none closed with its deleted task (`T-378`).
     pub fn unanswered_questions_to(&self, member_id: i64) -> Result<Vec<Message>, LedgerError> {
         self.many(
             &format!(
@@ -136,6 +136,25 @@ impl Ledger {
             [member_id],
             message_row,
         )
+    }
+
+    /// Whether a question was closed with its task, deleted since: it is answered no more
+    /// (`T-378`, [`Ledger::task_delete`]).
+    pub fn question_closed(&self, id: i64) -> Result<bool, LedgerError> {
+        Ok(self
+            .one("SELECT withheld = ?2 FROM messages WHERE id = ?1", params![id, CLOSED_WITH_ITS_TASK], |row| {
+                Ok(Ok(row.get::<_, bool>(0)?))
+            })?
+            .unwrap_or(false))
+    }
+
+    /// Whether anybody answered a question.
+    pub fn question_answered(&self, id: i64) -> Result<bool, LedgerError> {
+        Ok(self
+            .one("SELECT EXISTS (SELECT 1 FROM messages WHERE reply_to = ?1 AND kind = 'answer')", [id], |row| {
+                Ok(Ok(row.get::<_, bool>(0)?))
+            })?
+            .unwrap_or(false))
     }
 
     /// Reassigns pending inbox messages / unanswered questions to `to_member` (`None`: the
@@ -281,7 +300,8 @@ impl Ledger {
         self.exec("UPDATE messages SET read_at_ms = NULL WHERE id = ?1", [id])
     }
 
-    /// Sets `withheld` (0 = delivered, 1 = replaced, 2 = declined, 3 = pending approval) on one message.
+    /// Sets `withheld` (0 = delivered, 1 = replaced, 2 = declined, 3 = pending approval) on one
+    /// message. A question closed with its deleted task (4) is [`Ledger::task_delete`]'s alone.
     pub fn message_set_withheld(&self, id: i64, withheld: Option<cf_proto::Withheld>) -> Result<(), LedgerError> {
         let code: i64 = match withheld {
             None => 0,
@@ -345,6 +365,17 @@ impl Ledger {
         self.exec(
             "UPDATE messages SET read_at_ms = ?3 WHERE to_member = ?1 AND task_id = ?2 AND read_at_ms IS NULL",
             params![member_id, task_id, ms(now_ms)],
+        )
+    }
+
+    /// Marks every unread question about a task to any team member read, as of `now_ms`: the
+    /// task is finished or checked, and its asker is done with it (`T-378`). What waits for the
+    /// person is left as it is: it is shown to the person once ([`Ledger::unread_for_person`]).
+    pub fn mark_task_questions_read_by_members(&self, task_id: i64, now_ms: u64) -> Result<(), LedgerError> {
+        self.exec(
+            "UPDATE messages SET read_at_ms = ?2
+             WHERE task_id = ?1 AND kind = 'question' AND to_member IS NOT NULL AND read_at_ms IS NULL",
+            params![task_id, ms(now_ms)],
         )
     }
 

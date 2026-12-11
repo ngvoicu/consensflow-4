@@ -725,3 +725,242 @@ fn an_after_follows_the_backup_its_task_moved_to_before_it_was_accepted() {
     let t2 = board.reread(t2.id).unwrap();
     assert_eq!((t2.state, t2.assignee), (TaskState::Queued, Some(backup.id)));
 }
+
+/// `T-378`: a worker asks about T-1, which is cancelled and deleted, and the worker starts T-2.
+/// The question, about no task now, is not answered into T-2's terminal: whoever answers is
+/// refused and nothing is sent, whether the Chief or a lead was asked.
+#[test]
+fn an_answer_to_a_question_about_a_deleted_task_never_reaches_the_workers_next_task() {
+    let you = Caller::Person;
+    // Asked of the Chief.
+    let demo = demo();
+    let w1 = member_of(&demo.worker).id;
+    let t1 = given(&demo);
+    demo.board.inbox(&demo.worker, &demo.project).unwrap();
+    let question = demo.board.ask(&demo.worker, Some(t1.id), "Which greeting?").unwrap();
+    assert_eq!(question.to, Party::Member(member_of(&demo.chief).id));
+    demo.board.task_cancel(&demo.chief, &demo.project, t1.id, None).unwrap();
+    demo.board.task_delete(&you, &demo.project, t1.id).unwrap();
+    let t2 = given(&demo);
+    demo.board.inbox(&demo.worker, &demo.project).unwrap();
+    assert_eq!(demo.board.reread(t2.id).unwrap().state, TaskState::Working);
+    for by in [&demo.chief, &you] {
+        let refused = demo.board.answer(by, &demo.project, question.id, "Hello").unwrap_err();
+        assert!(matches!(refused, BoardError::Refused(_)) && refused.to_string().contains("deleted"), "{refused}");
+    }
+    let messages = demo.board.ledger().messages_of(demo.project.id).unwrap();
+    assert!(!messages.iter().any(|m| m.reply_to == Some(question.id)), "{messages:?}");
+    assert!(demo.board.ledger().unread_for_member(w1).unwrap().is_empty());
+    assert_eq!(demo.board.reread(t2.id).unwrap().state, TaskState::Working);
+
+    // Asked of a lead.
+    let (board, project, [lead1, _lead2, w1, _w2, _w3]) = two_leads_three_workers();
+    let chief = board.caller(Some("p-chief")).unwrap();
+    let t1 = board.task_new_given(&lead1, &project, "First", "Do.", "w1").unwrap();
+    board.inbox(&w1, &project).unwrap();
+    let question = board.ask(&w1, Some(t1.id), "Which file?").unwrap();
+    assert_eq!(question.to, Party::Member(member_of(&lead1).id));
+    board.task_cancel(&chief, &project, t1.id, None).unwrap();
+    board.task_delete(&you, &project, t1.id).unwrap();
+    let t2 = board.task_new_given(&lead1, &project, "Second", "Do.", "w1").unwrap();
+    board.inbox(&w1, &project).unwrap();
+    assert_eq!(board.reread(t2.id).unwrap().state, TaskState::Working);
+    let refused = board.answer(&lead1, &project, question.id, "main.rs").unwrap_err();
+    assert!(matches!(refused, BoardError::Refused(_)) && refused.to_string().contains("deleted"), "{refused}");
+    let messages = board.ledger().messages_of(project.id).unwrap();
+    assert!(!messages.iter().any(|m| m.reply_to == Some(question.id)), "{messages:?}");
+    assert!(board.ledger().unread_for_member(member_of(&w1).id).unwrap().is_empty());
+}
+
+/// `T-378`: a question answered once, and then its task cancelled and deleted, is closed with the
+/// task too. Answered again after the worker started another task, the answer is refused and
+/// never reaches the new task's terminal.
+#[test]
+fn a_second_answer_to_a_question_about_a_deleted_task_never_reaches_the_next_task() {
+    let demo = demo();
+    let t1 = given(&demo);
+    demo.board.inbox(&demo.worker, &demo.project).unwrap();
+    let question = demo.board.ask(&demo.worker, Some(t1.id), "Which database?").unwrap();
+    let first = demo.board.answer(&demo.chief, &demo.project, question.id, "Postgres").unwrap();
+    assert_eq!(demo.board.inbox(&demo.worker, &demo.project).unwrap()[0].id, first.id);
+    demo.board.task_cancel(&demo.chief, &demo.project, t1.id, None).unwrap();
+    demo.board.task_delete(&Caller::Person, &demo.project, t1.id).unwrap();
+    assert!(demo.board.ledger().question_closed(question.id).unwrap());
+    let t2 = given(&demo);
+    let in_t2 = demo.board.caller(Some(&format!("pass-w1/{}", t2.id))).unwrap();
+    assert_eq!(demo.board.inbox(&in_t2, &demo.project).unwrap()[0].task_id, Some(t2.id));
+
+    let refused = demo.board.answer(&demo.chief, &demo.project, question.id, "SQLite, after all").unwrap_err();
+    assert!(matches!(refused, BoardError::Refused(_)) && refused.to_string().contains("deleted"), "{refused}");
+    assert!(demo.board.inbox(&in_t2, &demo.project).unwrap().is_empty());
+    let answers = demo.board.ledger().messages_of(demo.project.id).unwrap();
+    assert_eq!(answers.iter().filter(|m| m.reply_to == Some(question.id)).count(), 1);
+}
+
+/// `T-378`: the Chief reads a worker's question, and its turn is cut by a Switch after the task
+/// the question is about was cancelled, or cancelled and deleted. The question is not brought
+/// again: it stays read, and the hand-over does not give it as a brief that still needs its
+/// attention. One about a task still under way is brought again, as before.
+#[test]
+fn a_cut_switch_brings_again_only_a_question_that_still_waits() {
+    for end in ["cancelled", "deleted", "under way"] {
+        let demo = demo();
+        let chief = member_of(&demo.chief).id;
+        let t1 = given(&demo);
+        demo.board.inbox(&demo.worker, &demo.project).unwrap();
+        let question = demo.board.ask(&demo.worker, Some(t1.id), "Which database?").unwrap();
+        assert_eq!(demo.board.inbox(&demo.chief, &demo.project).unwrap()[0].id, question.id);
+        if end != "under way" {
+            demo.board.task_cancel(&demo.chief, &demo.project, t1.id, None).unwrap();
+        }
+        if end == "deleted" {
+            demo.board.task_delete(&Caller::Person, &demo.project, t1.id).unwrap();
+        }
+
+        let handover = handover_after_a_switch(&demo.board, &demo.chief, Some(question.id));
+        assert!(handover.contains("cut off in the middle of a turn"), "{end}: {handover}");
+        let read = demo.board.ledger().message(question.id).unwrap().unwrap().read_at_ms;
+        let brought = demo.board.ledger().unread_for_member(chief).unwrap().iter().any(|m| m.id == question.id);
+        let quoted = handover.contains("still needs your attention") || handover.contains("brought it again");
+        let waits = end == "under way";
+        assert_eq!((read.is_none(), brought, quoted), (waits, waits, waits), "{end}: {handover}");
+    }
+}
+
+/// `T-378`: a worker asks the Chief, then reports, and the Chief accepts the task before it read
+/// the question: the question is read with the accept. The Chief is not brought it, nor told in
+/// a hand-over that it waits; it is answered no more. A lead's question about its own feature is
+/// read so once the lead finishes the feature.
+#[test]
+fn a_question_about_a_task_accepted_or_a_feature_finished_is_not_brought_to_the_chief() {
+    let demo = demo();
+    let chief = member_of(&demo.chief).id;
+    let t1 = given(&demo);
+    demo.board.inbox(&demo.worker, &demo.project).unwrap();
+    let question = demo.board.ask(&demo.worker, Some(t1.id), "Which database?").unwrap();
+    demo.board.task_finish(&demo.worker, Some(t1.id), "done without it").unwrap();
+    demo.board.accepted(demo.board.may_accept(&demo.chief, &demo.project, t1.id).unwrap().id).unwrap();
+    assert!(demo.board.ledger().message(question.id).unwrap().unwrap().read_at_ms.is_some());
+    let waiting = demo.board.ledger().unread_for_member(chief).unwrap();
+    assert!(!waiting.iter().any(|m| m.id == question.id), "{waiting:?}");
+
+    let handover = handover_after_a_switch(&demo.board, &demo.chief, None);
+    assert!(!handover.contains(&listed(&question)), "{handover}");
+    let count = waiting.len();
+    let said = format!("{count} message{} wait", if count == 1 { "" } else { "s" });
+    assert!(handover.contains(&said), "{said:?} in {handover}");
+    let mut brought = Vec::new();
+    loop {
+        let read = demo.board.inbox(&demo.chief, &demo.project).unwrap();
+        if read.is_empty() {
+            break;
+        }
+        brought.extend(read.into_iter().map(|m| m.id));
+    }
+    assert!(!brought.contains(&question.id), "{brought:?}");
+    let refused = demo.board.answer(&demo.chief, &demo.project, question.id, "Postgres").unwrap_err();
+    assert!(matches!(refused, BoardError::Refused(_)), "{refused}");
+
+    // A lead's question about its feature, which it finishes before the Chief reads it.
+    let l = leads(true);
+    let feature = give_feature(&l.board, l.chief(), &l.project, &l.lead, "Feature", "Build it.");
+    let asked = l.board.ask(&l.lead, Some(feature.id), "Which branch?").unwrap();
+    l.board.task_finish(&l.lead, Some(feature.id), "built").unwrap();
+    assert!(l.board.ledger().message(asked.id).unwrap().unwrap().read_at_ms.is_some());
+    assert!(!l.unread_for(l.chief()).iter().any(|m| m.id == asked.id));
+}
+
+/// `T-378`: with no Chief, a worker's question goes to the person, who is shown it until they
+/// answer it. Once its task is cancelled, it is shown once more, read as it is shown, and not
+/// again: it is answered no more. One about a task under way stays until it is answered.
+#[test]
+fn the_person_is_shown_a_question_about_a_cancelled_task_once() {
+    let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
+    let you = Caller::Person;
+    let project = board.project_add(&you, "/work/alone", None).unwrap();
+    let mut asked = Vec::new();
+    for (name, title) in [("w1", "Gone"), ("w2", "Live")] {
+        let pass = format!("pass-{name}");
+        let tier = if name == "w1" { Tier::Standard } else { Tier::Complex };
+        board.member_add_tiered(&you, &project, name, MemberRole::Worker, Some(tier), "pi", None, &[], &pass).unwrap();
+        let worker = board.caller(Some(&pass)).unwrap();
+        let task = board.task_new_given(&you, &project, title, "Do.", name).unwrap();
+        board.inbox(&worker, &project).unwrap();
+        let question = board.ask(&worker, Some(task.id), &format!("{title}: which file?")).unwrap();
+        assert_eq!(question.to, Party::Person);
+        asked.push((task.id, question.id));
+    }
+    let [(gone, about_gone), (_, about_live)] = asked[..] else { unreachable!() };
+    board.task_cancel(&you, &project, gone, None).unwrap();
+
+    let shown = |read: &[Message], id: i64| read.iter().find(|m| m.id == id).map(|m| m.read_at_ms.is_some());
+    let first = board.inbox(&you, &project).unwrap();
+    assert_eq!((shown(&first, about_gone), shown(&first, about_live)), (Some(true), Some(false)), "{first:?}");
+    let second = board.inbox(&you, &project).unwrap();
+    assert_eq!((shown(&second, about_gone), shown(&second, about_live)), (None, Some(false)), "{second:?}");
+    let refused = board.answer(&you, &project, about_gone, "main.rs").unwrap_err();
+    assert!(matches!(refused, BoardError::Refused(_)), "{refused}");
+    board.answer(&you, &project, about_live, "lib.rs").unwrap();
+    let third = board.inbox(&you, &project).unwrap();
+    assert_eq!(shown(&third, about_live), None, "{third:?}");
+}
+
+/// `T-378`: a lead holding no feature asks the Chief about no task; holding a feature since, it
+/// asks about that feature too, and the feature waits. The Chief answers the first question: the
+/// lead reads that answer, and the feature still waits for the answer to its own question. Read,
+/// that one sets it to work again.
+#[test]
+fn an_answer_to_a_question_about_no_task_leaves_a_waiting_feature_waiting() {
+    let l = leads(true);
+    let about_nothing = l.board.ask(&l.lead, None, "Anything for me?").unwrap();
+    assert_eq!(about_nothing.task_id, None);
+    let feature = give_feature(&l.board, l.chief(), &l.project, &l.lead, "Feature", "Build it.");
+    let about_feature = l.board.ask(&l.lead, Some(feature.id), "Which branch?").unwrap();
+    assert_eq!(l.board.reread(feature.id).unwrap().state, TaskState::Waiting);
+
+    let first = l.board.answer(l.chief(), &l.project, about_nothing.id, "Not yet.").unwrap();
+    assert_eq!(first.task_id, None);
+    let read = l.board.inbox(&l.lead, &l.project).unwrap();
+    assert_eq!(read.iter().map(|m| m.id).collect::<Vec<_>>(), [first.id]);
+    assert_eq!(l.board.reread(feature.id).unwrap().state, TaskState::Waiting);
+
+    let second = l.board.answer(l.chief(), &l.project, about_feature.id, "main").unwrap();
+    assert_eq!(l.board.inbox(&l.lead, &l.project).unwrap()[0].id, second.id);
+    assert_eq!(l.board.reread(feature.id).unwrap().state, TaskState::Working);
+}
+
+/// `T-378`: a store written before questions were read as their task ended: a worker's question
+/// to the Chief was left unread when the Chief accepted the task. It waits for no answer, so the
+/// Chief is not brought it, and it is not counted among what waits for the Chief, in its
+/// terminal or in a hand-over; what else waits is, as before.
+#[test]
+fn a_question_left_unread_on_a_task_accepted_before_t378_is_not_brought_nor_counted() {
+    let demo = demo();
+    let chief = member_of(&demo.chief).id;
+    let t1 = given(&demo);
+    demo.board.inbox(&demo.worker, &demo.project).unwrap();
+    let question = demo.board.ask(&demo.worker, Some(t1.id), "Which database?").unwrap();
+    demo.board.task_finish(&demo.worker, Some(t1.id), "done without it").unwrap();
+    demo.board.accepted(demo.board.may_accept(&demo.chief, &demo.project, t1.id).unwrap().id).unwrap();
+    demo.board.ledger().mark_unread(question.id).unwrap();
+    let in_store = demo.board.ledger().unread_for_member(chief).unwrap();
+    assert!(in_store.iter().any(|m| m.id == question.id), "{in_store:?}");
+    let others = in_store.len() - 1;
+    assert!(others > 0, "the worker's result waits too: {in_store:?}");
+
+    assert_eq!(demo.board.waiting_for(chief, None).unwrap(), others);
+    assert_ne!(demo.board.next_unread(chief, None).unwrap(), Some(question.id));
+    let handover = handover_after_a_switch(&demo.board, &demo.chief, None);
+    let said = format!("- {others} message{} wait", if others == 1 { "" } else { "s" });
+    assert!(handover.contains(&said), "{said:?} in {handover}");
+    let mut brought = Vec::new();
+    loop {
+        let read = demo.board.inbox(&demo.chief, &demo.project).unwrap();
+        if read.is_empty() {
+            break;
+        }
+        brought.extend(read.into_iter().map(|m| m.id));
+    }
+    assert!(!brought.contains(&question.id), "{brought:?}");
+    assert_eq!(demo.board.waiting_for(chief, None).unwrap(), 0);
+}
