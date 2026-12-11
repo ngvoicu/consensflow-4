@@ -68,7 +68,7 @@ function host(
           "failed" in listed
             ? { models: [], readAt: null, freshness: { state: "stale" as const, why: listed.failed }, how: "" }
             : { models: listed, readAt: n, freshness: { state: "fresh" as const }, how: "pi --mode rpc" };
-        return { kind: "board", reply: { reply: "models", harness: "pi", listing, read: "failed" in listed ? null : `r.${n}` } };
+        return { kind: "board", reply: { reply: "models", harness: request.call.harness, listing, read: "failed" in listed ? null : `r.${n}` } };
       }
       if (request.call.call === "projectStart") {
         return { kind: "error", code: "refused", message: "seen" };
@@ -139,6 +139,120 @@ const send = async (at: HTMLElement) => {
 const said = (at: HTMLElement) => [...at.querySelectorAll("[role=status]")].map((one) => one.textContent);
 const sent = (calls: BoardCall[], call: BoardCall["call"]) => calls.filter((one) => one.call === call);
 const value = (at: HTMLElement, label: string) => (field(at, label) as HTMLSelectElement).value;
+
+const neon: ModelChoice = { provider: "provimux", id: "google/neon-2", label: "Astra", efforts: ["low", "high"], defaultEffort: "high" };
+const catalog = [luna, fable, nova, neon, { ...neon, provider: "openrouter" }, { ...neon, id: "google/star" }, { ...neon, id: "google/neon-3", label: "Glow", disabled: true }];
+
+describe("filtering a member's models", () => {
+  const press = (filter: HTMLElement, key: string) => {
+    const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+    act(() => filter.dispatchEvent(event));
+    expect(event.defaultPrevented).toBe(true);
+  };
+
+  it("offers a filter above six models, matching every word across provider, id and label without counting the kept pick", async () => {
+    const pi = host([catalog.slice(0, 6), catalog]);
+    const at = await page(() => <NewProjectDialog bridge={pi.bridge} onStarted={() => undefined} onClose={() => undefined} />);
+    set(field(at, "Harness for the Chief"), "pi");
+    const model = field(at, "Model for the Chief") as HTMLSelectElement;
+    expect(model.options).toHaveLength(6);
+    expect(at.querySelector("input[type=search]")).toBeNull();
+    await act(async () => button(at, "Refresh the models for the Chief").click());
+    const filter = field(at, "Filter models for the Chief");
+    const options = () => [...model.options].map((one) => [one.value, one.textContent, one.disabled]);
+    const all = options();
+    expect(all).toHaveLength(7);
+
+    set(filter, "  NEON   ProviMux  ");
+    expect(said(at)).toContain("2 of 7");
+    expect([...model.options].map((one) => one.value)).toEqual(["openai/gpt-5.6-luna", "provimux/google/neon-2", "provimux/google/neon-3"]);
+    expect(model.options[2]?.disabled).toBe(true);
+    set(filter, "aStRa  neon PROVIMUX/google");
+    expect(said(at)).toContain("1 of 7");
+    expect([...model.options].map((one) => one.value)).toEqual(["openai/gpt-5.6-luna", "provimux/google/neon-2"]);
+    set(filter, "  ");
+    expect(options()).toEqual(all);
+    set(filter, "");
+    expect(options()).toEqual(all);
+  });
+
+  it("keeps the pick and effort with no matches, clears on Escape and takes Enter to the menu for multiple matches", async () => {
+    const pi = host([catalog]);
+    let closed = false;
+    const bubbled: string[] = [];
+    const at = await page(() => (
+      <div onKeyDown={(event) => bubbled.push(event.key)}>
+        <NewProjectDialog bridge={pi.bridge} onStarted={() => undefined} onClose={() => (closed = true)} />
+      </div>
+    ));
+    set(field(at, "directory"), "/work/p");
+    set(field(at, "Harness for the Chief"), "pi");
+    set(field(at, "Effort for the Chief"), "high");
+    const model = field(at, "Model for the Chief") as HTMLSelectElement;
+    const filter = field(at, "Filter models for the Chief");
+    filter.focus();
+    set(filter, "absent");
+    expect(said(at)).toContain("No models match");
+    expect(model.options).toHaveLength(1);
+    expect(model.value).toBe("openai/gpt-5.6-luna");
+    expect(model.required).toBe(true);
+    expect(model.validity.valueMissing).toBe(false);
+    expect(value(at, "Effort for the Chief")).toBe("high");
+    press(filter, "Enter");
+    expect(document.activeElement).toBe(filter);
+    press(filter, "Escape");
+    expect(filter.value).toBe("");
+    expect(model.options).toHaveLength(7);
+    expect(at.querySelector("dialog")?.open).toBe(true);
+    expect(closed).toBe(false);
+
+    set(filter, "astra");
+    press(filter, "Enter");
+    expect(document.activeElement).toBe(model);
+    expect(bubbled).toEqual([]);
+    expect(sent(pi.calls, "projectStart")).toEqual([]);
+    await send(at);
+    expect(sent(pi.calls, "projectStart")).toMatchObject([{ members: [{ model: "openai/gpt-5.6-luna", effort: "high", read: "r.1" }] }]);
+  });
+
+  it("uses Enter for the only enabled match without submitting or overriding an effort already picked", async () => {
+    const pi = host([catalog]);
+    const at = await page(() => <NewProjectDialog bridge={pi.bridge} onStarted={() => undefined} onClose={() => undefined} />);
+    set(field(at, "directory"), "/work/p");
+    set(field(at, "Harness for the Chief"), "pi");
+    const filter = field(at, "Filter models for the Chief");
+    filter.focus();
+    set(filter, "Glow");
+    press(filter, "Enter");
+    expect(value(at, "Model for the Chief")).toBe("openai/gpt-5.6-luna");
+    set(filter, "provimux neon");
+    press(filter, "Enter");
+    expect(value(at, "Model for the Chief")).toBe("provimux/google/neon-2");
+    expect(value(at, "Effort for the Chief")).toBe("high");
+    expect(document.activeElement).toBe(filter);
+    set(field(at, "Effort for the Chief"), "low");
+    press(filter, "Enter");
+    expect(value(at, "Effort for the Chief")).toBe("low");
+    expect(sent(pi.calls, "projectStart")).toEqual([]);
+    await act(async () => button(at, "Refresh the models for the Chief").click());
+    expect(value(at, "Filter models for the Chief")).toBe("");
+    await send(at);
+    expect(sent(pi.calls, "projectStart")).toMatchObject([{ members: [{ model: "provimux/google/neon-2", effort: "low", read: "r.2" }] }]);
+  });
+
+  it("hires in Project settings with the filtered choice's full launch value, default effort and read", async () => {
+    const pi = host([catalog]);
+    const board: BoardView = { project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members: [], tasks: [], unreadForYou: 0, change: 0 };
+    const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board} onChanged={() => undefined} onClose={() => undefined} />);
+    await act(async () => button(at, "Hire light worker").click());
+    set(field(at, "Harness for the new team member"), "pi");
+    set(field(at, "Filter models for the new team member"), "google astra");
+    set(field(at, "Model for the new team member"), "openrouter/google/neon-2");
+    expect(value(at, "Effort for the new team member")).toBe("high");
+    await send(at);
+    expect(sent(pi.calls, "memberAdd")).toMatchObject([{ harness: "pi", model: "openrouter/google/neon-2", effort: "high", read: "r.1" }]);
+  });
+});
 
 describe("a new member waits for a usable list of its harness's models", () => {
   it("is not sent while its harness's models are being read, and is sent with the default once they are", async () => {
@@ -296,6 +410,26 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
 
   const submit = (at: HTMLElement) => at.querySelector<HTMLButtonElement>("button[type=submit]");
   const switches = (calls: BoardCall[]) => sent(calls, "memberSwitch");
+
+  it("keeps the harness's own model valid while filtering, and clears the filter when changing harness", async () => {
+    const codex: HarnessView = { ...PI, id: "codex", displayName: "Codex" };
+    const pi = host([catalog, catalog], { harnesses: [PI, codex] });
+    const bare = { ...lead, model: null, modelName: null, effort: null };
+    const at = await page(() => <SwitchDialog bridge={pi.bridge} project="p" member={bare} onSaid={() => undefined} onClose={() => undefined} />);
+    const model = field(at, "Model for the switch of lead1") as HTMLSelectElement;
+    set(field(at, "Filter models for the switch of lead1"), "fable");
+    expect(model.options).toHaveLength(2);
+    expect(model.value).toBe("");
+    expect(model.required).toBe(false);
+    expect(model.validity.valueMissing).toBe(false);
+    expect(submit(at)?.textContent).toBe("New session");
+    set(field(at, "Harness for the switch of lead1"), "codex");
+    expect(value(at, "Filter models for the switch of lead1")).toBe("");
+    expect(model.options).toHaveLength(7);
+    expect(model.value).toBe("openai/gpt-5.6-luna");
+    await send(at);
+    expect(switches(pi.calls)).toMatchObject([{ harness: "codex", model: "openai/gpt-5.6-luna", effort: "low", read: "r.2" }]);
+  });
 
   it("opens on what it runs on now: a new session at once, waiting on no read, and a switch once another is picked", async () => {
     const pi = host([[luna, fable]], { held: true });

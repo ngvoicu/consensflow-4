@@ -69,6 +69,9 @@ dialog.dialog-wide .project-section > .dialog-help { max-width: 96ch; }
 .folder-pick > button, .model-pick > button, .name-edit-row > button { flex: none; min-height: 33px; }
 /* A model picked from its harness's own list, with Refresh beside it; what the read said under it.
    Explicit `minmax(0, 1fr) auto` grid stops WKWebView native <select> options from overflowing cards. */
+.model-filter-label { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 8px; }
+.model-filter-label [role="status"] { font-variant-numeric: tabular-nums; color: var(--violet); }
+.model-filter input::placeholder { color: var(--muted); }
 .model-pick { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: stretch; min-width: 0; width: 100%; }
 .model-pick select { width: 100%; max-width: 100%; min-width: 0; }
 .dialog-note.model-read[role="status"] { color: var(--muted); flex-basis: 100%; overflow-wrap: anywhere; }
@@ -150,6 +153,7 @@ dialog.dialog-wide .project-section { padding: 14px 18px 16px; gap: 12px; }
 .staff-add-lead-fire > .dialog-help { order: 0; }
 .staff-add-lead-fire > label { flex: 0 1 260px; }
 .staff-add label { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; font-size: 12px; color: var(--muted); flex: 0 1 156px; min-width: 122px; max-width: 100%; }
+.staff-add label.model-filter { flex-basis: 210px; }
 .staff-add label.model-field { flex: 1 1 250px; min-width: 210px; max-width: min(440px, 100%); }
 .staff-add label:has(.name-edit-row) { flex: 0 1 286px; min-width: 220px; max-width: 100%; }
 .staff-add label.own-hands { grid-template-columns: auto minmax(0, 1fr); flex: 1 0 100%; max-width: none; order: 3; }

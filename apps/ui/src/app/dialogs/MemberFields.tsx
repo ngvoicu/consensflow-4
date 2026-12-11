@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { HarnessView } from "../../bindings/HarnessView";
 import type { MemberView } from "../../bindings/MemberView";
 import type { Tier } from "../../bindings/Tier";
@@ -118,6 +118,11 @@ export function MemberFields({
   const fallback = listing ? defaultModel(listing) : null;
   const fallbackModel = fallback ? modelOf(fallback) : null;
   const fallbackEffort = fallback?.defaultEffort ?? "";
+  const [filter, setFilter] = useState("");
+  const modelSelect = useRef<HTMLSelectElement>(null);
+
+  // Clear before the new harness or refreshed list can appear under the old filter.
+  useLayoutEffect(() => setFilter(""), [draft.harness, listing]);
 
   // A member with no model picked is given the harness's own default once its list is read.
   useEffect(() => {
@@ -146,7 +151,23 @@ export function MemberFields({
     }
   }, [designer, token, draft.harness, draft.model, draft.read]);
 
-  const chosen = listing?.models.find((one) => modelOf(one) === draft.model) ?? null;
+  // Only the menu is filtered. The pick, its effort and its validity use the whole list.
+  const catalog = listing?.models ?? [];
+  const chosen = catalog.find((one) => modelOf(one) === draft.model) ?? null;
+  const filterable = catalog.length > 6;
+  const terms = filterable ? filter.toLowerCase().match(/\S+/g) : null;
+  const matches = terms
+    ? catalog.filter((one) => {
+        const words = `${modelOf(one)} ${optionText(one, one === fallback)}`.toLowerCase();
+        return terms.every((term) => words.includes(term));
+      })
+    : catalog;
+  const pickModel = (model: string) => {
+    if (model === draft.model) return;
+    const picked = catalog.find((one) => modelOf(one) === model);
+    setChanged(null);
+    onChange({ ...draft, model, effort: picked?.defaultEffort ?? "", read: token });
+  };
   // A model not in the list now (or the list could not be read): its own is kept as it is;
   // one picked here waits for another to be picked.
   const unlisted = draft.model !== "" && !chosen;
@@ -224,18 +245,49 @@ export function MemberFields({
           ))}
         </select>
       </label>
+      {filterable ? (
+        <label className="model-filter">
+          <span className="model-filter-label">
+            Filter models
+            <span role="status">{terms ? (matches.length ? `${matches.length} of ${catalog.length}` : "No models match") : null}</span>
+          </span>
+          <input
+            type="search"
+            aria-label={`Filter models for ${about}`}
+            placeholder="Name, ID or provider"
+            autoComplete="off"
+            spellCheck={false}
+            value={filter}
+            onChange={(event) => setFilter(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing) return;
+              if (event.key === "Escape" && filter !== "") {
+                event.preventDefault();
+                event.stopPropagation();
+                setFilter("");
+              } else if (event.key === "Enter") {
+                event.preventDefault();
+                event.stopPropagation();
+                const available = matches.filter((one) => !one.disabled);
+                if (terms && available.length === 1 && available[0]) {
+                  pickModel(modelOf(available[0]));
+                } else if (available.length) {
+                  modelSelect.current?.focus();
+                }
+              }
+            }}
+          />
+        </label>
+      ) : null}
       <label className="model-field">
         Model
         <span className="model-pick">
           <select
+            ref={modelSelect}
             aria-label={`Model for ${about}`}
             value={draft.model}
             disabled={draft.harness === "" || (reading && !unlisted && !ownKept)}
-            onChange={(event) => {
-              const picked = listing?.models.find((one) => modelOf(one) === event.target.value);
-              setChanged(null);
-              onChange({ ...draft, model: event.target.value, effort: picked?.defaultEffort ?? "", read: token });
-            }}
+            onChange={(event) => pickModel(event.target.value)}
             required={!ownKept}
           >
             {draft.model === "" ? <option value="">{ownKept ? "the harness's own (none named)" : draft.harness === "" ? "choose a harness first" : reading ? "reading…" : "choose one"}</option> : null}
@@ -244,7 +296,12 @@ export function MemberFields({
                 {draft.model} ({itsOwn ? "its own; " : ""}not in the list now)
               </option>
             ) : null}
-            {(listing?.models ?? []).map((one) => (
+            {chosen && terms && !matches.includes(chosen) ? (
+              <option value={draft.model} disabled={chosen.disabled === true}>
+                Current · {optionText(chosen, chosen === fallback)}
+              </option>
+            ) : null}
+            {matches.map((one) => (
               <option key={modelOf(one)} value={modelOf(one)} disabled={one.disabled === true}>
                 {optionText(one, one === fallback)}
               </option>
