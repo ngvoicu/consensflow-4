@@ -130,6 +130,7 @@ async fn project_remove_clears_all_rows_and_launches_without_touching_project_di
             role: None,
             needs: None,
             after: None,
+            for_feature: None,
         },
     )
     .unwrap();
@@ -168,6 +169,7 @@ async fn project_remove_clears_all_rows_and_launches_without_touching_project_di
             role: None,
             needs: None,
             after: Some("T-1".into()),
+            for_feature: None,
         },
     )
     .unwrap();
@@ -380,6 +382,7 @@ async fn an_accept_retried_with_its_op_id_while_the_first_holds_the_turn_gets_th
         role: None,
         needs: None,
         after: None,
+        for_feature: None,
     };
     rt.handle(None, Some("p"), None, None, task_new).unwrap();
     rt.board.task_finish(&Caller::Member(w.clone()), Some(1), "done").unwrap();

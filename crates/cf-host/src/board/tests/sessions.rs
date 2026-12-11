@@ -316,6 +316,7 @@ async fn a2_04_after_task_launch_takes_up_archived_conversation_and_persists_it_
             role: None,
             needs: None,
             after: None,
+            for_feature: None,
         },
     )
     .unwrap();
@@ -337,6 +338,7 @@ async fn a2_04_after_task_launch_takes_up_archived_conversation_and_persists_it_
             role: None,
             needs: None,
             after: Some("T-1".into()),
+            for_feature: None,
         },
     )
     .unwrap();
@@ -364,6 +366,7 @@ async fn a2_04_after_task_launch_takes_up_archived_conversation_and_persists_it_
             role: None,
             needs: None,
             after: Some("T-2".into()),
+            for_feature: None,
         },
     )
     .unwrap();
@@ -626,6 +629,7 @@ async fn a_continued_agy_task_runs_in_the_folder_that_began_its_conversation_and
                 role: None,
                 needs: None,
                 after: after.map(str::to_owned),
+                for_feature: None,
             },
         )
         .unwrap();
@@ -1501,4 +1505,104 @@ async fn a_switch_right_after_a_clear_does_not_keep_the_untouched_session_it_beg
     assert_eq!(earlier_names(&rt, chief.id), [None, Some("sess-a".to_owned())]);
     assert!(said_copy_of(&rt, chief.id, "sess-a", Duration::from_secs(5)).await.is_some());
     assert_eq!(said_copy_of(&rt, chief.id, "sess-b", Duration::from_millis(500)).await, None);
+}
+
+/// A feature cancelled after the host started again: its worker's task, under way before, has
+/// no terminal in this host's hand. What was said in it is copied all the same, and its launch
+/// folder removed.
+#[tokio::test]
+async fn a_task_cancelled_with_its_feature_after_a_restart_is_copied_and_its_folder_removed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = Caller::Member(member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None));
+    let lead1 = Caller::Member(member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None));
+    let w1_m = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let w1 = Caller::Member(w1_m.clone());
+    let feature = rt.board.task_new_given(&chief, &p, "One", "Build it.", "lead1").unwrap();
+    rt.board.inbox(&lead1, &p).unwrap();
+    let child = rt.board.task_new_given(&lead1, &p, "Child", "Do.", "w1").unwrap();
+    rt.board.inbox(&w1, &p).unwrap();
+    rt.board.ledger().conversation_set(w1_m.id, Some(child.id), "mock", "sess-child", 10_000).unwrap();
+    let launch = tmp.path().join("launches").join("p").join(format!("w1.{}", cf_proto::board::task_label(child.id)));
+    std::fs::create_dir_all(&launch).unwrap();
+    std::fs::write(launch.join("role.md"), "brief").unwrap();
+    assert!(rt.slots().is_empty(), "a host started again holds no terminal yet");
+
+    let call = BoardCall::TaskCancel { task_id: cf_proto::board::task_label(feature.id), reason: None };
+    let reply = rt.handle(None, Some("p"), None, None, call).unwrap();
+    let BoardReply::TaskCancelled { cascaded, .. } = reply else { panic!("expected TaskCancelled, got {reply:?}") };
+    assert_eq!(cascaded, [cf_proto::board::task_label(child.id)]);
+    assert!(said_copy_of(&rt, w1_m.id, "sess-child", Duration::from_secs(5)).await.is_some());
+    let until = Instant::now() + Duration::from_secs(10);
+    while launch.exists() && Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!launch.exists(), "its launch folder is removed once what it said is copied");
+}
+
+/// A cancel ends the terminal of a task at any depth under it: the conversation of a task under
+/// a feature linked under the one cancelled is copied, and its slot and grant are gone.
+#[tokio::test]
+async fn a_task_under_a_feature_under_the_one_cancelled_has_its_terminal_ended_and_copied() {
+    use cf_proto::board::task_label;
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = Caller::Member(member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None));
+    let lead1 = Caller::Member(member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None));
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let feature = rt.board.task_new_given(&chief, &p, "One", "Build it.", "lead1").unwrap();
+    rt.board.inbox(&lead1, &p).unwrap();
+    // A feature linked under it before links were cleared, put back unassigned, with a task of
+    // its own under way in w1's terminal.
+    let nested = rt.board.task_new(&chief, &p, "Nested", "Build it.").unwrap();
+    rt.board.ledger().task_set_parent_feature(nested.id, Some(feature.id)).unwrap();
+    let under = rt.board.task_new_given(&chief, &p, "Under", "Do.", "w1").unwrap();
+    rt.board.ledger().task_set_parent_feature(under.id, Some(nested.id)).unwrap();
+    rt.board.inbox(&Caller::Member(w1.clone()), &p).unwrap();
+    rt.board.ledger().conversation_set(w1.id, Some(under.id), "mock", "sess-under", 10_000).unwrap();
+    rt.board.ledger().run_grant_issue("rg-under", w1.id, Some(under.id), 1, 10_000).unwrap();
+    let key = PaneKey { member: w1.id, task: Some(under.id) };
+    let live = dummy_live_pane("rg-under", "rg-under", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
+    rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+
+    let call = BoardCall::TaskCancel { task_id: task_label(feature.id), reason: None };
+    let reply = rt.handle(None, Some("p"), None, None, call).unwrap();
+    let BoardReply::TaskCancelled { cascaded, .. } = reply else { panic!("expected TaskCancelled, got {reply:?}") };
+    assert_eq!(cascaded, [task_label(nested.id), task_label(under.id)]);
+    assert!(!rt.slots().contains_key(&key), "its terminal is ended");
+    assert!(rt.board.ledger().run_grant_lookup("rg-under").unwrap().unwrap().revoked_at_ms.is_some());
+    assert!(said_copy_of(&rt, w1.id, "sess-under", Duration::from_secs(5)).await.is_some());
+}
+
+/// An agy task that took up an earlier task's conversation (`--after`) ran in that task's launch
+/// folder. Cancelled after the host started again, with no terminal of it in hand, that folder
+/// is the one removed, once what it said is copied.
+#[tokio::test]
+async fn an_agy_continuation_cancelled_after_a_restart_removes_the_folder_it_ran_in() {
+    use cf_proto::board::task_label;
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let w = member_on(&rt, &p, "w1", MemberRole::Worker, "agy", None, None);
+    let first = task_after(&rt, &p, None);
+    let next = task_after(&rt, &p, Some(first));
+    archived(&rt, &w, first, "agy", "conv-a");
+    rt.board.ledger().task_set_assignee(next, Some(w.id), 10_000).unwrap();
+    rt.board.ledger().task_set_state(next, cf_proto::TaskState::Working, 10_000).unwrap();
+    rt.board.ledger().conversation_set(w.id, Some(next), "agy", "conv-a", 10_000).unwrap();
+    let ran_in = tmp.path().join("launches").join("p").join(format!("w1.{}", task_label(first)));
+    std::fs::create_dir_all(ran_in.join("role")).unwrap();
+    assert!(rt.slots().is_empty(), "a host started again holds no terminal yet");
+
+    let call = BoardCall::TaskCancel { task_id: task_label(next), reason: None };
+    let reply = rt.handle(None, Some("p"), None, None, call).unwrap();
+    assert!(matches!(reply, BoardReply::TaskCancelled { .. }), "{reply:?}");
+    assert!(said_copy_of(&rt, w.id, "conv-a", Duration::from_secs(5)).await.is_some());
+    let until = Instant::now() + Duration::from_secs(10);
+    while ran_in.exists() && Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!ran_in.exists(), "the folder it ran in is removed");
 }

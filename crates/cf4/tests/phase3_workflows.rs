@@ -474,10 +474,13 @@ async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
     assert_eq!(code, 0, "stderr: {err}");
     assert!(show_t4.contains("T-4  queued  w1"), "{show_t4}");
 
-    // 4. Cancelling feature T-1 frees Lead's feature slot so Chief can assign a new feature!
-    let (code, _, err) =
+    // 4. Cancelling feature T-1 frees Lead's feature slot so Chief can assign a new feature, and
+    //    cancels its unfinished subtask T-4 with it (freeing the standard worker slot for the
+    //    cooldown routing check below); accepted T-3 stays finished.
+    let (code, out, err) =
         host.run_cf4(&["task", "cancel", "T-1", "Scope changed"], &[("CF4_MEMBER", &chief_grant)], "").await;
     assert_eq!(code, 0, "stderr: {err}");
+    assert_eq!(out, "T-1 is cancelled (along with subtasks: T-4).\n");
     let (code, out, err) = host
         .run_cf4(
             &["task", "new", "Second feature", "--brief", "New scope", "--to", "lead1"],
@@ -489,12 +492,11 @@ async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
     assert!(out.contains("T-5"), "{out}");
 
     // 5. MCP server parity (`cf4 mcp`) live over host socket: `role_read`, `task_show`, `task_cancel`.
-    //    Cancelling T-4 also frees the standard worker slot for the cooldown routing check below.
     let mcp_requests = [
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"role_read","arguments":{}}}),
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_show","arguments":{"task_id":"T-5"}}}),
-        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"task_cancel","arguments":{"task_id":"T-4","reason":"Done via MCP"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"task_cancel","arguments":{"task_id":"T-5","reason":"Done via MCP"}}}),
     ]
     .iter()
     .map(|v| format!("{v}\n"))
@@ -509,7 +511,7 @@ async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
     assert_eq!(replies[2]["result"]["isError"], false);
     assert!(replies[2]["result"]["content"][0]["text"].as_str().unwrap().contains("T-5"));
     assert_eq!(replies[3]["result"]["isError"], false);
-    assert!(replies[3]["result"]["content"][0]["text"].as_str().unwrap().contains("T-4 is cancelled"));
+    assert!(replies[3]["result"]["content"][0]["text"].as_str().unwrap().contains("T-5 is cancelled"));
 
     // 6. Quota cooldown routes a new standard worker task straight to w1-backup when the slot is free;
     //    once w1-backup's task clears, manual `team start w1` clears cooldown so tasks return to w1!
@@ -578,7 +580,7 @@ fn dag_cycle_detection_and_coordinator_attention_work() {
     let chief_caller = cf_engine::Caller::Member(chief.clone());
 
     let t1 = board.task_new_given(&chief_caller, &project, "Step 1", "First", "w1").unwrap();
-    let t2 = board.task_new_given_as(&chief_caller, &project, "Step 2", "Second", "w1", None, &[t1.id]).unwrap();
+    let t2 = board.task_new_given_as(&chief_caller, &project, "Step 2", "Second", "w1", None, &[t1.id], None).unwrap();
     assert_eq!(t2.state, TaskState::Lined);
 
     // Transitive cycle: making t1 depend on t2 (when t2 -> t1) must be refused!

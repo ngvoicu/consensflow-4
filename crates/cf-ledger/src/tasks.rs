@@ -257,6 +257,16 @@ impl Ledger {
         self.exec("UPDATE tasks SET parent_feature_id = ?2 WHERE id = ?1", params![task_id, parent_feature_id])
     }
 
+    /// A lead's feature's tasks: those written while it was the feature in hand (`parent_feature_id`,
+    /// `ARCH-21`), whatever their state, oldest first.
+    pub fn tasks_of_feature(&self, project_id: i64, feature_id: i64) -> Result<Vec<Task>, LedgerError> {
+        self.many(
+            &format!("SELECT {TASK_COLS} FROM tasks WHERE project_id = ?1 AND parent_feature_id = ?2 ORDER BY id"),
+            params![project_id, feature_id],
+            task_row,
+        )
+    }
+
     pub fn task_dependencies_add(&self, task_id: i64, needs: &[i64]) -> Result<(), LedgerError> {
         self.atomic(|| {
             let conn = self.conn();

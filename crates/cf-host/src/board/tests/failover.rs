@@ -115,6 +115,7 @@ async fn stop_confirmed_failover_moves_task_to_backup_and_revokes_old_grant() {
                 assignee: None,
                 needs: None,
                 after: None,
+                for_feature: None,
             },
         )
         .unwrap()

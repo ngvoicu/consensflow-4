@@ -514,3 +514,118 @@ fn image_designer_harnesses_match_harnesses_that_can_generate_images() {
     expected.sort_unstable();
     assert_eq!(capable, expected);
 }
+
+/// A task's terminal running now, as a start leaves it: its pane, and the grant it was issued.
+fn task_terminal(rt: &BoardRuntime, member: &cf_ledger::Member, task: i64, grant: &str) -> PaneKey {
+    rt.board.ledger().run_grant_issue(grant, member.id, Some(task), 1, NOW).unwrap();
+    let key = PaneKey { member: member.id, task: Some(task) };
+    let live = dummy_live_pane(grant, grant, Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
+    rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+    key
+}
+
+#[tokio::test]
+async fn cancelling_a_feature_ends_its_tasks_terminals_and_gives_their_slots_what_waits() {
+    use cf_proto::board::task_label;
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = Caller::Member(member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None));
+    let lead1_m = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None);
+    let lead2_m = member_on(&rt, &p, "lead2", MemberRole::Lead, "mock", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let w2 = member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None, None);
+    let w3 = member_on(&rt, &p, "w3", MemberRole::Worker, "mock", None, None);
+    let (lead1, lead2) = (Caller::Member(lead1_m.clone()), Caller::Member(lead2_m.clone()));
+    let board = &rt.board;
+    let feature = |to: &Caller, title: &str| {
+        let task = board.task_new_given(&chief, &p, title, "Build it.", &member_of_caller(to).name).unwrap();
+        board.inbox(to, &p).unwrap();
+        task
+    };
+    let one = feature(&lead1, "One");
+    let _two = feature(&lead2, "Two");
+    // lead1's tasks run in w1's and w2's terminals; w2's stands on a spent quota.
+    let on_w1 = board.task_new_given(&lead1, &p, "On w1", "Do.", "w1").unwrap();
+    let on_w2 = board.task_new_given(&lead1, &p, "On w2", "Do.", "w2").unwrap();
+    let w1_key = task_terminal(&rt, &w1, on_w1.id, "rg-w1-t");
+    let w2_key = task_terminal(&rt, &w2, on_w2.id, "rg-w2-t");
+    {
+        let mut slots = rt.slots();
+        let live = slots.get_mut(&w2_key).unwrap().live.as_mut().unwrap();
+        live.quota_error_until_ms = Some(EpochMs::from_raw(NOW + 60_000));
+        live.quota_recover_on_unread = true;
+    }
+    board.ledger().member_cooldown_set(w2.id, NOW + 3_600_000, "quota").unwrap();
+    board.ledger().pending_handoff_set(on_w2.id, w2.id, w1.id, "quota", NOW).unwrap();
+    // The other feature's task waits in w1's line; the leads' own terminals run.
+    let waits = board.task_new_given(&lead2, &p, "Waits for w1", "Do.", "w1").unwrap();
+    assert_eq!(waits.state, cf_proto::TaskState::Lined);
+    read_once(&rt, &p, &lead1_m, "rg-lead1");
+    read_once(&rt, &p, &lead2_m, "rg-lead2");
+    // w3 is mid-turn on the other feature's task, with one of lead1's in its line behind it.
+    let w3_busy = board.task_new_given(&lead2, &p, "Busy on w3", "Do.", "w3").unwrap();
+    let w3_key = task_terminal(&rt, &w3, w3_busy.id, "rg-w3-t");
+    board.ledger().turn_began(w3.id, NOW).unwrap();
+    let behind_w3 = board.task_new_given(&lead1, &p, "Behind w3", "Do.", "w3").unwrap();
+    assert_eq!(behind_w3.state, cf_proto::TaskState::Lined);
+
+    let cancel = |reason: &str| {
+        rt.handle(
+            None,
+            Some("p"),
+            None,
+            None,
+            BoardCall::TaskCancel { task_id: task_label(one.id), reason: Some(reason.into()) },
+        )
+    };
+    let reply = cancel("scope changed").unwrap();
+    let BoardReply::TaskCancelled { task, cascaded, already_cancelled } = reply else {
+        panic!("expected TaskCancelled, got {reply:?}")
+    };
+    assert_eq!((task.id, already_cancelled), (task_label(one.id), false));
+    assert_eq!(cascaded, [task_label(on_w1.id), task_label(on_w2.id), task_label(behind_w3.id)]);
+
+    // Each task's terminal is over: its slot (with its quota wait), grant and handoff gone.
+    for (key, grant) in [(w1_key, "rg-w1-t"), (w2_key, "rg-w2-t")] {
+        assert!(!rt.slots().contains_key(&key), "{key:?}");
+        assert!(board.ledger().run_grant_lookup(grant).unwrap().unwrap().revoked_at_ms.is_some(), "{grant}");
+    }
+    assert!(board.ledger().pending_handoff_get(on_w2.id).unwrap().is_none());
+    // w2's account still rests; the leads' own terminals run on, their grants good.
+    assert!(board.ledger().member_cooldown_active(w2.id, NOW).unwrap().is_some());
+    for (lead, grant) in [(&lead1_m, "rg-lead1"), (&lead2_m, "rg-lead2")] {
+        assert!(rt.slots().get(&PaneKey::own(lead.id)).is_some_and(|slot| slot.live.is_some()), "{}", lead.name);
+        assert_eq!(board.ledger().run_grant_lookup(grant).unwrap().unwrap().revoked_at_ms, None, "{grant}");
+    }
+    // A task of it that never started ends nothing of its member's: w3 runs on, mid-turn.
+    assert!(rt.slots().get(&w3_key).is_some_and(|slot| slot.live.is_some()));
+    assert_eq!(board.ledger().run_grant_lookup("rg-w3-t").unwrap().unwrap().revoked_at_ms, None);
+    assert!(board.ledger().turn_under_way(w3.id).unwrap().is_some());
+    // w1's slot is free: the other feature's task waiting for it is given now.
+    assert_eq!(board.ledger().task(waits.id).unwrap().unwrap().state, cf_proto::TaskState::Queued);
+
+    // Cancelled before, with a task of it left running (a store of before the cascade): cancelled
+    // again, only that task is, and its terminal ended.
+    let left = board.ledger().task_add(p.id, "Left", "", NOW).unwrap();
+    board.ledger().task_set_parent_feature(left.id, Some(one.id)).unwrap();
+    board.ledger().task_set_assignee(left.id, Some(w2.id), NOW).unwrap();
+    board.ledger().task_set_state(left.id, cf_proto::TaskState::Working, NOW).unwrap();
+    let left_key = task_terminal(&rt, &w2, left.id, "rg-w2-left");
+    let reply = cancel("tidy up").unwrap();
+    let BoardReply::TaskCancelled { cascaded, already_cancelled, .. } = reply else {
+        panic!("expected TaskCancelled, got {reply:?}")
+    };
+    assert_eq!((cascaded, already_cancelled), (vec![task_label(left.id)], true));
+    assert!(!rt.slots().contains_key(&left_key));
+    assert!(board.ledger().run_grant_lookup("rg-w2-left").unwrap().unwrap().revoked_at_ms.is_some());
+    // Nothing of it is left: refused, as before.
+    assert!(matches!(cancel("again"), Err(BoardError::Refused(_))));
+}
+
+fn member_of_caller(caller: &Caller) -> &cf_ledger::Member {
+    match caller {
+        Caller::Member(member) => member,
+        Caller::Person => panic!("the person is not a team member"),
+    }
+}

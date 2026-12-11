@@ -537,6 +537,62 @@ impl BoardRuntime {
         Ok(reply)
     }
 
+    /// A cancelled task's terminal is over: its handoff, grant, pane and slot (with any quota
+    /// wait of the pane's) are gone, and what it said is copied before its launch folder is
+    /// removed. The member's own cooldown stays: it is its account's. A coordinator's terminal
+    /// is its own, never a task's: it is left running.
+    fn cancelled_terminal_ended(
+        self: &Arc<Self>,
+        project: &Project,
+        cancelled: &cf_ledger::Task,
+        pre_conv: Option<said::Conversation>,
+    ) -> Result<(), BoardError> {
+        let board = &self.board;
+        warn_err("pending_handoff_clear_cancel", board.ledger().pending_handoff_clear(cancelled.id));
+        let Some(assignee_id) = cancelled.assignee else {
+            return Ok(());
+        };
+        let is_coordinator =
+            board.ledger().member(assignee_id)?.is_some_and(|member| member.standing() && member.role.coordinates());
+        if is_coordinator {
+            return Ok(());
+        }
+        let now = board.now();
+        warn_err("revoke_grant_cancel", board.ledger().run_grant_revoke_for(assignee_id, Some(cancelled.id), now));
+        let key = PaneKey { member: assignee_id, task: Some(cancelled.id) };
+        let member = board.ledger().member(assignee_id).ok().flatten();
+        let own_dir = || member.as_ref().map(|m| self.launch_dir(project, m, key));
+        // A terminal the host holds is ended. One with no slot (in line behind its member's other
+        // task, not read yet, or run before the host started again) has no pane to end: ending
+        // one would end its member's turn under way in another. What it said is copied all the
+        // same, and the launch folder it ran in removed: found as its start found it, an agy task
+        // that took up an earlier task's conversation in that task's.
+        let ran_in = || {
+            let kept = pre_conv.as_ref().map(|conv| conv.name.as_str());
+            member.as_ref().map(|m| self.launch_dir_for_start(project, m, key, kept))
+        };
+        let cleanup = if self.slots().contains_key(&key) {
+            // The folder its pane ran in, read before the pane is ended: a task that took up an
+            // earlier task's agy conversation ran in that task's.
+            let live_dir = self.live_launch_dir(key);
+            let gone = self.end_pane(key);
+            self.forget_slot(key);
+            if gone {
+                live_dir.or_else(own_dir)
+            } else {
+                None
+            }
+        } else {
+            ran_in()
+        };
+        if let Some(conv) = pre_conv {
+            self.copy_said_soon_with_cleanup(vec![conv], cleanup);
+        } else if let Some(dir) = cleanup {
+            self.remove_launch_dir_if_unused(&dir);
+        }
+        Ok(())
+    }
+
     pub(super) fn task_id(text: &str) -> Result<i64, BoardError> {
         parse_label('T', text).ok_or_else(|| BoardError::NotFound(format!("{text:?} does not name a task (T-<n>)")))
     }
@@ -1005,9 +1061,10 @@ impl BoardRuntime {
                     cf_engine::Said::Brief(t) => task(t),
                 }
             }
-            BoardCall::TaskNew { title, brief, assignee, tier, role, needs, after } => {
+            BoardCall::TaskNew { title, brief, assignee, tier, role, needs, after, for_feature } => {
                 let need_ids: Vec<i64> =
                     needs.unwrap_or_default().iter().map(|t| Self::task_id(t)).collect::<Result<_, _>>()?;
+                let for_feature = for_feature.as_deref().map(Self::task_id).transpose()?;
                 if let Some(prev_label) = after {
                     if assignee.is_some() || tier.is_some() {
                         return Err(refused(
@@ -1015,15 +1072,24 @@ impl BoardRuntime {
                         ));
                     }
                     let prev_id = Self::task_id(&prev_label)?;
-                    let given = board.task_new_after(caller, project, &title, &brief, prev_id, role, &need_ids)?;
+                    let given =
+                        board.task_new_after(caller, project, &title, &brief, prev_id, role, &need_ids, for_feature)?;
                     return task(given);
                 }
                 match (assignee, tier) {
                     (Some(_), Some(_)) => Err(refused("name a member (--to), or a role and tier (--tier), not both")),
                     // Written and given in one change, optionally selecting one of the member's roles (`ARCH-21`).
                     (Some(member), None) => {
-                        let given =
-                            board.task_new_given_as(caller, project, &title, &brief, &member, role, &need_ids)?;
+                        let given = board.task_new_given_as(
+                            caller,
+                            project,
+                            &title,
+                            &brief,
+                            &member,
+                            role,
+                            &need_ids,
+                            for_feature,
+                        )?;
                         task(given)
                     }
                     // The board picks the member: by role and tier (defaulting role to worker).
@@ -1036,6 +1102,7 @@ impl BoardRuntime {
                             role.unwrap_or_default(),
                             Some(tier),
                             &need_ids,
+                            for_feature,
                         )?;
                         task(given)
                     }
@@ -1043,9 +1110,18 @@ impl BoardRuntime {
                     // tiered roles without `--tier` are refused cleanly inside `task_new_routed_with_needs`.
                     (None, None) => {
                         let given = if let Some(role) = role {
-                            board.task_new_routed_with_needs(caller, project, &title, &brief, role, None, &need_ids)?
+                            board.task_new_routed_with_needs(
+                                caller,
+                                project,
+                                &title,
+                                &brief,
+                                role,
+                                None,
+                                &need_ids,
+                                for_feature,
+                            )?
                         } else {
-                            board.task_new_with_needs(caller, project, &title, &brief, &need_ids)?
+                            board.task_new_with_needs(caller, project, &title, &brief, &need_ids, for_feature)?
                         };
                         task(given)
                     }
@@ -1077,52 +1153,28 @@ impl BoardRuntime {
             }
             BoardCall::TaskCancel { task_id, reason } => {
                 let id = Self::task_id(&task_id)?;
-                // Capture active worker conversation before cancel archives it (`A2-16`, `#9`).
-                let pre_conv = board.ledger().task(id)?.and_then(|t| {
-                    let member_id = t.assignee?;
-                    let (harness, name) = board.ledger().conversation_of(member_id, Some(id)).ok().flatten()?;
-                    Some(said::Conversation { member_id, harness, name, task_id: Some(id) })
-                });
-                let cancelled = board.task_cancel(caller, project, id, reason.as_deref())?;
-                warn_err("pending_handoff_clear_cancel", board.ledger().pending_handoff_clear(cancelled.id));
-                if let Some(assignee_id) = cancelled.assignee {
-                    let is_coordinator = board
-                        .ledger()
-                        .member(assignee_id)?
-                        .is_some_and(|member| member.standing() && member.role.coordinates());
-                    if !is_coordinator {
-                        let now = self.board.now();
-                        warn_err(
-                            "revoke_grant_cancel",
-                            board.ledger().run_grant_revoke_for(assignee_id, Some(cancelled.id), now),
-                        );
-                        let key = PaneKey { member: assignee_id, task: Some(cancelled.id) };
-                        // The folder its pane ran in, read before the pane is ended: a task that
-                        // took up an earlier task's agy conversation ran in that task's.
-                        let live_dir = self.live_launch_dir(key);
-                        let gone = self.end_pane(key);
-                        self.forget_slot(key);
-                        let cleanup = if gone {
-                            live_dir.or_else(|| {
-                                board
-                                    .ledger()
-                                    .member(assignee_id)
-                                    .ok()
-                                    .flatten()
-                                    .map(|m| self.launch_dir(project, &m, key))
-                            })
-                        } else {
-                            None
-                        };
-                        if let Some(conv) = pre_conv {
-                            self.copy_said_soon_with_cleanup(vec![conv], cleanup);
-                        } else if let Some(dir) = cleanup {
-                            self.remove_launch_dir_if_unused(&dir);
-                        }
+                // Read under the board's turn, before cancel archives them: whether it was
+                // cancelled before, and the conversation of each terminal it and the tasks it
+                // cancels with it run in (`A2-16`, `#9`): the same tasks the board cancels.
+                let before = board.ledger().task(id)?.filter(|t| t.project_id == project.id);
+                let already_cancelled = before.as_ref().is_some_and(|t| t.state == cf_proto::TaskState::Cancelled);
+                let mut pre_convs = HashMap::new();
+                for t in before.iter().chain(&board.cancel_scope(project, id)?) {
+                    let Some(member_id) = t.assignee else { continue };
+                    if let Ok(Some((harness, name))) = board.ledger().conversation_of(member_id, Some(t.id)) {
+                        pre_convs.insert(t.id, said::Conversation { member_id, harness, name, task_id: Some(t.id) });
                     }
                 }
+                let (cancelled, cascaded) = board.task_cancel(caller, project, id, reason.as_deref())?;
+                for one in (!already_cancelled).then_some(&cancelled).into_iter().chain(&cascaded) {
+                    self.cancelled_terminal_ended(project, one, pre_convs.remove(&one.id))?;
+                }
                 self.wake.notify_one();
-                Ok(BoardReply::TaskCancelled { task: board.task_view(&cancelled)? })
+                Ok(BoardReply::TaskCancelled {
+                    task: board.task_view(&cancelled)?,
+                    cascaded: cascaded.iter().map(|t| cf_proto::board::task_label(t.id)).collect(),
+                    already_cancelled,
+                })
             }
             BoardCall::TaskDelete { task_id } => {
                 let id = Self::task_id(&task_id)?;

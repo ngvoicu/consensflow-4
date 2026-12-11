@@ -956,7 +956,19 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             }
             out
         }
-        BoardReply::TaskCancelled { task } => format!("{} is cancelled.\n", task.id),
+        BoardReply::TaskCancelled { task, cascaded, already_cancelled } => {
+            match (cascaded.as_slice(), already_cancelled) {
+                ([], _) => format!("{} is cancelled.\n", task.id),
+                (_, false) => format!("{} is cancelled (along with subtasks: {}).\n", task.id, cascaded.join(", ")),
+                (_, true) => {
+                    format!(
+                        "{} was already cancelled; cancelled remaining subtasks: {}.\n",
+                        task.id,
+                        cascaded.join(", ")
+                    )
+                }
+            }
+        }
         BoardReply::TasksDeleted { deleted, kept } => {
             let mut out = match deleted.len() {
                 0 => "No finished tasks were deleted.\n".to_owned(),
@@ -1675,6 +1687,7 @@ mod tests {
                 role: None,
                 needs: None,
                 after: None,
+                for_feature: None,
             },
             BoardCall::TaskAssign { task_id: "T-1".to_owned(), member: "w1".to_owned() },
             BoardCall::TaskFinish { task_id: None, result: "r".to_owned() },
@@ -1715,6 +1728,30 @@ mod tests {
         }
     }
 
+    /// A feature's cancel says which of its tasks went with it, or, cancelled before, which
+    /// of them were left and are cancelled now.
+    #[test]
+    fn a_cancel_names_the_subtasks_cancelled_with_it() {
+        let cancelled = |cascaded: &[&str], already_cancelled| {
+            reply(&BoardReply::TaskCancelled {
+                task: a_task(),
+                cascaded: cascaded.iter().map(|id| (*id).to_owned()).collect(),
+                already_cancelled,
+            })
+        };
+        assert_eq!(cancelled(&[], false), "T-1 is cancelled.\n");
+        assert_eq!(cancelled(&["T-2", "T-4"], false), "T-1 is cancelled (along with subtasks: T-2, T-4).\n");
+        assert_eq!(cancelled(&["T-4"], true), "T-1 was already cancelled; cancelled remaining subtasks: T-4.\n");
+        // Only what is cancelled is on the wire: a plain cancel reads as it always did.
+        let plain = serde_json::to_value(BoardReply::TaskCancelled {
+            task: a_task(),
+            cascaded: Vec::new(),
+            already_cancelled: false,
+        })
+        .unwrap();
+        assert!(plain.get("cascaded").is_none() && plain.get("already_cancelled").is_none(), "{plain}");
+    }
+
     /// No reply an agent can be given over MCP tells it to run `cf4 …` (`T-123 F11`).
     #[test]
     fn no_reply_an_agent_reads_over_mcp_names_the_command_line() {
@@ -1727,7 +1764,9 @@ mod tests {
         let replies = [
             BoardReply::Board { board: a_board() },
             BoardReply::Task { task: a_task() },
-            BoardReply::TaskCancelled { task: a_task() },
+            BoardReply::TaskCancelled { task: a_task(), cascaded: Vec::new(), already_cancelled: false },
+            BoardReply::TaskCancelled { task: a_task(), cascaded: vec!["T-2".to_owned()], already_cancelled: false },
+            BoardReply::TaskCancelled { task: a_task(), cascaded: vec!["T-2".to_owned()], already_cancelled: true },
             BoardReply::Accept { task: a_task() },
             BoardReply::MemberSwitched { member: switched.clone() },
             BoardReply::MemberSwitched { member: worker_switched },

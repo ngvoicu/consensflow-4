@@ -393,8 +393,10 @@ fn a2_04_accept_cancel_and_failover_archive_conversations_and_task_new_after_ser
     demo.board.ledger().conversation_set(w1, Some(t1.id), "codex", "sess-t1", 100).unwrap();
 
     // `--after T-1` while T-1 is still in progress: auto-adds T-1 to `needs` and lines up on w1.
-    let t2 =
-        demo.board.task_new_after(&demo.chief, &demo.project, "Follow-up 1", "Continue", t1.id, None, &[]).unwrap();
+    let t2 = demo
+        .board
+        .task_new_after(&demo.chief, &demo.project, "Follow-up 1", "Continue", t1.id, None, &[], None)
+        .unwrap();
     assert_eq!(t2.state, TaskState::Lined);
     assert_eq!(t2.assignee, Some(w1));
     assert_eq!(t2.continue_from_task_id, Some(t1.id));
@@ -403,7 +405,7 @@ fn a2_04_accept_cancel_and_failover_archive_conversations_and_task_new_after_ser
     // A second `--after T-1` also adds unfinished T-2 to `needs` so follow-ups serialize cleanly!
     let t3 = demo
         .board
-        .task_new_after(&demo.chief, &demo.project, "Follow-up 2", "Continue again", t1.id, None, &[])
+        .task_new_after(&demo.chief, &demo.project, "Follow-up 2", "Continue again", t1.id, None, &[], None)
         .unwrap();
     assert_eq!(t3.state, TaskState::Lined);
     assert_eq!(demo.board.ledger().task_dependencies_of(t3.id).unwrap(), vec![t1.id, t2.id]);
@@ -427,13 +429,13 @@ fn a2_04_accept_cancel_and_failover_archive_conversations_and_task_new_after_ser
         Some("sess-t2")
     );
     let cancelled_err =
-        demo.board.task_new_after(&demo.chief, &demo.project, "Bad", "No", t2.id, None, &[]).unwrap_err();
+        demo.board.task_new_after(&demo.chief, &demo.project, "Bad", "No", t2.id, None, &[], None).unwrap_err();
     assert!(cancelled_err.to_string().contains("cancelled"), "{cancelled_err}");
 
     // Wrong role rejected cleanly.
     let role_err = demo
         .board
-        .task_new_after(&demo.chief, &demo.project, "Wrong role", "No", t1.id, Some(MemberRole::Reviewer), &[])
+        .task_new_after(&demo.chief, &demo.project, "Wrong role", "No", t1.id, Some(MemberRole::Reviewer), &[], None)
         .unwrap_err();
     assert!(role_err.to_string().contains("not a reviewer"), "{role_err}");
 
@@ -502,24 +504,30 @@ fn tasks_delete_finished_clears_terminal_states_and_keeps_referenced_ones() {
 
     // Cancelled prerequisite needed by an unfinished task — MUST be kept so waiting task stays blocked.
     let cancelled_needed = l.board.task_new(l.chief(), &l.project, "Cancelled dep", "Dep").unwrap();
-    let blocked =
-        l.board.task_new_with_needs(l.chief(), &l.project, "Blocked", "Needs dep", &[cancelled_needed.id]).unwrap();
+    let blocked = l
+        .board
+        .task_new_with_needs(l.chief(), &l.project, "Blocked", "Needs dep", &[cancelled_needed.id], None)
+        .unwrap();
     l.board.task_cancel(l.chief(), &l.project, cancelled_needed.id, Some("halted")).unwrap();
 
     // Finished prerequisite needed by an unfinished task — safe to delete (already satisfied).
     let finished_dep = l.board.task_new_given(l.chief(), &l.project, "Done dep", "Do", "w1").unwrap();
     l.board.task_finish(&l.w1, Some(finished_dep.id), "done").unwrap();
     l.board.accepted(l.board.may_accept(l.chief(), &l.project, finished_dep.id).unwrap().id).unwrap();
-    let after_done_dep =
-        l.board.task_new_with_needs(l.chief(), &l.project, "Ready", "Needs done dep", &[finished_dep.id]).unwrap();
+    let after_done_dep = l
+        .board
+        .task_new_with_needs(l.chief(), &l.project, "Ready", "Needs done dep", &[finished_dep.id], None)
+        .unwrap();
 
     // Finished task pending `--after` continuation by an unstarted task — MUST be kept.
     let finished_cont = l.board.task_new_given(l.chief(), &l.project, "Cont source", "Part 1", "w1").unwrap();
     l.board.ledger().conversation_set(w1, Some(finished_cont.id), "codex", "sess-cont", 500).unwrap();
     l.board.task_finish(&l.w1, Some(finished_cont.id), "part 1").unwrap();
     l.board.accepted(l.board.may_accept(l.chief(), &l.project, finished_cont.id).unwrap().id).unwrap();
-    let continuer =
-        l.board.task_new_after(l.chief(), &l.project, "Cont follow-up", "Part 2", finished_cont.id, None, &[]).unwrap();
+    let continuer = l
+        .board
+        .task_new_after(l.chief(), &l.project, "Cont follow-up", "Part 2", finished_cont.id, None, &[], None)
+        .unwrap();
 
     // Individual deletes on the two kept tasks are refused with the keep reason.
     let err_dep = l.board.task_delete(&you, &l.project, cancelled_needed.id).unwrap_err();
@@ -562,7 +570,8 @@ fn a_finished_task_stays_while_its_continuation_is_unfinished_even_under_way() {
     let t1 = given(&demo);
     demo.board.task_finish(&demo.worker, Some(t1.id), "part 1").unwrap();
     demo.board.accepted(demo.board.may_accept(&demo.chief, &demo.project, t1.id).unwrap().id).unwrap();
-    let t2 = demo.board.task_new_after(&demo.chief, &demo.project, "Part 2", "Continue", t1.id, None, &[]).unwrap();
+    let t2 =
+        demo.board.task_new_after(&demo.chief, &demo.project, "Part 2", "Continue", t1.id, None, &[], None).unwrap();
     demo.board.inbox(&demo.worker, &demo.project).unwrap();
     assert_eq!(demo.board.reread(t2.id).unwrap().state, TaskState::Working);
     let kept_for = format!("pending continuation by T-{}", t2.id);
@@ -620,25 +629,27 @@ fn an_after_on_a_task_in_line_for_a_slot_waits_nobodys_then_follows_whoever_ran_
     let t1 = routed("Part 1").unwrap();
     assert_eq!((t1.state, t1.assignee), (TaskState::Lined, None));
 
-    let t2 = board.task_new_after(&lead, &project, "Part 2", "", t1.id, None, &[]).unwrap();
+    let t2 = board.task_new_after(&lead, &project, "Part 2", "", t1.id, None, &[], None).unwrap();
     assert_eq!((t2.state, t2.assignee, t2.route), (TaskState::Lined, None, None));
     assert_eq!(t2.continue_from_task_id, Some(t1.id));
     assert_eq!(board.ledger().task_dependencies_of(t2.id).unwrap(), vec![t1.id]);
-    let t3 = board.task_new_after(&lead, &project, "Part 3", "", t2.id, Some(MemberRole::Worker), &[]).unwrap();
+    let t3 = board.task_new_after(&lead, &project, "Part 3", "", t2.id, Some(MemberRole::Worker), &[], None).unwrap();
     assert_eq!((t3.state, t3.assignee, t3.continue_from_task_id), (TaskState::Lined, None, Some(t2.id)));
     assert_eq!(board.ledger().task_dependencies_of(t3.id).unwrap(), vec![t2.id]);
     let shown = board.task_view(&t2).unwrap();
     assert_eq!((shown.assignee, shown.continue_from), (None, Some(task_label(t1.id))));
 
     // Refused: a role its slot is not, a backlog task, a lead's feature waiting in line.
-    let wrong = board.task_new_after(&lead, &project, "No", "", t1.id, Some(MemberRole::Reviewer), &[]).unwrap_err();
+    let wrong =
+        board.task_new_after(&lead, &project, "No", "", t1.id, Some(MemberRole::Reviewer), &[], None).unwrap_err();
     assert!(wrong.to_string().contains("waits for the standard workers, not a reviewer"), "{wrong}");
     let backlog = board.task_new(&lead, &project, "Backlog", "").unwrap();
-    let unheld = board.task_new_after(&lead, &project, "No", "", backlog.id, None, &[]).unwrap_err();
+    let unheld = board.task_new_after(&lead, &project, "No", "", backlog.id, None, &[], None).unwrap_err();
     assert!(unheld.to_string().contains("has no team member assigned"), "{unheld}");
-    let feature = board.task_new_routed_with_needs(&chief, &project, "F2", "", MemberRole::Lead, None, &[]).unwrap();
+    let feature =
+        board.task_new_routed_with_needs(&chief, &project, "F2", "", MemberRole::Lead, None, &[], None).unwrap();
     assert_eq!((feature.state, feature.assignee), (TaskState::Lined, None));
-    let of_lead = board.task_new_after(&chief, &project, "No", "", feature.id, None, &[]).unwrap_err();
+    let of_lead = board.task_new_after(&chief, &project, "No", "", feature.id, None, &[], None).unwrap_err();
     assert!(of_lead.to_string().contains("waits for the leads"), "{of_lead}");
 
     // T-1 runs on w1; on its accept T-2 follows w1, and T-3 waits on, nobody's, for T-2.
@@ -667,12 +678,12 @@ fn an_after_asked_again_on_a_task_in_line_for_a_slot_is_refused_and_makes_nothin
     let _busy = routed("Busy").unwrap();
     let t1 = routed("Part 1").unwrap();
     assert_eq!((t1.state, t1.assignee), (TaskState::Lined, None));
-    let t2 = board.task_new_after(&lead, &project, "Part 2", "Continue", t1.id, None, &[]).unwrap();
+    let t2 = board.task_new_after(&lead, &project, "Part 2", "Continue", t1.id, None, &[], None).unwrap();
     assert_eq!((t2.state, t2.assignee), (TaskState::Lined, None));
     let count = || board.ledger().tasks(project.id).unwrap().len();
     let before = count();
 
-    let again = board.task_new_after(&lead, &project, " Part 2 ", "Continue\n", t1.id, None, &[]).unwrap_err();
+    let again = board.task_new_after(&lead, &project, " Part 2 ", "Continue\n", t1.id, None, &[], None).unwrap_err();
     assert_eq!(
         again.to_string(),
         format!(
@@ -683,8 +694,8 @@ fn an_after_asked_again_on_a_task_in_line_for_a_slot_is_refused_and_makes_nothin
     );
     assert_eq!(count(), before, "nothing new was made");
 
-    let other = board.task_new_after(&lead, &project, "Part 3", "Continue", t1.id, None, &[]).unwrap();
-    let other_brief = board.task_new_after(&lead, &project, "Part 2", "Continue more", t1.id, None, &[]).unwrap();
+    let other = board.task_new_after(&lead, &project, "Part 3", "Continue", t1.id, None, &[], None).unwrap();
+    let other_brief = board.task_new_after(&lead, &project, "Part 2", "Continue more", t1.id, None, &[], None).unwrap();
     assert_eq!((other.continue_from_task_id, other_brief.continue_from_task_id), (Some(t1.id), Some(t1.id)));
     assert_eq!(count(), before + 2);
 }
@@ -700,7 +711,7 @@ fn an_after_follows_the_backup_its_task_moved_to_before_it_was_accepted() {
     let routed = |title: &str| board.task_new_routed(&lead, &project, title, "", MemberRole::Worker, Tier::Standard);
     let t0 = routed("Busy").unwrap();
     let t1 = routed("Part 1").unwrap();
-    let t2 = board.task_new_after(&lead, &project, "Part 2", "", t1.id, None, &[]).unwrap();
+    let t2 = board.task_new_after(&lead, &project, "Part 2", "", t1.id, None, &[], None).unwrap();
     assert_eq!((t2.state, t2.assignee), (TaskState::Lined, None));
 
     board.task_finish(&w1_caller, Some(t0.id), "busy").unwrap();

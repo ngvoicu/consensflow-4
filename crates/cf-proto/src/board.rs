@@ -966,6 +966,11 @@ pub enum BoardCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         after: Option<String>,
+        /// The lead's feature (`T-<n>`) this task is for: named only by a lead that holds two or
+        /// more features at once (one sent back beside the one in hand); with one, it is that one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        for_feature: Option<String>,
     },
     TaskAssign {
         task_id: String,
@@ -1399,9 +1404,18 @@ pub enum BoardReply {
     Accept {
         task: TaskView,
     },
-    /// A task or feature cancelled before completion (`ARCH-21`).
+    /// A task or feature cancelled before completion (`ARCH-21`), with its feature's unfinished
+    /// tasks cancelled along with it.
     TaskCancelled {
         task: TaskView,
+        /// The feature's tasks (`T-<n>`, oldest first) cancelled along with it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<String>>", optional)]
+        cascaded: Vec<String>,
+        /// The feature was cancelled before: only its tasks left unfinished were cancelled now.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        already_cancelled: bool,
     },
     /// The calling member's current live role brief and content revision.
     RoleBrief {
@@ -1582,6 +1596,7 @@ mod tests {
                 role: None,
                 needs: None,
                 after: None,
+                for_feature: None,
             },
             BoardCall::TaskAssign { task_id: s(), member: s() },
             BoardCall::TaskShow { task_id: None },

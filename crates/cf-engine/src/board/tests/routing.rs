@@ -106,7 +106,7 @@ fn a_tiered_role_given_with_no_tier_goes_to_the_one_tier_its_members_hold() {
         ("w-light", MemberRole::Worker, Tier::Light, "pi"),
         ("w-complex", MemberRole::Worker, Tier::Complex, "pi"),
     ]);
-    let new = |title: &str, role| board.task_new_routed_with_needs(&lead, &project, title, "", role, None, &[]);
+    let new = |title: &str, role| board.task_new_routed_with_needs(&lead, &project, title, "", role, None, &[], None);
     let route = |role, tier| Some(Route { role, tier: Some(tier), asked: None });
     // Two complex frontends in parallel: the first two go to each, the third waits in their line.
     let [one, two, three] = ["One", "Two", "Three"].map(|title| new(title, MemberRole::Frontend).unwrap());
@@ -871,7 +871,8 @@ fn a2_01_upgraded_multi_task_slot_and_unblocked_dependents_and_cancel_warning_an
     assert_eq!(demo.board.reread(complex_wait.id).unwrap().state, TaskState::Lined);
 
     // Add a dependent on t2 targeting w1: when t2 finishes, ONLY earliest FIFO task (t3) dispatches!
-    let dep = demo.board.task_new_given_as(&demo.chief, &demo.project, "Dep on t2", "", "w1", None, &[t2.id]).unwrap();
+    let dep =
+        demo.board.task_new_given_as(&demo.chief, &demo.project, "Dep on t2", "", "w1", None, &[t2.id], None).unwrap();
     assert_eq!(dep.state, TaskState::Lined);
 
     demo.board.task_finish(&demo.worker, Some(t2.id), "done 2").unwrap();
@@ -883,7 +884,7 @@ fn a2_01_upgraded_multi_task_slot_and_unblocked_dependents_and_cancel_warning_an
 
     // Cancelling t3 while `dep_on_t3` needs it alerts the owner with the blocked task id (`#21`).
     let dep_on_t3 =
-        demo.board.task_new_given_as(&demo.chief, &demo.project, "Needs t3", "", "w1", None, &[t3.id]).unwrap();
+        demo.board.task_new_given_as(&demo.chief, &demo.project, "Needs t3", "", "w1", None, &[t3.id], None).unwrap();
     demo.board.task_cancel(&demo.chief, &demo.project, t3.id, Some("dropped")).unwrap();
     let notes = demo.board.ledger().unread_for_member(member_of(&demo.chief).id).unwrap();
     assert!(

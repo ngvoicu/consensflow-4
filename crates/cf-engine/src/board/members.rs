@@ -503,7 +503,12 @@ impl Board {
             self.ledger.unread_for_member(member.id)?.into_iter().partition(is_feature_instruction);
         let mut seen_msg_ids: std::collections::HashSet<i64> = pending_msgs.iter().map(|m| m.id).collect();
         for question in self.ledger.unanswered_questions_to(member.id)? {
-            if seen_msg_ids.insert(question.id) {
+            // One about a cancelled task waits for nobody: it is not brought back unread.
+            let cancelled = match question.task_id {
+                Some(id) => self.ledger.task(id)?.is_some_and(|task| task.state == TaskState::Cancelled),
+                None => false,
+            };
+            if !cancelled && seen_msg_ids.insert(question.id) {
                 pending_msgs.push(question);
             }
         }
@@ -612,6 +617,11 @@ impl Board {
         for task in features.iter().rev() {
             self.ledger.task_set_assignee(task.id, None, now)?;
             self.ledger.task_set_check(task.id, None, now)?;
+            // Put back to be given again, a feature of its own: part of no other lead's, as one
+            // given to a lead is.
+            if task.parent_feature_id.is_some() {
+                self.ledger.task_set_parent_feature(task.id, None)?;
+            }
             if has_other_lead {
                 self.ledger.task_set_route(
                     task.id,

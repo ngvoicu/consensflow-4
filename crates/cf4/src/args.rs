@@ -35,7 +35,7 @@ For the Chief, a lead, and for you
   cf4 board [--watch]                 the team, its live status, and tasks
   cf4 task new \"<title>\" [--brief \"<text>\"|- | --file <path>]
                [--to <name> | --role lead | --role designer | --tier <tier> [--role <role>]]
-               [--needs <T-1,T-2>] [--after <T-n>]
+               [--needs <T-1,T-2>] [--after <T-n>] [--for <T-n>]
                                       give it to a member by name, to the shared Lead queue
                                       (--role lead, Chief only, no tier), to the image designer
                                       (--role designer, no tier), or by tier (critical, complex,
@@ -44,7 +44,8 @@ For the Chief, a lead, and for you
                                       to worker). Each slot holds up to 5 instances (1 for designer),
                                       fanning out to free instances and queuing FIFO when busy.
                                       --needs holds the task until prerequisites finish; --after
-                                      continues a worker's archived session
+                                      continues a worker's archived session; --for names the
+                                      feature it is for, needed only by a lead holding two or more
   cf4 task assign <T-n> <name>        give a task to a worker
   cf4 task show [T-n]
   cf4 task accept <T-n>               accept a done task's result: it is finished. The work is
@@ -244,7 +245,7 @@ fn shape_of(verb: &[&str]) -> Shape {
         }
         ["team", "use-backup"] => Shape { switches: &["--now"], ..Shape::default() },
         ["task", "new"] => Shape {
-            values: &["--brief", "--file", "--to", "--tier", "--role", "--needs", "--after"],
+            values: &["--brief", "--file", "--to", "--tier", "--role", "--needs", "--after", "--for"],
             text_from: Some(2),
             ..Shape::default()
         },
@@ -972,6 +973,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             let role = line.option("--role").map(|word| role_of(Some(word))).transpose()?;
             let needs = parse_needs(line.option("--needs"))?;
             let after = line.option("--after");
+            let for_feature = line.option("--for");
             Command::Call(BoardCall::TaskNew {
                 title: text_of(all.get(2..).unwrap_or(&[]), "the title")?,
                 brief,
@@ -980,6 +982,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 role,
                 needs,
                 after,
+                for_feature,
             })
         }
         ["task", "assign"] => {
@@ -1197,6 +1200,7 @@ mod tests {
                 role: None,
                 needs: None,
                 after: None,
+                for_feature: None,
             })
         );
         assert_eq!(
@@ -1209,6 +1213,7 @@ mod tests {
                 role: None,
                 needs: None,
                 after: None,
+                for_feature: None,
             }
         );
         assert_eq!(
@@ -1221,6 +1226,7 @@ mod tests {
                 role: None,
                 needs: None,
                 after: None,
+                for_feature: None,
             }
         );
         assert_eq!(
@@ -1233,6 +1239,7 @@ mod tests {
                 role: None,
                 needs: None,
                 after: None,
+                for_feature: None,
             }
         );
 
@@ -1561,6 +1568,7 @@ mod tests {
                 role: None,
                 needs: None,
                 after: None,
+                for_feature: None,
             }
         );
         assert_eq!(
@@ -1616,9 +1624,23 @@ mod tests {
                 role: Some(MemberRole::Reviewer),
                 needs: None,
                 after: None,
+                for_feature: None,
             }
         );
         assert!(parsed(&["task", "new", "Look", "--tier", "hard"]).is_err());
+        assert_eq!(
+            call(&["task", "new", "Fix", "--for", "T-3", "--to", "w1"]),
+            BoardCall::TaskNew {
+                title: "Fix".to_owned(),
+                brief: String::new(),
+                assignee: Some("w1".to_owned()),
+                tier: None,
+                role: None,
+                needs: None,
+                after: None,
+                for_feature: Some("T-3".to_owned()),
+            }
+        );
         // Human approval is gone (the owner, 2026-12-02): no command of it is known.
         for gone in [&["project", "approvals", "on"][..], &["approvals"], &["approve", "m-3"], &["decline", "m-3"]] {
             assert!(parsed(gone).is_err(), "{gone:?}");

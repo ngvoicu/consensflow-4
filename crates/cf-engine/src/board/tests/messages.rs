@@ -623,7 +623,8 @@ fn a1_mid_turn_unread_blocks_task_finish_and_closed_task_messages_never_leak_and
     demo.board.inbox(&demo.worker, &demo.project).unwrap();
 
     // B6: T-2 blocked on `--needs T-1` reports `slot_wait: None` (not misleading `Busy`), even while w1 works T-1.
-    let t2 = demo.board.task_new_given_as(&demo.chief, &demo.project, "Second", "Two", "w1", None, &[t1.id]).unwrap();
+    let t2 =
+        demo.board.task_new_given_as(&demo.chief, &demo.project, "Second", "Two", "w1", None, &[t1.id], None).unwrap();
     assert_eq!(demo.board.task_view(&t2).unwrap().slot_wait, None);
     let batch = demo.board.task_views(demo.project.id, &[t1.clone(), t2.clone()]).unwrap();
     assert_eq!(batch[1].slot_wait, None);
@@ -808,7 +809,8 @@ fn a_task_told_more_is_still_the_task_it_was_written_as_when_given_again() {
     let routed =
         board.task_new_routed(&lead, &project, "Build", "Build it.", MemberRole::Worker, Tier::Standard).unwrap();
     assert_eq!((routed.state, routed.assignee), (TaskState::Lined, None));
-    let after = board.task_new_after(&lead, &project, "Then", "", routed.id, Some(MemberRole::Worker), &[]).unwrap();
+    let after =
+        board.task_new_after(&lead, &project, "Then", "", routed.id, Some(MemberRole::Worker), &[], None).unwrap();
     assert_eq!((after.state, after.assignee), (TaskState::Lined, None));
     let before = board.ledger().tasks(project.id).unwrap().len();
     for line in ["Mind the tests.", "And the docs."] {
@@ -822,7 +824,7 @@ fn a_task_told_more_is_still_the_task_it_was_written_as_when_given_again() {
         let again = [
             board.task_new_given(&lead, &project, "Fix", "Fix it.", "w1"),
             board.task_new_routed(&lead, &project, "Build", "Build it.", MemberRole::Worker, Tier::Standard),
-            board.task_new_after(&lead, &project, "Then", "", routed.id, Some(MemberRole::Worker), &[]),
+            board.task_new_after(&lead, &project, "Then", "", routed.id, Some(MemberRole::Worker), &[], None),
         ];
         for (task, again) in [&named, &routed, &after].into_iter().zip(again) {
             let refused = again.unwrap_err().to_string();
@@ -844,8 +846,9 @@ fn a_task_in_line_after_another_is_told_through_whoever_holds_that_one() {
     let first = board.task_new_given(&lead, &project, "One", "Do one.", "w1").unwrap();
     let routed = board.task_new_routed(&lead, &project, "Two", "Do two.", MemberRole::Worker, Tier::Standard).unwrap();
     assert_eq!((routed.state, routed.assignee), (TaskState::Lined, None));
-    let third =
-        board.task_new_after(&lead, &project, "Three", "Do three.", routed.id, Some(MemberRole::Worker), &[]).unwrap();
+    let third = board
+        .task_new_after(&lead, &project, "Three", "Do three.", routed.id, Some(MemberRole::Worker), &[], None)
+        .unwrap();
     assert_eq!((third.state, third.assignee, third.route), (TaskState::Lined, None, None));
     // The routed task nobody holds yet: the one after it waits for a worker.
     let Said::Brief(told) = board.say_or_tell(&lead, &project, "w1", "Mind two.", Some(third.id)).unwrap() else {

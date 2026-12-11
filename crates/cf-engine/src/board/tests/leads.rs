@@ -407,7 +407,12 @@ fn removing_a_lead_hands_over_to_chosen_lead_or_defaults_to_queue_and_chief_and_
     demo.board.inbox(&lead1, &demo.project).unwrap();
 
     let f1 = give_feature(&demo.board, &demo.chief, &demo.project, &lead1, "Active feat", "New");
-    let w_task = demo.board.task_new_given(&lead1, &demo.project, "Worker job", "Do it", "w1").unwrap();
+    // Holding reopened F0 beside F1, lead1 names the feature its task is for.
+    let w_task = demo
+        .board
+        .task_new_given_as(&lead1, &demo.project, "Worker job", "Do it", "w1", None, &[], Some(f1.id))
+        .unwrap();
+    assert_eq!(w_task.parent_feature_id, Some(f1.id));
     let q1 = demo.board.ask(&demo.worker, Some(w_task.id), "Which port?").unwrap();
     demo.board.ledger().mark_read(&[q1.id], 5_000).unwrap();
     let n1 = demo.board.say(&demo.chief, &demo.project, "lead1", "Keep it simple").unwrap();
@@ -428,6 +433,7 @@ fn removing_a_lead_hands_over_to_chosen_lead_or_defaults_to_queue_and_chief_and_
     assert_eq!(demo.board.ledger().task(f1.id).unwrap().unwrap().assignee, Some(lead2_m.id));
     let w_after = demo.board.ledger().task(w_task.id).unwrap().unwrap();
     assert_eq!(w_after.given_by, Some(lead2_m.id));
+    assert_eq!(w_after.parent_feature_id, Some(f1.id), "a task stays its feature's across the handover");
     assert_eq!(demo.board.owner_of(&w_after).unwrap(), Party::Member(lead2_m.id));
 
     let l2_unread = demo.board.ledger().unread_for_member(lead2_m.id).unwrap();
@@ -673,24 +679,24 @@ fn five_leads_shared_fifo_queue_with_needs_dispatches_all_without_stranding() {
     let chief = board.caller(Some("p-chief")).unwrap();
     let lead1 = board.caller(Some("p-l1")).unwrap();
     // Only the Chief can route `--role lead`; person and a lead are refused.
-    assert!(board.task_new_routed_with_needs(&you, &project, "No", "", MemberRole::Lead, None, &[]).is_err());
-    assert!(board.task_new_routed_with_needs(&lead1, &project, "No", "", MemberRole::Lead, None, &[]).is_err());
+    assert!(board.task_new_routed_with_needs(&you, &project, "No", "", MemberRole::Lead, None, &[], None).is_err());
+    assert!(board.task_new_routed_with_needs(&lead1, &project, "No", "", MemberRole::Lead, None, &[], None).is_err());
 
     // Queue 5 immediate features + 2 dependent (--needs) features across 5 Leads.
     let mut feats = Vec::new();
     for n in 1..=5 {
         let f = board
-            .task_new_routed_with_needs(&chief, &project, &format!("F{n}"), "build", MemberRole::Lead, None, &[])
+            .task_new_routed_with_needs(&chief, &project, &format!("F{n}"), "build", MemberRole::Lead, None, &[], None)
             .unwrap();
         assert_eq!(f.state, TaskState::Queued);
         assert_eq!(holder(&board, &f).as_deref(), Some(format!("lead{n}").as_str()));
         feats.push(f);
     }
     let f6 = board
-        .task_new_routed_with_needs(&chief, &project, "F6", "after F1", MemberRole::Lead, None, &[feats[0].id])
+        .task_new_routed_with_needs(&chief, &project, "F6", "after F1", MemberRole::Lead, None, &[feats[0].id], None)
         .unwrap();
     let f7 = board
-        .task_new_routed_with_needs(&chief, &project, "F7", "after F2", MemberRole::Lead, None, &[feats[1].id])
+        .task_new_routed_with_needs(&chief, &project, "F7", "after F2", MemberRole::Lead, None, &[feats[1].id], None)
         .unwrap();
     assert_eq!((f6.state, f6.assignee), (TaskState::Lined, None));
     assert_eq!((f7.state, f7.assignee), (TaskState::Lined, None));
@@ -713,9 +719,11 @@ fn five_leads_shared_fifo_queue_with_needs_dispatches_all_without_stranding() {
     let lead3 = board.caller(Some("p-l3")).unwrap();
     board.inbox(&lead3, &project).unwrap();
     board.task_finish(&lead3, Some(feats[2].id), "F3 done").unwrap();
-    let f8 = board.task_new_routed_with_needs(&chief, &project, "F8", "later", MemberRole::Lead, None, &[]).unwrap();
+    let f8 =
+        board.task_new_routed_with_needs(&chief, &project, "F8", "later", MemberRole::Lead, None, &[], None).unwrap();
     assert_eq!(holder(&board, &f8).as_deref(), Some("lead3"));
-    let f9 = board.task_new_routed_with_needs(&chief, &project, "F9", "waiting", MemberRole::Lead, None, &[]).unwrap();
+    let f9 =
+        board.task_new_routed_with_needs(&chief, &project, "F9", "waiting", MemberRole::Lead, None, &[], None).unwrap();
     assert_eq!(f9.state, TaskState::Lined);
     board.member_remove_with(&you, &project, "lead1", None).unwrap();
     assert_eq!(board.reread(f6.id).unwrap().state, TaskState::Lined);
@@ -829,4 +837,485 @@ fn coordinator_attention_for_a_lead_offers_a_backup_switch_only_with_an_active_b
         "{}",
         told[0].body
     );
+}
+
+/// One way a lead writes a task, for the feature it names (`None`: none).
+type WriteFor<'a> = dyn Fn(Option<i64>) -> Result<Task, BoardError> + 'a;
+
+/// Unread notes from the board about `task`, for `to`.
+fn notes_about(board: &Board, to: &Caller, task: i64) -> Vec<Message> {
+    board
+        .ledger()
+        .unread_for_member(member_of(to).id)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.kind == MessageKind::Note && m.from == Party::Board && m.task_id == Some(task))
+        .collect()
+}
+
+#[test]
+fn a_leads_new_task_is_for_the_feature_it_holds_and_with_two_or_more_for_the_one_it_names() {
+    let you = Caller::Person;
+    let one = leads(true);
+    // Holding none: a task is no feature's, and naming one is refused.
+    assert_eq!(one.board.task_new(&one.lead, &one.project, "Loose", "").unwrap().parent_feature_id, None);
+    let Err(BoardError::Refused(why)) =
+        one.board.task_new_with_needs(&one.lead, &one.project, "Loose", "", &[], Some(1))
+    else {
+        panic!("a lead holding no feature names none")
+    };
+    assert!(why.contains("holds no feature") && why.contains("T-1"), "{why}");
+
+    // Holding one: its tasks are that feature's, named or not; another named is refused.
+    let a = give_feature(&one.board, one.chief(), &one.project, &one.lead, "A", "Build A.");
+    let auto = one.board.task_new(&one.lead, &one.project, "A: one", "").unwrap();
+    assert_eq!(auto.parent_feature_id, Some(a.id));
+    let named = one.board.task_new_with_needs(&one.lead, &one.project, "A: two", "", &[], Some(a.id)).unwrap();
+    assert_eq!(named.parent_feature_id, Some(a.id));
+    let Err(BoardError::Refused(why)) =
+        one.board.task_new_with_needs(&one.lead, &one.project, "A: three", "", &[], Some(auto.id))
+    else {
+        panic!("a lead's task is for a feature it holds")
+    };
+    assert!(why.contains(&format!("{} is not a feature lead1 holds", task_label(auto.id))), "{why}");
+
+    // Holding two (B in hand, A sent back): which is not guessed, on every way a task is written.
+    let l = leads(true);
+    let (a, b, b_task) = a_reopened_beside_b(&l);
+    let both = format!("{} and {}", task_label(a.id), task_label(b.id));
+    let ways: [(&str, Box<WriteFor<'_>>); 4] = [
+        ("backlog", Box::new(|named| l.board.task_new_with_needs(&l.lead, &l.project, "Fix", "", &[], named))),
+        ("named", Box::new(|named| l.board.task_new_given_as(&l.lead, &l.project, "Fix", "", "w1", None, &[], named))),
+        (
+            "routed",
+            Box::new(|named| {
+                l.board.task_new_routed_with_needs(
+                    &l.lead,
+                    &l.project,
+                    "Fix",
+                    "",
+                    MemberRole::Worker,
+                    Some(Tier::Complex),
+                    &[],
+                    named,
+                )
+            }),
+        ),
+        (
+            "after",
+            Box::new(|named| l.board.task_new_after(&l.lead, &l.project, "Fix", "", b_task.id, None, &[], named)),
+        ),
+    ];
+    for (way, write) in &ways {
+        let Err(BoardError::Refused(why)) = write(None) else { panic!("{way}: which feature is not guessed") };
+        assert!(why.contains(&both) && why.contains("name the feature"), "{way}: {why}");
+        assert!(!why.contains("cf4 "), "{way}: {why}");
+        let Err(BoardError::Refused(why)) = write(Some(b_task.id)) else { panic!("{way}: not a feature it holds") };
+        assert!(why.contains(&format!("it holds {both}")), "{way}: {why}");
+    }
+    // Named, each is the feature named: the one sent back, or the one in hand.
+    let for_a = ways[1].1(Some(a.id)).unwrap();
+    assert_eq!(for_a.parent_feature_id, Some(a.id));
+    let for_b = ways[3].1(Some(b.id)).unwrap();
+    assert_eq!((for_b.parent_feature_id, for_b.continue_from_task_id), (Some(b.id), Some(b_task.id)));
+    assert_eq!(ways[0].1(Some(a.id)).unwrap().parent_feature_id, Some(a.id));
+
+    // Only a lead names the feature a task is for: never the Chief nor the person, and a worker
+    // writes no task at all.
+    for (who, caller) in [("chief", l.chief()), ("person", &you)] {
+        let Err(BoardError::Refused(why)) = l.board.task_new_with_needs(caller, &l.project, "X", "", &[], Some(a.id))
+        else {
+            panic!("{who} names no feature")
+        };
+        assert_eq!(why, "only a lead names the feature a task is for", "{who}");
+    }
+    assert!(l.board.task_new_with_needs(&l.w1, &l.project, "X", "", &[], Some(a.id)).is_err());
+}
+
+#[test]
+fn cancelling_a_feature_cancels_its_unfinished_tasks_in_one_change_and_tells_its_lead_once() {
+    let (board, project, [lead1, lead2, w1, w2, w3]) = two_leads_three_workers();
+    let you = Caller::Person;
+    board
+        .member_add_tiered(&you, &project, "w4", MemberRole::Worker, Some(Tier::Critical), "pi", None, &[], "p-w4")
+        .unwrap();
+    let w4 = board.caller(Some("p-w4")).unwrap();
+    let chief = board.caller(Some("p-chief")).unwrap();
+    let one = board.reread(1).unwrap();
+    let give = |title: &str, to: &str| board.task_new_given(&lead1, &project, title, "Do it.", to).unwrap();
+    // One of the feature's tasks in each unfinished state, oldest first.
+    let done = give("Done", "w1");
+    board.inbox(&w1, &project).unwrap();
+    board.task_finish(&w1, Some(done.id), "half of it").unwrap();
+    let working = give("Working", "w2");
+    board.inbox(&w2, &project).unwrap();
+    let waiting = give("Waiting", "w3");
+    board.inbox(&w3, &project).unwrap();
+    let question = board.ask(&w3, Some(waiting.id), "Which file?").unwrap();
+    let queued = give("Queued", "w4");
+    // In w1's line, needing `working`: a `--needs` inside the feature.
+    let lined = board.task_new_given_as(&lead1, &project, "Lined", "Do.", "w1", None, &[working.id], None).unwrap();
+    let backlog = board.task_new(&lead1, &project, "Backlog", "Later.").unwrap();
+    // Finished and checked: left as they are.
+    let finished = board.task_new(&lead1, &project, "Finished", "").unwrap();
+    board.ledger().task_set_state(finished.id, TaskState::Finished, 1_000).unwrap();
+    let checked = board.task_new(&lead1, &project, "Checked", "").unwrap();
+    board.ledger().task_set_state(checked.id, TaskState::Checked, 1_000).unwrap();
+    // The other feature's: one needing `working` (a `--needs` across features), one in w1's line,
+    // and a third feature waiting for a lead.
+    let across = board.task_new_with_needs(&lead2, &project, "Across", "After it.", &[working.id], None).unwrap();
+    let next_for_w1 = board.task_new_given(&lead2, &project, "Next for w1", "Do.", "w1").unwrap();
+    let three =
+        board.task_new_routed_with_needs(&chief, &project, "Three", "", MemberRole::Lead, None, &[], None).unwrap();
+    assert_eq!(
+        [queued.state, lined.state, backlog.state, next_for_w1.state, three.state],
+        [TaskState::Queued, TaskState::Lined, TaskState::Backlog, TaskState::Lined, TaskState::Lined]
+    );
+    assert_eq!(board.reread(waiting.id).unwrap().state, TaskState::Waiting);
+    // Unread on the feature's tasks: a note to w2, w3's question to lead1, and a line to the person.
+    board.say_or_tell(&lead1, &project, "w2", "Mind the tests.", Some(working.id)).unwrap();
+    let to_person = board
+        .ledger()
+        .message_add(
+            &NewMessage {
+                project_id: project.id,
+                to: Party::Person,
+                from: Party::Board,
+                task_id: Some(working.id),
+                kind: MessageKind::Note,
+                body: "for the person",
+                reply_to: None,
+            },
+            1_000,
+        )
+        .unwrap();
+
+    let (cancelled, cascaded) = board.task_cancel(&chief, &project, one.id, Some("scope changed")).unwrap();
+    assert_eq!(
+        (cancelled.state, cancelled.result.as_deref()),
+        (TaskState::Cancelled, Some("Cancelled: scope changed"))
+    );
+    let ids: Vec<i64> = cascaded.iter().map(|task| task.id).collect();
+    assert_eq!(ids, [done.id, working.id, waiting.id, queued.id, lined.id, backlog.id]);
+    assert!(cascaded.iter().all(|task| task.state == TaskState::Cancelled), "{cascaded:?}");
+    // A result kept says what cancelled it; one with none stays without.
+    assert_eq!(board.reread(done.id).unwrap().result.as_deref(), Some("half of it\n\n[Cancelled with T-1]"));
+    assert_eq!(board.reread(working.id).unwrap().result, None);
+    assert_eq!(board.reread(finished.id).unwrap().state, TaskState::Finished);
+    assert_eq!(board.reread(checked.id).unwrap().state, TaskState::Checked);
+
+    // Nothing of them waits for a team member; the person's line does.
+    for worker in [&w1, &w2, &w3, &w4] {
+        let left: Vec<Message> = board
+            .ledger()
+            .unread_for_member(member_of(worker).id)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.task_id.is_some_and(|task| ids.contains(&task)))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+    assert!(board.ledger().message(question.id).unwrap().unwrap().read_at_ms.is_some());
+    assert!(board.ledger().unread_for_person(project.id).unwrap().iter().any(|m| m.id == to_person.id));
+
+    // Its lead is told once, with each task cancelled with it; the Chief, who cancelled it, is not.
+    let told = notes_about(&board, &lead1, one.id);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(
+        told[0].body,
+        "T-1 was cancelled (scope changed), and with it its unfinished tasks T-3, T-4, T-5, T-6, T-7 and T-8."
+    );
+    assert!(notes_about(&board, &chief, one.id).is_empty());
+    // A `--needs` inside the feature is no one's concern; one from another feature is told, as before.
+    let needs: Vec<String> = board
+        .ledger()
+        .messages_of(project.id)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.body.contains("still needs it"))
+        .map(|m| m.body)
+        .collect();
+    assert_eq!(
+        needs,
+        [format!(
+            "{} was cancelled, but {} still needs it and will wait until cancelled or reassigned.",
+            task_label(working.id),
+            task_label(across.id)
+        )]
+    );
+    assert_eq!(board.reread(across.id).unwrap().state, TaskState::Backlog);
+
+    // The slots it freed are given what waits for them: w1 the other feature's task, lead1 a feature.
+    assert_eq!(board.reread(next_for_w1.id).unwrap().state, TaskState::Queued);
+    let three = board.reread(three.id).unwrap();
+    assert_eq!((three.state, three.assignee), (TaskState::Queued, Some(member_of(&lead1).id)));
+    // The other lead's feature is as it was.
+    assert_eq!(board.reread(2).unwrap().state, TaskState::Working);
+}
+
+#[test]
+fn a_features_cancel_is_told_to_whoever_did_not_cancel_it_and_a_lead_may_cancel_its_own() {
+    let (board, project, [lead1, lead2, w1, _w2, _w3]) = two_leads_three_workers();
+    let you = Caller::Person;
+    let chief = board.caller(Some("p-chief")).unwrap();
+    // A lead cancels its own feature: the Chief is told, with its task; the lead is not.
+    let mine = board.task_new_given(&lead1, &project, "Mine", "Do.", "w1").unwrap();
+    let (one, cascaded) = board.task_cancel(&lead1, &project, 1, None).unwrap();
+    assert_eq!((one.state, cascaded.len(), cascaded[0].id), (TaskState::Cancelled, 1, mine.id));
+    let told = notes_about(&board, &chief, 1);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].body, format!("T-1 was cancelled, and with it its unfinished task {}.", task_label(mine.id)));
+    assert!(notes_about(&board, &lead1, 1).is_empty());
+    assert!(board.ledger().unread_for_member(member_of(&w1).id).unwrap().is_empty());
+
+    // The person cancels one: its lead and the Chief are each told once.
+    let theirs = board.task_new_given(&lead2, &project, "Theirs", "Do.", "w2").unwrap();
+    board.task_cancel(&you, &project, 2, Some("not now")).unwrap();
+    let body = format!("T-2 was cancelled (not now), and with it its unfinished task {}.", task_label(theirs.id));
+    for who in [&lead2, &chief] {
+        let told = notes_about(&board, who, 2);
+        assert_eq!(told.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(), [body.as_str()]);
+    }
+    // A feature with no task of its own is told as before.
+    let four = give_feature(&board, &chief, &project, &lead1, "Four", "");
+    board.task_cancel(&chief, &project, four.id, None).unwrap();
+    let told = notes_about(&board, &lead1, four.id);
+    assert_eq!(
+        told.iter().map(|m| m.body.clone()).collect::<Vec<_>>(),
+        [format!("{} was cancelled.", task_label(four.id))]
+    );
+}
+
+#[test]
+fn a_cancelled_feature_cancelled_again_cancels_what_of_it_was_left_and_only_by_whoever_may() {
+    let (board, project, [lead1, lead2, w1, _w2, _w3]) = two_leads_three_workers();
+    let chief = board.caller(Some("p-chief")).unwrap();
+    let left = board.task_new_given(&lead1, &project, "Left", "Do.", "w1").unwrap();
+    // Neither a worker nor the other lead cancels lead1's feature.
+    assert!(matches!(board.task_cancel(&w1, &project, 1, None), Err(BoardError::NotAllowed(_))));
+    assert!(matches!(board.task_cancel(&lead2, &project, 1, None), Err(BoardError::NotAllowed(_))));
+    // Cancelled by a board of before, which left its tasks as they were.
+    board.ledger().task_set_state(1, TaskState::Cancelled, 1_000).unwrap();
+    assert!(matches!(board.task_cancel(&w1, &project, 1, None), Err(BoardError::NotAllowed(_))));
+    assert!(matches!(board.task_cancel(&lead2, &project, 1, None), Err(BoardError::NotAllowed(_))));
+    assert_eq!(board.reread(left.id).unwrap().state, TaskState::Queued);
+
+    // Its own lead cancels it again: only what was left is cancelled now, and the Chief is told.
+    let (one, cascaded) = board.task_cancel(&lead1, &project, 1, Some("tidy up")).unwrap();
+    assert_eq!(one.state, TaskState::Cancelled);
+    assert_eq!(one.result, None, "the feature cancelled before keeps what it had");
+    assert_eq!(cascaded.iter().map(|task| task.id).collect::<Vec<_>>(), [left.id]);
+    let told = notes_about(&board, &chief, 1);
+    assert_eq!(
+        told.iter().map(|m| m.body.clone()).collect::<Vec<_>>(),
+        [format!("T-1 was cancelled before; its unfinished task {} is cancelled now (tidy up).", task_label(left.id))]
+    );
+    // Nothing of it is left: cancelling it again is refused, as before.
+    let Err(BoardError::Refused(why)) = board.task_cancel(&chief, &project, 1, None) else {
+        panic!("nothing of it is left to cancel")
+    };
+    assert!(why.contains("T-1 is already cancelled"), "{why}");
+}
+
+#[test]
+fn the_same_task_for_another_feature_is_a_new_task_on_every_way_it_is_written() {
+    let l = leads(true);
+    let (a, b, _) = a_reopened_beside_b(&l);
+    let is_this_task = |written: Result<Task, BoardError>| matches!(written, Err(BoardError::Refused(why)) if why.contains("is this task"));
+    // By name (`--to`): w1, free, takes the first; the second, for B, waits in its line.
+    let to_w1 = |feature| l.board.task_new_given_as(&l.lead, &l.project, "Same", "Do.", "w1", None, &[], Some(feature));
+    let for_a = to_w1(a.id).unwrap();
+    let for_b = to_w1(b.id).unwrap();
+    assert_eq!((for_a.parent_feature_id, for_b.parent_feature_id), (Some(a.id), Some(b.id)));
+    assert!(is_this_task(to_w1(a.id)));
+    // By role and tier: w2 is busy, both wait for the slot, nobody's yet.
+    let routed = |feature| {
+        l.board.task_new_routed_with_needs(
+            &l.lead,
+            &l.project,
+            "Routed",
+            "Do.",
+            MemberRole::Worker,
+            Some(Tier::Complex),
+            &[],
+            Some(feature),
+        )
+    };
+    let routed_a = routed(a.id).unwrap();
+    assert_eq!((routed_a.state, routed_a.assignee), (TaskState::Lined, None));
+    assert_eq!(routed(b.id).unwrap().parent_feature_id, Some(b.id));
+    assert!(is_this_task(routed(a.id)));
+    // After that routed task (`--after`), in line behind it.
+    let after =
+        |feature| l.board.task_new_after(&l.lead, &l.project, "After", "Do.", routed_a.id, None, &[], Some(feature));
+    assert_eq!(after(a.id).unwrap().parent_feature_id, Some(a.id));
+    assert_eq!(after(b.id).unwrap().parent_feature_id, Some(b.id));
+    assert!(is_this_task(after(a.id)));
+}
+
+#[test]
+fn a_leads_task_given_to_another_lead_is_a_feature_of_its_own_and_not_cancelled_with_the_first() {
+    let (board, project, [lead1, lead2, _w1, _w2, _w3]) = two_leads_three_workers();
+    let chief = board.caller(Some("p-chief")).unwrap();
+    // Written by lead1 for its feature, then given by the Chief to lead2: no longer lead1's.
+    let written = board.task_new(&lead1, &project, "Its own", "Build it.").unwrap();
+    assert_eq!(written.parent_feature_id, Some(1));
+    let (task, to) = board.may_assign(&chief, &project, written.id, "lead2").unwrap();
+    let given = board.assigned(&chief, &task, &to).unwrap();
+    assert_eq!((given.parent_feature_id, given.assignee), (None, Some(member_of(&lead2).id)));
+    // The Chief's now: lead1, who wrote it, may not cancel it; cancelled by the Chief, lead2 is told.
+    assert_eq!(given.given_by, Some(member_of(&chief).id));
+    let Err(BoardError::NotAllowed(_)) = board.task_cancel(&lead1, &project, given.id, None) else {
+        panic!("lead1 no longer owns what the Chief gave lead2")
+    };
+    board.task_cancel(&chief, &project, given.id, None).unwrap();
+    assert_eq!(notes_about(&board, &lead2, given.id).len(), 1);
+    assert!(notes_about(&board, &lead1, given.id).is_empty());
+
+    // One linked before links were cleared on giving: a lead holds it, so it is not lead1's to
+    // cancel, nor to sweep.
+    let nested = board.task_new(&lead1, &project, "Nested", "").unwrap();
+    board.ledger().task_set_assignee(nested.id, Some(member_of(&lead2).id), 1_000).unwrap();
+    board.ledger().task_set_state(nested.id, TaskState::Working, 1_000).unwrap();
+    let mine = board.task_new_given(&lead1, &project, "Mine", "Do.", "w1").unwrap();
+    let (_, cascaded) = board.task_cancel(&chief, &project, 1, None).unwrap();
+    assert_eq!(cascaded.iter().map(|task| task.id).collect::<Vec<_>>(), [mine.id]);
+    assert_eq!(board.reread(nested.id).unwrap().state, TaskState::Working);
+    assert!(notes_about(&board, &lead2, 1).is_empty());
+    let Err(BoardError::Refused(why)) = board.task_cancel(&chief, &project, 1, None) else {
+        panic!("what a lead holds is not left of the feature")
+    };
+    assert!(why.contains("T-1 is already cancelled"), "{why}");
+    assert_eq!(board.reread(nested.id).unwrap().state, TaskState::Working);
+}
+
+#[test]
+fn a_cancel_is_told_to_the_lead_that_holds_it_and_to_its_owner_never_to_whoever_cancelled_it() {
+    let (board, project, [lead1, lead2, w1, _w2, _w3]) = two_leads_three_workers();
+    let you = Caller::Person;
+    let chief = board.caller(Some("p-chief")).unwrap();
+    let bodies =
+        |to: &Caller, task: i64| -> Vec<String> { notes_about(&board, to, task).into_iter().map(|m| m.body).collect() };
+    // The person cancels a feature waiting in line for a lead, nobody's yet: the Chief is told.
+    let three =
+        board.task_new_routed_with_needs(&chief, &project, "Three", "", MemberRole::Lead, None, &[], None).unwrap();
+    assert_eq!((three.state, three.assignee), (TaskState::Lined, None));
+    board.task_cancel(&you, &project, three.id, None).unwrap();
+    assert_eq!(bodies(&chief, three.id), [format!("{} was cancelled.", task_label(three.id))]);
+    assert!(bodies(&lead1, three.id).is_empty() && bodies(&lead2, three.id).is_empty());
+
+    // The Chief, or the person, cancels a lead's worker task: the lead, its owner, is told.
+    for (by, why) in [(&chief, "by the Chief"), (&you, "by the person")] {
+        let task = board.task_new_given(&lead1, &project, why, "Do.", "w1").unwrap();
+        board.task_cancel(by, &project, task.id, Some(why)).unwrap();
+        assert_eq!(bodies(&lead1, task.id), [format!("{} was cancelled ({why}).", task_label(task.id))]);
+        assert!(bodies(&chief, task.id).is_empty(), "{why}");
+    }
+    // A coordinator cancelling its own worker task tells nobody.
+    let lead_own = board.task_new_given(&lead1, &project, "Lead's own", "Do.", "w1").unwrap();
+    board.task_cancel(&lead1, &project, lead_own.id, None).unwrap();
+    let chief_own = board.task_new_given(&chief, &project, "Chief's own", "Do.", "w3").unwrap();
+    board.task_cancel(&chief, &project, chief_own.id, None).unwrap();
+    for task in [lead_own.id, chief_own.id] {
+        for who in [&lead1, &lead2, &chief, &w1] {
+            assert!(bodies(who, task).is_empty(), "{}", task_label(task));
+        }
+    }
+}
+
+#[test]
+fn a_leads_handover_brings_no_question_about_a_cancelled_task_back() {
+    let (board, project, [lead1, lead2, w1, w2, _w3]) = two_leads_three_workers();
+    let chief = board.caller(Some("p-chief")).unwrap();
+    let gone = board.task_new_given(&lead1, &project, "Gone", "Do.", "w1").unwrap();
+    board.inbox(&w1, &project).unwrap();
+    let about_gone = board.ask(&w1, Some(gone.id), "Which file?").unwrap();
+    board.task_cancel(&chief, &project, 1, None).unwrap();
+    // A question about a task still under way goes over.
+    let live = board.task_new_given(&lead1, &project, "Live", "Do.", "w2").unwrap();
+    board.inbox(&w2, &project).unwrap();
+    let about_live = board.ask(&w2, Some(live.id), "Which port?").unwrap();
+    board.inbox(&lead1, &project).unwrap();
+
+    board.member_remove_with(&Caller::Person, &project, "lead1", Some("lead2")).unwrap();
+    let unread: Vec<i64> =
+        board.ledger().unread_for_member(member_of(&lead2).id).unwrap().iter().map(|m| m.id).collect();
+    assert!(unread.contains(&about_live.id), "{unread:?}");
+    assert!(!unread.contains(&about_gone.id), "{unread:?}");
+    let kept = board.ledger().message(about_gone.id).unwrap().unwrap();
+    assert!(kept.read_at_ms.is_some() && kept.to == Party::Member(member_of(&lead1).id), "{kept:?}");
+}
+
+#[test]
+fn a_cancel_leaves_nothing_unfinished_under_anything_it_cancels() {
+    let (board, project, [lead1, lead2, w1, w2, _w3]) = two_leads_three_workers();
+    let chief = board.caller(Some("p-chief")).unwrap();
+    let ids = |tasks: &[Task]| tasks.iter().map(|task| task.id).collect::<Vec<_>>();
+    let state = |id: i64| board.reread(id).unwrap().state;
+    let link = |id: i64, under: i64| board.ledger().task_set_parent_feature(id, Some(under)).unwrap();
+    // T-1 is lead1's feature. Under it, as rows from before links were cleared: a feature put back
+    // unassigned when its lead went, with a task of its own under way; and lead2's T-2, held.
+    let nested = board.task_new(&chief, &project, "Nested", "Build it.").unwrap();
+    link(nested.id, 1);
+    let under_nested = board.task_new_given(&chief, &project, "Under nested", "Do.", "w1").unwrap();
+    link(under_nested.id, nested.id);
+    board.inbox(&w1, &project).unwrap();
+    assert_eq!(state(under_nested.id), TaskState::Working);
+    link(2, 1);
+    let under_two = board.task_new_given(&lead2, &project, "Under two", "Do.", "w2").unwrap();
+    assert_eq!(under_two.parent_feature_id, Some(2));
+    board.inbox(&w2, &project).unwrap();
+
+    // The engine cancels what its scope says, and the scope is everything unfinished below.
+    assert_eq!(ids(&board.cancel_scope(&project, 1).unwrap()), [nested.id, under_nested.id]);
+    let (_, cascaded) = board.task_cancel(&chief, &project, 1, None).unwrap();
+    assert_eq!(ids(&cascaded), [nested.id, under_nested.id]);
+    for id in [1, nested.id, under_nested.id] {
+        assert_eq!(state(id), TaskState::Cancelled, "{}", task_label(id));
+    }
+    // What a lead holds is a feature of its own: it, and all under it, go on.
+    assert_eq!((state(2), state(under_two.id)), (TaskState::Working, TaskState::Working));
+    assert_eq!(notes_about(&board, &lead1, 1).len(), 1);
+    assert!(notes_about(&board, &lead2, 1).is_empty(), "lead2's feature goes on");
+
+    // A task left open under a task cancelled before is reached by the sweep, at any depth.
+    let left = board.task_new(&chief, &project, "Left", "").unwrap();
+    link(left.id, nested.id);
+    let (_, swept) = board.task_cancel(&chief, &project, 1, None).unwrap();
+    assert_eq!(ids(&swept), [left.id]);
+    let Err(BoardError::Refused(why)) = board.task_cancel(&chief, &project, 1, None) else {
+        panic!("nothing is left under it")
+    };
+    assert!(why.contains("T-1 is already cancelled"), "{why}");
+
+    // Links that come round again end: each task is looked at once.
+    let (a, b, c) = (
+        board.task_new(&chief, &project, "A", "").unwrap(),
+        board.task_new(&chief, &project, "B", "").unwrap(),
+        board.task_new(&chief, &project, "C", "").unwrap(),
+    );
+    link(a.id, b.id);
+    link(b.id, a.id);
+    link(c.id, c.id);
+    assert_eq!(ids(&board.task_cancel(&chief, &project, a.id, None).unwrap().1), [b.id]);
+    assert!(board.task_cancel(&chief, &project, c.id, None).unwrap().1.is_empty());
+}
+
+#[test]
+fn a_feature_put_back_when_its_lead_goes_is_part_of_no_other() {
+    let (board, project, _) = two_leads_three_workers();
+    let you = Caller::Person;
+    // Rows from before links were cleared on giving: each lead's feature linked under the other's.
+    board.ledger().task_set_parent_feature(1, Some(2)).unwrap();
+    board.ledger().task_set_parent_feature(2, Some(1)).unwrap();
+    // lead1 goes while lead2 stands: T-1 waits in the lead line, a feature of its own.
+    board.member_remove_with(&you, &project, "lead1", None).unwrap();
+    let one = board.reread(1).unwrap();
+    assert_eq!(one.state, TaskState::Lined);
+    assert_eq!(one.route.map(|route| route.role), Some(MemberRole::Lead));
+    assert_eq!(one.parent_feature_id, None);
+    // lead2 goes, no lead left: T-2 is back in the backlog, a feature of its own.
+    board.member_remove_with(&you, &project, "lead2", None).unwrap();
+    let two = board.reread(2).unwrap();
+    assert_eq!((two.state, two.route, two.parent_feature_id), (TaskState::Backlog, None, None));
 }

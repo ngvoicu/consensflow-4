@@ -109,6 +109,7 @@ async fn a2_no_abba_deadlock_between_task_new_and_pane_status_reports() {
             role: None,
             needs: None,
             after: None,
+            for_feature: None,
         },
     )
     .unwrap();
@@ -154,6 +155,7 @@ async fn a2_no_abba_deadlock_between_task_new_and_pane_status_reports() {
                     role: None,
                     needs: None,
                     after: None,
+                    for_feature: None,
                 },
             )
             .unwrap();
@@ -294,7 +296,7 @@ async fn a11_06_a_rest_holding_work_back_wakes_delivery_when_it_ends_and_the_wor
     rt.board.record_cooldown(lead.id, 70_000, "quota").unwrap();
     let feature = rt
         .board
-        .task_new_routed_with_needs(&Caller::Member(chief), &project, "F1", "", MemberRole::Lead, None, &[])
+        .task_new_routed_with_needs(&Caller::Member(chief), &project, "F1", "", MemberRole::Lead, None, &[], None)
         .unwrap();
     assert_eq!(feature.state, cf_proto::TaskState::Lined);
 

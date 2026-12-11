@@ -172,23 +172,32 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                 }
             }
         }),
-        "task_new" => json!({
-            "name": "task_new",
-            "description": "Create and route a task: by `tier` and `role` (defaults to `worker`, up to 5 instances per slot with automatic fan-out and FIFO queue), as a tier-less feature to leads (`role: \"lead\"`, Chief only) or image designer (`role: \"designer\"`), or directly to one member with `to`. Use `needs` for prerequisite tasks and `after` to continue a worker's archived session. Members work in the project's folder.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "title": text_prop("A short title"),
-                    "brief": text_prop("What to do, complete enough to be done alone"),
-                    "tier": { "type": "string", "enum": ["critical", "complex", "standard", "light"], "description": "The work tier it needs" },
-                    "role": { "type": "string", "enum": if role == MemberRole::Chief { json!(["lead", "worker", "frontend", "architect", "researcher", "advisor", "reviewer", "tester", "integrator", "designer"]) } else { json!(["worker", "frontend", "architect", "researcher", "advisor", "reviewer", "tester", "integrator", "designer"]) }, "description": "Who does it: lead owns a feature end-to-end (Chief only, no tier); worker changes files; frontend builds UI; architect designs before building; researcher investigates; advisor answers questions; reviewer reviews and reports; tester tests; integrator combines accepted work in the shared folder and runs checks (no merges); designer generates images (no tier). Defaults to worker." },
-                    "to": text_prop("A member's name, to give it to that member instead"),
-                    "needs": { "type": "array", "items": { "type": "string" }, "description": "Optional prerequisite tasks (e.g. [\"T-1\", \"T-2\"]) that must finish before this task starts" },
-                    "after": text_prop("Optional earlier task (e.g. \"T-1\") whose active taking member and archived conversation this task continues")
-                },
-                "required": ["title", "brief"]
+        "task_new" => {
+            let mut schema = json!({
+                "name": "task_new",
+                "description": "Create and route a task: by `tier` and `role` (defaults to `worker`, up to 5 instances per slot with automatic fan-out and FIFO queue), as a tier-less feature to leads (`role: \"lead\"`, Chief only) or image designer (`role: \"designer\"`), or directly to one member with `to`. Use `needs` for prerequisite tasks and `after` to continue a worker's archived session. Members work in the project's folder.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "title": text_prop("A short title"),
+                        "brief": text_prop("What to do, complete enough to be done alone"),
+                        "tier": { "type": "string", "enum": ["critical", "complex", "standard", "light"], "description": "The work tier it needs" },
+                        "role": { "type": "string", "enum": if role == MemberRole::Chief { json!(["lead", "worker", "frontend", "architect", "researcher", "advisor", "reviewer", "tester", "integrator", "designer"]) } else { json!(["worker", "frontend", "architect", "researcher", "advisor", "reviewer", "tester", "integrator", "designer"]) }, "description": "Who does it: lead owns a feature end-to-end (Chief only, no tier); worker changes files; frontend builds UI; architect designs before building; researcher investigates; advisor answers questions; reviewer reviews and reports; tester tests; integrator combines accepted work in the shared folder and runs checks (no merges); designer generates images (no tier). Defaults to worker." },
+                        "to": text_prop("A member's name, to give it to that member instead"),
+                        "needs": { "type": "array", "items": { "type": "string" }, "description": "Optional prerequisite tasks (e.g. [\"T-1\", \"T-2\"]) that must finish before this task starts" },
+                        "after": text_prop("Optional earlier task (e.g. \"T-1\") whose active taking member and archived conversation this task continues")
+                    },
+                    "required": ["title", "brief"]
+                }
+            });
+            // Only a lead names the feature a task is for, and only while it holds two or more.
+            if role == MemberRole::Lead {
+                schema["inputSchema"]["properties"]["for_feature"] = text_prop(
+                    "The feature (e.g. \"T-3\") this task is for: needed only while you hold two or more features at once",
+                );
             }
-        }),
+            schema
+        }
         "task_assign" => json!({
             "name": "task_assign",
             "description": "Give a task that is in the backlog to a team member.",
@@ -514,6 +523,7 @@ pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<Board
                 .transpose()?,
             needs: may_string_list("needs")?,
             after: may("after")?,
+            for_feature: may("for_feature")?,
         },
         "task_assign" => BoardCall::TaskAssign { task_id: need("task_id")?, member: need("member")? },
         "task_show" => {
@@ -586,6 +596,12 @@ mod tests {
                     "role": "worker",
                     "needs": ["T-1", "T-2"]
                 }),
+            ),
+            (
+                "task_new",
+                MemberRole::Lead,
+                vec!["task", "new", "Fix", "--brief", "Do", "--to", "w1", "--for", "T-3"],
+                json!({ "title": "Fix", "brief": "Do", "to": "w1", "for_feature": "T-3" }),
             ),
             (
                 "task_assign",
@@ -728,6 +744,10 @@ mod tests {
             if role.coordinates() {
                 assert!(list.iter().any(|t| t["name"] == "history"), "{role:?} missing history");
                 assert!(list.iter().any(|t| t["name"] == "task_cancel"), "{role:?} missing task_cancel");
+                // Only a lead names the feature a task is for.
+                let task_new = list.iter().find(|t| t["name"] == "task_new").unwrap();
+                let for_feature = &task_new["inputSchema"]["properties"]["for_feature"];
+                assert_eq!(!for_feature.is_null(), role == MemberRole::Lead, "{role:?}: {task_new}");
             }
             assert!(!list.iter().any(|t| t["name"] == "screen_read"), "{role:?} must not expose screen_read");
             if role.is_counsel() {

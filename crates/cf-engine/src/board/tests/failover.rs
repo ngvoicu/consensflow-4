@@ -555,6 +555,10 @@ fn lead_backup_exchange_preserves_member_id_given_by_and_enforces_cooldown_and_a
     // Feature assignee and worker subtask given_by stay on lead_m.id!
     assert_eq!(board.reread(feat.id).unwrap().assignee, Some(lead_m.id));
     assert_eq!(board.reread(wt.id).unwrap().given_by, Some(lead_m.id));
+    // Its task stays the feature's, and one the switched lead writes now is that feature's too.
+    assert_eq!(board.reread(wt.id).unwrap().parent_feature_id, Some(feat.id));
+    let after_switch = board.task_new(&Caller::Member(swapped.clone()), &project, "After switch", "Do").unwrap();
+    assert_eq!(after_switch.parent_feature_id, Some(feat.id));
     // Double-failover blocked while backup row rests (rule B3)!
     assert!(board.backup_to_use(&swapped).unwrap().is_none());
     // Manual switch IS still permitted while backup rests (rule B5) and clears cooldown on both rows.
@@ -567,6 +571,7 @@ fn lead_backup_exchange_preserves_member_id_given_by_and_enforces_cooldown_and_a
     let moved = board.moved_to_backup_with(w1_m.id, wt.id, "switched by @lead1", true, None).unwrap().unwrap();
     assert_eq!(moved.id, wb_m.id);
     assert_eq!(board.reread(wt.id).unwrap().assignee, Some(wb_m.id));
+    assert_eq!(board.reread(wt.id).unwrap().parent_feature_id, Some(feat.id), "moved to a backup, still the feature's");
     assert!(board.ledger().member_cooldown_active(wb_m.id, 10_000).unwrap().is_none());
     // Lead backup row NEVER receives routed features even when primary rests.
     board.ledger().member_cooldown_set(lead_m.id, 10_000 + 60_000, "rest").unwrap();
@@ -604,9 +609,9 @@ fn a11_06_a_resting_runner_takes_no_routed_task_and_its_slot_shows_busy_until_th
     // lead2 rests: F-1 goes to lead1, F-2 waits in line, and its slot is busy with lead1's.
     board.record_cooldown(lead2.id, 70_000, "quota").unwrap();
     assert_eq!(board.next_cooldown_expiry().unwrap(), None, "nothing waits in line yet");
-    let f1 = board.task_new_routed_with_needs(&chief, &project, "F1", "", MemberRole::Lead, None, &[]).unwrap();
+    let f1 = board.task_new_routed_with_needs(&chief, &project, "F1", "", MemberRole::Lead, None, &[], None).unwrap();
     assert_eq!(holder(&board, &f1).as_deref(), Some("lead1"));
-    let f2 = board.task_new_routed_with_needs(&chief, &project, "F2", "", MemberRole::Lead, None, &[]).unwrap();
+    let f2 = board.task_new_routed_with_needs(&chief, &project, "F2", "", MemberRole::Lead, None, &[], None).unwrap();
     assert_eq!((f2.state, f2.assignee), (TaskState::Lined, None));
     let busy = cf_proto::SlotWait::Busy { member: "lead1".to_owned(), holding: vec![task_label(f1.id)] };
     assert_eq!(board.task_view(&f2).unwrap().slot_wait, Some(busy.clone()));
@@ -693,7 +698,7 @@ fn a11_06_a_switch_to_another_model_ends_the_rest_and_gives_what_waited() {
     let lead = board.member_add(&you, &project, "lead1", MemberRole::Lead, "pi", None, &[], "p-l1").unwrap();
     board.record_cooldown(lead.id, 99_000, "quota").unwrap();
     let f1 = board
-        .task_new_routed_with_needs(&Caller::Member(chief), &project, "F1", "", MemberRole::Lead, None, &[])
+        .task_new_routed_with_needs(&Caller::Member(chief), &project, "F1", "", MemberRole::Lead, None, &[], None)
         .unwrap();
     assert_eq!(f1.state, TaskState::Lined);
     let switch = |model: Option<&str>| {
@@ -833,7 +838,7 @@ fn slot_wait_resting_says_the_earliest_end_among_the_rests_that_hold_the_slot_ba
     board.accepted(board.may_accept(&lead, &project, t1.id).unwrap().id).unwrap();
     board.record_cooldown(w1.id, 90_000, "quota").unwrap();
     board.record_cooldown(backup.id, 60_000, "quota").unwrap();
-    let t2 = board.task_new_after(&lead, &project, "Part 2", "", t1.id, None, &[]).unwrap();
+    let t2 = board.task_new_after(&lead, &project, "Part 2", "", t1.id, None, &[], None).unwrap();
     assert_eq!((t2.state, t2.assignee), (TaskState::Lined, Some(w1.id)));
     assert_eq!(
         board.task_view(&t2).unwrap().slot_wait,
@@ -939,7 +944,7 @@ fn a_continuation_waits_for_its_resting_member_and_is_never_moved_to_the_backup(
     board.task_finish(&w1_caller, Some(t1.id), "part 1").unwrap();
     board.accepted(board.may_accept(&lead, &project, t1.id).unwrap().id).unwrap();
     board.record_cooldown(w1.id, 70_000, "quota").unwrap();
-    let t2 = board.task_new_after(&lead, &project, "Part 2", "", t1.id, None, &[]).unwrap();
+    let t2 = board.task_new_after(&lead, &project, "Part 2", "", t1.id, None, &[], None).unwrap();
     assert_eq!((t2.state, t2.assignee, t2.continue_from_task_id), (TaskState::Lined, Some(w1.id), Some(t1.id)));
     assert_eq!(board.task_view(&t2).unwrap().slot_wait, resting);
     assert!(board.ledger().open_task_of(backup.id).unwrap().is_none());
@@ -950,7 +955,7 @@ fn a_continuation_waits_for_its_resting_member_and_is_never_moved_to_the_backup(
     // In line ahead of a task by name when its member starts resting: the continuation waits,
     // and the task behind it goes to the backup.
     board.task_finish(&w1_caller, Some(t2.id), "part 2").unwrap();
-    let t3 = board.task_new_after(&lead, &project, "Part 3", "", t2.id, None, &[]).unwrap();
+    let t3 = board.task_new_after(&lead, &project, "Part 3", "", t2.id, None, &[], None).unwrap();
     let other = board.task_new_given(&lead, &project, "Other", "", "w1").unwrap();
     assert_eq!((t3.state, other.state), (TaskState::Lined, TaskState::Lined));
     board.record_cooldown(w1.id, 70_000, "quota").unwrap();
@@ -985,7 +990,7 @@ fn an_after_in_line_for_a_backup_says_its_member_is_busy_while_the_member_holds_
     let held = board.task_new_given(&lead, &project, "Other", "", "w1").unwrap();
     assert_eq!((held.state, held.assignee), (TaskState::Queued, Some(w1.id)));
 
-    let t2 = board.task_new_after(&lead, &project, "Part 2", "", t1.id, None, &[]).unwrap();
+    let t2 = board.task_new_after(&lead, &project, "Part 2", "", t1.id, None, &[], None).unwrap();
     assert_eq!((t2.state, t2.assignee), (TaskState::Lined, Some(backup.id)));
     let busy = cf_proto::SlotWait::Busy { member: "w1".to_owned(), holding: vec![task_label(held.id)] };
     assert_eq!(board.task_view(&t2).unwrap().slot_wait, Some(busy));
@@ -1005,9 +1010,10 @@ fn an_after_on_a_task_its_backup_ran_goes_to_the_backup_and_naming_the_backup_st
     board.task_finish(&backup_caller, Some(t1.id), "part 1").unwrap();
     board.accepted(board.may_accept(&lead, &project, t1.id).unwrap().id).unwrap();
 
-    let t2 = board.task_new_after(&lead, &project, "Part 2", "", t1.id, None, &[]).unwrap();
+    let t2 = board.task_new_after(&lead, &project, "Part 2", "", t1.id, None, &[], None).unwrap();
     assert_eq!((t2.state, t2.assignee, t2.continue_from_task_id), (TaskState::Queued, Some(backup.id), Some(t1.id)));
-    let Err(BoardError::Refused(why)) = board.task_new_given_as(&lead, &project, "Other", "", "w1-backup", None, &[])
+    let Err(BoardError::Refused(why)) =
+        board.task_new_given_as(&lead, &project, "Other", "", "w1-backup", None, &[], None)
     else {
         panic!("a task by name to a backup is refused")
     };

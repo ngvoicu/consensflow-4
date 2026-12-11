@@ -102,6 +102,22 @@ pub fn finished_yet_body(features: &[String], to: &str) -> String {
     )
 }
 
+/// The one note of a feature's cancel (`ARCH-21`): that `label` was cancelled, and with it the
+/// feature's tasks still unfinished (`cascaded`); `before` when `label` was cancelled already and
+/// only those are cancelled now.
+pub fn cancelled_body(label: &str, why: Option<&str>, cascaded: &[String], before: bool) -> String {
+    let why = why.map(|why| format!(" ({why})")).unwrap_or_default();
+    let (tasks, are) = match cascaded {
+        [one] => (format!("task {one}"), "is"),
+        _ => (format!("tasks {}", and_list(cascaded)), "are"),
+    };
+    match (cascaded.is_empty(), before) {
+        (true, _) => format!("{label} was cancelled{why}."),
+        (false, false) => format!("{label} was cancelled{why}, and with it its unfinished {tasks}."),
+        (false, true) => format!("{label} was cancelled before; its unfinished {tasks} {are} cancelled now{why}."),
+    }
+}
+
 /// Sent once to the Chief when a lead stays silent after its `finished_yet_body` reminder (`ARCH-21`).
 pub fn lead_silent_escalation_body(lead: &str, features: &[String]) -> String {
     let named = and_list(features);

@@ -347,4 +347,14 @@ impl Ledger {
             params![member_id, task_id, ms(now_ms)],
         )
     }
+
+    /// Marks every unread message about a task to any team member read, as of `now_ms`: a
+    /// cancelled task's notes, questions and results are over for whoever they wait for. What
+    /// waits for the person is left as it is.
+    pub fn mark_task_messages_read_by_members(&self, task_id: i64, now_ms: u64) -> Result<(), LedgerError> {
+        self.exec(
+            "UPDATE messages SET read_at_ms = ?2 WHERE task_id = ?1 AND to_member IS NOT NULL AND read_at_ms IS NULL",
+            params![task_id, ms(now_ms)],
+        )
+    }
 }

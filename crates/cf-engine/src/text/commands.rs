@@ -52,7 +52,12 @@ pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
     if role.coordinates() {
         out.push(Command {
             op: "task_new",
-            cli: "cf4 task new \"<title>\" --brief \"<text>\" [--tier <t>] [--role <r>] [--to <name>] [--needs <T-1,T-2>] [--after <T-n>]",
+            // A lead holding two or more features names the one a task is for.
+            cli: if role == MemberRole::Lead {
+                "cf4 task new \"<title>\" --brief \"<text>\" [--tier <t>] [--role <r>] [--to <name>] [--needs <T-1,T-2>] [--after <T-n>] [--for <T-n>]"
+            } else {
+                "cf4 task new \"<title>\" --brief \"<text>\" [--tier <t>] [--role <r>] [--to <name>] [--needs <T-1,T-2>] [--after <T-n>]"
+            },
             what: if role == MemberRole::Chief && has_leads {
                 "Create and route a task by tier/role, a feature to leads (role lead, no tier), or directly to one member."
             } else {

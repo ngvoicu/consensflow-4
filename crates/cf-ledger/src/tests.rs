@@ -73,6 +73,55 @@ fn a_member_holds_as_many_open_tasks_as_it_is_given_oldest_first() {
 }
 
 #[test]
+fn a_features_tasks_are_read_oldest_first_and_its_members_unread_on_a_task_are_read_at_once() {
+    let ledger = Ledger::in_memory().unwrap();
+    let project = ledger.project_add("demo", "Demo", "/work/demo", 1).unwrap();
+    let other = ledger.project_add("other", "Other", "/work/other", 1).unwrap();
+    let lead = ledger.member_add(&member(project.id, "lead1", MemberRole::Lead, "pass-l"), 1).unwrap();
+    let worker = ledger.member_add(&member(project.id, "w1", MemberRole::Worker, "pass-w"), 1).unwrap();
+    let feature = ledger.task_add(project.id, "Feature", "", 2).unwrap();
+    let first = ledger.task_add(project.id, "First", "", 2).unwrap();
+    let loose = ledger.task_add(project.id, "Loose", "", 2).unwrap();
+    let second = ledger.task_add(project.id, "Second", "", 2).unwrap();
+    let elsewhere = ledger.task_add(other.id, "Elsewhere", "", 2).unwrap();
+    for task in [second.id, first.id, elsewhere.id] {
+        ledger.task_set_parent_feature(task, Some(feature.id)).unwrap();
+    }
+    ledger.task_set_state(second.id, TaskState::Finished, 3).unwrap();
+    // Every state, oldest first, in its own project only.
+    let of_feature: Vec<i64> =
+        ledger.tasks_of_feature(project.id, feature.id).unwrap().iter().map(|task| task.id).collect();
+    assert_eq!(of_feature, [first.id, second.id]);
+    assert!(ledger.tasks_of_feature(project.id, loose.id).unwrap().is_empty());
+
+    let to = |to: Party, task_id: Option<i64>| {
+        ledger
+            .message_add(
+                &NewMessage {
+                    project_id: project.id,
+                    to,
+                    from: Party::Board,
+                    task_id,
+                    kind: MessageKind::Note,
+                    body: "about it",
+                    reply_to: None,
+                },
+                4,
+            )
+            .unwrap()
+            .id
+    };
+    let to_worker = to(Party::Member(worker.id), Some(first.id));
+    let to_lead = to(Party::Member(lead.id), Some(first.id));
+    let to_person = to(Party::Person, Some(first.id));
+    let other_task = to(Party::Member(worker.id), Some(loose.id));
+    ledger.mark_task_messages_read_by_members(first.id, 9).unwrap();
+    let read_at = |id: i64| ledger.message(id).unwrap().unwrap().read_at_ms;
+    assert_eq!((read_at(to_worker), read_at(to_lead)), (Some(9), Some(9)));
+    assert_eq!((read_at(to_person), read_at(other_task)), (None, None), "the person's, and another task's, wait");
+}
+
+#[test]
 fn a_message_is_unread_until_its_member_reads_it() {
     let ledger = Ledger::in_memory().unwrap();
     let project = ledger.project_add("demo", "Demo", "/work/demo", 1).unwrap();

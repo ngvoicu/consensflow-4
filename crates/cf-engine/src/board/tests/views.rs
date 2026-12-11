@@ -14,7 +14,8 @@ fn batch_task_views_and_message_views_match_single_item_views_including_departed
     demo.board.task_check(&demo.chief, &demo.project, feat.id, "verified").unwrap();
 
     let t1 = demo.board.task_new(&demo.chief, &demo.project, "One", "First task").unwrap();
-    let t2 = demo.board.task_new_with_needs(&demo.chief, &demo.project, "Two", "Depends on one", &[t1.id]).unwrap();
+    let t2 =
+        demo.board.task_new_with_needs(&demo.chief, &demo.project, "Two", "Depends on one", &[t1.id], None).unwrap();
     let w1 = member_of(&demo.worker);
     demo.board.assigned(&demo.chief, &t1, w1).unwrap();
     demo.board.task_finish(&demo.worker, Some(t1.id), "done").unwrap();

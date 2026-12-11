@@ -61,4 +61,12 @@ more: number,
  * again because it asked again: an answer that was lost on its way is not a
  * message lost. Nothing new is among them.
  */
-again: boolean, } | { "reply": "accept", task: TaskView, } | { "reply": "taskCancelled", task: TaskView, } | { "reply": "roleBrief", brief: string, revision: number, } | { "reply": "tasksDeleted", deleted: Array<string>, kept: Array<KeptTask>, } | { "reply": "teamNotified", notified: Array<string>, } | { "reply": "specsSettings", settings: SpecsSettingsView, } | { "reply": "projectSpecs", project: ProjectView, effective: EffectiveSpecs, } | { "reply": "specsTree", tree: SpecsTreeView, } | { "reply": "specsFile", file: SpecsFileView, } | { "reply": "screen", member: string, task?: string, text: string, };
+again: boolean, } | { "reply": "accept", task: TaskView, } | { "reply": "taskCancelled", task: TaskView, 
+/**
+ * The feature's tasks (`T-<n>`, oldest first) cancelled along with it.
+ */
+cascaded?: Array<string>, 
+/**
+ * The feature was cancelled before: only its tasks left unfinished were cancelled now.
+ */
+already_cancelled?: boolean, } | { "reply": "roleBrief", brief: string, revision: number, } | { "reply": "tasksDeleted", deleted: Array<string>, kept: Array<KeptTask>, } | { "reply": "teamNotified", notified: Array<string>, } | { "reply": "specsSettings", settings: SpecsSettingsView, } | { "reply": "projectSpecs", project: ProjectView, effective: EffectiveSpecs, } | { "reply": "specsTree", tree: SpecsTreeView, } | { "reply": "specsFile", file: SpecsFileView, } | { "reply": "screen", member: string, task?: string, text: string, };
