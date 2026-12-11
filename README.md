@@ -2,6 +2,8 @@
 
 Orchestrate a team of AI coding agents inside their real terminals. ConsensFlow 4 coordinates **Claude Code**, **Codex**, **Pi**, **Devin**, **Muse Code**, and **Antigravity (`agy`)** through a **Chief** and a local SQLite task board — running each CLI's unmodified interactive TUI inside a decoupled Rust PTY daemon (`cf-host` + `cf4`) with a React/Tauri desktop app (`cf-desktop`), instead of wrapping harnesses behind an ACP or chat interface.
 
+**Website & installs:** [consensflow.ngvoicu.dev](https://consensflow.ngvoicu.dev)
+
 ## Key Characteristics
 
 - **Real interactive terminals, no screen-scraping:** Each harness binary runs unmodified on your own account so its native TUI, slash commands, hooks, settings, plugins, extensions, skills, connectors, and MCP servers remain intact in every role — including any browser use or computer use you have enabled in that harness (ConsensFlow does not ship its own). Turn lifecycle uses out-of-band **OSC 7501** rev 0.4 signaling (Muse Code on Windows also tails `session.jsonl` until native Windows OSC 7501 arrives; Devin receives `CHISEL_PURE_ACP_WIRE_LOG` inside its ephemeral launch folder, which the board reads to recover the session ID of a terminal stopped during its first turn and to answer Devin's `add_workspace_directory` folder prompt — failing closed, typing nothing, when the prompt is not the expected one).
@@ -32,7 +34,7 @@ From left to right, the resizable, collapsible workspace contains:
 - **Desktop app:** `macOS 11.0+` (Apple Silicon or Intel) or `Windows 10 build 19041+` / Windows 11 (`x64`), plus at least one supported harness CLI installed and signed in.
 - **Headless remote host:** macOS (`arm64` / `x64`), Linux static musl (`x64` / `arm64`), or Windows (`x64`).
 
-Pre-release builds are published on **[GitHub Releases](https://github.com/ngvoicu/consensflow-4/releases)**:
+Install scripts are available at **[consensflow.ngvoicu.dev](https://consensflow.ngvoicu.dev)**, and pre-release builds are published on **[GitHub Releases](https://github.com/ngvoicu/consensflow-4/releases)**:
 
 - **macOS (Developer ID signed & Apple notarized):**
   - `ConsensFlow4-<version>-macos-arm64.dmg`, `ConsensFlow4-<version>-macos-x64.dmg`
