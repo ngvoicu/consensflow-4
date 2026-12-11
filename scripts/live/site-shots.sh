@@ -43,6 +43,17 @@
 #                   taken again with more, up to HERO_GOOD (5), HERO_MORE s (300) past the views
 #   TEAM=<lines>    another team, a line each: name|harness|role|tier|model|effort, and for a
 #                   backup |harness|model|effort
+#   PANORAMA=1      with ONLY=hero-team: hero-team.png is the panorama (see panorama() below),
+#                   PANO_W points wide (default: the Retina screen's width, 1920 at the most);
+#                   its team is TEAM_PANORAMA (no agy, no Pi; a frontend designer, an architect
+#                   and an advisor beside a worker and its backup), and DEMO_PROJECTS are added
+#                   beside pantry
+#   PANO_COUNSEL=<n>, PANO_CHIEF=<n>   in the panorama, the Counsel and the Chief n splitter
+#                   steps (32 points each) wider than their least, taken from the board (0 and 0:
+#                   at 1800 points the board then keeps its widest table)
+#   PANO_PATIENCE=<s>  how long the panorama waits for the bands it keeps open (the leads' and
+#                   the workers') to show three columns of tasks, before the board as a whole
+#                   is enough (default 300)
 #
 # Your own ConsensFlow 4 is left alone: everything runs in an environment of its own (env -i: no
 # CF4_SOCKET, CONSENSFLOW4_HOME or harness session of the shell it is started from), on
@@ -85,7 +96,26 @@ w1|devin|worker|standard|swe-2-1-lightning|low|codex|gpt-6.1-terra|low
 w2|claude|worker|standard|claude-haiku-5-5|low
 w3|agy|tester|standard|gemini-4-neon-low|
 w4|codex|reviewer|standard|gpt-6.1-terra|low"
-TEAM=${TEAM:-$TEAM_DEFAULT}
+# The panorama's team: a band for each role the board shows, every member on a direct harness,
+# one worker (and its backup) so that every band's head fits under the leads and the workers. No
+# Pi: as it starts, Pi fetches the model catalogs of every provider it has set up, whatever model
+# it runs, and one of those may be a local proxy on port 8317 (the run's port look saw it so).
+TEAM_PANORAMA="chief|claude|chief||claude-sonnet-5-5|low
+counsel|codex|counsel||gpt-6.2-sol|low
+lead1|codex|lead||gpt-6.2-sol|low
+lead2|claude|lead||claude-sonnet-5-5|low
+w1|devin|worker|standard|swe-2-1-lightning|low|codex|gpt-6.1-terra|low
+fe1|claude|frontend|standard|claude-haiku-5-5|low
+arch1|codex|architect|standard|gpt-6.1-terra|low
+adv1|claude|advisor|standard|claude-haiku-5-5|low
+rev1|codex|reviewer|standard|gpt-6.1-terra|low
+qa1|claude|tester|standard|claude-haiku-5-5|low"
+if [ -n "${PANORAMA:-}" ]; then TEAM=${TEAM:-$TEAM_PANORAMA}; else TEAM=${TEAM:-$TEAM_DEFAULT}; fi
+# Fictional projects beside pantry in the panorama's Projects list (name|description): folders
+# under $DEMO with a README, added with no team (no harness starts for them).
+DEMO_PROJECTS=${DEMO_PROJECTS:-"ledger-cli|Plain-text budgets and monthly reports
+trail-map|Offline trail maps from GPX tracks
+notes-sync|Markdown notes in sync across devices"}
 
 # An environment of the run's own: nothing of the shell's ConsensFlow or harness session, and
 # no ConsensFlow program on the PATH but the one the host puts first for its terminals.
@@ -396,9 +426,10 @@ import os, re, sys
 gate_dir, pngs = sys.argv[1], sys.argv[2:]
 denied = [
     # /Users/Shared is no one's home; read past the OCR's slips ("Sh  d/", "St", "s}" where a menu
-    # covers the rest, "cf—demo"). /Users/<anyone else> is refused.
+    # covers the rest, "cf—demo"), and the demo's path a narrow terminal wraps after "cf-".
+    # /Users/<anyone else> is refused.
     ("a home folder", r"/Users/(?!\s?[Ss](?:[hHtT]|[^A-Za-z]|$))"),
-    ("a shared folder but the demo's", r"/Users/Shared/(?!c.{0,3}dem)"),
+    ("a shared folder but the demo's", r"/Users/Shared/(?!c.{0,3}dem|c[^\s/]{0,2}[ \t]*(?:\n|$))"),
     ("a Windows home folder", r"C:\\+Users|C:/+Users"),
     ("a key (sk-)", r"(?<![A-Za-z0-9])sk-[A-Za-z0-9]"),
     ("a GitHub token", r"(?<![A-Za-z0-9])(ghp_|github_pat_)"),
@@ -444,6 +475,7 @@ esac
 
 # ---- The whole run. ------------------------------------------------------------------------------
 case "$DEMO" in /Users/Shared/*) ;; *) echo "DEMO must be under /Users/Shared: $DEMO" >&2; exit 2 ;; esac
+if [ -n "${PANORAMA:-}" ] && [ "${ONLY:-}" != hero-team ]; then echo "PANORAMA=1 takes hero-team alone: run it with ONLY=hero-team" >&2; exit 2; fi
 command -v tesseract > /dev/null || { echo "tesseract is not installed (brew install tesseract)" >&2; exit 2; }
 RUN=$(mktemp -d /tmp/cf4-site-shots.XXXXXX)
 OUT=$RUN/out
@@ -533,13 +565,15 @@ build_all() {
 door() { python3 "$ROOT/scripts/live/mac-app/door.py" "$RUN/door.sock" "$1"; }
 cf() { clean CF4_SOCKET="$DEMO_HOME/host.sock" "$CF4" --project "$PROJECT" "$@"; }
 json() { printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))'; }
-# A question about the board, in Python: b is the board; T(id) and M(name) find one thing on it.
+# A question about the board, in Python: b is the board; T(id) and M(name) find one thing on it,
+# C(state) is a task state's column on the board.
 q() {
   cf --json board | python3 -c "import json,sys
 b=json.load(sys.stdin)['board']
 T=lambda i: next((t for t in b['tasks'] if t['id']==i), None)
 M=lambda n: next((m for m in b['members'] if m['name']==n), None)
 st=lambda m: (m['status'] or {}).get('state') if m['running'] else None
+C=lambda s: {'lined': 'queued', 'reopened': 'working', 'checked': 'finished', 'cancelled': 'finished'}.get(s, s)
 $1"
 }
 holds() { q "sys.exit(0 if ($1) else 1)" 2> /dev/null; }
@@ -606,6 +640,7 @@ open_window() {
 }
 stop_all() {
   pids=$(host_pids)
+  layout_put_back
   if [ -n "$APP" ]; then
     kill "$APP" 2> /dev/null || true
     wait "$APP" 2> /dev/null || true
@@ -885,12 +920,14 @@ screen_clean() {
   cf screen "$1" > "$OUT/screen-$1.txt" 2>&1 || return 0
   SHOT_USER=$(id -un) SHOT_HOST=$(hostname -s) SHOT_DENY_PATTERNS=${SHOT_DENY_PATTERNS:-} python3 -I -c 'import os, re, sys
 text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
-bad = [r"/Users/(?!Shared/cf-demo)", r"C:\\+Users|C:/+Users", r"provimux", r"(?<!\d)(8317|8787)(?!\d)", r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", r"(?<![A-Za-z0-9])(sk-|ghp_|github_pat_)"]
+# A path the terminal wrapped ("/Users/Shared/cf-" over "demo/pantry") is read whole.
+home = re.search(r"/Users/(?!Shared/cf-demo)", re.sub(r"[ \t]*\n[ \t]*", "", text), re.I)
+bad = [r"C:\\+Users|C:/+Users", r"provimux", r"(?<!\d)(8317|8787)(?!\d)", r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", r"(?<![A-Za-z0-9])(sk-|ghp_|github_pat_)"]
 # A shell "sleep <n>" waiting on teammates, and a command or test shown failing.
 bad += [r"\bsleep\s+[0-9]", "[\u00d7\u2717\u2716\u2718]", r"\bnot ok\b"]
 bad += [re.escape(w) for w in (os.environ["SHOT_USER"], os.environ["SHOT_HOST"]) if len(w) >= 3]
 bad += [p.strip() for p in re.split(r"[|\n]", os.environ.get("SHOT_DENY_PATTERNS", "")) if p.strip()]
-sys.exit(1 if any(re.search(p, text, re.I) for p in bad) else 0)' "$OUT/screen-$1.txt"
+sys.exit(1 if home or any(re.search(p, text, re.I) for p in bad) else 0)' "$OUT/screen-$1.txt"
 }
 # Shown terminals whose screen is not clean: waited for (a harness's banner scrolls away, a test
 # run ends), up to CLEAN_TRIES looks 8 s apart; then hidden for the picture (the Chief's and a
@@ -929,6 +966,163 @@ add_backups() {
     cf "$@" >> "$OUT/team.txt" 2>&1 || echo "FAIL backup of $name" >> "$OUT/team.txt"
   done
   ! grep -q '^FAIL backup' "$OUT/team.txt" || fail "a backup could not be added: $(grep '^FAIL backup' "$OUT/team.txt" | tr '\n' ' ')"
+}
+
+# The board from its table's head (what waits for you is said in the bar above), its first row
+# just under the head, which stays.
+BOARD_TOP="const t = document.querySelector('table.kanban'); if (!t) return 0; t.scrollIntoView({ block: 'start' }); const th = t.querySelector('thead th'), row = t.tBodies[0] && t.tBodies[0].rows[0]; let c = t.parentElement; while (c && c.scrollHeight <= c.clientHeight) c = c.parentElement; if (c && th && row) c.scrollTop += row.getBoundingClientRect().top - th.getBoundingClientRect().bottom; return 1"
+
+# ---- The panorama (PANORAMA=1, with ONLY=hero-team). -------------------------------------------
+# hero-team.png as the site's head shows it: four columns side by side in a window PANO_W points
+# wide: the Projects list (pantry, the current one, and the fictional DEMO_PROJECTS, with no
+# team), the Counsel's second opinion, the Chief, and the whole board. No member's terminal is
+# shown, so no Terminals column takes room, and the splitters are moved with the keyboard as a
+# person would: the Counsel and the Chief to their least, then PANO_COUNSEL and PANO_CHIEF steps
+# wider, so the board keeps its table of six columns. While the table is taller than the board,
+# role bands are folded, the lowest first (a folded band still says how many of it are at work):
+# those with no card, then those with finished ones only, then any; never the leads' nor the
+# first under them (the workers', with their backups). The backups TEAM names are added first.
+# The layout it changes (cf4.layout.*, in the test window's own storage, which other test runs
+# share) is put back after. 1 (not now) while the Chief's or the Counsel's screen holds what the
+# gate refuses, or tells of trouble.
+PANO_BACKUPS=
+PANO_FOLDED=
+PANO_FIT=
+role_member() { printf '%s\n' "$TEAM" | awk -F'|' -v r="$1" '$3 == r {print $1; exit}'; }
+# Whether to take it now: tasks in three columns or more, one at work and one done or finished;
+# the leads' and the workers' (the bands kept open) in three columns or more too, until
+# PANO_PATIENCE s after the Counsel's answer; and the Chief's and the Counsel's screens clean,
+# with words on them, and telling of no trouble (pano_calm).
+panorama_ready() {
+  holds "len(b['tasks']) >= 6 and len({C(t['state']) for t in b['tasks']}) >= 3 and any(C(t['state']) == 'working' for t in b['tasks']) and any(C(t['state']) in ('done', 'finished') for t in b['tasks'])" || return 1
+  case "$COUNSEL_DONE" in
+    *[!0-9]*) ;;
+    *)
+      [ $(($(date +%s) - COUNSEL_DONE)) -ge "${PANO_PATIENCE:-300}" ] \
+        || holds "len({C(t['state']) for t in b['tasks'] if t['assignee'] and M(t['assignee']) and M(t['assignee'])['role'] in ('lead', 'worker')}) >= 3" || return 1
+      ;;
+  esac
+  for name in $(role_member chief) $(role_member counsel); do
+    screen_clean "$name" && [ "$(grep -c '[[:alpha:]]' "$OUT/screen-$name.txt")" -ge 8 ] && pano_calm "$name" || return 1
+  done
+}
+# Whether the screen screen_clean last read of $1 tells of no trouble, as the site's head should
+# not: a stall, a retry, an error (but code's ".error"), a quota or a limit, a failure (but
+# "0 failed").
+pano_calm() {
+  ! grep -Eiq '\bstall(s|ed)?\b|\bretr(y|ying|ies)\b|(^|[^.[:alnum:]_])errors?\b|\bquota\b|rate.?limit|cooldown|([^0] |^)failed\b|\bfailure\b' "$OUT/screen-$1.txt"
+}
+# What the panorama must show, said by the page: "ok", or what is not so.
+PANO_CHECK='const has = (l) => document.querySelector("button[aria-label=\"" + l + "\"]") !== null;
+const why = [];
+for (const l of ["Hide Projects", "Hide Counsel", "Hide Chief", "Hide Board"]) if (!has(l)) why.push(l.slice(5) + " folded");
+if (document.querySelector(".col-divider[aria-label=\"Resize board and terminals\"]")) why.push("a Terminals column");
+const board = document.querySelector(".col-body.board"), t = board && board.querySelector("table.kanban"), head = t && t.querySelector("thead");
+if (!head || getComputedStyle(head).display !== "table-header-group") why.push("the board is not its table");
+else if (head.querySelectorAll("th[data-state]").length !== 6) why.push("the board has not six columns");
+if (board && board.scrollWidth > board.clientWidth + 1) why.push("the board scrolls sideways");
+const cur = document.querySelector("li.project[data-current=\"true\"] .project-name");
+if (!cur || cur.textContent !== "pantry") why.push("pantry is not the current project");
+if (document.querySelectorAll("li.project").length < 3) why.push("fewer than three projects");
+return why.length ? why.join("; ") : "ok";'
+# One splitter ($1, its label) moved with key $2 at most $3 times, one key a time; ArrowLeft
+# stops at the left column's least.
+pano_split() {
+  said=moved
+  i=0
+  while [ "$i" -lt "$3" ]; do
+    i=$((i + 1))
+    said=$(door "const d = document.querySelector('.col-divider[aria-label=\"$1\"]'); if (!d) return 'none'; if ('$2' === 'ArrowLeft' && Number(d.getAttribute('aria-valuenow')) <= Number(d.getAttribute('aria-valuemin'))) return 'least'; d.dispatchEvent(new KeyboardEvent('keydown', { key: '$2', bubbles: true })); return 'moved'" | tr -d '"')
+    [ "$said" = moved ] || break
+    sleep 0.3
+  done
+  [ "$said" != none ] || fail "no splitter \"$1\" for the panorama"
+}
+# The bands to fold while the table is taller than the board: $1 empty (no card), finished
+# (finished cards only) or any; never the leads' nor the first under them. Each folded one is
+# kept in PANO_FOLDED; PANO_FIT is then "fits", or "none" (nothing more to fold).
+pano_fold() {
+  while :; do
+    door "$BOARD_TOP" > /dev/null
+    sleep 0.5
+    said=$(door "const board = document.querySelector('.col-body.board'), t = board && board.querySelector('table.kanban'); if (!t) return 'none'; if (t.getBoundingClientRect().bottom <= board.getBoundingClientRect().bottom) return 'fits'; const cards = (g, states) => [...g.querySelectorAll('td[data-state] .card, td[data-state] .stack')].filter((c) => states.includes(c.closest('td').dataset.state)).length; const busy = '$1' === 'empty' ? ['backlog', 'queued', 'working', 'waiting', 'done', 'finished'] : ['queued', 'working', 'waiting', 'done']; const bands = [...t.querySelectorAll('tbody.role-group')].filter((one) => one.dataset.group !== 'lead'); const g = bands.filter((one, i) => i > 0 && one.dataset.open === 'true' && ('$1' === 'any' || cards(one, busy) === 0)).pop(); if (!g) return 'none'; g.querySelector('button.fold-group').click(); return g.dataset.group" | tr -d '"')
+    case "$said" in fits | none) PANO_FIT=$said; return 0 ;; esac
+    PANO_FOLDED="$PANO_FOLDED $said"
+    sleep 1
+  done
+}
+# The window's layout storage put back as it was before the panorama (when it was taken).
+layout_put_back() {
+  [ -n "$APP" ] && [ -s "$OUT/layout-before.json" ] || return 0
+  if door "const was = JSON.parse($(cat "$OUT/layout-before.json")); for (let i = localStorage.length - 1; i >= 0; i--) { const k = localStorage.key(i); if (k.startsWith('cf4.layout.') && !(k in was)) localStorage.removeItem(k); } for (const k of Object.keys(was)) localStorage.setItem(k, was[k]); return 1" > /dev/null 2>&1; then
+    log "the window's layout storage put back as before the panorama"
+  else
+    log "the window's layout storage could not be put back"
+  fi
+}
+pano_restore() {
+  for role in $PANO_FOLDED; do
+    door "const g = document.querySelector('tbody.role-group[data-group=\"$role\"][data-open=\"false\"]'); if (g) g.querySelector('button.fold-group').click(); return 1" > /dev/null || true
+  done
+  PANO_FOLDED=
+  layout_put_back
+}
+panorama() {
+  chief=$(role_member chief)
+  counsel=$(role_member counsel)
+  if [ -z "$PANO_BACKUPS" ]; then add_backups; PANO_BACKUPS=1; sleep 3; fi
+  for name in $chief $counsel; do screen_clean "$name" && pano_calm "$name" || return 1; done
+  read_inbox
+  close_dialogs
+  PANO_W=${PANO_W:-$(osascript -l JavaScript -e "$SCREENS_JS" | awk '{print ($4 > 1920 ? 1920 : $4)}')}
+  [ "$PANO_W" -ge "$CONTENT_W" ] || fail "the Retina screen gives $PANO_W points: less than $CONTENT_W for the panorama"
+  [ -s "$OUT/layout-before.json" ] \
+    || door "const o = {}; for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k.startsWith('cf4.layout.')) o[k] = localStorage.getItem(k); } return JSON.stringify(o)" > "$OUT/layout-before.json" \
+    || fail "the window's layout storage could not be read"
+  door "const li = [...document.querySelectorAll('li.project')].find((l) => l.querySelector('.project-name').textContent === 'pantry'); if (!li) throw new Error('no pantry'); if (li.dataset.current !== 'true') li.querySelector('.project-select').click(); return 1" > /dev/null || fail "pantry is not in the Projects list"
+  sleep 1
+  for label in "Show Projects" "Show Counsel" "Show Chief" "Show Board"; do press_label "$label" > /dev/null; done
+  n=0
+  # The board's own eye on each member's row: a lead's card stays in the page while hidden.
+  until [ "$(door "const bs = [...document.querySelectorAll('.col-body.board button[aria-label]')].filter((b) => /^Hide @[^ ]+'s terminal\$/.test(b.getAttribute('aria-label'))); bs.forEach((b) => b.click()); return bs.length")" = 0 ]; do
+    n=$((n + 1))
+    [ "$n" -le 5 ] || fail "the members' terminals could not be hidden for the panorama"
+    sleep 1
+  done
+  place_window "$PANO_W" $((MASTER_H + TITLE))
+  pano_split "Resize counsel and chief" ArrowLeft 40
+  pano_split "Resize chief and board" ArrowLeft 40
+  pano_split "Resize chief and board" ArrowRight $((${PANO_CHIEF:-0} + ${PANO_COUNSEL:-0}))
+  pano_split "Resize counsel and chief" ArrowRight "${PANO_COUNSEL:-0}"
+  sleep "${SETTLE:-5}"
+  pano_fold empty
+  [ "$PANO_FIT" = fits ] || pano_fold finished
+  [ "$PANO_FIT" = fits ] || pano_fold any
+  # The board from its top (what waits for you, then the table) when the table fits so, else
+  # from the table's head: never a box cut in half at the top.
+  [ "$(door "const board = document.querySelector('.col-body.board'), t = board && board.querySelector('table.kanban'); if (!t) return 'no'; for (let c = t.parentElement; c; c = c.parentElement) { c.scrollTop = 0; if (c === board) break; } return t.getBoundingClientRect().bottom <= board.getBoundingClientRect().bottom ? 'whole' : 'no'" | tr -d '"')" = whole ] \
+    || door "$BOARD_TOP" > /dev/null
+  why=$(door "$PANO_CHECK" | tr -d '"')
+  [ "$why" = ok ] || fail "the panorama's layout: $why"
+  stries=0
+  while :; do
+    for name in $chief $counsel; do
+      if ! { screen_clean "$name" && pano_calm "$name"; }; then pano_restore; return 1; fi
+    done
+    ports_clear
+    door "if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur(); return 1" > /dev/null
+    sleep 1
+    capture "$RUN/raw/hero-team.png"
+    why=$(door "$PANO_CHECK" | tr -d '"')
+    [ "$why" = ok ] || fail "the panorama's layout changed as it was taken: $why"
+    frame "$RUN/raw/hero-team.png" "$SHOTS/hero-team.png" $((PANO_W * 2)) $((MASTER_H * 2))
+    read_at_once hero-team || break
+  done
+  pass "hero-team.png: $((PANO_W * 2)) x $((MASTER_H * 2)), the panorama (bands folded to fit:${PANO_FOLDED:- none})"
+  HERO=$(q "print(', '.join(m['name'] + ' (' + m['harness'] + ')' for m in b['members'] if st(m) == 'working'))")
+  [ -n "$HERO" ] || HERO="the team at rest"
+  log "panorama: at work $HERO; tasks $(q "print(', '.join(t['id'] + ' ' + t['state'] for t in b['tasks']))")"
+  pano_restore
 }
 
 # ---- How a run ends. ---------------------------------------------------------------------------
@@ -985,6 +1179,18 @@ log "title bar $TITLE points; the window $CONTENT_W x $((MASTER_H + TITLE))"
 
 cf project add "$PROJECT" --name pantry > "$OUT/project.txt" 2>&1 || fail "the project could not be added: $(cat "$OUT/project.txt")"
 cf project specs --on --folder .specs --variant core >> "$OUT/project.txt" 2>&1 || fail "Specmint could not be turned on: $(tail -2 "$OUT/project.txt")"
+if [ -n "${PANORAMA:-}" ]; then
+  cf project describe "A small CLI for a home pantry: stock, use-by dates" >> "$OUT/project.txt" 2>&1 || fail "pantry could not be described"
+  printf '%s\n' "$DEMO_PROJECTS" | while IFS='|' read -r name about; do
+    [ -n "$name" ] || continue
+    rm -rf "${DEMO:?}/$name"
+    mkdir -p "$DEMO/$name"
+    printf '# %s\n\n%s.\n' "$name" "$about" > "$DEMO/$name/README.md"
+    { cf project add "$DEMO/$name" --name "$name" && clean CF4_SOCKET="$DEMO_HOME/host.sock" "$CF4" --project "$DEMO/$name" project describe "$about"; } >> "$OUT/project.txt" 2>&1 \
+      || echo "FAIL project $name" >> "$OUT/project.txt"
+  done
+  ! grep -q '^FAIL project' "$OUT/project.txt" || fail "a demo project could not be added: $(grep '^FAIL project' "$OUT/project.txt" | tr '\n' ' ')"
+fi
 # shellcheck disable=SC2034 # the backup's fields are read by add_backups
 printf '%s\n' "$TEAM" | while IFS='|' read -r name harness role tier model effort bh bm be; do
   set -- team add "$name" --harness "$harness" --role "$role"
@@ -1029,6 +1235,8 @@ until holds "all(st(M(n)) in ('idle', 'done') for n in $COORDS_PY)"; do
 done
 log "the no-sleep rule typed to $LEADS"
 BRIEF="Please build the use-by alerts in .specs/use-by-alerts/SPEC.md. Do not ask me anything: decide yourself. With cf4 task new, give lead1 Phase 1 (useBy on items, validated on add, and Pantry.expiring(days, today)) and lead2 Phase 2 (the pantry expiring command in src/cli.ts and the README section), both at once: lead2 codes against the API the spec gives, without waiting for lead1. In each lead's brief, ask it to split its feature into three small tasks for the team, by role and tier: the code to a standard worker; then, each with --needs on that code task, its tests to a standard tester and a review of the change to a standard reviewer. Never run shell sleep or a polling loop to wait: end your turn, and the board brings you every result; put the same rule in each lead's brief. Use only this folder and the board. When both features are finished and you have run npm test yourself, tell me with cf4 say you."
+# The panorama's brief: the same work, with a task for each role on its board.
+[ -z "${PANORAMA:-}" ] || BRIEF="Please build the use-by alerts in .specs/use-by-alerts/SPEC.md. Do not ask me anything: decide yourself. With cf4 task new, give lead1 Phase 1 (useBy on items, validated on add, and Pantry.expiring(days, today)) and lead2 Phase 2 (the pantry expiring command in src/cli.ts and the README section), both at once: lead2 codes against the API the spec gives, without waiting for lead1. In each lead's brief, ask it to split its feature into small tasks for the team with cf4 task new, by role and tier. lead1: a short read-only check of the date API to a standard architect; the code to a standard worker; then, each with --needs on that code task, its tests to a standard tester and a review of the change to a standard reviewer. lead2: the expiring command's output (columns, soonest first, expired flagged) to a standard frontend designer; the README section to a standard worker, with --needs on that output task; a short read-only note on the --days default to a standard advisor. Never run shell sleep or a polling loop to wait: end your turn, and the board brings you every result; put the same rule in each lead's brief. Use only this folder and the board. When both features are finished and you have run npm test yourself, tell me with cf4 say you."
 printf '%s\n' "$BRIEF" > "$OUT/brief.txt"
 type_to chief "$(json "$BRIEF")" > /dev/null || fail "the Chief's terminal could not be typed in"
 sleep 1
@@ -1065,15 +1273,14 @@ arrange_terminals() {
   # A terminal just shown draws its screen anew.
   sleep 5
 }
-# The board from its table's head (what waits for you is said in the bar above), its first row
-# just under the head, which stays.
-BOARD_TOP="const t = document.querySelector('table.kanban'); if (!t) return 0; t.scrollIntoView({ block: 'start' }); const th = t.querySelector('thead th'), row = t.tBodies[0] && t.tBodies[0].rows[0]; let c = t.parentElement; while (c && c.scrollHeight <= c.clientHeight) c = c.parentElement; if (c && th && row) c.scrollTop += row.getBoundingClientRect().top - th.getBoundingClientRect().bottom; return 1"
 # One look: the harnesses' questions and yours, the ports, and the team picture, taken again
 # when more of the team is at work than in the last.
 look() {
   answer_prompts
   answer_you
   ports_clear
+  # With PANORAMA, the team picture is the panorama, taken once the Counsel has answered.
+  [ -z "${PANORAMA:-}" ] || return 0
   score=$(hero_score)
   if [ "$score" -gt "$HERO_BEST" ]; then
     read_inbox
@@ -1093,7 +1300,7 @@ look() {
 COUNSEL=$(printf '%s\n' "$TEAM" | awk -F'|' '$3 == "counsel" {print $1; exit}')
 COUNSEL_ASKED=
 COUNSEL_DONE=
-if [ -z "$COUNSEL" ] || ! wanted counsel-workspace; then COUNSEL_DONE=no; fi
+if [ -z "$COUNSEL" ] || { ! wanted counsel-workspace && [ -z "${PANORAMA:-}" ]; }; then COUNSEL_DONE=no; fi
 COUNSEL_ASK="Second opinion, please, read only: look at .specs/use-by-alerts/SPEC.md and at the board (cf4 board), then tell me here in at most five short bullets whether the split between lead1 and lead2 is sound and the one risk you would watch. Do not run shell sleep or wait for anyone: answer from what you see now."
 counsel_step() {
   if [ -z "$COUNSEL_ASKED" ]; then
@@ -1119,10 +1326,17 @@ counsel_step() {
   log "the Counsel's second opinion pictured"
 }
 started=$(date +%s)
-until [ -n "$HERO" ] && [ -n "$BOARD" ] && [ -n "$COUNSEL_DONE" ]; do
+until [ -n "$HERO" ] && { [ -n "${PANORAMA:-}" ] || { [ -n "$BOARD" ] && [ -n "$COUNSEL_DONE" ]; }; }; do
   [ $(($(date +%s) - started)) -le "$LIMIT" ] || fail "the team did not reach the scenes within $LIMIT s (hero: ${HERO:-no}, board: ${BOARD:-no}, counsel: ${COUNSEL_DONE:-no}): $(cf board 2>&1 | head -20 | tr '\n' ' ')"
   look
   [ -n "$COUNSEL_DONE" ] || counsel_step
+  if [ -n "${PANORAMA:-}" ] && [ -n "$COUNSEL_DONE" ] && panorama_ready; then
+    panorama || log "panorama: not yet (the Chief's or the Counsel's screen holds what the gate refuses, or tells of trouble)"
+  fi
+  if [ -n "${PANORAMA:-}" ] && [ -z "$HERO" ] && [ -n "$COUNSEL_DONE" ] \
+    && holds "len(b['tasks']) >= 6 and not any(C(t['state']) in ('backlog', 'queued', 'working', 'waiting', 'done') for t in b['tasks'])"; then
+    fail "the work ended before the panorama could be taken (steps.log, screen-*.txt): run it again"
+  fi
   if [ -n "$HERO" ] && [ -z "$BOARD" ] && holds "len(b['tasks']) >= 5 and any(t['state'] in ('done', 'finished', 'checked') for t in b['tasks']) and any(t['state'] in ('lined', 'queued') for t in b['tasks']) and any(t['state'] == 'working' for t in b['tasks'])"; then
     if wanted board-dependencies || wanted store-02-board; then
       read_inbox
@@ -1140,10 +1354,23 @@ until [ -n "$HERO" ] && [ -n "$BOARD" ] && [ -n "$COUNSEL_DONE" ]; do
     BOARD=$(q "print(', '.join(t['id'] + ' ' + t['state'] for t in b['tasks']))")
     log "board: $BOARD"
   fi
-  [ -n "$BOARD" ] && [ -n "$COUNSEL_DONE" ] || sleep 8
+  [ -n "$BOARD" ] && [ -n "$COUNSEL_DONE" ] && [ -z "${PANORAMA:-}" ] || sleep 8
 done
 pass "2 the team at work ($HERO), the board ($BOARD), the Counsel ($COUNSEL_DONE)"
 fi
+# With PANORAMA and WORK=0: the panorama of the team at rest, to try its layout.
+if [ -n "${PANORAMA:-}" ] && [ "${WORK:-1}" = 0 ]; then
+  n=0
+  until panorama; do
+    n=$((n + 1))
+    [ "$n" -lt 6 ] || fail "no panorama in 6 tries: the Chief's or the Counsel's screen holds what the gate refuses"
+    sleep 8
+  done
+fi
+
+if [ -n "${PANORAMA:-}" ]; then
+  pass "3 the panorama ($HERO); $PORT_LOOKS looks at ports 8317 and 8787, none reached"
+else
 
 # ---- 3. The views over it: Specs, Switch, the machines, Project settings. ------------------------
 close_dialogs
@@ -1214,6 +1441,7 @@ shot team-setup
 close_dialogs
 press_label "Show Projects" > /dev/null
 pass "3 Specs, Switch (cancelled), the machines and Project settings captured"
+fi
 
 # ---- 4. The gate, then the end. ------------------------------------------------------------------
 stop_all
