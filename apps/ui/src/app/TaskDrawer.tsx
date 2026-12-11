@@ -13,7 +13,7 @@ import { SafeMarkdown } from "./markdown";
 import { Icon, Problem } from "./parts";
 import { roleName } from "./projectForms";
 import { takesTasks } from "./roles";
-import { acceptedAs, columnOf, harnessName, stateWords, taskTerminals } from "./words";
+import { acceptedAs, columnOf, harnessName, satisfiesNeed, stateWords, taskTerminals } from "./words";
 
 /** The drawer's two views of a task: what it is (and what may be done with it), and what was said about it. */
 type DrawerTab = "details" | "messages";
@@ -44,6 +44,7 @@ export function TaskDrawer({
   onSaid,
   onClose,
   onChanged,
+  onOpenTask,
   onOpenTeamInbox,
 }: {
   bridge: Bridge;
@@ -54,6 +55,7 @@ export function TaskDrawer({
   onSaid?: ((words: string) => void) | undefined;
   onClose: () => void;
   onChanged: () => void;
+  onOpenTask?: ((taskId: string) => void) | undefined;
   /** Opens the Team inbox narrowed to this task. */
   onOpenTeamInbox?: ((taskId: string) => void) | undefined;
 }) {
@@ -444,6 +446,7 @@ export function TaskDrawer({
           ref={detailsPanel}
           onScroll={onPanelScroll("details")}
         >
+          <TaskRelations task={task} tasks={board.tasks} onOpenTask={onOpenTask} />
           <section className="drawer-section" data-section="brief">
             <h3 className="drawer-section-head">Brief</h3>
             <div className="drawer-text drawer-markdown">
@@ -544,6 +547,53 @@ export function TaskDrawer({
       {/* Beside the drawer, not in it: Esc in the History dialog closes the dialog alone. */}
       {readingHistory && holder ? <HistoryDialog bridge={bridge} project={project} member={holder} onClose={() => setReadingHistory(false)} /> : null}
     </>
+  );
+}
+
+/** A missing task still explains a need, but has no drawer to open. */
+function TaskRelations({ task, tasks, onOpenTask }: {
+  task: TaskView;
+  tasks: readonly TaskView[];
+  onOpenTask: ((id: string) => void) | undefined;
+}) {
+  const byId = useMemo(() => new Map(tasks.map((other) => [other.id, other])), [tasks]);
+  const dependents = tasks.filter((other) => columnOf(other.state) !== "finished" && other.needs?.includes(task.id));
+  const groups = [
+    { label: "Needs", ids: [...new Set(task.needs)], prerequisite: true },
+    { label: satisfiesNeed(task) ? "Needed by" : "Blocks", ids: dependents.map((other) => other.id) },
+    { label: "Continues", ids: task.continueFrom ? [task.continueFrom] : [] },
+    { label: "Part of", ids: task.parentFeatureId ? [task.parentFeatureId] : [] },
+  ].filter((group) => group.ids.length > 0);
+  if (groups.length === 0) return null;
+
+  return (
+    <dl className="drawer-relations" data-section="relations" aria-label="Related tasks">
+      {groups.map(({ label, ids, prerequisite }) => (
+        <div key={label}>
+          <dt>{label}</dt>
+          {ids.map((id) => {
+            const linked = byId.get(id);
+            const state = linked?.state === "lined" ? "queued" : linked?.state ?? "not on board";
+            const met = satisfiesNeed(linked);
+            return (
+              <dd key={id}>
+                {linked && onOpenTask ? (
+                  <button type="button" className="board-message-task" title={`Open ${id} · ${linked.title}`} onClick={() => onOpenTask(id)}>
+                    {id}
+                  </button>
+                ) : (
+                  <span className="board-message-task" data-gone={!linked || undefined}>{id}</span>
+                )}
+                <span className="relation-title">{linked?.title}</span>
+                <span className="relation-state" data-met={prerequisite ? met : undefined} data-state={linked?.state}>
+                  {state}{prerequisite ? (met ? " · satisfied" : " · unmet") : null}
+                </span>
+              </dd>
+            );
+          })}
+        </div>
+      ))}
+    </dl>
   );
 }
 

@@ -840,6 +840,7 @@ export function App({
             onSaid={setSaid}
             onClose={() => setOpenTask(null)}
             onChanged={refresh}
+            onOpenTask={(id) => setOpenTask(id)}
             onOpenTeamInbox={(taskId) => setDialog({ kind: "teamInbox", taskId })}
           />
         ) : null}

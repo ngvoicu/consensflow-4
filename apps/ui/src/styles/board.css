@@ -331,11 +331,11 @@ tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), tran
   overflow: hidden;
 }
 .card-route { grid-area: route; padding-bottom: 6px; font: 11px var(--mono); color: var(--muted); overflow-wrap: anywhere; }
-.card:has(.card-result, .card-mark) .card-route { padding-bottom: 0; }
+.card:has(.card-result, .card-mark, .card-needs) .card-route { padding-bottom: 0; }
 /* Whose a lead's feature's state is: finished by its lead, checked by the Chief, sent back. */
-.card-mark { grid-area: result; padding-bottom: 6px; font: 600 11px var(--mono); color: var(--ok); }
+.card-mark { grid-area: result; padding-bottom: 6px; font: 600 11px var(--mono); color: var(--ok); overflow-wrap: anywhere; }
 .card[data-state="reopened"] .card-mark { color: var(--amber); }
-.card[data-state="lined"] .card-mark { color: var(--muted); }
+.card[data-state="lined"] .card-mark { color: var(--muted); text-wrap: balance; }
 .card[data-state="cancelled"] .card-mark { color: var(--muted); }
 .card-result {
   grid-area: result;
@@ -347,6 +347,11 @@ tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), tran
   text-overflow: ellipsis;
 }
 .card-result[data-tone="kept"] { color: var(--amber); }
+.card:has(.card-needs) { grid-template-areas: "number title" "number route" "number result" "number needs"; }
+.card:has(.card-needs) :is(.card-mark, .card-result) { padding-bottom: 0; }
+.card-needs { grid-area: needs; padding-bottom: 6px; font: 600 11px/1.35 var(--ui); color: var(--amber); overflow-wrap: anywhere; text-wrap: balance; }
+.card-need-id { font-family: var(--mono); white-space: nowrap; }
+.card-needs [data-cancelled="true"] { color: var(--danger); }
 /* A task at work glows as its member's lamp does. */
 .card[data-state="working"] {
   --state: var(--violet);
@@ -363,8 +368,9 @@ tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), tran
    title has the card's whole width. */
 @container (max-width: 150px) {
   .card { grid-template-columns: minmax(0, 1fr); grid-template-areas: "number" "title" "route" "result"; padding: 0; }
+  .card:has(.card-needs) { grid-template-areas: "number" "title" "route" "result" "needs"; }
   .card-number { padding: 3px 6px; }
-  .card-title, .card-route, .card-mark, .card-result { padding-left: 6px; padding-right: 6px; }
+  .card-title, .card-route, .card-mark, .card-result, .card-needs { padding-left: 6px; padding-right: 6px; }
   .card-title { padding-top: 4px; -webkit-line-clamp: 4; }
 }
 
@@ -720,6 +726,37 @@ tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), tran
   overflow-wrap: anywhere;
 }
 .drawer-top .problem { margin-top: 12px; }
+/* Linked tasks share the Team inbox's ID buttons. Keep the state readable beside a long title. */
+.drawer-relations { container-type: inline-size; margin: 0 0 14px; font-size: 12.5px; }
+.drawer-relations > div {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr);
+  gap: 5px 10px;
+  align-items: baseline;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--line-soft);
+}
+.drawer-relations dt { color: var(--muted); font-weight: 600; }
+.drawer-relations dd {
+  grid-column: 2;
+  margin: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 2px 10px;
+}
+.drawer-relations .board-message-task { min-width: 54px; text-align: center; line-height: 22px; }
+.relation-title { overflow-wrap: anywhere; }
+.relation-state { font-size: 11.5px; color: var(--muted); }
+.relation-state[data-met="true"] { color: var(--ok); }
+.relation-state[data-met="false"] { color: var(--amber); }
+.relation-state[data-state="cancelled"] { color: var(--danger); }
+@container (max-width: 460px) {
+  .drawer-relations > div { grid-template-columns: minmax(0, 1fr); }
+  .drawer-relations dd { grid-column: 1; grid-template-columns: auto minmax(0, 1fr); }
+  .relation-title:empty { display: none; }
+  .relation-state { grid-column: 2; }
+}
 /* Each part of a task is a panel of its own, headed by what it is. */
 .drawer-section {
   margin: 0 0 12px;

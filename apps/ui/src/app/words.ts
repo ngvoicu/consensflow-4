@@ -23,28 +23,40 @@ export function columnOf(state: TaskState): TaskState {
   return state === "checked" || state === "cancelled" ? "finished" : state === "reopened" ? "working" : state === "lined" ? "queued" : state;
 }
 
+/** Done still awaits acceptance. A cancelled task is terminal but never satisfies a need. */
+export function satisfiesNeed(task: TaskView | undefined): boolean {
+  return task?.state === "finished" || task?.state === "checked";
+}
+
+/** Keep a cancelled prerequisite visible even when the list is shortened on a card. */
+export function cardNeeds(task: TaskView, byId: ReadonlyMap<string, TaskView>) {
+  if (!task.needs?.length || columnOf(task.state) === "finished") return null;
+  const pending = [...new Set(task.needs)].filter((id) => !satisfiesNeed(byId.get(id)));
+  if (!pending.length) return null;
+  const cancelled = new Set(pending.filter((id) => byId.get(id)?.state === "cancelled"));
+  const shown = pending.length > 3 ? [...cancelled, ...pending.filter((id) => !cancelled.has(id))].slice(0, 2) : pending;
+  return { shown, cancelled, more: pending.length - shown.length };
+}
+
 /** Whether a task is currently held in hand (not lined, finished, checked, reopened, or cancelled). */
 export function inHand(task: TaskView): boolean {
   return task.state !== "lined" && task.state !== "finished" && task.state !== "checked" && task.state !== "reopened" && task.state !== "cancelled";
 }
 
 /** Human-readable task state badge label. */
-export function stateWords(task: TaskView, holder?: MemberView | null): string {
+export function stateWords(task: TaskView, holder?: MemberView | null, shownNeeds: readonly string[] = []): string {
   switch (task.state) {
     case "checked":
       return task.checked?.by === "you" ? "Checked by you" : "Checked by Chief";
     case "reopened":
       return "Reopened";
-    case "lined":
-      return holder
-        ? `Queued for @${holder.name}`
-        : task.routed
-          ? task.routed.tier
-            ? `Queued for ${task.routed.tier} ${task.routed.role}`
-            : `Queued for ${task.routed.role}`
-          : task.continueFrom
-            ? `Queued (after ${task.continueFrom})`
-            : "Queued";
+    case "lined": {
+      // An unassigned route can already be in a worker's row.
+      const route = task.routed && [task.routed.tier, task.routed.role].filter(Boolean).join(" ");
+      const target = task.assignee ? `@${task.assignee}` : route;
+      const after = task.continueFrom && !shownNeeds.includes(task.continueFrom) ? ` (after ${task.continueFrom})` : "";
+      return `Queued${target ? ` for ${target}` : ""}${after}`;
+    }
     case "waiting":
       // Its answer is already there, unread: read-only hint, the host still says `waiting` (`AAD-05`).
       return task.answerQueued ? "Answer queued" : "Waiting";

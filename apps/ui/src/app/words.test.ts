@@ -169,6 +169,14 @@ describe("a task given by role and tier", () => {
     expect(stateWords(task({ assignee: "w1" }), member({ name: "w1" }))).toBe("Queued for @w1");
     expect(stateWords(task({}))).toBe("Queued");
   });
+
+  it("keeps the previous task alongside the assignee or route unless already shown as a need", () => {
+    const assigned = task({ assignee: "w1", continueFrom: "T-1" });
+    expect(stateWords(assigned, member({}))).toBe("Queued for @w1 (after T-1)");
+    expect(stateWords(assigned, undefined, ["T-1"])).toBe("Queued for @w1");
+    expect(stateWords(task({ routed: { role: "reviewer", tier: "critical", asked: null }, continueFrom: "T-1" }))).toBe("Queued for critical reviewer (after T-1)");
+    expect(stateWords(task({ continueFrom: "T-1" }))).toBe("Queued (after T-1)");
+  });
 });
 
 describe("a task waiting for an answer", () => {

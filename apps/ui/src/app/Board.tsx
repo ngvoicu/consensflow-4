@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import type { BoardView } from "../bindings/BoardView";
 import type { KeptTask } from "../bindings/KeptTask";
 import type { MemberView } from "../bindings/MemberView";
@@ -13,7 +13,7 @@ import { LinkifiedText } from "./markdown";
 import { MemberNote } from "./MemberNote";
 import { Dialog, Icon, ICONS, IconButton, Lamp, Problem } from "./parts";
 import { outlivesTasks } from "./roles";
-import { asTerminal, columnOf, COLUMNS, cooldownWords, inHand, runsNow, memberLine, memberNow, stateWords, taskTerminals, terminalTitle, unsaid } from "./words";
+import { asTerminal, cardNeeds, columnOf, COLUMNS, cooldownWords, inHand, runsNow, memberLine, memberNow, stateWords, taskTerminals, terminalTitle, unsaid } from "./words";
 import { roleName } from "./projectForms";
 
 /** What the board lets the person do from it. */
@@ -336,7 +336,10 @@ function readFoldedGroups(project: string, roles: readonly GroupRole[]): Set<Gro
   return new Set();
 }
 
+type TasksById = ReadonlyMap<string, TaskView>;
+
 function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; actions: BoardActions }) {
+  const byId = useMemo(() => new Map(board.tasks.map((task) => [task.id, task])), [board.tasks]);
   const lanes = lanesOf(board);
   const groups = laneGroupsOf(lanes.workers);
   const roleKeys = groups.map((group) => group.role);
@@ -385,7 +388,7 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
         </thead>
       {lanes.chief ? (
         <tbody>
-          <ChiefRow lane={lanes.chief} actions={actions} />
+          <ChiefRow lane={lanes.chief} byId={byId} actions={actions} />
         </tbody>
       ) : null}
       {groups.map((group) => {
@@ -419,7 +422,7 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
             {isFolded
               ? null
               : group.lanes.map((lane) => (
-                  <WorkerRow key={lane.member.name} bridge={bridge} board={board} lane={lane} actions={actions} nowMs={nowMs} />
+                  <WorkerRow key={lane.member.name} bridge={bridge} board={board} byId={byId} lane={lane} actions={actions} nowMs={nowMs} />
                 ))}
           </tbody>
         );
@@ -547,7 +550,7 @@ function DeleteFinishedDialog({
 }
 
 /** Permanent top Chief lane when a Chief is staffed (or unassigned/departed tasks when no Chief exists). */
-function ChiefRow({ lane, actions }: { lane: ChiefLane; actions: BoardActions }) {
+function ChiefRow({ lane, byId, actions }: { lane: ChiefLane; byId: TasksById; actions: BoardActions }) {
   return (
     <tr className="chief-lane" data-role="chief">
       <th className="row-head" scope="row">
@@ -558,7 +561,7 @@ function ChiefRow({ lane, actions }: { lane: ChiefLane; actions: BoardActions })
         <span className="row-meta">Unassigned tasks</span>
         {lane.member ? <MemberNote member={lane.member} /> : null}
       </th>
-      <CellsOf cells={lane.cells} who={lane.member ? "Chief of Staff" : "unassigned"} actions={actions} />
+      <CellsOf cells={lane.cells} byId={byId} who={lane.member ? "Chief of Staff" : "unassigned"} actions={actions} />
     </tr>
   );
 }
@@ -566,12 +569,14 @@ function ChiefRow({ lane, actions }: { lane: ChiefLane; actions: BoardActions })
 function WorkerRow({
   bridge,
   board,
+  byId,
   lane,
   actions,
   nowMs,
 }: {
   bridge: Bridge;
   board: BoardView;
+  byId: TasksById;
   lane: Lane;
   actions: BoardActions;
   nowMs: number;
@@ -638,7 +643,7 @@ function WorkerRow({
           ) : null}
         </div>
       </th>
-      <CellsOf cells={lane.cells} who={`@${member.name}`} holder={member} actions={actions} />
+      <CellsOf cells={lane.cells} byId={byId} who={`@${member.name}`} holder={member} actions={actions} />
     </tr>
   );
 }
@@ -685,7 +690,7 @@ export function MemberTerminals({ member, onShow }: { member: MemberView; onShow
   );
 }
 
-function CellsOf({ cells, who, holder, actions }: { cells: Cells; who: string; holder?: MemberView | undefined; actions: BoardActions }) {
+function CellsOf({ cells, byId, who, holder, actions }: { cells: Cells; byId: TasksById; who: string; holder?: MemberView | undefined; actions: BoardActions }) {
   return (
     <>
       {COLUMNS.map((column) => {
@@ -702,7 +707,7 @@ function CellsOf({ cells, who, holder, actions }: { cells: Cells; who: string; h
               <ul className="cards">
                 {cell.tasks.map((task) => (
                   <li key={task.id}>
-                    <TaskCard task={task} holder={holder} onOpen={() => actions.onOpenTask(task)} />
+                    <TaskCard task={task} byId={byId} holder={holder} onOpen={() => actions.onOpenTask(task)} />
                     {holder && hasTerminal(holder, task) ? (
                       <span className="card-terminal">
                         <IconButton paths={ICONS.show} tip="Show terminal" label={`Show ${task.id}'s terminal`} onClick={() => actions.onShowTerminal(holder.name, task.id)} />
@@ -729,16 +734,30 @@ export function hasTerminal(holder: MemberView, task: TaskView): boolean {
  * A lead's feature says whose its state is: finished by its lead, checked by the Chief, or
  * sent back (`holder`: the member whose row it is in).
  */
-export function TaskCard({ task, holder, onOpen }: { task: TaskView; holder?: MemberView | null | undefined; onOpen: () => void }) {
+export function TaskCard({ task, byId, holder, onOpen }: { task: TaskView; byId?: TasksById; holder?: MemberView | null | undefined; onOpen: () => void }) {
   const route = task.assignee || task.routed ? null : "unassigned";
+  const needs = byId && cardNeeds(task, byId);
   const whose = task.state === "checked" || task.state === "reopened" || task.state === "lined" || task.state === "cancelled" || (task.state === "finished" && holder?.role === "lead");
   return (
     <button type="button" className="card" data-state={task.state} onClick={onOpen}>
       <span className="card-number">{task.id}</span>
       <span className="card-title">{task.title}</span>
       {route ? <span className="card-route">{route}</span> : null}
-      {whose ? <span className="card-mark">{stateWords(task, holder)}</span> : null}
+      {whose ? <span className="card-mark">{stateWords(task, holder, needs?.shown)}</span> : null}
       {task.state === "done" ? <span className="card-result">{task.result ?? "Done"}</span> : null}
+      {needs ? (
+        <span className="card-needs">
+          needs{" "}
+          {needs.shown.map((id, index) => (
+            <span key={id} data-cancelled={needs.cancelled.has(id) || undefined}>
+              <span className="card-need-id">{id}</span>
+              {needs.cancelled.has(id) ? " (cancelled)" : null}
+              {index < needs.shown.length - 1 ? ", " : null}
+            </span>
+          ))}
+          {needs.more > 0 ? ` +${needs.more}` : null}
+        </span>
+      ) : null}
     </button>
   );
 }

@@ -13,6 +13,8 @@ import type { MemberView } from "../bindings/MemberView";
 import type { MessageView } from "../bindings/MessageView";
 import type { TaskView } from "../bindings/TaskView";
 import type { Bridge } from "../host/bridge";
+import type { Link } from "../host/link";
+import { App } from "./App";
 import { formatLocalTime, UNKNOWN_TIME } from "./boardMessages";
 import { dayWords, FOLD_CHARS, isLongMessage, TaskDrawer } from "./TaskDrawer";
 
@@ -146,6 +148,88 @@ const press = (target: Element | null | undefined, key: string) => {
     target?.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
   });
 };
+
+describe("linked tasks in the drawer", () => {
+  it("shows each prerequisite's state, open dependents, continuation and parent, and opens known tasks by ID", async () => {
+    const one = task("T-8", "lined", { needs: ["T-1", "T-2", "T-3", "T-4", "T-5", "T-99"], continueFrom: "T-6", parentFeatureId: "T-7" });
+    const needs = [one.id];
+    const board = makeBoard([
+      one, task("T-1"), task("T-2", "done"), task("T-3", "finished"), task("T-4", "checked"), task("T-5", "cancelled"),
+      task("T-6", "finished"), task("T-7"), task("T-9", "lined", { needs }), task("T-10", "waiting", { needs }),
+      task("T-11", "finished", { needs }), task("T-12", "checked", { needs }), task("T-13", "cancelled", { needs }),
+    ]);
+    const host = makeHost();
+    const opened: string[] = [];
+    const page = mount(
+      <TaskDrawer bridge={host.bridge} board={board} task={one} onOpenTask={(id) => opened.push(id)} onClose={() => undefined} onChanged={() => undefined} />,
+    );
+    await settle();
+    const links = panel(page, "details")!.querySelector("[data-section='relations']")!;
+    expect([...links.querySelectorAll("dt")].map((label) => label.textContent)).toEqual(["Needs", "Blocks", "Continues", "Part of"]);
+    const rows = [...links.querySelectorAll("dd")];
+    expect(rows.map((row) => row.querySelector(".board-message-task")?.textContent)).toEqual([
+      "T-1", "T-2", "T-3", "T-4", "T-5", "T-99", "T-9", "T-10", "T-6", "T-7",
+    ]);
+    expect(rows.slice(0, 6).map((row) => row.querySelector(".relation-state")?.textContent)).toEqual([
+      "working · unmet", "done · unmet", "finished · satisfied", "checked · satisfied", "cancelled · unmet", "not on board · unmet",
+    ]);
+    expect(button(links, "T-99")).toBeUndefined();
+    const targets = ["T-1", "T-2", "T-3", "T-4", "T-5", "T-9", "T-10", "T-6", "T-7"];
+    for (const id of targets) {
+      const link = button(links, id)!;
+      expect(link.type).toBe("button");
+      expect(link.closest("dd")?.textContent).toContain(`Title of ${id}`);
+      act(() => link.click());
+    }
+    expect(opened).toEqual(targets);
+    expect(host.asked()).toEqual([]);
+  });
+
+  it.each([
+    ["finished", "working", "Needed by"],
+    ["checked", "working", "Needed by"],
+    ["done", "lined", "Blocks"],
+    ["cancelled", "lined", "Blocks"],
+  ] as const)("opens a %s prerequisite from a %s task and links back under %s", async (state, dependentState, label) => {
+    const board = makeBoard([task("T-1", state), task("T-2", dependentState, { needs: ["T-1"] })]);
+    const host = makeHost();
+    const connected = { kind: "connected", hostVersion: "test", since: 1 } as const;
+    const link: Link = {
+      ...host.bridge,
+      state: () => connected,
+      onState: () => () => undefined,
+      request: async (request) => {
+        if (request.op === "board" && request.call.call === "projectList") return { kind: "board", reply: { reply: "projects", projects: [board.project] } };
+        if (request.op === "board" && request.call.call === "show") return { kind: "board", reply: { reply: "board", board } };
+        return host.bridge.request(request);
+      },
+    };
+    const page = mount(<App link={link} />);
+    await settle();
+    await act(async () => page.querySelector<HTMLButtonElement>(`.card[data-state='${dependentState}']`)!.click());
+    await act(async () => button(panel(page, "details")!, "T-1")!.click());
+    const drawer = page.querySelector(".drawer")!;
+    expect(drawer.getAttribute("aria-label")).toBe("Task T-1");
+    expect(drawer.getAttribute("data-state")).toBe(state);
+    expect(document.activeElement).toBe(drawer);
+    expect(drawer.querySelector(".drawer-relations dt")?.textContent).toBe(label);
+    await act(async () => button(drawer, "T-2")!.click());
+    expect(page.querySelector(".drawer")?.getAttribute("aria-label")).toBe("Task T-2");
+    expect(host.asked()).toEqual([]);
+  });
+
+  it("keeps details readable without navigation and removes the block when no relations remain", () => {
+    const host = makeHost();
+    const drawer = (one: TaskView) => (
+      <TaskDrawer bridge={host.bridge} board={makeBoard([one, task("T-2")])} task={one} onClose={() => undefined} onChanged={() => undefined} />
+    );
+    const page = mount(drawer(task("T-1", "lined", { needs: ["T-2"] })));
+    expect(page.querySelector("[data-section='relations']")?.textContent).toContain("Title of T-2");
+    expect(button(page, "T-2")).toBeUndefined();
+    act(() => root?.render(drawer(task("T-1"))));
+    expect(page.querySelector("[data-section='relations']")).toBeNull();
+  });
+});
 
 describe("Show terminal in a task's drawer", () => {
   it("shows a worker's own terminal for the task, and gets out of its way", () => {

@@ -128,6 +128,39 @@ describe("the board", () => {
     expect(row?.querySelectorAll("td[data-state='backlog'] .card")).toHaveLength(0);
   });
 
+  it("shows unmet needs across lanes, including done and missing tasks, without repeating a continuation", () => {
+    const tasks = [
+      task(1, "working", "w1"),
+      task(2, "done", "w1"),
+      task(3, "finished", "w1"),
+      task(4, "checked", "w1"),
+      task(5, "lined", "w2", { needs: ["T-1", "T-2", "T-3", "T-4"], continueFrom: "T-1" }),
+      task(6, "backlog", null, { needs: ["T-7"] }),
+      task(8, "lined", null, { needs: ["T-3", "T-4"], routed: { role: "worker", tier: "standard", asked: null }, continueFrom: "T-3" }),
+    ];
+    const page = drawn(<BoardPage bridge={bridge} board={board([chief(), member("w1"), member("w2")], tasks)} actions={actions()} />);
+    expect(texts(page, ".chief-lane .card-needs")).toEqual(["needs T-7"]);
+    expect(texts(page, "tr[data-member='w2'] .card-needs")).toEqual(["needs T-1, T-2"]);
+    expect(texts(page, "tr[data-member='w2'] .card-mark")).toEqual(["Queued for @w2"]);
+    // A slot's row is known before an assignee is picked. Both needs are satisfied.
+    expect(texts(page, "tr[data-member='w1'] .card[data-state='lined'] .card-mark")).toEqual(["Queued for standard worker (after T-3)"]);
+    expect(page.querySelector("tr[data-member='w1'] .card-needs")).toBeNull();
+  });
+
+  it("keeps a cancelled prerequisite visible on a crowded card and omits needs on all terminal cards", () => {
+    const tasks = [
+      task(1, "cancelled", "w1", { needs: ["T-8"] }),
+      task(2, "finished", "w1", { needs: ["T-8"] }),
+      task(3, "checked", "w1", { needs: ["T-8"] }),
+      task(4, "lined", "w1", { needs: ["T-5", "T-6", "T-7", "T-1"], continueFrom: "T-7" }),
+    ];
+    const page = drawn(<BoardPage bridge={bridge} board={board([member("w1")], tasks)} actions={actions()} />);
+    expect(page.querySelectorAll("td[data-state='finished'] .card")).toHaveLength(3);
+    expect(page.querySelector("td[data-state='finished'] .card-needs")).toBeNull();
+    expect(texts(page, "td[data-state='queued'] .card-needs")).toEqual(["needs T-1 (cancelled), T-5 +2"]);
+    expect(text(page.querySelector("td[data-state='queued'] .card-mark"))).toBe("Queued for @w1 (after T-7)");
+  });
+
   it("makes one stack of a crowded cell, with how many", () => {
     const tasks = [1, 2, 3, 4, 5].map((n) => task(n, "finished", "w1"));
     const page = drawn(<BoardPage bridge={bridge} board={board([member("w1")], tasks)} actions={actions()} />);
