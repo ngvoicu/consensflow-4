@@ -94,6 +94,7 @@ impl HostIdentity {
             "fs-browse".to_owned(),
             "login-pane".to_owned(),
             "update-readiness".to_owned(),
+            "global-rules".to_owned(),
         ];
         Self {
             host_id,

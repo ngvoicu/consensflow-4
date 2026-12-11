@@ -16,6 +16,7 @@ fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
             | BoardCall::ProjectDescribe { .. }
             | BoardCall::SpecsSet { .. }
             | BoardCall::ProjectSpecsSet { .. }
+            | BoardCall::GlobalRulesSet { .. }
             | BoardCall::MemberChange { .. }
             | BoardCall::MemberTier { .. }
             | BoardCall::MemberBackup { .. }
@@ -35,6 +36,12 @@ fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
             | BoardCall::MessageApprove { .. }
             | BoardCall::MessageDecline { .. }
     )
+}
+
+/// The global rules as the window and `cf4 rules` are given them, with the cap on each block.
+fn global_rules_view(rules: cf_proto::GlobalRules) -> cf_proto::GlobalRulesView {
+    let block_max_bytes = u32::try_from(cf_proto::GLOBAL_RULES_BLOCK_MAX_BYTES).unwrap_or(u32::MAX);
+    cf_proto::GlobalRulesView { rules, block_max_bytes }
 }
 
 /// Stable scope key for caller-scoped `op_id` receipts (`ARCH-08`).
@@ -305,6 +312,8 @@ impl BoardRuntime {
                 | BoardCall::TaskNew { after: Some(_), .. }
         );
         let mut post_commit_start: Option<(Project, String)> = None;
+        // What a change of role briefs does to running terminals: done once it is committed.
+        let mut brief_changes = BriefChanges::default();
         let execute = || -> Result<BoardReply, BoardError> {
             match call {
                 BoardCall::ProjectAdd { dir, name } => {
@@ -447,11 +456,24 @@ impl BoardRuntime {
                     for proj in &projects {
                         let after = proj.effective_specs(&next_app);
                         if before_eff.get(&proj.id) != Some(&after) {
-                            let _ = self.notify_specs_changed(proj, &after);
+                            self.notify_specs_changed(proj, &after, &mut brief_changes)?;
                             self.touched(proj);
                         }
                     }
                     Ok(BoardReply::SpecsSettings { settings: self.specs_settings_view(next_app) })
+                }
+                // Project-less, like the specs defaults: the person's alone (the board refuses
+                // any member), for every project on this host.
+                BoardCall::GlobalRulesGet => {
+                    let rules = self.board.global_rules(&caller)?;
+                    Ok(BoardReply::GlobalRules { settings: global_rules_view(rules), notified: Vec::new() })
+                }
+                BoardCall::GlobalRulesSet { all, roles } => {
+                    // Only compared with what is saved, which the board saves for the person alone.
+                    let before = self.board.ledger().global_rules().unwrap_or_default();
+                    let after = self.board.global_rules_set(&caller, all.as_deref(), &roles)?;
+                    let notified = self.notify_global_rules_changed(&before, &after, &mut brief_changes)?;
+                    Ok(BoardReply::GlobalRules { settings: global_rules_view(after), notified })
                 }
                 other => {
                     let named = project.map(str::to_owned);
@@ -479,7 +501,8 @@ impl BoardRuntime {
                         BoardCall::MemberAdd { name, role, .. } if role.outlives_tasks() => Some(name.clone()),
                         _ => None,
                     };
-                    let reply = self.in_project(&caller, &project, other, &prefetched, &pre_convs)?;
+                    let reply =
+                        self.in_project(&caller, &project, other, &prefetched, &pre_convs, &mut brief_changes)?;
                     if let Some(coord_name) = added_coord {
                         post_commit_start = Some((project.clone(), coord_name));
                     }
@@ -510,8 +533,12 @@ impl BoardRuntime {
                 }
                 reply
             }
-            (None, _) => execute()?,
+            // With no receipt to keep, a pure ledger change is still made whole or not at all: a
+            // save whose note cannot be written is not left saved without it.
+            (None, true) => self.board.ledger().atomic(execute)?,
+            (None, false) => execute()?,
         };
+        self.briefs_changed(brief_changes);
         if let Some((proj, coord_name)) = post_commit_start {
             // Start newly hired standing seats AFTER SQLite commit so no process spawn ever runs
             // inside `ledger.atomic` (`A2-03`, `#6`). Fresh Leads stay idle until their first
@@ -604,6 +631,7 @@ impl BoardRuntime {
         call: BoardCall,
         prefetched: &HashMap<String, cf_proto::ModelListing>,
         pre_convs: &HashMap<PaneKey, (String, bool)>,
+        brief_changes: &mut BriefChanges,
     ) -> Result<BoardReply, BoardError> {
         let board = &self.board;
         let message =
@@ -616,7 +644,9 @@ impl BoardRuntime {
             | BoardCall::Harnesses
             | BoardCall::Models { .. }
             | BoardCall::SpecsGet
-            | BoardCall::SpecsSet { .. } => Err(refused("this call is not about one project")),
+            | BoardCall::SpecsSet { .. }
+            | BoardCall::GlobalRulesGet
+            | BoardCall::GlobalRulesSet { .. } => Err(refused("this call is not about one project")),
             BoardCall::ProjectRename { name } => Ok(BoardReply::ProjectRenamed {
                 project: self.project_shown(&board.project_rename(caller, project, &name)?, caller),
                 was: project.name.clone(),
@@ -1478,7 +1508,7 @@ impl BoardRuntime {
                 let before = project.effective_specs(&app);
                 let (updated, effective) = board.project_specs_set(caller, project, on, folder.as_deref(), variant)?;
                 if before != effective {
-                    let _ = self.notify_specs_changed(&updated, &effective);
+                    self.notify_specs_changed(&updated, &effective, brief_changes)?;
                 }
                 Ok(BoardReply::ProjectSpecs { project: self.project_shown(&updated, caller), effective })
             }

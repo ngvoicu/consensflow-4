@@ -271,6 +271,40 @@ impl Board {
         })
     }
 
+    /// Reads the person's host-wide global rules. The person's alone.
+    pub fn global_rules(&self, caller: &Caller) -> Result<cf_proto::GlobalRules, BoardError> {
+        Self::person_only(caller, "read the global rules")?;
+        Ok(self.ledger.global_rules()?)
+    }
+
+    /// Changes the person's host-wide global rules and gives them back in canonical form. A
+    /// block left out (`all: None`, a role not in `roles`) stays as it is; one given is checked
+    /// by [`cf_proto::check_rules_block`] and replaces it, and one empty or only whitespace
+    /// clears it. A role named twice, or any block over the cap, refuses the whole change:
+    /// nothing is written. The person's alone.
+    pub fn global_rules_set(
+        &self,
+        caller: &Caller,
+        all: Option<&str>,
+        roles: &[cf_proto::RoleRules],
+    ) -> Result<cf_proto::GlobalRules, BoardError> {
+        Self::person_only(caller, "change the global rules")?;
+        let checked = |whose: &str, raw: &str| {
+            cf_proto::check_rules_block(raw).map_err(|why| BoardError::Refused(format!("Rules for {whose}: {why}")))
+        };
+        let all = all.map(|raw| checked("all roles", raw)).transpose()?;
+        let mut given: Vec<cf_proto::RoleRules> = Vec::with_capacity(roles.len());
+        for block in roles {
+            let word = block.role.word();
+            if given.iter().any(|earlier| earlier.role == block.role) {
+                return refused(format!("{word} is named twice: give each role's rules once"));
+            }
+            given.push(cf_proto::RoleRules { role: block.role, text: checked(word, &block.text)? });
+        }
+        // Only the blocks given are written; what a later build stored beside them stays.
+        Ok(self.ledger.global_rules_patch(all.as_deref(), &given)?)
+    }
+
     fn project_again(&self, project: &Project) -> Result<Project, BoardError> {
         self.ledger.project(project.id)?.ok_or_else(|| BoardError::NotFound("the project is gone".to_owned()))
     }

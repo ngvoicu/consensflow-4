@@ -70,6 +70,93 @@ impl Ledger {
         )
     }
 
+    /// Reads the person's host-wide global rules from `app_settings['global_rules']`, in
+    /// canonical form ([`cf_proto::GlobalRules::canonical`]); none stored reads as empty. A role
+    /// word this build does not know, or a block that is not text, is skipped, not refused: a
+    /// later build may store more roles than this one has.
+    pub fn global_rules(&self) -> Result<cf_proto::GlobalRules, LedgerError> {
+        let Some(stored) = self.global_rules_row()? else {
+            return Ok(cf_proto::GlobalRules::default());
+        };
+        let all = stored.get("all").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
+        let roles = stored
+            .get("roles")
+            .and_then(serde_json::Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(word, text)| {
+                let role = cf_proto::MemberRole::from_word(word)?;
+                Some(cf_proto::RoleRules { role, text: text.as_str()?.to_owned() })
+            })
+            .collect();
+        Ok(cf_proto::GlobalRules { all, roles }.canonical())
+    }
+
+    /// Changes only the blocks given in `app_settings['global_rules']`: `all` when it is given,
+    /// and each role in `roles`, a block given empty taken out. Everything else in the row stays
+    /// as it is, what this build does not know included (its `v`, other fields, the roles of a
+    /// later build): a save made here loses nothing a later build wrote. A first row is written
+    /// as `{"v":1,…}`. Gives the rules as they then read. The blocks are taken as given: the
+    /// engine checks each ([`cf_proto::check_rules_block`]) before.
+    pub fn global_rules_patch(
+        &self,
+        all: Option<&str>,
+        roles: &[cf_proto::RoleRules],
+    ) -> Result<cf_proto::GlobalRules, LedgerError> {
+        use serde_json::{Map, Value};
+        fn put(blocks: &mut Map<String, Value>, key: &str, text: &str) {
+            if text.is_empty() {
+                blocks.remove(key);
+            } else {
+                blocks.insert(key.to_owned(), text.into());
+            }
+        }
+        let not_patched = |what: &str| {
+            LedgerError::Unknown(format!("app_settings.global_rules {what}: it is left as it is, not overwritten"))
+        };
+        self.atomic(|| {
+            let mut stored = match self.global_rules_row()? {
+                None => Map::from_iter([("v".to_owned(), Value::from(1))]),
+                Some(Value::Object(stored)) => stored,
+                Some(_) => return Err(not_patched("is not a JSON object")),
+            };
+            if let Some(all) = all {
+                put(&mut stored, "all", all);
+            }
+            if !roles.is_empty() {
+                let mut blocks = match stored.remove("roles") {
+                    None => Map::new(),
+                    Some(Value::Object(blocks)) => blocks,
+                    Some(_) => return Err(not_patched("has `roles` that are not a JSON object")),
+                };
+                for block in roles {
+                    put(&mut blocks, block.role.word(), &block.text);
+                }
+                if !blocks.is_empty() {
+                    stored.insert("roles".to_owned(), blocks.into());
+                }
+            }
+            let json = Value::Object(stored).to_string();
+            self.exec(
+                "INSERT INTO app_settings (key, value) VALUES ('global_rules', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![json],
+            )?;
+            self.global_rules()
+        })
+    }
+
+    /// The `'global_rules'` row as JSON, or `None` with no row.
+    fn global_rules_row(&self) -> Result<Option<serde_json::Value>, LedgerError> {
+        let raw: Option<String> =
+            self.one("SELECT value FROM app_settings WHERE key = 'global_rules'", [], |row| Ok(Ok(row.get(0)?)))?;
+        raw.map(|json| {
+            serde_json::from_str(&json)
+                .map_err(|why| LedgerError::Unknown(format!("app_settings.global_rules invalid JSON: {why}")))
+        })
+        .transpose()
+    }
+
     /// Removes a project and all of its board rows (messages, earlier conversations, tasks,
     /// members, and cascading per-member/per-task tables) atomically. Never touches disk folders.
     pub fn project_remove(&self, id: i64) -> Result<(), LedgerError> {

@@ -1479,3 +1479,136 @@ fn a_deleted_task_closes_its_unanswered_questions_and_keeps_them_in_the_log() {
     assert!(ledger.messages_of(project.id).unwrap().iter().any(|m| m.id == open.id && m.body == "Which file?"));
     assert!(!ledger.question_closed(i64::MAX).unwrap(), "no such message");
 }
+
+fn stored_global_rules(ledger: &Ledger) -> serde_json::Value {
+    let raw: String = ledger
+        .one("SELECT value FROM app_settings WHERE key = 'global_rules'", [], |row| Ok(Ok(row.get(0)?)))
+        .unwrap()
+        .expect("a global_rules row");
+    serde_json::from_str(&raw).unwrap()
+}
+
+fn role_rules(role: MemberRole, text: &str) -> cf_proto::RoleRules {
+    cf_proto::RoleRules { role, text: text.to_owned() }
+}
+
+/// Global rules live in the `app_settings` row `'global_rules'`: no migration (schema 37), empty
+/// until written, kept across the store being opened again, empty blocks left out of the row,
+/// and read back in canonical form.
+#[test]
+fn global_rules_read_empty_until_written_and_back_in_role_order() {
+    assert_eq!(crate::schema::SCHEMA_VERSION, 37);
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    {
+        let ledger = Ledger::open(&path).unwrap();
+        assert_eq!(ledger.global_rules().unwrap(), cf_proto::GlobalRules::default());
+        let specs = cf_proto::AppSpecs { on: true, folder: None, variant: None };
+        ledger.app_specs_set(&specs).unwrap();
+        let roles = [
+            role_rules(MemberRole::Designer, "Draw it flat."),
+            role_rules(MemberRole::Worker, ""),
+            role_rules(MemberRole::Chief, "Plan first."),
+        ];
+        let saved = ledger.global_rules_patch(Some("Answer in English."), &roles).unwrap();
+        assert_eq!(saved, ledger.global_rules().unwrap());
+        assert_eq!(
+            stored_global_rules(&ledger),
+            serde_json::json!({
+                "v": 1,
+                "all": "Answer in English.",
+                "roles": { "chief": "Plan first.", "designer": "Draw it flat." }
+            })
+        );
+        assert_eq!(ledger.app_specs().unwrap(), specs, "the specs row is its own");
+    }
+    let ledger = Ledger::open(&path).unwrap();
+    let read = ledger.global_rules().unwrap();
+    assert_eq!(
+        read,
+        cf_proto::GlobalRules {
+            all: "Answer in English.".to_owned(),
+            roles: vec![
+                role_rules(MemberRole::Chief, "Plan first."),
+                role_rules(MemberRole::Designer, "Draw it flat.")
+            ],
+        }
+    );
+    // Cleared, the row holds its version alone and reads empty.
+    let cleared = [role_rules(MemberRole::Chief, ""), role_rules(MemberRole::Designer, "")];
+    assert!(ledger.global_rules_patch(Some(""), &cleared).unwrap().is_empty());
+    assert_eq!(stored_global_rules(&ledger), serde_json::json!({ "v": 1 }));
+    assert!(ledger.global_rules().unwrap().is_empty());
+}
+
+/// A row a later build wrote (another version, a role this build does not know, a block that is
+/// not text, a field it does not have) is read for what this build knows, in `MemberRole::ALL`
+/// order, never refused. Only a row that is not JSON at all is.
+#[test]
+fn global_rules_skip_what_this_build_does_not_know() {
+    let ledger = Ledger::in_memory().unwrap();
+    let later = r#"{"v":2,"all":"Be brief.","later":true,"roles":{"worker":"Test it.","wizard":"Cast.","tester":"","chief":"Plan.","counsel":7,"designer":"Draw.","lead":"Delegate."}}"#;
+    ledger.exec("INSERT INTO app_settings (key, value) VALUES ('global_rules', ?1)", [later]).unwrap();
+    assert_eq!(
+        ledger.global_rules().unwrap(),
+        cf_proto::GlobalRules {
+            all: "Be brief.".to_owned(),
+            roles: vec![
+                role_rules(MemberRole::Chief, "Plan."),
+                role_rules(MemberRole::Lead, "Delegate."),
+                role_rules(MemberRole::Worker, "Test it."),
+                role_rules(MemberRole::Designer, "Draw."),
+            ],
+        }
+    );
+    ledger.exec("UPDATE app_settings SET value = '{\"v\":1}' WHERE key = 'global_rules'", []).unwrap();
+    assert!(ledger.global_rules().unwrap().is_empty());
+    ledger.exec("UPDATE app_settings SET value = 'not json' WHERE key = 'global_rules'", []).unwrap();
+    assert!(ledger.global_rules().is_err());
+}
+
+/// A save changes only the blocks it gives: a row a later build wrote keeps its `v`, its other
+/// fields and the roles this build does not know, and a role this build knows that the save
+/// does not name keeps its block (T-443 #3).
+#[test]
+fn a_global_rules_save_keeps_what_it_does_not_change_of_a_later_builds_row() {
+    let ledger = Ledger::in_memory().unwrap();
+    let later = r#"{"v":2,"all":"Be brief.","later":{"x":[1,2]},"roles":{"worker":"Test it.","wizard":"Cast."}}"#;
+    ledger.exec("INSERT INTO app_settings (key, value) VALUES ('global_rules', ?1)", [later]).unwrap();
+
+    let saved = ledger.global_rules_patch(Some("Answer in English."), &[]).unwrap();
+    assert_eq!(
+        saved,
+        cf_proto::GlobalRules {
+            all: "Answer in English.".to_owned(),
+            roles: vec![role_rules(MemberRole::Worker, "Test it.")],
+        }
+    );
+    assert_eq!(
+        stored_global_rules(&ledger),
+        serde_json::json!({
+            "v": 2,
+            "all": "Answer in English.",
+            "later": { "x": [1, 2] },
+            "roles": { "worker": "Test it.", "wizard": "Cast." }
+        })
+    );
+    // A role's block set and another cleared: the unknown role stays, and so does all else.
+    let saved = ledger
+        .global_rules_patch(None, &[role_rules(MemberRole::Chief, "Plan."), role_rules(MemberRole::Worker, "")])
+        .unwrap();
+    assert_eq!(saved.roles, [role_rules(MemberRole::Chief, "Plan.")]);
+    assert_eq!(
+        stored_global_rules(&ledger),
+        serde_json::json!({
+            "v": 2,
+            "all": "Answer in English.",
+            "later": { "x": [1, 2] },
+            "roles": { "chief": "Plan.", "wizard": "Cast." }
+        })
+    );
+    // A row this build cannot patch in place is refused, and left as it is.
+    ledger.exec("UPDATE app_settings SET value = '[1]' WHERE key = 'global_rules'", []).unwrap();
+    assert!(ledger.global_rules_patch(Some("x"), &[]).is_err());
+    assert_eq!(stored_global_rules(&ledger), serde_json::json!([1]));
+}

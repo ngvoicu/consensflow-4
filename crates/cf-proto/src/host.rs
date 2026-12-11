@@ -47,7 +47,10 @@ use crate::osc7501::Osc7501Record;
 // 21: removed `BoardCall::MemberNewSession`: a `BoardCall::MemberSwitch` onto what the member runs
 // on now starts a new session, and its optional `skip_history` leaves out the hand-over. Later,
 // additive under 21 (no bump): optional `TaskNew::for_feature`, and `TaskCancelled::cascaded` /
-// `already_cancelled`, left out of the wire when empty.
+// `already_cancelled`, left out of the wire when empty. Also additive under 21 (no bump, so an
+// older 21 host stays usable): the person's host-wide global rules, `BoardCall::GlobalRulesGet` /
+// `GlobalRulesSet` and `BoardReply::GlobalRules` (its `notified` left out when empty), served by
+// a host that advertises `"global-rules"`.
 pub const PROTOCOL_VERSION: u32 = 21;
 pub const MIN_PROTOCOL_VERSION: u32 = 21;
 /// Hard ceiling on a single client request or chunked replay wire frame (1 MiB, `RM-01`/`RM-02`).

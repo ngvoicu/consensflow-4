@@ -19,6 +19,7 @@ mod counsel;
 mod delivery;
 mod error_streaks;
 mod failover;
+mod global_rules;
 mod history;
 mod projects;
 mod recovery;
@@ -111,6 +112,7 @@ fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> LivePane {
         briefed: true,
         role_in_harness: true,
         brief_revision: 0,
+        launch_revision: 0,
         roster_snapshot: BTreeMap::new(),
         has_read: false,
         healthy_turns: 0,

@@ -181,6 +181,18 @@ impl Brought {
     }
 }
 
+/// What a change of role briefs (the specs, the global rules) does to the running standing seats
+/// it reached, planned as the change is made and done only once it is committed
+/// ([`BoardRuntime::briefs_changed`]): a change rolled back leaves their terminals as they were.
+#[derive(Default)]
+pub(super) struct BriefChanges {
+    /// Each seat's terminal, its brief's revision now, and whether it is given that brief with
+    /// its next read (it has neither read nor been typed to).
+    panes: Vec<(PaneKey, u64, bool)>,
+    /// The projects a note was written in.
+    noted: Vec<Project>,
+}
+
 struct LivePane {
     pane_id: String,
     /// Opaque revocable per-run grant passed to this terminal as `CF4_MEMBER` (`ARCH-02`).
@@ -212,6 +224,10 @@ struct LivePane {
     role_in_harness: bool,
     /// FNV-1a revision of the last role brief delivered or synced for this pane (`A2-03`).
     brief_revision: u64,
+    /// FNV-1a revision of the role brief it was launched with: the one a harness that carries
+    /// its role (`role_in_harness`) brings into each session it begins here, current only while
+    /// it is `brief_revision` still ([`BoardRuntime::on_session_switched`]).
+    launch_revision: u64,
     /// The team as this pane last saw it, by name: what each member is, compactly
     /// ([`BoardRuntime::roster_of`]). What changed since is told with its next read (`BFR-08`).
     roster_snapshot: BTreeMap<String, String>,
@@ -1430,7 +1446,9 @@ impl BoardRuntime {
     }
 
     /// Builds a member's full standing role brief for its terminal's `channel`, appending
-    /// `## This project's specs` when Specmint is enabled for this coordinator.
+    /// `## This project's specs` when Specmint is enabled for this coordinator, and last the
+    /// person's global rules for `role` (`## User's global rules`). With no rules for `role`, the
+    /// brief is byte for byte what it was before there were global rules.
     ///
     /// The caller says the channel (from the running terminal's `supports_mcp`, or the launch's):
     /// this never locks `self.slots()`, which several callers hold already. With `place`, the
@@ -1453,51 +1471,92 @@ impl BoardRuntime {
             }
             None => base,
         };
-        (brief, placed)
+        // A row that cannot be read leaves the rules out: a member is never kept from starting.
+        let rules = self.board.ledger().global_rules().unwrap_or_else(|why| {
+            warn_err("global_rules", Err::<(), _>(why));
+            cf_proto::GlobalRules::default()
+        });
+        let (all, own) = rules.for_role(role);
+        (text::with_global_rules(brief, role, all, own), placed)
     }
 
     /// Materializes any newly enabled Specmint skill files and tells running coordinators whose
-    /// effective specs setting changed (deduplicating unread specs notes).
-    pub(super) fn notify_specs_changed(&self, project: &Project, effective: &cf_proto::EffectiveSpecs) -> Vec<String> {
-        let Ok(members) = self.board.ledger().members(project.id) else {
-            return Vec::new();
-        };
+    /// effective specs setting changed (deduplicating unread specs notes). What it does to their
+    /// terminals is written to `changes`, for [`Self::briefs_changed`] once committed.
+    pub(super) fn notify_specs_changed(
+        &self,
+        project: &Project,
+        effective: &cf_proto::EffectiveSpecs,
+        changes: &mut BriefChanges,
+    ) -> Result<Vec<String>, BoardError> {
+        self.notify_brief_changed(project, text::receives_project_specs, true, changes, |placed| {
+            let skill_file = placed.map(|p| p.skill_file.display().to_string());
+            text::specs_changed_body(effective, skill_file.as_deref())
+        })
+    }
+
+    /// Tells the standing members of every project whose role brief the person's global rules
+    /// changed: a seat counts when its role's two blocks (`all` and its own) differ between
+    /// `before` and `after`. Gives `<project-slug>/@<member>` for each seat a note was written
+    /// to. A task's terminal is left as it runs; the next one started is briefed with the rules.
+    pub(super) fn notify_global_rules_changed(
+        &self,
+        before: &cf_proto::GlobalRules,
+        after: &cf_proto::GlobalRules,
+        changes: &mut BriefChanges,
+    ) -> Result<Vec<String>, BoardError> {
+        let changed = |role: MemberRole| role.outlives_tasks() && before.for_role(role) != after.for_role(role);
+        let mut notified = Vec::new();
+        for project in &self.board.ledger().projects()? {
+            let told = self.notify_brief_changed(project, changed, false, changes, |_| {
+                text::global_rules_changed_body().to_owned()
+            })?;
+            notified.extend(told.into_iter().map(|name| format!("{}/@{name}", project.slug)));
+        }
+        Ok(notified)
+    }
+
+    /// Tells each running standing seat of `project` that `seat_filter` takes (by its role) that
+    /// its role brief changed, once its brief really did (`brief_revision`): with a board note
+    /// whose body `body_of` writes, when it has read or the person typed to it, and not again
+    /// while one the same waits unread; else it is given its brief anew with its first read.
+    /// With `place`, Specmint files are written as the brief is built. Gives the name of each
+    /// seat a note was written to now. The notes are written in the caller's change, and fail
+    /// it; what this does to the terminals is only written to `changes`, done by
+    /// [`Self::briefs_changed`] once the change is committed: one rolled back leaves them as
+    /// they were, for it to be made again whole.
+    pub(super) fn notify_brief_changed(
+        &self,
+        project: &Project,
+        seat_filter: impl Fn(MemberRole) -> bool,
+        place: bool,
+        changes: &mut BriefChanges,
+        body_of: impl Fn(Option<&cf_harness::specmint::PlacedSpecmint>) -> String,
+    ) -> Result<Vec<String>, BoardError> {
+        let members = self.board.ledger().members(project.id)?;
         let held = self.roles_held(project.id);
         let mut to_notify: Vec<(i64, String, String)> = Vec::new();
-        for coord in members.iter().filter(|m| m.standing() && !m.stopped && text::receives_project_specs(m.role)) {
-            // Its running terminal's channel, read and let go before the files are placed.
-            let Some(supports_mcp) =
-                self.slots().get(&PaneKey::own(coord.id)).and_then(|s| s.live.as_ref()).map(|live| live.supports_mcp)
+        for coord in members.iter().filter(|m| m.standing() && !m.stopped && seat_filter(m.role)) {
+            let key = PaneKey::own(coord.id);
+            // Its running terminal as it stands, read and let go before the files are placed.
+            let Some((supports_mcp, revision, noted)) = self
+                .slots()
+                .get(&key)
+                .and_then(|s| s.live.as_ref())
+                .map(|live| (live.supports_mcp, live.brief_revision, live.has_read || live.had_person_input))
             else {
                 continue;
             };
             let (brief, placed) =
-                self.role_brief_for(project, coord, coord.role, &held, channel_of(supports_mcp), true);
+                self.role_brief_for(project, coord, coord.role, &held, channel_of(supports_mcp), place);
             let brief_rev = fnv1a_64(brief.as_bytes());
-            let should_send = {
-                let mut slots = self.slots();
-                let Some(live) = slots.get_mut(&PaneKey::own(coord.id)).and_then(|s| s.live.as_mut()) else {
-                    continue;
-                };
-                if live.brief_revision == brief_rev {
-                    continue;
-                }
-                live.brief_revision = brief_rev;
-                if live.has_read || live.had_person_input {
-                    true
-                } else {
-                    live.briefed = false;
-                    false
-                }
-            };
-            if should_send {
-                let skill_file = placed.as_ref().map(|p| p.skill_file.display().to_string());
-                let body = text::specs_changed_body(effective, skill_file.as_deref());
-                to_notify.push((coord.id, coord.name.clone(), body));
+            if revision == brief_rev {
+                continue;
             }
-        }
-        if to_notify.is_empty() {
-            return Vec::new();
+            changes.panes.push((key, brief_rev, !noted));
+            if noted {
+                to_notify.push((coord.id, coord.name.clone(), body_of(placed.as_ref())));
+            }
         }
         let now = self.board.now();
         let mut notified = Vec::new();
@@ -1505,8 +1564,7 @@ impl BoardRuntime {
             let already_waiting = self
                 .board
                 .ledger()
-                .unread_for_member(coord_id)
-                .unwrap_or_default()
+                .unread_for_member(coord_id)?
                 .iter()
                 .any(|m| m.from == Party::Board && m.kind == cf_proto::MessageKind::Note && m.body == body);
             if already_waiting {
@@ -1521,15 +1579,37 @@ impl BoardRuntime {
                 body: &body,
                 reply_to: None,
             };
-            if self.board.ledger().message_add(&note, now).is_ok() {
-                notified.push(coord_name);
-            }
+            self.board.ledger().message_add(&note, now)?;
+            notified.push(coord_name);
         }
         if !notified.is_empty() {
-            self.wake.notify_one();
-            self.touched(project);
+            changes.noted.push(project.clone());
         }
-        notified
+        Ok(notified)
+    }
+
+    /// Does to the running standing seats what a committed change of their role briefs planned
+    /// ([`Self::notify_brief_changed`]): each terminal's `brief_revision` is the brief's now, and
+    /// one that has neither read nor been typed to is given it with its next read. Then the
+    /// notes written are delivered and their projects shown.
+    pub(super) fn briefs_changed(&self, changes: BriefChanges) {
+        {
+            let mut slots = self.slots();
+            for (key, revision, brief_with_next_read) in changes.panes {
+                if let Some(live) = slots.get_mut(&key).and_then(|slot| slot.live.as_mut()) {
+                    live.brief_revision = revision;
+                    if brief_with_next_read {
+                        live.briefed = false;
+                    }
+                }
+            }
+        }
+        if !changes.noted.is_empty() {
+            self.wake.notify_one();
+            for project in &changes.noted {
+                self.touched(project);
+            }
+        }
     }
 
     /// The role a terminal of `member`'s works in: a task's terminal uses the role the task was
@@ -1952,9 +2032,10 @@ impl BoardRuntime {
     /// The live terminal of `key` left the session written down for it for `session`, another
     /// of the same harness (`/clear`, `/new`, `/resume`, `/fork` in it): what the board knew of
     /// the session it left is forgotten. Its harness's own role text comes with every session it
-    /// begins; where it does not, the new session is briefed with its next read (and one not
-    /// briefed yet stays so). Its reply cursor is of the session left: the new one's record is
-    /// read from its start. What it was told in the session left is forgotten, and the screen
+    /// begins; where it does not, or where the brief it was launched with is no longer the brief
+    /// as it is now, the new session is briefed with its next read (and one not briefed yet
+    /// stays so). Its reply cursor is of the session left: the new one's record is read from its
+    /// start. What it was told in the session left is forgotten, and the screen
     /// the command that began the new one was taken for is closed ([`Telling::session_switched`]):
     /// the caller wakes the delivery loop. A turn under way (a harness that names the session as
     /// a turn begins, or a call in the middle of one) keeps its start, and is the new session's
@@ -1965,7 +2046,10 @@ impl BoardRuntime {
             return;
         };
         live.telling.session_switched(session);
-        if !live.role_in_harness {
+        // The role its harness brings into the new session is the one it was launched with:
+        // where that is not the brief as it is now (the global rules, the specs or the team
+        // changed since), the new session is given the brief with its first read.
+        if !live.role_in_harness || live.launch_revision != live.brief_revision {
             live.briefed = false;
         }
         live.last_seen_reply = None;

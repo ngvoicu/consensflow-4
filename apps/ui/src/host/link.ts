@@ -73,6 +73,7 @@ const DURABLE_BOARD_MUTATIONS = new Set([
   "projectRemove",
   "specsSet",
   "projectSpecsSet",
+  "globalRulesSet",
   "memberAdd",
   "memberSwitch",
   "memberToBackup",

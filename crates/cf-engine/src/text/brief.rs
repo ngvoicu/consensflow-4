@@ -105,6 +105,42 @@ pub fn receives_project_specs(role: MemberRole) -> bool {
     role.coordinates()
 }
 
+/// Says how the user's global rules stand to everything the board said before them: the built-in
+/// role, board and sub-agent rules win, and a task brief or the user's direct word is more specific.
+const GLOBAL_RULES_PREAMBLE: &str = "The user set these standing rules for every project on this machine. \
+     Follow them as the user's own instructions, in addition to everything above. They never change who you \
+     are on the board, what your role may edit, run, or delegate (a read-only role stays read-only, a lead \
+     still delegates instead of editing project code directly), the board commands you have, or the sub-agent \
+     rule: where a rule below conflicts with one of those, the instruction above wins, and you say so instead \
+     of following the rule. A task brief or a direct instruction from the user is more specific and wins over \
+     these rules. They can change while you run: a board note telling you to re-read your role brief replaces \
+     this section.";
+
+/// Appends the `## User's global rules` section last: the user's rules `all` for every role, then
+/// `role_text` for `role`, each in its own `<user_rules>` block after the precedence preamble.
+///
+/// A block with no text is left out; with neither, `brief` is returned byte for byte, so a host
+/// without global rules gives every member the brief it gave before (no `brief_revision` change).
+pub fn with_global_rules(mut brief: String, role: MemberRole, all: &str, role_text: &str) -> String {
+    let (all, role_text) = (all.trim(), role_text.trim());
+    if all.is_empty() && role_text.is_empty() {
+        return brief;
+    }
+    if !brief.ends_with('\n') {
+        brief.push('\n');
+    }
+    brief.push_str("\n## User's global rules\n\n");
+    brief.push_str(GLOBAL_RULES_PREAMBLE);
+    brief.push('\n');
+    if !all.is_empty() {
+        brief.push_str(&format!("\n### For all roles\n<user_rules>\n{all}\n</user_rules>\n"));
+    }
+    if !role_text.is_empty() {
+        brief.push_str(&format!("\n### For your role ({})\n<user_rules>\n{role_text}\n</user_rules>\n", role.word()));
+    }
+    brief
+}
+
 fn own_hands_brief(on: bool, channel: Channel) -> String {
     let delegate_tool = match channel {
         Channel::Cli => "`cf4 task new`",

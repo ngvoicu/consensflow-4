@@ -210,6 +210,30 @@ pub fn from_the_person(channel: Channel) -> &'static str {
     }
 }
 
+/// How a member re-reads its role brief, in its own `channel`: said on read under the board's note
+/// that the user's global rules changed ([`super::global_rules_changed_body`]), never stored.
+pub fn reread_role_brief(channel: Channel) -> &'static str {
+    match channel {
+        Channel::Cli => "Re-read your role brief with: cf4 role.",
+        Channel::Mcp => "Re-read your role brief by calling `role_read`.",
+    }
+}
+
+/// What a session-start hook gives, in the member's own `channel`, in place of a live role brief
+/// too long for its harness to take from a hook (`GR-06`): where to read it, before anything else.
+pub fn role_brief_too_long_for_a_hook(channel: Channel) -> &'static str {
+    match channel {
+        Channel::Cli => {
+            "You are a team member on a ConsensFlow board, and your role brief is too long to give as this \
+             session starts. Read it now, before anything else, with: cf4 role."
+        }
+        Channel::Mcp => {
+            "You are a team member on a ConsensFlow board, and your role brief is too long to give as this \
+             session starts. Read it now, before anything else, by calling `role_read`."
+        }
+    }
+}
+
 /// How a task holder finishes `task` or asks when blocked, in its own `channel`.
 pub(super) fn finish_or_ask(channel: Channel, task: &str) -> String {
     match channel {

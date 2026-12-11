@@ -84,6 +84,13 @@ You only, from a terminal of your own
   cf4 specs tree                      list files inside this project's specs folder
   cf4 project specs [--on|--off|--follow] [--folder <path>] [--variant <name>]
                                       set per-project Specmint overrides (omit to follow app defaults)
+  cf4 rules [show [<all|role>]]       your global rules for every project on this host: one block
+                                      for all roles and one for each role, each at most 2500 bytes;
+                                      each team member reads its two with its role brief
+  cf4 rules set <all|role> (\"<text>\"|-|--file <path>)
+                                      set one block; a running Chief, lead or Counsel is told to
+                                      read its brief again. Keep secrets and tokens out of it
+  cf4 rules clear <all|role>          take one block away
   cf4 task delete <T-n>               delete one finished, checked, or cancelled task from the board
   cf4 task delete-finished            delete all finished, checked, or cancelled tasks from the board
   cf4 message approve <m-n> [\"<edited text>\"|-|--file <path>]
@@ -178,6 +185,10 @@ pub enum Command {
     },
     /// CLI-only full-log read walking every page back to the start.
     MessagesFull,
+    /// `cf4 rules [show [<all|role>]]`: the host's global rules, every block or one.
+    RulesShow {
+        block: Option<RulesBlock>,
+    },
     HostStop,
     /// Content-free diagnostic report of host, SQLite store, logs, and harnesses (`ARCH-10`).
     Doctor,
@@ -189,6 +200,84 @@ pub enum Command {
         machine: String,
     },
     Call(BoardCall),
+}
+
+/// One block of the person's global rules, as `cf4 rules` names it: `all`, for every role, or a
+/// role's word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RulesBlock {
+    All,
+    Role(MemberRole),
+}
+
+impl RulesBlock {
+    /// The block `word` names; refused, with every word there is, when it names none.
+    pub fn from_word(word: &str) -> Result<Self, String> {
+        if word == "all" {
+            return Ok(Self::All);
+        }
+        MemberRole::from_word(word).map(Self::Role).ok_or_else(|| {
+            let words: Vec<&str> = MemberRole::ALL.iter().map(|role| role.word()).collect();
+            format!("global rules are for all or one role: all, {}; not {word:?}", words.join(", "))
+        })
+    }
+
+    /// The word `cf4 rules` takes for it.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Role(role) => role.word(),
+        }
+    }
+
+    /// The call that sets this block alone to `text` (empty clears it).
+    pub fn set(self, text: String) -> BoardCall {
+        match self {
+            Self::All => BoardCall::GlobalRulesSet { all: Some(text), roles: Vec::new() },
+            Self::Role(role) => {
+                BoardCall::GlobalRulesSet { all: None, roles: vec![cf_proto::RoleRules { role, text }] }
+            }
+        }
+    }
+
+    /// The one block `call` sets, when it sets one alone.
+    pub fn set_by(call: &BoardCall) -> Option<Self> {
+        match call {
+            BoardCall::GlobalRulesSet { all: Some(_), roles } if roles.is_empty() => Some(Self::All),
+            BoardCall::GlobalRulesSet { all: None, roles } => match roles.as_slice() {
+                [one] => Some(Self::Role(one.role)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Its text in `rules`, empty when it has none.
+    pub fn text_in(self, rules: &cf_proto::GlobalRules) -> &str {
+        match self {
+            Self::All => &rules.all,
+            Self::Role(role) => rules.for_role(role).1,
+        }
+    }
+
+    /// What `cf4 rules set` sends for it, from the text as written, piped or read from a file:
+    /// normalized here as the host keeps it ([`cf_proto::check_rules_block`]), so that no
+    /// padding goes over the line. Refused here, as the host refuses it, when it is over what a
+    /// block holds; and when nothing is left, since `clear` is how a block is emptied.
+    pub fn checked_text(self, raw: &str) -> Result<String, String> {
+        let whose = match self {
+            Self::All => "all roles",
+            Self::Role(role) => role.word(),
+        };
+        let text = cf_proto::check_rules_block(raw).map_err(|why| format!("Rules for {whose}: {why}"))?;
+        if text.is_empty() {
+            return Err(format!(
+                "the rules' text is empty after trimming; to remove the block use: cf4 rules clear {}",
+                self.word()
+            ));
+        }
+        Ok(text)
+    }
 }
 
 /// External source for a command's text payload (`--file <path>` or `-` stdin, `ARCH-19`).
@@ -259,6 +348,7 @@ fn shape_of(verb: &[&str]) -> Shape {
             Shape { values: &["--file"], text_from: Some(3), ..Shape::default() }
         }
         ["message", "approve" | "decline"] => Shape { values: &["--file"], text_from: Some(3), ..Shape::default() },
+        ["rules", "set"] => Shape { values: &["--file"], text_from: Some(3), ..Shape::default() },
         ["specs", "set"] => {
             Shape { values: &["--folder", "--variant"], switches: &["--on", "--off"], ..Shape::default() }
         }
@@ -789,6 +879,39 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         ["specs"] => {
             no_more(&all, 1, "specs")?;
             Command::Call(BoardCall::SpecsGet)
+        }
+        ["rules"] => {
+            no_more(&all, 1, "rules")?;
+            Command::RulesShow { block: None }
+        }
+        ["rules", "show"] => {
+            no_more(&all, 3, &written)?;
+            Command::RulesShow { block: all.get(2).map(|word| RulesBlock::from_word(word)).transpose()? }
+        }
+        ["rules", "set"] => {
+            let file = line.option("--file");
+            let block = RulesBlock::from_word(one(&all, 2, "whose rules (all or a role)")?)?;
+            let (before, after_text) = if line.words.len() >= 3 {
+                (&line.words[3..], after.as_slice())
+            } else {
+                (&[][..], after.get(3 - line.words.len()..).unwrap_or(&[]))
+            };
+            let (text, src) = parse_text_or_source(before, after_text, file, "the rules' text", false)?;
+            // Piped or from a file, it is checked once it is read (`apply_text_source`).
+            let text = match src {
+                Some(_) => text,
+                None if before.is_empty() && after_text.is_empty() => {
+                    return Err("the rules' text is missing".to_owned());
+                }
+                None => block.checked_text(&text)?,
+            };
+            text_source = src;
+            Command::Call(block.set(text))
+        }
+        ["rules", "clear"] => {
+            no_more(&all, 3, &written)?;
+            let block = RulesBlock::from_word(one(&all, 2, "whose rules (all or a role)")?)?;
+            Command::Call(block.set(String::new()))
         }
         ["project", "add"] => {
             let name = line.option("--name");
@@ -1671,5 +1794,114 @@ mod tests {
         assert!(parsed(&["screen", "w1", "seven"]).is_err());
         assert!(parsed(&["dance"]).is_err());
         assert!(parsed(&["board", "--project"]).is_err());
+    }
+
+    /// `cf4 rules`: every block or one shown, one block set (inline, from stdin or a file) or
+    /// cleared; a word that names no block is refused with every one there is (`GR-07`).
+    #[test]
+    fn rules_name_one_block_and_take_its_text_inline_from_stdin_or_a_file() {
+        use cf_proto::RoleRules;
+        let shown = |line: &[&str]| parsed(line).unwrap().command;
+        assert_eq!(shown(&["rules"]), Command::RulesShow { block: None });
+        assert_eq!(shown(&["rules", "show"]), Command::RulesShow { block: None });
+        assert_eq!(shown(&["rules", "show", "all"]), Command::RulesShow { block: Some(RulesBlock::All) });
+        assert_eq!(
+            shown(&["rules", "show", "designer"]),
+            Command::RulesShow { block: Some(RulesBlock::Role(MemberRole::Designer)) }
+        );
+        // As the person's other commands take them: as JSON, and on a saved remote machine.
+        let json = parsed(&["--json", "rules", "show", "worker"]).unwrap();
+        assert!(json.json && json.command == Command::RulesShow { block: Some(RulesBlock::Role(MemberRole::Worker)) });
+        let remote = parsed(&["--machine", "box", "rules", "set", "all", "Be brief."]).unwrap();
+        assert_eq!(remote.machine.as_deref(), Some("box"));
+        assert_eq!(remote.command, Command::Call(RulesBlock::All.set("Be brief.".to_owned())));
+
+        let one = |role, text: &str| BoardCall::GlobalRulesSet {
+            all: None,
+            roles: vec![RoleRules { role, text: text.to_owned() }],
+        };
+        assert_eq!(
+            call(&["rules", "set", "worker", "Write", "tests", "first."]),
+            one(MemberRole::Worker, "Write tests first.")
+        );
+        assert_eq!(
+            call(&["rules", "set", "all", "Be brief."]),
+            BoardCall::GlobalRulesSet { all: Some("Be brief.".to_owned()), roles: Vec::new() }
+        );
+        // Text that holds an option's name goes after `--`.
+        assert_eq!(
+            call(&["rules", "set", "all", "--", "--json", "is", "a", "word"]),
+            BoardCall::GlobalRulesSet { all: Some("--json is a word".to_owned()), roles: Vec::new() }
+        );
+        // From stdin, or a file: read and put in its one block as the command runs.
+        let stdin = parsed(&["rules", "set", "chief", "-"]).unwrap();
+        assert_eq!(
+            (stdin.command, stdin.text_source),
+            (Command::Call(one(MemberRole::Chief, "")), Some(TextSource::Stdin))
+        );
+        let file = parsed(&["rules", "set", "all", "--file", "rules.md"]).unwrap();
+        assert_eq!(file.text_source, Some(TextSource::File(PathBuf::from("rules.md"))));
+        // Clearing is an empty block.
+        assert_eq!(call(&["rules", "clear", "lead"]), one(MemberRole::Lead, ""));
+        assert_eq!(
+            call(&["rules", "clear", "all"]),
+            BoardCall::GlobalRulesSet { all: Some(String::new()), roles: Vec::new() }
+        );
+        // Each block names the one it sets, and what it is called.
+        for block in [RulesBlock::All].into_iter().chain(MemberRole::ALL.map(RulesBlock::Role)) {
+            assert_eq!(RulesBlock::from_word(block.word()), Ok(block));
+            assert_eq!(RulesBlock::set_by(&block.set("x".to_owned())), Some(block));
+        }
+        let words = "all, chief, lead, counsel, worker, frontend, architect, researcher, advisor, reviewer, tester, \
+                     integrator, designer";
+        for (line, said) in [
+            (
+                &["rules", "set", "workers", "x"][..],
+                format!("global rules are for all or one role: {words}; not \"workers\""),
+            ),
+            (&["rules", "show", "person"], format!("global rules are for all or one role: {words}; not \"person\"")),
+            (&["rules", "clear"], "whose rules (all or a role) is missing".to_owned()),
+            (&["rules", "set", "worker"], "the rules' text is missing".to_owned()),
+            (&["rules", "set", "worker", "x", "--file", "f.md"], "inline or with --file, not both".to_owned()),
+            (&["rules", "show", "worker", "lead"], "takes nothing more".to_owned()),
+            (&["rules", "clear", "worker", "now"], "takes nothing more".to_owned()),
+            (&["rules", "worker"], "cf4 has no command \"rules worker\"".to_owned()),
+        ] {
+            let refused = parsed(line).unwrap_err();
+            assert!(refused.contains(&said), "{line:?}: {refused}");
+        }
+        // The person's alone: no member is given a tool for them.
+        for role in MemberRole::ALL {
+            assert!(!crate::catalog::tool_names_for(role).iter().any(|tool| tool.contains("rules")), "{role:?}");
+        }
+    }
+
+    /// Rules written inline go as the host keeps them, and are refused here as it refuses them:
+    /// over what a block holds once trimmed, or nothing left at all (`clear` empties a block).
+    #[test]
+    fn rules_text_written_inline_is_normalized_and_checked_before_it_is_sent() {
+        let call = |line: &[&str]| parsed(line).unwrap().command;
+        assert_eq!(
+            call(&["rules", "set", "all", "  Be brief.\r\n  "]),
+            Command::Call(RulesBlock::All.set("Be brief.".to_owned()))
+        );
+        let padded = format!("{}{}{}", " ".repeat(5_000), "x".repeat(2_500), "\n".repeat(5_000));
+        assert_eq!(call(&["rules", "set", "all", &padded]), Command::Call(RulesBlock::All.set("x".repeat(2_500))));
+        assert_eq!(
+            parsed(&["rules", "set", "all", &format!(" {} ", "x".repeat(2_501))]).unwrap_err(),
+            "Rules for all roles: A rules block may hold at most 2500 bytes (UTF-8); this one holds 2501."
+        );
+        assert_eq!(
+            parsed(&["rules", "set", "designer", &"é".repeat(1_251)]).unwrap_err(),
+            "Rules for designer: A rules block may hold at most 2500 bytes (UTF-8); this one holds 2502."
+        );
+        // Only whitespace, before `--` or after it: refused with the way to empty a block.
+        for line in [&["rules", "set", "worker", "   "][..], &["rules", "set", "worker", "--", " \t\r\n "]] {
+            assert_eq!(
+                parsed(line).unwrap_err(),
+                "the rules' text is empty after trimming; to remove the block use: cf4 rules clear worker"
+            );
+        }
+        assert_eq!(parsed(&["rules", "set", "worker"]).unwrap_err(), "the rules' text is missing");
     }
 }

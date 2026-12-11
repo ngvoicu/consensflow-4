@@ -21,7 +21,7 @@ pub mod doctor;
 pub mod mcp;
 pub mod render;
 
-use args::{Command, Invocation, TextSource};
+use args::{Command, Invocation, RulesBlock, TextSource};
 
 /// Maximum text size read via `--file <path>` or `-` stdin (2 MiB, `ARCH-19`).
 const TEXT_INPUT_MAX: u64 = 2 * 1024 * 1024;
@@ -77,6 +77,12 @@ fn apply_text_source(invocation: &mut Invocation, cwd: &Path, input: &mut dyn Bu
             BoardCall::Say { body, .. } => *body = require_non_empty("the text")?,
             BoardCall::Ask { question, .. } => *question = require_non_empty("the question")?,
             BoardCall::Answer { body, .. } => *body = require_non_empty("the answer")?,
+            // `cf4 rules set <all|role> -` (or `--file`): the one block it sets, normalized and
+            // checked here as inline text is, so that only that goes to the host.
+            BoardCall::GlobalRulesSet { all, roles } => match roles.first_mut() {
+                Some(block) => block.text = RulesBlock::Role(block.role).checked_text(&text)?,
+                None => *all = Some(RulesBlock::All.checked_text(&text)?),
+            },
             _ => {}
         }
     }
@@ -337,7 +343,16 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
             String::from_utf8_lossy(&bytes).into_owned()
         }
     };
-    if let Some(said) = cf_harness::session_role::answer_to(&event, &text) {
+    // A brief past what the harness takes of a hook is pointed to instead, in the terminal's own
+    // channel, as `cf4` reads it everywhere: the board's tools unless it was given the command line
+    // alone (`CF4_CHANNEL=cli`).
+    let channel = if env.text("CF4_CHANNEL") == Some("cli") {
+        cf_engine::text::Channel::Cli
+    } else {
+        cf_engine::text::Channel::Mcp
+    };
+    let instead = cf_engine::text::role_brief_too_long_for_a_hook(channel);
+    if let Some(said) = cf_harness::session_role::answer_to(&event, &text, instead) {
         let _ = out.write_all(said.as_bytes());
         let _ = out.flush();
     }
@@ -748,6 +763,33 @@ pub fn run(
                 }
             }
         }
+        // Every block, or the one named: the host gives them all; one is shown here.
+        Command::RulesShow { block } => {
+            let call = BoardCall::GlobalRulesGet;
+            match ask(call.clone(), None) {
+                Ok(reply) if not_done(&reply) => {
+                    let _ = write!(err, "{}", show(&call, &reply));
+                    1
+                }
+                // One block: that alone, as text or as JSON.
+                Ok(BoardReply::GlobalRules { settings, .. }) if block.is_some() => {
+                    let shown = match block {
+                        Some(block) if invocation.json => render::global_rules_block_json(&settings, block),
+                        _ => render::global_rules(&settings, block),
+                    };
+                    let _ = write!(out, "{shown}");
+                    0
+                }
+                Ok(reply) => {
+                    let _ = write!(out, "{}", show(&call, &reply));
+                    0
+                }
+                Err(why) => {
+                    let _ = writeln!(err, "cf4: {why}");
+                    1
+                }
+            }
+        }
         Command::MessagesFull => {
             let call = BoardCall::LogPage { task_id: None, before_id: None, limit: None, find: None };
             match read_whole_log(|page| runtime.block_on(line.call_from(page, None))) {
@@ -918,6 +960,7 @@ mod tests {
             BoardCall::ProjectRemove,
             BoardCall::SpecsSet { on: true, folder: None, variant: None },
             BoardCall::ProjectSpecsSet { on: None, folder: None, variant: None },
+            BoardCall::GlobalRulesSet { all: Some(String::new()), roles: Vec::new() },
             BoardCall::MemberChange {
                 name: name(),
                 new_name: None,
@@ -952,6 +995,7 @@ mod tests {
             BoardCall::LogPage { task_id: None, before_id: None, limit: None, find: None },
             BoardCall::ForYou,
             BoardCall::ProjectList,
+            BoardCall::GlobalRulesGet,
         ];
         for call in &looks {
             assert!(!call.is_durable_mutation() && call.is_read_only(), "{call:?} only looks");

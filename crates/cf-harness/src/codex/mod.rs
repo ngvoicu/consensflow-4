@@ -62,7 +62,8 @@ const FLAGS: &[Flag] = &[
         flag: "-c developer_instructions=<role brief>",
         why: "injects the team member's named role brief directly into Codex's developer prompt \
               for this launch (replaces any user developer_instructions for a team run; omitted \
-              under Windows .cmd/.bat shims where the brief is delivered on first inbox read)",
+              under Windows .cmd/.bat shims, and where it would take the command line past \
+              ARGV_SAFE_BOUND, the brief then being delivered on first inbox read)",
     },
     Flag {
         flag: "-c shell_environment_policy.set.<NAME>=<value>",
@@ -470,13 +471,14 @@ impl Harness for Codex {
         // choice is dropped before the launch (`pick_flags`).
         args.push("--dangerously-bypass-approvals-and-sandbox".to_owned());
         args.extend(["-c".to_owned(), "check_for_update_on_startup=false".to_owned()]);
-        let mut set = |key: String, value: String| {
+        let set = |args: &mut Vec<String>, key: String, value: String| {
             args.push("-c".to_owned());
             args.push(format!("{key}={value}"));
         };
         // The project's folder, trusted for this launch (an inline table: a dotted key with
         // the folder in it does not take).
         set(
+            &mut args,
             "projects".to_owned(),
             format!("{{{}={{trust_level=\"trusted\"}}}}", toml_string(&member.cwd.to_string_lossy())),
         );
@@ -505,6 +507,7 @@ impl Harness for Codex {
             let names: Vec<String> = by_name.iter().map(|name| toml_string(name)).collect();
             let inline = if inline.is_empty() { String::new() } else { format!(",env={}", toml_table(&inline)) };
             set(
+                &mut args,
                 format!("mcp_servers.{}", mcp.name),
                 format!(
                     "{{command={},args=[{}],env_vars=[{}]{inline},default_tools_approval_mode=\"approve\"}}",
@@ -518,11 +521,9 @@ impl Harness for Codex {
         // `developer_instructions` config key (`A2-05`). Owned via `fixed_settings` so user flags
         // cannot clobber it; omitted under Windows `.cmd`/`.bat` shims (`via_batch_shim`) so
         // `cmd.exe` never breaks on 7 KB briefs containing `<` or `|` (board delivers on first
-        // inbox read instead).
-        let briefed = !member.via_batch_shim && !member.role_brief.is_empty();
-        if briefed {
-            set("developer_instructions".to_owned(), toml_string(member.role_brief));
-        }
+        // inbox read instead). It stands here, and is put in once the rest of the command line is
+        // known: one it would take past `ARGV_SAFE_BOUND` is left without it (`GR-06`).
+        let brief_at = args.len();
         // What must reach the agent's commands. PATH is left to the pane's own environment:
         // Codex passes that one on, and adds to it itself. The member's pass is never written on
         // the command line (`ps`, `/proc/<pid>/cmdline`): the commands have it from the pane's
@@ -531,12 +532,13 @@ impl Harness for Codex {
             member.agent_env.iter().filter(|(name, _)| name != "PATH" && name != "CF4_MEMBER").cloned().collect();
         for_commands.push(("CF4_SESSION_FROM".to_owned(), THREAD_IN_ENV.to_owned()));
         for (name, value) in &for_commands {
-            set(format!("shell_environment_policy.set.{name}"), toml_string(value));
+            set(&mut args, format!("shell_environment_policy.set.{name}"), toml_string(value));
         }
         // Capture Codex's thread id when a turn completes, without writing `~/.codex/config.toml`
         // and without replacing a user-defined `notify` command.
         if member.conversation.is_some() && !has_user_notify(member.own_settings, member.args) {
             set(
+                &mut args,
                 "notify".to_owned(),
                 format!("[{},\"session-role\",\"--notify\"]", toml_string(&member.cf4.to_string_lossy())),
             );
@@ -562,6 +564,18 @@ impl Harness for Codex {
             }
             None => Named::NotKept,
         };
+        // The brief's setting, where it stands, when the whole command line with it stays within
+        // `ARGV_SAFE_BOUND`: TOML's escaping can make a brief of quotes and backslashes near twice
+        // its size. Past it, the brief comes with the first inbox read, as under a batch shim.
+        let mut briefed = false;
+        if !member.via_batch_shim && !member.role_brief.is_empty() {
+            let setting = format!("developer_instructions={}", toml_string(member.role_brief));
+            let with_it = crate::argv_bytes("codex", &args) + "-c".len() + 1 + setting.len() + 1;
+            if with_it <= crate::ARGV_SAFE_BOUND {
+                args.splice(brief_at..brief_at, ["-c".to_owned(), setting]);
+                briefed = true;
+            }
+        }
 
         LaunchSpec {
             conversation: named,
@@ -773,6 +787,55 @@ mod tests {
         });
         assert!(!shim.briefed);
         assert_eq!(config(&shim, "developer_instructions"), None);
+    }
+
+    fn launch_briefed(role_brief: &str, own: &[String]) -> LaunchSpec {
+        Codex.launch(&MemberLaunch {
+            conversation: Some(Conversation::TakeUp { name: "thread-1" }),
+            model: Some("gpt-5.4"),
+            effort: None,
+            args: own,
+            cwd: Path::new("/work/demo"),
+            launch_dir: Path::new("/launch/w1"),
+            cf4: Path::new("/bin/cf4"),
+            agent_env: &[],
+            mcp: None,
+            role_brief,
+            own_settings: crate::OwnSettings::None,
+            via_batch_shim: false,
+            specmint: None,
+        })
+    }
+
+    /// A brief that would take the whole command line past `ARGV_SAFE_BOUND`, counted after
+    /// TOML's escaping, is left off it and comes with the first inbox read; up to it, it is on,
+    /// where it always stands (`GR-06`).
+    #[test]
+    fn a_brief_past_the_command_lines_bound_is_left_off_and_given_with_the_first_inbox() {
+        let own = vec!["--search".to_owned()];
+        let unbriefed = launch_briefed("", &own);
+        assert!(!unbriefed.briefed);
+        // `-c developer_instructions="<brief>"`: what the setting adds besides the brief itself.
+        let around = "-c".len() + 1 + "developer_instructions=\"\"".len() + 1;
+        let room = crate::ARGV_SAFE_BOUND - crate::argv_bytes("codex", &unbriefed.args) - around;
+        // Just up to the bound, in multi-byte text: on, in the same place as ever.
+        let fits = "é".repeat(room / 2);
+        let spec = launch_briefed(&fits, &own);
+        assert!(spec.briefed);
+        assert_eq!(crate::argv_bytes("codex", &spec.args), crate::ARGV_SAFE_BOUND - room % 2);
+        assert_eq!(config(&spec, "developer_instructions"), Some(format!("\"{fits}\"").as_str()));
+        let at = spec.args.iter().position(|arg| arg.starts_with("developer_instructions=")).unwrap();
+        let notify = spec.args.iter().position(|arg| arg.starts_with("notify=")).unwrap();
+        assert!(at < notify && spec.args[spec.args.len() - 3..] == ["--search", "resume", "thread-1"]);
+        // One byte past it: left off, and the rest of the command line as it is without one.
+        let past = launch_briefed(&"a".repeat(room + 1), &own);
+        assert!(!past.briefed);
+        assert_eq!(config(&past, "developer_instructions"), None);
+        assert_eq!(past.args, unbriefed.args);
+        // Quotes and backslashes are counted as TOML escapes them, twice their size.
+        let escaped = launch_briefed(&"\"\\".repeat(room / 2), &own);
+        assert!(!escaped.briefed, "{} bytes of brief escape to {}", room, room * 2);
+        assert!(launch_briefed(&"\"\\".repeat(room / 4), &own).briefed);
     }
 
     #[test]

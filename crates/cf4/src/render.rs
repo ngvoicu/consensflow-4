@@ -3,12 +3,14 @@
 use std::fmt::Write as _;
 
 use cf_base::time::{Clock as _, SystemClock};
-use cf_engine::text::{from_the_person, guidance_for, Channel};
-use cf_proto::board::PERSON;
+use cf_engine::text::{from_the_person, global_rules_changed_body, guidance_for, reread_role_brief, Channel};
+use cf_proto::board::{BOARD, PERSON};
 use cf_proto::{
-    BoardCall, BoardReply, BoardView, MemberRole, MemberView, MessageKind, MessageView, ProgramState, RouteView,
-    TaskState, TaskView,
+    BoardCall, BoardReply, BoardView, GlobalRulesView, MemberRole, MemberView, MessageKind, MessageView, ProgramState,
+    RouteView, TaskState, TaskView,
 };
+
+use crate::args::RulesBlock;
 
 /// Who reads a reply, for the hints it carries: only the person reads how to see a screen
 /// (`cf4 screen <member>`); any agent reads neither screen hint.
@@ -583,6 +585,12 @@ fn message_for(channel: Channel, message: &MessageView) -> String {
             let _ = write!(out, "\n{next}\n");
         } else if message.from == PERSON && message.kind == MessageKind::Note {
             let _ = write!(out, "\n{}\n", from_the_person(channel));
+        } else if message.from == BOARD
+            && message.kind == MessageKind::Note
+            && message.body == global_rules_changed_body()
+        {
+            // The note is stored as it reads on either channel; how to re-read is said here.
+            let _ = write!(out, "\n{}\n", reread_role_brief(channel));
         }
     } else if message.kind == MessageKind::Question && message.read_at_ms.is_none() {
         // A question to the person is kept unread while it waits for their answer; once read, it
@@ -590,6 +598,88 @@ fn message_for(channel: Channel, message: &MessageView) -> String {
         let _ = write!(out, "\nAnswer with: cf4 answer {} \"<your answer>\"\n", message.id);
     }
     out
+}
+
+/// What a block of the global rules is called: the word `cf4 rules` takes for it, and what it
+/// is where that word does not say.
+fn rules_label(block: RulesBlock) -> String {
+    match block {
+        RulesBlock::All => "all (every role)".to_owned(),
+        RulesBlock::Role(role) if role.name() != role.word() => format!("{} ({})", role.word(), role.name()),
+        RulesBlock::Role(role) => role.word().to_owned(),
+    }
+}
+
+/// `cf4 --json rules show <all|role>`: that block alone, as the host's reply names its parts:
+/// `{"block": "<all|role>", "text": "…", "blockMaxBytes": 2500}`, the text empty when none is set.
+pub fn global_rules_block_json(view: &GlobalRulesView, block: RulesBlock) -> String {
+    let one = serde_json::json!({
+        "block": block.word(),
+        "text": block.text_in(&view.rules),
+        "blockMaxBytes": view.block_max_bytes,
+    });
+    serde_json::to_string_pretty(&one).unwrap_or_default() + "\n"
+}
+
+/// `cf4 rules`: the host's global rules and what one block may hold; every block, or `only` one.
+pub fn global_rules(view: &GlobalRulesView, only: Option<RulesBlock>) -> String {
+    let most = view.block_max_bytes;
+    let rules = &view.rules;
+    if let Some(block) = only {
+        let text = block.text_in(rules);
+        if text.is_empty() {
+            return format!(
+                "No global rules set for {} (a block holds at most {most} bytes).\nSet them with: cf4 rules set {} \"<text>\"\n",
+                rules_label(block),
+                block.word()
+            );
+        }
+        return format!("Global rules for {} · {} of {most} bytes\n{text}\n", rules_label(block), text.len());
+    }
+    if rules.is_empty() {
+        return format!(
+            "No global rules set on this host (a block holds at most {most} bytes).\nSet one with: cf4 rules set <all|role> \"<text>\"\n"
+        );
+    }
+    let mut out = format!(
+        "Global rules on this host: each team member of every project reads the block for all roles and its \
+         role's with its role brief (a block holds at most {most} bytes; keep secrets and tokens out).\n"
+    );
+    let blocks = std::iter::once(RulesBlock::All).chain(rules.roles.iter().map(|block| RulesBlock::Role(block.role)));
+    for block in blocks {
+        let text = block.text_in(rules);
+        if !text.is_empty() {
+            let _ = write!(out, "\n{} · {} bytes\n{text}\n", rules_label(block), text.len());
+        }
+    }
+    out
+}
+
+/// What `cf4 rules set|clear <block>` did: the block as the host keeps it now, and who was told.
+fn global_rules_set(view: &GlobalRulesView, block: RulesBlock, notified: &[String]) -> String {
+    let text = block.text_in(&view.rules);
+    let mut out = if text.is_empty() {
+        format!("Global rules for {} cleared.\n", rules_label(block))
+    } else {
+        format!(
+            "Global rules for {} set · {} of {} bytes\n{text}\n",
+            rules_label(block),
+            text.len(),
+            view.block_max_bytes
+        )
+    };
+    out.push_str(&rules_told(notified));
+    out
+}
+
+/// Who a save of the global rules told to read its role brief again.
+fn rules_told(notified: &[String]) -> String {
+    if notified.is_empty() {
+        "No running Chief, lead or Counsel was sent a note now; each team member reads the rules with its role brief.\n"
+            .to_owned()
+    } else {
+        format!("Told to read their role brief again: {}.\n", notified.join(", "))
+    }
 }
 
 /// A harness's models as a read listed them: one line each, as `--model` takes it, with its
@@ -696,6 +786,12 @@ fn reply_at(
             if !member.role.takes_tasks() =>
         {
             fresh_switched(member)
+        }
+        // One block set or cleared, as `cf4 rules set|clear <block>` does it.
+        (BoardCall::GlobalRulesSet { .. }, BoardReply::GlobalRules { settings, notified })
+            if RulesBlock::set_by(call).is_some() =>
+        {
+            global_rules_set(settings, RulesBlock::set_by(call).unwrap_or(RulesBlock::All), notified)
         }
         // Told to a task nobody has read yet: it went into its brief, read with the task.
         (BoardCall::Say { .. }, BoardReply::Task { task }) => {
@@ -1064,6 +1160,15 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
                 let ver = v.version.as_deref().unwrap_or("unknown");
                 let commit = v.commit.as_deref().unwrap_or("unknown");
                 let _ = writeln!(out, "  {:10} v{ver} ({commit}) — {}", v.name.as_str(), v.about);
+            }
+            out
+        }
+        // Every block; who was told, where a save told anyone. `cf4 rules set|clear` names its
+        // block ([`reply_at`]) and `cf4 rules show <block>` shows one ([`global_rules`]).
+        BoardReply::GlobalRules { settings, notified } => {
+            let mut out = global_rules(settings, None);
+            if !notified.is_empty() {
+                out.push_str(&rules_told(notified));
             }
             out
         }
@@ -2214,5 +2319,109 @@ mod tests {
         assert!(said.starts_with("T-2  in line  after T-1  Say hi  (needs T-1)\n"), "{said}");
         assert!(said.contains("Continues: T-1\n") && !said.contains("nobody"), "{said}");
         assert_eq!(route_line(&after, 0), None);
+    }
+
+    fn rules_view(all: &str, roles: &[(MemberRole, &str)]) -> GlobalRulesView {
+        let roles =
+            roles.iter().map(|(role, text)| cf_proto::RoleRules { role: *role, text: (*text).to_owned() }).collect();
+        GlobalRulesView { rules: cf_proto::GlobalRules { all: all.to_owned(), roles }, block_max_bytes: 2500 }
+    }
+
+    /// `cf4 rules`: each block with its size and what one may hold; one block alone; none at all
+    /// said plainly; and what a set or a clear did, with who was told (`GR-07`).
+    #[test]
+    fn the_global_rules_are_shown_block_by_block_with_their_size() {
+        let none = rules_view("", &[]);
+        assert_eq!(
+            global_rules(&none, None),
+            "No global rules set on this host (a block holds at most 2500 bytes).\n\
+             Set one with: cf4 rules set <all|role> \"<text>\"\n"
+        );
+        let some = rules_view(
+            "Be brief.",
+            &[(MemberRole::Worker, "Write tests first."), (MemberRole::Designer, "PNG only — é")],
+        );
+        let every = global_rules(&some, None);
+        assert_eq!(
+            every,
+            "Global rules on this host: each team member of every project reads the block for all roles and its \
+             role's with its role brief (a block holds at most 2500 bytes; keep secrets and tokens out).\n\
+             \nall (every role) · 9 bytes\nBe brief.\n\nworker · 18 bytes\nWrite tests first.\n\n\
+             designer (image designer) · 15 bytes\nPNG only — é\n"
+        );
+        // The host's reply to a read is shown so too.
+        let read = BoardReply::GlobalRules { settings: some.clone(), notified: Vec::new() };
+        assert_eq!(reply_for_call(Channel::Cli, None, &BoardCall::GlobalRulesGet, &read), every);
+        // One block, by the word it is named by; its size counted in UTF-8 bytes.
+        assert_eq!(
+            global_rules(&some, Some(RulesBlock::Role(MemberRole::Designer))),
+            "Global rules for designer (image designer) · 15 of 2500 bytes\nPNG only — é\n"
+        );
+        assert_eq!(
+            global_rules(&some, Some(RulesBlock::Role(MemberRole::Lead))),
+            "No global rules set for lead (a block holds at most 2500 bytes).\nSet them with: cf4 rules set lead \"<text>\"\n"
+        );
+        // Set: the block as the host keeps it, and who was told.
+        let set = BoardReply::GlobalRules {
+            settings: some.clone(),
+            notified: vec!["shop/@chief".to_owned(), "shop/@lead1".to_owned()],
+        };
+        let worker = RulesBlock::Role(MemberRole::Worker);
+        assert_eq!(
+            reply_for_call(Channel::Cli, None, &worker.set("Write tests first.".to_owned()), &set),
+            "Global rules for worker set · 18 of 2500 bytes\nWrite tests first.\n\
+             Told to read their role brief again: shop/@chief, shop/@lead1.\n"
+        );
+        // Cleared, and nobody running to tell.
+        let cleared = BoardReply::GlobalRules { settings: none, notified: Vec::new() };
+        assert_eq!(
+            reply_for_call(Channel::Cli, None, &RulesBlock::All.set(String::new()), &cleared),
+            "Global rules for all (every role) cleared.\nNo running Chief, lead or Counsel was sent a note now; \
+             each team member reads the rules with its role brief.\n"
+        );
+    }
+
+    /// The board's note that the global rules changed is stored as it reads on either channel;
+    /// an agent reading it is told how to read its brief again in its own (`GR-04`, `GR-07`).
+    #[test]
+    fn the_global_rules_note_says_how_to_read_the_brief_again_in_the_readers_channel() {
+        let changed = MessageView {
+            from: BOARD.to_owned(),
+            from_role: None,
+            to: "chief".to_owned(),
+            body: global_rules_changed_body().to_owned(),
+            ..note(MessageKind::Note, "chief", None)
+        };
+        let cli = message_for(Channel::Cli, &changed);
+        assert!(cli.ends_with(&format!("{}\n\nRe-read your role brief with: cf4 role.\n", changed.body)), "{cli}");
+        let mcp = message_for(Channel::Mcp, &changed);
+        assert!(mcp.ends_with("\n\nRe-read your role brief by calling `role_read`.\n"), "{mcp}");
+        assert!(!mcp.contains("cf4 "), "{mcp}");
+        // Another note of the board's, or those words from anyone else: no such line.
+        let other = MessageView { body: "The team changed since you last saw it.".to_owned(), ..changed.clone() };
+        let from_chief =
+            MessageView { from: "chief".to_owned(), from_role: Some(MemberRole::Chief), ..changed.clone() };
+        for message in [other, from_chief] {
+            for channel in [Channel::Cli, Channel::Mcp] {
+                let read = message_for(channel, &message);
+                assert!(!read.contains("cf4 role") && !read.contains("`role_read`"), "{read}");
+            }
+        }
+    }
+
+    /// `cf4 --json rules show <block>`: that block alone, named by the parts of the host's reply.
+    #[test]
+    fn one_block_of_global_rules_is_given_as_json_alone() {
+        let view =
+            rules_view("Be brief.", &[(MemberRole::Worker, "Write tests first."), (MemberRole::Lead, "Delegate.")]);
+        let one: serde_json::Value =
+            serde_json::from_str(&global_rules_block_json(&view, RulesBlock::Role(MemberRole::Worker))).unwrap();
+        assert_eq!(one, serde_json::json!({ "block": "worker", "text": "Write tests first.", "blockMaxBytes": 2500 }));
+        let all: serde_json::Value = serde_json::from_str(&global_rules_block_json(&view, RulesBlock::All)).unwrap();
+        assert_eq!(all, serde_json::json!({ "block": "all", "text": "Be brief.", "blockMaxBytes": 2500 }));
+        let none = global_rules_block_json(&view, RulesBlock::Role(MemberRole::Designer));
+        assert!(none.ends_with("}\n"), "{none}");
+        let none: serde_json::Value = serde_json::from_str(&none).unwrap();
+        assert_eq!(none, serde_json::json!({ "block": "designer", "text": "", "blockMaxBytes": 2500 }));
     }
 }

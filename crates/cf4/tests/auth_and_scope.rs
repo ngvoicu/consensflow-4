@@ -544,6 +544,227 @@ fn the_session_start_hook_answers_with_the_role_for_a_session_of_the_terminals_o
 }
 
 #[test]
+fn a_role_too_long_for_the_session_start_hook_is_pointed_to_in_the_terminals_own_channel() {
+    // A brief grown past what Muse Code takes of a hook (16,384 bytes), the user's global rules in
+    // it: the hook answers where to read it, never an answer its harness refuses (`GR-06`). The
+    // live brief and the role file are answered alike; no host runs here, so the file is read.
+    let tmp = tempfile::tempdir().unwrap();
+    let role = tmp.path().join("role.md");
+    std::fs::write(&role, format!("You are a lead.\n{}", "Rule with \"quotes\".\n".repeat(900))).unwrap();
+    let handed_in = tmp.path().join("handed.json");
+    std::fs::write(&handed_in, r#"{"hook_event_name":"SessionStart","session_id":"s-1"}"#).unwrap();
+    let hook = |channel: Option<&str>| -> String {
+        let mut program = without_inherited_cf4(Program::new("/bin/sh"))
+            .args(["-c", "\"$0\" \"$@\" < \"$HANDED\"", env!("CARGO_BIN_EXE_cf4")])
+            .args(["session-role", &role.to_string_lossy()])
+            .env("HANDED", &handed_in)
+            .env("CF4_SOCKET", tmp.path().join("no-host.sock"));
+        if let Some(channel) = channel {
+            program = program.env("CF4_CHANNEL", channel);
+        }
+        let done = program.output().unwrap();
+        assert_eq!(done.code, Some(0), "{channel:?}");
+        assert!(done.stderr.is_empty(), "{channel:?}: {done:?}");
+        String::from_utf8(done.stdout).unwrap()
+    };
+    use cf_engine::text::{role_brief_too_long_for_a_hook, Channel};
+    let cli = hook(Some("cli"));
+    assert_eq!(cli, cf_harness::session_role::answer(role_brief_too_long_for_a_hook(Channel::Cli)));
+    assert!(cli.contains("cf4 role") && !cli.contains("role_read"), "{cli}");
+    // A terminal with the board's tools, as `cf4` takes one that says no channel.
+    for channel in [Some("mcp"), None] {
+        let mcp = hook(channel);
+        assert_eq!(mcp, cf_harness::session_role::answer(role_brief_too_long_for_a_hook(Channel::Mcp)));
+        assert!(mcp.contains("`role_read`") && !mcp.contains("cf4 "), "{mcp}");
+    }
+    assert!(cli.len() < 1_000);
+}
+
+#[test]
+fn the_global_rules_are_the_persons_alone_and_reach_a_members_role_brief() {
+    // `cf4 rules` (`GR-07`): the person sets and clears them, for every project on the host; a
+    // team member may neither read nor change them, and reads its own two blocks in its brief.
+    let scene = Scene::new(Door::TypedLine);
+    scene.member("w1", "worker", &[]);
+    let none = "No global rules set on this host (a block holds at most 2500 bytes).";
+    assert!(scene.cf4(&["rules"]).starts_with(none));
+    // The Chief, its terminal running (a member's change is carried out only from one), is
+    // refused each: reading them, setting and clearing a block.
+    scene.cf4_as_chief(&["board"]);
+    for args in [
+        &["rules"][..],
+        &["rules", "show", "worker"],
+        &["rules", "set", "worker", "Sneaky."],
+        &["rules", "clear", "all"],
+    ] {
+        let (ok, out, err) = scene.cf4_as_raw("chief", args);
+        assert!(!ok && out.is_empty(), "{args:?}: {out}");
+        assert!(err.contains("only the person may"), "{args:?}: {err}");
+    }
+    let (ok, _, err) = scene.cf4_as_raw("w1", &["rules"]);
+    assert!(!ok && err.contains("only the person may read the global rules"), "{err}");
+    assert!(scene.cf4(&["rules"]).starts_with(none), "a member's call changed nothing");
+
+    // Set inline, and shown back as it was set.
+    let set = scene.cf4(&["rules", "set", "worker", "Write tests first."]);
+    assert!(set.starts_with("Global rules for worker set · 18 of 2500 bytes\nWrite tests first.\n"), "{set}");
+    assert_eq!(
+        scene.cf4(&["rules", "show", "worker"]),
+        "Global rules for worker · 18 of 2500 bytes\nWrite tests first.\n"
+    );
+    // From a file, normalized as the host keeps it; and from stdin.
+    let file = scene.root.join("all-rules.md");
+    std::fs::write(&file, "Use British spelling.\r\n\r\n").unwrap();
+    scene.cf4(&["rules", "set", "all", "--file", &file.to_string_lossy()]);
+    let piped = without_inherited_cf4(Program::new("/bin/sh"))
+        .args(["-c", "printf 'Delegate first.\\n' | \"$0\" rules set lead -", env!("CARGO_BIN_EXE_cf4")])
+        .env("CF4_SOCKET", &scene.host.socket)
+        .cwd(&scene.project)
+        .output()
+        .unwrap();
+    assert!(piped.success(), "{piped:?}");
+    let json: serde_json::Value = serde_json::from_str(&scene.cf4(&["--json", "rules"])).unwrap();
+    assert_eq!(json["reply"], "globalRules");
+    assert_eq!(json["settings"]["rules"]["all"], "Use British spelling.");
+    assert_eq!(json["settings"]["rules"]["roles"][0], serde_json::json!({ "role": "lead", "text": "Delegate first." }));
+    assert_eq!(
+        json["settings"]["rules"]["roles"][1],
+        serde_json::json!({ "role": "worker", "text": "Write tests first." })
+    );
+    assert_eq!(json["settings"]["blockMaxBytes"], 2500);
+
+    // The member's role brief ends with both of its blocks, and no other role's.
+    let role = || {
+        let (ok, role, err) = scene.cf4_as_raw("w1", &["role"]);
+        assert!(ok, "{err}");
+        role
+    };
+    let brief = role();
+    assert!(brief.contains("## User's global rules"), "{brief}");
+    assert!(brief.contains("### For all roles\n<user_rules>\nUse British spelling.\n</user_rules>"), "{brief}");
+    assert!(
+        brief.ends_with("### For your role (worker)\n<user_rules>\nWrite tests first.\n</user_rules>\n"),
+        "{brief}"
+    );
+    assert!(!brief.contains("Delegate first."), "{brief}");
+
+    // Cleared: gone from the brief, then all of it.
+    assert!(scene.cf4(&["rules", "clear", "worker"]).starts_with("Global rules for worker cleared.\n"));
+    let brief = role();
+    assert!(!brief.contains("For your role") && brief.contains("Use British spelling."), "{brief}");
+    scene.cf4(&["rules", "clear", "all"]);
+    scene.cf4(&["rules", "clear", "lead"]);
+    let brief = role();
+    assert!(!brief.contains("User's global rules") && !brief.contains("<user_rules>"), "{brief}");
+    assert!(scene.cf4(&["rules"]).starts_with(none));
+    // Past what a block holds: refused, and nothing kept.
+    let refused = scene.cf4_fails(&["rules", "set", "all", &"x".repeat(2501)]);
+    assert!(refused.contains("at most 2500 bytes"), "{refused}");
+    assert!(scene.cf4(&["rules"]).starts_with(none));
+}
+
+#[test]
+fn a_chief_that_has_read_is_told_to_read_its_brief_again_when_its_global_rules_change() {
+    // The board's note is stored as it reads on any channel; `cf4 inbox` adds how to read the
+    // brief again, on the command line (`GR-04`, `GR-07`).
+    let scene = Scene::new(Door::TypedLine);
+    let read = scene.o("chief-inbox.txt");
+    let step = format!("cf4 inbox >> {read}");
+    scene.member("chief", "chief", &[&step, &step]);
+    scene.cf4(&["say", "chief", "Hello there."]);
+    wait(20, "the Chief to have read", || scene.out("chief-inbox.txt").contains("Hello there."));
+    let set = scene.cf4(&["rules", "set", "chief", "Answer in one paragraph."]);
+    assert!(set.contains("\nTold to read their role brief again: ") && set.ends_with("/@chief.\n"), "{set}");
+    wait(20, "the Chief to have read the note", || scene.out("chief-inbox.txt").contains("cf4 role."));
+    let read = scene.out("chief-inbox.txt");
+    let told = format!("{}\n\nRe-read your role brief with: cf4 role.\n", cf_engine::text::global_rules_changed_body());
+    assert!(read.contains(&told), "{read}");
+}
+
+#[test]
+fn rules_text_is_checked_before_it_is_sent_and_one_block_is_shown_alone_as_json() {
+    let scene = Scene::new(Door::TypedLine);
+    let cf4 = env!("CARGO_BIN_EXE_cf4");
+    // `cf4 rules set <block> -` with stdin from `file`, through a shell, to `socket`.
+    let piped = |block: &str, file: &std::path::Path, socket: &std::path::Path| {
+        without_inherited_cf4(Program::new("/bin/sh"))
+            .args(["-c", "\"$0\" rules set \"$1\" - < \"$2\"", cf4, block, &file.to_string_lossy()])
+            .env("CF4_SOCKET", socket)
+            .cwd(&scene.project)
+            .output()
+            .unwrap()
+    };
+    let refused_with = |done: &cf_process::Finished, said: &str| {
+        let err = String::from_utf8_lossy(&done.stderr);
+        assert_eq!(done.code, Some(2), "{err}");
+        assert_eq!(err.lines().next(), Some(format!("cf4: {said}").as_str()), "{err}");
+    };
+
+    // Padding as large as cf4 reads (2 MiB) around one byte: that byte alone goes to the host.
+    let padded = scene.root.join("padded.md");
+    std::fs::write(&padded, format!("{}x", " ".repeat(2 * 1024 * 1024 - 1))).unwrap();
+    assert_eq!(std::fs::metadata(&padded).unwrap().len(), 2 * 1024 * 1024);
+    let set = scene.cf4(&["rules", "set", "all", "--file", &padded.to_string_lossy()]);
+    assert!(set.starts_with("Global rules for all (every role) set · 1 of 2500 bytes\nx\n"), "{set}");
+    let done = piped("lead", &padded, &scene.host.socket);
+    assert!(done.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    scene.cf4(&["rules", "set", "worker", "Write tests first."]);
+
+    // One block as JSON is that block alone; every block keeps the host's whole reply.
+    let one: serde_json::Value = serde_json::from_str(&scene.cf4(&["--json", "rules", "show", "worker"])).unwrap();
+    assert_eq!(one, serde_json::json!({ "block": "worker", "text": "Write tests first.", "blockMaxBytes": 2500 }));
+    let lead: serde_json::Value = serde_json::from_str(&scene.cf4(&["--json", "rules", "show", "lead"])).unwrap();
+    assert_eq!(lead["text"], "x");
+    for every in [&["--json", "rules"][..], &["--json", "rules", "show"]] {
+        let every: serde_json::Value = serde_json::from_str(&scene.cf4(every)).unwrap();
+        assert_eq!(every["reply"], "globalRules");
+        assert_eq!(every["settings"]["rules"]["all"], "x");
+        assert_eq!(every["settings"]["rules"]["roles"].as_array().map(Vec::len), Some(2), "{every}");
+    }
+
+    // Over what a block holds once trimmed: refused by cf4 itself, before any host is called,
+    // with the host's own words; from a file and piped alike.
+    let over = scene.root.join("over.md");
+    std::fs::write(&over, format!("\n\n  {}  \r\n", "y".repeat(2_501))).unwrap();
+    let nowhere = scene.root.join("no-host.sock");
+    let too_long = "Rules for all roles: A rules block may hold at most 2500 bytes (UTF-8); this one holds 2501.";
+    let from_file = without_inherited_cf4(Program::new(cf4))
+        .args(["rules", "set", "all", "--file", &over.to_string_lossy()])
+        .env("CF4_SOCKET", &nowhere)
+        .cwd(&scene.project)
+        .output()
+        .unwrap();
+    refused_with(&from_file, too_long);
+    refused_with(&piped("all", &over, &nowhere), too_long);
+
+    // Only whitespace, written, piped or from a file: one refusal, with how to empty a block.
+    let blank = scene.root.join("blank.md");
+    std::fs::write(&blank, " \r\n\t\n ").unwrap();
+    let empty = "the rules' text is empty after trimming; to remove the block use: cf4 rules clear worker";
+    let written = without_inherited_cf4(Program::new(cf4))
+        .args(["rules", "set", "worker", "  "])
+        .env("CF4_SOCKET", &scene.host.socket)
+        .cwd(&scene.project)
+        .output()
+        .unwrap();
+    refused_with(&written, empty);
+    refused_with(&piped("worker", &blank, &scene.host.socket), empty);
+    let from_file = without_inherited_cf4(Program::new(cf4))
+        .args(["rules", "set", "worker", "--file", &blank.to_string_lossy()])
+        .env("CF4_SOCKET", &scene.host.socket)
+        .cwd(&scene.project)
+        .output()
+        .unwrap();
+    refused_with(&from_file, empty);
+    // Nothing was changed by any of them.
+    assert_eq!(
+        scene.cf4(&["rules", "show", "worker"]),
+        "Global rules for worker · 18 of 2500 bytes\nWrite tests first.\n"
+    );
+    assert_eq!(scene.cf4(&["rules", "show", "all"]), "Global rules for all (every role) · 1 of 2500 bytes\nx\n");
+}
+
+#[test]
 fn session_role_hook_fetches_live_role_brief_from_host_when_reachable() {
     // Live Muse session-role refresh (`ARCH-16`): toggling `own-hands` on the Chief updates the
     // role text returned by `cf4 session-role` without restarting the harness, even when the

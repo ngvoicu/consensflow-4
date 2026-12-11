@@ -233,6 +233,18 @@ pub struct MemberLaunch<'a> {
     pub specmint: Option<&'a specmint::PlacedSpecmint>,
 }
 
+/// The most bytes a launch's command line may take with a role brief on it. Windows'
+/// `CreateProcess` takes 32,767 characters and POSIX `ARG_MAX` far more: half of Windows' bound
+/// leaves room for its quoting of `"` and `\`, the person's own flags and long paths (`A2-05`).
+/// A launch whose brief would pass it leaves the brief off and is not briefed: the board gives
+/// the brief with the first inbox instead.
+pub const ARGV_SAFE_BOUND: usize = 16_384;
+
+/// The bytes `program` and `args` take on a command line, each word with the space or NUL after it.
+pub fn argv_bytes(program: &str, args: &[String]) -> usize {
+    program.len() + 1 + args.iter().map(|arg| arg.len() + 1).sum::<usize>()
+}
+
 /// Whether `program` resolves to a Windows batch shim (`.cmd` or `.bat`, case-insensitive).
 pub fn is_batch_shim(program: &Path) -> bool {
     program

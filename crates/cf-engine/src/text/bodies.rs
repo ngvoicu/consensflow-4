@@ -588,6 +588,15 @@ pub fn team_changed_body(lines: &[String], roles: Option<&[MemberRole]>) -> Stri
     parts.join("\n")
 }
 
+/// Board note to a standing seat whose role brief changed with the user's global rules. One constant
+/// body: a second save while it is unread adds no second note, and how to re-read the brief is said
+/// on read in the reader's own channel ([`super::reread_role_brief`]).
+pub fn global_rules_changed_body() -> &'static str {
+    "The user changed the global rules that apply to you. Re-read your role brief now and follow its \
+     \"User's global rules\" section from here on: it replaces the rules you started with. If the section \
+     is gone, those rules no longer apply."
+}
+
 /// Board note to a running coordinator when the project's specs setting changed. `skill_file` is
 /// where the placed Specmint `SKILL.md` is, when there is one.
 pub fn specs_changed_body(effective: &cf_proto::EffectiveSpecs, skill_file: Option<&str>) -> String {

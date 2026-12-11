@@ -135,13 +135,25 @@ pub fn session_id_of(event: &[u8]) -> Option<String> {
 /// terminal's own, as it starts, comes back, is cleared or compacted; nothing for any other
 /// event, for a helper agent's session (an `agent_id`, a `parent_session_id`, or a child
 /// `root_conversation_id`), for an event that is no JSON, or for an empty role.
-pub fn answer_to(event: &[u8], role: &str) -> Option<String> {
+///
+/// A role whose answer would pass [`ANSWER_MOST`] (a live brief grown since the launch checked
+/// it, with the user's global rules) is answered with `instead`, a short pointer to where the
+/// agent reads its role: never an answer its harness refuses (`GR-06`).
+pub fn answer_to(event: &[u8], role: &str, instead: &str) -> Option<String> {
     if role.trim().is_empty() || event.len() as u64 > EVENT_MOST {
         return None;
     }
     let event: Value = serde_json::from_slice(event).ok()?;
     let starts = event.get("hook_event_name").and_then(Value::as_str) == Some("SessionStart");
-    (starts && !object_is_helper(&event) && !event.get("payload").is_some_and(object_is_helper)).then(|| answer(role))
+    if !starts || object_is_helper(&event) || event.get("payload").is_some_and(object_is_helper) {
+        return None;
+    }
+    let said = answer(role);
+    if said.len() <= ANSWER_MOST {
+        return Some(said);
+    }
+    let instead = answer(instead);
+    (instead.len() <= ANSWER_MOST).then_some(instead)
 }
 
 /// The hook's command, as a shell reads it: this launch's `cf4`, and the role's file.
@@ -369,12 +381,13 @@ mod tests {
     }
 
     const ROLE: &str = "You are a lead on a ConsensFlow board.\nSay \"hi\".";
+    const INSTEAD: &str = "Your role brief is too long to give here: read it with: cf4 role.";
 
     #[test]
     fn a_session_of_the_terminals_own_is_answered_with_the_role_and_nothing_else_is() {
         for source in ["startup", "resume", "clear", "compact"] {
             let event = json!({ "hook_event_name": "SessionStart", "source": source, "session_id": "s-1" });
-            let said = answer_to(event.to_string().as_bytes(), ROLE).expect(source);
+            let said = answer_to(event.to_string().as_bytes(), ROLE, INSTEAD).expect(source);
             assert!(!said.ends_with('\n'));
             let said: Value = serde_json::from_str(&said).unwrap();
             assert_eq!(said["hookSpecificOutput"]["hookEventName"], "SessionStart");
@@ -382,7 +395,7 @@ mod tests {
         }
         // Devin's event names no source; an empty helper field is none.
         let plain = json!({ "hook_event_name": "SessionStart", "session_id": "s-1", "agent_id": "", "parent_session_id": null });
-        assert_eq!(answer_to(plain.to_string().as_bytes(), ROLE), Some(answer(ROLE)));
+        assert_eq!(answer_to(plain.to_string().as_bytes(), ROLE, INSTEAD), Some(answer(ROLE)));
         // A helper agent's session, another event, no JSON, an empty role: nothing.
         for event in [
             json!({ "hook_event_name": "SessionStart", "session_id": "s-2", "agent_id": "a-1" }).to_string(),
@@ -391,10 +404,30 @@ mod tests {
             "not json".to_owned(),
             String::new(),
         ] {
-            assert_eq!(answer_to(event.as_bytes(), ROLE), None, "{event}");
+            assert_eq!(answer_to(event.as_bytes(), ROLE, INSTEAD), None, "{event}");
         }
         let start = json!({ "hook_event_name": "SessionStart", "session_id": "s-1" }).to_string();
-        assert_eq!(answer_to(start.as_bytes(), " \n"), None);
+        assert_eq!(answer_to(start.as_bytes(), " \n", INSTEAD), None);
+    }
+
+    /// A live role whose answer would pass what Muse Code takes of a hook is answered with the
+    /// pointer instead, counted after JSON's escaping; up to it, with the role itself (`GR-06`).
+    #[test]
+    fn a_role_past_what_a_hook_may_print_is_answered_with_where_to_read_it() {
+        let start = json!({ "hook_event_name": "SessionStart", "session_id": "s-1" }).to_string();
+        let room = ANSWER_MOST - answer("").len();
+        let fits = "é".repeat(room / 2);
+        let said = answer_to(start.as_bytes(), &fits, INSTEAD).unwrap();
+        assert_eq!((said.len(), said), (ANSWER_MOST - room % 2, answer(&fits)));
+        let past = "a".repeat(room + 1);
+        assert_eq!(answer_to(start.as_bytes(), &past, INSTEAD), Some(answer(INSTEAD)));
+        // Quotes and backslashes are counted as JSON escapes them, twice their size.
+        assert_eq!(answer_to(start.as_bytes(), &"\"\\".repeat(room / 2), INSTEAD), Some(answer(INSTEAD)));
+        // A pointer that would not fit either is not given: nothing is said.
+        assert_eq!(answer_to(start.as_bytes(), &past, &past), None);
+        // Only a session's start is answered, whatever the size.
+        let stop = json!({ "hook_event_name": "Stop", "session_id": "s-1" }).to_string();
+        assert_eq!(answer_to(stop.as_bytes(), &past, INSTEAD), None);
     }
 
     #[test]
@@ -494,7 +527,8 @@ mod tests {
         assert_eq!(
             answer_to(
                 br#"{"hook_event_name":"SessionStart","conversation_id":"child","root_conversation_id":"root"}"#,
-                ROLE
+                ROLE,
+                INSTEAD
             ),
             None
         );

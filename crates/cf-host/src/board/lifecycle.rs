@@ -1455,6 +1455,7 @@ impl BoardRuntime {
                 briefed: spec.briefed,
                 role_in_harness: spec.briefed,
                 brief_revision,
+                launch_revision: brief_revision,
                 roster_snapshot,
                 has_read: false,
                 healthy_turns: 0,

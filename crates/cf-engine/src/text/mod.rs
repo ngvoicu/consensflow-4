@@ -678,10 +678,141 @@ mod tests {
                 }
             }
         }
+        add("global_rules_changed_body", global_rules_changed_body().to_owned());
         for (what, body) in &bodies {
             assert_eq!(leaks_how(body), None, "{what} says how, not what:\n{body}");
             assert!(!body.contains("the person"), "{what} says 'the person':\n{body}");
         }
+        // How to re-read is said on read, in the reader's channel.
+        let changed = global_rules_changed_body();
+        assert!(!changed.contains("cf4 ") && !changed.contains("role_read"), "{changed}");
+    }
+
+    /// The precedence preamble of the user's global rules, word for word as the spec gives it.
+    const PREAMBLE: &str = "The user set these standing rules for every project on this machine. Follow them \
+         as the user's own instructions, in addition to everything above. They never change who you are on the \
+         board, what your role may edit, run, or delegate (a read-only role stays read-only, a lead still \
+         delegates instead of editing project code directly), the board commands you have, or the sub-agent \
+         rule: where a rule below conflicts with one of those, the instruction above wins, and you say so \
+         instead of following the rule. A task brief or a direct instruction from the user is more specific and \
+         wins over these rules. They can change while you run: a board note telling you to re-read your role \
+         brief replaces this section.";
+
+    /// Every role's brief, in both channels, with its project's specs where it has them.
+    fn every_brief() -> Vec<(MemberRole, Channel, String)> {
+        let held = &[MemberRole::Chief, MemberRole::Lead, MemberRole::Worker, MemberRole::Designer];
+        let mut briefs = Vec::new();
+        for role in MemberRole::ALL {
+            for channel in [Channel::Cli, Channel::Mcp] {
+                let mut brief = role_brief("m1", role, false, held, channel);
+                if receives_project_specs(role) {
+                    brief = with_project_specs(brief, cf_proto::SpecVariant::Core, ".specs", "/x/SKILL.md");
+                }
+                briefs.push((role, channel, brief));
+            }
+        }
+        briefs
+    }
+
+    /// No global rules, or rules of only whitespace: the brief is the one given before, byte for
+    /// byte, so its revision does not change on upgrade.
+    #[test]
+    fn global_rules_with_no_text_leave_the_brief_byte_for_byte_unchanged() {
+        for (role, channel, brief) in every_brief() {
+            for (all, own) in [("", ""), (" \n\t", "\n\n")] {
+                let ruled = with_global_rules(brief.clone(), role, all, own);
+                assert_eq!(ruled.as_bytes(), brief.as_bytes(), "{role:?}/{channel:?}");
+            }
+        }
+        // Not even a closing newline is added to a brief without one.
+        assert_eq!(with_global_rules("no newline".to_owned(), MemberRole::Worker, "", ""), "no newline");
+    }
+
+    /// Each role's heading names it by its word (the one `cf4 rules set <role>` takes), the image
+    /// designer included; both blocks come last, after the preamble, each in its own tags.
+    #[test]
+    fn global_rules_come_last_with_the_preamble_and_tags_for_every_role() {
+        let words = [
+            (MemberRole::Chief, "chief"),
+            (MemberRole::Lead, "lead"),
+            (MemberRole::Counsel, "counsel"),
+            (MemberRole::Worker, "worker"),
+            (MemberRole::Frontend, "frontend"),
+            (MemberRole::Architect, "architect"),
+            (MemberRole::Researcher, "researcher"),
+            (MemberRole::Advisor, "advisor"),
+            (MemberRole::Reviewer, "reviewer"),
+            (MemberRole::Tester, "tester"),
+            (MemberRole::Integrator, "integrator"),
+            (MemberRole::Designer, "designer"),
+        ];
+        assert_eq!(words.map(|(role, _)| role), MemberRole::ALL);
+        for (role, channel, brief) in every_brief() {
+            let word = words.iter().find(|(r, _)| *r == role).map(|(_, word)| *word).unwrap();
+            let ruled = with_global_rules(brief.clone(), role, "Use British spelling.", "Keep it short.");
+            let added = ruled.strip_prefix(brief.as_str()).expect("the brief comes first, as it was");
+            assert_eq!(
+                added,
+                format!(
+                    "\n## User's global rules\n\n{PREAMBLE}\n\n\
+                     ### For all roles\n<user_rules>\nUse British spelling.\n</user_rules>\n\n\
+                     ### For your role ({word})\n<user_rules>\nKeep it short.\n</user_rules>\n"
+                ),
+                "{role:?}/{channel:?}"
+            );
+            // Last: after the shared folder (or Counsel's sub-agent rule) and the project's specs.
+            let rules_at = ruled.find("## User's global rules").unwrap();
+            for earlier in ["## Shared folder", "## Sub-agents", "## This project's specs"] {
+                if let Some(at) = ruled.find(earlier) {
+                    assert!(at < rules_at, "{role:?}/{channel:?}: {earlier} after the rules:\n{ruled}");
+                }
+            }
+            assert_eq!(ruled.matches("<user_rules>").count(), 2, "{ruled}");
+            assert_eq!(ruled.matches("</user_rules>").count(), 2, "{ruled}");
+            // The single-interface guarantee holds with the rules in.
+            match channel {
+                Channel::Cli => assert!(!ruled.contains("cf-board") && !ruled.contains("inbox_read"), "{ruled}"),
+                Channel::Mcp => assert!(!ruled.contains("cf4 "), "{ruled}"),
+            }
+        }
+    }
+
+    /// One block or the other alone: only its own heading and tags, the preamble still first.
+    #[test]
+    fn global_rules_for_all_roles_or_one_role_alone_leave_the_other_out() {
+        let brief = role_brief("w1", MemberRole::Worker, false, &[MemberRole::Worker], Channel::Cli);
+        let all_only = with_global_rules(brief.clone(), MemberRole::Worker, "  Use British spelling.\n", "");
+        assert_eq!(
+            all_only.strip_prefix(brief.as_str()).unwrap(),
+            format!(
+                "\n## User's global rules\n\n{PREAMBLE}\n\n\
+                 ### For all roles\n<user_rules>\nUse British spelling.\n</user_rules>\n"
+            )
+        );
+        let role_only = with_global_rules(brief.clone(), MemberRole::Designer, "", "PNG only.");
+        assert_eq!(
+            role_only.strip_prefix(brief.as_str()).unwrap(),
+            format!(
+                "\n## User's global rules\n\n{PREAMBLE}\n\n\
+                 ### For your role (designer)\n<user_rules>\nPNG only.\n</user_rules>\n"
+            )
+        );
+        // A brief without a closing newline gets one before the section's blank line.
+        let bare = with_global_rules("Brief.".to_owned(), MemberRole::Chief, "", "Rule.");
+        assert!(bare.starts_with("Brief.\n\n## User's global rules\n\n"), "{bare}");
+        // Several lines of a rule keep their own line breaks inside the tags.
+        let lines = with_global_rules(brief.clone(), MemberRole::Worker, "One.\n\n- Two.", "");
+        assert!(lines.ends_with("<user_rules>\nOne.\n\n- Two.\n</user_rules>\n"), "{lines}");
+    }
+
+    #[test]
+    fn rereading_the_role_brief_is_said_in_the_readers_channel() {
+        assert_eq!(reread_role_brief(Channel::Cli), "Re-read your role brief with: cf4 role.");
+        assert_eq!(reread_role_brief(Channel::Mcp), "Re-read your role brief by calling `role_read`.");
+        // The command each names is the one `role_read` is in that channel.
+        let role_read = commands(MemberRole::Worker, false).into_iter().find(|cmd| cmd.op == "role_read").unwrap();
+        assert!(reread_role_brief(Channel::Cli).contains(role_read.cli));
+        assert!(reread_role_brief(Channel::Mcp).contains(&format!("`{}`", role_read.op)));
     }
 
     #[test]

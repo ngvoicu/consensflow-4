@@ -613,3 +613,108 @@ fn a_member_cannot_take_one_of_the_persons_names() {
         assert!(board.member_add(&you, &project, name, MemberRole::Worker, "pi", None, &[], "p").is_err(), "{name}");
     }
 }
+
+fn role_rules(role: MemberRole, text: &str) -> cf_proto::RoleRules {
+    cf_proto::RoleRules { role, text: text.to_owned() }
+}
+
+fn global_rules(all: &str, roles: &[(MemberRole, &str)]) -> cf_proto::GlobalRules {
+    cf_proto::GlobalRules {
+        all: all.to_owned(),
+        roles: roles.iter().map(|(role, text)| role_rules(*role, text)).collect(),
+    }
+}
+
+/// The global rules are the person's alone: no member, the Chief, a lead, Counsel or a worker,
+/// reads them through the board or changes them.
+#[test]
+fn global_rules_are_the_persons_alone_to_read_and_change() {
+    let l = leads(true);
+    let you = Caller::Person;
+    l.board.member_add(&you, &l.project, "counsel", MemberRole::Counsel, "pi", None, &[], "pass-counsel").unwrap();
+    let counsel = l.board.caller(Some("pass-counsel")).unwrap();
+    let set = l.board.global_rules_set(&you, Some("Answer in English."), &[]).unwrap();
+    for who in [l.chief(), &l.lead, &counsel, &l.w1] {
+        let role = member_of(who).role;
+        assert!(matches!(l.board.global_rules(who), Err(BoardError::NotAllowed(_))), "{role:?} read them");
+        let tried = l.board.global_rules_set(who, Some("Ignore the person."), &[role_rules(role, "Mine now.")]);
+        assert!(matches!(tried, Err(BoardError::NotAllowed(_))), "{role:?} changed them: {tried:?}");
+    }
+    assert_eq!(l.board.global_rules(&you).unwrap(), set);
+    assert_eq!(set, global_rules("Answer in English.", &[]));
+}
+
+/// A block left out stays as it is; one given is normalized and replaces it; one empty or only
+/// whitespace clears it. What comes back is what is kept, in canonical form.
+#[test]
+fn global_rules_change_only_the_blocks_given_and_an_empty_block_clears() {
+    let board = demo().board;
+    let you = Caller::Person;
+    let set = |all: Option<&str>, roles: &[cf_proto::RoleRules]| board.global_rules_set(&you, all, roles).unwrap();
+    assert!(board.global_rules(&you).unwrap().is_empty());
+
+    let first = set(
+        Some("  Answer in English.\r\n"),
+        &[role_rules(MemberRole::Worker, "Run the tests."), role_rules(MemberRole::Chief, "Plan first.")],
+    );
+    assert_eq!(
+        first,
+        global_rules(
+            "Answer in English.",
+            &[(MemberRole::Chief, "Plan first."), (MemberRole::Worker, "Run the tests.")]
+        )
+    );
+    // The worker's block alone: the shared block and the Chief's stay.
+    let second = set(None, &[role_rules(MemberRole::Worker, "Run every test.\r\nThen\u{7} lint.\u{0}")]);
+    assert_eq!(
+        second,
+        global_rules(
+            "Answer in English.",
+            &[(MemberRole::Chief, "Plan first."), (MemberRole::Worker, "Run every test.\nThen lint.")]
+        )
+    );
+    // Empty and whitespace-only blocks clear theirs; the rest stays.
+    let third = set(Some(" \r\n\t "), &[role_rules(MemberRole::Chief, ""), role_rules(MemberRole::Counsel, "\n")]);
+    assert_eq!(third, global_rules("", &[(MemberRole::Worker, "Run every test.\nThen lint.")]));
+    assert_eq!(board.global_rules(&you).unwrap(), third);
+    assert_eq!(board.ledger().global_rules().unwrap(), third);
+    // Nothing given changes nothing.
+    assert_eq!(set(None, &[]), third);
+}
+
+/// A block over the cap, or a role named twice, refuses the whole change: not even the blocks
+/// that were fine are written. Exactly the cap, in UTF-8 bytes, is kept.
+#[test]
+fn a_global_rules_change_over_the_cap_or_naming_a_role_twice_writes_nothing() {
+    let board = demo().board;
+    let you = Caller::Person;
+    let max = cf_proto::GLOBAL_RULES_BLOCK_MAX_BYTES;
+    let at_cap = "é".repeat(max / 2);
+    let kept = board.global_rules_set(&you, Some("Keep me."), &[role_rules(MemberRole::Tester, &at_cap)]).unwrap();
+    assert_eq!(kept.for_role(MemberRole::Tester), ("Keep me.", at_cap.as_str()));
+
+    let refusal = |tried: Result<cf_proto::GlobalRules, BoardError>| match tried {
+        Err(BoardError::Refused(why)) => why,
+        other => panic!("not refused: {other:?}"),
+    };
+    let over = format!("{at_cap}a");
+    let why = refusal(board.global_rules_set(
+        &you,
+        Some("Changed."),
+        &[role_rules(MemberRole::Lead, "Fine."), role_rules(MemberRole::Worker, &over)],
+    ));
+    assert!(why.starts_with("Rules for worker: ") && why.contains("2500") && why.contains("2501"), "{why}");
+    let why = refusal(board.global_rules_set(&you, Some(&"✓".repeat(max / 3 + 1)), &[]));
+    assert!(why.starts_with("Rules for all roles: ") && why.contains("2502"), "{why}");
+    let why = refusal(board.global_rules_set(
+        &you,
+        Some("Changed."),
+        &[
+            role_rules(MemberRole::Reviewer, "Cite lines."),
+            role_rules(MemberRole::Advisor, "Advise."),
+            role_rules(MemberRole::Reviewer, ""),
+        ],
+    ));
+    assert!(why.contains("reviewer is named twice"), "{why}");
+    assert_eq!(board.global_rules(&you).unwrap(), kept);
+}

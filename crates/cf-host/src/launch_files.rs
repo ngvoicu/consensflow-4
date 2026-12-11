@@ -96,67 +96,218 @@ mod tests {
         assert_eq!(OwnRead::Unread.as_own(), cf_harness::OwnSettings::Unread);
     }
 
-    #[test]
-    fn every_roles_text_fits_what_a_session_start_hook_may_print() {
-        // Muse Code refuses a hook's output past 16,384 bytes, and a launch whose role would not
-        // fit gives it with the first inbox instead: none does. Every role, with every role
-        // held on the team (the longest the Chief's list of them makes it).
-        use cf_proto::MemberRole::*;
-        let all =
-            [Chief, Lead, Worker, Frontend, Architect, Researcher, Advisor, Reviewer, Tester, Integrator, Designer];
-        let mut longest = 0;
-        for role in all {
+    /// The most of the role's rule agy reads whole: past 24,000 bytes its body is cut at a line
+    /// (agy 1.5.29, `[GR-01]`). The role's rule is written as it is, unescaped.
+    const AGY_RULE_MOST: usize = 24_000;
+
+    /// A block of global rules as full as the board keeps one: `pattern` again and again, to
+    /// exactly `GLOBAL_RULES_BLOCK_MAX_BYTES`, ending in no space, so nothing of it is trimmed.
+    fn full_block(pattern: &str) -> String {
+        let most = cf_proto::GLOBAL_RULES_BLOCK_MAX_BYTES;
+        let mut block = String::new();
+        for c in pattern.chars().cycle() {
+            if block.len() + c.len_utf8() >= most {
+                break;
+            }
+            block.push(c);
+        }
+        while block.len() < most {
+            block.push('.');
+        }
+        assert_eq!(cf_proto::check_rules_block(&block).as_deref(), Ok(block.as_str()));
+        block
+    }
+
+    /// Rules as a person writes them, in several scripts and with a quote or two; and rules of
+    /// nothing but what TOML and JSON escape, which take twice their size there.
+    fn rules_kinds() -> [(&'static str, String); 2] {
+        [
+            (
+                "prose",
+                full_block(
+                    "Prefer small, reviewed changes — keep the café’s naïve résumé “as is”, say \"why\", 日本語 too.\n",
+                ),
+            ),
+            ("escapes", full_block("\"\\\n")),
+        ]
+    }
+
+    /// Every role's brief at its longest, in both channels and with "do with your own hands" on and
+    /// off: every role held on the team, its project's specs where it has them (the longest
+    /// skill), and `rules` filling both global-rules blocks.
+    fn worst_briefs(rules: &str) -> Vec<(cf_proto::MemberRole, bool, cf_engine::text::Channel, String)> {
+        use cf_engine::text::{self, Channel};
+        use cf_proto::MemberRole;
+        let skill = "/Users/example-user/Library/Application Support/ConsensFlow4/skills/specmint/SKILL.md";
+        let mut briefs = Vec::new();
+        for role in MemberRole::ALL {
             for own_hands in [true, false] {
-                let brief =
-                    cf_engine::text::role_brief(role.word(), role, own_hands, &all, cf_engine::text::Channel::Cli);
-                let said = cf_harness::session_role::answer(&brief).len();
-                assert!(said <= cf_harness::session_role::ANSWER_MOST, "{role:?} {own_hands}: {said}");
-                longest = longest.max(said);
+                for channel in [Channel::Cli, Channel::Mcp] {
+                    let mut brief = text::role_brief(role.word(), role, own_hands, &MemberRole::ALL, channel);
+                    if text::receives_project_specs(role) {
+                        brief = cf_proto::SpecVariant::ALL
+                            .iter()
+                            .map(|variant| text::with_project_specs(brief.clone(), *variant, ".specs", skill))
+                            .max_by_key(String::len)
+                            .unwrap();
+                    }
+                    briefs.push((role, own_hands, channel, text::with_global_rules(brief, role, rules, rules)));
+                }
             }
         }
-        eprintln!("the longest role's answer: {longest} bytes");
+        briefs
+    }
+
+    /// The board's own server and pane settings, as a launch on a Mac has them.
+    fn board_server() -> (cf_harness::McpServer, Vec<(String, String)>) {
+        let socket = "/Users/example-user/Library/Application Support/ConsensFlow4/host.sock";
+        let pass = "rg-6f1c2a8e-3b4d-4e5f-9a0b-1c2d3e4f5a6b";
+        let cf4 = "/Applications/ConsensFlow4.app/Contents/MacOS/cf4";
+        let pair = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+        let server = cf_harness::McpServer {
+            name: "cf-board".to_owned(),
+            command: cf4.to_owned(),
+            args: vec!["mcp".to_owned()],
+            env: vec![
+                pair("CF4_SOCKET", socket),
+                pair("CF4_MEMBER", pass),
+                pair("CF4_ROLE", "integrator"),
+                pair("CF4_CHANNEL", "mcp"),
+            ],
+        };
+        let env = vec![
+            pair("CF4_SOCKET", socket),
+            pair("CF4_MEMBER", pass),
+            pair("CF4_ROLE", "integrator"),
+            pair("CF4_CHANNEL", "mcp"),
+            pair("CF4_TASK", "12345"),
+            pair("PATH", "/Applications/ConsensFlow4.app/Contents/MacOS:/opt/homebrew/bin:/usr/bin:/bin"),
+        ];
+        (server, env)
+    }
+
+    fn member_launch<'a>(
+        brief: &'a str,
+        server: &'a cf_harness::McpServer,
+        env: &'a [(String, String)],
+    ) -> cf_harness::MemberLaunch<'a> {
+        cf_harness::MemberLaunch {
+            model: Some("gpt-5.4"),
+            effort: Some("high"),
+            args: &[],
+            cwd: Path::new("/Users/example-user/Projects/a-project-with-a-rather-long-name"),
+            launch_dir: Path::new("/Users/example-user/.consensflow4/launches/a-project/integrator-T-12345"),
+            cf4: Path::new("/Applications/ConsensFlow4.app/Contents/MacOS/cf4"),
+            agent_env: env,
+            mcp: Some(server),
+            role_brief: brief,
+            own_settings: cf_harness::OwnSettings::None,
+            conversation: Some(cf_harness::Conversation::New { name: "0b9e6c1e-7d2f-4a8b-9c3d-5e6f7a8b9c0d" }),
+            via_batch_shim: false,
+            specmint: None,
+        }
+    }
+
+    #[test]
+    fn every_roles_text_fits_what_a_session_start_hook_may_print() {
+        // Muse Code refuses a hook's output past 16,384 bytes. Every role at its longest, in both
+        // channels, with both blocks of the user's global rules full (`GR-06`): rules a person
+        // writes fit. Rules of only quotes, backslashes and line ends, which JSON doubles, may
+        // not: a launch then gives the role with the first inbox (no role hook), and the live
+        // hook points to where to read it. Never an answer Muse Code refuses.
+        use cf_harness::session_role::{answer, answer_to, ANSWER_MOST};
+        use cf_harness::Harness as _;
+        let (server, env) = board_server();
+        let start = br#"{"hook_event_name":"SessionStart","session_id":"s-1"}"#;
+        let mut longest = std::collections::BTreeMap::new();
+        let mut past = 0;
+        for (kind, rules) in rules_kinds() {
+            for (role, own_hands, channel, brief) in worst_briefs(&rules) {
+                let said = answer(&brief).len();
+                let at = format!("{kind} {role:?} own_hands={own_hands} {channel:?}: {said} bytes");
+                let most = longest.entry((kind, format!("{channel:?}"))).or_insert(0);
+                *most = (*most).max(said);
+                let instead = cf_engine::text::role_brief_too_long_for_a_hook(channel);
+                let live = answer_to(start, &brief, instead).unwrap();
+                let muse = cf_harness::Muse.launch(&member_launch(&brief, &server, &env));
+                let role_file = muse.files.iter().any(|file| file.path.ends_with("role.md"));
+                assert!(live.len() <= ANSWER_MOST, "{at}");
+                if said <= ANSWER_MOST {
+                    assert_eq!(live, answer(&brief), "{at}");
+                    // On Windows Muse Code runs no role hook (cmd.exe quotes no word of it): it
+                    // is briefed with its first inbox there, its role file never written.
+                    let hooked = !cfg!(windows);
+                    assert_eq!((muse.briefed, role_file), (hooked, hooked), "{at}");
+                } else {
+                    assert_eq!(kind, "escapes", "rules a person writes fit: {at}");
+                    assert_eq!(live, answer(instead), "{at}");
+                    assert!(!muse.briefed && !role_file, "{at}");
+                    past += 1;
+                }
+            }
+        }
+        // The escapes' longest briefs do pass it: both fallbacks are taken here, not only named.
+        assert!(past > 0, "{longest:?}");
+        eprintln!("the longest role's hook answer by rules and channel (of {ANSWER_MOST}): {longest:?}; {past} past");
     }
 
     #[test]
     fn codex_and_claude_launch_argv_stay_safely_within_os_bounds() {
-        use cf_harness::{Claude, Codex, MemberLaunch, OwnSettings};
-        use cf_proto::MemberRole::*;
-        // Windows CreateProcess max is 32,767 chars (and POSIX ARG_MAX is much larger); keeping
-        // full argv well under 16 KiB preserves headroom for user flags & env paths (`A2-05`, `#40`).
-        const ARGV_SAFE_BOUND: usize = 16_384;
-        let all =
-            [Chief, Lead, Worker, Frontend, Architect, Researcher, Advisor, Reviewer, Tester, Integrator, Designer];
-        for role in all {
-            for own_hands in [true, false] {
-                let brief =
-                    cf_engine::text::role_brief(role.word(), role, own_hands, &all, cf_engine::text::Channel::Cli);
-                let launch = MemberLaunch {
-                    model: Some("gpt-5.4"),
-                    effort: Some("high"),
-                    args: &[],
-                    cwd: Path::new("/Users/example/project"),
-                    launch_dir: Path::new("/Users/example/.consensflow4/launches/demo/member"),
-                    cf4: Path::new("/Applications/ConsensFlow4.app/Contents/MacOS/cf4"),
-                    agent_env: &[("CF4_MEMBER".to_owned(), "rg-token".to_owned())],
-                    mcp: None,
-                    role_brief: &brief,
-                    own_settings: OwnSettings::None,
-                    conversation: None,
-                    via_batch_shim: false,
-                    specmint: None,
-                };
-                for harness in [&Codex as &dyn cf_harness::Harness, &Claude as &dyn cf_harness::Harness] {
+        // A launch's whole command line stays within `ARGV_SAFE_BOUND` (`A2-05`, `#40`), every role
+        // at its longest with both blocks of the user's global rules full, in both channels
+        // (`GR-06`). Rules a person writes leave Codex briefed on its command line; rules of only
+        // quotes, backslashes and line ends, which TOML doubles, may leave its brief off, for the
+        // first inbox to give. Claude Code is handed a file, briefed either way.
+        use cf_harness::{argv_bytes, Claude, Codex, Harness, ARGV_SAFE_BOUND};
+        let (server, env) = board_server();
+        let mut longest = std::collections::BTreeMap::new();
+        let mut past = 0;
+        for (kind, rules) in rules_kinds() {
+            for (role, own_hands, channel, brief) in worst_briefs(&rules) {
+                let launch = member_launch(&brief, &server, &env);
+                for harness in [&Codex as &dyn Harness, &Claude as &dyn Harness] {
                     let spec = harness.launch(&launch);
-                    assert!(spec.briefed, "{} {role:?} {own_hands}", harness.id());
-                    let bytes: usize = spec.args.iter().map(|a| a.len() + 1).sum();
-                    assert!(
-                        bytes <= ARGV_SAFE_BOUND,
-                        "{} {role:?} (own_hands={own_hands}) argv too large: {bytes} > {ARGV_SAFE_BOUND}",
-                        harness.id()
-                    );
+                    let bytes = argv_bytes(&spec.program, &spec.args);
+                    let at =
+                        format!("{} {kind} {role:?} own_hands={own_hands} {channel:?}: {bytes} bytes", harness.id());
+                    assert!(bytes <= ARGV_SAFE_BOUND, "{at}");
+                    let instructions = spec.args.iter().any(|arg| arg.starts_with("developer_instructions="));
+                    assert_eq!(instructions, harness.id() == "codex" && spec.briefed, "{at}");
+                    if spec.briefed {
+                        let most = longest.entry((harness.id(), kind, format!("{channel:?}"))).or_insert(0);
+                        *most = (*most).max(bytes);
+                    } else {
+                        assert!(harness.id() == "codex" && kind == "escapes", "{at}");
+                        past += 1;
+                    }
                 }
             }
         }
+        // The escapes' longest briefs do pass it: the fallback is taken here, not only named.
+        assert!(past > 0, "{longest:?}");
+        eprintln!(
+            "the longest briefed command line by rules and channel (of {ARGV_SAFE_BOUND}): {longest:?}; {past} past"
+        );
+    }
+
+    #[test]
+    fn every_roles_rule_file_stays_within_what_agy_reads_whole() {
+        // agy cuts a rule's body past 24,000 bytes (`[GR-01]`); the role's rule is written
+        // unescaped, so with both blocks of global rules full every role keeps ~10 KB of room,
+        // and agy needs no fallback of its own (`GR-06`).
+        use cf_harness::Harness as _;
+        let (server, env) = board_server();
+        let mut longest = 0;
+        for (kind, rules) in rules_kinds() {
+            for (role, own_hands, channel, brief) in worst_briefs(&rules) {
+                let spec = cf_harness::Agy.launch(&member_launch(&brief, &server, &env));
+                let rule = spec.files.iter().find(|file| file.path.ends_with("consensflow-role.md")).unwrap();
+                let at = format!("{kind} {role:?} own_hands={own_hands} {channel:?}: {} bytes", rule.contents.len());
+                assert!(spec.briefed && rule.contents.len() <= AGY_RULE_MOST, "{at}");
+                longest = longest.max(rule.contents.len());
+            }
+        }
+        eprintln!("the longest role's agy rule (of {AGY_RULE_MOST}): {longest} bytes");
     }
 
     #[cfg(unix)]

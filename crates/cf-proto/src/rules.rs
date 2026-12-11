@@ -1,0 +1,222 @@
+//! The person's global rules: standing instructions for every project on this host, one block
+//! shared by all roles and one block for each role, added last to each member's role brief.
+//!
+//! Each block is plain text the person writes, normalized and capped by [`check_rules_block`].
+//! Only the person reads or changes them; no agent has a call for either.
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::board::MemberRole;
+
+/// The most one rules block may hold, in UTF-8 bytes after [`check_rules_block`] normalizes it.
+pub const GLOBAL_RULES_BLOCK_MAX_BYTES: usize = 2_500;
+
+/// The rules block for one role.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RoleRules {
+    pub role: MemberRole,
+    pub text: String,
+}
+
+/// The global rules: the block for all roles, and a block for each role that has one. Its
+/// canonical form ([`GlobalRules::canonical`]) holds only non-empty blocks, roles in
+/// [`MemberRole::ALL`] order, each role once.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GlobalRules {
+    #[serde(default)]
+    pub all: String,
+    #[serde(default)]
+    pub roles: Vec<RoleRules>,
+}
+
+impl GlobalRules {
+    /// The two blocks a member of `role` is given: the one for all roles, and its role's own
+    /// (`""` where there is none).
+    pub fn for_role(&self, role: MemberRole) -> (&str, &str) {
+        let own = self.roles.iter().rev().find(|rules| rules.role == role).map_or("", |rules| rules.text.as_str());
+        (self.all.as_str(), own)
+    }
+
+    /// Whether no block holds any text.
+    pub fn is_empty(&self) -> bool {
+        self.all.is_empty() && self.roles.iter().all(|rules| rules.text.is_empty())
+    }
+
+    /// The same rules in canonical form: empty blocks left out, roles in [`MemberRole::ALL`]
+    /// order, and a role named twice kept once, with its later text.
+    pub fn canonical(self) -> Self {
+        let mut by_role: [Option<String>; MemberRole::ALL.len()] = Default::default();
+        for rules in self.roles {
+            if let Some(at) = MemberRole::ALL.iter().position(|role| *role == rules.role) {
+                by_role[at] = Some(rules.text);
+            }
+        }
+        let roles = MemberRole::ALL
+            .into_iter()
+            .zip(by_role)
+            .filter_map(|(role, text)| text.filter(|text| !text.is_empty()).map(|text| RoleRules { role, text }))
+            .collect();
+        Self { all: self.all, roles }
+    }
+}
+
+/// The global rules as the host holds them, with the most one block may hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GlobalRulesView {
+    pub rules: GlobalRules,
+    pub block_max_bytes: u32,
+}
+
+/// Normalizes one rules block and checks its size: `\r\n` and a stray `\r` become `\n`, control
+/// characters other than `\n` and `\t` are taken out, and the text is trimmed. Refused when what
+/// is left is over [`GLOBAL_RULES_BLOCK_MAX_BYTES`] UTF-8 bytes. Empty (or only whitespace)
+/// comes back as `""`, which clears the block.
+pub fn check_rules_block(raw: &str) -> Result<String, String> {
+    let lines = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let kept: String = lines.chars().filter(|c| matches!(c, '\n' | '\t') || !c.is_control()).collect();
+    let text = kept.trim();
+    if text.len() > GLOBAL_RULES_BLOCK_MAX_BYTES {
+        return Err(format!(
+            "A rules block may hold at most {GLOBAL_RULES_BLOCK_MAX_BYTES} bytes (UTF-8); this one holds {}.",
+            text.len()
+        ));
+    }
+    Ok(text.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_block_is_normalized_line_ends_controls_and_edges() {
+        assert_eq!(check_rules_block("a\r\nb"), Ok("a\nb".to_owned()));
+        assert_eq!(check_rules_block("a\rb"), Ok("a\nb".to_owned()));
+        assert_eq!(check_rules_block("a\r\n\r\nb"), Ok("a\n\nb".to_owned()));
+        assert_eq!(check_rules_block("\tkeep\ttabs\n and\nlines"), Ok("keep\ttabs\n and\nlines".to_owned()));
+        assert_eq!(check_rules_block("a\u{0}b\u{7}c\u{1b}[31md\u{7f}e\u{85}f"), Ok("abc[31mdef".to_owned()));
+        assert_eq!(check_rules_block("  \n\t Use pnpm. \r\n "), Ok("Use pnpm.".to_owned()));
+        // Empty and whitespace-only blocks come back empty: they clear the block.
+        assert_eq!(check_rules_block(""), Ok(String::new()));
+        assert_eq!(check_rules_block(" \r\n\t\u{0} "), Ok(String::new()));
+        // Normalizing it again changes nothing.
+        for raw in ["a\r\nb", " x\u{1}y \r", "Ünïcödé ✓\r\n\t- rule", "\u{0}"] {
+            let once = check_rules_block(raw).unwrap();
+            assert_eq!(check_rules_block(&once), Ok(once.clone()), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn a_block_is_capped_in_utf8_bytes_after_normalizing() {
+        let max = GLOBAL_RULES_BLOCK_MAX_BYTES;
+        assert_eq!(check_rules_block(&"a".repeat(max)).map(|text| text.len()), Ok(max));
+        assert!(check_rules_block(&"a".repeat(max + 1)).is_err());
+        // Two-byte characters: 1,250 fit exactly; one byte more does not.
+        let two = "é".repeat(max / 2);
+        assert_eq!(two.len(), max);
+        assert_eq!(check_rules_block(&two), Ok(two.clone()));
+        assert!(check_rules_block(&format!("{two}a")).is_err());
+        // Three-byte characters: 834 are under the cap in characters but 2,502 bytes.
+        let three = "✓".repeat(max / 3 + 1);
+        assert!(three.chars().count() < max && three.len() > max);
+        assert!(check_rules_block(&three).is_err());
+        // 833 of them and one ASCII letter are exactly 2,500 bytes.
+        let fits = format!("{}a", "✓".repeat(max / 3));
+        assert_eq!(fits.len(), max);
+        assert_eq!(check_rules_block(&fits), Ok(fits.clone()));
+        // What is over the cap only before it is normalized is accepted.
+        let padded = format!("  \r\n{}\r\n\u{0}  ", "a".repeat(max));
+        assert!(padded.len() > max);
+        assert_eq!(check_rules_block(&padded).map(|text| text.len()), Ok(max));
+        let error = check_rules_block(&"a".repeat(max + 1)).unwrap_err();
+        assert!(error.contains("2500") && error.contains("2501"), "{error}");
+    }
+
+    #[test]
+    fn for_role_gives_the_shared_block_and_the_roles_own() {
+        let rules = GlobalRules {
+            all: "Answer in English.".to_owned(),
+            roles: vec![
+                RoleRules { role: MemberRole::Chief, text: "Plan first.".to_owned() },
+                RoleRules { role: MemberRole::Worker, text: "Run the tests.".to_owned() },
+            ],
+        };
+        assert_eq!(rules.for_role(MemberRole::Chief), ("Answer in English.", "Plan first."));
+        assert_eq!(rules.for_role(MemberRole::Worker), ("Answer in English.", "Run the tests."));
+        assert_eq!(rules.for_role(MemberRole::Counsel), ("Answer in English.", ""));
+        assert!(!rules.is_empty());
+
+        assert_eq!(GlobalRules::default().for_role(MemberRole::Lead), ("", ""));
+        assert!(GlobalRules::default().is_empty());
+        let blank =
+            GlobalRules { all: String::new(), roles: vec![RoleRules { role: MemberRole::Chief, text: String::new() }] };
+        assert!(blank.is_empty());
+        let only_role = GlobalRules {
+            all: String::new(),
+            roles: vec![RoleRules { role: MemberRole::Designer, text: "x".to_owned() }],
+        };
+        assert!(!only_role.is_empty());
+        assert_eq!(only_role.for_role(MemberRole::Designer), ("", "x"));
+    }
+
+    #[test]
+    fn canonical_rules_keep_non_empty_blocks_in_role_order() {
+        let rules = GlobalRules {
+            all: "shared".to_owned(),
+            roles: vec![
+                RoleRules { role: MemberRole::Designer, text: "draw".to_owned() },
+                RoleRules { role: MemberRole::Worker, text: String::new() },
+                RoleRules { role: MemberRole::Counsel, text: "first".to_owned() },
+                RoleRules { role: MemberRole::Chief, text: "lead the way".to_owned() },
+                RoleRules { role: MemberRole::Counsel, text: "second".to_owned() },
+            ],
+        };
+        let canonical = rules.canonical();
+        assert_eq!(
+            canonical,
+            GlobalRules {
+                all: "shared".to_owned(),
+                roles: vec![
+                    RoleRules { role: MemberRole::Chief, text: "lead the way".to_owned() },
+                    RoleRules { role: MemberRole::Counsel, text: "second".to_owned() },
+                    RoleRules { role: MemberRole::Designer, text: "draw".to_owned() },
+                ],
+            }
+        );
+        assert_eq!(canonical.clone().canonical(), canonical);
+        let cleared = GlobalRules {
+            all: String::new(),
+            roles: vec![RoleRules { role: MemberRole::Tester, text: String::new() }],
+        };
+        assert_eq!(cleared.canonical(), GlobalRules::default());
+    }
+
+    #[test]
+    fn rules_round_trip_on_the_wire_in_camel_case() {
+        let view = GlobalRulesView {
+            rules: GlobalRules {
+                all: "Be brief.".to_owned(),
+                roles: vec![RoleRules { role: MemberRole::Reviewer, text: "Cite lines.".to_owned() }],
+            },
+            block_max_bytes: GLOBAL_RULES_BLOCK_MAX_BYTES as u32,
+        };
+        let value = serde_json::to_value(&view).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "rules": { "all": "Be brief.", "roles": [{ "role": "reviewer", "text": "Cite lines." }] },
+                "blockMaxBytes": 2500
+            })
+        );
+        assert_eq!(serde_json::from_value::<GlobalRulesView>(value).unwrap(), view);
+        // Both blocks may be left out of stored or sent rules.
+        assert_eq!(serde_json::from_str::<GlobalRules>("{}").unwrap(), GlobalRules::default());
+    }
+}

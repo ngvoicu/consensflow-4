@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::osc7501::Osc7501Record;
+use crate::rules::{GlobalRulesView, RoleRules};
 use crate::specs::{EffectiveSpecs, SpecVariant, SpecsFileView, SpecsOverride, SpecsSettingsView, SpecsTreeView};
 
 /// The name a message carries when it comes from, or goes to, the person.
@@ -1088,6 +1089,22 @@ pub enum BoardCall {
     SpecsFile {
         path: String,
     },
+    /// Reads the host-wide global rules (`crate::rules`). Project-less. The person's alone.
+    GlobalRulesGet,
+    /// Changes the host-wide global rules: a block left out stays as it is, an empty (or only
+    /// whitespace) block is cleared. Each block is checked by [`crate::check_rules_block`]. The
+    /// standing members of every project whose role brief changed are told to read it again.
+    /// Project-less. The person's alone.
+    GlobalRulesSet {
+        /// The block for all roles: left out, it stays as it is; empty, it is cleared.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        all: Option<String>,
+        /// Blocks for single roles, each role at most once; a role left out stays as it is.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<RoleRules>>", optional)]
+        roles: Vec<RoleRules>,
+    },
     /// Approves a pending draft message from Counsel and releases it for delivery to the Chief
     /// or lead. Optional `body` replaces the draft text before sending. The person's alone.
     MessageApprove {
@@ -1130,6 +1147,7 @@ impl BoardCall {
             | Self::ProjectRemove
             | Self::SpecsSet { .. }
             | Self::ProjectSpecsSet { .. }
+            | Self::GlobalRulesSet { .. }
             | Self::MemberAdd { .. }
             | Self::MemberChange { .. }
             | Self::MemberSwitch { .. }
@@ -1172,6 +1190,7 @@ impl BoardCall {
             | Self::SpecsGet
             | Self::SpecsTree
             | Self::SpecsFile { .. }
+            | Self::GlobalRulesGet
             | Self::Screen { .. } => false,
         }
     }
@@ -1195,6 +1214,7 @@ impl BoardCall {
             | Self::SpecsGet
             | Self::SpecsTree
             | Self::SpecsFile { .. }
+            | Self::GlobalRulesGet
             | Self::Screen { .. } => true,
             Self::ProjectAdd { .. }
             | Self::ProjectStart { .. }
@@ -1205,6 +1225,7 @@ impl BoardCall {
             | Self::ProjectRemove
             | Self::SpecsSet { .. }
             | Self::ProjectSpecsSet { .. }
+            | Self::GlobalRulesSet { .. }
             | Self::MemberAdd { .. }
             | Self::MemberChange { .. }
             | Self::MemberSwitch { .. }
@@ -1451,6 +1472,15 @@ pub enum BoardReply {
     SpecsFile {
         file: SpecsFileView,
     },
+    /// The host-wide global rules, as [`BoardCall::GlobalRulesGet`] reads them or
+    /// [`BoardCall::GlobalRulesSet`] left them.
+    GlobalRules {
+        settings: GlobalRulesView,
+        /// Each standing member told to read its role brief again (`<project-slug>/@<member>`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<String>>", optional)]
+        notified: Vec<String>,
+    },
     /// Rendered plain-text screen of a member's live or kept ended terminal (unmasked).
     Screen {
         member: String,
@@ -1620,6 +1650,8 @@ mod tests {
             BoardCall::ProjectSpecsSet { on: None, folder: None, variant: None },
             BoardCall::SpecsTree,
             BoardCall::SpecsFile { path: s() },
+            BoardCall::GlobalRulesGet,
+            BoardCall::GlobalRulesSet { all: Some(s()), roles: Vec::new() },
             BoardCall::MessageApprove { message_id: s(), body: None },
             BoardCall::MessageDecline { message_id: s(), reason: None },
             BoardCall::Screen { member: s(), task_id: None },
@@ -1676,7 +1708,7 @@ mod tests {
         let neither: Vec<String> =
             calls.iter().filter(|call| !call.is_read_only() && !call.is_durable_mutation()).map(wire_tag).collect();
         assert_eq!(neither, ["memberStop", "memberStart", "teamNotify"]);
-        assert_eq!(calls.iter().filter(|call| call.is_read_only()).count(), 14);
+        assert_eq!(calls.iter().filter(|call| call.is_read_only()).count(), 15);
     }
 
     #[test]
@@ -1732,5 +1764,49 @@ mod tests {
         let value = serde_json::to_value(&queued).unwrap();
         assert_eq!(value["answerQueued"], serde_json::json!(true));
         assert!(serde_json::from_value::<TaskView>(value).unwrap().answer_queued);
+    }
+
+    /// Global rules calls and their reply on the wire: a block left out of a set is `None` and
+    /// an empty one is `Some("")` (left as it is, and cleared), and `notified` is additive,
+    /// left off the wire while empty.
+    #[test]
+    fn global_rules_calls_and_reply_on_the_wire() {
+        use crate::rules::{GlobalRules, GlobalRulesView, GLOBAL_RULES_BLOCK_MAX_BYTES};
+
+        let get: BoardCall = serde_json::from_str(r#"{"call":"globalRulesGet"}"#).unwrap();
+        assert_eq!(get, BoardCall::GlobalRulesGet);
+        assert!(get.is_read_only() && !get.is_durable_mutation());
+
+        let bare: BoardCall = serde_json::from_str(r#"{"call":"globalRulesSet"}"#).unwrap();
+        assert_eq!(bare, BoardCall::GlobalRulesSet { all: None, roles: Vec::new() });
+        assert!(bare.is_durable_mutation() && !bare.is_read_only());
+        assert_eq!(serde_json::to_value(&bare).unwrap(), serde_json::json!({ "call": "globalRulesSet" }));
+
+        let clear: BoardCall =
+            serde_json::from_str(r#"{"call":"globalRulesSet","all":"","roles":[{"role":"lead","text":"x"}]}"#).unwrap();
+        let expected = BoardCall::GlobalRulesSet {
+            all: Some(String::new()),
+            roles: vec![RoleRules { role: MemberRole::Lead, text: "x".to_owned() }],
+        };
+        assert_eq!(clear, expected);
+        let back: BoardCall = serde_json::from_value(serde_json::to_value(&clear).unwrap()).unwrap();
+        assert_eq!(back, expected);
+        let null_all: BoardCall = serde_json::from_str(r#"{"call":"globalRulesSet","all":null}"#).unwrap();
+        assert_eq!(null_all, BoardCall::GlobalRulesSet { all: None, roles: Vec::new() });
+
+        let settings = GlobalRulesView {
+            rules: GlobalRules { all: "Be brief.".to_owned(), roles: Vec::new() },
+            block_max_bytes: GLOBAL_RULES_BLOCK_MAX_BYTES as u32,
+        };
+        let reply = BoardReply::GlobalRules { settings: settings.clone(), notified: Vec::new() };
+        let value = serde_json::to_value(&reply).unwrap();
+        assert_eq!(value["reply"], serde_json::json!("globalRules"));
+        assert!(value.get("notified").is_none(), "{value}");
+        assert_eq!(serde_json::from_value::<BoardReply>(value).unwrap(), reply);
+
+        let told = BoardReply::GlobalRules { settings, notified: vec!["shop/@chief".to_owned()] };
+        let value = serde_json::to_value(&told).unwrap();
+        assert_eq!(value["notified"], serde_json::json!(["shop/@chief"]));
+        assert_eq!(serde_json::from_value::<BoardReply>(value).unwrap(), told);
     }
 }
