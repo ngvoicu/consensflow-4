@@ -744,6 +744,47 @@ fn a_reply_rewritten_in_the_middle_keeps_its_old_words_once_and_the_lines_after_
     assert_eq!(ledger.said_copy(&copy(lead, Some(&put_in), true, None), 14).unwrap(), 0);
 }
 
+/// A line an earlier build kept with a value masked (`BFR-09`), that the record still says, is
+/// healed in place, its id and order kept; one that says something else, or is another's, or of
+/// another time, is not, and is kept as it was beside the new one.
+#[test]
+fn a_line_kept_masked_by_an_earlier_build_is_healed_in_place_where_the_record_still_says_it() {
+    let (ledger, lead) = a_lead();
+    let first = [
+        said(Sayer::Person, "Keep commit [masked], not 749471d.", Some(1)),
+        said(Sayer::Agent, "Its id is [masked]; key [masked] gone.", Some(2)),
+        said(Sayer::Agent, "Done.", Some(3)),
+    ];
+    ledger.said_copy(&copy(lead, Some(&first), true, None), 10).unwrap();
+    let ids = |ledger: &Ledger| ledger.said_of(lead).unwrap()[0].lines.iter().map(|l| l.id).collect::<Vec<_>>();
+    let before = ids(&ledger);
+    let now = [
+        said(Sayer::Person, "Keep commit 749471d0c3d2e1f4a5b6c7d8e9f0a1b2c3d4e5f6, not 749471d.", Some(1)),
+        said(Sayer::Agent, "Its id is 019a7c2e-4b1d-7f3a; key sk-live-abc gone.", Some(2)),
+        said(Sayer::Agent, "Done.", Some(3)),
+    ];
+    assert_eq!(ledger.said_copy(&copy(lead, Some(&now), true, None), 11).unwrap(), 2);
+    assert_eq!(ids(&ledger), before, "healed in place: same rows, same order");
+    let texts: Vec<String> = now.iter().map(|line| line.text.clone()).collect();
+    assert_eq!(words(&ledger, lead), texts);
+    assert_eq!(ledger.said_copy(&copy(lead, Some(&now), true, None), 12).unwrap(), 0);
+
+    // Not healed: other words around the mask, another sayer, another time.
+    for (kept, read) in [
+        (
+            said(Sayer::Person, "Keep [masked] now.", Some(1)),
+            said(Sayer::Person, "Drop 749471d0c3d2e1f4a5b6c7d8e9f0a1b2c3d4e5f6 now.", Some(1)),
+        ),
+        (said(Sayer::Person, "Keep [masked] now.", Some(1)), said(Sayer::Agent, "Keep abc now.", Some(1))),
+        (said(Sayer::Person, "Keep [masked] now.", Some(1)), said(Sayer::Person, "Keep abc now.", Some(9))),
+    ] {
+        let (ledger, lead) = a_lead();
+        ledger.said_copy(&copy(lead, Some(std::slice::from_ref(&kept)), true, None), 10).unwrap();
+        assert_eq!(ledger.said_copy(&copy(lead, Some(std::slice::from_ref(&read)), true, None), 11).unwrap(), 1);
+        assert_eq!(words(&ledger, lead), [kept.text.clone(), read.text.clone()], "{read:?}");
+    }
+}
+
 #[test]
 fn a_record_read_only_at_its_end_adds_the_lines_not_kept_yet_and_says_what_is_missing() {
     let (ledger, lead) = a_lead();

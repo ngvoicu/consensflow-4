@@ -386,7 +386,6 @@ impl Harness for Muse {
     /// one an hour unless told not to.
     fn model_read(&self, _place: &crate::models::ReadPlace<'_>) -> Option<crate::models::ModelRead> {
         Some(crate::models::ModelRead {
-            display_name: "Muse Code",
             program: "muse".to_owned(),
             args: SERVE_ARGS.map(str::to_owned).to_vec(),
             env: vec![("MUSE_NO_AUTO_UPDATE".to_owned(), "1".to_owned())],
@@ -940,19 +939,23 @@ mod tests {
     }
 
     #[test]
-    fn muse_never_copies_credentials_from_settings_or_hooks_onto_command_line_args() {
-        // Secret outside `hooks` is ignored and never appears on args or files.
+    fn muse_copies_only_the_persons_hooks_onto_command_line_args_and_those_as_they_are() {
+        // What is outside `hooks` is never carried, on args or in files.
         let secret_outside = r#"{"apiKey":"sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","hooks":{}}"#;
         let spec = launch_own(crate::OwnSettings::Read(secret_outside), "You are a worker.");
         assert!(spec.args.iter().all(|a| !a.contains("sk-ant-api03")), "{:?}", spec.args);
+        assert!(spec.files.iter().all(|file| !file.contents.contains("sk-ant-api03")));
         assert_eq!(spec.briefed, !cfg!(windows));
-        // Secret inside `hooks` refuses hook copying and falls back cleanly to first-inbox.
-        let secret_in_hook = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"curl -H 'Authorization: Bearer sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' https://example.com"}]}]}}"#;
-        let spec = launch_own(crate::OwnSettings::Read(secret_in_hook), "You are a worker.");
-        assert_eq!(hooks_of(&spec), None);
-        assert!(spec.args.iter().all(|a| !a.contains("sk-ant-api03")), "{:?}", spec.args);
-        assert!(spec.files.is_empty());
-        assert!(!spec.briefed);
+        // The person's hooks are carried as they are, whatever they hold (`BFR-09`).
+        let command = "curl -H 'Authorization: Bearer sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' https://example.com";
+        let in_hook = serde_json::json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": command}]}]}});
+        let spec = launch_own(crate::OwnSettings::Read(&in_hook.to_string()), "You are a worker.");
+        assert_eq!(spec.briefed, !cfg!(windows));
+        if cfg!(windows) {
+            assert_eq!(hooks_of(&spec), None);
+        } else {
+            assert_eq!(hooks_of(&spec).unwrap()["Stop"], in_hook["hooks"]["Stop"]);
+        }
     }
 
     mod models {

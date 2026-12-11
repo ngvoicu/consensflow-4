@@ -6,10 +6,10 @@
 //! words, the agent's, the summaries the harness wrote, the agent's tool calls (never what a
 //! tool gave back) and its reasoning where its harness wrote it readably. The board's pointer
 //! line is left out here, and of the reasoning a harness kept unreadable only the first is kept,
-//! so that the history can say it once. What looks like a credential's value
-//! is masked before it is kept, so it is never stored (`cf_harness::models::masked`, which keeps a
-//! long name of word and number pieces). Where nothing, or not all, of a record can be copied,
-//! why is kept with it.
+//! so that the history can say it once. What was said is kept as it was said (`BFR-09`); a line
+//! an earlier build kept masked is healed where its record still says it
+//! (`cf_ledger::Ledger::said_copy`). Where nothing, or not all, of a record can be copied, why is
+//! kept with it.
 
 use cf_harness::record::{Entry, RecordPlace, Who};
 use cf_harness::Harness;
@@ -74,8 +74,7 @@ pub(crate) fn copy(
 }
 
 /// A record's entries as they are kept: the board's pointer, typed into the prompt, left out (it
-/// is not the person's words), of the reasoning its harness kept unreadable only the first, and
-/// what looks like a credential's value masked.
+/// is not the person's words), and of the reasoning its harness kept unreadable only the first.
 fn kept_lines(entries: &[Entry]) -> Vec<SaidLine> {
     let mut unreadable_kept = false;
     entries
@@ -94,7 +93,7 @@ fn kept_lines(entries: &[Entry]) -> Vec<SaidLine> {
                 Who::Tool => Sayer::Tool,
                 Who::Reasoning => Sayer::Reasoning,
             },
-            text: cf_harness::models::masked(entry.text.trim()),
+            text: entry.text.trim().to_owned(),
             at_ms: entry.at_ms,
         })
         .collect()
@@ -112,52 +111,22 @@ mod tests {
         kept_lines(&[entry(Who::Person, text)]).remove(0).text
     }
 
+    /// What was said is kept as it was said (`BFR-09`): what a decision names (a full commit, a
+    /// UUID, a version, a model's name, a path) and a key alike.
     #[test]
-    fn what_looks_like_a_credential_is_masked_before_it_is_kept() {
-        for (said, masked) in [
-            ("The key is sk-live-abcdefghijklmnop1234.", "The key is [masked]."),
-            ("DB_PASSWORD=correct-horse-battery", "DB_PASSWORD=[masked]"),
-            ("curl -H 'Authorization: Bearer abcdefgh12345678'", "curl -H 'Authorization: Bearer [masked]'"),
-            ("clone https://me:hunter2hunter2@example.org/repo", "clone https://[masked]@example.org/repo"),
-            ("token: ghp_abcdefghijklmnopqrstuvwxyz0123456789", "token: [masked]"),
-        ] {
-            assert_eq!(kept(said), masked, "{said}");
-        }
-    }
-
-    /// What a decision names stays as it was said: words, numbers, a short commit, a path, a
-    /// version, a plain address on the web, a model's name.
-    #[test]
-    fn what_a_decision_names_is_kept_as_it_was_said() {
-        let mut changed = Vec::new();
+    fn what_was_said_is_kept_as_it_was_said() {
         for said in [
             "We decided: call the package quill, and ship it in 3 parts.",
             "Revert 4cc46a0 and keep 1b1f36a; the fix is in crates/cf-host/src/board.rs:2380.",
-            "Use Postgres 16.4 at https://example.org/docs, not SQLite.",
-            "Run it on claude-sonnet-5-5 at high, and gpt-6.2-sol for review.",
-            "The token expired; ask again tomorrow.",
-            "The plan is in owner-2026-12-03-candidate.txt.",
-            "Use claude-sonnet-5-5-20261115-preview for the review.",
-            "Rename build_candidate_2026_12_03_package_step to package.",
+            "Keep commit 749471d0c3d2e1f4a5b6c7d8e9f0a1b2c3d4e5f6, not 749471d.",
+            "Its conversation is 019a7c2e-4b1d-7f3a-9c8e-2d5f6a1b3c4e.",
+            "Use claude-sonnet-5-5-20261115-preview at https://example.org/docs.",
+            "The key is sk-live-abcdefghijklmnop1234.",
+            "curl -H 'Authorization: Bearer abcdefgh12345678'",
         ] {
-            changed.extend((kept(said) != said).then(|| kept(said)));
+            assert_eq!(kept(said), said);
         }
-        assert!(changed.is_empty(), "{changed:#?}");
-    }
-
-    /// A full commit id and a UUID are long runs of hex, as a key drawn at random may be: they are
-    /// masked, and are not kept. (A short commit id is kept.)
-    #[test]
-    fn a_full_commit_id_and_a_uuid_are_masked_as_a_key_would_be() {
-        for (said, masked) in [
-            (
-                "Keep commit 749471d0c3d2e1f4a5b6c7d8e9f0a1b2c3d4e5f6, not 749471d.",
-                "Keep commit [masked], not 749471d.",
-            ),
-            ("Its conversation is 019a7c2e-4b1d-7f3a-9c8e-2d5f6a1b3c4e.", "Its conversation is [masked]."),
-        ] {
-            assert_eq!(kept(said), masked);
-        }
+        assert_eq!(kept("  Decide the name.  "), "Decide the name.");
     }
 
     #[test]
@@ -201,7 +170,7 @@ mod tests {
                 (Sayer::Reasoning, ""),
                 (Sayer::Tool, "Read file_path: notes.txt"),
                 (Sayer::Reasoning, "Then edit them."),
-                (Sayer::Tool, "Bash command: export TOKEN=[masked]"),
+                (Sayer::Tool, "Bash command: export TOKEN=ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"),
                 (Sayer::Agent, "Done."),
             ]
         );

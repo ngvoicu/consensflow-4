@@ -176,11 +176,6 @@ struct Ran {
 /// while it has them, then ends as `ends` says, with `stderr` and `code`; the host ticks every
 /// `tick_ms` while no line comes, and gives up at the bound.
 fn run_with(answers: &[String], ends: Ends, tick_ms: u64, stderr: &str, code: Option<i32>) -> Ran {
-    run_cut(answers, ends, tick_ms, stderr, false, code)
-}
-
-/// As [`run_with`], with whether the host let the front of Pi's error stream go.
-fn run_cut(answers: &[String], ends: Ends, tick_ms: u64, stderr: &str, cut: bool, code: Option<i32>) -> Ran {
     let mut exchange = read(&place(false)).exchange;
     let mut asks = exchange.start().len();
     let (mut now, mut answered) = (0, 0);
@@ -188,7 +183,6 @@ fn run_cut(answers: &[String], ends: Ends, tick_ms: u64, stderr: &str, cut: bool
         at: AT,
         code: if by_itself { code } else { None },
         stderr: stderr.to_owned(),
-        stderr_cut: cut,
         by_itself,
         post_read: Vec::new(),
     };
@@ -404,8 +398,7 @@ fn a_read_that_ended_before_it_answered_says_what_pi_said_and_its_code() {
 
 #[test]
 fn a_read_given_up_on_says_what_pi_had_said_so_far() {
-    // ConsensFlow's own words come first; Pi's come last, after the mark, so that they can be
-    // screened whole.
+    // ConsensFlow's own words come first; Pi's come last, after the mark, their tail told.
     let why = run_with(&[], Ends::Asked, POLL_MS, "warming the provider's cache\n", None).listed.unwrap_err();
     assert_eq!(
         why,
@@ -414,45 +407,46 @@ fn a_read_given_up_on_says_what_pi_had_said_so_far() {
     );
 }
 
-/// Pi's error stream is kept to its last 4 KiB, and where its front was let go the label of a
-/// value may be in the part that was, and the value in the part that is kept. None of what Pi
-/// said is told, for a read that ended or one given up on; the description and the code stay.
-/// The host says whether it let any go; a stream that long and whole is quoted as any other.
+/// Pi's error stream is kept to its last 4 KiB: its tail is told whatever was let go before it,
+/// for a read that ended or one given up on, the description and the code first.
 #[test]
-fn a_read_whose_error_stream_lost_its_front_tells_none_of_pis_words() {
+fn a_read_whose_error_stream_lost_its_front_tells_its_tail() {
     let line = "the provider is warming its cache\n";
     let kept = line.repeat(4096 / line.len() + 1)[..4096].to_owned();
-    let why = run_cut(&[], Ends::Itself, POLL_MS, &kept, true, Some(1)).listed.unwrap_err();
-    assert_eq!(why, format!("pi --mode rpc ended before it answered (exit 1){IT_SAID}{WORDS_WITHHELD}"));
-    let why = run_cut(&[], Ends::Asked, POLL_MS, &kept, true, None).listed.unwrap_err();
+    // Its last four lines, the last of them cut at 4 KiB as the host kept it.
+    let tail = format!("{}the provider is", line.repeat(3));
+    let why = run_with(&[], Ends::Itself, POLL_MS, &kept, Some(1)).listed.unwrap_err();
+    assert_eq!(why, format!("pi --mode rpc ended before it answered (exit 1){IT_SAID}{tail}"));
+    let why = run_with(&[], Ends::Asked, POLL_MS, &kept, None).listed.unwrap_err();
     assert_eq!(
         why,
-        format!("pi --mode rpc did not answer within 30 s. A package or extension of Pi's may be stuck{IT_SAID}{WORDS_WITHHELD}")
+        format!("pi --mode rpc did not answer within 30 s. A package or extension of Pi's may be stuck{IT_SAID}{tail}")
     );
-    // A short one let go at its front too.
-    let why = run_cut(&[], Ends::Itself, POLL_MS, line, true, Some(1)).listed.unwrap_err();
-    assert!(why.ends_with(WORDS_WITHHELD), "{why}");
-    // As long, and whole: quoted.
-    let why = run_cut(&[], Ends::Itself, POLL_MS, &kept, false, Some(1)).listed.unwrap_err();
-    assert!(!why.contains(WORDS_WITHHELD), "{why}");
 }
 
+/// Pi's words are told as Pi said them, never withheld (`BFR-09`): a token among them too, in
+/// a refusal or on its error stream; a stack's frames are left out, and of more than four lines
+/// the last four are told.
 #[test]
-fn pis_words_that_may_hold_a_credential_are_withheld_whole() {
+fn pis_words_are_told_as_their_tail_a_token_among_them_too() {
     let refused =
         json!({ "type": "response", "id": "models", "success": false, "error": "provider failed\ntoken: abc" });
     let why = run(&[refused.to_string()], Ends::Asked).listed.unwrap_err();
-    assert_eq!(why, format!("pi refused get_available_models{IT_SAID}{WORDS_WITHHELD}"));
-    let said = "Error: extension failed\nAPI_KEY: sk-abcd\nefghijkl\nmnopqrst\n";
+    assert_eq!(why, format!("pi refused get_available_models{IT_SAID}provider failed\ntoken: abc"));
+    let said = "Error: extension failed\nAPI_KEY: sk-abcd\n    at load (/x/ext.js:3:9)\nefghijkl\nmnopqrst\n";
     let why = run_with(&[], Ends::Itself, POLL_MS, said, Some(1)).listed.unwrap_err();
-    assert_eq!(why, format!("pi --mode rpc ended before it answered (exit 1){IT_SAID}{WORDS_WITHHELD}"));
-    for piece in ["sk-abcd", "efghijkl", "API_KEY", "extension failed"] {
-        assert!(!why.contains(piece), "{piece} in {why}");
-    }
-    // Words that hold none are cut to their last lines, as a picker shows them.
+    assert_eq!(
+        why,
+        format!(
+            "pi --mode rpc ended before it answered (exit 1){IT_SAID}Error: extension failed\nAPI_KEY: sk-abcd\nefghijkl\nmnopqrst"
+        )
+    );
     let said: String = (1..=9).map(|n| format!("line {n}\n")).collect();
     let why = run_with(&[], Ends::Itself, POLL_MS, &said, Some(1)).listed.unwrap_err();
     assert_eq!(why, format!("pi --mode rpc ended before it answered (exit 1){IT_SAID}line 6\nline 7\nline 8\nline 9"));
+    // An error stream with nothing but blanks: the description alone.
+    let why = run_with(&[], Ends::Itself, POLL_MS, " \n\n", Some(1)).listed.unwrap_err();
+    assert_eq!(why, "pi --mode rpc ended before it answered (exit 1)");
 }
 
 /// Each kind of setup Pi can run in, as the installed Pi 1.5.0 listed it when it was read the
@@ -528,7 +522,7 @@ mod homes {
 
     #[test]
     fn an_extension_pi_cannot_load_is_pis_own_error() {
-        // Pi's own words hold no credential: screened, they are told as Pi said them.
+        // Pi's own words, told as Pi said them.
         let why = listing_of("extension-fails").unwrap_err();
         assert_eq!(
             why,

@@ -5,7 +5,7 @@
 //! line and the output of `cf4 inbox`). Only the record of a conversation the board kept, by the
 //! harness's own name for it, is looked for; none of the person's harness settings is read. Its
 //! reasoning is told where its harness wrote it readably, and its tool calls when they are asked
-//! for (`--tools`); what a tool gave back, never. What looks like a credential's value is masked.
+//! for (`--tools`); what a tool gave back, never. What was said is told as it was said.
 
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -614,10 +614,10 @@ pub struct AssembledSection {
     pub entries: Vec<AssembledEntry>,
 }
 
-/// Parses a call-only tool line (already credential-masked) into tool name + call arguments detail.
+/// Parses a call-only tool line into tool name + call arguments detail.
 /// Never carries tool outputs, statuses, or diffs (`#11`).
-fn parse_tool_meta(masked_text: &str) -> HistoryItemMeta {
-    let trimmed = masked_text.trim();
+fn parse_tool_meta(said: &str) -> HistoryItemMeta {
+    let trimmed = said.trim();
     let split_at = trimmed.find(|c: char| c.is_whitespace() || c == '(' || c == ':');
     let (tool, detail) = match split_at {
         Some(idx) => {
@@ -630,9 +630,8 @@ fn parse_tool_meta(masked_text: &str) -> HistoryItemMeta {
     HistoryItemMeta { tool: (!tool.is_empty()).then(|| tool.to_owned()), detail, ..Default::default() }
 }
 
-/// One line, assembled once into both structured `HistoryItemView` and plain text (masked when kept
-/// and again here for lines kept by an earlier build); `None` for a tool call not asked for, or
-/// reasoning its harness kept unreadable.
+/// One line, assembled once into both structured `HistoryItemView` and plain text; `None` for a
+/// tool call not asked for, or reasoning its harness kept unreadable.
 fn assemble_said_line(
     who: &str,
     conv_tag: &str,
@@ -642,36 +641,36 @@ fn assemble_said_line(
     tools: bool,
 ) -> Option<AssembledEntry> {
     let agent = who.strip_prefix("the ").map_or_else(|| who.to_owned(), |rest| format!("The {rest}"));
-    let masked = cf_harness::models::masked(line.text.trim());
+    let said = line.text.trim().to_owned();
     let id = if line.id > 0 { format!("s-{}", line.id) } else { format!("s-{conv_tag}-{idx}") };
     let task_id = task_label_opt.map(str::to_owned);
     let (kind, plain_label, plain_text, meta) = match line.who {
         Sayer::Person => (
             HistoryItemKind::Prompt,
             "The person".to_owned(),
-            masked.clone(),
+            said.clone(),
             HistoryItemMeta { from: Some("the user".to_owned()), task_id, ..Default::default() },
         ),
         Sayer::Agent => (
             HistoryItemKind::Text,
             agent.clone(),
-            masked.clone(),
+            said.clone(),
             HistoryItemMeta { from: Some(who.to_owned()), task_id, ..Default::default() },
         ),
         Sayer::Summary => (
             HistoryItemKind::Compaction,
             "A summary its harness wrote".to_owned(),
-            masked.clone(),
+            said.clone(),
             HistoryItemMeta { task_id, ..Default::default() },
         ),
         Sayer::Tool if tools => {
-            let mut m = parse_tool_meta(&masked);
+            let mut m = parse_tool_meta(&said);
             m.task_id = task_id;
-            (HistoryItemKind::Tool, format!("{agent}'s tool call"), masked.clone(), m)
+            (HistoryItemKind::Tool, format!("{agent}'s tool call"), said.clone(), m)
         }
-        Sayer::Reasoning if !masked.is_empty() => {
-            let mut held: String = masked.chars().take(REASONING_MOST).collect();
-            if masked.chars().count() > REASONING_MOST {
+        Sayer::Reasoning if !said.is_empty() => {
+            let mut held: String = said.chars().take(REASONING_MOST).collect();
+            if said.chars().count() > REASONING_MOST {
                 held.push_str(" …");
             }
             (
@@ -684,7 +683,7 @@ fn assemble_said_line(
         Sayer::Tool | Sayer::Reasoning => return None,
     };
     let meta = (meta != HistoryItemMeta::default()).then_some(meta);
-    let view = HistoryItemView { id, kind, text: masked, at_ms: line.at_ms, meta };
+    let view = HistoryItemView { id, kind, text: said, at_ms: line.at_ms, meta };
     let plain = format!("{plain_label}: {plain_text}");
     Some(AssembledEntry { view, plain })
 }
@@ -714,8 +713,6 @@ fn assemble_board_message(member_id: i64, message: &Message, name_of: &dyn Fn(Pa
     let to_it = message.to == Party::Member(member_id);
     let way = if to_it { format!("from {from}") } else { format!("to {to}") };
     let head = format!("On the board, {msg_lbl} {way}{about}");
-    let masked_full = cf_harness::models::masked(message.body.trim());
-    let masked_short = cf_harness::models::masked(&body_short);
     let (plain, kind, view_text) = if message.withheld == Some(Withheld::Declined) && to_it {
         let s = format!("{head}: the user declined it, and it was never brought");
         (s.clone(), HistoryItemKind::Notice, s)
@@ -729,7 +726,7 @@ fn assemble_board_message(member_id: i64, message: &Message, name_of: &dyn Fn(Pa
             Some(Withheld::Replaced) => " (a later Switch replaced this hand-over before it was read: never brought)",
             None => "",
         };
-        let plain = format!("{head}{note}: {masked_short}");
+        let plain = format!("{head}{note}: {body_short}");
         let kind = if message.withheld.is_some() {
             HistoryItemKind::Notice
         } else if to_it {
@@ -737,7 +734,8 @@ fn assemble_board_message(member_id: i64, message: &Message, name_of: &dyn Fn(Pa
         } else {
             HistoryItemKind::Notice
         };
-        let view_text = if note.is_empty() { masked_full } else { format!("{masked_full}{note}") };
+        let body = message.body.trim();
+        let view_text = if note.is_empty() { body.to_owned() } else { format!("{body}{note}") };
         (plain, kind, view_text)
     };
     let meta = Some(HistoryItemMeta {
@@ -1612,7 +1610,7 @@ mod tests {
     }
 
     #[test]
-    fn structured_assembler_covers_all_kinds_masks_credentials_and_cursor_paginates_without_dups_or_frame_overflow() {
+    fn structured_assembler_covers_all_kinds_keeps_text_verbatim_and_cursor_paginates_without_dups_or_frame_overflow() {
         let mut lines = vec![
             SaidLine {
                 id: 10,
@@ -1657,7 +1655,7 @@ mod tests {
             ]
         );
         assert!(all[0].text.contains("(T-4)"), "{}", all[0].text);
-        assert!(all[1].text.contains("[masked]") && !all[1].text.contains("sk-live-"), "{}", all[1].text);
+        assert_eq!(all[1].text, "Check sk-live-abcdefghijklmnop1234");
         assert_eq!(all[3].meta.as_ref().and_then(|m| m.tool.as_deref()), Some("Read"));
         assert_eq!(all[3].meta.as_ref().and_then(|m| m.detail.as_deref()), Some("file_path: src/lib.rs"));
 

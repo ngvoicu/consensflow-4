@@ -772,7 +772,7 @@ mod tests {
         assert_eq!(turn_error(&format!("{recorded}\n{later}")), None);
     }
 
-    /// A run's failure that is no refusal is the error the turn ended in, its words masked: its
+    /// A run's failure that is no refusal is the error the turn ended in, as it was said: its
     /// intent, or with none its `failed` terminal (`log_status` reads both as an error); a
     /// refusal is still that refusal; an answer or a run that ended well clears it.
     #[test]
@@ -788,11 +788,11 @@ mod tests {
         assert_eq!(read.said, "API error 500: internal error");
         assert!(read.at_ms.is_some());
         assert_eq!(crate::Muse.record_refusal(&turn), None);
-        // A `failed` terminal with no intent before it, its words masked.
+        // A `failed` terminal with no intent before it, as it was said.
         let only_failed = lines(&[started.clone(), failed(json!("tool crashed; password: hunter2hunter2"))]);
         assert_eq!(
             crate::Muse.record_turn_error(&only_failed).map(|e| e.said),
-            Some("tool crashed; password: [masked]".to_owned())
+            Some("tool crashed; password: hunter2hunter2".to_owned())
         );
         // A `failed` terminal that says nothing after a quota's intent: that refusal still.
         let quota = json!({"kind": "model_failure_terminal_intent", "reason": "API error 429: Subscription quota exhausted. (rate_limit_error)"});

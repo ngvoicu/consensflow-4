@@ -416,7 +416,7 @@ fn history_tells_a_switched_leads_earlier_conversation_from_its_record_and_the_b
     a_lead_with_steps(
         &scene,
         &[
-            // It says something its record keeps, and that may hold a credential.
+            // It says something its record keeps, a password among it: told as it was said.
             "cf4 inbox > /dev/null && printf 'agent\\t1\\tthe password: hunter2hunter2\\n' >> \"$STANDIN_RECORD\"",
             &format!(
                 "cf4 inbox > /dev/null && cf4 history > {} && cf4 history --find THINK > {} ; cf4 history --page 9 > {} 2>&1 ; true",
@@ -442,12 +442,12 @@ fn history_tells_a_switched_leads_earlier_conversation_from_its_record_and_the_b
         "── lead1 on scripted (m-1 · low), ",
         "On the board, m-1 from @chief: Think about it.",
         "lead1: turn 1",
-        "lead1: the password: [masked]",
+        "lead1: the password: hunter2hunter2",
     ] {
         assert!(history.contains(words), "{words:?} in {history}");
     }
     // The board's pointer, typed into its prompt, is not told as the person's words.
-    assert!(!history.contains(cf_engine::text::POINTER) && !history.contains("hunter2"), "{history}");
+    assert!(!history.contains(cf_engine::text::POINTER) && !history.contains("[masked]"), "{history}");
     let said = history.find("On the board, m-1").unwrap();
     assert!(said < history.find("lead1: turn 1").unwrap(), "in order of time: {history}");
     assert!(
@@ -483,7 +483,7 @@ fn history_tells_a_switched_leads_earlier_conversation_from_its_record_and_the_b
 /// kept on the board, so that the next one recovers a decision when the harness's own record is
 /// gone. A decision typed only into lead1's terminal, with a key in it, is answered; the record
 /// is then rewritten shorter by its harness, and removed; lead1 is switched, and the host
-/// stopped and opened again. The new lead and the person both read the decision, the key masked,
+/// stopped and opened again. The new lead and the person both read the decision as it was said,
 /// and the history says the record is gone.
 #[test]
 fn a_decision_typed_to_a_lead_is_told_after_a_switch_and_a_restart_with_its_record_gone() {
@@ -519,14 +519,13 @@ fn a_decision_typed_to_a_lead_is_told_after_a_switch_and_a_restart_with_its_reco
     let person = scene.cf4(&["history", "--of", "lead1"]);
     for history in [&read, &person] {
         for words in [
-            "The person: We decided: call it quill. The key is [masked].",
+            "The person: We decided: call it quill. The key is sk-live-abcdefghijklmnop1234.",
             "lead1: Agreed: quill.",
             "lead1: turn 1",
             "its record was not found",
         ] {
             assert!(history.contains(words), "{words:?} in {history}");
         }
-        assert!(!history.contains("abcdefghijklmnop"), "the key is masked: {history}");
     }
     let decided = read.find("We decided").unwrap();
     assert!(decided < read.find("Agreed: quill.").unwrap(), "in the order it was said: {read}");
@@ -534,7 +533,7 @@ fn a_decision_typed_to_a_lead_is_told_after_a_switch_and_a_restart_with_its_reco
 
 /// A lead's tool calls and reasoning are kept with what was said: its history tells its
 /// reasoning where its harness wrote it, says once where it did not, and tells its tool calls
-/// when they are asked for (masked, as all of it), after its record is gone.
+/// when they are asked for, after its record is gone.
 #[test]
 fn a_leads_tool_calls_and_reasoning_are_kept_and_its_tool_calls_told_when_asked_for() {
     let scene = Scene::new(Door::TypedLine);
@@ -568,8 +567,13 @@ fn a_leads_tool_calls_and_reasoning_are_kept_and_its_tool_calls_told_when_asked_
     }
     assert!(!told.contains("tool call: write"), "{told}");
     let all = scene.cf4(&["history", "--of", "lead1", "--tools"]);
-    assert!(all.contains("lead1's tool call: write path: name.txt; content: GH_TOKEN=[masked]"), "{all}");
-    assert!(!all.contains("tool calls of its are not told") && !all.contains("ghp_"), "{all}");
+    assert!(
+        all.contains(
+            "lead1's tool call: write path: name.txt; content: GH_TOKEN=ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        ),
+        "{all}"
+    );
+    assert!(!all.contains("tool calls of its are not told") && !all.contains("[masked]"), "{all}");
     let (thought, call, said) =
         (all.find("A short word").unwrap(), all.find("tool call: write").unwrap(), all.find("lead1: quill").unwrap());
     assert!(thought < call && call < said, "in the order it was said: {all}");

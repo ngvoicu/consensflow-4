@@ -303,7 +303,6 @@ impl BoardRuntime {
                 tracing::info!(
                     member_id = member.id,
                     backup_id = backup.id,
-                    why,
                     "lead automatic backup exchange committed"
                 );
                 FailoverOutcome::Moved

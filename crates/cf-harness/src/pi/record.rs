@@ -616,7 +616,7 @@ mod tests {
         assert_eq!(refusal(&text(&[answer("openai", "gpt-5", "low", "aborted")])), None);
     }
 
-    /// An error Pi's turn ended in that is no refusal is that turn's error, its words masked; a
+    /// An error Pi's turn ended in that is no refusal is that turn's error, as it was said; a
     /// refusal is one too, and still read as that refusal; an answer after either clears it.
     #[test]
     fn a_turn_pi_ended_on_any_error_is_that_turn_error_until_a_later_answer() {
@@ -624,7 +624,10 @@ mod tests {
         let at = "2026-12-03T10:00:05.000Z";
         let busy = errored("503 overloaded_error: Overloaded; token: abcd_1234_efgh_5678", at);
         let read = crate::Pi.record_turn_error(&text(&[asked("go on"), busy.clone()])).unwrap();
-        assert_eq!((read.said.as_str(), read.at_ms), ("503 overloaded_error: Overloaded; token: [masked]", iso_ms(at)));
+        assert_eq!(
+            (read.said.as_str(), read.at_ms),
+            ("503 overloaded_error: Overloaded; token: abcd_1234_efgh_5678", iso_ms(at))
+        );
         assert_eq!(crate::Pi.record_refusal(&text(std::slice::from_ref(&busy))), None);
         assert_eq!(crate::Pi.record_turn_error(&text(&[busy, answer("openai", "gpt-5", "low", "stop")])), None);
         let limit = errored("429 Rate limit reached for requests", at);

@@ -394,7 +394,6 @@ impl Harness for Codex {
     /// stale, as one with no copy is.
     fn model_read(&self, place: &crate::models::ReadPlace<'_>) -> Option<crate::models::ModelRead> {
         Some(crate::models::ModelRead {
-            display_name: "Codex",
             program: "codex".to_owned(),
             args: vec!["app-server".to_owned()],
             env: Vec::new(),

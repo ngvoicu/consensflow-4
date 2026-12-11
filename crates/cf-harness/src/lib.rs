@@ -22,7 +22,6 @@ pub mod muse;
 pub mod pi;
 pub mod pick;
 pub mod record;
-pub mod redact;
 pub mod scan;
 pub mod session_role;
 pub mod specmint;

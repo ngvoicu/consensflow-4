@@ -291,7 +291,6 @@ impl Harness for Claude {
     fn model_read(&self, place: &crate::models::ReadPlace<'_>) -> Option<crate::models::ModelRead> {
         let config = place.home.join("model-lists").join("claude");
         Some(crate::models::ModelRead {
-            display_name: "Claude Code",
             program: "claude".to_owned(),
             args: MODELS_ARGS.map(str::to_owned).to_vec(),
             env: vec![

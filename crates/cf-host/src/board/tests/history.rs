@@ -109,7 +109,7 @@ async fn a2_16_worker_history_reads_archived_and_active_tasks_with_cursor_pagina
     assert_eq!(items.len(), 2);
     assert!(earlier.is_some());
 
-    // Fetch older cursor window using `before = earlier`: strictly older items, zero overlap, masked secret!
+    // Fetch older cursor window using `before = earlier`: strictly older items, zero overlap, text as kept.
     let BoardReply::History { items: older, .. } = rt
         .handle(
             None,
@@ -135,7 +135,7 @@ async fn a2_16_worker_history_reads_archived_and_active_tasks_with_cursor_pagina
     let combined: Vec<_> = older.into_iter().chain(items).collect();
     assert!(combined.iter().any(|i| i.kind == cf_proto::HistoryItemKind::Tool
         && i.meta.as_ref().and_then(|m| m.tool.as_deref()) == Some("Read")));
-    assert!(combined.iter().all(|i| !i.text.contains("sk-live-secret")));
+    assert!(combined.iter().any(|i| i.text == "Check api_key=sk-live-secret1234567890"), "kept verbatim (BFR-09)");
 }
 
 /// Regression test: two archived worker tasks sharing one harness session via `--after` must place

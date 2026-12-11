@@ -270,7 +270,6 @@ impl Harness for Devin {
     /// login` to authenticate.").
     fn model_read(&self, _place: &crate::models::ReadPlace<'_>) -> Option<crate::models::ModelRead> {
         Some(crate::models::ModelRead {
-            display_name: "Devin",
             program: "devin".to_owned(),
             args: MODELS_HOW.split(' ').skip(1).map(str::to_owned).collect(),
             env: Vec::new(),

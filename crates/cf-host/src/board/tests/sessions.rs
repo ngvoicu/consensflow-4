@@ -748,7 +748,6 @@ impl Harness for ListedHarness {
             ))
         }
         Some(cf_harness::models::ModelRead {
-            display_name: "listed",
             program: "/bin/sh".to_owned(),
             args: vec!["-c".to_owned(), format!(": > '{}'; printf 'm-listed\\n'", self.marker.display())],
             env: Vec::new(),

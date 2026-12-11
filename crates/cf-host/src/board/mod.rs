@@ -537,7 +537,7 @@ const MAX_ACCOUNT_COOLDOWN_MS: u64 = 60 * 60 * 1000;
 const MANUAL_COOLDOWN_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Why a member cannot go on, from its provider's refusal, in the board's words (when a limit
-/// resets, where its record says), and what its harness wrote of it, masked.
+/// resets, where its record says), and what its harness wrote of it.
 struct Refused {
     reason: String,
     said: String,
@@ -558,7 +558,7 @@ impl Refused {
             cf_harness::record::Refused::Credits => "account out of credit".to_owned(),
             cf_harness::record::Refused::ModelUnavailable => "model unavailable or moved".to_owned(),
         };
-        Self { reason, said: cf_harness::models::masked(&refusal.said) }
+        Self { reason, said: refusal.said.clone() }
     }
 
     /// Epoch timestamp until which routed tasks should bypass this member for its backup (`TEAM-34`):

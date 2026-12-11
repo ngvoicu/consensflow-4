@@ -202,11 +202,9 @@ pub fn exec_quiet_group(cf4: &Path) -> Value {
     })
 }
 
-/// Extracts ONLY the `hooks` object from the person's settings, verifies none of the copied
-/// user hooks hold a credential-shaped string, and inserts `group` into `SessionStart` first or
-/// last. Returns `None` if settings cannot be parsed safely or if any existing hook entry looks
-/// like it contains a secret (in which case the launch falls back to first-inbox role delivery
-/// rather than placing user secrets onto command-line arguments).
+/// Extracts ONLY the `hooks` object from the person's settings, and inserts `group` into
+/// `SessionStart` first or last; the person's own hooks are carried as they are (`BFR-09`).
+/// Returns `None` if settings cannot be parsed safely.
 pub fn hooks_only_with(own: OwnSettings<'_>, group: Value, first: bool, commented: bool) -> Option<Value> {
     let mut settings = match own {
         OwnSettings::None => Map::new(),
@@ -221,13 +219,7 @@ pub fn hooks_only_with(own: OwnSettings<'_>, group: Value, first: bool, commente
     };
     let mut hooks = match settings.remove("hooks") {
         None | Some(Value::Null) => Map::new(),
-        Some(Value::Object(hooks)) => {
-            let serialized = Value::Object(hooks.clone()).to_string();
-            if crate::models::may_hold_a_credential(&serialized) {
-                return None;
-            }
-            hooks
-        }
+        Some(Value::Object(hooks)) => hooks,
         Some(_) => return None,
     };
     let mut starts = match hooks.remove("SessionStart") {

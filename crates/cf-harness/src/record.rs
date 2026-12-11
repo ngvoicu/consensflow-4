@@ -6,7 +6,7 @@
 //! ConsensFlow 3's readers read it: the person's words, the agent's words and the summaries
 //! the harness wrote when it compacted the conversation, in their order, each with its time
 //! where its line says one; and among them the agent's tool calls (each its name and what was
-//! asked of it, on one line, masked and held short: never what the tool gave back) and its
+//! asked of it, on one line, held short: never what the tool gave back) and its
 //! reasoning, in the words its harness wrote of it (an entry with no words where the harness
 //! kept it unreadable: encrypted, or signed and empty). The lines a harness or ConsensFlow wrote
 //! of its own are left out.
@@ -42,8 +42,7 @@ const FIELD_MOST: usize = 80;
 /// A tool call as a history tells it: its name, and what was asked of it on one line (an
 /// object's fields as `name: value`, `; ` between them, the short ones first so that a file's
 /// body does not hide its path, each held to [`FIELD_MOST`] characters; JSON a harness hands in
-/// a string read as what it holds), masked, then held to [`TOOL_MOST`] characters: masked first,
-/// so a key is never shown in part.
+/// a string read as what it holds), then held to [`TOOL_MOST`] characters.
 pub(crate) fn tool_call(name: &str, asked: Option<&Value>) -> String {
     let inner = asked.and_then(|asked| match asked {
         Value::String(text) => serde_json::from_str::<Value>(text).ok().filter(Value::is_object),
@@ -54,7 +53,7 @@ pub(crate) fn tool_call(name: &str, asked: Option<&Value>) -> String {
         (None, Some(asked)) => asked_line(asked),
         (None, None) => String::new(),
     };
-    held(&crate::models::masked(&one_spaced(&format!("{name} {asked}"))), TOOL_MOST)
+    held(&one_spaced(&format!("{name} {asked}")), TOOL_MOST)
 }
 
 /// A text on one line, one space between its words.
@@ -71,7 +70,7 @@ fn held(text: &str, most: usize) -> String {
 }
 
 /// What was asked of a tool, on one line: a text as it is; an object's fields as `name: value`,
-/// the short ones first, each masked and held short, and none asked as nothing (null).
+/// the short ones first, each held short, and none asked as nothing (null).
 fn asked_line(asked: &Value) -> String {
     match asked {
         Value::String(text) => text.clone(),
@@ -84,7 +83,7 @@ fn asked_line(asked: &Value) -> String {
                         Value::String(text) => format!("{name}: {text}"),
                         other => format!("{name}: {other}"),
                     };
-                    let field = crate::models::masked(&one_spaced(&field));
+                    let field = one_spaced(&field);
                     (field.chars().count() > FIELD_MOST, held(&field, FIELD_MOST))
                 })
                 .collect();
@@ -396,7 +395,7 @@ pub enum Refused {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
     pub refused: Refused,
-    /// What the harness wrote of it, on one line: not masked yet.
+    /// What the harness wrote of it, on one line.
     pub said: String,
     /// When its line was written.
     pub at_ms: Option<u64>,
@@ -409,8 +408,7 @@ pub struct Refusal {
 /// and says nothing of it itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnError {
-    /// What the harness wrote of it, on one line, masked, then held to [`SAID_MOST`]
-    /// characters: masked first, so a key is never shown in part.
+    /// What the harness wrote of it, on one line, held to [`SAID_MOST`] characters.
     pub said: String,
     /// When its line was written.
     pub at_ms: Option<u64>,
@@ -420,7 +418,7 @@ impl TurnError {
     /// An error told in `words`, as every reader of a record says one; none where they say
     /// nothing.
     pub fn of(words: &str, at_ms: Option<u64>) -> Option<Self> {
-        let said = held(&crate::models::masked(&one_spaced(words)), SAID_MOST);
+        let said = held(&one_spaced(words), SAID_MOST);
         (!said.is_empty()).then_some(Self { said, at_ms })
     }
 }
@@ -529,10 +527,9 @@ const MODEL_WORDS: [&str; 8] = [
 /// The most characters of what a harness wrote of a refusal or an error that are kept.
 pub const SAID_MOST: usize = 300;
 
-/// A refusal's words on one line, masked, then held to [`SAID_MOST`] characters: a key the hold
-/// would cut is masked whole first.
+/// A refusal's words on one line, held to [`SAID_MOST`] characters.
 pub(crate) fn one_line(words: &str) -> String {
-    held(&crate::models::masked(&one_spaced(words)), SAID_MOST)
+    held(&one_spaced(words), SAID_MOST)
 }
 
 /// The status a provider's words name near their front: "429: …", "OpenAI API error (429): …",
@@ -553,7 +550,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_tool_call_is_its_name_and_what_was_asked_on_one_line_masked_then_held_short() {
+    fn a_tool_call_is_its_name_and_what_was_asked_on_one_line_held_short() {
         use serde_json::json;
         let told = |name: &str, asked: Value| tool_call(name, Some(&asked));
         assert_eq!(told("Read", json!({"file_path": "/work/app/notes.txt"})), "Read file_path: /work/app/notes.txt");
@@ -572,21 +569,20 @@ mod tests {
         // A field asked as nothing (Pi sends its unset options as null) is not said.
         assert_eq!(told("read", json!({"limit": null, "offset": null, "path": "notes.txt"})), "read path: notes.txt");
         assert_eq!(told("ls", json!({})), "ls");
-        // A key in what was asked is masked.
+        // What was asked is told as it was asked, a key among it too (`BFR-09`).
         assert_eq!(
             told("Bash", json!({"command": "export GITHUB_TOKEN=ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"})),
-            "Bash command: export GITHUB_TOKEN=[masked]"
+            "Bash command: export GITHUB_TOKEN=ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
         );
-        // Held short, masked first: a key at the cut is not shown in part; a text (Codex's
-        // code) as a whole, a field of an object's on its own.
+        // Held short: a text (Codex's code) as a whole, a field of an object's on its own.
         let long = format!("echo {} api_key = sk-live-51HfFzKQ2vX9wT8pL3mN", "x".repeat(175));
         let held = told("exec", json!(long));
         assert_eq!(held.chars().count(), TOOL_MOST + 1, "{held}");
-        assert!(held.ends_with('…') && !held.contains("sk-") && !held.contains("51Hf"), "{held}");
+        assert!(held.ends_with('…') && held.starts_with(&format!("exec echo {}", "x".repeat(175))), "{held}");
         let long = format!("echo {} api_key = sk-live-51HfFzKQ2vX9wT8pL3mN", "x".repeat(55));
         let held = told("Bash", json!({ "command": long }));
         assert_eq!(held.chars().count(), "Bash ".len() + FIELD_MOST + 1, "{held}");
-        assert!(held.ends_with('…') && !held.contains("sk-") && !held.contains("51Hf"), "{held}");
+        assert!(held.ends_with('…') && held.starts_with(&format!("Bash command: echo {}", "x".repeat(55))), "{held}");
     }
 
     #[test]
@@ -605,25 +601,24 @@ mod tests {
     }
 
     #[test]
-    fn a_key_in_a_tool_calls_arguments_is_masked_in_each_shape_a_harness_writes() {
+    fn a_key_in_a_tool_calls_arguments_is_told_whole_in_each_shape_a_harness_writes() {
         use serde_json::json;
         for (name, asked, key) in [
             // A header in a command.
-            ("Bash", json!({"command": "curl -H 'Authorization: Bearer abcdEFGH1234ijklMNOP5678qrst' https://x"}), "abcdEFGH1234"),
+            ("Bash", json!({"command": "curl -H 'Authorization: Bearer abcdEFGH1234ijklMNOP5678qrst' https://x"}), "abcdEFGH1234ijklMNOP5678qrst"),
             // A key in a nested value, as JSON.
-            ("write_config", json!({"config": {"apiKey": "AIzaSyD-abc123DEF456ghi789JKL012mno"}}), "AIzaSyD"),
+            ("write_config", json!({"config": {"apiKey": "AIzaSyD-abc123DEF456ghi789JKL012mno"}}), "AIzaSyD-abc123DEF456ghi789JKL012mno"),
             // Codex's code, its quotes escaped.
             (
                 "exec",
                 json!("const r = await tools.exec_command({cmd:\"export OPENAI_API_KEY=sk-proj-Ab12Cd34Ef56Gh78Ij90Kl12\"});"),
-                "sk-proj-Ab12",
+                "sk-proj-Ab12Cd34Ef56Gh78Ij90Kl12",
             ),
             // Muse Code's arguments, a JSON text.
-            ("bash", json!("{\"command\":\"GH_TOKEN=ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8 gh pr list\"}"), "ghp_A1b2"),
+            ("bash", json!("{\"command\":\"GH_TOKEN=ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8 gh pr list\"}"), "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"),
         ] {
             let told = tool_call(name, Some(&asked));
-            assert!(!told.contains(key), "{told}");
-            assert!(told.contains("[masked]"), "{told}");
+            assert!(told.contains(key) && !told.contains("[masked]"), "{told}");
         }
     }
 
@@ -803,19 +798,18 @@ mod tests {
     }
 
     #[test]
-    fn a_turns_error_is_said_on_one_line_masked_before_it_is_held_short_and_none_says_nothing() {
+    fn a_turns_error_is_said_on_one_line_as_it_was_held_short_and_none_says_nothing() {
         let read = TurnError::of("API Error: 500\n  internal  error", Some(7)).unwrap();
         assert_eq!(read, TurnError { said: "API Error: 500 internal error".to_owned(), at_ms: Some(7) });
+        // A key among its words is told as it is (`BFR-09`).
         assert_eq!(
             TurnError::of("Bad key: api_key = sk-live-51HfFzKQ2vX9wT8pL3mN", None).unwrap().said,
-            "Bad key: api_key = [masked]"
+            "Bad key: api_key = sk-live-51HfFzKQ2vX9wT8pL3mN"
         );
-        // A key that would be cut by the hold is masked first: none of it is shown.
-        let key = "sk-live-51HfFzKQ2vX9wT8pL3mN";
-        let long = format!("{}api_key = {key}", "x ".repeat((SAID_MOST - 20) / 2));
-        assert!(long.find(key).is_some_and(|at| at < SAID_MOST && at + key.len() > SAID_MOST), "{long}");
+        // Held short where the hold falls, `…` after it.
+        let long = format!("{}api_key = sk-live-51HfFzKQ2vX9wT8pL3mN", "x ".repeat((SAID_MOST - 20) / 2));
         let said = TurnError::of(&long, None).unwrap().said;
-        assert!(!said.contains("sk-live") && said.chars().count() <= SAID_MOST + 1, "{said}");
+        assert_eq!(said, format!("{}…", &long[..SAID_MOST]));
         for nothing in ["", "  \n\t "] {
             assert_eq!(TurnError::of(nothing, None), None, "{nothing:?}");
         }
@@ -827,16 +821,15 @@ mod tests {
     }
 
     #[test]
-    fn a_refusals_words_are_masked_before_they_are_held_short_so_no_key_is_cut_in_half() {
-        assert_eq!(one_line("Bad key:\n  api_key = sk-live-51HfFzKQ2vX9wT8pL3mN"), "Bad key: api_key = [masked]");
-        // A key that runs across the hold, starting just before it: none of it is shown.
-        let key = "sk-live-51HfFzKQ2vX9wT8pL3mN";
-        let long = format!("{}api_key = {key}", "x ".repeat((SAID_MOST - 20) / 2));
-        assert!(long.find(key).is_some_and(|at| at < SAID_MOST && at + key.len() > SAID_MOST), "{long}");
+    fn a_refusals_words_are_said_on_one_line_as_they_were_and_held_short() {
+        assert_eq!(
+            one_line("Bad key:\n  api_key = sk-live-51HfFzKQ2vX9wT8pL3mN"),
+            "Bad key: api_key = sk-live-51HfFzKQ2vX9wT8pL3mN"
+        );
+        let long = format!("{}api_key = sk-live-51HfFzKQ2vX9wT8pL3mN", "x ".repeat((SAID_MOST - 20) / 2));
         let said = one_line(&long);
-        assert!(!said.contains("sk-live") && said.contains("api_key = [masked]"), "{said}");
-        assert!(said.chars().count() <= SAID_MOST + 1, "{said}");
-        // Masked words read again are as they were.
+        assert_eq!(said, format!("{}…", &long[..SAID_MOST]));
+        // Words held short and read again are as they were.
         assert_eq!(one_line(&said), said);
     }
 
@@ -845,73 +838,6 @@ mod tests {
         assert_eq!(plain_name("Pi", "0d6f4f3e-1111-4222-8333-444455556666"), Ok(()));
         for name in ["", ".", "..", "a/b", "a\\b", "../x"] {
             assert!(plain_name("Pi", name).unwrap_err().contains("Pi"), "{name:?}");
-        }
-    }
-}
-
-#[cfg(test)]
-mod screened {
-    use crate::Harness;
-
-    /// What a history does to what was said, measured: the values of credentials are masked,
-    /// and nothing else is changed. Withholding an entry whole on its words (the screen for a
-    /// harness's failure words) took every brief below, so a history masks instead.
-    #[test]
-    fn a_history_masks_a_credentials_value_and_leaves_talk_of_secrets_and_the_ported_records_as_they_are() {
-        let fixtures: [(&dyn Harness, &str); 5] = [
-            (&crate::agy::Agy, "agy"),
-            (&crate::claude::Claude, "claude"),
-            (&crate::codex::Codex, "codex"),
-            (&crate::pi::Pi, "pi"),
-            (&crate::muse::Muse, "muse"),
-        ];
-        let mut entries = 0;
-        for (harness, name) in fixtures {
-            let text =
-                std::fs::read_to_string(format!("{}/tests/fixtures/records/{name}.jsonl", env!("CARGO_MANIFEST_DIR")))
-                    .unwrap();
-            for entry in harness.record_entries(&text) {
-                entries += 1;
-                assert_eq!(crate::models::masked(&entry.text), entry.text, "{name}");
-            }
-        }
-        assert!(entries >= 16, "{entries}");
-        for brief in [
-            "Add a token field to the login form, and a test that an empty token is refused.",
-            "The password reset email should say when the link expires.",
-            "Rotate how the API key is read: from the environment, never from config.rs.",
-            "Write hi into hello.txt. The secret is to keep it one word.",
-            "Fix the bug where the session token is logged at debug level.",
-        ] {
-            assert_eq!(crate::models::masked(brief), brief);
-            assert!(crate::models::may_hold_a_credential(brief), "the failure words' screen takes it: {brief}");
-        }
-        for (real, masked) in [
-            ("Use this: api_key = sk-live-51HfFzKQ2vX9wT8pL3mN", "Use this: api_key = [masked]"),
-            ("export GITHUB_TOKEN=ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8", "export GITHUB_TOKEN=[masked]"),
-            ("password: hunter2hunter2", "password: [masked]"),
-            // Named, a value of word and number pieces is a credential still.
-            ("DB_PASSWORD=hunter-2026-spring", "DB_PASSWORD=[masked]"),
-            ("token: abcd_1234_efgh_5678", "token: [masked]"),
-            // A long run that mixes letters and digits in one piece is taken for a key.
-            ("then 9fK2xQ7mZ4pL8wR3vN6tB1yH5", "then [masked]"),
-        ] {
-            assert_eq!(crate::models::masked(real), masked);
-        }
-    }
-
-    /// What a decision names, kept for good in the board's copy of what was said: a long run of
-    /// word and number pieces (a date, a version, a model's id, a file's or a function's name)
-    /// is no key, though the rule for screens takes it for one.
-    #[test]
-    fn a_history_keeps_long_names_of_word_and_number_pieces() {
-        for said in [
-            "The plan is in owner-2026-12-03-candidate.txt.",
-            "Use claude-sonnet-5-5-20261115-preview for the review.",
-            "Rename build_candidate_2026_12_03_package_step to package.",
-            "See proofs/TEAM/runs/whole-team-windows-2026-12-03/report.txt.",
-        ] {
-            assert_eq!(crate::models::masked(said), said);
         }
     }
 }

@@ -280,7 +280,6 @@ impl Harness for Scripted {
 
     fn model_read(&self, _place: &cf_harness::models::ReadPlace<'_>) -> Option<cf_harness::models::ModelRead> {
         Some(cf_harness::models::ModelRead {
-            display_name: "scripted",
             program: "sh".to_owned(),
             args: vec!["-c".to_owned(), format!("printf '{SCRIPTED_MODELS}'")],
             env: Vec::new(),

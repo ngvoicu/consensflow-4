@@ -215,8 +215,9 @@ CREATE INDEX messages_unread ON messages (to_member, read_at_ms);
 -- the coordinator's, and the summaries its harness wrote. conversation: the harness's own name
 -- for it. place: where the record had it when it was last read whole; none once the record was
 -- found rewritten before it, or when only the record's end was read. who: person, agent,
--- summary. text: what looks like a credential's value masked before it was kept. In the order
--- it was first copied (id).
+-- summary. text: as the record says it (a build before BFR-09 kept what looked like a
+-- credential's value as [masked]; healed where the record still says it). In the order it was
+-- first copied (id).
 CREATE TABLE said (
     id           INTEGER PRIMARY KEY,
     member_id    INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,

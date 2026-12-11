@@ -14,7 +14,7 @@
 
 use std::path::PathBuf;
 
-use cf_proto::models::{ModelListing, LISTING_TIMEOUT_MS};
+use cf_proto::models::{ModelListing, IT_SAID, LISTING_TIMEOUT_MS};
 
 /// What an exchange wants next.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,9 +36,6 @@ pub struct Ended {
     pub code: Option<i32>,
     /// The last of what it wrote to its error stream (at most 4 KiB).
     pub stderr: String,
-    /// What it wrote there before `stderr` was let go: its front, which may have held the label
-    /// of a value that is in what is left.
-    pub stderr_cut: bool,
     /// The program ended by itself, before the exchange said it was done.
     pub by_itself: bool,
     /// The contents of [`ModelRead::post_read_files`], in the same order (`None` if unreadable).
@@ -56,29 +53,33 @@ pub(crate) fn unanswered(what: &str, ended: &Ended) -> String {
     }
 }
 
-/// `reason` as it may be told: masked, and where it carries a program's own words after
-/// [`cf_proto::models::IT_SAID`], those screened whole first (withheld where any line may hold a
-/// credential). For every harness's failure, naming `display_name` when withholding (`ARCH-12`).
-pub fn told_for(display_name: &str, reason: &str) -> String {
-    crate::redact::quotable_for(display_name, reason)
-}
+/// The most lines of a program's own words that are told: the last ones.
+const TAIL_LINES: usize = 4;
+/// The most characters they take: their end, `…` first where the front was cut.
+const TAIL_CHARS: usize = 600;
 
-/// Same as [`told_for`] defaulting to `"Pi"` for backwards compatibility.
-pub fn told(reason: &str) -> String {
-    crate::redact::quotable(reason)
-}
-
-/// Whether a text, taken whole, may hold a credential, by the screen a harness's failure words
-/// go through. It takes plain talk of passwords, tokens and keys too: right for a harness's
-/// failure, where a line may be its config; wrong for what people say.
-pub fn may_hold_a_credential(text: &str) -> bool {
-    crate::redact::text_may_hold_a_credential(text)
-}
-
-/// A text with what looks like a credential's value masked (`password: [masked]`), and
-/// nothing else changed: what a history tells of what was said.
-pub fn masked(text: &str) -> String {
-    crate::redact::text_masked(text)
+/// `reason` as it is told: where it carries a program's own words after [`IT_SAID`], only their
+/// tail, the last [`TAIL_LINES`] lines that are neither blank nor a stack frame (`at …`), joined
+/// with `\n` and held to [`TAIL_CHARS`] characters; with nothing left of them, the words before
+/// the mark alone. A reason with no mark is told as it is. Told twice, it is the same.
+pub(crate) fn told(reason: &str) -> String {
+    let Some((own, program)) = reason.split_once(IT_SAID) else {
+        return reason.to_owned();
+    };
+    let lines: Vec<&str> =
+        program.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with("at ")).collect();
+    let tail = lines[lines.len().saturating_sub(TAIL_LINES)..].join("\n");
+    if tail.is_empty() {
+        return own.to_owned();
+    }
+    let chars = tail.chars().count();
+    let tail = if chars > TAIL_CHARS {
+        let (cut, _) = tail.char_indices().nth(chars - (TAIL_CHARS - 1)).unwrap_or_default();
+        format!("…{}", &tail[cut..])
+    } else {
+        tail
+    };
+    format!("{own}{IT_SAID}{tail}")
 }
 
 /// One conversation with a harness about its models.
@@ -119,8 +120,6 @@ pub struct ReadPlace<'a> {
 
 /// A harness's model read: the program, what is added for it, and the exchange.
 pub struct ModelRead {
-    /// Display name of the harness, used when withholding program error output (`ARCH-12`).
-    pub display_name: &'static str,
     /// The harness's own program, found where programs are.
     pub program: String,
     pub args: Vec<String>,
@@ -281,6 +280,36 @@ mod tests {
         let mut cut = Box::new(Whole::new(64, "lister", listed));
         cut.line("a", 1).unwrap();
         assert_eq!(cut.listing(&Ended::default()).unwrap_err(), "lister did not answer within 30 s");
+    }
+
+    /// A program's words after [`IT_SAID`] are told as their plain tail, never screened: a token
+    /// among them is told as it is (`BFR-09`).
+    #[test]
+    fn a_programs_words_are_told_as_their_last_lines_with_no_frame_held_to_their_end() {
+        let head = "pi --mode rpc ended before it answered (exit 1)";
+        let tell = |words: &str| told(&format!("{head}{IT_SAID}{words}"));
+        // No mark: as it is. Nothing said, or only frames and blanks: the head alone.
+        assert_eq!(told("Codex could not be started: no such file"), "Codex could not be started: no such file");
+        assert_eq!(tell(""), head);
+        assert_eq!(tell("\n  \n    at load (native)\n"), head);
+        // A stack: its frames left out, the lines that are none kept.
+        let stack = "TypeError: boom\n    at load (/x/index.js:1:2)\n    at async Promise.all (index 0)\nnode v22";
+        assert_eq!(tell(stack), format!("{head}{IT_SAID}TypeError: boom\nnode v22"));
+        // More than four lines: the last four.
+        assert_eq!(tell("l1\nl2\n\nl3\nl4\nl5\nl6"), format!("{head}{IT_SAID}l3\nl4\nl5\nl6"));
+        // What looked like a credential is told as it is.
+        let said =
+            "Error: 401 for api_key = sk-live-51HfFzKQ2vX9wT8pL3mN\nrequest_id=019a7c2e-4b1d-7f3a-9c8e-2d5f6a1b3c4e";
+        assert_eq!(tell(said), format!("{head}{IT_SAID}{said}"));
+        // Past 600 characters: its end, cut between characters, `…` first, 600 in all.
+        let long = format!("{}\n{}", "é".repeat(400), "ü".repeat(400));
+        let told_long = tell(&long);
+        let tail = told_long.strip_prefix(&format!("{head}{IT_SAID}")).unwrap();
+        assert_eq!(tail.chars().count(), TAIL_CHARS, "{tail}");
+        assert!(tail.starts_with('…') && tail.ends_with(&"ü".repeat(400)), "{tail}");
+        // Told twice, it is the same.
+        assert_eq!(told(&told_long), told_long);
+        assert_eq!(told(&tell(stack)), tell(stack));
     }
 
     #[test]

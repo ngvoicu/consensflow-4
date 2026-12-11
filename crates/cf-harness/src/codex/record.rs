@@ -793,7 +793,7 @@ mod tests {
     }
 
     /// An `error` event that is no refusal is the error the turn ended in, though Codex ends
-    /// the turn with a `task_complete` of no error, its words masked; a `task_complete`'s own
+    /// the turn with a `task_complete` of no error, as it was said; a `task_complete`'s own
     /// error is one too; a refusal stays that refusal; a later turn or the agent's answer clears
     /// it.
     #[test]
@@ -808,7 +808,7 @@ mod tests {
         );
         let turn = [started(at), dropped.clone(), ended(None, at)];
         let read = crate::Codex.record_turn_error(&text(&turn)).unwrap();
-        assert_eq!((read.said.as_str(), read.at_ms), ("stream disconnected password: [masked]", iso_ms(at)));
+        assert_eq!((read.said.as_str(), read.at_ms), ("stream disconnected password: hunter2hunter2", iso_ms(at)));
         assert_eq!(crate::Codex.record_refusal(&text(&turn)), None);
         let busy = ended(Some(("server_overloaded", "Selected model is at capacity.")), at);
         assert_eq!(
@@ -821,7 +821,7 @@ mod tests {
         assert_eq!(crate::Codex.record_refusal(&text(&both)).map(|r| r.refused), Some(crate::record::Refused::Quota));
         assert_eq!(
             crate::Codex.record_turn_error(&text(&both)).map(|e| e.said),
-            Some("stream disconnected password: [masked]".to_owned())
+            Some("stream disconnected password: hunter2hunter2".to_owned())
         );
         // Cleared by a later turn, the agent's answer, or a turn that ended well.
         assert_eq!(crate::Codex.record_turn_error(&text(&[dropped.clone(), ended(None, at), started(later)])), None);

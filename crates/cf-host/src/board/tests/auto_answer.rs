@@ -267,7 +267,7 @@ async fn a_known_prompt_still_open_after_its_answer_is_never_answered_again_and_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_prompt_in_an_unknown_shape_is_not_answered_and_told_once_with_credentials_masked() {
+async fn a_prompt_in_an_unknown_shape_is_not_answered_and_told_once_as_it_was_said() {
     let tmp = tempfile::tempdir().unwrap();
     let w = Watched::start(tmp.path());
     append(&w.log, "unrecognized call_1 its options changed; password: hunter2-secret");
@@ -280,8 +280,11 @@ async fn a_prompt_in_an_unknown_shape_is_not_answered_and_told_once_with_credent
     assert!(w.typed().is_empty(), "{:?}", w.typed());
     let told = notes_saying(&w.rt, &w.p, "a prompt the board did not answer");
     assert_eq!(told.len(), 1, "{told:?}");
-    assert!(told[0].contains("Asked to add folder (call_1). its options changed; password: "), "{told:?}");
-    assert!(!told[0].contains("hunter2-secret") && told[0].contains("[masked]"), "{told:?}");
+    assert!(
+        told[0].contains("Asked to add folder (call_1). its options changed; password: hunter2-secret"),
+        "{told:?}"
+    );
+    assert!(!told[0].contains("[masked]"), "{told:?}");
     assert!(w.suppress.load(Ordering::Acquire));
     // Once it is over, nothing is held back.
     append(&w.log, "none");
@@ -456,7 +459,7 @@ async fn any_harness_that_waits_on_a_permission_or_a_question_is_told_of_once_wh
     suppress.store(false, Ordering::Release);
 
     // A block whose kind its harness does not say: told once, with one wait timed for it however
-    // often it is reported; what the harness said is masked. One to be signed in is not this.
+    // often it is reported; what the harness said is told as it was said. One to be signed in is not this.
     unblock(ProgramState::Working);
     let other = blocked(None, "Continue with password: hunter2-secret? [y/n]");
     block(&other);
@@ -468,7 +471,7 @@ async fn any_harness_that_waits_on_a_permission_or_a_question_is_told_of_once_wh
     tokio::time::sleep(PAST).await;
     let told = notes_saying(&rt, &p, "waiting for input");
     assert_eq!(told.len(), 1, "{told:?}");
-    assert!(!told[0].contains("hunter2-secret") && told[0].contains("[masked]"), "{told:?}");
+    assert!(told[0].contains("Continue with password: hunter2-secret? [y/n]"), "{told:?}");
     block(&other);
     tokio::time::sleep(PAST).await;
     assert_eq!(seq(), armed);

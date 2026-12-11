@@ -83,17 +83,17 @@ async fn an_error_on_a_first_turn_is_told_with_what_the_record_found_by_its_laun
     // An error of an earlier turn's is not this one's.
     write(&format!("error {} older trouble", NOW - 10_000));
     assert_eq!(rt.settled_failure_of(key, Some(NOW_EPOCH)), (None, None));
-    // This turn's, found by its launch, its words masked.
+    // This turn's, found by its launch, its words on one line as they were said.
     write(&format!("error {} upstream 500;  password: hunter2hunter2", NOW + 500));
     let failure = rt.settled_failure_of(key, Some(NOW_EPOCH));
-    assert_eq!(failure.1.as_ref().map(|error| error.said.as_str()), Some("upstream 500; password: [masked]"));
+    assert_eq!(failure.1.as_ref().map(|error| error.said.as_str()), Some("upstream 500; password: hunter2hunter2"));
     assert_eq!(failure.0, None);
 
     rt.error_stood(key, "p1", 0, None, failure);
     let notes = notes_of(&rt, &p, key);
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert!(
-        notes[0].contains("What the harness said (not a report):\n> upstream 500; password: [masked]"),
+        notes[0].contains("What the harness said (not a report):\n> upstream 500; password: hunter2hunter2"),
         "{}",
         notes[0]
     );
@@ -191,9 +191,9 @@ async fn an_error_after_its_task_was_reported_done_counts_toward_no_rest() {
     }
 }
 
-/// What a terminal's status line said of its error is masked before anyone is told of it.
+/// What a terminal's status line said of its error is told as it was said (`BFR-09`).
 #[tokio::test]
-async fn what_a_terminal_said_of_its_error_is_masked_before_anyone_is_told() {
+async fn what_a_terminal_said_of_its_error_is_told_as_it_was_said() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = export_runtime(tmp.path());
     let p = project_of(&rt, tmp.path(), "p");
@@ -204,9 +204,8 @@ async fn what_a_terminal_said_of_its_error_is_masked_before_anyone_is_told() {
     rt.error_stood(key, "p1", 0, Some(said), (None, None));
     let notes = notes_of(&rt, &p, key);
     assert_eq!(notes.len(), 1, "{notes:?}");
-    assert!(notes[0].contains("Bad key: api_key = [masked]"), "{}", notes[0]);
-    let all = rt.board.ledger().messages_of(p.id).unwrap();
-    assert!(all.iter().all(|m| !m.body.contains("sk-live")), "{all:?}");
+    assert!(notes[0].contains("Bad key: api_key = sk-live-51HfFzKQ2vX9wT8pL3mN"), "{}", notes[0]);
+    assert!(!notes[0].contains("[masked]"), "{}", notes[0]);
 }
 
 #[tokio::test]

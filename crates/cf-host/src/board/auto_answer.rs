@@ -354,12 +354,11 @@ impl BoardRuntime {
                         return None;
                     }
                     // Not typed again: what types the answer may have changed in the harness.
-                    let summary = cf_harness::models::masked(&p.summary);
+                    let summary = p.summary;
                     tracing::warn!(
                         member_id = key.member,
                         task_id = key.task,
                         prompt_id = %p.id,
-                        summary = %summary,
                         "harness prompt still open after its auto-answer; not retried (its keys may have changed)"
                     );
                     self.tell_of_prompt(key, move |board| board.tell_auto_answer_stuck(key.member, key.task, &summary))
@@ -388,7 +387,6 @@ impl BoardRuntime {
                         member_id = key.member,
                         task_id = key.task,
                         prompt_id = %p.id,
-                        summary = %cf_harness::models::masked(&p.summary),
                         "auto-answered harness prompt"
                     );
                     WatchState::Verifying { prompt: p, sent_at: Instant::now() }
@@ -405,13 +403,10 @@ impl BoardRuntime {
                         return None;
                     }
                     handled.insert(id.clone());
-                    let (summary, reason) = (cf_harness::models::masked(&summary), cf_harness::models::masked(&reason));
                     tracing::warn!(
                         member_id = key.member,
                         task_id = key.task,
                         prompt_id = %id,
-                        summary = %summary,
-                        reason = %reason,
                         "harness prompt not recognized; not answered"
                     );
                     self.tell_of_prompt(key, move |board| {

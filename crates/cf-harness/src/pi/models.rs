@@ -23,11 +23,10 @@
 //! list still changed; a first answer that came too late to look again) comes back stale, with
 //! why, never fresh.
 //!
-//! **Pi's own words** stand after [`IT_SAID`], and are screened whole before they are told
-//! ([`crate::redact::quotable`]): Pi loads code of the person's (its packages and extensions),
-//! whose errors can echo what they were given.
+//! **Pi's own words** stand after [`IT_SAID`], and only their tail is told
+//! ([`crate::models::told`]): their last lines that are no stack frame, as Pi wrote them.
 
-use cf_proto::models::{ModelChoice, ModelListing, IT_SAID, LISTING_TIMEOUT_MS, PI_UPDATE_TIMEOUT_MS, WORDS_WITHHELD};
+use cf_proto::models::{ModelChoice, ModelListing, IT_SAID, LISTING_TIMEOUT_MS, PI_UPDATE_TIMEOUT_MS};
 use serde_json::{json, Value};
 
 use crate::models::{Ended, Exchange, ModelRead, ReadPlace, Step};
@@ -90,7 +89,6 @@ const STUCK: &str = ". A package or extension of Pi's may be stuck";
 /// its own bound.
 pub(super) fn read(place: &ReadPlace<'_>) -> ModelRead {
     ModelRead {
-        display_name: "Pi",
         program: "pi".to_owned(),
         args: ARGS.map(str::to_owned).to_vec(),
         // Offline by `--offline` alone: a `PI_OFFLINE` here would reach a Refresh's
@@ -132,8 +130,8 @@ fn levels(model: &Value) -> Vec<String> {
 /// Why a `get_available_models` answer lists no model.
 #[derive(Debug, PartialEq, Eq)]
 enum Unlisted {
-    /// Pi said so: it refused the request. Its words stand after [`IT_SAID`], whole, to be
-    /// screened before they are told.
+    /// Pi said so: it refused the request. Its words stand after [`IT_SAID`], whole; their
+    /// tail is told.
     Said(String),
     /// Pi answered with no model: an empty list does not say why.
     NoModel,
@@ -336,7 +334,7 @@ impl Exchange for Asked {
                 Some(why) => listing.stale(why),
                 None => listing,
             }),
-            Err(Unlisted::Said(why)) => Err(crate::redact::quotable_for("Pi", &why)),
+            Err(Unlisted::Said(why)) => Err(crate::models::told(&why)),
             Err(Unlisted::NoModel) => Err(match unconfirmed {
                 Some(why) => format!("{why}; {UNLISTED}"),
                 None => UNLISTED.to_owned(),
@@ -347,23 +345,12 @@ impl Exchange for Asked {
 
 /// Why a read that Pi never answered failed: it ended, with its exit code, or it was given up on
 /// at the bound, when one of its packages or extensions may be stuck; then, after [`IT_SAID`],
-/// all that is kept of what Pi wrote to its error stream, screened whole. Where the front of
-/// what it wrote may have been let go, the label of a value can be in the part let go and the
-/// value in the part kept, so none of it is told and [`WORDS_WITHHELD`] stands in its place
-/// (ConsensFlow 3's `with_its_words`).
+/// the tail of what Pi wrote to its error stream ([`crate::models::told`]).
 fn failed(ended: &Ended) -> String {
     let code = ended.code.map_or_else(String::new, |code| format!(" (exit {code})"));
     let stuck = if ended.by_itself { "" } else { STUCK };
     let head = format!("{}{code}{stuck}", crate::models::unanswered(WHAT, ended));
-    let said = ended.stderr.trim();
-    let words = if said.is_empty() {
-        head
-    } else if ended.stderr_cut {
-        format!("{head}{IT_SAID}{WORDS_WITHHELD}")
-    } else {
-        format!("{head}{IT_SAID}{said}")
-    };
-    crate::redact::quotable_for("Pi", &words)
+    crate::models::told(&format!("{head}{IT_SAID}{}", ended.stderr))
 }
 
 #[cfg(test)]

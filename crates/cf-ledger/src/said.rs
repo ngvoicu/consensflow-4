@@ -49,6 +49,23 @@ fn said_apart_from(conn: &Connection, copy: &SaidCopy<'_>, place: usize) -> Resu
     Ok(())
 }
 
+/// What builds before `BFR-09` kept in place of what looked like a credential's value.
+const MASKED: &str = "[masked]";
+
+/// Whether `kept`, a line an earlier build kept with values masked, is `text` with values
+/// masked: each [`MASKED`] in it (one at least) stands for some of `text`, and the rest of it is
+/// `text` as it is, in order.
+fn masked_from(kept: &str, text: &str) -> bool {
+    let pieces: Vec<&str> = kept.split(MASKED).collect();
+    let [first, middle @ .., last] = pieces.as_slice() else {
+        return false;
+    };
+    let Some(mut rest) = text.strip_prefix(*first).and_then(|rest| rest.strip_suffix(*last)) else {
+        return false;
+    };
+    middle.iter().all(|piece| rest.find(piece).map(|at| rest = &rest[at + piece.len()..]).is_some())
+}
+
 struct SaidRow {
     id: i64,
     place: Option<i64>,
@@ -340,7 +357,13 @@ impl Ledger {
                         let at_place = held_pairs.get(place).filter(|_| place < held_now);
                         match at_place {
                             Some((_, row)) if row.who == line.who.code() && row.text == line.text => {}
-                            Some((_, row)) if row.who == line.who.code() && line.text.starts_with(row.text.as_str()) => {
+                            // Grown since it was kept; or kept masked by an earlier build, and the
+                            // record still says it (the same line, at the same time).
+                            Some((_, row))
+                                if row.who == line.who.code()
+                                    && (line.text.starts_with(row.text.as_str())
+                                        || (row.at_ms == line.at_ms.map(ms) && masked_from(&row.text, &line.text))) =>
+                            {
                                 conn.prepare_cached(
                                     "UPDATE said SET text = ?2, at_ms = ?3, copied_at_ms = ?4 WHERE id = ?1",
                                 )?

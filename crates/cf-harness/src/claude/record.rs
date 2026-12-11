@@ -1383,7 +1383,7 @@ mod tests {
         assert_eq!(refusal(&text(&[busy])), None);
     }
 
-    /// An API error that is no refusal is the error the turn ended in, its words masked; a
+    /// An API error that is no refusal is the error the turn ended in, as it was said; a
     /// refusal is one too, and is still read as that refusal; the agent's answer after either
     /// clears it.
     #[test]
@@ -1392,7 +1392,10 @@ mod tests {
         let at = "2026-12-03T10:00:07.000Z";
         let busy = refused(500, "api_error", "API Error: 500\n api_key = sk-live-51HfFzKQ2vX9wT8pL3mN", at);
         let read = crate::Claude.record_turn_error(&text(&[typed("go on"), busy.clone()])).unwrap();
-        assert_eq!((read.said.as_str(), read.at_ms), ("API Error: 500 api_key = [masked]", iso_ms(at)));
+        assert_eq!(
+            (read.said.as_str(), read.at_ms),
+            ("API Error: 500 api_key = sk-live-51HfFzKQ2vX9wT8pL3mN", iso_ms(at))
+        );
         assert_eq!(crate::Claude.record_refusal(&text(std::slice::from_ref(&busy))), None);
         assert_eq!(crate::Claude.record_turn_error(&text(&[busy, answered("Done.", at)])), None);
         let limit = refused(429, "rate_limit", "API Error: 429 rate limited", at);

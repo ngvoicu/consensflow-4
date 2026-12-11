@@ -129,21 +129,9 @@ pub struct ModelListing {
 /// What a harness's failure says between its own description and the words of a program it
 /// started (`pi --mode rpc ended before it answered (exit 1); it said:` and what the program
 /// wrote): **everything after the first of these is the program's words, and ConsensFlow's own
-/// words never come after it.** The words of a program can carry what it was given (an
-/// extension's error that echoes a header), so they are screened whole before they are told.
+/// words never come after it.** Only the tail of the program's words is told: its last lines
+/// that are no stack frame.
 pub const IT_SAID: &str = "; it said:\n";
-
-/// What stands after [`IT_SAID`] in place of the words of a program that may hold a credential.
-pub const WORDS_WITHHELD: &str =
-    "(Pi's words withheld: they may hold a credential; run Pi in a terminal to read what it says)";
-
-/// Parameterized form of [`WORDS_WITHHELD`] naming the specific harness (`ARCH-12`) so failures
-/// from Claude Code, Codex, Devin, Muse Code, or agy never claim "Pi's words withheld".
-pub fn words_withheld(display_name: &str) -> String {
-    format!(
-        "({display_name}'s words withheld: they may hold a credential; run {display_name} in a terminal to read what it says)"
-    )
-}
 
 /// Whether a listing is the account's own as of when it was read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

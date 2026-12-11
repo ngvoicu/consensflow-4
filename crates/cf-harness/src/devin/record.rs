@@ -213,7 +213,7 @@ mod tests {
         assert_eq!(parsed.last().map(|e| (e.who, e.text.as_str())), Some((Who::Agent, "All done.")));
     }
 
-    /// A step's error that is no refusal is the error the turn ended in, its words masked; a
+    /// A step's error that is no refusal is the error the turn ended in, as it was said; a
     /// refusal is one too, and still that refusal; Devin's own text in a `system` step is none;
     /// an agent's reply or a new message of the person's clears it.
     #[test]
@@ -224,7 +224,7 @@ mod tests {
         let own = json!({"source": "system", "message": "(Devin's own reminder)", "timestamp": "2026-12-03T10:00:01Z"});
         let empty = json!({"source": "agent", "error": {"message": "Empty response from model\n token: abcd_1234_efgh_5678"}, "timestamp": "2026-12-03T10:00:06Z"});
         let read = crate::Devin.record_turn_error(&export(json!([user, own, empty]))).unwrap();
-        assert_eq!(read.said, "Empty response from model token: [masked]");
+        assert_eq!(read.said, "Empty response from model token: abcd_1234_efgh_5678");
         assert_eq!(read.at_ms, iso_ms("2026-12-03T10:00:06Z"));
         assert_eq!(crate::Devin.record_refusal(&export(json!([user, own, empty]))), None);
         // Devin's own text alone, after the person's message: no error.

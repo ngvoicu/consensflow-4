@@ -154,19 +154,8 @@ pub fn check(harness: &str, listing: &ModelListing, model: &str, effort: Option<
 /// spoken to as its exchange says, within its bound; then ended, with whatever it started.
 /// `wall_ms` is the time of day, for when the list was read.
 pub fn run(env: &Env, read: ModelRead, wall_ms: i64) -> ModelListing {
-    let ModelRead {
-        display_name,
-        program,
-        args,
-        env: added,
-        cwd,
-        pre_dirs,
-        pre_steps,
-        post_read_files,
-        bound_ms,
-        how,
-        mut exchange,
-    } = read;
+    let ModelRead { program, args, env: added, cwd, pre_dirs, pre_steps, post_read_files, bound_ms, how, mut exchange } =
+        read;
     let path = match crate::found::program(env, &program).map(|p| cf_harness::resolve_executable(&program, p)) {
         Some(Ok(path)) => path,
         Some(Err(why)) => return ModelListing::failed(why),
@@ -200,12 +189,7 @@ pub fn run(env: &Env, read: ModelRead, wall_ms: i64) -> ModelListing {
     }
     let mut talk = match with(&args).converse() {
         Ok(talk) => talk,
-        Err(why) => {
-            return ModelListing::failed(cf_harness::models::told_for(
-                display_name,
-                &format!("{how} could not be started: {why}"),
-            ))
-        }
+        Err(why) => return ModelListing::failed(format!("{how} could not be started: {why}")),
     };
     let began = Instant::now();
     let bound = Duration::from_millis(bound_ms);
@@ -253,26 +237,16 @@ pub fn run(env: &Env, read: ModelRead, wall_ms: i64) -> ModelListing {
     }
     let spoken = talk.end();
     if let Some(why) = refused {
-        return ModelListing::failed(cf_harness::models::told_for(display_name, &why));
+        return ModelListing::failed(why);
     }
     let ended = Ended {
         at: wall_ms,
         code: spoken.code,
         stderr: spoken.errors,
-        stderr_cut: spoken.errors_cut,
         by_itself: spoken.by_itself,
         post_read: post_read_files.into_iter().map(|file| std::fs::read_to_string(file).ok()).collect(),
     };
-    match exchange.listing(&ended) {
-        Ok(listing) => match listing.freshness {
-            cf_proto::Freshness::Stale { ref why } => {
-                let why = cf_harness::models::told_for(display_name, why);
-                listing.stale(why)
-            }
-            cf_proto::Freshness::Fresh => listing,
-        },
-        Err(why) => ModelListing::failed(cf_harness::models::told_for(display_name, &why)),
-    }
+    exchange.listing(&ended).unwrap_or_else(ModelListing::failed)
 }
 
 /// When a harness's spent quota resets, as its own command says it ([`cf_harness::QuotaResetProbe`]):
@@ -400,7 +374,6 @@ mod tests {
     #[cfg(unix)]
     fn sh_read(script: &str, bound_ms: u64) -> ModelRead {
         ModelRead {
-            display_name: "lister",
             program: "sh".to_owned(),
             args: vec!["-c".to_owned(), script.to_owned()],
             env: Vec::new(),
@@ -460,7 +433,7 @@ mod tests {
         let listing = run(&env(), sh_read("printf 'a\\nb\\n'; exec 1>&-; sleep 0.3; exit 0", 10_000), 7);
         assert_eq!(listing.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
         assert_eq!(listing.read_at, Some(7));
-        // Ended failing: its own words, with what may be a credential masked.
+        // Ended failing: its own words, as it said them (`BFR-09`).
         let refused = run(
             &env(),
             sh_read(
@@ -470,8 +443,7 @@ mod tests {
             1,
         );
         let cf_proto::Freshness::Stale { why } = &refused.freshness else { panic!("{refused:?}") };
-        assert!(why.starts_with("lister: Not logged in"), "{why}");
-        assert!(!why.contains("abcdefghijklmnopqrstuvwxyz0123456789"), "{why}");
+        assert_eq!(why, "lister: Not logged in: token sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789");
     }
 
     #[cfg(unix)]

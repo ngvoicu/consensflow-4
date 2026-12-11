@@ -198,8 +198,7 @@ impl BoardRuntime {
                 if me.closing.load(std::sync::atomic::Ordering::SeqCst) {
                     return;
                 }
-                let said = msg.as_deref().map(cf_harness::models::masked);
-                if me.board.tell_member_blocked(key.member, key.task, kind, said.as_deref()).unwrap_or(false) {
+                if me.board.tell_member_blocked(key.member, key.task, kind, msg.as_deref()).unwrap_or(false) {
                     me.announce(key.member);
                     me.wake.notify_one();
                 }
@@ -692,11 +691,9 @@ impl BoardRuntime {
         let refused = refusal.as_ref().map(|refusal| Refused::of(refusal, now_ms));
         let cooldown =
             refusal.as_ref().zip(refused.as_ref()).map(|(raw, r)| Refused::cooldown(raw, now_ms, r.reason.as_str()));
-        // What its harness said of it (its terminal's status line, masked here), else what its
-        // record says the turn ended in (masked as it was read).
-        let mut said = said
-            .map(|text| cf_harness::models::masked(&text))
-            .or_else(|| turn_error.filter(|_| refused.is_none()).map(|error| error.said));
+        // What its harness said of it (its terminal's status line), else what its record says the
+        // turn ended in.
+        let mut said = said.or_else(|| turn_error.filter(|_| refused.is_none()).map(|error| error.said));
         let why = match (&refused, said.as_deref()) {
             (Some(refused), _) => refused.why(),
             (None, Some(said)) => format!("harness reported an error: {said}"),

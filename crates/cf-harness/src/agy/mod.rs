@@ -153,7 +153,6 @@ impl Harness for Agy {
     /// `agy models`: signed out, it fails ("Please sign in to view available models").
     fn model_read(&self, _place: &crate::models::ReadPlace<'_>) -> Option<crate::models::ModelRead> {
         Some(crate::models::ModelRead {
-            display_name: "Antigravity",
             program: "agy".to_owned(),
             args: vec!["models".to_owned()],
             env: Vec::new(),
@@ -427,7 +426,7 @@ mod tests {
         assert!(refusal.said.contains("429"));
     }
 
-    /// An `ERROR_MESSAGE` that is no refusal is the error the turn ended in, its words masked;
+    /// An `ERROR_MESSAGE` that is no refusal is the error the turn ended in, as it was said;
     /// a refusal stands over a later one of the same turn's that is none; the person's next
     /// message or a step of the model's that says something clears it.
     #[test]
@@ -448,7 +447,7 @@ mod tests {
         let quota = step(3, "ERROR_MESSAGE", serde_json::json!({"error": "429 rate limit exceeded for quota"}));
         let answered = step(4, "PLANNER_RESPONSE", serde_json::json!({"content": "Done."}));
         let read = Agy.record_turn_error(&[user.as_str(), &broke].join("\n")).unwrap();
-        assert_eq!(read.said, "Internal error: 500 backend api_key = [masked]");
+        assert_eq!(read.said, "Internal error: 500 backend api_key = sk-live-51HfFzKQ2vX9wT8pL3mN");
         assert_eq!(read.at_ms, crate::record::iso_ms("2026-12-03T10:00:05Z"));
         assert_eq!(Agy.record_refusal(&[user.as_str(), &broke].join("\n")), None);
         let both = [user.as_str(), &quota, &broke].join("\n");
