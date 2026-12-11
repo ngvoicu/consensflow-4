@@ -443,6 +443,21 @@ impl Board {
         }))
     }
 
+    fn is_cancel_note(msg: &Message) -> bool {
+        msg.from == Party::Board && msg.kind == MessageKind::Note && text::is_cancelled_still_needed_body(&msg.body)
+    }
+
+    /// Older boards may have left a warning unread after the last dependent was cancelled.
+    fn board_note_waits(&self, msg: &Message) -> Result<bool, BoardError> {
+        if !Self::is_cancel_note(msg) {
+            return Ok(true);
+        }
+        match msg.task_id {
+            Some(id) => Ok(!self.waiting_dependents(id)?.is_empty()),
+            None => Ok(false),
+        }
+    }
+
     /// What waits for a member in one terminal of its, as it came: everything, for the Chief
     /// and a lead, which have one terminal. For a member that takes tasks, what is about the
     /// task of that terminal ([`Member::scope`], else its oldest open task); and in its oldest
@@ -457,7 +472,9 @@ impl Board {
             // (`T-378`).
             let mut waiting = Vec::with_capacity(all.len());
             for message in all {
-                if message.kind != MessageKind::Question || self.question_waits(&message)? {
+                if self.board_note_waits(&message)?
+                    && (message.kind != MessageKind::Question || self.question_waits(&message)?)
+                {
                     waiting.push(message);
                 }
             }
@@ -474,7 +491,7 @@ impl Board {
                     }),
                     None => false,
                 };
-                if !closed {
+                if !closed && self.board_note_waits(&message)? {
                     active.push(message);
                 }
             }
@@ -484,14 +501,14 @@ impl Board {
         if !open.contains(&terminal) {
             return Ok(Vec::new());
         }
-        Ok(all
-            .into_iter()
-            .filter(|message| match message.task_id {
-                // Never leak a closed or other task's message into this task's terminal (`A1`).
-                Some(id) => id == terminal,
-                None => terminal == oldest,
-            })
-            .collect())
+        let mut waiting = Vec::new();
+        for message in all {
+            // Never leak a closed or other task's message into this task's terminal (`A1`).
+            if message.task_id.unwrap_or(oldest) == terminal && self.board_note_waits(&message)? {
+                waiting.push(message);
+            }
+        }
+        Ok(waiting)
     }
 
     fn lead(&self, caller: &Caller, project: &Project, doing: &str) -> Result<(), BoardError> {

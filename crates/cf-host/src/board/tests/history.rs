@@ -94,6 +94,7 @@ async fn a2_16_worker_history_reads_archived_and_active_tasks_with_cursor_pagina
             None,
             None,
             BoardCall::History {
+                message_id: None,
                 of: Some("w1".into()),
                 page: None,
                 find: None,
@@ -118,6 +119,7 @@ async fn a2_16_worker_history_reads_archived_and_active_tasks_with_cursor_pagina
             None,
             None,
             BoardCall::History {
+                message_id: None,
                 of: Some("w1".into()),
                 page: None,
                 find: None,
@@ -291,6 +293,7 @@ async fn a2_worker_history_continued_tasks_via_after_never_duplicate_replies() {
             None,
             None,
             BoardCall::History {
+                message_id: None,
                 of: Some("w1".into()),
                 page: None,
                 find: None,
@@ -335,6 +338,7 @@ async fn a2_worker_history_continued_tasks_via_after_never_duplicate_replies() {
                 None,
                 None,
                 BoardCall::History {
+                    message_id: None,
                     of: Some("w1".into()),
                     page: None,
                     find: None,
@@ -395,6 +399,7 @@ async fn history_find_skips_compactions_in_text_and_items() {
     rt.board.ledger().said_copy(&copy, 130).unwrap();
     let history = |find: Option<&str>| {
         let call = BoardCall::History {
+            message_id: None,
             of: Some("w1".into()),
             page: None,
             find: find.map(str::to_owned),
@@ -418,4 +423,124 @@ async fn history_find_skips_compactions_in_text_and_items() {
     let (text, items) = history(Some("parser"));
     assert!(text.contains("The parser is fixed.") && !text.contains("Summary:"), "{text}");
     assert!(!compaction(&items) && items.iter().any(|item| item.text.contains("The parser is fixed.")));
+}
+
+fn by_message(id: i64, of: Option<&str>) -> BoardCall {
+    BoardCall::History {
+        message_id: Some(format!("m-{id}")),
+        of: of.map(str::to_owned),
+        page: None,
+        find: None,
+        tools: false,
+        before: None,
+        limit: None,
+    }
+}
+
+#[tokio::test]
+async fn history_recovers_a_whole_question_even_after_task_deletion() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    rt.board.ledger().run_grant_issue("rg-chief", chief.id, None, 1, NOW).unwrap();
+    let chief = Caller::Member(chief);
+    let task = rt.board.task_new_given(&chief, &p, "First", "Brief", "w1").unwrap();
+    let worker = Caller::Member(worker);
+    rt.board.inbox(&worker, &p).unwrap();
+    let body = format!("T-{} {}\nlast line", task.id, "λ".repeat(650));
+    let msg = rt.board.ask(&worker, Some(task.id), &body).unwrap();
+    rt.board.inbox(&chief, &p).unwrap();
+    let check = |pass, of| {
+        let reply = rt.handle(pass, Some("p"), None, None, by_message(msg.id, of)).unwrap();
+        let BoardReply::History { text, items, page: 1, pages: 1, earlier: None } = reply else {
+            panic!("expected one message");
+        };
+        assert!(text.contains(&format!("m-{} from @w1", msg.id)), "{text}");
+        assert!(text.ends_with(&body));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, format!("m-{}", msg.id));
+        assert_eq!(items[0].text, body);
+    };
+    check(Some("rg-chief"), None);
+    rt.board.task_cancel(&chief, &p, task.id, None).unwrap();
+    rt.board.task_delete(&Caller::Person, &p, task.id).unwrap();
+    check(Some("rg-chief"), None);
+    check(None, Some("chief"));
+    check(None, None);
+    let id = format!("T-{}", task.id);
+    let error = rt.handle(None, Some("p"), None, None, BoardCall::TaskShow { task_id: Some(id.clone()) }).unwrap_err();
+    assert!(matches!(error, BoardError::NotFound(_)));
+    assert_eq!(
+        error.to_string(),
+        format!("{id} is not on this board (if deleted, search history for \"{id}\" and read by message_id)")
+    );
+}
+
+#[tokio::test]
+async fn history_by_id_keeps_unread_private_withheld_and_sibling_messages_hidden() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let advisor = member_on(&rt, &p, "advisor", MemberRole::Counsel, "mock", None, None);
+    let sibling = member_on(&rt, &p, "sibling", MemberRole::Counsel, "mock", None, None);
+    let ledger = rt.board.ledger();
+    ledger.run_grant_issue("rg-chief", chief.id, None, 1, NOW).unwrap();
+    ledger.run_grant_issue("rg-sibling", sibling.id, None, 1, NOW).unwrap();
+    let hidden = |id, pass, of| {
+        let error = rt.handle(pass, Some("p"), None, None, by_message(id, of)).unwrap_err();
+        assert!(matches!(error, BoardError::NotFound(_)));
+        assert_eq!(error.to_string(), format!("m-{id} is not in the Chief's history"));
+    };
+    hidden(999, Some("rg-chief"), None);
+    let private = rt.board.say(&Caller::Person, &p, "advisor", "private").unwrap();
+    ledger.mark_read(&[private.id], NOW).unwrap();
+    hidden(private.id, Some("rg-chief"), None);
+    let incoming = rt.board.say(&Caller::Person, &p, "chief", "incoming").unwrap();
+    hidden(incoming.id, Some("rg-chief"), None);
+    assert!(ledger.message(incoming.id).unwrap().unwrap().read_at_ms.is_none());
+    rt.board.inbox(&Caller::Member(chief), &p).unwrap();
+    rt.handle(Some("rg-chief"), Some("p"), None, None, by_message(incoming.id, None)).unwrap();
+    ledger.message_set_withheld(incoming.id, Some(cf_proto::Withheld::Replaced)).unwrap();
+    hidden(incoming.id, Some("rg-chief"), None);
+
+    let advisor = Caller::Member(advisor);
+    let draft = rt.board.say(&advisor, &p, "chief", "private draft").unwrap();
+    hidden(draft.id, Some("rg-chief"), None);
+    hidden(draft.id, None, Some("chief"));
+    rt.board.message_decline(&Caller::Person, &p, draft.id, None).unwrap();
+    hidden(draft.id, Some("rg-chief"), None);
+    hidden(draft.id, None, Some("chief"));
+    let sent = rt.board.say(&advisor, &p, "chief", "approved").unwrap();
+    rt.board.message_approve(&Caller::Person, &p, sent.id, None).unwrap();
+    ledger.mark_read(&[sent.id], NOW).unwrap();
+    hidden(sent.id, Some("rg-sibling"), Some("chief"));
+
+    let other = project_of(&rt, tmp.path(), "other");
+    let error = rt.handle(None, Some(&other.slug), None, None, by_message(sent.id, None)).unwrap_err();
+    assert!(matches!(error, BoardError::NotFound(_)));
+    assert_eq!(error.to_string(), format!("m-{} is not in the project's history", sent.id));
+}
+
+#[tokio::test]
+async fn history_by_message_excludes_search_tools_and_paging() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    project_of(&rt, tmp.path(), "p");
+    for i in 0..5 {
+        let call = BoardCall::History {
+            message_id: Some("m-1".into()),
+            of: None,
+            find: (i == 0).then(|| "words".into()),
+            page: (i == 1).then_some(1),
+            tools: i == 2,
+            before: (i == 3).then(|| "m-9".into()),
+            limit: (i == 4).then_some(1),
+        };
+        let error = rt.handle(None, Some("p"), None, None, call).unwrap_err();
+        assert!(matches!(error, BoardError::Refused(_)));
+        assert!(error.to_string().contains("message_id cannot be combined"));
+    }
 }

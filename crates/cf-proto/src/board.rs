@@ -865,8 +865,12 @@ pub enum BoardCall {
     /// it is in: what the person and it said, from the board's copy of each harness's own record,
     /// with what was written on the board meanwhile: a page of them, the newest first, or what of
     /// them holds `find`, its tool calls too where `tools` asks for them. A member reads its own;
-    /// the person names whose (`of`). It only looks.
+    /// the person names whose (`of`) unless reading one message. It only looks.
     History {
+        /// Read one board message in full, without search, tools or paging.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        message_id: Option<String>,
         #[serde(default)]
         of: Option<String>,
         /// 1 for the most recent (CLI/MCP plain-text pagination).
@@ -1601,7 +1605,15 @@ mod tests {
                 skip_history: false,
             },
             BoardCall::MemberToBackup { name: s(), now: false },
-            BoardCall::History { of: None, page: None, find: None, tools: false, before: None, limit: None },
+            BoardCall::History {
+                message_id: None,
+                of: None,
+                page: None,
+                find: None,
+                tools: false,
+                before: None,
+                limit: None,
+            },
             BoardCall::MemberTier { name: s(), tier: Tier::Standard },
             BoardCall::MemberBackup {
                 of: s(),
@@ -1656,6 +1668,17 @@ mod tests {
             BoardCall::MessageDecline { message_id: s(), reason: None },
             BoardCall::Screen { member: s(), task_id: None },
         ]
+    }
+
+    #[test]
+    fn history_omits_the_optional_message_id_for_old_callers() {
+        let old = serde_json::json!({"call": "history", "of": null, "page": null, "find": null, "tools": false});
+        let call: BoardCall = serde_json::from_value(old.clone()).unwrap();
+        assert!(matches!(call, BoardCall::History { message_id: None, .. }));
+        assert_eq!(serde_json::to_value(call).unwrap(), old);
+        let query = serde_json::json!({"call": "history", "message_id": "m-27"});
+        let call: BoardCall = serde_json::from_value(query).unwrap();
+        assert!(matches!(call, BoardCall::History { message_id: Some(id), .. } if id == "m-27"));
     }
 
     /// The `"call"` tag a call goes by on the wire.

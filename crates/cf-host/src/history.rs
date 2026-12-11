@@ -701,17 +701,22 @@ pub struct Current<'a> {
 }
 
 /// A message on the board to or from the member, assembled once into both structured view and plain text.
-fn assemble_board_message(member_id: i64, message: &Message, name_of: &dyn Fn(Party) -> String) -> AssembledEntry {
+pub(crate) fn assemble_board_message(
+    member_id: Option<i64>,
+    message: &Message,
+    name_of: &dyn Fn(Party) -> String,
+    full: bool,
+) -> AssembledEntry {
     let (from, to) = (name_of(message.from), name_of(message.to));
     let task_lbl = message.task_id.map(task_label);
     let about = task_lbl.as_ref().map(|t| format!(" on {t}")).unwrap_or_default();
     let msg_lbl = message_label(message.id);
-    let mut body_short: String = message.body.chars().take(MESSAGE_MOST).collect();
-    if message.body.chars().count() > MESSAGE_MOST {
-        body_short.push_str(" …");
-    }
-    let to_it = message.to == Party::Member(member_id);
-    let way = if to_it { format!("from {from}") } else { format!("to {to}") };
+    let to_it = member_id.is_some_and(|id| message.to == Party::Member(id));
+    let way = match member_id {
+        None => format!("from {from} to {to}"),
+        Some(_) if to_it => format!("from {from}"),
+        Some(_) => format!("to {to}"),
+    };
     let head = format!("On the board, {msg_lbl} {way}{about}");
     let (plain, kind, view_text) = if message.withheld == Some(Withheld::Declined) && to_it {
         let s = format!("{head}: the user declined it, and it was never brought");
@@ -726,7 +731,12 @@ fn assemble_board_message(member_id: i64, message: &Message, name_of: &dyn Fn(Pa
             Some(Withheld::Replaced) => " (a later Switch replaced this hand-over before it was read: never brought)",
             None => "",
         };
-        let plain = format!("{head}{note}: {body_short}");
+        let plain = if !full && message.body.chars().nth(MESSAGE_MOST).is_some() {
+            let short: String = message.body.chars().take(MESSAGE_MOST).collect();
+            format!("{head}{note}: {short} …")
+        } else {
+            format!("{head}{note}: {}", message.body)
+        };
         let kind = if message.withheld.is_some() {
             HistoryItemKind::Notice
         } else if to_it {
@@ -734,7 +744,7 @@ fn assemble_board_message(member_id: i64, message: &Message, name_of: &dyn Fn(Pa
         } else {
             HistoryItemKind::Notice
         };
-        let body = message.body.trim();
+        let body = if full { message.body.as_str() } else { message.body.trim() };
         let view_text = if note.is_empty() { body.to_owned() } else { format!("{body}{note}") };
         (plain, kind, view_text)
     };
@@ -930,7 +940,7 @@ pub fn assemble(
                     message.created_at_ms >= spec.board_since && message.created_at_ms < spec.board_until
                 }
             })
-            .map(|message| (message.created_at_ms, assemble_board_message(member_id, message, name_of)))
+            .map(|message| (message.created_at_ms, assemble_board_message(Some(member_id), message, name_of, false)))
             .collect();
 
         let mut heading_text = spec.title_line.clone();
@@ -1014,7 +1024,7 @@ pub fn assemble(
                     && m.task_id.is_none_or(|tid| !task_owner_section.contains_key(&tid))
                     && m.created_at_ms >= since
             })
-            .map(|m| assemble_board_message(member_id, m, name_of))
+            .map(|m| assemble_board_message(Some(member_id), m, name_of, false))
             .collect();
         if !remaining_msgs.is_empty() {
             let heading_text = format!("── {who} on the board ──");

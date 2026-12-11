@@ -892,3 +892,132 @@ fn a2_01_upgraded_multi_task_slot_and_unblocked_dependents_and_cancel_warning_an
         "{notes:?}"
     );
 }
+
+#[test]
+fn cancelling_the_last_dependent_retires_the_warning_before_any_wakeup() {
+    let demo = demo();
+    let need = given(&demo);
+    let Demo { board, project, chief, .. } = demo;
+    let owner = member_of(&chief).id;
+    let dep = board.task_new_with_needs(&chief, &project, "Depends", "", &[need.id], None).unwrap();
+    board.task_cancel(&chief, &project, need.id, None).unwrap();
+    let warning = board.next_unread(owner, None).unwrap().unwrap();
+    board.task_cancel(&chief, &project, dep.id, None).unwrap();
+    assert!(board.ledger().message(warning).unwrap().unwrap().read_at_ms.is_some());
+    assert!(board.ledger().unread_for_member(owner).unwrap().is_empty());
+    assert_eq!(board.waiting_for(owner, None).unwrap(), 0);
+    assert_eq!(board.next_unread(owner, None).unwrap(), None);
+
+    // An older store may still have the same warning unread.
+    board.ledger().mark_unread(warning).unwrap();
+    assert_eq!(board.newest_unread(owner, None).unwrap(), None);
+    assert!(board.inbox(&chief, &project).unwrap().is_empty());
+    let lead =
+        board.member_add(&Caller::Person, &project, "lead1", MemberRole::Lead, "pi", None, &[], "pass-lead").unwrap();
+    board.ledger().messages_transfer_to(&[warning], Some(lead.id)).unwrap();
+    let removal = board.member_remove_with(&Caller::Person, &project, "lead1", None).unwrap();
+    assert_eq!(removal.handed_over_messages, 0);
+    assert!(board.ledger().message(warning).unwrap().unwrap().read_at_ms.is_some());
+    board.ledger().messages_transfer_to(&[warning], None).unwrap();
+    assert!(board.inbox(&Caller::Person, &project).unwrap().is_empty());
+    assert!(board.ledger().message(warning).unwrap().unwrap().read_at_ms.is_some());
+}
+
+#[test]
+fn cancelling_one_dependent_keeps_only_the_other_in_the_same_warning() {
+    let demo = demo();
+    let need = given(&demo);
+    let Demo { board, project, chief, .. } = demo;
+    let first = board.task_new_with_needs(&chief, &project, "First", "", &[need.id], None).unwrap();
+    let second = board.task_new_with_needs(&chief, &project, "Second", "", &[need.id], None).unwrap();
+    board.task_cancel(&chief, &project, need.id, None).unwrap();
+    let warning = board.next_unread(member_of(&chief).id, None).unwrap().unwrap();
+    board.task_cancel(&chief, &project, first.id, None).unwrap();
+    let notes = board.inbox(&chief, &project).unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].id, warning);
+    assert_eq!(
+        notes[0].body,
+        format!(
+            "{} was cancelled, but {} still needs it and will wait until cancelled or reassigned.",
+            task_label(need.id),
+            task_label(second.id)
+        )
+    );
+}
+
+#[test]
+fn continuing_a_deleted_task_suggests_starting_fresh() {
+    let Demo { board, project, chief, .. } = demo();
+    let error = board.task_new_after(&chief, &project, "Follow up", "", 99, None, &[], None).unwrap_err();
+    assert!(matches!(error, BoardError::NotFound(_)));
+    assert_eq!(error.to_string(), "T-99 is not on this board (if deleted, start a fresh task)");
+}
+
+/// Attach the prerequisite after work starts so the dependent can finish despite cancellation.
+fn warn_about_two_dependents(l: &Leads, holder: &str) -> (Task, Task, Message) {
+    let board = &l.board;
+    let need = board.task_new(l.giver(), &l.project, "Needed", "").unwrap();
+    let first = board.task_new_given(l.giver(), &l.project, "First", "", holder).unwrap();
+    board.task_add_dependencies(l.giver(), &l.project, first.id, &[need.id]).unwrap();
+    let second = board.task_new_with_needs(l.giver(), &l.project, "Second", "", &[need.id], None).unwrap();
+    board.task_cancel(l.giver(), &l.project, need.id, None).unwrap();
+    let warning = board.ledger().messages_of(l.project.id).unwrap().into_iter().find(Board::is_cancel_note).unwrap();
+    assert!(warning.body.contains(&format!("{} and {}", task_label(first.id), task_label(second.id))));
+    (first, second, warning)
+}
+
+#[test]
+fn accepting_a_worker_result_updates_only_an_unread_cancel_warning() {
+    for read_first in [false, true] {
+        let l = leads(true);
+        let (first, second, warning) = warn_about_two_dependents(&l, "w1");
+        let stored = || l.board.ledger().message(warning.id).unwrap().unwrap();
+        if read_first {
+            assert_eq!(l.board.inbox(l.chief(), &l.project).unwrap()[0].id, warning.id);
+        }
+        let done = l.board.task_finish(&l.w1, Some(first.id), "done").unwrap();
+        assert_eq!(done.state, TaskState::Done);
+        assert_eq!(stored().body, warning.body);
+        let task = l.board.may_accept(l.chief(), &l.project, first.id).unwrap();
+        l.board.accepted(task.id).unwrap();
+        if read_first {
+            assert_eq!(stored().body, warning.body);
+        } else {
+            assert!(stored().read_at_ms.is_none());
+            assert_eq!(stored().body, text::cancelled_still_needed_body("T-1", &[task_label(second.id)]));
+        }
+        l.board.task_cancel(l.chief(), &l.project, second.id, None).unwrap();
+        assert!(stored().read_at_ms.is_some());
+    }
+}
+
+#[test]
+fn finishing_and_checking_a_feature_refreshes_an_unread_cancel_warning() {
+    let l = leads(true);
+    let (first, second, warning) = warn_about_two_dependents(&l, "lead1");
+    let stored = || l.board.ledger().message(warning.id).unwrap().unwrap();
+    let corrected = text::cancelled_still_needed_body("T-1", &[task_label(second.id)]);
+    l.board.task_finish(&l.lead, Some(first.id), "done").unwrap();
+    assert_eq!(stored().body, corrected);
+    // A board from before the fix still has both names at check time.
+    l.board.ledger().message_set_body(warning.id, &warning.body).unwrap();
+    l.board.task_check(l.chief(), &l.project, first.id, "verified").unwrap();
+    assert_eq!(stored().body, corrected);
+    assert!(stored().read_at_ms.is_none());
+}
+
+#[test]
+fn reading_an_older_cancel_warning_corrects_it_for_the_chief_and_the_person() {
+    for with_chief in [true, false] {
+        let l = leads(with_chief);
+        let (first, second, warning) = warn_about_two_dependents(&l, "w1");
+        l.board.ledger().task_set_state(first.id, TaskState::Finished, 1_000).unwrap();
+        let delivered = l.board.inbox(l.giver(), &l.project).unwrap();
+        assert_eq!(delivered[0].id, warning.id);
+        assert_eq!(delivered[0].body, text::cancelled_still_needed_body("T-1", &[task_label(second.id)]));
+        let stored = l.board.ledger().message(warning.id).unwrap().unwrap();
+        assert_eq!(stored.body, delivered[0].body);
+        assert!(stored.read_at_ms.is_some());
+    }
+}

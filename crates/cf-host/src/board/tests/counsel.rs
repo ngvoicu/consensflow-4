@@ -146,6 +146,7 @@ async fn counsel_history_of_chief_holds_no_sibling_quote_after_a_chief_switch() 
             None,
             None,
             BoardCall::History {
+                message_id: None,
                 of: Some("chief".into()),
                 page: None,
                 find: None,

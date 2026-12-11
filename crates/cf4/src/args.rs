@@ -132,6 +132,8 @@ You only, from a terminal of your own
                                       or a lead's terminal is started again on its conversation,
                                       on the new model, once it is at rest. Another harness for
                                       either is a Switch
+  cf4 history --message <m-n> [--of <name>]
+                                      read one board message in full
   cf4 history [--page <n>] [--find <words>] [--of <name>] [--tools]
                                       a Chief's, a lead's or a Counsel's conversations, the one it is in and the
                                       earlier ones: what you and it said, kept by the board from its
@@ -330,7 +332,9 @@ fn shape_of(verb: &[&str]) -> Shape {
         ["team", "change"] => Shape { values: &["--harness", "--model", "--effort", "--name"], ..Shape::default() },
         ["team", "backup"] => Shape { values: &["--harness", "--model", "--effort", "--name"], ..Shape::default() },
         ["team", "remove"] => Shape { values: &["--handover"], ..Shape::default() },
-        ["history", ..] => Shape { values: &["--page", "--find", "--of"], switches: &["--tools"], ..Shape::default() },
+        ["history", ..] => {
+            Shape { values: &["--page", "--find", "--of", "--message"], switches: &["--tools"], ..Shape::default() }
+        }
         ["team", "switch"] => {
             Shape { values: &["--harness", "--model", "--effort"], switches: &["--now", "--fresh"], ..Shape::default() }
         }
@@ -1012,6 +1016,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             };
             let tools = line.switch("--tools");
             Command::Call(BoardCall::History {
+                message_id: line.option("--message"),
                 of: line.option("--of"),
                 page,
                 find: line.option("--find"),
@@ -1632,15 +1637,32 @@ mod tests {
         assert!(parsed(&["team", "switch", "chief"]).is_err());
         assert_eq!(
             call(&["history"]),
-            BoardCall::History { of: None, page: None, find: None, tools: false, before: None, limit: None }
+            BoardCall::History {
+                message_id: None,
+                of: None,
+                page: None,
+                find: None,
+                tools: false,
+                before: None,
+                limit: None
+            }
         );
         assert_eq!(
             call(&["history", "--tools"]),
-            BoardCall::History { of: None, page: None, find: None, tools: true, before: None, limit: None }
+            BoardCall::History {
+                message_id: None,
+                of: None,
+                page: None,
+                find: None,
+                tools: true,
+                before: None,
+                limit: None
+            }
         );
         assert_eq!(
             call(&["history", "--page", "2", "--find", "hi there", "--of", "lead1"]),
             BoardCall::History {
+                message_id: None,
                 of: Some("lead1".to_owned()),
                 page: Some(2),
                 find: Some("hi there".to_owned()),

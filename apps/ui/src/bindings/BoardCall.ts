@@ -55,7 +55,11 @@ skip_history?: boolean, } | { "call": "memberToBackup", name: string,
 /**
  * At once, cutting off a turn under way; else after its turn.
  */
-now: boolean, } | { "call": "history", of: string | null, 
+now: boolean, } | { "call": "history", 
+/**
+ * Read one board message in full, without search, tools or paging.
+ */
+message_id?: string, of: string | null, 
 /**
  * 1 for the most recent (CLI/MCP plain-text pagination).
  */

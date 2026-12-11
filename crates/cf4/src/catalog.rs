@@ -138,6 +138,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                         "type": "object",
                         "properties": {
                             "of": text_prop("Optional team member handle whose conversation transcript to read; omit for your own"),
+                            "message_id": text_prop("Read one board message (m-<n>) in full, without page, find or tools"),
                             "page": { "type": "integer", "minimum": 1, "description": "Page number (1 is the most recent)" },
                             "find": text_prop("Search words to filter matching conversation entries"),
                             "tools": { "type": "boolean", "description": "Include compact one-line tool-call summaries (tool name and arguments only; tool outputs are never included)" }
@@ -151,6 +152,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                     "inputSchema": {
                         "type": "object",
                         "properties": {
+                            "message_id": text_prop("Read one board message (m-<n>) in full, without page, find or tools"),
                             "page": { "type": "integer", "minimum": 1, "description": "Page number (1 is the most recent)" },
                             "find": text_prop("Search words to filter matching conversation entries"),
                             "tools": { "type": "boolean", "description": "Include compact one-line tool-call summaries (tool name and arguments only; tool outputs are never included)" }
@@ -489,6 +491,7 @@ pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<Board
         "role_read" => BoardCall::RoleBrief,
         "board_show" => BoardCall::Show,
         "history" => BoardCall::History {
+            message_id: may("message_id")?,
             of: if role.is_counsel() { may("of")? } else { None },
             page: may_page("page")?,
             find: may("find")?,
@@ -577,6 +580,12 @@ mod tests {
                 MemberRole::Chief,
                 vec!["history", "--page", "2", "--find", "sql", "--tools"],
                 json!({ "page": 2, "find": "sql", "tools": true }),
+            ),
+            (
+                "history",
+                MemberRole::Counsel,
+                vec!["history", "--of", "chief", "--message", "m-7"],
+                json!({ "of": "chief", "message_id": "m-7" }),
             ),
             (
                 "task_new",

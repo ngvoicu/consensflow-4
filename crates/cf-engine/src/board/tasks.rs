@@ -1,4 +1,4 @@
-use cf_ledger::{Member, NewMessage, Party, Project, Route, Task};
+use cf_ledger::{Member, Message, NewMessage, Party, Project, Route, Task};
 use cf_proto::board::task_label;
 use cf_proto::{MemberRole, MessageKind, TaskState, Tier};
 
@@ -322,7 +322,10 @@ impl Board {
     ) -> Result<Task, BoardError> {
         self.lead(caller, project, "give out a task")?;
         self.ledger.atomic(|| {
-            let prev = self.task_in(project, after_task_id)?;
+            let prev = self.task_in(project, after_task_id).map_err(|error| match error {
+                BoardError::NotFound(message) => BoardError::NotFound(format!("{message} (if deleted, start a fresh task)")),
+                other => other,
+            })?;
             let prev_label = task_label(prev.id);
             if prev.state == TaskState::Cancelled {
                 return refused(format!(
@@ -923,6 +926,7 @@ impl Board {
         let reported = if is_feature { TaskState::Finished } else { TaskState::Done };
         self.ledger.task_set_state(task.id, reported, now)?;
         if is_feature {
+            self.refresh_cancel_notes(&[&task], now)?;
             // Nobody is brought a question about it any more: its asker is done with it (`T-378`).
             self.ledger.mark_task_questions_read_by_members(task.id, now)?;
         }
@@ -1018,6 +1022,7 @@ impl Board {
         let now = self.now();
         self.ledger.task_set_check(task.id, Some((what, caller.party())), now)?;
         self.ledger.task_set_state(task.id, TaskState::Checked, now)?;
+        self.refresh_cancel_notes(&[&task], now)?;
         self.ledger.mark_task_questions_read_by_members(task.id, now)?;
         self.release_unblocked_dependents(task.id)?;
         self.reread(task.id)
@@ -1067,6 +1072,7 @@ impl Board {
         // Archive the task's conversation in `earlier_conversations` for `--after` reuse and Worker History (`A2-04`).
         self.ledger.conversation_archive_for_task(task_id, now, false)?;
         let task = self.reread(task_id)?;
+        self.refresh_cancel_notes(&[&task], now)?;
         // Clear any leftover unread messages scoped to this accepted task so they never linger in
         // `unread` counts or leak into a subsequent task's terminal (`A1`).
         if let Some(assignee) = task.assignee {
@@ -1199,6 +1205,56 @@ impl Board {
         Ok(scope)
     }
 
+    pub(super) fn waiting_dependents(&self, task_id: i64) -> Result<Vec<String>, BoardError> {
+        let mut waiting = Vec::new();
+        for id in self.ledger.task_dependents_of(task_id)? {
+            if self.ledger.task(id)?.is_some_and(|task| {
+                !matches!(task.state, TaskState::Finished | TaskState::Checked | TaskState::Cancelled)
+            }) {
+                waiting.push(task_label(id));
+            }
+        }
+        Ok(waiting)
+    }
+
+    /// Update an unread warning in place, including the copy being delivered. Return false
+    /// when nobody still waits and the warning is retired instead.
+    pub(super) fn refresh_cancel_note(&self, msg: &mut Message, now: u64) -> Result<bool, BoardError> {
+        if msg.read_at_ms.is_some() || !Self::is_cancel_note(msg) {
+            return Ok(true);
+        }
+        if let Some(id) = msg.task_id {
+            let waiting = self.waiting_dependents(id)?;
+            if !waiting.is_empty() {
+                let body = text::cancelled_still_needed_body(&task_label(id), &waiting);
+                if msg.body != body {
+                    self.ledger.message_set_body(msg.id, &body)?;
+                    msg.body = body;
+                }
+                return Ok(true);
+            }
+        }
+        self.ledger.mark_read(&[msg.id], now)?;
+        Ok(false)
+    }
+
+    /// The tasks in `newly` have just finished, been checked or been cancelled. Update
+    /// each cancelled prerequisite's warning once, even if handed over to another owner.
+    fn refresh_cancel_notes(&self, newly: &[&Task], now: u64) -> Result<(), BoardError> {
+        let mut seen: std::collections::HashSet<_> = newly.iter().map(|one| one.id).collect();
+        for one in newly {
+            for id in self.ledger.task_dependencies_of(one.id)? {
+                if !seen.insert(id) || !self.ledger.task(id)?.is_some_and(|t| t.state == TaskState::Cancelled) {
+                    continue;
+                }
+                for mut msg in self.ledger.messages_page(one.project_id, Some(id), None, usize::MAX)? {
+                    self.refresh_cancel_note(&mut msg, now)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn task_cancel_as_one(
         &self,
         caller: &Caller,
@@ -1250,23 +1306,13 @@ impl Board {
             self.ledger.conversation_archive_for_task(one.id, now, true)?;
             self.ledger.mark_task_messages_read_by_members(one.id, now)?;
         }
+        self.refresh_cancel_notes(&newly, now)?;
         // Tell the owner when a cancelled task still blocks `--needs` dependents (`A2-01`).
         for one in &newly {
-            let one_label = task_label(one.id);
-            let mut waiting_deps = Vec::new();
-            for dep_id in self.ledger.task_dependents_of(one.id)? {
-                if let Some(dep) = self.ledger.task(dep_id)? {
-                    if !matches!(dep.state, TaskState::Finished | TaskState::Checked | TaskState::Cancelled) {
-                        waiting_deps.push(task_label(dep.id));
-                    }
-                }
-            }
+            let waiting_deps = self.waiting_dependents(one.id)?;
             if !waiting_deps.is_empty() {
                 let owner = self.owner_of(one)?;
-                let note = format!(
-                    "{one_label} was cancelled, but {} still needs it and will wait until cancelled or reassigned.",
-                    text::and_list(&waiting_deps)
-                );
+                let note = text::cancelled_still_needed_body(&task_label(one.id), &waiting_deps);
                 self.send(
                     &NewMessage {
                         project_id: project.id,

@@ -506,6 +506,7 @@ impl Board {
         let mut pending_msgs = Vec::new();
         for message in self.ledger.unread_for_member(member.id)? {
             if is_feature_instruction(&message)
+                || !self.board_note_waits(&message)?
                 || (message.kind == MessageKind::Question && !self.question_waits(&message)?)
             {
                 read_here.push(message.id);

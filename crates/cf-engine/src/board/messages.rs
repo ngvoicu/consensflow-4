@@ -489,26 +489,8 @@ impl Board {
 
     fn inbox_as_one(&self, caller: &Caller, project: &Project) -> Result<Vec<Message>, BoardError> {
         let now = self.now();
-        let messages: Vec<Message> = match caller {
-            // The person reads everything written to them at once.
-            Caller::Person => {
-                let mut messages = self.ledger.unread_for_person(project.id)?;
-                // A question to the person waits for them until they answer it: shown with the
-                // rest, and kept unread, so that it is there to answer the next time too. One that
-                // waits no more (answered, or its task over or deleted) is shown once, and is
-                // returned read, so that it is not offered to be answered (`T-378`).
-                let mut ids = Vec::new();
-                for message in &mut messages {
-                    if message.kind != MessageKind::Question {
-                        ids.push(message.id);
-                    } else if !self.question_waits(message)? {
-                        message.read_at_ms = Some(now);
-                        ids.push(message.id);
-                    }
-                }
-                self.ledger.mark_read(&ids, now)?;
-                return Ok(messages);
-            }
+        let unread: Vec<Message> = match caller {
+            Caller::Person => self.ledger.unread_for_person(project.id)?,
             // A member is brought one message at a time: each gets a turn of its own, and
             // none is skimmed past in a pile. The rest wait, and stay unread. A member that
             // takes tasks reads in each task's terminal what is that task's. A coordinator is
@@ -521,7 +503,25 @@ impl Board {
                 queue.into_iter().take(take).collect()
             }
         };
-        let ids: Vec<i64> = messages.iter().map(|message| message.id).collect();
+        let mut messages = Vec::with_capacity(unread.len());
+        let mut ids = Vec::new();
+        for mut message in unread {
+            // Earlier stores may still name dependents that have since finished.
+            if !self.refresh_cancel_note(&mut message, now)? {
+                continue;
+            }
+            // Keep a person's open question unread until answered. Show a closed one
+            // once, already marked read so the person isn't offered an answer (`T-378`).
+            if caller == &Caller::Person && message.kind == MessageKind::Question {
+                if self.question_waits(&message)? {
+                    messages.push(message);
+                    continue;
+                }
+                message.read_at_ms = Some(now);
+            }
+            ids.push(message.id);
+            messages.push(message);
+        }
         self.ledger.mark_read(&ids, now)?;
         if let Caller::Member(member) = caller {
             for message in &messages {

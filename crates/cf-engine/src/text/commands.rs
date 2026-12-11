@@ -31,14 +31,14 @@ pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
         out.push(if role.is_counsel() {
             Command {
                 op: "history",
-                cli: "cf4 history [--of <name>] [--page <n>] [--find \"<words>\"] [--tools]",
-                what: "Read your own or a teammate's saved transcript (newest first; other Counsels blocked).",
+                cli: "cf4 history [--of <name>] [--page <n>] [--find \"<words>\"] [--tools] | --message <m-n>",
+                what: "Read your own or a teammate's transcript (other Counsels hidden), or read a message in full by ID.",
             }
         } else {
             Command {
                 op: "history",
-                cli: "cf4 history [--page <n>] [--find \"<words>\"] [--tools]",
-                what: "Read or search your past conversations (newest first).",
+                cli: "cf4 history [--page <n>] [--find \"<words>\"] [--tools] | --message <m-n>",
+                what: "Read or search your past conversations, or read a message in full by ID.",
             }
         });
     }

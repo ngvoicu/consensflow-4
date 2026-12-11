@@ -102,6 +102,26 @@ pub fn finished_yet_body(features: &[String], to: &str) -> String {
     )
 }
 
+const CANCELLED_BUT: &str = " was cancelled, but ";
+const STILL_NEEDED: &str = " still needs it and will wait until cancelled or reassigned.";
+
+pub fn cancelled_still_needed_body(cancelled_label: &str, waiting_deps: &[String]) -> String {
+    format!("{cancelled_label}{CANCELLED_BUT}{}{STILL_NEEDED}", and_list(waiting_deps))
+}
+
+pub fn is_cancelled_still_needed_body(body: &str) -> bool {
+    let Some((label, list)) = body.strip_suffix(STILL_NEEDED).and_then(|s| s.split_once(CANCELLED_BUT)) else {
+        return false;
+    };
+    let task =
+        |s: &str| s.strip_prefix("T-").is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
+    task(label)
+        && match list.split_once(" and ") {
+            Some((rest, last)) => rest.split(", ").all(task) && task(last),
+            None => task(list),
+        }
+}
+
 /// The one note of a feature's cancel (`ARCH-21`): that `label` was cancelled, and with it the
 /// feature's tasks still unfinished (`cascaded`); `before` when `label` was cancelled already and
 /// only those are cancelled now.
