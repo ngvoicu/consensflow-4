@@ -474,11 +474,10 @@ describe("a task's drawer", () => {
 
   it("omits Record what you verified and Send it back to @lead forms on a lead's finished feature", () => {
     const finished = drawer(task(1, "finished", "lead1", { result: "hello.txt holds hi" }), [member("lead1", { role: "lead" }), member("w1")]);
-    // Details first: the brief and the result; the task's message thread (read with `log`) is the Messages tab beside it.
-    expect(texts(finished, ".drawer-section-head")).toEqual(["Brief", "Result"]);
-    expect(texts(finished, "[role='tab']")).toEqual(["Details", "Messages"]);
-    expect(finished.querySelector("[role='tab'][aria-selected='true']")?.textContent).toBe("Details");
-    expect(finished.querySelector("[data-section='messages']")?.hasAttribute("hidden")).toBe(true);
+    // The discussion loads in place between the brief and result.
+    expect(texts(finished, ".drawer-body .drawer-section-head")).toEqual(["Brief", "Discussion", "Result"]);
+    expect(finished.querySelector("[role='tablist']")).toBeNull();
+    expect(finished.querySelector("[data-section='discussion']")?.getAttribute("aria-busy")).toBe("true");
     expect(finished.querySelector("[data-section='check']")).toBeNull();
     expect(finished.querySelector("[data-section='rework']")).toBeNull();
     // A worker's accepted task offers neither as well.
@@ -515,8 +514,8 @@ describe("a task's drawer", () => {
   });
 
   it("offers only Cancel task on a task under way, and only Delete task on a finished one", () => {
-    expect(texts(drawer(task(2, "working", "w1")), ".drawer button")).toEqual(["Wide view", "Close", "History", "Cancel task", "Details", "Messages"]);
-    expect(texts(drawer(task(2, "finished", "w1")), ".drawer button")).toEqual(["Wide view", "Close", "History", "Delete task", "Details", "Messages"]);
+    expect(texts(drawer(task(2, "working", "w1")), ".drawer button")).toEqual(["Wide view", "Close", "History", "Cancel task"]);
+    expect(texts(drawer(task(2, "finished", "w1")), ".drawer button")).toEqual(["Wide view", "Close", "History", "Delete task"]);
     // Nobody holds it: no History either.
     expect(texts(drawer(task(2, "backlog", null)), ".drawer-top button")).toEqual(["Wide view", "Close", "Give it to this worker", "Cancel task"]);
   });

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // A task's drawer as a task view and a conversation: its Show terminal and History, its Cancel
-// task asked in place, its Details and Messages tabs, its thread's long messages folded, its
+// task asked in place, its discussion in context, its thread's long messages folded, its
 // Markdown, its width, and the local time its thread is told in.
 
 import { act } from "react";
@@ -141,8 +141,9 @@ const settle = async () => {
   });
 };
 const button = (scope: ParentNode, words: string) => [...scope.querySelectorAll<HTMLButtonElement>("button")].find((one) => one.textContent?.trim() === words);
-const tab = (scope: ParentNode, name: "Details" | "Messages") => [...scope.querySelectorAll<HTMLButtonElement>("[role='tab']")].find((one) => one.textContent?.startsWith(name));
-const panel = (scope: ParentNode, name: "details" | "messages") => scope.querySelector<HTMLElement>(`[role='tabpanel'][data-panel='${name}']`);
+const drawerBody = (scope: ParentNode) => scope.querySelector<HTMLElement>(".drawer-body")!;
+const sections = (scope: ParentNode) => [...drawerBody(scope).children].map((section) => section.getAttribute("data-section"));
+const messageIds = (scope: ParentNode) => [...scope.querySelectorAll(".thread-message")].map((message) => message.getAttribute("data-id"));
 const press = (target: Element | null | undefined, key: string) => {
   act(() => {
     target?.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
@@ -164,7 +165,7 @@ describe("linked tasks in the drawer", () => {
       <TaskDrawer bridge={host.bridge} board={board} task={one} onOpenTask={(id) => opened.push(id)} onClose={() => undefined} onChanged={() => undefined} />,
     );
     await settle();
-    const links = panel(page, "details")!.querySelector("[data-section='relations']")!;
+    const links = drawerBody(page).querySelector("[data-section='relations']")!;
     expect([...links.querySelectorAll("dt")].map((label) => label.textContent)).toEqual(["Needs", "Blocks", "Continues", "Part of"]);
     const rows = [...links.querySelectorAll("dd")];
     expect(rows.map((row) => row.querySelector(".board-message-task")?.textContent)).toEqual([
@@ -207,7 +208,7 @@ describe("linked tasks in the drawer", () => {
     const page = mount(<App link={link} />);
     await settle();
     await act(async () => page.querySelector<HTMLButtonElement>(`.card[data-state='${dependentState}']`)!.click());
-    await act(async () => button(panel(page, "details")!, "T-1")!.click());
+    await act(async () => button(drawerBody(page), "T-1")!.click());
     const drawer = page.querySelector(".drawer")!;
     expect(drawer.getAttribute("aria-label")).toBe("Task T-1");
     expect(drawer.getAttribute("data-state")).toBe(state);
@@ -700,70 +701,112 @@ describe("Cancel task in a task's drawer", () => {
   });
 });
 
-describe("Details and Messages in a task's drawer", () => {
-  it("opens on Details, with Messages and its count one press away, as accessible tabs", async () => {
-    const page = mount(<TaskDrawer bridge={makeHost().bridge} board={makeBoard([task("T-1")])} task={task("T-1")} onClose={() => undefined} onChanged={() => undefined} />);
+describe("a task from brief through discussion to result", () => {
+  it("shows one scroll in time order, keeping the earlier result, rework and board notices", async () => {
+    const one = task("T-1", "done", { needs: ["T-2"], result: "Parser works" });
+    const host = makeHost([
+      msg(1, { kind: "task", body: "T-1: Title of T-1\n\nBrief for T-1" }),
+      msg(2, { kind: "question", body: "Which grammar?", from: "w1", to: "chief" }),
+      msg(3, { kind: "answer", body: "The ABNF one", replyTo: "m-2" }),
+      msg(4, { kind: "result", body: "T-1 is done: Parser works", from: "w1", to: "chief" }),
+      msg(5, { kind: "task", body: "T-1 needs more work: Add tests" }),
+      msg(6, { body: "Added the tests", from: "w1", to: "chief" }),
+      msg(7, { kind: "result", body: "T-1 is done: Parser works", from: "w1", to: "chief" }),
+      msg(8, { kind: "nudge", body: "Review this task", from: "board", fromRole: null, to: "chief" }),
+    ]);
+    const page = mount(<TaskDrawer bridge={host.bridge} board={makeBoard([one, task("T-2", "finished")])} task={one} onClose={() => undefined} onChanged={() => undefined} />);
     await settle();
-    const list = page.querySelector("[role='tablist']");
-    expect(list?.getAttribute("aria-label")).toBe("T-1 views");
-    expect(tab(page, "Details")?.getAttribute("aria-selected")).toBe("true");
-    expect(tab(page, "Details")?.tabIndex).toBe(0);
-    expect(tab(page, "Messages")?.getAttribute("aria-selected")).toBe("false");
-    expect(tab(page, "Messages")?.tabIndex).toBe(-1);
-    expect(tab(page, "Messages")?.textContent).toBe("Messages 3");
-    expect(panel(page, "details")?.hidden).toBe(false);
-    expect(panel(page, "messages")?.hidden).toBe(true);
-    // Each tab says which panel it controls, and each panel which tab names it.
-    for (const name of ["details", "messages"] as const) {
-      const one = panel(page, name)!;
-      expect(document.getElementById(one.getAttribute("aria-labelledby") ?? "")?.getAttribute("aria-controls")).toBe(one.id);
-    }
-    expect(panel(page, "details")?.querySelector("[data-section='brief']")).not.toBeNull();
-    expect(panel(page, "messages")?.getAttribute("data-section")).toBe("messages");
 
-    // Arrow keys move along the tabs (round), Home and End to the ends, and take the keyboard along.
-    press(tab(page, "Details"), "ArrowRight");
-    expect(tab(page, "Messages")?.getAttribute("aria-selected")).toBe("true");
-    expect(document.activeElement).toBe(tab(page, "Messages"));
-    expect(panel(page, "messages")?.hidden).toBe(false);
-    expect(panel(page, "details")?.hidden).toBe(true);
-    press(tab(page, "Messages"), "ArrowRight");
-    expect(tab(page, "Details")?.getAttribute("aria-selected")).toBe("true");
-    press(tab(page, "Details"), "End");
-    expect(tab(page, "Messages")?.getAttribute("aria-selected")).toBe("true");
-    press(tab(page, "Messages"), "Home");
-    expect(tab(page, "Details")?.getAttribute("aria-selected")).toBe("true");
-    expect(document.activeElement).toBe(tab(page, "Details"));
+    expect(page.querySelector("[role='tablist'], [role='tab'], [role='tabpanel']")).toBeNull();
+    expect(page.querySelectorAll(".drawer-body")).toHaveLength(1);
+    expect(drawerBody(page).tabIndex).toBe(0);
+    expect(drawerBody(page).querySelector("[data-section][hidden]")).toBeNull();
+    expect(sections(page)).toEqual(["relations", "brief", "discussion", "result", "rework"]);
+    expect(messageIds(page)).toEqual(["m-2", "m-3", "m-4", "m-5", "m-6", "m-8"]);
+    expect(page.querySelector(".thread-count")?.textContent).toBe("6 messages");
+    expect(page.querySelector("[data-id='m-5'] .thread-body")?.textContent).toContain("Add tests");
+    expect(page.querySelector("[data-section='brief'] .drawer-text")?.textContent).toBe(one.brief);
+    expect(page.querySelector("[data-section='result'] .drawer-text")?.textContent).toBe(one.result);
+    expect(host.logCalls()).toBe(1);
+    expect(host.asked()).toEqual([]);
   });
 
-  it("keeps the loaded thread and the messages unfolded across tab switches and board changes, reading only when the board changes", async () => {
+  it("leaves no empty discussion for a matching assignment and result, and keeps the inbox reachable", async () => {
+    const one = task("T-1", "finished", { result: "Done" });
+    const host = makeHost([msg(1, { kind: "task", body: one.brief }), msg(2, { kind: "result", body: "Done" })]);
+    const opened: string[] = [];
+    const page = mount(
+      <TaskDrawer bridge={host.bridge} board={makeBoard([one])} task={one} onOpenTeamInbox={(id) => opened.push(id)} onClose={() => undefined} onChanged={() => undefined} />,
+    );
+    await settle();
+    expect(sections(page)).toEqual(["brief", "result"]);
+    expect(messageIds(page)).toEqual([]);
+    act(() => button(page, "Open in Team inbox")?.click());
+    expect(opened).toEqual(["T-1"]);
+  });
+
+  it("uses the title without a brief and places verification after a lead's result", async () => {
+    const one = task("T-1", "checked", { assignee: "lead1", brief: "", result: "Ready", checked: { by: "chief", what: "Reviewed" } });
+    const host = makeHost([
+      msg(1, { kind: "task", body: "T-1: Title of T-1" }),
+      msg(2, { body: "Check the docs too" }),
+      msg(3, {
+        kind: "result", from: "lead1", fromRole: "lead", to: "chief",
+        body: "T-1 is finished by its lead, lead1: Ready\n\nThis is the feature's one result; lead1 is free for its next feature. If you find a defect and send it back, lead1 fixes it alongside its current work.",
+      }),
+    ]);
+    const page = mount(<TaskDrawer bridge={host.bridge} board={makeBoard([one])} task={one} onClose={() => undefined} onChanged={() => undefined} />);
+    await settle();
+    expect(sections(page)).toEqual(["brief", "discussion", "result", "checked"]);
+    expect(page.querySelector("[data-section='brief'] .drawer-text")?.textContent).toBe(one.title);
+    expect(messageIds(page)).toEqual(["m-2"]);
+    expect(page.querySelector(".thread-count")?.textContent).toBe("1 message");
+  });
+
+  it("keeps extra instructions, later assignments and reports that differ or belong to an earlier round", async () => {
+    const one = task("T-1", "done", { result: "Parser works" });
+    const host = makeHost([
+      msg(1, { kind: "task", body: "T-1: Title of T-1\n\nBrief for T-1\n\nAlso keep the tests" }),
+      msg(2, { kind: "result", body: "Parser works" }),
+      msg(3, { kind: "task", body: one.brief }),
+      msg(4, { kind: "result", body: "T-1 is done: Parser works with a workaround" }),
+    ]);
+    const page = mount(<TaskDrawer bridge={host.bridge} board={makeBoard([one])} task={one} onClose={() => undefined} onChanged={() => undefined} />);
+    await settle();
+    expect(messageIds(page)).toEqual(["m-1", "m-2", "m-3", "m-4"]);
+  });
+
+  it("keeps the previous report before a rework request while the task still holds that result", async () => {
+    const one = task("T-1", "working", { result: "First attempt" });
+    const host = makeHost([
+      msg(1, { kind: "task", body: one.brief }),
+      msg(2, { kind: "result", body: "First attempt" }),
+      msg(3, { kind: "task", body: "T-1 needs more work: fix the tests" }),
+    ]);
+    const page = mount(<TaskDrawer bridge={host.bridge} board={makeBoard([one])} task={one} onClose={() => undefined} onChanged={() => undefined} />);
+    await settle();
+    expect(messageIds(page)).toEqual(["m-2", "m-3"]);
+  });
+
+  it("keeps the keyboard and unfolded messages across refreshes and rereads only when the board changes", async () => {
     const host = makeHost();
     const one = task("T-1");
     const drawer = (change: number) => <TaskDrawer bridge={host.bridge} board={makeBoard([one], undefined, change)} task={one} onClose={() => undefined} onChanged={() => undefined} />;
     const page = mount(drawer(1));
     await settle();
+
+    const fold = button(page, "Show more")!;
+    fold.focus();
+    act(() => fold.click());
+    expect(fold.getAttribute("aria-expanded")).toBe("true");
     expect(host.logCalls()).toBe(1);
-
-    act(() => tab(page, "Messages")?.click());
-    const long = () => page.querySelector("[data-id='m-2']")!;
-    act(() => button(long(), "Show more")?.click());
-    expect(long().querySelector(".thread-fold")?.getAttribute("aria-expanded")).toBe("true");
-
-    // Back and forth: nothing is read again.
-    act(() => tab(page, "Details")?.click());
-    act(() => tab(page, "Messages")?.click());
-    expect(host.logCalls()).toBe(1);
-    expect(long().querySelector(".thread-fold")?.getAttribute("aria-expanded")).toBe("true");
-
-    // The board changes while Details is shown: the thread is read again, and what was unfolded stays so.
-    act(() => tab(page, "Details")?.click());
     act(() => root?.render(drawer(2)));
     await settle();
     expect(host.logCalls()).toBe(2);
-    act(() => tab(page, "Messages")?.click());
-    expect([...page.querySelectorAll("li[data-id]")].map((each) => each.getAttribute("data-id"))).toEqual(["m-1", "m-2", "m-3"]);
-    expect(long().querySelector(".thread-fold")?.getAttribute("aria-expanded")).toBe("true");
-    expect(long().querySelector(".thread-body")?.hasAttribute("data-folded")).toBe(false);
+    expect(document.activeElement).toBe(fold);
+    expect(messageIds(page)).toEqual(["m-1", "m-2", "m-3"]);
+    expect(fold.getAttribute("aria-expanded")).toBe("true");
+    expect(page.querySelector("[data-id='m-2'] .thread-body")?.hasAttribute("data-folded")).toBe(false);
   });
 });
 
@@ -794,7 +837,7 @@ describe("a task's thread", () => {
     }
   });
 
-  it("opens at the newest message and follows new ones only while read at the bottom", async () => {
+  it("opens at the brief and follows new messages only after the reader scrolls to the end", async () => {
     let log = THREAD;
     const host = {
       onEvent: () => () => undefined,
@@ -804,23 +847,23 @@ describe("a task's thread", () => {
     const one = task("T-1");
     const drawer = (change: number) => <TaskDrawer bridge={host} board={makeBoard([one], undefined, change)} task={one} onClose={() => undefined} onChanged={() => undefined} />;
     const page = mount(drawer(1));
-    await settle();
-    // jsdom lays nothing out: the thread's panel is given a height, a content height, and a place.
-    const messages = panel(page, "messages")!;
+    // Give the shared body dimensions before the first log page arrives.
+    const body = drawerBody(page);
     let height = 1000;
     let top = 0;
-    Object.defineProperty(messages, "scrollHeight", { get: () => height });
-    Object.defineProperty(messages, "clientHeight", { get: () => 300 });
-    Object.defineProperty(messages, "scrollTop", { get: () => top, set: (value: number) => (top = Math.min(value, height - 300)) });
+    Object.defineProperty(body, "scrollHeight", { get: () => height });
+    Object.defineProperty(body, "clientHeight", { get: () => 300 });
+    Object.defineProperty(body, "scrollTop", { get: () => top, set: (value: number) => (top = Math.min(value, height - 300)) });
     const scrollTo = (value: number) => {
-      messages.scrollTop = value;
+      body.scrollTop = value;
       act(() => {
-        messages.dispatchEvent(new Event("scroll"));
+        body.dispatchEvent(new Event("scroll"));
       });
     };
 
-    act(() => tab(page, "Messages")?.click());
-    expect(top).toBe(700);
+    await settle();
+    expect(top).toBe(0);
+    scrollTo(700);
 
     // A new message, read at the bottom: followed.
     log = [...THREAD, msg(4, { body: "one more" })];
@@ -850,10 +893,12 @@ describe("a task's thread", () => {
     await settle();
     expect(top).toBe(1500);
 
-    // Each view keeps its own place across switches.
+    // A reader looking back through the discussion stays there.
     scrollTo(900);
-    act(() => tab(page, "Details")?.click());
-    act(() => tab(page, "Messages")?.click());
+    log = [...log, msg(7)];
+    height = 1900;
+    act(() => root?.render(drawer(6)));
+    await settle();
     expect(top).toBe(900);
   });
 

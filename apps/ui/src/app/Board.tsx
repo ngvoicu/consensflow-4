@@ -506,6 +506,7 @@ function DeleteFinishedDialog({
               from the board? Includes finished, checked, and cancelled tasks in this column.
             </p>
             <p className="dialog-help">
+              You won't be able to inspect deleted tasks with <code>task_show</code> or continue from their IDs with <code>after</code>.
               Project files on disk and archived conversation history will <strong>not</strong> be touched.
             </p>
           </>

@@ -208,8 +208,7 @@ const settle = async () => {
 // A message is an `li[data-id]`: a dense row in the Team inbox, a conversation entry in a task's drawer.
 const ids = (scope: ParentNode) => [...scope.querySelectorAll("li[data-id]")].map((one) => one.getAttribute("data-id"));
 const statuses = (scope: ParentNode) => [...scope.querySelectorAll("li[data-id]")].map((one) => one.getAttribute("data-delivery"));
-/** The drawer's Messages tab, its words and its count: `Messages 7`. */
-const messagesTab = (scope: ParentNode) => [...scope.querySelectorAll("[role='tab']")].find((one) => one.textContent?.startsWith("Messages"));
+const discussionCount = (scope: ParentNode) => scope.querySelector("[data-section='discussion'] .thread-count")?.textContent;
 const button = (scope: ParentNode, words: string) => [...scope.querySelectorAll<HTMLButtonElement>("button")].find((one) => one.textContent?.trim() === words);
 
 function choose(select: HTMLSelectElement | null, value: string) {
@@ -359,12 +358,15 @@ describe("a task's message thread in its drawer", () => {
   it("reads this task's page of the log and shows only its messages, oldest first, with how each stands", async () => {
     const host = makeHost();
     const page = mount(<TaskDrawer bridge={host.bridge} board={makeBoard([task("T-1"), task("T-2")])} task={task("T-1")} onClose={() => undefined} onChanged={() => undefined} />);
-    expect(page.querySelector("[data-section='messages'] .drawer-hint")?.textContent).toBe("Reading messages…");
+    expect(page.querySelector("[data-section='discussion'] .drawer-hint")?.textContent).toBe("Reading messages…");
     await settle();
 
     expect(host.calls).toEqual([{ call: "logPage", task_id: "T-1", limit: LOG_PAGE_LIMIT }]);
-    const section = page.querySelector("[data-section='messages']")!;
-    expect(messagesTab(page)?.textContent).toBe("Messages 7");
+    const section = page.querySelector("[data-section='discussion']")!;
+    expect(section.querySelector(".drawer-section-head")?.textContent).toBe("Discussion");
+    expect(section.hasAttribute("hidden")).toBe(false);
+    expect(discussionCount(page)).toBe("7 messages");
+    expect(section.querySelector(".thread-bar-hint")?.textContent).toContain("1 unreached");
     expect(ids(section)).toEqual(["m-1", "m-2", "m-3", "m-4", "m-7", "m-8", "m-9"]);
     expect(statuses(section)).toEqual(["read", "read", "unread", "unreached", "replaced", "declined", "read"]);
     expect([...section.querySelectorAll(".thread-status")].map((one) => one.textContent)).toEqual(["Read", "Read", "Unread", "Unreached", "Replaced", "Declined", "Read"]);
@@ -403,12 +405,12 @@ describe("a task's message thread in its drawer", () => {
     expect(page.textContent).not.toContain("Draft advice");
   });
 
-  it("says when the task has no messages", async () => {
+  it("omits the discussion when the task has no messages", async () => {
     const host = makeHost();
     const page = mount(<TaskDrawer bridge={host.bridge} board={makeBoard([task("T-3")])} task={task("T-3")} onClose={() => undefined} onChanged={() => undefined} />);
     await settle();
-    expect(messagesTab(page)?.textContent).toBe("Messages 0");
-    expect(page.querySelector("[data-section='messages'] .drawer-hint")?.textContent).toBe("No board messages recorded for this task yet.");
+    expect(page.querySelector("[data-section='discussion']")).toBeNull();
+    expect(page.querySelector("[data-section='brief'] .drawer-text")?.textContent).toBe("Brief for T-3");
   });
 
   it("reads again when the board changes, keeping what it shows until the new answer comes", async () => {
@@ -423,12 +425,12 @@ describe("a task's message thread in its drawer", () => {
     expect(host.logCalls()).toBe(2);
     // Still shown while the read is under way.
     expect(ids(page)).toHaveLength(7);
-    expect(page.querySelector("[data-section='messages']")?.getAttribute("aria-busy")).toBe("true");
+    expect(page.querySelector("[data-section='discussion']")?.getAttribute("aria-busy")).toBe("true");
 
     await act(async () => host.pending[0]?.resolve(answerLog([...LOG, msg(11, { body: "one more", readAtMs: BASE })])));
     await settle();
     expect(ids(page)).toHaveLength(8);
-    expect(messagesTab(page)?.textContent).toBe("Messages 8");
+    expect(discussionCount(page)).toBe("8 messages");
   });
 
   it("says a failed read inside the thread only, and the task's buttons go on working", async () => {
@@ -437,7 +439,7 @@ describe("a task's message thread in its drawer", () => {
     const page = mount(<TaskDrawer bridge={host.bridge} board={makeBoard([done])} task={done} onClose={() => undefined} onChanged={() => undefined} />);
     await settle();
 
-    const failed = page.querySelector("[data-section='messages'] .drawer-thread-problem");
+    const failed = page.querySelector("[data-section='discussion'] .drawer-thread-problem");
     expect(failed?.getAttribute("role")).toBe("alert");
     expect(failed?.textContent).toContain("Could not read the messages: the board is busy");
     expect(page.querySelector(".drawer-top .problem")).toBeNull();
@@ -495,7 +497,8 @@ describe("a task's message thread in its drawer", () => {
       <TaskDrawer bridge={host.bridge} board={makeBoard([one])} task={one} onClose={() => undefined} onChanged={() => undefined} onOpenTeamInbox={(id) => opened.push(id)} />,
     );
     await settle();
-    act(() => button(page, "Open in Team inbox")?.click());
+    const header = page.querySelector("[data-section='discussion'] .drawer-section-bar")!;
+    act(() => button(header, "Open in Team inbox")?.click());
     expect(opened).toEqual(["T-1"]);
 
     act(() => root?.render(<TaskDrawer bridge={host.bridge} board={makeBoard([one])} task={one} onClose={() => undefined} onChanged={() => undefined} />));
@@ -529,8 +532,27 @@ describe("a task's long thread, a page at a time", () => {
   const drawer = (host: ReturnType<typeof makeHost>, one: TaskView, change = 1) => (
     <TaskDrawer bridge={host.bridge} board={makeBoard([task("T-1"), task("T-2")], change)} task={one} onClose={() => undefined} onChanged={() => undefined} />
   );
-  const head = (page: HTMLElement) => messagesTab(page)?.textContent;
-  const more = (page: HTMLElement) => page.querySelector("[data-section='messages'] .board-messages-more");
+  const more = (page: HTMLElement) => page.querySelector("[data-section='discussion'] .board-messages-more");
+
+  it("can page back from a hidden result and keeps a later assignment even when it starts a page", async () => {
+    const one = task("T-1", "done", { result: "Done" });
+    const host = makeHost({ log: "defer" });
+    const page = mount(drawer(host, one));
+    await act(async () => host.pending[0]?.resolve(answerLog([msg(4, { kind: "result", body: "Done" })], true)));
+    expect(ids(page)).toEqual([]);
+    act(() => button(page, "Load earlier messages")?.click());
+    expect(host.calls.at(-1)).toMatchObject({ call: "logPage", task_id: one.id, before_id: "m-4" });
+
+    await act(async () => host.pending[1]?.resolve(answerLog([msg(3, { kind: "task", body: one.brief })], true)));
+    expect(ids(page)).toEqual(["m-3"]);
+    act(() => button(page, "Load earlier messages")?.click());
+    expect(host.calls.at(-1)).toMatchObject({ call: "logPage", task_id: one.id, before_id: "m-3" });
+
+    await act(async () => host.pending[2]?.resolve(answerLog([msg(1, { kind: "task", body: one.brief }), msg(2, { kind: "result", body: "Done" })])));
+    expect(ids(page)).toEqual(["m-2", "m-3"]);
+    expect(discussionCount(page)).toBe("2 messages");
+    expect(more(page)).toBeNull();
+  });
 
   it("reads only the task's latest page, says older ones are left, and puts them in front on asking", async () => {
     const long = longLog(250);
@@ -538,7 +560,7 @@ describe("a task's long thread, a page at a time", () => {
     const page = mount(drawer(host, task("T-1")));
     await settle();
     expect(host.calls).toEqual([{ call: "logPage", task_id: "T-1", limit: LOG_PAGE_LIMIT }]);
-    expect(head(page)).toBe("Messages 200+");
+    expect(discussionCount(page)).toBe("200+ messages");
     expect(ids(page)[0]).toBe("m-51");
     expect(ids(page).at(-1)).toBe("m-250");
     // The way to earlier messages is above the oldest-first thread.
@@ -554,7 +576,7 @@ describe("a task's long thread, a page at a time", () => {
     await act(async () => host.pending[0]?.resolve(answerPage(long, host.pending[0]?.call)));
     await settle();
     expect(ids(page)).toEqual(long.map((one) => one.id));
-    expect(head(page)).toBe("Messages 250");
+    expect(discussionCount(page)).toBe("250 messages");
     expect(more(page)).toBeNull();
   });
 
@@ -576,7 +598,7 @@ describe("a task's long thread, a page at a time", () => {
     expect(ids(page)).toEqual(longLog(251).map((each) => each.id));
     expect(page.querySelector("[data-id='m-250']")?.getAttribute("data-delivery")).toBe("read");
     expect(page.querySelector("[data-id='m-251']")?.getAttribute("data-delivery")).toBe("unread");
-    expect(head(page)).toBe("Messages 251");
+    expect(discussionCount(page)).toBe("251 messages");
     expect(more(page)).toBeNull();
 
     // More new messages than a page came since: nothing joins them up, so the latest page is all there is.
@@ -585,7 +607,7 @@ describe("a task's long thread, a page at a time", () => {
     await settle();
     expect(ids(page)[0]).toBe("m-301");
     expect(ids(page)).toHaveLength(200);
-    expect(head(page)).toBe("Messages 200+");
+    expect(discussionCount(page)).toBe("200+ messages");
     expect(button(page, "Load earlier messages")?.disabled).toBe(false);
   });
 
@@ -607,7 +629,7 @@ describe("a task's long thread, a page at a time", () => {
     await act(async () => host.pending[0]?.resolve(answerPage(newer, host.pending[0]?.call)));
     await settle();
     expect(ids(page)).toEqual(newer.map((each) => each.id));
-    expect(head(page)).toBe("Messages 251");
+    expect(discussionCount(page)).toBe("251 messages");
   });
 
   it("says an earlier page that failed beside its button, keeps the thread, and may be pressed again", async () => {
@@ -627,7 +649,7 @@ describe("a task's long thread, a page at a time", () => {
     await act(async () => button(page, "Load earlier messages")?.click());
     await settle();
     expect(ids(page)).toHaveLength(250);
-    expect(page.querySelector("[data-section='messages'] [role='alert']")).toBeNull();
+    expect(page.querySelector("[data-section='discussion'] [role='alert']")).toBeNull();
   });
 
   it("lets an earlier page still on its way land nowhere when another task is shown", async () => {
@@ -649,7 +671,7 @@ describe("a task's long thread, a page at a time", () => {
     await settle();
     expect(ids(page)).toHaveLength(200);
     expect(ids(page).every((id) => Number(id?.slice(2)) % 2 === 0)).toBe(true);
-    expect(head(page)).toBe("Messages 200+");
+    expect(discussionCount(page)).toBe("200+ messages");
     expect(button(page, "Load earlier messages")?.disabled).toBe(false);
   });
 

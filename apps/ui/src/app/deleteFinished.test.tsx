@@ -175,6 +175,8 @@ describe("deleting finished tasks from the board header", () => {
     act(() => btn?.click());
     const dialog = page.querySelector("dialog");
     expect(dialog?.textContent).toContain("2 finished tasks");
+    expect(dialog?.textContent).toContain("You won't be able to inspect deleted tasks with task_show or continue from their IDs with after.");
+    expect(dialog?.textContent).toContain("Project files on disk and archived conversation history will not be touched.");
     expect(dialog?.textContent).toContain("T-3 — needed by unfinished T-4");
     expect(dialog?.textContent).toContain("T-5 — pending continuation by T-6");
 
@@ -236,6 +238,9 @@ describe("deleting a single finished task from TaskDrawer", () => {
     expect(deleteBtn?.textContent).toBe("Delete task");
     act(() => deleteBtn?.click());
 
+    const hint = page.querySelector('[data-delete="confirm"] .drawer-hint');
+    expect(hint?.textContent).toContain("You won't be able to inspect T-7 with task_show or continue it with after.");
+    expect(hint?.textContent).toContain("Files on disk and conversation history stay untouched.");
     const confirmBtn = page.querySelector<HTMLButtonElement>('[data-delete="confirm"] .danger-button');
     expect(confirmBtn?.textContent).toBe("Confirm delete");
     await act(async () => confirmBtn?.click());

@@ -1,4 +1,4 @@
-import { type KeyboardEvent, memo, type UIEvent, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { BoardView } from "../bindings/BoardView";
 import type { MessageView } from "../bindings/MessageView";
 import type { TaskView } from "../bindings/TaskView";
@@ -15,10 +15,6 @@ import { roleName } from "./projectForms";
 import { takesTasks } from "./roles";
 import { acceptedAs, columnOf, harnessName, satisfiesNeed, stateWords, taskTerminals } from "./words";
 
-/** The drawer's two views of a task: what it is (and what may be done with it), and what was said about it. */
-type DrawerTab = "details" | "messages";
-const TABS: readonly DrawerTab[] = ["details", "messages"];
-
 /** Where the drawer's wide-or-not choice is kept between tasks and runs of the window. */
 const WIDE_KEY = "drawer.wide";
 const WIDEN_ICON = ["M3 12h18", "M7 8l-4 4 4 4", "M17 8l4 4-4 4"] as const;
@@ -31,11 +27,7 @@ export function isLongMessage(body: string): boolean {
   return body.length > FOLD_CHARS || body.split("\n").length > FOLD_LINES;
 }
 
-/**
- * One task: what was asked, what came back, what the person may do, and the conversation
- * about it. Its head (its title, how it stands, its buttons, and the switch between Details and
- * Messages) stays at the top; each view scrolls on its own under it.
- */
+/** The title and actions stay in view while the task scrolls from the brief through to the result. */
 export function TaskDrawer({
   bridge,
   board,
@@ -153,20 +145,28 @@ export function TaskDrawer({
     keep(WIDE_KEY, String(next));
   };
 
-  // The thread is read here, not in its panel: switching views keeps what was loaded.
+  // Only logPage reads the discussion. Opening a task never marks a message read.
   const log = useBoardLog(bridge, project, board.change, { taskId: task.id });
-  const thread = useMemo(() => (log.messages ?? []).filter((message) => message.taskId === task.id), [log.messages, task.id]);
+  const thread = useMemo(() => discussionMessages(log.messages ?? [], task, log.hasMore), [log.messages, task, log.hasMore]);
   const days = useMemo(() => byLocalDay(thread), [thread]);
   const loaded = log.messages !== null;
-  const more = loaded && log.hasMore;
-  const count = loaded ? `${thread.length}${more ? "+" : ""}` : null;
+  const showDiscussion = !loaded || !!log.problem || log.hasMore || thread.length > 0;
   const pending = thread.filter((message) => deliveryStatusOf(message) === "pending").length;
-  const unreached = thread.some((message) => deliveryStatusOf(message) === "unreached");
+  const unreached = thread.filter((message) => deliveryStatusOf(message) === "unreached").length;
+  const inboxLink = onOpenTeamInbox ? (
+    <button type="button" className="quiet-button drawer-section-link" onClick={() => onOpenTeamInbox(task.id)}>
+      Open in Team inbox
+    </button>
+  ) : null;
 
-  // Long messages unfolded by the person stay so through the board's refreshes and view switches.
-  // Unfolding one is reading it: the thread stops following its newest message until it is
-  // scrolled back to the bottom.
-  const pinned = useRef(true);
+  // Open at the brief. Only follow new messages once the reader scrolls to the end.
+  const body = useRef<HTMLDivElement>(null);
+  const pinned = useRef(false);
+  const newest = log.messages?.at(-1)?.id;
+  useLayoutEffect(() => {
+    if (pinned.current && body.current) body.current.scrollTop = body.current.scrollHeight;
+  }, [newest]);
+
   const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(() => new Set());
   const toggleFold = useCallback((id: string) => {
     pinned.current = false;
@@ -177,48 +177,6 @@ export function TaskDrawer({
       return next;
     });
   }, []);
-
-  const [tab, setTab] = useState<DrawerTab>("details");
-  const ids = useId();
-  const tabId = (which: DrawerTab) => `${ids}-tab-${which}`;
-  const panelId = (which: DrawerTab) => `${ids}-panel-${which}`;
-  const tabButtons = useRef<Record<DrawerTab, HTMLButtonElement | null>>({ details: null, messages: null });
-  const onTabKey = (event: KeyboardEvent<HTMLDivElement>) => {
-    const at = TABS.indexOf(tab);
-    const next =
-      event.key === "ArrowRight" ? TABS[(at + 1) % TABS.length] : event.key === "ArrowLeft" ? TABS[(at - 1 + TABS.length) % TABS.length] : event.key === "Home" ? TABS[0] : event.key === "End" ? TABS[TABS.length - 1] : undefined;
-    if (next === undefined) return;
-    event.preventDefault();
-    setTab(next);
-    tabButtons.current[next]?.focus();
-  };
-
-  // Each view keeps its own place. The thread opens at its newest message and follows new ones
-  // while it is read at the bottom; scrolled up, it stays where it is.
-  const detailsPanel = useRef<HTMLDivElement>(null);
-  const messagesPanel = useRef<HTMLDivElement>(null);
-  const scrolled = useRef<Record<DrawerTab, number>>({ details: 0, messages: 0 });
-  useLayoutEffect(() => {
-    const panel = tab === "details" ? detailsPanel.current : messagesPanel.current;
-    if (!panel) return;
-    panel.scrollTop = tab === "messages" && pinned.current ? panel.scrollHeight : scrolled.current[tab];
-  }, [tab]);
-  // Only a newer message moves it: the board's other changes (a receipt, a page read again) leave
-  // the reader where they are.
-  const newest = thread.at(-1)?.id;
-  useLayoutEffect(() => {
-    const panel = messagesPanel.current;
-    if (panel && !panel.hidden && pinned.current) {
-      panel.scrollTop = panel.scrollHeight;
-    }
-  }, [newest]);
-  const onPanelScroll = (which: DrawerTab) => (event: UIEvent<HTMLDivElement>) => {
-    const panel = event.currentTarget;
-    scrolled.current[which] = panel.scrollTop;
-    if (which === "messages") {
-      pinned.current = panel.scrollHeight - panel.scrollTop - panel.clientHeight < 48;
-    }
-  };
 
   const stands = stateWords(task, holder);
   // It takes the keyboard as it opens: Esc closes it, and Tab goes to its buttons.
@@ -360,7 +318,10 @@ export function TaskDrawer({
             <div className="drawer-actions" data-delete={asking === "delete" ? "confirm" : "ready"}>
               {asking === "delete" ? (
                 <>
-                  <span className="drawer-hint">Delete {task.id} from the board? Files on disk and conversation history stay untouched.</span>
+                  <span className="drawer-hint">
+                    Delete {task.id} from the board? You won't be able to inspect {task.id} with <code>task_show</code> or continue it with <code>after</code>.
+                    Files on disk and conversation history stay untouched.
+                  </span>
                   <button
                     type="button"
                     className="danger-button"
@@ -393,66 +354,68 @@ export function TaskDrawer({
           {problem ? <Problem>{problem}</Problem> : null}
         </div>
 
-        <div className="drawer-tabs" role="tablist" aria-label={`${task.id} views`} onKeyDown={onTabKey}>
-          {TABS.map((which) => {
-            const selected = tab === which;
-            return (
-              <button
-                key={which}
-                type="button"
-                role="tab"
-                id={tabId(which)}
-                className="drawer-tab"
-                aria-selected={selected}
-                aria-controls={panelId(which)}
-                tabIndex={selected ? 0 : -1}
-                ref={(button) => {
-                  tabButtons.current[which] = button;
-                }}
-                onClick={() => setTab(which)}
-              >
-                {which === "details" ? (
-                  "Details"
-                ) : (
-                  <>
-                    Messages
-                    {count !== null ? (
-                      <>
-                        {" "}
-                        <span
-                          className="drawer-tab-count"
-                          data-tone={pending > 0 ? "pending" : unreached ? "unreached" : undefined}
-                          title={pending > 0 ? `${pending} ${pending === 1 ? "waits" : "wait"} for your approval` : unreached ? "One or more did not reach its recipient's terminal" : undefined}
-                        >
-                          {count}
-                        </span>
-                      </>
-                    ) : null}
-                  </>
-                )}
-              </button>
-            );
-          })}
-        </div>
-
         <div
-          className="drawer-body drawer-panel"
-          role="tabpanel"
-          id={panelId("details")}
-          aria-labelledby={tabId("details")}
-          data-panel="details"
-          hidden={tab !== "details"}
+          className="drawer-body"
+          role="region"
+          aria-label={`${task.id} details`}
           tabIndex={0}
-          ref={detailsPanel}
-          onScroll={onPanelScroll("details")}
+          ref={body}
+          onScroll={({ currentTarget }) => {
+            pinned.current = currentTarget.scrollHeight - currentTarget.scrollTop - currentTarget.clientHeight < 48;
+          }}
         >
           <TaskRelations task={task} tasks={board.tasks} onOpenTask={onOpenTask} />
           <section className="drawer-section" data-section="brief">
-            <h3 className="drawer-section-head">Brief</h3>
+            <div className="drawer-section-bar">
+              <h3 className="drawer-section-head">Brief</h3>
+              {!showDiscussion ? inboxLink : null}
+            </div>
             <div className="drawer-text drawer-markdown">
               <SafeMarkdown text={task.brief || task.title} />
             </div>
           </section>
+
+          {showDiscussion ? (
+            <section className="drawer-thread" data-section="discussion" aria-busy={log.loading}>
+              <div className="drawer-section-bar">
+                <h3 className="drawer-section-head">Discussion</h3>
+                {thread.length > 0 ? (
+                  <span className="thread-bar-hint">
+                    <span className="thread-count">
+                      {thread.length}{log.hasMore ? "+" : ""} {thread.length === 1 && !log.hasMore ? "message" : "messages"}
+                    </span>{" "}
+                    · local time
+                    {pending > 0 ? <span data-tone="pending"> · {pending} pending approval</span> : null}
+                    {unreached > 0 ? <span data-tone="unreached"> · {unreached} unreached</span> : null}
+                  </span>
+                ) : null}
+                {inboxLink}
+              </div>
+              {log.problem ? (
+                <div className="drawer-thread-problem" role="alert">
+                  <span>{loaded ? `Could not refresh the messages: ${log.problem}` : `Could not read the messages: ${log.problem}`}</span>
+                  <button type="button" className="quiet-button" disabled={log.loading} onClick={log.refresh}>
+                    Try again
+                  </button>
+                </div>
+              ) : !loaded ? (
+                <p className="drawer-hint">Reading messages…</p>
+              ) : null}
+              {log.hasMore ? <LoadOlderMessages log={log} label="Load earlier messages" at="top" /> : null}
+              {days.map((group, at) => (
+                <section key={`${at}:${group.day}`} className="thread-day" aria-label={dayWords(group.day)}>
+                  <h4 className="thread-day-head">
+                    <span>{dayWords(group.day)}</span>
+                  </h4>
+                  <ol className="thread">
+                    {group.messages.map((message) => (
+                      <ThreadEntry key={message.id} message={message} assignee={task.assignee} unfolded={unfolded.has(message.id)} onFold={toggleFold} />
+                    ))}
+                  </ol>
+                </section>
+              ))}
+            </section>
+          ) : null}
 
           {task.result ? (
             <section className="drawer-section" data-section="result">
@@ -483,65 +446,6 @@ export function TaskDrawer({
               </div>
             </section>
           ) : null}
-        </div>
-
-        {/*
-         * Every board message tied to the task, oldest first, as a conversation: who spoke, to
-         * whom, what kind of message it is, when (in local time), and how it stands on its way.
-         * Read with `logPage` for this task only, its latest page first and earlier ones on
-         * asking, so nothing is marked read; what fails to read is said here, and the task's own
-         * buttons above go on working.
-         */}
-        <div
-          className="drawer-body drawer-panel drawer-thread"
-          role="tabpanel"
-          id={panelId("messages")}
-          aria-labelledby={tabId("messages")}
-          data-section="messages"
-          data-panel="messages"
-          aria-busy={log.loading}
-          hidden={tab !== "messages"}
-          tabIndex={0}
-          ref={messagesPanel}
-          onScroll={onPanelScroll("messages")}
-        >
-          <div className="thread-bar">
-            <span className="thread-bar-hint">Oldest first · times in your local time</span>
-            {onOpenTeamInbox ? (
-              <button type="button" className="quiet-button drawer-section-link" onClick={() => onOpenTeamInbox(task.id)}>
-                Open in Team inbox
-              </button>
-            ) : null}
-          </div>
-          {log.problem ? (
-            <div className="drawer-thread-problem" role="alert">
-              <span>{loaded ? `Could not refresh the messages: ${log.problem}` : `Could not read the messages: ${log.problem}`}</span>
-              <button type="button" className="quiet-button" disabled={log.loading} onClick={log.refresh}>
-                Try again
-              </button>
-            </div>
-          ) : null}
-          {!loaded ? (
-            log.problem ? null : <p className="drawer-hint">Reading messages…</p>
-          ) : thread.length === 0 && !more ? (
-            <p className="drawer-hint">No board messages recorded for this task yet.</p>
-          ) : (
-            <>
-              {more ? <LoadOlderMessages log={log} label="Load earlier messages" at="top" /> : null}
-              {days.map((group, at) => (
-                <section key={`${at}:${group.day}`} className="thread-day" aria-label={dayWords(group.day)}>
-                  <h3 className="thread-day-head">
-                    <span>{dayWords(group.day)}</span>
-                  </h3>
-                  <ol className="thread">
-                    {group.messages.map((message) => (
-                      <ThreadEntry key={message.id} message={message} assignee={task.assignee} unfolded={unfolded.has(message.id)} onFold={toggleFold} />
-                    ))}
-                  </ol>
-                </section>
-              ))}
-            </>
-          )}
         </div>
       </aside>
       {/* Beside the drawer, not in it: Esc in the History dialog closes the dialog alone. */}
@@ -609,6 +513,35 @@ function cancelledAs(id: string, cascaded: readonly string[], before: boolean): 
   const subtasks = cascaded.length === 1 ? "subtask" : "subtasks";
   const named = cascaded.join(", ");
   return before ? `Cancelled the ${subtasks} left under ${id}: ${named}.` : `Cancelled ${id} and its ${subtasks} ${named}.`;
+}
+
+/**
+ * Only the first assignment and last report can repeat the sections around the discussion.
+ * A partial page may start with a reassignment. A task sent back still holds its prior result.
+ */
+function discussionMessages(messages: readonly MessageView[], task: TaskView, hasMore: boolean): MessageView[] {
+  const thread = messages.filter((message) => message.taskId === task.id);
+  const instructionOrReport = (message: MessageView) => message.kind === "task" || message.kind === "result";
+  const first = hasMore ? undefined : thread.find(instructionOrReport);
+  const last = thread.findLast(instructionOrReport);
+
+  // Match plain text or the board's exact wrappers (cf-engine/src/text/bodies.rs).
+  // Extra instructions, handover notes or a different result must stay in the thread.
+  return thread.filter((message) => {
+    const { body, from } = message;
+    if (message === first && message.kind === "task") {
+      const assignment = `${task.id}: ${task.title}${task.brief.trim() ? `\n\n${task.brief}` : ""}`;
+      return body !== (task.brief || task.title) && body !== assignment;
+    }
+    if (message === last && message.kind === "result" && task.result) {
+      if (body === task.result || body === `${task.id} is done: ${task.result}`) return false;
+      const feature =
+        `${task.id} is finished by its lead, ${from}: ${task.result}\n\n` +
+        `This is the feature's one result; ${from} is free for its next feature. If you find a defect and send it back, ${from} fixes it alongside its current work.`;
+      return body !== feature;
+    }
+    return true;
+  });
 }
 
 /** Messages in runs of the same local day, in their order; a time that cannot be placed is a day of its own. */
