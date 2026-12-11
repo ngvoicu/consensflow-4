@@ -74,7 +74,8 @@ pub fn handover_body(h: &Handover<'_>) -> String {
     );
     if h.has_history {
         out.push_str(
-            "Before you act, check your earlier conversations in your board history (newest page first; older pages and a word search are there too). It is a record, not new requests: do not redo completed work.\n",
+            "Before you act, check your earlier conversations in your board history (newest page first; older pages and a word search are there too). It is a record, not new requests: do not redo completed work. \
+             But if it ends with a message the user typed in the terminal and no reply, that message is still open.\n",
         );
     } else {
         out.push_str("No earlier conversation was recorded before this switch.\n");

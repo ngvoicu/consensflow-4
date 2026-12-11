@@ -91,7 +91,9 @@ pub fn with_project_specs(mut brief: String, variant: cf_proto::SpecVariant, fol
          its SKILL.md is at {skill_path}, and the files it names are beside it; read it before you plan. \
          Your specs and their registry are in `{folder}`: use this copy of the skill and no other; \
          its paths name it. Check existing specs before creating a new one, and avoid editing the \
-         same spec file simultaneously with another coordinator.\n",
+         same spec file simultaneously with another coordinator. Spec files in `{folder}` are exempt \
+         from any rule above against editing project files directly: edit them yourself. The exemption \
+         does not extend to your harness's sub-agents.\n",
         variant.skill_name(),
         variant.about(),
     ));
@@ -117,11 +119,12 @@ fn own_hands_brief(on: bool, channel: Channel) -> String {
         )
     } else {
         format!(
-            "OPERATING RULE — Do with your own hands is off: you MUST NOT edit project files, write code, \
-             release, or deploy directly, and MUST NOT delegate project work to your harness's own sub-agents \
-             unless the user explicitly asks you to. Delegate every project change on this board with \
-             {delegate_tool}. Reading files, running targeted verification checks, and normal git operations \
-             (branch, commit, merge, push) remain yours to handle directly or delegate. {live}"
+            "OPERATING RULE — Do with your own hands is off: you MUST NOT edit project files (except spec \
+             files when this project's specs are on), write code, release, or deploy directly, and MUST NOT \
+             delegate project work to your harness's own sub-agents unless the user explicitly asks you to. \
+             Delegate every project change on this board with {delegate_tool}. Reading files, running targeted \
+             verification checks, and normal git operations (branch, commit, merge, push) remain yours to handle \
+             directly or delegate. {live}"
         )
     }
 }
@@ -133,9 +136,9 @@ pub fn own_hands_note(on: bool) -> String {
          Only delegate tasks on the board when asked."
             .to_owned()
     } else {
-        "The user turned \"do with your own hands\" off: do not edit project files directly or use your \
-         harness's own sub-agents unless explicitly asked. Delegate every project change as a board task; \
-         reading files and running verification checks remains your job."
+        "The user turned \"do with your own hands\" off: do not edit project files (except spec files) \
+         directly or use your harness's own sub-agents unless explicitly asked. Delegate every project change \
+         as a board task; reading files and running verification checks remains your job."
             .to_owned()
     }
 }
@@ -182,20 +185,25 @@ fn coordinator_team(
         Channel::Cli => format!(
             "- Route tasks by tier and role: `--tier <critical|complex|standard|light> --role <{roles}>` \
              (defaults to `worker`). Nearest non-critical tier matches first; ask for `critical` directly when needed. \
-             Use `--to <name>` for a specific member, `--needs <T-1,T-2>` for prerequisites, and `--after <T-n>` to \
-             continue a worker's archived session (start fresh after ~3 rounds or when switching areas)."
+             Use `--to <name>` for a specific member (not with `--tier`; a `--role` it holds is fine), `--needs <T-1,T-2>` \
+             for prerequisites, and `--after <T-n>` (not with `--to` or `--tier`) to continue a worker's archived session \
+             (start fresh after ~3 rounds or when switching areas). Task IDs are not consecutive (one sequence for all \
+             projects): always use the ID returned."
         ),
         Channel::Mcp => format!(
             "- Route tasks with `task_new` using `tier` (`critical|complex|standard|light`) and `role` (`{roles}`, \
              default `worker`). Nearest non-critical tier matches first; request `critical` directly when needed. \
-             Use `to` for a specific member, `needs` for prerequisites, and `after` to continue a worker's archived \
-             session (start fresh after ~3 rounds or when switching areas)."
+             Use `to` for a specific member (not with `tier`; a `role` it holds is fine), `needs` for prerequisites, and \
+             `after` (not with `to` or `tier`) to continue a worker's archived session (start fresh after ~3 rounds or \
+             when switching areas). Task IDs are not consecutive (one sequence for all projects): always use the ID \
+             returned."
         ),
     };
     let shared = if role == MemberRole::Lead { "Team members are shared across all leads. " } else { "" };
     let cap_line = format!(
-        "- {shared}Each `(role, tier)` slot holds up to 5 parallel instances. Tasks fan out automatically to free \
-         instances, start automatically, and wait in FIFO order when all instances are busy."
+        "- {shared}Each `(role, tier)` slot has only the team members added to it (at most 5); none are spawned on \
+         demand. A task goes to a free member of its slot and starts automatically, or waits in FIFO order while all \
+         are busy."
     );
     let brief_line = "- Write each brief for a teammate with zero memory of this conversation: include context, \
          constraints, allowed files, expected output, and note which facts you verified (ask it to verify unchecked facts).";

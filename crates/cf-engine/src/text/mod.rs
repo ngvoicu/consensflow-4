@@ -422,6 +422,56 @@ mod tests {
         assert!(!fresh_ho.contains("Before you act, check your earlier conversations"), "{fresh_ho}");
     }
 
+    #[test]
+    fn briefs_say_the_staffing_cap_route_rules_task_ids_spec_exemption_and_an_open_terminal_message() {
+        let held = &[MemberRole::Chief, MemberRole::Lead, MemberRole::Worker];
+        for channel in [Channel::Cli, Channel::Mcp] {
+            for role in [MemberRole::Chief, MemberRole::Lead] {
+                let brief = role_brief("c1", role, false, held, channel);
+                assert!(
+                    brief.contains("has only the team members added to it (at most 5); none are spawned"),
+                    "{brief}"
+                );
+                assert!(!brief.contains("fan out automatically"), "{brief}");
+                assert!(brief.contains("Task IDs are not consecutive"), "{brief}");
+                assert!(
+                    brief.contains("MUST NOT edit project files (except spec files when this project's specs are on)")
+                );
+                // The exempt folder is the project's own, whatever it is called.
+                let specs = with_project_specs(brief, cf_proto::SpecVariant::Core, "docs/specs", "/x/SKILL.md");
+                assert!(
+                    specs.contains("Spec files in `docs/specs` are exempt") && !specs.contains(".specs"),
+                    "{specs}"
+                );
+                assert!(specs.contains("does not extend to your harness's sub-agents"), "{specs}");
+            }
+        }
+        let cli = role_brief("chief", MemberRole::Chief, false, held, Channel::Cli);
+        assert!(cli.contains("`--to <name>` for a specific member (not with `--tier`; a `--role` it holds is fine)"));
+        assert!(cli.contains("`--after <T-n>` (not with `--to` or `--tier`)"), "{cli}");
+        let mcp = role_brief("chief", MemberRole::Chief, false, held, Channel::Mcp);
+        assert!(mcp.contains("`to` for a specific member (not with `tier`; a `role` it holds is fine)"), "{mcp}");
+        assert!(mcp.contains("`after` (not with `to` or `tier`)"), "{mcp}");
+        assert!(own_hands_note(false).contains("do not edit project files (except spec files) directly"));
+
+        let handover = |has_history| {
+            handover_body(&Handover {
+                role: MemberRole::Chief,
+                name: "chief",
+                from: "claude",
+                to: "codex",
+                cause: None,
+                cut: None,
+                last_words: None,
+                open: &[],
+                has_history,
+            })
+        };
+        let open = "ends with a message the user typed in the terminal and no reply, that message is still open";
+        assert!(handover(true).contains(open), "{}", handover(true));
+        assert!(!handover(false).contains(open), "{}", handover(false));
+    }
+
     /// What a stored body may not hold: the `cf4` command line, a backticked tool name, or an
     /// MCP tool identifier (`task_*`, `*_read`). Plain words ("say", "ask", "history") are fine.
     fn leaks_how(body: &str) -> Option<String> {

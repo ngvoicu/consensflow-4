@@ -825,7 +825,7 @@ fn two_tasks_given_to_one_worker_queue_and_run_one_at_a_time() {
     let read_1 = scene.out("read-1.txt");
     assert!(read_1.contains("T-1: A") && !read_1.contains("T-2"), "{read_1}");
     let board = scene.cf4(&["board"]);
-    assert!(board.contains("busy on T-1") && board.contains("waits for w1 holding T-1"), "{board}");
+    assert!(board.contains("holding T-1 (awaiting accept)") && board.contains("waits for w1 holding T-1"), "{board}");
 
     // Accepting T-1 ends T-1's terminal and automatically dispatches T-2 on a fresh conversation.
     scene.accept("T-1");

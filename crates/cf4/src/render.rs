@@ -69,15 +69,16 @@ fn kind_word(kind: MessageKind) -> &'static str {
     }
 }
 
-fn member_status(member: &MemberView, held_tasks: &[&str], reader: Reader, now_ms: u64) -> String {
+fn member_status(member: &MemberView, held_tasks: &[&TaskView], reader: Reader, now_ms: u64) -> String {
     if member.role.takes_tasks() {
         // Strict worker status precedence (`A2-07`):
-        // 1. active task held -> busy on <T-n> (live status or starting/held)
+        // 1. active task held -> busy on <T-n> (live status or starting/held), or holding <T-n>
+        //    (awaiting accept) when every task it holds is done
         // 2. member.stopped -> paused by person
         // 3. active cooldown -> cooling down (<reason>)
         // 4. otherwise -> available (never "not running")
         if !held_tasks.is_empty() {
-            let tasks = held_tasks.join(", ");
+            let tasks = task_ids(held_tasks);
             let detail = if member.stopped {
                 "paused by person".to_owned()
             } else if let Some(status) = member.status.as_ref() {
@@ -107,6 +108,9 @@ fn member_status(member: &MemberView, held_tasks: &[&str], reader: Reader, now_m
                     format!("held on {tasks} ({detail})")
                 };
             }
+            if member.held.is_none() && held_tasks.iter().all(|task| task.state == TaskState::Done) {
+                return format!("holding {tasks} (awaiting accept)");
+            }
             return format!("busy on {tasks} ({detail})");
         }
         if member.stopped {
@@ -118,6 +122,10 @@ fn member_status(member: &MemberView, held_tasks: &[&str], reader: Reader, now_m
         return "available".to_owned();
     }
     terminal_status(member, member.running, member.status.as_ref(), None, reader)
+}
+
+fn task_ids(tasks: &[&TaskView]) -> String {
+    tasks.iter().map(|task| task.id.as_str()).collect::<Vec<_>>().join(", ")
 }
 
 /// How long a cooldown that ends at `until_ms` has left at `now_ms`, roughly: `<1m left`,
@@ -429,7 +437,7 @@ fn board_as(view: &BoardView, reader: Reader, now_ms: u64) -> String {
             None => role,
         };
         // Each task it holds: a member that takes tasks holds as many as it is given.
-        let held: Vec<&str> = view
+        let held: Vec<&TaskView> = view
             .tasks
             .iter()
             .filter(|task| {
@@ -444,12 +452,11 @@ fn board_as(view: &BoardView, reader: Reader, now_ms: u64) -> String {
                             | TaskState::Cancelled
                     )
             })
-            .map(|task| task.id.as_str())
             .collect();
         let holds = if held.is_empty() || member.role.takes_tasks() {
             String::new()
         } else {
-            format!("  holds {}", held.join(", "))
+            format!("  holds {}", task_ids(&held))
         };
         // A member changed while its terminal runs: what is reported is that terminal's, and
         // it runs what it was started on.
@@ -1838,26 +1845,54 @@ mod tests {
 
     #[test]
     fn member_status_names_paused_error_and_held_holders_not_busy() {
+        let t1 = TaskView { state: TaskState::Working, ..a_task() };
         let mut paused = worker_member();
         paused.stopped = true;
-        assert_eq!(member_status(&paused, &["T-1"], Reader::PERSON, 0), "paused on T-1 (paused by person)");
+        assert_eq!(member_status(&paused, &[&t1], Reader::PERSON, 0), "paused on T-1 (paused by person)");
 
         let mut errored = worker_member();
         errored.status = Some(osc(ProgramState::Error, None));
-        assert_eq!(member_status(&errored, &["T-1"], Reader::PERSON, 0), "error on T-1");
+        assert_eq!(member_status(&errored, &[&t1], Reader::PERSON, 0), "error on T-1");
         errored.status = Some(osc(ProgramState::Error, Some("boom")));
-        assert_eq!(member_status(&errored, &["T-1"], Reader::PERSON, 0), "error on T-1 (error: boom)");
+        assert_eq!(member_status(&errored, &[&t1], Reader::PERSON, 0), "error on T-1 (error: boom)");
 
         let mut held = worker_member();
         held.held = Some("you have unsent text in its terminal".to_owned());
-        assert_eq!(member_status(&held, &["T-1"], Reader::PERSON, 0), "held on T-1");
+        assert_eq!(member_status(&held, &[&t1], Reader::PERSON, 0), "held on T-1");
         held.status = Some(osc(ProgramState::Idle, None));
-        assert_eq!(member_status(&held, &["T-1"], Reader::PERSON, 0), "held on T-1 (idle)");
+        assert_eq!(member_status(&held, &[&t1], Reader::PERSON, 0), "held on T-1 (idle)");
 
         let mut working = worker_member();
         working.held = Some("you have unsent text in its terminal".to_owned());
         working.status = Some(osc(ProgramState::Working, None));
-        assert_eq!(member_status(&working, &["T-1"], Reader::PERSON, 0), "busy on T-1 (working)");
+        assert_eq!(member_status(&working, &[&t1], Reader::PERSON, 0), "busy on T-1 (working)");
+    }
+
+    #[test]
+    fn a_live_member_holding_only_done_tasks_is_holding_them_awaiting_accept() {
+        let done = |id: &str| TaskView { id: id.to_owned(), state: TaskState::Done, ..a_task() };
+        let (t1, t2) = (done("T-1"), done("T-2"));
+        let working = TaskView { id: "T-3".to_owned(), state: TaskState::Working, ..a_task() };
+        let mut idle = worker_member();
+        idle.status = Some(osc(ProgramState::Idle, None));
+        assert_eq!(member_status(&idle, &[&t1], Reader::PERSON, 0), "holding T-1 (awaiting accept)");
+        assert_eq!(member_status(&idle, &[&t1, &t2], Reader::PERSON, 0), "holding T-1, T-2 (awaiting accept)");
+        assert_eq!(member_status(&worker_member(), &[&t1], Reader::PERSON, 0), "holding T-1 (awaiting accept)");
+        assert_eq!(member_status(&idle, &[&t1, &working], Reader::PERSON, 0), "busy on T-1, T-3 (idle)");
+        assert_eq!(member_status(&idle, &[], Reader::PERSON, 0), "available");
+
+        // Paused, in error, or held, it says so as before.
+        let mut paused = worker_member();
+        paused.stopped = true;
+        assert_eq!(member_status(&paused, &[&t1], Reader::PERSON, 0), "paused on T-1 (paused by person)");
+        let mut errored = worker_member();
+        errored.status = Some(osc(ProgramState::Error, None));
+        assert_eq!(member_status(&errored, &[&t1], Reader::PERSON, 0), "error on T-1");
+        let mut held = worker_member();
+        held.held = Some("you have unsent text in its terminal".to_owned());
+        assert_eq!(member_status(&held, &[&t1], Reader::PERSON, 0), "held on T-1");
+        held.status = Some(osc(ProgramState::Working, None));
+        assert_eq!(member_status(&held, &[&t1], Reader::PERSON, 0), "busy on T-1 (working)");
     }
 
     #[test]
