@@ -1797,6 +1797,7 @@ mod tests {
         let settings = GlobalRulesView {
             rules: GlobalRules { all: "Be brief.".to_owned(), roles: Vec::new() },
             block_max_bytes: GLOBAL_RULES_BLOCK_MAX_BYTES as u32,
+            built_in: None,
         };
         let reply = BoardReply::GlobalRules { settings: settings.clone(), notified: Vec::new() };
         let value = serde_json::to_value(&reply).unwrap();

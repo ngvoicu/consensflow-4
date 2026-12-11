@@ -22,7 +22,39 @@ pub fn role_brief(name: &str, role: MemberRole, own_hands: bool, held: &[MemberR
              you have no board identity: never call the board tools listed above (`cf-board` / `mcp__cf_board__*` / `mcp__cf-board__*`); answer your parent directly."
         }
     };
-    let template = match role {
+    let template = role_template(role);
+    if role.coordinates() {
+        let effective_own = role.has_own_hands() && own_hands;
+        let team = coordinator_team(role, effective_own, held, has_leads, channel);
+        let own = if role.has_own_hands() { own_hands_brief(effective_own, channel) } else { String::new() };
+        let body = template
+            .replace("{name}", name)
+            .replace("{own_hands}", &own)
+            .replace("{commands}", &cmds)
+            .replace("{team}", &team);
+        let folder = ONE_FOLDER.trim();
+        format!("{opening}\n\n{}\n\n## Shared folder\n{folder}\n{subagent_guard}\n", body.trim())
+    } else if role.is_counsel() {
+        // The sub-agent rule is not a command: it goes under its own heading, after the list.
+        let body = template.replace("{name}", name).replace("{commands}", &cmds);
+        format!("{opening}\n\n{}\n\n## Sub-agents\n{subagent_guard}\n", body.trim())
+    } else {
+        let body = template.replace("{name}", name);
+        let shared = SHARED_TAKING.replace("{commands}", &cmds);
+        let folder = ONE_FOLDER.trim();
+        format!("{opening}\n\n{}\n\n{}\n\n## Shared folder\n{folder}\n{subagent_guard}\n", body.trim(), shared.trim())
+    }
+}
+
+/// The shared-folder rule every role but Counsel is given, under `## Shared folder`.
+const ONE_FOLDER: &str = include_str!("../../roles/one-folder.md");
+
+/// The workflow and commands every task-taking role is given after its own role file.
+const SHARED_TAKING: &str = include_str!("../../roles/shared-taking.md");
+
+/// `role`'s own role file (`roles/<role>.md`), placeholders unfilled.
+fn role_template(role: MemberRole) -> &'static str {
+    match role {
         MemberRole::Chief => include_str!("../../roles/chief.md"),
         MemberRole::Lead => include_str!("../../roles/lead.md"),
         MemberRole::Counsel => include_str!("../../roles/counsel.md"),
@@ -35,27 +67,74 @@ pub fn role_brief(name: &str, role: MemberRole, own_hands: bool, held: &[MemberR
         MemberRole::Tester => include_str!("../../roles/tester.md"),
         MemberRole::Integrator => include_str!("../../roles/integrator.md"),
         MemberRole::Designer => include_str!("../../roles/designer.md"),
-    };
+    }
+}
+
+/// What stands for the member's handle in [`built_in_role_prompts`].
+pub const BUILT_IN_NAME: &str = "<name>";
+/// What stands for the Chief's own-hands operating rule in [`built_in_role_prompts`].
+const BUILT_IN_OWN_HANDS: &str = "[Operating rule from this project's \"Do with your own hands\" setting: \
+     on, the Chief does the work itself and delegates only when asked; off, it delegates every project change \
+     on the board.]";
+/// What stands for a coordinator's routing and staffed roles in [`built_in_role_prompts`].
+const BUILT_IN_TEAM: &str =
+    "[How to route tasks by tier and role, and this project's staffed roles: filled in per project.]";
+/// What stands for a role's board commands in [`built_in_role_prompts`].
+const BUILT_IN_COMMANDS: &str =
+    "[This role's board commands: MCP tools or `cf4` commands, whichever its harness is given.]";
+
+/// ConsensFlow's own instructions as every member is given them before the user's global rules,
+/// for Settings to show read-only: `all` is what every role is given in common (the shared-folder
+/// and sub-agent rules, and the precedence the user's rules stand under), and `roles` each role's
+/// own part (its opening, its `roles/<role>.md`, and for a task-taking role the shared workflow),
+/// every role in [`MemberRole::ALL`] order.
+///
+/// Built from the same role files and texts as [`role_brief`] and [`with_global_rules`]; what
+/// differs per project or per member (the handle, the own-hands rule, the team, the commands) is
+/// said in brackets in its place, so no placeholder is left.
+pub fn built_in_role_prompts() -> cf_proto::GlobalRules {
+    let all = format!(
+        "## Shared folder\n{}\n\
+         - If a team member's own sub-agent started you (your prompt did not come from the user or the board), \
+         you have no board identity: never run `cf4` commands or call the board's tools; answer your parent directly.\n\n\
+         [Counsel is not given the shared-folder rule: its own read-only rules stand in for it, and the \
+         sub-agent rule comes under `## Sub-agents`.]\n\n\
+         ## User's global rules (precedence)\n{GLOBAL_RULES_PREAMBLE}\n\n\
+         [Added at the end of each brief only while global rules are set: this preamble, then the block for all \
+         roles and the block for the member's role.]",
+        ONE_FOLDER.trim()
+    );
+    let roles = MemberRole::ALL
+        .into_iter()
+        .map(|role| cf_proto::RoleRules { role, text: built_in_role_prompt(role) })
+        .collect();
+    cf_proto::GlobalRules { all, roles }
+}
+
+/// One role's own part of its brief, as [`built_in_role_prompts`] shows it.
+fn built_in_role_prompt(role: MemberRole) -> String {
+    let opening = role_opening(BUILT_IN_NAME, role);
+    let own_hands = if role.has_own_hands() { BUILT_IN_OWN_HANDS } else { "" };
+    let body = role_template(role)
+        .replace("{name}", BUILT_IN_NAME)
+        .replace("{own_hands}", own_hands)
+        .replace("{commands}", BUILT_IN_COMMANDS)
+        .replace("{team}", BUILT_IN_TEAM);
     if role.coordinates() {
-        let effective_own = role.has_own_hands() && own_hands;
-        let team = coordinator_team(role, effective_own, held, has_leads, channel);
-        let own = if role.has_own_hands() { own_hands_brief(effective_own, channel) } else { String::new() };
-        let body = template
-            .replace("{name}", name)
-            .replace("{own_hands}", &own)
-            .replace("{commands}", &cmds)
-            .replace("{team}", &team);
-        let folder = include_str!("../../roles/one-folder.md").trim();
-        format!("{opening}\n\n{}\n\n## Shared folder\n{folder}\n{subagent_guard}\n", body.trim())
+        format!(
+            "{opening}\n\n{}\n\n[When this project's specs are on (Specmint), a `## This project's specs` \
+             section is added after the shared-folder rule.]",
+            body.trim()
+        )
     } else if role.is_counsel() {
-        // The sub-agent rule is not a command: it goes under its own heading, after the list.
-        let body = template.replace("{name}", name).replace("{commands}", &cmds);
-        format!("{opening}\n\n{}\n\n## Sub-agents\n{subagent_guard}\n", body.trim())
+        format!(
+            "{opening}\n\n{}\n\n[Counsel is not given the shared-folder rule: its brief ends with the sub-agent \
+             rule, under `## Sub-agents`.]",
+            body.trim()
+        )
     } else {
-        let body = template.replace("{name}", name);
-        let shared = include_str!("../../roles/shared-taking.md").replace("{commands}", &cmds);
-        let folder = include_str!("../../roles/one-folder.md").trim();
-        format!("{opening}\n\n{}\n\n{}\n\n## Shared folder\n{folder}\n{subagent_guard}\n", body.trim(), shared.trim())
+        let shared = SHARED_TAKING.replace("{commands}", BUILT_IN_COMMANDS);
+        format!("{opening}\n\n{}\n\n{}", body.trim(), shared.trim())
     }
 }
 

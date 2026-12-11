@@ -38,10 +38,12 @@ fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
     )
 }
 
-/// The global rules as the window and `cf4 rules` are given them, with the cap on each block.
+/// The global rules as the window and `cf4 rules` are given them, with the cap on each block
+/// and the board's own built-in prompts, for Settings to show what is given before them.
 fn global_rules_view(rules: cf_proto::GlobalRules) -> cf_proto::GlobalRulesView {
     let block_max_bytes = u32::try_from(cf_proto::GLOBAL_RULES_BLOCK_MAX_BYTES).unwrap_or(u32::MAX);
-    cf_proto::GlobalRulesView { rules, block_max_bytes }
+    let built_in = Some(cf_engine::text::built_in_role_prompts());
+    cf_proto::GlobalRulesView { rules, block_max_bytes, built_in }
 }
 
 /// Stable scope key for caller-scoped `op_id` receipts (`ARCH-08`).

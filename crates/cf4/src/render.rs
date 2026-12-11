@@ -2324,7 +2324,11 @@ mod tests {
     fn rules_view(all: &str, roles: &[(MemberRole, &str)]) -> GlobalRulesView {
         let roles =
             roles.iter().map(|(role, text)| cf_proto::RoleRules { role: *role, text: (*text).to_owned() }).collect();
-        GlobalRulesView { rules: cf_proto::GlobalRules { all: all.to_owned(), roles }, block_max_bytes: 2500 }
+        GlobalRulesView {
+            rules: cf_proto::GlobalRules { all: all.to_owned(), roles },
+            block_max_bytes: 2500,
+            built_in: None,
+        }
     }
 
     /// `cf4 rules`: each block with its size and what one may hold; one block alone; none at all

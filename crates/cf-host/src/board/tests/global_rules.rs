@@ -42,6 +42,7 @@ fn set_rules(
     match rt.handle(None, None, None, op, set_call(all, roles)).unwrap() {
         BoardReply::GlobalRules { settings, notified } => {
             assert_eq!(settings.block_max_bytes, 2_500);
+            assert_eq!(settings.built_in, Some(text::built_in_role_prompts()));
             (settings.rules, notified)
         }
         other => panic!("expected GlobalRules, got {other:?}"),
@@ -331,6 +332,50 @@ async fn no_member_reads_or_changes_the_global_rules() {
         panic!("expected GlobalRules");
     };
     assert_eq!((settings.rules, notified), (kept, Vec::new()));
+}
+
+/// The person's read of the global rules, with none saved or some, carries the board's own
+/// built-in prompts beside them: the block for all roles and every role's, in canonical order,
+/// the same whatever the user's rules hold.
+#[tokio::test]
+async fn reading_the_global_rules_gives_the_built_in_prompts_for_every_role() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let read = || match rt.handle(None, None, None, None, BoardCall::GlobalRulesGet).unwrap() {
+        BoardReply::GlobalRules { settings, notified } => {
+            assert!(notified.is_empty());
+            settings
+        }
+        other => panic!("expected GlobalRules, got {other:?}"),
+    };
+    let none = read();
+    assert!(none.rules.is_empty());
+    let built_in = none.built_in.expect("the built-in prompts");
+    assert_eq!(built_in, text::built_in_role_prompts());
+    assert!(!built_in.all.is_empty());
+    assert_eq!(built_in.roles.iter().map(|rules| rules.role).collect::<Vec<_>>(), MemberRole::ALL.to_vec());
+    assert!(built_in.roles.iter().all(|rules| !rules.text.is_empty() && !rules.text.contains('{')));
+
+    set_rules(&rt, Some("op-rules"), Some("Answer in English."), &[(MemberRole::Worker, "Run the tests.")]);
+    let some = read();
+    assert_eq!(some.rules.for_role(MemberRole::Worker), ("Answer in English.", "Run the tests."));
+    assert_eq!(some.built_in, Some(built_in.clone()));
+    // On the wire as the window reads it: `builtIn`, beside the user's own `rules`.
+    let wire = serde_json::to_value(&some).unwrap();
+    assert_eq!(wire["builtIn"]["roles"].as_array().map(Vec::len), Some(MemberRole::ALL.len()));
+    assert_eq!(wire["builtIn"]["roles"][0]["role"], "chief");
+    // The save sent again by its `op_id` is answered as it was, built-in prompts and all.
+    let again = rt.handle(
+        None,
+        None,
+        None,
+        Some("op-rules"),
+        set_call(Some("Answer in English."), &[(MemberRole::Worker, "Run the tests.")]),
+    );
+    match again.unwrap() {
+        BoardReply::GlobalRules { settings, .. } => assert_eq!(settings.built_in, Some(built_in)),
+        other => panic!("expected GlobalRules, got {other:?}"),
+    }
 }
 
 /// What a seat's read brings beside its messages: its brief, given when it is to be briefed.

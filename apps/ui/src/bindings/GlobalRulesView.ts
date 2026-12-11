@@ -4,4 +4,10 @@ import type { GlobalRules } from "./GlobalRules";
 /**
  * The global rules as the host holds them, with the most one block may hold.
  */
-export type GlobalRulesView = { rules: GlobalRules, blockMaxBytes: number, };
+export type GlobalRulesView = { rules: GlobalRules, blockMaxBytes: number, 
+/**
+ * Built-in default instructions ConsensFlow injects for all roles (`all`) and for each
+ * individual role (`roles`), shown read-only in Settings so users know what is already
+ * injected before writing global rules. Additive: a host before it leaves it out.
+ */
+builtIn?: GlobalRules, };

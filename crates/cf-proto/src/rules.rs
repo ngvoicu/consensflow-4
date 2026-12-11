@@ -72,6 +72,12 @@ impl GlobalRules {
 pub struct GlobalRulesView {
     pub rules: GlobalRules,
     pub block_max_bytes: u32,
+    /// Built-in default instructions ConsensFlow injects for all roles (`all`) and for each
+    /// individual role (`roles`), shown read-only in Settings so users know what is already
+    /// injected before writing global rules. Additive: a host before it leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub built_in: Option<GlobalRules>,
 }
 
 /// Normalizes one rules block and checks its size: `\r\n` and a stray `\r` become `\n`, control
@@ -206,8 +212,10 @@ mod tests {
                 roles: vec![RoleRules { role: MemberRole::Reviewer, text: "Cite lines.".to_owned() }],
             },
             block_max_bytes: GLOBAL_RULES_BLOCK_MAX_BYTES as u32,
+            built_in: None,
         };
         let value = serde_json::to_value(&view).unwrap();
+        // Without the built-in prompts, `builtIn` is left off the wire.
         assert_eq!(
             value,
             serde_json::json!({
@@ -218,5 +226,27 @@ mod tests {
         assert_eq!(serde_json::from_value::<GlobalRulesView>(value).unwrap(), view);
         // Both blocks may be left out of stored or sent rules.
         assert_eq!(serde_json::from_str::<GlobalRules>("{}").unwrap(), GlobalRules::default());
+
+        // With them, `builtIn` holds the block for all roles and each role's, as rules do.
+        let with = GlobalRulesView {
+            built_in: Some(GlobalRules {
+                all: "Shared folder.".to_owned(),
+                roles: vec![RoleRules { role: MemberRole::Worker, text: "Complete the task.".to_owned() }],
+            }),
+            ..view.clone()
+        };
+        let value = serde_json::to_value(&with).unwrap();
+        assert_eq!(
+            value["builtIn"],
+            serde_json::json!({ "all": "Shared folder.", "roles": [{ "role": "worker", "text": "Complete the task." }] })
+        );
+        assert_eq!(value["blockMaxBytes"], 2500);
+        assert_eq!(serde_json::from_value::<GlobalRulesView>(value).unwrap(), with);
+        // A view from a host before `builtIn` (or with it `null`) reads as none.
+        let older =
+            r#"{"rules":{"all":"Be brief.","roles":[{"role":"reviewer","text":"Cite lines."}]},"blockMaxBytes":2500}"#;
+        assert_eq!(serde_json::from_str::<GlobalRulesView>(older).unwrap(), view);
+        let null = r#"{"rules":{},"blockMaxBytes":2500,"builtIn":null}"#;
+        assert_eq!(serde_json::from_str::<GlobalRulesView>(null).unwrap().built_in, None);
     }
 }

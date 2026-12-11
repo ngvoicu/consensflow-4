@@ -805,6 +805,92 @@ mod tests {
         assert!(lines.ends_with("<user_rules>\nOne.\n\n- Two.\n</user_rules>\n"), "{lines}");
     }
 
+    /// The built-in prompts Settings shows: one block for all roles, then every role once, in
+    /// canonical order, each with text and not one placeholder left unfilled.
+    #[test]
+    fn built_in_prompts_cover_every_role_with_no_placeholder_left() {
+        let built = built_in_role_prompts();
+        assert!(!built.all.trim().is_empty());
+        assert_eq!(built.roles.iter().map(|rules| rules.role).collect::<Vec<_>>(), MemberRole::ALL.to_vec());
+        assert_eq!(built.clone().canonical(), built, "already in canonical form");
+        let texts = std::iter::once(("all", built.all.as_str()))
+            .chain(built.roles.iter().map(|rules| (rules.role.word(), rules.text.as_str())));
+        for (block, text) in texts {
+            assert!(!text.trim().is_empty(), "{block} is empty");
+            for raw in ["{name}", "{team}", "{commands}", "{own_hands}", "{", "}"] {
+                assert!(!text.contains(raw), "{block} holds {raw:?}:\n{text}");
+            }
+        }
+        // Built the same each time: nothing in it depends on a project, member or channel.
+        assert_eq!(built_in_role_prompts(), built);
+    }
+
+    /// Each role's built-in prompt is its own role file and opening as `role_brief` gives them:
+    /// every line of `roles/<role>.md` (and, for a task-taking role, `roles/shared-taking.md`)
+    /// that holds no placeholder is in it, and every line of it but a bracketed note is in the
+    /// role's real brief, in the same order, on either channel and either own-hands setting.
+    #[test]
+    fn built_in_prompts_are_the_role_files_and_briefs_own_text() {
+        let file =
+            |name: &str| std::fs::read_to_string(format!("{}/roles/{name}.md", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let shared_taking = file("shared-taking");
+        let held =
+            [MemberRole::Chief, MemberRole::Lead, MemberRole::Worker, MemberRole::Reviewer, MemberRole::Designer];
+        for rules in built_in_role_prompts().roles {
+            let (role, text) = (rules.role, rules.text.as_str());
+            assert!(text.starts_with("You are ") && text.contains("**@<name>**"), "{role:?}:\n{text}");
+            let mut sources = vec![file(role.word())];
+            if role.takes_tasks() {
+                sources.push(shared_taking.clone());
+            }
+            for source in &sources {
+                for line in source.lines().filter(|line| !line.trim().is_empty() && !line.contains('{')) {
+                    assert!(text.lines().any(|own| own == line), "{role:?} is missing {line:?}:\n{text}");
+                }
+            }
+            for channel in [Channel::Cli, Channel::Mcp] {
+                for own_hands in [false, true] {
+                    let brief = role_brief(BUILT_IN_NAME, role, own_hands, &held, channel);
+                    let mut lines = brief.lines();
+                    for line in text.lines().filter(|line| !line.is_empty() && !line.starts_with('[')) {
+                        assert!(
+                            lines.any(|said| said == line),
+                            "{role:?}/{channel:?}/{own_hands}: {line:?} is not in the brief, in order:\n{brief}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The block for all roles is what every brief holds in common: the shared-folder rule as
+    /// every role but Counsel is given it, the sub-agent rule's words that both channels share,
+    /// and the preamble the user's global rules come after.
+    #[test]
+    fn built_in_prompt_for_all_roles_is_what_every_brief_holds() {
+        let all = built_in_role_prompts().all;
+        let folder = include_str!("../../roles/one-folder.md").trim();
+        assert!(all.starts_with(&format!("## Shared folder\n{folder}\n")), "{all}");
+        assert!(all.contains(&format!("## User's global rules (precedence)\n{PREAMBLE}\n")), "{all}");
+        let sub_agent = [
+            "- If a team member's own sub-agent started you (your prompt did not come from the user or the board), \
+             you have no board identity: never ",
+            "; answer your parent directly.",
+        ];
+        for part in sub_agent {
+            assert!(all.contains(part), "{part:?} not in:\n{all}");
+        }
+        for (role, channel, brief) in every_brief() {
+            let shared_folder = format!("## Shared folder\n{folder}\n");
+            assert_eq!(brief.contains(&shared_folder), !role.is_counsel(), "{role:?}/{channel:?}:\n{brief}");
+            for part in sub_agent {
+                assert!(brief.contains(part), "{role:?}/{channel:?} lacks {part:?}:\n{brief}");
+            }
+            let ruled = with_global_rules(brief, role, "Be brief.", "");
+            assert!(ruled.contains(&format!("## User's global rules\n\n{PREAMBLE}\n")), "{role:?}/{channel:?}");
+        }
+    }
+
     #[test]
     fn rereading_the_role_brief_is_said_in_the_readers_channel() {
         assert_eq!(reread_role_brief(Channel::Cli), "Re-read your role brief with: cf4 role.");

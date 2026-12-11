@@ -632,6 +632,12 @@ fn the_global_rules_are_the_persons_alone_and_reach_a_members_role_brief() {
         serde_json::json!({ "role": "worker", "text": "Write tests first." })
     );
     assert_eq!(json["settings"]["blockMaxBytes"], 2500);
+    // Beside them, the board's own built-in prompts, as Settings shows them read-only.
+    let built_in = &json["settings"]["builtIn"];
+    assert!(built_in["all"].as_str().is_some_and(|all| all.starts_with("## Shared folder\n")), "{built_in}");
+    let roles: Vec<&str> =
+        built_in["roles"].as_array().unwrap().iter().map(|rules| rules["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, cf_proto::MemberRole::ALL.map(cf_proto::MemberRole::word).to_vec());
 
     // The member's role brief ends with both of its blocks, and no other role's.
     let role = || {
