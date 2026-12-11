@@ -76,6 +76,45 @@ struct SaidRow {
 
 type LineKey = (String, String, Option<i64>);
 
+/// Who said a line, and when.
+type SaidBy = (String, Option<i64>);
+
+/// Sets a row apart from the record's order: by its words, and, kept masked, by who and when.
+fn set_apart(
+    apart: &mut HashMap<LineKey, BinaryHeap<Reverse<i64>>>,
+    apart_masked: &mut HashMap<SaidBy, Vec<(i64, String)>>,
+    row: &SaidRow,
+) {
+    apart.entry((row.who.clone(), row.text.clone(), row.at_ms)).or_default().push(Reverse(row.id));
+    if row.text.contains(MASKED) {
+        apart_masked.entry((row.who.clone(), row.at_ms)).or_default().push((row.id, row.text.clone()));
+    }
+}
+
+/// Takes row `id`, reused as it was, from those kept masked.
+fn take_masked(apart_masked: &mut HashMap<SaidBy, Vec<(i64, String)>>, by: &SaidBy, id: i64) {
+    if let Some(rows) = apart_masked.get_mut(by) {
+        rows.retain(|(kept, _)| *kept != id);
+    }
+}
+
+/// Takes the first row set apart (the smallest id) that `by` said kept masked of `text`, and
+/// says what it kept.
+fn heal_masked(
+    apart_masked: &mut HashMap<SaidBy, Vec<(i64, String)>>,
+    by: &SaidBy,
+    text: &str,
+) -> Option<(i64, String)> {
+    let rows = apart_masked.get_mut(by)?;
+    let at = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, kept))| masked_from(kept, text))
+        .min_by_key(|(_, (id, _))| *id)
+        .map(|(at, _)| at)?;
+    Some(rows.swap_remove(at))
+}
+
 impl Ledger {
     /// Writes down what a harness calls the conversation a member is in: the member's own
     /// (`task` is `None`) or the one it has for a task it holds. `now_ms`: when it began, kept
@@ -342,12 +381,13 @@ impl Ledger {
                 if copy.from_start {
                     let mut held_pairs: Vec<(usize, SaidRow)> = Vec::new();
                     let mut apart: HashMap<LineKey, BinaryHeap<Reverse<i64>>> = HashMap::new();
+                    // Of those apart, the ones an earlier build kept masked, by who said them and when:
+                    // healed in place should the record still say them (`BFR-09`).
+                    let mut apart_masked: HashMap<SaidBy, Vec<(i64, String)>> = HashMap::new();
                     for row in rows {
                         match row.place.and_then(|p| usize::try_from(p).ok()) {
                             Some(p) => held_pairs.push((p, row)),
-                            None => {
-                                apart.entry((row.who, row.text, row.at_ms)).or_default().push(Reverse(row.id));
-                            }
+                            None => set_apart(&mut apart, &mut apart_masked, &row),
                         }
                     }
                     held_pairs.sort_by_key(|(p, _)| *p);
@@ -373,20 +413,33 @@ impl Ledger {
                             found => {
                                 if found.is_some() {
                                     said_apart_from(&conn, copy, place)?;
-                                    // Move the detached suffix into the in-memory `apart` index in exact id order.
+                                    // Move the detached suffix into the in-memory `apart` index.
                                     for (_, row) in &held_pairs[place..held_now] {
-                                        apart
-                                            .entry((row.who.clone(), row.text.clone(), row.at_ms))
-                                            .or_default()
-                                            .push(Reverse(row.id));
+                                        set_apart(&mut apart, &mut apart_masked, row);
                                     }
                                     held_now = place;
                                 }
-                                let lookup_key = (line.who.code().to_owned(), line.text.clone(), line.at_ms.map(ms));
+                                let at = i64::try_from(place).unwrap_or(i64::MAX);
+                                let who = line.who.code().to_owned();
+                                let lookup_key = (who.clone(), line.text.clone(), line.at_ms.map(ms));
                                 let reused = apart.get_mut(&lookup_key).and_then(|heap| heap.pop()).map(|rev| rev.0);
                                 if let Some(id) = reused {
+                                    take_masked(&mut apart_masked, &(who, line.at_ms.map(ms)), id);
                                     conn.prepare_cached("UPDATE said SET place = ?2 WHERE id = ?1")?
-                                        .execute(params![id, i64::try_from(place).unwrap_or(i64::MAX)])?;
+                                        .execute(params![id, at])?;
+                                } else if let Some((id, kept)) =
+                                    heal_masked(&mut apart_masked, &(who.clone(), line.at_ms.map(ms)), &line.text)
+                                {
+                                    // Kept masked, set apart by an earlier line that changed: healed where
+                                    // it was, its id and order kept, not added again at the end.
+                                    if let Some(heap) = apart.get_mut(&(who, kept, line.at_ms.map(ms))) {
+                                        heap.retain(|rev| rev.0 != id);
+                                    }
+                                    conn.prepare_cached(
+                                        "UPDATE said SET place = ?2, text = ?3, copied_at_ms = ?4 WHERE id = ?1",
+                                    )?
+                                    .execute(params![id, at, line.text, ms(now_ms)])?;
+                                    changed += 1;
                                 } else {
                                     said_add(&conn, copy, Some(place), line, now_ms)?;
                                     changed += 1;

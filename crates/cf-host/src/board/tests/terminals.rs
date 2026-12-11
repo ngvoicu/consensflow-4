@@ -192,7 +192,7 @@ async fn a_team_change_is_told_with_a_coordinators_next_read_and_writes_no_messa
     let mut live = dummy_live_pane("p-chief", "rg-chief", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
     live.has_read = true;
     live.brief_revision = fnv1a_64(brief.as_bytes());
-    live.roster_snapshot = rt.roster_of(p.id);
+    live.roster_snapshot = rt.roster_of(p.id, &chief);
     rt.slots().insert(PaneKey::own(chief.id), TerminalSlot { live: Some(live), ..Default::default() });
     let messages = || rt.board.ledger().messages_of(p.id).unwrap().len();
     let read = || match rt.handle(Some("rg-chief"), Some("p"), None, None, BoardCall::Inbox).unwrap() {
@@ -265,6 +265,132 @@ async fn a_team_change_is_told_with_a_coordinators_next_read_and_writes_no_messa
     turn_ends();
     assert_eq!(read(), (None, false, 0));
     assert_eq!(messages(), before + 1, "the person's note alone");
+}
+
+/// A standing seat that has read once, as `dummy_live_pane` stands for it, seeing the team as
+/// it is now.
+fn read_once(rt: &BoardRuntime, p: &cf_ledger::Project, member: &cf_ledger::Member, grant: &str) {
+    rt.board.ledger().run_grant_issue(grant, member.id, None, 1, 10_000).unwrap();
+    let (brief, _) = rt.role_brief_for(p, member, member.role, &rt.roles_held(p.id), text::Channel::Cli, false);
+    let mut live = dummy_live_pane(grant, grant, Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
+    live.has_read = true;
+    live.brief_revision = fnv1a_64(brief.as_bytes());
+    live.roster_snapshot = rt.roster_of(p.id, member);
+    rt.slots().insert(PaneKey::own(member.id), TerminalSlot { live: Some(live), ..Default::default() });
+}
+
+/// What a member's read carries beside its messages, `(brief, standing)`, its turn ended after.
+fn inbox_beside(rt: &Arc<BoardRuntime>, member: &cf_ledger::Member, grant: &str) -> (Option<String>, Option<String>) {
+    let reply = rt.handle(Some(grant), Some("p"), None, None, BoardCall::Inbox).unwrap();
+    rt.slots().get_mut(&PaneKey::own(member.id)).unwrap().live.as_mut().unwrap().read_this_turn = None;
+    match reply {
+        BoardReply::Inbox { brief, standing, .. } => (brief, standing),
+        other => panic!("expected Inbox, got {other:?}"),
+    }
+}
+
+fn hire(name: &str, role: MemberRole) -> BoardCall {
+    BoardCall::MemberAdd {
+        name: name.into(),
+        role,
+        tier: None,
+        harness: "mock".into(),
+        model: None,
+        effort: None,
+        read: None,
+        args: Vec::new(),
+        own_hands: None,
+    }
+}
+
+/// A Counsel is told nothing of a sibling Counsel when the team changes, as the board hides it
+/// from it (`BFR-08`): one hired, renamed or removed is no line of its next read. A worker hired
+/// is told it, and the Chief is told of every Counsel.
+#[tokio::test]
+async fn a_counsel_is_told_nothing_of_a_sibling_counsel_when_the_team_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let counsel1 = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None, None);
+    read_once(&rt, &p, &chief, "rg-chief");
+    read_once(&rt, &p, &counsel1, "rg-counsel1");
+    let counsel1_reads = || inbox_beside(&rt, &counsel1, "rg-counsel1").1;
+    let chief_reads = || inbox_beside(&rt, &chief, "rg-chief").1.unwrap_or_default();
+
+    rt.handle(None, Some("p"), None, None, hire("counsel2", MemberRole::Counsel)).unwrap();
+    assert_eq!(counsel1_reads(), None);
+    let told = chief_reads();
+    assert!(told.contains("+ @counsel2: counsel on mock"), "{told}");
+
+    let rename = BoardCall::MemberChange {
+        name: "counsel2".into(),
+        new_name: Some("counsel3".into()),
+        harness: "mock".into(),
+        model: None,
+        effort: None,
+        read: None,
+        args: Vec::new(),
+    };
+    rt.handle(None, Some("p"), None, None, rename).unwrap();
+    assert_eq!(counsel1_reads(), None);
+    let told = chief_reads();
+    assert!(told.contains("- @counsel2: counsel on mock") && told.contains("+ @counsel3: counsel on mock"), "{told}");
+
+    rt.handle(None, Some("p"), None, None, BoardCall::MemberRemove { name: "counsel3".into(), handover_to: None })
+        .unwrap();
+    assert_eq!(counsel1_reads(), None);
+    assert!(chief_reads().contains("- @counsel3: counsel on mock"));
+
+    // A worker hired, then its tier moved: told to Counsel, without a sibling.
+    rt.handle(None, Some("p"), None, None, hire("w1", MemberRole::Worker)).unwrap();
+    let told = counsel1_reads().unwrap();
+    assert!(told.contains("+ @w1: worker (standard) on mock") && !told.contains("counsel"), "{told}");
+    assert!(chief_reads().contains("+ @w1: worker (standard) on mock"));
+    rt.handle(None, Some("p"), None, None, BoardCall::MemberTier { name: "w1".into(), tier: Tier::Complex }).unwrap();
+    let moved = "~ @w1: worker (standard) on mock → worker (complex) on mock";
+    let told = counsel1_reads().unwrap();
+    assert!(told.contains(moved) && !told.contains("counsel"), "{told}");
+    assert!(chief_reads().contains(moved));
+}
+
+/// A terminal handed its role brief at launch, whose team changed before its first read, is
+/// given its brief as it is now with that read, and no line of what changed, then or with its
+/// next read; with nothing changed, its first read gives no brief again (`BFR-08`).
+#[tokio::test]
+async fn a_launch_brief_gone_stale_before_the_first_read_is_given_anew_with_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    rt.board.ledger().run_grant_issue("rg-chief", chief.id, None, 1, 10_000).unwrap();
+    let brief_now =
+        || rt.role_brief_for(&p, &chief, MemberRole::Chief, &rt.roles_held(p.id), text::Channel::Cli, false).0;
+    // Launched briefed, not read yet.
+    let launch = || {
+        let brief = brief_now();
+        let mut live = dummy_live_pane("p-chief", "rg-chief", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
+        assert!(live.briefed && !live.has_read);
+        live.brief_revision = fnv1a_64(brief.as_bytes());
+        live.roster_snapshot = rt.roster_of(p.id, &chief);
+        rt.slots().insert(PaneKey::own(chief.id), TerminalSlot { live: Some(live), ..Default::default() });
+        brief
+    };
+    let read = || inbox_beside(&rt, &chief, "rg-chief");
+
+    launch();
+    assert_eq!(read(), (None, None));
+
+    // The first tester hired after launch, before the first read.
+    let launched = launch();
+    rt.handle(None, Some("p"), None, None, hire("t1", MemberRole::Tester)).unwrap();
+    let (brief, standing) = read();
+    let brief = brief.expect("the brief as it is now");
+    assert_ne!(brief, launched);
+    assert_eq!(brief, brief_now());
+    assert_eq!(standing, None);
+    assert_eq!(read(), (None, None), "nothing of the tester told again");
 }
 
 #[tokio::test]

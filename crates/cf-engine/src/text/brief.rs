@@ -130,16 +130,19 @@ fn own_hands_brief(on: bool, channel: Channel) -> String {
 }
 
 /// Notice sent to the Chief when the user toggles "do with your own hands" (`ARCH-20`, `A2-06`).
-pub fn own_hands_note(on: bool) -> String {
+/// `specs`: the project's spec folder, when its specs are on: its files stay the Chief's to edit.
+pub fn own_hands_note(on: bool, specs: Option<&str>) -> String {
     if on {
         "The user turned \"do with your own hands\" on: do the work yourself in this project folder. \
          Only delegate tasks on the board when asked."
             .to_owned()
     } else {
-        "The user turned \"do with your own hands\" off: do not edit project files (except spec files) \
-         directly or use your harness's own sub-agents unless explicitly asked. Delegate every project change \
-         as a board task; reading files and running verification checks remains your job."
-            .to_owned()
+        let except = specs.map(|folder| format!(" (except spec files in `{folder}`)")).unwrap_or_default();
+        format!(
+            "The user turned \"do with your own hands\" off: do not edit project files{except} directly or use \
+             your harness's own sub-agents unless explicitly asked. Delegate every project change as a board \
+             task; reading files and running verification checks remains your job."
+        )
     }
 }
 

@@ -36,7 +36,7 @@ mod input_owner;
 mod lifecycle;
 mod recovery;
 mod views;
-use views::Viewer;
+use views::{hidden_from, Viewer};
 mod watchers;
 
 #[cfg(test)]
@@ -1307,14 +1307,15 @@ impl BoardRuntime {
         held
     }
 
-    /// A project's team as a standing seat is told it, by name: each member's role, tier, backup
-    /// and what it runs on, in one compact line (`BFR-08`).
-    pub(super) fn roster_of(&self, project_id: i64) -> BTreeMap<String, String> {
+    /// A project's team as a standing seat, `viewer`, is told it, by name: each member it may see,
+    /// with its role, tier, backup and what it runs on, in one compact line (`BFR-08`).
+    pub(super) fn roster_of(&self, project_id: i64, viewer: &Member) -> BTreeMap<String, String> {
         let members = self.board.ledger().members(project_id).unwrap_or_default();
         let name_of =
             |id: i64| members.iter().find(|m| m.id == id).map_or_else(|| format!("member-{id}"), |m| m.name.clone());
         members
             .iter()
+            .filter(|member| !hidden_from(viewer, member))
             .map(|member| {
                 let mut line = member.role.word().to_owned();
                 if let Some(tier) = member.tier {
@@ -1333,7 +1334,7 @@ impl BoardRuntime {
     /// reads (`BFR-08`): a line a member, and the roles staffed now when its role brief changed
     /// with them. Once told, it is what the pane has seen. The ledger is read before `slots()`.
     fn team_changed(&self, project: &Project, member: &Member, key: PaneKey) -> Option<String> {
-        let roster = self.roster_of(project.id);
+        let roster = self.roster_of(project.id, member);
         let (lines, supports_mcp) = {
             let slots = self.slots();
             let live = slots.get(&key)?.live.as_ref()?;

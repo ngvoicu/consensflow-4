@@ -202,7 +202,7 @@ impl Board {
             }
             let same = self.ledger.tasks(project.id)?.into_iter().find(|task| {
                 task.title == title.trim()
-                    && task.brief == brief.trim()
+                    && text::written_with(&task.brief, brief.trim())
                     && task.given_by == giver
                     && to.is_some()
                     && (task.assignee == to || task.first_given_to == to || backup.is_some() && task.assignee == backup)
@@ -267,12 +267,7 @@ impl Board {
                 ));
             }
             // Nobody's yet, waiting after a routed task in line: the task its session comes from.
-            let mut source = prev.clone();
-            let mut walked = std::collections::HashSet::from([source.id]);
-            while source.assignee.is_none() && source.route.is_none() {
-                let Some(up) = source.continue_from_task_id.filter(|up| walked.insert(*up)) else { break };
-                source = self.task_in(project, up)?;
-            }
+            let source = self.session_from(project, prev.clone())?;
             let mut all_needs: Vec<i64> = needs.to_vec();
             if !all_needs.contains(&prev.id) {
                 all_needs.push(prev.id);
@@ -310,7 +305,7 @@ impl Board {
                 };
                 let same = continuing.iter().find(|task| {
                     task.title == title.trim()
-                        && task.brief == brief.trim()
+                        && text::written_with(&task.brief, brief.trim())
                         && task.given_by == giver
                         && !matches!(
                             task.state,
@@ -425,7 +420,7 @@ impl Board {
             };
             let same = self.ledger.tasks(project.id)?.into_iter().find(|task| {
                 task.title == title.trim()
-                    && task.brief == brief.trim()
+                    && text::written_with(&task.brief, brief.trim())
                     && task.given_by == giver
                     && task
                         .route
@@ -484,6 +479,17 @@ impl Board {
             [sole] => Some(*sole),
             _ => None,
         })
+    }
+
+    /// The task whose session `task` continues: itself when someone holds it or it is routed;
+    /// else, nobody's yet, the task it continues (`--after`), up the line to one that is.
+    pub(super) fn session_from(&self, project: &Project, mut task: Task) -> Result<Task, BoardError> {
+        let mut walked = std::collections::HashSet::from([task.id]);
+        while task.assignee.is_none() && task.route.is_none() {
+            let Some(up) = task.continue_from_task_id.filter(|up| walked.insert(*up)) else { break };
+            task = self.task_in(project, up)?;
+        }
+        Ok(task)
     }
 
     /// "complex reviewers" or "leads" (tier-less): the members a route names.

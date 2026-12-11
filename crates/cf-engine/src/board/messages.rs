@@ -131,6 +131,13 @@ impl Board {
             return refused(format!("{label} is not a task you gave: a lead tells only its own tasks"));
         }
         if let Some(worker) = worker {
+            // Nobody's yet, after a task (`--after`): it waits for whoever holds that one, or its role.
+            let source = self.session_from(project, task.clone())?;
+            let holder = match source.assignee {
+                Some(id) => self.ledger.member(id)?,
+                None => None,
+            };
+            let route_role = source.route.as_ref().map(|route| route.role);
             let meant = match &holder {
                 Some(holder) => holder.id == worker.id,
                 None => route_role == Some(worker.role),

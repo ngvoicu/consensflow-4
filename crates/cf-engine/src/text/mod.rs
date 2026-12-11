@@ -332,9 +332,30 @@ mod tests {
         assert!(from_the_person(Channel::Mcp).contains("`say`") && !from_the_person(Channel::Mcp).contains("cf4 "));
     }
 
+    /// A brief told more since is still the brief it was written with (`BFR-07`): with words, empty,
+    /// or with `brief_told`'s heading in it already; and no other brief.
+    #[test]
+    fn a_brief_told_more_is_still_written_with_its_original_brief() {
+        for written in ["Do it.", ""] {
+            let once = brief_told(written, "@chief", "and this");
+            let twice = brief_told(&once, "the user", "then that");
+            for stored in [written, once.as_str(), twice.as_str()] {
+                assert_eq!(original_brief(stored), written, "{stored}");
+                assert!(written_with(stored, written), "{stored}");
+                assert!(!written_with(stored, "Do it"), "{stored}");
+            }
+        }
+        // Its heading written in it already (a brief copied from a task told before): no second one.
+        let copied = brief_told("Do it.", "@chief", "and this");
+        let told = brief_told(&copied, "the user", "then that");
+        assert_eq!(told.matches("Since it was written").count(), 1, "{told}");
+        assert!(written_with(&copied, &copied) && written_with(&told, &copied), "{told}");
+        assert!(!written_with("Do it. Since it was written, it was told, the latest last:", "Do it."));
+    }
+
     #[test]
     fn role_labels_and_own_hands_note_are_accurate() {
-        let chief_note = own_hands_note(true);
+        let chief_note = own_hands_note(true, None);
         assert!(!chief_note.contains("feature open"), "{chief_note}");
 
         let rework = feature_rework_body("T-1", "chief", "bug", None);
@@ -452,7 +473,12 @@ mod tests {
         let mcp = role_brief("chief", MemberRole::Chief, false, held, Channel::Mcp);
         assert!(mcp.contains("`to` for a specific member (not with `tier`; a `role` it holds is fine)"), "{mcp}");
         assert!(mcp.contains("`after` (not with `to` or `tier`)"), "{mcp}");
-        assert!(own_hands_note(false).contains("do not edit project files (except spec files) directly"));
+        // The spec exemption names the folder, and only when the project's specs are on (`BFR-03`).
+        let specs_on = own_hands_note(false, Some("design"));
+        assert!(specs_on.contains("do not edit project files (except spec files in `design`) directly"), "{specs_on}");
+        let specs_off = own_hands_note(false, None);
+        assert!(specs_off.contains("do not edit project files directly"), "{specs_off}");
+        assert!(!specs_off.contains("spec"), "{specs_off}");
 
         let handover = |has_history| {
             handover_body(&Handover {
@@ -533,8 +559,8 @@ mod tests {
         add("nudge_body", nudge_body("T-1"));
         add("started_again_body", started_again_body("T-1"));
         add("ended_at_start_body", ended_at_start_body("npm test"));
-        add("own_hands_note on", own_hands_note(true));
-        add("own_hands_note off", own_hands_note(false));
+        add("own_hands_note on", own_hands_note(true, None));
+        add("own_hands_note off", own_hands_note(false, Some(".specs")));
         let lines = ["+ @w2: worker (standard) on pi".to_owned(), "- @r1: reviewer (light) on codex".to_owned()];
         add("team_changed_body", team_changed_body(&lines, Some(&[MemberRole::Chief, MemberRole::Worker])));
         for on in [false, true] {

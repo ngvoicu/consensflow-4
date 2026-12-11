@@ -1238,7 +1238,7 @@ impl BoardRuntime {
         let (brief, placed_specs) =
             self.role_brief_for(&project, member, role_in, &held, channel_of(supports_mcp), true);
         let brief_revision = fnv1a_64(brief.as_bytes());
-        let roster_snapshot = self.roster_of(project.id);
+        let roster_snapshot = self.roster_of(project.id, member);
         // As the harness itself will resolve it: a folder trusted for the launch is named so.
         let cwd = cf_base::paths::canonical(&place).unwrap_or_else(|_| place.clone());
         // The conversation it comes back to: its own for a member that outlives its tasks (the

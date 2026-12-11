@@ -23,6 +23,12 @@ impl Viewer {
     }
 }
 
+/// Whether `member` is kept from `viewer`: a Counsel sees no other Counsel, on the board or in
+/// what its inbox tells of the team (`BFR-08`).
+pub(super) fn hidden_from(viewer: &Member, member: &Member) -> bool {
+    viewer.role.is_counsel() && member.role.is_counsel() && member.id != viewer.id
+}
+
 impl BoardRuntime {
     pub(super) fn project_shown(&self, project: &Project, caller: &Caller) -> cf_proto::board::ProjectView {
         let mut shown = Board::project_view(project, caller);
@@ -311,10 +317,8 @@ impl BoardRuntime {
         let ledger = self.board.ledger();
         let mut members = Vec::new();
         for member in ledger.members(project.id)? {
-            if let Caller::Member(c) = caller {
-                if c.role.is_counsel() && member.role.is_counsel() && member.id != c.id {
-                    continue;
-                }
+            if matches!(caller, Caller::Member(viewer) if hidden_from(viewer, &member)) {
+                continue;
             }
             members.push(self.member_view(&member, Viewer::of(caller, &member))?);
         }

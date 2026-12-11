@@ -23,18 +23,39 @@ pub fn told_line(who: &str, how: &str, what: &str) -> String {
     format!("\n- {who} {how}: {}", what.trim())
 }
 
+/// The heading [`brief_told`] puts what a task was told since under.
+const TOLD_SINCE: &str = "Since it was written, it was told, the latest last:";
+
 /// A task's brief, told `what` by `who` before its member reads it: under one heading, each
 /// line told since it was written, the latest last.
 pub fn brief_told(brief: &str, who: &str, what: &str) -> String {
-    const SINCE: &str = "Since it was written, it was told, the latest last:";
     let mut told = brief.trim_end().to_owned();
-    if !told.contains(SINCE) {
+    if !told.contains(TOLD_SINCE) {
         if !told.is_empty() {
             told.push_str("\n\n");
         }
-        told.push_str(SINCE);
+        told.push_str(TOLD_SINCE);
     }
     told + &told_line(who, "wrote", what)
+}
+
+/// A task's brief as it was written, before what [`brief_told`] added to it since; all of it,
+/// told nothing.
+pub fn original_brief(brief: &str) -> &str {
+    let told = format!("{TOLD_SINCE}\n- ");
+    if brief.starts_with(&told) {
+        return "";
+    }
+    brief.find(&format!("\n\n{told}")).map_or(brief, |at| &brief[..at])
+}
+
+/// Whether a task whose brief is `stored` now was written with `brief`, told nothing or more
+/// since ([`brief_told`]): what tells one task given twice from another.
+pub fn written_with(stored: &str, brief: &str) -> bool {
+    stored == brief
+        || original_brief(stored) == brief
+        // Written with the heading in it already: what it was told since follows it, line by line.
+        || brief.contains(TOLD_SINCE) && stored.strip_prefix(brief).is_some_and(|told| told.starts_with("\n- "))
 }
 
 /// Added to a handed-over feature when a previous lead left an unanswered question on it.

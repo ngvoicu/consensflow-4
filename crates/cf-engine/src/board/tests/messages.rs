@@ -796,3 +796,76 @@ fn only_the_chief_the_person_and_its_own_lead_tell_a_task() {
         assert!(task.brief.ends_with(line), "{}", task.brief);
     }
 }
+
+/// What is said to a task leaves it the task it was written as (`BFR-07`): the same task given
+/// again, by name, by role, or after a task, with the brief it was written with, is refused as
+/// that task, after one line told to it and after two.
+#[test]
+fn a_task_told_more_is_still_the_task_it_was_written_as_when_given_again() {
+    let (board, project, lead) =
+        tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi"), ("w2", MemberRole::Worker, Tier::Complex, "pi")]);
+    let named = board.task_new_given(&lead, &project, "Fix", "Fix it.", "w1").unwrap();
+    let routed =
+        board.task_new_routed(&lead, &project, "Build", "Build it.", MemberRole::Worker, Tier::Standard).unwrap();
+    assert_eq!((routed.state, routed.assignee), (TaskState::Lined, None));
+    let after = board.task_new_after(&lead, &project, "Then", "", routed.id, Some(MemberRole::Worker), &[]).unwrap();
+    assert_eq!((after.state, after.assignee), (TaskState::Lined, None));
+    let before = board.ledger().tasks(project.id).unwrap().len();
+    for line in ["Mind the tests.", "And the docs."] {
+        for task in [&named, &routed, &after] {
+            let Said::Brief(told) = board.say_or_tell(&lead, &project, &task_label(task.id), line, None).unwrap()
+            else {
+                panic!("nobody has read {}: told with its brief", task_label(task.id));
+            };
+            assert!(told.brief.ends_with(line), "{}", told.brief);
+        }
+        let again = [
+            board.task_new_given(&lead, &project, "Fix", "Fix it.", "w1"),
+            board.task_new_routed(&lead, &project, "Build", "Build it.", MemberRole::Worker, Tier::Standard),
+            board.task_new_after(&lead, &project, "Then", "", routed.id, Some(MemberRole::Worker), &[]),
+        ];
+        for (task, again) in [&named, &routed, &after].into_iter().zip(again) {
+            let refused = again.unwrap_err().to_string();
+            assert!(refused.starts_with(&format!("{} is this task", task_label(task.id))), "{refused}");
+            assert!(refused.contains("Nothing new was made"), "{refused}");
+        }
+        assert_eq!(board.ledger().tasks(project.id).unwrap().len(), before, "nothing new was made");
+    }
+}
+
+/// A task in line after a task nobody held when it was written (`--after`, by role) waits for
+/// whoever holds that task now: `say <m> --task T-<n>` to that member adds to its brief, to
+/// another member is refused, naming who it waits for (`BFR-07`).
+#[test]
+fn a_task_in_line_after_another_is_told_through_whoever_holds_that_one() {
+    let (board, project, lead) =
+        tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi"), ("w2", MemberRole::Worker, Tier::Complex, "pi")]);
+    let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+    let first = board.task_new_given(&lead, &project, "One", "Do one.", "w1").unwrap();
+    let routed = board.task_new_routed(&lead, &project, "Two", "Do two.", MemberRole::Worker, Tier::Standard).unwrap();
+    assert_eq!((routed.state, routed.assignee), (TaskState::Lined, None));
+    let third =
+        board.task_new_after(&lead, &project, "Three", "Do three.", routed.id, Some(MemberRole::Worker), &[]).unwrap();
+    assert_eq!((third.state, third.assignee, third.route), (TaskState::Lined, None, None));
+    // The routed task nobody holds yet: the one after it waits for a worker.
+    let Said::Brief(told) = board.say_or_tell(&lead, &project, "w1", "Mind two.", Some(third.id)).unwrap() else {
+        panic!("a task in line is told with its brief");
+    };
+    assert!(told.brief.ends_with("- @lead1 wrote: Mind two."), "{}", told.brief);
+
+    // w1 done with its first: the routed task is w1's; the one after it, nobody's yet.
+    let w1_on_first = board.caller(Some(&format!("p-w1/{}", first.id))).unwrap();
+    board.inbox(&w1_on_first, &project).unwrap();
+    board.task_finish(&w1_on_first, Some(first.id), "done").unwrap();
+    board.accepted(board.may_accept(&lead, &project, first.id).unwrap().id).unwrap();
+    assert_eq!(board.reread(routed.id).unwrap().assignee, Some(w1.id));
+    let third_now = board.reread(third.id).unwrap();
+    assert_eq!((third_now.state, third_now.assignee), (TaskState::Lined, None));
+
+    let Said::Brief(told) = board.say_or_tell(&lead, &project, "w1", "Start from two.", Some(third.id)).unwrap() else {
+        panic!("a task in line is told with its brief");
+    };
+    assert!(told.brief.ends_with("- @lead1 wrote: Start from two."), "{}", told.brief);
+    let refused = board.say_or_tell(&lead, &project, "w2", "Review it.", Some(third.id)).unwrap_err().to_string();
+    assert!(refused.contains(&format!("{} waits in line for w1, not w2", task_label(third.id))), "{refused}");
+}

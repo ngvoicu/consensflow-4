@@ -785,6 +785,40 @@ fn a_line_kept_masked_by_an_earlier_build_is_healed_in_place_where_the_record_st
     }
 }
 
+/// A line kept masked by an earlier build is healed in place, its id and order kept, though a
+/// line before it changed its form and set the rest apart (`BFR-09`): a tool call's argument
+/// kept cut short, then a person's line that names a commit. The tool call's old form is kept
+/// beside its new one; the person's line is not added again at the end.
+#[test]
+fn a_line_kept_masked_after_a_line_that_changed_its_form_is_healed_in_place_and_not_added_again() {
+    let (ledger, lead) = a_lead();
+    let sha = "749471d0c3d2e1f4a5b6c7d8e9f0a1b2c3d4e5f6";
+    let first = [
+        said(Sayer::Tool, "Bash command: git show [masked] --stat…", Some(1)),
+        said(Sayer::Person, "Ship [masked].", Some(2)),
+        said(Sayer::Agent, "Done.", Some(3)),
+    ];
+    ledger.said_copy(&copy(lead, Some(&first), true, None), 10).unwrap();
+    let ids = |ledger: &Ledger| ledger.said_of(lead).unwrap()[0].lines.iter().map(|l| l.id).collect::<Vec<_>>();
+    let before = ids(&ledger);
+    let now = [
+        said(Sayer::Tool, &format!("Bash command: git show {sha} --stat --format=%H"), Some(1)),
+        said(Sayer::Person, &format!("Ship {sha}."), Some(2)),
+        said(Sayer::Agent, "Done.", Some(3)),
+    ];
+    // The tool call's new form added; the person's line healed.
+    assert_eq!(ledger.said_copy(&copy(lead, Some(&now), true, None), 11).unwrap(), 2);
+    let after = ids(&ledger);
+    assert_eq!(after[..3], before[..], "the rows kept, in their order");
+    assert_eq!(after.len(), 4);
+    assert_eq!(
+        words(&ledger, lead),
+        [first[0].text.clone(), now[1].text.clone(), now[2].text.clone(), now[0].text.clone()]
+    );
+    assert_eq!(ledger.said_copy(&copy(lead, Some(&now), true, None), 12).unwrap(), 0);
+    assert_eq!(ids(&ledger), after);
+}
+
 #[test]
 fn a_record_read_only_at_its_end_adds_the_lines_not_kept_yet_and_says_what_is_missing() {
     let (ledger, lead) = a_lead();

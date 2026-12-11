@@ -1258,7 +1258,7 @@ impl BoardRuntime {
                     (Caller::Member(member), Some(key)) => {
                         let role = self.role_in(member, Some(key));
                         let held = self.roles_held(member.project_id);
-                        let roster = self.roster_of(member.project_id);
+                        let roster = self.roster_of(member.project_id, member);
                         let to_brief = self
                             .slots()
                             .get_mut(&key)
@@ -1273,20 +1273,30 @@ impl BoardRuntime {
                                 // The agent's own read is the receipt of what its pane was told.
                                 live.telling.read();
                                 // Claimed here, so that a read alongside does not brief it twice.
-                                (!std::mem::replace(&mut live.briefed, true)).then_some(live.supports_mcp)
+                                // Briefed at launch, its first read still checks that brief: the
+                                // team may have changed before it read (`None`: brief it anyway).
+                                match std::mem::replace(&mut live.briefed, true) {
+                                    false => Some((live.supports_mcp, None)),
+                                    true if !live.has_read => Some((live.supports_mcp, Some(live.brief_revision))),
+                                    true => None,
+                                }
                             });
-                        to_brief.map(|supports_mcp| {
+                        to_brief.and_then(|(supports_mcp, launched_with)| {
                             let (brief, _) =
                                 self.role_brief_for(project, member, role, &held, channel_of(supports_mcp), true);
+                            let brief_revision = fnv1a_64(brief.as_bytes());
+                            if launched_with == Some(brief_revision) {
+                                return None;
+                            }
                             if let Some(live) = self.slots().get_mut(&key).and_then(|slot| slot.live.as_mut()) {
-                                live.brief_revision = fnv1a_64(brief.as_bytes());
+                                live.brief_revision = brief_revision;
                                 // Briefed again after it read (a new session), it keeps the team
                                 // as it last saw it: what changed since is told beside, below.
                                 if !live.has_read {
                                     live.roster_snapshot = roster;
                                 }
                             }
-                            brief
+                            Some(brief)
                         })
                     }
                     _ => None,

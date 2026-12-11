@@ -36,6 +36,25 @@ fn own_hands_is_the_chiefs_alone_set_by_the_person_and_told_once_for_each_change
     assert!(!text::role_brief("w1", MemberRole::Worker, false, &[], text::Channel::Cli).contains("own hands"));
 }
 
+/// Own hands turned off, the Chief is told spec files stay its own to edit only while the
+/// project's specs are on, and in which folder (`BFR-03`).
+#[test]
+fn own_hands_turned_off_names_the_spec_folder_only_while_specs_are_on() {
+    let l = leads(true);
+    let you = Caller::Person;
+    let turned_off = |project: &Project| {
+        l.board.member_hands(&you, project, "chief", true).unwrap();
+        l.board.member_hands(&you, project, "chief", false).unwrap();
+        l.unread_for(l.chief()).pop().unwrap().body
+    };
+    let (off, _) = l.board.project_specs_set(&you, &l.project, Some(false), Some("design"), None).unwrap();
+    let told = turned_off(&off);
+    assert!(told.contains("do not edit project files directly") && !told.contains("spec"), "{told}");
+    let (on, _) = l.board.project_specs_set(&you, &l.project, Some(true), Some("design"), None).unwrap();
+    let told = turned_off(&on);
+    assert!(told.contains("do not edit project files (except spec files in `design`) directly"), "{told}");
+}
+
 #[test]
 fn a_coordinator_is_told_only_of_the_roles_its_team_holds_and_when_to_ask_for_each() {
     let held = [MemberRole::Chief, MemberRole::Worker, MemberRole::Researcher, MemberRole::Integrator];

@@ -708,6 +708,7 @@ impl Board {
             }
             self.ledger.member_set_own_hands(member.id, on)?;
             member.own_hands = on;
+            let specs = project.effective_specs(&self.ledger.app_specs()?);
             self.send(
                 &NewMessage {
                     project_id: project.id,
@@ -715,7 +716,7 @@ impl Board {
                     from: Party::Board,
                     task_id: None,
                     kind: MessageKind::Note,
-                    body: &text::own_hands_note(on),
+                    body: &text::own_hands_note(on, specs.on.then_some(specs.folder.as_str())),
                     reply_to: None,
                 },
                 self.now(),
