@@ -57,11 +57,37 @@ export function stateWords(task: TaskView, holder?: MemberView | null): string {
   }
 }
 
-/** 8-state member status lamp driven directly by host `running` + `status` / `off` (`CCB-22`). */
-export type Lamp = "working" | "waiting" | "idle" | "unknown" | "out" | "stopped" | "paused" | "ready";
+/** Member status lamp driven directly by host `running` + `status` / `off` (`CCB-22`), and its cooldown (`TEAM-34`). */
+export type Lamp = "working" | "waiting" | "idle" | "unknown" | "out" | "stopped" | "paused" | "ready" | "cooldown";
+
+/** How long is left until `untilMs`, as `cf4` says it: `<1m left`, `~14m left`, `~2h 5m left`, `~1d 22h left`. */
+function timeLeft(untilMs: number, nowMs: number): string {
+  const all = Math.floor((untilMs - nowMs) / 60_000);
+  const [days, hours, minutes] = [Math.floor(all / 1440), Math.floor(all / 60) % 24, all % 60];
+  if (days > 0) {
+    return hours > 0 ? `~${days}d ${hours}h left` : `~${days}d left`;
+  }
+  if (hours > 0) {
+    return minutes > 0 ? `~${hours}h ${minutes}m left` : `~${hours}h left`;
+  }
+  return minutes > 0 ? `~${minutes}m left` : "<1m left";
+}
+
+/**
+ * Why a member rests, with how long its rest has left when the host says when it ends; `null`
+ * with no cooldown, or one already over. The countdown stands in for the provider's own
+ * "; resets in about …", which may be later than the board's next try.
+ */
+export function cooldownWords(member: MemberView, nowMs = Date.now()): string | null {
+  const { cooldownReason: reason, cooldownUntilMs: untilMs } = member;
+  if (!reason || (untilMs !== undefined && untilMs <= nowMs)) {
+    return null;
+  }
+  return untilMs === undefined ? reason : `${reason.split("; resets in about ")[0]}, ${timeLeft(untilMs, nowMs)}`;
+}
 
 /** Current status text and lamp state for a member (strictly host-driven; no `holdsTask` heuristics). */
-export function memberNow(member: MemberView): { text: string; lamp: Lamp } {
+export function memberNow(member: MemberView, nowMs = Date.now()): { text: string; lamp: Lamp } {
   if (!member.running) {
     // The host says why whenever no terminal runs; not said, the terminal is taken as closed.
     switch (member.off ?? "ended") {
@@ -70,7 +96,8 @@ export function memberNow(member: MemberView): { text: string; lamp: Lamp } {
       case "paused":
         return { text: "Paused", lamp: "paused" };
       case "ready":
-        return { text: "Ready", lamp: "ready" };
+        // Resting: new work goes past it to its backup, so it does not look ready.
+        return cooldownWords(member, nowMs) !== null ? { text: "Cooling down", lamp: "cooldown" } : { text: "Ready", lamp: "ready" };
       case "ended":
         return { text: "Terminal closed", lamp: "out" };
     }

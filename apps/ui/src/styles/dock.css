@@ -58,7 +58,7 @@
   text-overflow: ellipsis;
 }
 .terminal-collapsed-status[data-state="working"] { color: var(--violet); }
-.terminal-collapsed-status[data-state="waiting"] { color: var(--amber); }
+.terminal-collapsed-status:is([data-state="waiting"], [data-state="cooldown"]) { color: var(--amber); }
 .terminal-collapsed-status[data-state="out"] { color: var(--danger); }
 .terminal-card[data-collapsed="true"] {
   grid-template-rows: max-content;

@@ -32,7 +32,7 @@ import {
   TIERS,
 } from "../projectForms";
 import { InstanceCount, type SlotCard, SlotGrid, slotWords } from "../SlotGrid";
-import { harnessName } from "../words";
+import { cooldownWords, harnessName } from "../words";
 import { emptyDraft, MemberFields, OwnHands, RoleAndTier, useHarnesses } from "./MemberFields";
 import { SpecsSection } from "./SpecsSection";
 import { SwitchDialog } from "./SwitchDialog";
@@ -107,6 +107,7 @@ export function ProjectSettingsDialog({
       const role = member.role as SlotRole;
       const backup = backupOf(member.name);
       const fireDisabledReason = role === "lead" ? null : takingFireRefusal(board, member, backup);
+      const cooldown = cooldownWords(member);
       const activeTask = board.tasks.find(
         (t) =>
           t.assignee === member.name &&
@@ -125,8 +126,8 @@ export function ProjectSettingsDialog({
           ? "stopped"
           : member.running
             ? "running"
-            : member.cooldownReason
-              ? `cooldown (${member.cooldownReason})`
+            : cooldown
+              ? `cooldown (${cooldown})`
               : role === "lead"
                 ? "ready on demand"
                 : "ready";
@@ -138,7 +139,7 @@ export function ProjectSettingsDialog({
         state,
         backup: backup?.name ?? null,
         running: member.running,
-        cooldown: member.cooldownReason ?? null,
+        cooldown,
         fireDisabledReason,
         customFire: role === "lead",
       };

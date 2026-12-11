@@ -208,7 +208,7 @@ tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), tran
 .row-runs { display: block; margin-top: 4px; font: 11px/1.45 var(--mono); color: var(--sky); overflow-wrap: anywhere; }
 .row-status { display: block; margin-top: 6px; font: 600 11px var(--mono); color: var(--muted); overflow-wrap: anywhere; }
 :is(.row-status, .terminal-status)[data-state="working"] { color: var(--violet); }
-:is(.row-status, .terminal-status)[data-state="waiting"] { color: var(--amber); }
+:is(.row-status, .terminal-status):is([data-state="waiting"], [data-state="cooldown"]) { color: var(--amber); }
 :is(.row-status, .terminal-status)[data-state="out"] { color: var(--danger); }
 /* Why a member is not getting on: a message held back, a terminal that could not be started. */
 .row-held { display: block; margin-top: 4px; font: 600 11px/1.4 var(--mono); color: var(--amber); overflow-wrap: anywhere; }
@@ -276,7 +276,7 @@ tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), tran
 /* Off, held and waiting-to-start lamps read at 10px on the dark panels: a full-strength ring
    and a faint fill, never a grey on grey. */
 .lamp[data-state="stopped"] { border-color: var(--muted); background: rgba(161, 161, 170, .28); }
-.lamp[data-state="paused"] { border-color: var(--amber); background: rgba(252, 211, 77, .16); }
+.lamp:is([data-state="paused"], [data-state="cooldown"]) { border-color: var(--amber); background: rgba(252, 211, 77, .16); }
 .lamp[data-state="ready"] { border-color: var(--ok); background: rgba(110, 231, 183, .16); }
 @keyframes lamp-pulse {
   50% { box-shadow: 0 0 0 5px rgba(167, 139, 250, .07), 0 0 20px rgba(139, 92, 246, .45); }

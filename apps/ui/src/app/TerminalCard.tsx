@@ -4,7 +4,7 @@ import type { TerminalView } from "../bindings/TerminalView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { TerminalPane } from "../terminal/TerminalPane";
-import { useStopStart } from "./hooks";
+import { useCooldownNow, useStopStart } from "./hooks";
 import { MemberNote } from "./MemberNote";
 import { Icon, ICONS, IconButton, Lamp } from "./parts";
 import { HistoryDialog, SwitchDialog } from "./ProjectDialogs";
@@ -104,6 +104,8 @@ export function TerminalCard({
   const [notSent, setNotSent] = useState<{ paneId: string; text: string } | null>(null);
   const [stopping, setStopping] = useState(false);
   const { problem, busy, stopOrStart } = useStopStart(bridge, project, member.name, onChanged);
+  // Drawn again as its cooldown ends: no countdown is shown here, so nothing ticks until then.
+  const nowMs = useCooldownNow([member]);
 
   const turnHands = async () => {
     setHandsProblem(null);
@@ -115,7 +117,7 @@ export function TerminalCard({
     }
   };
 
-  const now = memberNow(member);
+  const now = memberNow(member, nowMs);
   const [what, why] = notRunningWords(member, paused);
   const canStart =
     !paused &&

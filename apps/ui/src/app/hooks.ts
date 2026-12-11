@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { BoardView } from "../bindings/BoardView";
+import type { MemberView } from "../bindings/MemberView";
 import type { ProjectView } from "../bindings/ProjectView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
@@ -115,6 +116,30 @@ export function useBoard(link: Link, project: string | null, since: number | nul
     };
   }, [link, project, since, scopeKey]);
   return { board, problem, refresh: () => watch.current?.refresh() };
+}
+
+/** The longest wait a timer takes: a longer one overflows 32 bits and fires at once. */
+const LONGEST_WAIT_MS = 2_147_483_647;
+
+/**
+ * The time now, drawn again when the next cooldown among `members` ends, and no later than
+ * every `maxWaitMs` until then where a countdown is shown. No timer while none of them rests.
+ */
+export function useCooldownNow(members: readonly MemberView[], maxWaitMs = LONGEST_WAIT_MS): number {
+  const nowMs = Date.now();
+  const [tick, redraw] = useState(0);
+  const ends = members.flatMap((member) => (member.cooldownUntilMs !== undefined && member.cooldownUntilMs > nowMs ? [member.cooldownUntilMs] : []));
+  const earliest = ends.length > 0 ? Math.min(...ends) : null;
+  useEffect(() => {
+    if (earliest === null) {
+      return;
+    }
+    // At least 1 ms: a timer that fires a moment early waits out the rest, and does not spin.
+    const wait = Math.max(1, Math.min(earliest - Date.now(), maxWaitMs, LONGEST_WAIT_MS));
+    const waiting = setTimeout(() => redraw((n) => n + 1), wait);
+    return () => clearTimeout(waiting);
+  }, [earliest, maxWaitMs, tick]);
+  return nowMs;
 }
 
 /**

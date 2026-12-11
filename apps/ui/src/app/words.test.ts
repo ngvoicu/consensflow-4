@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { MemberView } from "../bindings/MemberView";
 import type { TaskView } from "../bindings/TaskView";
-import { acceptedAs, COLUMNS, notRunningWords, runsNow, memberLine, memberNow, stoppedOrStartedBut, unsaid, stateWords } from "./words";
+import { acceptedAs, COLUMNS, cooldownWords, notRunningWords, runsNow, memberLine, memberNow, stoppedOrStartedBut, unsaid, stateWords } from "./words";
 
 const member = (over: Partial<MemberView>): MemberView => ({
   name: "w1",
@@ -87,6 +87,37 @@ describe("the window's words", () => {
     expect(memberNow(member({ ...off, off: "ended" }))).toEqual({ text: "Terminal closed", lamp: "out" });
     expect(memberNow(member({ ...off, role: "lead", off: "ready" }))).toEqual({ text: "Ready", lamp: "ready" });
     expect(memberNow(member({ ...off, role: "chief", off: "ended" }))).toEqual({ text: "Terminal closed", lamp: "out" });
+  });
+
+  it("says why a member rests and how long is left, as cf4 does, and nothing once the rest is over", () => {
+    const NOW = 1_000_000_000;
+    const [MIN, HOUR, DAY] = [60_000, 3_600_000, 86_400_000];
+    const left = (ms: number, reason = "quota reached") => cooldownWords(member({ cooldownReason: reason, cooldownUntilMs: NOW + ms }), NOW);
+    expect(left(1)).toBe("quota reached, <1m left");
+    expect(left(MIN - 1)).toBe("quota reached, <1m left");
+    expect(left(MIN)).toBe("quota reached, ~1m left");
+    expect(left(14 * MIN + 59_999)).toBe("quota reached, ~14m left");
+    expect(left(HOUR)).toBe("quota reached, ~1h left");
+    expect(left(2 * HOUR + 5 * MIN)).toBe("quota reached, ~2h 5m left");
+    expect(left(DAY + 59 * MIN)).toBe("quota reached, ~1d left");
+    expect(left(DAY + 22 * HOUR + 59 * MIN)).toBe("quota reached, ~1d 22h left");
+    // The board's next try stands in for the provider's own, later reset.
+    expect(left(14 * MIN, "quota reached; resets in about 70 h 5 min")).toBe("quota reached, ~14m left");
+    // No end said: the reason as the host gave it. Over, or no cooldown: nothing.
+    expect(cooldownWords(member({ cooldownReason: "quota reached; resets in about 1 h 5 min" }), NOW)).toBe("quota reached; resets in about 1 h 5 min");
+    expect(left(0)).toBeNull();
+    expect(left(-MIN)).toBeNull();
+    expect(cooldownWords(member({ cooldownUntilMs: NOW + MIN }), NOW)).toBeNull();
+  });
+
+  it("does not call a resting member ready, and leaves every other state as it is", () => {
+    const NOW = 1_000_000_000;
+    const resting = { running: false, paneId: null, cooldownReason: "quota reached", cooldownUntilMs: NOW + 60_000 };
+    expect(memberNow(member({ ...resting, off: "ready" }), NOW)).toEqual({ text: "Cooling down", lamp: "cooldown" });
+    expect(memberNow(member({ ...resting, off: "ready" }), NOW + 60_000)).toEqual({ text: "Ready", lamp: "ready" });
+    expect(memberNow(member({ ...resting, off: "paused" }), NOW)).toEqual({ text: "Paused", lamp: "paused" });
+    expect(memberNow(member({ ...resting, stopped: true, off: "stopped" }), NOW)).toEqual({ text: "Stopped", lamp: "stopped" });
+    expect(memberNow(member({ ...resting, running: true, status: { state: "error", msg: "rate limit" } }), NOW)).toEqual({ text: "Error: rate limit", lamp: "out" });
   });
 
   it("lights a lamp for each thing a member can be doing", () => {

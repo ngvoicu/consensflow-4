@@ -6,14 +6,14 @@ import type { MessageView } from "../bindings/MessageView";
 import type { TaskView } from "../bindings/TaskView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
-import { useStopStart } from "./hooks";
+import { useCooldownNow, useStopStart } from "./hooks";
 import { type Cells, type ChiefLane, cellOf, type GroupRole, groupMarks, type Lane, laneGroupsOf, lanesOf, waitingForYou } from "./lanes";
 import { keep, kept } from "./layout";
 import { LinkifiedText } from "./markdown";
 import { MemberNote } from "./MemberNote";
 import { Dialog, Icon, ICONS, IconButton, Lamp, Problem } from "./parts";
 import { outlivesTasks } from "./roles";
-import { asTerminal, columnOf, COLUMNS, inHand, runsNow, memberLine, memberNow, stateWords, taskTerminals, terminalTitle, unsaid } from "./words";
+import { asTerminal, columnOf, COLUMNS, cooldownWords, inHand, runsNow, memberLine, memberNow, stateWords, taskTerminals, terminalTitle, unsaid } from "./words";
 import { roleName } from "./projectForms";
 
 /** What the board lets the person do from it. */
@@ -344,6 +344,8 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
   // each role band folds independently and shows live state marks when folded (CF3 style).
   const [folded, setFolded] = useState<Set<GroupRole>>(() => readFoldedGroups(board.project.slug, roleKeys));
   const [confirmClear, setConfirmClear] = useState(false);
+  // Countdowns move on their own: redrawn every 30 seconds while a cooldown has time left, and as it ends.
+  const nowMs = useCooldownNow(board.members, 30_000);
   const { finished, deletable, kept: keptTasks } = partitionFinishedTasks(board.tasks);
   const toggleGroup = (role: GroupRole) => {
     setFolded((was) => {
@@ -417,7 +419,7 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
             {isFolded
               ? null
               : group.lanes.map((lane) => (
-                  <WorkerRow key={lane.member.name} bridge={bridge} board={board} lane={lane} actions={actions} />
+                  <WorkerRow key={lane.member.name} bridge={bridge} board={board} lane={lane} actions={actions} nowMs={nowMs} />
                 ))}
           </tbody>
         );
@@ -566,14 +568,17 @@ function WorkerRow({
   board,
   lane,
   actions,
+  nowMs,
 }: {
   bridge: Bridge;
   board: BoardView;
   lane: Lane;
   actions: BoardActions;
+  nowMs: number;
 }) {
   const { member } = lane;
-  const now = memberNow(member);
+  const now = memberNow(member, nowMs);
+  const cooldown = cooldownWords(member, nowMs);
   const { problem, busy, stopOrStart } = useStopStart(bridge, board.project.slug, member.name, actions.onChanged);
   const isShown = actions.shown.includes(member.name);
   const isBackup = member.backupOf !== null;
@@ -611,6 +616,7 @@ function WorkerRow({
         <span className="row-status" data-state={now.lamp}>
           {now.text}
         </span>
+        {cooldown ? <span className="row-held">{cooldown}</span> : null}
         <MemberHeld member={member} />
         <MemberNote member={member} />
         <MemberTerminals member={member} onShow={(task) => actions.onShowTerminal(member.name, task)} />
@@ -624,6 +630,10 @@ function WorkerRow({
           {startable ? (
             <button type="button" className="quiet-button" disabled={busy} onClick={() => void stopOrStart("memberStart")}>
               Start
+            </button>
+          ) : cooldown && !board.project.paused ? (
+            <button type="button" className="quiet-button" title="End the cooldown and try this member now" disabled={busy} onClick={() => void stopOrStart("memberStart")}>
+              Try again
             </button>
           ) : null}
         </div>
