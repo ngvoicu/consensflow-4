@@ -1037,13 +1037,19 @@ pub fn assemble(
     sections
 }
 
-/// Converts assembled sections into plain-text [`Told`] records for CLI/MCP pagination.
-pub fn sections_to_told(sections: &[AssembledSection]) -> Vec<Told> {
+/// Converts assembled sections into plain-text [`Told`] records for CLI/MCP pagination. A search
+/// (`searching`) reads no compaction: a harness's summary repeats what the history already says.
+pub fn sections_to_told(sections: &[AssembledSection], searching: bool) -> Vec<Told> {
     sections
         .iter()
         .map(|section| Told {
             heading: section.heading_text.clone(),
-            entries: section.entries.iter().map(|entry| entry.plain.clone()).collect(),
+            entries: section
+                .entries
+                .iter()
+                .filter(|entry| !(searching && entry.view.kind == HistoryItemKind::Compaction))
+                .map(|entry| entry.plain.clone())
+                .collect(),
         })
         .collect()
 }
@@ -1070,11 +1076,12 @@ pub fn slice_items(
                     .entries
                     .iter()
                     .filter(|e| {
-                        e.view.text.to_lowercase().contains(needle)
-                            || e.view.meta.as_ref().is_some_and(|m| {
-                                m.tool.as_deref().is_some_and(|t| t.to_lowercase().contains(needle))
-                                    || m.detail.as_deref().is_some_and(|d| d.to_lowercase().contains(needle))
-                            })
+                        e.view.kind != HistoryItemKind::Compaction
+                            && (e.view.text.to_lowercase().contains(needle)
+                                || e.view.meta.as_ref().is_some_and(|m| {
+                                    m.tool.as_deref().is_some_and(|t| t.to_lowercase().contains(needle))
+                                        || m.detail.as_deref().is_some_and(|d| d.to_lowercase().contains(needle))
+                                }))
                     })
                     .map(|e| e.view.clone())
                     .collect();
@@ -1138,7 +1145,7 @@ pub fn told(
         .into_iter()
         .collect();
     let sections = assemble(who, member_id, earlier, &currents, said, messages, name_of, tools);
-    sections_to_told(&sections)
+    sections_to_told(&sections, false)
 }
 
 /// What a conversation ran on, as a heading says it.
@@ -1687,6 +1694,41 @@ mod tests {
         let (capped, cap_cursor) = slice_items(&updated_sections, None, None, Some(100), 260);
         assert!(capped.len() < 6 && !capped.is_empty(), "len={}", capped.len());
         assert!(cap_cursor.is_some());
+    }
+
+    /// A search reads no compaction, in the window (`slice_items`) and in `cf4 history --find`
+    /// (`sections_to_told` -> `found`) alike; the paged history keeps it (`BFR-06`).
+    #[test]
+    fn a_search_skips_compactions_that_paged_history_keeps() {
+        let said = vec![SaidConversation {
+            harness: "pi".to_owned(),
+            conversation: "p-2".to_owned(),
+            lines: vec![
+                SaidLine {
+                    id: 20,
+                    who: Sayer::Summary,
+                    text: "Summary: the parser was fixed.".to_owned(),
+                    at_ms: Some(100),
+                },
+                SaidLine { id: 21, who: Sayer::Agent, text: "The parser is fixed.".to_owned(), at_ms: Some(110) },
+            ],
+            copied_at_ms: Some(120),
+            missing: None,
+        }];
+        let sections = assemble("w1", 7, &[], &[now_on_pi()], &said, &[], &|_| String::new(), false);
+
+        let (paged, _) = slice_items(&sections, None, None, Some(50), MAX_HISTORY_FRAME_BYTES);
+        assert!(paged.iter().any(|item| item.kind == HistoryItemKind::Compaction));
+        let (found, _) = slice_items(&sections, Some("parser"), None, Some(50), MAX_HISTORY_FRAME_BYTES);
+        let kinds: Vec<HistoryItemKind> = found.iter().map(|item| item.kind).collect();
+        assert_eq!(kinds, [HistoryItemKind::Notice, HistoryItemKind::Text]);
+
+        let paged = sections_to_told(&sections, false);
+        assert!(paged[0].entries.iter().any(|entry| entry.contains("Summary: the parser")), "{paged:?}");
+        let searched = sections_to_told(&sections, true);
+        assert!(searched[0].entries.iter().all(|entry| !entry.contains("Summary: the parser")), "{searched:?}");
+        let pages = cf_engine::history::found("w1", &searched, "parser");
+        assert!(pages[0].contains("The parser is fixed.") && !pages[0].contains("Summary:"), "{}", pages[0]);
     }
 
     /// The day folder `ms` is filed under, as `YYYY/MM/DD`.

@@ -7,14 +7,13 @@
 //! given and ended when it is accepted. A pane is told it has something to read only when
 //! `cf_engine::may_point` allows it; the receipt is the agent's own `cf4 inbox` call.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cf_base::env::Env;
 use cf_base::time::SystemClock;
-use cf_engine::text::{TEAM_CHANGED_ROLES_NOTE, TEAM_CHANGED_ROSTER_NOTE};
 use cf_engine::{text, Board, BoardError, Caller, GaveUp, Hold, Step, Telling, Trouble, Way};
 use cf_harness::{Conversation, DeliveryDoor, Harness, McpServer, MemberLaunch, Named};
 use cf_ledger::{Ledger, Member, Party, Project};
@@ -87,6 +86,7 @@ macro_rules! clock_ms {
                 self.0
             }
 
+            #[allow(dead_code, reason = "an uptime is moved on by tests alone since team notices went (`BFR-08`)")]
             pub(super) const fn saturating_add_ms(self, delta_ms: u64) -> Self {
                 Self(self.0.saturating_add(delta_ms))
             }
@@ -202,8 +202,9 @@ struct LivePane {
     role_in_harness: bool,
     /// FNV-1a revision of the last role brief delivered or synced for this pane (`A2-03`).
     brief_revision: u64,
-    /// FNV-1a revision of the active project team roster last delivered or synced for this pane.
-    roster_revision: u64,
+    /// The team as this pane last saw it, by name: what each member is, compactly
+    /// ([`BoardRuntime::roster_of`]). What changed since is told with its next read (`BFR-08`).
+    roster_snapshot: BTreeMap<String, String>,
     /// Whether the agent has read its inbox in this pane. With its first read it is told
     /// the task its member holds, as it stands; and a pane that ends with nothing read did not
     /// do what it was started for.
@@ -360,11 +361,6 @@ struct SessionToKeep {
     /// what waits for the pane may be told to it now.
     replaced_new: bool,
 }
-
-/// Quiet window after the last team mutation before automatically flushing one coalesced
-/// team-change notice to running coordinators (Chief + active leads). Project settings also
-/// flushes immediately on Close via `BoardCall::TeamNotify`.
-pub(super) const TEAM_CHANGE_DEBOUNCE_MS: u64 = 20_000;
 
 /// Single brief retry window when a harness flushes its transcript record slightly after
 /// reporting OSC 7501 turn-end (`ARCH-14`), replacing the old 15×100ms polling loop.
@@ -799,9 +795,6 @@ pub struct BoardRuntime {
     rt: tokio::runtime::Handle,
     /// Each harness's model lists, as read when asked.
     models: crate::models::ModelReads,
-    /// Per-project deadline (`uptime_ms`) to flush a single coalesced team-change notice to running
-    /// coordinators (Chief and leads) after a quiet window following edits.
-    pending_team_notice: Mutex<HashMap<i64, UptimeMs>>,
     /// By member: what its earlier terminals left that is left alone (left by a terminal a host
     /// ended itself, or not seen while its terminal lived) and was said on its line, by unique
     /// id and version, while it runs. A build daemon that outlives its terminal by hours is
@@ -855,6 +848,23 @@ impl RunsOn {
 
 fn refused(why: impl std::fmt::Display) -> BoardError {
     BoardError::Refused(why.to_string())
+}
+
+/// What changed of a team from `was` to `now`, a line each (`BFR-08`): `+` joined, `~` changed
+/// (as it was, then as it is), `-` left; by name, those that left last.
+fn roster_diff(was: &BTreeMap<String, String>, now: &BTreeMap<String, String>) -> Vec<String> {
+    let mut lines: Vec<String> = now
+        .iter()
+        .filter_map(|(name, line)| match was.get(name) {
+            None => Some(format!("+ @{name}: {line}")),
+            Some(before) if before != line => Some(format!("~ @{name}: {before} → {line}")),
+            Some(_) => None,
+        })
+        .collect();
+    lines.extend(
+        was.iter().filter(|(name, _)| !now.contains_key(*name)).map(|(name, line)| format!("- @{name}: {line}")),
+    );
+    lines
 }
 
 /// A harness's program, where ConsensFlow 3 finds one ([`crate::found`]).
@@ -953,7 +963,6 @@ impl BoardRuntime {
             rest_ends_at: Mutex::new(Some(EpochMs::from_raw(0))),
             began: Instant::now(),
             models: crate::models::ModelReads::new(),
-            pending_team_notice: Mutex::new(HashMap::new()),
             left_alone_said: Mutex::new(HashMap::new()),
             receipts_pruned_at: std::sync::atomic::AtomicU64::new(NEVER_PRUNED),
             error_streaks: ErrorStreaks::default(),
@@ -1298,162 +1307,51 @@ impl BoardRuntime {
         held
     }
 
-    /// Deterministic FNV-1a fingerprint of a project's active team roster (names, roles, tiers,
-    /// backups, harnesses, and configured models/efforts), so coalesced notifications skip no-op
-    /// round-trips (e.g. hiring and immediately firing the same member before closing settings).
-    fn roster_revision_of(&self, members: &[Member]) -> u64 {
-        let mut buf = String::new();
-        for member in members {
-            let runs = self.runs_on(member);
-            let model = runs.model_name.as_deref().or(runs.model.as_deref()).unwrap_or("");
-            let effort = runs.effort.as_deref().unwrap_or("");
-            let tier = member.tier.map_or("", cf_proto::Tier::word);
-            let backup = member.backup_of.unwrap_or(0);
-            use std::fmt::Write as _;
-            let _ = writeln!(
-                buf,
-                "{}|{}|{}|{}|{}|{}|{}",
-                member.name,
-                member.role.word(),
-                tier,
-                backup,
-                member.harness,
-                model,
-                effort
-            );
-        }
-        fnv1a_64(buf.as_bytes())
-    }
-
-    pub(super) fn roster_revision(&self, project_id: i64) -> u64 {
+    /// A project's team as a standing seat is told it, by name: each member's role, tier, backup
+    /// and what it runs on, in one compact line (`BFR-08`).
+    pub(super) fn roster_of(&self, project_id: i64) -> BTreeMap<String, String> {
         let members = self.board.ledger().members(project_id).unwrap_or_default();
-        self.roster_revision_of(&members)
-    }
-
-    /// Schedules (or extends) a single debounced team-change notification for `project_id` so a
-    /// burst of edits notifies the Chief and running leads only once after the changes finish.
-    pub(super) fn schedule_team_notice(&self, project_id: i64) {
-        let due = self.uptime_ms().saturating_add_ms(TEAM_CHANGE_DEBOUNCE_MS);
-        self.pending_team_notice.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(project_id, due);
-        self.wake.notify_one();
-    }
-
-    /// Drops any pending debounced team-change notification for `project_id` (e.g. project removed).
-    pub(super) fn clear_team_notice(&self, project_id: i64) {
-        self.pending_team_notice.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&project_id);
-    }
-
-    /// Earliest pending debounced team-change notification timestamp across all projects.
-    pub(super) fn earliest_team_notice_ms(&self) -> Option<UptimeMs> {
-        self.pending_team_notice.lock().unwrap_or_else(std::sync::PoisonError::into_inner).values().copied().min()
-    }
-
-    /// Flushes every project whose debounced team-change quiet window has elapsed.
-    pub(super) fn flush_due_team_notices(&self) {
-        self.flush_due_team_notices_at(self.uptime_ms());
-    }
-
-    pub(super) fn flush_due_team_notices_at(&self, now: UptimeMs) {
-        let due: Vec<i64> = {
-            let pending = self.pending_team_notice.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            pending.iter().filter_map(|(&pid, &at)| (at <= now).then_some(pid)).collect()
-        };
-        for project_id in due {
-            if let Ok(Some(project)) = self.board.ledger().project(project_id) {
-                self.flush_team_notice(&project);
-            } else {
-                self.clear_team_notice(project_id);
-            }
-        }
-    }
-
-    /// Notifies every running, unstopped coordinator (the Chief and every active lead) at most
-    /// once for all team changes since its last synced brief/roster revision. Coordinators that
-    /// have not read or begun conversing yet simply have `briefed` cleared so their first inbox
-    /// read picks up the updated brief inline without an extra turn. An idle lead (no feature in
-    /// hand or sent back) is never woken for it: where its brief changed, `briefed` is cleared so
-    /// its next feature's read brings the new one. Unread team-change notes are deduplicated so a
-    /// coordinator never accumulates stacked reminders.
-    pub(super) fn flush_team_notice(&self, project: &Project) -> Vec<String> {
-        self.clear_team_notice(project.id);
-        let Ok(members) = self.board.ledger().members(project.id) else {
-            return Vec::new();
-        };
-        let held = self.roles_held(project.id);
-        let roster_rev = self.roster_revision_of(&members);
-        // Leads with a feature in hand or sent back, asked of the ledger before `slots()` is held.
-        let ledger = self.board.ledger();
-        let busy_leads: HashSet<i64> = members
+        let name_of =
+            |id: i64| members.iter().find(|m| m.id == id).map_or_else(|| format!("member-{id}"), |m| m.name.clone());
+        members
             .iter()
-            .filter(|m| m.role == MemberRole::Lead && m.standing() && !m.stopped)
-            .filter(|m| {
-                ledger.open_task_of(m.id).ok().flatten().is_some()
-                    || !ledger.reopened_of(m.id).unwrap_or_default().is_empty()
+            .map(|member| {
+                let mut line = member.role.word().to_owned();
+                if let Some(tier) = member.tier {
+                    line.push_str(&format!(" ({})", tier.word()));
+                }
+                if let Some(of) = member.backup_of {
+                    line.push_str(&format!(", backup of @{}", name_of(of)));
+                }
+                line.push_str(&format!(" on {}", self.runs_on(member).words(&member.harness)));
+                (member.name.clone(), line)
             })
-            .map(|m| m.id)
-            .collect();
-        let mut to_notify: Vec<(i64, String, bool)> = Vec::new();
-        {
-            let mut slots = self.slots();
-            for coord in members.iter().filter(|m| m.standing() && !m.stopped) {
-                let Some(live) = slots.get_mut(&PaneKey::own(coord.id)).and_then(|s| s.live.as_mut()) else {
-                    continue;
-                };
-                let channel = channel_of(live.supports_mcp);
-                let (brief, _) = self.role_brief_for(project, coord, coord.role, &held, channel, false);
-                let brief_rev = fnv1a_64(brief.as_bytes());
-                let brief_changed = live.brief_revision != brief_rev;
-                let roster_changed = live.roster_revision != roster_rev;
-                if !brief_changed && !roster_changed {
-                    continue;
-                }
-                live.brief_revision = brief_rev;
-                live.roster_revision = roster_rev;
-                if coord.role == MemberRole::Lead && !busy_leads.contains(&coord.id) {
-                    if brief_changed {
-                        live.briefed = false;
-                    }
-                } else if live.has_read || live.had_person_input {
-                    to_notify.push((coord.id, coord.name.clone(), brief_changed));
-                } else {
-                    live.briefed = false;
-                }
-            }
+            .collect()
+    }
+
+    /// What changed of the team since a standing seat's pane last saw it, told beside what it
+    /// reads (`BFR-08`): a line a member, and the roles staffed now when its role brief changed
+    /// with them. Once told, it is what the pane has seen. The ledger is read before `slots()`.
+    fn team_changed(&self, project: &Project, member: &Member, key: PaneKey) -> Option<String> {
+        let roster = self.roster_of(project.id);
+        let (lines, supports_mcp) = {
+            let slots = self.slots();
+            let live = slots.get(&key)?.live.as_ref()?;
+            (roster_diff(&live.roster_snapshot, &roster), live.supports_mcp)
+        };
+        if lines.is_empty() {
+            return None;
         }
-        if to_notify.is_empty() {
-            return Vec::new();
-        }
-        let now = self.board.now();
-        let mut notified = Vec::new();
-        for (coord_id, coord_name, brief_changed) in to_notify {
-            let body = if brief_changed { TEAM_CHANGED_ROLES_NOTE } else { TEAM_CHANGED_ROSTER_NOTE };
-            // Deduplicate against any unread team-change note already waiting in this coordinator's inbox.
-            let already_waiting = self.board.ledger().unread_for_member(coord_id).unwrap_or_default().iter().any(|m| {
-                m.from == Party::Board
-                    && m.kind == cf_proto::MessageKind::Note
-                    && (m.body == body || m.body == TEAM_CHANGED_ROLES_NOTE)
-            });
-            if already_waiting {
-                continue;
-            }
-            let note = cf_ledger::NewMessage {
-                project_id: project.id,
-                to: Party::Member(coord_id),
-                from: Party::Board,
-                task_id: None,
-                kind: cf_proto::MessageKind::Note,
-                body,
-                reply_to: None,
-            };
-            if self.board.ledger().message_add(&note, now).is_ok() {
-                notified.push(coord_name);
-            }
-        }
-        if !notified.is_empty() {
-            self.wake.notify_one();
-            self.touched(project);
-        }
-        notified
+        let held = self.roles_held(project.id);
+        let role = self.role_in(member, Some(key));
+        let (brief, _) = self.role_brief_for(project, member, role, &held, channel_of(supports_mcp), false);
+        let brief_revision = fnv1a_64(brief.as_bytes());
+        let mut slots = self.slots();
+        let live = slots.get_mut(&key)?.live.as_mut()?;
+        let roles = (live.brief_revision != brief_revision).then_some(held.as_slice());
+        live.roster_snapshot = roster;
+        live.brief_revision = brief_revision;
+        Some(text::team_changed_body(&lines, roles))
     }
 
     /// Root folder under which ConsensFlow writes shared `integrations/specmint/<harness>/...`

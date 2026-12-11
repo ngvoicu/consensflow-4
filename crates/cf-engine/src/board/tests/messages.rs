@@ -683,3 +683,116 @@ fn a1_mid_turn_unread_blocks_task_finish_and_closed_task_messages_never_leak_and
     assert_eq!(t2_inbox[0].task_id, Some(t2.id));
     assert_ne!(t2_inbox[0].id, ghost.id);
 }
+
+/// What is said to a task (`say T-<n>`, or `say <m> --task T-<n>` while it waits in line) is added
+/// to its brief while no member has it to read, the latest last under one heading, and read with
+/// the task: in the backlog, in line, and given with its task message unread (rewritten in place,
+/// no note beside it). Once read, it is a note to whoever holds it; once closed, refused (`BFR-07`).
+#[test]
+fn what_is_said_to_a_task_goes_into_its_brief_until_its_member_reads_it() {
+    let (board, project, lead) =
+        tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi"), ("r1", MemberRole::Reviewer, Tier::Standard, "pi")]);
+    let chief = board.caller(Some("p-chief")).unwrap();
+    let you = Caller::Person;
+    let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+    let all = |board: &Board| board.ledger().messages_of(project.id).unwrap().len();
+    let brief = |said: Said| match said {
+        Said::Brief(task) => task.brief,
+        Said::Message(message) => panic!("expected the brief told, got {message:?}"),
+    };
+
+    // In the backlog: each addendum stacks under one heading, the latest last; nothing is written.
+    let backlog = board.task_new(&chief, &project, "Later", "Do it later.").unwrap();
+    let label = task_label(backlog.id);
+    let before = all(&board);
+    board.say_or_tell(&chief, &project, &label, "Mind the tests.", None).unwrap();
+    let told = brief(board.say_or_tell(&you, &project, &label, "And the docs.", Some(backlog.id)).unwrap());
+    assert_eq!(
+        told,
+        "Do it later.\n\nSince it was written, it was told, the latest last:\n- @chief wrote: Mind the tests.\n- the user wrote: And the docs."
+    );
+    assert_eq!(all(&board), before, "no message is written for a task nobody reads yet");
+
+    // Given, its task message unread: the brief and the unread task message are told it in place.
+    let first =
+        board.task_new_routed(&lead, &project, "Build", "Build it.", MemberRole::Worker, Tier::Standard).unwrap();
+    assert_eq!(first.state, TaskState::Queued);
+    let before = all(&board);
+    let told = brief(board.say_or_tell(&lead, &project, &task_label(first.id), "Use the new API.", None).unwrap());
+    assert!(told.ends_with("- @lead1 wrote: Use the new API."), "{told}");
+    let unread = board.ledger().unread_for_member(w1.id).unwrap();
+    assert_eq!((unread.len(), unread[0].kind), (1, MessageKind::Task), "{unread:?}");
+    assert_eq!(unread[0].body, board.given_body(&board.reread(first.id).unwrap()).unwrap());
+    assert!(unread[0].body.contains("- @lead1 wrote: Use the new API."), "{}", unread[0].body);
+    assert_eq!(all(&board), before);
+
+    // In line for w1's slot: by `T-<n>`, or `--task` of a member of the role it waits for.
+    let second =
+        board.task_new_routed(&lead, &project, "Then", "Then this.", MemberRole::Worker, Tier::Standard).unwrap();
+    assert_eq!((second.state, second.assignee), (TaskState::Lined, None));
+    let told = brief(board.say_or_tell(&lead, &project, "w1", "Start from main.", Some(second.id)).unwrap());
+    assert!(told.ends_with("- @lead1 wrote: Start from main."), "{told}");
+    let refused = board.say_or_tell(&lead, &project, "r1", "Review it.", Some(second.id)).unwrap_err();
+    let said = refused.to_string();
+    assert!(said.contains("waits in line for a worker, not r1") && said.contains(&task_label(second.id)), "{said}");
+    // Given by name to w1, busy: in line for w1 itself, by `T-<n>` or `--task` of w1 alone.
+    let third = board.task_new_given(&lead, &project, "Last", "Last this.", "w1").unwrap();
+    assert_eq!((third.state, third.assignee), (TaskState::Lined, Some(w1.id)));
+    board.say_or_tell(&chief, &project, &task_label(third.id), "Keep it short.", None).unwrap();
+    let told = brief(board.say_or_tell(&lead, &project, "w1", "And tidy.", Some(third.id)).unwrap());
+    assert!(told.ends_with("- @chief wrote: Keep it short.\n- @lead1 wrote: And tidy."), "{told}");
+    let refused = board.say_or_tell(&lead, &project, "r1", "Review it.", Some(third.id)).unwrap_err();
+    assert!(refused.to_string().contains("waits in line for w1, not r1"), "{refused}");
+
+    // Read, it is under way: a note to its member, about it.
+    let w1_on_first = board.caller(Some(&format!("p-w1/{}", first.id))).unwrap();
+    board.inbox(&w1_on_first, &project).unwrap();
+    let Said::Message(note) =
+        board.say_or_tell(&lead, &project, &task_label(first.id), "One more thing.", None).unwrap()
+    else {
+        panic!("a task under way is written a note");
+    };
+    assert_eq!((note.kind, note.to, note.task_id), (MessageKind::Note, Party::Member(w1.id), Some(first.id)));
+    assert!(!board.reread(first.id).unwrap().brief.contains("One more thing."));
+
+    // Accepted, the one in line is given: its first read carries what it was told.
+    board.inbox(&w1_on_first, &project).unwrap();
+    board.task_finish(&w1_on_first, Some(first.id), "built").unwrap();
+    board.accepted(board.may_accept(&lead, &project, first.id).unwrap().id).unwrap();
+    let given = board.ledger().unread_for_member(w1.id).unwrap();
+    let given = given.iter().find(|m| m.task_id == Some(second.id) && m.kind == MessageKind::Task).unwrap();
+    assert!(given.body.contains("- @lead1 wrote: Start from main."), "{}", given.body);
+
+    // Closed, it is told nothing more.
+    let refused = board.say_or_tell(&lead, &project, &task_label(first.id), "Late.", None).unwrap_err();
+    assert!(refused.to_string().contains("is closed"), "{refused}");
+}
+
+/// Who may say what to a task (`BFR-07`): the Chief and the person, any task a taking member does
+/// or will do; a lead, only those it gave; no lead's feature; and no member that takes tasks.
+#[test]
+fn only_the_chief_the_person_and_its_own_lead_tell_a_task() {
+    let (board, project, [lead1, lead2, w1, w2, _]) = two_leads_three_workers();
+    let chief = board.caller(Some("p-chief")).unwrap();
+    let fix = board.task_new_given(&lead1, &project, "Fix", "Fix it.", "w1").unwrap();
+    let label = task_label(fix.id);
+    let refused = |caller: &Caller, to: &str, task_id: Option<i64>| {
+        board.say_or_tell(caller, &project, to, "x", task_id).unwrap_err().to_string()
+    };
+
+    assert!(refused(&lead2, &label, None).contains("not a task you gave"));
+    assert!(refused(&w2, &label, None).contains("a member that takes tasks"));
+    assert!(refused(&w1, &label, None).contains("a member that takes tasks"));
+    let feature = board.ledger().open_task_of(member_of(&lead1).id).unwrap().unwrap();
+    assert!(refused(&chief, &task_label(feature.id), None).contains("a lead's feature"));
+    assert!(refused(&chief, &label, Some(feature.id)).contains("are two tasks"));
+
+    for (caller, line) in
+        [(&Caller::Person, "the user wrote: x"), (&chief, "@chief wrote: x"), (&lead1, "@lead1 wrote: x")]
+    {
+        let Said::Brief(task) = board.say_or_tell(caller, &project, &label, "x", Some(fix.id)).unwrap() else {
+            panic!("its task message is unread: told with its brief");
+        };
+        assert!(task.brief.ends_with(line), "{}", task.brief);
+    }
+}

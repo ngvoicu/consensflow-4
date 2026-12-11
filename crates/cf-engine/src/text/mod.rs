@@ -510,6 +510,7 @@ mod tests {
         let mut add = |what: &str, body: String| bodies.push((what.to_owned(), body));
         add("task_body", task_body("T-1", "Title", "Do it"));
         add("sent_back_before", sent_back_before("fix the bug"));
+        add("brief_told", brief_told(&brief_told("Do it", "the user", "and this"), "@chief", "then that"));
         add("open_question_before", open_question_before("m-2", "lead1", "which port?"));
         add("result_body", result_body("T-1", "done"));
         add("feature_result_body", feature_result_body("T-1", "lead1", "done"));
@@ -534,8 +535,8 @@ mod tests {
         add("ended_at_start_body", ended_at_start_body("npm test"));
         add("own_hands_note on", own_hands_note(true));
         add("own_hands_note off", own_hands_note(false));
-        add("TEAM_CHANGED_ROLES_NOTE", TEAM_CHANGED_ROLES_NOTE.to_owned());
-        add("TEAM_CHANGED_ROSTER_NOTE", TEAM_CHANGED_ROSTER_NOTE.to_owned());
+        let lines = ["+ @w2: worker (standard) on pi".to_owned(), "- @r1: reviewer (light) on codex".to_owned()];
+        add("team_changed_body", team_changed_body(&lines, Some(&[MemberRole::Chief, MemberRole::Worker])));
         for on in [false, true] {
             let effective =
                 cf_proto::EffectiveSpecs { on, folder: ".specs".to_owned(), variant: cf_proto::SpecVariant::Core };

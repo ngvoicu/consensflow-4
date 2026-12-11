@@ -155,13 +155,13 @@ pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
     out.push(match role {
         MemberRole::Chief => Command {
             op: "say",
-            cli: "cf4 say <name|person> [--task <T-n>] \"<text>\"",
-            what: "Message a team member (include task id for a worker task) or `person` (the user).",
+            cli: "cf4 say <name|person|T-n> [--task <T-n>] \"<text>\"",
+            what: "Message a team member (include task id for a worker task) or `person` (the user). To `T-n`: added to its brief until its member reads it.",
         },
         MemberRole::Lead => Command {
             op: "say",
-            cli: "cf4 say <name> [--task <T-n>] \"<text>\"",
-            what: "Message the Chief or a worker holding your task.",
+            cli: "cf4 say <name|T-n> [--task <T-n>] \"<text>\"",
+            what: "Message the Chief or a worker holding your task. To `T-n` you gave: added to its brief until its member reads it.",
         },
         MemberRole::Counsel => Command {
             op: "say",

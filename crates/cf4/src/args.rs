@@ -19,11 +19,12 @@ For an agent on the team
                                       was sent back to it
   cf4 answer <m-n> [\"<answer>\"|-|--file <path>]
                                       answer a question put to you
-  cf4 say <name|person> [--task <T-n>] [\"<text>\"|-|--file <path>]
+  cf4 say <name|person|T-n> [--task <T-n>] [\"<text>\"|-|--file <path>]
                                       write to a team member (pass --task when a worker holds
-                                      several open tasks), or to the person (\"person\", or
-                                      \"you\"/\"human\"). For taking members, it goes to whoever
-                                      gave you your task, whatever name you write
+                                      several open tasks), to the person (\"person\", or
+                                      \"you\"/\"human\"), or to a task (T-n): its brief until it
+                                      is read, then whoever holds it. For taking members, it
+                                      goes to whoever gave you your task, whatever name you write
 
 For a lead
   cf4 task finish [T-n] [\"<result>\"|-|--file <path>]
@@ -1287,7 +1288,7 @@ mod tests {
 
     #[test]
     fn the_help_says_where_a_task_takers_notes_go() {
-        let say = USAGE.lines().skip_while(|line| !line.contains("cf4 say")).take(5).collect::<Vec<_>>().join(" ");
+        let say = USAGE.lines().skip_while(|line| !line.contains("cf4 say")).take(6).collect::<Vec<_>>().join(" ");
         let say = say.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(say.contains("whoever gave you your task"), "{say}");
     }

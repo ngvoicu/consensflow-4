@@ -595,17 +595,12 @@ impl Board {
             if !since.is_empty() {
                 body.push_str(&format!("\n\nSince it was given to @{}, it was told, the latest last:", member.name));
                 for message in &since {
-                    let who = match message.from {
-                        Party::Person => "the user".to_owned(),
-                        from => format!("@{}", self.party_name(from)?),
-                    };
-                    body.push_str("\n- ");
-                    match message.kind {
-                        MessageKind::Note => body.push_str(&format!("{who} wrote: ")),
-                        MessageKind::Answer => body.push_str(&format!("{who} answered: ")),
-                        _ => {}
-                    }
-                    body.push_str(message.body.trim());
+                    let who = self.writer_name(message.from)?;
+                    body.push_str(&match message.kind {
+                        MessageKind::Note => text::told_line(&who, "wrote", &message.body),
+                        MessageKind::Answer => text::told_line(&who, "answered", &message.body),
+                        _ => format!("\n- {}", message.body.trim()),
+                    });
                 }
             }
             if task.state != TaskState::Queued || sent_back {

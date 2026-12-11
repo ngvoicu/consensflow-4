@@ -305,7 +305,6 @@ impl BoardRuntime {
                 | BoardCall::TaskNew { after: Some(_), .. }
         );
         let mut post_commit_start: Option<(Project, String)> = None;
-        let mut team_mutated: Option<Project> = None;
         let execute = || -> Result<BoardReply, BoardError> {
             match call {
                 BoardCall::ProjectAdd { dir, name } => {
@@ -476,13 +475,6 @@ impl BoardRuntime {
                             | BoardCall::ProjectResume
                             | BoardCall::ProjectClose
                     );
-                    let is_team_mutation = matches!(
-                        other,
-                        BoardCall::MemberAdd { .. }
-                            | BoardCall::MemberRemove { .. }
-                            | BoardCall::MemberTier { .. }
-                            | BoardCall::MemberBackup { .. }
-                    );
                     let added_coord = match &other {
                         BoardCall::MemberAdd { name, role, .. } if role.outlives_tasks() => Some(name.clone()),
                         _ => None,
@@ -490,9 +482,6 @@ impl BoardRuntime {
                     let reply = self.in_project(&caller, &project, other, &prefetched, &pre_convs)?;
                     if let Some(coord_name) = added_coord {
                         post_commit_start = Some((project.clone(), coord_name));
-                    }
-                    if is_team_mutation {
-                        team_mutated = Some(project.clone());
                     }
                     if in_the_list {
                         self.touched_in_the_list(&project);
@@ -535,9 +524,6 @@ impl BoardRuntime {
                     }
                 }
             }
-        }
-        if let Some(proj) = team_mutated {
-            self.schedule_team_notice(proj.id);
         }
         if task_given_step {
             self.board.step("a task given, not yet answered");
@@ -608,7 +594,6 @@ impl BoardRuntime {
                 let shown = self.project_shown(project, caller);
                 board.project_remove(caller, project)?;
                 self.set_paused(project.id, false);
-                self.clear_team_notice(project.id);
                 // Clean up only the host's per-project launch directory — never `project.dir`.
                 let project_launches = self.cfg.launches_root.join(&project.slug);
                 if project_launches.exists() {
@@ -653,14 +638,10 @@ impl BoardRuntime {
                 // such change). Changing harness/model/effort also clears any active cooldown
                 // (`TEAM-34`).
                 let runs_changed = before != Some((member.harness.clone(), self.runs_on(&member)));
-                let renamed = member.name != name;
                 if runs_changed {
                     board.ledger().switch_clear(member.id)?;
                     warn_err("clear_cooldown_change", board.clear_cooldown(member.id));
                     self.error_streaks.clear(member.id);
-                }
-                if runs_changed || renamed {
-                    self.schedule_team_notice(project.id);
                 }
                 self.change_when_at_rest(&member);
                 Ok(BoardReply::MemberChanged { member: self.member_view(&member, Viewer::Person)? })
@@ -740,7 +721,7 @@ impl BoardRuntime {
                 let (text, page_num, total_pages) = if before.is_some() {
                     (String::new(), 1, 1)
                 } else {
-                    let told = crate::history::sections_to_told(&sections);
+                    let told = crate::history::sections_to_told(&sections, find.is_some());
                     let pages = match find.as_deref() {
                         Some(words) => cf_engine::history::found(&who, &told, words),
                         None => cf_engine::history::pages(&who, &told),
@@ -1012,24 +993,17 @@ impl BoardRuntime {
                 self.wake.notify_one();
                 Ok(BoardReply::MemberHands { member: self.member_view(&member, Viewer::Person)? })
             }
-            BoardCall::Show => {
-                let board_view = self.view(project, caller)?;
-                if let Caller::Member(member) = caller {
-                    if member.standing() {
-                        let roster_rev = self.roster_revision(project.id);
-                        let key = self.key_of_caller(member);
-                        if let Some(live) = self.slots().get_mut(&key).and_then(|s| s.live.as_mut()) {
-                            live.roster_revision = roster_rev;
-                        }
-                    }
-                }
-                Ok(BoardReply::Board { board: board_view })
-            }
+            // What changed of the team is told with a coordinator's next read alone (`BFR-08`):
+            // looking at the board takes nothing of it.
+            BoardCall::Show => Ok(BoardReply::Board { board: self.view(project, caller)? }),
             // The session it names was heard above, with the call.
             BoardCall::Started => Ok(BoardReply::Heard),
             BoardCall::Say { to, body, task_id } => {
                 let tid = task_id.as_deref().map(Self::task_id).transpose()?;
-                message(board.say_about(caller, project, &to, &body, tid)?)
+                match board.say_or_tell(caller, project, &to, &body, tid)? {
+                    cf_engine::Said::Message(m) => message(m),
+                    cf_engine::Said::Brief(t) => task(t),
+                }
             }
             BoardCall::TaskNew { title, brief, assignee, tier, role, needs, after } => {
                 let need_ids: Vec<i64> =
@@ -1284,7 +1258,7 @@ impl BoardRuntime {
                     (Caller::Member(member), Some(key)) => {
                         let role = self.role_in(member, Some(key));
                         let held = self.roles_held(member.project_id);
-                        let inbox_roster_rev = self.roster_revision(member.project_id);
+                        let roster = self.roster_of(member.project_id);
                         let to_brief = self
                             .slots()
                             .get_mut(&key)
@@ -1306,7 +1280,11 @@ impl BoardRuntime {
                                 self.role_brief_for(project, member, role, &held, channel_of(supports_mcp), true);
                             if let Some(live) = self.slots().get_mut(&key).and_then(|slot| slot.live.as_mut()) {
                                 live.brief_revision = fnv1a_64(brief.as_bytes());
-                                live.roster_revision = inbox_roster_rev;
+                                // Briefed again after it read (a new session), it keeps the team
+                                // as it last saw it: what changed since is told beside, below.
+                                if !live.has_read {
+                                    live.roster_snapshot = roster;
+                                }
                             }
                             brief
                         })
@@ -1341,17 +1319,24 @@ impl BoardRuntime {
                                 }
                                 (!parts.is_empty()).then(|| parts.join("\n\n"))
                             }
+                            // Read before: a standing seat (the Chief, a lead, Counsel) is told
+                            // what changed of the team since.
+                            None if !again && member.standing() => self.team_changed(project, member, key),
                             None => None,
                         }
                     }
                     _ => None,
                 };
                 // What an earlier read of this turn carried beside its message is given
-                // again with it; and this read is kept, for a read after it.
+                // again with it, beside what this one carries; and this read is kept, for a
+                // read after it.
                 let (earlier_brief, earlier_standing) =
                     earlier.map(|brought| (brought.brief, brought.standing)).unwrap_or_default();
                 let brief = brief.or(earlier_brief);
-                let standing = standing.or(earlier_standing);
+                let standing = match (earlier_standing, standing) {
+                    (Some(before), Some(now)) => Some(format!("{before}\n\n{now}")),
+                    (before, now) => before.or(now),
+                };
                 if let (Caller::Member(member), Some(key)) = (caller, key) {
                     let brought = Brought {
                         message: read.first().map(|m| m.id),
@@ -1409,8 +1394,10 @@ impl BoardRuntime {
                 }
                 Caller::Person => Err(refused("role brief is for a team member")),
             },
+            // Kept for the protocol: a team change is told with each coordinator's next read
+            // (`BFR-08`), so nobody is notified here.
             BoardCall::TeamNotify => match caller {
-                Caller::Person => Ok(BoardReply::TeamNotified { notified: self.flush_team_notice(project) }),
+                Caller::Person => Ok(BoardReply::TeamNotified { notified: Vec::new() }),
                 Caller::Member(_) => Err(refused("only the user can flush team change notices")),
             },
             BoardCall::ProjectSpecsSet { on, folder, variant } => {

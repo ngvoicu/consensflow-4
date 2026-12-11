@@ -350,9 +350,9 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         }
         "say" => {
             let description = if role == MemberRole::Chief {
-                "Write to a team member by its name (pass `task_id` when a taking member holds multiple open tasks), or to the user as \"person\" (\"you\" and \"human\" are accepted aliases).".to_owned()
+                "Write to a team member by its name (pass `task_id` when a taking member holds multiple open tasks), or to the user as \"person\" (\"you\" and \"human\" are accepted aliases). Write to a task as `to: \"T-<n>\"`: added to its brief until its member reads it, then to whoever holds it.".to_owned()
             } else if role == MemberRole::Lead {
-                "Write to the Chief, or to a worker holding a task you gave, by its name (pass `task_id` when that worker holds multiple open tasks).".to_owned()
+                "Write to the Chief, or to a worker holding a task you gave, by its name (pass `task_id` when that worker holds multiple open tasks). Write to a task you gave as `to: \"T-<n>\"`: added to its brief until its member reads it, then to whoever holds it.".to_owned()
             } else if role.is_counsel() {
                 "Write directly to the user (\"person\" / \"you\"), or draft a note to the Chief — held pending user approval before delivery. Cannot message leads, workers, or another Counsel.".to_owned()
             } else {
@@ -362,8 +362,10 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                 )
             };
             let to = match role {
-                MemberRole::Chief => "A team member's name, or \"person\" for the user",
-                MemberRole::Lead => "The Chief's name, or the name of a worker holding a task you gave",
+                MemberRole::Chief => "A team member's name, \"person\" for the user, or a task (T-<n>)",
+                MemberRole::Lead => {
+                    "The Chief's name, the name of a worker holding a task you gave, or a task you gave (T-<n>)"
+                }
                 MemberRole::Counsel => "\"person\" for the user, or the Chief's name",
                 _ => "Your delegator's name (your note goes to whoever gave you your task)",
             };

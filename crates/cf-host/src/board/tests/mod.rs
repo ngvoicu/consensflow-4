@@ -111,7 +111,7 @@ fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> LivePane {
         briefed: true,
         role_in_harness: true,
         brief_revision: 0,
-        roster_revision: 0,
+        roster_snapshot: BTreeMap::new(),
         has_read: false,
         healthy_turns: 0,
         had_person_input: false,

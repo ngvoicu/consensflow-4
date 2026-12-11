@@ -18,6 +18,25 @@ pub fn sent_back_before(note: &str) -> String {
     format!("\n\nIt was sent back to whoever held it before; the latest note that sent it back:\n{}", note.trim())
 }
 
+/// One line of what a task was told since, the latest last: `- <who> <how>: <what>`.
+pub fn told_line(who: &str, how: &str, what: &str) -> String {
+    format!("\n- {who} {how}: {}", what.trim())
+}
+
+/// A task's brief, told `what` by `who` before its member reads it: under one heading, each
+/// line told since it was written, the latest last.
+pub fn brief_told(brief: &str, who: &str, what: &str) -> String {
+    const SINCE: &str = "Since it was written, it was told, the latest last:";
+    let mut told = brief.trim_end().to_owned();
+    if !told.contains(SINCE) {
+        if !told.is_empty() {
+            told.push_str("\n\n");
+        }
+        told.push_str(SINCE);
+    }
+    told + &told_line(who, "wrote", what)
+}
+
 /// Added to a handed-over feature when a previous lead left an unanswered question on it.
 pub fn open_question_before(question: &str, asker: &str, asked: &str) -> String {
     format!("\n\nOpen question {question} asked earlier by @{asker} (still awaiting an answer):\n{}", asked.trim())
@@ -514,13 +533,23 @@ pub fn ended_at_start_body(ended: &str) -> String {
     )
 }
 
-/// Board note to a running coordinator whose role brief changed with the team.
-pub const TEAM_CHANGED_ROLES_NOTE: &str =
-    "The team changed on this board: re-read your role brief and look at the board to see the updated roles and slots.";
-
-/// Board note to a running coordinator when only the team roster changed.
-pub const TEAM_CHANGED_ROSTER_NOTE: &str =
-    "The team changed on this board: look at the board to see the updated team roster.";
+/// Told a standing seat beside what it reads, when the team changed since it saw it (`BFR-08`):
+/// a line a member (`+` joined, `~` changed, `-` left), and the roles staffed now when its role
+/// brief changed with them.
+pub fn team_changed_body(lines: &[String], roles: Option<&[MemberRole]>) -> String {
+    let mut parts = Vec::new();
+    if !lines.is_empty() {
+        parts.push(format!("The team changed since you last saw it:\n{}", lines.join("\n")));
+    }
+    if let Some(roles) = roles {
+        let words: Vec<&str> = roles.iter().map(|role| role.word()).collect();
+        parts.push(format!(
+            "Staffed roles now: {}. Your role brief changed with them: read it again.",
+            words.join(", ")
+        ));
+    }
+    parts.join("\n")
+}
 
 /// Board note to a running coordinator when the project's specs setting changed. `skill_file` is
 /// where the placed Specmint `SKILL.md` is, when there is one.

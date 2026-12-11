@@ -233,6 +233,11 @@ impl Ledger {
         self.exec("UPDATE tasks SET result = ?2, updated_at_ms = ?3 WHERE id = ?1", params![id, result, ms(now_ms)])
     }
 
+    /// Rewrites a task's brief: told more before its member reads it.
+    pub fn task_set_brief(&self, id: i64, brief: &str) -> Result<(), LedgerError> {
+        self.exec("UPDATE tasks SET brief = ?2 WHERE id = ?1", params![id, brief])
+    }
+
     /// Writes down that whoever decides on a task was told its worker is not getting on,
     /// or that the worker got on since.
     pub fn task_set_told(&self, id: i64, told: bool) -> Result<(), LedgerError> {

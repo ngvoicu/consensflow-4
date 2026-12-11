@@ -292,6 +292,11 @@ impl Ledger {
         self.exec("UPDATE messages SET withheld = ?2 WHERE id = ?1", params![id, code])
     }
 
+    /// Rewrites a message's body: a task's, told more before its member reads it.
+    pub fn message_set_body(&self, id: i64, body: &str) -> Result<(), LedgerError> {
+        self.exec("UPDATE messages SET body = ?2 WHERE id = ?1", params![id, body])
+    }
+
     /// Updates a pending message's body and releases it for delivery (`withheld = 0`).
     pub fn message_approve(&self, id: i64, body: Option<&str>) -> Result<(), LedgerError> {
         match body {

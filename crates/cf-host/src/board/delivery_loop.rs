@@ -83,10 +83,6 @@ impl BoardRuntime {
             let last = *self.written_down.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             consider(last + recovery::WRITE_DOWN_EVERY);
         }
-        if let Some(notice_ms) = self.earliest_team_notice_ms() {
-            let delta = notice_ms.saturating_sub(pass_now);
-            consider(pass_instant + Duration::from_millis(delta));
-        }
         if self.turn_contended.swap(false, std::sync::atomic::Ordering::AcqRel) {
             consider(Instant::now() + Duration::from_millis(25));
         }
@@ -415,7 +411,6 @@ impl BoardRuntime {
         self.write_down_those_in_a_turn();
         // Expired operation receipts: on the first pass, then once an hour of uptime.
         self.prune_receipts_when_due();
-        self.flush_due_team_notices();
         self.give_after_rest();
         // A terminal left in a spent quota's error, its rest over, is ended off this pass and
         // the board's turn, and a later pass starts it again on its conversation. Not told

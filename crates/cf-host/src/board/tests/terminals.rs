@@ -123,7 +123,7 @@ async fn claude_folder_trust_osc_notifies_person_once_without_screen_scraping() 
 }
 
 #[tokio::test]
-async fn a2_03_post_creation_coordinator_own_hands_auto_start_and_brief_revision_notice() {
+async fn a2_03_post_creation_coordinator_own_hands_auto_start() {
     let tmp = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::at(10_000));
     let rt = make_runtime(tmp.path(), Arc::clone(&clock));
@@ -173,209 +173,98 @@ async fn a2_03_post_creation_coordinator_own_hands_auto_start_and_brief_revision
         rt.slots().get(&PaneKey::own(chief.id)).is_some_and(|s| s.live.is_some() || s.ended_pane.is_some()),
         "hired Chief terminal should auto-start after SQLite commit"
     );
-
-    // Simulate Chief already conversing (`has_read = true`, `own_hands = false` so role_brief lists roles).
-    rt.board.ledger().member_set_own_hands(chief.id, false).unwrap();
-    let initial_brief = text::role_brief("chief", MemberRole::Chief, false, &rt.roles_held(1), text::Channel::Cli);
-    let mut live = dummy_live_pane("p-chief", "rg-chief", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
-    live.has_read = true;
-    live.brief_revision = fnv1a_64(initial_brief.as_bytes());
-    live.roster_revision = rt.roster_revision(1);
-    rt.slots().insert(PaneKey::own(chief.id), TerminalSlot { live: Some(live), ..Default::default() });
-
-    // Also hire lead1, holding a feature and actively conversing, to verify BOTH Chief and Leads get
-    // notified once (an idle lead is not woken: `idle_leads_are_not_woken_for_a_team_change`).
-    rt.handle(
-        None,
-        Some("p"),
-        None,
-        None,
-        BoardCall::MemberAdd {
-            name: "lead1".into(),
-            role: MemberRole::Lead,
-            tier: None,
-            harness: "mock".into(),
-            model: None,
-            effort: None,
-            read: None,
-            args: Vec::new(),
-            own_hands: Some(false),
-        },
-    )
-    .unwrap();
-    let lead = rt.board.ledger().member_by_name(1, "lead1").unwrap().unwrap();
-    let feature = rt.board.ledger().task_add(1, "F1", "Ship it.", 1).unwrap();
-    rt.board.ledger().task_set_assignee(feature.id, Some(lead.id), 1).unwrap();
-    rt.board.ledger().task_set_state(feature.id, cf_proto::TaskState::Working, 1).unwrap();
-    let lead_brief = text::role_brief("lead1", MemberRole::Lead, false, &rt.roles_held(1), text::Channel::Cli);
-    let mut lead_live = dummy_live_pane("p-lead1", "rg-lead1", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
-    lead_live.has_read = true;
-    lead_live.brief_revision = fnv1a_64(lead_brief.as_bytes());
-    lead_live.roster_revision = rt.roster_revision(1);
-    rt.slots().insert(PaneKey::own(lead.id), TerminalSlot { live: Some(lead_live), ..Default::default() });
-
-    // A burst of team edits does NOT interrupt Chief or Lead mid-edit.
-    rt.handle(
-        None,
-        Some("p"),
-        None,
-        None,
-        BoardCall::MemberAdd {
-            name: "r1".into(),
-            role: MemberRole::Reviewer,
-            tier: Some(Tier::Standard),
-            harness: "mock".into(),
-            model: None,
-            effort: None,
-            read: None,
-            args: Vec::new(),
-            own_hands: None,
-        },
-    )
-    .unwrap();
-    rt.handle(
-        None,
-        Some("p"),
-        None,
-        None,
-        BoardCall::MemberAdd {
-            name: "r2".into(),
-            role: MemberRole::Reviewer,
-            tier: Some(Tier::Complex),
-            harness: "mock".into(),
-            model: None,
-            effort: None,
-            read: None,
-            args: Vec::new(),
-            own_hands: None,
-        },
-    )
-    .unwrap();
-    rt.handle(None, Some("p"), None, None, BoardCall::MemberTier { name: "r1".into(), tier: Tier::Light }).unwrap();
-    // Nothing written yet before close/debounce!
-    assert!(rt.board.ledger().unread_for_member(chief.id).unwrap().is_empty());
-    assert!(rt.board.ledger().unread_for_member(lead.id).unwrap().is_empty());
-
-    // Closing Project settings (`TeamNotify`) sends ONE coalesced notice to BOTH Chief and Lead.
-    let reply = rt.handle(None, Some("p"), None, None, BoardCall::TeamNotify).unwrap();
-    assert!(matches!(reply, BoardReply::TeamNotified { ref notified } if notified.len() == 2), "{reply:?}");
-    let chief_unread = rt.board.ledger().unread_for_member(chief.id).unwrap();
-    let lead_unread = rt.board.ledger().unread_for_member(lead.id).unwrap();
-    assert_eq!(chief_unread.len(), 1, "{chief_unread:?}");
-    assert_eq!(lead_unread.len(), 1, "{lead_unread:?}");
-    assert!(chief_unread[0].body.contains("The team changed on this board"), "{}", chief_unread[0].body);
-    assert_eq!(chief_unread[0].body, text::TEAM_CHANGED_ROLES_NOTE);
-
-    // A follow-up edit while the previous team-change note is still unread never stacks duplicates.
-    rt.handle(
-        None,
-        Some("p"),
-        None,
-        None,
-        BoardCall::MemberAdd {
-            name: "t1".into(),
-            role: MemberRole::Tester,
-            tier: Some(Tier::Standard),
-            harness: "mock".into(),
-            model: None,
-            effort: None,
-            read: None,
-            args: Vec::new(),
-            own_hands: None,
-        },
-    )
-    .unwrap();
-    // Debounce registers an exact wakeup deadline, and flushing while unread never stacks duplicates.
-    let now_before = rt.uptime_ms();
-    assert!(rt.next_delivery_deadline(now_before, Instant::now()).is_some());
-    rt.flush_due_team_notices_at(now_before.saturating_add_ms(TEAM_CHANGE_DEBOUNCE_MS + 1));
-    assert_eq!(rt.board.ledger().unread_for_member(chief.id).unwrap().len(), 1);
-    assert_eq!(rt.board.ledger().unread_for_member(lead.id).unwrap().len(), 1);
-
-    // Reverting a change before the debounce elapses produces zero notices even after reading inbox.
-    let _ = rt.board.inbox(&Caller::Member(chief.clone()), &rt.board.ledger().project(1).unwrap().unwrap()).unwrap();
-    let _ = rt.board.inbox(&Caller::Member(lead.clone()), &rt.board.ledger().project(1).unwrap().unwrap()).unwrap();
-    rt.handle(
-        None,
-        Some("p"),
-        None,
-        None,
-        BoardCall::MemberAdd {
-            name: "tmp".into(),
-            role: MemberRole::Advisor,
-            tier: Some(Tier::Light),
-            harness: "mock".into(),
-            model: None,
-            effort: None,
-            read: None,
-            args: Vec::new(),
-            own_hands: None,
-        },
-    )
-    .unwrap();
-    rt.handle(None, Some("p"), None, None, BoardCall::MemberRemove { name: "tmp".into(), handover_to: None }).unwrap();
-    rt.handle(None, Some("p"), None, None, BoardCall::TeamNotify).unwrap();
-    assert!(rt.board.ledger().unread_for_member(chief.id).unwrap().is_empty());
-    assert!(rt.board.ledger().unread_for_member(lead.id).unwrap().is_empty());
-
-    // After reading, a non-role roster change (tier move) notifies once via debounce timer alone.
-    rt.handle(None, Some("p"), None, None, BoardCall::MemberTier { name: "t1".into(), tier: Tier::Complex }).unwrap();
-    rt.flush_due_team_notices();
-    assert!(rt.board.ledger().unread_for_member(chief.id).unwrap().is_empty());
-    let after_tier = rt.uptime_ms();
-    rt.flush_due_team_notices_at(after_tier.saturating_add_ms(TEAM_CHANGE_DEBOUNCE_MS + 1));
-    assert_eq!(rt.board.ledger().unread_for_member(chief.id).unwrap().len(), 1);
-    assert_eq!(rt.board.ledger().unread_for_member(lead.id).unwrap().len(), 1);
-    assert!(rt.board.ledger().unread_for_member(chief.id).unwrap()[0].body.contains("look at the board"));
 }
 
-/// An idle lead (no feature in hand or sent back) is not woken for a team change, even having
-/// read: where its brief changed, it is briefed again with its next read. A lead holding a
-/// feature or one sent back to it, and the Chief, are told as before.
+/// A team change writes no message and wakes nobody (`BFR-08`): a coordinator that has read is
+/// told what changed with its next read, beside what it reads, a line a member (`+` joined, `~`
+/// changed, `-` left), and the roles staffed now where its role brief changed with them. Asked
+/// again in the same turn, it is given the same again; read once more, nothing is repeated.
 #[tokio::test]
-async fn idle_leads_are_not_woken_for_a_team_change() {
+async fn a_team_change_is_told_with_a_coordinators_next_read_and_writes_no_message() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
     let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let idle = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None);
-    let busy = member_on(&rt, &p, "lead2", MemberRole::Lead, "mock", None, None);
-    let sent_back = member_on(&rt, &p, "lead3", MemberRole::Lead, "mock", None, None);
-    for (lead, state) in [(&busy, cf_proto::TaskState::Working), (&sent_back, cf_proto::TaskState::Reopened)] {
-        let feature = rt.board.ledger().task_add(p.id, "F", "Ship it.", 2).unwrap();
-        rt.board.ledger().task_set_assignee(feature.id, Some(lead.id), 2).unwrap();
-        rt.board.ledger().task_set_state(feature.id, state, 2).unwrap();
-    }
-    for m in [&chief, &idle, &busy, &sent_back] {
-        let brief = text::role_brief(&m.name, m.role, false, &rt.roles_held(p.id), text::Channel::Cli);
-        let telling = Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0);
-        let mut live = dummy_live_pane(&format!("pane-{}", m.name), &format!("rg-{}", m.name), telling);
-        live.has_read = true;
-        live.brief_revision = fnv1a_64(brief.as_bytes());
-        live.roster_revision = rt.roster_revision(p.id);
-        rt.slots().insert(PaneKey::own(m.id), TerminalSlot { live: Some(live), ..Default::default() });
-    }
-    let briefed = |m: &cf_ledger::Member| rt.slots()[&PaneKey::own(m.id)].live.as_ref().unwrap().briefed;
-
-    // A new role changes every coordinator's brief: the idle lead is not told, only briefed again.
+    member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
     member_on(&rt, &p, "r1", MemberRole::Reviewer, "mock", None, None);
-    let mut notified = rt.flush_team_notice(&p);
-    notified.sort();
-    assert_eq!(notified, ["chief", "lead2", "lead3"]);
-    assert!(rt.board.ledger().unread_for_member(idle.id).unwrap().is_empty());
-    assert!(!briefed(&idle));
-    for m in [&chief, &busy, &sent_back] {
-        let unread = rt.board.ledger().unread_for_member(m.id).unwrap();
-        assert_eq!(unread.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(), [text::TEAM_CHANGED_ROLES_NOTE]);
-        assert!(briefed(m));
-    }
+    rt.board.ledger().run_grant_issue("rg-chief", chief.id, None, 1, 10_000).unwrap();
+    let (brief, _) = rt.role_brief_for(&p, &chief, MemberRole::Chief, &rt.roles_held(p.id), text::Channel::Cli, false);
+    let mut live = dummy_live_pane("p-chief", "rg-chief", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
+    live.has_read = true;
+    live.brief_revision = fnv1a_64(brief.as_bytes());
+    live.roster_snapshot = rt.roster_of(p.id);
+    rt.slots().insert(PaneKey::own(chief.id), TerminalSlot { live: Some(live), ..Default::default() });
+    let messages = || rt.board.ledger().messages_of(p.id).unwrap().len();
+    let read = || match rt.handle(Some("rg-chief"), Some("p"), None, None, BoardCall::Inbox).unwrap() {
+        BoardReply::Inbox { standing, again, messages, .. } => (standing, again, messages.len()),
+        other => panic!("expected Inbox, got {other:?}"),
+    };
+    let live =
+        |f: &dyn Fn(&mut LivePane)| f(rt.slots().get_mut(&PaneKey::own(chief.id)).unwrap().live.as_mut().unwrap());
+    let turn_ends = || live(&|pane| pane.read_this_turn = None);
 
-    // A roster change alone leaves the idle lead's brief as it was: still briefed, still not told.
-    rt.slots().get_mut(&PaneKey::own(idle.id)).and_then(|s| s.live.as_mut()).unwrap().briefed = true;
-    member_on(&rt, &p, "r2", MemberRole::Reviewer, "mock", None, None);
-    rt.flush_team_notice(&p);
-    assert!(rt.board.ledger().unread_for_member(idle.id).unwrap().is_empty());
-    assert!(briefed(&idle));
+    // Hire a tester (a role new to the team), move w1's tier, fire r1 (the last reviewer).
+    let before = messages();
+    let hire = BoardCall::MemberAdd {
+        name: "t1".into(),
+        role: MemberRole::Tester,
+        tier: Some(Tier::Standard),
+        harness: "mock".into(),
+        model: None,
+        effort: None,
+        read: None,
+        args: Vec::new(),
+        own_hands: None,
+    };
+    rt.handle(None, Some("p"), None, None, hire).unwrap();
+    rt.handle(None, Some("p"), None, None, BoardCall::MemberTier { name: "w1".into(), tier: Tier::Complex }).unwrap();
+    rt.handle(None, Some("p"), None, None, BoardCall::MemberRemove { name: "r1".into(), handover_to: None }).unwrap();
+    let notified = rt.handle(None, Some("p"), None, None, BoardCall::TeamNotify).unwrap();
+    assert!(matches!(notified, BoardReply::TeamNotified { ref notified } if notified.is_empty()), "{notified:?}");
+    assert_eq!(messages(), before, "a team change writes no message");
+    assert!(rt.board.ledger().unread_for_member(chief.id).unwrap().is_empty());
+    // Looking at the board takes nothing of what its next read tells.
+    rt.handle(Some("rg-chief"), Some("p"), None, None, BoardCall::Show).unwrap();
+
+    // Its next read carries it, beside the message it is brought.
+    rt.board.say(&Caller::Person, &p, "chief", "Look at the team.").unwrap();
+    let (standing, again, brought) = read();
+    let told = standing.unwrap();
+    assert_eq!((again, brought), (false, 1));
+    assert_eq!(
+        told,
+        "The team changed since you last saw it:\n\
+         + @t1: tester (standard) on mock\n\
+         ~ @w1: worker (standard) on mock → worker (complex) on mock\n\
+         - @r1: reviewer (standard) on mock\n\
+         Staffed roles now: chief, tester, worker. Your role brief changed with them: read it again."
+    );
+    // Asked again in the same turn: the same, again.
+    assert_eq!(read(), (Some(told), true, 1));
+    // Read once more, in its next turn: nothing repeated.
+    turn_ends();
+    assert_eq!(read(), (None, false, 0));
+
+    // A change of the roster alone, read in a new session that is briefed again: told beside
+    // the brief, without the roles.
+    rt.handle(None, Some("p"), None, None, BoardCall::MemberTier { name: "t1".into(), tier: Tier::Light }).unwrap();
+    turn_ends();
+    live(&|pane| pane.briefed = false);
+    let tier_moved =
+        "The team changed since you last saw it:\n~ @t1: tester (standard) on mock → tester (light) on mock";
+    let BoardReply::Inbox { brief, standing, .. } =
+        rt.handle(Some("rg-chief"), Some("p"), None, None, BoardCall::Inbox).unwrap()
+    else {
+        panic!("expected Inbox");
+    };
+    assert!(brief.is_some());
+    assert_eq!(standing.as_deref(), Some(tier_moved));
+    // Read again in that turn with nothing brought: what it carried is given again, should
+    // the reply that carried it have been lost; in its next turn, nothing.
+    assert_eq!(read(), (Some(tier_moved.to_owned()), false, 0));
+    turn_ends();
+    assert_eq!(read(), (None, false, 0));
+    assert_eq!(messages(), before + 1, "the person's note alone");
 }
 
 #[tokio::test]

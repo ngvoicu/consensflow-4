@@ -126,6 +126,36 @@ fn a_message_is_unread_until_its_member_reads_it() {
     assert!(ledger.members_with_unread().unwrap().is_empty());
 }
 
+/// A task's brief and its unread `task` message are rewritten in place, read and kept as written
+/// (`BFR-07`); neither moves the task's state or its message's read mark.
+#[test]
+fn a_tasks_brief_and_a_messages_body_are_rewritten_in_place() {
+    let ledger = Ledger::in_memory().unwrap();
+    let project = ledger.project_add("demo", "Demo", "/work/demo", 1).unwrap();
+    let worker = ledger.member_add(&member(project.id, "w1", MemberRole::Worker, "pass-w"), 1).unwrap();
+    let task = ledger.task_add(project.id, "Say hi", "Write hi.", 2).unwrap();
+    ledger.task_set_brief(task.id, "Write hi.\n\nAnd bye.").unwrap();
+    let task = ledger.task(task.id).unwrap().unwrap();
+    assert_eq!((task.brief.as_str(), task.state), ("Write hi.\n\nAnd bye.", TaskState::Backlog));
+
+    let given = NewMessage {
+        project_id: project.id,
+        to: Party::Member(worker.id),
+        from: Party::Person,
+        task_id: Some(task.id),
+        kind: MessageKind::Task,
+        body: "T-1: Say hi",
+        reply_to: None,
+    };
+    let sent = ledger.message_add(&given, 3).unwrap();
+    ledger.message_set_body(sent.id, "T-1: Say hi, and bye").unwrap();
+    let read = ledger.message(sent.id).unwrap().unwrap();
+    assert_eq!(
+        (read.body.as_str(), read.read_at_ms, read.to),
+        ("T-1: Say hi, and bye", None, Party::Member(worker.id))
+    );
+}
+
 #[test]
 fn a_change_of_several_writes_is_kept_whole_or_not_at_all() {
     let ledger = Ledger::in_memory().unwrap();

@@ -162,6 +162,14 @@ impl Board {
         })
     }
 
+    /// Who wrote a line, as a task's brief or hand-over says it: `the user`, or `@<name>`.
+    pub(super) fn writer_name(&self, party: Party) -> Result<String, BoardError> {
+        Ok(match party {
+            Party::Person => "the user".to_owned(),
+            party => format!("@{}", self.party_name(party)?),
+        })
+    }
+
     /// A project as it is shown to `caller`. What the person wrote of it is the person's
     /// alone: no member is told it.
     pub fn project_view(project: &Project, caller: &Caller) -> ProjectView {

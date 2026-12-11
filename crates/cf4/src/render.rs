@@ -695,6 +695,10 @@ fn reply_at(
         {
             fresh_switched(member)
         }
+        // Told to a task nobody has read yet: it went into its brief, read with the task.
+        (BoardCall::Say { .. }, BoardReply::Task { task }) => {
+            format!("Added to {}'s brief: its member reads it with the task.\n", task.id)
+        }
         _ => render(channel, Reader::of(caller_role, channel), !changes_a_task(call), reply, now_ms),
     };
     if let (Some(role), BoardCall::Ask { .. }, BoardReply::Message { message }) = (caller_role, call, reply) {
@@ -1476,9 +1480,17 @@ mod tests {
         assert!(stopped.contains("(r1 is paused)"), "{stopped}");
         assert!(stopped.contains("r1 holds the slot, and is stopped"), "{stopped}");
 
-        let empty = reply(&BoardReply::Task { task: TaskView { slot_wait: Some(cf_proto::SlotWait::Empty), ..task } });
+        let empty =
+            reply(&BoardReply::Task { task: TaskView { slot_wait: Some(cf_proto::SlotWait::Empty), ..task.clone() } });
         assert!(empty.contains("(empty complex reviewer slot)"), "{empty}");
         assert!(empty.contains("no team member holds this slot yet"), "{empty}");
+
+        // Said to a task nobody has read yet: one line, in both channels (`BFR-07`).
+        let say = BoardCall::Say { to: "T-2".to_owned(), body: "Mind the docs.".to_owned(), task_id: None };
+        for channel in [Channel::Cli, Channel::Mcp] {
+            let told = reply_for_call(channel, Some(MemberRole::Chief), &say, &BoardReply::Task { task: task.clone() });
+            assert_eq!(told, "Added to T-2's brief: its member reads it with the task.\n");
+        }
     }
 
     #[test]

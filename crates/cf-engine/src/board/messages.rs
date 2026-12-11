@@ -1,9 +1,15 @@
 use cf_ledger::{Member, Message, NewMessage, Party, Project, Task};
-use cf_proto::board::{message_label, task_label};
+use cf_proto::board::{message_label, parse_label, task_label};
 use cf_proto::{MemberRole, MessageKind, TaskState};
 
-use super::{in_hand, is_person_target, refused, Board, BoardError, Caller};
+use super::{in_hand, is_person_target, refused, Board, BoardError, Caller, Said};
 use crate::text;
+
+/// The task a `say` is written to: `T-<n>` alone, with its capital `T`, which no member's
+/// lowercase name can be (`member_name_is_plain`).
+fn task_named(to: &str) -> Option<i64> {
+    to.trim().starts_with("T-").then(|| parse_label('T', to)).flatten()
+}
 
 pub(crate) const DEFAULT_LOG_PAGE_LIMIT: usize = 50;
 pub(crate) const MAX_LOG_PAGE_LIMIT: usize = 500;
@@ -45,6 +51,126 @@ impl Board {
     ) -> Result<Message, BoardError> {
         // One change: kept whole, or not at all.
         self.ledger.atomic(|| self.say_as_one(caller, project, to, body, task_id))
+    }
+
+    /// What the caller writes with `say` (`BFR-07`): to a member or the person, as
+    /// [`Board::say_about`]; or about a task, named as `to` (`T-<n>`), or `--task` of a member
+    /// it waits in line for ([`Board::tell_task`]).
+    pub fn say_or_tell(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        to: &str,
+        body: &str,
+        task_id: Option<i64>,
+    ) -> Result<Said, BoardError> {
+        // One change: kept whole, or not at all.
+        self.ledger.atomic(|| {
+            let named = task_named(to);
+            if let (Some(named), Some(other)) = (named, task_id) {
+                if named != other {
+                    return refused(format!("{} and {} are two tasks: name one", task_label(named), task_label(other)));
+                }
+            }
+            if let Some(id) = named {
+                return self.tell_task(caller, project, id, None, body);
+            }
+            let coordinates = !matches!(caller, Caller::Member(member) if member.role.takes_tasks());
+            if let Some(id) = task_id.filter(|_| coordinates) {
+                let lined =
+                    self.ledger.task(id)?.is_some_and(|t| t.project_id == project.id && t.state == TaskState::Lined);
+                if let (true, Ok(Party::Member(reader))) = (lined, self.party_named(project, to)) {
+                    if let Some(worker) = self.ledger.member(reader)?.filter(|m| m.role.takes_tasks()) {
+                        return self.tell_task(caller, project, id, Some(&worker), body);
+                    }
+                }
+            }
+            self.say_as_one(caller, project, to, body, task_id).map(Said::Message)
+        })
+    }
+
+    /// What the caller tells a task (`BFR-07`): added to its brief while no member has it to
+    /// read (in the backlog, in line, or given with its task message still unread, rewritten
+    /// in place); else a note to whoever holds it. `worker`: the member named with `--task`
+    /// for a task in line, which must be the one it waits for.
+    fn tell_task(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        task_id: i64,
+        worker: Option<&Member>,
+        body: &str,
+    ) -> Result<Said, BoardError> {
+        let label = task_label(task_id);
+        match caller {
+            Caller::Member(member) if member.role.takes_tasks() => {
+                return refused(format!(
+                    "a member that takes tasks writes to whoever gave it its task, not to a task: say it without {label}"
+                ));
+            }
+            Caller::Member(member) if member.role.is_counsel() => {
+                return refused("Counsel writes to the Chief: the Chief decides what a task is told");
+            }
+            _ => {}
+        }
+        let task = self.task_in(project, task_id)?;
+        if matches!(task.state, TaskState::Finished | TaskState::Checked | TaskState::Cancelled) {
+            return refused(format!("{label} is closed: nothing more is told to it"));
+        }
+        let holder = match task.assignee {
+            Some(id) => self.ledger.member(id)?,
+            None => None,
+        };
+        let route_role = task.route.as_ref().map(|route| route.role);
+        if holder.as_ref().map(|holder| holder.role).or(route_role).is_some_and(|role| !role.takes_tasks()) {
+            return refused(format!("{label} is a lead's feature: write to its lead"));
+        }
+        if matches!(caller, Caller::Member(member) if member.role == MemberRole::Lead)
+            && self.owner_of(&task)? != caller.party()
+        {
+            return refused(format!("{label} is not a task you gave: a lead tells only its own tasks"));
+        }
+        if let Some(worker) = worker {
+            let meant = match &holder {
+                Some(holder) => holder.id == worker.id,
+                None => route_role == Some(worker.role),
+            };
+            if !meant {
+                let waits_for = holder.as_ref().map_or_else(
+                    || route_role.map_or_else(|| "its member".to_owned(), |role| format!("a {}", role.word())),
+                    |holder| holder.name.clone(),
+                );
+                return refused(format!(
+                    "{label} waits in line for {waits_for}, not {}: say it to {label} itself, and it is added to its brief",
+                    worker.name
+                ));
+            }
+        }
+        let told = || -> Result<Task, BoardError> {
+            let brief = text::brief_told(&task.brief, &self.writer_name(caller.party())?, body);
+            self.ledger.task_set_brief(task.id, &brief)?;
+            self.reread(task.id)
+        };
+        match (task.state, &holder) {
+            (TaskState::Backlog | TaskState::Lined, _) => return told().map(Said::Brief),
+            // Given, and its task message not read yet: what it is told is read with the task.
+            (TaskState::Queued, Some(holder)) => {
+                let given = self.given_body(&task)?;
+                let unread = self.ledger.unread_for_member(holder.id)?.into_iter().find(|message| {
+                    message.task_id == Some(task.id) && message.kind == MessageKind::Task && message.body == given
+                });
+                if let Some(unread) = unread {
+                    let task = told()?;
+                    self.ledger.message_set_body(unread.id, &self.given_body(&task)?)?;
+                    return Ok(Said::Brief(task));
+                }
+            }
+            _ => {}
+        }
+        let Some(holder) = holder else {
+            return refused(format!("{label} is held by nobody"));
+        };
+        self.say_as_one(caller, project, &holder.name, body, Some(task.id)).map(Said::Message)
     }
 
     fn say_as_one(

@@ -354,3 +354,65 @@ async fn a2_worker_history_continued_tasks_via_after_never_duplicate_replies() {
     let expected: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
     assert_eq!(walked, expected, "cursor pagination across continued tasks must match full stream exactly");
 }
+
+/// `cf4 history --find` (and the window's search) reads no compaction: a harness's summary
+/// repeats what was said. The paged history, unsearched, keeps it (`BFR-06`).
+#[tokio::test]
+async fn history_find_skips_compactions_in_text_and_items() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let task = rt.board.ledger().task_add(p.id, "Fix", "Fix the parser.", 1).unwrap();
+    rt.board.ledger().task_set_assignee(task.id, Some(w1.id), 1).unwrap();
+    rt.board.ledger().task_set_state(task.id, cf_proto::TaskState::Working, 1).unwrap();
+    rt.board.ledger().conversation_set(w1.id, Some(task.id), "mock", "sess-w1", 100).unwrap();
+    let lines = [
+        cf_ledger::SaidLine {
+            id: 0,
+            who: cf_ledger::Sayer::Summary,
+            text: "Summary: the parser was fixed.".into(),
+            at_ms: Some(110),
+        },
+        cf_ledger::SaidLine {
+            id: 0,
+            who: cf_ledger::Sayer::Agent,
+            text: "The parser is fixed.".into(),
+            at_ms: Some(120),
+        },
+    ];
+    let copy = cf_ledger::SaidCopy {
+        member_id: w1.id,
+        harness: "mock",
+        conversation: "sess-w1",
+        lines: Some(&lines),
+        from_start: true,
+        missing: None,
+    };
+    rt.board.ledger().said_copy(&copy, 130).unwrap();
+    let history = |find: Option<&str>| {
+        let call = BoardCall::History {
+            of: Some("w1".into()),
+            page: None,
+            find: find.map(str::to_owned),
+            tools: false,
+            before: None,
+            limit: Some(50),
+        };
+        let BoardReply::History { text, items, .. } = rt.handle(None, Some("p"), None, None, call).unwrap() else {
+            panic!("expected History reply");
+        };
+        (text, items)
+    };
+    let compaction = |items: &[cf_proto::HistoryItemView]| {
+        items.iter().any(|item| item.kind == cf_proto::HistoryItemKind::Compaction)
+    };
+
+    let (text, items) = history(None);
+    assert!(text.contains("Summary: the parser was fixed."), "{text}");
+    assert!(compaction(&items));
+
+    let (text, items) = history(Some("parser"));
+    assert!(text.contains("The parser is fixed.") && !text.contains("Summary:"), "{text}");
+    assert!(!compaction(&items) && items.iter().any(|item| item.text.contains("The parser is fixed.")));
+}

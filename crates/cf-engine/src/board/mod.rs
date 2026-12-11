@@ -66,6 +66,14 @@ pub struct MemberRemoval {
     pub handed_over_messages: usize,
 }
 
+/// What a `say` did (`BFR-07`): a message written, or a task's brief told more before its
+/// member reads it.
+#[derive(Debug, Clone)]
+pub enum Said {
+    Message(Message),
+    Brief(Task),
+}
+
 /// The refusal of a slot at capacity (`role.slot_cap()`).
 fn slot_taken(role: MemberRole, tier: Option<Tier>, holders: &[cf_ledger::Member]) -> BoardError {
     let cap = role.slot_cap();
