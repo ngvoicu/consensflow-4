@@ -92,17 +92,22 @@ fn place(refresh: bool) -> ReadPlace<'static> {
 }
 
 #[test]
-fn the_list_is_read_offline_with_the_packages_and_extensions_a_window_starts_with() {
+fn the_list_is_read_live_with_the_packages_and_extensions_a_window_starts_with() {
     let read = read(&place(false));
     assert_eq!(read.program, "pi");
-    assert_eq!(read.args, ["--mode", "rpc", "--no-session", "--no-mcp", "--offline"]);
+    // Not offline, opened or refreshed: an extension's provider lists what its server has now,
+    // not the copy it saved.
+    let live = ["--mode", "rpc", "--no-session", "--no-mcp"];
+    assert_eq!(read.args, live);
+    assert_eq!(super::read(&place(true)).args, live);
     assert!(
         !read.args.iter().any(|arg| arg == "--no-extensions" || arg == "-ne"),
         "Pi's --no-extensions leaves out settings.json's packages: a provider from one lists nothing"
     );
-    // Offline once, by its flag: no `PI_OFFLINE`, which would reach a Refresh's update too.
+    // Nor offline by its variable, which would reach a Refresh's update too.
     assert!(read.env.is_empty(), "{:?}", read.env);
     assert!(super::read(&place(true)).env.is_empty());
+    assert!(!read.how.contains("offline"), "{}", read.how);
     assert!(read.cwd.is_none() && read.pre_dirs.is_empty() && read.post_read_files.is_empty());
     assert_eq!(read.bound_ms, LISTING_TIMEOUT_MS);
     assert_eq!(read.how, HOW);
@@ -110,7 +115,7 @@ fn the_list_is_read_offline_with_the_packages_and_extensions_a_window_starts_wit
 
 #[test]
 fn only_the_persons_refresh_runs_pis_catalog_update_first() {
-    assert!(read(&place(false)).pre_steps.is_empty(), "nothing fetched");
+    assert!(read(&place(false)).pre_steps.is_empty(), "no update run first");
     assert_eq!(
         read(&place(true)).pre_steps,
         vec![(vec!["update".to_owned(), "--models".to_owned()], PI_UPDATE_TIMEOUT_MS)],

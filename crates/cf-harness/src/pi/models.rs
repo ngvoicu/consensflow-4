@@ -1,10 +1,15 @@
 //! Pi's models and the thinking levels each takes, as its rpc mode lists them
-//! (`get_available_models`), read as ConsensFlow 3 reads them for a picker: one `pi --mode rpc`
-//! offline, no session, no MCP server, and no turn.
+//! (`get_available_models`), read for a picker: one `pi --mode rpc` with no session, no MCP
+//! server, and no turn.
 //!
-//! Offline, Pi answers from the catalog it ships and the copy it keeps, and fetches nothing: a
-//! fresh catalog is the person's Refresh, which runs `pi update --models` first and then reads
-//! the list as any read does.
+//! The read is not offline, so that it lists what a Pi window would. Pi's `--offline` (its
+//! `PI_OFFLINE`) also reaches its extensions, and a package's provider that honours it lists
+//! only the copy it saved on disk, never what its server has now: models added since would stay
+//! out of the picker, Refresh or not, until the person ran `pi` in a terminal. Not offline, Pi
+//! (1.9.1) also installs a package of its settings that is missing, as a window does, and starts
+//! fetching its own catalogs in the background as it starts, which a read may or may not see
+//! land. The person's Refresh runs `pi update --models` first, so their catalogs are fetched
+//! before the list is read, and then reads the list as any read does.
 //!
 //! Pi lists the models of the providers it has set up, whatever sets them up: a login or a
 //! provider key, a custom provider in `models.json`, and the providers its installed packages
@@ -32,15 +37,14 @@ use serde_json::{json, Value};
 use crate::models::{Ended, Exchange, ModelRead, ReadPlace, Step};
 
 /// How the list is read, as the person could run it.
-const HOW: &str = "pi --mode rpc --offline: get_available_models";
+const HOW: &str = "pi --mode rpc: get_available_models";
 
 /// What a failure of the read names the program as.
 const WHAT: &str = "pi --mode rpc";
 
-/// What `pi` is started with for the read. Offline keeps Pi from installing a package that is
-/// missing and from fetching a catalog; it does not stop a package's provider from listing its
-/// models from its own cache, or from a server it asks itself.
-const ARGS: [&str; 5] = ["--mode", "rpc", "--no-session", "--no-mcp", "--offline"];
+/// What `pi` is started with for the read: no `--offline`, which would keep a package's provider
+/// on the copy of its models it saved, whatever its server has now.
+const ARGS: [&str; 4] = ["--mode", "rpc", "--no-session", "--no-mcp"];
 
 /// What the person's Refresh runs first: Pi's catalogs fetched again.
 const UPDATE: [&str; 2] = ["update", "--models"];
@@ -91,8 +95,8 @@ pub(super) fn read(place: &ReadPlace<'_>) -> ModelRead {
     ModelRead {
         program: "pi".to_owned(),
         args: ARGS.map(str::to_owned).to_vec(),
-        // Offline by `--offline` alone: a `PI_OFFLINE` here would reach a Refresh's
-        // `pi update --models` too, which is to fetch.
+        // No `PI_OFFLINE`: it would keep the read's extensions on their saved copies, and
+        // reach a Refresh's `pi update --models` too, which is to fetch.
         env: Vec::new(),
         cwd: None,
         pre_dirs: Vec::new(),
