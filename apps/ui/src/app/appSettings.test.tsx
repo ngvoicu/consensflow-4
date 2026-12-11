@@ -16,7 +16,7 @@ import type { HostIdentityInfo, Link, LinkState } from "../host/link";
 import type { MachineProfile, MachinesApi, MachinesState } from "../host/machines";
 import { App } from "./App";
 import { AppSettingsDialog } from "./dialogs/AppSettingsDialog";
-import { normalizeRules, noRules, RULE_ENTRIES, rulesByKey, rulesSetCall, utf8Bytes } from "./globalRules";
+import { builtInByKey, normalizeRules, noRules, RULE_ENTRIES, rulesByKey, rulesSetCall, utf8Bytes } from "./globalRules";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
@@ -84,9 +84,10 @@ const OLD_HOST = hostWith("fs-browse");
  * A host that keeps global rules as the real one does (a patch on what it holds, empty blocks
  * left out) and specs defaults as the real one does (all three settings at each save). It can
  * be slow to answer a call (`hold`), refuse one (`refuseNext`), and be changed by another
- * client meanwhile (`specs`).
+ * client meanwhile (`specs`). Given `builtIn`, it tells its own built-in instructions with
+ * the rules, at a read and at a save, as a host that has them does; without, it leaves them out.
  */
-function rulesHost(start: GlobalRules, opts: { blockMaxBytes?: number; notified?: string[]; refuseReads?: number } = {}) {
+function rulesHost(start: GlobalRules, opts: { blockMaxBytes?: number; notified?: string[]; refuseReads?: number; builtIn?: GlobalRules } = {}) {
   const calls: BoardCall[] = [];
   let rules = start;
   let specs: AppSpecs = { on: false, folder: null, variant: null };
@@ -112,7 +113,7 @@ function rulesHost(start: GlobalRules, opts: { blockMaxBytes?: number; notified?
       refusals.delete(call.call);
       return { kind: "error", code: "refused", message: why };
     }
-    const view = () => ({ rules, blockMaxBytes: opts.blockMaxBytes ?? 2500 });
+    const view = () => ({ rules, blockMaxBytes: opts.blockMaxBytes ?? 2500, ...(opts.builtIn ? { builtIn: opts.builtIn } : {}) });
     if (call.call === "globalRulesGet") {
       if (refuseReads > 0) {
         refuseReads -= 1;
@@ -237,6 +238,23 @@ describe("global rules, as the dialog keeps them", () => {
     const onlyRoles = rulesSetCall(saved, { chief: "", lead: " L " });
     expect(onlyRoles).toEqual({ call: "globalRulesSet", roles: [{ role: "chief", text: "" }, { role: "lead", text: "L" }] });
     expect(onlyRoles && "all" in onlyRoles).toBe(false);
+  });
+
+  it("keeps the built-in instructions of the blocks that hold text, and none from a host that tells none", () => {
+    expect(builtInByKey(undefined)).toEqual({});
+    expect(builtInByKey(null)).toEqual({});
+    expect(builtInByKey({ all: "", roles: [] })).toEqual({});
+    const some = builtInByKey({
+      all: "## Shared folder\n- One folder.\n",
+      roles: [
+        { role: "chief", text: "You are **@<name>**." },
+        { role: "lead", text: " \n\t" },
+        // A role of a newer host, which this window has no block for.
+        { role: "oracle" as never, text: "Foretell." },
+      ],
+    });
+    // As given, not trimmed: it is shown, never saved.
+    expect(some).toEqual({ all: "## Shared folder\n- One folder.\n", chief: "You are **@<name>**." });
   });
 });
 
@@ -865,6 +883,194 @@ describe("AppSettingsDialog", () => {
     await settle();
     expect(host.rules().all).toBe("B");
     expect(closed).toBe(1);
+  });
+});
+
+/**
+ * Built-in instructions as a host tells them: headings, a handle in bold, a command in
+ * backticks, a bracketed note, new lines and spaces at the ends. Reviewer's holds no text,
+ * and most roles are not named at all.
+ */
+const BUILT_IN: GlobalRules = {
+  all: "## Shared folder\n- Others work in this folder at the same time as you.\n\n[Counsel is not given the shared-folder rule.]\n\n## User's global rules (precedence)\nThe user's rules come last.",
+  roles: [
+    {
+      role: "chief",
+      text: "You are **@<name>**, the Chief of this project on a ConsensFlow board.\n\n## Commands\n[This role's board commands: MCP tools or `cf4` commands.]",
+    },
+    { role: "worker", text: "You are a worker (**@<name>**) on a ConsensFlow board.\n\n## Your role\n- Complete the task you hold.\n  Kept as it is, spaces and all.  " },
+    { role: "reviewer", text: " \n" },
+  ],
+};
+const builtInToggle = (page: ParentNode) => page.querySelector<HTMLButtonElement>(".rules-builtin-toggle");
+const builtInPanel = (page: ParentNode) => page.querySelector<HTMLElement>("#rules-builtin");
+const builtInText = (page: ParentNode) => page.querySelector<HTMLElement>(".rules-builtin-text");
+const marked = (page: ParentNode, kind: string) => [...page.querySelectorAll(`.rules-builtin-text [data-line="${kind}"]`)].map((line) => line.textContent);
+
+describe("the built-in instructions above the rules editor", () => {
+  it("are folded until asked for, behind a button above the editor that names the block", async () => {
+    const host = rulesHost({ all: "", roles: [] }, { builtIn: BUILT_IN });
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
+
+    const toggle = builtInToggle(page);
+    expect(toggle?.tagName).toBe("BUTTON");
+    expect(toggle?.type).toBe("button");
+    expect(toggle?.disabled).toBe(false);
+    expect(toggle?.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle?.getAttribute("aria-label")).toBe("Built-in instructions for All roles");
+    // What is seen on it is in its name, for a person who asks for it by voice.
+    expect(toggle?.textContent).toBe("Built-in instructions");
+    expect(toggle?.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
+
+    // What it opens is there to be named, and shows nothing yet.
+    const panel = page.querySelector<HTMLElement>(`#${toggle?.getAttribute("aria-controls")}`);
+    expect(panel).not.toBeNull();
+    expect(panel).toBe(builtInPanel(page));
+    expect(panel?.hidden).toBe(true);
+    expect(panel?.textContent).toBe("");
+    expect(builtInText(page)).toBeNull();
+    expect(page.textContent).not.toContain("Shared folder");
+
+    // Above the editor, inside the one editor section.
+    const area = editor(page);
+    expect(toggle?.closest(".rules-editor")).toBe(area?.closest(".rules-editor"));
+    expect(toggle && area ? toggle.compareDocumentPosition(area) & Node.DOCUMENT_POSITION_FOLLOWING : 0).toBeTruthy();
+    expect(panel && area ? panel.compareDocumentPosition(area) & Node.DOCUMENT_POSITION_FOLLOWING : 0).toBeTruthy();
+  });
+
+  it("open on the exact text of the block picked, and follow the pick", async () => {
+    const host = rulesHost({ all: "", roles: [] }, { builtIn: BUILT_IN });
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
+
+    await press(builtInToggle(page));
+    expect(builtInToggle(page)?.getAttribute("aria-expanded")).toBe("true");
+    expect(builtInPanel(page)?.hidden).toBe(false);
+    expect(builtInText(page)?.textContent).toBe(BUILT_IN.all);
+    // Said to be ConsensFlow's own and read-only, and reached by keyboard to be scrolled.
+    expect(page.querySelector(".rules-builtin-tag")?.textContent).toBe("Read-only");
+    expect(page.querySelector(".rules-builtin-note")?.textContent).toBe(
+      "Read-onlyGiven by ConsensFlow to every team member, ahead of your rules. Not counted in your 2,500 B.",
+    );
+    expect(builtInText(page)?.getAttribute("role")).toBe("region");
+    expect(builtInText(page)?.getAttribute("aria-label")).toBe("Built-in instructions for All roles, read-only");
+    expect(builtInText(page)?.tabIndex).toBe(0);
+    // Drawn apart, and changed in nothing: headings, and the notes that stand in for a project's own parts.
+    expect(marked(page, "heading")).toEqual(["## Shared folder", "## User's global rules (precedence)"]);
+    expect(marked(page, "note")).toEqual(["[Counsel is not given the shared-folder rule.]"]);
+
+    // Another block: still open, now on that block's text.
+    await press(entry(page, "chief"));
+    expect(builtInToggle(page)?.getAttribute("aria-expanded")).toBe("true");
+    expect(builtInToggle(page)?.getAttribute("aria-label")).toBe("Built-in instructions for Chief");
+    expect(builtInText(page)?.textContent).toBe(BUILT_IN.roles[0]?.text);
+    expect(builtInText(page)?.getAttribute("aria-label")).toBe("Built-in instructions for Chief, read-only");
+    expect(page.querySelector(".rules-builtin-note")?.textContent).toContain("Given by ConsensFlow to every Chief, ahead of your rules.");
+    expect(marked(page, "note")).toEqual(["[This role's board commands: MCP tools or `cf4` commands.]"]);
+
+    await press(entry(page, "worker"));
+    expect(builtInToggle(page)?.getAttribute("aria-label")).toBe("Built-in instructions for Worker");
+    expect(builtInText(page)?.textContent).toBe(BUILT_IN.roles[1]?.text);
+    expect(page.querySelectorAll(".rules-builtin-text").length).toBe(1);
+
+    // Folded again, it stays folded on the next block.
+    await press(builtInToggle(page));
+    expect(builtInToggle(page)?.getAttribute("aria-expanded")).toBe("false");
+    expect(builtInPanel(page)?.hidden).toBe(true);
+    expect(builtInPanel(page)?.textContent).toBe("");
+    await press(entry(page, "all"));
+    expect(builtInToggle(page)?.getAttribute("aria-expanded")).toBe("false");
+    expect(builtInPanel(page)?.hidden).toBe(true);
+  });
+
+  it("are read only: no part of what is typed, counted or saved", async () => {
+    const host = rulesHost({ all: "", roles: [{ role: "chief", text: "日本語" }] }, { builtIn: BUILT_IN });
+    let closed = 0;
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => (closed += 1)} />);
+    const save = button(page, "Save");
+    const untouched = () => {
+      expect(page.querySelector(".rules-meter-count")?.textContent).toBe("0 / 2,500 B");
+      expect(sizeOf(page, "all")).toBe("empty");
+      expect(sizeOf(page, "chief")).toBe("9 / 2,500");
+      expect(sizeOf(page, "worker")).toBe("empty");
+      expect(entry(page, "all")?.dataset.filled).toBeUndefined();
+      expect(page.querySelectorAll('.rules-entry[data-dirty="true"]').length).toBe(0);
+      expect(editor(page)?.value).toBe("");
+      expect(save?.disabled).toBe(true);
+      expect(page.querySelector(".settings-foot-status")?.textContent).toContain("No unsaved changes.");
+      expect(page.querySelector("#settings-tab-rules")?.textContent).toBe("Global rules");
+    };
+    untouched();
+
+    await press(builtInToggle(page));
+    expect(builtInText(page)?.textContent).toBe(BUILT_IN.all);
+    untouched();
+    // Nothing in it can be typed in or pressed, and the one editor is still the person's.
+    expect(builtInPanel(page)?.querySelector("textarea, input, select, button, [contenteditable]")).toBeNull();
+    expect(page.querySelectorAll(".rules-text").length).toBe(1);
+    expect(page.querySelectorAll("textarea").length).toBe(1);
+
+    // A block with rules of the person's: its count is of those rules alone.
+    await press(entry(page, "chief"));
+    expect(builtInText(page)?.textContent).toBe(BUILT_IN.roles[0]?.text);
+    expect(page.querySelector(".rules-meter-count")?.textContent).toBe("9 / 2,500 B");
+    expect(save?.disabled).toBe(true);
+    await press(entry(page, "all"));
+    untouched();
+
+    // What is typed is counted and saved, alone.
+    await type(page, "Use pnpm.");
+    expect(page.querySelector(".rules-meter-count")?.textContent).toBe("9 / 2,500 B");
+    expect(sizeOf(page, "all")).toBe("9 / 2,500");
+    expect(builtInText(page)?.textContent).toBe(BUILT_IN.all);
+    await press(save);
+    expect(host.sets()).toEqual([{ call: "globalRulesSet", all: "Use pnpm." }]);
+    expect(host.rules()).toEqual({ all: "Use pnpm.", roles: [{ role: "chief", text: "日本語" }] });
+    expect(page.querySelector(".rules-saved")?.textContent).toContain("Saved 1 block.");
+    // Still open after the save, on the same text.
+    expect(builtInToggle(page)?.getAttribute("aria-expanded")).toBe("true");
+    expect(builtInText(page)?.textContent).toBe(BUILT_IN.all);
+
+    // Open, they hold nothing unsaved: the dialog closes at once.
+    await press(button(page, "Close"));
+    expect(closed).toBe(1);
+    expect(page.querySelector(".settings-leave")).toBeNull();
+  });
+
+  it("are left out, button and all, on a host that tells none", async () => {
+    const host = rulesHost({ all: "A", roles: [] });
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
+    expect(editor(page)?.value).toBe("A");
+    for (const { key } of RULE_ENTRIES) {
+      await press(entry(page, key));
+      expect(builtInToggle(page)).toBeNull();
+      expect(builtInPanel(page)).toBeNull();
+      expect(page.querySelector("[aria-controls='rules-builtin']")).toBeNull();
+      expect(editor(page)).not.toBeNull();
+    }
+    // The editor works as before.
+    await press(entry(page, "all"));
+    await type(page, "B");
+    await press(button(page, "Save"));
+    expect(host.sets()).toEqual([{ call: "globalRulesSet", all: "B" }]);
+  });
+
+  it("are left out for a block the host tells no text for, and kept as they were for the rest", async () => {
+    const host = rulesHost({ all: "", roles: [] }, { builtIn: BUILT_IN });
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
+    await press(builtInToggle(page));
+    expect(builtInText(page)?.textContent).toBe(BUILT_IN.all);
+
+    // Not named by the host, and named with nothing but space.
+    for (const key of ["lead", "reviewer"]) {
+      await press(entry(page, key));
+      expect(builtInToggle(page)).toBeNull();
+      expect(builtInPanel(page)).toBeNull();
+      expect(editor(page)).not.toBeNull();
+    }
+    // Back on a block that has them: open, as it was left.
+    await press(entry(page, "chief"));
+    expect(builtInToggle(page)?.getAttribute("aria-expanded")).toBe("true");
+    expect(builtInText(page)?.textContent).toBe(BUILT_IN.roles[0]?.text);
   });
 });
 

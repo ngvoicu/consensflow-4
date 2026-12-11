@@ -1,9 +1,10 @@
-import { type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
 import {
   type BlockState,
   blockState,
+  builtInByKey,
   bytesWords,
   noRules,
   RULE_ENTRIES,
@@ -13,6 +14,7 @@ import {
   rulesByKey,
   rulesSetCall,
 } from "../globalRules";
+import { Icon, ICONS } from "../parts";
 
 /** What the last save did: how many blocks it changed, and who was told to read their brief again. */
 interface Saved {
@@ -31,6 +33,11 @@ export interface RulesModel {
   problem: string | null;
   /** The most one block may hold, as the host says. */
   maxBytes: number;
+  /**
+   * ConsensFlow's own instructions for each block, where the host tells them: read beside the
+   * person's rules, and no part of `states`, of what is counted, or of what is saved.
+   */
+  builtIn: Partial<RulesByKey>;
   states: Record<RuleKey, BlockState>;
   dirty: RuleKey[];
   over: RuleKey[];
@@ -50,6 +57,7 @@ export function useGlobalRules(bridge: Bridge, supported: boolean): RulesModel {
   const [problem, setProblem] = useState<string | null>(null);
   const [kept, setKept] = useState<RulesByKey>(noRules);
   const [maxBytes, setMaxBytes] = useState(Number.POSITIVE_INFINITY);
+  const [builtIn, setBuiltIn] = useState<Partial<RulesByKey>>({});
   const [drafts, setDrafts] = useState<Partial<RulesByKey>>({});
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
@@ -78,6 +86,7 @@ export function useGlobalRules(bridge: Bridge, supported: boolean): RulesModel {
       if (answer.ok && answer.reply.reply === "globalRules") {
         setKept(rulesByKey(answer.reply.settings.rules));
         setMaxBytes(answer.reply.settings.blockMaxBytes);
+        setBuiltIn(builtInByKey(answer.reply.settings.builtIn));
         setPhase("ready");
       } else {
         setProblem(answer.ok ? `the host answered ${answer.reply.reply}` : answer.why);
@@ -141,6 +150,7 @@ export function useGlobalRules(bridge: Bridge, supported: boolean): RulesModel {
     // The host's own text from here on: what it trimmed or took out is not an edit.
     setKept(rulesByKey(answer.reply.settings.rules));
     setMaxBytes(answer.reply.settings.blockMaxBytes);
+    setBuiltIn(builtInByKey(answer.reply.settings.builtIn));
     setDrafts({});
     setSaved({ blocks, notified: answer.reply.notified ?? [] });
   };
@@ -149,6 +159,7 @@ export function useGlobalRules(bridge: Bridge, supported: boolean): RulesModel {
     phase,
     problem,
     maxBytes,
+    builtIn,
     states,
     dirty,
     over,
@@ -166,9 +177,28 @@ const labelOf = (key: RuleKey) => RULE_ENTRIES.find((entry) => entry.key === key
 const count = new Intl.NumberFormat("en-US");
 
 /**
+ * The built-in text as the host gave it, character for character. A heading and a bracketed
+ * note (what stands in for a part that differs by project) are only drawn apart from the rest.
+ */
+function BuiltInLines({ text }: { text: string }) {
+  return text.split("\n").map((line, at) => {
+    const kind = line.startsWith("#") ? "heading" : line.startsWith("[") && line.endsWith("]") ? "note" : null;
+    return (
+      // Keyed by place: the text is the host's, drawn whole each time, and its lines never move.
+      <Fragment key={at}>
+        {at > 0 ? "\n" : null}
+        {kind ? <span data-line={kind}>{line}</span> : line}
+      </Fragment>
+    );
+  });
+}
+
+/**
  * Settings → Global rules: thirteen blocks in a grouped list (which hold text, how large each
  * is, which are edited or too large), one editor for the block picked, and one Save for all
- * that changed. Drafts live in the model, so picking another block loses none of them.
+ * that changed. Drafts live in the model, so picking another block loses none of them. Above
+ * the editor, folded until asked for, ConsensFlow's own instructions for the block picked:
+ * read there, and no part of what is typed, counted or saved.
  */
 export function GlobalRulesSection({
   model,
@@ -184,6 +214,8 @@ export function GlobalRulesSection({
   onOpenMachineSettings?: (() => void) | undefined;
 }) {
   const [picked, setPicked] = useState<RuleKey>("all");
+  // Stays as the person left it from block to block: open on one, it shows the next one's.
+  const [builtInOpen, setBuiltInOpen] = useState(false);
   const rail = useRef<HTMLElement>(null);
 
   if (!supported) {
@@ -208,6 +240,7 @@ export function GlobalRulesSection({
   const state = model.states[picked];
   const label = labelOf(picked);
   const max = model.maxBytes;
+  const builtIn = model.builtIn[picked];
   const tone = state.over ? "over" : state.bytes > max * 0.9 ? "near" : "ok";
   const canSave = ready && connected && !model.busy && model.dirty.length > 0 && model.over.length === 0;
 
@@ -322,6 +355,43 @@ export function GlobalRulesSection({
                 </span>
               </div>
             </header>
+            {builtIn !== undefined ? (
+              <>
+                <button
+                  type="button"
+                  className="rules-builtin-toggle"
+                  aria-expanded={builtInOpen}
+                  aria-controls="rules-builtin"
+                  aria-label={`Built-in instructions for ${label}`}
+                  onClick={() => setBuiltInOpen((was) => !was)}
+                >
+                  <Icon paths={ICONS.info} />
+                  <span>Built-in instructions</span>
+                  <Icon paths={ICONS.fold} />
+                </button>
+                <div className="rules-builtin" id="rules-builtin" hidden={!builtInOpen}>
+                  {builtInOpen ? (
+                    <>
+                      <p className="rules-builtin-note">
+                        <span className="rules-builtin-tag">Read-only</span>
+                        Given by ConsensFlow to every {picked === "all" ? "team member" : label}, ahead of your rules. Not counted in your{" "}
+                        <span className="rules-builtin-bytes">{bytesWords(max)}</span>.
+                      </p>
+                      <div
+                        key={picked}
+                        className="rules-builtin-text"
+                        role="region"
+                        aria-label={`Built-in instructions for ${label}, read-only`}
+                        // Reached by keyboard, to be scrolled by it.
+                        tabIndex={0}
+                      >
+                        <BuiltInLines text={builtIn} />
+                      </div>
+                    </>
+                  ) : null}
+                </div>
+              </>
+            ) : null}
             <textarea
               key={picked}
               className="rules-text"

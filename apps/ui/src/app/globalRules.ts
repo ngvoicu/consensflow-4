@@ -69,6 +69,26 @@ export function rulesByKey(rules: GlobalRules): RulesByKey {
   return out;
 }
 
+/**
+ * ConsensFlow's own instructions by block, as a host that tells them gives them: only the
+ * blocks that hold text. A host from before them tells none. They are shown beside the
+ * person's rules and are never part of them: not counted, not edited, not saved.
+ */
+export function builtInByKey(builtIn: GlobalRules | null | undefined): Partial<RulesByKey> {
+  const out: Partial<RulesByKey> = {};
+  if (!builtIn) {
+    return out;
+  }
+  const given: Array<[string, unknown]> = [["all", builtIn.all], ...(builtIn.roles ?? []).map((one): [string, unknown] => [one.role, one.text])];
+  for (const [key, text] of given) {
+    const entry = RULE_ENTRIES.find((one) => one.key === key);
+    if (entry && typeof text === "string" && text.trim() !== "") {
+      out[entry.key] = text;
+    }
+  }
+  return out;
+}
+
 // What the host counts as a control character (Unicode Cc), but for a new line and a tab.
 const CONTROLS = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/g;
 // What the host trims (Unicode White_Space), less the controls taken out before.
