@@ -403,6 +403,18 @@ pub struct Refusal {
     pub resets_at_ms: Option<u64>,
 }
 
+impl Refusal {
+    /// The refusal told in `words` (with the status and the code its line has, where it has
+    /// them), written at `at_ms`, as [`refused_for`] reads it: its words on one line, and a spent
+    /// quota's reset where they say it ("Resets in 28h25m2s", [`resets_in_ms`]), counted from
+    /// `at_ms`. None where it is no refusal.
+    pub fn of(status: Option<u16>, code: Option<&str>, words: &str, at_ms: Option<u64>) -> Option<Self> {
+        let refused = refused_for(status, code, words)?;
+        let resets_at_ms = at_ms.filter(|_| refused == Refused::Quota).and_then(|at| resets_in_ms(words, at));
+        Some(Self { refused, said: one_line(words), at_ms, resets_at_ms })
+    }
+}
+
 /// The error the last turn of a conversation ended in, whatever it was (a refusal among them),
 /// read from its harness's record: what the board tells of where its harness reports an error
 /// and says nothing of it itself.
@@ -500,8 +512,9 @@ const QUOTA_CODES: [&str; 5] =
 /// The same in a provider's words: Anthropic's spent extra usage (sent as a 400), a
 /// subscription's usage limit, Claude Code's individual spend limit (its five-hour window,
 /// which resets with time; its monthly one is the account's credit, read first), Gemini/Devin
-/// rate-limit or quota exhaustion text, and agy's spent quota.
-const QUOTA_WORDS: [&str; 7] = [
+/// rate-limit or quota exhaustion text, and agy's spent quota ("exhausted your quota", and
+/// "Individual quota reached. … Resets in 28h25m2s.").
+const QUOTA_WORDS: [&str; 8] = [
     "out of extra usage",
     "usage limit",
     "individual spend limit",
@@ -509,6 +522,7 @@ const QUOTA_WORDS: [&str; 7] = [
     "rate limit exceeded",
     "quota exceeded",
     "exhausted your quota",
+    "quota reached",
 ];
 /// The codes of a moved, deprecated, or unavailable model (`TEAM-34`).
 const MODEL_CODES: [&str; 3] = ["model_not_found", "model_deprecated", "model_unavailable"];
@@ -528,8 +542,56 @@ const MODEL_WORDS: [&str; 8] = [
 pub const SAID_MOST: usize = 300;
 
 /// A refusal's words on one line, held to [`SAID_MOST`] characters.
-pub(crate) fn one_line(words: &str) -> String {
+pub fn one_line(words: &str) -> String {
     held(&one_spaced(words), SAID_MOST)
+}
+
+/// When a spent quota resets, where a provider's `words` say it in time from `base_ms` (when
+/// they were written): "Resets in 28h25m2s", "resets in 45m", "reset in 2h 15m", "resets in
+/// 1d 4h", "resets in 3 hours 5 minutes". Each part is a number and its unit (days, hours,
+/// minutes, seconds), spaces or commas between them; what follows them is not read. None where
+/// they say no such time, or a time of nothing.
+pub fn resets_in_ms(words: &str, base_ms: u64) -> Option<u64> {
+    let words = words.to_ascii_lowercase();
+    words
+        .match_indices("reset")
+        .find_map(|(at, found)| {
+            // A word of its own ("presets in 5m" says no reset).
+            if words[..at].ends_with(|c: char| c.is_ascii_alphanumeric()) {
+                return None;
+            }
+            let rest = &words[at + found.len()..];
+            let rest = rest.strip_prefix('s').unwrap_or(rest);
+            let rest = rest.trim_start().strip_prefix("in")?;
+            rest.starts_with(char::is_whitespace).then(|| span_ms(rest)).flatten()
+        })
+        .map(|span| base_ms.saturating_add(span))
+}
+
+/// The time `text` says first, as parts of a number and its unit ([`resets_in_ms`]), in
+/// milliseconds; none where it says none, or nothing.
+fn span_ms(text: &str) -> Option<u64> {
+    let mut rest = text;
+    let mut total: u64 = 0;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        let Ok(count) = rest[..digits].parse::<u64>() else {
+            break;
+        };
+        let after = rest[digits..].trim_start();
+        let letters = after.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(after.len());
+        let unit_ms: u64 = match &after[..letters] {
+            "d" | "day" | "days" => 24 * 60 * 60 * 1000,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 60 * 60 * 1000,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60 * 1000,
+            "s" | "sec" | "secs" | "second" | "seconds" => 1000,
+            _ => break,
+        };
+        total = total.saturating_add(count.saturating_mul(unit_ms));
+        rest = &after[letters..];
+    }
+    (total > 0).then_some(total)
 }
 
 /// The status a provider's words name near their front: "429: …", "OpenAI API error (429): …",
@@ -657,6 +719,15 @@ mod tests {
             (None, None, "error: project_spend_limit_exceeded", Some(Credits)),
             // agy's spent quota resets with time.
             (None, None, "You have exhausted your quota on this model.", Some(Quota)),
+            (
+                None,
+                None,
+                "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 28h25m2s.",
+                Some(Quota),
+            ),
+            // The account's credit is read first, words of a quota among it or not.
+            (None, None, "insufficient_quota: quota reached", Some(Credits)),
+            (None, None, "Monthly spend limit: quota reached for this billing period.", Some(Credits)),
             // One Codex session's own budget is no account's limit: neither credit nor quota.
             (None, Some("session_budget_exceeded"), "This session has exceeded its budget.", None),
             (None, None, "session_budget_exceeded: the session's budget is spent", None),
@@ -697,6 +768,66 @@ mod tests {
         for (status, code, words, want) in cases {
             assert_eq!(refused_for(*status, *code, words), *want, "{status:?} {code:?} {words:?}");
         }
+    }
+
+    #[test]
+    fn a_quotas_reset_is_read_from_the_time_its_words_say_it_resets_in() {
+        const S: u64 = 1000;
+        const M: u64 = 60 * S;
+        const H: u64 = 60 * M;
+        const D: u64 = 24 * H;
+        let base = 1_796_085_000_000;
+        let agy =
+            "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 28h25m2s.";
+        assert_eq!(resets_in_ms(agy, base), Some(base + 28 * H + 25 * M + 2 * S));
+        assert_eq!(resets_in_ms(agy, base), Some(base + 102_302_000));
+        for (words, span) in [
+            ("Resets in 34h13m19s", 34 * H + 13 * M + 19 * S),
+            ("quota spent; resets in 45m", 45 * M),
+            ("RESETS IN 2h 15m.", 2 * H + 15 * M),
+            ("resets in 1d 4h", D + 4 * H),
+            ("Your limit will reset in 90s", 90 * S),
+            ("resets in 3 hours, 5 minutes, then try again", 3 * H + 5 * M),
+            // The first time said is read; what follows it is not.
+            ("resets in 10m (or resets in 2h)", 10 * M),
+            // "reset" said with no time after it, then a time: the time is read.
+            ("Reset pending. Resets in 5m", 5 * M),
+        ] {
+            assert_eq!(resets_in_ms(words, base), Some(base + span), "{words}");
+        }
+        for words in [
+            // No time, a time of nothing, words that are no time, or a unit no part of which is.
+            "Individual quota reached. Please upgrade your subscription.",
+            "Resets in 0s",
+            "resets in a while",
+            "resets in 3 months",
+            "resets in",
+            "resets inside 5m",
+            "presets in 5m",
+            "",
+        ] {
+            assert_eq!(resets_in_ms(words, base), None, "{words}");
+        }
+        // Held at the clock's end, not wrapped round it.
+        assert_eq!(resets_in_ms("resets in 99999999999999999999d", base), None);
+        assert_eq!(resets_in_ms("resets in 9999999999999999d", base), Some(u64::MAX));
+    }
+
+    #[test]
+    fn a_refusal_of_words_says_a_quotas_reset_from_when_they_were_written_and_nothing_else_does() {
+        let base = 1_796_085_000_000;
+        let agy =
+            "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 28h25m2s.";
+        let quota = Refusal::of(None, None, agy, Some(base)).expect("a quota refusal");
+        assert_eq!(quota.refused, Refused::Quota);
+        assert_eq!(quota.said, agy);
+        assert_eq!((quota.at_ms, quota.resets_at_ms), (Some(base), Some(base + 102_302_000)));
+        // Not known when they were written: no reset said.
+        assert_eq!(Refusal::of(None, None, agy, None).and_then(|r| r.resets_at_ms), None);
+        // A credit spent is no quota that resets, whatever its words say.
+        let credits = Refusal::of(Some(402), None, "Payment required. Resets in 2h.", Some(base)).unwrap();
+        assert_eq!((credits.refused, credits.resets_at_ms), (Refused::Credits, None));
+        assert_eq!(Refusal::of(None, None, "upstream 500. Resets in 2h.", Some(base)), None);
     }
 
     #[test]

@@ -82,10 +82,10 @@ async fn an_error_on_a_first_turn_is_told_with_what_the_record_found_by_its_laun
 
     // An error of an earlier turn's is not this one's.
     write(&format!("error {} older trouble", NOW - 10_000));
-    assert_eq!(rt.settled_failure_of(key, Some(NOW_EPOCH)), (None, None));
+    assert_eq!(rt.settled_failure_of(key, Some(NOW_EPOCH), None), (None, None));
     // This turn's, found by its launch, its words on one line as they were said.
     write(&format!("error {} upstream 500;  password: hunter2hunter2", NOW + 500));
-    let failure = rt.settled_failure_of(key, Some(NOW_EPOCH));
+    let failure = rt.settled_failure_of(key, Some(NOW_EPOCH), None);
     assert_eq!(failure.1.as_ref().map(|error| error.said.as_str()), Some("upstream 500; password: hunter2hunter2"));
     assert_eq!(failure.0, None);
 
@@ -299,7 +299,7 @@ async fn an_error_on_a_first_turn_is_told_with_what_the_thread_found_among_its_s
     std::fs::write(day.join("rollout-2026-12-10T10-00-00-t-one.jsonl"), rollout).unwrap();
     assert_eq!(rt.board.ledger().conversation_of(w1.id, key.task).unwrap(), None);
 
-    let failure = rt.settled_failure_of(key, Some(NOW_EPOCH));
+    let failure = rt.settled_failure_of(key, Some(NOW_EPOCH), None);
     assert_eq!(failure.0, None);
     assert_eq!(failure.1.map(|error| error.said), Some("stream disconnected before completion".to_owned()));
     assert_eq!(
@@ -324,4 +324,192 @@ async fn a_second_error_on_the_same_task_in_the_same_round_rests_the_member_and_
     assert_eq!(rest_of(&rt, w1.id), Some((NOW + DEFAULT_QUOTA_COOLDOWN_MS, REPEATED_ERRORS.to_owned())));
     let told = notes_of(&rt, &p, key);
     assert!(told.len() == 1 && !told[0].contains("cooldown"), "{told:?}");
+}
+
+/// What agy says in its terminal as it refuses a turn for its spent quota, before (or without)
+/// writing it in a transcript.
+const AGY_QUOTA_SAID: &str =
+    "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 28h25m2s.";
+/// When [`AGY_QUOTA_SAID`]'s quota resets, said at [`NOW`].
+const AGY_QUOTA_RESETS: u64 = NOW + (28 * 3600 + 25 * 60 + 2) * 1000;
+
+/// The refusal [`AGY_QUOTA_SAID`] is, said at [`NOW`].
+fn agy_quota_said() -> cf_harness::record::Refusal {
+    cf_harness::record::Refusal {
+        refused: cf_harness::record::Refused::Quota,
+        said: AGY_QUOTA_SAID.to_owned(),
+        at_ms: Some(NOW),
+        resets_at_ms: Some(AGY_QUOTA_RESETS),
+    }
+}
+
+/// agy refuses a worker's turn for its spent quota and says so only in its terminal: there is
+/// no transcript, and the worker has no backup. What it said is the refusal: the worker rests
+/// (no more than an hour), and so do the members on agy's Gemini bucket with it, not those on
+/// its other one; its terminal is started again as the quota resets; and whoever owns the task
+/// is told of a refusal, not of a harness's error.
+#[tokio::test]
+async fn agy_quota_reached_said_only_in_its_terminal_rests_a_worker_with_no_backup_and_its_bucket() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = bucket_runtime(tmp.path());
+    let p = project_of(&rt, tmp.path(), "p");
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "agy", Some("gemini-3.1-pro-high"), None);
+    let lead2 = member_on(&rt, &p, "lead2", MemberRole::Lead, "agy", Some("gemini-3-flash"), None);
+    let on_claude = member_on(&rt, &p, "c1", MemberRole::Worker, "agy", Some("claude-opus-4-6"), None);
+    let key = routed_task_on(&rt, &p, &w1);
+    in_error(&rt, key, "p1");
+    // No transcript: the board has not written its conversation down, nor can it find one.
+    assert_eq!(rt.board.ledger().conversation_of(w1.id, key.task).unwrap(), None);
+    // Words that are no refusal are none, and say nothing the record does not.
+    assert_eq!(rt.settled_failure_of(key, Some(NOW_EPOCH), Some("API Error: 500")), (None, None));
+
+    let failure = rt.settled_failure_of(key, Some(NOW_EPOCH), Some(AGY_QUOTA_SAID));
+    assert_eq!(failure, (Some(agy_quota_said()), None));
+    rt.error_stood(key, "p1", 0, Some(AGY_QUOTA_SAID.to_owned()), failure);
+
+    let reason = "quota reached; resets in about 28 h 26 min".to_owned();
+    let rested = Some((NOW + MAX_ACCOUNT_COOLDOWN_MS, reason));
+    assert_eq!(rest_of(&rt, w1.id), rested);
+    assert_eq!(rest_of(&rt, lead2.id), rested, "its Gemini bucket rests with it");
+    assert_eq!(rest_of(&rt, on_claude.id), None, "agy's other bucket does not");
+    let armed = rt.slots().get(&key).and_then(|slot| slot.live.as_ref()).and_then(|live| live.quota_error_until_ms);
+    assert_eq!(armed, Some(EpochMs::from_raw(AGY_QUOTA_RESETS)));
+    // A refusal is no error in a row.
+    assert_eq!(rt.error_streaks.count(w1.id), 0);
+    // Still the worker's: no backup took it.
+    assert_eq!(rt.board.ledger().task(key.task.unwrap()).unwrap().unwrap().assignee, Some(w1.id));
+    let told = notes_of(&rt, &p, key);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].contains("provider refused its turn")
+            && told[0].contains("quota reached; resets in about 28 h 26 min")
+            && told[0].contains(AGY_QUOTA_SAID),
+        "{}",
+        told[0]
+    );
+    assert!(!told[0].contains("harness reported an error"), "{}", told[0]);
+}
+
+/// The same refusal of a standing Lead's own terminal, with no backup to exchange with: the Lead
+/// rests, with the members on its bucket; its terminal is started again as the quota resets; and
+/// its coordinator is told that its provider refused it, not that its harness erred.
+#[tokio::test]
+async fn agy_quota_reached_said_only_in_its_terminal_rests_a_lead_with_no_backup_and_its_bucket() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = bucket_runtime(tmp.path());
+    let p = project_of(&rt, tmp.path(), "p");
+    let lead1 = member_on(&rt, &p, "lead1", MemberRole::Lead, "agy", Some("gemini-3.1-pro-high"), None);
+    let lead2 = member_on(&rt, &p, "lead2", MemberRole::Lead, "agy", Some("gemini-3-flash"), None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "agy", Some("gemini-3-flash"), None);
+    let on_claude = member_on(&rt, &p, "c1", MemberRole::Worker, "agy", Some("claude-opus-4-6"), None);
+    let own = PaneKey::own(lead1.id);
+    in_error(&rt, own, "l1");
+
+    let failure = rt.settled_failure_of(own, Some(NOW_EPOCH), Some(AGY_QUOTA_SAID));
+    assert_eq!(failure, (Some(agy_quota_said()), None));
+    rt.error_stood(own, "l1", 0, Some(AGY_QUOTA_SAID.to_owned()), failure);
+
+    let reason = "quota reached; resets in about 28 h 26 min";
+    let rested = Some((NOW + MAX_ACCOUNT_COOLDOWN_MS, reason.to_owned()));
+    for member in [&lead1, &lead2, &w1] {
+        assert_eq!(rest_of(&rt, member.id), rested, "{}", member.name);
+    }
+    assert_eq!(rest_of(&rt, on_claude.id), None);
+    let armed = rt.slots().get(&own).and_then(|slot| slot.live.as_ref()).and_then(|live| live.quota_error_until_ms);
+    assert_eq!(armed, Some(EpochMs::from_raw(AGY_QUOTA_RESETS)));
+    // No backup was exchanged with: the Lead runs as it did.
+    assert_eq!(rt.board.ledger().switch_of(lead1.id).unwrap(), None);
+    let attention: Vec<String> = rt
+        .board
+        .ledger()
+        .messages_of(p.id)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.from == cf_ledger::Party::Board && m.body.contains("@lead1"))
+        .map(|m| m.body)
+        .collect();
+    assert_eq!(attention.len(), 1, "{attention:?}");
+    assert!(
+        attention[0].contains(&format!("cannot continue ({reason}: {AGY_QUOTA_SAID})"))
+            && attention[0].contains(AGY_QUOTA_SAID),
+        "{}",
+        attention[0]
+    );
+    assert!(!attention[0].contains("harness reported an error"), "{}", attention[0]);
+}
+
+/// A harness whose quota's reset its own command says ([`cf_harness::QuotaResetProbe`]): it
+/// prints the reset, for the model `m1` only.
+#[cfg(unix)]
+struct ProbedHarness;
+
+#[cfg(unix)]
+impl Harness for ProbedHarness {
+    fn id(&self) -> &'static str {
+        "probed"
+    }
+
+    fn program(&self) -> &'static str {
+        "cf4-test-probed"
+    }
+
+    fn flags(&self) -> &'static [Flag] {
+        &[]
+    }
+
+    fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
+        MockHarness("probed").launch(member)
+    }
+
+    fn quota_bucket(&self, model: Option<&str>) -> Option<&'static str> {
+        model.map(|_| "all")
+    }
+
+    fn quota_reset_probe(&self) -> Option<cf_harness::QuotaResetProbe> {
+        fn parse(stdout: &str, model: Option<&str>, now_ms: u64) -> Option<u64> {
+            let at: u64 = stdout.trim().parse().ok()?;
+            (model == Some("m1") && at > now_ms).then_some(at)
+        }
+        Some(cf_harness::QuotaResetProbe { args: &["usage", "--json"], parse })
+    }
+}
+
+/// A spent quota said in a terminal with no time it resets in is asked of its harness's own
+/// command, for the model its member runs, as a refusal its record says is.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_quota_said_in_a_terminal_with_no_reset_asks_its_harnesss_own_command_when_it_resets() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(NOW)), vec![Arc::new(ProbedHarness)]);
+    let p = project_of(&rt, tmp.path(), "p");
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "probed", Some("m1"), None);
+    let key = routed_task_on(&rt, &p, &w1);
+    in_error(&rt, key, "p1");
+    // Found where programs are under the home.
+    let resets = NOW + 2 * 60 * 60 * 1000;
+    let bin = tmp.path().join(".bun/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let program = bin.join("cf4-test-probed");
+    std::fs::write(&program, format!("#!/bin/sh\n[ \"$1 $2\" = 'usage --json' ] && echo {resets}\n")).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let said = "Individual quota reached. Please upgrade your subscription to increase your limits.";
+    let (refusal, error) = rt.settled_failure_of(key, Some(NOW_EPOCH), Some(said));
+    assert_eq!(error, None);
+    let refusal = refusal.expect("a quota refusal");
+    assert_eq!(refusal.refused, cf_harness::record::Refused::Quota);
+    assert_eq!((refusal.at_ms, refusal.resets_at_ms), (Some(NOW), Some(resets)));
+    rt.error_stood(key, "p1", 0, Some(said.to_owned()), (Some(refusal), None));
+    assert_eq!(
+        rest_of(&rt, w1.id),
+        Some((NOW + MAX_ACCOUNT_COOLDOWN_MS, "quota reached; resets in about 2 h 0 min".to_owned()))
+    );
+    let armed = rt.slots().get(&key).and_then(|slot| slot.live.as_ref()).and_then(|live| live.quota_error_until_ms);
+    assert_eq!(armed, Some(EpochMs::from_raw(resets)));
+
+    // Where its command says nothing, the board's default stands.
+    std::fs::remove_file(&program).unwrap();
+    let (refusal, _) = rt.settled_failure_of(key, Some(NOW_EPOCH), Some(said));
+    assert_eq!(refusal.map(|r| (r.refused, r.resets_at_ms)), Some((cf_harness::record::Refused::Quota, None)));
 }

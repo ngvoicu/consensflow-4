@@ -659,10 +659,14 @@ impl BoardRuntime {
             .or(said);
         // Its member cannot run the task: it goes to the member's backup, and whoever owns
         // it is told of that instead. Where its provider refused it for quota or credit, as
-        // its harness's record says, that is why; where it was no refusal and its harness said
-        // nothing of it, what its record says the turn ended in is said.
+        // its harness's record says, or else as its harness said it in its terminal, that is
+        // why; where it was no refusal and its harness said nothing of it, what its record says
+        // the turn ended in is said.
         let me = Arc::clone(&self);
-        let failure = tokio::task::spawn_blocking(move || me.settled_failure_of(key, began)).await.unwrap_or_default();
+        let words = said.clone();
+        let failure = tokio::task::spawn_blocking(move || me.settled_failure_of(key, began, words.as_deref()))
+            .await
+            .unwrap_or_default();
         let me = Arc::clone(&self);
         let _ = tokio::task::spawn_blocking(move || me.error_stood(key, &pane_id, error_seq, said, failure)).await;
     }
@@ -1172,21 +1176,54 @@ impl BoardRuntime {
     /// As [`Self::settled_refusal_of`], with the error the turn ended in where it was no
     /// refusal ([`cf_harness::Harness::record_turn_error`]): what is said of a harness's error
     /// that stood where its harness says nothing of it. Both from one read of the record, and
-    /// each only where it was written since `since_ms`, where that is known.
+    /// each only where it was written since `since_ms`, where that is known. Where the record
+    /// says no refusal of this turn's, or there is none to read (agy refuses a first turn for
+    /// its spent quota before it writes one), what its harness said of the error in its terminal
+    /// (`said`, its status line) is read for one ([`Self::refusal_said`]).
     pub(super) fn settled_failure_of(
         &self,
         key: PaneKey,
         since_ms: Option<EpochMs>,
+        said: Option<&str>,
     ) -> (Option<cf_harness::record::Refusal>, Option<cf_harness::record::TurnError>) {
-        let Some(record) = self.terminal_record(key) else {
-            return (None, None);
-        };
-        let refusal = self.refusal_in(&record, since_ms, true);
-        let error = match refusal {
-            Some(_) => None,
-            None => record.harness.record_turn_error(&record.text).filter(|error| of_this_turn(since_ms, error.at_ms)),
+        let record = self.terminal_record(key);
+        let refusal = record
+            .as_ref()
+            .and_then(|record| self.refusal_in(record, since_ms, true))
+            .or_else(|| self.refusal_said(key, record.as_ref(), said?));
+        let error = match (&refusal, &record) {
+            (None, Some(record)) => {
+                record.harness.record_turn_error(&record.text).filter(|error| of_this_turn(since_ms, error.at_ms))
+            }
+            _ => None,
         };
         (refusal, error)
+    }
+
+    /// The refusal `said` tells, as `key`'s harness said its error in its terminal, written now
+    /// ([`cf_harness::record::Refusal::of`]): a spent quota's reset where its words say it, else
+    /// as its harness's own command says it, where its adapter knows one, as
+    /// [`Self::refusal_in`] asks it. The harness is the one `record` was read of, else the one
+    /// `key`'s member runs. None where it is no refusal.
+    fn refusal_said(
+        &self,
+        key: PaneKey,
+        record: Option<&TerminalRecord>,
+        said: &str,
+    ) -> Option<cf_harness::record::Refusal> {
+        let mut refusal = cf_harness::record::Refusal::of(None, None, said, Some(self.board.now()))?;
+        if refusal.refused == cf_harness::record::Refused::Quota && refusal.resets_at_ms.is_none() {
+            refusal.resets_at_ms = match record {
+                Some(TerminalRecord { harness, text, member }) => {
+                    self.quota_reset_asked(harness.as_ref(), Some(text), member)
+                }
+                None => self.board.ledger().member(key.member).ok().flatten().and_then(|member| {
+                    let harness = self.harnesses.get(member.harness.as_str())?;
+                    self.quota_reset_asked(harness.as_ref(), None, &member)
+                }),
+            };
+        }
+        Some(refusal)
     }
 
     fn refusal_read(
@@ -1214,21 +1251,28 @@ impl BoardRuntime {
             return None;
         }
         if ask_reset && refusal.refused == cf_harness::record::Refused::Quota && refusal.resets_at_ms.is_none() {
-            if let Some(probe) = harness.quota_reset_probe() {
-                // The model it ran on, as its record says, else the one it was launched on.
-                let model =
-                    harness.record_last_used(text).map(|used| used.model).or_else(|| self.runs_on(member).model);
-                refusal.resets_at_ms = crate::models::quota_reset(
-                    &self.cfg.env,
-                    harness.program(),
-                    probe,
-                    model.as_deref(),
-                    self.board.now(),
-                    QUOTA_PROBE_BOUND,
-                );
-            }
+            refusal.resets_at_ms = self.quota_reset_asked(harness.as_ref(), Some(text), member);
         }
         Some(refusal)
+    }
+
+    /// When `member`'s spent quota resets, as `harness`'s own command says it, where its adapter
+    /// knows one ([`cf_harness::Harness::quota_reset_probe`]), within [`QUOTA_PROBE_BOUND`]: for
+    /// the model it ran on, as its record (`text`) says, else the one it was launched on.
+    fn quota_reset_asked(&self, harness: &dyn Harness, text: Option<&str>, member: &Member) -> Option<u64> {
+        let probe = harness.quota_reset_probe()?;
+        let model = text
+            .and_then(|text| harness.record_last_used(text))
+            .map(|used| used.model)
+            .or_else(|| self.runs_on(member).model);
+        crate::models::quota_reset(
+            &self.cfg.env,
+            harness.program(),
+            probe,
+            model.as_deref(),
+            self.board.now(),
+            QUOTA_PROBE_BOUND,
+        )
     }
 
     /// The record of the conversation `key`'s terminal is in, read once (the last

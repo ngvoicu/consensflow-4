@@ -7,7 +7,8 @@
 //! - `PLANNER_RESPONSE`: the model's step — `thinking` (`Who::Reasoning`), `content` (`Who::Agent`),
 //!   `tool_calls` (`Who::Tool`), and `model` (`LastUsed`);
 //! - `ERROR_MESSAGE`: the error a turn ended in (`TurnError`), and a provider's quota, credit or
-//!   model refusal among them (`Refusal`); an ordinary interruption (e.g. Escape) is no refusal.
+//!   model refusal among them (`Refusal`), a spent quota's reset where it says it ("Individual
+//!   quota reached. … Resets in 28h25m2s."); an ordinary interruption (e.g. Escape) is no refusal.
 //!
 //! A step the transcript says again as it goes on (by its `step_index`) is replaced by its latest
 //! snapshot.
@@ -17,8 +18,8 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::record::{
-    iso_ms, lines, one_line, plain_name, refused_for, text_of, tool_call, Draft, Entry, LastUsed, RecordAt,
-    RecordPlace, Refusal, TurnError, TurnFailure, Who,
+    iso_ms, lines, plain_name, text_of, tool_call, Draft, Entry, LastUsed, RecordAt, RecordPlace, Refusal, TurnError,
+    TurnFailure, Who,
 };
 
 /// Where agy keeps the transcript of conversation `name`: in its data folder, the one
@@ -143,8 +144,10 @@ fn failure(text: &str) -> TurnFailure {
                         .and_then(Value::as_u64)
                         .and_then(|s| u16::try_from(s).ok());
                     let code = text_of(Some(&step), "code");
-                    if let Some(refused) = refused_for(status, code, words) {
-                        last.refusal = Some(Refusal { refused, said: one_line(words), at_ms, resets_at_ms: None });
+                    // A spent quota's reset, where its words say it ("Resets in 28h25m2s"), is
+                    // counted from when its step was written: no `agy usage` is asked of it.
+                    if let Some(refusal) = Refusal::of(status, code, words, at_ms) {
+                        last.refusal = Some(refusal);
                     }
                 }
             }

@@ -459,6 +459,33 @@ mod tests {
         assert_eq!(Agy.record_turn_error(include_str!("../../tests/fixtures/records/agy.jsonl")), None);
     }
 
+    /// agy's own spent quota ("Individual quota reached. … Resets in 28h25m2s.") is a quota
+    /// refusal, its reset counted from when its step was written: no `agy usage` is asked.
+    #[test]
+    fn an_individual_quota_reached_is_a_quota_refusal_that_says_when_it_resets() {
+        use crate::record::Refused;
+        let words =
+            "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 28h25m2s.";
+        let user = serde_json::json!({
+            "step_index": 1, "type": "USER_INPUT", "created_at": "2026-12-03T10:00:00Z",
+            "content": "<USER_REQUEST>go on</USER_REQUEST>",
+        })
+        .to_string();
+        let refused = serde_json::json!({
+            "step_index": 2, "source": "SYSTEM", "type": "ERROR_MESSAGE", "status": "DONE",
+            "created_at": "2026-12-03T10:00:05Z", "error": words,
+        })
+        .to_string();
+        let text = [user, refused].join("\n");
+        let written = crate::record::iso_ms("2026-12-03T10:00:05Z").unwrap();
+        let refusal = Agy.record_refusal(&text).expect("a quota refusal");
+        assert_eq!(refusal.refused, Refused::Quota);
+        assert_eq!(refusal.said, words);
+        assert_eq!(refusal.at_ms, Some(written));
+        assert_eq!(refusal.resets_at_ms, Some(written + (28 * 3600 + 25 * 60 + 2) * 1000));
+        assert_eq!(Agy.record_turn_error(&text).map(|error| error.said), Some(words.to_owned()));
+    }
+
     /// A fresh trajectory that resets `step_index` to `0` appends after the prior one instead
     /// of overwriting its front: the in-place `0` update before the reset still replaces, a
     /// reset on a skipped step type still counts, and a non-zero out-of-order update still
