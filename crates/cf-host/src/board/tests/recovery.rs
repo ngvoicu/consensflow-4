@@ -1312,6 +1312,7 @@ fn reopen_after_cut(rt: Arc<BoardRuntime>) -> Arc<BoardRuntime> {
     disk_runtime(&dir)
 }
 
+#[cfg(unix)]
 fn check_early_owner(rt: Arc<BoardRuntime>, key: PaneKey, a: i64, b: i64) {
     let turn = rt.board.ledger().turn_under_way(key.member).unwrap();
     let reply = rt.handle(Some("rg-chief"), Some("p"), None, Some("repeat"), BoardCall::Inbox).unwrap();
@@ -1736,18 +1737,28 @@ async fn delivery_overlap_replay_during_successful_file_write() {
 }
 
 #[cfg(unix)]
+fn file_due_now(rt: &Arc<BoardRuntime>, path: &Path) -> (PaneKey, i64, i64, UptimeMs) {
+    let (key, a, b, due) = early_with_next(rt, "pane", DeliveryDoor::File { path: path.to_owned() });
+    // Idle may have shared the runtime with the process recorder. Expire only
+    // A's grace so B's reservation and the following reports use host uptime.
+    let mut slots = rt.slots();
+    let live = slots.get_mut(&key).unwrap().live.as_mut().unwrap();
+    let early = live.early_read.as_mut().unwrap();
+    early.deliver_at = due.saturating_sub_ms(cf_engine::telling::DOOR_GRACE_MS);
+    let at = rt.uptime_ms();
+    assert!(at >= early.deliver_at);
+    (key, a, b, at)
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn delivery_overlap_working_then_done_during_successful_file_write() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut rt = disk_runtime(tmp.path());
+    let rt = disk_runtime(tmp.path());
     let path = tmp.path().join("line");
     let partial = tmp.path().join("line.partial");
     assert!(cf_process::Program::new("mkfifo").arg(&partial).output().unwrap().success());
-    let (key, a, b, due) = early_with_next(&rt, "pane", DeliveryDoor::File { path: path.clone() });
-    // Advance host uptime past A's grace so reported() cannot precede the reservation.
-    Arc::get_mut(&mut rt).unwrap().began -= Duration::from_secs(10);
-    let at = rt.uptime_ms();
-    assert!(at >= due);
+    let (key, a, b, at) = file_due_now(&rt, &path);
     let (tx, rx) = std::sync::mpsc::channel();
     let writer = rt.clone();
     let write = std::thread::spawn(move || {
@@ -1792,14 +1803,11 @@ async fn delivery_overlap_working_then_done_during_successful_file_write() {
 async fn delivery_overlap_failed_rename_or_new_receipt_during_file_write() {
     for read in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
-        let mut rt = disk_runtime(tmp.path());
+        let rt = disk_runtime(tmp.path());
         let path = tmp.path().join("line");
         let partial = tmp.path().join("line.partial");
         assert!(cf_process::Program::new("mkfifo").arg(&partial).output().unwrap().success());
-        let (key, _, b, due) = early_with_next(&rt, "pane", DeliveryDoor::File { path: path.clone() });
-        Arc::get_mut(&mut rt).unwrap().began -= Duration::from_secs(10);
-        let at = rt.uptime_ms();
-        assert!(at >= due);
+        let (key, _, b, at) = file_due_now(&rt, &path);
         let (tx, rx) = std::sync::mpsc::channel();
         let writer = rt.clone();
         let write = std::thread::spawn(move || {
