@@ -60,6 +60,71 @@
 .foryou[data-empty="true"] .foryou-name,
 .foryou[data-empty="true"] .foryou-status { color: var(--muted); }
 
+/* Use the Board's existing expand control, including when auto-railed. */
+.board-col .col-rail-label:has(.board-rail-report) {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-height: 0;
+  max-height: calc(100% - 4px);
+}
+.board-rail-report {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 0;
+  text-transform: none;
+  letter-spacing: normal;
+  color: var(--amber);
+  font: 600 12px/1.25 var(--ui);
+}
+.board-rail-report span:last-child {
+  min-height: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* On narrow screens the workspace stacks whole columns, giving the rail a full row. */
+@media (max-width: 760px) {
+  .board-col .col-rail-label:has(.board-rail-report) {
+    writing-mode: horizontal-tb;
+    transform: none;
+    max-width: 100%;
+    min-width: 0;
+  }
+  .board-rail-report { min-width: 0; }
+}
+
+/* The same report list appears above the role bands and in Project settings. */
+.board-cooldowns {
+  container-type: inline-size;
+  margin: 0;
+  padding: 0 12px;
+  list-style: none;
+  border: 1px solid rgba(252, 211, 77, .25);
+  border-radius: 8px;
+  background: var(--deep);
+  font: 12px/1.45 var(--ui);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.board-cooldowns li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, .8fr) minmax(0, 1.3fr);
+  gap: 2px 14px;
+  padding: 8px 0;
+}
+.board-cooldowns li + li { border-top: 1px solid var(--line-soft); }
+.cooldown-member { display: flex; flex-wrap: wrap; gap: 0 12px; font: 600 11px/1.55 var(--mono); }
+.cooldown-tasks, .cooldown-backup { font-weight: 400; color: var(--muted); }
+.board-cooldowns strong { color: var(--amber); font-weight: 600; }
+.cooldown-reset { color: var(--muted); }
+@container (max-width: 860px) {
+  .board-cooldowns li { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container (max-width: 500px) {
+  .board-cooldowns li { grid-template-columns: minmax(0, 1fr); }
+}
+
 /* The kanban: a row per member, a column per state. A board too narrow for its columns
    scrolls sideways rather than crush them: the staff column, and each state's room for a
    card's title. */
@@ -336,6 +401,16 @@ tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), tran
 .card-mark { grid-area: result; padding-bottom: 6px; font: 600 11px var(--mono); color: var(--ok); overflow-wrap: anywhere; }
 .card[data-state="reopened"] .card-mark { color: var(--amber); }
 .card[data-state="lined"] .card-mark { color: var(--muted); text-wrap: balance; }
+.card-resting {
+  display: block;
+  margin-top: 5px;
+  font: 600 11px/1.4 var(--ui);
+  color: var(--amber);
+  white-space: pre-line;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+.card .card-resting { margin-top: 2px; }
 .card[data-state="cancelled"] .card-mark { color: var(--muted); }
 .card-result {
   grid-area: result;
@@ -372,6 +447,17 @@ tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), tran
   .card-number { padding: 3px 6px; }
   .card-title, .card-route, .card-mark, .card-result, .card-needs { padding-left: 6px; padding-right: 6px; }
   .card-title { padding-top: 4px; -webkit-line-clamp: 4; }
+}
+/* A short title fits beside the number here, but the queue and wait need the full line. */
+@container (150px < width <= 210px) {
+  .card:has(.card-resting) {
+    grid-template-areas: "number title" "route route" "result result" "needs needs";
+    column-gap: 6px;
+    padding-right: 0;
+  }
+  .card:has(.card-resting) .card-number { padding: 3px 6px; }
+  .card:has(.card-resting) .card-title { padding: 4px 6px 3px 0; }
+  .card:has(.card-resting) :is(.card-route, .card-mark, .card-needs) { padding-inline: 6px; }
 }
 
 /* Medium board (680px–860px): tighten column tracks so all 6 Kanban columns stay visible

@@ -1,12 +1,15 @@
 import { useRef, useState } from "react";
+import type { MemberView } from "../bindings/MemberView";
 import type { MessageView } from "../bindings/MessageView";
 import type { TaskView } from "../bindings/TaskView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import type { InboxShown } from "../state/inboxRead";
 import { PendingApprovalStrip, TaskCard } from "./Board";
+import { useCooldownNow } from "./hooks";
 import { LinkifiedText } from "./markdown";
 import { Dialog } from "./parts";
+import { restingCardWords } from "./words";
 
 /**
  * InboxRead holds the one read, including messages marked read by opening the Inbox.
@@ -236,7 +239,14 @@ function QuestionActions({
 }
 
 /** The tasks of a crowded cell, newest first; one opens as from the board. */
-export function StackDialog({ title, tasks, onOpen, onClose }: { title: string; tasks: TaskView[]; onOpen: (task: TaskView) => void; onClose: () => void }) {
+export function StackDialog({ title, tasks, members = [], onOpen, onClose }: {
+  title: string;
+  tasks: TaskView[];
+  members?: readonly MemberView[];
+  onOpen: (task: TaskView) => void;
+  onClose: () => void;
+}) {
+  const nowMs = useCooldownNow(members, 30_000, tasks);
   return (
     <Dialog labelledBy="stack-title" onClose={onClose}>
       <div className="dialog-form">
@@ -246,7 +256,7 @@ export function StackDialog({ title, tasks, onOpen, onClose }: { title: string; 
         <ul className="cards stack-cards">
           {tasks.map((task) => (
             <li key={task.id}>
-              <TaskCard task={task} onOpen={() => onOpen(task)} />
+              <TaskCard task={task} resting={restingCardWords(task, members, nowMs)} onOpen={() => onOpen(task)} />
             </li>
           ))}
         </ul>

@@ -8,12 +8,13 @@ import { finishedTaskKeepReason } from "./Board";
 import { DELIVERY_LABELS, deliveryStatusOf, formatLocalTime, formatUtcTime, KIND_LABELS, UNKNOWN_TIME, useBoardLog } from "./boardMessages";
 import { HistoryDialog } from "./dialogs/HistoryDialog";
 import { deliveryStatusTitle, LoadOlderMessages } from "./dialogs/TeamInboxDialog";
+import { useCooldownNow } from "./hooks";
 import { keep, kept } from "./layout";
 import { SafeMarkdown } from "./markdown";
 import { Icon, Problem } from "./parts";
 import { roleName } from "./projectForms";
 import { takesTasks } from "./roles";
-import { acceptedAs, columnOf, harnessName, satisfiesNeed, stateWords, taskTerminals } from "./words";
+import { acceptedAs, columnOf, harnessName, restingSlotWords, satisfiesNeed, stateWords, taskTerminals } from "./words";
 
 /** Where the drawer's wide-or-not choice is kept between tasks and runs of the window. */
 const WIDE_KEY = "drawer.wide";
@@ -25,6 +26,13 @@ export const FOLD_CHARS = 1200;
 export const FOLD_LINES = 16;
 export function isLongMessage(body: string): boolean {
   return body.length > FOLD_CHARS || body.split("\n").length > FOLD_LINES;
+}
+
+/** Also covers tasks opened from a stack, where the board shows only the count. */
+function RestingSlot({ task, board }: { task: TaskView; board: BoardView }) {
+  const nowMs = useCooldownNow(board.members, 30_000, [task]);
+  const wait = restingSlotWords(task, board.members, nowMs);
+  return wait ? <span className="card-resting">{wait}</span> : null;
 }
 
 /** The title and actions stay in view while the task scrolls from the brief through to the result. */
@@ -240,6 +248,7 @@ export function TaskDrawer({
           </div>
           <p className="drawer-meta">
             {stands} · {holder ? `assigned to @${holder.name} (${harnessName(holder.harness)})` : task.assignee ? `assigned to @${task.assignee}` : "unassigned"}
+            {task.state === "lined" && task.slotWait?.reason === "resting" ? <RestingSlot task={task} board={board} /> : null}
           </p>
 
           {holder ? (

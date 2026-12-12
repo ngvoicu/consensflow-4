@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { BoardView } from "../bindings/BoardView";
 import type { MemberView } from "../bindings/MemberView";
 import type { ProjectView } from "../bindings/ProjectView";
+import type { TaskView } from "../bindings/TaskView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import type { Link, LinkState } from "../host/link";
@@ -122,16 +123,24 @@ export function useBoard(link: Link, project: string | null, since: number | nul
 const LONGEST_WAIT_MS = 2_147_483_647;
 
 /**
- * The time now, drawn again when the next cooldown among `members` ends, and no later than
+ * The time now, drawn again when the next member or slot cooldown ends, and no later than
  * every `maxWaitMs` until then where a countdown is shown. No timer while none of them rests.
  */
-export function useCooldownNow(members: readonly MemberView[], maxWaitMs = LONGEST_WAIT_MS): number {
+export function useCooldownNow(members: readonly MemberView[], maxWaitMs = LONGEST_WAIT_MS, tasks: readonly TaskView[] = []): number {
   const nowMs = Date.now();
   const [tick, redraw] = useState(0);
-  const ends = members.flatMap((member) => (member.cooldownUntilMs !== undefined && member.cooldownUntilMs > nowMs ? [member.cooldownUntilMs] : []));
-  const earliest = ends.length > 0 ? Math.min(...ends) : null;
+  let earliest = Infinity;
+  for (const { cooldownUntilMs } of members) {
+    if (cooldownUntilMs !== undefined && cooldownUntilMs > nowMs) earliest = Math.min(earliest, cooldownUntilMs);
+  }
+  for (const task of tasks) {
+    const wait = task.slotWait;
+    if (task.state === "lined" && wait?.reason === "resting" && wait.until_ms !== undefined && wait.until_ms > nowMs) {
+      earliest = Math.min(earliest, wait.until_ms);
+    }
+  }
   useEffect(() => {
-    if (earliest === null) {
+    if (!Number.isFinite(earliest)) {
       return;
     }
     // At least 1 ms: a timer that fires a moment early waits out the rest, and does not spin.

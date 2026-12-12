@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { MemberView } from "../bindings/MemberView";
 import type { TaskView } from "../bindings/TaskView";
-import { acceptedAs, COLUMNS, cooldownWords, notRunningWords, runsNow, memberLine, memberNow, stoppedOrStartedBut, unsaid, stateWords } from "./words";
+import { acceptedAs, COLUMNS, cooldownDetails, cooldownWords, notRunningWords, runsNow, memberLine, memberNow, stoppedOrStartedBut, unsaid, stateWords } from "./words";
 
 const member = (over: Partial<MemberView>): MemberView => ({
   name: "w1",
@@ -89,25 +89,74 @@ describe("the window's words", () => {
     expect(memberNow(member({ ...off, role: "chief", off: "ended" }))).toEqual({ text: "Terminal closed", lamp: "out" });
   });
 
-  it("says why a member rests and how long is left, as cf4 does, and nothing once the rest is over", () => {
+  it("counts down the board's pause and says nothing once the rest is over", () => {
     const NOW = 1_000_000_000;
     const [MIN, HOUR, DAY] = [60_000, 3_600_000, 86_400_000];
-    const left = (ms: number, reason = "quota reached") => cooldownWords(member({ cooldownReason: reason, cooldownUntilMs: NOW + ms }), NOW);
-    expect(left(1)).toBe("quota reached, <1m left");
-    expect(left(MIN - 1)).toBe("quota reached, <1m left");
-    expect(left(MIN)).toBe("quota reached, ~1m left");
-    expect(left(14 * MIN + 59_999)).toBe("quota reached, ~14m left");
-    expect(left(HOUR)).toBe("quota reached, ~1h left");
-    expect(left(2 * HOUR + 5 * MIN)).toBe("quota reached, ~2h 5m left");
-    expect(left(DAY + 59 * MIN)).toBe("quota reached, ~1d left");
-    expect(left(DAY + 22 * HOUR + 59 * MIN)).toBe("quota reached, ~1d 22h left");
-    // The board's next try stands in for the provider's own, later reset.
-    expect(left(14 * MIN, "quota reached; resets in about 70 h 5 min")).toBe("quota reached, ~14m left");
-    // No end said: the reason as the host gave it. Over, or no cooldown: nothing.
-    expect(cooldownWords(member({ cooldownReason: "quota reached; resets in about 1 h 5 min" }), NOW)).toBe("quota reached; resets in about 1 h 5 min");
+    const left = (ms: number) => cooldownWords(member({ cooldownReason: "Fable limit reached", cooldownUntilMs: NOW + ms }), NOW);
+    expect(left(1)).toBe("Reported · Fable limit reached · Board pause ends in <1m");
+    expect(left(MIN - 1)).toBe("Reported · Fable limit reached · Board pause ends in <1m");
+    expect(left(MIN)).toBe("Reported · Fable limit reached · Board pause ends in ~1m");
+    expect(left(14 * MIN + 59_999)).toBe("Reported · Fable limit reached · Board pause ends in ~14m");
+    expect(left(HOUR)).toBe("Reported · Fable limit reached · Board pause ends in ~1h");
+    expect(left(2 * HOUR + 5 * MIN)).toBe("Reported · Fable limit reached · Board pause ends in ~2h 5m");
+    expect(left(DAY + 59 * MIN)).toBe("Reported · Fable limit reached · Board pause ends in ~1d");
+    expect(left(DAY + 22 * HOUR + 59 * MIN)).toBe("Reported · Fable limit reached · Board pause ends in ~1d 22h");
     expect(left(0)).toBeNull();
     expect(left(-MIN)).toBeNull();
     expect(cooldownWords(member({ cooldownUntilMs: NOW + MIN }), NOW)).toBeNull();
+  });
+
+  it("keeps the original provider estimate distinct from the board's deadline and omits absent details", () => {
+    const why = (cooldownReason: string) => cooldownDetails(member({ cooldownReason }), 0);
+    expect(why("quota reached; resets in about 1 h 5 min")).toEqual({
+      reason: "quota reached (scope unknown)", pause: null, reset: "Provider reset ~1h 5m after refusal",
+    });
+    expect(why("Opus limit reached · routing pause 60 min · provider reset about 8 h 0 min after refusal")).toEqual({
+      reason: "Opus limit reached", pause: null, reset: "Provider reset ~8h after refusal",
+    });
+    expect(why("account quota reached · routing pause 7 min · provider reset about 0 h 7 min after refusal")?.reset).toBe("Provider reset ~7m after refusal");
+    expect(why("account out of credit · routing pause 60 min")).toEqual({ reason: "account out of credit", pause: null, reset: null });
+    expect(why("harness reported an error: private details")).toEqual({ reason: "harness reported an error", pause: null, reset: null });
+    expect(why("quota reached; resets in about unknown\nprivate details")?.reset).toBeNull();
+  });
+
+  it.each([
+    ["Fable limit reached", "Fable limit reached", "Provider reset unknown"],
+    ["Opus limit reached", "Opus limit reached", "Provider reset unknown"],
+    ["Sonnet limit reached", "Sonnet limit reached", "Provider reset unknown"],
+    ["Haiku limit reached", "Haiku limit reached", "Provider reset unknown"],
+    ["account quota reached", "account quota reached", "Provider reset unknown"],
+    ["account out of credit", "account out of credit", null],
+    ["quota reached", "quota reached (scope unknown)", "Provider reset unknown"],
+  ])("uses the current local deadline for the host heading %s", (heading, reason, reset) => {
+    const now = 1_800_000_000_000;
+    const who = member({ harness: "claude", cooldownReason: `${heading} · routing pause 60 min`, cooldownUntilMs: now + 42_000 });
+    expect(cooldownDetails(who, now)).toEqual({ reason, pause: "Board pause ends in <1m", reset });
+    expect(cooldownDetails(who, now + 42_000)).toBeNull();
+  });
+
+  it("describes a Google member's local pause when there is no task and no provider estimate", () => {
+    const now = 1_800_000_000_000;
+    const ad1 = member({
+      name: "ad1", role: "advisor", harness: "pi", model: "google-ai-ultra/gemini-4-carbon",
+      running: false, paneId: null, off: "ready", cooldownReason: "quota reached", cooldownUntilMs: now + 11 * 60_000,
+    });
+    expect(cooldownDetails(ad1, now)).toEqual({
+      reason: "quota reached (scope unknown)", pause: "Board pause ends in ~11m", reset: "Provider reset unknown",
+    });
+    expect(cooldownWords(ad1, now)).toBe("Reported · quota reached (scope unknown) · Board pause ends in ~11m");
+  });
+
+  it("counts down the Fable pause independently of the provider estimate", () => {
+    const now = 1_800_000_000_000;
+    const fe2 = member({
+      name: "fe2", harness: "claude", model: "claude-fable-5-2", cooldownUntilMs: now + 15 * 60_000,
+      cooldownReason: "Fable limit reached · routing pause 60 min · provider reset about 70 h 5 min after refusal",
+    });
+    expect(cooldownDetails(fe2, now + 60_000)).toEqual({
+      reason: "Fable limit reached", pause: "Board pause ends in ~14m", reset: "Provider reset ~70h 5m after refusal",
+    });
+    expect(cooldownWords(fe2, now)).toBe("Reported · Fable limit reached · Board pause ends in ~15m");
   });
 
   it("does not call a resting member ready, and leaves every other state as it is", () => {

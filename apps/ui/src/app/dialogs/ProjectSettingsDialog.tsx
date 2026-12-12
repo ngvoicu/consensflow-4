@@ -5,6 +5,8 @@ import type { MemberView } from "../../bindings/MemberView";
 import type { Tier } from "../../bindings/Tier";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
+import { Cooldowns } from "../Cooldowns";
+import { useCooldownNow } from "../hooks";
 import { type Own, pickWaits, useModels } from "../models";
 import { Dialog } from "../parts";
 import {
@@ -88,6 +90,7 @@ export function ProjectSettingsDialog({
   const { harnesses, problem: harnessProblem } = useHarnesses(bridge);
   const models = useModels(bridge, harnesses);
   const project = board.project;
+  const nowMs = useCooldownNow(board.members, 30_000, board.tasks);
   const order = (member: MemberView) =>
     member.role === "chief"
       ? 0
@@ -107,7 +110,7 @@ export function ProjectSettingsDialog({
       const role = member.role as SlotRole;
       const backup = backupOf(member.name);
       const fireDisabledReason = role === "lead" ? null : takingFireRefusal(board, member, backup);
-      const cooldown = cooldownWords(member);
+      const cooldown = cooldownWords(member, nowMs);
       const activeTask = board.tasks.find(
         (t) =>
           t.assignee === member.name &&
@@ -127,7 +130,7 @@ export function ProjectSettingsDialog({
           : member.running
             ? "running"
             : cooldown
-              ? `cooldown (${cooldown})`
+              ? ""
               : role === "lead"
                 ? "ready on demand"
                 : "ready";
@@ -138,6 +141,7 @@ export function ProjectSettingsDialog({
         runsOn: runsOnLine(member),
         state,
         backup: backup?.name ?? null,
+        backupCooldown: backup && cooldownWords(backup, nowMs),
         running: member.running,
         cooldown,
         fireDisabledReason,
@@ -680,7 +684,15 @@ export function ProjectSettingsDialog({
     </form>
   ) : null;
 
-  const coordStatus = (member: MemberView) => (member.running ? "running" : member.stopped ? "stopped" : "not started");
+  const coordStatus = (member: MemberView) => {
+    const report = cooldownWords(member, nowMs);
+    return (
+      <>
+        <span className="member-meta">{member.running ? "running" : member.stopped ? "stopped" : "not started"}</span>
+        {report ? <span className="member-cooldown">{report}</span> : null}
+      </>
+    );
+  };
   const otherLeads = firingLead ? standingLeads.filter((lead) => lead.name !== firingLead.name) : [];
   const firingBackup = firingLead ? backupOf(firingLead.name) : null;
   const leadFirePanel = firingLead ? (
@@ -768,6 +780,7 @@ export function ProjectSettingsDialog({
             {project.name} · {project.dir} (right-click the project in the sidebar to rename or describe).
           </p>
         </div>
+        <Cooldowns board={board} nowMs={nowMs} />
         <fieldset className="project-section">
           <legend>Leadership</legend>
           <p className="dialog-help">
@@ -792,7 +805,7 @@ export function ProjectSettingsDialog({
                   {chief.ownHands ? " · own hands" : ""}
                 </span>
                 <span className="member-meta">{runsOnLine(chief)}</span>
-                <span className="member-meta">{coordStatus(chief)}</span>
+                {coordStatus(chief)}
                 <span className="slot-tools">
                   <button
                     type="button"
@@ -839,7 +852,7 @@ export function ProjectSettingsDialog({
                   </div>
                   <span className="member-meta">read-only · approval-gated drafts to Chief</span>
                   <span className="member-meta">{runsOnLine(counsel)}</span>
-                  <span className="member-meta">{coordStatus(counsel)}</span>
+                  {coordStatus(counsel)}
                   {confirmingThis ? (
                     <div className="slot-fire-confirm" role="group" aria-label={`Confirm firing ${counsel.name}`}>
                       <span>Fire @{counsel.name}? Pending drafts will be declined.</span>

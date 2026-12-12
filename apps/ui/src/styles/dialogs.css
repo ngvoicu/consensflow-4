@@ -476,7 +476,12 @@ dialog.dialog-wide .project-section { padding: 14px 18px 16px; gap: 12px; }
 }
 .slot-tools { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 4px; }
 .slot-tools .quiet-button, .slot-empty .quiet-button, .slot-fire-confirm .quiet-button, .slot-fire-confirm .danger-button { padding: 3px 9px; font-size: 11px; }
-.member-cooldown { color: var(--amber); }
+.member-cooldown {
+  color: var(--amber);
+  font: 500 12px/1.45 var(--ui);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
 .dialog-note[role="status"] { color: var(--ok); }
 .dialog-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; align-items: center; }
 .dialog-actions > .danger-button:first-child { margin-right: auto; }

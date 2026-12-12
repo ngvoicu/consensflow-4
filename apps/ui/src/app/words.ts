@@ -72,30 +72,96 @@ export function stateWords(task: TaskView, holder?: MemberView | null, shownNeed
 /** Member status lamp driven directly by host `running` + `status` / `off` (`CCB-22`), and its cooldown (`TEAM-34`). */
 export type Lamp = "working" | "waiting" | "idle" | "unknown" | "out" | "stopped" | "paused" | "ready" | "cooldown";
 
-/** How long is left until `untilMs`, as `cf4` says it: `<1m left`, `~14m left`, `~2h 5m left`, `~1d 22h left`. */
-function timeLeft(untilMs: number, nowMs: number): string {
+/** Neither a member deadline nor SlotWait schedules a retry. Both describe a local pause. */
+function boardPause(untilMs: number, nowMs: number): string {
   const all = Math.floor((untilMs - nowMs) / 60_000);
   const [days, hours, minutes] = [Math.floor(all / 1440), Math.floor(all / 60) % 24, all % 60];
-  if (days > 0) {
-    return hours > 0 ? `~${days}d ${hours}h left` : `~${days}d left`;
-  }
-  if (hours > 0) {
-    return minutes > 0 ? `~${hours}h ${minutes}m left` : `~${hours}h left`;
-  }
-  return minutes > 0 ? `~${minutes}m left` : "<1m left";
+  const duration = days ? [`${days}d`, hours && `${hours}h`] : [hours && `${hours}h`, minutes && `${minutes}m`];
+  const left = all ? `~${duration.filter(Boolean).join(" ")}` : "<1m";
+  return `Board pause ends in ${left}`;
 }
 
 /**
- * Why a member rests, with how long its rest has left when the host says when it ends; `null`
- * with no cooldown, or one already over. The countdown stands in for the provider's own
- * "; resets in about …", which may be later than the board's next try.
+ * The board's deadline counts down. Both versions of the host's provider estimate are
+ * durations from the original refusal, with no report timestamp in MemberView. A legacy
+ * backup's reason may also have the harness's private words appended after ": ".
  */
+export function cooldownDetails(member: MemberView, nowMs: number) {
+  const { cooldownReason, cooldownUntilMs } = member;
+  if (!cooldownReason || (cooldownUntilMs !== undefined && cooldownUntilMs <= nowMs)) return null;
+  const summary = cooldownReason.split(/: |[\r\n]/, 1)[0]?.trim() ?? "";
+  const [heading] = summary.split(/; resets in about | · routing pause | · provider reset /, 1);
+  if (!heading) return null;
+  const reset = /(?:; resets in about | · provider reset about )(\d+) h (\d+) min(?: after refusal)?$/.exec(summary);
+  const estimate = reset && [Number(reset[1]) && `${reset[1]}h`, Number(reset[2]) && `${reset[2]}m`].filter(Boolean).join(" ");
+  // These are the board's headings. A bare quota report names neither an account nor a
+  // model limit. Even when the board supplies its own timer, a reset can be unknown.
+  const unscoped = /^quota (reached|exhausted)$/i.test(heading);
+  const quota = unscoped || heading === "account quota reached" || heading.endsWith(" limit reached");
+  return {
+    reason: unscoped ? `${heading} (scope unknown)` : heading,
+    pause: cooldownUntilMs === undefined ? null : boardPause(cooldownUntilMs, nowMs),
+    reset: estimate ? `Provider reset ~${estimate} after refusal` : quota && cooldownUntilMs !== undefined ? "Provider reset unknown" : null,
+  };
+}
+
+/** Short form for a member's own row and settings. */
 export function cooldownWords(member: MemberView, nowMs = Date.now()): string | null {
-  const { cooldownReason: reason, cooldownUntilMs: untilMs } = member;
-  if (!reason || (untilMs !== undefined && untilMs <= nowMs)) {
-    return null;
+  const cooldown = cooldownDetails(member, nowMs);
+  return cooldown && ["Reported", cooldown.reason, cooldown.pause].filter(Boolean).join(" · ");
+}
+
+/** Configuration identifies the affected member. Only the host's reason can name a breached limit. */
+export function cooldownMember(name: string, member?: MemberView): string {
+  const model = member && member.startedOn === null ? member.modelName || member.model : null;
+  return model ? `@${name} · ${model}` : `@${name}`;
+}
+
+/** Only the slot wait names the resting primaries. A routed task can be in a different member's row. */
+export function restingNames(task: TaskView, nowMs: number): string[] {
+  const wait = task.slotWait;
+  if (task.state !== "lined" || wait?.reason !== "resting" || (wait.until_ms !== undefined && wait.until_ms <= nowMs)) return [];
+  return wait.member.split(",").map((part) => part.trim()).filter(Boolean);
+}
+
+function restingMembers(task: TaskView, members: readonly MemberView[], nowMs: number) {
+  return restingNames(task, nowMs).flatMap((name) => {
+    const member = members.find((one) => one.name === name);
+    if (member?.cooldownUntilMs !== undefined && member.cooldownUntilMs <= nowMs) return [];
+    return [{ name, member, details: member && cooldownDetails(member, nowMs) }];
+  });
+}
+
+/** The queue label already names an explicit assignee. Routed waits must name their own members. */
+export function restingCardWords(task: TaskView, members: readonly MemberView[], nowMs: number): string | null {
+  if (task.state !== "lined" || task.slotWait?.reason !== "resting") return null;
+  const lines: string[] = [];
+  const byReason = new Map<string, string[]>();
+  for (const { name, details } of restingMembers(task, members, nowMs)) {
+    const reason = details?.reason ?? "Cooling down";
+    if (name === task.assignee) {
+      lines.push(reason);
+    } else {
+      const names = byReason.get(reason) ?? [];
+      names.push(`@${name}`);
+      byReason.set(reason, names);
+    }
   }
-  return untilMs === undefined ? reason : `${reason.split("; resets in about ")[0]}, ${timeLeft(untilMs, nowMs)}`;
+  for (const [reason, names] of byReason) lines.push(`${names.join(", ")} · ${reason}`);
+  return lines.join("\n") || null;
+}
+
+/** Drawer detail. A backup can free the slot earlier than the named member's own deadline. */
+export function restingSlotWords(task: TaskView, members: readonly MemberView[], nowMs: number): string | null {
+  const wait = task.slotWait;
+  if (wait?.reason !== "resting") return null;
+  const lines: string[] = [];
+  for (const { name, member, details } of restingMembers(task, members, nowMs)) {
+    lines.push(cooldownMember(name, member), details ? `Reported · ${details.reason}` : "Cooling down");
+  }
+  if (!lines.length) return null;
+  if (wait.until_ms !== undefined) lines.push(boardPause(wait.until_ms, nowMs));
+  return lines.join("\n");
 }
 
 /** Current status text and lamp state for a member (strictly host-driven; no `holdsTask` heuristics). */

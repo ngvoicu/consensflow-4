@@ -16,6 +16,7 @@ import {
 import { InboxRead, type InboxShown } from "../state/inboxRead";
 import { BoardPage } from "./Board";
 import { ChiefColumn } from "./ChiefColumn";
+import { BoardRailReports } from "./Cooldowns";
 import { InboxDialog, StackDialog } from "./Dialogs";
 import { AddMachineDialog } from "./dialogs/AddMachineDialog";
 import { MachineSettingsDialog } from "./dialogs/MachineSettingsDialog";
@@ -110,7 +111,9 @@ export function App({
   const since = state.kind === "connected" ? state.since : null;
   const { projects, problem: projectsProblem } = useProjects(link, since, sessionScope);
   const [project, setProject] = useState<string | null>(null);
-  const { board, problem: boardProblem, refresh } = useBoard(link, project, since, sessionScope);
+  const { board: loadedBoard, problem: boardProblem, refresh } = useBoard(link, project, since, sessionScope);
+  // A project selection renders once before the previous watch is cleared.
+  const board = loadedBoard?.project.slug === project ? loadedBoard : null;
   // Shown worker terminals per project: persists across project switching.
   const [shownIn, setShownIn] = useState<Record<string, string[]>>({});
   const [reveal, setReveal] = useState<{ member: string; task: string | null; n: number } | null>(null);
@@ -826,6 +829,7 @@ export function App({
                   {boardCol?.collapsed ? (
                     <button type="button" className="col-rail-label" onClick={() => toggleWorkspaceColumn(boardCol)} title="Expand Board">
                       Board
+                      {board && !boardProblem ? <BoardRailReports members={board.members} /> : null}
                     </button>
                   ) : null}
                   <div className="col-body board" tabIndex={0} role="region" aria-label="Task board">
@@ -1066,6 +1070,7 @@ export function App({
         <StackDialog
           title={dialog.title}
           tasks={openStack}
+          members={board.members}
           onOpen={(one) => {
             setDialog(null);
             setOpenTask(one.id);

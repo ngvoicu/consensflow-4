@@ -6,7 +6,7 @@
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BoardCall } from "../bindings/BoardCall";
 import type { BoardView } from "../bindings/BoardView";
 import type { HostResponse } from "../bindings/HostResponse";
@@ -170,6 +170,7 @@ afterEach(() => {
   root = null;
   calls.length = 0;
   document.body.replaceChildren();
+  vi.useRealTimers();
 });
 
 const drawn = async (node: React.ReactNode) => {
@@ -346,10 +347,71 @@ describe("Project settings: Leadership & team slots", () => {
     ];
     const page = await drawn(<ProjectSettingsDialog bridge={bridge} board={board(cooled)} onChanged={() => undefined} onClose={() => undefined} />);
     const card = cell(page, "standard worker").querySelector(".slot-card");
-    expect(words(card)).toContain("cooldown: its model is unavailable or has been moved");
+    expect(words(card)).toContain("Reported · its model is unavailable or has been moved");
+    expect(words(card).match(/its model is unavailable/g)).toHaveLength(1);
     await press(page, "Try w1 again now");
     expect(calls.filter((call) => call.call === "memberStart")).toEqual([{ call: "memberStart", name: "w1" }]);
     expect(words(page.querySelector("[role=status]"))).toBe("@w1 cooldown cleared.");
+  });
+
+  it("uses the same report across harnesses and roles without adding recovery controls to leaders or backups", async () => {
+    const report = (name: string, harness: string, over: Partial<MemberView> = {}) => member(name, {
+      harness, model: `${harness}-model`, modelName: null, cooldownReason: "account out of credit: private reply",
+      cooldownUntilMs: Date.now() + 240_000, ...over,
+    });
+    const team = [
+      report("chief", "codex", { role: "chief", tier: null }),
+      report("counsel", "muse", { role: "counsel", tier: null }),
+      report("lead1", "devin", { role: "lead", tier: null }),
+      report("w1", "pi", { running: true }),
+      report("w1-backup", "agy", { backupOf: "w1" }),
+      report("fe2", "claude", { role: "frontend" }),
+    ];
+    const page = await drawn(<ProjectSettingsDialog bridge={bridge} board={board(team)} onChanged={() => undefined} onClose={() => undefined} />);
+    const rows = [...page.querySelectorAll(".board-cooldowns li")];
+    expect(rows).toHaveLength(team.length);
+    for (const who of team) {
+      const row = rows.find((el) => words(el).includes(`@${who.name} · ${who.model}`));
+      expect(row?.querySelector("strong")?.textContent).toBe("Reported · account out of credit");
+    }
+    expect(page.querySelectorAll(".member-cooldown")).toHaveLength(team.length);
+    expect(words(page.querySelector('[data-member="w1"]'))).toContain("running");
+    expect(words(page.querySelector('[data-member="w1"]'))).toContain("backup @w1-backup");
+    expect(words(page)).not.toMatch(/private reply|Provider reset|quota reached|limit reached/);
+    expect([...page.querySelectorAll('button[aria-label^="Try "]')].map((el) => el.getAttribute("aria-label")).sort())
+      .toEqual(["Try fe2 again now", "Try lead1 again now", "Try w1 again now"]);
+  });
+
+  it("counts down in open Settings, removes expired reports and drops a recovered member on refresh", async () => {
+    const now = 1_800_000_000_000;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], now });
+    const active = member("fe2", {
+      role: "frontend", harness: "claude", model: "fable", modelName: "Fable",
+      cooldownReason: "Fable limit reached · routing pause 60 min · provider reset about 3 h 5 min after refusal",
+      cooldownUntilMs: now + 75_000,
+    });
+    const settings = (who: MemberView) => (
+      <ProjectSettingsDialog bridge={bridge} board={board([who])} onChanged={() => undefined} onClose={() => undefined} />
+    );
+    const page = await drawn(settings(active));
+    const dialog = page.querySelector("dialog");
+    const card = page.querySelector('.slot-card[data-member="fe2"]')!;
+    expect(words(card)).toContain("Reported · Fable limit reached · Board pause ends in ~1m");
+    expect(words(page.querySelector(".board-cooldowns"))).toContain("Provider reset ~3h 5m after refusal");
+    act(() => void vi.advanceTimersByTime(30_000));
+    expect(words(card)).toContain("Board pause ends in <1m");
+    expect(words(page.querySelector(".board-cooldowns"))).toContain("Provider reset ~3h 5m after refusal");
+    act(() => void vi.advanceTimersByTime(45_000));
+    expect(page.querySelector(".board-cooldowns, .member-cooldown, [aria-label^='Try ']")).toBeNull();
+    expect(words(card)).toContain("ready");
+    await act(async () => root?.render(settings({ ...active, cooldownUntilMs: now + 180_000 })));
+    expect(words(card)).toContain("Fable limit reached");
+    await act(async () => root?.render(settings(member("fe2", { role: "frontend" }))));
+    expect(page.querySelector("dialog")).toBe(dialog);
+    expect(page.querySelector(".board-cooldowns, .member-cooldown, [aria-label^='Try ']")).toBeNull();
+    expect(words(page)).not.toMatch(/Fable limit|reset ~|Board pause/);
+    expect(calls.some((call) => call.call === "memberStart")).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("fires a lead with optional handover to another standing lead (never Chief)", async () => {

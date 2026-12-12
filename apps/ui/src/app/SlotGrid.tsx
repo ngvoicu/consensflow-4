@@ -16,6 +16,8 @@ export interface SlotCard {
   running?: boolean;
   /** Active cooldown reason bypassing this member for its backup (`TEAM-34`). */
   cooldown?: string | null;
+  /** The backup has its own report, independent of the primary's controls. */
+  backupCooldown?: string | null;
   /** Exact board refusal reason disabling Fire while the member (or its backup) holds an active task. */
   fireDisabledReason?: string | null;
   /** Whether clicking Fire uses the caller's custom handover panel (Leads) instead of inline confirm. */
@@ -128,9 +130,10 @@ export function SlotGrid({
           </button>
         </div>
         <span className="member-meta">{card.runsOn}</span>
-        <span className="member-meta">{card.state}</span>
-        {card.cooldown ? <span className="member-meta member-cooldown">cooldown: {card.cooldown}</span> : null}
+        {card.state ? <span className="member-meta">{card.state}</span> : null}
+        {card.cooldown ? <span className="member-cooldown">{card.cooldown}</span> : null}
         {card.backup ? <span className="member-meta">backup @{card.backup}</span> : null}
+        {card.backupCooldown ? <span className="member-cooldown">{card.backupCooldown}</span> : null}
         {isConfirming ? (
           <div className="slot-fire-confirm" role="group" aria-label={`Confirm firing ${card.name}`}>
             <span>Fire @{card.name}?</span>
