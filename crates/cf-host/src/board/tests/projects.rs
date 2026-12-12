@@ -364,6 +364,99 @@ fn epoch_and_uptime_ms_saturate_at_both_ends() {
     assert_eq!(late.saturating_add_ms(u64::MAX), UptimeMs::from_raw(u64::MAX));
 }
 
+#[tokio::test]
+async fn reassigning_a_lined_task_starts_it_once_when_its_needs_are_met() {
+    use cf_ledger::Party;
+    use cf_proto::{MessageKind, TaskState};
+
+    #[derive(Default)]
+    struct Starts(std::sync::Mutex<Vec<PathBuf>>);
+    impl Harness for Starts {
+        fn id(&self) -> &'static str {
+            "mock"
+        }
+        fn flags(&self) -> &'static [Flag] {
+            &[]
+        }
+        fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
+            self.0.lock().unwrap().push(member.launch_dir.to_owned());
+            MockHarness("mock").launch(member)
+        }
+    }
+
+    for needs_a in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let starts = Arc::new(Starts::default());
+        let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(NOW)), vec![starts.clone()]);
+        let p = project_of(&rt, tmp.path(), "p");
+        let ledger = rt.board.ledger();
+        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+        let old = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+        let new = member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None, None);
+        ledger.run_grant_issue("rg-chief", chief.id, None, 1, NOW).unwrap();
+        let live = dummy_live_pane("chief-pane", "rg-chief", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
+        rt.slots().insert(PaneKey::own(chief.id), TerminalSlot { live: Some(live), ..Default::default() });
+        let call = |op| rt.handle(Some("rg-chief"), Some("p"), None, None, op).unwrap();
+        let create = |title: &str, needs| {
+            call(BoardCall::TaskNew {
+                title: title.into(),
+                brief: "Build it".into(),
+                assignee: Some("w1".into()),
+                tier: None,
+                role: None,
+                needs,
+                after: None,
+                for_feature: None,
+            })
+        };
+        create("A", None);
+        // Consume A's assignment so that delivery below can only start B.
+        rt.board.inbox(&Caller::Member(old.clone()), &p).unwrap();
+        create("B", needs_a.then(|| vec!["T-1".into()]));
+        let check = |state, member| {
+            let b = ledger.task(2).unwrap().unwrap();
+            assert_eq!((b.id, b.state, b.assignee), (2, state, Some(member)));
+            assert_eq!(ledger.task_dependencies_of(2).unwrap(), if needs_a { vec![1] } else { vec![] });
+        };
+        check(TaskState::Lined, old.id);
+        assert!(ledger.open_task_of(new.id).unwrap().is_none());
+        let pass = || {
+            rt.board.give_all_in_line().unwrap();
+            rt.deliver();
+        };
+        call(BoardCall::TaskAssign { task_id: "T-2".into(), member: "w2".into() });
+        if needs_a {
+            check(TaskState::Lined, new.id);
+            pass();
+            check(TaskState::Lined, new.id);
+            // Only A's original assignment, no assignment for B or notice to anyone.
+            let messages = ledger.messages_of(p.id).unwrap();
+            assert_eq!(messages.len(), 1);
+            assert_eq!((messages[0].kind, messages[0].task_id), (MessageKind::Task, Some(1)));
+            assert!(starts.0.lock().unwrap().is_empty());
+            rt.board.task_finish(&Caller::Member(old.clone()), Some(1), "done").unwrap();
+            rt.board.inbox(&Caller::Member(chief.clone()), &p).unwrap();
+            pass();
+            check(TaskState::Lined, new.id);
+            assert_eq!(ledger.messages_of(p.id).unwrap().len(), 2, "only A's assignment and result");
+            assert!(starts.0.lock().unwrap().is_empty());
+            call(BoardCall::TaskAccept { task_id: "T-1".into() });
+            assert!(ledger.open_task_of(old.id).unwrap().is_none());
+        }
+        // With no need, the move itself must give B out even while w1 holds A.
+        check(TaskState::Queued, new.id);
+        rt.deliver();
+        let dir = rt.launch_dir(&p, &new, PaneKey { member: new.id, task: Some(2) });
+        assert_eq!(starts.0.lock().unwrap().as_slice(), std::slice::from_ref(&dir));
+        rt.board.inbox(&Caller::Member(new.clone()), &p).unwrap();
+        pass();
+        let messages = ledger.messages_of(p.id).unwrap();
+        let given = messages.iter().filter(|m| m.kind == MessageKind::Task && m.task_id == Some(2));
+        assert_eq!(given.map(|m| m.to).collect::<Vec<_>>(), [Party::Member(new.id)]);
+        assert_eq!(starts.0.lock().unwrap().as_slice(), [dir]);
+    }
+}
+
 /// An accept retried with its `op_id` while the first try still holds the board's turn (the task
 /// finished, its terminal being ended, its receipt not yet written) waits for that turn and is
 /// given the first try's reply, where the look before the turn alone would refuse it as finished.
