@@ -848,8 +848,12 @@ fn reply_at(
     if let (Some(role), BoardCall::Ask { .. }, BoardReply::Message { message }) = (caller_role, call, reply) {
         if message.withheld.is_none() {
             if role.takes_tasks() {
-                let _ =
-                    writeln!(out, "End your turn now and wait — the answer arrives on your next turn once you stop.");
+                let _ = writeln!(
+                    out,
+                    "End your turn now. Read your inbox when notified. A note may arrive first. Follow its instructions, \
+                     including any request to stop. Resume the blocked step only after reading an answer marked `answers {}`.",
+                    message.id
+                );
             } else {
                 let _ = writeln!(out, "The reply will arrive in your inbox after your current turn ends.");
             }
@@ -1491,22 +1495,33 @@ mod tests {
         let sent = BoardReply::Message { message: note(MessageKind::Question, "chief", None) };
         let ask = BoardCall::Ask { question: "Which greeting?".to_owned(), task_id: None };
         for channel in [Channel::Cli, Channel::Mcp] {
-            let text = reply_for_call(channel, Some(MemberRole::Worker), &ask, &sent);
-            let mut lines = text.lines();
-            assert_eq!(lines.next(), Some("m-4 is sent to chief."));
-            assert_eq!(
-                lines.next(),
-                Some("End your turn now and wait — the answer arrives on your next turn once you stop.")
-            );
-            assert_eq!(lines.next(), None, "{text}");
+            for role in MemberRole::TAKING {
+                assert_eq!(
+                    reply_for_call(channel, Some(role), &ask, &sent),
+                    "m-4 is sent to chief.\n\
+                     End your turn now. Read your inbox when notified. A note may arrive first. Follow its instructions, \
+                     including any request to stop. Resume the blocked step only after reading an answer marked `answers m-4`.\n"
+                );
+            }
 
-            for role in [MemberRole::Chief, MemberRole::Lead] {
+            for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel] {
                 let text = reply_for_call(channel, Some(role), &ask, &sent);
                 let mut lines = text.lines();
                 assert_eq!(lines.next(), Some("m-4 is sent to chief."));
                 assert_eq!(lines.next(), Some("The reply will arrive in your inbox after your current turn ends."));
                 assert_eq!(lines.next(), None, "{text}");
             }
+
+            let held = BoardReply::Message {
+                message: MessageView {
+                    withheld: Some(cf_proto::Withheld::Pending),
+                    ..note(MessageKind::Question, "chief", None)
+                },
+            };
+            assert_eq!(
+                reply_for_call(channel, Some(MemberRole::Worker), &ask, &held),
+                "m-4 is queued for the user's approval before delivery to chief.\n"
+            );
         }
 
         let say = BoardCall::Say { to: "chief".to_owned(), body: "Halfway there.".to_owned(), task_id: None };

@@ -563,6 +563,69 @@ async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
     host.stop().await;
 }
 
+/// A note already waiting when the worker asks can reach it before anyone answers (`T-652`).
+/// Render the board's actual replies in both channels, reading each message just once.
+#[test]
+fn a_note_before_the_answer_leaves_the_worker_waiting_for_its_question() {
+    use cf_engine::{text::Channel, Board, BoardError, Caller};
+    use cf_proto::board::message_label;
+
+    let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(cf_base::time::ManualClock::at(1_000)));
+    let project = board.project_add(&Caller::Person, "/work/demo", None).unwrap();
+    let member = |name, role| {
+        Caller::Member(board.member_add(&Caller::Person, &project, name, role, "pi", None, &[], name).unwrap())
+    };
+    let chief = member("chief", MemberRole::Chief);
+    let worker = member("w1", MemberRole::Worker);
+    let task = board.task_new_given(&chief, &project, "Say hi", "Write a greeting.", "w1").unwrap();
+    let state = || {
+        let current = board.ledger().task(task.id).unwrap().unwrap();
+        let view = board.task_view(&current).unwrap();
+        (view.state, view.answer_queued)
+    };
+    let render = |call: BoardCall, reply: BoardReply| {
+        [Channel::Cli, Channel::Mcp]
+            .map(|channel| cf4::render::reply_for_call(channel, Some(MemberRole::Worker), &call, &reply))
+    };
+    let read = || {
+        let brought = board.inbox(&worker, &project).unwrap();
+        let messages = board.message_views(project.id, &brought).unwrap();
+        assert_eq!(messages.len(), 1);
+        render(BoardCall::Inbox, BoardReply::Inbox { messages, brief: None, standing: None, more: 0, again: false })
+    };
+
+    read();
+    assert_eq!(state(), (TaskState::Working, false));
+    let note = board.say(&Caller::Person, &project, "w1", "Stop editing the draft.").unwrap();
+    let question = board.ask(&worker, None, "Which greeting?").unwrap();
+    let marker = format!("answers {}", message_label(question.id));
+    let ask = BoardCall::Ask { question: question.body.clone(), task_id: None };
+    for text in render(ask, BoardReply::Message { message: board.message_view(&question).unwrap() }) {
+        assert!(text.contains(&format!("`{marker}`")), "{text}");
+    }
+    assert_eq!(state(), (TaskState::Waiting, false));
+    for text in read() {
+        assert!(
+            text.contains(&format!("{} · note from the user · T-1\n{}", message_label(note.id), note.body)),
+            "{text}"
+        );
+        assert!(!text.contains(&marker), "{text}");
+    }
+    assert!(board.question_waits(&question).unwrap());
+    assert_eq!(state(), (TaskState::Waiting, false));
+
+    let answer = board.answer(&chief, &project, question.id, "Use hi.").unwrap();
+    assert_eq!(state(), (TaskState::Waiting, true));
+    let err = board.task_finish(&worker, None, "Too soon").unwrap_err();
+    assert!(matches!(err, BoardError::UnreadBeforeFinish(ref why) if why.contains(&message_label(answer.id))), "{err}");
+    assert_eq!(state(), (TaskState::Waiting, true));
+    for text in read() {
+        assert!(text.contains(&format!("answer from chief · T-1 · {marker}\nUse hi.")), "{text}");
+    }
+    assert_eq!(state(), (TaskState::Working, false));
+    assert_eq!(board.task_finish(&worker, None, "Reported the greeting.").unwrap().state, TaskState::Done);
+}
+
 /// Verifies DAG cycle detection (direct and transitive) and coordinator attention alerts at the engine boundary (`ARCH-21`).
 #[test]
 fn dag_cycle_detection_and_coordinator_attention_work() {
