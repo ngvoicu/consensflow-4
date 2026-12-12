@@ -345,3 +345,61 @@ async fn counsel_revises_its_draft_through_the_host_and_the_person_approves_only
     assert!(matches!(&late, BoardError::Refused(why) if why.contains("already delivered")), "{late}");
     assert_eq!(ledger.messages_of(p.id).unwrap().len(), 1);
 }
+
+/// `T-669`: the Chief's terminal has given up starting and the Counsel has revised its draft.
+/// An approval of what was there before sends nothing, so it rearms no failed start either; nor
+/// does one of a draft already sent. The approval of the revision reviewed rearms this project's
+/// terminals once it is saved, and another project's terminals are as they were.
+#[tokio::test]
+async fn a_refused_approval_keeps_failed_starts_and_a_sent_one_rearms_only_its_projects() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (rt, db) = file_runtime(tmp.path());
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None, None);
+    let q = project_of(&rt, tmp.path(), "q");
+    let elsewhere = member_on(&rt, &q, "chief", MemberRole::Chief, "mock", None, None);
+    let keys = [PaneKey::own(chief.id), PaneKey::own(counsel.id), PaneKey::own(elsewhere.id)];
+    let given_up = || {
+        for key in keys {
+            rt.slots().entry(key).or_default().failed_starts = START_TRIES;
+        }
+    };
+    let failed_starts = || keys.map(|key| rt.slots()[&key].failed_starts);
+    let by = Caller::Member(counsel.clone());
+    let draft = rt.board.say(&by, &p, "chief", "First words.").unwrap();
+    rt.board.message_revise(&by, &p, draft.id, "Second words.").unwrap();
+    let label = cf_proto::board::message_label(draft.id);
+    let approve = |reviewed: Option<u32>| BoardCall::MessageApprove { message_id: label.clone(), body: None, reviewed };
+    given_up();
+
+    for (op, reviewed) in [("stale-bare", None), ("stale-0", Some(0)), ("stale-2", Some(2))] {
+        let err = rt.handle(None, Some("p"), None, Some(op), approve(reviewed)).unwrap_err();
+        assert!(matches!(&err, BoardError::Refused(why) if why.contains("nothing was sent")), "{op}: {err}");
+        assert_eq!(failed_starts(), [START_TRIES; 3], "{op}");
+    }
+    assert!(rt.board.ledger().unread_for_member(chief.id).unwrap().is_empty());
+
+    // The approval of the revision reviewed, its receipt not saved, is rolled back: the draft
+    // still waits and nothing is rearmed.
+    let sql = rusqlite::Connection::open(&db).unwrap();
+    sql.execute_batch(
+        "CREATE TRIGGER no_receipt BEFORE INSERT ON operation_receipts BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+    )
+    .unwrap();
+    assert!(rt.handle(None, Some("p"), None, Some("approve-1"), approve(Some(1))).is_err());
+    let waiting = rt.board.ledger().message(draft.id).unwrap().unwrap();
+    assert_eq!(waiting.withheld, Some(cf_proto::Withheld::Pending));
+    assert_eq!(failed_starts(), [START_TRIES; 3], "a rolled-back approval rearms nothing");
+    sql.execute_batch("DROP TRIGGER no_receipt;").unwrap();
+    drop(sql);
+
+    rt.handle(None, Some("p"), None, Some("approve-1"), approve(Some(1))).unwrap();
+    assert_eq!(failed_starts(), [0, 0, START_TRIES], "only this project's terminals are rearmed");
+    let brought = rt.board.ledger().unread_for_member(chief.id).unwrap();
+    assert_eq!(brought.iter().map(|m| m.id).collect::<Vec<_>>(), [draft.id]);
+
+    given_up();
+    assert!(rt.handle(None, Some("p"), None, Some("approve-again"), approve(Some(1))).is_err());
+    assert_eq!(failed_starts(), [START_TRIES; 3], "an approval of a draft already sent rearms nothing");
+}

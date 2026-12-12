@@ -414,6 +414,10 @@ impl BoardRuntime {
                 | BoardCall::TaskNew { after: Some(_), .. }
         );
         let mut post_commit_start: Option<(Project, String)> = None;
+        // An approval refused (of a draft revised since it was read, or one already sent) sends
+        // nothing: its project's failed starts are rearmed only once it is saved (`T-669`).
+        let approving = matches!(call, BoardCall::MessageApprove { .. });
+        let mut rearm_after_commit: Option<HashSet<i64>> = None;
         let execute = |changes: &mut Changes| -> Result<BoardReply, BoardError> {
             match call {
                 BoardCall::ProjectAdd { dir, name } => {
@@ -582,10 +586,10 @@ impl BoardRuntime {
                         // Reset failed_starts ONLY for this project's members (`ARCH-09`).
                         let member_ids: HashSet<i64> =
                             self.board.ledger().members(project.id)?.into_iter().map(|member| member.id).collect();
-                        for (key, slot) in self.slots().iter_mut() {
-                            if member_ids.contains(&key.member) {
-                                slot.failed_starts = 0;
-                            }
+                        if approving {
+                            rearm_after_commit = Some(member_ids);
+                        } else {
+                            self.rearm_failed_starts(&member_ids);
                         }
                     }
                     let in_the_list = matches!(
@@ -642,6 +646,11 @@ impl BoardRuntime {
             }
             reply
         };
+        // The approval and its receipt are saved. Rearmed before the turn is released, so the
+        // pass it wakes may start a terminal that had given up, to bring the draft.
+        if let Some(member_ids) = rearm_after_commit {
+            self.rearm_failed_starts(&member_ids);
+        }
         if let Some(read) = changes.inbox {
             read.committed(self, matches!(reply, BoardReply::Inbox { again: true, .. }));
         }
@@ -672,6 +681,16 @@ impl BoardRuntime {
             self.wake.notify_one();
         }
         Ok(reply)
+    }
+
+    /// The person's act lets these members' terminals that failed to start be tried again
+    /// (`ARCH-09`: only the project's own members).
+    fn rearm_failed_starts(&self, member_ids: &HashSet<i64>) {
+        for (key, slot) in self.slots().iter_mut() {
+            if member_ids.contains(&key.member) {
+                slot.failed_starts = 0;
+            }
+        }
     }
 
     /// A cancelled task's terminal is over: its handoff, grant, pane and slot (with any quota
