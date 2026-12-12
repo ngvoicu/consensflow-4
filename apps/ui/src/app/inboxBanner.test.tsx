@@ -60,7 +60,7 @@ const board = (of: ProjectView, unreadForYou = 0, pendingApprovals: MessageView[
 });
 
 const CONNECTED: LinkState = { kind: "connected", hostVersion: "4.0.0-alpha.23", since: 1 };
-const connectedWith = (...capabilities: string[]): LinkState => ({
+const connectedWith = (...capabilities: string[]): Extract<LinkState, { kind: "connected" }> => ({
   ...CONNECTED,
   host: { hostId: "h1", bootId: "b1", os: "macos", arch: "aarch64", hostname: "mac", homeDir: "/Users/demo", pathSep: "/", capabilities },
 });
@@ -169,7 +169,7 @@ describe("the inbox line", () => {
 
 type Asked = { project: string | null; call: BoardCall };
 
-/** A host with the projects and boards the test sets. The test completes reads and question actions. */
+/** A host with the projects and boards the test sets. The test completes reads and decisions. */
 function makeHost(listed: ProjectView[], boards: Record<string, BoardView>, initial: LinkState = connectedWith("question-dismiss")) {
   let projects = listed;
   let state = initial;
@@ -203,7 +203,7 @@ function makeHost(listed: ProjectView[], boards: Record<string, BoardView>, init
           reads.push({ project: of, answer: (messages) => resolve({ kind: "board", reply: { reply: "inbox", messages, brief: null, standing: null, more: 0, again: false } }) }),
         );
       }
-      if (call.call === "questionDismiss" || call.call === "answer") {
+      if (call.call === "questionDismiss" || call.call === "answer" || call.call === "messageApprove" || call.call === "messageDecline") {
         return new Promise((resolve) => actions.push(resolve));
       }
       return Promise.resolve({ kind: "ok" });
@@ -215,7 +215,7 @@ function makeHost(listed: ProjectView[], boards: Record<string, BoardView>, init
     inboxAsked: () => asked.filter((one) => one.call.call === "inbox").map((one) => one.project),
     finishAction: async (response: HostResponse) => {
       const finish = actions.shift();
-      if (!finish) throw new Error("no question action waits");
+      if (!finish) throw new Error("no action waits");
       await act(async () => finish(response));
       await settle();
     },
@@ -282,6 +282,308 @@ const typeDraft = (input: HTMLInputElement | HTMLTextAreaElement, text: string) 
   });
 };
 const dismissed = (question: MessageView): HostResponse => ({ kind: "board", reply: { reply: "message", message: { ...question, readAtMs: 2 } } });
+
+describe("reviewing Counsel drafts on the Board and in the Inbox", () => {
+  const pending = (revision: number, body = `Read this first.\nVersion ${revision}.`) => ({ ...draft("m-8"), body, revision });
+  const sent = (version: MessageView): HostResponse => {
+    const { withheld: _, ...message } = version;
+    return { kind: "board", reply: { reply: "message", message } };
+  };
+  const p = project("p", { inboxForYou: 1 });
+  const connected = connectedWith("question-dismiss", "message-revise");
+  const editor = (page: HTMLElement, where: "Board" | "Inbox") => {
+    const row = page.querySelector<HTMLElement>(`${where === "Board" ? ".foryou" : "dialog"} .strip[data-message="m-8"]`)!;
+    return {
+      row,
+      approve: row.querySelector<HTMLButtonElement>(".primary-button")!,
+      edit: row.querySelector<HTMLButtonElement>(".quiet-button")!,
+      decline: row.querySelector<HTMLButtonElement>(".danger-button")!,
+      text: () => row.querySelector<HTMLTextAreaElement>("textarea")!,
+      choices: () => [...row.querySelectorAll<HTMLInputElement>(".approval-review input")],
+    };
+  };
+  async function openBoth() {
+    const host = makeHost([p], { p: board(p, 0, [pending(0)]) }, connected);
+    const page = await mountApp(host.link);
+    await press(barButton(page, "Inbox"));
+    await host.answerRead([]);
+    const revise = async (version: MessageView) => {
+      const change = version.revision! + 1;
+      host.setBoard("p", board(p, 0, [version], change));
+      await host.announce("p", change, false);
+    };
+    const decisions = () => host.asked.filter(({ call }) => call.call === "messageApprove" || call.call === "messageDecline");
+    return { host, page, revise, decisions, inbox: editor(page, "Inbox"), strip: editor(page, "Board") };
+  }
+
+  it("refreshes the same clean, focused editor and requires review before one decision for both views", async () => {
+    const { host, page, revise, decisions, inbox, strip } = await openBoth();
+    await press(inbox.edit);
+    const text = inbox.text();
+    text.focus();
+    typeDraft(text, "Temporary");
+    typeDraft(text, pending(0).body);
+    await revise(pending(1));
+    expect(document.activeElement).toBe(text);
+    expect(inbox.text()).toBe(text);
+    for (const view of [strip, inbox]) {
+      expect(view.row.isConnected).toBe(true);
+      expect(view.text().value).toBe(pending(1).body);
+      expect(view.row.textContent).toContain("@counsel revised this draft");
+      expect(view.approve.disabled).toBe(true);
+      await press(view.approve);
+    }
+    expect(page.querySelector(".foryou-status")?.textContent).toBe("1 waiting");
+    expect(approvals(page)).toEqual(["m-8"]);
+    expect(barButton(page, "Inbox")?.textContent).toBe("Inbox (1)");
+    expect(labels(page)).toEqual(["Open p.dev inbox (1)"]);
+    await press(inbox.choices()[0]);
+    expect(decisions()).toEqual([]);
+    act(() => {
+      inbox.approve.click();
+      strip.approve.click();
+      strip.decline.click();
+    });
+    expect(strip.text().readOnly).toBe(true);
+    expect(inbox.decline.disabled).toBe(true);
+    expect(decisions()).toEqual([{ project: "p", call: { call: "messageApprove", message_id: "m-8", reviewed: 1 } }]);
+    host.setBoard("p", board(p, 0, [], 3));
+    await host.finishAction(sent(pending(1)));
+    expect(page.querySelectorAll("[data-kind=approval]")).toHaveLength(0);
+    expect(page.querySelector(".foryou-status")?.textContent).toBe("Nothing waiting");
+    expect(page.querySelector(".status-text")?.textContent).toBe("Approved and sent m-8 to @chief.");
+    expect(labels(page)).toEqual([]);
+    expect(host.inboxAsked()).toEqual(["p"]);
+    expect(decisions()).toHaveLength(1);
+  });
+
+  it.each(["edit", "revision"])("preserves both texts through repeated revisions until the person sends their chosen %s", async (use) => {
+    const { host, page, revise, decisions, inbox, strip } = await openBoth();
+    const owner = "My first line.\nKeep this.";
+    await press(inbox.edit);
+    const input = inbox.text();
+    input.focus();
+    typeDraft(input, owner);
+    // Even a revision matching the person's edit must not erase it on the next change.
+    await revise(pending(1, owner));
+    await press(inbox.choices()[1]);
+    await revise(pending(2));
+    expect(input).toBe(inbox.text());
+    for (const view of [strip, inbox]) {
+      expect(view.text().value).toBe(owner);
+      expect(view.row.querySelector(".approval-body")?.textContent).toContain(pending(2).body);
+      expect(view.choices().map((one) => one.checked)).toEqual([false, false]);
+      expect(view.approve.disabled).toBe(true);
+    }
+    await press(inbox.choices()[0]);
+    typeDraft(input, "   ");
+    expect(inbox.choices()[1]?.disabled).toBe(true);
+    expect(inbox.approve.disabled).toBe(true);
+    typeDraft(input, owner);
+    await press(inboxClose(page));
+    expect(strip.text().value).toBe(owner);
+    await press(strip.choices()[0]);
+    await press(strip.choices()[1]);
+    if (use === "revision") await press(strip.choices()[0]);
+    expect(strip.text().value).toBe(owner);
+    expect(decisions()).toEqual([]);
+    await press(strip.approve);
+    expect(decisions()).toEqual([{
+      project: "p",
+      call: { call: "messageApprove", message_id: "m-8", reviewed: 2, ...(use === "edit" ? { body: owner } : {}) },
+    }]);
+    host.setBoard("p", board(p, 0, [], 4));
+    await host.finishAction(sent(pending(2, use === "edit" ? owner : pending(2).body)));
+    expect(strip.row.isConnected).toBe(false);
+    expect(decisions()).toHaveLength(1);
+  });
+
+  it("binds the press to revision zero, refreshes on refusal and never retries after an in-flight revision", async () => {
+    const { host, page, decisions, inbox, strip } = await openBoth();
+    // Same first line as the chief_centric CLI case. The whole draft is reviewed.
+    const first = pending(1, "Draft for chief, revised.\nSecond line A.");
+    const second = pending(2, "Draft for chief, revised.\nSecond line B.");
+    await press(inbox.edit);
+    typeDraft(inbox.text(), "My draft");
+    // The host committed a revision before the press, but its event hasn't reached the window.
+    host.setBoard("p", board(p, 0, [first], 2));
+    await press(inbox.approve);
+    expect(decisions()).toEqual([{ project: "p", call: { call: "messageApprove", message_id: "m-8", reviewed: 0, body: "My draft" } }]);
+    const refusal = { kind: "error", code: "refused", message: "REV-CHANGED" } as const;
+    await host.finishAction(refusal);
+    expect(inbox.row.querySelector("[role=alert]")?.textContent).toBe(refusal.message);
+    expect(strip.row.textContent).toContain(first.body);
+    expect(inbox.row.textContent).toContain(first.body);
+    expect(strip.text().value).toBe("My draft");
+    expect(inbox.approve.disabled).toBe(true);
+    expect(decisions()).toHaveLength(1);
+    await press(inbox.choices()[0]);
+    // Only the second line changes between review and approval. The event arrives
+    // with the approval already in flight, so it must still name revision one.
+    host.setBoard("p", board(p, 0, [second], 3));
+    await press(inbox.approve);
+    await host.announce("p", 3, false);
+    expect(strip.approve.disabled).toBe(true);
+    expect(inbox.decline.disabled).toBe(true);
+    expect(decisions()[1]?.call).toEqual({ call: "messageApprove", message_id: "m-8", reviewed: 1 });
+    await host.finishAction(refusal);
+    expect(inbox.text().value).toBe("My draft");
+    expect(inbox.row.textContent).toContain(second.body);
+    expect(strip.row.textContent).toContain(second.body);
+    expect(inbox.choices().some((one) => one.checked)).toBe(false);
+    expect(inbox.approve.disabled).toBe(true);
+    expect(decisions()).toHaveLength(2);
+    expect(page.querySelector(".status-text")).toBeNull();
+    await press(inbox.choices()[1]);
+    await press(inbox.approve);
+    expect(decisions()[2]?.call).toEqual({ call: "messageApprove", message_id: "m-8", reviewed: 2, body: "My draft" });
+    host.setBoard("p", board(p, 0, [], 4));
+    await host.finishAction(sent(pending(2, "My draft")));
+    expect(approvals(page)).toEqual([]);
+    expect(host.inboxAsked()).toEqual(["p"]);
+  });
+
+  it("requires another review on uncertain delivery even with the same revision, keeping edits and never dropping reviewed", async () => {
+    const { host, page, decisions, inbox, strip } = await openBoth();
+    await press(inbox.edit);
+    typeDraft(inbox.text(), "Edited second line.");
+    await press(inbox.approve);
+    const before = host.asked.length;
+    await host.finishAction({ kind: "error", code: "io", message: "E-42" });
+    expect(host.asked.slice(before)).toEqual([{ project: "p", call: { call: "show" } }]);
+    for (const view of [inbox, strip]) {
+      expect(view.row.textContent).not.toContain("revised this draft");
+      expect(view.row.textContent).toContain(pending(0).body);
+      expect(view.text().value).toBe("Edited second line.");
+      expect(view.choices().map((one) => one.checked)).toEqual([false, false]);
+      expect(view.approve.disabled).toBe(true);
+      await press(view.approve);
+    }
+    expect(decisions()).toHaveLength(1);
+    await press(inbox.choices()[1]);
+    await press(inbox.approve);
+    expect(decisions().map(({ call }) => call)).toEqual([
+      { call: "messageApprove", message_id: "m-8", reviewed: 0, body: "Edited second line." },
+      { call: "messageApprove", message_id: "m-8", reviewed: 0, body: "Edited second line." },
+    ]);
+    // An ambiguous reply followed by a board without the draft must not resubmit it.
+    host.setBoard("p", board(p, 0, [], 2));
+    await host.finishAction({ kind: "ok" });
+    expect(approvals(page)).toEqual([]);
+    expect(strip.row.isConnected).toBe(false);
+    expect(page.querySelector(".status-text")).toBeNull();
+    expect(decisions()).toHaveLength(2);
+  });
+
+  it("never downgrades a versioned approval to a bare ID when the refreshed response lacks a revision", async () => {
+    const { host, decisions, inbox, strip } = await openBoth();
+    await press(inbox.approve);
+    host.setBoard("p", board(p, 0, [draft("m-8")], 2));
+    await host.finishAction({ kind: "error", code: "refused", message: "E-43" });
+    expect(strip.approve.disabled).toBe(true);
+    expect(inbox.approve.disabled).toBe(true);
+    await press(inbox.approve);
+    expect(decisions()).toEqual([{ project: "p", call: { call: "messageApprove", message_id: "m-8", reviewed: 0 } }]);
+    host.setBoard("p", board(p, 0, [pending(1)], 3));
+    await press(inbox.row.querySelector(".problem button"));
+    expect(inbox.row.textContent).toContain(pending(1).body);
+    expect(inbox.approve.disabled).toBe(true);
+    expect(decisions()).toHaveLength(1);
+  });
+
+  it("guards a live disconnect, keeps edits on reconnect, and lets the person decline without approving", async () => {
+    const { host, page, decisions, inbox, strip } = await openBoth();
+    await press(inbox.edit);
+    typeDraft(inbox.text(), "Still deciding");
+    await host.setState({ kind: "noHost", why: "Offline", reason: "error" }, () => inbox.approve.click());
+    expect(strip.approve.disabled).toBe(true);
+    expect(inbox.decline.disabled).toBe(true);
+    host.setBoard("p", board(p, 0, [pending(2)], 3));
+    await host.setState({ ...connected, since: 2 });
+    expect(inbox.text().value).toBe("Still deciding");
+    expect(strip.row.textContent).toContain(pending(2).body);
+    expect(inbox.approve.disabled).toBe(true);
+    expect(decisions()).toEqual([]);
+    await press(inbox.decline);
+    expect(decisions()).toEqual([{ project: "p", call: { call: "messageDecline", message_id: "m-8" } }]);
+    host.setBoard("p", board(p, 0, [], 4));
+    await host.finishAction({ kind: "board", reply: { reply: "message", message: { ...pending(2), withheld: "declined" } } });
+    expect(page.querySelector(".status-text")?.textContent).toBe("Declined m-8 to @chief.");
+  });
+
+  it("uses the original approval call on an older host and keeps the editor on a failed decision", async () => {
+    const original = draft("m-8");
+    const host = makeHost([p], { p: board(p, 0, [original]) }, CONNECTED);
+    const page = await mountApp(host.link);
+    const strip = editor(page, "Board");
+    await press(strip.edit);
+    await press(strip.approve);
+    expect(host.asked.at(-1)).toEqual({ project: "p", call: { call: "messageApprove", message_id: "m-8" } });
+    await host.finishAction({ kind: "error", code: "io", message: "Could not confirm the approval." });
+    expect(strip.text().value).toBe(original.body);
+    expect(strip.row.querySelector("[role=alert]")?.textContent).toBe("Could not confirm the approval.");
+    expect(host.asked.filter(({ call }) => call.call === "messageApprove")).toHaveLength(1);
+    expect(strip.approve.disabled).toBe(true);
+    typeDraft(strip.text(), "My edit");
+    await press(strip.choices()[1]);
+    await press(strip.approve);
+    expect(host.asked.at(-1)).toEqual({ project: "p", call: { call: "messageApprove", message_id: "m-8", body: "My edit" } });
+    host.setBoard("p", board(p));
+    await host.finishAction(sent({ ...original, body: "My edit" }));
+    expect(strip.row.isConnected).toBe(false);
+  });
+
+  it("keeps local edits on a return to the project but never reuses them on another host", async () => {
+    const q = project("q");
+    const host = makeHost([p, q], { p: board(p, 0, [pending(0)]), q: board(q) }, connected);
+    const page = await mountApp(host.link);
+    const original = editor(page, "Board");
+    await press(original.edit);
+    typeDraft(original.text(), "Local only");
+    await press(sidebarSelect(page, "q"));
+    host.setBoard("p", board(p, 0, [pending(1)], 2));
+    await press(sidebarSelect(page, "p"));
+    const returned = editor(page, "Board");
+    expect(returned.text().value).toBe("Local only");
+    expect(returned.row.textContent).toContain(pending(1).body);
+    await press(returned.choices()[1]);
+    expect(returned.approve.disabled).toBe(false);
+    host.setBoard("p", board(p, 0, [pending(1, "Another host")]));
+    const replacement = { ...connected, host: { ...connected.host!, hostId: "h2" } };
+    await host.setState(replacement, () => returned.approve.click());
+    expect(host.asked.filter(({ call }) => call.call === "messageApprove")).toEqual([]);
+    const current = editor(page, "Board");
+    expect(current.row.textContent).toContain("Another host");
+    expect(current.text()).toBeNull();
+    await press(current.edit);
+    expect(current.text().value).toBe("Another host");
+  });
+
+  it("isolates matching IDs across project switches and a delayed result", async () => {
+    const q = project("q", { inboxForYou: 1 });
+    const host = makeHost([p, q], { p: board(p, 0, [pending(1)]), q: board(q, 0, [pending(1, "Other project")]) }, connected);
+    const page = await mountApp(host.link);
+    const strip = editor(page, "Board");
+    await press(strip.edit);
+    typeDraft(strip.text(), "For p");
+    await press(strip.approve);
+    await press(sidebarSelect(page, "q"));
+    const other = editor(page, "Board");
+    expect(other.row.textContent).toContain("Other project");
+    expect(other.text()).toBeNull();
+    await press(other.edit);
+    typeDraft(other.text(), "For q");
+    const before = host.asked.length;
+    await host.finishAction(sent(pending(1, "For p")));
+    expect(host.asked.slice(before)).toEqual([]);
+    expect(other.text().value).toBe("For q");
+    expect(page.querySelector(".status-text")).toBeNull();
+    await press(other.approve);
+    expect(host.asked.at(-1)).toEqual({ project: "q", call: { call: "messageApprove", message_id: "m-8", reviewed: 1, body: "For q" } });
+    host.setBoard("q", board(q));
+    await host.finishAction(sent(pending(1, "For q")));
+  });
+});
 
 describe("open questions in the personal Inbox", () => {
   it.each([

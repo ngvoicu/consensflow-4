@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState, useSyncExternalStore } from "react";
 import type { BoardView } from "../bindings/BoardView";
 import type { KeptTask } from "../bindings/KeptTask";
 import type { MemberView } from "../bindings/MemberView";
@@ -6,6 +6,7 @@ import type { MessageView } from "../bindings/MessageView";
 import type { TaskView } from "../bindings/TaskView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
+import type { Link, LinkState } from "../host/link";
 import { Cooldowns } from "./Cooldowns";
 import { useCooldownNow, useStopStart } from "./hooks";
 import { type Cells, type ChiefLane, cellOf, type GroupRole, groupMarks, type Lane, laneGroupsOf, lanesOf, waitingForYou } from "./lanes";
@@ -32,6 +33,7 @@ export interface BoardActions {
   onInbox: () => void;
   onChanged: () => void;
   onSaid?: ((words: string) => void) | undefined;
+  approvals?: ApprovalReviews | undefined;
 }
 
 const taskNumber = (id: string) => Number(id.replace(/^T-/i, "")) || 0;
@@ -143,56 +145,139 @@ export function Paused({ bridge, board, onChanged }: { bridge: Bridge; board: Bo
   );
 }
 
+type ReviewState = {
+  editing: boolean;
+  /** null follows the live draft. Even an empty local edit belongs to the person. */
+  edit: string | null;
+  choice: { version: MessageView; use: "draft" | "edit" } | null;
+  action: "approve" | "decline" | "done" | null;
+  problem: string | null;
+};
+
+/** One editor for both views. Publish changes synchronously so a second press in either
+ * view sees a request already underway, even before React has disabled its buttons. */
+function newReview(first: MessageView) {
+  let state: ReviewState = { editing: false, edit: null, choice: null, action: null, problem: null };
+  const views = new Set<() => void>();
+  return {
+    first,
+    snapshot: () => state,
+    subscribe(redraw: () => void) {
+      views.add(redraw);
+      return () => views.delete(redraw);
+    },
+    visible: () => views.size > 0,
+    update(patch: Partial<ReviewState>) {
+      state = { ...state, ...patch };
+      for (const redraw of views) redraw();
+    },
+  };
+}
+
+type Reviews = Map<string, ReturnType<typeof newReview>>;
+export interface ApprovalReviews {
+  drafts: Reviews;
+  connected: () => boolean;
+  expectsRevision: boolean;
+}
+
+/** Retain unsent edits in this window only, across dialog closes, project visits and
+ * transient reconnects. Forget a draft once the board no longer holds it for approval. */
+export function useApprovalReviews(link: Link, scope: string, connection: LinkState, board: BoardView | null, blocked: boolean): ApprovalReviews {
+  const since = connection.kind === "connected" ? connection.since : null;
+  const [held, setHeld] = useState(() => ({
+    link, scope, since, board: null as BoardView | null, stale: false, projects: new Map<string, Reviews>(),
+  }));
+  const sameHost = held.link === link && held.scope === scope;
+  let next = held;
+  if (!sameHost || since !== held.since || board !== held.board) {
+    // useBoard keeps the previous snapshot on screen until the reconnected host answers.
+    const stale = board === held.board && (!sameHost || since !== held.since || held.stale);
+    const projects = sameHost ? new Map(held.projects) : new Map<string, Reviews>();
+    if (board && !stale) {
+      const previous = projects.get(board.project.slug);
+      const drafts: Reviews = new Map();
+      for (const message of board.pendingApprovals ?? []) {
+        const saved = previous?.get(message.id);
+        const original = saved?.first;
+        const sameDraft = original && original.createdAtMs === message.createdAtMs && original.from === message.from && original.to === message.to;
+        drafts.set(message.id, saved && sameDraft ? saved : newReview(message));
+      }
+      projects.set(board.project.slug, drafts);
+    }
+    next = { link, scope, since, board, stale, projects };
+    setHeld(next);
+  }
+  return {
+    drafts: next.projects.get(board?.project.slug ?? "") ?? new Map(),
+    expectsRevision: connection.kind === "connected" && connection.host?.capabilities?.includes("message-revise") === true,
+    connected: () => {
+      const live = link.state();
+      return !blocked && !next.stale && connection.kind === "connected" && live.kind === "connected" &&
+        live.since === since && live.host?.hostId === connection.host?.hostId && live.host?.bootId === connection.host?.bootId;
+    },
+  };
+}
+
+const sameVersion = (a: MessageView, b: MessageView) => a.revision === b.revision && a.body === b.body;
+
 /** One Counsel draft message held pending the person's approval before delivery to Chief/leads. */
 export function PendingApprovalStrip({
   bridge,
   project,
   message,
+  approvals,
   onChanged,
   onSaid,
 }: {
   bridge?: Bridge | undefined;
   project: string;
   message: MessageView;
+  approvals?: ApprovalReviews | undefined;
   onChanged?: (() => void) | undefined;
   onSaid?: ((words: string) => void) | undefined;
 }) {
-  const [busy, setBusy] = useState(false);
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState(message.body);
-  const [problem, setProblem] = useState<string | null>(null);
+  const [local] = useState(() => newReview(message));
+  const review = approvals?.drafts.get(message.id) ?? local;
+  const state = useSyncExternalStore(review.subscribe, review.snapshot);
+  const { editing, edit, choice, action, problem } = state;
+  const group = useId();
+  const revised = !sameVersion(message, review.first);
+  // A refusal or an uncertain result needs a fresh review even if the host still
+  // reports the same revision. Never infer the outcome from the wording of an error.
+  const needsReview = revised || problem !== null;
+  const missingRevision = message.revision === undefined && (review.first.revision !== undefined || approvals?.expectsRevision);
+  const dirty = edit !== null;
+  const draft = edit ?? message.body;
+  const chosen = choice && sameVersion(choice.version, message) ? choice.use : null;
+  const selected = needsReview ? chosen : dirty ? "edit" : "draft";
+  const busy = action !== null;
+  const connected = () => !approvals || approvals.connected();
+  const canSend = !missingRevision && selected !== null && (selected !== "edit" || draft.trim() !== "");
+  const revision = message.revision === undefined ? "the draft" : `revision ${message.revision}`;
 
-  const approve = async () => {
-    if (!bridge) return;
-    setBusy(true);
-    setProblem(null);
-    const trimmed = draft.trim();
-    const answer = await ask(bridge, project, {
-      call: "messageApprove",
-      message_id: message.id,
-      ...(editing && trimmed !== message.body.trim() ? { body: trimmed } : {}),
-    });
-    setBusy(false);
-    if (!answer.ok) {
-      setProblem(answer.why);
-      return;
+  const decide = async (decision: "approve" | "decline") => {
+    if (!bridge || busy || review.snapshot() !== state || !connected() || (decision === "approve" && !canSend)) return;
+    review.update({ action: decision });
+    // Bind both approval paths to the snapshot shown here, including revision zero. Only
+    // pre-revision hosts omit the field. Never retry a refusal with a newer version.
+    const answer = await ask(bridge, project, decision === "decline"
+      ? { call: "messageDecline", message_id: message.id }
+      : {
+          call: "messageApprove",
+          message_id: message.id,
+          ...(message.revision !== undefined ? { reviewed: message.revision } : {}),
+          ...(selected === "edit" ? { body: draft.trim() } : {}),
+        });
+    const result = answer.ok && answer.reply.reply === "message" ? answer.reply.message : null;
+    if (result?.id !== message.id || result.withheld !== (decision === "approve" ? undefined : "declined")) {
+      review.update({ action: null, choice: null, problem: answer.ok ? "The host did not confirm this decision." : answer.why });
+    } else {
+      review.update({ action: "done", problem: null });
+      if (review.visible()) onSaid?.(`${decision === "approve" ? "Approved and sent" : "Declined"} ${message.id} to @${message.to}.`);
     }
-    setEditing(false);
-    onSaid?.(`Approved and sent ${message.id} to @${message.to}.`);
-    onChanged?.();
-  };
-
-  const decline = async () => {
-    if (!bridge) return;
-    setBusy(true);
-    setProblem(null);
-    const answer = await ask(bridge, project, { call: "messageDecline", message_id: message.id });
-    setBusy(false);
-    if (!answer.ok) {
-      setProblem(answer.why);
-      return;
-    }
-    onSaid?.(`Declined ${message.id} to @${message.to}.`);
+    // A refusal may be the first news of a revision. Refresh the board, never reread the Inbox.
+    if (!review.visible()) return;
     onChanged?.();
   };
 
@@ -202,51 +287,91 @@ export function PendingApprovalStrip({
         <span className="strip-number">{message.id}</span>
         <span className="strip-title">
           <strong>@{message.from}</strong> → <strong>@{message.to}</strong>
-          {editing ? null : (
+          {editing && !(dirty && needsReview) ? null : (
             <span className="approval-body">
               : <LinkifiedText text={message.body} />
             </span>
           )}
         </span>
-        <span className="strip-route">awaiting your approval</span>
+        <span className="strip-route" aria-live="polite" aria-atomic="true">
+          {message.revision ? `revision ${message.revision} · ` : ""}awaiting your approval
+        </span>
       </div>
       {editing ? (
-        <textarea
-          className="approval-edit"
-          aria-label={`Edit ${message.id} before sending`}
-          value={draft}
-          rows={3}
-          disabled={busy}
-          onChange={(event) => setDraft(event.target.value)}
-        />
+        <div className="approval-editor">
+          {needsReview && dirty ? <strong>Your edit</strong> : null}
+          <textarea
+            className="approval-edit"
+            aria-label={`Edit ${message.id} before sending`}
+            value={draft}
+            rows={3}
+            readOnly={busy}
+            onChange={(event) => {
+              const text = event.target.value;
+              review.update({ edit: text === message.body ? null : text, choice: null });
+            }}
+          />
+        </div>
+      ) : null}
+      {bridge && missingRevision ? (
+        <Problem>
+          The host did not report this draft’s revision. Refresh before approving.{" "}
+          <button type="button" className="quiet-button" disabled={busy || !connected()} onClick={onChanged}>Refresh draft</button>
+        </Problem>
+      ) : bridge && needsReview ? (
+        <div className="approval-review" role="group" aria-label={`Review ${message.id} before sending`}>
+          <p role="status">
+            {revised ? `@${message.from} revised this draft. ` : ""}
+            {dirty ? "Choose which text to send." : "Review the text again before sending."}
+          </p>
+          <label>
+            <input
+              type={dirty ? "radio" : "checkbox"}
+              name={group}
+              checked={selected === "draft"}
+              disabled={busy}
+              onChange={(event) => review.update({ choice: event.target.checked ? { version: message, use: "draft" } : null })}
+            />
+            {dirty ? `Use ${revision}` : `I reviewed ${revision}`}
+          </label>
+          {dirty ? (
+            <label>
+              <input
+                type="radio"
+                name={group}
+                checked={selected === "edit"}
+                disabled={busy || !draft.trim()}
+                onChange={() => review.update({ choice: { version: message, use: "edit" } })}
+              />
+              Use my edit
+            </label>
+          ) : null}
+        </div>
       ) : null}
       {bridge ? (
         <div className="strip-actions">
           <button
             type="button"
             className="primary-button"
-            disabled={busy || (editing && draft.trim() === "")}
-            onClick={() => void approve()}
+            disabled={busy || !connected() || !canSend}
+            onClick={() => void decide("approve")}
           >
-            {busy ? "Sending…" : "Approve & send"}
+            {action === "approve" ? "Sending…" : "Approve & send"}
           </button>
           <button
             type="button"
             className="quiet-button"
             disabled={busy}
-            onClick={() => {
-              setDraft(message.body);
-              setEditing((was) => !was);
-            }}
+            onClick={() => review.update({ editing: !editing, edit: null, choice: null })}
           >
             {editing ? "Cancel edit" : "Edit"}
           </button>
-          <button type="button" className="danger-button" disabled={busy} onClick={() => void decline()}>
-            Decline
+          <button type="button" className="danger-button" disabled={busy || !connected()} onClick={() => void decide("decline")}>
+            {action === "decline" ? "Declining…" : "Decline"}
           </button>
         </div>
       ) : null}
-      {problem ? <Problem>{problem}</Problem> : null}
+      {!busy && problem ? <Problem>{problem}</Problem> : null}
     </li>
   );
 }
@@ -259,7 +384,7 @@ export function ForYou({
 }: {
   bridge?: Bridge | undefined;
   board: BoardView;
-  actions: Pick<BoardActions, "onShowTerminal" | "onInbox"> & Partial<Pick<BoardActions, "onChanged" | "onSaid">>;
+  actions: Pick<BoardActions, "onShowTerminal" | "onInbox"> & Partial<Pick<BoardActions, "onChanged" | "onSaid" | "approvals">>;
 }) {
   const waits = waitingForYou(board);
   return (
@@ -272,10 +397,11 @@ export function ForYou({
         <ul className="strips">
           {waits.pendingApprovals.map((pending) => (
             <PendingApprovalStrip
-              key={pending.id}
+              key={`${board.project.slug}:${pending.id}`}
               bridge={bridge}
               project={board.project.slug}
               message={pending}
+              approvals={actions.approvals}
               onChanged={actions.onChanged}
               onSaid={actions.onSaid}
             />

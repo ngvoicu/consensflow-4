@@ -5,7 +5,7 @@ import type { TaskView } from "../bindings/TaskView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import type { InboxShown } from "../state/inboxRead";
-import { PendingApprovalStrip, TaskCard } from "./Board";
+import { type ApprovalReviews, PendingApprovalStrip, TaskCard } from "./Board";
 import { useCooldownNow } from "./hooks";
 import { LinkifiedText } from "./markdown";
 import { Dialog } from "./parts";
@@ -20,6 +20,7 @@ export function InboxDialog({
   shown,
   canDismiss = () => false,
   pendingApprovals = [],
+  approvals,
   onSaid,
   onClose,
   onChanged,
@@ -28,6 +29,7 @@ export function InboxDialog({
   shown: NonNullable<InboxShown>;
   canDismiss?: () => boolean;
   pendingApprovals?: MessageView[] | undefined;
+  approvals?: ApprovalReviews | undefined;
   onSaid?: ((words: string) => void) | undefined;
   onClose: () => void;
   onChanged: () => void;
@@ -53,10 +55,11 @@ export function InboxDialog({
             <ul className="strips">
               {pendingApprovals.map((pending) => (
                 <PendingApprovalStrip
-                  key={pending.id}
+                  key={`${project}:${pending.id}`}
                   bridge={bridge}
                   project={project}
                   message={pending}
+                  approvals={approvals}
                   onChanged={onChanged}
                   onSaid={onSaid}
                 />

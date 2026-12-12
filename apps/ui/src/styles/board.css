@@ -653,7 +653,20 @@ tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), tran
   background: linear-gradient(90deg, rgba(232, 121, 249, .09), transparent 55%), var(--strip);
 }
 .approval-body { color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
+.approval-editor, .approval-review { padding: 6px 12px 0 78px; font-size: 12px; }
+.approval-review { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; }
+.approval-review p { flex-basis: 100%; margin: 0; color: var(--amber); line-height: 1.5; overflow-wrap: anywhere; }
+.strip .approval-review > label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 26px;
+  color: var(--text);
+  cursor: pointer;
+}
+.approval-review label input { margin: 0; width: 15px; height: 15px; accent-color: var(--violet); }
 .approval-edit {
+  display: block;
   width: 100%;
   box-sizing: border-box;
   margin-top: 6px;
@@ -696,7 +709,7 @@ tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), tran
   .strip-number { grid-area: number; }
   .strip-line > .strip-route { grid-area: route; padding-bottom: 8px; }
   .strip-line > .strip-title { grid-area: title; border-left: 0; border-top: 1px solid var(--line-soft); }
-  .strip-actions, .strip-answered { padding-left: 12px; }
+  .strip-actions, .strip-answered, .approval-editor, .approval-review { padding-left: 12px; }
 }
 @container (max-width: 380px) {
   .inbox-messages .strip-actions input { flex-basis: 100%; }

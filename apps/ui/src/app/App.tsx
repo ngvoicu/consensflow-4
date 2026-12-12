@@ -14,7 +14,7 @@ import {
   type UpdatesApi,
 } from "../host/updates";
 import { InboxRead, type InboxShown } from "../state/inboxRead";
-import { BoardPage } from "./Board";
+import { BoardPage, useApprovalReviews } from "./Board";
 import { ChiefColumn } from "./ChiefColumn";
 import { BoardRailReports } from "./Cooldowns";
 import { InboxDialog, StackDialog } from "./Dialogs";
@@ -114,6 +114,7 @@ export function App({
   const { board: loadedBoard, problem: boardProblem, refresh } = useBoard(link, project, since, sessionScope);
   // A project selection renders once before the previous watch is cleared.
   const board = loadedBoard?.project.slug === project ? loadedBoard : null;
+  const approvals = useApprovalReviews(link, sessionScope, state, board, switchingMachine || boardProblem !== null);
   // Shown worker terminals per project: persists across project switching.
   const [shownIn, setShownIn] = useState<Record<string, string[]>>({});
   const [reveal, setReveal] = useState<{ member: string; task: string | null; n: number } | null>(null);
@@ -848,6 +849,7 @@ export function App({
                           onInbox: openInbox,
                           onChanged: refresh,
                           onSaid: setSaid,
+                          approvals,
                         }}
                       />
                     ) : (
@@ -1019,6 +1021,7 @@ export function App({
           bridge={link}
           shown={inboxShown}
           canDismiss={canDismissQuestion}
+          approvals={approvals}
           // Only the shown inbox's project's: another project's board may be loaded meanwhile.
           pendingApprovals={board && board.project.slug === inboxShown.project ? (board.pendingApprovals ?? []) : []}
           onSaid={setSaid}
