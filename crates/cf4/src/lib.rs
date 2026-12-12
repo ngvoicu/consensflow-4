@@ -116,6 +116,35 @@ fn needs_of(call: &BoardCall) -> Option<&'static str> {
     }
 }
 
+fn host_id(client: &HostClient) -> Option<&str> {
+    client.hello_info().map(|info| info.host_id.as_str()).filter(|id| !id.trim().is_empty())
+}
+
+/// Draft ids and operation receipts belong to one host. Its socket or saved machine can
+/// reach another host after a disconnect, while its own boot id can change on restart.
+fn check_draft_retry(request: &HostRequest, original: &HostClient, fresh: &HostClient) -> Result<(), String> {
+    let HostRequest::Board { call, .. } = request else { return Ok(()) };
+    let message_id = match call {
+        BoardCall::MessageApprove { message_id, .. }
+        | BoardCall::MessageDecline { message_id, .. }
+        | BoardCall::MessageRevise { message_id, .. } => message_id,
+        _ => return Ok(()),
+    };
+    let why = match (host_id(original), host_id(fresh)) {
+        (Some(first), Some(next)) if first == next => return Ok(()),
+        (Some(_), Some(_)) => "the new connection reached a different host",
+        _ => "the host identity could not be verified",
+    };
+    let label = cf_proto::board::parse_label('m', message_id)
+        .map(cf_proto::board::message_label)
+        .unwrap_or_else(|| "<m-n>".to_owned());
+    Err(format!(
+        "the connection closed before a reply and {why}. The request was not repeated. \
+         Its outcome is not known. Before trying again, run cf4 history --message {label} \
+         on the original host in the same project."
+    ))
+}
+
 /// A [`Reconnect`] to the host on `socket`: of this protocol, or of any where `any` (`cf4 host stop`).
 fn reconnect_local(socket: &Path, any: bool) -> Reconnect {
     let socket = socket.to_path_buf();
@@ -204,7 +233,8 @@ impl Line {
     /// ([`BoardCall::is_read_only`]) whose connection closes under it is sent once more, as it
     /// was, on a connection made anew, which every later call then takes: the host does what one
     /// `op_id` asks once, and answers a call it has done again with what it answered (`RM-04`);
-    /// a call that only looks changes nothing, and is sent with no `op_id` again. Nothing else is
+    /// a call that only looks changes nothing, and is sent with no `op_id` again. Draft changes
+    /// require the same known host on both connections (see [`check_draft_retry`]). Nothing else is
     /// sent again: not a call that changes the board with no `op_id` (a member stopped or
     /// started, a team notice), not a refusal, not a timeout, and nothing closed under twice.
     async fn send(&self, request: HostRequest) -> Result<HostResponse, String> {
@@ -227,9 +257,9 @@ impl Line {
         let client = self.client();
         match (client.request(request).await, again) {
             (Err(cf_host::ClientError::Closed), Some((request, reconnect))) => {
-                drop(client);
                 let fresh = match reconnect().await {
                     Ok((fresh, capabilities)) => {
+                        check_draft_retry(&request, &client, &fresh)?;
                         *self.capabilities.borrow_mut() = capabilities;
                         Rc::new(fresh)
                     }
@@ -1124,12 +1154,14 @@ mod tests {
         does: Does,
         heard: tokio::sync::mpsc::UnboundedSender<HostRequest>,
     ) -> Result<HostClient, String> {
-        made_up_host_advertising(does, &[], heard).await.map(|(client, _)| client)
+        made_up_host_advertising(does, "h1", "b1", &[], heard).await.map(|(client, _)| client)
     }
 
     /// As [`made_up_host`], advertising `advertises` at hello; with what the line read of it.
     async fn made_up_host_advertising(
         does: Does,
+        host_id: &'static str,
+        boot_id: &'static str,
         advertises: &'static [&'static str],
         heard: tokio::sync::mpsc::UnboundedSender<HostRequest>,
     ) -> Result<(HostClient, Vec<String>), String> {
@@ -1148,8 +1180,8 @@ mod tests {
                         "protocol_version": cf_proto::PROTOCOL_VERSION,
                         "min_protocol": cf_proto::PROTOCOL_VERSION,
                         "max_protocol": cf_proto::PROTOCOL_VERSION,
-                        "host_id": "h1",
-                        "boot_id": "b1",
+                        "host_id": host_id,
+                        "boot_id": boot_id,
                         "host_version": "4.0.0",
                         "host_pid": 1,
                         "capabilities": advertises,
@@ -1192,13 +1224,21 @@ mod tests {
         (first, first_advertises): (Does, &'static [&'static str]),
         (then, then_advertises): (Does, &'static [&'static str]),
     ) -> (Line, Rc<std::cell::Cell<u32>>, tokio::sync::mpsc::UnboundedReceiver<HostRequest>) {
+        line_between((first, "h1", "b1", first_advertises), (then, "h1", "b1", then_advertises)).await
+    }
+
+    async fn line_between(
+        (first, host, boot, first_advertises): (Does, &'static str, &'static str, &'static [&'static str]),
+        (then, next_host, next_boot, then_advertises): (Does, &'static str, &'static str, &'static [&'static str]),
+    ) -> (Line, Rc<std::cell::Cell<u32>>, tokio::sync::mpsc::UnboundedReceiver<HostRequest>) {
         let (tell, heard) = tokio::sync::mpsc::unbounded_channel();
         let made = Rc::new(std::cell::Cell::new(0));
         let counted = Rc::clone(&made);
-        let (client, capabilities) = made_up_host_advertising(first, first_advertises, tell.clone()).await.unwrap();
+        let (client, capabilities) =
+            made_up_host_advertising(first, host, boot, first_advertises, tell.clone()).await.unwrap();
         let reconnect: Reconnect = Box::new(move || {
             counted.set(counted.get() + 1);
-            Box::pin(made_up_host_advertising(then, then_advertises, tell.clone()))
+            Box::pin(made_up_host_advertising(then, next_host, next_boot, then_advertises, tell.clone()))
         });
         let line = Line {
             member: Some("w1".to_owned()),
@@ -1211,6 +1251,53 @@ mod tests {
 
     fn approve(reviewed: Option<u32>) -> BoardCall {
         BoardCall::MessageApprove { message_id: "m-7".to_owned(), body: None, reviewed }
+    }
+
+    #[tokio::test]
+    async fn draft_retry_refuses_a_replacement_host_even_with_the_same_capabilities() {
+        for call in [
+            approve(Some(1)),
+            approve(None),
+            BoardCall::MessageApprove { message_id: "m-7".to_owned(), body: Some("Edit.".to_owned()), reviewed: None },
+            BoardCall::MessageDecline { message_id: "m-7".to_owned(), reason: None },
+            BoardCall::MessageRevise { message_id: "m-7".to_owned(), body: "New.".to_owned() },
+        ] {
+            let (mut line, made, mut heard) = line_between(
+                (Does::Drops, "h1", "b1", &["message-revise"]),
+                (Does::Answers, "h2", "b2", &["message-revise"]),
+            )
+            .await;
+            line.member = matches!(call, BoardCall::MessageRevise { .. }).then(|| "counsel".to_owned());
+            let original = line.client();
+            let reply = within(&line, call.clone()).await;
+            let asked = all(&mut heard);
+            assert_eq!(made.get(), 1);
+            assert_eq!(asked.len(), 1, "{reply:?}: {asked:?}");
+            assert!(matches!(&asked[0], HostRequest::Board { call: sent, op_id: Some(_), .. } if sent == &call));
+            assert!(Rc::ptr_eq(&original, &line.client()));
+            let failed = reply.unwrap_err();
+            assert!(failed.contains("different host") && failed.contains("is not known"), "{failed}");
+            assert!(failed.contains("original host") && failed.contains("cf4 history --message m-7"), "{failed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn draft_retry_needs_a_known_host_id_on_both_connections() {
+        for (host, next_host) in [("", "h2"), ("h1", ""), ("", ""), (" ", " ")] {
+            let (mut line, _, mut heard) =
+                line_between((Does::Drops, host, "b1", &[]), (Does::Answers, next_host, "b2", &["message-revise"]))
+                    .await;
+            line.member = None;
+            let original = line.client();
+            let reply = within(&line, approve(None)).await;
+            let asked = all(&mut heard);
+            assert_eq!(asked.len(), 1, "{reply:?}: {asked:?}");
+            assert!(Rc::ptr_eq(&original, &line.client()));
+            assert!(!line.can("message-revise"));
+            let failed = reply.unwrap_err();
+            assert!(failed.contains("identity") && failed.contains("is not known"), "{failed}");
+            assert!(failed.contains("original host") && failed.contains("cf4 history --message m-7"), "{failed}");
+        }
     }
 
     /// `T-606`: a Counsel's draft revised, or approved as of the revision reviewed, goes only to a
@@ -1241,15 +1328,21 @@ mod tests {
     /// drafts: reached again on one from before, it is not, and the person is told it is not known
     /// whether the first try was done.
     #[tokio::test]
-    async fn a_revision_bound_approval_closed_under_is_sent_again_only_where_revised_drafts_are_taken() {
-        let (line, made, mut heard) =
-            line_advertising((Does::Drops, &["message-revise"]), (Does::Answers, &["message-revise"])).await;
+    async fn draft_retry_after_a_reboot_keeps_the_op_id_and_checks_capabilities_again() {
+        let (mut line, made, mut heard) = line_between(
+            (Does::Drops, "h1", "b1", &["message-revise"]),
+            (Does::Answers, "h1", "b2", &["message-revise"]),
+        )
+        .await;
+        line.member = None;
         assert_eq!(within(&line, approve(Some(2))).await, Ok(BoardReply::Heard));
         assert_eq!(made.get(), 1);
         let asked = all(&mut heard);
         assert!(matches!(&asked[..], [HostRequest::Board { op_id: Some(_), .. }, _]), "{asked:?}");
         assert_eq!(asked[0], asked[1]);
-        let (line, made, mut heard) = line_advertising((Does::Drops, &["message-revise"]), (Does::Answers, &[])).await;
+        let (mut line, made, mut heard) =
+            line_between((Does::Drops, "h1", "b1", &["message-revise"]), (Does::Answers, "h1", "b2", &[])).await;
+        line.member = None;
         let failed = within(&line, approve(Some(2))).await.unwrap_err();
         assert!(failed.contains("no longer takes revised drafts") && failed.contains("is not known"), "{failed}");
         assert_eq!(made.get(), 1);
@@ -1298,7 +1391,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_call_that_only_looks_closed_under_is_sent_once_more_with_no_op_id() {
-        let (line, made, mut heard) = line_on(Does::Drops, Does::Answers).await;
+        // A read keeps its usual retry behavior even if a different host answers.
+        let (line, made, mut heard) =
+            line_between((Does::Drops, "h1", "b1", &[]), (Does::Answers, "h2", "b2", &[])).await;
         assert_eq!(within(&line, BoardCall::Show).await, Ok(BoardReply::Heard));
         assert_eq!(made.get(), 1);
         let asked = all(&mut heard);
