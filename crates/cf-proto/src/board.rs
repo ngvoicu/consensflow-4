@@ -1114,6 +1114,10 @@ pub enum BoardCall {
         #[ts(as = "Option<Vec<RoleRules>>", optional)]
         roles: Vec<RoleRules>,
     },
+    /// Marks one open question in the person's Inbox read without answering it. The person's alone.
+    QuestionDismiss {
+        message_id: String,
+    },
     /// Approves a pending draft message from Counsel and releases it for delivery to the Chief
     /// or lead. Optional `body` replaces the draft text before sending. The person's alone.
     MessageApprove {
@@ -1178,6 +1182,7 @@ impl BoardCall {
             | Self::Say { .. }
             | Self::Ask { .. }
             | Self::Answer { .. }
+            | Self::QuestionDismiss { .. }
             | Self::MessageApprove { .. }
             | Self::MessageDecline { .. } => true,
             // Change the board, yet keep no receipt: each leaves the board as it finds it when
@@ -1259,6 +1264,7 @@ impl BoardCall {
             | Self::Say { .. }
             | Self::Ask { .. }
             | Self::Answer { .. }
+            | Self::QuestionDismiss { .. }
             | Self::MessageApprove { .. }
             | Self::MessageDecline { .. } => false,
         }
@@ -1669,10 +1675,20 @@ mod tests {
             BoardCall::SpecsFile { path: s() },
             BoardCall::GlobalRulesGet,
             BoardCall::GlobalRulesSet { all: Some(s()), roles: Vec::new() },
+            BoardCall::QuestionDismiss { message_id: s() },
             BoardCall::MessageApprove { message_id: s(), body: None },
             BoardCall::MessageDecline { message_id: s(), reason: None },
             BoardCall::Screen { member: s(), task_id: None },
         ]
+    }
+
+    #[test]
+    fn question_dismiss_names_one_message_and_carries_no_answer() {
+        let call = BoardCall::QuestionDismiss { message_id: "m-27".to_owned() };
+        let wire = serde_json::json!({"call": "questionDismiss", "message_id": "m-27"});
+        assert_eq!(serde_json::to_value(&call).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<BoardCall>(wire).unwrap(), call);
+        assert!(call.is_durable_mutation() && !call.is_read_only());
     }
 
     #[test]

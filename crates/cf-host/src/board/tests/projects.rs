@@ -464,6 +464,86 @@ async fn what_waits_for_the_person_in_a_project_is_shown_to_the_person_alone() {
     assert_eq!(projects.iter().map(|shown| shown.inbox_for_you).collect::<Vec<_>>(), vec![Some(2)]);
 }
 
+#[tokio::test]
+async fn dismissing_one_question_refreshes_both_counts_and_replays_after_reopening() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (rt, db) = file_runtime(tmp.path());
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let key = PaneKey::own(chief.id);
+    rt.slots().entry(key).or_default().failed_starts = START_TRIES;
+    let asker = Caller::Member(chief);
+    let one = rt.board.ask(&asker, None, "First?").unwrap();
+    let two = rt.board.ask(&asker, None, "Second?").unwrap();
+    let before = rt.view(&p, &Caller::Person).unwrap();
+    assert_eq!((before.unread_for_you, before.project.inbox_for_you), (2, Some(2)));
+    let mut rx = rt.subscribe();
+    let dismiss = |id| BoardCall::QuestionDismiss { message_id: cf_proto::board::message_label(id) };
+    let op = Some("dismiss-one");
+    let project = Some("p");
+
+    // A failed receipt rolls back the read and publishes no change to the project list.
+    let sql = rusqlite::Connection::open(&db).unwrap();
+    sql.execute_batch(
+        "CREATE TRIGGER no_receipt BEFORE INSERT ON operation_receipts BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+    )
+    .unwrap();
+    assert!(rt.handle(None, project, None, op, dismiss(one.id)).is_err());
+    assert_eq!(rt.view(&p, &Caller::Person).unwrap(), before);
+    assert!(listed_of(&mut rx, "p").is_empty());
+    sql.execute_batch("DROP TRIGGER no_receipt;").unwrap();
+    drop(sql);
+
+    let reply = rt.handle(None, project, None, op, dismiss(one.id)).unwrap();
+    let BoardReply::Message { message } = &reply else { panic!("expected the original question") };
+    assert_eq!(message.id, cf_proto::board::message_label(one.id));
+    assert!(message.read_at_ms.is_some());
+    assert_eq!(listed_of(&mut rx, "p"), [true]);
+    assert_eq!(rt.slots()[&key].failed_starts, START_TRIES);
+    drop(rt);
+
+    let (rt, _) = file_runtime(tmp.path());
+    let mut rx = rt.subscribe();
+    assert_eq!(rt.handle(None, project, None, op, dismiss(one.id)).unwrap(), reply);
+    assert!(rt.handle(None, project, None, op, dismiss(two.id)).is_err());
+    assert!(rt.handle(None, project, None, Some("fresh"), dismiss(one.id)).is_err());
+    assert!(listed_of(&mut rx, "p").is_empty());
+    let after = rt.view(&p, &Caller::Person).unwrap();
+    assert_eq!((after.unread_for_you, after.project.inbox_for_you), (1, Some(1)));
+    assert_eq!(rt.board.inbox(&Caller::Person, &p).unwrap(), std::slice::from_ref(&two));
+    let history = rt.board.for_you(&Caller::Person, &p).unwrap();
+    assert_eq!(history, [cf_ledger::Message { read_at_ms: message.read_at_ms, ..one }, two]);
+}
+
+#[tokio::test]
+async fn question_dismiss_refuses_members_wrong_projects_and_invalid_labels_without_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let _other = project_of(&rt, tmp.path(), "other");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let ledger = rt.board.ledger();
+    ledger.run_grant_issue("rg-chief", chief.id, None, 1, NOW).unwrap();
+    let question = rt.board.ask(&Caller::Member(chief), None, "Private?").unwrap();
+    let dismiss = BoardCall::QuestionDismiss { message_id: cf_proto::board::message_label(question.id) };
+    let mut rx = rt.subscribe();
+    let op = Some("refused");
+    let member = rt.handle(Some("rg-chief"), Some("p"), None, op, dismiss.clone());
+    assert!(matches!(member, Err(BoardError::NotAllowed(_))));
+    for (project, call) in [
+        (None, dismiss.clone()),
+        (Some("other"), dismiss),
+        (Some("p"), BoardCall::QuestionDismiss { message_id: "T-1".to_owned() }),
+    ] {
+        let err = rt.handle(None, project, None, op, call).unwrap_err();
+        assert!(matches!(err, BoardError::NotFound(_)), "{err}");
+        assert!(!err.to_string().contains(&question.body));
+    }
+    assert!(rx.try_recv().is_err());
+    assert!(ledger.operation_receipt_get("person", "refused").unwrap().is_none());
+    assert_eq!(ledger.messages_of(p.id).unwrap(), [question]);
+}
+
 /// A change of what waits for the person in a project is announced as one the list of projects
 /// shows, both ways; a change that leaves it as it was is not. A count shown first (as after the
 /// host starts) is no change, and a look between a change and its announcement does not swallow

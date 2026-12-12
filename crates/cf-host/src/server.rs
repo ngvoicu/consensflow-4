@@ -95,6 +95,7 @@ impl HostIdentity {
             "login-pane".to_owned(),
             "update-readiness".to_owned(),
             "global-rules".to_owned(),
+            "question-dismiss".to_owned(),
         ];
         Self {
             host_id,

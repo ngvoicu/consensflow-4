@@ -227,6 +227,11 @@ export function App({
       inboxRead.current?.open(board.project.slug);
     }
   };
+  // The host can change after the Inbox is drawn. Check the live link again at the press.
+  const canDismissQuestion = () => {
+    const current = link.state();
+    return current.kind === "connected" && current.host?.capabilities?.includes("question-dismiss") === true;
+  };
   /**
    * From the inbox line: that project's Inbox, over that project. A read of another project's
    * still under way (its dialog shut meanwhile) is shown instead, as `InboxRead` does, and the
@@ -1009,6 +1014,7 @@ export function App({
         <InboxDialog
           bridge={link}
           shown={inboxShown}
+          canDismiss={canDismissQuestion}
           // Only the shown inbox's project's: another project's board may be loaded meanwhile.
           pendingApprovals={board && board.project.slug === inboxShown.project ? (board.pendingApprovals ?? []) : []}
           onSaid={setSaid}

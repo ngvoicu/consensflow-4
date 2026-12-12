@@ -223,7 +223,7 @@ describe("the window's connection to the host", () => {
     const seen: HostRequest[] = [];
     const link = new ShellLink(
       {
-        connect: async () => hello,
+        connect: async () => ({ ...hello, host_id: "mac-a", capabilities: ["question-dismiss"] }),
         request: async (req) => {
           seen.push(req);
           return { kind: "ok" };
@@ -237,15 +237,16 @@ describe("the window's connection to the host", () => {
       { call: "taskDelete", task_id: "T-1" },
       { call: "memberHands", name: "w1", own_hands: true },
       { call: "messageApprove", message_id: "m-1" },
+      { call: "questionDismiss", message_id: "m-2" },
       { call: "inbox" },
       { call: "show" },
       { call: "logPage", limit: 10 },
     ];
     for (const call of calls) await link.request({ op: "board", member: null, project: "demo", session: null, call });
     const opIds = seen.map((req) => (req.op === "board" ? req.op_id : undefined));
-    for (const [at, opId] of opIds.slice(0, 5).entries()) expect(typeof opId === "string" && opId.length > 0, calls[at]?.call).toBe(true);
-    expect(opIds.slice(5)).toEqual([undefined, undefined]);
-    expect(new Set(opIds.slice(0, 5)).size).toBe(5);
+    for (const [at, opId] of opIds.slice(0, 6).entries()) expect(typeof opId === "string" && opId.length > 0, calls[at]?.call).toBe(true);
+    expect(opIds.slice(6)).toEqual([undefined, undefined]);
+    expect(new Set(opIds.slice(0, 6)).size).toBe(6);
     link.dispose();
   });
 
@@ -352,6 +353,7 @@ describe("the window's connection to the host", () => {
  */
 function machine(hostIds: string[], refuse?: () => string | null) {
   let say: ((message: Message) => void) | null = null;
+  let capabilities: string[] = [];
   let connects = 0;
   const sent: HostRequest[] = [];
   const answers: Array<() => Promise<HostResponse>> = [];
@@ -362,7 +364,7 @@ function machine(hostIds: string[], refuse?: () => string | null) {
       const why = refuse?.();
       if (why) throw new Error(why);
       say = onMessage;
-      return { ...hello, host_id: hostId, boot_id: `boot-${connects}` };
+      return { ...hello, host_id: hostId, boot_id: `boot-${connects}`, capabilities };
     },
     request(request) {
       sent.push(request);
@@ -372,6 +374,9 @@ function machine(hostIds: string[], refuse?: () => string | null) {
   return {
     calls,
     sent,
+    advertise: (...next: string[]) => {
+      capabilities = next;
+    },
     answer: (...next: Array<() => Promise<HostResponse>>) => answers.push(...next),
     say: (message: Message) => say?.(message),
   };
@@ -391,8 +396,12 @@ describe("a board change cut off by a dropped connection", () => {
     vi.useRealTimers();
   });
 
-  it("is sent once more, with the same op_id, when the link is connected again to the same host", async () => {
+  it.each([
+    { call: "taskDelete", task_id: "T-1" },
+    { call: "questionDismiss", message_id: "m-2" },
+  ] as const)("resends $call once with the same op_id on reconnect to the same host", async (call) => {
     const fake = machine(["mac-a"]);
+    if (call.call === "questionDismiss") fake.advertise("question-dismiss");
     const link = new ShellLink(fake.calls, 5);
     await settle();
     const drop = new Error("host connection closed");
@@ -409,15 +418,43 @@ describe("a board change cut off by a dropped connection", () => {
         return Promise.resolve({ kind: "ok" });
       },
     );
-    const done = outcome(link.request(board({ call: "taskDelete", task_id: "T-1" })));
+    const done = outcome(link.request(board(call)));
     await settle();
     // Not sent again on the connection that is going.
     expect(fake.sent).toHaveLength(1);
     expect(await done).toEqual({ answer: { kind: "ok" }, error: undefined });
     expect(fake.sent).toHaveLength(2);
+    expect(fake.sent[1]).toMatchObject({ project: "demo", call });
     expect(opIdOf(fake.sent[0])).toMatch(/.+/);
     expect(opIdOf(fake.sent[1])).toBe(opIdOf(fake.sent[0]));
     expect(sentAgainWhile).toMatchObject({ kind: "connected", since: 3, host: { hostId: "mac-a" } });
+    link.dispose();
+  });
+
+  it("never sends a dismissal to a host without question-dismiss", async () => {
+    const fake = machine(["mac-a"]);
+    fake.advertise("global-rules");
+    const link = new ShellLink(fake.calls, 5);
+    await settle();
+    await expect(link.request(board({ call: "questionDismiss", message_id: "m-2" }))).rejects.toThrow(/does not support dismissing questions/);
+    expect(fake.sent).toEqual([]);
+    link.dispose();
+  });
+
+  it("leaves dismissal unconfirmed if the same host reconnects without question-dismiss", async () => {
+    const fake = machine(["mac-a"]);
+    fake.advertise("question-dismiss");
+    const link = new ShellLink(fake.calls, 5);
+    await settle();
+    fake.answer(() => {
+      fake.advertise("global-rules");
+      fake.say({ kind: "gone" });
+      return Promise.reject(new Error("host connection closed"));
+    });
+    const request = board({ call: "questionDismiss", message_id: "m-2" });
+    await expect(link.request(request)).rejects.toThrow(/could not confirm whether the question was dismissed/i);
+    expect(link.state()).toMatchObject({ kind: "connected", host: { hostId: "mac-a", bootId: "boot-2", capabilities: ["global-rules"] } });
+    expect(fake.sent).toEqual([{ ...request, op_id: expect.any(String) }]);
     link.dispose();
   });
 

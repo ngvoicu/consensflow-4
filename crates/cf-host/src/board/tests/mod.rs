@@ -98,6 +98,31 @@ pub(super) fn make_runtime_with(
     .unwrap()
 }
 
+/// A runtime whose board store is a file, for a second connection to it to make a write fail.
+fn file_runtime(tmp: &Path) -> (Arc<BoardRuntime>, PathBuf) {
+    let db = tmp.join("board.sqlite3");
+    let cfg = BoardConfig {
+        ledger_path: db.clone(),
+        launches_root: tmp.join("launches"),
+        cf4: PathBuf::from("/usr/bin/true"),
+        env: Env::from_pairs([("HOME", tmp.as_os_str().to_os_string())]),
+        harnesses: vec![Arc::new(MockHarness("mock"))],
+        leftovers: Leftovers::End,
+        #[cfg(feature = "fault-inject")]
+        crash_at: None,
+    };
+    let rt = BoardRuntime::open_with(
+        Ledger::open(&db).unwrap(),
+        Arc::new(ManualClock::at(10_000)),
+        cfg,
+        &tmp.join("host.sock"),
+        Arc::new(PaneRegistry::new()),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    (rt, db)
+}
+
 fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> LivePane {
     LivePane {
         pane_id: pane_id.to_owned(),

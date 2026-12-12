@@ -144,6 +144,21 @@ async fn rm15_mandatory_hello_gate_protocol_negotiation_and_persisted_host_id() 
     };
     let (s1, info1) = HostSession::connect_local(&sock, overlap.clone()).await.unwrap();
     assert_eq!(info1.protocol_version, PROTOCOL_VERSION);
+    // Dismissal is additive under protocol 21. Older hosts lack the capability.
+    assert_eq!((info1.min_protocol, info1.protocol_version, info1.max_protocol), (21, 21, 21));
+    for capability in [
+        "range-negotiation",
+        "chunked-replay",
+        "control-priority",
+        "op-id",
+        "fs-browse",
+        "login-pane",
+        "update-readiness",
+        "global-rules",
+        "question-dismiss",
+    ] {
+        assert!(info1.capabilities.iter().any(|c| c == capability), "missing {capability} in {:?}", info1.capabilities);
+    }
     assert!(!info1.host_id.is_empty());
     assert!(!info1.boot_id.is_empty());
     s1.close();

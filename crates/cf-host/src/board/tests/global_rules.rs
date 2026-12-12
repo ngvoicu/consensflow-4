@@ -447,31 +447,6 @@ async fn a_new_session_in_a_terminal_briefed_at_launch_is_given_the_brief_as_it_
     assert!(brief.contains("## This project's specs"), "{brief}");
 }
 
-/// A runtime whose board store is a file, for a second connection to it to make a write fail.
-fn file_runtime(tmp: &Path) -> (Arc<BoardRuntime>, PathBuf) {
-    let db = tmp.join("board.sqlite3");
-    let cfg = BoardConfig {
-        ledger_path: db.clone(),
-        launches_root: tmp.join("launches"),
-        cf4: PathBuf::from("/usr/bin/true"),
-        env: Env::from_pairs([("HOME", tmp.as_os_str().to_os_string())]),
-        harnesses: vec![Arc::new(MockHarness("mock"))],
-        leftovers: Leftovers::End,
-        #[cfg(feature = "fault-inject")]
-        crash_at: None,
-    };
-    let rt = BoardRuntime::open_with(
-        Ledger::open(&db).unwrap(),
-        Arc::new(ManualClock::at(10_000)),
-        cfg,
-        &tmp.join("host.sock"),
-        Arc::new(PaneRegistry::new()),
-        tokio::runtime::Handle::current(),
-    )
-    .unwrap();
-    (rt, db)
-}
-
 /// A save that fails as it is committed (its receipt, or a note, not written) is undone whole:
 /// no rules, no note, and every terminal as it was; sent again, it tells them (T-443 #2).
 #[tokio::test]

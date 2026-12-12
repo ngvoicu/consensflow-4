@@ -925,6 +925,8 @@ fn the_person_is_shown_a_question_about_a_cancelled_task_once() {
     }
     let [(gone, about_gone), (_, about_live)] = asked[..] else { unreachable!() };
     board.task_cancel(&you, &project, gone, None).unwrap();
+    assert!(matches!(board.question_dismiss(&you, &project, about_gone), Err(BoardError::Refused(_))));
+    assert!(board.ledger().message(about_gone).unwrap().unwrap().read_at_ms.is_none());
 
     let shown = |read: &[Message], id: i64| read.iter().find(|m| m.id == id).map(|m| m.read_at_ms.is_some());
     let first = board.inbox(&you, &project).unwrap();

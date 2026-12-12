@@ -33,6 +33,7 @@ fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
             | BoardCall::Inbox
             | BoardCall::Ask { .. }
             | BoardCall::Answer { .. }
+            | BoardCall::QuestionDismiss { .. }
             | BoardCall::MessageApprove { .. }
             | BoardCall::MessageDecline { .. }
     )
@@ -73,11 +74,12 @@ pub(super) fn request_digest(project: Option<&str>, call: &BoardCall) -> String 
     hex
 }
 
-/// Changes to running terminals published only after the ledger commits.
+/// Changes published only after the ledger commits.
 #[derive(Default)]
 struct Changes {
     briefs: BriefChanges,
     inbox: Option<InboxRead>,
+    dismissed_in: Option<Project>,
 }
 
 pub(super) struct InboxRead {
@@ -269,6 +271,12 @@ impl BoardRuntime {
             return Err(BoardError::NotAllowed("a team member calls with its terminal's pass".to_owned()));
         }
         let caller = self.board.caller(pass)?;
+        // A dismissal changes only the person's read receipt. Refuse a member before
+        // recording a session and leave failed terminal starts alone.
+        let dismissing = matches!(call, BoardCall::QuestionDismiss { .. });
+        if dismissing && caller != Caller::Person {
+            return Err(BoardError::NotAllowed("only the person may dismiss a question".to_owned()));
+        }
         let looks = only_looks(&call);
         let receipt_key = (!looks)
             .then(|| op_id.filter(|id| !id.is_empty()))
@@ -559,7 +567,7 @@ impl BoardRuntime {
                 other => {
                     let named = project.map(str::to_owned);
                     let project = self.project_for(&caller, named.as_deref())?;
-                    if caller == Caller::Person && !looks {
+                    if caller == Caller::Person && !looks && !dismissing {
                         // Reset failed_starts ONLY for this project's members (`ARCH-09`).
                         let member_ids: HashSet<i64> =
                             self.board.ledger().members(project.id)?.into_iter().map(|member| member.id).collect();
@@ -588,6 +596,9 @@ impl BoardRuntime {
                     }
                     if in_the_list {
                         self.touched_in_the_list(&project);
+                    } else if dismissing {
+                        // Publish the new unread count only once its receipt is saved.
+                        changes.dismissed_in = Some(project);
                     } else if !looks {
                         self.touched(&project);
                     }
@@ -621,6 +632,9 @@ impl BoardRuntime {
         };
         if let Some(read) = changes.inbox {
             read.committed(self, matches!(reply, BoardReply::Inbox { again: true, .. }));
+        }
+        if let Some(project) = changes.dismissed_in {
+            self.touched(&project);
         }
         self.briefs_changed(changes.briefs);
         if let Some((proj, coord_name)) = post_commit_start {
@@ -1627,6 +1641,11 @@ impl BoardRuntime {
                 let id = parse_label('m', &message_id)
                     .ok_or_else(|| BoardError::NotFound(format!("{message_id:?} does not name a message (m-<n>)")))?;
                 message(board.answer(caller, project, id, &body)?)
+            }
+            BoardCall::QuestionDismiss { message_id } => {
+                let id = parse_label('m', &message_id)
+                    .ok_or_else(|| BoardError::NotFound(format!("{message_id:?} does not name a message (m-<n>)")))?;
+                message(board.question_dismiss(caller, project, id)?)
             }
             BoardCall::RoleBrief => match caller {
                 Caller::Member(member) => {

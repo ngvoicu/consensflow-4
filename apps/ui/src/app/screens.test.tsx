@@ -13,7 +13,7 @@ import type { TaskState } from "../bindings/TaskState";
 import type { TaskView } from "../bindings/TaskView";
 import type { Bridge } from "../host/bridge";
 import { type BoardActions, BoardPage } from "./Board";
-import { Messages, StackDialog } from "./Dialogs";
+import { InboxDialog, StackDialog } from "./Dialogs";
 import { DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RemoveProjectDialog, RenameDialog, MemberFields, RoleAndTier } from "./ProjectDialogs";
 import { CounselColumn } from "./CounselColumn";
 import { ProjectMenu } from "./ProjectMenu";
@@ -540,16 +540,23 @@ describe("what the board says of a member", () => {
 describe("what was written to the person", () => {
   const message = (id: string, kind: MessageView["kind"], body: string): MessageView => ({ id, from: "chief", fromRole: "chief", to: "you", taskId: "T-1", kind, body, replyTo: null, createdAtMs: 0 });
 
-  it("has an answer's place under a question that is not answered, and under nothing else", () => {
+  it("offers Answer and Dismiss only for open personal questions, even when a closed one is shown once", () => {
+    const messages = [
+      message("m-1", "question", "which?"),
+      { ...message("m-2", "question", "when?"), readAtMs: 0 },
+      message("m-3", "note", "fyi"),
+      { ...message("m-4", "question", "whose?"), to: "chief" },
+    ];
     const page = drawn(
-      <Messages messages={[message("m-1", "question", "which?"), message("m-2", "question", "when?"), message("m-3", "note", "fyi")]} answers={{}} sent={{ "m-2": true }} onType={nothing} onAnswer={nothing} />,
+      <InboxDialog bridge={bridge} shown={{ project: "p", reading: false, messages, problem: null }} canDismiss={() => true} onChanged={nothing} onClose={nothing} />,
     );
     const strips = [...page.querySelectorAll(".strip")];
-    expect(strips.map((strip) => strip.getAttribute("data-kind"))).toEqual(["question", "question", "note"]);
+    expect(strips.map((strip) => strip.getAttribute("data-kind"))).toEqual(["question", "question", "note", "question"]);
     expect(strips[0]?.querySelector("input")?.getAttribute("aria-label")).toBe("Your answer to m-1");
-    expect(text(strips[1]?.querySelector(".strip-answered"))).toBe("Answered.");
-    expect(strips[1]?.querySelector("input")).toBeNull();
-    expect(strips[2]?.querySelector("input")).toBeNull();
+    expect(texts(page, ".strip button")).toEqual(["Answer", "Dismiss"]);
+    expect(strips[1]?.querySelector("form")).toBeNull();
+    expect(strips[2]?.querySelector("form")).toBeNull();
+    expect(strips[3]?.querySelector("form")).toBeNull();
     expect(text(strips[0]?.querySelector(".strip-route"))).toBe("question from chief · T-1");
   });
 

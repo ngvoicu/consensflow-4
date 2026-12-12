@@ -21,6 +21,68 @@ fn a_question_to_the_person_waits_for_them_until_they_answer_it_read_or_not() {
     assert!(demo.board.ledger().unread_for_person(demo.project.id).unwrap().is_empty());
 }
 
+#[test]
+fn dismissing_a_question_leaves_its_task_waiting_for_a_real_answer() {
+    let Leads { board, project, lead, w1: worker, .. } = leads(false);
+    let you = Caller::Person;
+    let task = board.task_new_given(&you, &project, "Greeting", "Write it.", "w1").unwrap();
+    board.inbox(&worker, &project).unwrap();
+    let question = board.ask(&worker, Some(task.id), "Which greeting?").unwrap();
+    let other = board.ask(&lead, None, "Which colour?").unwrap();
+    for _ in 0..2 {
+        assert_eq!(board.inbox(&you, &project).unwrap(), [question.clone(), other.clone()]);
+    }
+
+    let waiting = board.reread(task.id).unwrap();
+    assert_eq!(waiting.state, TaskState::Waiting);
+    let ledger = board.ledger();
+    let mut expected = ledger.messages_of(project.id).unwrap();
+    let dismissed = board.question_dismiss(&you, &project, question.id).unwrap();
+    expected.iter_mut().find(|m| m.id == question.id).unwrap().read_at_ms = Some(board.now());
+    assert_eq!(ledger.messages_of(project.id).unwrap(), expected);
+    assert_eq!(board.reread(task.id).unwrap(), waiting);
+    assert!(board.inbox(&worker, &project).unwrap().is_empty());
+    assert!(board.question_waits(&dismissed).unwrap());
+    assert_eq!(board.inbox(&you, &project).unwrap(), [other]);
+    assert!(matches!(board.question_dismiss(&you, &project, question.id), Err(BoardError::Refused(_))));
+
+    let answer = board.answer(&you, &project, question.id, "Hello.").unwrap();
+    assert_eq!(answer.reply_to, Some(question.id));
+    assert_eq!(board.inbox(&worker, &project).unwrap(), [answer]);
+    assert_eq!(board.reread(task.id).unwrap().state, TaskState::Working);
+}
+
+#[test]
+fn only_the_person_can_dismiss_a_question_still_open_in_their_own_inbox() {
+    let demo = demo();
+    let Demo { board, project, chief, worker } = &demo;
+    let you = Caller::Person;
+    let ledger = board.ledger();
+    let other = board.project_add(&you, "/work/other", None).unwrap();
+    let open = board.ask(chief, None, "For you?").unwrap();
+    let note = board.say(chief, project, PERSON, "A note.").unwrap();
+    let task = given(&demo);
+    let for_chief = board.ask(worker, Some(task.id), "For the Chief?").unwrap();
+    let answered = board.ask(chief, None, "Already answered?").unwrap();
+    board.answer(&you, project, answered.id, "Yes.").unwrap();
+    // Even an old answer whose question looks unread closes it.
+    ledger.mark_unread(answered.id).unwrap();
+    let withheld = board.ask(chief, None, "Withheld?").unwrap();
+    ledger.message_set_withheld(withheld.id, Some(cf_proto::Withheld::Pending)).unwrap();
+    let before = ledger.messages_of(project.id).unwrap();
+    assert!(matches!(board.question_dismiss(chief, project, open.id), Err(BoardError::NotAllowed(_))));
+    for (p, id) in [(&other, open.id), (project, i64::MAX)] {
+        let err = board.question_dismiss(&you, p, id).unwrap_err();
+        assert!(
+            matches!(err, BoardError::NotFound(why) if why == format!("{} is not on this board", message_label(id)))
+        );
+    }
+    for id in [note.id, for_chief.id, answered.id, withheld.id] {
+        assert!(matches!(board.question_dismiss(&you, project, id), Err(BoardError::Refused(_))), "{id}");
+    }
+    assert_eq!(ledger.messages_of(project.id).unwrap(), before);
+}
+
 /// The owner, 2026-12-03: "Routine worker notes should go to the Lead who gave the task";
 /// ConsensFlow 3's rule. A team member that takes tasks writes to whoever gave the task it
 /// holds, whatever name it writes: a lead, the person, or the Chief; with none, the Chief.

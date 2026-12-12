@@ -60,6 +60,10 @@ const board = (of: ProjectView, unreadForYou = 0, pendingApprovals: MessageView[
 });
 
 const CONNECTED: LinkState = { kind: "connected", hostVersion: "4.0.0-alpha.23", since: 1 };
+const connectedWith = (...capabilities: string[]): LinkState => ({
+  ...CONNECTED,
+  host: { hostId: "h1", bootId: "b1", os: "macos", arch: "aarch64", hostname: "mac", homeDir: "/Users/demo", pathSep: "/", capabilities },
+});
 
 // --- The helper ---------------------------------------------------------------------------------
 
@@ -165,12 +169,13 @@ describe("the inbox line", () => {
 
 type Asked = { project: string | null; call: BoardCall };
 
-/** A host with the projects and boards the test sets; `inbox` is answered when the test says. */
-function makeHost(listed: ProjectView[], boards: Record<string, BoardView>) {
+/** A host with the projects and boards the test sets. The test completes reads and question actions. */
+function makeHost(listed: ProjectView[], boards: Record<string, BoardView>, initial: LinkState = connectedWith("question-dismiss")) {
   let projects = listed;
-  let state: LinkState = CONNECTED;
+  let state = initial;
   const asked: Asked[] = [];
   const reads: Array<{ project: string; answer: (messages: MessageView[]) => void }> = [];
+  const actions: Array<(response: HostResponse) => void> = [];
   const stateListeners = new Set<() => void>();
   const eventListeners = new Set<(event: HostEvent) => void>();
   const link: Link = {
@@ -198,6 +203,9 @@ function makeHost(listed: ProjectView[], boards: Record<string, BoardView>) {
           reads.push({ project: of, answer: (messages) => resolve({ kind: "board", reply: { reply: "inbox", messages, brief: null, standing: null, more: 0, again: false } }) }),
         );
       }
+      if (call.call === "questionDismiss" || call.call === "answer") {
+        return new Promise((resolve) => actions.push(resolve));
+      }
       return Promise.resolve({ kind: "ok" });
     },
   };
@@ -205,6 +213,12 @@ function makeHost(listed: ProjectView[], boards: Record<string, BoardView>) {
     link,
     asked,
     inboxAsked: () => asked.filter((one) => one.call.call === "inbox").map((one) => one.project),
+    finishAction: async (response: HostResponse) => {
+      const finish = actions.shift();
+      if (!finish) throw new Error("no question action waits");
+      await act(async () => finish(response));
+      await settle();
+    },
     /** Answers the oldest `inbox` read still waiting. */
     answerRead: async (messages: MessageView[]) => {
       const read = reads.shift();
@@ -226,9 +240,10 @@ function makeHost(listed: ProjectView[], boards: Record<string, BoardView>) {
       await settle();
       await settle();
     },
-    setState: async (next: LinkState) => {
+    setState: async (next: LinkState, beforeNotify?: () => void) => {
       state = next;
       await act(async () => {
+        beforeNotify?.();
         for (const fn of stateListeners) fn();
       });
       await settle();
@@ -256,6 +271,173 @@ const barButton = (page: HTMLElement, words: string) =>
   [...page.querySelectorAll<HTMLButtonElement>(".command-bar button")].find((one) => one.textContent?.trim().startsWith(words));
 const inboxClose = (page: HTMLElement) => [...(inboxDialog(page)?.querySelectorAll<HTMLButtonElement>("button") ?? [])].find((one) => one.textContent === "Close");
 const sidebarSelect = (page: HTMLElement, slug: string) => page.querySelector<HTMLButtonElement>(`.project[data-slug='${slug}'] .project-select`);
+
+const answerField = (page: HTMLElement, id: string) => page.querySelector<HTMLInputElement>(`dialog input[aria-label="Your answer to ${id}"]`)!;
+const dismiss = (page: HTMLElement, id: string) => page.querySelector<HTMLButtonElement>(`dialog button[aria-label="Dismiss question ${id}"]`)!;
+const typeDraft = (input: HTMLInputElement | HTMLTextAreaElement, text: string) => {
+  act(() => {
+    const prototype = input instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+    Object.getOwnPropertyDescriptor(prototype, "value")?.set?.call(input, text);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+};
+const dismissed = (question: MessageView): HostResponse => ({ kind: "board", reply: { reply: "message", message: { ...question, readAtMs: 2 } } });
+
+describe("open questions in the personal Inbox", () => {
+  it.each([
+    { name: "an older host", initial: connectedWith("global-rules", "question-dismiss-v2", "questionDismiss") },
+    { name: "a host without identity information", initial: CONNECTED },
+  ])("keeps Answer and Close without offering dismissal on $name", async ({ initial }) => {
+    const p = project("p", { inboxForYou: 1 });
+    const host = makeHost([p], { p: board(p, 1) }, initial);
+    const page = await mountApp(host.link);
+    await press(bannerButton(page, "p"));
+    await host.answerRead([message("m-1", { kind: "question" })]);
+    const dialog = inboxDialog(page)!;
+    expect(dialog.textContent).not.toMatch(/dismiss/i);
+    expect([...dialog.querySelectorAll("button")].map((button) => button.textContent)).toEqual(["Answer", "Close"]);
+    const before = host.asked.length;
+    const field = answerField(page, "m-1");
+    typeDraft(field, "Green");
+    act(() => field.form?.requestSubmit());
+    expect(host.asked.slice(before)).toEqual([{ project: "p", call: { call: "answer", message_id: "m-1", body: "Green" } }]);
+    await host.finishAction({ kind: "board", reply: { reply: "message", message: message("m-2", { kind: "answer", replyTo: "m-1" }) } });
+    await press(inboxClose(page));
+    expect(inboxDialog(page)).toBeNull();
+    expect(host.asked.some(({ call }) => call.call === "questionDismiss")).toBe(false);
+  });
+
+  it("rechecks the live capability at the press and keeps the draft across capability loss and a disconnect", async () => {
+    const p = project("p", { inboxForYou: 1 });
+    const host = makeHost([p], { p: board(p, 1) });
+    const page = await mountApp(host.link);
+    await press(bannerButton(page, "p"));
+    await host.answerRead([message("m-1", { kind: "question" })]);
+    typeDraft(answerField(page, "m-1"), "Not sent");
+    const stale = dismiss(page, "m-1");
+    // The host changed just before React had a chance to remove the old button.
+    await host.setState(connectedWith("global-rules"), () => stale.click());
+    expect(inboxDialog(page)?.textContent).not.toMatch(/dismiss/i);
+    expect(answerField(page, "m-1").value).toBe("Not sent");
+    await host.setState(connectedWith("global-rules", "question-dismiss"));
+    expect(dismiss(page, "m-1").disabled).toBe(false);
+    await host.setState({ kind: "noHost", why: "Connection lost", reason: "error" });
+    expect(inboxDialog(page)?.textContent).not.toMatch(/dismiss/i);
+    expect(answerField(page, "m-1").value).toBe("Not sent");
+    expect(host.asked.some(({ call }) => call.call === "questionDismiss" || call.call === "answer")).toBe(false);
+  });
+
+  it("dismisses just one without typing, refreshes the count and keeps the other draft, notes and Counsel approval", async () => {
+    const p = project("p", { inboxForYou: 1 });
+    const q = project("q", { inboxForYou: 3 });
+    const held = [draft("m-8")];
+    const host = makeHost([p, q], { p: board(p, 1), q: board(q, 2, held) });
+    const page = await mountApp(host.link);
+    const first = message("m-1", { kind: "question" });
+    await press(bannerButton(page, "q"));
+    await host.answerRead([first, message("m-2", { kind: "question", taskId: null }), message("m-3")]);
+    typeDraft(answerField(page, "m-2"), "Still deciding");
+    const button = dismiss(page, "m-1");
+    expect(button.type).toBe("button");
+    expect(button.disabled).toBe(false);
+    expect(button.form?.querySelector("button[type=submit]")?.hasAttribute("disabled")).toBe(true);
+    expect(document.getElementById(button.getAttribute("aria-describedby")!)?.textContent).toBe("Dismiss sends no reply and won’t resume T-1.");
+    expect(dismiss(page, "m-2").form?.querySelector(".dialog-help")?.textContent).toBe("Dismiss sends no reply.");
+    const before = host.asked.length;
+    button.focus();
+    await press(button);
+    expect(host.asked.slice(before)).toEqual([{ project: "q", call: { call: "questionDismiss", message_id: "m-1" } }]);
+    expect(button.disabled).toBe(true);
+    expect(answerField(page, "m-2").disabled).toBe(false);
+    expect(labels(page)).toEqual(["Open p.dev inbox (1)", "Open q.dev inbox (3)"]);
+
+    host.setBoard("q", board(q, 1, held, 2));
+    await host.finishAction(dismissed(first));
+    expect(host.asked.slice(before + 1)).toEqual([{ project: "q", call: { call: "show" } }]);
+    expect(labels(page)).toEqual(["Open p.dev inbox (1)", "Open q.dev inbox (2)"]);
+    expect(inboxDialog(page)?.textContent).not.toContain(first.body);
+    expect(answerField(page, "m-2").value).toBe("Still deciding");
+    expect(document.activeElement).toBe(answerField(page, "m-2"));
+    expect(inboxDialog(page)?.textContent).toContain("body of m-3");
+    expect(approvals(page)).toEqual(["m-8"]);
+  });
+
+  it("keeps the question and draft on refusal, guards both actions while busy and clears on retry", async () => {
+    const p = project("p", { inboxForYou: 1 });
+    const host = makeHost([p], { p: board(p, 1) });
+    const page = await mountApp(host.link);
+    const first = message("m-1", { kind: "question" });
+    await press(bannerButton(page, "p"));
+    await host.answerRead([first]);
+    const input = answerField(page, first.id);
+    typeDraft(input, "Do not send this");
+    const button = dismiss(page, first.id);
+    const before = host.asked.length;
+    button.focus();
+    act(() => {
+      button.click();
+      button.click();
+      input.form?.requestSubmit();
+    });
+    expect(input.form?.querySelector("button[type=submit]")?.hasAttribute("disabled")).toBe(true);
+    await host.finishAction({ kind: "error", code: "refused", message: "Could not dismiss this question." });
+    const action = { project: "p", call: { call: "questionDismiss", message_id: "m-1" } };
+    expect(host.asked.slice(before)).toEqual([action]);
+    expect(input.form?.querySelector("[role=alert]")?.textContent).toBe("Could not dismiss this question.");
+    expect(answerField(page, first.id).value).toBe("Do not send this");
+    expect(document.activeElement).toBe(input);
+    expect(button.disabled).toBe(false);
+    await press(button);
+    expect(host.asked.slice(before)).toEqual([action, action]);
+    host.setBoard("p", board(p, 0, [], 2));
+    await host.finishAction(dismissed(first));
+    expect(inboxDialog(page)?.querySelector("[role=alert], form")).toBeNull();
+    expect(inboxDialog(page)?.textContent).toContain("Nothing new for you.");
+    expect(document.activeElement).toBe(inboxClose(page));
+    expect(labels(page)).toEqual([]);
+    expect(barButton(page, "Inbox")?.textContent).toBe("Inbox");
+  });
+
+  it("leaves questions pending on Close or Esc and keeps Answer as the only form submission", async () => {
+    const p = project("p", { inboxForYou: 1 });
+    const host = makeHost([p], { p: board(p, 1) });
+    const page = await mountApp(host.link);
+    const first = message("m-1", { kind: "question" });
+    for (const how of ["Close", "Esc"]) {
+      await press(bannerButton(page, "p"));
+      await host.answerRead([first]);
+      const before = host.asked.length;
+      if (how === "Close") {
+        await press(inboxClose(page));
+      } else {
+        // jsdom doesn't perform the browser's Esc default (cancel, then close).
+        const dialog = inboxDialog(page)!;
+        act(() => {
+          if (dialog.dispatchEvent(new Event("cancel", { cancelable: true }))) dialog.dispatchEvent(new Event("close"));
+        });
+      }
+      expect(inboxDialog(page)).toBeNull();
+      expect(host.asked.slice(before)).toEqual([]);
+      expect(labels(page)).toEqual(["Open p.dev inbox (1)"]);
+    }
+
+    await press(bannerButton(page, "p"));
+    await host.answerRead([first]);
+    const input = answerField(page, first.id);
+    const before = host.asked.length;
+    act(() => input.form?.requestSubmit());
+    expect(host.asked.slice(before)).toEqual([]);
+    typeDraft(input, "  Green  ");
+    act(() => input.form?.requestSubmit());
+    expect(dismiss(page, first.id).disabled).toBe(true);
+    expect(host.asked.slice(before)).toEqual([{ project: "p", call: { call: "answer", message_id: first.id, body: "Green" } }]);
+    host.setBoard("p", board(p, 0, [], 2));
+    await host.finishAction({ kind: "board", reply: { reply: "message", message: message("m-2", { kind: "answer", from: "you", to: "w1", replyTo: first.id, body: "Green" }) } });
+    expect(inboxDialog(page)?.querySelector(".strip-answered")?.textContent).toBe("Answered.");
+    expect(inboxDialog(page)?.querySelector("form")).toBeNull();
+    expect(labels(page)).toEqual([]);
+  });
+});
 
 describe("the inbox line in the window", () => {
   it("is not drawn while nothing waits in an active project, and no banner track is drawn for it", async () => {
@@ -346,10 +528,10 @@ describe("the inbox line in the window", () => {
     expect(approvals(page)).toEqual(["m-8"]);
   });
 
-  it("shows a read that comes back after the person went to another project without that project's drafts", async () => {
+  it("keeps a late read and its dismissal on the project they came from, separate from the current project's drafts", async () => {
     const p = project("p", { inboxForYou: 1 });
-    const q = project("q", { inboxForYou: 1 });
-    const host = makeHost([p, q], { p: board(p, 1), q: board(q, 0, [draft("m-9")]) });
+    const q = project("q", { inboxForYou: 2 });
+    const host = makeHost([p, q], { p: board(p, 1), q: board(q, 1, [draft("m-9")]) });
     const page = await mountApp(host.link);
 
     // p's Inbox opened, shut while it is read, and q shown from the sidebar.
@@ -361,9 +543,35 @@ describe("the inbox line in the window", () => {
     expect(heading(page)).toBe("q.dev");
 
     // What p's read marked read is shown, as p's: q's draft is not p's to approve.
-    await host.answerRead([message("m-3")]);
+    const question = message("m-4", { kind: "question" });
+    await host.answerRead([message("m-3"), question]);
     expect(inboxDialog(page)?.querySelector("[data-kind='note'] .strip-number")?.textContent).toBe("m-3");
     expect(approvals(page)).toEqual([]);
+    const before = host.asked.length;
+    await press(dismiss(page, question.id));
+    expect(host.asked.slice(before)).toEqual([{ project: "p", call: { call: "questionDismiss", message_id: question.id } }]);
+
+    // A reply for p after the person opened q cannot clear even a matching message id in q.
+    await press(inboxClose(page));
+    await press(bannerButton(page, "q"));
+    await host.answerRead([{ ...question, body: "A question from q" }]);
+    typeDraft(answerField(page, question.id), "For q");
+    await host.finishAction(dismissed(question));
+    expect(answerField(page, question.id).value).toBe("For q");
+    expect(approvals(page)).toEqual(["m-9"]);
+
+    await press(dismiss(page, question.id));
+    await press(inboxDialog(page)?.querySelector(".inbox-approvals .quiet-button"));
+    const edit = inboxDialog(page)!.querySelector<HTMLTextAreaElement>(".approval-edit")!;
+    edit.focus();
+    typeDraft(edit, "Still editing the Counsel draft");
+    host.setBoard("q", board(q, 0, [draft("m-9")], 2));
+    await host.finishAction(dismissed(question));
+    expect(approvals(page)).toEqual(["m-9"]);
+    expect(document.activeElement).toBe(edit);
+    expect(edit.value).toBe("Still editing the Counsel draft");
+    expect(inboxDialog(page)?.textContent).not.toContain("Nothing new for you.");
+    expect(inboxDialog(page)?.textContent).not.toContain("A question from q");
   });
 
   it("follows a read still under way of another project: the window goes to that project, and nothing is read twice", async () => {

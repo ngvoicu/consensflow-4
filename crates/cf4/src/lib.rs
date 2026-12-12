@@ -984,6 +984,7 @@ mod tests {
             BoardCall::TaskDelete { task_id: "T-1".to_owned() },
             BoardCall::TasksDeleteFinished,
             BoardCall::Inbox,
+            BoardCall::QuestionDismiss { message_id: "m-1".to_owned() },
             BoardCall::MessageApprove { message_id: "m-1".to_owned(), body: None },
             BoardCall::MessageDecline { message_id: "m-1".to_owned(), reason: None },
         ];

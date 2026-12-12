@@ -94,6 +94,7 @@ const DURABLE_BOARD_MUTATIONS = new Set([
   "say",
   "ask",
   "answer",
+  "questionDismiss",
   "inbox",
   "messageApprove",
   "messageDecline",
@@ -194,13 +195,21 @@ export class ShellLink implements Link {
     return this.requestKeyed(outgoing);
   }
 
+  private canDismissQuestion(): boolean {
+    return !this.disposed && this.current.kind === "connected" && this.current.host?.capabilities?.includes("question-dismiss") === true;
+  }
+
   /**
    * Sends a board change keyed by its `op_id`. When the connection drops before it is answered, it
    * is sent once more, with the same `op_id` (which the host applies only once), as soon as the link
-   * is connected anew to the same host; otherwise it fails with the drop's own error. An answer,
-   * the host's error among them, is never sent again.
+   * reconnects to the same host if it still supports the change. A request answered by the host,
+   * even with an error, is never sent again.
    */
   private async requestKeyed(outgoing: HostRequest): Promise<HostResponse> {
+    const dismissing = outgoing.op === "board" && outgoing.call.call === "questionDismiss";
+    if (dismissing && !this.canDismissQuestion()) {
+      throw new Error("This host does not support dismissing questions.");
+    }
     const connectionBefore = this.connections;
     const hostIdBefore = this.hostId;
     try {
@@ -210,6 +219,10 @@ export class ShellLink implements Link {
         throw error;
       }
       await this.connectedAgain(connectionBefore, hostIdBefore, error);
+      // The same machine can reconnect on an older build. The first request may have reached it.
+      if (dismissing && !this.canDismissQuestion()) {
+        throw new Error("The reconnected host does not support dismissing questions. We could not confirm whether the question was dismissed.");
+      }
       return this.shell.request(outgoing);
     }
   }

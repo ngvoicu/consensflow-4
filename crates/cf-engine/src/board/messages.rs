@@ -510,7 +510,7 @@ impl Board {
             if !self.refresh_cancel_note(&mut message, now)? {
                 continue;
             }
-            // Keep a person's open question unread until answered. Show a closed one
+            // Keep a person's open question unread until answered or dismissed. Show a closed one
             // once, already marked read so the person isn't offered an answer (`T-378`).
             if caller == &Caller::Person && message.kind == MessageKind::Question {
                 if self.question_waits(&message)? {
@@ -747,6 +747,28 @@ impl Board {
         Ok(question.kind == MessageKind::Question
             && !self.ledger.question_answered(question.id)?
             && self.answer_route(question)?.is_ok())
+    }
+
+    /// Clears just this question from the person's Inbox. The question stays open and any
+    /// task waiting for an answer keeps waiting.
+    pub fn question_dismiss(&self, caller: &Caller, project: &Project, message_id: i64) -> Result<Message, BoardError> {
+        Self::person_only(caller, "dismiss a question")?;
+        self.ledger.atomic(|| {
+            let question =
+                self.ledger.message(message_id)?.filter(|message| message.project_id == project.id).ok_or_else(
+                    || BoardError::NotFound(format!("{} is not on this board", message_label(message_id))),
+                )?;
+            if question.to != Party::Person
+                || question.read_at_ms.is_some()
+                || question.withheld.is_some()
+                || !self.question_waits(&question)?
+            {
+                return refused(format!("{} is not an open question in your Inbox", message_label(message_id)));
+            }
+            let now = self.now();
+            self.ledger.mark_read(&[question.id], now)?;
+            Ok(Message { read_at_ms: Some(now), ..question })
+        })
     }
 
     /// The answer to a question, from whoever it was put to (or from the person).

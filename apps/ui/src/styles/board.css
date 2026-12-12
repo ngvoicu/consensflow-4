@@ -595,6 +595,10 @@ tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), tran
   background: var(--ink);
   color: var(--text);
 }
+.inbox-messages .strip-number { padding-inline: 3px; }
+.inbox-messages .strip-actions { align-items: center; }
+.inbox-messages .strip-actions input { flex-basis: 160px; }
+.inbox-messages .strip-actions :is(.dialog-help, .dialog-refusal) { flex-basis: 100%; }
 .strip-answered { padding: 0 12px 10px 78px; font-size: 12px; color: var(--ok); }
 /* A list too narrow for the text beside who sent it: the number and who head the strip, and
    the text has its whole width under them. */
@@ -607,6 +611,9 @@ tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), tran
   .strip-line > .strip-route { grid-area: route; padding-bottom: 8px; }
   .strip-line > .strip-title { grid-area: title; border-left: 0; border-top: 1px solid var(--line-soft); }
   .strip-actions, .strip-answered { padding-left: 12px; }
+}
+@container (max-width: 380px) {
+  .inbox-messages .strip-actions input { flex-basis: 100%; }
 }
 
 /* One task and its story. */

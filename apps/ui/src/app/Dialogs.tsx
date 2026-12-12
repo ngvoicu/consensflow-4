@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { MessageView } from "../bindings/MessageView";
 import type { TaskView } from "../bindings/TaskView";
 import { ask } from "../host/board";
@@ -9,13 +9,13 @@ import { LinkifiedText } from "./markdown";
 import { Dialog } from "./parts";
 
 /**
- * What was written to the person on the board, as it was read (`InboxRead`): reading it
- * marks it read, as `cf4 inbox` does, so the read is done once, where its answer is never
- * dropped, and this only shows it.
+ * InboxRead holds the one read, including messages marked read by opening the Inbox.
+ * Open questions keep waiting on the board until the person answers or dismisses them.
  */
 export function InboxDialog({
   bridge,
   shown,
+  canDismiss = () => false,
   pendingApprovals = [],
   onSaid,
   onClose,
@@ -23,6 +23,7 @@ export function InboxDialog({
 }: {
   bridge: Bridge;
   shown: NonNullable<InboxShown>;
+  canDismiss?: () => boolean;
   pendingApprovals?: MessageView[] | undefined;
   onSaid?: ((words: string) => void) | undefined;
   onClose: () => void;
@@ -30,31 +31,17 @@ export function InboxDialog({
 }) {
   const project = shown.project;
   const messages = shown.reading ? null : shown.messages;
-  const [problem, setProblem] = useState<string | null>(null);
-  const [answers, setAnswers] = useState<Record<string, string>>({});
-  const [sent, setSent] = useState<Record<string, boolean>>({});
   const couldNotRead = shown.reading ? null : shown.problem;
-
-  const reply = async (message: MessageView) => {
-    const body = (answers[message.id] ?? "").trim();
-    if (!body) {
-      return;
-    }
-    const answer = await ask(bridge, project, { call: "answer", message_id: message.id, body });
-    if (answer.ok) {
-      setSent((was) => ({ ...was, [message.id]: true }));
-      setProblem(null);
-      onChanged();
-    } else {
-      setProblem(answer.why);
-    }
-  };
 
   return (
     <Dialog labelledBy="inbox-title" onClose={onClose}>
       <div className="dialog-form">
-        <h2 id="inbox-title">Inbox</h2>
-        <p className="dialog-help">Board messages addressed to you. Opening Inbox marks unread messages as read.</p>
+        <div className="dialog-header">
+          <h2 id="inbox-title">Inbox</h2>
+          <p className="dialog-help">
+            Open questions stay here until you answer{canDismiss() ? " or dismiss" : ""} them. Other messages are marked as read.
+          </p>
+        </div>
         {pendingApprovals.length > 0 ? (
           <div className="inbox-approvals">
             <p className="dialog-help">
@@ -75,11 +62,20 @@ export function InboxDialog({
           </div>
         ) : null}
         {shown.reading ? <p className="dialog-note">Reading…</p> : null}
-        {messages?.length === 0 && pendingApprovals.length === 0 ? <p className="dialog-note">Nothing new for you.</p> : null}
-        {messages && messages.length > 0 ? <Messages messages={messages} answers={answers} sent={sent} onType={(id, text) => setAnswers((was) => ({ ...was, [id]: text }))} onAnswer={(message) => void reply(message)} /> : null}
-        {(problem ?? couldNotRead) ? (
+        {messages ? (
+          <Messages
+            key={project}
+            bridge={bridge}
+            project={project}
+            messages={messages}
+            canDismiss={canDismiss}
+            hasApprovals={pendingApprovals.length > 0}
+            onChanged={onChanged}
+          />
+        ) : null}
+        {couldNotRead ? (
           <p className="dialog-refusal" role="alert">
-            {problem ?? couldNotRead}
+            {couldNotRead}
           </p>
         ) : null}
         <div className="dialog-actions">
@@ -92,23 +88,30 @@ export function InboxDialog({
   );
 }
 
-/** The messages as strips: the number in the colour of its kind, who wrote it, and its text. */
-export function Messages({
+/** Keep the rest of this read in place. Reading again would lose the notes already marked read. */
+function Messages({
+  bridge,
+  project,
   messages,
-  answers,
-  sent,
-  onType,
-  onAnswer,
+  canDismiss,
+  hasApprovals,
+  onChanged,
 }: {
+  bridge: Bridge;
+  project: string;
   messages: MessageView[];
-  answers: Record<string, string>;
-  sent: Record<string, boolean>;
-  onType: (id: string, text: string) => void;
-  onAnswer: (message: MessageView) => void;
+  canDismiss: () => boolean;
+  hasApprovals: boolean;
+  onChanged: () => void;
 }) {
+  const [dismissed, setDismissed] = useState<Set<string>>(new Set());
+  const visible = messages.filter((message) => !dismissed.has(message.id));
+  if (visible.length === 0) {
+    return hasApprovals ? null : <p className="dialog-note" role="status">Nothing new for you.</p>;
+  }
   return (
-    <ul className="strips">
-      {messages.map((message) => (
+    <ul className="strips inbox-messages">
+      {visible.map((message) => (
         <li key={message.id} className="strip" data-kind={message.kind}>
           <div className="strip-line">
             <span className="strip-number">{message.id}</span>
@@ -120,27 +123,115 @@ export function Messages({
               {message.taskId ? ` · ${message.taskId}` : ""}
             </span>
           </div>
-          {message.kind === "question" ? (
-            sent[message.id] ? (
-              <div className="strip-answered">Answered.</div>
-            ) : (
-              <form
-                className="strip-actions"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  onAnswer(message);
-                }}
-              >
-                <input aria-label={`Your answer to ${message.id}`} value={answers[message.id] ?? ""} onChange={(event) => onType(message.id, event.target.value)} placeholder="Your answer" />
-                <button type="submit" className="primary-button" disabled={(answers[message.id] ?? "").trim() === ""}>
-                  Answer
-                </button>
-              </form>
-            )
+          {message.kind === "question" && message.to === "you" && message.readAtMs === undefined && !message.withheld ? (
+            <QuestionActions
+              bridge={bridge}
+              project={project}
+              message={message}
+              canDismiss={canDismiss}
+              onDismiss={() => setDismissed((was) => new Set(was).add(message.id))}
+              onChanged={onChanged}
+            />
           ) : null}
         </li>
       ))}
     </ul>
+  );
+}
+
+type QuestionAction = "answer" | "questionDismiss";
+
+function QuestionActions({
+  bridge,
+  project,
+  message,
+  canDismiss,
+  onDismiss,
+  onChanged,
+}: {
+  bridge: Bridge;
+  project: string;
+  message: MessageView;
+  canDismiss: () => boolean;
+  onDismiss: () => void;
+  onChanged: () => void;
+}) {
+  const [draft, setDraft] = useState("");
+  const [problem, setProblem] = useState<string | null>(null);
+  const [state, setState] = useState<QuestionAction | "answered" | null>(null);
+  const submitting = useRef(false);
+  const input = useRef<HTMLInputElement>(null);
+  const body = draft.trim();
+
+  const submit = async (action: QuestionAction) => {
+    if (submitting.current || (action === "answer" ? !body : !canDismiss())) return;
+    submitting.current = true;
+    // Keep focus in this question while its buttons are disabled, including on failure.
+    const field = input.current;
+    if (field?.form?.contains(document.activeElement)) field.focus({ preventScroll: true });
+    setState(action);
+    setProblem(null);
+    const result = await ask(
+      bridge,
+      project,
+      action === "answer" ? { call: "answer", message_id: message.id, body } : { call: "questionDismiss", message_id: message.id },
+    );
+    if (!result.ok) {
+      submitting.current = false;
+      setState(null);
+      setProblem(result.why);
+      return;
+    }
+    // The form is going away. Move to the next question or Close unless the person moved on.
+    if (field && field === document.activeElement) {
+      const stops = Array.from(field.closest("dialog")?.querySelectorAll<HTMLElement>(".strip-actions input, .dialog-actions button") ?? []);
+      stops[stops.indexOf(field) + 1]?.focus();
+    }
+    if (action === "answer") setState("answered");
+    else onDismiss();
+    onChanged();
+  };
+
+  if (state === "answered") return <div className="strip-answered" role="status">Answered.</div>;
+  const busy = state !== null;
+  const hint = `dismiss-${message.id}`;
+  return (
+    <form
+      className="strip-actions"
+      aria-busy={busy}
+      onSubmit={(event) => {
+        event.preventDefault();
+        void submit("answer");
+      }}
+    >
+      <input
+        ref={input}
+        aria-label={`Your answer to ${message.id}`}
+        value={draft}
+        readOnly={busy}
+        onChange={(event) => setDraft(event.target.value)}
+        placeholder="Your answer"
+      />
+      <button type="submit" className="primary-button" disabled={busy || !body}>
+        {state === "answer" ? "Sending…" : "Answer"}
+      </button>
+      {canDismiss() ? (
+        <>
+          <button
+            type="button"
+            className="quiet-button"
+            aria-label={`Dismiss question ${message.id}`}
+            aria-describedby={hint}
+            disabled={busy}
+            onClick={() => void submit("questionDismiss")}
+          >
+            {state === "questionDismiss" ? "Dismissing…" : "Dismiss"}
+          </button>
+          <p className="dialog-help" id={hint}>Dismiss sends no reply{message.taskId ? ` and won’t resume ${message.taskId}` : ""}.</p>
+        </>
+      ) : null}
+      {problem ? <p className="dialog-refusal" role="alert">{problem}</p> : null}
+    </form>
   );
 }
 
