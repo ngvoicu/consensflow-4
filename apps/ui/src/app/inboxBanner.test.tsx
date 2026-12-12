@@ -398,6 +398,85 @@ describe("reviewing Counsel drafts on the Board and in the Inbox", () => {
     expect(decisions()).toHaveLength(1);
   });
 
+  const renames = [
+    { role: "Counsel", from: "advisor", to: "chief" },
+    { role: "Chief", from: "counsel", to: "coordinator" },
+  ];
+
+  it.each(renames)("keeps an unsent edit on a $role rename without a revision", async ({ from, to }) => {
+    const { host, decisions, inbox, strip } = await openBoth();
+    await press(inbox.edit);
+    const input = inbox.text();
+    input.focus();
+    typeDraft(input, "Still writing");
+    host.setBoard("p", board(p, 0, [{ ...pending(0), from, to }], 2));
+    await host.announce("p", 2, false);
+    for (const view of [strip, inbox]) {
+      expect(view.row.querySelector(".strip-title")?.textContent).toContain(`@${from} → @${to}`);
+      expect(view.text()?.value).toBe("Still writing");
+      expect(view.choices()).toHaveLength(0);
+      expect(view.approve.disabled).toBe(false);
+    }
+    expect(document.activeElement).toBe(input);
+    expect(decisions()).toEqual([]);
+  });
+
+  it.each(renames)("keeps the pending approval through a $role rename and a revision until a late refusal", async ({ from, to }) => {
+    const { host, page, decisions, inbox, strip } = await openBoth();
+    const body = "Keep my edit";
+    await press(inbox.edit);
+    typeDraft(inbox.text(), body);
+    await press(inbox.approve);
+    const revised = { ...pending(1), from, to };
+    host.setBoard("p", board(p, 0, [revised], 3));
+    await host.announce("p", 3, false);
+    for (const view of [strip, inbox]) {
+      expect(view.row.querySelector(".strip-title")?.textContent).toContain(`@${from} → @${to}`);
+      expect(view.approve.textContent).toBe("Sending…");
+      expect(view.approve.disabled).toBe(true);
+      expect(view.decline.disabled).toBe(true);
+      expect(view.edit.disabled).toBe(true);
+      expect(view.text().readOnly).toBe(true);
+      expect(view.text().value).toBe(body);
+    }
+    const refusal = "The draft changed. Nothing was sent.";
+    await host.finishAction({ kind: "error", code: "refused", message: refusal });
+    for (const view of [strip, inbox]) {
+      expect(view.row.querySelector("[role=alert]")?.textContent).toBe(refusal);
+      expect(view.row.textContent).toContain(`@${from} revised this draft`);
+      expect(view.row.textContent).toContain(revised.body);
+      expect(view.text().value).toBe(body);
+      expect(view.choices().map((one) => one.checked)).toEqual([false, false]);
+      expect(view.approve.disabled).toBe(true);
+      await press(view.approve);
+    }
+    expect(decisions()).toEqual([{ project: "p", call: { call: "messageApprove", message_id: "m-8", reviewed: 0, body } }]);
+    await press(inbox.choices()[1]);
+    // Renaming the other participant leaves the refusal and the choice for revision 1 in place.
+    const renamed = { ...revised, from: "advisor", to: "coordinator" };
+    host.setBoard("p", board(p, 0, [renamed], 4));
+    await host.announce("p", 4, false);
+    for (const view of [strip, inbox]) {
+      expect(view.choices()[1]?.checked).toBe(true);
+      expect(view.row.querySelector("[role=alert]")?.textContent).toBe(refusal);
+    }
+    await press(inbox.approve);
+    expect(decisions()).toHaveLength(2);
+    expect(decisions()[1]?.call).toEqual({ call: "messageApprove", message_id: "m-8", reviewed: 1, body });
+    host.setBoard("p", board(p, 0, [], 5));
+    await host.finishAction(sent({ ...renamed, body }));
+    expect(page.querySelectorAll("[data-kind=approval]")).toHaveLength(0);
+    expect(host.inboxAsked()).toEqual(["p"]);
+  });
+
+  it("names the renamed Chief on confirmation even if the approval reply beats the board update", async () => {
+    const { host, page, inbox } = await openBoth();
+    await press(inbox.approve);
+    host.setBoard("p", board(p, 0, [], 3));
+    await host.finishAction(sent({ ...pending(0), to: "coordinator" }));
+    expect(page.querySelector(".status-text")?.textContent).toBe("Approved and sent m-8 to @coordinator.");
+  });
+
   it("binds the press to revision zero, refreshes on refusal and never retries after an in-flight revision", async () => {
     const { host, page, decisions, inbox, strip } = await openBoth();
     // Same first line as the chief_centric CLI case. The whole draft is reviewed.

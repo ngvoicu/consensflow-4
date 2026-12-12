@@ -199,9 +199,8 @@ export function useApprovalReviews(link: Link, scope: string, connection: LinkSt
       const drafts: Reviews = new Map();
       for (const message of board.pendingApprovals ?? []) {
         const saved = previous?.get(message.id);
-        const original = saved?.first;
-        const sameDraft = original && original.createdAtMs === message.createdAtMs && original.from === message.from && original.to === message.to;
-        drafts.set(message.id, saved && sameDraft ? saved : newReview(message));
+        // The host renders current names in from/to, even for a draft already under review.
+        drafts.set(message.id, saved && saved.first.createdAtMs === message.createdAtMs ? saved : newReview(message));
       }
       projects.set(board.project.slug, drafts);
     }
@@ -274,7 +273,7 @@ export function PendingApprovalStrip({
       review.update({ action: null, choice: null, problem: answer.ok ? "The host did not confirm this decision." : answer.why });
     } else {
       review.update({ action: "done", problem: null });
-      if (review.visible()) onSaid?.(`${decision === "approve" ? "Approved and sent" : "Declined"} ${message.id} to @${message.to}.`);
+      if (review.visible()) onSaid?.(`${decision === "approve" ? "Approved and sent" : "Declined"} ${message.id} to @${result.to}.`);
     }
     // A refusal may be the first news of a revision. Refresh the board, never reread the Inbox.
     if (!review.visible()) return;
