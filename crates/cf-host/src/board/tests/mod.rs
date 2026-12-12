@@ -122,6 +122,8 @@ fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> LivePane {
         said_with_its_report: false,
         last_seen_reply: None,
         read_this_turn: None,
+        early_read: None,
+        submitted_after: None,
         took_up: None,
         to_keep: None,
         named_by_the_agent: None,

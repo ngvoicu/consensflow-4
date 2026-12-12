@@ -56,8 +56,8 @@ pub enum Step {
     HandIn {
         upto: i64,
     },
-    /// Run the harness's own command for this session; then [`Telling::handed_in`], or
-    /// [`Telling::failed`] when the command did not end well.
+    /// Run the harness's own command for this session. Report [`Telling::command_started`]
+    /// and [`Telling::command_ended`], or [`Telling::failed`] if it could not be started.
     Run {
         session: String,
         upto: i64,
@@ -114,6 +114,9 @@ pub struct Telling {
     told_upto: Option<i64>,
     /// How often the pane was told again of messages it had been told of and did not read.
     told_again: u32,
+    /// The one running command still awaiting a receipt in this session.
+    /// A status report can belong to the previous turn and leaves this intact.
+    pending_command: Option<i64>,
     command_failed: bool,
     /// The person ran a command of the harness's own, and nothing has said since that the
     /// screen it may have opened is closed.
@@ -146,6 +149,7 @@ impl Telling {
             phase: DeliveryPhase::Idle,
             told_upto: None,
             told_again: 0,
+            pending_command: None,
             command_failed: false,
             screen_open: false,
             error_stood: None,
@@ -291,6 +295,7 @@ impl Telling {
                 self.screen_open = false;
             }
             self.session = Some(session.to_owned());
+            self.pending_command = None;
             // A new session of the same harness: its own command is worth one more try.
             self.command_failed = false;
         }
@@ -304,6 +309,7 @@ impl Telling {
     /// person's last key still keeps the board's hands off it for its while.
     pub fn session_switched(&mut self, session: &str) {
         self.session(session);
+        self.pending_command = None;
         self.screen_open = false;
         self.told_upto = None;
         self.told_again = 0;
@@ -312,8 +318,25 @@ impl Telling {
         }
     }
 
+    /// How long to allow for a delayed Working after a receipt. Use the
+    /// door that delivered the line, including a command's typed fallback.
+    pub fn turn_start_grace_ms(&self) -> u64 {
+        match self.phase {
+            DeliveryPhase::HandedIn { grace_ms, .. } => grace_ms,
+            DeliveryPhase::Entered { .. } | DeliveryPhase::LineInPrompt { .. } => TYPED_GRACE_MS,
+            _ => match self.way {
+                Way::File => DOOR_GRACE_MS,
+                Way::Command { taken_within_ms, .. } if self.session.is_some() && !self.command_failed => {
+                    taken_within_ms
+                }
+                _ => TYPED_GRACE_MS,
+            },
+        }
+    }
+
     /// The agent read its inbox: the receipt.
     pub fn read(&mut self) {
+        self.pending_command = None;
         // A line nobody pressed Enter on is in the prompt still, whoever read meanwhile: it
         // is owed its Enter, and is not forgotten for another line to be typed on top of it.
         if !self.line_waits_for_enter() {
@@ -337,7 +360,7 @@ impl Telling {
 
     /// Whether the board's line is in the prompt with no Enter pressed on it, by the board
     /// or by the person.
-    fn line_waits_for_enter(&self) -> bool {
+    pub fn line_waits_for_enter(&self) -> bool {
         matches!(self.phase, DeliveryPhase::LineInPrompt { person_entered: false, .. })
     }
 
@@ -531,6 +554,26 @@ impl Telling {
         };
     }
 
+    /// The host runs at most one command for this pane at a time.
+    pub fn command_started(&mut self, upto: i64) {
+        self.pending_command = Some(upto);
+    }
+
+    /// Returns true if the line was or may have been submitted. An intervening
+    /// read, sibling rearm or session change makes this completion obsolete.
+    pub fn command_ended(&mut self, now_ms: u64, ended_well: Option<bool>) -> bool {
+        let Some(upto) = self.pending_command.take() else { return false };
+        match ended_well {
+            Some(true) => self.handed_in(now_ms, upto),
+            None => self.handed_in_unsure(now_ms, upto),
+            Some(false) => {
+                self.failed();
+                return false;
+            }
+        }
+        true
+    }
+
     /// The door's file is written, or the harness's command ended well.
     pub fn handed_in(&mut self, now_ms: u64, upto: i64) {
         let grace_ms = match self.way {
@@ -657,6 +700,20 @@ mod tests {
         let mut telling = Telling::new(way, SETTLE, 0);
         telling.status(0, Some(Idle));
         telling
+    }
+
+    #[test]
+    fn a_receipt_uses_the_grace_of_the_actual_door() {
+        assert_eq!(idle(TYPED).turn_start_grace_ms(), TYPED_GRACE_MS);
+        assert_eq!(idle(Way::File).turn_start_grace_ms(), DOOR_GRACE_MS);
+        let mut command = idle(Way::Command { enter_after_ms: 0, taken_within_ms: 30_000 });
+        assert_eq!(command.turn_start_grace_ms(), TYPED_GRACE_MS);
+        command.session("session");
+        assert_eq!(command.turn_start_grace_ms(), 30_000);
+        command.handed_in(0, 1);
+        assert_eq!(command.turn_start_grace_ms(), 30_000);
+        command.failed();
+        assert_eq!(command.turn_start_grace_ms(), TYPED_GRACE_MS);
     }
 
     /// A `/clear` or `/new` typed in the pane begins with `/`, which is taken for a screen the
@@ -1197,6 +1254,61 @@ mod tests {
         assert_eq!(t.held(20_000, Some(1)), Some(Hold::ToldNotRead));
         // A new message is a new reason to tell it.
         assert_eq!(t.next(20_000, Some(2), false), Step::TypeLine { upto: 2 });
+    }
+
+    #[test]
+    fn pending_command_survives_the_previous_turn_and_charges_one_attempt_at_completion() {
+        for result in [Some(true), None, Some(false)] {
+            let mut t = idle(Way::Command { enter_after_ms: 300, taken_within_ms: 30_000 });
+            t.session("one");
+            t.command_started(2);
+            t.status(1_100, Some(Working));
+            t.status(1_200, Some(Done));
+            t.session("one");
+            assert_eq!(t.command_ended(2_000, result), result != Some(false));
+            let after = t.clone();
+            assert!(!t.command_ended(2_001, Some(true)));
+            assert_eq!(t, after);
+            if result == Some(false) {
+                assert_eq!(t.next(2_001, Some(2), false), Step::TypeLine { upto: 2 });
+                continue;
+            }
+            assert_eq!(t.next(31_999, Some(2), false), Step::Nothing);
+            assert_eq!(t.next(32_000, Some(2), false), Step::TypeLine { upto: 2 });
+            assert_eq!(t.command_failed, result.is_none());
+        }
+    }
+
+    #[test]
+    fn pending_command_is_obsolete_after_a_read_or_session_change() {
+        for change in ["read", "session", "switch"] {
+            let mut t = idle(Way::Command { enter_after_ms: 300, taken_within_ms: 30_000 });
+            t.session("one");
+            t.command_started(2);
+            match change {
+                "read" => {
+                    t.read();
+                    t.status(1_200, Some(Done));
+                }
+                "session" => t.session("two"),
+                _ => t.session_switched("one"),
+            }
+            let before = t.clone();
+            assert!(!t.command_ended(2_000, Some(true)));
+            assert_eq!(t, before, "{change}");
+            assert!(matches!(t.next(2_001, Some(3), false), Step::Run { upto: 3, .. }));
+        }
+    }
+
+    #[test]
+    fn pending_command_keeps_its_grace_when_a_message_goes_ahead() {
+        let mut t = idle(Way::Command { enter_after_ms: 300, taken_within_ms: 30_000 });
+        t.session("one");
+        t.command_started(2);
+        t.more_arrived();
+        assert!(t.command_ended(2_000, Some(true)));
+        assert_eq!(t.next(31_999, Some(3), false), Step::Nothing);
+        assert_eq!(t.next(32_000, Some(3), false), Step::Run { session: "one".into(), upto: 3 });
     }
 
     #[test]

@@ -51,7 +51,7 @@ impl BoardRuntime {
             earliest = Some(earliest.map_or(at, |cur| cur.min(at)));
         };
         let mut any_in_turn = false;
-        let mut any_door_file_full = false;
+        let mut file_doors = Vec::new();
         // The earliest end of a spent quota's rest that a terminal left in its error waits for
         // (board clock), whether or not anything waits in line for it.
         let mut quota_error_until: Option<EpochMs> = None;
@@ -71,12 +71,15 @@ impl BoardRuntime {
                     let delta = UptimeMs::from_raw(deadline_ms).saturating_sub(pass_now);
                     consider(pass_instant + Duration::from_millis(delta));
                 }
-                if matches!(&live.door, DeliveryDoor::File { path } if path.exists()) {
-                    any_door_file_full = true;
+                if let Some(early) = live.early_read.filter(|early| early.deliver_at > pass_now) {
+                    consider(pass_instant + Duration::from_millis(early.deliver_at.saturating_sub(pass_now)));
+                }
+                if let DeliveryDoor::File { path } = &live.door {
+                    file_doors.push(path.clone());
                 }
             }
         }
-        if any_door_file_full {
+        if file_doors.iter().any(|path| path.exists()) {
             consider(Instant::now() + DOOR_POLL);
         }
         if any_in_turn && self.identities.is_some() {
@@ -222,7 +225,7 @@ impl BoardRuntime {
     /// to. A member that rests again is looked at again when that rest ends. Says whether it
     /// was ended.
     pub(super) fn recover_after_quota_rest(&self, key: PaneKey, pane_id: &str) -> bool {
-        {
+        let detached = {
             let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
                 return false;
@@ -247,10 +250,14 @@ impl BoardRuntime {
             if self.next_unread(key).is_none() && !self.holds_working_task(&member, key) {
                 return false;
             }
-        }
-        if self.end_pane_if(key, pane_id).is_none() {
-            return false;
-        }
+            let Some(live) =
+                self.slots().get_mut(&key).and_then(|slot| slot.live.take_if(|live| live.pane_id == pane_id))
+            else {
+                return false;
+            };
+            self.detach_pane(key, Some(live))
+        };
+        self.end_taken_pane(key, detached);
         tracing::info!(
             member_id = key.member,
             task_id = key.task,
@@ -331,14 +338,26 @@ impl BoardRuntime {
         // What the window's terminal reports by itself (focus, the pointer) reaches the harness
         // that asked for it, and is not the person typing.
         if !cf_engine::is_report(bytes) {
-            let mut slots = self.slots();
-            if let Some(live) =
-                slots.values_mut().filter_map(|slot| slot.live.as_mut()).find(|live| live.pane_id == pane_id)
-            {
-                live.had_person_input = true;
-                live.telling.keys(self.uptime_ms().as_u64(), bytes);
+            let submitted = {
+                let mut slots = self.slots();
+                slots.values_mut().filter_map(|slot| slot.live.as_mut()).find(|live| live.pane_id == pane_id).and_then(
+                    |live| {
+                        live.had_person_input = true;
+                        let early =
+                            live.early_read.filter(|read| read.next_line && live.telling.line_waits_for_enter());
+                        live.telling.keys(self.uptime_ms().as_u64(), bytes);
+                        early.filter(|_| !live.telling.line_waits_for_enter())
+                    },
+                )
+            };
+            if let Some(read) = submitted {
+                let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(live) =
+                    self.slots().values_mut().filter_map(|slot| slot.live.as_mut()).find(|live| live.pane_id == pane_id)
+                {
+                    live.submitted_after_read(read);
+                }
             }
-            drop(slots);
             self.wake.notify_one();
         }
         Ok(())
@@ -507,6 +526,10 @@ impl BoardRuntime {
         // In a paused project nothing was tried: nobody is told that a member was not reached
         // while its terminal is not there. The project's own line says it is paused.
         let has_pane = self.slots().get(&key).is_some_and(|slot| slot.live.is_some());
+        if has_pane && self.sibling_owns_turn(key).unwrap_or(true) {
+            // A sibling's turn is a temporary hold, never failed delivery.
+            return;
+        }
         if !has_pane && self.is_paused(member.project_id) {
             return;
         }
@@ -572,21 +595,24 @@ impl BoardRuntime {
     /// Asks the member's telling what to do now, and does it, serialized under the pane's
     /// `PaneInputOwner` gate taken BEFORE `self.slots()`: human typing, resizes, and automated
     /// delivery share one strict lock order and never race (`ARCH-04`). What is about to be
-    /// written is recorded in the telling (and `read_this_turn` forgotten) before `slots()` is
+    /// written is recorded in the telling before `slots()` is
     /// let go, so a turn the write starts (OSC 7501 `working`, heard while the write is under
     /// way) finds it recorded; the write itself is made under the gate alone, so a pane slow
     /// to take its input holds up no other; a write that fails is undone (`telling.failed()`,
     /// `A11-08`). A pane whose gate is held (a person's write that blocks) is skipped this pass.
     pub(super) fn step(self: &Arc<Self>, key: PaneKey) {
+        self.step_at(key, || self.uptime_ms());
+    }
+
+    pub(super) fn step_at(self: &Arc<Self>, key: PaneKey, now: impl FnOnce() -> UptimeMs) {
         /// What is written once `slots()` is let go.
         enum Write {
-            /// To the pane's input (the line, or its Enter).
-            Pane(Option<Arc<PaneHandle>>, &'static [u8]),
+            Line(Option<Arc<PaneHandle>>, &'static [u8]),
+            Enter(Option<Arc<PaneHandle>>),
             /// To the door's file: whole or not at all, the extension never reads half a line.
             File(PathBuf, &'static str),
         }
-        let newest = self.next_unread(key);
-        let pane_id = {
+        let (pane_id, file) = {
             let slots = self.slots();
             let Some(live) = slots.get(&key).and_then(|slot| slot.live.as_ref()) else {
                 return;
@@ -594,7 +620,11 @@ impl BoardRuntime {
             if live.command_running || live.refusal_check || live.error_check {
                 return;
             }
-            live.pane_id.clone()
+            let file = match &live.door {
+                DeliveryDoor::File { path } => Some(path.clone()),
+                _ => None,
+            };
+            (live.pane_id.clone(), file)
         };
         let gate = self.input_owner.gate(&pane_id);
         let _held = match gate.try_lock() {
@@ -606,8 +636,21 @@ impl BoardRuntime {
                 return;
             }
         };
-        let now = self.uptime_ms();
-        let (before, read_before, after, write) = {
+        let door_full = file.is_some_and(|path| path.exists());
+        // A read and the reservation of the next delivery must be ordered.
+        // Release the board turn before any potentially blocking pane write.
+        let turn = match self.turn.try_lock() {
+            Ok(turn) => turn,
+            Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.turn_contended.store(true, std::sync::atomic::Ordering::Release);
+                return;
+            }
+        };
+        let sibling = self.sibling_owns_turn(key).unwrap_or(true);
+        let newest = if sibling { None } else { self.next_unread(key) };
+        let now = now();
+        let (before, read_before, early_before, after, write) = {
             let mut slots = self.slots();
             let Some(live) =
                 slots.get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| live.pane_id == pane_id)
@@ -617,20 +660,31 @@ impl BoardRuntime {
             if live.command_running || live.refusal_check || live.error_check {
                 return;
             }
-            let door_full = matches!(&live.door, DeliveryDoor::File { path } if path.exists());
+            // Only an Enter already owed to a line in the prompt may go
+            // through while a sibling owns the member's sole marker.
+            if sibling && !live.telling.line_waits_for_enter() {
+                return;
+            }
             let pointer = text::pointer(live.supports_mcp);
             let before = live.telling.clone();
             let read_before = live.read_this_turn.clone();
+            let early_before = live.early_read;
+            // Keep any Enter owed to a line in the prompt. After one grace
+            // period an otherwise writable but silent pane may be told again.
+            // Expiry alone never retires the receipt.
+            let newest = newest.filter(|_| early_before.is_none_or(|early| now >= early.deliver_at));
             let write = match live.telling.next(now.as_u64(), newest, door_full) {
                 Step::Nothing => return,
                 Step::TypeLine { upto } => {
                     live.telling.line_typed(now.as_u64(), upto);
-                    live.read_this_turn = None;
-                    Write::Pane(self.panes.get(&live.pane_id), pointer.as_bytes())
+                    if early_before.is_none() {
+                        live.read_this_turn = None;
+                    }
+                    Write::Line(self.panes.get(&live.pane_id), pointer.as_bytes())
                 }
                 Step::PressEnter => {
                     live.telling.enter_pressed(now.as_u64());
-                    Write::Pane(self.panes.get(&live.pane_id), b"\r")
+                    Write::Enter(self.panes.get(&live.pane_id))
                 }
                 Step::HandIn { upto } => {
                     let DeliveryDoor::File { path } = &live.door else {
@@ -638,7 +692,9 @@ impl BoardRuntime {
                     };
                     let path = path.clone();
                     live.telling.handed_in(now.as_u64(), upto);
-                    live.read_this_turn = None;
+                    if early_before.is_none() {
+                        live.read_this_turn = None;
+                    }
                     Write::File(path, pointer)
                 }
                 Step::Run { session, upto } => {
@@ -647,14 +703,15 @@ impl BoardRuntime {
                     };
                     let filled: Vec<String> =
                         args.iter().map(|arg| arg.replace("{session}", &session).replace("{line}", pointer)).collect();
-                    let program = find_program(&self.cfg.env, program)
-                        .and_then(|p| cf_harness::resolve_executable(program, p).ok());
-                    let path = crate::found::programs_path(&self.cfg.env);
+                    let program = program.clone();
                     let pane_id = live.pane_id.clone();
                     // Run on a thread of its own, with a limit: a command that hangs holds up
                     // this member alone, and not for long.
                     let me = Arc::clone(self);
                     let started = std::thread::Builder::new().name("cf-door-command".to_owned()).spawn(move || {
+                        let program = find_program(&me.cfg.env, &program)
+                            .and_then(|p| cf_harness::resolve_executable(&program, p).ok());
+                        let path = crate::found::programs_path(&me.cfg.env);
                         // `None`: it did not end in time, and whether it handed the line in
                         // is not known.
                         let ended_well = match program {
@@ -668,41 +725,61 @@ impl BoardRuntime {
                                 }
                             }
                         };
-                        me.command_ended(key, &pane_id, ended_well, upto);
+                        me.command_ended(key, &pane_id, ended_well, early_before);
                     });
                     match started {
                         Ok(_) => {
                             live.command_running = true;
-                            live.read_this_turn = None;
+                            live.telling.command_started(upto);
+                            if early_before.is_none() {
+                                live.read_this_turn = None;
+                            }
                         }
                         Err(_) => live.telling.failed(),
                     }
                     drop(slots);
                     drop(_held);
+                    drop(turn);
                     self.announce(key.member);
                     return;
                 }
             };
-            (before, read_before, live.telling.clone(), write)
+            (before, read_before, early_before, live.telling.clone(), write)
         };
+        drop(turn);
+        let typing_line = matches!(write, Write::Line(..));
+        let submitting = matches!(write, Write::File(_, _)) || early_before.is_some_and(|read| read.next_line);
         let written = match write {
-            Write::Pane(pane, bytes) => pane.is_some_and(|pane| pane.write_input(bytes).is_ok()),
+            Write::Line(pane, bytes) => pane.is_some_and(|pane| pane.write_input(bytes).is_ok()),
+            Write::Enter(pane) => pane.is_some_and(|pane| pane.write_input(b"\r").is_ok()),
             Write::File(path, pointer) => {
                 let mut partial = path.clone().into_os_string();
                 partial.push(".partial");
                 std::fs::write(&partial, pointer).is_ok() && std::fs::rename(&partial, &path).is_ok()
             }
         };
-        if !written {
+        if !written || early_before.is_some() {
+            // The input gate orders this result with the next keystroke.
+            // Rejoin the board turn only after I/O. Working, Done or a new
+            // read during the write may already have taken over this pane.
+            let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut slots = self.slots();
             if let Some(live) =
                 slots.get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| live.pane_id == pane_id)
             {
                 // Restore the exact pre-write snapshot only if nothing else (such as OSC 7501
                 // `Working`) advanced `telling` while `slots()` was released (`T-132 #2`).
-                if live.telling == after {
-                    live.telling = before;
-                    live.read_this_turn = read_before;
+                if !written {
+                    if live.telling == after && live.early_read == early_before {
+                        live.telling = before;
+                        live.read_this_turn = read_before;
+                    }
+                } else if let Some(early) = early_before.filter(|_| live.early_read == early_before) {
+                    if typing_line {
+                        live.early_read = Some(EarlyRead { next_line: true, ..early });
+                    } else if submitting {
+                        live.submitted_after_read(early);
+                    }
                 }
             }
         }
@@ -713,8 +790,9 @@ impl BoardRuntime {
     /// The harness's own command for handing a line in is over. `ended_well` is `None` when
     /// it was stopped at its limit: it may have handed the line in before that, so the line
     /// is not typed on top; a turn that does not follow is what says it was not.
-    pub(super) fn command_ended(&self, key: PaneKey, pane_id: &str, ended_well: Option<bool>, upto: i64) {
+    fn command_ended(&self, key: PaneKey, pane_id: &str, ended_well: Option<bool>, prior: Option<EarlyRead>) {
         {
+            let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut slots = self.slots();
             let Some(live) =
                 slots.get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| live.pane_id == pane_id)
@@ -722,10 +800,10 @@ impl BoardRuntime {
                 return;
             };
             live.command_running = false;
-            match ended_well {
-                Some(true) => live.telling.handed_in(self.uptime_ms().as_u64(), upto),
-                Some(false) => live.telling.failed(),
-                None => live.telling.handed_in_unsure(self.uptime_ms().as_u64(), upto),
+            if live.telling.command_ended(self.uptime_ms().as_u64(), ended_well) {
+                if let Some(early) = prior {
+                    live.submitted_after_read(early);
+                }
             }
         }
         self.wake.notify_one();

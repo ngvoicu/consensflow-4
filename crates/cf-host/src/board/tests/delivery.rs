@@ -387,3 +387,66 @@ async fn no_stopped_retrying_note_is_written_while_a_first_turn_may_still_begin(
     rt.tell_of_what_did_not_arrive(key);
     assert_eq!(stopped_retrying(), 1);
 }
+
+/// A read before Working holds the next message, but a line already in the
+/// prompt is still owed its Enter. Sending it must leave the receipt intact.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_early_read_does_not_cancel_an_owed_enter() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let key = PaneKey::own(chief.id);
+    rt.board.ledger().run_grant_issue("rg-1", chief.id, None, 1, 10_000).unwrap();
+    for body in ["first", "second"] {
+        rt.board.say(&Caller::Person, &p, "chief", body).unwrap();
+    }
+    let mut cfg = PaneConfig::new("/bin/cat", tmp.path().to_string_lossy().into_owned());
+    cfg.inherit = Some(Vec::new());
+    let pane = rt.panes.spawn(cfg).unwrap();
+    rt.slots().insert(key, TerminalSlot { live: Some(a_line_waiting_for_enter(&pane)), ..Default::default() });
+    let read = || rt.handle(Some("rg-1"), Some("p"), None, None, BoardCall::Inbox).unwrap();
+    assert!(matches!(read(), BoardReply::Inbox { again: false, more: 1, .. }));
+    rt.step(key);
+    let mut telling = rt.slots()[&key].live.as_ref().unwrap().telling.clone();
+    assert_eq!(telling.next(rt.uptime_ms().as_u64(), None, false), Step::Nothing);
+    rt.reported(key, &pane, Some((ProgramState::Working, None)));
+    assert!(matches!(read(), BoardReply::Inbox { again: true, more: 1, .. }));
+    rt.panes.kill(&pane);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sibling_conflict_leaves_an_enter_owed_before_the_hold() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let (a, b) = (routed_task_on(&rt, &p, &worker), routed_task_on(&rt, &p, &worker));
+    let ledger = rt.board.ledger();
+    let answer = ledger
+        .message_add(
+            &cf_ledger::NewMessage {
+                project_id: p.id,
+                to: Party::Member(worker.id),
+                from: Party::Person,
+                task_id: a.task,
+                kind: cf_proto::MessageKind::Answer,
+                body: "A",
+                reply_to: None,
+            },
+            3,
+        )
+        .unwrap();
+    ledger.mark_read(&[answer.id], 4).unwrap();
+    ledger.turn_cut(worker.id, 4, Some(answer.id), text::CutBy::Host.code()).unwrap();
+    let mut cfg = PaneConfig::new("/bin/cat", tmp.path().to_string_lossy().into_owned());
+    cfg.inherit = Some(Vec::new());
+    let pane = rt.panes.spawn(cfg).unwrap();
+    rt.slots().insert(b, TerminalSlot { live: Some(a_line_waiting_for_enter(&pane)), ..Default::default() });
+    assert!(rt.sibling_owns_turn(b).unwrap());
+    rt.step(b);
+    assert!(!rt.slots()[&b].live.as_ref().unwrap().telling.line_waits_for_enter());
+    rt.panes.kill(&pane);
+}

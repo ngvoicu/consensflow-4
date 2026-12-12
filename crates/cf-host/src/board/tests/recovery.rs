@@ -947,3 +947,845 @@ async fn notes_and_a_result_read_together_are_given_again_together_and_a_cut_tur
         assert!(ledger.message(note.id).unwrap().unwrap().read_at_ms.is_some());
     }
 }
+
+#[tokio::test]
+async fn a_handover_read_before_working_survives_a_host_cut_once() {
+    use lifecycle::CutTurnRecovery;
+
+    for order in ["working first", "working late", "cut before working"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+        let p = project_of(&rt, tmp.path(), "p");
+        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+        let key = PaneKey::own(chief.id);
+        let ledger = rt.board.ledger();
+        ledger.run_grant_issue("rg-chief", chief.id, None, 1, 10_000).unwrap();
+        message_in(&rt, &p, key, cf_ledger::Party::Board, None, cf_proto::MessageKind::Handover);
+        let id = rt.next_unread(key).unwrap();
+        let label = cf_proto::board::message_label(id);
+        let telling = Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0);
+        let live = dummy_live_pane("chief-pane", "rg-chief", telling);
+        rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+        let report = |state| rt.reported(key, "chief-pane", Some((state, None)));
+        report(ProgramState::Idle);
+        if order == "working first" {
+            report(ProgramState::Working);
+        }
+        let reply = rt.handle(Some("rg-chief"), Some("p"), None, None, BoardCall::Inbox).unwrap();
+        let BoardReply::Inbox { messages, again: false, more: 0, .. } = reply else {
+            panic!("{order}: {reply:?}");
+        };
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, label);
+        assert!(ledger.message(id).unwrap().unwrap().read_at_ms.is_some());
+        if order == "working late" {
+            report(ProgramState::Working);
+        }
+
+        // Lose the pane without an end-of-turn report. Only durable state survives the cut.
+        rt.slots().remove(&key);
+        let turn = ledger.turn_under_way(chief.id).unwrap();
+        let first = lifecycle::recover_cut_turn(&rt.board, chief.id, None).unwrap();
+        let second = lifecycle::recover_cut_turn(&rt.board, chief.id, None).unwrap();
+        let unread = rt.next_unread(key);
+        assert_eq!(turn, Some((10_000, Some(id), text::CutBy::Host.code())), "{order}");
+        assert_eq!(second, None, "{order}");
+        assert_eq!(first, Some(CutTurnRecovery::Requeued(id)), "{order}");
+        assert_eq!(unread, Some(id), "{order}");
+        // With nothing else waiting, a notice on its own would never wake
+        // an idle pane. The usual delivery pass must actually send a line.
+        let path = tmp.path().join("door");
+        let mut live = dummy_live_pane("next", "rg-next", Telling::new(Way::File, 0, 0));
+        live.door = DeliveryDoor::File { path: path.clone() };
+        rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+        rt.reported(key, "next", Some((ProgramState::Idle, None)));
+        rt.deliver();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), text::pointer(false));
+    }
+}
+
+#[tokio::test]
+async fn early_read_survives_delivery_and_late_working_until_this_turn_ends() {
+    for end in ["done", "done without working", "idle", "withdrawn"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::at(10_000));
+        let rt = make_runtime(tmp.path(), clock.clone());
+        let p = project_of(&rt, tmp.path(), "p");
+        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+        let key = PaneKey::own(chief.id);
+        let ledger = rt.board.ledger();
+        ledger.run_grant_issue("rg-chief", chief.id, None, 1, 10_000).unwrap();
+        let path = tmp.path().join("door");
+        let mut live = dummy_live_pane("pane", "rg-chief", Telling::new(Way::File, 0, 0));
+        live.door = DeliveryDoor::File { path: path.clone() };
+        live.cut_turn_at_start = Some("previous interruption".to_owned());
+        rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+        let report = |state| rt.reported(key, "pane", Some((state, None)));
+        let read = |op| rt.handle(Some("rg-chief"), Some("p"), None, Some(op), BoardCall::Inbox).unwrap();
+        report(ProgramState::Idle);
+        // An empty first read carries a brief, but cannot create or block a turn.
+        assert!(matches!(read("empty"), BoardReply::Inbox { messages, .. } if messages.is_empty()));
+        assert_eq!(ledger.turn_under_way(chief.id).unwrap(), None);
+        unread_in(&rt, &p, key);
+        let a = rt.next_unread(key).unwrap();
+        // Exercise both a second message already waiting and one arriving after A.
+        let already_waiting = matches!(end, "done" | "idle");
+        if already_waiting {
+            unread_in(&rt, &p, key);
+        }
+        let first = read("first");
+        assert_eq!(read("first"), first);
+        assert!(matches!(first, BoardReply::Inbox { again: false, more, .. } if more == u32::from(already_waiting)));
+        if !already_waiting {
+            unread_in(&rt, &p, key);
+        }
+        let b = rt.next_unread(key).unwrap();
+        assert_ne!(a, b);
+        clock.advance(10_000);
+        rt.step(key);
+        assert!(!path.exists(), "{end}: B cannot displace A before Working");
+        if end != "done without working" {
+            report(ProgramState::Working);
+            report(ProgramState::Blocked);
+            report(ProgramState::Working);
+        }
+        let BoardReply::Inbox { messages, again: true, more: 1, brief, standing } = read("repeat") else {
+            panic!("{end}: lost the first read");
+        };
+        assert_eq!(messages[0].id, cf_proto::board::message_label(a));
+        assert_eq!(standing.as_deref(), Some("previous interruption"));
+        assert!(brief.is_some());
+        assert_eq!(rt.next_unread(key), Some(b));
+        assert_eq!(ledger.turn_under_way(chief.id).unwrap(), Some((10_000, Some(a), 0)));
+        match end {
+            "idle" => report(ProgramState::Idle),
+            "withdrawn" => rt.reported(key, "pane", None),
+            _ => report(ProgramState::Done),
+        }
+        assert_eq!(ledger.turn_under_way(chief.id).unwrap(), None, "{end}");
+        if end == "withdrawn" {
+            report(ProgramState::Idle);
+        }
+        rt.step(key);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), text::pointer(false));
+        report(ProgramState::Working);
+        assert_eq!(ledger.turn_under_way(chief.id).unwrap(), Some((20_000, None, 0)));
+        let BoardReply::Inbox { messages, again: false, more: 0, brief: None, standing: None } = read("next") else {
+            panic!("{end}: stale read on a new turn");
+        };
+        assert_eq!(messages[0].id, cf_proto::board::message_label(b));
+        assert_eq!(ledger.turn_under_way(chief.id).unwrap(), Some((20_000, Some(b), 0)));
+        report(ProgramState::Done);
+        assert_eq!(lifecycle::recover_cut_turn(&rt.board, chief.id, None).unwrap(), None);
+    }
+}
+
+#[tokio::test]
+async fn early_worker_read_is_scoped_and_survives_late_reports_on_shutdown() {
+    use lifecycle::CutTurnRecovery;
+    for (working, more) in [(false, false), (false, true), (true, false), (true, true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+        let p = project_of(&rt, tmp.path(), "p");
+        let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+        let ledger = rt.board.ledger();
+        let key = routed_task_on(&rt, &p, &worker);
+        let sibling = routed_task_on(&rt, &p, &worker);
+        for (k, grant) in [(key, "rg-1"), (sibling, "rg-2")] {
+            ledger.run_grant_issue(grant, worker.id, k.task, 1, 10_000).unwrap();
+            let live = dummy_live_pane(grant, grant, Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0));
+            rt.slots().insert(k, TerminalSlot { live: Some(live), ..Default::default() });
+            rt.reported(k, grant, Some((ProgramState::Idle, None)));
+            message_in(&rt, &p, k, Party::Person, k.task, cf_proto::MessageKind::Answer);
+        }
+        let id = rt.next_unread(key).unwrap();
+        let other = rt.next_unread(sibling).unwrap();
+        let BoardReply::Inbox { messages, again: false, .. } =
+            rt.handle(Some("rg-1"), Some("p"), None, None, BoardCall::Inbox).unwrap()
+        else {
+            panic!("expected the worker's first Answer");
+        };
+        assert_eq!(messages[0].id, cf_proto::board::message_label(id));
+        // One legacy member may have two open tasks but only one durable marker.
+        rt.reported(sibling, "rg-2", Some((ProgramState::Working, None)));
+        assert!(rt.handle(Some("rg-2"), Some("p"), None, None, BoardCall::Inbox).is_err());
+        rt.reported(sibling, "rg-2", Some((ProgramState::Idle, None)));
+        assert_eq!(rt.next_unread(sibling), Some(other));
+        if working {
+            rt.reported(key, "rg-1", Some((ProgramState::Working, None)));
+        }
+        let queued = more.then(|| {
+            unread_in(&rt, &p, key);
+            rt.next_unread(key).unwrap()
+        });
+        rt.closing();
+        rt.reported(key, "rg-1", Some((ProgramState::Done, None)));
+        rt.reported(key, "rg-1", Some((ProgramState::Working, None)));
+        rt.pane_ended(key, "rg-1");
+        assert_eq!(lifecycle::recover_cut_turn(&rt.board, worker.id, sibling.task).unwrap(), None);
+        let recovered = lifecycle::recover_cut_turn(&rt.board, worker.id, key.task).unwrap();
+        if more {
+            assert!(matches!(recovered, Some(CutTurnRecovery::StandingNotice { message_id, notice })
+                if message_id == id && notice.contains(&cf_proto::board::message_label(id))));
+            assert_eq!(rt.next_unread(key), queued);
+        } else {
+            assert_eq!(recovered, Some(CutTurnRecovery::Requeued(id)));
+            assert_eq!(rt.next_unread(key), Some(id));
+        }
+        assert_eq!(lifecycle::recover_cut_turn(&rt.board, worker.id, key.task).unwrap(), None);
+    }
+}
+
+fn disk_runtime(dir: &Path) -> Arc<BoardRuntime> {
+    let path = dir.join("board.sqlite3");
+    let cfg = BoardConfig {
+        ledger_path: path.clone(),
+        launches_root: dir.join("launches"),
+        cf4: PathBuf::from("/usr/bin/true"),
+        env: Env::from_pairs([("HOME", dir.as_os_str().to_os_string())]),
+        harnesses: vec![Arc::new(MockHarness("mock"))],
+        leftovers: Leftovers::End,
+        #[cfg(feature = "fault-inject")]
+        crash_at: None,
+    };
+    BoardRuntime::open_with(
+        Ledger::open(&path).unwrap(),
+        Arc::new(ManualClock::at(10_000)),
+        cfg,
+        &dir.join("host.sock"),
+        Arc::new(PaneRegistry::new()),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_stale_inbox_run_rolls_back_the_message_task_and_receipt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    let rt = disk_runtime(tmp.path());
+    let p = project_of(&rt, tmp.path(), "p");
+    let w = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let key = routed_task_on(&rt, &p, &w);
+    let task = key.task.unwrap();
+    let ledger = rt.board.ledger();
+    ledger.task_set_state(task, cf_proto::TaskState::Waiting, 3).unwrap();
+    message_in(&rt, &p, key, Party::Person, key.task, cf_proto::MessageKind::Answer);
+    let id = rt.next_unread(key).unwrap();
+    for token in ["rg-old", "rg-new"] {
+        ledger.run_grant_issue(token, w.id, key.task, 1, 10_000).unwrap();
+    }
+    let mut live = dummy_live_pane("next", "rg-new", Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0));
+    live.briefed = false;
+    rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+    let read = |pass| rt.handle(Some(pass), Some("p"), None, Some("read"), BoardCall::Inbox);
+    assert!(matches!(read("rg-old"), Err(BoardError::Refused(_))));
+    // Invalidate the run at the last possible write of the outer transaction.
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER lose_grant AFTER INSERT ON operation_receipts BEGIN
+        UPDATE run_grants SET revoked_at_ms = 10001 WHERE token = 'rg-new';
+        END;",
+    )
+    .unwrap();
+    assert!(matches!(read("rg-new"), Err(BoardError::Refused(_))));
+    assert_eq!(rt.next_unread(key), Some(id));
+    assert_eq!(ledger.task(task).unwrap().unwrap().state, cf_proto::TaskState::Waiting);
+    assert_eq!(ledger.turn_under_way(w.id).unwrap(), None);
+    assert_eq!(ledger.operation_receipt_get(&format!("m:{}:t:{task}", w.id), "read").unwrap(), None);
+    {
+        let slots = rt.slots();
+        let live = slots[&key].live.as_ref().unwrap();
+        assert!(!live.has_read && !live.briefed && !live.session_used);
+        assert!(live.read_this_turn.is_none() && live.early_read.is_none());
+    }
+    conn.execute_batch("DROP TRIGGER lose_grant").unwrap();
+    assert!(matches!(read("rg-new"), Ok(BoardReply::Inbox { again: false, brief: Some(_), .. })));
+    assert_eq!(ledger.task(task).unwrap().unwrap().state, cf_proto::TaskState::Working);
+    assert_eq!(ledger.turn_under_way(w.id).unwrap(), Some((10_000, Some(id), 0)));
+}
+
+/// A lost Working and a delayed one look alike until another report arrives.
+/// Drive the same monotonic time through the scheduler and the write decision.
+#[tokio::test]
+async fn an_early_read_releases_delivery_once_after_silence_but_survives_expiry() {
+    use cf_engine::telling::DOOR_GRACE_MS;
+    for case in ["silent", "working", "write failed", "cut"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+        let p = project_of(&rt, tmp.path(), "p");
+        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+        let key = PaneKey::own(chief.id);
+        let ledger = rt.board.ledger();
+        ledger.run_grant_issue("rg-chief", chief.id, None, 1, 10_000).unwrap();
+        let dir = tmp.path().join("delivery");
+        if case != "write failed" {
+            std::fs::create_dir(&dir).unwrap();
+        }
+        let path = dir.join("line");
+        let mut live = dummy_live_pane("pane", "rg-chief", Telling::new(Way::File, 0, 0));
+        live.door = DeliveryDoor::File { path: path.clone() };
+        rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+        let report = |state| rt.reported(key, "pane", Some((state, None)));
+        let read = || rt.handle(Some("rg-chief"), Some("p"), None, None, BoardCall::Inbox).unwrap();
+        report(ProgramState::Idle);
+        unread_in(&rt, &p, key);
+        let a = rt.next_unread(key).unwrap();
+        assert!(matches!(read(), BoardReply::Inbox { again: false, .. }));
+        let pending = || rt.slots()[&key].live.as_ref().unwrap().early_read;
+        let at = pending().unwrap().deliver_at;
+        let start = at.saturating_sub_ms(DOOR_GRACE_MS);
+        let base = Instant::now();
+        assert_eq!(rt.next_delivery_deadline(start, base), Some(base + Duration::from_millis(DOOR_GRACE_MS)));
+        if case != "cut" {
+            unread_in(&rt, &p, key);
+        }
+        assert!(matches!(read(), BoardReply::Inbox { again: true, .. }));
+        rt.step_at(key, || at.saturating_sub_ms(1));
+        assert!(!path.exists());
+        assert_eq!(rt.next_delivery_deadline(at.saturating_sub_ms(1), base), Some(base + Duration::from_millis(1)));
+        assert_eq!(rt.next_delivery_deadline(at, base), None, "no recurring wake");
+        if case == "working" {
+            report(ProgramState::Working);
+        }
+        rt.step_at(key, || at);
+        match case {
+            "cut" => {
+                assert_eq!(pending().unwrap().deliver_at, at);
+                rt.slots().remove(&key);
+                assert_eq!(
+                    lifecycle::recover_cut_turn(&rt.board, chief.id, None).unwrap(),
+                    Some(lifecycle::CutTurnRecovery::Requeued(a))
+                );
+                assert_eq!(lifecycle::recover_cut_turn(&rt.board, chief.id, None).unwrap(), None);
+                continue;
+            }
+            "working" => {
+                assert!(!path.exists());
+                assert_eq!(ledger.turn_under_way(chief.id).unwrap(), Some((10_000, Some(a), 0)));
+                report(ProgramState::Done);
+                rt.step_at(key, || at);
+            }
+            "write failed" => {
+                assert_eq!(pending().unwrap().deliver_at, at);
+                assert!(matches!(read(), BoardReply::Inbox { again: true, messages, .. }
+                    if messages[0].id == cf_proto::board::message_label(a)));
+                assert_eq!(ledger.turn_under_way(chief.id).unwrap(), Some((10_000, Some(a), 0)));
+                std::fs::create_dir(&dir).unwrap();
+                rt.step_at(key, || at);
+            }
+            _ => {}
+        }
+        assert_eq!(std::fs::read_to_string(path).unwrap(), text::pointer(false), "{case}");
+        assert_eq!(pending(), None);
+        let b = rt.next_unread(key).unwrap();
+        assert_ne!(a, b);
+        assert!(matches!(read(), BoardReply::Inbox { again: false, messages, .. }
+            if messages[0].id == cf_proto::board::message_label(b)));
+        assert_eq!(ledger.turn_under_way(chief.id).unwrap(), Some((10_000, Some(b), 0)));
+    }
+}
+
+/// A was read before Working. B waits on the same terminal when its grace expires.
+fn early_with_next(rt: &Arc<BoardRuntime>, pane: &str, door: DeliveryDoor) -> (PaneKey, i64, i64, UptimeMs) {
+    let p = project_of(rt, rt.cfg.launches_root.parent().unwrap(), "p");
+    let chief = member_on(rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let key = PaneKey::own(chief.id);
+    rt.board.ledger().run_grant_issue("rg-chief", chief.id, None, 1, 10_000).unwrap();
+    let mut live = dummy_live_pane(pane, "rg-chief", Telling::new(way_of(&door), 0, 0));
+    live.door = door;
+    live.telling.session("ready");
+    rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+    rt.reported(key, pane, Some((ProgramState::Idle, None)));
+    unread_in(rt, &p, key);
+    let a = rt.next_unread(key).unwrap();
+    rt.handle(Some("rg-chief"), Some("p"), None, Some("A"), BoardCall::Inbox).unwrap();
+    unread_in(rt, &p, key);
+    let b = rt.next_unread(key).unwrap();
+    let at = rt.slots()[&key].live.as_ref().unwrap().early_read.unwrap().deliver_at;
+    (key, a, b, at)
+}
+
+fn reopen_after_cut(rt: Arc<BoardRuntime>) -> Arc<BoardRuntime> {
+    let dir = rt.cfg.ledger_path.parent().unwrap().to_owned();
+    drop(rt);
+    disk_runtime(&dir)
+}
+
+fn check_early_owner(rt: Arc<BoardRuntime>, key: PaneKey, a: i64, b: i64) {
+    let turn = rt.board.ledger().turn_under_way(key.member).unwrap();
+    let reply = rt.handle(Some("rg-chief"), Some("p"), None, Some("repeat"), BoardCall::Inbox).unwrap();
+    let unread = rt.next_unread(key);
+    let pane = rt.slots()[&key].live.as_ref().unwrap().pane_id.clone();
+    rt.panes.kill(&pane);
+    let rt = reopen_after_cut(rt);
+    let recovered = lifecycle::recover_cut_turn(&rt.board, key.member, None).unwrap();
+    let BoardReply::Inbox { messages, again, more, .. } = reply else { panic!("no inbox") };
+    assert_eq!(
+        (turn, messages[0].id.clone(), again, more, unread),
+        (Some((10_000, Some(a), 0)), cf_proto::board::message_label(a), true, 1, Some(b)),
+        "recovery {recovered:?}"
+    );
+    assert!(
+        matches!(recovered, Some(lifecycle::CutTurnRecovery::StandingNotice { message_id, .. }) if message_id == a)
+    );
+    assert_eq!(lifecycle::recover_cut_turn(&rt.board, key.member, None).unwrap(), None);
+    assert_eq!(rt.next_unread(key), Some(b));
+}
+
+#[cfg(unix)]
+fn typed_next(rt: &Arc<BoardRuntime>, dir: &Path) -> (String, PaneKey, i64, i64, UptimeMs) {
+    let mut cfg = PaneConfig::new("/bin/cat", dir.to_string_lossy().into_owned());
+    cfg.inherit = Some(Vec::new());
+    let pane = rt.panes.spawn(cfg).unwrap();
+    let (key, a, b, at) = early_with_next(rt, &pane, DeliveryDoor::TypedLine { enter_after_ms: 300 });
+    rt.step_at(key, || at);
+    let mut telling = rt.slots()[&key].live.as_ref().unwrap().telling.clone();
+    assert_eq!(telling.next(at.as_u64() + 299, Some(b), false), Step::Nothing);
+    assert_eq!(telling.next(at.as_u64() + 300, Some(b), false), Step::PressEnter);
+    (pane, key, a, b, at)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn early_owner_survives_a_new_line_before_enter() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = disk_runtime(tmp.path());
+    let (pane, key, a, b, _) = typed_next(&rt, tmp.path());
+    rt.reported(key, &pane, Some((ProgramState::Working, None)));
+    check_early_owner(rt, key, a, b);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn early_owner_retires_on_done_before_enter() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = disk_runtime(tmp.path());
+    let (pane, key, _, b, _) = typed_next(&rt, tmp.path());
+    rt.reported(key, &pane, Some((ProgramState::Done, None)));
+    rt.panes.kill(&pane);
+    let rt = reopen_after_cut(rt);
+    assert_eq!(lifecycle::recover_cut_turn(&rt.board, key.member, None).unwrap(), None);
+    assert_eq!(rt.next_unread(key), Some(b));
+}
+
+#[tokio::test]
+async fn early_owner_retires_on_done_before_file_pickup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = disk_runtime(tmp.path());
+    let path = tmp.path().join("line");
+    let (key, _, b, at) = early_with_next(&rt, "pane", DeliveryDoor::File { path: path.clone() });
+    rt.step_at(key, || at);
+    assert!(path.exists());
+    rt.reported(key, "pane", Some((ProgramState::Done, None)));
+    let rt = reopen_after_cut(rt);
+    assert_eq!(lifecycle::recover_cut_turn(&rt.board, key.member, None).unwrap(), None);
+    assert_eq!(rt.next_unread(key), Some(b));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn early_owner_survives_working_during_a_failed_file_write() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = disk_runtime(tmp.path());
+    let path = tmp.path().join("line");
+    let partial = tmp.path().join("line.partial");
+    assert!(cf_process::Program::new("mkfifo").arg(&partial).output().unwrap().success());
+    let (key, a, b, at) = early_with_next(&rt, "pane", DeliveryDoor::File { path: path.clone() });
+    // The writer holds the board turn at selection. Its write cannot finish
+    // until the pipe is read. Make the subsequent rename fail.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let writer = rt.clone();
+    let write = std::thread::spawn(move || {
+        writer.step_at(key, || {
+            tx.send(()).unwrap();
+            at
+        })
+    });
+    rx.recv().unwrap();
+    rt.reported(key, "pane", Some((ProgramState::Working, None)));
+    std::fs::create_dir(path).unwrap();
+    assert_eq!(std::fs::read_to_string(partial).unwrap(), text::pointer(false));
+    write.join().unwrap();
+    check_early_owner(rt, key, a, b);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn early_owner_survives_working_during_a_failed_command() {
+    failed_command(false).await;
+    failed_command(true).await;
+}
+
+#[cfg(unix)]
+async fn failed_command(newer: bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = disk_runtime(tmp.path());
+    let pipe = tmp.path().join("release");
+    assert!(cf_process::Program::new("mkfifo").arg(&pipe).output().unwrap().success());
+    let door = DeliveryDoor::Command {
+        program: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            "echo failed > \"$1\"; exit 1".into(),
+            "test".into(),
+            pipe.to_string_lossy().into_owned(),
+        ],
+        enter_after_ms: 300,
+        taken_within_ms: 500,
+    };
+    let (key, a, b, at) = early_with_next(&rt, "pane", door);
+    rt.step_at(key, || at);
+    assert!(rt.slots()[&key].live.as_ref().unwrap().command_running);
+    rt.reported(key, "pane", Some((ProgramState::Working, None)));
+    if newer {
+        rt.reported(key, "pane", Some((ProgramState::Idle, None)));
+        rt.handle(Some("rg-chief"), Some("p"), None, None, BoardCall::Inbox).unwrap();
+    }
+    rt.wake.notified().await;
+    assert_eq!(std::fs::read_to_string(pipe).unwrap(), "failed\n");
+    rt.wake.notified().await;
+    assert!(!rt.slots()[&key].live.as_ref().unwrap().command_running);
+    if newer {
+        assert_eq!(rt.slots()[&key].live.as_ref().unwrap().early_read.unwrap().message_id, b);
+        assert_eq!(rt.board.ledger().turn_under_way(key.member).unwrap(), Some((10_000, Some(b), 0)));
+    } else {
+        check_early_owner(rt, key, a, b);
+    }
+}
+
+#[tokio::test]
+async fn sibling_conflict_does_not_spend_the_other_tasks_delivery_attempts() {
+    sibling_delivery(false).await;
+}
+
+#[tokio::test]
+async fn sibling_conflict_rearms_an_attempt_already_in_flight() {
+    sibling_delivery(true).await;
+}
+
+async fn sibling_delivery(in_flight: bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = disk_runtime(tmp.path());
+    let p = project_of(&rt, tmp.path(), "p");
+    let w = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let (a, b) = (routed_task_on(&rt, &p, &w), routed_task_on(&rt, &p, &w));
+    for (key, grant) in [(a, "rg-a"), (b, "rg-b")] {
+        rt.board.ledger().run_grant_issue(grant, w.id, key.task, 1, 10_000).unwrap();
+        let mut live = dummy_live_pane(grant, grant, Telling::new(Way::File, 0, 0));
+        live.door = DeliveryDoor::File { path: tmp.path().join(grant) };
+        rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+        rt.reported(key, grant, Some((ProgramState::Idle, None)));
+        message_in(&rt, &p, key, Party::Person, key.task, cf_proto::MessageKind::Answer);
+    }
+    let id = rt.next_unread(b).unwrap();
+    let path = tmp.path().join("rg-b");
+    let take = || {
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text::pointer(false));
+        std::fs::remove_file(&path).unwrap();
+        rt.reported(b, "rg-b", Some((ProgramState::Working, None)));
+    };
+    let read = |pass| rt.handle(Some(pass), Some("p"), None, None, BoardCall::Inbox);
+    if in_flight {
+        // The first attempt went unread. The second is already in flight
+        // when A gets the only marker and B calls Inbox.
+        rt.more_may_have_arrived(b);
+        rt.step(b);
+        take();
+        rt.reported(b, "rg-b", Some((ProgramState::Idle, None)));
+        rt.step(b);
+        take();
+    }
+    rt.reported(a, "rg-a", Some((ProgramState::Working, None)));
+    read("rg-a").unwrap();
+    let mut sent = 0;
+    for _ in 0..2 {
+        rt.deliver();
+        if path.exists() {
+            sent += 1;
+            take();
+        } else if !rt.slots()[&b].live.as_ref().unwrap().telling.in_turn() {
+            continue;
+        }
+        assert!(read("rg-b").is_err());
+        rt.reported(b, "rg-b", Some((ProgramState::Idle, None)));
+    }
+    rt.tell_of_what_did_not_arrive(b);
+    let told = rt.slots()[&b].told_unread;
+    assert_eq!(rt.next_unread(b), Some(id));
+    rt.wake.notified().await; // drain the old notification before A releases the marker
+    rt.deliver();
+    tokio::select! {
+        biased;
+        _ = rt.wake.notified() => panic!("a blocked pass woke itself again"),
+        _ = std::future::ready(()) => {}
+    }
+    rt.reported(a, "rg-a", Some((ProgramState::Idle, None)));
+    rt.wake.notified().await;
+    rt.deliver();
+    assert_eq!((sent, told, path.exists()), (0, false, true), "in flight: {in_flight}");
+    take();
+    assert!(matches!(read("rg-b"), Ok(BoardReply::Inbox { again: false, messages, .. })
+            if messages[0].id == cf_proto::board::message_label(id)));
+    assert_eq!(rt.next_unread(b), None);
+    let rt = reopen_after_cut(rt);
+    assert_eq!(
+        lifecycle::recover_cut_turn(&rt.board, w.id, b.task).unwrap(),
+        Some(lifecycle::CutTurnRecovery::Requeued(id))
+    );
+    assert_eq!(lifecycle::recover_cut_turn(&rt.board, w.id, b.task).unwrap(), None);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn early_owner_yields_to_a_new_line_only_after_enter() {
+    for person in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+        let (pane, key, _, b, at) = typed_next(&rt, tmp.path());
+        let read = || rt.handle(Some("rg-chief"), Some("p"), None, None, BoardCall::Inbox).unwrap();
+        assert!(matches!(read(), BoardReply::Inbox { again: true, more: 1, .. }));
+        if person {
+            rt.write_person_input(&pane, b"\r").unwrap();
+        } else {
+            rt.step_at(key, || at.saturating_add_ms(300));
+        }
+        rt.reported(key, &pane, Some((ProgramState::Working, None)));
+        assert!(matches!(read(), BoardReply::Inbox { again: false, messages, .. }
+            if messages[0].id == cf_proto::board::message_label(b)));
+        rt.panes.kill(&pane);
+    }
+}
+
+#[tokio::test]
+async fn early_owner_cleanup_leaves_a_replaced_marker_intact() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let (key, _, b, at) = early_with_next(&rt, "pane", DeliveryDoor::File { path: tmp.path().join("line") });
+    rt.step_at(key, || at);
+    let ledger = rt.board.ledger();
+    ledger.mark_read(&[b], 20_000).unwrap();
+    ledger.turn_cut(key.member, 20_000, Some(b), text::CutBy::Host.code()).unwrap();
+    rt.reported(key, "pane", Some((ProgramState::Done, None)));
+    assert_eq!(ledger.turn_under_way(key.member).unwrap(), Some((20_000, Some(b), 0)));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn delivery_overlap_person_enter_after_worker_read() {
+    worker_read_before_enter(true);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn delivery_overlap_board_enter_after_worker_read() {
+    worker_read_before_enter(false);
+}
+
+#[cfg(unix)]
+fn worker_read_before_enter(person: bool) {
+    use cf_proto::board::message_label;
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = disk_runtime(tmp.path());
+    let p = project_of(&rt, tmp.path(), "p");
+    let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let key = routed_task_on(&rt, &p, &worker);
+    rt.board.ledger().run_grant_issue("rg-w", worker.id, key.task, 1, 10_000).unwrap();
+    let mut cfg = PaneConfig::new("/bin/cat", tmp.path().to_string_lossy().into_owned());
+    cfg.inherit = Some(Vec::new());
+    let pane = rt.panes.spawn(cfg).unwrap();
+    let live = dummy_live_pane(&pane, "rg-w", Telling::new(Way::Typed { enter_after_ms: 300 }, 0, 0));
+    rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+    rt.reported(key, &pane, Some((ProgramState::Idle, None)));
+    let send = || {
+        unread_in(&rt, &p, key);
+        rt.next_unread(key).unwrap()
+    };
+    let call = |op, call| rt.handle(Some("rg-w"), Some("p"), None, Some(op), call);
+    let early = || rt.slots()[&key].live.as_ref().unwrap().early_read.unwrap();
+    let owed = || rt.slots()[&key].live.as_ref().unwrap().telling.line_waits_for_enter();
+    let a = send();
+    assert!(matches!(call("A", BoardCall::Inbox).unwrap(), BoardReply::Inbox { again: false, messages, .. }
+        if messages[0].id == message_label(a)));
+    let at = early().deliver_at;
+    let b = send();
+    rt.step_at(key, || at);
+    assert!(owed());
+    let finish = BoardCall::TaskFinish { task_id: None, result: "done".into() };
+    assert!(matches!(call("finish", finish), Err(BoardError::UnreadBeforeFinish(reason))
+        if reason.contains(&message_label(b))));
+    assert!(matches!(call("B", BoardCall::Inbox).unwrap(), BoardReply::Inbox { again: false, messages, .. }
+        if messages[0].id == message_label(b)));
+    assert_eq!((early().message_id, early().deliver_at), (b, at));
+    assert!(owed());
+    let c = send();
+    if person {
+        rt.write_person_input(&pane, b"\r").unwrap();
+    } else {
+        rt.step_at(key, || at.saturating_add_ms(300));
+    }
+    assert!(!owed());
+    rt.reported(key, &pane, Some((ProgramState::Working, None)));
+    let turn = rt.board.ledger().turn_under_way(worker.id).unwrap();
+    let BoardReply::Inbox { messages, again, more, .. } = call("repeat", BoardCall::Inbox).unwrap() else {
+        panic!("no inbox");
+    };
+    let unread = rt.next_unread(key);
+    rt.panes.kill(&pane);
+    let rt = reopen_after_cut(rt);
+    let recovered = lifecycle::recover_cut_turn(&rt.board, worker.id, key.task).unwrap();
+    assert_eq!(
+        (turn, messages[0].id.clone(), again, more, unread),
+        (Some((10_000, Some(b), 0)), message_label(b), true, 1, Some(c)),
+        "recovery {recovered:?}"
+    );
+    assert!(
+        matches!(recovered, Some(lifecycle::CutTurnRecovery::StandingNotice { message_id, .. }) if message_id == b)
+    );
+    assert_eq!(rt.next_unread(key), Some(c));
+    assert_eq!(lifecycle::recover_cut_turn(&rt.board, worker.id, key.task).unwrap(), None);
+}
+
+#[cfg(unix)]
+fn drain_fifo(path: PathBuf) -> String {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(std::fs::read_to_string(path));
+    });
+    rx.recv_timeout(Duration::from_secs(5)).expect("FIFO writer did not finish").unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn delivery_overlap_done_before_successful_command() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = disk_runtime(tmp.path());
+    let pipe = tmp.path().join("release");
+    let queued = tmp.path().join("queued");
+    assert!(cf_process::Program::new("mkfifo").arg(&pipe).output().unwrap().success());
+    // Gate only the first invocation so an unexpected retry can finish too.
+    let door = DeliveryDoor::Command {
+        program: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            r#"if [ ! -f "$2" ]; then echo ready > "$1"; fi; echo "$3" >> "$2""#.into(),
+            "test".into(),
+            pipe.to_string_lossy().into_owned(),
+            queued.to_string_lossy().into_owned(),
+            "{line}".into(),
+        ],
+        enter_after_ms: 300,
+        taken_within_ms: 30_000,
+    };
+    let (key, _, b, at) = early_with_next(&rt, "pane", door);
+    rt.step_at(key, || at);
+    assert!(rt.slots()[&key].live.as_ref().unwrap().command_running);
+    rt.reported(key, "pane", Some((ProgramState::Done, None)));
+    assert_eq!(rt.board.ledger().turn_under_way(key.member).unwrap(), None);
+    assert!(!queued.exists());
+    assert_eq!(drain_fifo(pipe), "ready\n");
+    let finished = || async {
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while rt.slots()[&key].live.as_ref().unwrap().command_running {
+                rt.wake.notified().await;
+            }
+        })
+        .await
+        .expect("command callback");
+    };
+    finished().await;
+    let once = format!("{}\n", text::pointer(false));
+    assert_eq!(std::fs::read_to_string(&queued).unwrap(), once);
+    let settled = rt.uptime_ms().saturating_add_ms(1_501);
+    rt.step_at(key, || settled);
+    finished().await;
+    assert_eq!(rt.next_unread(key), Some(b));
+    assert_eq!(std::fs::read_to_string(queued).unwrap(), once);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn delivery_overlap_replay_during_successful_file_write() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = disk_runtime(tmp.path());
+    let path = tmp.path().join("line");
+    let partial = tmp.path().join("line.partial");
+    assert!(cf_process::Program::new("mkfifo").arg(&partial).output().unwrap().success());
+    let (key, a, b, at) = early_with_next(&rt, "pane", DeliveryDoor::File { path: path.clone() });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let writer = rt.clone();
+    let write = std::thread::spawn(move || {
+        writer.step_at(key, || {
+            tx.send(()).unwrap();
+            at
+        });
+        tx.send(()).unwrap();
+    });
+    // Selection holds the board turn. Replay can only run after reservation.
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let replay = rt.handle(Some("rg-chief"), Some("p"), None, Some("repeat"), BoardCall::Inbox).unwrap();
+    assert!(matches!(replay, BoardReply::Inbox { again: true, messages, more: 1, .. }
+        if messages[0].id == cf_proto::board::message_label(a)));
+    assert_eq!(drain_fifo(partial), text::pointer(false));
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    write.join().unwrap();
+    std::fs::remove_file(&path).unwrap();
+    rt.step_at(key, || at.saturating_add_ms(1));
+    assert_eq!(rt.next_unread(key), Some(b));
+    assert!(!path.exists(), "B was delivered twice within pickup grace");
+}
+
+#[tokio::test]
+async fn delivery_overlap_replay_preserves_file_retry_and_notice() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let path = tmp.path().join("line");
+    let (key, _, b, at) = early_with_next(&rt, "pane", DeliveryDoor::File { path: path.clone() });
+    // The file is reserved under the board turn before the write begins.
+    {
+        let mut slots = rt.slots();
+        let slot = slots.get_mut(&key).unwrap();
+        slot.live.as_mut().unwrap().telling.handed_in(at.as_u64(), b);
+        slot.told_unread = true;
+    }
+    let read = |op| rt.handle(Some("rg-chief"), Some("p"), None, Some(op), BoardCall::Inbox).unwrap();
+    assert!(matches!(read("A"), BoardReply::Inbox { again: false, more: 0, .. }));
+    assert!(matches!(read("repeat"), BoardReply::Inbox { again: true, more: 1, .. }));
+    assert!(rt.slots()[&key].told_unread);
+    rt.step_at(key, || at.saturating_add_ms(9_999));
+    assert!(!path.exists());
+    rt.step_at(key, || at.saturating_add_ms(10_000));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text::pointer(false));
+    std::fs::remove_file(&path).unwrap();
+    rt.step_at(key, || at.saturating_add_ms(20_000));
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn delivery_overlap_sibling_refusal_invalidates_a_pending_command() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let w = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let (a, b) = (routed_task_on(&rt, &p, &w), routed_task_on(&rt, &p, &w));
+    unread_in(&rt, &p, a);
+    unread_in(&rt, &p, b);
+    let id = rt.next_unread(b).unwrap();
+    let ledger = rt.board.ledger();
+    ledger.run_grant_issue("rg-b", w.id, b.task, 1, 10_000).unwrap();
+    let mut telling = Telling::new(Way::Command { enter_after_ms: 300, taken_within_ms: 30_000 }, 0, 0);
+    telling.session("one");
+    telling.status(0, Some(ProgramState::Idle));
+    telling.command_started(id);
+    let mut live = dummy_live_pane("pane", "rg-b", telling);
+    live.command_running = true;
+    rt.slots().insert(b, TerminalSlot { live: Some(live), ..Default::default() });
+    ledger.turn_cut(w.id, 10_000, rt.next_unread(a), text::CutBy::Host.code()).unwrap();
+    assert!(matches!(rt.handle(Some("rg-b"), Some("p"), None, None, BoardCall::Inbox),
+        Err(BoardError::Refused(reason)) if reason.contains("another task")));
+    ledger.turn_ended(w.id).unwrap();
+    assert_eq!(rt.next_unread(b), Some(id));
+    let mut telling = rt.slots()[&b].live.as_ref().unwrap().telling.clone();
+    assert!(!telling.command_ended(1_000, Some(true)));
+    assert_eq!(telling.next(1_001, Some(id), false), Step::Run { session: "one".into(), upto: id });
+}

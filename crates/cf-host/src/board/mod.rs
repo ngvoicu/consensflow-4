@@ -193,6 +193,18 @@ pub(super) struct BriefChanges {
     noted: Vec<Project>,
 }
 
+/// A receipt that outran Working. Only the board time goes into the ledger.
+/// The monotonic deadline releases delivery, never the receipt itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EarlyRead {
+    message_id: i64,
+    began: EpochMs,
+    deliver_at: UptimeMs,
+    /// An unsent line for a later message. An Enter already owed at read
+    /// time is not for a later message and must not retire this receipt.
+    next_line: bool,
+}
+
 struct LivePane {
     pane_id: String,
     /// Opaque revocable per-run grant passed to this terminal as `CF4_MEMBER` (`ARCH-02`).
@@ -257,10 +269,14 @@ struct LivePane {
     /// What the agent was brought since it was last told, while its turn goes on: it is
     /// brought one message a turn (or a coordinator's notes about one task with its result,
     /// together: `T-415`), and another read in the same turn brings that again and nothing
-    /// else, with whatever came beside it. Taken back whenever a turn begins or
-    /// ends and whenever the board tells the pane, so that nothing a harness fails to
-    /// report can leave it set.
+    /// else, with whatever came beside it. Retired at turn end or on a fresh
+    /// turn or delivery. A delayed Working belongs to an early read below.
     read_this_turn: Option<Brought>,
+    /// Adopted once by Working unless another delivery is submitted first.
+    early_read: Option<EarlyRead>,
+    /// A later line was submitted. Stop replaying the old read but keep
+    /// track of its durable marker until a real start, read or completion.
+    submitted_after: Option<i64>,
     /// The conversation this terminal was started to take up in its pane's slot.
     took_up: Option<TakeUp>,
     /// The new conversation this terminal was started on, to be written down once its
@@ -345,11 +361,23 @@ struct LivePane {
 }
 
 impl LivePane {
+    /// Only release the receipt present at the start of this write. A report
+    /// during I/O can adopt or complete it, and an Inbox may have replaced it.
+    fn submitted_after_read(&mut self, prior: EarlyRead) {
+        if self.early_read == Some(prior) {
+            self.submitted_after = Some(prior.message_id);
+            self.early_read = None;
+            self.read_this_turn = None;
+        }
+    }
+
     /// At rest, as a change that waits for rest takes it: no command of its harness's running,
     /// and its telling at rest ([`Telling::at_rest`]): between turns, nothing being told to it,
     /// the person away from it.
     pub(super) fn is_at_rest(&self, uptime: UptimeMs) -> bool {
-        !self.command_running && self.telling.at_rest(uptime.as_u64())
+        self.early_read.is_none_or(|early| uptime >= early.deliver_at)
+            && !self.command_running
+            && self.telling.at_rest(uptime.as_u64())
     }
 
     /// Its harness named the session it is in (an agent's call, a hook): told to its telling.
@@ -1411,25 +1439,23 @@ impl BoardRuntime {
     /// What changed of the team since a standing seat's pane last saw it, told beside what it
     /// reads (`BFR-08`): a line a member, and the roles staffed now when its role brief changed
     /// with them. Once told, it is what the pane has seen. The ledger is read before `slots()`.
-    fn team_changed(&self, project: &Project, member: &Member, key: PaneKey) -> Option<String> {
+    fn team_changed(&self, project: &Project, member: &Member, read: &mut dispatch::InboxRead) -> Option<String> {
         let roster = self.roster_of(project.id, member);
         let (lines, supports_mcp) = {
             let slots = self.slots();
-            let live = slots.get(&key)?.live.as_ref()?;
+            let live = slots.get(&read.key)?.live.as_ref()?;
             (roster_diff(&live.roster_snapshot, &roster), live.supports_mcp)
         };
         if lines.is_empty() {
             return None;
         }
         let held = self.roles_held(project.id);
-        let role = self.role_in(member, Some(key));
+        let role = self.role_in(member, Some(read.key));
         let (brief, _) = self.role_brief_for(project, member, role, &held, channel_of(supports_mcp), false);
         let brief_revision = fnv1a_64(brief.as_bytes());
-        let mut slots = self.slots();
-        let live = slots.get_mut(&key)?.live.as_mut()?;
-        let roles = (live.brief_revision != brief_revision).then_some(held.as_slice());
-        live.roster_snapshot = roster;
-        live.brief_revision = brief_revision;
+        let roles = (read.brief_revision != brief_revision).then_some(held.as_slice());
+        read.roster = Some(roster);
+        read.brief_revision = brief_revision;
         Some(text::team_changed_body(&lines, roles))
     }
 

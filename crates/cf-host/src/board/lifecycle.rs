@@ -66,6 +66,38 @@ impl From<Option<(String, bool)>> for ConvCheck {
 }
 
 impl BoardRuntime {
+    /// One member marker cannot represent two concurrent reads. Upgraded
+    /// workers may still have more than one open task.
+    pub(super) fn sibling_owns_turn(&self, key: PaneKey) -> Result<bool, cf_ledger::LedgerError> {
+        let Some(task) = key.task else { return Ok(false) };
+        let ledger = self.board.ledger();
+        let Some((_, Some(id), _)) = ledger.turn_under_way(key.member)? else { return Ok(false) };
+        let Some(other) = ledger.message(id)?.and_then(|msg| msg.task_id).filter(|id| *id != task) else {
+            return Ok(false);
+        };
+        Ok(ledger.open_tasks_of(key.member)?.iter().any(|t| t.id == other))
+    }
+
+    /// A late start or end must not erase a sibling's marker. A conflicting
+    /// read must roll back so its message stays unread.
+    pub(super) fn update_turn(
+        &self,
+        key: PaneKey,
+        change: impl FnOnce(&Ledger) -> Result<(), cf_ledger::LedgerError>,
+    ) -> Result<bool, cf_ledger::LedgerError> {
+        let ledger = self.board.ledger();
+        if key.task.is_none() {
+            return change(ledger).map(|()| true);
+        }
+        ledger.atomic(|| {
+            if self.sibling_owns_turn(key)? {
+                return Ok(false);
+            }
+            change(ledger)?;
+            Ok(true)
+        })
+    }
+
     /// The person's start of one terminal of a member's (Start, or a project resumed): what was
     /// said of what did not reach it is said anew; a terminal not running is started, and a
     /// worker in the middle of that terminal's task with nothing to read there is written one
@@ -163,19 +195,13 @@ impl BoardRuntime {
     /// all of it is seen to be gone.
     pub(super) fn end_pane(&self, key: PaneKey) -> bool {
         let live = self.slots().get_mut(&key).and_then(|slot| slot.live.take());
-        self.end_taken_pane(key, live)
+        let pane_id = self.detach_pane(key, live);
+        self.end_taken_pane(key, pane_id)
     }
 
-    /// As [`Self::end_pane`], only while the pane that runs there is `pane_id`: none where it is
-    /// not (the person started another in its place, or it ended by itself), and then nothing
-    /// is ended, nor any grant of the terminal revoked.
-    pub(super) fn end_pane_if(&self, key: PaneKey, pane_id: &str) -> Option<bool> {
-        let live = self.slots().get_mut(&key).and_then(|slot| slot.live.take_if(|live| live.pane_id == pane_id))?;
-        Some(self.end_taken_pane(key, Some(live)))
-    }
-
-    /// [`Self::end_pane`], once the pane (if one ran) is taken out of its slot.
-    fn end_taken_pane(&self, key: PaneKey, live: Option<LivePane>) -> bool {
+    /// Finalize the grant and marker while the board turn still protects
+    /// detachment. Quota recovery drops it before the slow process teardown.
+    pub(super) fn detach_pane(&self, key: PaneKey, live: Option<LivePane>) -> Option<String> {
         let member_id = key.member;
         // Revoke the outgoing run's board grant immediately before signalling its process tree
         // so any late CLI/MCP call during shutdown is rejected (`ARCH-02`).
@@ -187,23 +213,34 @@ impl BoardRuntime {
         // A terminal ended in the middle of its turn: keep the cut marker with the message read
         // until the member's next start consumes it (a Switch before then includes it in handover).
         // When `end_pane` runs directly it is person-initiated unless the Switch caller overrides.
-        match live.as_ref().filter(|live| live.telling.in_turn()) {
+        match live.as_ref().filter(|live| live.telling.in_turn() || live.early_read.is_some()) {
             Some(live) => {
                 warn_err(
                     "turn_cut",
-                    self.board.ledger().turn_cut(
-                        member_id,
-                        live.turn_began_ms.unwrap_or_else(|| self.wall_now()).as_u64(),
-                        live.read_this_turn.as_ref().and_then(Brought::kept),
-                        text::CutBy::Person.code(),
-                    ),
+                    self.update_turn(key, |ledger| {
+                        ledger.turn_cut(
+                            member_id,
+                            live.early_read
+                                .map(|early| early.began)
+                                .or(live.turn_began_ms)
+                                .unwrap_or_else(|| self.wall_now())
+                                .as_u64(),
+                            live.read_this_turn.as_ref().and_then(Brought::kept),
+                            text::CutBy::Person.code(),
+                        )
+                    }),
                 );
             }
             None => {
-                warn_err("turn_ended_on_end_pane", self.board.ledger().turn_ended(member_id));
+                warn_err("turn_ended_on_end_pane", self.update_turn(key, |ledger| ledger.turn_ended(member_id)));
             }
         }
-        let live = live.map(|live| live.pane_id);
+        live.map(|live| live.pane_id)
+    }
+
+    /// End the detached terminal and what it left running.
+    pub(super) fn end_taken_pane(&self, key: PaneKey, live: Option<String>) -> bool {
+        let member_id = key.member;
         // The member's panes that run on in its other terminals: what they started is theirs.
         let others: HashSet<String> = self
             .slots()
@@ -371,14 +408,14 @@ impl BoardRuntime {
         };
         let was = self.runs_on(&member);
         let live_cut = self.slots().get(&key).and_then(|slot| slot.live.as_ref()).map(|live| {
-            let cut = live.telling.in_turn();
+            let cut = live.telling.in_turn() || live.early_read.is_some();
             // In a session it never used (started on it new, or begun anew in it by a `/clear`):
             // no turn, nothing read in it. The person's typing is no use of it (a `/clear` typed
             // is that). One it took up (a host started again) is never taken for this.
             let unused_fresh = !cut && !live.session_used && live.took_up.is_none() && live.turn_began_ms.is_none();
             (
                 cut,
-                live.turn_began_ms.filter(|_| cut),
+                live.early_read.map(|early| early.began).or(live.turn_began_ms).filter(|_| cut),
                 live.read_this_turn.as_ref().and_then(Brought::kept).filter(|_| cut),
                 unused_fresh,
             )
@@ -1479,6 +1516,8 @@ impl BoardRuntime {
                 said_with_its_report: false,
                 last_seen_reply: None,
                 read_this_turn: None,
+                early_read: None,
+                submitted_after: None,
                 to_keep,
                 named_by_the_agent: (spec.conversation == Named::FromTheAgent && named)
                     .then(|| (of_task, member.harness.clone())),

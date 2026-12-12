@@ -73,6 +73,66 @@ pub(super) fn request_digest(project: Option<&str>, call: &BoardCall) -> String 
     hex
 }
 
+/// Changes to running terminals published only after the ledger commits.
+#[derive(Default)]
+struct Changes {
+    briefs: BriefChanges,
+    inbox: Option<InboxRead>,
+}
+
+pub(super) struct InboxRead {
+    pub(super) key: PaneKey,
+    pane_id: String,
+    pub(super) brief_revision: u64,
+    pub(super) roster: Option<BTreeMap<String, String>>,
+    brought: Option<Brought>,
+    early_read: Option<EarlyRead>,
+}
+
+impl InboxRead {
+    fn check(&self, rt: &BoardRuntime, pass: Option<&str>) -> Result<(), BoardError> {
+        let granted = rt.board.ledger().run_grant_lookup(pass.unwrap_or_default())?.is_some_and(|run| {
+            run.revoked_at_ms.is_none() && run.member_id == self.key.member && run.task_id == self.key.task
+        });
+        let same = rt
+            .slots()
+            .get(&self.key)
+            .and_then(|s| s.live.as_ref())
+            .is_some_and(|live| live.pane_id == self.pane_id && Some(live.grant.as_str()) == pass);
+        // The PTY may already have exited while its exit event waits behind this call.
+        // Unit tests also use synthetic live slots with no registered PTY.
+        let alive = rt.panes.get(&self.pane_id).map_or(cfg!(test), |pane| pane.snapshot().alive);
+        if !granted || !same || !alive || rt.closing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(refused("the terminal that asked for its inbox is gone"));
+        }
+        Ok(())
+    }
+
+    fn committed(self, rt: &BoardRuntime, again: bool) {
+        let mut slots = rt.slots();
+        let Some(slot) = slots.get_mut(&self.key) else { return };
+        let Some(live) = slot.live.as_mut().filter(|live| live.pane_id == self.pane_id) else { return };
+        // A replay can overlap the next delivery. Only a fresh read
+        // acknowledges that attempt and resets its retry budget.
+        if !again {
+            slot.told_unread = false;
+            live.telling.read();
+        }
+        live.session_used = true;
+        live.has_read = true;
+        live.briefed = true;
+        live.brief_revision = self.brief_revision;
+        if let Some(roster) = self.roster {
+            live.roster_snapshot = roster;
+        }
+        if self.brought.as_ref().and_then(Brought::kept).is_some() {
+            live.submitted_after = None;
+        }
+        live.read_this_turn = self.brought;
+        live.early_read = self.early_read;
+    }
+}
+
 impl BoardRuntime {
     // Calls
 
@@ -258,6 +318,7 @@ impl BoardRuntime {
         if let Some(err) = refused_before_turn {
             return Err(err);
         }
+        let mut changes = Changes::default();
         if let (Caller::Member(member), false) = (&caller, looks) {
             // A member's call that changes something comes from that member's terminal (for a
             // member that takes tasks, the terminal of the task it calls from). One that waited
@@ -265,12 +326,25 @@ impl BoardRuntime {
             // person stopped it) is not carried out for a terminal that is gone: a read done
             // then marked as read what nobody read.
             let key = self.key_of_caller(member);
-            let has_terminal = self.slots().get(&key).is_some_and(|slot| slot.live.is_some());
-            if !has_terminal {
+            let slots = self.slots();
+            let Some(live) = slots.get(&key).and_then(|slot| slot.live.as_ref()) else {
                 return Err(BoardError::Refused(format!(
                     "{}'s terminal is gone: what was asked from it is not carried out",
                     member.name
                 )));
+            };
+            if matches!(call, BoardCall::Inbox) {
+                let read = InboxRead {
+                    key,
+                    pane_id: live.pane_id.clone(),
+                    brief_revision: live.brief_revision,
+                    roster: None,
+                    brought: live.read_this_turn.clone(),
+                    early_read: live.early_read,
+                };
+                drop(slots);
+                read.check(self, pass)?;
+                changes.inbox = Some(read);
             }
         }
         if let (Caller::Member(member), Some(session)) = (&caller, session) {
@@ -314,9 +388,7 @@ impl BoardRuntime {
                 | BoardCall::TaskNew { after: Some(_), .. }
         );
         let mut post_commit_start: Option<(Project, String)> = None;
-        // What a change of role briefs does to running terminals: done once it is committed.
-        let mut brief_changes = BriefChanges::default();
-        let execute = || -> Result<BoardReply, BoardError> {
+        let execute = |changes: &mut Changes| -> Result<BoardReply, BoardError> {
             match call {
                 BoardCall::ProjectAdd { dir, name } => {
                     let dir = self.project_folder(&dir)?;
@@ -458,7 +530,7 @@ impl BoardRuntime {
                     for proj in &projects {
                         let after = proj.effective_specs(&next_app);
                         if before_eff.get(&proj.id) != Some(&after) {
-                            self.notify_specs_changed(proj, &after, &mut brief_changes)?;
+                            self.notify_specs_changed(proj, &after, &mut changes.briefs)?;
                             self.touched(proj);
                         }
                     }
@@ -474,7 +546,7 @@ impl BoardRuntime {
                     // Only compared with what is saved, which the board saves for the person alone.
                     let before = self.board.ledger().global_rules().unwrap_or_default();
                     let after = self.board.global_rules_set(&caller, all.as_deref(), &roles)?;
-                    let notified = self.notify_global_rules_changed(&before, &after, &mut brief_changes)?;
+                    let notified = self.notify_global_rules_changed(&before, &after, &mut changes.briefs)?;
                     Ok(BoardReply::GlobalRules { settings: global_rules_view(after), notified })
                 }
                 other => {
@@ -503,8 +575,7 @@ impl BoardRuntime {
                         BoardCall::MemberAdd { name, role, .. } if role.outlives_tasks() => Some(name.clone()),
                         _ => None,
                     };
-                    let reply =
-                        self.in_project(&caller, &project, other, &prefetched, &pre_convs, &mut brief_changes)?;
+                    let reply = self.in_project(&caller, &project, other, &prefetched, &pre_convs, changes)?;
                     if let Some(coord_name) = added_coord {
                         post_commit_start = Some((project.clone(), coord_name));
                     }
@@ -517,30 +588,34 @@ impl BoardRuntime {
                 }
             }
         };
-        let reply = match (&receipt_key, pure_ledger) {
-            (Some((scope, id, digest)), true) => {
-                // Commit the mutation AND its operation receipt inside one atomic SQLite tx.
-                self.board.ledger().atomic(|| -> Result<BoardReply, BoardError> {
-                    let reply = execute()?;
+        let reply = if pure_ledger {
+            // Validate the run last, inside the same transaction as mark_read, the
+            // turn marker and any op_id. A lost pane rolls all of them back.
+            self.board.ledger().atomic(|| -> Result<BoardReply, BoardError> {
+                let reply = execute(&mut changes)?;
+                if let Some((scope, id, digest)) = &receipt_key {
                     let reply_json = serde_json::to_string(&reply)
                         .map_err(|e| BoardError::Refused(format!("failed to serialize receipt: {e}")))?;
                     self.board.ledger().operation_receipt_put(scope, id, digest, &reply_json, self.board.now())?;
-                    Ok(reply)
-                })?
-            }
-            (Some((scope, id, digest)), false) => {
-                let reply = execute()?;
+                }
+                if let Some(read) = &changes.inbox {
+                    read.check(self, pass)?;
+                }
+                Ok(reply)
+            })?
+        } else {
+            let reply = execute(&mut changes)?;
+            if let Some((scope, id, digest)) = &receipt_key {
                 if let Ok(reply_json) = serde_json::to_string(&reply) {
                     let _ = self.board.ledger().operation_receipt_put(scope, id, digest, &reply_json, self.board.now());
                 }
-                reply
             }
-            // With no receipt to keep, a pure ledger change is still made whole or not at all: a
-            // save whose note cannot be written is not left saved without it.
-            (None, true) => self.board.ledger().atomic(execute)?,
-            (None, false) => execute()?,
+            reply
         };
-        self.briefs_changed(brief_changes);
+        if let Some(read) = changes.inbox {
+            read.committed(self, matches!(reply, BoardReply::Inbox { again: true, .. }));
+        }
+        self.briefs_changed(changes.briefs);
         if let Some((proj, coord_name)) = post_commit_start {
             // Start newly hired standing seats AFTER SQLite commit so no process spawn ever runs
             // inside `ledger.atomic` (`A2-03`, `#6`). Fresh Leads stay idle until their first
@@ -658,14 +733,14 @@ impl BoardRuntime {
         Ok(BoardReply::History { text: entry.plain, page: 1, pages: 1, items: vec![entry.view], earlier: None })
     }
 
-    pub(super) fn in_project(
+    fn in_project(
         self: &Arc<Self>,
         caller: &Caller,
         project: &Project,
         call: BoardCall,
         prefetched: &HashMap<String, cf_proto::ModelListing>,
         pre_convs: &HashMap<PaneKey, (String, bool)>,
-        brief_changes: &mut BriefChanges,
+        changes: &mut Changes,
     ) -> Result<BoardReply, BoardError> {
         let board = &self.board;
         let message =
@@ -1356,16 +1431,7 @@ impl BoardRuntime {
                 // would have the lot in one turn.
                 // Each terminal of a member's reads in its own turn: for a member that takes
                 // tasks, the terminal of the task it calls from.
-                let key = match caller {
-                    Caller::Member(member) => Some(self.key_of_caller(member)),
-                    Caller::Person => None,
-                };
-                let earlier = key.and_then(|key| {
-                    self.slots()
-                        .get(&key)
-                        .and_then(|slot| slot.live.as_ref())
-                        .and_then(|live| live.read_this_turn.clone())
-                });
+                let earlier = changes.inbox.as_mut().and_then(|read| read.brought.take());
                 // Asked again in the same turn, it is given what it was brought again, all of
                 // it: the answer to its first read may never have arrived, and the messages
                 // are marked read by now. Nothing new is brought with them.
@@ -1387,93 +1453,86 @@ impl BoardRuntime {
                     Caller::Person => 0,
                 };
                 let messages = board.message_views(project.id, &read)?;
-                // An agent whose harness could not be handed its place at launch reads it
-                // with the first inbox of its pane. Precompute role/held outside `self.slots()`
-                // to maintain strict `ledger -> slots()` lock order; the brief itself (which
-                // may write Specmint files) is built with `self.slots()` let go.
-                let brief = match (caller, key) {
-                    (Caller::Member(member), Some(key)) => {
+                // Prepare the reply without claiming a first read, changing the
+                // telling or advancing the roster until the receipt commits.
+                let mut brief = None;
+                let mut standing = None;
+                if let (Caller::Member(member), Some(receipt)) = (caller, changes.inbox.as_mut()) {
+                    let key = receipt.key;
+                    let (supports_mcp, briefed, first, began, grace_ms) = {
+                        let slots = self.slots();
+                        let live = slots
+                            .get(&key)
+                            .and_then(|s| s.live.as_ref())
+                            .filter(|live| live.pane_id == receipt.pane_id)
+                            .ok_or_else(|| refused("the terminal that asked for its inbox is gone"))?;
+                        let first =
+                            (!live.has_read).then(|| (live.ended_at_start.clone(), live.cut_turn_at_start.clone()));
+                        let began =
+                            live.telling.in_turn().then(|| live.turn_began_ms.unwrap_or_else(|| self.wall_now()));
+                        (live.supports_mcp, live.briefed, first, began, live.telling.turn_start_grace_ms())
+                    };
+                    if !briefed || first.is_some() {
                         let role = self.role_in(member, Some(key));
                         let held = self.roles_held(member.project_id);
-                        let roster = self.roster_of(member.project_id, member);
-                        let to_brief = self
-                            .slots()
-                            .get_mut(&key)
-                            .and_then(|slot| {
-                                // It read: whatever was said of it not being reached is over.
-                                // (Whoever was told hears of it from the board, when the
-                                // message that had not arrived is the one read.)
-                                slot.told_unread = false;
-                                slot.live.as_mut()
-                            })
-                            .and_then(|live| {
-                                // The agent's own read is the receipt of what its pane was told.
-                                live.telling.read();
-                                // Claimed here, so that a read alongside does not brief it twice.
-                                // Briefed at launch, its first read still checks that brief: the
-                                // team may have changed before it read (`None`: brief it anyway).
-                                match std::mem::replace(&mut live.briefed, true) {
-                                    false => Some((live.supports_mcp, None)),
-                                    true if !live.has_read => Some((live.supports_mcp, Some(live.brief_revision))),
-                                    true => None,
-                                }
-                            });
-                        to_brief.and_then(|(supports_mcp, launched_with)| {
-                            let (brief, _) =
-                                self.role_brief_for(project, member, role, &held, channel_of(supports_mcp), true);
-                            let brief_revision = fnv1a_64(brief.as_bytes());
-                            if launched_with == Some(brief_revision) {
-                                return None;
+                        let (body, _) =
+                            self.role_brief_for(project, member, role, &held, channel_of(supports_mcp), true);
+                        let revision = fnv1a_64(body.as_bytes());
+                        if !briefed || receipt.brief_revision != revision {
+                            receipt.brief_revision = revision;
+                            if first.is_some() {
+                                receipt.roster = Some(self.roster_of(member.project_id, member));
                             }
-                            if let Some(live) = self.slots().get_mut(&key).and_then(|slot| slot.live.as_mut()) {
-                                live.brief_revision = brief_revision;
-                                // Briefed again after it read (a new session), it keeps the team
-                                // as it last saw it: what changed since is told beside, below.
-                                if !live.has_read {
-                                    live.roster_snapshot = roster;
-                                }
-                            }
-                            Some(brief)
-                        })
-                    }
-                    _ => None,
-                };
-                // A pane that was not there when its member's task was read is told the task
-                // as it stands, once, beside what it reads now: a harness started again
-                // remembers nothing of it.
-                // And what was ended of what its terminal before this one left, so that it
-                // runs again what it still needs.
-                let standing = match (caller, key) {
-                    (Caller::Member(member), Some(key)) => {
-                        let first = self.slots().get_mut(&key).and_then(|slot| slot.live.as_mut()).and_then(|live| {
-                            // Read in: the session it is in is used.
-                            live.session_used = true;
-                            (!std::mem::replace(&mut live.has_read, true)).then(|| {
-                                (live.ended_at_start.clone(), live.cut_turn_at_start.clone(), live.supports_mcp)
-                            })
-                        });
-                        match first {
-                            Some((ended, cut_turn, supports_mcp)) => {
-                                let mut parts = Vec::new();
-                                if let Some(task) = board.standing_task(member, &read, channel_of(supports_mcp))? {
-                                    parts.push(task);
-                                }
-                                if !ended.is_empty() {
-                                    parts.push(text::ended_at_start_body(&ended.join(", ")));
-                                }
-                                if let Some(cut_turn) = cut_turn {
-                                    parts.push(cut_turn);
-                                }
-                                (!parts.is_empty()).then(|| parts.join("\n\n"))
-                            }
-                            // Read before: a standing seat (the Chief, a lead, Counsel) is told
-                            // what changed of the team since.
-                            None if !again && member.standing() => self.team_changed(project, member, key),
-                            None => None,
+                            brief = Some(body);
                         }
                     }
-                    _ => None,
-                };
+                    if let Some((ended, cut_turn)) = first {
+                        let mut parts = Vec::new();
+                        if let Some(task) = board.standing_task(member, &read, channel_of(supports_mcp))? {
+                            parts.push(task);
+                        }
+                        if !ended.is_empty() {
+                            parts.push(text::ended_at_start_body(&ended.join(", ")));
+                        }
+                        parts.extend(cut_turn);
+                        standing = (!parts.is_empty()).then(|| parts.join("\n\n"));
+                    } else if !again && member.standing() {
+                        standing = self.team_changed(project, member, receipt);
+                    }
+                    // A read can outrun Working on the independent status channel.
+                    // Upsert even then, keeping only the result of a batch of notes.
+                    if let Some(last) = read.last().filter(|_| !again) {
+                        let at = began.unwrap_or_else(|| {
+                            let early = receipt.early_read.get_or_insert_with(|| EarlyRead {
+                                message_id: last.id,
+                                began: self.wall_now(),
+                                deliver_at: self.uptime_ms().saturating_add_ms(grace_ms),
+                                next_line: false,
+                            });
+                            // UnreadBeforeFinish lets this turn take another message.
+                            // A line already typed now predates that new receipt.
+                            early.message_id = last.id;
+                            early.next_line = false;
+                            early.began
+                        });
+                        if !self.update_turn(key, |ledger| {
+                            ledger.turn_cut(key.member, at.as_u64(), Some(last.id), text::CutBy::Host.code())
+                        })? {
+                            // The line may already have reached its pane before the
+                            // sibling took the marker. It did reach the agent, so
+                            // rearm delivery without charging a failed attempt.
+                            if let Some(live) = self
+                                .slots()
+                                .get_mut(&key)
+                                .and_then(|s| s.live.as_mut())
+                                .filter(|live| live.pane_id == receipt.pane_id)
+                            {
+                                live.telling.read();
+                            }
+                            return Err(refused("another task of this member has a read in progress"));
+                        }
+                    }
+                }
                 // What an earlier read of this turn carried beside its message is given
                 // again with it, beside what this one carries; and this read is kept, for a
                 // read after it.
@@ -1484,32 +1543,13 @@ impl BoardRuntime {
                     (Some(before), Some(now)) => Some(format!("{before}\n\n{now}")),
                     (before, now) => before.or(now),
                 };
-                if let (Caller::Member(member), Some(key)) = (caller, key) {
-                    let brought = Brought {
-                        messages: read.iter().map(|m| m.id).collect(),
-                        brief: brief.clone(),
-                        standing: standing.clone(),
-                    };
-                    let something =
-                        !brought.messages.is_empty() || brought.brief.is_some() || brought.standing.is_some();
-                    let recorded_read = {
-                        let mut slots = self.slots();
-                        if let Some(live) =
-                            slots.get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|_| something)
-                        {
-                            let msg_id = brought.kept();
-                            live.read_this_turn = Some(brought);
-                            msg_id
-                        } else {
-                            None
-                        }
-                    };
-                    // Record the message read in the active turn for both coordinators and workers
-                    // so Switch and host-crash recovery know what was in flight (outside `slots`):
-                    // of several read together, the last, which is the result when one was read
-                    // with notes before it, so that a turn cut short brings the result again.
-                    if let Some(read) = recorded_read {
-                        warn_err("turn_read", self.board.ledger().turn_read(member.id, read));
+                if let Some(receipt) = changes.inbox.as_mut() {
+                    if !read.is_empty() || brief.is_some() || standing.is_some() {
+                        receipt.brought = Some(Brought {
+                            messages: read.iter().map(|m| m.id).collect(),
+                            brief: brief.clone(),
+                            standing: standing.clone(),
+                        });
                     }
                 }
                 Ok(BoardReply::Inbox { messages, brief, standing, more, again })
@@ -1555,7 +1595,7 @@ impl BoardRuntime {
                 let before = project.effective_specs(&app);
                 let (updated, effective) = board.project_specs_set(caller, project, on, folder.as_deref(), variant)?;
                 if before != effective {
-                    self.notify_specs_changed(&updated, &effective, brief_changes)?;
+                    self.notify_specs_changed(&updated, &effective, &mut changes.briefs)?;
                 }
                 Ok(BoardReply::ProjectSpecs { project: self.project_shown(&updated, caller), effective })
             }

@@ -350,6 +350,21 @@ impl BoardRuntime {
         sent
     }
 
+    /// A Done without Working can arrive after the next line was sent.
+    /// Only retire the marker that was still outstanding at that submission.
+    fn finish_reported_turn(&self, key: PaneKey, submitted_after: Option<i64>) -> Result<(), cf_ledger::LedgerError> {
+        if let Some(id) = submitted_after {
+            let ledger = self.board.ledger();
+            return ledger.atomic(|| {
+                if matches!(ledger.turn_under_way(key.member)?, Some((_, Some(read), by)) if read == id && by == text::CutBy::Host.code()) {
+                    ledger.turn_ended(key.member)?;
+                }
+                Ok(())
+            });
+        }
+        self.update_turn(key, |ledger| ledger.turn_ended(key.member)).map(|_| ())
+    }
+
     /// What a terminal's harness reports now: its state, and the line of text it sent with it.
     pub(super) fn reported(
         self: &Arc<Self>,
@@ -387,12 +402,18 @@ impl BoardRuntime {
         let mut to_keep_record = None;
         let mut turn_began_ms = None;
         let mut turn_ended_row = false;
+        let mut submitted_after = None;
         let mut worker_turn_ended = None;
         let mut non_worker_turn_ended = None;
         let mut fresh_proven = false;
         // A turn that ended well once it had read: its member got over any errors in a row.
         let mut went_well = false;
-        let closing = self.closing.load(std::sync::atomic::Ordering::SeqCst);
+        // A report and its durable transition are one change relative to
+        // Inbox. Never reset a receipt while the host is shutting down.
+        let turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         {
             let mut slots = self.slots();
             let Some(live) =
@@ -425,10 +446,16 @@ impl BoardRuntime {
                 }
             }
             if live.telling.in_turn() && !was_in_turn {
-                live.turn_began_ms = Some(self.wall_now());
-                // A turn in it: the session it is in is used.
+                // Inbox may already have opened this turn and stored its message.
+                // Adopt that receipt once. Only a genuinely new start resets it.
+                live.submitted_after = None;
+                let early = live.early_read.take();
+                live.turn_began_ms = Some(early.map_or_else(|| self.wall_now(), |early| early.began));
+                if early.is_none() {
+                    turn_began_ms = live.turn_began_ms;
+                    live.read_this_turn = None;
+                }
                 live.session_used = true;
-                live.read_this_turn = None;
                 live.refusal_seq = live.refusal_seq.wrapping_add(1);
                 live.refusal_check = false;
                 // Its harness has taken a line in the conversation its log names now.
@@ -439,22 +466,25 @@ impl BoardRuntime {
             }
             // A turn that ended (not as the host itself ends): a harness that names its
             // conversation in its record has written it there by now.
-            if was_in_turn && !live.telling.in_turn() && !closing {
+            if was_in_turn && !live.telling.in_turn() {
                 named_in_record = live.named_by_its_record.clone().map(|(of_task, harness)| {
                     (of_task, harness, live.started_on.1.model.clone(), live.started_on.1.effort.clone())
                 });
                 discover = discover.or_else(|| self.to_discover(live));
             }
-            // Persist turn transitions for both coordinators and workers (after dropping `slots`)
-            // so a host crash or Store MSIX `WM_ENDSESSION` restart knows what was in flight (`REL-04`).
-            match (was_in_turn, live.telling.in_turn()) {
-                (false, true) => {
-                    turn_began_ms = Some(live.turn_began_ms.unwrap_or_else(|| self.wall_now()));
-                }
-                (true, false) if !closing => {
-                    turn_ended_row = true;
-                }
-                _ => {}
+            // Idle or withdrawal ends an active turn too. A fresh Done can
+            // complete an early read even when no Working was observed. Do not
+            // synthesize the separate Done-only board callbacks below.
+            if !live.telling.in_turn()
+                && (was_in_turn
+                    || ((live.early_read.is_some() || live.submitted_after.is_some())
+                        && state == Some(ProgramState::Done)
+                        && before_state != state))
+            {
+                live.read_this_turn = None;
+                live.early_read = None;
+                submitted_after = live.submitted_after.take();
+                turn_ended_row = true;
             }
             // A harness that reports anything but an error is over its spent quota's error, or
             // the person had a hand in it: no recovery waits for it.
@@ -477,13 +507,11 @@ impl BoardRuntime {
             if turn_ended && key.task.is_some() {
                 // Hold delivery briefly with `refusal_check = true` while we check `work_under_way`
                 // outside `slots`; cleared immediately below if no refusal check is needed.
-                live.read_this_turn = None;
                 live.refusal_seq = live.refusal_seq.wrapping_add(1);
                 live.refusal_check = true;
                 worker_turn_ended = Some((live.turn_began_ms, live.refusal_seq, live.last_seen_reply));
             } else if turn_ended {
-                live.read_this_turn = None;
-                if key.task.is_none() && !closing {
+                if key.task.is_none() {
                     coordinator_refusal = Some((live.turn_began_ms, live.refusal_seq));
                 }
                 non_worker_turn_ended = Some((live.turn_began_ms, live.last_seen_reply));
@@ -503,6 +531,13 @@ impl BoardRuntime {
                 fresh_proven = slots.get_mut(&key).is_some_and(|slot| slot.fresh_proven());
             }
         }
+        if let Some(began_ms) = turn_began_ms {
+            warn_err("turn_began", self.update_turn(key, |ledger| ledger.turn_began(member_id, began_ms.as_u64())));
+        }
+        if turn_ended_row {
+            warn_err("turn_ended", self.finish_reported_turn(key, submitted_after));
+        }
+        drop(turn);
         if fresh_proven {
             self.announce(member_id);
         }
@@ -530,15 +565,9 @@ impl BoardRuntime {
                 }),
             );
         }
-        if let Some(began_ms) = turn_began_ms {
-            warn_err("turn_began", self.board.ledger().turn_began(member_id, began_ms.as_u64()));
-        }
-        if turn_ended_row {
-            warn_err("turn_ended", self.board.ledger().turn_ended(member_id));
-            if key.task.is_none() && named_in_record.is_none() {
-                if let Ok(Some((harness, name))) = self.board.ledger().conversation_of(member_id, None) {
-                    self.copy_said_soon(vec![said::Conversation { member_id, harness, name, task_id: None }]);
-                }
+        if turn_ended_row && key.task.is_none() && named_in_record.is_none() {
+            if let Ok(Some((harness, name))) = self.board.ledger().conversation_of(member_id, None) {
+                self.copy_said_soon(vec![said::Conversation { member_id, harness, name, task_id: None }]);
             }
         }
         if let Some((began, refusal_seq, prev)) = worker_turn_ended {
@@ -728,9 +757,13 @@ impl BoardRuntime {
             None => Trouble::HarnessError { said: said.as_deref() },
         };
         warn_err("tell_of_error_stood", self.board.tell_of(key.member, key.task, &trouble));
-        let closing = self.closing.load(std::sync::atomic::Ordering::SeqCst);
+        let turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         let mut named_in_record = None;
-        let mut copy_now = None;
+        let mut ended_turn = false;
+        let mut submitted_after = None;
         {
             let mut slots = self.slots();
             if let Some(live) = slots.get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| {
@@ -743,42 +776,41 @@ impl BoardRuntime {
                 // again on its conversation once that quota resets, to read what waits for it.
                 live.quota_error_until_ms = quota_recovery_at(refusal.as_ref(), cooldown, now_ms);
                 live.quota_recover_on_unread = false;
-                let ended_turn = live.telling.error_stood(refused.is_none());
+                ended_turn = live.telling.error_stood(refused.is_none())
+                    || live.early_read.is_some()
+                    || live.submitted_after.is_some();
                 if ended_turn {
                     live.read_this_turn = None;
-                    if !closing {
-                        named_in_record = live.named_by_its_record.clone().map(|(of_task, harness)| {
-                            (of_task, harness, live.started_on.1.model.clone(), live.started_on.1.effort.clone())
-                        });
-                        warn_err("turn_ended_on_error", self.board.ledger().turn_ended(key.member));
-                        if key.task.is_none() {
-                            if named_in_record.is_none() {
-                                if let Ok(Some((harness, name))) = self.board.ledger().conversation_of(key.member, None)
-                                {
-                                    copy_now = Some(said::Conversation {
-                                        member_id: key.member,
-                                        harness,
-                                        name,
-                                        task_id: None,
-                                    });
-                                }
-                            }
-                            if refused.is_none() {
-                                // A lead whose turn ended in a non-refusal error (such as Devin's
-                                // empty response) while holding an open feature with nothing out
-                                // gets the same single reminder as at a normal turn's end.
-                                warn_err("board_turn_ended_on_error", self.board.turn_ended(key.member, None));
-                            }
-                        }
-                    }
+                    live.early_read = None;
+                    submitted_after = live.submitted_after.take();
+                    named_in_record = live.named_by_its_record.clone().map(|(of_task, harness)| {
+                        (of_task, harness, live.started_on.1.model.clone(), live.started_on.1.effort.clone())
+                    });
                 }
+            }
+        }
+        if ended_turn {
+            warn_err("turn_ended_on_error", self.finish_reported_turn(key, submitted_after));
+        }
+        drop(turn);
+        if ended_turn && key.task.is_none() {
+            if named_in_record.is_none() {
+                if let Ok(Some((harness, name))) = self.board.ledger().conversation_of(key.member, None) {
+                    self.copy_said_soon(vec![said::Conversation {
+                        member_id: key.member,
+                        harness,
+                        name,
+                        task_id: None,
+                    }]);
+                }
+            }
+            if refused.is_none() {
+                // A lead holding a feature gets the same reminder as at a normal turn's end.
+                warn_err("board_turn_ended_on_error", self.board.turn_ended(key.member, None));
             }
         }
         if let Some((of_task, harness, model, effort)) = named_in_record {
             self.name_from_its_record_soon(key, of_task, harness, (model, effort), NamedIn::Record);
-        }
-        if let Some(conversation) = copy_now {
-            self.copy_said_soon(vec![conversation]);
         }
         self.announce(key.member);
         // Whoever was written to (and this member, if a new message waits) is told in turn.
@@ -1329,7 +1361,7 @@ impl BoardRuntime {
         let gave_up: Option<String>;
         let replaced_ended: Option<String>;
         let revoked_grant: String;
-        let end_turn_row = !self.closing.load(std::sync::atomic::Ordering::SeqCst);
+        let turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut restart_as_new = None;
         {
             let mut slots = self.slots();
@@ -1385,9 +1417,10 @@ impl BoardRuntime {
             }
         }
         // Ledger mutations run strictly after `slots` is dropped (canonical `ledger -> slots()` order).
-        if end_turn_row {
-            warn_err("turn_ended_on_pane_end", self.board.ledger().turn_ended(member_id));
+        if !self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+            warn_err("turn_ended_on_pane_end", self.update_turn(key, |ledger| ledger.turn_ended(member_id)));
         }
+        drop(turn);
         if let Some((old, harness, old_ended)) = restart_as_new {
             // Publish the fresh start only after retiring this pane's conversation, and only
             // if another pane hasn't taken its place in the meantime.
