@@ -10,6 +10,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Plugin } from "vite";
 
+import type { HostResponse } from "./src/bindings/HostResponse";
 import { PROTOCOL_VERSION as PROTOCOL } from "./src/host/protocol";
 
 // A frame on the host's socket: one line of JSON, with the request, the answer or the event
@@ -34,7 +35,7 @@ export class HostSocket {
   constructor(private readonly path: string) {}
 
   /** A new connection that has said hello; refused with the reason when there is none. */
-  private open(): Promise<Socket> {
+  private open(): Promise<{ socket: Socket; capabilities: string[] }> {
     return new Promise((ready, refused) => {
       const socket = connect(this.path);
       socket.setEncoding("utf8");
@@ -43,13 +44,15 @@ export class HostSocket {
       socket.once("error", (why) => refused(why));
       socket.once("connect", () => {
         void this.ask(socket, { op: "hello", protocol_version: PROTOCOL, client_name: "the dev bridge" }).then((answer) => {
-          const said = answer as { kind?: string; message?: string };
+          const said = answer as { kind?: string; message?: string; capabilities?: unknown };
           // A host of another protocol says so here, and that is the reason to show.
           if (said.kind === "error") {
             socket.destroy();
             refused(new Error(said.message ?? "the host refused the hello"));
           } else {
-            ready(socket);
+            const caps = said.kind === "hello" ? said.capabilities : undefined;
+            const capabilities = Array.isArray(caps) && caps.every((cap) => typeof cap === "string") ? caps : [];
+            ready({ socket, capabilities });
           }
         });
       });
@@ -112,10 +115,10 @@ export class HostSocket {
   }
 
   /** A page says hello: the bridge takes a new connection, and drops the one it had. */
-  async hello(): Promise<unknown> {
-    const fresh = await this.open();
+  async hello(): Promise<Extract<HostResponse, { kind: "hello" }>> {
+    const { socket, capabilities } = await this.open();
     const old = this.socket;
-    this.socket = fresh;
+    this.socket = socket;
     old?.destroy();
     return {
       kind: "hello",
@@ -126,12 +129,13 @@ export class HostSocket {
       boot_id: "",
       host_version: "through the dev bridge",
       host_pid: 0,
-      os: "",
+      // ShellLink retains capabilities for anonymous hosts when the OS field is nonempty.
+      os: "unknown",
       arch: "",
       hostname: "",
       home_dir: "",
       path_sep: "/",
-      capabilities: [],
+      capabilities,
       max_frame_bytes: 1_048_576,
     };
   }

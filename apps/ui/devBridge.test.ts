@@ -9,6 +9,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { devBridge, HostSocket } from "./devBridge";
+import { ShellLink } from "./src/host/link";
+import { PROTOCOL_VERSION } from "./src/host/protocol";
 
 /** A host that says hello and answers `ok` to everything else, until it is stopped. */
 class StandIn {
@@ -16,6 +18,7 @@ class StandIn {
   private readonly sockets = new Set<Socket>();
   /** Every request it was sent, by its `op`. */
   readonly heard: string[] = [];
+  hello: Record<string, unknown> = { kind: "hello", protocol_version: 2, host_version: "stand-in", host_pid: 1 };
 
   constructor(readonly path: string) {}
 
@@ -33,7 +36,7 @@ class StandIn {
             buffered = buffered.slice(end + 1);
             end = buffered.indexOf("\n");
             this.heard.push(frame.op);
-            const answer = frame.op === "hello" ? { kind: "hello", protocol_version: 2, host_version: "stand-in", host_pid: 1 } : { kind: "ok" };
+            const answer = frame.op === "hello" ? this.hello : { kind: "ok" };
             socket.write(`${JSON.stringify({ ...answer, frame: "response", id: frame.id })}\n`);
           }
         });
@@ -102,6 +105,17 @@ describe("the dev bridge's connection to the host", () => {
     bridge.end();
   });
 
+  it.each([
+    { kind: "hello", capabilities: "question-dismiss" },
+    { kind: "hello", capabilities: ["question-dismiss", null] },
+    { kind: "ok", capabilities: ["question-dismiss"] },
+  ])("ignores invalid capability reports in %j", async (hello) => {
+    host.hello = hello;
+    const bridge = new HostSocket(host.path);
+    expect(await bridge.hello()).toMatchObject({ capabilities: [] });
+    bridge.end();
+  });
+
   it("says the host is gone once when it stops, and not again for each try that finds no host", async () => {
     const bridge = new HostSocket(host.path);
     let gone = 0;
@@ -127,11 +141,12 @@ describe("the dev bridge's connection to the host", () => {
 
   it("goes on answering after the host came back", async () => {
     const bridge = new HostSocket(host.path);
-    await bridge.hello();
+    expect(await bridge.hello()).toMatchObject({ capabilities: [] });
     await host.stop();
     await expect(bridge.hello()).rejects.toThrow();
+    host.hello["capabilities"] = ["question-dismiss"];
     await host.start();
-    await bridge.hello();
+    expect(await bridge.hello()).toMatchObject({ capabilities: ["question-dismiss"] });
     expect(await bridge.request({ op: "ping" })).toEqual({ kind: "ok" });
     bridge.end();
   });
@@ -192,6 +207,71 @@ describe("a page that reaches the host through the dev server", () => {
 
   it("is refused without the word the dev server made up", async () => {
     expect((await fetch(`${base}/__host/connect`, { method: "POST" })).status).toBe(403);
+  });
+
+  it("returns an anonymous hello over HTTP for legacy and capability-aware hosts", async () => {
+    host.hello = {
+      ...host.hello,
+      host_id: "private-host",
+      boot_id: "private-boot",
+      os: "linux",
+      arch: "x86_64",
+      hostname: "private-name",
+      home_dir: "/private/home",
+      extra: "private-detail",
+    };
+    const connect = async () => (await call("/__host/connect", { method: "POST" })).json();
+    const anonymous = {
+      kind: "hello",
+      protocol_version: PROTOCOL_VERSION,
+      min_protocol: PROTOCOL_VERSION,
+      max_protocol: PROTOCOL_VERSION,
+      host_id: "",
+      boot_id: "",
+      host_version: "through the dev bridge",
+      host_pid: 0,
+      os: "unknown",
+      arch: "",
+      hostname: "",
+      home_dir: "",
+      path_sep: "/",
+      max_frame_bytes: 1_048_576,
+    };
+    expect(await connect()).toStrictEqual({ ...anonymous, capabilities: [] });
+    host.hello["capabilities"] = ["question-dismiss"];
+    expect(await connect()).toStrictEqual({ ...anonymous, capabilities: ["question-dismiss"] });
+  });
+
+  it("gives the link only the current socket's capabilities", async () => {
+    host.hello["capabilities"] = ["global-rules", "question-dismiss"];
+    const link = new ShellLink({
+      connect: async () => (await call("/__host/connect", { method: "POST" })).json(),
+      request: async (request) => (await call("/__host/request", { method: "POST", body: JSON.stringify(request) })).json(),
+    });
+    const dismiss = () =>
+      link.request({
+        op: "board",
+        project: "demo",
+        member: null,
+        session: null,
+        call: { call: "questionDismiss", message_id: "m-2" },
+      });
+    try {
+      expect(await until(() => link.state().kind === "connected")).toBe(true);
+      expect(link.state()).toMatchObject({
+        host: { hostId: "", bootId: "", capabilities: ["global-rules", "question-dismiss"] },
+      });
+      await expect(dismiss()).resolves.toEqual({ kind: "ok" });
+
+      host.hello["capabilities"] = ["global-rules"];
+      link.retryNow();
+      expect(await until(() => link.state().kind === "connected")).toBe(true);
+      expect(link.state()).toMatchObject({ host: { capabilities: ["global-rules"] } });
+      await expect(dismiss()).rejects.toThrow(/does not support dismissing questions/);
+      expect(host.heard).toEqual(["hello", "board", "hello"]);
+    } finally {
+      link.dispose();
+    }
   });
 
   it("is sent that the host is gone, and its stream of what the host says ends there", async () => {
