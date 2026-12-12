@@ -77,6 +77,10 @@ fn apply_text_source(invocation: &mut Invocation, cwd: &Path, input: &mut dyn Bu
             BoardCall::Say { body, .. } => *body = require_non_empty("the text")?,
             BoardCall::Ask { question, .. } => *question = require_non_empty("the question")?,
             BoardCall::Answer { body, .. } => *body = require_non_empty("the answer")?,
+            // The person's edit, or reason, from stdin or a file: what is sent is what was read.
+            BoardCall::MessageApprove { body, .. } => *body = Some(require_non_empty("the approved text")?),
+            BoardCall::MessageDecline { reason, .. } => *reason = (!trimmed.trim().is_empty()).then_some(trimmed),
+            BoardCall::MessageRevise { body, .. } => *body = require_non_empty("the revised text")?,
             // `cf4 rules set <all|role> -` (or `--file`): the one block it sets, normalized and
             // checked here as inline text is, so that only that goes to the host.
             BoardCall::GlobalRulesSet { all, roles } => match roles.first_mut() {
@@ -90,8 +94,27 @@ fn apply_text_source(invocation: &mut Invocation, cwd: &Path, input: &mut dyn Bu
 }
 
 /// Makes the line to the host anew, as it was first made: the local socket, or the saved remote
-/// machine. Asked when the line closes under a durable call ([`Line::send`]).
-type Reconnect = Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<HostClient, String>>>>>;
+/// machine, with what that host advertises at hello. Asked when the line closes under a durable
+/// call ([`Line::send`]).
+type Reconnect = Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(HostClient, Vec<String>), String>>>>>;
+
+/// What a host advertises at hello, beyond its protocol; nothing from any other answer.
+fn capabilities_of(hello: &HostResponse) -> Vec<String> {
+    match hello {
+        HostResponse::Hello { capabilities, .. } => capabilities.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// What a call needs a host to advertise beyond its protocol (`T-606`): a Counsel's draft revised,
+/// or approved as of the revision reviewed, goes only to a host with `message-revise`. One of
+/// before would drop `reviewed`, and could send what the person did not review.
+fn needs_of(call: &BoardCall) -> Option<&'static str> {
+    match call {
+        BoardCall::MessageRevise { .. } | BoardCall::MessageApprove { reviewed: Some(_), .. } => Some("message-revise"),
+        _ => None,
+    }
+}
 
 /// A [`Reconnect`] to the host on `socket`: of this protocol, or of any where `any` (`cf4 host stop`).
 fn reconnect_local(socket: &Path, any: bool) -> Reconnect {
@@ -104,7 +127,7 @@ fn reconnect_local(socket: &Path, any: bool) -> Reconnect {
             } else {
                 HostClient::connect(&socket, "cf4").await
             };
-            connected.map(|(client, _hello)| client).map_err(|e| e.to_string())
+            connected.map(|(client, hello)| (client, capabilities_of(&hello))).map_err(|e| e.to_string())
         })
     })
 }
@@ -113,7 +136,7 @@ fn reconnect_local(socket: &Path, any: bool) -> Reconnect {
 fn reconnect_remote(machine: RemoteMachine) -> Reconnect {
     Box::new(move || {
         let machine = machine.clone();
-        Box::pin(async move { machine.connect().await.map(|(client, _hello)| client) })
+        Box::pin(async move { machine.connect().await.map(|(client, hello)| (client, capabilities_of(&hello))) })
     })
 }
 
@@ -128,11 +151,26 @@ struct Line {
     project: Option<String>,
     /// What the harness calls the agent's session, when this command was told where to look.
     session: Option<String>,
+    /// What the host on the line advertised at hello: as the line was made, then as it was made
+    /// anew. None where it was not looked at.
+    capabilities: RefCell<Vec<String>>,
 }
 
 impl Line {
     fn new(client: HostClient, reconnect: Option<Reconnect>) -> Self {
-        Self { client: RefCell::new(Rc::new(client)), reconnect, member: None, project: None, session: None }
+        Self {
+            client: RefCell::new(Rc::new(client)),
+            reconnect,
+            member: None,
+            project: None,
+            session: None,
+            capabilities: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Whether the host on the line advertised `capability`.
+    fn can(&self, capability: &str) -> bool {
+        self.capabilities.borrow().iter().any(|advertised| advertised == capability)
     }
 
     /// The host's connection as it is now.
@@ -170,6 +208,15 @@ impl Line {
     /// sent again: not a call that changes the board with no `op_id` (a member stopped or
     /// started, a team notice), not a refusal, not a timeout, and nothing closed under twice.
     async fn send(&self, request: HostRequest) -> Result<HostResponse, String> {
+        let needs = match &request {
+            HostRequest::Board { call, .. } => needs_of(call),
+            _ => None,
+        };
+        if needs.is_some_and(|capability| !self.can(capability)) {
+            return Err("this host does not take revised drafts (it is of a ConsensFlow from before them): \
+                        nothing was sent"
+                .to_owned());
+        }
         let again = match (&request, &self.reconnect) {
             (HostRequest::Board { op_id: Some(_), .. }, Some(reconnect)) => Some((request.clone(), reconnect)),
             (HostRequest::Board { call, .. }, Some(reconnect)) if call.is_read_only() => {
@@ -182,7 +229,10 @@ impl Line {
             (Err(cf_host::ClientError::Closed), Some((request, reconnect))) => {
                 drop(client);
                 let fresh = match reconnect().await {
-                    Ok(fresh) => Rc::new(fresh),
+                    Ok((fresh, capabilities)) => {
+                        *self.capabilities.borrow_mut() = capabilities;
+                        Rc::new(fresh)
+                    }
                     Err(why) => {
                         return Err(format!(
                             "the host did not answer: {}; and it could not be reached again: {why}",
@@ -192,6 +242,14 @@ impl Line {
                 };
                 if let Ok(mut kept) = self.client.try_borrow_mut() {
                     *kept = Rc::clone(&fresh);
+                }
+                // Reached again on a host that no longer takes it: not sent to it again.
+                if needs.is_some_and(|capability| !self.can(capability)) {
+                    return Err(format!(
+                        "the host did not answer: {}; it was reached again, but no longer takes revised drafts: \
+                         nothing was sent again, and whether the first try was done is not known (see cf4 board)",
+                        cf_host::ClientError::Closed
+                    ));
                 }
                 fresh
                     .request(request)
@@ -655,7 +713,8 @@ pub fn run(
             );
             return 2;
         }
-        Ok((client, _hello)) => Line {
+        Ok((client, hello)) => Line {
+            capabilities: RefCell::new(capabilities_of(&hello)),
             member: env.text("CF4_MEMBER").map(str::to_owned),
             // A harness that names the agent's session in a variable of its own says which.
             session: session_from_env(env),
@@ -864,6 +923,51 @@ mod tests {
 
     use super::*;
 
+    /// `T-606`: the text of a draft revised, of the person's edit at approval and of a decline's
+    /// reason, from stdin or a file, is what goes to the host; an approval given no text there
+    /// is refused rather than sent as the draft it did not edit.
+    #[test]
+    fn a_drafts_text_from_stdin_or_a_file_is_what_is_sent() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("edit.txt"), "The person's edit.\n").unwrap();
+        let read = |line: &[&str], stdin: &str| -> Result<BoardCall, String> {
+            let words: Vec<String> = line.iter().map(|w| (*w).to_owned()).collect();
+            let mut invocation = args::parse(&words, tmp.path())?;
+            apply_text_source(&mut invocation, tmp.path(), &mut std::io::Cursor::new(stdin.as_bytes().to_vec()))?;
+            match invocation.command {
+                Command::Call(call) => Ok(call),
+                other => Err(format!("{other:?}")),
+            }
+        };
+        let id = || "m-4".to_owned();
+        assert_eq!(
+            read(&["message", "revise", "m-4", "-"], "Line one.\nLine two.\n").unwrap(),
+            BoardCall::MessageRevise { message_id: id(), body: "Line one.\nLine two.".to_owned() }
+        );
+        assert!(read(&["message", "revise", "m-4", "-"], "  \n").unwrap_err().contains("empty"));
+        assert_eq!(
+            read(&["message", "approve", "m-4", "--reviewed", "1", "--file", "edit.txt"], "").unwrap(),
+            BoardCall::MessageApprove {
+                message_id: id(),
+                body: Some("The person's edit.".to_owned()),
+                reviewed: Some(1)
+            }
+        );
+        assert_eq!(
+            read(&["message", "approve", "m-4", "-"], "Edited.\n").unwrap(),
+            BoardCall::MessageApprove { message_id: id(), body: Some("Edited.".to_owned()), reviewed: None }
+        );
+        assert!(read(&["message", "approve", "m-4", "-"], "\n").unwrap_err().contains("empty"));
+        assert_eq!(
+            read(&["message", "decline", "m-4", "-"], "Covered already.\n").unwrap(),
+            BoardCall::MessageDecline { message_id: id(), reason: Some("Covered already.".to_owned()) }
+        );
+        assert_eq!(
+            read(&["message", "decline", "m-4", "-"], "").unwrap(),
+            BoardCall::MessageDecline { message_id: id(), reason: None }
+        );
+    }
+
     fn message(n: i64) -> cf_proto::MessageView {
         cf_proto::MessageView {
             id: cf_proto::board::message_label(n),
@@ -878,6 +982,7 @@ mod tests {
             withheld: None,
             read_at_ms: None,
             unreached: false,
+            revision: None,
         }
     }
 
@@ -985,7 +1090,8 @@ mod tests {
             BoardCall::TasksDeleteFinished,
             BoardCall::Inbox,
             BoardCall::QuestionDismiss { message_id: "m-1".to_owned() },
-            BoardCall::MessageApprove { message_id: "m-1".to_owned(), body: None },
+            BoardCall::MessageApprove { message_id: "m-1".to_owned(), body: None, reviewed: None },
+            BoardCall::MessageRevise { message_id: "m-1".to_owned(), body: "Revised.".to_owned() },
             BoardCall::MessageDecline { message_id: "m-1".to_owned(), reason: None },
         ];
         for call in &changes {
@@ -1018,6 +1124,15 @@ mod tests {
         does: Does,
         heard: tokio::sync::mpsc::UnboundedSender<HostRequest>,
     ) -> Result<HostClient, String> {
+        made_up_host_advertising(does, &[], heard).await.map(|(client, _)| client)
+    }
+
+    /// As [`made_up_host`], advertising `advertises` at hello; with what the line read of it.
+    async fn made_up_host_advertising(
+        does: Does,
+        advertises: &'static [&'static str],
+        heard: tokio::sync::mpsc::UnboundedSender<HostRequest>,
+    ) -> Result<(HostClient, Vec<String>), String> {
         use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
         let (ours, theirs) = tokio::io::duplex(64 * 1024);
         tokio::spawn(async move {
@@ -1037,6 +1152,7 @@ mod tests {
                         "boot_id": "b1",
                         "host_version": "4.0.0",
                         "host_pid": 1,
+                        "capabilities": advertises,
                     }))
                     .unwrap(),
                     req @ HostRequest::Board { .. } => {
@@ -1057,9 +1173,9 @@ mod tests {
                 }
             }
         });
-        let (session, _hello) =
+        let (session, hello) =
             HostSession::from_stream(ours, HelloOptions::local("cf4-test")).await.map_err(|e| e.to_string())?;
-        Ok(HostClient::from_session(session))
+        Ok((HostClient::from_session(session), capabilities_of(&hello.to_response())))
     }
 
     /// A line on a host that does `first`, made anew on one that does `then`; how many times it
@@ -1068,20 +1184,79 @@ mod tests {
         first: Does,
         then: Does,
     ) -> (Line, Rc<std::cell::Cell<u32>>, tokio::sync::mpsc::UnboundedReceiver<HostRequest>) {
+        line_advertising((first, &[]), (then, &[])).await
+    }
+
+    /// As [`line_on`], each host advertising what it is paired with.
+    async fn line_advertising(
+        (first, first_advertises): (Does, &'static [&'static str]),
+        (then, then_advertises): (Does, &'static [&'static str]),
+    ) -> (Line, Rc<std::cell::Cell<u32>>, tokio::sync::mpsc::UnboundedReceiver<HostRequest>) {
         let (tell, heard) = tokio::sync::mpsc::unbounded_channel();
         let made = Rc::new(std::cell::Cell::new(0));
         let counted = Rc::clone(&made);
-        let client = made_up_host(first, tell.clone()).await.unwrap();
+        let (client, capabilities) = made_up_host_advertising(first, first_advertises, tell.clone()).await.unwrap();
         let reconnect: Reconnect = Box::new(move || {
             counted.set(counted.get() + 1);
-            Box::pin(made_up_host(then, tell.clone()))
+            Box::pin(made_up_host_advertising(then, then_advertises, tell.clone()))
         });
         let line = Line {
             member: Some("w1".to_owned()),
             project: Some("demo".to_owned()),
+            capabilities: RefCell::new(capabilities),
             ..Line::new(client, Some(reconnect))
         };
         (line, made, heard)
+    }
+
+    fn approve(reviewed: Option<u32>) -> BoardCall {
+        BoardCall::MessageApprove { message_id: "m-7".to_owned(), body: None, reviewed }
+    }
+
+    /// `T-606`: a Counsel's draft revised, or approved as of the revision reviewed, goes only to a
+    /// host that advertises `message-revise`: one from before would drop `reviewed`, and could send
+    /// what the person did not review. An approval that names no revision goes to any host.
+    #[tokio::test]
+    async fn a_call_bound_to_a_drafts_revision_goes_only_to_a_host_that_takes_revised_drafts() {
+        let (line, _, mut heard) = line_advertising((Does::Answers, &["question-dismiss"]), (Does::Answers, &[])).await;
+        let revise = BoardCall::MessageRevise { message_id: "m-7".to_owned(), body: "New.".to_owned() };
+        for call in [approve(Some(0)), approve(Some(1)), revise] {
+            let refused = within(&line, call.clone()).await.unwrap_err();
+            assert!(
+                refused.contains("does not take revised drafts") && refused.contains("nothing was sent"),
+                "{refused}"
+            );
+        }
+        assert!(all(&mut heard).is_empty());
+        assert_eq!(within(&line, approve(None)).await, Ok(BoardReply::Heard));
+        assert!(
+            matches!(&all(&mut heard)[..], [HostRequest::Board { call, op_id: Some(_), .. }] if *call == approve(None))
+        );
+        let (line, _, mut heard) = line_advertising((Does::Answers, &["message-revise"]), (Does::Answers, &[])).await;
+        assert_eq!(within(&line, approve(Some(1))).await, Ok(BoardReply::Heard));
+        assert!(matches!(&all(&mut heard)[..], [HostRequest::Board { call, .. }] if *call == approve(Some(1))));
+    }
+
+    /// Closed under, it is sent once more, as it was, only to a host that still takes revised
+    /// drafts: reached again on one from before, it is not, and the person is told it is not known
+    /// whether the first try was done.
+    #[tokio::test]
+    async fn a_revision_bound_approval_closed_under_is_sent_again_only_where_revised_drafts_are_taken() {
+        let (line, made, mut heard) =
+            line_advertising((Does::Drops, &["message-revise"]), (Does::Answers, &["message-revise"])).await;
+        assert_eq!(within(&line, approve(Some(2))).await, Ok(BoardReply::Heard));
+        assert_eq!(made.get(), 1);
+        let asked = all(&mut heard);
+        assert!(matches!(&asked[..], [HostRequest::Board { op_id: Some(_), .. }, _]), "{asked:?}");
+        assert_eq!(asked[0], asked[1]);
+        let (line, made, mut heard) = line_advertising((Does::Drops, &["message-revise"]), (Does::Answers, &[])).await;
+        let failed = within(&line, approve(Some(2))).await.unwrap_err();
+        assert!(failed.contains("no longer takes revised drafts") && failed.contains("is not known"), "{failed}");
+        assert_eq!(made.get(), 1);
+        assert_eq!(all(&mut heard).len(), 1);
+        // A later revision-bound call on that line is refused there, sent to no one.
+        assert!(within(&line, approve(Some(2))).await.unwrap_err().contains("nothing was sent"));
+        assert!(all(&mut heard).is_empty());
     }
 
     /// One call on `line`, failing the test rather than hanging it.

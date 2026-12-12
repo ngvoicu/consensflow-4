@@ -41,7 +41,7 @@ pub enum Visibility {
     ChiefOnly,
     /// Standing persistent seats (Chief, Lead, and Counsel).
     Standing,
-    /// Counsel only (read-only advisor: paged message history).
+    /// Counsel only (read-only advisor: paged message history, its own drafts to the Chief).
     CounselOnly,
     /// Members that hold a task or feature (Lead and all taking roles).
     Holders,
@@ -90,6 +90,7 @@ pub const OPERATIONS: &[Operation] = &[
     Operation { mcp_name: "answer", cli_verb: &["answer"], visibility: Visibility::Coordinators },
     Operation { mcp_name: "ask", cli_verb: &["ask"], visibility: Visibility::NotCounsel },
     Operation { mcp_name: "say", cli_verb: &["say"], visibility: Visibility::All },
+    Operation { mcp_name: "message_revise", cli_verb: &["message", "revise"], visibility: Visibility::CounselOnly },
 ];
 
 /// Returns every operation visible to `role`.
@@ -370,7 +371,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
             } else if role == MemberRole::Lead {
                 "Write to the Chief, or to a worker holding a task you gave, by its name (pass `task_id` when that worker holds multiple open tasks). Write to a task you gave as `to: \"T-<n>\"`: added to its brief until its member reads it, then to whoever holds it.".to_owned()
             } else if role.is_counsel() {
-                "Write directly to the user (\"person\" / \"you\"), or draft a note to the Chief — held pending user approval before delivery. Cannot message leads, workers, or another Counsel.".to_owned()
+                "Write directly to the user (\"person\" / \"you\"), or draft a note to the Chief — held pending user approval before delivery; its message id is returned, to revise it with `message_revise` while it waits. Cannot message leads, workers, or another Counsel.".to_owned()
             } else {
                 format!(
                     "Write to whoever gave you your task something that needs no answer. {}",
@@ -407,6 +408,18 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
             };
             json!({ "name": "say", "description": description, "inputSchema": schema })
         }
+        "message_revise" => json!({
+            "name": "message_revise",
+            "description": "Rewrite your own draft to the Chief in place while it still awaits the user's approval: the same message id (returned when you drafted it), still held; nothing is delivered until the user approves it, and the user approves only the revision they reviewed. Refused once the draft is approved or declined: write a new one instead.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "message_id": text_prop("Your pending draft to the Chief (m-<n>)"),
+                    "body": text_prop("The whole new text of the draft")
+                },
+                "required": ["message_id", "body"]
+            }
+        }),
         other => unreachable!("unknown catalog tool: {other}"),
     }
 }
@@ -551,6 +564,7 @@ pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<Board
         "answer" => BoardCall::Answer { message_id: need("message_id")?, body: need("body")? },
         "ask" => BoardCall::Ask { question: need("question")?, task_id: may("task_id")? },
         "say" => BoardCall::Say { to: need("to")?, body: need("body")?, task_id: may("task_id")? },
+        "message_revise" => BoardCall::MessageRevise { message_id: need("message_id")?, body: need("body")? },
         other => {
             return Err(CatalogError::new(
                 CatalogError::UNKNOWN_TOOL,
@@ -670,6 +684,12 @@ mod tests {
                 vec!["say", "w1", "--task", "T-1", "Use tabs"],
                 json!({ "to": "w1", "task_id": "T-1", "body": "Use tabs" }),
             ),
+            (
+                "message_revise",
+                MemberRole::Counsel,
+                vec!["message", "revise", "m-4", "Check auth.rs first."],
+                json!({ "message_id": "m-4", "body": "Check auth.rs first." }),
+            ),
         ];
 
         // Every operation declared in OPERATIONS must be covered in the parity matrix above.
@@ -767,10 +787,20 @@ mod tests {
             if role.is_counsel() {
                 assert_eq!(
                     tool_names_for(role),
-                    vec!["inbox_read", "role_read", "board_show", "history", "messages_log", "task_show", "say"]
+                    vec![
+                        "inbox_read",
+                        "role_read",
+                        "board_show",
+                        "history",
+                        "messages_log",
+                        "task_show",
+                        "say",
+                        "message_revise"
+                    ]
                 );
             } else {
                 assert!(!list.iter().any(|t| t["name"] == "messages_log"), "{role:?} must not expose messages_log");
+                assert!(!list.iter().any(|t| t["name"] == "message_revise"), "{role:?} must not expose message_revise");
             }
             for tool in list {
                 let desc = tool["description"].as_str().unwrap();

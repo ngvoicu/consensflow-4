@@ -458,6 +458,69 @@ describe("a board change cut off by a dropped connection", () => {
     link.dispose();
   });
 
+  // `T-606`: an approval bound to the revision reviewed, or a revise, goes only to a host that
+  // advertises message-revise: an older one would drop `reviewed` and could send what was not reviewed.
+  it.each([
+    { call: "messageApprove", message_id: "m-7", reviewed: 1 },
+    { call: "messageApprove", message_id: "m-7", reviewed: 0, body: "Edited." },
+    { call: "messageRevise", message_id: "m-7", body: "New." },
+  ] as const)("never sends $call bound to a revision to a host without message-revise", async (call) => {
+    const fake = machine(["mac-a"]);
+    fake.advertise("question-dismiss");
+    const link = new ShellLink(fake.calls, 5);
+    await settle();
+    await expect(link.request(board(call))).rejects.toThrow(/does not support revised drafts\. Nothing was sent/);
+    expect(fake.sent).toEqual([]);
+    link.dispose();
+  });
+
+  it("still sends a bare approval of a draft never revised to a host without message-revise", async () => {
+    const fake = machine(["mac-a"]);
+    const link = new ShellLink(fake.calls, 5);
+    await settle();
+    fake.answer(() => Promise.resolve({ kind: "ok" }));
+    const call = { call: "messageApprove", message_id: "m-7" } as const;
+    expect(await link.request(board(call))).toEqual({ kind: "ok" });
+    expect(fake.sent).toEqual([{ ...board(call), op_id: expect.any(String) }]);
+    link.dispose();
+  });
+
+  it("resends a revision-bound approval once, same op_id, to the same host that still has message-revise", async () => {
+    const fake = machine(["mac-a"]);
+    fake.advertise("message-revise");
+    const link = new ShellLink(fake.calls, 5);
+    await settle();
+    fake.answer(
+      () => {
+        fake.say({ kind: "gone" });
+        return Promise.reject(new Error("host connection closed"));
+      },
+      () => Promise.resolve({ kind: "ok" }),
+    );
+    const call = { call: "messageApprove", message_id: "m-7", reviewed: 2 } as const;
+    expect(await link.request(board(call))).toEqual({ kind: "ok" });
+    expect(fake.sent).toHaveLength(2);
+    expect(fake.sent[1]).toMatchObject({ call });
+    expect(opIdOf(fake.sent[1])).toBe(opIdOf(fake.sent[0]));
+    link.dispose();
+  });
+
+  it("does not resend a revision-bound approval when the same host reconnects without message-revise", async () => {
+    const fake = machine(["mac-a"]);
+    fake.advertise("message-revise");
+    const link = new ShellLink(fake.calls, 5);
+    await settle();
+    fake.answer(() => {
+      fake.advertise("question-dismiss");
+      fake.say({ kind: "gone" });
+      return Promise.reject(new Error("host connection closed"));
+    });
+    const request = board({ call: "messageApprove", message_id: "m-7", reviewed: 1 });
+    await expect(link.request(request)).rejects.toThrow(/could not confirm whether the draft was approved/i);
+    expect(fake.sent).toEqual([{ ...request, op_id: expect.any(String) }]);
+    link.dispose();
+  });
+
   it("is not sent again when the host answered, even with an error", async () => {
     const fake = machine(["mac-a"]);
     const link = new ShellLink(fake.calls, 5);

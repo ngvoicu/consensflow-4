@@ -1,6 +1,7 @@
 // The window's one connection to the host, with what the pages need to know of it: whether
 // it is there, and when everything shown must be asked for again.
 
+import type { BoardCall } from "../bindings/BoardCall";
 import type { HostEvent } from "../bindings/HostEvent";
 import type { HostRequest } from "../bindings/HostRequest";
 import type { HostResponse } from "../bindings/HostResponse";
@@ -97,8 +98,14 @@ const DURABLE_BOARD_MUTATIONS = new Set([
   "questionDismiss",
   "inbox",
   "messageApprove",
+  "messageRevise",
   "messageDecline",
 ]);
+
+/** A call bound to a draft's revision (`T-606`): sent only to a host that advertises "message-revise". */
+function isRevisionBound(call: BoardCall): boolean {
+  return call.call === "messageRevise" || (call.call === "messageApprove" && call.reviewed !== undefined);
+}
 
 function classifyTerminalError(why: string): TerminalLinkCode | null {
   const lower = why.toLowerCase();
@@ -196,7 +203,11 @@ export class ShellLink implements Link {
   }
 
   private canDismissQuestion(): boolean {
-    return !this.disposed && this.current.kind === "connected" && this.current.host?.capabilities?.includes("question-dismiss") === true;
+    return this.hostCan("question-dismiss");
+  }
+
+  private hostCan(capability: string): boolean {
+    return !this.disposed && this.current.kind === "connected" && this.current.host?.capabilities?.includes(capability) === true;
   }
 
   /**
@@ -210,6 +221,12 @@ export class ShellLink implements Link {
     if (dismissing && !this.canDismissQuestion()) {
       throw new Error("This host does not support dismissing questions.");
     }
+    // A Counsel's draft revised, or approved as of the revision reviewed (`T-606`): a host without
+    // "message-revise" would drop `reviewed` and could send what was not reviewed.
+    const revisionBound = outgoing.op === "board" && isRevisionBound(outgoing.call);
+    if (revisionBound && !this.hostCan("message-revise")) {
+      throw new Error("This host does not support revised drafts. Nothing was sent.");
+    }
     const connectionBefore = this.connections;
     const hostIdBefore = this.hostId;
     try {
@@ -222,6 +239,11 @@ export class ShellLink implements Link {
       // The same machine can reconnect on an older build. The first request may have reached it.
       if (dismissing && !this.canDismissQuestion()) {
         throw new Error("The reconnected host does not support dismissing questions. We could not confirm whether the question was dismissed.");
+      }
+      if (revisionBound && !this.hostCan("message-revise")) {
+        throw new Error(
+          "The reconnected host does not support revised drafts. It was not sent again; we could not confirm whether the draft was approved.",
+        );
       }
       return this.shell.request(outgoing);
     }

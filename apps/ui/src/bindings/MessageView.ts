@@ -23,4 +23,11 @@ readAtMs?: number,
 /**
  * True while the board has noted that this unread, non-withheld message did not arrive at its recipient's terminal.
  */
-unreached?: boolean, };
+unreached?: boolean, 
+/**
+ * Of a Counsel's draft waiting for the person's approval, and of one written again since it
+ * was first written: how many times its Counsel wrote it again, in place (0 as first
+ * written). The person approves the revision reviewed ([`BoardCall::MessageApprove`]'s
+ * `reviewed`). Left out for every other message, and by a host from before (`T-606`).
+ */
+revision?: number, };

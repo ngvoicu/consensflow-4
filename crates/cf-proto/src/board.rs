@@ -714,6 +714,13 @@ pub struct MessageView {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub unreached: bool,
+    /// Of a Counsel's draft waiting for the person's approval, and of one written again since it
+    /// was first written: how many times its Counsel wrote it again, in place (0 as first
+    /// written). The person approves the revision reviewed ([`BoardCall::MessageApprove`]'s
+    /// `reviewed`). Left out for every other message, and by a host from before (`T-606`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub revision: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1125,6 +1132,19 @@ pub enum BoardCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         body: Option<String>,
+        /// The revision of the draft the person reviewed ([`MessageView::revision`]); left out,
+        /// the draft as first written. Approval of any other revision is refused, and nothing is
+        /// sent, even with `body` (`T-606`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        reviewed: Option<u32>,
+    },
+    /// Writes a Counsel's own draft to its project's Chief again, in place, while it still waits
+    /// for the person's approval: the same message, its revision one more. Nothing is delivered.
+    /// The active Counsel that wrote it alone (`T-606`).
+    MessageRevise {
+        message_id: String,
+        body: String,
     },
     /// Declines a pending draft message from Counsel so it is never delivered, and notifies
     /// Counsel with an optional reason. The person's alone.
@@ -1184,6 +1204,7 @@ impl BoardCall {
             | Self::Answer { .. }
             | Self::QuestionDismiss { .. }
             | Self::MessageApprove { .. }
+            | Self::MessageRevise { .. }
             | Self::MessageDecline { .. } => true,
             // Change the board, yet keep no receipt: each leaves the board as it finds it when
             // sent again (a stopped member stays stopped, a started one started, and a flushed
@@ -1266,6 +1287,7 @@ impl BoardCall {
             | Self::Answer { .. }
             | Self::QuestionDismiss { .. }
             | Self::MessageApprove { .. }
+            | Self::MessageRevise { .. }
             | Self::MessageDecline { .. } => false,
         }
     }
@@ -1676,7 +1698,8 @@ mod tests {
             BoardCall::GlobalRulesGet,
             BoardCall::GlobalRulesSet { all: Some(s()), roles: Vec::new() },
             BoardCall::QuestionDismiss { message_id: s() },
-            BoardCall::MessageApprove { message_id: s(), body: None },
+            BoardCall::MessageApprove { message_id: s(), body: None, reviewed: None },
+            BoardCall::MessageRevise { message_id: s(), body: s() },
             BoardCall::MessageDecline { message_id: s(), reason: None },
             BoardCall::Screen { member: s(), task_id: None },
         ]
@@ -1770,10 +1793,12 @@ mod tests {
             withheld: None,
             read_at_ms: None,
             unreached: false,
+            revision: None,
         };
         let value = serde_json::to_value(&base).unwrap();
         assert!(value.get("readAtMs").is_none(), "{value}");
         assert!(value.get("unreached").is_none(), "{value}");
+        assert!(value.get("revision").is_none(), "{value}");
 
         let read = MessageView { read_at_ms: Some(2_000), unreached: true, ..base.clone() };
         let value = serde_json::to_value(&read).unwrap();
@@ -1792,6 +1817,36 @@ mod tests {
         assert_eq!(back.read_at_ms, None);
         assert!(!back.unreached);
         assert_eq!(back.withheld, None);
+        assert_eq!(back.revision, None);
+    }
+
+    /// `T-606`: a draft's revision, the revision an approval reviewed, and a Counsel's revise are
+    /// additive under protocol 21: left off the wire when empty, so what an older client sends
+    /// (and the digest of its receipt) is as it was.
+    #[test]
+    fn draft_revisions_are_additive_and_old_approvals_read_as_before() {
+        let old = serde_json::json!({"call": "messageApprove", "message_id": "m-7"});
+        let call: BoardCall = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(call, BoardCall::MessageApprove { message_id: "m-7".to_owned(), body: None, reviewed: None });
+        assert_eq!(serde_json::to_value(&call).unwrap(), old);
+        let bound = BoardCall::MessageApprove { message_id: "m-7".to_owned(), body: None, reviewed: Some(2) };
+        assert_eq!(
+            serde_json::to_value(&bound).unwrap(),
+            serde_json::json!({"call": "messageApprove", "message_id": "m-7", "reviewed": 2})
+        );
+        let revise = BoardCall::MessageRevise { message_id: "m-7".to_owned(), body: "New.".to_owned() };
+        let wire = serde_json::json!({"call": "messageRevise", "message_id": "m-7", "body": "New."});
+        assert_eq!(serde_json::to_value(&revise).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<BoardCall>(wire).unwrap(), revise);
+        assert!(revise.is_durable_mutation() && !revise.is_read_only());
+        let view = serde_json::json!({
+            "id": "m-7", "from": "counsel", "fromRole": "counsel", "to": "chief", "taskId": null,
+            "kind": "note", "body": "New.", "replyTo": null, "createdAtMs": 1, "withheld": "pending",
+            "revision": 0
+        });
+        let back: MessageView = serde_json::from_value(view.clone()).unwrap();
+        assert_eq!(back.revision, Some(0));
+        assert_eq!(serde_json::to_value(&back).unwrap(), view);
     }
 
     /// `AAD-04`: the answer-queued hint is additive, left off the wire while false.

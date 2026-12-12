@@ -19,6 +19,12 @@ fn message_unreached(message: &Message) -> bool {
     message.said_unreached && message.read_at_ms.is_none() && message.withheld.is_none()
 }
 
+/// The revision shown of a message (`T-606`): of a draft waiting for the person's approval,
+/// which the person approves as reviewed, and of one written again before it was approved.
+fn revision_shown(message: &Message) -> Option<u32> {
+    (message.withheld == Some(cf_proto::Withheld::Pending) || message.revision > 0).then_some(message.revision)
+}
+
 /// Whether `message` is the answer that unblocks `task`, waiting unread for `assignee`.
 fn answers_waiting_task(message: &Message, task: &Task, assignee: i64) -> bool {
     message.kind == MessageKind::Answer
@@ -317,6 +323,7 @@ impl Board {
             withheld: message.withheld,
             read_at_ms: message.read_at_ms,
             unreached: message_unreached(message),
+            revision: revision_shown(message),
         })
     }
 
@@ -346,6 +353,7 @@ impl Board {
                 withheld: message.withheld,
                 read_at_ms: message.read_at_ms,
                 unreached: message_unreached(message),
+                revision: revision_shown(message),
             });
         }
         Ok(out)

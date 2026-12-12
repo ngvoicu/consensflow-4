@@ -406,10 +406,71 @@ fn two_counsels_are_isolated_and_draft_only_to_chief() {
     assert!(!ok_peer && err_peer.contains("another Counsel"), "{err_peer}");
     let (ok_person, _, err_person) = scene.cf4_as_raw("counsel1", &["say", "person", "Hi human"]);
     assert!(ok_person, "{err_person}");
-    let (ok_chief, _, err_chief) = scene.cf4_as_raw("counsel1", &["say", "chief", "Draft for chief"]);
+    let (ok_chief, out_chief, err_chief) = scene.cf4_as_raw("counsel1", &["say", "chief", "Draft for chief"]);
     assert!(ok_chief, "{err_chief}");
     let store = store_of(&scene);
     assert_eq!(store.pending_approvals(1).unwrap().len(), 1);
+
+    // `T-606`: counsel1 revises its own draft in place, by the id its draft was given; counsel2
+    // cannot, and is not told whether it is there. The person reads it whole and approves only
+    // the revision reviewed: an approval that names none sends nothing.
+    let draft = store.pending_approvals(1).unwrap().remove(0);
+    let id = cf_proto::board::message_label(draft.id);
+    // (How to revise it is said under it in a terminal the host started, which names its role in
+    // CF4_ROLE; `cf4_as_raw` names none: render's own test shows it.)
+    assert!(out_chief.starts_with(&format!("{id} is queued for the user's approval")), "{out_chief}");
+    // Two revisions alike in their first line, unlike in their second: the board shows the line
+    // and no command that approves it; the person reads it whole, with the revision read, and an
+    // approval of that one sends nothing once its Counsel has revised it again.
+    let (first, second) = ("Draft for chief, revised.\nSecond line A.", "Draft for chief, revised.\nSecond line B.");
+    let (ok_rev, out_rev, err_rev) = scene.cf4_as_raw("counsel1", &["message", "revise", &id, first]);
+    assert!(ok_rev && out_rev.starts_with(&format!("{id} is revised (revision 1)")), "{err_rev}\n{out_rev}");
+    let (ok_rev2, _, err_rev2) = scene.cf4_as_raw("counsel2", &["message", "revise", &id, "Not mine"]);
+    assert!(!ok_rev2 && err_rev2.contains(&format!("{id} is not a draft of yours on this board")), "{err_rev2}");
+    let line = format!(
+        "{id} (counsel1 -> chief, revision 1): Draft for chief, revised. …  [read it whole, and how to approve it: \
+         cf4 history --message {id} | cf4 message decline {id}]"
+    );
+    let shown = scene.cf4(&["board"]);
+    assert!(shown.contains(&line) && !shown.contains("cf4 message approve"), "{shown}");
+    let read = scene.cf4(&["history", "--message", &id]);
+    assert!(read.contains(first), "{read}");
+    assert!(
+        read.contains(&format!(
+            "This is revision 1 of {id}. To send exactly this text: cf4 message approve {id} --reviewed 1;"
+        )),
+        "{read}"
+    );
+    let (ok_rev, out_rev, err_rev) = scene.cf4_as_raw("counsel1", &["message", "revise", &id, second]);
+    assert!(ok_rev && out_rev.starts_with(&format!("{id} is revised (revision 2)")), "{err_rev}\n{out_rev}");
+    let shown = scene.cf4(&["board"]);
+    assert!(shown.contains(&line.replace("revision 1", "revision 2")) && !shown.contains("cf4 message approve"));
+    // What was read, revision 1, with and without an edit; none named; a blank edit: none sends.
+    for stale in [
+        &["message", "approve", &id, "--reviewed", "1"][..],
+        &["message", "approve", &id, "--reviewed", "1", "Draft for chief, revised.\nSecond line A, mine."],
+        &["message", "approve", &id],
+    ] {
+        let why = scene.cf4_fails(stale);
+        assert!(why.contains("nothing was sent") && why.contains("approve revision 2"), "{stale:?}: {why}");
+    }
+    let blank = scene.cf4_fails(&["message", "approve", &id, "--reviewed", "2", " "]);
+    assert!(blank.contains("the approved text is blank"), "{blank}");
+    let store = store_of(&scene);
+    let chief = store.member_by_name(1, "chief").unwrap().unwrap();
+    let still = store.message(draft.id).unwrap().unwrap();
+    assert_eq!((still.body.as_str(), still.revision, still.withheld), (second, 2, Some(cf_proto::Withheld::Pending)));
+    assert!(store.unread_for_member(chief.id).unwrap().iter().all(|m| m.id != draft.id));
+    // Read again, revision 2 is approved as read: sent once, as it reads.
+    let read = scene.cf4(&["history", "--message", &id]);
+    assert!(read.contains(second) && read.contains(&format!("approve {id} --reviewed 2;")), "{read}");
+    assert!(scene.cf4(&["message", "approve", &id, "--reviewed", "2"]).starts_with(&format!("{id} is sent to chief")));
+    assert!(scene.cf4_fails(&["message", "approve", &id, "--reviewed", "2"]).contains("not waiting"));
+    let sent = store_of(&scene).message(draft.id).unwrap().unwrap();
+    assert_eq!((sent.body.as_str(), sent.withheld), (second, None));
+    let brought = store_of(&scene).unread_for_member(chief.id).unwrap();
+    assert_eq!(brought.iter().filter(|m| m.id == draft.id).count(), 1);
+    assert!(store_of(&scene).pending_approvals(1).unwrap().is_empty());
 
     // counsel2 CANNOT see counsel1's private message to person or draft to chief in `messages --all`!
     let (ok_c1_log, c1_log, err_c1_log) = scene.cf4_as_raw("counsel1", &["messages", "--all"]);

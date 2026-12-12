@@ -1348,6 +1348,7 @@ mod tests {
             read_at_ms: None,
             said_unreached: false,
             withheld: None,
+            revision: 0,
         };
         let messages = [message(1, 500), message(2, 4_000)];
         let told = told("lead1", 7, &[], Some(&now_on_pi()), &said, &messages, &|_| "the person".to_owned(), true);

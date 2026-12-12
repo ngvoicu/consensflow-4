@@ -363,6 +363,7 @@ mod tests {
             withheld: None,
             read_at_ms: None,
             unreached: false,
+            revision: None,
         }
     }
 
@@ -447,6 +448,7 @@ mod tests {
             withheld: None,
             read_at_ms: None,
             unreached: false,
+            revision: None,
         }
     }
 

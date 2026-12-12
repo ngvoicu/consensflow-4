@@ -6,7 +6,7 @@ use rusqlite::Row;
 use crate::{Check, LedgerError, Member, Message, Party, Project, Route, Task};
 
 /// The store's layout as this code reads and writes it, made whole when the store is new.
-pub const SCHEMA_VERSION: i64 = 37;
+pub const SCHEMA_VERSION: i64 = 38;
 
 /// The first layout a store is brought up from (the owner, 2026-12-01: "preserve the previous
 /// board layout before asking me to put a real project on it"). A store of it or of a later
@@ -33,6 +33,7 @@ pub(crate) const UPGRADES: &[&str] = &[
     include_str!("../upgrades/35.sql"),
     include_str!("../upgrades/36.sql"),
     include_str!("../upgrades/37.sql"),
+    include_str!("../upgrades/38.sql"),
 ];
 
 pub(crate) const SCHEMA: &str = "
@@ -121,7 +122,8 @@ CREATE TABLE tasks (
 -- withheld: kept, and never brought: 1 a Switch's hand-over that a later Switch replaced before
 -- it was read; 2 declined by the person, when the board still had human approval (layout 26 and
 -- before). 4: a question about a task deleted since, closed with it: never brought nor answered
--- again.
+-- again. 3: a Counsel's draft to the Chief, waiting for the person's approval. revision: how many
+-- times its Counsel wrote such a draft again, in place; the person approves the revision reviewed.
 CREATE TABLE messages (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id     INTEGER NOT NULL REFERENCES projects(id),
@@ -135,7 +137,8 @@ CREATE TABLE messages (
     created_at_ms  INTEGER NOT NULL,
     read_at_ms     INTEGER,
     said_unreached INTEGER NOT NULL DEFAULT 0,
-    withheld       INTEGER NOT NULL DEFAULT 0
+    withheld       INTEGER NOT NULL DEFAULT 0,
+    revision       INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0)
 );
 -- What a harness calls the conversation a member is in, so that it comes back to it after
 -- its terminal, or the host, is gone: a member that outlives its tasks (the Chief) has one
@@ -319,7 +322,8 @@ pub(crate) const TASK_COLS: &str =
      checked, checked_by, first_given_to, route_role, route_tier, route_asked, parent_feature_id, lined_seq, \
      continue_from_task_id";
 pub(crate) const MESSAGE_COLS: &str = "id, project_id, to_member, from_member, from_board, task_id, kind, body, \
-                                       reply_to, created_at_ms, read_at_ms, said_unreached, withheld";
+                                       reply_to, created_at_ms, read_at_ms, said_unreached, withheld, \
+                                       revision";
 
 /// `messages.withheld` of a question about a task deleted since (`T-378`): closed with the task,
 /// kept for its history, and never brought nor answered again. It was brought to whom it was
@@ -541,6 +545,7 @@ pub(crate) fn message_row(row: &Row<'_>) -> Raw<Message> {
     let read: Option<i64> = row.get(10)?;
     let said_unreached: i64 = row.get(11)?;
     let withheld: i64 = row.get(12)?;
+    let revision: i64 = row.get(13)?;
     let (id, project_id, task_id, body, reply_to) = (row.get(0)?, row.get(1)?, row.get(5)?, row.get(7)?, row.get(8)?);
     let from = match (from_member, from_board != 0) {
         (Some(member), _) => Party::Member(member),
@@ -566,5 +571,6 @@ pub(crate) fn message_row(row: &Row<'_>) -> Raw<Message> {
             // Brought; or brought, and closed with its deleted task (`CLOSED_WITH_ITS_TASK`).
             _ => None,
         },
+        revision: u32::try_from(revision).unwrap_or(u32::MAX),
     }))
 }

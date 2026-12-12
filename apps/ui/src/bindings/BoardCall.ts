@@ -112,4 +112,10 @@ all?: string,
 /**
  * Blocks for single roles, each role at most once; a role left out stays as it is.
  */
-roles?: Array<RoleRules>, } | { "call": "questionDismiss", message_id: string, } | { "call": "messageApprove", message_id: string, body?: string, } | { "call": "messageDecline", message_id: string, reason?: string, } | { "call": "screen", member: string, task_id?: string, };
+roles?: Array<RoleRules>, } | { "call": "questionDismiss", message_id: string, } | { "call": "messageApprove", message_id: string, body?: string, 
+/**
+ * The revision of the draft the person reviewed ([`MessageView::revision`]); left out,
+ * the draft as first written. Approval of any other revision is refused, and nothing is
+ * sent, even with `body` (`T-606`).
+ */
+reviewed?: number, } | { "call": "messageRevise", message_id: string, body: string, } | { "call": "messageDecline", message_id: string, reason?: string, } | { "call": "screen", member: string, task_id?: string, };

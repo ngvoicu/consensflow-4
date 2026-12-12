@@ -334,6 +334,9 @@ pub struct Message {
     pub said_unreached: bool,
     /// Kept, and never brought to its member, and why; `None` for every other message.
     pub withheld: Option<Withheld>,
+    /// How many times its Counsel wrote this draft again while it waited for the person's
+    /// approval (`T-606`); 0 as first written, and for every other message.
+    pub revision: u32,
 }
 
 /// A Chief's or a lead's conversation that a Switch ended (or a worker's archived task

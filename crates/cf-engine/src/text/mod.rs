@@ -549,7 +549,7 @@ mod tests {
             .find(|word| {
                 word.starts_with("task_")
                     || word.ends_with("_read")
-                    || ["board_show", "messages_log", "team_use_backup"].contains(word)
+                    || ["board_show", "messages_log", "team_use_backup", "message_revise"].contains(word)
             })
             .map(str::to_owned)
     }

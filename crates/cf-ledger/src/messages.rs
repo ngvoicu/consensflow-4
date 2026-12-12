@@ -1,6 +1,6 @@
 //! Message rows and read-receipt queries in the board store (`ARCH-25`).
 
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 
 use crate::schema::{kind_text, message_row, ms, CLOSED_WITH_ITS_TASK, MESSAGE_COLS};
 use crate::{Ledger, LedgerError, Message, NewMessage, Party};
@@ -47,6 +47,7 @@ impl Ledger {
             read_at_ms: None,
             said_unreached: false,
             withheld: None,
+            revision: 0,
         })
     }
 
@@ -317,13 +318,40 @@ impl Ledger {
         self.exec("UPDATE messages SET body = ?2 WHERE id = ?1", params![id, body])
     }
 
-    /// Updates a pending message's body and releases it for delivery (`withheld = 0`).
-    pub fn message_approve(&self, id: i64, body: Option<&str>) -> Result<(), LedgerError> {
-        match body {
-            Some(text) => self
-                .exec("UPDATE messages SET body = ?2, withheld = 0 WHERE id = ?1 AND withheld = 3", params![id, text]),
-            None => self.exec("UPDATE messages SET withheld = 0 WHERE id = ?1 AND withheld = 3", [id]),
-        }
+    /// Updates a pending message's body and releases it for delivery (`withheld = 0`), only as
+    /// of `revision`, the one the person reviewed (`T-606`). Whether it was released.
+    pub fn message_approve(&self, id: i64, body: Option<&str>, revision: u32) -> Result<bool, LedgerError> {
+        let changed = self
+            .conn()
+            .prepare_cached(
+                "UPDATE messages SET body = coalesce(?2, body), withheld = 0
+             WHERE id = ?1 AND withheld = 3 AND revision = ?3",
+            )?
+            .execute(params![id, body, revision])?;
+        Ok(changed == 1)
+    }
+
+    /// Writes a Counsel's draft still waiting for the person's approval again, in place: the same
+    /// message, its revision one more (`T-606`). Only a draft of `project_id` from `from_member`
+    /// to `to_member` that still waits. Its new revision, or `None` when nothing was written.
+    pub fn message_revise(
+        &self,
+        id: i64,
+        project_id: i64,
+        from_member: i64,
+        to_member: i64,
+        body: &str,
+    ) -> Result<Option<u32>, LedgerError> {
+        let revised = self
+            .conn()
+            .prepare_cached(
+                "UPDATE messages SET body = ?5, revision = revision + 1
+                 WHERE id = ?1 AND project_id = ?2 AND from_member = ?3 AND to_member = ?4 AND withheld = 3
+                 RETURNING revision",
+            )?
+            .query_row(params![id, project_id, from_member, to_member, body], |row| row.get::<_, i64>(0))
+            .optional()?;
+        Ok(revised.map(|revision| u32::try_from(revision).unwrap_or(u32::MAX)))
     }
 
     /// Declines all still-pending draft messages authored by `member_id` (used when removing Counsel).

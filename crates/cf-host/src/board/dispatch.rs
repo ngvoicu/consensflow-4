@@ -35,6 +35,7 @@ fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
             | BoardCall::Answer { .. }
             | BoardCall::QuestionDismiss { .. }
             | BoardCall::MessageApprove { .. }
+            | BoardCall::MessageRevise { .. }
             | BoardCall::MessageDecline { .. }
     )
 }
@@ -79,7 +80,9 @@ pub(super) fn request_digest(project: Option<&str>, call: &BoardCall) -> String 
 struct Changes {
     briefs: BriefChanges,
     inbox: Option<InboxRead>,
-    dismissed_in: Option<Project>,
+    /// A project whose change is announced only once it is committed with its receipt: a
+    /// question dismissed, a Counsel's draft revised.
+    touched_after_commit: Option<Project>,
 }
 
 pub(super) struct InboxRead {
@@ -276,6 +279,14 @@ impl BoardRuntime {
         let dismissing = matches!(call, BoardCall::QuestionDismiss { .. });
         if dismissing && caller != Caller::Person {
             return Err(BoardError::NotAllowed("only the person may dismiss a question".to_owned()));
+        }
+        // A Counsel's draft revised changes only its own text and revision (`T-606`): refuse anyone
+        // else before recording a session, and leave failed terminal starts alone.
+        let revising = matches!(call, BoardCall::MessageRevise { .. });
+        if revising && !matches!(&caller, Caller::Member(member) if member.role.is_counsel()) {
+            return Err(BoardError::NotAllowed(
+                "only the Counsel that wrote a draft to the Chief may revise it".to_owned(),
+            ));
         }
         let looks = only_looks(&call);
         let receipt_key = (!looks)
@@ -596,9 +607,10 @@ impl BoardRuntime {
                     }
                     if in_the_list {
                         self.touched_in_the_list(&project);
-                    } else if dismissing {
-                        // Publish the new unread count only once its receipt is saved.
-                        changes.dismissed_in = Some(project);
+                    } else if dismissing || revising {
+                        // Publish the new unread count, or the draft's new text, only once its
+                        // receipt is saved.
+                        changes.touched_after_commit = Some(project);
                     } else if !looks {
                         self.touched(&project);
                     }
@@ -633,7 +645,7 @@ impl BoardRuntime {
         if let Some(read) = changes.inbox {
             read.committed(self, matches!(reply, BoardReply::Inbox { again: true, .. }));
         }
-        if let Some(project) = changes.dismissed_in {
+        if let Some(project) = changes.touched_after_commit {
             self.touched(&project);
         }
         self.briefs_changed(changes.briefs);
@@ -950,12 +962,27 @@ impl BoardRuntime {
                     }
                 };
                 let Some((active_convs, earlier, said, member)) = history else {
-                    let entry = crate::history::assemble_board_message(
-                        member.as_ref().map(|m| m.id),
-                        &messages[0],
-                        &name_of,
-                        true,
-                    );
+                    let draft = &messages[0];
+                    let mut entry =
+                        crate::history::assemble_board_message(member.as_ref().map(|m| m.id), draft, &name_of, true);
+                    // The person reads a draft that waits for approval whole: with the revision of
+                    // the very text read, from the same snapshot, and how that one is approved (`T-606`).
+                    // Not where the body is withheld (read as the recipient's history).
+                    let body_shown = member.as_ref().is_none_or(|m| draft.to != Party::Member(m.id));
+                    if matches!(caller, Caller::Person)
+                        && draft.withheld == Some(cf_proto::Withheld::Pending)
+                        && body_shown
+                    {
+                        use std::fmt::Write as _;
+                        let (label, revision) = (cf_proto::board::message_label(draft.id), draft.revision);
+                        let _ = write!(
+                            entry.plain,
+                            "\n\nThis is revision {revision} of {label}. To send exactly this text: cf4 message \
+                             approve {label} --reviewed {revision}; with your edit: cf4 message approve {label} \
+                             --reviewed {revision} \"<edited text>\"; or decline it: cf4 message decline {label}. \
+                             If its Counsel revises it before, nothing is sent: read it again."
+                        );
+                    }
                     return Ok(BoardReply::History {
                         text: entry.plain,
                         page: 1,
@@ -1696,12 +1723,18 @@ impl BoardRuntime {
                     .map_err(refused)?;
                 Ok(BoardReply::SpecsFile { file })
             }
-            BoardCall::MessageApprove { message_id, body } => {
+            BoardCall::MessageApprove { message_id, body, reviewed } => {
                 let id = parse_label('m', &message_id)
                     .ok_or_else(|| BoardError::NotFound(format!("{message_id:?} does not name a message (m-<n>)")))?;
-                let approved = board.message_approve(caller, project, id, body.as_deref())?;
+                let approved = board.message_approve(caller, project, id, body.as_deref(), reviewed)?;
                 self.wake.notify_one();
                 message(approved)
+            }
+            // Still waiting for the person: nothing is brought, so nobody is woken (`T-606`).
+            BoardCall::MessageRevise { message_id, body } => {
+                let id = parse_label('m', &message_id)
+                    .ok_or_else(|| BoardError::NotFound(format!("{message_id:?} does not name a message (m-<n>)")))?;
+                message(board.message_revise(caller, project, id, &body)?)
             }
             BoardCall::MessageDecline { message_id, reason } => {
                 let id = parse_label('m', &message_id)

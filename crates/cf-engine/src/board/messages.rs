@@ -843,12 +843,16 @@ impl Board {
 
     /// Approves a pending Counsel draft message and releases it for delivery to the Chief or lead.
     /// Optional `body_override` replaces the draft text before sending. The person's alone.
+    /// `reviewed`: the revision of the draft the person reviewed, none for the draft as first
+    /// written. Approval of another revision is refused and sends nothing, even with
+    /// `body_override`: the person's edit was made against what they read (`T-606`).
     pub fn message_approve(
         &self,
         caller: &Caller,
         project: &Project,
         message_id: i64,
         body_override: Option<&str>,
+        reviewed: Option<u32>,
     ) -> Result<Message, BoardError> {
         Self::person_only(caller, "approve a pending message")?;
         let edited = match body_override {
@@ -868,6 +872,9 @@ impl Board {
             if msg.withheld != Some(cf_proto::Withheld::Pending) {
                 return refused(format!("{} is not waiting for approval", message_label(msg.id)));
             }
+            if reviewed.unwrap_or(0) != msg.revision {
+                return refused(self.not_the_revision_reviewed(&msg, reviewed));
+            }
             if let Party::Member(to_id) = msg.to {
                 let recipient = self.ledger.member(to_id)?;
                 let Some(recipient) = recipient.filter(|m| !m.left) else {
@@ -884,8 +891,104 @@ impl Board {
                     self.new_round(task.id)?;
                 }
             }
-            self.ledger.message_approve(msg.id, edited.as_deref())?;
+            if !self.ledger.message_approve(msg.id, edited.as_deref(), msg.revision)? {
+                return refused(format!("{} is not waiting for approval", message_label(msg.id)));
+            }
             Ok(Message { body: edited.unwrap_or(msg.body), withheld: None, ..msg })
+        })
+    }
+
+    /// Why an approval of a draft as of another revision than it is at sends nothing, and how it
+    /// is approved instead (`T-606`).
+    fn not_the_revision_reviewed(&self, draft: &Message, reviewed: Option<u32>) -> String {
+        let (label, now) = (message_label(draft.id), draft.revision);
+        let by = self.party_name(draft.from).map_or_else(|_| "its Counsel".to_owned(), |name| format!("@{name}"));
+        match reviewed {
+            Some(asked) if asked > now => format!(
+                "{label} has no revision {asked} (it is at revision {now}): nothing was sent. Review its current \
+                 text and approve revision {now}"
+            ),
+            Some(asked) => format!(
+                "{label} was revised by {by} after revision {asked}, which you reviewed (it is now revision \
+                 {now}): nothing was sent. Review its current text and approve revision {now}"
+            ),
+            None => format!(
+                "{label} was revised by {by} (it is now revision {now}), and this approval does not say which \
+                 revision you reviewed: nothing was sent. Review its current text and approve revision {now}; \
+                 a ConsensFlow from before revised drafts cannot, so update it or decline the draft"
+            ),
+        }
+    }
+
+    /// Writes a Counsel's own draft to its project's Chief again, in place, while it still waits
+    /// for the person's approval (`T-606`): the same message, sender, recipient and place in
+    /// line, its revision one more, so that an approval of what was reviewed before sends
+    /// nothing. Text the same as it says already changes nothing. Nothing is delivered, read or
+    /// rearmed, and nobody is woken: the person approves, edits or declines it, as before. The
+    /// active Counsel that wrote it alone.
+    pub fn message_revise(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        message_id: i64,
+        body: &str,
+    ) -> Result<Message, BoardError> {
+        let counsel = match caller {
+            Caller::Member(member) if member.role.is_counsel() && member.project_id == project.id && !member.left => {
+                member
+            }
+            _ => {
+                return Err(BoardError::NotAllowed(
+                    "only the Counsel that wrote a draft to the Chief may revise it".to_owned(),
+                ))
+            }
+        };
+        let body = body.trim();
+        if body.is_empty() {
+            return refused("a revised draft cannot be empty");
+        }
+        let label = message_label(message_id);
+        self.ledger.atomic(|| {
+            // Said alike of a message that is on no board, on another, or another's (another
+            // Counsel's among them): whether it is there is not told.
+            let draft = self
+                .ledger
+                .message(message_id)?
+                .filter(|message| message.project_id == project.id && message.from == Party::Member(counsel.id))
+                .ok_or_else(|| BoardError::NotFound(format!("{label} is not a draft of yours on this board")))?;
+            match draft.withheld {
+                Some(cf_proto::Withheld::Pending) => {}
+                Some(cf_proto::Withheld::Declined) => {
+                    return refused(format!(
+                        "{label} was declined by the user and is not revised: write a new draft if it is still needed"
+                    ));
+                }
+                None => {
+                    return refused(format!(
+                        "{label} was already delivered and is not revised: write a new note if more is needed"
+                    ));
+                }
+                Some(cf_proto::Withheld::Replaced) => return refused(format!("{label} is not waiting for approval")),
+            }
+            let to_the_chief = match draft.to {
+                Party::Member(id) => self
+                    .ledger
+                    .member(id)?
+                    .filter(|chief| !chief.left && chief.standing() && chief.role == MemberRole::Chief),
+                Party::Person | Party::Board => None,
+            };
+            let Some(chief) = to_the_chief.filter(|_| draft.kind == MessageKind::Note) else {
+                return refused(format!(
+                    "{label} is not a draft to this project's Chief: it is not revised; the user declines it"
+                ));
+            };
+            if draft.body == body {
+                return Ok(draft);
+            }
+            let Some(revision) = self.ledger.message_revise(draft.id, project.id, counsel.id, chief.id, body)? else {
+                return refused(format!("{label} is not waiting for approval"));
+            };
+            Ok(Message { body: body.to_owned(), revision, ..draft })
         })
     }
 

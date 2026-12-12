@@ -31,6 +31,12 @@ For a lead
                                       finish it: its single result goes to the Chief,
                                       freeing you for your next. Name it when one was sent back
 
+For Counsel
+  cf4 message revise <m-n> [\"<text>\"|-|--file <path>]
+                                      write your own draft to the Chief again, in place, while
+                                      it waits for the person's approval: the same id, still
+                                      waiting; nothing is delivered until the person approves
+
 For the Chief, a lead, and for you
   cf4 board [--watch]                 the team, its live status, and tasks
   cf4 task new \"<title>\" [--brief \"<text>\"|- | --file <path>]
@@ -93,8 +99,13 @@ You only, from a terminal of your own
   cf4 rules clear <all|role>          take one block away
   cf4 task delete <T-n>               delete one finished, checked, or cancelled task from the board
   cf4 task delete-finished            delete all finished, checked, or cancelled tasks from the board
-  cf4 message approve <m-n> [\"<edited text>\"|-|--file <path>]
-                                      approve and deliver a pending draft message from Counsel
+  cf4 message approve <m-n> [--reviewed <revision>] [\"<edited text>\"|-|--file <path>]
+                                      approve and deliver a pending draft message from Counsel;
+                                      read it whole first with cf4 history --message <m-n>, which
+                                      gives the revision read and the command that approves it.
+                                      A draft its Counsel revised is approved with the revision you
+                                      read; any other sends nothing. Text given is your edit: blank
+                                      text is refused (leave it out to send the draft as it reads)
   cf4 message decline <m-n> [\"<reason>\"|-|--file <path>]
                                       decline a pending draft message from Counsel
   cf4 harnesses                       the harnesses this host runs, and which are installed
@@ -351,7 +362,8 @@ fn shape_of(verb: &[&str]) -> Shape {
         ["task", "rework" | "check" | "cancel"] => {
             Shape { values: &["--file"], text_from: Some(3), ..Shape::default() }
         }
-        ["message", "approve" | "decline"] => Shape { values: &["--file"], text_from: Some(3), ..Shape::default() },
+        ["message", "approve"] => Shape { values: &["--file", "--reviewed"], text_from: Some(3), ..Shape::default() },
+        ["message", "decline" | "revise"] => Shape { values: &["--file"], text_from: Some(3), ..Shape::default() },
         ["rules", "set"] => Shape { values: &["--file"], text_from: Some(3), ..Shape::default() },
         ["specs", "set"] => {
             Shape { values: &["--folder", "--variant"], switches: &["--on", "--off"], ..Shape::default() }
@@ -810,16 +822,48 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         }
         ["message", "approve"] => {
             let file = line.option("--file");
+            let reviewed = line
+                .option("--reviewed")
+                .map(|word| {
+                    word.trim().parse::<u32>().map_err(|_| {
+                        format!(
+                            "--reviewed takes the revision of the draft you reviewed (0, 1, 2, …, as cf4 history \
+                             --message shows it), not {word:?}"
+                        )
+                    })
+                })
+                .transpose()?;
             let message_id = one(&all, 2, "which message (m-<n>)")?.to_owned();
             let (before_body, after_body) = if line.words.len() >= 3 {
                 (&line.words[3..], after.as_slice())
             } else {
                 (&[][..], after.get(3 - line.words.len()..).unwrap_or(&[]))
             };
+            let written = !before_body.is_empty() || !after_body.is_empty();
             let (body_text, src) = parse_text_or_source(before_body, after_body, file, "the approved text", false)?;
+            // Text left out approves the draft as it reads; text given is the person's edit, and a
+            // blank edit is refused, never taken for none (`T-606`). Read from `-` or a file, it is
+            // refused when it is read.
+            if src.is_none() && written && body_text.trim().is_empty() {
+                return Err("the approved text is blank: leave it out to send the draft as it reads, or write \
+                            your edit"
+                    .to_owned());
+            }
             text_source = src;
             let body = (!body_text.trim().is_empty()).then_some(body_text);
-            Command::Call(BoardCall::MessageApprove { message_id, body })
+            Command::Call(BoardCall::MessageApprove { message_id, body, reviewed })
+        }
+        ["message", "revise"] => {
+            let file = line.option("--file");
+            let message_id = one(&all, 2, "which draft (m-<n>)")?.to_owned();
+            let (before_body, after_body) = if line.words.len() >= 3 {
+                (&line.words[3..], after.as_slice())
+            } else {
+                (&[][..], after.get(3 - line.words.len()..).unwrap_or(&[]))
+            };
+            let (body, src) = parse_text_or_source(before_body, after_body, file, "the revised text", true)?;
+            text_source = src;
+            Command::Call(BoardCall::MessageRevise { message_id, body })
         }
         ["message", "decline"] => {
             let file = line.option("--file");
@@ -1788,6 +1832,58 @@ mod tests {
                 for_feature: Some("T-3".to_owned()),
             }
         );
+        // `T-606`: the person approves the revision reviewed; a Counsel revises its own draft.
+        assert_eq!(
+            call(&["message", "approve", "m-3", "--reviewed", "2"]),
+            BoardCall::MessageApprove { message_id: "m-3".to_owned(), body: None, reviewed: Some(2) }
+        );
+        assert_eq!(
+            call(&["message", "approve", "m-3", "--reviewed", "1", "Edited", "text"]),
+            BoardCall::MessageApprove {
+                message_id: "m-3".to_owned(),
+                body: Some("Edited text".to_owned()),
+                reviewed: Some(1)
+            }
+        );
+        assert_eq!(
+            call(&["message", "approve", "m-3"]),
+            BoardCall::MessageApprove { message_id: "m-3".to_owned(), body: None, reviewed: None }
+        );
+        for wrong in ["two", "-1", ""] {
+            let said = parsed(&["message", "approve", "m-3", "--reviewed", wrong]).unwrap_err();
+            assert!(said.contains("--reviewed takes the revision"), "{said}");
+        }
+        // A blank edit given is refused before anything is sent, never taken for no edit; an
+        // edit left out, or after a bare `--`, approves the draft as it reads.
+        for blank in [
+            &["message", "approve", "m-3", ""][..],
+            &["message", "approve", "m-3", "  "],
+            &["message", "approve", "m-3", "", " "],
+            &["message", "approve", "m-3", "--reviewed", "1", ""],
+            &["message", "approve", "m-3", "--reviewed", "1", "--", " \n "],
+            &["message", "approve", "m-3", "--", ""],
+        ] {
+            let said = parsed(blank).unwrap_err();
+            assert!(said.contains("the approved text is blank"), "{blank:?}: {said}");
+        }
+        assert_eq!(
+            call(&["message", "approve", "m-3", "--reviewed", "0", "--"]),
+            BoardCall::MessageApprove { message_id: "m-3".to_owned(), body: None, reviewed: Some(0) }
+        );
+        assert_eq!(
+            call(&["message", "approve", "m-3", "--", " Edited "]),
+            BoardCall::MessageApprove {
+                message_id: "m-3".to_owned(),
+                body: Some(" Edited ".to_owned()),
+                reviewed: None
+            }
+        );
+        assert_eq!(
+            call(&["message", "revise", "m-4", "Check", "auth.rs."]),
+            BoardCall::MessageRevise { message_id: "m-4".to_owned(), body: "Check auth.rs.".to_owned() }
+        );
+        assert!(parsed(&["message", "revise", "m-4"]).is_err(), "a draft revised has text");
+        assert!(parsed(&["message", "revise", "m-4", "--reviewed", "1", "x"]).is_err());
         // Human approval is gone (the owner, 2026-12-02): no command of it is known.
         for gone in [&["project", "approvals", "on"][..], &["approvals"], &["approve", "m-3"], &["decline", "m-3"]] {
             assert!(parsed(gone).is_err(), "{gone:?}");

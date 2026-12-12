@@ -96,6 +96,7 @@ impl HostIdentity {
             "update-readiness".to_owned(),
             "global-rules".to_owned(),
             "question-dismiss".to_owned(),
+            "message-revise".to_owned(),
         ];
         Self {
             host_id,

@@ -1492,12 +1492,13 @@ fn role_rules(role: MemberRole, text: &str) -> cf_proto::RoleRules {
     cf_proto::RoleRules { role, text: text.to_owned() }
 }
 
-/// Global rules live in the `app_settings` row `'global_rules'`: no migration (schema 37), empty
-/// until written, kept across the store being opened again, empty blocks left out of the row,
-/// and read back in canonical form.
+/// Global rules live in the `app_settings` row `'global_rules'`: no migration of their own (they
+/// came at schema 37; 38 adds only `messages.revision`, `T-606`), empty until written, kept
+/// across the store being opened again, empty blocks left out of the row, and read back in
+/// canonical form.
 #[test]
 fn global_rules_read_empty_until_written_and_back_in_role_order() {
-    assert_eq!(crate::schema::SCHEMA_VERSION, 37);
+    assert_eq!(crate::schema::SCHEMA_VERSION, 38);
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
     {
@@ -1611,4 +1612,69 @@ fn a_global_rules_save_keeps_what_it_does_not_change_of_a_later_builds_row() {
     ledger.exec("UPDATE app_settings SET value = '[1]' WHERE key = 'global_rules'", []).unwrap();
     assert!(ledger.global_rules_patch(Some("x"), &[]).is_err());
     assert_eq!(stored_global_rules(&ledger), serde_json::json!([1]));
+}
+
+/// A store of layout 37 brought up to 38 (`T-606`): every message keeps its body and its state,
+/// at revision 0, a draft waiting for approval among them; only a draft that still waits is
+/// written again, by its own Counsel, to its own Chief, in its own project; and the person's
+/// approval releases it only as of the revision reviewed.
+#[test]
+fn a_store_of_layout_37_brought_up_keeps_its_drafts_and_binds_approval_to_a_revision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    a_store_of_layout(&path, 37);
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms)
+               VALUES (2, 1, 'chief', 'chief', 'claude', '[]', 'p-chief', 2),
+                      (3, 1, 'counsel', 'counsel', 'claude', '[]', 'p-counsel', 3),
+                      (4, 1, 'counsel2', 'counsel', 'claude', '[]', 'p-counsel2', 4);
+             INSERT INTO messages (id, project_id, to_member, from_member, kind, body, created_at_ms, withheld)
+               VALUES (10, 1, 2, 3, 'note', 'Pending draft.', 10, 3),
+                      (11, 1, 2, 3, 'note', 'Approved draft.', 11, 0),
+                      (12, 1, 2, 3, 'note', 'Declined draft.', 12, 2),
+                      (13, 1, 2, 4, 'note', 'Sibling draft.', 13, 3);",
+        )
+        .unwrap();
+    }
+    let store = Ledger::open(&path).unwrap();
+    let before: Vec<(i64, String, Option<Withheld>, u32)> =
+        store.messages_of(1).unwrap().into_iter().map(|m| (m.id, m.body, m.withheld, m.revision)).collect();
+    assert_eq!(
+        before[1..],
+        [
+            (10, "Pending draft.".to_owned(), Some(Withheld::Pending), 0),
+            (11, "Approved draft.".to_owned(), None, 0),
+            (12, "Declined draft.".to_owned(), Some(Withheld::Declined), 0),
+            (13, "Sibling draft.".to_owned(), Some(Withheld::Pending), 0),
+        ]
+    );
+    // Wrong project, author or recipient, or no longer waiting: nothing written.
+    assert_eq!(store.message_revise(10, 2, 3, 2, "x").unwrap(), None);
+    assert_eq!(store.message_revise(10, 1, 4, 2, "x").unwrap(), None);
+    assert_eq!(store.message_revise(10, 1, 3, 3, "x").unwrap(), None);
+    assert_eq!(store.message_revise(11, 1, 3, 2, "x").unwrap(), None);
+    assert_eq!(store.message_revise(12, 1, 3, 2, "x").unwrap(), None);
+    assert_eq!(store.message_revise(13, 1, 3, 2, "x").unwrap(), None);
+    // Its own draft, written again in place, twice.
+    assert_eq!(store.message_revise(10, 1, 3, 2, "Second.").unwrap(), Some(1));
+    assert_eq!(store.message_revise(10, 1, 3, 2, "Third.").unwrap(), Some(2));
+    let revised = store.message(10).unwrap().unwrap();
+    assert_eq!((revised.body.as_str(), revised.revision, revised.withheld), ("Third.", 2, Some(Withheld::Pending)));
+    assert_eq!(store.pending_approvals(1).unwrap().iter().map(|m| m.id).collect::<Vec<_>>(), [10, 13]);
+    // Approval of an older revision releases nothing, even with the person's own text.
+    assert!(!store.message_approve(10, None, 0).unwrap());
+    assert!(!store.message_approve(10, Some("Mine."), 1).unwrap());
+    assert_eq!(store.message(10).unwrap().unwrap().withheld, Some(Withheld::Pending));
+    // Of the revision reviewed: released once, with the text reviewed.
+    assert!(store.message_approve(10, None, 2).unwrap());
+    assert!(!store.message_approve(10, None, 2).unwrap());
+    let approved = store.message(10).unwrap().unwrap();
+    assert_eq!((approved.body.as_str(), approved.withheld, approved.revision), ("Third.", None, 2));
+    assert_eq!(store.message_revise(10, 1, 3, 2, "Too late.").unwrap(), None);
+    // The sibling's draft, never revised, is approved as before, with the person's text.
+    assert!(store.message_approve(13, Some("Edited."), 0).unwrap());
+    assert_eq!(store.message(13).unwrap().unwrap().body, "Edited.");
+    assert_eq!(store.messages_of(1).unwrap().len(), before.len());
 }

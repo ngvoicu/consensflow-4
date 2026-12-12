@@ -555,13 +555,31 @@ fn board_as(view: &BoardView, reader: Reader, now_ms: u64) -> String {
     if let Some(pending) = view.pending_approvals.as_deref().filter(|list| !list.is_empty() && reader.person) {
         let _ = writeln!(out, "Pending approval ({}):", pending.len());
         for msg in pending {
-            let preview = msg.body.lines().next().unwrap_or("").trim();
-            let _ = writeln!(
-                out,
-                "  {} ({} -> {}): {}  [cf4 message approve {} | cf4 message decline {}]",
-                msg.id, msg.from, msg.to, preview, msg.id, msg.id
-            );
+            let body = msg.body.trim();
+            let preview = body.lines().next().unwrap_or("").trim();
+            // A draft its Counsel revised is approved as of the revision reviewed (`T-606`).
+            let (revised, reviewed) = match msg.revision.filter(|revision| *revision > 0) {
+                Some(revision) => (format!(", revision {revision}"), format!(" --reviewed {revision}")),
+                None => (String::new(), String::new()),
+            };
+            let (id, from, to) = (&msg.id, &msg.from, &msg.to);
+            if preview == body {
+                // All of it is on the line: what is read here is what this approves.
+                let _ = writeln!(
+                    out,
+                    "  {id} ({from} -> {to}{revised}): {preview}  [cf4 message approve {id}{reviewed} | cf4 message \
+                     decline {id}]"
+                );
+            } else {
+                // Only its first line: approved where it is read whole, with the revision read.
+                let _ = writeln!(
+                    out,
+                    "  {id} ({from} -> {to}{revised}): {preview} …  [read it whole, and how to approve it: cf4 \
+                     history --message {id} | cf4 message decline {id}]"
+                );
+            }
         }
+        let _ = writeln!(out, "  A draft is read whole, with the revision to approve: cf4 history --message <m-n>");
     }
     out
 }
@@ -797,8 +815,36 @@ fn reply_at(
         (BoardCall::Say { .. }, BoardReply::Task { task }) => {
             format!("Added to {}'s brief: its member reads it with the task.\n", task.id)
         }
+        // A Counsel's draft written again: the same one, still waiting (`T-606`).
+        (BoardCall::MessageRevise { .. }, BoardReply::Message { message })
+            if message.withheld == Some(cf_proto::Withheld::Pending) =>
+        {
+            format!(
+                "{} is revised (revision {}) and still waits for the user's approval before delivery to {}.\n",
+                message.id,
+                message.revision.unwrap_or_default(),
+                message.to
+            )
+        }
         _ => render(channel, Reader::of(caller_role, channel), !changes_a_task(call), reply, now_ms),
     };
+    // A Counsel's draft, first written or written again: how it is changed while it waits.
+    if let (Some(role), BoardCall::Say { .. } | BoardCall::MessageRevise { .. }, BoardReply::Message { message }) =
+        (caller_role, call, reply)
+    {
+        if role.is_counsel() && message.withheld == Some(cf_proto::Withheld::Pending) {
+            let _ = match channel {
+                Channel::Cli => {
+                    writeln!(out, "To change it while it waits: cf4 message revise {} \"<text>\"", message.id)
+                }
+                Channel::Mcp => writeln!(
+                    out,
+                    "To change it while it waits, call `message_revise` with `message_id: \"{}\"`.",
+                    message.id
+                ),
+            };
+        }
+    }
     if let (Some(role), BoardCall::Ask { .. }, BoardReply::Message { message }) = (caller_role, call, reply) {
         if message.withheld.is_none() {
             if role.takes_tasks() {
@@ -1239,7 +1285,97 @@ mod tests {
             withheld: None,
             read_at_ms: None,
             unreached: false,
+            revision: None,
         }
+    }
+
+    /// `T-606`: a Counsel's draft, first written or written again, says its id, that it still
+    /// waits, and how it is changed while it waits, in the Counsel's own channel; the person's
+    /// board lists a revised draft with the revision to approve.
+    #[test]
+    fn a_counsels_draft_says_how_it_is_revised_and_the_board_how_it_is_approved() {
+        let draft = |revision: u32| MessageView {
+            from: "counsel".to_owned(),
+            from_role: Some(MemberRole::Counsel),
+            to: "chief".to_owned(),
+            body: "Check auth.rs first.\nThen the tests.".to_owned(),
+            withheld: Some(cf_proto::Withheld::Pending),
+            revision: Some(revision),
+            ..note(MessageKind::Note, "chief", None)
+        };
+        let say = BoardCall::Say { to: "chief".to_owned(), body: "Check auth.rs first.".to_owned(), task_id: None };
+        let revise = BoardCall::MessageRevise { message_id: "m-4".to_owned(), body: "Check auth.rs.".to_owned() };
+        let counsel = Some(MemberRole::Counsel);
+        let first = reply_at(Channel::Cli, counsel, &say, &BoardReply::Message { message: draft(0) }, 1);
+        assert_eq!(
+            first,
+            "m-4 is queued for the user's approval before delivery to chief.\n\
+             To change it while it waits: cf4 message revise m-4 \"<text>\"\n"
+        );
+        let again = reply_at(Channel::Mcp, counsel, &revise, &BoardReply::Message { message: draft(2) }, 1);
+        assert_eq!(
+            again,
+            "m-4 is revised (revision 2) and still waits for the user's approval before delivery to chief.\n\
+             To change it while it waits, call `message_revise` with `message_id: \"m-4\"`.\n"
+        );
+        // A note to the person, delivered at once, says nothing of revising.
+        let direct = MessageView { to: PERSON.to_owned(), withheld: None, revision: None, ..draft(0) };
+        let said = reply_at(Channel::Cli, counsel, &say, &BoardReply::Message { message: direct }, 1);
+        assert!(!said.contains("revise"), "{said}");
+
+        let view = |pending: Vec<MessageView>| BoardView {
+            project: ProjectView {
+                slug: "demo".to_owned(),
+                name: "Demo".to_owned(),
+                dir: "/work/demo".to_owned(),
+                description: None,
+                paused: false,
+                specs: None,
+                inbox_for_you: None,
+            },
+            members: Vec::new(),
+            tasks: Vec::new(),
+            unread_for_you: 0,
+            change: 0,
+            pending_approvals: Some(pending),
+        };
+        // All of a draft on its line: approved from there, as of the revision on the line.
+        let one_line = |id: &str, revision: u32| MessageView {
+            id: id.to_owned(),
+            body: "Check auth.rs first.\n".to_owned(),
+            ..draft(revision)
+        };
+        let text = board(&view(vec![one_line("m-3", 0), one_line("m-4", 2)]));
+        assert!(
+            text.contains(
+                "  m-3 (counsel -> chief): Check auth.rs first.  [cf4 message approve m-3 | cf4 message decline m-3]"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "  m-4 (counsel -> chief, revision 2): Check auth.rs first.  \
+                 [cf4 message approve m-4 --reviewed 2 | cf4 message decline m-4]"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("  A draft is read whole, with the revision to approve: cf4 history --message <m-n>\n"),
+            "{text}"
+        );
+        // Only its first line shown: never a command that approves what was not shown; it is
+        // approved where it is read whole. Two revisions alike in their first line read alike here.
+        let text = board(&view(vec![MessageView { id: "m-3".to_owned(), ..draft(0) }, draft(2)]));
+        for (id, revised) in [("m-3", ""), ("m-4", ", revision 2")] {
+            assert!(
+                text.contains(&format!(
+                    "  {id} (counsel -> chief{revised}): Check auth.rs first. …  [read it whole, and how to \
+                     approve it: cf4 history --message {id} | cf4 message decline {id}]"
+                )),
+                "{text}"
+            );
+        }
+        assert!(!text.contains("cf4 message approve"), "{text}");
     }
 
     /// `T-378`: the person is told how to answer a question while it waits for their answer

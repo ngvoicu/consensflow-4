@@ -116,7 +116,7 @@ async fn counsel_history_of_chief_holds_no_sibling_quote_after_a_chief_switch() 
 
     let secret = "Secret counsel idea for chief history";
     let draft = rt.board.say(&Caller::Member(counsel1.clone()), &p, "chief", secret).unwrap();
-    let approved = rt.board.message_approve(&Caller::Person, &p, draft.id, None).unwrap();
+    let approved = rt.board.message_approve(&Caller::Person, &p, draft.id, None, None).unwrap();
     let read = rt.board.inbox(&Caller::Member(chief.clone()), &p).unwrap();
     assert!(read.iter().any(|m| m.id == approved.id), "{read:?}");
     rt.board
@@ -165,4 +165,183 @@ async fn counsel_history_of_chief_holds_no_sibling_quote_after_a_chief_switch() 
         assert!(!haystack.contains(secret), "{haystack}");
         assert!(!haystack.contains("Secret counsel idea"), "{haystack}");
     }
+}
+
+/// `T-606`, through the host: a Counsel revises its own draft from its live terminal; the
+/// change is announced only once committed with its receipt (a failed receipt rolls the text
+/// back and announces nothing), a retry with the same `op_id` replays it, also after the host is
+/// started again, and nothing is brought, read or rearmed: the Chief has nothing new and the
+/// terminals' failed starts are as they were. The person approves the revision reviewed, once;
+/// one of before sends nothing. Nobody else revises, and an unknown draft is told alike.
+#[tokio::test]
+async fn counsel_revises_its_draft_through_the_host_and_the_person_approves_only_what_was_reviewed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (rt, db) = file_runtime(tmp.path());
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None, None);
+    let sibling = member_on(&rt, &p, "counsel2", MemberRole::Counsel, "mock", None, None);
+    let ledger = rt.board.ledger();
+    let telling = || Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0);
+    for (member, grant) in [(&counsel, "rg-counsel1"), (&sibling, "rg-counsel2"), (&chief, "rg-chief")] {
+        ledger.run_grant_issue(grant, member.id, None, 1, NOW).unwrap();
+        let slot = &mut *rt.slots();
+        let slot = slot.entry(PaneKey::own(member.id)).or_default();
+        slot.live = Some(dummy_live_pane(&format!("pane-{}", member.name), grant, telling()));
+        slot.failed_starts = START_TRIES - 1;
+    }
+    let draft = rt.board.say(&Caller::Member(counsel.clone()), &p, "chief", "First words.").unwrap();
+    let label = cf_proto::board::message_label(draft.id);
+    let revise = |body: &str| BoardCall::MessageRevise { message_id: label.clone(), body: body.to_owned() };
+    let approve = |reviewed: Option<u32>| BoardCall::MessageApprove { message_id: label.clone(), body: None, reviewed };
+    let announced = |rx: &mut tokio::sync::broadcast::Receiver<(String, u64, bool)>| -> Vec<bool> {
+        std::iter::from_fn(|| rx.try_recv().ok()).filter(|(of, _, _)| of == "p").map(|(_, _, listed)| listed).collect()
+    };
+    let before = rt.view(&p, &Caller::Person).unwrap();
+    assert_eq!(before.project.inbox_for_you, Some(1));
+    let shown = before.pending_approvals.clone().unwrap();
+    assert_eq!((shown.len(), shown[0].revision), (1, Some(0)));
+    let mut rx = rt.subscribe();
+    let op = Some("revise-1");
+
+    // A failed receipt rolls the revision back and announces nothing.
+    let sql = rusqlite::Connection::open(&db).unwrap();
+    sql.execute_batch(
+        "CREATE TRIGGER no_receipt BEFORE INSERT ON operation_receipts BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+    )
+    .unwrap();
+    assert!(rt.handle(Some("rg-counsel1"), Some("p"), None, op, revise("Second words.")).is_err());
+    assert_eq!(ledger.message(draft.id).unwrap().unwrap(), draft);
+    assert!(announced(&mut rx).is_empty());
+    sql.execute_batch("DROP TRIGGER no_receipt;").unwrap();
+    drop(sql);
+
+    let reply = rt.handle(Some("rg-counsel1"), Some("p"), None, op, revise("Second words.")).unwrap();
+    let BoardReply::Message { message } = &reply else { panic!("expected the revised draft") };
+    assert_eq!(
+        (message.id.as_str(), message.body.as_str(), message.revision, message.withheld),
+        (label.as_str(), "Second words.", Some(1), Some(cf_proto::Withheld::Pending))
+    );
+    assert_eq!(announced(&mut rx), [false], "the board is announced once; what waits for the person is as many");
+    let after = rt.view(&p, &Caller::Person).unwrap();
+    assert_eq!(after.project.inbox_for_you, Some(1));
+    let shown = after.pending_approvals.unwrap();
+    assert_eq!((shown.len(), shown[0].body.as_str(), shown[0].revision), (1, "Second words.", Some(1)));
+    // Nothing brought, read, or rearmed.
+    assert!(ledger.unread_for_member(chief.id).unwrap().is_empty());
+    assert!(ledger.unread_for_member(counsel.id).unwrap().is_empty());
+    for member in [&chief, &counsel, &sibling] {
+        assert_eq!(rt.slots()[&PaneKey::own(member.id)].failed_starts, START_TRIES - 1, "{}", member.name);
+    }
+    // The same op_id replays; nothing more is written.
+    assert_eq!(rt.handle(Some("rg-counsel1"), Some("p"), None, op, revise("Second words.")).unwrap(), reply);
+    assert_eq!(ledger.message(draft.id).unwrap().unwrap().revision, 1);
+
+    // Nobody else revises it; another's draft and none at all are told alike.
+    let mine_only = rt.handle(None, Some("p"), None, Some("person-revise"), revise("x")).unwrap_err();
+    assert!(matches!(mine_only, BoardError::NotAllowed(_)), "{mine_only}");
+    let chiefs = rt.handle(Some("rg-chief"), Some("p"), None, Some("chief-revise"), revise("x")).unwrap_err();
+    assert!(matches!(chiefs, BoardError::NotAllowed(_)), "{chiefs}");
+    let siblings = rt.handle(Some("rg-counsel2"), Some("p"), None, Some("sibling-revise"), revise("x")).unwrap_err();
+    let nothing = BoardCall::MessageRevise { message_id: "m-9999".to_owned(), body: "x".to_owned() };
+    let unknown = rt.handle(Some("rg-counsel2"), Some("p"), None, Some("unknown-revise"), nothing).unwrap_err();
+    assert_eq!(siblings.to_string().replace(&label, "m-9999"), unknown.to_string());
+    assert!(!siblings.to_string().contains("Second words"), "{siblings}");
+    for (scope, id) in [("person", "person-revise"), (&*format!("m:{}", sibling.id), "sibling-revise")] {
+        assert!(ledger.operation_receipt_get(scope, id).unwrap().is_none());
+    }
+    assert!(announced(&mut rx).is_empty());
+    drop(rt);
+
+    // Started again, the Counsel in a new terminal: the receipt replays; an approval of what was
+    // there before sends nothing.
+    let (rt, _) = file_runtime(tmp.path());
+    let ledger = rt.board.ledger();
+    ledger.run_grant_issue("rg-counsel1-again", counsel.id, None, 2, NOW).unwrap();
+    {
+        let slot = &mut *rt.slots();
+        let slot = slot.entry(PaneKey::own(counsel.id)).or_default();
+        slot.live = Some(dummy_live_pane("pane-counsel1", "rg-counsel1-again", telling()));
+    }
+    assert_eq!(rt.handle(Some("rg-counsel1-again"), Some("p"), None, op, revise("Second words.")).unwrap(), reply);
+    // Whether the host's wake was rung since last asked; never waits.
+    let woken = || async {
+        tokio::select! {
+            biased;
+            () = rt.wake.notified() => true,
+            () = std::future::ready(()) => false,
+        }
+    };
+    let _ = woken().await;
+    let mut rx = rt.subscribe();
+    // Stale: no revision named (as of the first), with and without the person's own text; the
+    // first revision, likewise; one not yet written. Each sends nothing, keeps no receipt, wakes
+    // no one, tells the board nothing, and leaves the draft as the Counsel revised it.
+    for (op, reviewed, body) in [
+        ("stale-bare", None, None),
+        ("stale-bare-edited", None, Some("Mine.")),
+        ("stale-0", Some(0), None),
+        ("stale-0-edited", Some(0), Some("Mine.")),
+        ("stale-2", Some(2), None),
+    ] {
+        let call = BoardCall::MessageApprove { message_id: label.clone(), body: body.map(str::to_owned), reviewed };
+        let err = rt.handle(None, Some("p"), None, Some(op), call).unwrap_err();
+        assert!(matches!(&err, BoardError::Refused(why) if why.contains("nothing was sent")), "{op}: {err}");
+        assert!(ledger.operation_receipt_get("person", op).unwrap().is_none(), "{op}");
+    }
+    assert!(!woken().await, "a stale approval wakes no one");
+    assert!(announced(&mut rx).is_empty());
+    assert!(ledger.unread_for_member(chief.id).unwrap().is_empty());
+    let still = ledger.message(draft.id).unwrap().unwrap();
+    assert_eq!(
+        (still.body.as_str(), still.revision, still.withheld),
+        ("Second words.", 1, Some(cf_proto::Withheld::Pending))
+    );
+    // Read by its id, the waiting draft is told whole: to the person, with the revision of the
+    // text read and how that one is approved; to its Counsel, without. It is not in the Chief's
+    // history while it waits.
+    let read = |member: Option<&str>, of: Option<&str>| {
+        let call = BoardCall::History {
+            message_id: Some(label.clone()),
+            of: of.map(str::to_owned),
+            page: None,
+            find: None,
+            tools: false,
+            before: None,
+            limit: None,
+        };
+        match rt.handle(member, Some("p"), None, None, call).unwrap() {
+            BoardReply::History { text, .. } => text,
+            other => panic!("{other:?}"),
+        }
+    };
+    let told =
+        format!("This is revision 1 of {label}. To send exactly this text: cf4 message approve {label} --reviewed 1;");
+    for (member, of) in [(None, None), (None, Some("counsel1"))] {
+        let text = read(member, of);
+        assert!(text.contains(": Second words.") && text.contains(&told), "{of:?}: {text}");
+    }
+    let text = read(Some("rg-counsel1-again"), None);
+    assert!(text.contains("Second words.") && !text.contains("cf4 message approve"), "{text}");
+    let call = BoardCall::History {
+        message_id: Some(label.clone()),
+        of: Some("chief".to_owned()),
+        page: None,
+        find: None,
+        tools: false,
+        before: None,
+        limit: None,
+    };
+    assert!(matches!(rt.handle(None, Some("p"), None, None, call), Err(BoardError::NotFound(_))));
+
+    let sent = rt.handle(None, Some("p"), None, Some("approve-1"), approve(Some(1))).unwrap();
+    assert!(woken().await, "the approval brings the draft to the Chief");
+    assert_eq!(rt.handle(None, Some("p"), None, Some("approve-1"), approve(Some(1))).unwrap(), sent);
+    assert!(rt.handle(None, Some("p"), None, Some("approve-again"), approve(Some(1))).is_err());
+    let brought = ledger.unread_for_member(chief.id).unwrap();
+    assert_eq!(brought.iter().map(|m| (m.id, m.body.as_str())).collect::<Vec<_>>(), [(draft.id, "Second words.")]);
+    let late =
+        rt.handle(Some("rg-counsel1-again"), Some("p"), None, Some("revise-late"), revise("Too late.")).unwrap_err();
+    assert!(matches!(&late, BoardError::Refused(why) if why.contains("already delivered")), "{late}");
+    assert_eq!(ledger.messages_of(p.id).unwrap().len(), 1);
 }

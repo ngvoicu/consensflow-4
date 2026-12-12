@@ -514,7 +514,7 @@ async fn history_by_id_keeps_unread_private_withheld_and_sibling_messages_hidden
     hidden(draft.id, Some("rg-chief"), None);
     hidden(draft.id, None, Some("chief"));
     let sent = rt.board.say(&advisor, &p, "chief", "approved").unwrap();
-    rt.board.message_approve(&Caller::Person, &p, sent.id, None).unwrap();
+    rt.board.message_approve(&Caller::Person, &p, sent.id, None, None).unwrap();
     ledger.mark_read(&[sent.id], NOW).unwrap();
     hidden(sent.id, Some("rg-sibling"), Some("chief"));
 

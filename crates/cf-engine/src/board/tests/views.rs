@@ -191,7 +191,7 @@ fn counsel_is_read_only_and_gates_messages_to_chief_and_leads_for_approval() {
 
     // Non-person callers cannot approve or decline.
     assert!(matches!(
-        l.board.message_approve(&counsel, &l.project, draft_chief.id, None),
+        l.board.message_approve(&counsel, &l.project, draft_chief.id, None, None),
         Err(BoardError::NotAllowed(_))
     ));
     assert!(matches!(
@@ -218,7 +218,7 @@ fn counsel_is_read_only_and_gates_messages_to_chief_and_leads_for_approval() {
         .unwrap();
     l.board.ledger().message_set_withheld(stale_lead_draft.id, Some(cf_proto::Withheld::Pending)).unwrap();
     assert!(matches!(
-        l.board.message_approve(&you, &l.project, stale_lead_draft.id, None),
+        l.board.message_approve(&you, &l.project, stale_lead_draft.id, None, None),
         Err(BoardError::Refused(_))
     ));
     l.board.message_decline(&you, &l.project, stale_lead_draft.id, Some("stale")).unwrap();
@@ -226,7 +226,7 @@ fn counsel_is_read_only_and_gates_messages_to_chief_and_leads_for_approval() {
     // Approving with edited body releases immediately to Chief's inbox!
     let approved = l
         .board
-        .message_approve(&you, &l.project, draft_chief.id, Some("Please review auth.rs before merging."))
+        .message_approve(&you, &l.project, draft_chief.id, Some("Please review auth.rs before merging."), None)
         .unwrap();
     assert_eq!(approved.withheld, None);
     assert_eq!(approved.body, "Please review auth.rs before merging.");
@@ -540,7 +540,7 @@ fn chief_switch_on_approved_counsel_message_redacts_cut_turn_quote_but_marks_it_
     let counsel2_caller = Caller::Member(counsel2.clone());
     let secret = "Secret counsel idea that must not be quoted";
     let draft = demo.board.say(&counsel1_caller, &demo.project, "chief", secret).unwrap();
-    let approved = demo.board.message_approve(&you, &demo.project, draft.id, None).unwrap();
+    let approved = demo.board.message_approve(&you, &demo.project, draft.id, None, None).unwrap();
     // The Chief had read it in the turn that was cut.
     let read = demo.board.inbox(&demo.chief, &demo.project).unwrap();
     assert!(read.iter().any(|m| m.id == approved.id), "{read:?}");
@@ -625,4 +625,162 @@ fn chief_switch_cut_turn_brief_still_quotes_a_non_counsel_message() {
         .unwrap();
     assert!(handover.body.contains("Person brief to keep quoting"), "{}", handover.body);
     assert!(handover.body.contains("the user"), "{}", handover.body);
+}
+
+/// `T-606`: a Counsel writes its own draft to the Chief again, in place, while it waits for the
+/// person: the same message, sender, recipient and place in line, its revision one more, and
+/// nothing delivered, read or acknowledged. Nobody else writes it again, nor any message that no
+/// longer waits. The person's approval sends only the revision reviewed: one of before, or one
+/// that names none of a revised draft, sends nothing, even with the person's own text.
+#[test]
+fn counsel_revises_its_own_waiting_draft_in_place_and_approval_sends_only_the_revision_reviewed() {
+    let demo = demo();
+    let you = Caller::Person;
+    let add = |project: &Project, name: &str, role: MemberRole, pass: &str| {
+        demo.board.member_add(&you, project, name, role, "pi", None, &[], pass).unwrap();
+        demo.board.caller(Some(pass)).unwrap()
+    };
+    let counsel = add(&demo.project, "counsel", MemberRole::Counsel, "p-c1");
+    let sibling = add(&demo.project, "counsel2", MemberRole::Counsel, "p-c2");
+    let other = demo.board.project_add(&you, "/work/other", None).unwrap();
+    add(&other, "chief", MemberRole::Chief, "p-other-chief");
+    let other_counsel = add(&other, "counsel", MemberRole::Counsel, "p-other-c");
+    let ledger = demo.board.ledger();
+    let chief_id = member_of(&demo.chief).id;
+    let say = |who: &Caller, body: &str| demo.board.say(who, &demo.project, "chief", body).unwrap();
+
+    // Decisions taken before: one approved, one declined. A draft of the sibling's waits too.
+    let approved_before = say(&counsel, "Approved before.");
+    demo.board.message_approve(&you, &demo.project, approved_before.id, None, None).unwrap();
+    let declined_before = say(&counsel, "Declined before.");
+    demo.board.message_decline(&you, &demo.project, declined_before.id, None).unwrap();
+    let siblings = say(&sibling, "Sibling's draft.");
+    let draft = say(&counsel, "First words.");
+    let to_you = demo.board.say(&counsel, &demo.project, "you", "Straight to you.").unwrap();
+    let in_store = |id: i64| ledger.message(id).unwrap().unwrap();
+    let decided = [in_store(approved_before.id), in_store(declined_before.id), in_store(siblings.id)];
+    let count = || ledger.messages_of(demo.project.id).unwrap().len();
+    let waiting = || ledger.pending_approvals(demo.project.id).unwrap().iter().map(|m| m.id).collect::<Vec<_>>();
+    let (messages_before, waiting_before) = (count(), waiting());
+    assert_eq!(waiting_before, [siblings.id, draft.id]);
+    let chief_unread = || ledger.unread_for_member(chief_id).unwrap();
+    let counsel_unread = || ledger.unread_for_member(member_of(&counsel).id).unwrap();
+    let (chief_before, counsel_before) = (chief_unread(), counsel_unread());
+    assert_eq!(demo.board.message_view(&draft).unwrap().revision, Some(0));
+
+    // Written again: the same message, waiting still, nothing delivered nor acknowledged.
+    let revised = demo.board.message_revise(&counsel, &demo.project, draft.id, "  Second words.  ").unwrap();
+    assert_eq!(
+        (revised.id, revised.from, revised.to, revised.kind, revised.withheld, revised.read_at_ms),
+        (draft.id, draft.from, draft.to, draft.kind, Some(cf_proto::Withheld::Pending), None)
+    );
+    assert_eq!((revised.body.as_str(), revised.revision), ("Second words.", 1));
+    assert_eq!(in_store(draft.id), revised);
+    assert_eq!(demo.board.message_view(&revised).unwrap().revision, Some(1));
+    assert_eq!((count(), waiting()), (messages_before, waiting_before.clone()));
+    assert_eq!((chief_unread(), counsel_unread()), (chief_before.clone(), counsel_before.clone()));
+    // The same text again changes nothing.
+    let same = demo.board.message_revise(&counsel, &demo.project, draft.id, "Second words.").unwrap();
+    assert_eq!(same.revision, 1);
+
+    // Nobody else writes it again, and nobody is told whether another's draft is there.
+    let not_yours = |id: i64| format!("{} is not a draft of yours on this board", message_label(id));
+    let refusal = |who: &Caller, project: &Project, id: i64, body: &str| {
+        demo.board.message_revise(who, project, id, body).unwrap_err()
+    };
+    for who in [&you, &demo.chief, &demo.worker] {
+        assert!(matches!(refusal(who, &demo.project, draft.id, "x"), BoardError::NotAllowed(_)), "{who:?}");
+    }
+    assert!(matches!(refusal(&counsel, &other, draft.id, "x"), BoardError::NotAllowed(_)));
+    let unknown = |who: &Caller, project: &Project, id: i64| match refusal(who, project, id, "x") {
+        BoardError::NotFound(why) => assert_eq!(why, not_yours(id)),
+        other => panic!("{other:?}"),
+    };
+    unknown(&sibling, &demo.project, draft.id);
+    unknown(&counsel, &demo.project, siblings.id);
+    unknown(&other_counsel, &other, draft.id);
+    unknown(&counsel, &demo.project, 9_999);
+    assert!(matches!(refusal(&counsel, &demo.project, draft.id, "  \n "), BoardError::Refused(_)));
+    // Nor a message that no longer waits, nor one to anybody but the Chief.
+    let why = |id: i64| match refusal(&counsel, &demo.project, id, "x") {
+        BoardError::Refused(why) => why,
+        other => panic!("{other:?}"),
+    };
+    assert!(why(approved_before.id).contains("already delivered"), "{}", why(approved_before.id));
+    assert!(why(declined_before.id).contains("declined"), "{}", why(declined_before.id));
+    assert!(why(to_you.id).contains("already delivered"), "{}", why(to_you.id));
+    let to_worker = ledger
+        .message_add(
+            &cf_ledger::NewMessage {
+                project_id: demo.project.id,
+                to: Party::Member(member_of(&demo.worker).id),
+                from: Party::Member(member_of(&counsel).id),
+                task_id: None,
+                kind: MessageKind::Note,
+                body: "An old draft to a worker.",
+                reply_to: None,
+            },
+            2_000,
+        )
+        .unwrap();
+    ledger.message_set_withheld(to_worker.id, Some(cf_proto::Withheld::Pending)).unwrap();
+    assert!(why(to_worker.id).contains("not a draft to this project's Chief"), "{}", why(to_worker.id));
+    assert_eq!(in_store(to_worker.id).body, "An old draft to a worker.");
+    demo.board.message_decline(&you, &demo.project, to_worker.id, None).unwrap();
+    let counsel_before = counsel_unread();
+
+    // An approval of what was there before the revision sends nothing, with or without the
+    // person's own text; nor one that names no revision, nor one of a revision not yet written.
+    let stale = |reviewed: Option<u32>, body: Option<&str>| match demo
+        .board
+        .message_approve(&you, &demo.project, draft.id, body, reviewed)
+        .unwrap_err()
+    {
+        BoardError::Refused(why) => why,
+        other => panic!("{other:?}"),
+    };
+    let why = stale(None, None);
+    assert!(why.contains("revised by @counsel") && why.contains("approve revision 1"), "{why}");
+    // An approval that names no revision reads as of the first, even with the person's own text.
+    let why = stale(None, Some("The person's edit of the first words."));
+    assert!(why.contains("does not say which revision") && why.contains("nothing was sent"), "{why}");
+    let why = stale(Some(0), Some("The person's edit of the first words."));
+    assert!(why.contains("after revision 0") && why.contains("nothing was sent"), "{why}");
+    let why = stale(Some(2), None);
+    assert!(why.contains("has no revision 2"), "{why}");
+    assert_eq!(in_store(draft.id), revised);
+    assert_eq!(chief_unread(), chief_before);
+
+    // The revision reviewed is sent, once, as it reads; with the person's edit when made of it.
+    let sent = demo.board.message_approve(&you, &demo.project, draft.id, None, Some(1)).unwrap();
+    assert_eq!((sent.body.as_str(), sent.withheld, sent.revision), ("Second words.", None, 1));
+    assert!(matches!(
+        demo.board.message_approve(&you, &demo.project, draft.id, None, Some(1)),
+        Err(BoardError::Refused(_))
+    ));
+    let delivered: Vec<_> = chief_unread().into_iter().filter(|m| m.id == draft.id).collect();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].body, "Second words.");
+    assert!(why_revise_after(&demo, &counsel, draft.id).contains("already delivered"));
+    let edited = say(&counsel, "Third draft.");
+    demo.board.message_revise(&counsel, &demo.project, edited.id, "Third draft, revised.").unwrap();
+    let sent = demo.board.message_approve(&you, &demo.project, edited.id, Some("The person's text."), Some(1)).unwrap();
+    assert_eq!(in_store(edited.id).body, "The person's text.");
+    assert_eq!(sent.body, "The person's text.");
+    // A draft never revised is approved as before, naming no revision (older clients).
+    let plain = say(&counsel, "Never revised.");
+    demo.board.message_approve(&you, &demo.project, plain.id, None, None).unwrap();
+    assert_eq!(in_store(plain.id).withheld, None);
+
+    // The decisions taken before, and the sibling's draft, are as they were; Counsel was told
+    // nothing of any of it.
+    assert_eq!([in_store(approved_before.id), in_store(declined_before.id), in_store(siblings.id)], decided);
+    assert_eq!(counsel_unread(), counsel_before);
+}
+
+fn why_revise_after(demo: &Demo, counsel: &Caller, id: i64) -> String {
+    match demo.board.message_revise(counsel, &demo.project, id, "Too late.").unwrap_err() {
+        BoardError::Refused(why) => why,
+        other => panic!("{other:?}"),
+    }
 }

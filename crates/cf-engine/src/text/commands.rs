@@ -175,6 +175,13 @@ pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
         },
         _ => Command { op: "say", cli: "cf4 say <name> \"<text>\"", what: super::NOTES_GO },
     });
+    if role.is_counsel() {
+        out.push(Command {
+            op: "message_revise",
+            cli: "cf4 message revise <m-n> \"<text>\"",
+            what: "Rewrite your own draft to the Chief in place while it awaits user approval (same id, still held; refused once approved or declined).",
+        });
+    }
     out
 }
 

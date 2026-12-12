@@ -51,7 +51,10 @@ use crate::osc7501::Osc7501Record;
 // older 21 host stays usable): the person's host-wide global rules, `BoardCall::GlobalRulesGet` /
 // `GlobalRulesSet` and `BoardReply::GlobalRules` (its `notified` left out when empty), served by
 // a host that advertises `"global-rules"`. `BoardCall::QuestionDismiss` is likewise additive,
-// served by a host that advertises `"question-dismiss"`.
+// served by a host that advertises `"question-dismiss"`. So are a Counsel's
+// `BoardCall::MessageRevise`, `MessageView::revision` and `MessageApprove::reviewed`, served by a
+// host that advertises `"message-revise"`: a client that sends no `reviewed` approves only a
+// draft never revised.
 pub const PROTOCOL_VERSION: u32 = 21;
 pub const MIN_PROTOCOL_VERSION: u32 = 21;
 /// Hard ceiling on a single client request or chunked replay wire frame (1 MiB, `RM-01`/`RM-02`).
