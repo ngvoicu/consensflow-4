@@ -340,9 +340,39 @@ export function App({
   const { main, folds, present, resolved, gridTemplateColumns, resizing, setFocusedColumn, foldPanel, toggleWorkspaceColumn, unfoldColumn, dividerHandlers } =
     useWorkspaceLayout({ hasBoard: board !== null, hasCounsel: counsels.length > 0, hasShownTerminals });
 
+  // The rail and its floating list share one pointer boundary. ProjectMenu lives outside
+  // that boundary and keeps the list visible until it closes. Only a press changes the fold.
+  const [overProjects, setOverProjects] = useState(false);
+  const wasOnRail = useRef(false);
+  const dismissProjectsPeek = useCallback(() => {
+    setOverProjects(false);
+    if (document.activeElement?.closest(".projects")) {
+      document.querySelector<HTMLElement>(".sidebar .fold-icon")?.focus();
+    }
+  }, []);
+  const toggleProjects = () => {
+    wasOnRail.current = false;
+    setOverProjects(false);
+    foldPanel("projects");
+  };
+  useEffect(() => {
+    if (!overProjects) return;
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || document.querySelector('dialog[open], [role="menu"]')) return;
+      // Hover leaves focus where it was. Don't also send Escape to a terminal or drawer.
+      event.preventDefault();
+      event.stopPropagation();
+      dismissProjectsPeek();
+    };
+    document.addEventListener("keydown", escape, true);
+    return () => document.removeEventListener("keydown", escape, true);
+  }, [overProjects, dismissProjectsPeek]);
+
   const current = projects?.find((one) => one.slug === project);
   const focusProject = (slug: string) =>
-    document.querySelector<HTMLElement>(`.project[data-slug="${CSS.escape(slug)}"] .project-select`)?.focus();
+    document.querySelector<HTMLElement>(
+      folds.projects && !overProjects ? ".sidebar .fold-icon" : `.project[data-slug="${CSS.escape(slug)}"] .project-select`,
+    )?.focus();
   const closeMenu = (back: Back) => {
     const slug = menu?.slug;
     setMenu(null);
@@ -589,22 +619,36 @@ export function App({
         </div>
       ) : null}
 
-      <nav className="sidebar" aria-label="Projects">
+      <nav
+        className="sidebar"
+        aria-label="Projects"
+        onPointerMove={(event) => {
+          if (!folds.projects || event.pointerType === "touch") return;
+          // Folding can fire pointerover under a stationary pointer. Require real movement,
+          // and after Escape on the rail wait for the pointer to leave it before peeking again.
+          if (!overProjects && !wasOnRail.current) setOverProjects(true);
+          wasOnRail.current = !(event.target as Element).closest(".projects");
+        }}
+        onPointerLeave={() => {
+          wasOnRail.current = false;
+          setOverProjects(false);
+        }}
+      >
         <div className="panel-head">
           <h2 className="sidebar-title">Projects</h2>
-          <FoldButton pressed={!folds.projects} what="Projects" to="left" onClick={() => foldPanel("projects")} />
+          <FoldButton pressed={!folds.projects} what="Projects" to="left" onClick={toggleProjects} />
         </div>
         {folds.projects ? (
           <button
             type="button"
             className="col-rail-label"
-            onClick={() => foldPanel("projects")}
+            onClick={toggleProjects}
             title="Expand Projects"
           >
             Projects
           </button>
         ) : null}
-        <ul className="projects">
+        <ul className="projects" hidden={folds.projects && !overProjects && !menu}>
           {projects?.map((one) => (
             <li
               key={one.slug}
@@ -623,6 +667,7 @@ export function App({
                 aria-current={one.slug === project ? "true" : undefined}
                 aria-haspopup="menu"
                 onClick={() => {
+                  if (folds.projects) dismissProjectsPeek();
                   setProject(one.slug);
                   setOpenTask(null);
                   setDialog(null);
