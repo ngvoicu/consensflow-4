@@ -373,6 +373,19 @@ pub fn sh_quoted(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
 }
 
+/// How a provider's refusal relates to the model's usual quota bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuotaScope {
+    /// Use the adapter's usual `quota_bucket` rule.
+    Bucket,
+    /// A named model family. This is a fixed, display-safe bucket key from the adapter.
+    Model(&'static str),
+    /// All models on this harness, including members without a model pick.
+    Account,
+    /// No evidence for sharing this refusal.
+    Member,
+}
+
 /// A command of the harness's own that says when its spent quota resets, and how what it prints
 /// is read (`A11-16`). The host runs it, off the turn and within a short bound, only after a
 /// quota refusal whose record said no reset; nothing here runs anything.
@@ -542,6 +555,15 @@ pub trait Harness: Send + Sync {
     /// adapter reads none (the refusal is then any other error of the harness's).
     fn record_refusal(&self, _text: &str) -> Option<record::Refusal> {
         None
+    }
+    /// A refusal on the harness's error status line, when no record supplied one.
+    fn status_refusal(&self, said: &str, now_ms: u64) -> Option<record::Refusal> {
+        record::Refusal::of(None, None, said, Some(now_ms))
+    }
+    /// The scope of a quota or credit refusal. Only adapters with more specific evidence
+    /// override the ordinary bucket rule.
+    fn quota_scope(&self, _model: Option<&str>, _refusal: &record::Refusal) -> QuotaScope {
+        QuotaScope::Bucket
     }
     /// The error the last turn of the conversation whose record is `text` ended in, whatever it
     /// was (a refusal among them), as one walk with [`Harness::record_refusal`] reads it: what
@@ -992,10 +1014,10 @@ mod tests {
                 _ => &[],
             };
             assert_eq!(meta.login_args, login, "{}", meta.id);
-            // One account's quota on each harness but agy, whose Gemini and other models are
-            // counted apart, and pi, whose providers are the person's own, many.
+            // Claude and agy count models separately. Pi has many user-chosen providers.
             let buckets: [Option<&str>; 4] = match meta.id {
-                "claude" | "codex" | "muse" | "devin" => [Some("default"); 4],
+                "claude" => [None, None, None, Some("Opus")],
+                "codex" | "muse" | "devin" => [Some("default"); 4],
                 "agy" => [None, Some("gemini-"), Some("gemini-"), Some("3p-")],
                 _ => [None; 4],
             };

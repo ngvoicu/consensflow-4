@@ -6,6 +6,7 @@
 //! project's own folder, which the person trusts in Claude Code once, as for their own use. A
 //! team member acts without asking first, in Claude Code's own mode for it.
 
+mod quota;
 mod record;
 
 use crate::{
@@ -331,9 +332,16 @@ impl Harness for Claude {
     fn record_turn_error(&self, text: &str) -> Option<crate::record::TurnError> {
         record::turn_error(text)
     }
-    /// One account's quota and credit, whatever model a member runs on.
-    fn quota_bucket(&self, _model: Option<&str>) -> Option<&'static str> {
-        Some("default")
+    fn status_refusal(&self, said: &str, now_ms: u64) -> Option<crate::record::Refusal> {
+        record::api_refusal(None, None, said, Some(now_ms))
+    }
+
+    fn quota_bucket(&self, model: Option<&str>) -> Option<&'static str> {
+        quota::family(model?)
+    }
+
+    fn quota_scope(&self, model: Option<&str>, refusal: &crate::record::Refusal) -> crate::QuotaScope {
+        quota::scope(model, refusal)
     }
 
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {

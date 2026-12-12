@@ -719,9 +719,8 @@ impl BoardRuntime {
             return;
         }
         let now_ms = self.wall_now();
-        let refused = refusal.as_ref().map(|refusal| Refused::of(refusal, now_ms));
-        let cooldown =
-            refusal.as_ref().zip(refused.as_ref()).map(|(raw, r)| Refused::cooldown(raw, now_ms, r.reason.as_str()));
+        let refused = refusal.as_ref().map(|refusal| self.refused(key.member, refusal, now_ms));
+        let cooldown = refused.as_ref().map(Refused::cooldown);
         // What its harness said of it (its terminal's status line), else what its record says the
         // turn ended in.
         let mut said = said.or_else(|| turn_error.filter(|_| refused.is_none()).map(|error| error.said));
@@ -821,7 +820,7 @@ impl BoardRuntime {
             Cooldown {
                 until_ms: now_ms.saturating_add_ms(DEFAULT_QUOTA_COOLDOWN_MS),
                 reason: REPEATED_ERRORS,
-                share_bucket: false,
+                scope: QuotaScope::Member,
             },
         );
         tracing::info!(member_id = member.id, "harness errors in a row: member rests");
@@ -940,8 +939,8 @@ impl BoardRuntime {
         }
         if let Some(refusal) = refusal {
             let now_ms = self.wall_now();
-            let refused = Refused::of(&refusal, now_ms);
-            let cooldown = Refused::cooldown(&refusal, now_ms, &refused.reason);
+            let refused = self.refused(key.member, &refusal, now_ms);
+            let cooldown = refused.cooldown();
             if self.moved_to_backup_for(key, &refused.why(), Some(pane_id), Some(cooldown))
                 == FailoverOutcome::NotEligible
             {
@@ -1100,8 +1099,8 @@ impl BoardRuntime {
                 return;
             }
             let now_ms = me.wall_now();
-            let refused = Refused::of(&refusal, now_ms);
-            let cooldown = Refused::cooldown(&refusal, now_ms, &refused.reason);
+            let refused = me.refused(key.member, &refusal, now_ms);
+            let cooldown = refused.cooldown();
             let until = cooldown.until_ms;
             if me.moved_to_backup_for(key, &refused.why(), Some(&pane_id), Some(cooldown))
                 != FailoverOutcome::NotEligible
@@ -1221,7 +1220,7 @@ impl BoardRuntime {
     }
 
     /// The refusal `said` tells, as `key`'s harness said its error in its terminal, written now
-    /// ([`cf_harness::record::Refusal::of`]): a spent quota's reset where its words say it, else
+    /// ([`cf_harness::Harness::status_refusal`]): a spent quota's reset where its words say it, else
     /// as its harness's own command says it, where its adapter knows one, as
     /// [`Self::refusal_in`] asks it. The harness is the one `record` was read of, else the one
     /// `key`'s member runs. None where it is no refusal.
@@ -1231,17 +1230,17 @@ impl BoardRuntime {
         record: Option<&TerminalRecord>,
         said: &str,
     ) -> Option<cf_harness::record::Refusal> {
-        let mut refusal = cf_harness::record::Refusal::of(None, None, said, Some(self.board.now()))?;
+        let current;
+        let (harness, text, member) = match record {
+            Some(TerminalRecord { harness, text, member }) => (harness, Some(text.as_str()), member),
+            None => {
+                current = self.board.ledger().member(key.member).ok().flatten()?;
+                (self.harnesses.get(current.harness.as_str())?, None, &current)
+            }
+        };
+        let mut refusal = harness.status_refusal(said, self.board.now())?;
         if refusal.refused == cf_harness::record::Refused::Quota && refusal.resets_at_ms.is_none() {
-            refusal.resets_at_ms = match record {
-                Some(TerminalRecord { harness, text, member }) => {
-                    self.quota_reset_asked(harness.as_ref(), Some(text), member)
-                }
-                None => self.board.ledger().member(key.member).ok().flatten().and_then(|member| {
-                    let harness = self.harnesses.get(member.harness.as_str())?;
-                    self.quota_reset_asked(harness.as_ref(), None, &member)
-                }),
-            };
+            refusal.resets_at_ms = self.quota_reset_asked(harness.as_ref(), text, member);
         }
         Some(refusal)
     }

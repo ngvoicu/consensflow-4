@@ -4,6 +4,16 @@
 
 use super::*;
 
+/// A fixed heading emitted by `Refused::of` for model or account limits.
+fn scoped_heading(reason: &str) -> Option<&str> {
+    reason.split_once(ROUTING_PAUSE).map(|(heading, _)| heading)
+}
+
+/// Legacy rows have no scope. A member's own rest never belongs to its siblings.
+fn member_only(reason: &str) -> bool {
+    reason.starts_with("switched to backup by ") || matches!(reason, REPEATED_ERRORS | "model unavailable or moved")
+}
+
 impl BoardRuntime {
     /// Two-phase stop-confirmed backup failover (`ARCH-03`) for callers NOT holding `self.turn`:
     ///
@@ -88,27 +98,32 @@ impl BoardRuntime {
     }
 
     /// Rests `member_id` until `cooldown.until_ms`, never shortening a longer rest it is on.
-    /// Where the rest is the account's (`share_bucket`: a provider's quota or credit refusal),
-    /// the members of its project running the same harness on the same quota bucket
+    /// On a shared rest the members of its project running the same harness on the same limit
     /// ([`cf_harness::Harness::quota_bucket`], by the model each runs on) rest with it, each
     /// to the later of the two: they would be refused the same. Of those, only the members a
     /// rest holds work back from: a lead, a member that takes tasks, and a backup of either;
     /// the Chief and Counsel are given nothing by a rest (`slot_runner`, `backup_to_use`).
-    /// A harness with no bucket (`None`) keeps the rest to the member.
+    /// Without a known bucket only an explicit account refusal is shared.
     pub(super) fn record_refusal_cooldown(&self, member_id: i64, cooldown: Cooldown<'_>) {
         let ledger = self.board.ledger();
         let Ok(Some(source)) = ledger.member(member_id) else {
             return;
         };
         let mut rested = self.rest_at_least(&source, cooldown);
-        let bucket = if cooldown.share_bucket { self.quota_bucket_of(&source) } else { None };
+        let bucket = match cooldown.scope {
+            QuotaScope::Bucket => self.quota_bucket_of(&source),
+            QuotaScope::Model(name) => Some(name),
+            QuotaScope::Account => Some("account"),
+            QuotaScope::Member => None,
+        };
         if let Some(bucket) = bucket {
             let siblings = ledger.members(source.project_id).unwrap_or_default();
             for sibling in siblings
                 .iter()
                 .filter(|m| !m.left && m.id != source.id && m.harness == source.harness && m.role.holds_work())
             {
-                if self.quota_bucket_of(sibling) == Some(bucket) && self.rest_at_least(sibling, cooldown) {
+                let shared = cooldown.scope == QuotaScope::Account || self.quota_bucket_of(sibling) == Some(bucket);
+                if shared && self.rest_at_least(sibling, cooldown) {
                     tracing::info!(
                         member_id = sibling.id,
                         from_member = source.id,
@@ -134,21 +149,45 @@ impl BoardRuntime {
     /// it in line (`Board::clear_cooldown`). A harness with no bucket (`None`) clears the
     /// member alone. Says whose rests it cleared: the member's first.
     pub(super) fn clear_bucket_cooldown(&self, member_id: i64) -> Vec<i64> {
+        let rest = self.board.active_cooldown(member_id).ok().flatten();
         warn_err("clear_cooldown", self.board.clear_cooldown(member_id));
         let mut cleared = vec![member_id];
         let ledger = self.board.ledger();
         let Ok(Some(source)) = ledger.member(member_id) else {
             return cleared;
         };
-        let Some(bucket) = self.quota_bucket_of(&source) else {
+        // The ledger stores one reason per member. Match only our own scoped headings:
+        // a credit top-up clears credit rests, never a separate model or manual hold.
+        let reason = rest.as_ref().map_or("", |c| c.reason.as_str());
+        if member_only(reason) {
             return cleared;
-        };
+        }
+        let heading = scoped_heading(reason);
+        let bucket = self.quota_bucket_of(&source);
+        if heading.is_none() && bucket.is_none() {
+            return cleared;
+        }
         let siblings = ledger.members(source.project_id).unwrap_or_default();
         // Any role: a Chief or Counsel a refusal of its own rested on the same bucket is freed
         // with it too; one that rests not is left alone.
         for sibling in siblings.iter().filter(|m| !m.left && m.id != source.id && m.harness == source.harness) {
-            let resting = self.board.active_cooldown(sibling.id).ok().flatten().is_some();
-            if resting && self.quota_bucket_of(sibling) == Some(bucket) {
+            let Ok(Some(other)) = self.board.active_cooldown(sibling.id) else {
+                continue;
+            };
+            let shared = match (heading, scoped_heading(&other.reason)) {
+                (Some(a), Some(b)) => {
+                    a == b
+                        && (a.ends_with(" limit reached")
+                            || matches!(a, "account out of credit" | "account quota reached"))
+                }
+                (None, None) => {
+                    !member_only(&other.reason)
+                        && (reason == "account out of credit") == (other.reason == "account out of credit")
+                        && self.quota_bucket_of(sibling) == bucket
+                }
+                _ => false,
+            };
+            if shared {
                 let done = self.board.clear_cooldown(sibling.id);
                 if done.is_ok() {
                     tracing::info!(
@@ -517,7 +556,7 @@ impl BoardRuntime {
                 Cooldown {
                     until_ms: now_ms.saturating_add_ms(MANUAL_COOLDOWN_MS),
                     reason: &by_text,
-                    share_bucket: false,
+                    scope: QuotaScope::Member,
                 },
             );
             warn_err("clear_backup_cooldown", board.clear_cooldown(backup.id));

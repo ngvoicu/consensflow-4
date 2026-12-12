@@ -366,7 +366,7 @@ fn latched(rt: &BoardRuntime, key: PaneKey) -> bool {
 #[test]
 fn only_a_spent_quota_sets_a_recovery_for_a_terminal_whose_error_stood() {
     use cf_harness::record::Refused as R;
-    let cooldown = Cooldown { until_ms: NOW_EPOCH.saturating_add_ms(5), reason: "spent", share_bucket: true };
+    let cooldown = Cooldown { until_ms: NOW_EPOCH.saturating_add_ms(5), reason: "spent", scope: QuotaScope::Bucket };
     // At the reset its record said, whatever the member's rest is.
     let reset = Some(NOW_EPOCH.saturating_add_ms(3_600_000));
     assert_eq!(quota_recovery_at(Some(&refusal(R::Quota)), Some(cooldown), NOW_EPOCH), reset);
@@ -376,7 +376,8 @@ fn only_a_spent_quota_sets_a_recovery_for_a_terminal_whose_error_stood() {
     // An error that is no provider's refusal.
     assert_eq!(quota_recovery_at(None, None, NOW_EPOCH), None);
     let quota = refusal(R::Quota);
-    let rest = Refused::cooldown(&quota, NOW_EPOCH, "spent");
+    let refused = Refused::of(&quota, NOW_EPOCH, QuotaScope::Bucket);
+    let rest = refused.cooldown();
     assert_eq!(quota_recovery_at(Some(&quota), Some(rest), NOW_EPOCH), reset);
 }
 
@@ -539,7 +540,11 @@ async fn try_again_now_starts_again_a_terminal_left_in_a_credit_refusal_and_no_t
     assert!(rt.board.active_cooldown(w2.id).unwrap().is_some());
     assert_eq!(armed(&rt, spent), None);
     assert_eq!(
-        quota_recovery_at(Some(&credits), Some(Refused::cooldown(&credits, NOW_EPOCH, "spent")), NOW_EPOCH),
+        quota_recovery_at(
+            Some(&credits),
+            Some(Refused::of(&credits, NOW_EPOCH, QuotaScope::Bucket).cooldown()),
+            NOW_EPOCH
+        ),
         None
     );
 

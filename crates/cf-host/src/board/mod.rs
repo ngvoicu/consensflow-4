@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use cf_base::env::Env;
 use cf_base::time::SystemClock;
 use cf_engine::{text, Board, BoardError, Caller, GaveUp, Hold, Step, Telling, Trouble, Way};
-use cf_harness::{Conversation, DeliveryDoor, Harness, McpServer, MemberLaunch, Named};
+use cf_harness::{Conversation, DeliveryDoor, Harness, McpServer, MemberLaunch, Named, QuotaScope};
 use cf_ledger::{Ledger, Member, Party, Project};
 use cf_panes::{PaneConfig, PaneHandle, PaneLifecycleEvent};
 use cf_proto::board::{parse_label, HarnessView};
@@ -647,15 +647,64 @@ const MAX_ACCOUNT_COOLDOWN_MS: u64 = 60 * 60 * 1000;
 /// acts ("Try again now" or changing the member's model) (`TEAM-34`).
 const MANUAL_COOLDOWN_MS: u64 = 24 * 60 * 60 * 1000;
 
+/// Separates the fixed limit heading from the duration in persisted scoped reasons.
+/// A manual retry uses the heading to distinguish account, model and member holds.
+const ROUTING_PAUSE: &str = " · routing pause ";
+
 /// Why a member cannot go on, from its provider's refusal, in the board's words (when a limit
 /// resets, where its record says), and what its harness wrote of it.
 struct Refused {
     reason: String,
     said: String,
+    until_ms: EpochMs,
+    scope: QuotaScope,
+}
+
+impl BoardRuntime {
+    fn refused(&self, id: i64, refusal: &cf_harness::record::Refusal, now: EpochMs) -> Refused {
+        let scope = self
+            .board
+            .ledger()
+            .member(id)
+            .ok()
+            .flatten()
+            .and_then(|member| {
+                let harness = self.harnesses.get(member.harness.as_str())?;
+                Some(harness.quota_scope(self.runs_on(&member).model.as_deref(), refusal))
+            })
+            .unwrap_or(QuotaScope::Member);
+        Refused::of(refusal, now, scope)
+    }
 }
 
 impl Refused {
-    fn of(refusal: &cf_harness::record::Refusal, now: EpochMs) -> Self {
+    fn of(refusal: &cf_harness::record::Refusal, now: EpochMs, scope: QuotaScope) -> Self {
+        use cf_harness::record::Refused as R;
+        let until_ms = Self::cooldown_until(refusal, now);
+        let scope = if refusal.refused == R::ModelUnavailable { QuotaScope::Member } else { scope };
+        // A scoped refusal may also become the reason on a swapped Lead's backup row.
+        // Keep only an adapter's fixed name and the two distinct clocks, never raw API text.
+        if scope != QuotaScope::Bucket && refusal.refused != R::ModelUnavailable {
+            let heading = match (refusal.refused, scope) {
+                (R::Credits, _) => "account out of credit".to_owned(),
+                (_, QuotaScope::Account) => "account quota reached".to_owned(),
+                (_, QuotaScope::Model(name)) => format!("{name} limit reached"),
+                _ => "quota reached".to_owned(),
+            };
+            let minutes = until_ms.saturating_sub(now).div_ceil(60_000);
+            let mut reason = format!("{heading}{ROUTING_PAUSE}{minutes} min");
+            if refusal.refused == R::Quota {
+                if let Some(at) = refusal.resets_at_ms.map(EpochMs::from_raw).filter(|at| *at > now) {
+                    let mins = at.saturating_sub(now).div_ceil(60_000);
+                    reason.push_str(&format!(
+                        " · provider reset about {} h {} min after refusal",
+                        mins / 60,
+                        mins % 60
+                    ));
+                }
+            }
+            return Self { reason, said: heading, until_ms, scope };
+        }
         let reason = match refusal.refused {
             cf_harness::record::Refused::Quota => {
                 match refusal.resets_at_ms.map(EpochMs::from_raw).filter(|at| *at > now) {
@@ -669,7 +718,7 @@ impl Refused {
             cf_harness::record::Refused::Credits => "account out of credit".to_owned(),
             cf_harness::record::Refused::ModelUnavailable => "model unavailable or moved".to_owned(),
         };
-        Self { reason, said: refusal.said.clone() }
+        Self { reason, said: refusal.said.clone(), until_ms, scope }
     }
 
     /// Epoch timestamp until which routed tasks should bypass this member for its backup (`TEAM-34`):
@@ -683,23 +732,18 @@ impl Refused {
         }
     }
 
-    /// The rest a refusal puts its member on, said as `reason`: a spent quota or credit is the
-    /// account's, and the members running the same harness on the same quota bucket rest with
-    /// it; a model that is unavailable or moved is the member's alone.
-    fn cooldown<'a>(refusal: &cf_harness::record::Refusal, now: EpochMs, reason: &'a str) -> Cooldown<'a> {
-        Cooldown {
-            until_ms: Self::cooldown_until(refusal, now),
-            reason,
-            share_bucket: matches!(
-                refusal.refused,
-                cf_harness::record::Refused::Quota | cf_harness::record::Refused::Credits
-            ),
-        }
+    fn cooldown(&self) -> Cooldown<'_> {
+        Cooldown { until_ms: self.until_ms, reason: &self.reason, scope: self.scope }
     }
 
-    /// Both, on one line, for a task moved to a backup.
+    /// Scoped reasons already contain the safe heading. Other refusals retain the
+    /// harness's one-line explanation for a task moved to a backup.
     fn why(&self) -> String {
-        format!("{}: {}", self.reason, self.said)
+        if self.reason.contains(ROUTING_PAUSE) {
+            self.reason.clone()
+        } else {
+            format!("{}: {}", self.reason, self.said)
+        }
     }
 }
 
@@ -735,7 +779,7 @@ fn quota_recovery_at(
 struct Cooldown<'a> {
     until_ms: EpochMs,
     reason: &'a str,
-    share_bucket: bool,
+    scope: QuotaScope,
 }
 
 /// How long a harness may wait to be signed in before its member is taken not to be able to

@@ -363,20 +363,28 @@ fn failure(text: &str) -> crate::record::TurnFailure {
             field(line, "apiErrorStatus").and_then(Value::as_u64).and_then(|status| u16::try_from(status).ok());
         let at_ms = text_of(line, "timestamp").and_then(iso_ms);
         last.erred(&words, at_ms);
-        last.refusal = crate::record::refused_for(status, text_of(line, "error"), &words).map(|refused| {
-            let (shown, resets_at_ms) = if refused == crate::record::Refused::Quota {
-                match trailing_reset(&words) {
-                    Some((prefix, ms)) => (prefix, Some(ms)),
-                    // Its words say the time of day instead, read from when the line was written.
-                    None => (words.as_str(), at_ms.and_then(|anchor_ms| text_reset(&words, anchor_ms))),
-                }
-            } else {
-                (words.as_str(), None)
-            };
-            crate::record::Refusal { refused, said: crate::record::one_line(shown), at_ms, resets_at_ms }
-        });
+        last.refusal = api_refusal(status, text_of(line, "error"), &words, at_ms);
     }
     last
+}
+
+/// Only the marked API error or a harness error status can supply these words.
+pub(super) fn api_refusal(
+    status: Option<u16>,
+    code: Option<&str>,
+    words: &str,
+    at_ms: Option<u64>,
+) -> Option<crate::record::Refusal> {
+    use crate::record::{one_line, refused_for, resets_in_ms, Refusal, Refused};
+
+    let (shown, epoch) = trailing_reset(words).map_or((words, None), |(prefix, ms)| (prefix, Some(ms)));
+    let refused = refused_for(status, code, words).or_else(|| super::quota::limit(shown).map(|_| Refused::Quota))?;
+    let resets_at_ms = if refused == Refused::Quota {
+        epoch.or_else(|| at_ms.and_then(|at| text_reset(words, at).or_else(|| resets_in_ms(words, at))))
+    } else {
+        None
+    };
+    Some(Refusal { refused, said: one_line(shown), at_ms, resets_at_ms })
 }
 
 /// When a subscription's usage limit resets, where Claude Code's words end in it: `…|<seconds

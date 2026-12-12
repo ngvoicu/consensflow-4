@@ -187,7 +187,7 @@ async fn unavailable_model_refusal_records_cooldown_shown_in_member_view_and_cle
         at_ms: Some(10_000),
         resets_at_ms: None,
     };
-    let refused = Refused::of(&refusal, EpochMs::from_raw(10_000));
+    let refused = Refused::of(&refusal, EpochMs::from_raw(10_000), QuotaScope::Bucket);
     assert!(refused.reason.contains("unavailable or moved"), "{}", refused.reason);
     let until = Refused::cooldown_until(&refusal, EpochMs::from_raw(10_000)).as_u64();
     assert_eq!(until, 10_000 + MANUAL_COOLDOWN_MS);
@@ -215,13 +215,18 @@ fn rest_of(rt: &BoardRuntime, member: &cf_ledger::Member) -> Option<(u64, String
     rt.board.active_cooldown(member.id).unwrap().map(|c| (c.until_ms, c.reason))
 }
 
+fn bucket_rest<'a>(refusal: &cf_harness::record::Refusal, now: EpochMs, reason: &'a str) -> Cooldown<'a> {
+    let refused = Refused::of(refusal, now, QuotaScope::Bucket);
+    Cooldown { until_ms: refused.until_ms, reason, scope: refused.scope }
+}
+
 #[test]
 fn only_a_spent_quota_or_credit_is_shared_with_the_bucket() {
     use cf_harness::record::Refused as R;
     for (refused, shared) in [(R::Quota, true), (R::Credits, true), (R::ModelUnavailable, false)] {
         let refusal = refusal(refused);
-        let cooldown = Refused::cooldown(&refusal, NOW_EPOCH, "why");
-        assert_eq!(cooldown.share_bucket, shared, "{refused:?}");
+        let cooldown = bucket_rest(&refusal, NOW_EPOCH, "why");
+        assert_eq!(cooldown.scope == QuotaScope::Bucket, shared, "{refused:?}");
         assert_eq!(cooldown.until_ms, Refused::cooldown_until(&refusal, NOW_EPOCH), "{refused:?}");
     }
 }
@@ -253,7 +258,7 @@ async fn a_spent_quota_rests_every_member_that_holds_work_on_the_same_harness_an
     for refused in [cf_harness::record::Refused::Quota, cf_harness::record::Refused::Credits] {
         let refusal = refusal(refused);
         let until = Refused::cooldown_until(&refusal, NOW_EPOCH).as_u64();
-        rt.record_refusal_cooldown(source.id, Refused::cooldown(&refusal, NOW_EPOCH, "spent"));
+        rt.record_refusal_cooldown(source.id, bucket_rest(&refusal, NOW_EPOCH, "spent"));
         for rests in [&source, &source_backup, &idle, &fe, &lead, &lead_backup] {
             assert_eq!(rest_of(&rt, rests), Some((until, "spent".to_owned())), "{} on {refused:?}", rests.name);
         }
@@ -280,14 +285,14 @@ async fn a_spent_gemini_quota_on_agy_rests_its_gemini_siblings_and_no_member_on_
 
     rt.record_refusal_cooldown(
         gemini.id,
-        Cooldown { until_ms: NOW_EPOCH.saturating_add_ms(1_000), reason: "gemini spent", share_bucket: true },
+        Cooldown { until_ms: NOW_EPOCH.saturating_add_ms(1_000), reason: "gemini spent", scope: QuotaScope::Bucket },
     );
     assert_eq!(rest_of(&rt, &gemini_too), Some((NOW + 1_000, "gemini spent".to_owned())));
     assert_eq!(rest_of(&rt, &on_claude), None);
     assert_eq!(rest_of(&rt, &on_default), None);
 
     // On the harness's own default model the bucket is not known: the rest is the member's.
-    rt.record_refusal_cooldown(on_default.id, Refused::cooldown(&quota, NOW_EPOCH, "spent"));
+    rt.record_refusal_cooldown(on_default.id, bucket_rest(&quota, NOW_EPOCH, "spent"));
     assert!(rest_of(&rt, &on_default).is_some());
     assert_eq!(rest_of(&rt, &gemini_too), Some((NOW + 1_000, "gemini spent".to_owned())));
     assert_eq!(rest_of(&rt, &on_claude), None);
@@ -304,15 +309,12 @@ async fn a_rest_with_no_bucket_an_unavailable_model_or_the_persons_use_backup_is
     let backup = member_on(&rt, &p, "w1-b", MemberRole::Worker, "shared", None, Some(source.id));
     let sibling = member_on(&rt, &p, "w2", MemberRole::Worker, "shared", None, None);
 
-    rt.record_refusal_cooldown(
-        byok.id,
-        Refused::cooldown(&refusal(cf_harness::record::Refused::Quota), NOW_EPOCH, "spent"),
-    );
+    rt.record_refusal_cooldown(byok.id, bucket_rest(&refusal(cf_harness::record::Refused::Quota), NOW_EPOCH, "spent"));
     assert!(rest_of(&rt, &byok).is_some());
     assert_eq!(rest_of(&rt, &byok_too), None);
 
     let gone_model = refusal(cf_harness::record::Refused::ModelUnavailable);
-    rt.record_refusal_cooldown(source.id, Refused::cooldown(&gone_model, NOW_EPOCH, "model unavailable or moved"));
+    rt.record_refusal_cooldown(source.id, bucket_rest(&gone_model, NOW_EPOCH, "model unavailable or moved"));
     assert_eq!(rest_of(&rt, &source).map(|(until, _)| until), Some(NOW + MANUAL_COOLDOWN_MS));
     assert_eq!(rest_of(&rt, &sibling), None);
     assert_eq!(rest_of(&rt, &backup), None);
@@ -340,7 +342,7 @@ fn a_spent_quota_or_credit_rests_routed_work_at_most_an_hour_and_a_terminal_in_i
     // in its error (no backup took its work) is started again only at the reset.
     let two_days = quota_at(NOW, Some(NOW + 48 * HOUR));
     assert_eq!(until(&two_days), NOW + MAX_ACCOUNT_COOLDOWN_MS);
-    let rest = Refused::cooldown(&two_days, NOW_EPOCH, "spent");
+    let rest = bucket_rest(&two_days, NOW_EPOCH, "spent");
     assert_eq!(rest.until_ms.as_u64(), NOW + HOUR);
     assert_eq!(quota_recovery_at(Some(&two_days), Some(rest), NOW_EPOCH), Some(EpochMs::from_raw(NOW + 48 * HOUR)));
     // A reset within the hour is kept as said; none said, or one already past, is the fallback.
@@ -375,7 +377,7 @@ async fn a_member_on_a_long_quota_reset_is_tried_again_by_the_next_task_after_an
         let at = EpochMs::from_raw(now);
         let weekly = quota_at(now, Some(now + 7 * MANUAL_COOLDOWN_MS));
         let key = routed_task_on(&rt, &p, &primary);
-        let cooldown = Refused::cooldown(&weekly, at, "spent");
+        let cooldown = bucket_rest(&weekly, at, "spent");
         assert_eq!(rt.moved_to_backup_for(key, "quota reached", None, Some(cooldown)), FailoverOutcome::Moved);
         assert_eq!(assignee(key), Some(backup.id), "round {round}");
         assert_eq!(rt.moved_to_backup_for(key, "quota reached", None, Some(cooldown)), FailoverOutcome::NotEligible);
@@ -394,13 +396,13 @@ async fn a_member_on_a_long_quota_reset_is_tried_again_by_the_next_task_after_an
     // stays with the member, which rests an hour more.
     let taken = routed_task_on(&rt, &p, &primary);
     let weekly = quota_at(now, Some(now + 7 * MANUAL_COOLDOWN_MS));
-    let cooldown = Refused::cooldown(&weekly, EpochMs::from_raw(now), "spent");
+    let cooldown = bucket_rest(&weekly, EpochMs::from_raw(now), "spent");
     assert_eq!(rt.moved_to_backup_for(taken, "quota reached", None, Some(cooldown)), FailoverOutcome::Moved);
     clock.advance(MAX_ACCOUNT_COOLDOWN_MS);
     now += MAX_ACCOUNT_COOLDOWN_MS;
     let key = routed_task_on(&rt, &p, &primary);
     let weekly = quota_at(now, Some(now + 7 * MANUAL_COOLDOWN_MS));
-    let cooldown = Refused::cooldown(&weekly, EpochMs::from_raw(now), "spent");
+    let cooldown = bucket_rest(&weekly, EpochMs::from_raw(now), "spent");
     assert_eq!(rt.moved_to_backup_for(key, "quota reached", None, Some(cooldown)), FailoverOutcome::NotEligible);
     assert_eq!((assignee(taken), assignee(key)), (Some(backup.id), Some(primary.id)));
     assert_eq!(rest_of(&rt, &primary), Some((now + MAX_ACCOUNT_COOLDOWN_MS, "spent".to_owned())));
@@ -410,7 +412,7 @@ async fn a_member_on_a_long_quota_reset_is_tried_again_by_the_next_task_after_an
     let at = EpochMs::from_raw(now);
     let weekly = quota_at(now, Some(now + 7 * MANUAL_COOLDOWN_MS));
     let key = routed_task_on(&rt, &p, &sibling);
-    let cooldown = Refused::cooldown(&weekly, at, "spent");
+    let cooldown = bucket_rest(&weekly, at, "spent");
     assert_eq!(rt.moved_to_backup_for(key, "quota reached", None, Some(cooldown)), FailoverOutcome::NotEligible);
     assert_eq!(assignee(key), Some(sibling.id));
     for rests in [&sibling, &sibling_backup, &primary] {
@@ -432,8 +434,7 @@ async fn a_spent_quota_moves_a_task_to_a_backup_on_another_bucket_and_not_onto_t
 
     // Its backup runs on the same spent bucket: it rests too, and the task stays.
     let key = routed_task_on(&rt, &p, &same);
-    let outcome =
-        rt.moved_to_backup_for(key, "quota reached", None, Some(Refused::cooldown(&quota, NOW_EPOCH, "spent")));
+    let outcome = rt.moved_to_backup_for(key, "quota reached", None, Some(bucket_rest(&quota, NOW_EPOCH, "spent")));
     assert_eq!(outcome, FailoverOutcome::NotEligible);
     assert_eq!(rest_of(&rt, &same_backup), Some((until, "spent".to_owned())));
     assert_eq!(rt.board.ledger().task(key.task.unwrap()).unwrap().unwrap().assignee, Some(same.id));
@@ -443,8 +444,7 @@ async fn a_spent_quota_moves_a_task_to_a_backup_on_another_bucket_and_not_onto_t
 
     // Its backup runs on another harness: the task moves to it, and the backup does not rest.
     let key = routed_task_on(&rt, &p, &apart);
-    let outcome =
-        rt.moved_to_backup_for(key, "quota reached", None, Some(Refused::cooldown(&quota, NOW_EPOCH, "spent")));
+    let outcome = rt.moved_to_backup_for(key, "quota reached", None, Some(bucket_rest(&quota, NOW_EPOCH, "spent")));
     assert_eq!(outcome, FailoverOutcome::Moved);
     assert_eq!(rt.board.ledger().task(key.task.unwrap()).unwrap().unwrap().assignee, Some(apart_backup.id));
     assert_eq!(rest_of(&rt, &apart_backup), None);
@@ -462,7 +462,7 @@ async fn a_lead_on_a_spent_quota_is_not_exchanged_onto_a_backup_on_the_same_buck
     let apart_backup = member_on(&rt, &p, "lead2-b", MemberRole::Lead, "other", None, Some(apart.id));
     let quota = refusal(cf_harness::record::Refused::Quota);
     let until = Refused::cooldown_until(&quota, NOW_EPOCH).as_u64();
-    let cooldown = Refused::cooldown(&quota, NOW_EPOCH, "spent");
+    let cooldown = bucket_rest(&quota, NOW_EPOCH, "spent");
 
     let outcome = rt.moved_to_backup_for(PaneKey::own(same.id), "quota reached", None, Some(cooldown));
     assert_eq!(outcome, FailoverOutcome::NotEligible);
@@ -496,7 +496,7 @@ async fn a_lead_exchanged_onto_its_backup_passes_on_the_longer_rest_it_already_h
     let quota = refusal(cf_harness::record::Refused::Quota);
     assert!(Refused::cooldown_until(&quota, NOW_EPOCH).as_u64() < weekly);
 
-    let cooldown = Refused::cooldown(&quota, NOW_EPOCH, "spent");
+    let cooldown = bucket_rest(&quota, NOW_EPOCH, "spent");
     let outcome = rt.moved_to_backup_for(PaneKey::own(lead.id), "quota reached", None, Some(cooldown));
     assert_eq!(outcome, FailoverOutcome::Moved);
     // The backup row holds the spent runs now, and the longer rest with them.
@@ -612,4 +612,134 @@ async fn a_coordinators_immediate_use_backup_is_not_echoed_back_to_it() {
     // An automatic failover: the Chief is told.
     assert_eq!(rt.moved_to_backup(keys[4], "quota ran out"), FailoverOutcome::Moved);
     assert_eq!(moved_notes(&chief), [keys[2].task, keys[3].task, keys[4].task]);
+}
+
+#[tokio::test]
+async fn claude_limits_keep_the_other_family_available_for_work_and_try_again_now() {
+    for (family, pick, alias, other) in [
+        ("Fable", "claude-fable-5-2", "fable", "claude-opus-5-5"),
+        ("Opus", "claude-opus-5-5", "opus", "claude-fable-5-2"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+        let p = project_of(&rt, tmp.path(), "p");
+        let source = member_on(&rt, &p, "fe2", MemberRole::Frontend, "claude", Some(pick), None);
+        let same = member_on(&rt, &p, "w2", MemberRole::Worker, "claude", Some(alias), None);
+        let free = member_on(&rt, &p, "w1", MemberRole::Worker, "claude", Some(other), None);
+        let hold = member_on(&rt, &p, "w3", MemberRole::Worker, "claude", Some(alias), None);
+        rt.board.record_cooldown(hold.id, NOW + MANUAL_COOLDOWN_MS, "switched to backup by you").unwrap();
+        let text = serde_json::json!({
+            "type":"assistant", "isApiErrorMessage":true, "error":"rate_limit",
+            "message":{"content":[{"type":"text","text":format!("You've hit your {family} limit · private details|245800")}]}
+        }).to_string();
+        let raw = cf_harness::Claude.record_refusal(&text).unwrap();
+        let refused = rt.refused(source.id, &raw, NOW_EPOCH);
+        rt.record_refusal_cooldown(source.id, refused.cooldown());
+        let reason =
+            format!("{family} limit reached · routing pause 60 min · provider reset about 68 h 0 min after refusal");
+        assert_eq!(refused.why(), reason);
+        let BoardReply::Board { board } = rt.handle(None, Some("p"), None, None, BoardCall::Show).unwrap() else {
+            panic!("expected Board");
+        };
+        for member in [&source, &same] {
+            let view = board.members.iter().find(|m| m.name == member.name).unwrap();
+            assert_eq!(view.cooldown_reason.as_deref(), Some(reason.as_str()));
+            assert_eq!(view.cooldown_until_ms, Some(NOW + MAX_ACCOUNT_COOLDOWN_MS));
+        }
+        assert_eq!(rest_of(&rt, &free), None);
+        let task = rt
+            .board
+            .task_new_routed(&Caller::Person, &p, "Next", "Take this.", MemberRole::Worker, Tier::Standard)
+            .unwrap();
+        assert_eq!(task.assignee, Some(free.id));
+        // A separate refusal on the other model, with the same deadline, must survive.
+        let other_limit = rt.refused(free.id, &quota_at(NOW, raw.resets_at_ms), NOW_EPOCH);
+        rt.record_refusal_cooldown(free.id, other_limit.cooldown());
+        let before = rest_of(&rt, &free).unwrap();
+        rt.handle(None, Some("p"), None, None, BoardCall::MemberStart { name: source.name.clone() }).unwrap();
+        assert_eq!(rest_of(&rt, &source), None);
+        assert_eq!(rest_of(&rt, &same), None);
+        assert_eq!(rest_of(&rt, &free), Some(before));
+        assert_eq!(rest_of(&rt, &hold), Some((NOW + MANUAL_COOLDOWN_MS, "switched to backup by you".into())));
+    }
+}
+
+#[tokio::test]
+async fn claude_generic_quota_respects_model_arguments_and_only_moves_to_an_unspent_backup() {
+    for (source_model, backup_model, moves) in [
+        ("claude-opus-5-5", "fable", true),
+        ("claude-fable-5-2", "opus", true),
+        ("claude-opus-5-5", "opus", false),
+        ("claude-fable-5-2", "claude-fable-5-1", false),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+        let p = project_of(&rt, tmp.path(), "p");
+        let source = member_on(&rt, &p, "w1", MemberRole::Worker, "claude", None, None);
+        rt.board
+            .ledger()
+            .member_change(source.id, "claude", None, Some("high"), None, &["--model".into(), source_model.into()])
+            .unwrap();
+        let backup = member_on(&rt, &p, "w1-b", MemberRole::Worker, "claude", Some(backup_model), Some(source.id));
+        let key = routed_task_on(&rt, &p, &source);
+        let raw = cf_harness::Claude.status_refusal("API Error: 429", NOW).unwrap();
+        let refused = rt.refused(source.id, &raw, NOW_EPOCH);
+        let outcome = rt.moved_to_backup_for(key, &refused.why(), None, Some(refused.cooldown()));
+        assert_eq!(outcome, if moves { FailoverOutcome::Moved } else { FailoverOutcome::NotEligible });
+        let task = rt.board.ledger().task(key.task.unwrap()).unwrap().unwrap();
+        assert_eq!(task.assignee, Some(if moves { backup.id } else { source.id }));
+        assert_eq!(rest_of(&rt, &backup).is_none(), moves);
+    }
+}
+
+#[tokio::test]
+async fn claude_account_credit_and_shared_limits_cross_model_buckets_but_unknown_picks_do_not() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let opus = member_on(&rt, &p, "w1", MemberRole::Worker, "claude", Some("opus"), None);
+    let fable = member_on(&rt, &p, "w2", MemberRole::Worker, "claude", Some("fable"), None);
+    let unknown = member_on(&rt, &p, "w3", MemberRole::Worker, "claude", None, None);
+    let ambiguous = member_on(&rt, &p, "w4", MemberRole::Worker, "claude", Some("opusplan"), None);
+    for member in [&unknown, &ambiguous] {
+        let refused = rt.refused(member.id, &quota_at(NOW, None), NOW_EPOCH);
+        rt.record_refusal_cooldown(member.id, refused.cooldown());
+        assert_eq!(rt.clear_bucket_cooldown(member.id), [member.id]);
+        assert_eq!(rest_of(&rt, &opus), None);
+        assert_eq!(rest_of(&rt, &fable), None);
+    }
+    for words in ["Your credit balance is too low", "You've hit your weekly limit", "You've hit your session limit"] {
+        let raw = cf_harness::Claude.status_refusal(words, NOW).unwrap();
+        let refused = rt.refused(opus.id, &raw, NOW_EPOCH);
+        assert_eq!(refused.scope, QuotaScope::Account);
+        rt.record_refusal_cooldown(opus.id, refused.cooldown());
+        for member in [&opus, &fable, &unknown, &ambiguous] {
+            assert_eq!(rest_of(&rt, member).unwrap().1, refused.reason);
+        }
+        assert_eq!(rt.clear_bucket_cooldown(fable.id).len(), 4);
+    }
+}
+
+#[tokio::test]
+async fn claude_legacy_long_rests_are_neither_shortened_nor_cleared_across_models() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let opus = member_on(&rt, &p, "w1", MemberRole::Worker, "claude", Some("opus"), None);
+    let fable = member_on(&rt, &p, "fe2", MemberRole::Frontend, "claude", Some("fable"), None);
+    let manual = member_on(&rt, &p, "w2", MemberRole::Worker, "claude", Some("opus"), None);
+    let account = member_on(&rt, &p, "w3", MemberRole::Worker, "claude", Some("opus"), None);
+    rt.board.record_cooldown(manual.id, NOW + MANUAL_COOLDOWN_MS, "switched to backup by you").unwrap();
+    rt.board.record_cooldown(account.id, NOW + MAX_ACCOUNT_COOLDOWN_MS, "account out of credit").unwrap();
+    let legacy = (NOW + 68 * MAX_ACCOUNT_COOLDOWN_MS, "quota reached; resets in about 68 h 0 min".to_owned());
+    for member in [&opus, &fable] {
+        rt.board.record_cooldown(member.id, legacy.0, &legacy.1).unwrap();
+    }
+    let refused = rt.refused(fable.id, &quota_at(NOW, None), NOW_EPOCH);
+    rt.record_refusal_cooldown(fable.id, refused.cooldown());
+    assert_eq!(rest_of(&rt, &opus), Some(legacy.clone()));
+    assert_eq!(rt.clear_bucket_cooldown(opus.id), [opus.id]);
+    assert_eq!(rest_of(&rt, &fable), Some(legacy));
+    assert_eq!(rest_of(&rt, &account).unwrap().1, "account out of credit");
+    assert_eq!(rest_of(&rt, &manual).unwrap().1, "switched to backup by you");
 }

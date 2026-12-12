@@ -513,3 +513,26 @@ async fn a_quota_said_in_a_terminal_with_no_reset_asks_its_harnesss_own_command_
     let (refusal, _) = rt.settled_failure_of(key, Some(NOW_EPOCH), Some(said));
     assert_eq!(refusal.map(|r| (r.refused, r.resets_at_ms)), Some((cf_harness::record::Refused::Quota, None)));
 }
+
+#[tokio::test]
+async fn claude_status_only_limit_uses_the_named_family_and_keeps_the_provider_reset_for_recovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let source = member_on(&rt, &p, "fe2", MemberRole::Frontend, "claude", None, None);
+    let same = member_on(&rt, &p, "w2", MemberRole::Worker, "claude", Some("claude-fable-5-2"), None);
+    let free = member_on(&rt, &p, "w1", MemberRole::Worker, "claude", Some("claude-opus-5-5"), None);
+    let key = routed_task_on(&rt, &p, &source);
+    in_error(&rt, key, "p1");
+    let said = "You've hit your Fable limit · resets in 68h · private details";
+    let failure = rt.settled_failure_of(key, Some(NOW_EPOCH), Some(said));
+    rt.error_stood(key, "p1", 0, Some(said.into()), failure);
+    let rest = rest_of(&rt, source.id).unwrap();
+    assert_eq!(rest.0, NOW + MAX_ACCOUNT_COOLDOWN_MS);
+    assert!(rest.1.contains("Fable limit"));
+    assert_eq!(rest_of(&rt, same.id), Some(rest));
+    assert_eq!(rest_of(&rt, free.id), None);
+    let armed = rt.slots().get(&key).and_then(|s| s.live.as_ref()).and_then(|l| l.quota_error_until_ms);
+    assert_eq!(armed, Some(NOW_EPOCH.saturating_add_ms(68 * MAX_ACCOUNT_COOLDOWN_MS)));
+    assert!(notes_of(&rt, &p, key).iter().all(|note| !note.contains("private details")));
+}
