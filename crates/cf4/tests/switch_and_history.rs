@@ -549,6 +549,71 @@ fn a_decision_typed_to_a_lead_is_told_after_a_switch_and_a_restart_with_its_reco
     assert!(decided < read.find("Agreed: quill.").unwrap(), "in the order it was said: {read}");
 }
 
+#[test]
+fn a_handover_read_in_a_turn_cut_by_host_stop_is_brought_again_once_after_restart() {
+    let mut scene = Scene::apart();
+    let steps = a_lead_with_steps(
+        &scene,
+        &[
+            "cf4 inbox > /dev/null && printf 'agent\\t1\\tCall it quill.\\n' >> \"$STANDIN_RECORD\"",
+            // Wait for Working before reading, then hold the turn open until the host stops.
+            &format!("read go && cf4 --json inbox > {} && touch {} && read hold", scene.o("first"), scene.o("read")),
+            &format!("cf4 --json inbox > {} && cf4 history > {}", scene.o("again"), scene.o("history")),
+        ],
+    );
+    let store = store_of(&scene);
+    let lead = store.member_by_name(store.projects().unwrap()[0].id, "lead1").unwrap().unwrap();
+    // The pane can show Done before the watcher processes the turn. Its final line is
+    // copied after the watcher clears the marker, even if we missed the marker appearing.
+    let done = |scene: &Scene, store: &cf_ledger::Ledger, line: &str| {
+        member_shown(scene, "lead1").status.is_some_and(|s| s.state == cf_proto::ProgramState::Done)
+            && store.said_of(lead.id).unwrap().iter().any(|c| c.lines.iter().any(|l| l.text == line))
+            && store.turn_under_way(lead.id).unwrap().is_none()
+    };
+    scene.cf4_as_chief(&["say", "lead1", "Name it."]);
+    wait(20, "the first lead's turn to end", || done(&scene, &store, "turn 1"));
+    scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2"]);
+    wait(30, "the new lead to start its hand-over turn", || {
+        let shown = member_shown(&scene, "lead1");
+        shown.harness == "other"
+            && shown.status.is_some_and(|s| s.state == cf_proto::ProgramState::Working)
+            && matches!(store.turn_under_way(lead.id).unwrap(), Some((_, None, 0)))
+    });
+    drop(store);
+    type_into(&scene, "lead1", b"go\r");
+    wait(20, "the new lead to finish reading", || scene.out.join("read").exists());
+    let handover_id = |json: String| {
+        let BoardReply::Inbox { messages, more: 0, .. } = serde_json::from_str(&json).unwrap() else {
+            panic!("expected just the hand-over: {json}");
+        };
+        assert_eq!(messages.len(), 1, "{json}");
+        assert_eq!(messages[0].kind, cf_proto::MessageKind::Handover);
+        messages[0].id.clone()
+    };
+    let first = handover_id(scene.out("first"));
+    scene.host.stop();
+    let store = store_of(&scene);
+    let (_, read, cut_by) = store.turn_under_way(lead.id).unwrap().unwrap();
+    assert_eq!(cut_by, 0, "cut by the host");
+    assert_eq!(first, format!("m-{}", read.unwrap()));
+    assert!(store.unread_for_member(lead.id).unwrap().is_empty());
+    drop(store);
+
+    scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
+    scene.ensure_stopped_chief();
+    scene.cf4(&["project", "resume"]);
+    let store = store_of(&scene);
+    wait(30, "the resumed lead to read its history and finish", || {
+        !scene.out("history").is_empty() && done(&scene, &store, "turn 3")
+    });
+    assert_eq!(handover_id(scene.out("again")), first);
+    let history = scene.out("history");
+    assert!(history.contains("lead1: Call it quill."), "{history}");
+    assert_eq!(std::fs::read_to_string(format!("{steps}.turn")).unwrap().trim(), "3");
+    assert!(store.unread_for_member(lead.id).unwrap().is_empty());
+    assert_eq!(store.turn_under_way(lead.id).unwrap(), None);
+}
+
 /// A lead's tool calls and reasoning are kept with what was said: its history tells its
 /// reasoning where its harness wrote it, says once where it did not, and tells its tool calls
 /// when they are asked for, after its record is gone.
