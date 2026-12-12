@@ -1170,6 +1170,244 @@ fn a_chief_that_reads_after_all_is_said_to_have_read() {
     wait(20, "the Chief to be brought the second line", || member_shown(&scene, "chief").unread == 0);
 }
 
+/// A place a stand-in's step waits at until the test lets it through. Two files: the step
+/// leaves one as it gets there, and goes on once the test has left the other. Letting it
+/// through never waits on the step, and a step that never gets there is seen.
+struct Gate {
+    reached: PathBuf,
+    opened: PathBuf,
+}
+
+impl Gate {
+    fn new(scene: &Scene, name: &str) -> Self {
+        Self { reached: scene.root.join(format!("{name}.reached")), opened: scene.root.join(format!("{name}.opened")) }
+    }
+
+    /// What a step runs to wait at the gate: it looks for the file as the stand-in's own door
+    /// does, and is let through by the file alone.
+    fn step(&self) -> String {
+        format!("touch '{}' && while [ ! -e '{}' ]; do sleep 0.05; done", self.reached.display(), self.opened.display())
+    }
+
+    fn reached(&self) -> bool {
+        self.reached.exists()
+    }
+
+    /// Lets the step through, whether it is there yet or not.
+    fn open(&self) {
+        std::fs::write(&self.opened, "").unwrap();
+    }
+}
+
+impl Drop for Gate {
+    /// A test that failed before it opened the gate leaves no step waiting there.
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.opened, "");
+    }
+}
+
+/// Waits until the Chief's second turn, the one its board line was typed once more for, is at
+/// `gate`. As soon as that turn's step has ended, or the Chief's terminal has gone, without
+/// getting there, says what was seen instead: nothing waits for a step that will not come.
+fn the_chiefs_second_turn_at(scene: &Scene, gate: &Gate) -> Result<(), String> {
+    let file = |name: &str| std::fs::read_to_string(scene.root.join(name)).unwrap_or_default();
+    // The stand-in writes `turn <n>` into its record of the conversation as a turn's step ends.
+    let second_step_ended = || {
+        std::fs::read_dir(scene.root.join("home/records")).into_iter().flatten().flatten().any(|entry| {
+            std::fs::read_to_string(entry.path()).unwrap_or_default().lines().any(|line| line.ends_with("\tturn 2"))
+        })
+    };
+    let mut began_before = false;
+    let mut missed = None;
+    scene.wait_board(30, "the Chief's second turn to reach its gate", |board| {
+        // What says the step will not come is looked at before the gate: a step that got there
+        // left its mark before it ended. A board asked for after the turn was seen to begin
+        // shows the terminal that began it, or that it is gone.
+        let began = std::mem::replace(&mut began_before, file("chief.steps.how").lines().count() >= 2);
+        let ended = second_step_ended();
+        let starts = file("chief.steps.starts").lines().count();
+        let chief = board.members.iter().find(|member| member.name == "chief");
+        let running = chief.is_some_and(|chief| chief.running);
+        if gate.reached() {
+            return true;
+        }
+        let why = if ended {
+            "its step ended"
+        } else if began && (!running || starts > 1) {
+            "its terminal exited"
+        } else {
+            return false;
+        };
+        missed = Some(format!(
+            "the Chief's second turn never reached its gate: {why}. How its turns began: {:?}; starts: {starts}; \
+             running: {running}; status: {:?}; held: {:?}; steps: {}",
+            file("chief.steps.how"),
+            chief.and_then(|chief| chief.status.as_ref()).map(|status| status.state),
+            chief.and_then(|chief| chief.held.as_deref()),
+            scene.root.join("chief.steps").display(),
+        ));
+        true
+    });
+    missed.map_or(Ok(()), Err)
+}
+
+/// The Chief's second turn, the one its board line was typed once more for, is under way and
+/// waits at a gate: it is shown working, which is what holds its message, and not given up on.
+fn the_chiefs_second_turn_is_under_way(scene: &Scene, gate: &Gate) {
+    the_chiefs_second_turn_at(scene, gate).unwrap_or_else(|why| panic!("{why}"));
+    // The stand-in says it works before its step begins; the host may hear it a moment after
+    // the step is at the gate. The turn cannot end while it waits there.
+    let board = scene.wait_board(20, "the Chief to be shown working", |board| {
+        board.members.iter().any(|member| {
+            member.name == "chief"
+                && member.status.as_ref().is_some_and(|status| status.state == cf_proto::ProgramState::Working)
+        })
+    });
+    let chief = board.members.iter().find(|member| member.name == "chief").unwrap();
+    assert_eq!(chief.unread, 1, "{chief:?}");
+    assert_eq!(chief.held.as_deref(), Some("working"), "{chief:?}");
+    assert_eq!(board.unread_for_you, 0, "{board:?}");
+}
+
+/// A test whose step never gets to its gate is told so at once, with what was seen, whether
+/// that turn ended without it or the terminal went; and nothing is left waiting there.
+#[test]
+fn a_second_turn_that_never_reaches_its_gate_is_said_to_at_once() {
+    for (step, says) in [("exit 3", "its step ended"), ("kill -9 $PPID", "its terminal exited")] {
+        let scene = Scene::new(Door::TypedLine);
+        let gate = Gate::new(&scene, "second-turn.gate");
+        scene.member("chief", "chief", &["true", step, "true", "true"]);
+        scene.cf4(&["say", "chief", "Are you there?"]);
+        let why = the_chiefs_second_turn_at(&scene, &gate).expect_err(step);
+        eprintln!("{step}: {why}");
+        assert!(why.contains(says) && why.contains("never reached its gate"), "{step}: {why}");
+        assert!(!gate.reached(), "{step}: {why}");
+    }
+}
+
+#[test]
+fn a_chief_that_reads_in_the_turn_it_was_told_once_more_for_is_never_said_not_to_have_read() {
+    let scene = Scene::new(Door::TypedLine);
+    let gate = Gate::new(&scene, "second-turn.gate");
+    // Its first turn does not read. Told once more, it reads in the turn that starts, a while
+    // after the turn began: a turn of an agent's takes its time.
+    scene.member("chief", "chief", &["true", &format!("{}; cf4 inbox > /dev/null", gate.step()), "true", "true"]);
+    scene.cf4(&["say", "chief", "Are you there?"]);
+
+    the_chiefs_second_turn_is_under_way(&scene, &gate);
+    gate.open();
+    // It read, and its turn ended: there is nothing it has not read, so nothing to be said of.
+    let board = scene.wait_board(20, "the Chief to read and end its turn", |board| {
+        board.members.iter().any(|member| {
+            member.name == "chief"
+                && member.unread == 0
+                && member.status.as_ref().is_some_and(|status| status.state == cf_proto::ProgramState::Done)
+        })
+    });
+    assert_eq!(board.unread_for_you, 0, "{board:?}");
+    let told = scene.cf4(&["inbox"]);
+    assert!(!told.contains("has not read"), "{told}");
+    assert!(!told.contains("alert is resolved"), "{told}");
+    assert_eq!(told.matches("note from board").count(), 0, "{told}");
+    // Told twice, no more: no third line was typed to it.
+    let turns = std::fs::read_to_string(scene.root.join("chief.steps.how")).unwrap_or_default();
+    assert_eq!(turns.lines().count(), 2, "{turns:?}");
+}
+
+#[test]
+fn a_chief_whose_turn_it_was_told_once_more_for_ends_unread_is_said_so_then_and_once() {
+    let scene = Scene::new(Door::TypedLine);
+    let gate = Gate::new(&scene, "second-turn.gate");
+    // Neither turn it is told for reads; the second takes a while. Written to again, it reads,
+    // a message a turn.
+    scene.member("chief", "chief", &["true", &gate.step(), "cf4 inbox > /dev/null", "cf4 inbox > /dev/null"]);
+    scene.cf4(&["say", "chief", "Are you there?"]);
+
+    // Not while the turn it was told once more for is under way.
+    the_chiefs_second_turn_is_under_way(&scene, &gate);
+    gate.open();
+    // That turn ended, and it did not read: the person is told now, once.
+    wait(30, "the person to be told the Chief does not read", || scene.board().unread_for_you >= 1);
+    let told = scene.cf4(&["inbox"]);
+    assert!(
+        told.contains("The Chief (chief) has not read the last message: notified twice without reading its inbox"),
+        "{told}"
+    );
+    assert_eq!(told.matches("note from board").count(), 1, "{told}");
+
+    // Written to, it reads what it had not: the person is told that, once, and of nothing else.
+    scene.cf4(&["say", "chief", "Once more."]);
+    wait(30, "the person to be told the Chief has read", || scene.board().unread_for_you >= 1);
+    let told = scene.cf4(&["inbox"]);
+    assert!(
+        told.contains("The Chief (chief) has now read the pending message. The earlier alert is resolved."),
+        "{told}"
+    );
+    assert!(!told.contains("has not read"), "{told}");
+    assert_eq!(told.matches("note from board").count(), 1, "{told}");
+    // It reads the second line in a turn of its own, and nothing more is said of it.
+    wait(20, "the Chief to be brought the second line", || member_shown(&scene, "chief").unread == 0);
+    let board = scene.wait_board(20, "the Chief's last turn to end", |board| {
+        board.members.iter().any(|member| {
+            member.name == "chief"
+                && member.status.as_ref().is_some_and(|status| status.state == cf_proto::ProgramState::Done)
+        })
+    });
+    assert_eq!(board.unread_for_you, 0, "{board:?}");
+}
+
+#[test]
+fn a_chief_that_did_not_read_is_said_so_though_the_persons_turn_began_at_once() {
+    let scene = Scene::new(Door::TypedLine);
+    let retry = Gate::new(&scene, "retry.gate");
+    let persons = Gate::new(&scene, "persons-turn.gate");
+    // The turn its board line was typed once more for does not read. The person's line, typed
+    // meanwhile, is its next turn: its harness says that one ended and the next began in one
+    // write, before the board looks. The person's turn reads.
+    let second = format!(
+        r"{} && IFS= read -r line < /dev/tty && printf '\033]7501;state=done:app=standin\007\033]7501;state=working:app=standin\007' > /dev/tty && {} && cf4 inbox > /dev/null",
+        retry.step(),
+        persons.step()
+    );
+    scene.member("chief", "chief", &["true", &second, "true"]);
+    scene.cf4(&["say", "chief", "Are you there?"]);
+
+    the_chiefs_second_turn_is_under_way(&scene, &retry);
+    type_into(&scene, "chief", b"Something else.");
+    type_into(&scene, "chief", b"\r");
+    retry.open();
+    the_chiefs_second_turn_at(&scene, &persons).unwrap_or_else(|why| panic!("{why}"));
+    // Said while the person's turn is under way, with nothing written to it since.
+    wait(20, "the person to be told the Chief does not read", || scene.board().unread_for_you >= 1);
+    let told = scene.cf4(&["inbox"]);
+    assert!(
+        told.contains("The Chief (chief) has not read the last message: notified twice without reading its inbox"),
+        "{told}"
+    );
+    assert_eq!(told.matches("note from board").count(), 1, "{told}");
+
+    // It reads in the person's turn: said once, and nothing else.
+    persons.open();
+    wait(20, "the person to be told the Chief has read", || scene.board().unread_for_you >= 1);
+    let told = scene.cf4(&["inbox"]);
+    assert!(
+        told.contains("The Chief (chief) has now read the pending message. The earlier alert is resolved."),
+        "{told}"
+    );
+    assert!(!told.contains("has not read"), "{told}");
+    assert_eq!(told.matches("note from board").count(), 1, "{told}");
+    assert_eq!(member_shown(&scene, "chief").unread, 0);
+    // Its board line was typed twice, and no more.
+    assert_eq!(std::fs::read_to_string(scene.root.join("chief.steps.how")).unwrap_or_default(), "typed\ntyped\n");
+    let board = scene.wait_board(20, "the Chief's turn to end", |board| {
+        board.members.iter().any(|member| {
+            member.name == "chief"
+                && member.status.as_ref().is_some_and(|status| status.state == cf_proto::ProgramState::Done)
+        })
+    });
+    assert_eq!(board.unread_for_you, 0, "{board:?}");
+}
+
 #[test]
 fn a_chief_that_cannot_be_started_for_what_its_worker_asks_is_told_of_to_the_person() {
     let scene = Scene::with(Scripted { door: Door::TypedLine, start: Start::Dies, briefed: true, says: Says::Nothing });

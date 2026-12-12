@@ -104,6 +104,10 @@ pub struct Telling {
     /// done or nothing, and goes on through a question the harness asks in the middle of it
     /// (it waits, then works again) and through an error it reports.
     in_turn: bool,
+    /// The turn under way began with what the board told the pane: its line was entered, or
+    /// handed in (or being handed in). Not a turn the person or the harness began with nothing
+    /// of the board's in hand. Decided as the turn begins.
+    turn_took_telling: bool,
     state: Option<ProgramState>,
     changed_at_ms: u64,
     draft: UnsentInput,
@@ -143,6 +147,7 @@ impl Telling {
             settle_ms,
             idle_seen: false,
             in_turn: false,
+            turn_took_telling: false,
             state: None,
             changed_at_ms: now_ms,
             draft: UnsentInput::default(),
@@ -181,6 +186,8 @@ impl Telling {
             self.screen_open = false;
             self.error_stood = None;
         }
+        // Something of the board's was entered or handed in, and no turn has taken it yet.
+        let told_not_taken = self.phase != DeliveryPhase::Idle && !self.line_waits_for_enter();
         match state {
             Some(ProgramState::Idle | ProgramState::Done) => self.idle_seen = true,
             Some(ProgramState::Working) => {
@@ -205,6 +212,9 @@ impl Telling {
             Some(ProgramState::Blocked | ProgramState::Error) => was_in_turn,
             Some(ProgramState::Idle | ProgramState::Done) | None => false,
         };
+        if self.in_turn && !was_in_turn {
+            self.turn_took_telling = told_not_taken;
+        }
         state.is_some_and(|now| turn_ended(was_in_turn, now))
     }
 
@@ -660,7 +670,10 @@ impl Telling {
             if self.state == Some(ProgramState::Error) {
                 return Some(Hold::Errored);
             }
-            if self.told_again >= TOLD_AGAIN {
+            // Told once more, it is not given up on while the turn that telling began is under
+            // way: it may still read in it. That turn is shown as what it is. Any other turn,
+            // however soon it began after, hides nothing.
+            if self.told_again >= TOLD_AGAIN && !(self.in_turn && self.turn_took_telling) {
                 return Some(Hold::ToldNotRead);
             }
         }
@@ -1318,6 +1331,147 @@ mod tests {
         assert_eq!(t.held(20_000, Some(1)), Some(Hold::ToldNotRead));
         // A new message is a new reason to tell it.
         assert_eq!(t.next(20_000, Some(2), false), Step::TypeLine { upto: 2 });
+    }
+
+    /// Told of `upto` by a typed line at `at`, and a turn starts.
+    fn tell(t: &mut Telling, at: u64, upto: i64) {
+        assert_eq!(t.next(at, Some(upto), false), Step::TypeLine { upto });
+        t.line_typed(at, upto);
+        assert_eq!(t.next(at + 300, Some(upto), false), Step::PressEnter);
+        t.enter_pressed(at + 300);
+        t.status(at + 400, Some(Working));
+    }
+
+    /// A first turn that does not read, and the telling once more whose turn is under way (from
+    /// 4400 on).
+    fn told_once_more() -> Telling {
+        let mut t = idle(TYPED);
+        tell(&mut t, 1000, 1);
+        t.status(3000, Some(Done));
+        tell(&mut t, 4000, 1);
+        t
+    }
+
+    /// Told once more, the member is not given up on while the turn that telling began is
+    /// under way: it may still read in it. Given up on only when that turn ends unread.
+    #[test]
+    fn a_member_told_once_more_is_not_given_up_on_while_that_turn_is_under_way() {
+        // It reads in that turn: never given up on, through a question in the middle of it.
+        let mut t = told_once_more();
+        assert_eq!(t.held(4500, Some(1)), Some(Hold::Working));
+        t.status(5000, Some(Blocked));
+        assert_eq!(t.held(5000, Some(1)), Some(Hold::Blocked));
+        t.status(5500, Some(Working));
+        assert_eq!(t.held(5500, Some(1)), Some(Hold::Working));
+        t.read();
+        t.status(7000, Some(Done));
+        assert_eq!(t.held(7000 + SETTLE, None), None);
+        assert_eq!(t.next(7000 + SETTLE, None, false), Step::Nothing);
+        // What comes next is told, and once more, as anything new is.
+        assert_eq!(t.next(7000 + SETTLE, Some(2), false), Step::TypeLine { upto: 2 });
+
+        // That turn ends and it did not read: given up on now, and not told a third time.
+        let mut t = told_once_more();
+        assert_eq!(t.held(4500, Some(1)), Some(Hold::Working));
+        t.status(6000, Some(Done));
+        assert_eq!(t.held(6000, Some(1)), Some(Hold::ToldNotRead));
+        assert_eq!(t.held(6000 + SETTLE, Some(1)), Some(Hold::ToldNotRead));
+        assert_eq!(t.next(6000 + SETTLE, Some(1), false), Step::Nothing);
+
+        // An error in the middle of that turn is said as the error, before it stands and after.
+        let mut t = told_once_more();
+        t.status(5000, Some(ProgramState::Error));
+        assert_eq!(t.held(5000, Some(1)), Some(Hold::Errored));
+        assert!(t.error_stood(true), "the turn ended in the error");
+        assert_eq!(t.held(6000, Some(1)), Some(Hold::Errored));
+
+        // The same where the line is handed in by a file.
+        let mut t = idle(Way::File);
+        assert_eq!(t.next(1000, Some(1), false), Step::HandIn { upto: 1 });
+        t.handed_in(1000, 1);
+        t.status(1400, Some(Working));
+        t.status(3000, Some(Done));
+        assert_eq!(t.next(3000 + SETTLE, Some(1), false), Step::HandIn { upto: 1 });
+        t.handed_in(3000 + SETTLE, 1);
+        t.status(3800, Some(Working));
+        assert_eq!(t.held(3900, Some(1)), Some(Hold::Working));
+        t.status(6000, Some(Done));
+        assert_eq!(t.held(6000, Some(1)), Some(Hold::ToldNotRead));
+        assert_eq!(t.next(6000 + SETTLE, Some(1), false), Step::Nothing);
+    }
+
+    /// Once the telling once more has had its chance and the message was not read, a turn that
+    /// begins right after (the person's, or one its harness starts by itself) hides nothing,
+    /// whether or not anybody looked in between: given up on until it is read or told anew.
+    #[test]
+    fn a_miss_is_not_hidden_by_a_turn_that_begins_right_after_it() {
+        // The person writes in the pane; the turn the board's line began ends unread, and the
+        // person's begins at once, with nobody asking in between.
+        let mut t = told_once_more();
+        t.keys(5000, b"Something else.");
+        t.keys(5000, b"\r");
+        t.status(6000, Some(Done));
+        t.status(6000, Some(Working));
+        assert_eq!(t.held(6000, Some(1)), Some(Hold::ToldNotRead));
+        // Another message at the head is told of in its own time: nothing is given up on for it.
+        assert_eq!(t.held(6000, Some(2)), Some(Hold::Working));
+        // An error it reports is said first; then the miss again. Nothing is told a third time.
+        t.status(6500, Some(ProgramState::Error));
+        assert_eq!(t.held(6500, Some(1)), Some(Hold::Errored));
+        t.status(7000, Some(Working));
+        assert_eq!(t.held(7000, Some(1)), Some(Hold::ToldNotRead));
+        t.status(8000, Some(Done));
+        assert_eq!(t.next(5000 + PERSON_QUIET_MS, Some(1), false), Step::Nothing);
+        assert_eq!(t.held(5000 + PERSON_QUIET_MS, Some(1)), Some(Hold::ToldNotRead));
+        // Read at last: what comes next is told, and its own telling once more is not held
+        // against it while its turn is under way.
+        t.read();
+        tell(&mut t, 20_000, 2);
+        t.status(22_000, Some(Done));
+        tell(&mut t, 23_000, 2);
+        assert_eq!(t.held(23_500, Some(2)), Some(Hold::Working));
+
+        // In another session, what the pane was told is told afresh: nothing is given up on.
+        let mut t = told_once_more();
+        t.status(6000, Some(Done));
+        t.status(6000, Some(Working));
+        t.session_switched("B");
+        assert_eq!(t.held(6000, Some(1)), Some(Hold::Working));
+
+        // The turn it began ends in an error that stands, and another begins: given up on.
+        let mut t = told_once_more();
+        t.status(5000, Some(ProgramState::Error));
+        assert!(t.error_stood(true));
+        t.status(6000, Some(Working));
+        assert_eq!(t.held(6000, Some(1)), Some(Hold::ToldNotRead));
+
+        // Written to after a miss, the same message is told afresh, and once more: that telling
+        // once more is not given up on before its own turn ends.
+        let mut t = told_once_more();
+        t.status(6000, Some(Done));
+        t.status(6000, Some(Working));
+        t.status(7000, Some(Done));
+        t.more_arrived();
+        tell(&mut t, 8000, 1);
+        t.status(9000, Some(Done));
+        tell(&mut t, 10_000, 1);
+        assert_eq!(t.held(10_500, Some(1)), Some(Hold::Working));
+        t.status(11_000, Some(Done));
+        t.status(11_000, Some(Working));
+        assert_eq!(t.held(11_000, Some(1)), Some(Hold::ToldNotRead));
+
+        // Handed in by a file once more, taken, and no turn began in its time: a turn after
+        // that hides nothing either.
+        let mut t = idle(Way::File);
+        assert_eq!(t.next(1000, Some(1), false), Step::HandIn { upto: 1 });
+        t.handed_in(1000, 1);
+        t.status(1400, Some(Working));
+        t.status(3000, Some(Done));
+        assert_eq!(t.next(3000 + SETTLE, Some(1), false), Step::HandIn { upto: 1 });
+        t.handed_in(3000 + SETTLE, 1);
+        assert_eq!(t.next(3000 + SETTLE + DOOR_GRACE_MS, Some(1), false), Step::Nothing);
+        t.status(14_000, Some(Working));
+        assert_eq!(t.held(14_000, Some(1)), Some(Hold::ToldNotRead));
     }
 
     #[test]
