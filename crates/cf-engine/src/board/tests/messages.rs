@@ -83,6 +83,104 @@ fn a_member_is_brought_one_message_at_a_time_oldest_first_and_the_rest_wait() {
     assert_eq!(demo.board.inbox(&Caller::Person, &demo.project).unwrap().len(), 2);
 }
 
+// A Switch while paused takes its cut turn from the store, as the host does without a terminal.
+fn switch_paused_chief(demo: &Demo, to: &str, fresh: bool) {
+    let ledger = demo.board.ledger();
+    let chief = ledger.member(member_of(&demo.chief).id).unwrap().unwrap();
+    let cut = ledger.turn_under_way(chief.id).unwrap();
+    demo.board
+        .member_switch(
+            chief.id,
+            &Switching {
+                to: runs_on(to),
+                from_words: &chief.harness,
+                to_words: to,
+                from_model: None,
+                from_effort: None,
+                cut: cut.is_some(),
+                cut_began_ms: cut.map(|(began, _, _)| began),
+                read_in_cut_turn: cut.and_then(|(_, read, _)| read),
+                cut_by: cut.map_or(text::CutBy::Host, |(_, _, by)| text::CutBy::from_code(by)),
+                cause: &SwitchCause::Person,
+                exchange_with: None,
+                skip_history: fresh,
+            },
+        )
+        .unwrap();
+}
+
+#[track_caller]
+fn assert_chief_inbox(demo: &Demo, expected: &[i64]) {
+    let read = demo.board.inbox(&demo.chief, &demo.project).unwrap();
+    assert_eq!(read.iter().map(|m| m.id).collect::<Vec<_>>(), expected);
+}
+
+fn switch_after_reading_handover(fresh: bool) {
+    let demo = demo();
+    let chief = member_of(&demo.chief).id;
+    let ledger = demo.board.ledger();
+    switch_paused_chief(&demo, "codex", false);
+    ledger.turn_began(chief, 900).unwrap();
+    let first = demo.board.inbox(&demo.chief, &demo.project).unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].kind, MessageKind::Handover);
+    let old = ledger.message(first[0].id).unwrap().unwrap();
+    assert!(old.read_at_ms.is_some());
+    ledger.turn_read(chief, old.id).unwrap();
+
+    // The host stopped during that turn. A second Switch precedes the next start.
+    switch_paused_chief(&demo, "claude", fresh);
+    let marker = ledger.turn_under_way(chief).unwrap();
+    let history = ledger.messages_of(demo.project.id).unwrap();
+    if fresh {
+        assert_chief_inbox(&demo, &[]);
+        assert_eq!(history.len(), 1);
+    } else {
+        let new = history.last().unwrap();
+        assert_eq!(new.kind, MessageKind::Handover);
+        assert_ne!(new.id, old.id);
+        assert_chief_inbox(&demo, &[new.id]);
+        assert_chief_inbox(&demo, &[]);
+        assert!(new.body.contains("host ended") && new.body.contains("turn was cut off"), "{}", new.body);
+        assert!(!new.body.contains(&message_label(old.id)) && !new.body.contains("brought it again"), "{}", new.body);
+    }
+    // Neither a replay nor a notice about the old hand-over on host recovery.
+    assert_eq!(marker, Some((900, None, text::CutBy::Host.code())));
+    assert!(history.contains(&old), "keep the original hand-over and its receipt");
+}
+
+#[test]
+fn a_switch_after_a_host_cut_brings_only_the_new_handover() {
+    switch_after_reading_handover(false);
+}
+
+#[test]
+fn a_fresh_switch_after_a_host_cut_brings_neither_handover() {
+    switch_after_reading_handover(true);
+}
+
+#[test]
+fn a_switch_after_a_host_cut_brings_the_note_again_before_later_notes() {
+    let demo = demo();
+    let chief = member_of(&demo.chief).id;
+    let ledger = demo.board.ledger();
+    let note = demo.board.say(&demo.worker, &demo.project, "chief", "Review the plan.").unwrap();
+    ledger.turn_began(chief, 900).unwrap();
+    assert_chief_inbox(&demo, &[note.id]);
+    ledger.turn_read(chief, note.id).unwrap();
+    let later = demo.board.say(&demo.worker, &demo.project, "chief", "Another request.").unwrap();
+    switch_paused_chief(&demo, "codex", false);
+    assert_eq!(ledger.turn_under_way(chief).unwrap(), Some((900, Some(note.id), text::CutBy::Host.code())));
+    let history = ledger.messages_of(demo.project.id).unwrap();
+    let new = history.last().unwrap();
+    assert_eq!(new.kind, MessageKind::Handover);
+    assert!(new.body.contains(&message_label(note.id)) && new.body.contains(&note.body), "{}", new.body);
+    assert_chief_inbox(&demo, &[new.id]);
+    assert_chief_inbox(&demo, &[note.id]);
+    assert_chief_inbox(&demo, &[later.id]);
+    assert_chief_inbox(&demo, &[]);
+}
+
 // Together (`T-415`): a coordinator is brought the notes a member sent about one task, and
 // that task's result right after them, in one read; a turn each only woke it to read on.
 

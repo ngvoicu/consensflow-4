@@ -11,9 +11,8 @@ impl Board {
     /// conversation it leaves is kept for its history (by the harness's name for it, where it
     /// had one), it runs on what it is switched to from its next start, on a new conversation,
     /// and the first thing that conversation is brought is the board's hand-over. A message
-    /// it had read in a turn that was cut off is brought again, after the hand-over. With
-    /// `skip_history`, no hand-over is written: all else is done as with one (an earlier unread
-    /// hand-over is still replaced, and the cut turn's message is still brought again).
+    /// still needing attention from a cut turn is brought again, after the hand-over. With
+    /// `skip_history`, no hand-over is written, but earlier hand-overs are still replaced.
     pub fn member_switch(&self, member_id: i64, switching: &Switching<'_>) -> Result<Member, BoardError> {
         let now = self.now();
         self.ledger.atomic(|| {
@@ -74,6 +73,15 @@ impl Board {
             }
             self.ledger.conversations_forget_for_member(member.id)?;
             self.ledger.switch_clear(member.id)?;
+            // This Switch replaces even a hand-over read in the cut turn. Keep it in history,
+            // but leave it out of the cut marker too so host recovery cannot bring it back
+            // or attach a notice about it.
+            let cut_read = switching
+                .read_in_cut_turn
+                .map(|id| self.ledger.message(id))
+                .transpose()?
+                .flatten()
+                .filter(|read| read.kind != MessageKind::Handover);
             // A cut turn stays known until the member starts on its new conversation: a later
             // Switch made before then (the project paused) tells it again, in the hand-over that
             // replaces this one.
@@ -81,7 +89,7 @@ impl Board {
                 self.ledger.turn_cut(
                     member.id,
                     switching.cut_began_ms.unwrap_or(now),
-                    switching.read_in_cut_turn,
+                    cut_read.as_ref().map(|read| read.id),
                     switching.cut_by.code(),
                 )?;
             } else {
@@ -92,8 +100,8 @@ impl Board {
             self.ledger.handovers_supersede(member.id)?;
             // What it read in the turn cut is brought again, unless it is a question that waits
             // no more: answered, or its task over or deleted (`T-378`).
-            let brought_again = match switching.read_in_cut_turn.map(|read| self.ledger.message(read)).transpose()? {
-                Some(Some(read)) if read.kind != MessageKind::Question || self.question_waits(&read)? => Some(read.id),
+            let brought_again = match cut_read {
+                Some(read) if read.kind != MessageKind::Question || self.question_waits(&read)? => Some(read.id),
                 _ => None,
             };
             if let Some(read) = brought_again {
