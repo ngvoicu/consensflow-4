@@ -230,10 +230,28 @@ describe("a task given by role and tier", () => {
 
 describe("a task waiting for an answer", () => {
   const task = (over: Partial<TaskView>): TaskView => ({ id: "T-3", title: "Ask", brief: "", state: "waiting", assignee: "w1", result: null, changedAtMs: 0, checked: null, routed: null, ...over });
+  const queued = task({ answerQueued: true });
+  const terminal = { task: "T-3", paneId: "p3", running: true, status: { state: "idle", msg: "private details" }, held: null } as const;
 
-  it("says Waiting until its answer is queued, then that the answer is queued", () => {
-    expect(stateWords(task({}))).toBe("Waiting");
-    expect(stateWords(task({ answerQueued: false }))).toBe("Waiting");
-    expect(stateWords(task({ answerQueued: true }))).toBe("Answer queued");
+  it("only hints at activity while the host reports a waiting task with a queued answer", () => {
+    const holder = member({ terminals: [terminal] });
+    expect(stateWords(task({}), holder)).toBe("Waiting for answer");
+    expect(stateWords(task({ answerQueued: false }), holder)).toBe("Waiting for answer");
+    expect(stateWords(queued, holder)).toBe("Answer queued · Idle");
+    expect(stateWords({ ...queued, state: "working" }, holder)).toBe("Working");
+  });
+
+  it("uses only the assignee's one matching terminal, even when the member summary describes a different task", () => {
+    const other = { ...terminal, task: "T-2", paneId: "p2", running: false };
+    const holder = member({ running: false, status: null, terminals: [other, terminal] });
+    expect(stateWords(queued, holder)).toBe("Answer queued · Idle");
+    expect(stateWords(queued)).toBe("Answer queued");
+    expect(stateWords(queued, member({ status: { state: "working" } }))).toBe("Answer queued");
+    expect(stateWords(queued, member({ terminals: [{ ...terminal, task: null }, { ...other, running: true }] }))).toBe("Answer queued");
+    expect(stateWords(queued, member({ terminals: [terminal, { ...terminal, paneId: "p4" }] }))).toBe("Answer queued");
+    expect(stateWords(queued, member({ name: "w2", terminals: [terminal] }))).toBe("Answer queued");
+    expect(stateWords({ ...queued, assignee: null }, holder)).toBe("Answer queued");
+    expect(stateWords(queued, { ...holder, stopped: true })).toBe("Answer queued");
+    expect(stateWords(queued, { ...holder, off: "stopped" })).toBe("Answer queued");
   });
 });

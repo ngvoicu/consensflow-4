@@ -259,7 +259,12 @@ export function StackDialog({ title, tasks, members = [], onOpen, onClose }: {
         <ul className="cards stack-cards">
           {tasks.map((task) => (
             <li key={task.id}>
-              <TaskCard task={task} resting={restingCardWords(task, members, nowMs)} onOpen={() => onOpen(task)} />
+              <TaskCard
+                task={task}
+                holder={task.state === "waiting" ? members.find((one) => one.name === task.assignee) : undefined}
+                resting={restingCardWords(task, members, nowMs)}
+                onOpen={() => onOpen(task)}
+              />
             </li>
           ))}
         </ul>

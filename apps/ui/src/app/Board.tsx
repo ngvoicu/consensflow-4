@@ -875,13 +875,14 @@ export function hasTerminal(holder: MemberView, task: TaskView): boolean {
 export function TaskCard({ task, byId, holder, resting, onOpen }: { task: TaskView; byId?: TasksById; holder?: MemberView | null | undefined; resting?: string | null; onOpen: () => void }) {
   const route = task.assignee || task.routed ? null : "unassigned";
   const needs = byId && cardNeeds(task, byId);
-  const whose = task.state === "checked" || task.state === "reopened" || task.state === "lined" || task.state === "cancelled" || (task.state === "finished" && holder?.role === "lead");
+  const showMark = task.state === "waiting" || task.state === "checked" || task.state === "reopened" || task.state === "lined" ||
+    task.state === "cancelled" || (task.state === "finished" && holder?.role === "lead");
   return (
     <button type="button" className="card" data-state={task.state} onClick={onOpen}>
       <span className="card-number">{task.id}</span>
       <span className="card-title">{task.title}</span>
       {route ? <span className="card-route">{route}</span> : null}
-      {whose ? (
+      {showMark ? (
         <span className="card-mark">
           {stateWords(task, holder, needs?.shown)}
           {resting ? <span className="card-resting">{resting}</span> : null}

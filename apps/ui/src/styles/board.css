@@ -400,6 +400,7 @@ tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), tran
 /* Whose a lead's feature's state is: finished by its lead, checked by the Chief, sent back. */
 .card-mark { grid-area: result; padding-bottom: 6px; font: 600 11px var(--mono); color: var(--ok); overflow-wrap: anywhere; }
 .card[data-state="reopened"] .card-mark { color: var(--amber); }
+.card[data-state="waiting"] .card-mark { color: var(--amber); font: 600 11px/1.4 var(--ui); text-wrap: balance; }
 .card[data-state="lined"] .card-mark { color: var(--muted); text-wrap: balance; }
 .card-resting {
   display: block;
@@ -447,17 +448,23 @@ tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), tran
   .card-number { padding: 3px 6px; }
   .card-title, .card-route, .card-mark, .card-result, .card-needs { padding-left: 6px; padding-right: 6px; }
   .card-title { padding-top: 4px; -webkit-line-clamp: 4; }
+  .cards > li:has(.card-terminal) .card[data-state="waiting"] .card-number { margin-right: 32px; min-height: 24px; }
+}
+/* Reserve space for the terminal button only on the top line, above the answer label. */
+@container (max-width: 210px) {
+  .cards > li:has(.card-terminal) .card[data-state="waiting"] { padding-right: 0; }
 }
 /* A short title fits beside the number here, but the queue and wait need the full line. */
 @container (150px < width <= 210px) {
-  .card:has(.card-resting) {
+  .card:is([data-state="waiting"], :has(.card-resting)) {
     grid-template-areas: "number title" "route route" "result result" "needs needs";
     column-gap: 6px;
     padding-right: 0;
   }
-  .card:has(.card-resting) .card-number { padding: 3px 6px; }
-  .card:has(.card-resting) .card-title { padding: 4px 6px 3px 0; }
-  .card:has(.card-resting) :is(.card-route, .card-mark, .card-needs) { padding-inline: 6px; }
+  .card:is([data-state="waiting"], :has(.card-resting)) .card-number { padding: 3px 6px; }
+  .card:is([data-state="waiting"], :has(.card-resting)) .card-title { padding: 4px 6px 3px 0; }
+  .cards > li:has(.card-terminal) .card[data-state="waiting"] .card-title { padding-right: 32px; }
+  .card:is([data-state="waiting"], :has(.card-resting)) :is(.card-route, .card-mark, .card-needs) { padding-inline: 6px; }
 }
 
 /* Medium board (680px–860px): tighten column tracks so all 6 Kanban columns stay visible

@@ -8,10 +8,12 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
 import type { BoardCall } from "../bindings/BoardCall";
 import type { BoardView } from "../bindings/BoardView";
+import type { HostEvent } from "../bindings/HostEvent";
 import type { HostResponse } from "../bindings/HostResponse";
 import type { MemberView } from "../bindings/MemberView";
 import type { MessageView } from "../bindings/MessageView";
 import type { TaskView } from "../bindings/TaskView";
+import type { TerminalView } from "../bindings/TerminalView";
 import type { Bridge } from "../host/bridge";
 import type { Link } from "../host/link";
 import { App } from "./App";
@@ -149,6 +151,91 @@ const press = (target: Element | null | undefined, key: string) => {
     target?.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
   });
 };
+
+describe("waiting for an answer", () => {
+  it.each(["card", "stack"])("refreshes the open %s and task details from board changes", async (view) => {
+    const waiting = task("T-2", "waiting");
+    const queued = { ...waiting, answerQueued: true };
+    const working = task("T-2", "working");
+    const other = task("T-1", "waiting", { answerQueued: true });
+    const extra = view === "stack" ? [task("T-3", "waiting"), task("T-4", "waiting")] : [];
+    const first = { ...terminal(other.id), status: { state: "working", msg: "other task" } } as const;
+    const second = { ...terminal(waiting.id), status: { state: "done", msg: "private details" } } as const;
+    const team = (own: TerminalView | null, stopped = false) => [
+      member("w2", { running: true, status: { state: "idle" } }),
+      member("w1", { running: true, stopped, status: first.status, terminals: own ? [first, own] : [first] }),
+    ];
+    let board = makeBoard([other, waiting, ...extra], team(second));
+    const host = makeHost([]);
+    const connected = { kind: "connected", hostVersion: "test", since: 1 } as const;
+    const listeners = new Set<(event: HostEvent) => void>();
+    const link: Link = {
+      state: () => connected,
+      onState: () => () => undefined,
+      onEvent: (fn) => {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+      request: async (request) => {
+        if (request.op === "board" && request.call.call === "projectList") return { kind: "board", reply: { reply: "projects", projects: [board.project] } };
+        if (request.op === "board" && request.call.call === "show") return { kind: "board", reply: { reply: "board", board } };
+        return host.bridge.request(request);
+      },
+    };
+    const refresh = async (target: TaskView, own: TerminalView | null, stopped = false) => {
+      board = makeBoard([other, target, ...extra], team(own, stopped), board.change + 1);
+      await act(async () => {
+        for (const fn of listeners) fn({ event: "boardChanged", project: "p", change: board.change, listed: false });
+      });
+    };
+    const page = mount(<App link={link} />);
+    await settle();
+    if (view === "stack") await act(async () => page.querySelector<HTMLButtonElement>(".stack")!.click());
+    const scope = page.querySelector(view === "stack" ? ".stack-cards" : ".kanban")!;
+    const card = (id: string) => [...scope.querySelectorAll<HTMLButtonElement>(".card")].find((one) => one.querySelector(".card-number")?.textContent === id)!;
+    if (view === "card") await act(async () => card(waiting.id).click());
+    const drawer = page.querySelector(".drawer");
+    const check = (label: string, otherLabel = "Answer queued · Working") => {
+      expect(scope.isConnected).toBe(true);
+      expect(card(other.id).querySelector(".card-mark")?.textContent).toBe(otherLabel);
+      expect(card(waiting.id).dataset.state).toBe("waiting");
+      expect(card(waiting.id).textContent).toBe(`${waiting.id}${waiting.title}${label}`);
+      if (view === "card") {
+        expect(drawer!.isConnected).toBe(true);
+        expect(drawer!.querySelector(".drawer-meta")?.textContent).toBe(`${label} · assigned to @w1 (Codex)`);
+      }
+    };
+    check("Waiting for answer");
+    await refresh(queued, second);
+    check("Answer queued · Idle");
+    await refresh(queued, { ...second, status: first.status });
+    check("Answer queued · Working");
+    await refresh(queued, second, true);
+    check("Answer queued", "Answer queued");
+    for (const own of [
+      null,
+      { ...second, running: false },
+      { ...second, status: null },
+      { ...second, status: { state: "error" } },
+      { ...second, status: { state: "blocked" } },
+      // Simulate a state outside this client's ProgramState union.
+      { ...second, status: { state: "unknown" as never } },
+    ] as const) {
+      await refresh(queued, own);
+      check("Answer queued");
+    }
+    expect(page.querySelectorAll(".row-terminal-now")[1]?.textContent).toBe("No status");
+    await refresh(working, second);
+    expect(card(working.id).dataset.state).toBe("working");
+    expect(card(working.id).querySelector(".card-mark")).toBeNull();
+    expect(page.querySelector("td[data-state='working'] .card-number")?.textContent).toBe(working.id);
+    if (view === "stack") await act(async () => card(other.id).click());
+    expect(page.querySelector(".drawer-meta")?.textContent).toBe(
+      view === "stack" ? "Answer queued · Working · assigned to @w1 (Codex)" : "Working · assigned to @w1 (Codex)",
+    );
+    expect(host.asked()).toEqual([]);
+  });
+});
 
 describe("linked tasks in the drawer", () => {
   it("shows each prerequisite's state, open dependents, continuation and parent, and opens known tasks by ID", async () => {

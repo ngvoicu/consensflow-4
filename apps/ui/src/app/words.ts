@@ -57,9 +57,23 @@ export function stateWords(task: TaskView, holder?: MemberView | null, shownNeed
       const after = task.continueFrom && !shownNeeds.includes(task.continueFrom) ? ` (after ${task.continueFrom})` : "";
       return `Queued${target ? ` for ${target}` : ""}${after}`;
     }
-    case "waiting":
-      // Its answer is already there, unread: read-only hint, the host still says `waiting` (`AAD-05`).
-      return task.answerQueued ? "Answer queued" : "Waiting";
+    case "waiting": {
+      if (!task.answerQueued) return "Waiting for answer";
+      // The answer is unread. Only this task's terminal can say what its assignee is doing.
+      const queued = "Answer queued";
+      if (!holder || holder.name !== task.assignee || holder.stopped || holder.off === "stopped") return queued;
+      const matches = holder.terminals.filter((one) => one.task === task.id);
+      if (matches.length !== 1 || !matches[0]?.running) return queued;
+      switch (matches[0].status?.state) {
+        case "working":
+          return `${queued} · Working`;
+        case "idle":
+        case "done":
+          return `${queued} · Idle`;
+        default:
+          return queued;
+      }
+    }
     case "finished":
       return holder?.role === "lead" ? "Finished by lead" : "Finished";
     case "cancelled":
@@ -181,11 +195,8 @@ export function memberNow(member: MemberView, nowMs = Date.now()): { text: strin
     }
   }
   const status = member.status;
-  if (!status) {
-    return { text: "No status", lamp: "unknown" };
-  }
-  const said = status.msg ? `: ${status.msg}` : "";
-  switch (status.state) {
+  const said = status?.msg ? `: ${status.msg}` : "";
+  switch (status?.state) {
     case "working":
       return { text: `Working${said}`, lamp: "working" };
     case "blocked":
@@ -196,6 +207,8 @@ export function memberNow(member: MemberView, nowMs = Date.now()): { text: strin
       return { text: "Idle", lamp: "idle" };
     case "idle":
       return { text: "Idle", lamp: "idle" };
+    default:
+      return { text: "No status", lamp: "unknown" };
   }
 }
 
