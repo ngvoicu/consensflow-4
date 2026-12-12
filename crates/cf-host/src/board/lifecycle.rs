@@ -916,6 +916,7 @@ impl BoardRuntime {
                     "member terminal started"
                 );
                 let old = slot.ended_pane.take();
+                slot.start_as_new = false;
                 slot.start_error = None;
                 slot.told_unread = false;
                 // Started on what the member runs on now: a change waiting for rest is in it.
@@ -1132,8 +1133,8 @@ impl BoardRuntime {
     /// Resolves the conversation to resume for `(member, of_task)` under rules T1–T5.
     ///
     /// Uses `pre_checked` when it matches the candidate name (so production callers run zero disk
-    /// lookups under `self.turn`). Missing records are silently forgotten so the terminal starts
-    /// fresh with zero note.
+    /// lookups under `self.turn`). A missing record starts fresh with zero note, keeping any
+    /// copied conversation of a standing seat in History.
     fn conversation_to_take_up(
         &self,
         project: &Project,
@@ -1142,7 +1143,7 @@ impl BoardRuntime {
         cwd: &Path,
         harness: &dyn cf_harness::Harness,
         pre_checked: &ConvCheck,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<TakeUp>, String> {
         if matches!(pre_checked, ConvCheck::ForceNew) {
             return Ok(None);
         }
@@ -1158,18 +1159,32 @@ impl BoardRuntime {
             }),
         };
         let ledger = self.board.ledger();
-        if !exists {
-            if prev_task.is_none() {
-                ledger.conversation_forget(member.id, of_task).map_err(|e| e.to_string())?;
-            }
-            return Ok(None);
-        }
         if prev_task.is_some() {
+            if !exists {
+                return Ok(None);
+            }
             ledger
                 .conversation_set(member.id, of_task, &member.harness, &name, self.board.now())
                 .map_err(|e| e.to_string())?;
         }
-        Ok(Some(name))
+        let began_at_ms = ledger.conversation_began(member.id, of_task).map_err(|e| e.to_string())?;
+        let mut take_up = TakeUp { name, began_at_ms, model: None, effort: None };
+        if of_task.is_none() {
+            let runs = self.runs_on(member);
+            let launched = ledger.conversation_launched_on(member.id, None).map_err(|e| e.to_string())?;
+            let (model, effort) = match launched {
+                Some(last) => (last.model, last.effort),
+                None => (runs.model.clone(), runs.effort),
+            };
+            take_up.model = if model == runs.model { runs.model_name.or(model) } else { model };
+            take_up.effort = effort;
+        }
+        if !exists {
+            let key = PaneKey { member: member.id, task: of_task };
+            take_up.retire(ledger, key, &member.harness, None, self.board.now()).map_err(|e| e.to_string())?;
+            return Ok(None);
+        }
+        Ok(Some(take_up))
     }
 
     pub(super) fn try_start(
@@ -1255,12 +1270,12 @@ impl BoardRuntime {
         };
         // Known once the conversation it takes up is: an agy one an earlier task began is taken
         // up in that task's launch folder.
-        let launch_dir = self.launch_dir_for_start(&project, member, key, kept.as_deref());
+        let launch_dir = self.launch_dir_for_start(&project, member, key, kept.as_ref().map(|old| old.name.as_str()));
         let conversation = if harness.names_a_conversation(&member.args) {
             None
         } else {
             Some(match &kept {
-                Some(name) => Conversation::TakeUp { name },
+                Some(old) => Conversation::TakeUp { name: &old.name },
                 None => Conversation::New { name: &fresh },
             })
         };
@@ -1417,10 +1432,8 @@ impl BoardRuntime {
             }
             _ => None,
         };
-        // The conversation this terminal was started to take up, by whose it is.
-        let took_up = (spec.conversation != Named::NotKept
-            && matches!(conversation, Some(Conversation::TakeUp { .. })))
-        .then_some(of_task);
+        let named = conversation.is_some();
+        let took_up = kept.filter(|_| spec.conversation != Named::NotKept);
         // A conversation taken up: what this terminal is started on is written down with it, to
         // tell the person's own /model in it from the board's at the next reopen.
         if took_up.is_some() {
@@ -1467,13 +1480,12 @@ impl BoardRuntime {
                 last_seen_reply: None,
                 read_this_turn: None,
                 to_keep,
-                named_by_the_agent: (spec.conversation == Named::FromTheAgent && conversation.is_some())
+                named_by_the_agent: (spec.conversation == Named::FromTheAgent && named)
                     .then(|| (of_task, member.harness.clone())),
-                session_slot: (matches!(spec.conversation, Named::FromTheAgent | Named::AsAsked)
-                    && conversation.is_some())
-                .then(|| (of_task, member.harness.clone())),
+                session_slot: (matches!(spec.conversation, Named::FromTheAgent | Named::AsAsked) && named)
+                    .then(|| (of_task, member.harness.clone())),
                 session_used: took_up.is_some(),
-                named_by_its_record: (spec.conversation == Named::FromItsRecord && conversation.is_some())
+                named_by_its_record: (spec.conversation == Named::FromItsRecord && named)
                     .then(|| (of_task, member.harness.clone())),
                 launched_at_ms: self.wall_now(),
                 launch_dir,

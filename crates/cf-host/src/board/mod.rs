@@ -261,9 +261,8 @@ struct LivePane {
     /// ends and whenever the board tells the pane, so that nothing a harness fails to
     /// report can leave it set.
     read_this_turn: Option<Brought>,
-    /// The conversation this terminal was started to take up, by whose it is (a task's, or
-    /// the member's own): `None` when it was started on a new one, or on none.
-    took_up: Option<Option<i64>>,
+    /// The conversation this terminal was started to take up in its pane's slot.
+    took_up: Option<TakeUp>,
     /// The new conversation this terminal was started on, to be written down once its
     /// harness has reported idle: whose it is, the harness, and its name.
     to_keep: Option<(Option<i64>, String, String)>,
@@ -473,11 +472,63 @@ fn left_unused(
     if session_used || !matches!(checked, lifecycle::ConvCheck::Checked(name, false) if name == left) {
         return Ok(false);
     }
-    Ok(!ledger
-        .said_of(member_id)?
-        .iter()
-        .any(|said| said.harness == on && said.conversation == left && !said.lines.is_empty()))
+    Ok(!ledger.has_said(member_id, on, left)?)
 }
+
+/// The conversation a start tries to resume, with its runs before the attempt writes its own.
+#[derive(Debug, PartialEq, Eq)]
+struct TakeUp {
+    name: String,
+    began_at_ms: Option<u64>,
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+impl TakeUp {
+    /// A missing record or an exit before idle ends only the conversation this start tried.
+    /// Keep a standing seat's copied lines reachable from History. An unused name holds nothing,
+    /// and a task's history (including any `--after` source) stays with the task.
+    fn retire(
+        &self,
+        ledger: &Ledger,
+        key: PaneKey,
+        harness: &str,
+        grant: Option<&str>,
+        now: u64,
+    ) -> Result<bool, cf_ledger::LedgerError> {
+        ledger.atomic(|| {
+            // A newer launch revokes the old pane's grant even if it resumes the same name.
+            if let Some(token) = grant {
+                if ledger.run_grant_lookup(token)?.is_none_or(|run| run.revoked_at_ms.is_some()) {
+                    return Ok(false);
+                }
+            }
+            if !matches!(ledger.conversation_of(key.member, key.task)?, Some((on, name)) if on == harness && name == self.name)
+                || ledger.conversation_began(key.member, key.task)? != self.began_at_ms
+            {
+                return Ok(false);
+            }
+            if key.task.is_none() && ledger.has_said(key.member, harness, &self.name)? {
+                ledger.earlier_conversation_add(
+                    key.member,
+                    &cf_ledger::EarlierConversation {
+                        harness: harness.to_owned(),
+                        name: Some(self.name.clone()),
+                        model: self.model.clone(),
+                        effort: self.effort.clone(),
+                        began_at_ms: self.began_at_ms,
+                        ended_at_ms: now,
+                        cut: false,
+                        task_id: None,
+                    },
+                )?;
+            }
+            ledger.conversation_forget(key.member, key.task)?;
+            Ok(true)
+        })
+    }
+}
+
 /// Cursor of the last `Who::Agent` entry already seen in a terminal's transcript record
 /// (`(agent_entry_count, at_ms, fnv1a_text_hash)`), preventing stale earlier-turn replies.
 type ReplyCursor = (usize, Option<EpochMs>, u64);

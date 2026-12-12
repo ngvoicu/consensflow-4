@@ -1330,7 +1330,7 @@ impl BoardRuntime {
         let replaced_ended: Option<String>;
         let revoked_grant: String;
         let end_turn_row = !self.closing.load(std::sync::atomic::Ordering::SeqCst);
-        let mut restart_as_new: Option<(Option<i64>, Option<String>)> = None;
+        let mut restart_as_new = None;
         {
             let mut slots = self.slots();
             let Some(slot) = slots.get_mut(&key) else {
@@ -1349,11 +1349,9 @@ impl BoardRuntime {
             // A terminal that was started to take a conversation up and ended before it got
             // as far as idle could not take it up (the harness has no conversation by that
             // name: it never had a turn, or was not saved). Not counted as a start that
-            // failed: the name is forgotten, and the member is started once more, on a new
+            // failed: the name is retired, and the member is started once more, on a new
             // conversation.
-            if let (Some(of_task), false) = (live.took_up, live.telling.idle_seen()) {
-                slot.start_as_new = true;
-                slot.note = Some(NEW_CONVERSATION.to_owned());
+            if let (Some(old), false) = (live.took_up, live.telling.idle_seen()) {
                 // What was done about what the terminals before it left is still to be
                 // said: the start that follows finds nothing more to do about it.
                 slot.ended_before = live.ended_at_start.clone();
@@ -1361,7 +1359,7 @@ impl BoardRuntime {
                     slot.cut_turn_before = live.cut_turn_at_start.clone();
                 }
                 let old_ended = slot.ended_pane.replace(live.pane_id);
-                restart_as_new = Some((of_task, old_ended));
+                restart_as_new = Some((old, live.started_on.0, old_ended));
                 gave_up = None;
                 replaced_ended = None;
             } else {
@@ -1390,8 +1388,17 @@ impl BoardRuntime {
         if end_turn_row {
             warn_err("turn_ended_on_pane_end", self.board.ledger().turn_ended(member_id));
         }
-        if let Some((of_task, old_ended)) = restart_as_new {
-            warn_err("conversation_forget_restart", self.board.ledger().conversation_forget(member_id, of_task));
+        if let Some((old, harness, old_ended)) = restart_as_new {
+            // Publish the fresh start only after retiring this pane's conversation, and only
+            // if another pane hasn't taken its place in the meantime.
+            let retired = old.retire(self.board.ledger(), key, &harness, Some(&revoked_grant), self.board.now());
+            if matches!(retired, Ok(true)) {
+                if let Some(slot) = self.slots().get_mut(&key).filter(|s| s.ended_pane.as_deref() == Some(pane_id)) {
+                    slot.start_as_new = true;
+                    slot.note = Some(NEW_CONVERSATION.to_owned());
+                }
+            }
+            warn_err("conversation_retire_restart", retired);
             warn_err(
                 "revoke_grant_restart",
                 self.board.ledger().run_grant_revoke_token(&revoked_grant, self.board.now()),

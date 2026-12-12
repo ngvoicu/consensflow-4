@@ -472,6 +472,17 @@ impl Ledger {
         })
     }
 
+    /// Whether a line of this conversation was copied. A missing-record notice alone is not a line.
+    pub fn has_said(&self, member_id: i64, harness: &str, conversation: &str) -> Result<bool, LedgerError> {
+        Ok(self
+            .one(
+                "SELECT 1 FROM said WHERE member_id = ?1 AND harness = ?2 AND conversation = ?3 LIMIT 1",
+                params![member_id, harness, conversation],
+                |_| Ok(Ok(())),
+            )?
+            .is_some())
+    }
+
     /// What was said in each of a member's conversations the store holds a copy of, each in the
     /// order it was first copied; the conversations in the order their first line was, those of
     /// which nothing was copied after them.

@@ -147,14 +147,12 @@ async fn a_fresh_switch_writes_no_handover_and_starts_its_running_pane_again_at_
     assert!(matches!(reply, BoardReply::MemberSwitched { .. }), "{reply:?}");
     // Started again at once, on a new conversation (looked at before anything is awaited: the
     // stand-in program ends at once): the cut turn is used up by the start.
-    let pane = rt
-        .slots()
-        .get(&PaneKey::own(chief.id))
-        .and_then(|slot| slot.live.as_ref())
-        .map(|live| (live.pane_id.clone(), live.took_up, live.telling.in_turn(), live.cut_turn_at_start.is_some()));
+    let pane = rt.slots().get(&PaneKey::own(chief.id)).and_then(|slot| slot.live.as_ref()).map(|live| {
+        (live.pane_id.clone(), live.took_up.is_some(), live.telling.in_turn(), live.cut_turn_at_start.is_some())
+    });
     let (pane_id, took_up, in_turn, cut_notice) = pane.expect("a terminal started again at once");
     assert_ne!(pane_id, "chief-pane");
-    assert_eq!((took_up, in_turn, cut_notice), (None, false, false));
+    assert_eq!((took_up, in_turn, cut_notice), (false, false, false));
     assert_eq!(ledger.turn_under_way(chief.id).unwrap(), None);
     assert!(ledger.switches().unwrap().is_empty(), "the switch is done");
     // Its conversation is kept, cut, and copied.
@@ -866,13 +864,17 @@ async fn a_new_session_now_begins_at_once_while_a_command_of_its_harness_runs() 
     assert_eq!(earlier.iter().filter_map(|one| one.name.as_deref()).collect::<Vec<_>>(), ["sess-old"]);
 }
 
+fn taken_up(name: &str) -> TakeUp {
+    TakeUp { name: name.into(), began_at_ms: Some(1_000), model: None, effort: None }
+}
+
 /// A Chief whose terminal is at rest on `harness`, on the conversation `sess-new`, written down
 /// (as on its first idle): `took_up` is what its terminal took up (`None`: started on it new).
 fn chief_at_rest_on(
     rt: &Arc<BoardRuntime>,
     tmp: &Path,
     harness: &str,
-    took_up: Option<Option<i64>>,
+    took_up: Option<TakeUp>,
 ) -> (cf_ledger::Project, cf_ledger::Member) {
     let p = project_of(rt, tmp, "p");
     let chief = member_on(rt, &p, "chief", MemberRole::Chief, harness, None, None);
@@ -996,7 +998,7 @@ async fn a_fresh_unused_session_switched_is_kept_unnamed_and_not_copied() {
 async fn a_resumed_session_switched_before_a_turn_keeps_its_conversation() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
-    let (p, chief) = chief_at_rest_on(&rt, tmp.path(), "claude", Some(None));
+    let (p, chief) = chief_at_rest_on(&rt, tmp.path(), "claude", Some(taken_up("sess-new")));
     let handover = switched(&rt, &p, &chief, SwitchBy::NewSession);
 
     let earlier = rt.board.ledger().earlier_conversations(chief.id).unwrap();
@@ -1348,7 +1350,7 @@ async fn a_session_begun_anew_in_a_used_terminal_keeps_the_one_left_and_forgets_
             live.briefed = briefed;
             live.has_read = true;
             live.session_used = true;
-            live.took_up = Some(None);
+            live.took_up = Some(taken_up("sess-a"));
             live.last_seen_reply = Some((3, None, 42));
             live.said_with_its_report = true;
             live.turn_began_ms = Some(EpochMs::from_raw(9_000));
@@ -1466,7 +1468,7 @@ async fn a_session_left_unused_and_gone_on_disk_is_not_kept_and_any_other_is() {
         let expected: Vec<Option<String>> = if kept { vec![Some("sess-a".to_owned())] } else { Vec::new() };
         assert_eq!(earlier_names(&rt, chief.id), expected, "case {n}");
         // Left either way: what its terminal knew of it is forgotten.
-        assert_eq!(live_mut(&rt, key, |live| (live.took_up, live.session_used)), (None, false), "case {n}");
+        assert_eq!(live_mut(&rt, key, |live| (live.took_up.is_some(), live.session_used)), (false, false), "case {n}");
         if kept {
             assert!(said_copy_of(&rt, chief.id, "sess-a", Duration::from_secs(5)).await.is_some(), "case {n}");
         } else {
@@ -1605,4 +1607,210 @@ async fn an_agy_continuation_cancelled_after_a_restart_removes_the_folder_it_ran
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(!ran_in.exists(), "the folder it ran in is removed");
+}
+
+#[tokio::test]
+async fn a_missing_record_starts_fresh_and_keeps_the_chiefs_copied_history_once() {
+    check_fresh_history(true);
+}
+
+#[tokio::test]
+async fn a_failed_resume_starts_fresh_with_a_note_and_keeps_the_chiefs_copied_history_once() {
+    check_fresh_history(false);
+}
+
+fn check_fresh_history(missing: bool) {
+    use cf_harness::record::{RecordAt, RecordPlace};
+    use cf_ledger::{SaidCopy, SaidLine, Sayer};
+
+    struct LocalHarness {
+        missing: bool,
+    }
+    impl Harness for LocalHarness {
+        fn id(&self) -> &'static str {
+            "local"
+        }
+        fn flags(&self) -> &'static [Flag] {
+            &[]
+        }
+        fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
+            if let Some(Conversation::TakeUp { name }) = member.conversation {
+                assert!(!self.missing);
+                assert_eq!(name, "old");
+            } else {
+                assert!(matches!(member.conversation, Some(Conversation::New { name }) if name != "old"));
+            }
+            LaunchSpec { conversation: Named::AsAsked, ..MockHarness("local").launch(member) }
+        }
+        fn record_at(&self, place: &RecordPlace<'_>, name: &str) -> Result<RecordAt, String> {
+            Ok(RecordAt::File(place.cwd.join(name)))
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(10_000)), vec![Arc::new(LocalHarness { missing })]);
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "local", None, None);
+    let key = PaneKey::own(chief.id);
+    let ledger = rt.board.ledger();
+    ledger.conversation_set(chief.id, None, "local", "old", 100).unwrap();
+    ledger.conversation_launched(chief.id, None, Some("original"), Some("high"), 100).unwrap();
+    let lines = [
+        SaidLine { id: 0, who: Sayer::Person, text: "Keep the amber label.".into(), at_ms: Some(110) },
+        SaidLine { id: 0, who: Sayer::Agent, text: "Amber label retained.".into(), at_ms: Some(120) },
+    ];
+    let copy = SaidCopy {
+        member_id: chief.id,
+        harness: "local",
+        conversation: "old",
+        lines: Some(&lines),
+        from_start: true,
+        missing: None,
+    };
+    ledger.said_copy(&copy, 130).unwrap();
+    let record = Path::new(&p.dir).join("old");
+    std::fs::write(&record, "Keep the amber label.\nAmber label retained.").unwrap();
+    assert_eq!(rt.check_conversation_off_turn(key), Some(("old".into(), true)));
+    if missing {
+        std::fs::remove_file(record).unwrap();
+        assert_eq!(rt.check_conversation_off_turn(key), Some(("old".into(), false)));
+    }
+
+    let check_history = |stage: &str| {
+        let call = BoardCall::History {
+            message_id: None,
+            of: Some("chief".into()),
+            page: None,
+            find: None,
+            tools: false,
+            before: None,
+            limit: Some(50),
+        };
+        let BoardReply::History { text, items, .. } = rt.handle(None, Some("p"), None, None, call).unwrap() else {
+            panic!("expected history");
+        };
+        let counts = lines.each_ref().map(|line| {
+            (text.matches(&line.text).count(), items.iter().map(|i| i.text.matches(&line.text).count()).sum::<usize>())
+        });
+        let saved = ledger.said_of(chief.id).unwrap();
+        let old = saved.iter().find(|c| c.conversation == "old").unwrap();
+        assert_eq!(old.lines.len(), lines.len(), "{stage}");
+        assert_eq!(counts, [(1, 1), (1, 1)], "{stage}");
+        (text, items)
+    };
+    check_history("before restart");
+    rt.handle(None, Some("p"), None, None, BoardCall::MemberStart { name: "chief".into() }).unwrap();
+    if !missing {
+        let failed = live_mut(&rt, key, |live| {
+            assert_eq!(live.took_up.as_ref().unwrap().name, "old");
+            live.pane_id.clone()
+        });
+        rt.pane_ended(key, &failed);
+        rt.start_as_new(key);
+        rt.pane_ended(key, &failed);
+    }
+    let pane = {
+        let slots = rt.slots();
+        let slot = &slots[&key];
+        assert_eq!(slot.failed_starts, 0);
+        if missing {
+            assert_eq!(slot.note, None);
+        } else {
+            assert_eq!(slot.note.as_deref(), Some(NEW_CONVERSATION));
+        }
+        let live = slot.live.as_ref().unwrap();
+        assert_eq!(live.took_up, None);
+        live.pane_id.clone()
+    };
+    assert_eq!(ledger.conversation_of(chief.id, None).unwrap(), None);
+    check_history("before fresh idle");
+    rt.reported(key, &pane, Some((ProgramState::Idle, None)));
+    let (_, fresh) = ledger.conversation_of(chief.id, None).unwrap().unwrap();
+    assert_ne!(fresh, "old");
+    check_history("after fresh idle");
+    let next = [SaidLine { id: 0, who: Sayer::Person, text: "Next label.".into(), at_ms: Some(10_010) }];
+    ledger.said_copy(&SaidCopy { conversation: &fresh, lines: Some(&next), ..copy }, 10_020).unwrap();
+    let (text, items) = check_history("after new words");
+    let words = [&lines[0].text, &lines[1].text, &next[0].text];
+    assert!(words.map(|word| text.find(word).unwrap()).is_sorted());
+    assert!(words.map(|word| items.iter().position(|item| item.text == *word).unwrap()).is_sorted());
+    assert_eq!(
+        ledger.earlier_conversations(chief.id).unwrap(),
+        [cf_ledger::EarlierConversation {
+            harness: "local".into(),
+            name: Some("old".into()),
+            model: Some("original".into()),
+            effort: Some("high".into()),
+            began_at_ms: Some(100),
+            ended_at_ms: 10_000,
+            cut: false,
+            task_id: None,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn a_missing_unused_session_is_forgotten_even_with_other_copies_or_a_missing_record_notice() {
+    use cf_ledger::{SaidCopy, SaidLine, Sayer};
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let lead = member_on(&rt, &p, "lead", MemberRole::Lead, "mock", None, None);
+    let ledger = rt.board.ledger();
+    ledger.conversation_set(chief.id, None, "mock", "unused", 100).unwrap();
+    let lines = [SaidLine { id: 0, who: Sayer::Person, text: "Other words.".into(), at_ms: Some(110) }];
+    let copy = SaidCopy {
+        member_id: chief.id,
+        harness: "mock",
+        conversation: "unused",
+        lines: Some(&lines),
+        from_start: true,
+        missing: None,
+    };
+    ledger.said_copy(&SaidCopy { member_id: lead.id, ..copy }, 120).unwrap();
+    ledger.said_copy(&SaidCopy { harness: "other", ..copy }, 120).unwrap();
+    ledger.said_copy(&SaidCopy { conversation: "other", ..copy }, 120).unwrap();
+    ledger.said_copy(&SaidCopy { lines: None, missing: Some("missing"), ..copy }, 120).unwrap();
+    let key = PaneKey::own(chief.id);
+    rt.start_pane_with(&chief, key, None, lifecycle::ConvCheck::Checked("unused".into(), false));
+    assert!(ledger.earlier_conversations(chief.id).unwrap().is_empty());
+    assert_eq!(ledger.conversation_of(chief.id, None).unwrap(), None);
+    let slots = rt.slots();
+    let slot = &slots[&key];
+    assert!(slot.live.as_ref().unwrap().took_up.is_none());
+    assert_eq!(slot.note, None);
+    assert_eq!(slot.failed_starts, 0);
+}
+
+#[tokio::test]
+async fn a_failed_resume_cannot_retire_a_newer_conversation_or_launch() {
+    for (on, name, began, superseded) in [
+        ("mock", "new", 1_000, false),
+        ("other", "old", 1_000, false),
+        ("mock", "old", 2_000, false),
+        ("mock", "old", 1_000, true),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+        let p = project_of(&rt, tmp.path(), "p");
+        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+        let key = PaneKey::own(chief.id);
+        let ledger = rt.board.ledger();
+        ledger.run_grant_issue("rg-old", chief.id, None, 1, 1_000).unwrap();
+        let mut live = dummy_live_pane("old-pane", "rg-old", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
+        live.took_up = Some(taken_up("old"));
+        rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+        ledger.conversation_set(chief.id, None, on, name, began).unwrap();
+        if superseded {
+            ledger.run_grant_revoke_for(chief.id, None, 2_000).unwrap();
+            ledger.run_grant_issue("rg-new", chief.id, None, 2, 2_000).unwrap();
+        }
+        rt.pane_ended(key, "old-pane");
+        assert_eq!(ledger.conversation_of(chief.id, None).unwrap(), Some((on.into(), name.into())));
+        assert!(ledger.earlier_conversations(chief.id).unwrap().is_empty());
+        let slots = rt.slots();
+        assert!(!slots[&key].start_as_new);
+        assert_eq!(slots[&key].note, None);
+    }
 }
