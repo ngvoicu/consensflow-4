@@ -493,28 +493,46 @@ fn a_decision_typed_to_a_lead_is_told_after_a_switch_and_a_restart_with_its_reco
         &[
             // The person typed it into the terminal; its harness's record keeps it, and the reply.
             "cf4 inbox > /dev/null && printf 'person\\t1\\tWe decided: call it quill. The key is sk-live-abcdefghijklmnop1234.\\n' >> \"$STANDIN_RECORD\" && printf 'agent\\t2\\tAgreed: quill.\\n' >> \"$STANDIN_RECORD\"",
-            // The harness rewrote its record: what was in it is no longer there. (A moment
-            // after the turn began, so that this is no race with the copy at the last one's end.)
-            "cf4 inbox > /dev/null && sleep 1 && rm -f \"$STANDIN_RECORD\"",
+            // The stand-in writes just "turn 2" to the new record after this step.
+            "cf4 inbox > /dev/null && rm \"$STANDIN_RECORD\"",
             &format!("cf4 inbox > {} && cf4 history > {}", scene.o("handover.txt"), scene.o("history.txt")),
         ],
     );
-    let turn_of = |n: &str| {
-        std::fs::read_to_string(format!("{steps}.turn")).is_ok_and(|turn| turn.trim() == n)
-            && member_shown(&scene, "lead1").status.as_ref().is_some_and(|s| s.state != cf_proto::ProgramState::Working)
+    // The stand-in numbers a turn before it starts. Wait for the board's automatic copy of
+    // the final line instead: asking for history here would itself copy the record.
+    let store = store_of(&scene);
+    let lead = store.member_by_name(store.projects().unwrap()[0].id, "lead1").unwrap().unwrap();
+    let copied = |turn: &str| {
+        store.said_of(lead.id).unwrap().iter().any(|c| c.lines.iter().any(|line| line.text == turn))
+            && member_shown(&scene, "lead1").status.is_some_and(|s| s.state == cf_proto::ProgramState::Done)
     };
     scene.cf4_as_chief(&["say", "lead1", "Think about it."]);
-    wait(20, "lead1's first turn to end", || turn_of("1"));
+    wait(20, "lead1's first turn to be copied", || copied("turn 1"));
     scene.cf4_as_chief(&["say", "lead1", "Go on."]);
-    wait(20, "lead1's second turn to end", || turn_of("2"));
-    // Nothing of its records is left.
+    wait(20, "lead1's shorter record to be copied", || copied("turn 2"));
+    let (_, name) = store.conversation_of(lead.id, None).unwrap().unwrap();
+    drop(store);
+    let record = scene.root.join("home/records").join(format!("{name}.txt"));
+    assert!(!std::fs::read_to_string(&record).unwrap().contains("quill"));
+    // Keep the new lead's hand-over pending. On a running project, turn 3 could start
+    // before the host stops and the stand-in would resume at a nonexistent fourth step.
+    scene.cf4(&["project", "close"]);
     std::fs::remove_dir_all(scene.root.join("home/records")).unwrap();
     scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2", "--now"]);
     scene.host.stop();
+    assert_eq!(waiting_for(&scene, "lead1"), [(cf_proto::MessageKind::Handover, None)]);
     scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
     scene.ensure_stopped_chief();
+    assert_eq!(std::fs::read_to_string(format!("{steps}.turn")).unwrap().trim(), "2");
     scene.cf4(&["project", "resume"]);
-    wait(30, "the new lead to read its history", || !scene.out("history.txt").is_empty());
+    wait(30, "the new lead to read its history", || {
+        !scene.out("history.txt").is_empty()
+            && member_shown(&scene, "lead1").status.is_some_and(|s| s.state == cf_proto::ProgramState::Done)
+    });
+    let handover = scene.out("handover.txt");
+    assert!(handover.contains("from scripted (m-1 · low) to you, other (m-2)."), "{handover}");
+    assert_eq!(std::fs::read_to_string(format!("{steps}.harnesses")).unwrap().lines().last(), Some("other"));
+    assert!(!record.exists());
     let read = scene.out("history.txt");
     let person = scene.cf4(&["history", "--of", "lead1"]);
     for history in [&read, &person] {
