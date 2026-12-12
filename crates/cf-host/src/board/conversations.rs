@@ -7,19 +7,103 @@ use super::*;
 /// may write the turn's last words to its record after it says the turn ended.
 const SAID_COPY_AGAIN: Duration = Duration::from_secs(3);
 
+#[derive(PartialEq, Eq)]
+struct Launch {
+    key: PaneKey,
+    of_task: Option<i64>,
+    harness: String,
+    pane: String,
+    grant: String,
+    launch_dir: PathBuf,
+    owner: said::Owner,
+}
+
+/// One turn's log and export can race to name their session. The next turn
+/// can inherit just the outstanding first export, never a chain of turns.
+pub(super) struct LogName {
+    launch: Arc<Launch>,
+    generation: u64,
+    learned: std::sync::OnceLock<Arc<said::Pending>>,
+    // Same-turn log readers can wait for a capture, including a retry.
+    export: Mutex<std::sync::Weak<said::Snapshot>>,
+    // A turn start holds board locks. Take only an already captured first
+    // export, without waiting on the file reader or inheriting a later retry.
+    first: std::sync::OnceLock<std::sync::Weak<said::Snapshot>>,
+    previous: Option<Arc<said::Snapshot>>,
+}
+
+struct Naming {
+    launch: Arc<Launch>,
+    generation: u64,
+    runs: (Option<String>, Option<String>),
+    named_in: NamedIn,
+    dir: String,
+    known: Option<Arc<said::Pending>>,
+    log: Option<Arc<LogName>>,
+}
+
+impl Launch {
+    fn granted(&self, ledger: &Ledger) -> Result<bool, cf_ledger::LedgerError> {
+        Ok(ledger.run_grant_lookup(&self.grant)?.is_some_and(|run| {
+            run.member_id == self.key.member && run.task_id == self.key.task && run.revoked_at_ms.is_none()
+        }))
+    }
+
+    fn session_used(&self, rt: &BoardRuntime, generation: u64) -> Option<bool> {
+        let slots = rt.slots();
+        let live = slots.get(&self.key)?.live.as_ref()?;
+        (live.pane_id == self.pane
+            && live.grant == self.grant
+            && live.refusal_seq == generation
+            && live.launch_dir == self.launch_dir
+            && !rt.closing.load(std::sync::atomic::Ordering::SeqCst))
+        .then_some(live.session_used)
+    }
+}
+
 impl BoardRuntime {
+    /// Keep the member incarnation, task and conversation lifetime together from selection
+    /// through both passes. Register before yielding the turn to a retirement or replacement.
+    pub(super) fn active_copy(&self, key: PaneKey) -> Option<Arc<said::Pending>> {
+        let ledger = self.board.ledger();
+        ledger
+            .atomic(|| -> Result<_, cf_ledger::LedgerError> {
+                let Some(member) = ledger.member(key.member)?.filter(|m| !m.left) else { return Ok(None) };
+                let Some((harness, name)) = ledger.conversation_of(key.member, key.task)? else { return Ok(None) };
+                let began = ledger.conversation_began(key.member, key.task)?;
+                Ok(Some(self.pending_copies.register(
+                    said::Conversation::new(&member, harness, name, key.task),
+                    began,
+                    true,
+                )))
+            })
+            .ok()
+            .flatten()
+    }
+
+    pub(super) fn copy_standing_soon(self: &Arc<Self>, member_id: i64) {
+        if let Some(copy) = self.active_copy(PaneKey::own(member_id)) {
+            self.copy_scheduled(vec![copy], None);
+        }
+    }
+
     /// Copies what was said in each of `conversations` into the store, from each harness's own
     /// record ([`said::copy`]). It reads files, so never with the board's turn held: a history
     /// told (a call that only looks) copies first, and so do coordinator turn ends, Switches,
     /// and worker task accept/cancel/failover off-turn (`A2-16`, `#9`).
-    pub(super) fn copy_said(&self, conversations: &[said::Conversation]) {
+    pub(super) fn copy_said(&self, conversations: &[Arc<said::Pending>]) {
         let Some(folders) = crate::history::Folders::of(&self.cfg.env) else {
             return;
         };
         let ledger = self.board.ledger();
-        for one in conversations {
-            let Ok(Some(member)) = ledger.member(one.member_id) else { continue };
-            let Ok(Some(project)) = ledger.project(member.project_id) else { continue };
+        for copy in conversations {
+            let one = &copy.of;
+            let Ok(Some((member, project))) = ledger.atomic(|| -> Result<_, cf_ledger::LedgerError> {
+                let Some(member) = one.owner.member(ledger, one.member_id)? else { return Ok(None) };
+                Ok(ledger.project(member.project_id)?.map(|project| (member, project)))
+            }) else {
+                continue;
+            };
             let cwd =
                 cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
             let harness = self.harnesses.get(one.harness.as_str()).cloned();
@@ -27,22 +111,16 @@ impl BoardRuntime {
             let launch_dir = self.launch_dir(&project, &member, key);
             warn_err(
                 "said_copy",
-                said::copy(ledger, harness.as_deref(), &folders.place(&cwd, Some(&launch_dir)), one, self.board.now()),
+                said::copy(ledger, harness.as_deref(), &folders.place(&cwd, Some(&launch_dir)), copy, self.board.now()),
             );
         }
     }
 
-    /// [`BoardRuntime::copy_said`] off the board's own work: now, and once more a little later.
-    pub(super) fn copy_said_soon(self: &Arc<Self>, conversations: Vec<said::Conversation>) {
-        self.copy_said_soon_with_cleanup(conversations, None);
-    }
-
-    /// [`BoardRuntime::copy_said`] off the board's own work, optionally deleting a finished task's
-    /// launch folder ONLY after the final copy completes so harnesses storing exports beside
-    /// `launch_dir` (Devin) are captured first (`A2-16`, `#9`).
-    pub(super) fn copy_said_soon_with_cleanup(
+    /// Copy off-turn, immediately and again after the harness can flush. Keep a finished
+    /// task's launch folder until the final pass for exports stored beside it.
+    pub(super) fn copy_scheduled(
         self: &Arc<Self>,
-        conversations: Vec<said::Conversation>,
+        conversations: Vec<Arc<said::Pending>>,
         cleanup_dir: Option<PathBuf>,
     ) {
         if conversations.is_empty() {
@@ -66,17 +144,18 @@ impl BoardRuntime {
                     // Off the board's turn by now: taken, so that no start makes this folder
                     // between the look and the delete ([`BoardRuntime::remove_launch_dir_if_unused`]).
                     let _turn = runtime.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    runtime.remove_launch_dir_if_unused(&dir);
+                    if conversations.iter().all(|c| c.of.owner.can_clean_launch(runtime.board.ledger(), c.of.member_id))
+                    {
+                        runtime.remove_launch_dir_if_unused(&dir);
+                    }
                 })
                 .await;
             }
         });
     }
 
-    /// A turn of a harness that names its conversation itself began, or ended
-    /// ([`Named::FromItsRecord`]): the name is read in its log, or in its record, off the
-    /// board's own work, now and once more a little later
-    /// ([`BoardRuntime::name_from_its_record`]).
+    /// Called with the board turn held. Carry the original launch and active session
+    /// through both passes. A replacement pane must never lend its authority to a retry.
     pub(super) fn name_from_its_record_soon(
         self: &Arc<Self>,
         key: PaneKey,
@@ -85,125 +164,257 @@ impl BoardRuntime {
         runs: (Option<String>, Option<String>),
         named_in: NamedIn,
     ) {
+        let (pane, grant, generation, launch_dir) = {
+            let slots = self.slots();
+            let Some(live) = slots.get(&key).and_then(|slot| slot.live.as_ref()) else { return };
+            if live.named_by_its_record.as_ref() != Some(&(of_task, harness.clone())) {
+                return;
+            }
+            (live.pane_id.clone(), live.grant.clone(), live.refusal_seq, live.launch_dir.clone())
+        };
+        let ledger = self.board.ledger();
+        let start = ledger.atomic(|| -> Result<_, cf_ledger::LedgerError> {
+            let Some(member) = ledger.member(key.member)?.filter(|m| !m.left && m.harness == harness) else {
+                return Ok(None);
+            };
+            let Some(project) = ledger.project(member.project_id)? else { return Ok(None) };
+            let launch =
+                Arc::new(Launch { key, of_task, harness, pane, grant, launch_dir, owner: said::Owner::of(&member) });
+            let mut work = Naming { launch, generation, runs, named_in, dir: project.dir, known: None, log: None };
+            if !work.launch.granted(ledger)? {
+                return Ok(None);
+            }
+            if let Some((on, name)) = ledger.conversation_of(key.member, of_task)? {
+                let began = ledger.conversation_began(key.member, of_task)?;
+                work.known = Some(self.pending_copies.register(
+                    said::Conversation::new(&member, on, name, of_task),
+                    began,
+                    true,
+                ));
+            }
+            Ok(Some(work))
+        });
+        let Ok(Some(mut work)) = start else { return };
+        {
+            let mut slots = self.slots();
+            let Some(slot) = slots.get_mut(&key) else { return };
+            let old = slot.naming_log.upgrade().filter(|l| l.launch == work.launch && l.learned.get().is_none());
+            let log = match old {
+                Some(log) if named_in == NamedIn::Record && log.generation == generation => log,
+                _ => {
+                    let previous = old
+                        .filter(|l| work.known.is_none() && l.generation.wrapping_add(1) == generation)
+                        .and_then(|l| l.first.get()?.upgrade());
+                    Arc::new(LogName {
+                        launch: work.launch.clone(),
+                        generation,
+                        learned: Default::default(),
+                        export: Mutex::default(),
+                        first: Default::default(),
+                        previous,
+                    })
+                }
+            };
+            slot.naming_log = Arc::downgrade(&log);
+            work.log = Some(log);
+        }
         let runtime = Arc::clone(self);
         self.rt.spawn(async move {
             for wait in [Duration::ZERO, SAID_COPY_AGAIN] {
                 tokio::time::sleep(wait).await;
-                let (runtime, harness, runs) = (Arc::clone(&runtime), harness.clone(), runs.clone());
-                let _ = tokio::task::spawn_blocking(move || {
-                    runtime.name_from_its_record(key, of_task, &harness, &runs, named_in);
+                let runtime = Arc::clone(&runtime);
+                let Ok(next) = tokio::task::spawn_blocking(move || {
+                    warn_err("record_conversation_set", runtime.name_from_its_record(&mut work));
+                    work
                 })
-                .await;
+                .await
+                else {
+                    break;
+                };
+                work = next;
             }
         });
     }
 
-    /// The name of the conversation the terminal of `key` is in, read in the log its harness
-    /// writes in the launch folder as a turn begins (the harness has taken a line in it: there
-    /// is something to take up), or in the record its launch told the harness to keep as a turn
-    /// ends; written down where it is not the one written already: the first turn of a new
-    /// conversation, or one begun anew in its terminal. With it, what that terminal was started
-    /// on, as for a name heard from the agent. A Chief's or a lead's is copied as its turn ends.
-    /// Not where the member has moved to another harness since. One begun anew (`/new`) keeps
-    /// the one it left for its history, as [`BoardRuntime::keep_the_agents_session`] does, and
-    /// copies what was said in it: read in the log, at once, before the harness's one record
-    /// (Devin's export) is written again for the new one as its first turn ends.
-    fn name_from_its_record(
-        self: &Arc<Self>,
-        key: PaneKey,
-        of_task: Option<i64>,
-        harness_id: &str,
-        (model, effort): &(Option<String>, Option<String>),
-        named_in: NamedIn,
-    ) {
+    /// Read the original launch's log or export without board locks. The name and
+    /// transcript must come from the same bytes, even if a later launch overwrites the file.
+    fn name_from_its_record(self: &Arc<Self>, work: &mut Naming) -> Result<(), cf_ledger::LedgerError> {
         let ledger = self.board.ledger();
-        let Ok(Some(member)) = ledger.member(key.member) else { return };
-        if member.harness != harness_id {
-            return;
-        }
-        let Ok(Some(project)) = ledger.project(member.project_id) else { return };
+        let launch = &work.launch;
+        let Some(member) = launch.owner.member(ledger, launch.key.member)? else { return Ok(()) };
         let (Some(harness), Some(folders)) =
-            (self.harnesses.get(harness_id), crate::history::Folders::of(&self.cfg.env))
+            (self.harnesses.get(launch.harness.as_str()), crate::history::Folders::of(&self.cfg.env))
         else {
-            return;
+            return Ok(());
         };
-        let cwd = cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
-        let launch_dir = self.launch_dir(&project, &member, key);
-        let name = match named_in {
-            NamedIn::Log => crate::history::name_in_log(harness.as_ref(), &launch_dir),
+        let harness = harness.as_ref();
+        let cwd = cf_base::paths::canonical(Path::new(&work.dir)).unwrap_or_else(|_| PathBuf::from(&work.dir));
+        let place = folders.place(&cwd, Some(&launch.launch_dir));
+        let mut snapshot = None;
+        let name = match work.named_in {
+            NamedIn::Log => crate::history::name_in_log(harness, &launch.launch_dir),
             NamedIn::Record => {
-                crate::history::name_in_record(harness.as_ref(), &folders.place(&cwd, Some(&launch_dir)))
-            }
-        };
-        let Some(name) = name else {
-            return;
-        };
-        let written = ledger.conversation_of(member.id, of_task).ok().flatten();
-        if written.as_ref().is_none_or(|(on, was)| on != harness_id || *was != name) {
-            // Whether the session it leaves was used in its terminal (a terminal that is gone:
-            // taken for used), and, where it was not, what is on disk of it, looked at here,
-            // off the board's turn.
-            let session_used =
-                self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_none_or(|live| live.session_used);
-            let checked = if !session_used && conversation_left(written.as_ref(), (harness_id, &name)).is_some() {
-                lifecycle::ConvCheck::from(self.check_conversation_off_turn(key))
-            } else {
-                lifecycle::ConvCheck::Unchecked
-            };
-            let now = self.board.now();
-            type Kept = (Option<(String, String)>, Option<(String, String)>);
-            let kept = ledger.atomic(|| -> Result<Kept, cf_ledger::LedgerError> {
-                let written = ledger.conversation_of(member.id, of_task)?;
-                let began_at_ms = ledger.conversation_began(member.id, of_task)?;
-                let left = conversation_left(written.as_ref(), (harness_id, &name));
-                let unused = match &left {
-                    Some((on, was)) => left_unused(ledger, member.id, (on, was), session_used, &checked)?,
-                    None => false,
+                let Ok(cf_harness::record::RecordAt::File(path)) = harness.record_at(&place, "") else { return Ok(()) };
+                let read = || {
+                    let bytes = crate::history::record_bytes(&path, &place, said::COPY_MOST).ok()?;
+                    Some(said::Snapshot::export(bytes, self.board.now()))
                 };
-                let archived = keep_the_conversation_left(
-                    ledger,
-                    &member,
-                    key,
-                    (harness_id, &name),
-                    written,
-                    began_at_ms,
-                    (model.as_deref(), effort.as_deref()),
-                    now,
-                    unused,
-                )?;
-                ledger.conversation_set(member.id, of_task, harness_id, &name, now)?;
-                ledger.conversation_launched(member.id, of_task, model.as_deref(), effort.as_deref(), now)?;
-                Ok((left, archived))
-            });
-            match kept {
-                Ok((left, archived)) => {
-                    if let Some((on, was)) = archived {
-                        let conversation =
-                            said::Conversation { member_id: member.id, harness: on, name: was, task_id: None };
-                        if named_in == NamedIn::Log {
-                            self.copy_said(&[conversation]);
-                        } else {
-                            self.copy_said_soon(vec![conversation]);
+                // The log and export can arrive in either order. If the log wins,
+                // read directly into the lifetime it registered. Otherwise let the
+                // log publish this exact snapshot when it learns the name.
+                let first = || {
+                    let mut waiting =
+                        work.log.as_ref().map(|l| l.export.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+                    if work.log.as_ref().is_some_and(|l| l.learned.get().is_some()) {
+                        return None;
+                    }
+                    let snapshot = read()?;
+                    if let (Some(slot), Some(log)) = (&mut waiting, &work.log) {
+                        **slot = Arc::downgrade(&snapshot);
+                        if launch.key.task.is_none() && work.known.is_none() {
+                            let _ = log.first.set(slot.clone());
                         }
                     }
-                    if left.is_some() {
-                        self.on_session_switched(key, &name);
-                        self.announce(member.id);
-                        // What waits for it may be told to its new session now.
-                        self.wake.notify_one();
+                    Some(snapshot)
+                };
+                snapshot = match &work.known {
+                    Some(copy) if launch.key.task.is_none() && copy.of.harness == launch.harness => {
+                        copy.capture(ledger, Some(harness), first)?
+                    }
+                    _ if launch.owner.member(ledger, member.id)?.is_some() => first(),
+                    _ => None,
+                };
+                if snapshot.is_none() {
+                    let Some(learned) = work.log.as_ref().and_then(|l| l.learned.get()) else { return Ok(()) };
+                    snapshot = learned.capture(ledger, Some(harness), read)?;
+                    work.known = Some(learned.clone());
+                    work.log = None;
+                }
+                let Some(name) = snapshot.as_ref().and_then(|s| s.name(harness)) else { return Ok(()) };
+                if launch.owner.member(ledger, member.id)?.is_none() {
+                    return Ok(());
+                }
+                let log = crate::history::name_in_log(harness, &launch.launch_dir);
+                // Even a detached launch can finish copying its own positively named
+                // export. It has no authority to name the current session.
+                if let Some(copy) = &work.known {
+                    if copy.of.harness == launch.harness && copy.of.name == name {
+                        if launch.key.task.is_none() {
+                            if let Some(snapshot) = &snapshot {
+                                copy.finish(ledger, Some(harness), snapshot)?;
+                            }
+                        }
+                        return Ok(());
                     }
                 }
-                Err(err) => tracing::warn!(op = "record_conversation_set", error = %err, "board side-effect failed"),
+                log.is_none_or(|current| current == name).then_some(name)
+            }
+        };
+        let Some(name) = name else { return Ok(()) };
+        if work.known.as_ref().is_some_and(|c| c.of.name == name && c.of.harness == launch.harness) {
+            return Ok(());
+        }
+        let Some(used) = launch.session_used(self, work.generation) else { return Ok(()) };
+        if !launch.granted(ledger)? {
+            return Ok(());
+        }
+        let checked = match &work.known {
+            Some(old)
+                if !used && old.of.harness == launch.harness && launch.owner.member(ledger, member.id)?.is_some() =>
+            {
+                lifecycle::ConvCheck::Checked(
+                    old.of.name.clone(),
+                    crate::history::record_exists(harness, &place, &old.of.name),
+                )
+            }
+            _ => lifecycle::ConvCheck::Unchecked,
+        };
+        // Parse the prior turn's capture before taking any locks. Only an
+        // authorized first registration can commit it, ahead of this turn's
+        // snapshot. A different or absent export name yields no lines.
+        let previous = work
+            .log
+            .as_ref()
+            .filter(|_| work.known.is_none())
+            .and_then(|log| log.previous.as_ref())
+            .and_then(|s| s.parse(Some(harness), &name));
+        // Acquire this gate before the turn. No file read or parse holds a board lock.
+        let waiting = work
+            .log
+            .as_ref()
+            .filter(|_| work.named_in == NamedIn::Log)
+            .map(|l| l.export.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        if let Some(slot) = &waiting {
+            snapshot = slot.upgrade();
+        }
+        let turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(used) = launch.session_used(self, work.generation) else { return Ok(()) };
+        let key = launch.key;
+        let change = ledger.atomic(|| -> Result<_, cf_ledger::LedgerError> {
+            let Some(member) = launch.owner.member(ledger, key.member)? else { return Ok(None) };
+            if member.harness != launch.harness || !launch.granted(ledger)? {
+                return Ok(None);
+            }
+            let written = ledger.conversation_of(key.member, launch.of_task)?;
+            let began = ledger.conversation_began(key.member, launch.of_task)?;
+            let expected = work.known.as_ref().map(|c| (c.of.harness.clone(), c.of.name.clone()));
+            if written != expected || began != work.known.as_ref().and_then(|c| c.began_at_ms) {
+                return Ok(None);
+            }
+            let now = self.board.now();
+            let left = conversation_left(written.as_ref(), (&launch.harness, &name));
+            let unused = match &left {
+                Some((on, was)) => left_unused(ledger, member.id, (on, was), used, &checked)?,
+                None => false,
+            };
+            let runs = (work.runs.0.as_deref(), work.runs.1.as_deref());
+            let archived = keep_the_conversation_left(
+                ledger,
+                &member,
+                key,
+                (&launch.harness, &name),
+                written,
+                began,
+                runs,
+                now,
+                unused,
+            )?;
+            ledger.conversation_set(member.id, launch.of_task, &launch.harness, &name, now)?;
+            ledger.conversation_launched(member.id, launch.of_task, runs.0, runs.1, now)?;
+            let of = said::Conversation::new(&member, launch.harness.clone(), name.clone(), launch.of_task);
+            if let Some(previous) = &previous {
+                previous.save(ledger, &of)?;
+            }
+            let first = snapshot.as_ref().filter(|_| key.task.is_none());
+            let new = self.pending_copies.register_with(of, Some(now), true, first);
+            Ok(Some((left.is_some(), archived.is_some(), new)))
+        })?;
+        let Some((switched, archived, new)) = change else { return Ok(()) };
+        if work.named_in == NamedIn::Log {
+            if let Some(log) = &work.log {
+                let _ = log.learned.set(new.clone());
             }
         }
-        if key.task.is_none() && named_in == NamedIn::Record {
-            self.copy_said(&[said::Conversation {
-                member_id: member.id,
-                harness: harness_id.to_owned(),
-                name,
-                task_id: None,
-            }]);
+        drop(waiting);
+        work.log = None;
+        let old = work.known.replace(new.clone());
+        if switched {
+            self.on_session_switched(key, &name);
+            self.announce(member.id);
+            self.wake.notify_one();
         }
+        drop(turn);
+        if let Some(copy) = old.filter(|_| archived) {
+            if work.named_in == NamedIn::Log {
+                self.copy_said(&[copy]);
+            } else {
+                self.copy_scheduled(vec![copy], None);
+            }
+        }
+        if let Some(snapshot) = snapshot.filter(|_| key.task.is_none()) {
+            new.finish(ledger, Some(harness), &snapshot)?;
+        }
+        Ok(())
     }
 
     /// Whether `harness` names its own session in a way the host can find, read-only, on disk

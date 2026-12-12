@@ -480,6 +480,7 @@ impl BoardRuntime {
         };
         // The conversation the Switch ends: what was said in it to the last is copied after.
         let mut ended = ledger.conversation_of(member_id, None)?;
+        let began = ledger.conversation_began(member_id, None)?;
         // One its terminal was started on and never used, of which nothing was copied and whose
         // record was found not to be on disk (looked at before the turn), holds nothing: it is
         // forgotten, kept unnamed in its history, and not looked for to copy.
@@ -515,7 +516,8 @@ impl BoardRuntime {
             },
         )?;
         if let Some((harness, name)) = ended {
-            self.copy_said_soon(vec![said::Conversation { member_id, harness, name, task_id: None }]);
+            let of = said::Conversation::new(&member, harness, name, None);
+            self.copy_scheduled(vec![self.pending_copies.register(of, began, false)], None);
         }
         if let Some(slot) = self.slots().get_mut(&key) {
             slot.failed_starts = 0;
@@ -1218,7 +1220,7 @@ impl BoardRuntime {
         }
         if !exists {
             let key = PaneKey { member: member.id, task: of_task };
-            take_up.retire(ledger, key, &member.harness, None, self.board.now()).map_err(|e| e.to_string())?;
+            take_up.retire(self, key, &member.harness, None).map_err(|e| e.to_string())?;
             return Ok(None);
         }
         Ok(Some(take_up))

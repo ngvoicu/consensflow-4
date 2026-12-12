@@ -518,16 +518,17 @@ impl TakeUp {
     /// and a task's history (including any `--after` source) stays with the task.
     fn retire(
         &self,
-        ledger: &Ledger,
+        runtime: &BoardRuntime,
         key: PaneKey,
         harness: &str,
         grant: Option<&str>,
-        now: u64,
     ) -> Result<bool, cf_ledger::LedgerError> {
+        let ledger = runtime.board.ledger();
         ledger.atomic(|| {
             // A newer launch revokes the old pane's grant even if it resumes the same name.
             if let Some(token) = grant {
-                if ledger.run_grant_lookup(token)?.is_none_or(|run| run.revoked_at_ms.is_some()) {
+                if ledger.run_grant_lookup(token)?.is_none_or(|run|
+                    run.member_id != key.member || run.task_id != key.task || run.revoked_at_ms.is_some()) {
                     return Ok(false);
                 }
             }
@@ -536,22 +537,26 @@ impl TakeUp {
             {
                 return Ok(false);
             }
-            if key.task.is_none() && ledger.has_said(key.member, harness, &self.name)? {
-                ledger.earlier_conversation_add(
-                    key.member,
-                    &cf_ledger::EarlierConversation {
-                        harness: harness.to_owned(),
-                        name: Some(self.name.clone()),
-                        model: self.model.clone(),
-                        effort: self.effort.clone(),
-                        began_at_ms: self.began_at_ms,
-                        ended_at_ms: now,
-                        cut: false,
-                        task_id: None,
-                    },
-                )?;
-            }
             ledger.conversation_forget(key.member, key.task)?;
+            if key.task.is_none() {
+                let earlier = cf_ledger::EarlierConversation {
+                    harness: harness.to_owned(),
+                    name: Some(self.name.clone()),
+                    model: self.model.clone(),
+                    effort: self.effort.clone(),
+                    began_at_ms: self.began_at_ms,
+                    ended_at_ms: runtime.board.now(),
+                    cut: false,
+                    task_id: None,
+                };
+                if ledger.has_said(key.member, harness, &self.name)? {
+                    ledger.earlier_conversation_add(key.member, &earlier)?;
+                } else {
+                    if let Some(member) = ledger.member(key.member)?.filter(|m| !m.left) {
+                        runtime.pending_copies.retire(&member, earlier);
+                    }
+                }
+            }
             Ok(true)
         })
     }
@@ -783,6 +788,9 @@ impl PaneKey {
 #[derive(Default)]
 struct TerminalSlot {
     live: Option<LivePane>,
+    /// Log and export readers share this turn's name. Only an outstanding
+    /// unnamed launch's first capture can pass to its next turn.
+    naming_log: std::sync::Weak<conversations::LogName>,
     /// A Chief or a lead was changed within its harness while this terminal runs: it is
     /// started again on its own conversation, on what the member runs on now, as soon as it
     /// is at rest (`Telling::at_rest`): between turns, nothing being told to it, the person
@@ -856,6 +864,8 @@ pub struct BoardRuntime {
     socket_path: PathBuf,
     panes: Arc<PaneRegistry>,
     harnesses: HashMap<&'static str, Arc<dyn Harness>>,
+    /// Only outstanding copies own the standing conversation's retirement details.
+    pending_copies: said::Copies,
     /// Each terminal, by whose it is.
     terminals: Mutex<HashMap<PaneKey, TerminalSlot>>,
     /// Single per-pane ordered input gate serializing human input, resizes, and automated delivery (`ARCH-04`).
@@ -1054,6 +1064,7 @@ impl BoardRuntime {
             socket_path: socket_path.to_path_buf(),
             panes,
             harnesses,
+            pending_copies: said::Copies::default(),
             terminals: Mutex::new(HashMap::new()),
             input_owner: PaneInputOwner::new(),
             run_gen: std::sync::atomic::AtomicI64::new(0),
@@ -1100,7 +1111,7 @@ impl BoardRuntime {
                 }
             }
         }
-        runtime.copy_said_soon(all);
+        runtime.copy_scheduled(all, None);
         // What the host that ended had under way is kept: a Switch asked before the member is
         // started again tells of the turn that was cut. A start uses it up.
         Ok(runtime)
@@ -1111,28 +1122,29 @@ impl BoardRuntime {
     /// for workers) plus every earlier conversation, deduplicated by `(harness, name)` keeping the
     /// most recent task's launch context so continued (`--after`) tasks are copied once from their
     /// latest record (`A2-16`).
-    fn said_conversations(&self, member_id: i64) -> Vec<said::Conversation> {
+    fn said_conversations(&self, member_id: i64) -> Vec<Arc<said::Pending>> {
         let ledger = self.board.ledger();
-        let mut seen: HashSet<(String, String)> = HashSet::new();
-        let mut all: Vec<said::Conversation> = Vec::new();
-        // Active conversations first (newest first), then earlier conversations (already newest first).
-        for active in ledger.conversations_of_member(member_id).unwrap_or_default().into_iter().rev() {
-            if seen.insert((active.harness.clone(), active.name.clone())) {
-                all.push(said::Conversation {
-                    member_id,
-                    harness: active.harness,
-                    name: active.name,
-                    task_id: active.task_id,
-                });
-            }
-        }
-        for one in ledger.earlier_conversations(member_id).unwrap_or_default() {
-            let Some(name) = one.name else { continue };
-            if seen.insert((one.harness.clone(), name.clone())) {
-                all.push(said::Conversation { member_id, harness: one.harness, name, task_id: one.task_id });
-            }
-        }
-        all
+        ledger
+            .atomic(|| -> Result<_, cf_ledger::LedgerError> {
+                let mut all = Vec::new();
+                let Some(member) = ledger.member(member_id)?.filter(|m| !m.left) else { return Ok(all) };
+                let mut seen = HashSet::new();
+                for one in ledger.conversations_of_member(member_id)?.into_iter().rev() {
+                    if seen.insert((one.harness.clone(), one.name.clone())) {
+                        let of = said::Conversation::new(&member, one.harness, one.name, one.task_id);
+                        all.push(self.pending_copies.register(of, one.began_at_ms, true));
+                    }
+                }
+                for one in ledger.earlier_conversations(member_id)? {
+                    let Some(name) = one.name else { continue };
+                    if seen.insert((one.harness.clone(), name.clone())) {
+                        let of = said::Conversation::new(&member, one.harness, name, one.task_id);
+                        all.push(self.pending_copies.register(of, one.began_at_ms, false));
+                    }
+                }
+                Ok(all)
+            })
+            .unwrap_or_default()
     }
 
     fn is_paused(&self, project_id: i64) -> bool {

@@ -544,3 +544,555 @@ async fn history_by_message_excludes_search_tools_and_paging() {
         assert!(error.to_string().contains("message_id cannot be combined"));
     }
 }
+
+mod delayed_export {
+    use super::*;
+    use cf_harness::record::{Entry, RecordAt, RecordPlace, Who};
+    use std::sync::mpsc;
+    use tokio::sync::mpsc as signals;
+
+    const LIMIT: Duration = Duration::from_secs(10);
+    const WORDS: [&str; 2] = ["Keep the blue label.", "Blue label retained."];
+
+    struct Export(signals::UnboundedSender<(String, mpsc::Sender<()>)>);
+
+    impl Harness for Export {
+        fn id(&self) -> &'static str {
+            "export"
+        }
+
+        fn flags(&self) -> &'static [Flag] {
+            &[]
+        }
+
+        fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
+            LaunchSpec { conversation: Named::FromItsRecord, ..MockHarness("export").launch(member) }
+        }
+
+        fn record_at(&self, place: &RecordPlace<'_>, _: &str) -> Result<RecordAt, String> {
+            Ok(RecordAt::File(place.launch_dir.unwrap().with_extension("export")))
+        }
+
+        fn record_names(&self, text: &str) -> Result<Option<String>, String> {
+            Ok(text.lines().next().map(str::to_owned))
+        }
+
+        fn record_entries(&self, text: &str) -> Vec<Entry> {
+            text.lines()
+                .skip(1)
+                .zip([(Who::Person, 110), (Who::Agent, 120)])
+                .map(|(line, (who, at))| Entry { who, text: line.into(), at_ms: Some(at) })
+                .collect()
+        }
+
+        fn session_log(&self, launch_dir: &Path) -> Option<PathBuf> {
+            Some(launch_dir.join("wire"))
+        }
+
+        fn session_in_log(&self, end: &str) -> Option<String> {
+            let name = end.lines().find_map(|line| line.strip_prefix("session ")).map(str::to_owned);
+            if !matches!(end, "session X\nfinished" | "session Y\nfinished" | "starting") {
+                return name;
+            }
+            let (release, wait) = mpsc::channel();
+            self.0.send((end.into(), release)).unwrap();
+            wait.recv_timeout(LIMIT).unwrap();
+            name
+        }
+    }
+
+    #[test]
+    fn failed_resume_cannot_be_undone_by_a_delayed_export() {
+        // Queue a fence behind each production spawn_blocking lookup on the sole blocking
+        // thread. Observe its writes before History can refresh them or the retry can run.
+        let runtime =
+            tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap();
+        runtime.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let clock = Arc::new(ManualClock::at(100));
+            let (signal, mut ready) = signals::unbounded_channel();
+            let harness = Arc::new(Export(signal));
+            let rt = make_runtime_with(tmp.path(), clock.clone(), vec![harness.clone()]);
+            let p = project_of(&rt, tmp.path(), "p");
+            let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "export", None, None);
+            let key = PaneKey::own(chief.id);
+            let launch = rt.launch_dir(&p, &chief, key);
+            let wire = launch.join("wire");
+            let export = launch.with_extension("export");
+            let ledger = rt.board.ledger();
+            let current = || ledger.conversation_of(chief.id, None).unwrap();
+            let finish = |release: mpsc::Sender<()>| {
+                let (done, fence) = mpsc::channel();
+                runtime.spawn_blocking(move || done.send(()).unwrap());
+                release.send(()).unwrap();
+                fence.recv_timeout(LIMIT).unwrap();
+                (current(), ledger.conversation_began(chief.id, None).unwrap())
+            };
+
+            // Original standing seat after the turn-start log callback, before any copy.
+            std::fs::create_dir_all(&launch).unwrap();
+            std::fs::write(&wire, "session X").unwrap();
+            let name = crate::history::name_in_log(harness.as_ref(), &launch).unwrap();
+            std::fs::write(&wire, "session X\nfinished").unwrap();
+            std::fs::write(&export, format!("X\n{}", WORDS.join("\n"))).unwrap();
+            ledger.run_grant_issue("rg-X", chief.id, None, 1, 100).unwrap();
+            let mut live = dummy_live_pane("old", "rg-X", Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0));
+            live.has_read = true;
+            live.session_used = true;
+            live.started_on.0 = "export".into();
+            live.launch_dir = launch.clone();
+            live.named_by_its_record = Some((None, "export".into()));
+            rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+            ledger.conversation_set(chief.id, None, "export", &name, 100).unwrap();
+            ledger.conversation_launched(chief.id, None, Some("original"), Some("high"), 100).unwrap();
+            rt.name_from_its_record_soon(
+                key,
+                None,
+                "export".into(),
+                (Some("original".into()), Some("high".into())),
+                NamedIn::Record,
+            );
+            let (log, first) = tokio::time::timeout(LIMIT, ready.recv()).await.unwrap().unwrap();
+            assert_eq!(log, "session X\nfinished");
+            rt.pane_ended(key, "old");
+            clock.advance(900);
+            rt.handle(None, Some("p"), None, None, BoardCall::MemberStart { name: "chief".into() }).unwrap();
+            let pane = {
+                let slots = rt.slots();
+                let live = slots[&key].live.as_ref().unwrap();
+                assert_eq!(live.took_up.as_ref().unwrap().name, "X");
+                assert!(!live.telling.idle_seen());
+                live.pane_id.clone()
+            };
+            clock.advance(60_000);
+            rt.pane_ended(key, &pane);
+            rt.start_as_new(key);
+            {
+                // Keep the new seat live through the retry despite the mock program's exit.
+                let mut slots = rt.slots();
+                let live = slots.get_mut(&key).unwrap().live.as_mut().unwrap();
+                assert!(live.took_up.is_none());
+                assert_eq!(live.named_by_its_record, Some((None, "export".into())));
+                live.pane_id = "fresh".into();
+            }
+            assert!(export.is_file() && !wire.exists());
+            assert_eq!(current(), None);
+            assert!(ledger.said_of(chief.id).unwrap().is_empty());
+            clock.advance(60_000);
+            let after_first = finish(first);
+            std::fs::write(&wire, "starting").unwrap();
+            let (log, retry) = tokio::time::timeout(LIMIT, ready.recv()).await.unwrap().unwrap();
+            assert_eq!(log, "starting");
+            // A newer turn names Y after the delayed pass checked the wire.
+            clock.advance(60_000);
+            std::fs::write(&wire, "session Y").unwrap();
+            let newer = crate::history::name_in_log(harness.as_ref(), &launch).unwrap();
+            rt.slots().get_mut(&key).unwrap().live.as_mut().unwrap().session_used = true;
+            ledger.conversation_set(chief.id, None, "export", &newer, 181_000).unwrap();
+            ledger.conversation_launched(chief.id, None, Some("fresh"), None, 181_000).unwrap();
+            clock.advance(60_000);
+            let after_retry = finish(retry);
+            let earlier = ledger.earlier_conversations(chief.id).unwrap();
+            let saved = ledger.said_of(chief.id).unwrap();
+            let call = BoardCall::History {
+                message_id: None,
+                of: Some("chief".into()),
+                page: None,
+                find: None,
+                tools: false,
+                before: None,
+                limit: Some(50),
+            };
+            let BoardReply::History { text, items, .. } = rt.handle(None, Some("p"), None, None, call).unwrap() else {
+                panic!("expected History")
+            };
+            assert_eq!(
+                (after_first, after_retry),
+                ((None, None), (Some(("export".into(), "Y".into())), Some(181_000))),
+                "earlier {earlier:?}, saved {saved:?}, History {text}"
+            );
+            assert_eq!(earlier.len(), 1);
+            let old = &earlier[0];
+            assert_eq!((old.harness.as_str(), old.name.as_deref()), ("export", Some("X")));
+            assert_eq!((old.model.as_deref(), old.effort.as_deref()), (Some("original"), Some("high")));
+            assert_eq!((old.began_at_ms, old.ended_at_ms), (Some(100), 61_000));
+            let headings: Vec<_> = items.iter().enumerate().filter(|(_, i)| i.text.starts_with("── ")).collect();
+            let [(a, before), (b, now)] = headings[..] else { panic!("expected earlier and current headings: {text}") };
+            assert_eq!(text.lines().filter(|line| line.starts_with("── ")).count(), 2);
+            assert!(before.text.contains(&format!(
+                "{} to {}",
+                cf_engine::history::utc(100),
+                cf_engine::history::utc(61_000)
+            )));
+            assert!(before.text.contains("original · high") && now.text.contains(", now"));
+            let section = text.split_once(&before.text).unwrap().1.split_once(&now.text).unwrap().0;
+            for word in WORDS {
+                assert_eq!(text.matches(word).count(), 1);
+                assert!(section.contains(word));
+                assert_eq!(items.iter().filter(|i| i.text == word).count(), 1);
+                assert!(items[a + 1..b].iter().any(|i| i.text == word));
+            }
+        });
+    }
+
+    #[test]
+    fn live_log_and_export_keep_captured_words_and_only_the_authorized_turn_can_rename() {
+        let runtime =
+            tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap();
+        runtime.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let clock = Arc::new(ManualClock::at(100));
+            let (signal, mut ready) = signals::unbounded_channel();
+            let rt = make_runtime_with(tmp.path(), clock.clone(), vec![Arc::new(Export(signal))]);
+            let p = project_of(&rt, tmp.path(), "p");
+            let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "export", None, None);
+            let key = PaneKey::own(chief.id);
+            let launch = rt.launch_dir(&p, &chief, key);
+            let wire = launch.join("wire");
+            let export = launch.with_extension("export");
+            std::fs::create_dir_all(&launch).unwrap();
+            let ledger = rt.board.ledger();
+            ledger.run_grant_issue("rg-live", chief.id, None, 1, 100).unwrap();
+            let mut live = dummy_live_pane("live", "rg-live", Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0));
+            live.session_used = true;
+            live.started_on.0 = "export".into();
+            live.launch_dir = launch;
+            live.named_by_its_record = Some((None, "export".into()));
+            rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+            let schedule = |source| {
+                rt.name_from_its_record_soon(key, None, "export".into(), (Some("original".into()), None), source)
+            };
+            let finish = |release: mpsc::Sender<()>| {
+                let (done, fence) = mpsc::channel();
+                runtime.spawn_blocking(move || done.send(()).unwrap());
+                release.send(()).unwrap();
+                fence.recv_timeout(LIMIT).unwrap();
+                ledger.conversation_of(chief.id, None).unwrap().unwrap().1
+            };
+            let saved = |name: &str| {
+                ledger
+                    .said_of(chief.id)
+                    .unwrap()
+                    .into_iter()
+                    .find(|c| c.conversation == name)
+                    .unwrap()
+                    .lines
+                    .into_iter()
+                    .map(|l| l.text)
+                    .collect::<Vec<_>>()
+            };
+
+            std::fs::write(&wire, "session X\nfinished").unwrap();
+            schedule(NamedIn::Log);
+            let (_, gate) = tokio::time::timeout(LIMIT, ready.recv()).await.unwrap().unwrap();
+            // The turn can end and queue its export before the log has committed X.
+            std::fs::write(&export, format!("X\n{}", WORDS.join("\n"))).unwrap();
+            schedule(NamedIn::Record);
+            assert_eq!(finish(gate), "X");
+            let (_, gate) = tokio::time::timeout(LIMIT, ready.recv()).await.unwrap().unwrap();
+            std::fs::write(&export, "Y\nNew words").unwrap();
+            assert_eq!(finish(gate), "X");
+            assert_eq!(saved("X"), WORDS);
+
+            // A real /new on the same live launch. The log does not yet name it.
+            clock.advance(100);
+            std::fs::write(&wire, "starting").unwrap();
+            schedule(NamedIn::Record);
+            let (_, gate) = tokio::time::timeout(LIMIT, ready.recv()).await.unwrap().unwrap();
+            std::fs::write(&export, "Z\nOther words").unwrap();
+            assert_eq!(finish(gate), "Y");
+            assert_eq!(saved("Y"), ["New words"]);
+
+            // Neither the previous turn's delayed log nor an export from a revoked
+            // grant can change the name or archive this session.
+            std::fs::write(&wire, "session X\nfinished").unwrap();
+            schedule(NamedIn::Log);
+            let (_, gate) = tokio::time::timeout(LIMIT, ready.recv()).await.unwrap().unwrap();
+            rt.slots().get_mut(&key).unwrap().live.as_mut().unwrap().refusal_seq += 1;
+            assert_eq!(finish(gate), "Y");
+            std::fs::write(&wire, "starting").unwrap();
+            schedule(NamedIn::Record);
+            let (_, gate) = tokio::time::timeout(LIMIT, ready.recv()).await.unwrap().unwrap();
+            ledger.run_grant_revoke_token("rg-live", 300).unwrap();
+            assert_eq!(finish(gate), "Y");
+            assert_eq!(ledger.conversation_began(chief.id, None).unwrap(), Some(200));
+            let earlier = ledger.earlier_conversations(chief.id).unwrap();
+            assert_eq!(earlier.len(), 1);
+            assert_eq!(earlier[0].name.as_deref(), Some("X"));
+            assert_eq!(ledger.said_of(chief.id).unwrap().len(), 2);
+        });
+    }
+
+    #[test]
+    fn a_log_that_finishes_during_an_export_publishes_the_original_snapshot() {
+        let runtime =
+            tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(2).build().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let (rt, member) = runtime.block_on(async {
+            let (signal, mut ready) = signals::unbounded_channel();
+            let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(100)), vec![Arc::new(Export(signal))]);
+            let p = project_of(&rt, tmp.path(), "p");
+            let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "export", None, None);
+            let key = PaneKey::own(chief.id);
+            let launch = rt.launch_dir(&p, &chief, key);
+            let wire = launch.join("wire");
+            let export = launch.with_extension("export");
+            std::fs::create_dir_all(&launch).unwrap();
+            std::fs::write(&wire, "session X\nfinished").unwrap();
+            std::fs::write(&export, format!("X\n{}", WORDS.join("\n"))).unwrap();
+            let ledger = rt.board.ledger();
+            ledger.run_grant_issue("rg-both", chief.id, None, 1, 100).unwrap();
+            let mut live = dummy_live_pane("live", "rg-both", Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0));
+            live.started_on.0 = "export".into();
+            live.launch_dir = launch;
+            live.named_by_its_record = Some((None, "export".into()));
+            rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+            let schedule = |source| rt.name_from_its_record_soon(key, None, "export".into(), (None, None), source);
+            schedule(NamedIn::Log);
+            let (_, log) = tokio::time::timeout(LIMIT, ready.recv()).await.unwrap().unwrap();
+            schedule(NamedIn::Record);
+            let (_, record) = tokio::time::timeout(LIMIT, ready.recv()).await.unwrap().unwrap();
+            std::fs::write(&export, "Y\nUnrelated").unwrap();
+            let (done, fence) = mpsc::channel();
+            runtime.spawn_blocking(move || done.send(()).unwrap());
+            log.send(()).unwrap();
+            fence.recv_timeout(LIMIT).unwrap();
+            assert_eq!(ledger.conversation_of(chief.id, None).unwrap(), Some(("export".into(), "X".into())));
+            record.send(()).unwrap();
+            (rt, chief.id)
+        });
+        // Both readers have finished before checking the store. No History refresh.
+        drop(runtime);
+        let saved = rt.board.ledger().said_of(member).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].conversation, "X");
+        assert_eq!(saved[0].lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), WORDS);
+    }
+
+    #[test]
+    fn next_turn_naming_the_same_session_keeps_the_first_captured_export() {
+        next_turn_after_capture("X", false);
+    }
+
+    #[test]
+    fn next_turn_naming_another_session_cannot_claim_the_first_captured_export() {
+        next_turn_after_capture("Y", false);
+    }
+
+    #[test]
+    fn next_turn_naming_with_two_outstanding_exports_preserves_capture_order() {
+        next_turn_after_capture("X", true);
+    }
+
+    fn next_turn_after_capture(next: &str, rewrite: bool) {
+        let runtime =
+            tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(2).build().unwrap();
+        runtime.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let clock = Arc::new(ManualClock::at(100));
+            let (signal, mut ready) = signals::unbounded_channel();
+            let rt = make_runtime_with(tmp.path(), clock.clone(), vec![Arc::new(Export(signal))]);
+            let p = project_of(&rt, tmp.path(), "p");
+            let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "export", None, None);
+            let key = PaneKey::own(chief.id);
+            let launch = rt.launch_dir(&p, &chief, key);
+            let wire = launch.join("wire");
+            let export = launch.with_extension("export");
+            std::fs::create_dir_all(&launch).unwrap();
+            let ledger = rt.board.ledger();
+            ledger.run_grant_issue("rg-live", chief.id, None, 1, 100).unwrap();
+            let mut live = dummy_live_pane("live", "rg-live", Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0));
+            live.started_on.0 = "export".into();
+            live.started_on.1.model = Some("original".into());
+            live.started_on.1.effort = Some("high".into());
+            live.launch_dir = launch;
+            live.named_by_its_record = Some((None, "export".into()));
+            rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+            let report = |state| rt.reported(key, "live", Some((state, None)));
+            let current = || ledger.conversation_of(chief.id, None).unwrap();
+
+            // Occupy one blocking thread so a fence on the other proves callback completion.
+            let park = || {
+                let (release, wait) = mpsc::channel();
+                let (started, fence) = mpsc::channel();
+                runtime.spawn_blocking(move || {
+                    started.send(()).unwrap();
+                    wait.recv_timeout(LIMIT).unwrap();
+                });
+                fence.recv_timeout(LIMIT).unwrap();
+                release
+            };
+            let finish = |gate: mpsc::Sender<()>| {
+                let (done, fence) = mpsc::channel();
+                runtime.spawn_blocking(move || done.send(()).unwrap());
+                gate.send(()).unwrap();
+                fence.recv_timeout(LIMIT).unwrap();
+            };
+            let spare = park();
+            std::fs::write(&wire, "starting").unwrap();
+            report(ProgramState::Working);
+            let (end, log) = tokio::time::timeout(LIMIT, ready.recv()).await.unwrap().unwrap();
+            assert_eq!(end, "starting");
+            finish(log);
+            assert_eq!(current(), None);
+
+            std::fs::write(&export, format!("X\n{}", WORDS.join("\n"))).unwrap();
+            report(ProgramState::Idle);
+            // Record reaches session_in_log only after reading and naming the snapshot.
+            let (end, record) = tokio::time::timeout(LIMIT, ready.recv()).await.unwrap().unwrap();
+            assert_eq!(end, "starting");
+            spare.send(()).unwrap();
+            clock.advance(60_000);
+            let named = format!("session {next}\nfinished");
+            std::fs::write(&wire, &named).unwrap();
+            report(ProgramState::Working);
+            let (end, log) = tokio::time::timeout(LIMIT, ready.recv()).await.unwrap().unwrap();
+            assert_eq!(end, named);
+            if rewrite {
+                // The first export finishes while the next log is still reading.
+                // That turn also exports X before the log registers it.
+                finish(record);
+                assert_eq!(current(), None);
+                assert!(ledger.said_of(chief.id).unwrap().is_empty());
+                std::fs::write(&export, format!("X\n{}\nUpdated.", WORDS[0])).unwrap();
+                report(ProgramState::Idle);
+                let (end, second) = tokio::time::timeout(LIMIT, ready.recv()).await.unwrap().unwrap();
+                assert_eq!(end, named);
+                std::fs::remove_file(&export).unwrap();
+                std::fs::remove_file(&wire).unwrap();
+                finish(log);
+                let spare = park();
+                finish(second);
+                spare.send(()).unwrap();
+                assert_eq!(current(), Some(("export".into(), "X".into())));
+                let saved = ledger.said_of(chief.id).unwrap();
+                assert_eq!(saved.len(), 1);
+                assert_eq!(saved[0].conversation, "X");
+                assert_eq!(
+                    saved[0].lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(),
+                    [WORDS[0], WORDS[1], "Updated."]
+                );
+                return;
+            }
+            finish(log);
+            let check_launch = || {
+                assert_eq!(current(), Some(("export".into(), next.into())));
+                assert_eq!(ledger.conversation_began(chief.id, None).unwrap(), Some(60_100));
+                let runs = ledger.conversation_launched_on(chief.id, None).unwrap().unwrap();
+                assert_eq!(
+                    (runs.model.as_deref(), runs.effort.as_deref(), runs.at_ms),
+                    (Some("original"), Some("high"), 60_100)
+                );
+                assert!(ledger.earlier_conversations(chief.id).unwrap().is_empty());
+            };
+            check_launch();
+            let spare = park();
+            clock.advance(60_000);
+            finish(record);
+            spare.send(()).unwrap();
+            check_launch();
+
+            let saved = ledger.said_of(chief.id).unwrap();
+            let raw: Vec<_> = saved
+                .iter()
+                .filter(|c| c.conversation == next)
+                .flat_map(|c| c.lines.iter().map(|l| l.text.as_str()))
+                .collect();
+            std::fs::remove_file(&export).unwrap();
+            std::fs::remove_file(&wire).unwrap();
+            let call = BoardCall::History {
+                message_id: None,
+                of: Some("chief".into()),
+                page: None,
+                find: None,
+                tools: false,
+                before: None,
+                limit: Some(50),
+            };
+            let BoardReply::History { text, items, .. } = rt.handle(None, Some("p"), None, None, call).unwrap() else {
+                panic!("expected History")
+            };
+            let headings: Vec<_> = text.lines().filter(|l| l.starts_with("── ")).collect();
+            assert_eq!(headings.len(), 1);
+            assert!(headings[0].ends_with(&format!(", now, since {} ──", cf_engine::history::utc(60_100))));
+            let titles: Vec<_> = items.iter().filter(|i| i.text.starts_with("── ")).map(|i| i.text.as_str()).collect();
+            assert_eq!(titles, headings);
+            let counts =
+                WORDS.map(|word| (text.matches(word).count(), items.iter().filter(|i| i.text == word).count()));
+            if next != "X" {
+                assert!(raw.is_empty(), "X credited to {next}: {raw:?}");
+                assert_eq!(counts, [(0, 0); 2]);
+                return;
+            }
+            assert_eq!((raw, counts), (WORDS.to_vec(), [(1, 1); 2]), "History {text}");
+            assert_eq!(saved.len(), 1);
+
+            // Stop halfway through turn two. Neither a record nor a matching
+            // wire can rescue the session when the new launch tries to resume.
+            rt.pane_ended(key, "live");
+            assert!(!export.exists() && !wire.exists());
+            rt.handle(None, Some("p"), None, None, BoardCall::MemberStart { name: "chief".into() }).unwrap();
+            assert_eq!(current(), None);
+            let earlier = ledger.earlier_conversations(chief.id).unwrap();
+            let [old] = earlier.as_slice() else { panic!("expected X once: {earlier:?}") };
+            assert_eq!((old.harness.as_str(), old.name.as_deref()), ("export", Some("X")));
+            assert_eq!((old.model.as_deref(), old.effort.as_deref()), (Some("original"), Some("high")));
+            assert_eq!((old.began_at_ms, old.ended_at_ms), (Some(60_100), 120_100));
+            assert!(!old.cut && old.task_id.is_none());
+            clock.advance(60_000);
+            ledger.conversation_set(chief.id, None, "export", "Y", 180_100).unwrap();
+            ledger.conversation_launched(chief.id, None, Some("fresh"), None, 180_100).unwrap();
+
+            // Both old logs and the original export retry. On the one available
+            // thread a fence after the third callback covers all three.
+            let before = ledger.said_of(chief.id).unwrap();
+            let spare = park();
+            std::fs::write(&wire, "starting").unwrap();
+            std::fs::write(&export, "X\nStale rewrite").unwrap();
+            for i in 0..3 {
+                let (end, retry) = tokio::time::timeout(LIMIT, ready.recv()).await.unwrap().unwrap();
+                assert_eq!(end, "starting");
+                if i == 2 {
+                    finish(retry);
+                } else {
+                    retry.send(()).unwrap();
+                }
+            }
+            spare.send(()).unwrap();
+            std::fs::remove_file(&export).unwrap();
+            std::fs::remove_file(&wire).unwrap();
+            assert_eq!(current(), Some(("export".into(), "Y".into())));
+            assert_eq!(ledger.conversation_began(chief.id, None).unwrap(), Some(180_100));
+            assert_eq!(ledger.earlier_conversations(chief.id).unwrap(), earlier);
+            assert_eq!(ledger.said_of(chief.id).unwrap(), before);
+            let call = BoardCall::History {
+                message_id: None,
+                of: Some("chief".into()),
+                page: None,
+                find: None,
+                tools: false,
+                before: None,
+                limit: Some(50),
+            };
+            let BoardReply::History { text, items, .. } = rt.handle(None, Some("p"), None, None, call).unwrap() else {
+                panic!("expected History")
+            };
+            let headings: Vec<_> = items.iter().enumerate().filter(|(_, i)| i.text.starts_with("── ")).collect();
+            let [(a, old), (b, now)] = headings[..] else { panic!("expected earlier and current headings: {text}") };
+            assert_eq!(text.lines().filter(|l| l.starts_with("── ")).count(), 2);
+            assert!(old.text.contains("original · high") && now.text.contains(", now"));
+            assert!(old.text.contains(&format!(
+                "{} to {}",
+                cf_engine::history::utc(60_100),
+                cf_engine::history::utc(120_100)
+            )));
+            let section = text.split_once(&old.text).unwrap().1.split_once(&now.text).unwrap().0;
+            for word in WORDS {
+                assert_eq!(text.matches(word).count(), 1);
+                assert!(section.contains(word));
+                assert_eq!(items.iter().filter(|i| i.text == word).count(), 1);
+                assert!(items[a + 1..b].iter().any(|i| i.text == word));
+            }
+        });
+    }
+}

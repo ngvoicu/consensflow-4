@@ -537,13 +537,6 @@ impl BoardRuntime {
         if turn_ended_row {
             warn_err("turn_ended", self.finish_reported_turn(key, submitted_after));
         }
-        drop(turn);
-        if fresh_proven {
-            self.announce(member_id);
-        }
-        if went_well {
-            self.error_streaks.clear(member_id);
-        }
         // All ledger / board mutations run strictly outside `self.slots()` (canonical lock order).
         if let Some((of_task, harness, name, model, effort)) = to_keep_record {
             let ledger = self.board.ledger();
@@ -566,9 +559,20 @@ impl BoardRuntime {
             );
         }
         if turn_ended_row && key.task.is_none() && named_in_record.is_none() {
-            if let Ok(Some((harness, name))) = self.board.ledger().conversation_of(member_id, None) {
-                self.copy_said_soon(vec![said::Conversation { member_id, harness, name, task_id: None }]);
-            }
+            self.copy_standing_soon(member_id);
+        }
+        if let Some((of_task, harness, model, effort)) = named_in_log {
+            self.name_from_its_record_soon(key, of_task, harness, (model, effort), NamedIn::Log);
+        }
+        if let Some((of_task, harness, model, effort)) = named_in_record {
+            self.name_from_its_record_soon(key, of_task, harness, (model, effort), NamedIn::Record);
+        }
+        drop(turn);
+        if fresh_proven {
+            self.announce(member_id);
+        }
+        if went_well {
+            self.error_streaks.clear(member_id);
         }
         if let Some((began, refusal_seq, prev)) = worker_turn_ended {
             if self.board.work_under_way(member_id, key.task).unwrap_or(false) {
@@ -596,12 +600,6 @@ impl BoardRuntime {
         }
         if let Some((began, seq)) = coordinator_refusal {
             self.rt.spawn(Arc::clone(self).check_coordinator_refusal(key, pane_id.to_owned(), began, seq));
-        }
-        if let Some((of_task, harness, model, effort)) = named_in_log {
-            self.name_from_its_record_soon(key, of_task, harness, (model, effort), NamedIn::Log);
-        }
-        if let Some((of_task, harness, model, effort)) = named_in_record {
-            self.name_from_its_record_soon(key, of_task, harness, (model, effort), NamedIn::Record);
         }
         if let Some((of_task, harness, launched_at_ms, runs)) = discover {
             self.discover_session_soon(key, of_task, harness, launched_at_ms, runs);
@@ -792,25 +790,15 @@ impl BoardRuntime {
         if ended_turn {
             warn_err("turn_ended_on_error", self.finish_reported_turn(key, submitted_after));
         }
-        drop(turn);
-        if ended_turn && key.task.is_none() {
-            if named_in_record.is_none() {
-                if let Ok(Some((harness, name))) = self.board.ledger().conversation_of(key.member, None) {
-                    self.copy_said_soon(vec![said::Conversation {
-                        member_id: key.member,
-                        harness,
-                        name,
-                        task_id: None,
-                    }]);
-                }
-            }
-            if refused.is_none() {
-                // A lead holding a feature gets the same reminder as at a normal turn's end.
-                warn_err("board_turn_ended_on_error", self.board.turn_ended(key.member, None));
-            }
-        }
         if let Some((of_task, harness, model, effort)) = named_in_record {
             self.name_from_its_record_soon(key, of_task, harness, (model, effort), NamedIn::Record);
+        } else if ended_turn && key.task.is_none() {
+            self.copy_standing_soon(key.member);
+        }
+        drop(turn);
+        if ended_turn && key.task.is_none() && refused.is_none() {
+            // A lead holding a feature gets the same reminder as at a normal turn's end.
+            warn_err("board_turn_ended_on_error", self.board.turn_ended(key.member, None));
         }
         self.announce(key.member);
         // Whoever was written to (and this member, if a new message waits) is told in turn.
@@ -1378,12 +1366,14 @@ impl BoardRuntime {
                 self.left_alone_unsaid(member_id, &live.left_alone_newly);
             }
             revoked_grant = live.grant;
-            // A terminal that was started to take a conversation up and ended before it got
-            // as far as idle could not take it up (the harness has no conversation by that
-            // name: it never had a turn, or was not saved). Not counted as a start that
-            // failed: the name is retired, and the member is started once more, on a new
-            // conversation.
-            if let (Some(old), false) = (live.took_up, live.telling.idle_seen()) {
+            if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+                // The host stopped this pane. Revoke its grant below, but leave its
+                // conversation and any interrupted turn for the next host to resume.
+                gave_up = None;
+                replaced_ended = slot.ended_pane.replace(live.pane_id);
+            } else if let (Some(old), false) = (live.took_up, live.telling.idle_seen()) {
+                // A genuine exit before idle means the harness could not resume. Retire
+                // the name and retry once on a new conversation without charging a failure.
                 // What was done about what the terminals before it left is still to be
                 // said: the start that follows finds nothing more to do about it.
                 slot.ended_before = live.ended_at_start.clone();
@@ -1424,7 +1414,7 @@ impl BoardRuntime {
         if let Some((old, harness, old_ended)) = restart_as_new {
             // Publish the fresh start only after retiring this pane's conversation, and only
             // if another pane hasn't taken its place in the meantime.
-            let retired = old.retire(self.board.ledger(), key, &harness, Some(&revoked_grant), self.board.now());
+            let retired = old.retire(self, key, &harness, Some(&revoked_grant));
             if matches!(retired, Ok(true)) {
                 if let Some(slot) = self.slots().get_mut(&key).filter(|s| s.ended_pane.as_deref() == Some(pane_id)) {
                     slot.start_as_new = true;

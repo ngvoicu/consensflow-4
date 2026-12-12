@@ -357,25 +357,8 @@ pub(crate) fn record_text(
     name: &str,
     most: u64,
 ) -> Result<(String, bool), Unread> {
-    // Where it was looked for, the home folder as `~`: what a history says goes to whoever reads
-    // it, an agent's model too.
-    let home = place.env.home.display().to_string();
-    let tilde = |why: String| if home.len() > 1 { why.replace(&home, "~") } else { why };
-    let path = match harness.record_at(place, name)? {
-        RecordAt::File(path) => {
-            if !path.is_file() {
-                return Err(Unread::Why(tilde(format!("its record was not found: {}", path.display()))));
-            }
-            path
-        }
-        RecordAt::Under { dir, depth, path_ends_with } => {
-            find_under(&dir, depth, &path_ends_with).map_err(|why| Unread::Why(tilde(why.into())))?
-        }
-        RecordAt::UnderOneOf { dirs, depth, path_ends_with } => {
-            find_under_one_of(&dirs, depth, &path_ends_with).map_err(|why| Unread::Why(tilde(why.into())))?
-        }
-    };
-    let (text, cut) = read_end(&path, most).map_err(|why| Unread::Why(tilde(why)))?;
+    let path = record_location(harness, place, name)?;
+    let (text, cut) = record_bytes(&path, place, most)?;
     // A record that says which conversation it is of (one file, whichever it is: Devin's
     // export) is read for that one only, and only whole.
     match harness.record_names(&text) {
@@ -383,6 +366,32 @@ pub(crate) fn record_text(
         Ok(Some(of)) if of != name => Err(Unread::OfAnother(of)),
         Ok(_) => Ok((text, cut)),
     }
+}
+
+// Keep the same home-folder redaction for lookup errors and reads.
+fn unread(place: &RecordPlace<'_>, why: String) -> Unread {
+    let home = place.env.home.display().to_string();
+    Unread::Why(if home.len() > 1 { why.replace(&home, "~") } else { why })
+}
+
+/// Resolve the adapter and folder search before serializing byte captures.
+pub(crate) fn record_location(harness: &dyn Harness, place: &RecordPlace<'_>, name: &str) -> Result<PathBuf, Unread> {
+    match harness.record_at(place, name).map_err(|why| unread(place, why))? {
+        RecordAt::File(path) => Ok(path),
+        RecordAt::Under { dir, depth, path_ends_with } => {
+            find_under(&dir, depth, &path_ends_with).map_err(|why| unread(place, why.into()))
+        }
+        RecordAt::UnderOneOf { dirs, depth, path_ends_with } => {
+            find_under_one_of(&dirs, depth, &path_ends_with).map_err(|why| unread(place, why.into()))
+        }
+    }
+}
+
+pub(crate) fn record_bytes(path: &Path, place: &RecordPlace<'_>, most: u64) -> Result<(String, bool), Unread> {
+    if !path.is_file() {
+        return Err(unread(place, format!("its record was not found: {}", path.display())));
+    }
+    read_end(path, most).map_err(|why| unread(place, why))
 }
 
 /// What a terminal's harness calls the conversation it is in, where its record says it and

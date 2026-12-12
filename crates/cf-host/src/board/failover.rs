@@ -423,7 +423,7 @@ impl BoardRuntime {
             return FailoverOutcome::Blocked;
         }
         // Capture active worker task conversation before archiving so we copy its record off-turn (`A2-16`).
-        let ended_conv = ledger.conversation_of(key.member, Some(task)).ok().flatten();
+        let ended_conv = self.active_copy(key);
         let now = self.wall_now();
         let committed = ledger.atomic(|| -> Result<Option<Member>, BoardError> {
             let moved = self.board.moved_to_backup_with(key.member, task, why, allow_named, skip_notify)?;
@@ -443,8 +443,8 @@ impl BoardRuntime {
             warn_err("pending_handoff_clear_uncommitted", ledger.pending_handoff_clear(task));
             return FailoverOutcome::NotEligible;
         };
-        if let Some((harness, name)) = ended_conv {
-            self.copy_said_soon(vec![said::Conversation { member_id: key.member, harness, name, task_id: Some(task) }]);
+        if let Some(copy) = ended_conv {
+            self.copy_scheduled(vec![copy], None);
         }
         self.forget_slot(key);
         tracing::info!(

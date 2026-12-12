@@ -1814,3 +1814,755 @@ async fn a_failed_resume_cannot_retire_a_newer_conversation_or_launch() {
         assert_eq!(slots[&key].note, None);
     }
 }
+
+mod standing_resume {
+    use super::*;
+    use cf_harness::record::{Entry, RecordAt, RecordPlace, Who};
+    use std::sync::{mpsc, Mutex};
+
+    const WORDS: [&str; 2] = ["Keep the violet label.", "Violet label retained."];
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    type ReadSignal = mpsc::Sender<mpsc::Sender<()>>;
+
+    #[derive(Default)]
+    struct LocalRecord {
+        before_read: Mutex<Option<(ReadSignal, Option<ReadSignal>)>>,
+        pause_once: Mutex<Option<(ReadSignal, String)>>,
+    }
+
+    impl Harness for LocalRecord {
+        fn id(&self) -> &'static str {
+            "local"
+        }
+
+        fn flags(&self) -> &'static [Flag] {
+            &[]
+        }
+
+        fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
+            LaunchSpec { conversation: Named::AsAsked, ..MockHarness("local").launch(member) }
+        }
+
+        fn record_at(&self, place: &RecordPlace<'_>, name: &str) -> Result<RecordAt, String> {
+            let gates = self.before_read.lock().unwrap().take();
+            if let Some((before, after)) = gates {
+                pause_reader(before);
+                if let Some(after) = after {
+                    *self.pause_once.lock().unwrap() = Some((after, WORDS.join("\n")));
+                }
+            }
+            Ok(RecordAt::File(place.cwd.join(name)))
+        }
+
+        fn record_entries(&self, text: &str) -> Vec<Entry> {
+            let pause = self.pause_once.lock().unwrap().take();
+            if let Some((read, expected)) = pause {
+                assert_eq!(text, expected);
+                pause_reader(read);
+            }
+            text.lines()
+                .zip([(Who::Person, 110), (Who::Agent, 120)])
+                .map(|(line, (who, at))| Entry { who, text: line.into(), at_ms: Some(at) })
+                .collect()
+        }
+    }
+
+    fn pause_reader(read: ReadSignal) {
+        let (release, wait) = mpsc::channel();
+        read.send(release).unwrap();
+        // Unwinding the test drops the sender and frees the reader too.
+        if let Err(mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(LIMIT) {
+            panic!("first copy was never released");
+        }
+    }
+
+    fn standing(tmp: &Path, words: &[&str], pause: Option<ReadSignal>) -> (Arc<BoardRuntime>, PaneKey, PathBuf) {
+        standing_at(tmp, words, pause, Arc::new(ManualClock::at(10_000)))
+    }
+
+    fn standing_at(
+        tmp: &Path,
+        words: &[&str],
+        pause: Option<ReadSignal>,
+        clock: Arc<ManualClock>,
+    ) -> (Arc<BoardRuntime>, PaneKey, PathBuf) {
+        fixture(
+            tmp,
+            words,
+            clock,
+            LocalRecord {
+                pause_once: Mutex::new(pause.map(|signal| (signal, words.join("\n")))),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn fixture(
+        tmp: &Path,
+        words: &[&str],
+        clock: Arc<ManualClock>,
+        harness: LocalRecord,
+    ) -> (Arc<BoardRuntime>, PaneKey, PathBuf) {
+        let rt = make_runtime_with(tmp, clock, vec![Arc::new(harness)]);
+        let p = project_of(&rt, tmp, "p");
+        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "local", None, None);
+        let ledger = rt.board.ledger();
+        ledger.conversation_set(chief.id, None, "local", "old", 100).unwrap();
+        ledger.conversation_launched(chief.id, None, Some("original"), Some("high"), 100).unwrap();
+        let record = Path::new(&p.dir).join("old");
+        std::fs::write(&record, words.join("\n")).unwrap();
+        (rt, PaneKey::own(chief.id), record)
+    }
+
+    fn start(rt: &Arc<BoardRuntime>) {
+        rt.handle(None, Some("p"), None, None, BoardCall::MemberStart { name: "chief".into() }).unwrap();
+    }
+
+    fn end_resume(rt: &Arc<BoardRuntime>, key: PaneKey, closing: bool) {
+        let (pane, token) = live_mut(rt, key, |live| {
+            assert_eq!(live.took_up.as_ref().unwrap().name, "old");
+            assert!(!live.telling.idle_seen());
+            (live.pane_id.clone(), live.grant.clone())
+        });
+        let grant = || rt.board.ledger().run_grant_lookup(&token).unwrap().unwrap();
+        assert_eq!((grant().member_id, grant().task_id, grant().revoked_at_ms), (key.member, None, None));
+        if closing {
+            rt.closing();
+        }
+        rt.pane_ended(key, &pane);
+        assert!(grant().revoked_at_ms.is_some());
+        assert!(rt.slots()[&key].live.is_none());
+    }
+
+    fn first_copy(missing: bool, words: &[&str]) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (read, ready) = mpsc::channel();
+        let (rt, key, record) = standing(tmp.path(), words, Some(read));
+        let ledger = rt.board.ledger();
+        let conversations = rt.said_conversations(key.member);
+        std::thread::scope(|scope| {
+            let copy = scope.spawn(|| rt.copy_said(&conversations));
+            let release = ready.recv_timeout(LIMIT).unwrap();
+            assert!(ledger.said_of(key.member).unwrap().is_empty());
+            if missing {
+                std::fs::remove_file(&record).unwrap();
+            }
+            start(&rt);
+            if !missing {
+                end_resume(&rt, key, false);
+                rt.start_as_new(key);
+            }
+            let pane = live_mut(&rt, key, |live| {
+                assert!(live.took_up.is_none());
+                live.pane_id.clone()
+            });
+            assert_eq!(ledger.conversation_of(key.member, None).unwrap(), None);
+            assert!(ledger.said_of(key.member).unwrap().is_empty());
+            release.send(()).unwrap();
+            copy.join().unwrap();
+            rt.reported(key, &pane, Some((ProgramState::Idle, None)));
+        });
+        let (_, fresh) = ledger.conversation_of(key.member, None).unwrap().unwrap();
+        assert_ne!(fresh, "old");
+        // Prove the write before History has a chance to refresh any records.
+        let saved = ledger.said_of(key.member).unwrap();
+        let old = saved.iter().filter(|c| c.harness == "local" && c.conversation == "old");
+        let stored: Vec<_> = old.flat_map(|c| c.lines.iter().map(|line| line.text.as_str())).collect();
+        assert_eq!(stored, words);
+        let call = BoardCall::History {
+            message_id: None,
+            of: Some("chief".into()),
+            page: None,
+            find: None,
+            tools: false,
+            before: None,
+            limit: Some(50),
+        };
+        let BoardReply::History { text, items, .. } = rt.handle(None, Some("p"), None, None, call).unwrap() else {
+            panic!("expected history");
+        };
+        let earlier = ledger.earlier_conversations(key.member).unwrap();
+        let headings: Vec<_> = items.iter().enumerate().filter(|(_, item)| item.text.starts_with("── ")).collect();
+        if words.is_empty() {
+            assert!(earlier.is_empty());
+            assert_eq!(headings.len(), 1);
+            assert_eq!(text.lines().filter(|line| line.starts_with("── ")).count(), 1, "{text}");
+            return;
+        }
+        let counts = WORDS.map(|word| {
+            (text.matches(word).count(), items.iter().map(|i| i.text.matches(word).count()).sum::<usize>())
+        });
+        assert_eq!(counts, [(1, 1); 2], "stored {stored:?}, earlier {earlier:?}, history {text}");
+        assert_eq!(earlier.len(), 1);
+        assert_eq!(earlier[0].name.as_deref(), Some("old"));
+        assert_eq!(earlier[0].harness, "local");
+        assert_eq!(earlier[0].began_at_ms, Some(100));
+        assert_eq!(headings.len(), 2);
+        let (before, after) = (headings[0], headings[1]);
+        assert!(before.1.text.contains("original"));
+        assert!(after.1.text.contains(", now"));
+        let old_text = text.split_once(&before.1.text).unwrap().1.split_once(&after.1.text).unwrap().0;
+        for word in words {
+            assert!(old_text.contains(word));
+            assert!(items[before.0 + 1..after.0].iter().any(|item| item.text == *word));
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_record_keeps_the_first_copy_in_flight() {
+        first_copy(true, &WORDS);
+    }
+
+    #[tokio::test]
+    async fn failed_resume_keeps_the_first_copy_in_flight() {
+        first_copy(false, &WORDS);
+    }
+
+    #[tokio::test]
+    async fn empty_first_copy_in_flight_adds_no_section() {
+        first_copy(true, &[]);
+        first_copy(false, &[]);
+    }
+
+    fn resume_exit(closing: bool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rt, key, record) = standing(tmp.path(), &WORDS, None);
+        let ledger = rt.board.ledger();
+        rt.copy_said(&rt.said_conversations(key.member));
+        assert_eq!(ledger.said_of(key.member).unwrap()[0].lines.len(), 2);
+        start(&rt);
+        end_resume(&rt, key, closing);
+        assert!(record.is_file());
+        let active = ledger.conversation_of(key.member, None).unwrap();
+        let earlier = earlier_names(&rt, key.member);
+        let slots = rt.slots();
+        let slot = &slots[&key];
+        assert_eq!(slot.failed_starts, 0);
+        assert_eq!(slot.start_error, None);
+        let state = (active, earlier, slot.start_as_new, slot.note.as_deref());
+        if closing {
+            assert_eq!(state, (Some(("local".into(), "old".into())), vec![], false, None));
+        } else {
+            assert_eq!(state, (None, vec![Some("old".into())], true, Some(NEW_CONVERSATION)));
+        }
+    }
+
+    #[tokio::test]
+    async fn closing_before_idle_preserves_the_resumable_session() {
+        resume_exit(true);
+    }
+
+    #[tokio::test]
+    async fn genuine_exit_before_idle_retires_the_resumed_session() {
+        resume_exit(false);
+    }
+
+    #[tokio::test]
+    async fn a_queued_first_copy_and_its_retry_keep_the_original_retirement_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::at(10_000));
+        let (rt, key, record) = standing_at(tmp.path(), &[], None, clock.clone());
+        let ledger = rt.board.ledger();
+        let queued = rt.said_conversations(key.member);
+        let lifetime = Arc::downgrade(&queued[0]);
+        start(&rt);
+        end_resume(&rt, key, false);
+        clock.advance(5_000);
+        rt.start_as_new(key);
+        let pane = live_mut(&rt, key, |live| live.pane_id.clone());
+        rt.reported(key, &pane, Some((ProgramState::Idle, None)));
+        let fresh = ledger.conversation_of(key.member, None).unwrap().unwrap();
+        assert_ne!(fresh.1, "old");
+
+        // The entire first read starts after retirement. Its empty result must not
+        // discard the original heading needed by the delayed second pass.
+        rt.copy_said(&queued);
+        assert!(earlier_names(&rt, key.member).is_empty());
+        std::fs::write(record, WORDS.join("\n")).unwrap();
+        rt.copy_said(&queued);
+        rt.copy_said(&queued);
+        drop(queued);
+        assert!(lifetime.upgrade().is_none());
+        assert_eq!(ledger.conversation_of(key.member, None).unwrap(), Some(fresh));
+        assert_eq!(
+            ledger.earlier_conversations(key.member).unwrap(),
+            [cf_ledger::EarlierConversation {
+                harness: "local".into(),
+                name: Some("old".into()),
+                model: Some("original".into()),
+                effort: Some("high".into()),
+                began_at_ms: Some(100),
+                ended_at_ms: 10_000,
+                cut: false,
+                task_id: None,
+            }]
+        );
+        assert_eq!(ledger.said_of(key.member).unwrap()[0].lines.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_late_first_copy_cannot_replace_a_complete_reply_saved_by_a_concurrent_reader() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (read, ready) = mpsc::channel();
+        let (rt, key, record) = standing(tmp.path(), &[WORDS[0], "Violet"], Some(read));
+        let queued = rt.said_conversations(key.member);
+        std::thread::scope(|scope| {
+            let copy = scope.spawn(|| rt.copy_said(&queued));
+            let release = ready.recv_timeout(LIMIT).unwrap();
+            let concurrent = rt.said_conversations(key.member);
+            start(&rt);
+            end_resume(&rt, key, false);
+            std::fs::write(record, WORDS.join("\n")).unwrap();
+            rt.copy_said(&concurrent);
+            release.send(()).unwrap();
+            copy.join().unwrap();
+        });
+        let saved = rt.board.ledger().said_of(key.member).unwrap();
+        assert_eq!(saved[0].lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(), WORDS);
+        assert_eq!(earlier_names(&rt, key.member), [Some("old".into())]);
+    }
+
+    #[derive(Debug, Default, PartialEq)]
+    struct OldHistory {
+        copies: usize,
+        lines: Vec<String>,
+        archives: Vec<Option<String>>,
+        text: (usize, Vec<&'static str>),
+        items: (usize, Vec<&'static str>),
+    }
+
+    // Snapshot storage before History can refresh it. Include missing-only copy rows.
+    fn old_history(rt: &Arc<BoardRuntime>, project: &str, member: i64) -> OldHistory {
+        let ledger = rt.board.ledger();
+        let saved = ledger.said_of(member).unwrap();
+        let old = saved.iter().filter(|c| c.conversation == "old");
+        let copies = old.clone().count();
+        let lines = old.flat_map(|c| c.lines.iter().map(|line| line.text.clone())).collect();
+        let earlier = earlier_names(rt, member);
+        let call = BoardCall::History {
+            message_id: None,
+            of: Some("chief".into()),
+            page: None,
+            find: None,
+            tools: false,
+            before: None,
+            limit: Some(50),
+        };
+        let BoardReply::History { text, items, .. } = rt.handle(None, Some(project), None, None, call).unwrap() else {
+            panic!("expected history");
+        };
+        let item_text = items.iter().map(|item| item.text.as_str()).collect::<Vec<_>>().join("\n");
+        let rendered = |view: &str| {
+            let hits = view
+                .lines()
+                .filter_map(|line| [WORDS[0], WORDS[1], "Violet"].into_iter().find(|word| line.ends_with(word)))
+                .collect();
+            (view.matches("original").count(), hits)
+        };
+        OldHistory { copies, lines, archives: earlier, text: rendered(&text), items: rendered(&item_text) }
+    }
+
+    fn complete_history() -> OldHistory {
+        OldHistory {
+            copies: 1,
+            lines: WORDS.map(String::from).to_vec(),
+            archives: vec![Some("old".into())],
+            text: (1, WORDS.to_vec()),
+            items: (1, WORDS.to_vec()),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_copy_stays_out_of_a_replacement_project_with_the_same_member_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (read, ready) = mpsc::channel();
+        let (rt, key, _) = standing(tmp.path(), &WORDS, Some(read));
+        let ledger = rt.board.ledger();
+        let queued = rt.said_conversations(key.member);
+        std::thread::scope(|scope| {
+            let copy = scope.spawn(|| rt.copy_said(&queued));
+            let release = ready.recv_timeout(LIMIT).unwrap();
+            start(&rt);
+            end_resume(&rt, key, false);
+            assert!(ledger.conversation_of(key.member, None).unwrap().is_none());
+            assert!(ledger.said_of(key.member).unwrap().is_empty());
+            rt.handle(None, Some("p"), None, None, BoardCall::ProjectRemove).unwrap();
+            assert!(ledger.member(key.member).unwrap().is_none());
+            let dir = tmp.path().join("replacement");
+            std::fs::create_dir(&dir).unwrap();
+            let call = BoardCall::ProjectStart {
+                dir: dir.to_string_lossy().into_owned(),
+                name: None,
+                specs: None,
+                members: vec![cf_proto::board::MemberSpec {
+                    name: "chief".into(),
+                    role: MemberRole::Chief,
+                    harness: "local".into(),
+                    model: None,
+                    effort: None,
+                    read: None,
+                    args: vec![],
+                    own_hands: false,
+                    tier: None,
+                    backup_of: None,
+                }],
+            };
+            rt.handle(None, None, None, None, call).unwrap();
+            let project = ledger.project_by_slug("replacement").unwrap().unwrap();
+            let chief = ledger.member_by_name(project.id, "chief").unwrap().unwrap();
+            assert_eq!(chief.id, key.member);
+            assert!(ledger.said_of(chief.id).unwrap().is_empty());
+            assert!(earlier_names(&rt, chief.id).is_empty());
+            release.send(()).unwrap();
+            copy.join().unwrap();
+        });
+        let first = old_history(&rt, "replacement", key.member);
+        rt.copy_said(&queued);
+        let retry = old_history(&rt, "replacement", key.member);
+        assert_eq!([first, retry], [OldHistory::default(), OldHistory::default()], "first copy, queued retry");
+    }
+
+    #[tokio::test]
+    async fn an_earlier_reader_that_sees_the_later_reply_keeps_it_after_retirement() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let (before, waiting) = mpsc::channel();
+        let (after, read) = mpsc::channel();
+        let harness = LocalRecord { before_read: Mutex::new(Some((before, Some(after)))), ..Default::default() };
+        let (rt, key, record) = fixture(tmp.path(), &WORDS[..1], Arc::new(ManualClock::at(10_000)), harness);
+        let ledger = rt.board.ledger();
+        let queued = rt.said_conversations(key.member);
+        std::thread::scope(|scope| {
+            let copy = scope.spawn(|| rt.copy_said(&queued));
+            let proceed = waiting.recv_timeout(LIMIT).unwrap();
+            rt.copy_said(&rt.said_conversations(key.member));
+            let saved = ledger.said_of(key.member).unwrap();
+            assert_eq!(saved[0].lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), &WORDS[..1]);
+            write!(std::fs::OpenOptions::new().append(true).open(&record).unwrap(), "\n{}", WORDS[1]).unwrap();
+            proceed.send(()).unwrap();
+            let release = read.recv_timeout(LIMIT).unwrap();
+            std::fs::remove_file(record).unwrap();
+            start(&rt);
+            assert!(ledger.conversation_of(key.member, None).unwrap().is_none());
+            assert_eq!(earlier_names(&rt, key.member), [Some("old".into())]);
+            release.send(()).unwrap();
+            copy.join().unwrap();
+        });
+        assert_eq!(old_history(&rt, "p", key.member), complete_history());
+    }
+
+    #[tokio::test]
+    async fn a_later_reader_cannot_append_a_stale_draft_after_the_complete_reply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (before, waiting) = mpsc::channel();
+        let (after, read) = mpsc::channel();
+        let draft = [WORDS[0], "Violet"];
+        let harness = LocalRecord {
+            before_read: Mutex::new(Some((before, None))),
+            pause_once: Mutex::new(Some((after, draft.join("\n")))),
+        };
+        let (rt, key, record) = fixture(tmp.path(), &draft, Arc::new(ManualClock::at(10_000)), harness);
+        let queued = rt.said_conversations(key.member);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| rt.copy_said(&queued));
+            let proceed = waiting.recv_timeout(LIMIT).unwrap();
+            let concurrent = rt.said_conversations(key.member);
+            let runtime = &rt;
+            let stale = scope.spawn(move || runtime.copy_said(&concurrent));
+            let release = read.recv_timeout(LIMIT).unwrap();
+            std::fs::write(&record, WORDS.join("\n")).unwrap();
+            proceed.send(()).unwrap();
+            first.join().unwrap();
+            let saved = rt.board.ledger().said_of(key.member).unwrap();
+            assert_eq!(saved[0].lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), WORDS);
+            std::fs::remove_file(record).unwrap();
+            start(&rt);
+            assert_eq!(earlier_names(&rt, key.member), [Some("old".into())]);
+            release.send(()).unwrap();
+            stale.join().unwrap();
+        });
+        assert_eq!(old_history(&rt, "p", key.member), complete_history());
+    }
+
+    #[tokio::test]
+    async fn a_queued_first_copy_cannot_supply_a_reused_name_in_a_new_lifetime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rt, key, _) = standing(tmp.path(), &WORDS, None);
+        let ledger = rt.board.ledger();
+        let queued = rt.said_conversations(key.member);
+        start(&rt);
+        end_resume(&rt, key, false);
+        ledger.conversation_set(key.member, None, "local", "old", 20_000).unwrap();
+        rt.copy_said(&queued);
+        assert!(earlier_names(&rt, key.member).is_empty());
+        assert!(ledger.said_of(key.member).unwrap().is_empty());
+        assert_eq!(ledger.conversation_began(key.member, None).unwrap(), Some(20_000));
+    }
+
+    #[tokio::test]
+    async fn closing_during_resume_keeps_an_early_inbox_read_recoverable_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rt, key, _) = standing(tmp.path(), &WORDS, None);
+        let ledger = rt.board.ledger();
+        // Keep a synthetic slot live for Inbox. The launch fixture uses an immediate exit.
+        let token = "rg-resume";
+        ledger.run_grant_issue(token, key.member, None, 1, 10_000).unwrap();
+        let mut live = dummy_live_pane("resume", token, Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0));
+        live.started_on.0 = "local".into();
+        live.took_up = Some(TakeUp { began_at_ms: Some(100), ..taken_up("old") });
+        rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+        ledger
+            .message_add(
+                &cf_ledger::NewMessage {
+                    project_id: ledger.member(key.member).unwrap().unwrap().project_id,
+                    to: Party::Member(key.member),
+                    from: Party::Board,
+                    task_id: None,
+                    kind: cf_proto::MessageKind::Handover,
+                    body: "Continue the handover",
+                    reply_to: None,
+                },
+                10_000,
+            )
+            .unwrap();
+        let id = rt.next_unread(key).unwrap();
+        rt.handle(Some(token), Some("p"), None, None, BoardCall::Inbox).unwrap();
+        assert_eq!(rt.next_unread(key), None);
+        end_resume(&rt, key, true);
+        assert_eq!(ledger.conversation_of(key.member, None).unwrap(), Some(("local".into(), "old".into())));
+        let recover = || lifecycle::recover_cut_turn(&rt.board, key.member, None).unwrap();
+        assert_eq!(recover(), Some(lifecycle::CutTurnRecovery::Requeued(id)));
+        assert_eq!(recover(), None);
+        assert_eq!(rt.next_unread(key), Some(id));
+    }
+
+    fn hire_again(ledger: &Ledger, project_id: i64) -> Member {
+        ledger
+            .member_add(
+                &cf_ledger::NewMember {
+                    project_id,
+                    name: "chief",
+                    role: MemberRole::Chief,
+                    roles: &[],
+                    tier: None,
+                    harness: "local",
+                    model: None,
+                    model_name: None,
+                    effort: None,
+                    args: &[],
+                    pass: "second-hire",
+                    backup_of: None,
+                    own_hands: false,
+                },
+                1,
+            )
+            .unwrap()
+    }
+
+    fn history_call(of: Option<&str>) -> BoardCall {
+        BoardCall::History {
+            message_id: None,
+            of: of.map(str::to_owned),
+            page: None,
+            find: None,
+            tools: false,
+            before: None,
+            limit: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn blocked_history_cannot_return_a_replacement_projects_words_or_use_a_revoked_grant() {
+        for replace in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (read, ready) = mpsc::channel();
+            let (rt, key, file) = standing(tmp.path(), &WORDS, Some(read));
+            let ledger = rt.board.ledger();
+            let p = ledger.project_by_slug("p").unwrap().unwrap();
+            let grant = "rg-history";
+            ledger.run_grant_issue(grant, key.member, None, 1, 100).unwrap();
+            std::thread::scope(|scope| {
+                let request = scope.spawn(|| {
+                    let token = (!replace).then_some(grant);
+                    rt.handle(token, Some("p"), None, None, history_call(replace.then_some("chief")))
+                });
+                let release = ready.recv_timeout(LIMIT).unwrap();
+                if replace {
+                    rt.handle(None, Some("p"), None, None, BoardCall::ProjectRemove).unwrap();
+                    // Even slug, directory, timestamps, IDs and the active name coincide.
+                    let next = project_of(&rt, tmp.path(), "p");
+                    assert_eq!(next.id, p.id);
+                    assert_eq!(hire_again(ledger, next.id).id, key.member);
+                    ledger.conversation_set(key.member, None, "local", "old", 100).unwrap();
+                    std::fs::write(&file, "New project only").unwrap();
+                    let BoardReply::History { text, items, .. } =
+                        rt.handle(None, Some("p"), None, None, history_call(Some("chief"))).unwrap()
+                    else {
+                        panic!()
+                    };
+                    assert!(text.contains("New project only"));
+                    assert!(items.iter().any(|i| i.text == "New project only"));
+                } else {
+                    ledger.run_grant_revoke_token(grant, 101).unwrap();
+                }
+                release.send(()).unwrap();
+                assert!(matches!(request.join().unwrap(), Err(BoardError::Refused(_) | BoardError::NotAllowed(_))));
+            });
+            if replace {
+                let saved = ledger.said_of(key.member).unwrap();
+                assert_eq!(saved.len(), 1);
+                assert_eq!(saved[0].lines.len(), 1);
+                assert_eq!(saved[0].lines[0].text, "New project only");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_worker_removed_between_copies_only_cleans_its_own_unused_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let harness = Arc::new(LocalRecord::default());
+        let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(10_000)), vec![harness.clone()]);
+        let p = project_of(&rt, tmp.path(), "p");
+        let ledger = rt.board.ledger();
+        let mut cases = Vec::new();
+        for (i, case) in ["unused", "rehired", "active", "launching"].into_iter().enumerate() {
+            let name = format!("w{}", i + 1);
+            let w = member_on(&rt, &p, &name, MemberRole::Worker, "local", None, None);
+            let task = task_after(&rt, &p, None);
+            let key = PaneKey { member: w.id, task: Some(task) };
+            ledger.task_set_assignee(task, Some(w.id), 100).unwrap();
+            ledger.task_set_state(task, cf_proto::TaskState::Working, 100).unwrap();
+            ledger.conversation_set(w.id, Some(task), "local", case, 100).unwrap();
+            let record = Path::new(&p.dir).join(case);
+            std::fs::write(&record, WORDS.join("\n")).unwrap();
+            let dir = rt.launch_dir(&p, &w, key);
+            std::fs::create_dir_all(&dir).unwrap();
+            let marker = dir.join("role");
+            std::fs::write(&marker, case).unwrap();
+            // The task has no remaining terminal. Observe the actual cleanup job's lifetime.
+            assert!(!rt.slots().contains_key(&key));
+            let pending = rt.active_copy(key).unwrap();
+            let call = BoardCall::TaskCancel { task_id: cf_proto::board::task_label(task), reason: None };
+            rt.handle(None, Some("p"), None, None, call).unwrap();
+            let first = said_copy_of(&rt, w.id, case, LIMIT).await.unwrap();
+            assert_eq!(first.lines.len(), 2);
+            assert!(marker.exists() && Arc::strong_count(&pending) > 1);
+            let remove = BoardCall::MemberRemove { name: name.clone(), handover_to: None };
+            rt.handle(None, Some("p"), None, None, remove).unwrap();
+            assert!(ledger.member(w.id).unwrap().unwrap().left);
+            std::fs::write(record, "Private rewrite").unwrap();
+            match case {
+                "rehired" => {
+                    let add = BoardCall::MemberAdd {
+                        name,
+                        role: MemberRole::Worker,
+                        tier: Some(Tier::Standard),
+                        harness: "local".into(),
+                        model: None,
+                        effort: None,
+                        read: None,
+                        args: Vec::new(),
+                        own_hands: None,
+                    };
+                    rt.handle(None, Some("p"), None, None, add).unwrap();
+                    let new = ledger.member(w.id).unwrap().unwrap();
+                    assert!(!new.left && new.pass != w.pass);
+                }
+                "active" => {
+                    let mut live = dummy_live_pane("other", "rg", Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0));
+                    live.launch_dir = dir;
+                    rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+                }
+                "launching" => {
+                    rt.slots().insert(key, TerminalSlot { launching_dir: Some(dir), ..Default::default() });
+                }
+                _ => {}
+            }
+            cases.push((case, w.id, marker, first, Arc::downgrade(&pending)));
+        }
+        let (signal, _ready) = mpsc::channel();
+        *harness.before_read.lock().unwrap() = Some((signal, None));
+        tokio::time::timeout(LIMIT, async {
+            while cases.iter().any(|(_, _, _, _, job)| job.strong_count() > 0) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(harness.before_read.lock().unwrap().is_some(), "no further record lookup");
+        for (case, id, marker, first, _) in cases {
+            assert_eq!(ledger.said_of(id).unwrap(), [first]);
+            assert_eq!(marker.exists(), case != "unused", "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rehire_keeps_committed_history_but_old_archive_and_task_retries_write_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rt, key, file) = standing(tmp.path(), &WORDS, None);
+        let ledger = rt.board.ledger();
+        let p = ledger.project_by_slug("p").unwrap().unwrap();
+        rt.copy_said(&rt.said_conversations(key.member));
+        ledger
+            .earlier_conversation_add(
+                key.member,
+                &cf_ledger::EarlierConversation {
+                    harness: "local".into(),
+                    name: Some("old".into()),
+                    model: None,
+                    effort: None,
+                    began_at_ms: Some(100),
+                    ended_at_ms: 200,
+                    cut: false,
+                    task_id: None,
+                },
+            )
+            .unwrap();
+        ledger.conversation_forget(key.member, None).unwrap();
+        let task = ledger.task_add(p.id, "Continue", "Details", 300).unwrap();
+        ledger.conversation_set(key.member, Some(task.id), "local", "absent", 300).unwrap();
+        let queued = rt.said_conversations(key.member);
+        assert_eq!(queued.len(), 2);
+        let before = ledger.said_of(key.member).unwrap();
+        ledger.member_leave(key.member, 400).unwrap();
+        std::fs::write(&file, "Rewrite after removal").unwrap();
+        rt.copy_said(&queued);
+        assert_eq!(ledger.said_of(key.member).unwrap(), before);
+        assert_eq!(hire_again(ledger, p.id).id, key.member);
+        rt.copy_said(&queued);
+        assert_eq!(ledger.said_of(key.member).unwrap(), before);
+        let BoardReply::History { text, .. } =
+            rt.handle(None, Some("p"), None, None, history_call(Some("chief"))).unwrap()
+        else {
+            panic!()
+        };
+        assert!(text.contains("Rewrite after removal"));
+        for word in WORDS {
+            assert_eq!(text.matches(word).count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn overlapping_rewrites_commit_in_capture_order_even_when_the_new_record_is_shorter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (read, ready) = mpsc::channel();
+        let (rt, key, file) = standing(tmp.path(), &WORDS, Some(read));
+        let queued = rt.said_conversations(key.member);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| rt.copy_said(&queued));
+            let release = ready.recv_timeout(LIMIT).unwrap();
+            for record in [format!("{}\nBlue.", WORDS[0]), WORDS[0].into(), format!("{}\nDone.", WORDS[0])] {
+                std::fs::write(&file, record).unwrap();
+                rt.copy_said(&rt.said_conversations(key.member));
+            }
+            release.send(()).unwrap();
+            first.join().unwrap();
+        });
+        let saved = rt.board.ledger().said_of(key.member).unwrap();
+        assert_eq!(
+            saved[0].lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
+            [WORDS[0], WORDS[1], "Blue.", "Done."]
+        );
+    }
+}

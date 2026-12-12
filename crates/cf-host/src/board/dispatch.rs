@@ -182,8 +182,11 @@ impl BoardRuntime {
             return;
         }
         let now = self.board.now();
-        type Kept = (Option<(String, String)>, Option<(String, String)>);
+        type Kept = (Option<(String, String)>, Option<Arc<said::Pending>>);
         let kept = ledger.atomic(|| -> Result<Kept, cf_ledger::LedgerError> {
+            if said::Owner::of(member).member(ledger, member.id)?.is_none() {
+                return Ok((None, None));
+            }
             let written = ledger.conversation_of(member.id, of_task)?;
             let began_at_ms = ledger.conversation_began(member.id, of_task)?;
             let left = conversation_left(written.as_ref(), (&harness, session));
@@ -204,6 +207,10 @@ impl BoardRuntime {
             )?;
             ledger.conversation_set(member.id, of_task, &harness, session, now)?;
             ledger.conversation_launched(member.id, of_task, runs.model.as_deref(), runs.effort.as_deref(), now)?;
+            let archived = archived.map(|(on, name)| {
+                let of = said::Conversation::new(member, on, name, None);
+                self.pending_copies.register(of, began_at_ms, false)
+            });
             Ok((left, archived))
         });
         let (left, archived) = match kept {
@@ -213,8 +220,8 @@ impl BoardRuntime {
                 return;
             }
         };
-        if let Some((on, name)) = archived {
-            self.copy_said_soon(vec![said::Conversation { member_id: member.id, harness: on, name, task_id: None }]);
+        if let Some(copy) = archived {
+            self.copy_scheduled(vec![copy], None);
         }
         if left.is_some() {
             self.on_session_switched(key, session);
@@ -575,7 +582,7 @@ impl BoardRuntime {
                         BoardCall::MemberAdd { name, role, .. } if role.outlives_tasks() => Some(name.clone()),
                         _ => None,
                     };
-                    let reply = self.in_project(&caller, &project, other, &prefetched, &pre_convs, changes)?;
+                    let reply = self.in_project((&caller, pass), &project, other, &prefetched, &pre_convs, changes)?;
                     if let Some(coord_name) = added_coord {
                         post_commit_start = Some((project.clone(), coord_name));
                     }
@@ -649,7 +656,7 @@ impl BoardRuntime {
         self: &Arc<Self>,
         project: &Project,
         cancelled: &cf_ledger::Task,
-        pre_conv: Option<said::Conversation>,
+        pre_conv: Option<Arc<said::Pending>>,
     ) -> Result<(), BoardError> {
         let board = &self.board;
         warn_err("pending_handoff_clear_cancel", board.ledger().pending_handoff_clear(cancelled.id));
@@ -672,7 +679,7 @@ impl BoardRuntime {
         // same, and the launch folder it ran in removed: found as its start found it, an agy task
         // that took up an earlier task's conversation in that task's.
         let ran_in = || {
-            let kept = pre_conv.as_ref().map(|conv| conv.name.as_str());
+            let kept = pre_conv.as_ref().map(|conv| conv.of.name.as_str());
             member.as_ref().map(|m| self.launch_dir_for_start(project, m, key, kept))
         };
         let cleanup = if self.slots().contains_key(&key) {
@@ -690,7 +697,7 @@ impl BoardRuntime {
             ran_in()
         };
         if let Some(conv) = pre_conv {
-            self.copy_said_soon_with_cleanup(vec![conv], cleanup);
+            self.copy_scheduled(vec![conv], cleanup);
         } else if let Some(dir) = cleanup {
             self.remove_launch_dir_if_unused(&dir);
         }
@@ -710,8 +717,7 @@ impl BoardRuntime {
         member: Option<&Member>,
         who: &str,
         raw: &str,
-        name_of: &dyn Fn(Party) -> String,
-    ) -> Result<BoardReply, BoardError> {
+    ) -> Result<cf_ledger::Message, BoardError> {
         let id = parse_label('m', raw)
             .ok_or_else(|| BoardError::NotFound(format!("{raw:?} does not name a message (m-<n>)")))?;
         let label = cf_proto::board::message_label(id);
@@ -728,14 +734,12 @@ impl BoardRuntime {
         } else if caller != &Caller::Person {
             return Err(missing());
         }
-        let msg = self.board.without_sibling_counsels(caller, project.id, vec![msg])?.pop().ok_or_else(missing)?;
-        let entry = crate::history::assemble_board_message(member.map(|m| m.id), &msg, name_of, true);
-        Ok(BoardReply::History { text: entry.plain, page: 1, pages: 1, items: vec![entry.view], earlier: None })
+        self.board.without_sibling_counsels(caller, project.id, vec![msg])?.pop().ok_or_else(missing)
     }
 
     fn in_project(
         self: &Arc<Self>,
-        caller: &Caller,
+        (caller, pass): (&Caller, Option<&str>),
         project: &Project,
         call: BoardCall,
         prefetched: &HashMap<String, cf_proto::ModelListing>,
@@ -847,40 +851,106 @@ impl BoardRuntime {
                 {
                     return Err(refused("message_id cannot be combined with find, page, tools, before or limit"));
                 }
-                let member = match (caller, of) {
-                    (Caller::Member(member), None) => Some(member.clone()),
-                    (Caller::Member(m), Some(_)) if !m.role.is_counsel() => {
-                        return Err(refused("a team member reads only its own history"));
+                let ledger = board.ledger();
+                // Recheck the grant and the original caller, even on a read-only call.
+                // IDs and project slugs can be reused during off-turn file I/O.
+                let changed = || refused("the team changed while reading history");
+                let target = || -> Result<Option<Member>, BoardError> {
+                    match (caller, board.caller(pass)?) {
+                        (Caller::Person, Caller::Person) => {}
+                        (Caller::Member(was), Caller::Member(now))
+                            if !now.left
+                                && was.id == now.id
+                                && was.scope == now.scope
+                                && was.role == now.role
+                                && now.project_id == project.id
+                                && said::Owner::of(was) == said::Owner::of(&now) => {}
+                        _ => return Err(changed()),
                     }
-                    (_, Some(name)) => {
-                        let target = board
-                            .ledger()
-                            .member_by_name(project.id, &name)?
-                            .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
-                        if matches!(caller, Caller::Member(m) if target.id != m.id && target.role.is_counsel()) {
-                            return Err(refused("Counsel does not read another Counsel"));
+                    if ledger.project(project.id)?.is_none_or(|p| p.slug != project.slug || p.dir != project.dir) {
+                        return Err(changed());
+                    }
+                    Ok(match (caller, of.as_deref()) {
+                        (Caller::Member(member), None) => Some(member.clone()),
+                        (Caller::Member(m), Some(_)) if !m.role.is_counsel() => {
+                            return Err(refused("a team member reads only its own history"));
                         }
-                        Some(target)
-                    }
-                    (Caller::Person, None) => None,
+                        (_, Some(name)) => {
+                            let target = board
+                                .ledger()
+                                .member_by_name(project.id, name)?
+                                .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
+                            if matches!(caller, Caller::Member(m) if target.id != m.id && target.role.is_counsel()) {
+                                return Err(refused("Counsel does not read another Counsel"));
+                            }
+                            Some(target)
+                        }
+                        (Caller::Person, None) => None,
+                    })
                 };
+                let (member, copies) = ledger.atomic(|| -> Result<_, BoardError> {
+                    let member = target()?;
+                    let copies = match (&member, &message_id) {
+                        (Some(m), None) => self.said_conversations(m.id),
+                        _ => Vec::new(),
+                    };
+                    Ok((member, copies))
+                })?;
                 let who = match &member {
                     Some(m) if m.role == MemberRole::Chief => "the Chief",
                     Some(m) => &m.name,
                     None => "the project",
                 };
+                self.copy_said(&copies);
+                // Everything used to render the reply, including names of former members,
+                // comes from one authorized snapshot. No ledger reads during rendering.
+                let (names, messages, history) = ledger.atomic(|| -> Result<_, BoardError> {
+                    let current = target()?;
+                    if current.as_ref().map(said::Owner::of) != member.as_ref().map(said::Owner::of)
+                        || current.as_ref().map(|m| (m.id, m.role)) != member.as_ref().map(|m| (m.id, m.role))
+                    {
+                        return Err(changed());
+                    }
+                    let names: HashMap<_, _> =
+                        ledger.all_members_in_project(project.id)?.into_iter().map(|m| (m.id, m.name)).collect();
+                    if let Some(raw) = &message_id {
+                        let message = self.history_message(caller, project, member.as_ref(), who, raw)?;
+                        return Ok((names, vec![message], None));
+                    }
+                    let member = current.ok_or_else(|| refused("say whose history: cf4 history --of <name>"))?;
+                    let messages =
+                        board.without_sibling_counsels(caller, project.id, ledger.messages_of(project.id)?)?;
+                    let rows = (
+                        ledger.conversations_of_member(member.id)?,
+                        ledger.earlier_conversations(member.id)?,
+                        ledger.said_of(member.id)?,
+                        member,
+                    );
+                    Ok((names, messages, Some(rows)))
+                })?;
                 let name_of = |party: Party| match party {
                     Party::Person => "the user".to_owned(),
                     Party::Board => "the board".to_owned(),
-                    party => board.party_name(party).map(|name| format!("@{name}")).unwrap_or_default(),
+                    Party::Member(id) => {
+                        names.get(&id).map_or_else(|| format!("@member-{id}"), |name| format!("@{name}"))
+                    }
                 };
-                if let Some(raw) = message_id {
-                    return self.history_message(caller, project, member.as_ref(), who, &raw, &name_of);
-                }
-                let member = member.as_ref().ok_or_else(|| refused("say whose history: cf4 history --of <name>"))?;
-                // Copied first, from whatever of its records is there (coordinators and workers alike).
-                self.copy_said(&self.said_conversations(member.id));
-                let active_convs = board.ledger().conversations_of_member(member.id)?;
+                let Some((active_convs, earlier, said, member)) = history else {
+                    let entry = crate::history::assemble_board_message(
+                        member.as_ref().map(|m| m.id),
+                        &messages[0],
+                        &name_of,
+                        true,
+                    );
+                    return Ok(BoardReply::History {
+                        text: entry.plain,
+                        page: 1,
+                        pages: 1,
+                        items: vec![entry.view],
+                        earlier: None,
+                    });
+                };
+                let member = &member;
                 let runs = self.runs_on(member);
                 let model = runs.model_name.as_deref().or(runs.model.as_deref());
                 let effort = runs.effort.as_deref();
@@ -910,11 +980,6 @@ impl BoardRuntime {
                         })
                         .collect()
                 };
-                let earlier = board.ledger().earlier_conversations(member.id)?;
-                let said = board.ledger().said_of(member.id)?;
-                // A Counsel reads nothing of a sibling Counsel's in another's history either.
-                let messages =
-                    board.without_sibling_counsels(caller, project.id, board.ledger().messages_of(project.id)?)?;
                 let sections =
                     crate::history::assemble(who, member.id, &earlier, &currents, &said, &messages, &name_of, tools);
                 let (items, earlier_cursor) = crate::history::slice_items(
@@ -1314,8 +1379,8 @@ impl BoardRuntime {
                 let mut pre_convs = HashMap::new();
                 for t in before.iter().chain(&board.cancel_scope(project, id)?) {
                     let Some(member_id) = t.assignee else { continue };
-                    if let Ok(Some((harness, name))) = board.ledger().conversation_of(member_id, Some(t.id)) {
-                        pre_convs.insert(t.id, said::Conversation { member_id, harness, name, task_id: Some(t.id) });
+                    if let Some(copy) = self.active_copy(PaneKey { member: member_id, task: Some(t.id) }) {
+                        pre_convs.insert(t.id, copy);
                     }
                 }
                 let (cancelled, cascaded) = board.task_cancel(caller, project, id, reason.as_deref())?;
@@ -1750,10 +1815,7 @@ impl BoardRuntime {
             )));
         }
         // Capture the active worker task conversation before `accepted()` archives it (`A2-16`, `#9`).
-        let pre_conv = key.filter(|k| k.task.is_some()).and_then(|k| {
-            let (harness, name) = self.board.ledger().conversation_of(k.member, k.task).ok().flatten()?;
-            Some(said::Conversation { member_id: k.member, harness, name, task_id: k.task })
-        });
+        let pre_conv = key.filter(|k| k.task.is_some()).and_then(|k| self.active_copy(k));
         let finished = self.board.accepted(task.id)?;
         warn_err("pending_handoff_clear_accept", self.board.ledger().pending_handoff_clear(task.id));
         // A task's terminal was started for it and ends with it. A lead's is its own across
@@ -1783,7 +1845,7 @@ impl BoardRuntime {
                 None
             };
             if let Some(conv) = pre_conv {
-                self.copy_said_soon_with_cleanup(vec![conv], cleanup);
+                self.copy_scheduled(vec![conv], cleanup);
             } else if let Some(dir) = cleanup {
                 self.remove_launch_dir_if_unused(&dir);
             }
