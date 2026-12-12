@@ -741,9 +741,10 @@ impl Board {
 
     /// Records that a task was given to a member by name, and writes the task into the
     /// member's inbox. Given by name, it is that member's: whatever slot it waited for, it has
-    /// none now. While the member rests it goes to the member's free backup, or waits in the
-    /// member's line; a continuation always waits for its member. Once under way it is never
-    /// moved to a backup by the board.
+    /// none now. While a task it needs is unfinished, it waits in the member's line, given to
+    /// nobody (`ARCH-21`). While the member rests it goes to the member's free backup, or waits
+    /// in the member's line; a continuation always waits for its member. Once under way it is
+    /// never moved to a backup by the board.
     pub fn assigned(&self, caller: &Caller, task: &Task, member: &Member) -> Result<Task, BoardError> {
         // One change: kept whole, or not at all.
         self.ledger.atomic(|| {
@@ -757,8 +758,9 @@ impl Board {
 
     fn assigned_as_one(&self, caller: &Caller, task: &Task, member: &Member) -> Result<Task, BoardError> {
         // Every work-holding slot (Lead, or taking primary + backup) runs one active task at a time.
-        // If busy, or its member rests with no backup to run it, park the new task in FIFO `Lined`
-        // order on `member`; otherwise give it now, to the backup while `member` rests.
+        // If busy, or its member rests with no backup to run it, or the task needs one unfinished,
+        // park the new task in FIFO `Lined` order on `member`; otherwise give it now, to the backup
+        // while `member` rests.
         let now = self.now();
         // A task given to a lead is a feature of its own, the Chief's (only the Chief gives one):
         // part of no other lead's feature, and no other lead's to cancel.
@@ -773,7 +775,8 @@ impl Board {
             }
         }
         self.ledger.task_set_assignee(task.id, Some(member.id), now)?;
-        let runner = if self.slot_is_free(member)? { self.named_runner(task, member, now)? } else { None };
+        let blocked = !self.ledger.task_dependencies_unfinished(task.id)?.is_empty();
+        let runner = if !blocked && self.slot_is_free(member)? { self.named_runner(task, member, now)? } else { None };
         let Some(runner) = runner else {
             self.ledger.task_line_up(task.id, now)?;
             return self.reread(task.id);

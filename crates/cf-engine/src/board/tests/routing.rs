@@ -800,6 +800,68 @@ fn a_task_given_again_by_name_while_it_is_open_is_the_same_task_and_the_same_wor
 }
 
 #[test]
+fn a_task_in_line_moved_to_a_free_worker_waits_there_for_what_it_needs_and_is_given_once() {
+    let (board, project, [l1, _l2, w1, w2, w3]) = two_leads_three_workers();
+    let id = |who: &Caller| member_of(who).id;
+    // The task messages written for `task` into `to`'s inbox: what a member is started on.
+    let given_to = |task: &Task, to: &Caller| {
+        let to = Party::Member(id(to));
+        let messages = board.ledger().messages_of(project.id).unwrap();
+        messages.iter().filter(|m| m.kind == MessageKind::Task && m.task_id == Some(task.id) && m.to == to).count()
+    };
+    let a = board.task_new_given(&l1, &project, "a.txt", "Write a.", "w1").unwrap();
+    assert_eq!(a.state, TaskState::Queued);
+    // A need already met: w2 reports it and its lead accepts it.
+    let met = board.task_new_given(&l1, &project, "met.txt", "Write met.", "w2").unwrap();
+    board.inbox(&w2, &project).unwrap();
+    board.task_finish(&w2, Some(met.id), "wrote met").unwrap();
+    board.accepted(board.may_accept(&l1, &project, met.id).unwrap().id).unwrap();
+    // B needs A, which w1 holds; C needs only the met task. Both wait in w1's line.
+    let b = board.task_new_given_as(&l1, &project, "b.txt", "Write b.", "w1", None, &[a.id], None).unwrap();
+    let c = board.task_new_given_as(&l1, &project, "c.txt", "Write c.", "w1", None, &[met.id], None).unwrap();
+    assert_eq!(
+        (b.state, b.assignee, c.state, c.assignee),
+        (TaskState::Lined, Some(id(&w1)), TaskState::Lined, Some(id(&w1)))
+    );
+
+    // B moved by its lead to w3, free: it waits there for A, the same task, given to nobody.
+    assert!(board.ledger().open_task_of(id(&w3)).unwrap().is_none(), "w3 is free");
+    let (task, member) = board.may_assign(&l1, &project, b.id, "w3").unwrap();
+    let moved = board.assigned(&l1, &task, &member).unwrap();
+    let waits = |task: &Task| {
+        let now = board.reread(task.id).unwrap();
+        let needs = board.ledger().task_dependencies_of(task.id).unwrap();
+        (now.id, now.state, holder(&board, &now), needs, given_to(task, &w1), given_to(task, &w3))
+    };
+    let waiting = (b.id, TaskState::Lined, Some("w3".to_owned()), vec![a.id], 0, 0);
+    assert_eq!((moved.state, waits(&b)), (TaskState::Lined, waiting.clone()));
+    assert!(board.ledger().open_task_of(id(&w3)).unwrap().is_none(), "nothing starts on w3 before A is met");
+    // An ordinary pass of the line gives it nobody while A is unfinished.
+    board.give_next_in_line(id(&w3)).unwrap();
+    assert_eq!(waits(&b), waiting);
+
+    // C, its need met, moved to w2, free: given at once.
+    let (task, member) = board.may_assign(&l1, &project, c.id, "w2").unwrap();
+    let given = board.assigned(&l1, &task, &member).unwrap();
+    assert_eq!(
+        (given.id, given.state, holder(&board, &given), given_to(&c, &w1), given_to(&c, &w2)),
+        (c.id, TaskState::Queued, Some("w2".to_owned()), 0, 1)
+    );
+
+    // A reported and accepted: B goes once, to w3, under its own ID; w1, free now too, never gets it.
+    board.inbox(&w1, &project).unwrap();
+    board.task_finish(&w1, Some(a.id), "wrote a").unwrap();
+    board.accepted(board.may_accept(&l1, &project, a.id).unwrap().id).unwrap();
+    let started = (b.id, TaskState::Queued, Some("w3".to_owned()), vec![a.id], 0, 1);
+    assert_eq!(waits(&b), started);
+    // Further ordinary passes give it again to nobody.
+    board.give_next_in_line(id(&w3)).unwrap();
+    board.give_next_in_line(id(&w1)).unwrap();
+    assert_eq!(waits(&b), started);
+    assert_eq!(board.ledger().open_task_of(id(&w1)).unwrap().map(|t| t.id), None);
+}
+
+#[test]
 fn a2_01_slot_busy_covers_primary_and_backup_and_dispatches_true_fifo_across_named_and_routed() {
     let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
     let you = Caller::Person;
