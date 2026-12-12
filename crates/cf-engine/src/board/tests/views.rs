@@ -784,3 +784,122 @@ fn why_revise_after(demo: &Demo, counsel: &Caller, id: i64) -> String {
         other => panic!("{other:?}"),
     }
 }
+
+/// How a task a Counsel's draft is about ends before the person decides on the draft (`T-666`).
+#[derive(Clone, Copy, Debug)]
+enum TaskEnds {
+    Cancelled,
+    AcceptedThenDeleted,
+    CancelledThenDeleted,
+}
+
+/// `T-666`: a Counsel's draft to the Chief about a task waits for the person through the task's
+/// cancel, and through its delete once accepted or cancelled: what clears a closed task's unread
+/// traffic leaves the draft waiting, unread, while the team's own notes and questions about it
+/// are cleared as before. A draft a store already marked read that way is brought too, once its
+/// revision reviewed is approved. Each approved revision reaches the Chief through its inbox
+/// once; an approval of another revision, a decline, a revise or a second approval brings
+/// nothing.
+#[test]
+fn a_counsel_draft_about_a_task_waits_through_its_cancel_or_delete_and_is_brought_once_approved() {
+    for ends in [TaskEnds::Cancelled, TaskEnds::AcceptedThenDeleted, TaskEnds::CancelledThenDeleted] {
+        let demo = demo();
+        let you = Caller::Person;
+        demo.board.member_add(&you, &demo.project, "counsel", MemberRole::Counsel, "pi", None, &[], "p-c").unwrap();
+        let counsel = demo.board.caller(Some("p-c")).unwrap();
+        let ledger = demo.board.ledger();
+        let in_store = |id: i64| ledger.message(id).unwrap().unwrap();
+        let task = given(&demo);
+        assert_eq!(read(&demo, &demo.worker).len(), 1, "{ends:?}: the worker reads its task");
+
+        // The team's own traffic about the task, unread by the Chief: a note and a question.
+        let note = demo.board.say(&demo.worker, &demo.project, "chief", "Halfway there.").unwrap();
+        let question = demo.board.ask(&demo.worker, None, "Which file?").unwrap();
+        assert_eq!((note.task_id, question.task_id), (Some(task.id), Some(task.id)), "{ends:?}");
+        // Counsel's drafts to the Chief about it, as `cf4 say chief --task T-<n>` writes them.
+        let draft = |body: &str| match demo.board.say_or_tell(&counsel, &demo.project, "chief", body, Some(task.id)) {
+            Ok(Said::Message(draft)) => draft,
+            other => panic!("{ends:?}: {other:?}"),
+        };
+        let fresh = draft("First.");
+        let affected = draft("Already marked read.");
+        let declined = draft("To decline.");
+        for one in [&fresh, &affected, &declined] {
+            assert_eq!((one.task_id, one.withheld), (Some(task.id), Some(cf_proto::Withheld::Pending)), "{ends:?}");
+        }
+        // A store written before this change read these with the task they are about.
+        ledger.mark_read(&[affected.id, declined.id], 1_500).unwrap();
+
+        match ends {
+            TaskEnds::Cancelled => {
+                demo.board.task_cancel(&demo.chief, &demo.project, task.id, Some("not needed")).unwrap();
+            }
+            TaskEnds::AcceptedThenDeleted => {
+                demo.board.task_finish(&demo.worker, None, "done").unwrap();
+                let task = demo.board.may_accept(&demo.chief, &demo.project, task.id).unwrap();
+                demo.board.accepted(task.id).unwrap();
+                demo.board.task_delete(&you, &demo.project, task.id).unwrap();
+            }
+            TaskEnds::CancelledThenDeleted => {
+                demo.board.task_cancel(&demo.chief, &demo.project, task.id, None).unwrap();
+                demo.board.task_delete(&you, &demo.project, task.id).unwrap();
+            }
+        }
+        let deleted = !matches!(ends, TaskEnds::Cancelled);
+
+        // The team's own traffic is over, as before: read, and the question closed when deleted.
+        for over in [&note, &question] {
+            assert!(in_store(over.id).read_at_ms.is_some(), "{ends:?}: {over:?}");
+        }
+        assert_eq!(ledger.question_closed(question.id).unwrap(), deleted, "{ends:?}");
+        // The drafts wait for the person still, the fresh one unread.
+        let waiting: Vec<i64> = ledger.pending_approvals(demo.project.id).unwrap().iter().map(|m| m.id).collect();
+        assert_eq!(waiting, [fresh.id, affected.id, declined.id], "{ends:?}");
+        assert_eq!(in_store(fresh.id).read_at_ms, None, "{ends:?}");
+        assert_eq!(in_store(fresh.id).task_id, (!deleted).then_some(task.id), "{ends:?}");
+        // Whatever else waits for the Chief, nothing of the drafts' is brought.
+        let brought = read(&demo, &demo.chief);
+        assert!(brought.iter().all(|m| ![fresh.id, affected.id, declined.id].contains(&m.id)), "{ends:?}: {brought:?}");
+
+        // Revised by its Counsel, and a stale approval (with or without the person's text): nothing.
+        let stale = |id: i64, reviewed: Option<u32>, body: Option<&str>| {
+            let refused = demo.board.message_approve(&you, &demo.project, id, body, reviewed);
+            assert!(matches!(refused, Err(BoardError::Refused(_))), "{ends:?}: {refused:?}");
+        };
+        for one in [&fresh, &affected] {
+            let before = in_store(one.id).read_at_ms;
+            let revised = demo.board.message_revise(&counsel, &demo.project, one.id, &format!("{} Revised.", one.body));
+            assert_eq!(revised.unwrap().revision, 1, "{ends:?}");
+            stale(one.id, None, None);
+            stale(one.id, Some(0), Some("The person's edit of the first text."));
+            assert_eq!(in_store(one.id).read_at_ms, before, "{ends:?}: nothing revived");
+            assert!(read(&demo, &demo.chief).is_empty(), "{ends:?}");
+        }
+        // Declined: never brought, and left as it was read.
+        demo.board.message_decline(&you, &demo.project, declined.id, None).unwrap();
+        assert_eq!(in_store(declined.id).read_at_ms, Some(1_500), "{ends:?}");
+        assert!(read(&demo, &demo.chief).is_empty(), "{ends:?}");
+
+        // Each revision reviewed, approved, is brought to the Chief once, as the store keeps it.
+        for (one, edit) in [(&fresh, None), (&affected, Some("The person's text."))] {
+            let sent = demo.board.message_approve(&you, &demo.project, one.id, edit, Some(1)).unwrap();
+            assert_eq!(in_store(one.id), sent, "{ends:?}");
+            assert_eq!((sent.withheld, sent.read_at_ms, sent.revision), (None, None, 1), "{ends:?}");
+            let brought = read(&demo, &demo.chief);
+            let ids: Vec<i64> = brought.iter().map(|m| m.id).collect();
+            assert_eq!(ids, [one.id], "{ends:?}");
+            let body = edit.map_or_else(|| format!("{} Revised.", one.body), str::to_owned);
+            assert_eq!(brought[0].body, body, "{ends:?}");
+            // Approved once: not again, and nothing more is brought.
+            stale(one.id, Some(1), None);
+            assert!(read(&demo, &demo.chief).is_empty(), "{ends:?}");
+        }
+
+        // The team's traffic stays over; the declined draft is never brought.
+        for over in [&note, &question, &declined] {
+            assert!(in_store(over.id).read_at_ms.is_some(), "{ends:?}: {over:?}");
+        }
+        assert_eq!(in_store(declined.id).withheld, Some(cf_proto::Withheld::Declined), "{ends:?}");
+        assert!(ledger.pending_approvals(demo.project.id).unwrap().is_empty(), "{ends:?}");
+    }
+}

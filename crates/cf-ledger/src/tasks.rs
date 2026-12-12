@@ -366,13 +366,17 @@ impl Ledger {
     /// `task_dependencies`, `pending_handoffs`, and `run_grants`. Caller must enforce terminal
     /// state and dependency safety inside `atomic()`.
     /// Deletes a task. What waited unread on it is read as of `now_ms` first: a message the
-    /// task no longer tags never comes back as one of nobody's task (`A11-07`). Each question
-    /// about it closes with it (`CLOSED_WITH_ITS_TASK`), answered or not: once its `task_id` is
-    /// gone it would read as one about no task, still to answer, or to answer again (`T-378`).
+    /// task no longer tags never comes back as one of nobody's task (`A11-07`). A Counsel's draft
+    /// about it still waiting for the person's approval is not: it waits on, about no task, for
+    /// the person to send or decline (`T-666`). Each question about it closes with it
+    /// (`CLOSED_WITH_ITS_TASK`), answered or not: once its `task_id` is gone it would read as
+    /// one about no task, still to answer, or to answer again (`T-378`).
     pub fn task_delete(&self, task_id: i64, now_ms: u64) -> Result<(), LedgerError> {
         let conn = self.conn();
-        conn.prepare_cached("UPDATE messages SET read_at_ms = ?2 WHERE task_id = ?1 AND read_at_ms IS NULL")?
-            .execute(params![task_id, ms(now_ms)])?;
+        conn.prepare_cached(
+            "UPDATE messages SET read_at_ms = ?2 WHERE task_id = ?1 AND read_at_ms IS NULL AND withheld != 3",
+        )?
+        .execute(params![task_id, ms(now_ms)])?;
         conn.prepare_cached(
             "UPDATE messages SET withheld = ?2 WHERE task_id = ?1 AND kind = 'question' AND withheld = 0",
         )?

@@ -894,7 +894,9 @@ impl Board {
             if !self.ledger.message_approve(msg.id, edited.as_deref(), msg.revision)? {
                 return refused(format!("{} is not waiting for approval", message_label(msg.id)));
             }
-            Ok(Message { body: edited.unwrap_or(msg.body), withheld: None, ..msg })
+            // Released unread, as the store now has it: a draft marked read with its task by
+            // an earlier store is brought to the Chief too (`T-666`).
+            Ok(Message { body: edited.unwrap_or(msg.body), withheld: None, read_at_ms: None, ..msg })
         })
     }
 

@@ -1480,6 +1480,67 @@ fn a_deleted_task_closes_its_unanswered_questions_and_keeps_them_in_the_log() {
     assert!(!ledger.question_closed(i64::MAX).unwrap(), "no such message");
 }
 
+/// `T-666`: a Counsel's draft about a task, waiting for the person's approval, is left unread
+/// by what reads a cancelled or deleted task's unread traffic; everything else about the task is
+/// read as before, a declined draft among it. The person's approval of the revision reviewed
+/// releases a draft unread, one a store marked read before included; an approval of another
+/// revision, or of a draft that no longer waits, leaves it as it was.
+#[test]
+fn a_draft_waiting_for_approval_is_left_unread_by_a_closed_tasks_cleanup_and_released_unread() {
+    let ledger = Ledger::in_memory().unwrap();
+    let project = ledger.project_add("demo", "Demo", "/work/demo", 1).unwrap();
+    let chief = ledger.member_add(&member(project.id, "chief", MemberRole::Chief, "pass-c"), 1).unwrap();
+    let counsel = ledger.member_add(&member(project.id, "counsel", MemberRole::Counsel, "pass-o"), 1).unwrap();
+    let worker = ledger.member_add(&member(project.id, "w1", MemberRole::Worker, "pass-w"), 1).unwrap();
+    let cancelled = ledger.task_add(project.id, "Cancelled", "Do.", 2).unwrap();
+    let gone = ledger.task_add(project.id, "Gone", "Do.", 2).unwrap();
+    let put = |from: i64, task_id: i64, body: &str, withheld: Option<Withheld>| {
+        let new = NewMessage {
+            project_id: project.id,
+            to: Party::Member(chief.id),
+            from: Party::Member(from),
+            task_id: Some(task_id),
+            kind: MessageKind::Note,
+            body,
+            reply_to: None,
+        };
+        let id = ledger.message_add(&new, 3).unwrap().id;
+        ledger.message_set_withheld(id, withheld).unwrap();
+        id
+    };
+    let after = |id: i64| ledger.message(id).unwrap().unwrap();
+    for (task, delete) in [(cancelled.id, false), (gone.id, true)] {
+        let note = put(worker.id, task, "Halfway.", None);
+        let declined = put(counsel.id, task, "Declined.", Some(Withheld::Declined));
+        let waiting = put(counsel.id, task, "Waiting.", Some(Withheld::Pending));
+        let marked = put(counsel.id, task, "Marked read before.", Some(Withheld::Pending));
+        ledger.mark_read(&[marked], 5).unwrap();
+        if delete {
+            ledger.task_delete(task, 9).unwrap();
+        } else {
+            ledger.mark_task_messages_read_by_members(task, 9).unwrap();
+        }
+        assert_eq!((after(note).read_at_ms, after(declined).read_at_ms), (Some(9), Some(9)), "T-{task}");
+        let left = after(waiting);
+        assert_eq!((left.read_at_ms, left.withheld), (None, Some(Withheld::Pending)), "T-{task}");
+        assert_eq!(left.task_id, (!delete).then_some(task), "T-{task}");
+        assert_eq!(after(marked).read_at_ms, Some(5), "T-{task}");
+
+        // Another revision, or a draft no longer waiting: nothing released, nothing unread.
+        assert!(!ledger.message_approve(marked, Some("Mine."), 1).unwrap());
+        assert!(!ledger.message_approve(declined, None, 0).unwrap());
+        assert_eq!((after(marked).read_at_ms, after(declined).read_at_ms), (Some(5), Some(9)), "T-{task}");
+        // The revision reviewed: released unread, once.
+        for id in [waiting, marked] {
+            assert!(ledger.message_approve(id, None, 0).unwrap(), "m-{id}");
+            assert_eq!((after(id).withheld, after(id).read_at_ms), (None, None), "m-{id}");
+            ledger.mark_read(&[id], 11).unwrap();
+            assert!(!ledger.message_approve(id, None, 0).unwrap(), "m-{id}");
+            assert_eq!(after(id).read_at_ms, Some(11), "m-{id}: read, and not brought again");
+        }
+    }
+}
+
 fn stored_global_rules(ledger: &Ledger) -> serde_json::Value {
     let raw: String = ledger
         .one("SELECT value FROM app_settings WHERE key = 'global_rules'", [], |row| Ok(Ok(row.get(0)?)))

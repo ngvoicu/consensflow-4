@@ -319,12 +319,14 @@ impl Ledger {
     }
 
     /// Updates a pending message's body and releases it for delivery (`withheld = 0`), only as
-    /// of `revision`, the one the person reviewed (`T-606`). Whether it was released.
+    /// of `revision`, the one the person reviewed (`T-606`). Whether it was released. Released
+    /// unread: nobody read a draft that waited, though a store may have marked one read with
+    /// the task it was about, before such a draft was left to wait (`T-666`).
     pub fn message_approve(&self, id: i64, body: Option<&str>, revision: u32) -> Result<bool, LedgerError> {
         let changed = self
             .conn()
             .prepare_cached(
-                "UPDATE messages SET body = coalesce(?2, body), withheld = 0
+                "UPDATE messages SET body = coalesce(?2, body), withheld = 0, read_at_ms = NULL
              WHERE id = ?1 AND withheld = 3 AND revision = ?3",
             )?
             .execute(params![id, body, revision])?;
@@ -409,10 +411,12 @@ impl Ledger {
 
     /// Marks every unread message about a task to any team member read, as of `now_ms`: a
     /// cancelled task's notes, questions and results are over for whoever they wait for. What
-    /// waits for the person is left as it is.
+    /// waits for the person is left as it is, and so is a Counsel's draft still waiting for the
+    /// person's approval: it is the person's to send or decline (`T-666`).
     pub fn mark_task_messages_read_by_members(&self, task_id: i64, now_ms: u64) -> Result<(), LedgerError> {
         self.exec(
-            "UPDATE messages SET read_at_ms = ?2 WHERE task_id = ?1 AND to_member IS NOT NULL AND read_at_ms IS NULL",
+            "UPDATE messages SET read_at_ms = ?2
+             WHERE task_id = ?1 AND to_member IS NOT NULL AND read_at_ms IS NULL AND withheld != 3",
             params![task_id, ms(now_ms)],
         )
     }
