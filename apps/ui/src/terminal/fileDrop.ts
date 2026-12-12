@@ -95,14 +95,30 @@ export function registerDropTarget(element: HTMLElement, handlers: DropTarget): 
 /** Keep file input on the same xterm paste route as text, including bracketed paste mode. */
 export function attachTerminalFiles(
   element: HTMLElement,
-  terminal: Pick<Terminal, "focus" | "paste">,
+  terminal: Pick<Terminal, "focus" | "paste" | "onData" | "onBinary">,
   options: {
+    typed(data: Uint8Array): void;
     isRemote(): boolean;
     notSent(why: string): void;
     setHovered(over: boolean): void;
   },
 ): () => void {
   let disposed = false;
+  let pending: Promise<void> | undefined;
+  let pastingImage = false;
+
+  // Keys and the next image register on the same promise in arrival order.
+  // xterm emits the saved path synchronously inside paste(), ahead of those keys.
+  function typed(data: Uint8Array) {
+    if (!pending || pastingImage) return options.typed(data);
+    void pending.then(() => {
+      if (!disposed) options.typed(data);
+    });
+  }
+  const text = new TextEncoder();
+  const input = terminal.onData((data) => typed(text.encode(data)));
+  const binary = terminal.onBinary((data) => typed(Uint8Array.from(data, (char) => char.charCodeAt(0) & 0xff)));
+
   function pastePaths(paths: readonly string[]) {
     const formatted = formatDroppedPaths(paths);
     if (!formatted) return;
@@ -135,21 +151,38 @@ export function attachTerminalFiles(
       options.notSent("The clipboard image exceeds 25 MiB.");
       return;
     }
+    const save = (pending ?? Promise.resolve()).then(() => saveImage(file, ext));
+    pending = save;
+    try {
+      await save;
+    } finally {
+      if (pending === save) pending = undefined;
+    }
+  }
+
+  async function saveImage(file: File, ext: string) {
+    if (disposed || options.isRemote()) return;
     try {
       const bytes = await file.arrayBuffer();
       if (disposed || options.isRemote()) return;
       const path = await invoke<string>("save_clipboard_image", { bytesBase64: toBase64(new Uint8Array(bytes)), ext });
-      if (!disposed && !options.isRemote()) pastePaths([path]);
+      if (disposed || options.isRemote()) return;
+      pastingImage = true;
+      pastePaths([path]);
     } catch (error) {
       if (!disposed && !options.isRemote()) {
         options.notSent(`Cannot paste the clipboard image. ${error instanceof Error ? error.message : String(error)}`);
       }
+    } finally {
+      pastingImage = false;
     }
   }
 
   element.addEventListener("paste", onPaste, true);
   return () => {
     disposed = true;
+    input.dispose();
+    binary.dispose();
     element.removeEventListener("paste", onPaste, true);
     unregister();
   };

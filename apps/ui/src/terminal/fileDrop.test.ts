@@ -85,8 +85,19 @@ function pane(left = 0, remote = false) {
   const host = document.createElement("div");
   const input = host.appendChild(document.createElement("textarea"));
   host.getBoundingClientRect = () => new DOMRect(left, 10, 100, 40);
-  const terminal = { focus: vi.fn(), paste: vi.fn() };
-  const handlers = { isRemote: vi.fn(() => remote), setHovered: vi.fn(), notSent: vi.fn() };
+  let type!: (data: string) => void;
+  let binary!: (data: string) => void;
+  const terminal = {
+    focus: vi.fn(),
+    paste: vi.fn((path: string) => type(path)),
+    onData(listener: typeof type) { type = listener; return { dispose: vi.fn() }; },
+    onBinary(listener: typeof binary) { binary = listener; return { dispose: vi.fn() }; },
+  };
+  const sent: string[] = [];
+  const handlers = {
+    typed: (data: Uint8Array) => sent.push(String.fromCharCode(...data)),
+    isRemote: vi.fn(() => remote), setHovered: vi.fn(), notSent: vi.fn(),
+  };
   const detach = attachTerminalFiles(host, terminal, handlers);
   cleanups.push(detach);
   const normalPaste = vi.fn();
@@ -97,7 +108,14 @@ function pane(left = 0, remote = false) {
     input.dispatchEvent(event);
     return event;
   }
-  return { ...terminal, ...handlers, host, input, detach, normalPaste, pasteEvent };
+  return { ...terminal, ...handlers, host, input, detach, normalPaste, pasteEvent, type, binary, sent };
+}
+
+function deferredSave() {
+  let resolve!: (path: string) => void;
+  let reject!: (error: Error) => void;
+  invoke.mockReturnValueOnce(new Promise<string>((ok, fail) => { resolve = ok; reject = fail; }));
+  return { resolve, reject };
 }
 
 describe("webview drag and drop", () => {
@@ -166,6 +184,8 @@ describe("image paste on the terminal host", () => {
     const file = screenshot();
     const key = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "v", ctrlKey: true });
     expect(local.input.dispatchEvent(key)).toBe(true);
+    local.type("\x16");
+    expect(local.sent).toEqual(["\x16"]);
     expect(local.pasteEvent(clipboard(file, "text")).defaultPrevented).toBe(false);
     expect(local.normalPaste).toHaveBeenCalledOnce();
     expect(file.arrayBuffer).not.toHaveBeenCalled();
@@ -182,13 +202,53 @@ describe("image paste on the terminal host", () => {
     expect(local.pasteEvent(clipboard(file)).defaultPrevented).toBe(true);
     expect(local.notSent).toHaveBeenCalledWith(expect.stringContaining("25 MiB"));
     expect(file.arrayBuffer).not.toHaveBeenCalled();
+    local.type("\r");
+    expect(local.sent).toEqual(["\r"]);
   });
 
-  it("reports a failed save without pasting", async () => {
-    invoke.mockRejectedValue("disk full");
+  it("reports a failed save and releases buffered and future input", async () => {
+    const save = deferredSave();
     const local = pane();
     local.pasteEvent(clipboard(screenshot()));
+    local.type("fallback\r");
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledOnce());
+    expect(local.sent).toEqual([]);
+    save.reject(new Error("disk full"));
     await vi.waitFor(() => expect(local.notSent).toHaveBeenCalledWith(expect.stringContaining("disk full")));
+    expect(local.paste).not.toHaveBeenCalled();
+    local.type("next");
+    expect(local.sent).toEqual(["fallback\r", "next"]);
+  });
+
+  it.each([false, true])("sends consecutive images and intervening input in order (binary between: %s)", async (between) => {
+    const first = deferredSave();
+    const second = deferredSave();
+    const local = pane();
+    local.pasteEvent(clipboard(screenshot()));
+    if (between) local.binary("\xff");
+    local.pasteEvent(clipboard(screenshot()));
+    local.type("\r");
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledOnce());
+    expect(local.sent).toEqual([]);
+    first.resolve("/one.png");
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+    const beforeSecond = between ? ["/one.png", "\xff"] : ["/one.png"];
+    expect(local.sent).toEqual(beforeSecond);
+    second.resolve("/two.png");
+    await vi.waitFor(() => expect(local.sent).toEqual([...beforeSecond, "/two.png", "\r"]));
+  });
+
+  it("discards the pending path and queued keys on disposal", async () => {
+    const save = deferredSave();
+    const local = pane();
+    local.pasteEvent(clipboard(screenshot()));
+    local.type("\r");
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledOnce());
+    local.detach();
+    save.resolve("/late.png");
+    // Let the save and all its queued input callbacks settle before checking absence.
+    await new Promise<void>((done) => setImmediate(done));
+    expect(local.sent).toEqual([]);
     expect(local.paste).not.toHaveBeenCalled();
   });
 
@@ -206,7 +266,7 @@ describe("image paste on the terminal host", () => {
   });
 });
 
-it("xterm 6 forwards terminal.paste as user input and honors bracketed paste mode", async () => {
+async function xterm() {
   // Supply just the textarea used by xterm's paste function without starting a renderer.
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   const { Terminal } = await import("@xterm/xterm");
@@ -214,6 +274,29 @@ it("xterm 6 forwards terminal.paste as user input and honors bracketed paste mod
   cleanups.push(() => term.dispose());
   (term as unknown as { _core: { textarea: HTMLTextAreaElement } })._core.textarea = document.createElement("textarea");
   sendOnlyThePersonsInput(term);
+  return term;
+}
+
+it.each([false, true])("sends the saved path before typing and Enter (bracketed: %s)", async (bracketed) => {
+  const term = await xterm();
+  const local = pane();
+  term.onData(local.type);
+  local.paste.mockImplementation((path) => term.paste(path));
+  if (bracketed) await new Promise<void>((done) => term.write("\x1b[?2004h", done));
+  const save = deferredSave();
+  local.pasteEvent(clipboard(screenshot()));
+  term.input("check this", true);
+  term.input("\r", true);
+  await vi.waitFor(() => expect(invoke).toHaveBeenCalledOnce());
+  expect(local.sent).toEqual([]);
+  const path = "/tmp/paste-1.png";
+  save.resolve(path);
+  const expected = bracketed ? "\x1b[200~" + path + "\x1b[201~" : path;
+  await vi.waitFor(() => expect(local.sent).toEqual([expected, "check this", "\r"]));
+});
+
+it("xterm 6 forwards terminal.paste as user input and honors bracketed paste mode", async () => {
+  const term = await xterm();
   const sent: string[] = [];
   term.onData((data) => sent.push(data));
   term.paste("/one");

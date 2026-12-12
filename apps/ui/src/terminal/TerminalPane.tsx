@@ -198,10 +198,6 @@ export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, 
     });
     session.current = shown;
 
-    // Each thing the terminal gives is one key, one paste or one move of the mouse: it goes
-    // into the pane as that one piece.
-    const text = new TextEncoder();
-    const typed = terminal.onData((data) => shown.typed(text.encode(data)));
     // Shift+Enter is a new line in what is being written. It goes as one piece of the
     // person's input, like any key, and xterm.js is told not to send its own for it.
     terminal.attachCustomKeyEventHandler((event) => {
@@ -213,10 +209,8 @@ export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, 
       // The key's other events (press, up) are not sent as an Enter either.
       return !(event.key === "Enter" && event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey);
     });
-    const typedBytes = terminal.onBinary((data) =>
-      shown.typed(Uint8Array.from(data, (char) => char.charCodeAt(0) & 0xff)),
-    );
     const detachFiles = attachTerminalFiles(element, terminal, {
+      typed: (data) => shown.typed(data),
       isRemote: () => remote.current === true,
       notSent: (why) => {
         if (shownPane.current === paneId) notSent.current?.(why);
@@ -274,8 +268,6 @@ export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, 
       clearTimeout(waiting);
       observer.disconnect();
       detachFiles();
-      typed.dispose();
-      typedBytes.dispose();
       webLinks.dispose();
       session.current = null;
       void shown.detach().catch(() => undefined);
