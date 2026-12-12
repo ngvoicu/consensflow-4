@@ -1293,6 +1293,7 @@ impl BoardRuntime {
             agent_env: &agent_env,
             mcp: Some(&mcp),
             role_brief: &brief,
+            board_only_ask: role_in.asks_on_board_only(),
             own_settings: own.as_own(),
             via_batch_shim,
             specmint: placed_specs.as_ref(),

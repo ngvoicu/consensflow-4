@@ -41,6 +41,10 @@ const FLAGS: &[Flag] = &[
               available\" chooser reports no status, and its default answer updates Codex",
     },
     Flag {
+        flag: "-c tools.experimental_request_user_input.enabled=false",
+        why: "withholds the question tool for leads and task takers, after their own settings",
+    },
+    Flag {
         flag: "-c projects={\"<the project's folder>\"={trust_level=\"trusted\"}}",
         why: "trusts the project's folder for this launch, named as Codex resolves it, so Codex \
               does not stop to ask; nothing is saved in the person's config. A projects setting \
@@ -551,7 +555,14 @@ impl Harness for Codex {
         if let Some(effort) = member.effort {
             args.extend(["-c".to_owned(), format!("model_reasoning_effort={}", toml_string(effort))]);
         }
-        args.extend(member.args.iter().cloned());
+        // The last -c wins, including over a tools table set by the member. It must follow
+        // all their options but precede a bare --, after which even -c is prompt text.
+        let end = member.args.iter().position(|arg| arg == "--").unwrap_or(member.args.len());
+        args.extend(member.args[..end].iter().cloned());
+        if member.board_only_ask {
+            set(&mut args, "tools.experimental_request_user_input.enabled".to_owned(), "false".to_owned());
+        }
+        args.extend(member.args[end..].iter().cloned());
         // The conversation: Codex names its own session (its thread), and the board hears
         // that name with the agent's first call. A new one is given no name. One is taken
         // up with Codex's own `resume <thread>`, which is a command: it stands after every
@@ -640,6 +651,7 @@ mod tests {
             agent_env: &agent_env,
             mcp,
             role_brief: "You are a worker.",
+            board_only_ask: false,
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
@@ -651,6 +663,32 @@ mod tests {
         spec.args
             .windows(2)
             .find_map(|pair| (pair[0] == "-c").then(|| pair[1].strip_prefix(key)?.strip_prefix('=')).flatten())
+    }
+
+    #[test]
+    fn board_only_ask_overrides_the_members_setting_before_resume() {
+        let own = ["-c".to_owned(), "tools.experimental_request_user_input.enabled=true".to_owned()];
+        let off = "tools.experimental_request_user_input.enabled=false";
+        for conversation in [None, Some(Conversation::TakeUp { name: "thread-1" })] {
+            let launch = |board_only_ask| {
+                Codex.launch(&MemberLaunch { conversation, ..crate::tests::member_launch(&own, board_only_ask) })
+            };
+            let native = launch(false);
+            assert!(!native.args.iter().any(|arg| arg == off));
+            let mut board = launch(true);
+            let at = board.args.windows(2).position(|pair| pair == ["-c", off]).unwrap();
+            assert!(board.args[..at].ends_with(&own));
+            if conversation.is_some() {
+                assert_eq!(board.args[at + 2..], ["resume", "thread-1"]);
+            } else {
+                assert_eq!(board.args.len(), at + 2);
+            }
+            board.args.drain(at..at + 2);
+            assert_eq!(board, native);
+        }
+        let prompt = [own[0].clone(), own[1].clone(), "--".to_owned(), "start".to_owned()];
+        let board = Codex.launch(&crate::tests::member_launch(&prompt, true));
+        assert_eq!(&board.args[board.args.len() - 6..], ["-c", &own[1], "-c", off, "--", "start"]);
     }
 
     #[test]
@@ -680,6 +718,7 @@ mod tests {
             agent_env: &[],
             mcp: None,
             role_brief: "",
+            board_only_ask: false,
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
@@ -718,6 +757,7 @@ mod tests {
             agent_env: &[],
             mcp: None,
             role_brief: "You are a worker.",
+            board_only_ask: false,
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
@@ -781,6 +821,7 @@ mod tests {
             agent_env: &[],
             mcp: Some(&mcp),
             role_brief: "You are a worker with <angle> | pipe.",
+            board_only_ask: false,
             own_settings: crate::OwnSettings::None,
             via_batch_shim: true,
             specmint: None,
@@ -801,6 +842,7 @@ mod tests {
             agent_env: &[],
             mcp: None,
             role_brief,
+            board_only_ask: false,
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
@@ -893,6 +935,7 @@ mod tests {
                     agent_env: &agent_env,
                     mcp: Some(&mcp),
                     role_brief: "You are a worker.",
+                    board_only_ask: false,
                     own_settings: crate::OwnSettings::None,
                     via_batch_shim: false,
                     specmint: None,
@@ -960,6 +1003,7 @@ mod tests {
                 agent_env: &[],
                 mcp: None,
                 role_brief: "You are Counsel.",
+                board_only_ask: false,
                 own_settings: own,
                 via_batch_shim: false,
                 specmint: None,

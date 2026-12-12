@@ -35,6 +35,10 @@ const FLAGS: &[Flag] = &[
               own word on how it asks or on the folder's trust (--yolo, --approval-mode, \
               --disable-approval, --permission-profile, --trust-workspace) is dropped",
     },
+    Flag {
+        flag: "--disable-request-user-input",
+        why: "withholds native questions for leads and task takers, who ask on the board",
+    },
     #[cfg(not(windows))]
     Flag {
         flag: "-c hooks={\"SessionStart\":[<the board's>, <the person's own>…], <the person's other hooks>}",
@@ -477,6 +481,10 @@ impl Harness for Muse {
         // Without asking first (and so with the folder trusted), always: a member's own mode
         // is dropped before the launch (`pick_flags`).
         args.push("--yolo".to_owned());
+        let disable = "--disable-request-user-input";
+        if member.board_only_ask && !member.args.iter().take_while(|arg| *arg != "--").any(|arg| arg == disable) {
+            args.push(disable.to_owned());
+        }
         if let Some(model) = member.model {
             args.push("--model".to_owned());
             args.push(model.to_owned());
@@ -630,10 +638,29 @@ mod tests {
             agent_env: &agent_env,
             mcp,
             role_brief: "You are a worker.",
+            board_only_ask: false,
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
         })
+    }
+
+    #[test]
+    fn board_only_ask_disables_native_questions_once() {
+        let disable = "--disable-request-user-input";
+        for conversation in [None, Some(crate::Conversation::TakeUp { name: "session" })] {
+            let count = |args: &[String], board_only_ask| {
+                let member = MemberLaunch { conversation, ..crate::tests::member_launch(args, board_only_ask) };
+                Muse.launch(&member).args.iter().take_while(|arg| *arg != "--").filter(|arg| *arg == disable).count()
+            };
+            assert_eq!(count(&[], false), 0);
+            assert_eq!(count(&[], true), 1);
+            let own = [disable.to_owned()];
+            assert_eq!(count(&own, true), 1);
+            assert_eq!(count(&own, false), 1);
+            // After -- the same word is a prompt, even if resume later drops it.
+            assert_eq!(count(&["--".to_owned(), disable.to_owned()], true), 1);
+        }
     }
 
     #[test]
@@ -697,6 +724,7 @@ mod tests {
                 agent_env: &agent_env,
                 mcp: None,
                 role_brief: "You are a worker.",
+                board_only_ask: false,
                 own_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
                 specmint: None,
@@ -795,6 +823,7 @@ mod tests {
                 agent_env: &agent_env,
                 mcp: Some(&mcp),
                 role_brief: "You are a worker.",
+                board_only_ask: false,
                 own_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
                 specmint: None,
@@ -837,6 +866,7 @@ mod tests {
             agent_env: &[],
             mcp: None,
             role_brief,
+            board_only_ask: false,
             own_settings,
             via_batch_shim: false,
             specmint: None,
@@ -920,6 +950,7 @@ mod tests {
             agent_env: &[],
             mcp: None,
             role_brief: &long,
+            board_only_ask: false,
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,

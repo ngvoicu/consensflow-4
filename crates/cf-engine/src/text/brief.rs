@@ -6,11 +6,15 @@ use super::{render_commands, Channel};
 
 /// Builds a member's standing role brief for its exact transport (`Channel::Cli` or `Channel::Mcp`).
 ///
-/// Role files use at most four placeholders: `{name}`, `{commands}`, `{team}`, and `{own_hands}`
+/// Role files use `{name}`, `{commands}`, `{ask}`, `{team}`, and `{own_hands}`
 /// (in `chief.md` only). Shared opening and sub-agent identity rules are assembled once here.
 pub fn role_brief(name: &str, role: MemberRole, own_hands: bool, held: &[MemberRole], channel: Channel) -> String {
     let has_leads = held.contains(&MemberRole::Lead);
     let cmds = render_commands(role, channel, has_leads);
+    let ask = match channel {
+        Channel::Cli => r#"run `cf4 ask "<question>"`"#,
+        Channel::Mcp => "call the board's `ask` tool",
+    };
     let opening = role_opening(name, role);
     let subagent_guard = match channel {
         Channel::Cli => {
@@ -29,6 +33,7 @@ pub fn role_brief(name: &str, role: MemberRole, own_hands: bool, held: &[MemberR
         let own = if role.has_own_hands() { own_hands_brief(effective_own, channel) } else { String::new() };
         let body = template
             .replace("{name}", name)
+            .replace("{ask}", ask)
             .replace("{own_hands}", &own)
             .replace("{commands}", &cmds)
             .replace("{team}", &team);
@@ -40,7 +45,7 @@ pub fn role_brief(name: &str, role: MemberRole, own_hands: bool, held: &[MemberR
         format!("{opening}\n\n{}\n\n## Sub-agents\n{subagent_guard}\n", body.trim())
     } else {
         let body = template.replace("{name}", name);
-        let shared = SHARED_TAKING.replace("{commands}", &cmds);
+        let shared = SHARED_TAKING.replace("{ask}", ask).replace("{commands}", &cmds);
         let folder = ONE_FOLDER.trim();
         format!("{opening}\n\n{}\n\n{}\n\n## Shared folder\n{folder}\n{subagent_guard}\n", body.trim(), shared.trim())
     }
@@ -79,6 +84,8 @@ const BUILT_IN_OWN_HANDS: &str = "[Operating rule from this project's \"Do with 
 /// What stands for a coordinator's routing and staffed roles in [`built_in_role_prompts`].
 const BUILT_IN_TEAM: &str =
     "[How to route tasks by tier and role, and this project's staffed roles: filled in per project.]";
+/// The board question in either channel, as Settings shows it.
+const BUILT_IN_ASK: &str = "use the board's `ask` command (`ask` tool or `cf4 ask`)";
 /// What stands for a role's board commands in [`built_in_role_prompts`].
 const BUILT_IN_COMMANDS: &str =
     "[This role's board commands: MCP tools or `cf4` commands, whichever its harness is given.]";
@@ -117,6 +124,7 @@ fn built_in_role_prompt(role: MemberRole) -> String {
     let own_hands = if role.has_own_hands() { BUILT_IN_OWN_HANDS } else { "" };
     let body = role_template(role)
         .replace("{name}", BUILT_IN_NAME)
+        .replace("{ask}", BUILT_IN_ASK)
         .replace("{own_hands}", own_hands)
         .replace("{commands}", BUILT_IN_COMMANDS)
         .replace("{team}", BUILT_IN_TEAM);
@@ -133,7 +141,7 @@ fn built_in_role_prompt(role: MemberRole) -> String {
             body.trim()
         )
     } else {
-        let shared = SHARED_TAKING.replace("{commands}", BUILT_IN_COMMANDS);
+        let shared = SHARED_TAKING.replace("{ask}", BUILT_IN_ASK).replace("{commands}", BUILT_IN_COMMANDS);
         format!("{opening}\n\n{}\n\n{}", body.trim(), shared.trim())
     }
 }

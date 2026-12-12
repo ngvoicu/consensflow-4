@@ -187,6 +187,7 @@ mod tests {
     }
 
     fn member_launch<'a>(
+        role: cf_proto::MemberRole,
         brief: &'a str,
         server: &'a cf_harness::McpServer,
         env: &'a [(String, String)],
@@ -201,6 +202,7 @@ mod tests {
             agent_env: env,
             mcp: Some(server),
             role_brief: brief,
+            board_only_ask: role.asks_on_board_only(),
             own_settings: cf_harness::OwnSettings::None,
             conversation: Some(cf_harness::Conversation::New { name: "0b9e6c1e-7d2f-4a8b-9c3d-5e6f7a8b9c0d" }),
             via_batch_shim: false,
@@ -229,7 +231,7 @@ mod tests {
                 *most = (*most).max(said);
                 let instead = cf_engine::text::role_brief_too_long_for_a_hook(channel);
                 let live = answer_to(start, &brief, instead).unwrap();
-                let muse = cf_harness::Muse.launch(&member_launch(&brief, &server, &env));
+                let muse = cf_harness::Muse.launch(&member_launch(role, &brief, &server, &env));
                 let role_file = muse.files.iter().any(|file| file.path.ends_with("role.md"));
                 assert!(live.len() <= ANSWER_MOST, "{at}");
                 if said <= ANSWER_MOST {
@@ -264,7 +266,7 @@ mod tests {
         let mut past = 0;
         for (kind, rules) in rules_kinds() {
             for (role, own_hands, channel, brief) in worst_briefs(&rules) {
-                let launch = member_launch(&brief, &server, &env);
+                let launch = member_launch(role, &brief, &server, &env);
                 for harness in [&Codex as &dyn Harness, &Claude as &dyn Harness] {
                     let spec = harness.launch(&launch);
                     let bytes = argv_bytes(&spec.program, &spec.args);
@@ -300,7 +302,7 @@ mod tests {
         let mut longest = 0;
         for (kind, rules) in rules_kinds() {
             for (role, own_hands, channel, brief) in worst_briefs(&rules) {
-                let spec = cf_harness::Agy.launch(&member_launch(&brief, &server, &env));
+                let spec = cf_harness::Agy.launch(&member_launch(role, &brief, &server, &env));
                 let rule = spec.files.iter().find(|file| file.path.ends_with("consensflow-role.md")).unwrap();
                 let at = format!("{kind} {role:?} own_hands={own_hands} {channel:?}: {} bytes", rule.contents.len());
                 assert!(spec.briefed && rule.contents.len() <= AGY_RULE_MOST, "{at}");

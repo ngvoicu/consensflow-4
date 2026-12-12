@@ -89,6 +89,11 @@ impl MemberRole {
         matches!(self, Self::Chief | Self::Lead)
     }
 
+    /// Only the Chief and Counsel can ask the person directly in their terminal.
+    pub const fn asks_on_board_only(self) -> bool {
+        !matches!(self, Self::Chief | Self::Counsel)
+    }
+
     /// Whether this member is the person's read-only advisor (`@counsel`).
     pub const fn is_counsel(self) -> bool {
         matches!(self, Self::Counsel)

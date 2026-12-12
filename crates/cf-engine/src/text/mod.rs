@@ -714,6 +714,29 @@ mod tests {
         briefs
     }
 
+    fn expected_ask(channel: Channel) -> &'static str {
+        match channel {
+            Channel::Cli => r#"run `cf4 ask "<question>"`"#,
+            Channel::Mcp => "call the board's `ask` tool",
+        }
+    }
+
+    #[test]
+    fn only_leads_and_task_takers_must_ask_on_the_board() {
+        for (role, channel, brief) in every_brief() {
+            let board_only = role == MemberRole::Lead || MemberRole::TAKING.contains(&role);
+            assert_eq!(role.asks_on_board_only(), board_only, "{role:?}");
+            let ask = expected_ask(channel);
+            let to = if role == MemberRole::Lead { "the Chief" } else { "your delegator" };
+            assert_eq!(brief.contains(&format!("{ask} (it goes to {to})")), board_only, "{role:?}/{channel:?}");
+            assert_eq!(
+                brief.contains("Never use your harness's own question or message-to-user tool or dialog"),
+                board_only,
+                "{role:?}/{channel:?}"
+            );
+        }
+    }
+
     /// No global rules, or rules of only whitespace: the brief is the one given before, byte for
     /// byte, so its revision does not change on upgrade.
     #[test]
@@ -817,7 +840,7 @@ mod tests {
             .chain(built.roles.iter().map(|rules| (rules.role.word(), rules.text.as_str())));
         for (block, text) in texts {
             assert!(!text.trim().is_empty(), "{block} is empty");
-            for raw in ["{name}", "{team}", "{commands}", "{own_hands}", "{", "}"] {
+            for raw in ["{name}", "{team}", "{commands}", "{own_hands}", "{ask}", "{", "}"] {
                 assert!(!text.contains(raw), "{block} holds {raw:?}:\n{text}");
             }
         }
@@ -828,7 +851,7 @@ mod tests {
     /// Each role's built-in prompt is its own role file and opening as `role_brief` gives them:
     /// every line of `roles/<role>.md` (and, for a task-taking role, `roles/shared-taking.md`)
     /// that holds no placeholder is in it, and every line of it but a bracketed note is in the
-    /// role's real brief, in the same order, on either channel and either own-hands setting.
+    /// role's real brief, in the same order, with the board question in the brief's channel.
     #[test]
     fn built_in_prompts_are_the_role_files_and_briefs_own_text() {
         let file =
@@ -848,7 +871,10 @@ mod tests {
                     assert!(text.lines().any(|own| own == line), "{role:?} is missing {line:?}:\n{text}");
                 }
             }
+            let neutral = "use the board's `ask` command (`ask` tool or `cf4 ask`)";
+            assert_eq!(text.contains(neutral), role.asks_on_board_only(), "{role:?}");
             for channel in [Channel::Cli, Channel::Mcp] {
+                let text = text.replace(neutral, expected_ask(channel));
                 for own_hands in [false, true] {
                     let brief = role_brief(BUILT_IN_NAME, role, own_hands, &held, channel);
                     let mut lines = brief.lines();

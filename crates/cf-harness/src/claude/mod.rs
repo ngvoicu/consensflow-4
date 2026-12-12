@@ -24,6 +24,10 @@ const FLAGS: &[Flag] = &[
               in the mode below nothing asks anyway",
     },
     Flag {
+        flag: "--disallowedTools AskUserQuestion",
+        why: "withholds the question tool for leads and task takers, who ask on the board",
+    },
+    Flag {
         flag: "--append-system-prompt-file <launch folder>/role.md",
         why: "adds the team member's place on the board, written in a file of the launch's own, to \
               Claude Code's own instructions; nothing of them is replaced. A file, so that the \
@@ -361,6 +365,9 @@ impl Harness for Claude {
         // the person's own arguments is taken for part of one.
         args.push("--allowedTools".to_owned());
         args.push(allowed.join(","));
+        if member.board_only_ask {
+            args.extend(["--disallowedTools".to_owned(), "AskUserQuestion".to_owned()]);
+        }
         // The role text in a file of the launch's own: only its path is on the command line, so
         // a Windows batch launcher's `cmd.exe` sees no long text and none of its metacharacters.
         let briefed = !member.role_brief.is_empty();
@@ -450,10 +457,23 @@ mod tests {
             agent_env: &agent_env,
             mcp,
             role_brief: "You are a worker.",
+            board_only_ask: false,
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
         })
+    }
+
+    #[test]
+    fn board_only_ask_adds_only_a_deny_rule_for_native_questions() {
+        let own = ["--disallowedTools".to_owned(), "WebFetch".to_owned()];
+        let native = Claude.launch(&crate::tests::member_launch(&own, false));
+        assert!(!native.args.iter().any(|arg| arg == "AskUserQuestion"));
+        let mut board = Claude.launch(&crate::tests::member_launch(&own, true));
+        let at = board.args.windows(2).position(|pair| pair == ["--disallowedTools", "AskUserQuestion"]).unwrap();
+        board.args.drain(at..at + 2);
+        assert!(board.args.ends_with(&own));
+        assert_eq!(board, native);
     }
 
     #[test]
@@ -469,6 +489,7 @@ mod tests {
             agent_env: &[],
             mcp: None,
             role_brief: "You are a worker with <angle> | pipe.",
+            board_only_ask: false,
             own_settings: crate::OwnSettings::None,
             via_batch_shim: true,
             specmint: None,
@@ -494,6 +515,7 @@ mod tests {
             agent_env: &[],
             mcp: None,
             role_brief: "",
+            board_only_ask: false,
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
@@ -527,6 +549,7 @@ mod tests {
             agent_env: &[],
             mcp: None,
             role_brief: "",
+            board_only_ask: false,
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: Some(&placed),
@@ -680,6 +703,7 @@ mod tests {
                 agent_env: &[],
                 mcp: None,
                 role_brief: "You are the Chief.",
+                board_only_ask: false,
                 own_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
                 specmint: None,

@@ -248,7 +248,7 @@ async fn a_save_tells_only_the_seats_whose_roles_rules_changed() {
 }
 
 /// What a harness was handed as the role brief at each launch.
-struct BriefSeen(Arc<Mutex<Vec<String>>>);
+struct BriefSeen(Arc<Mutex<Vec<(String, bool)>>>);
 
 impl Harness for BriefSeen {
     fn id(&self) -> &'static str {
@@ -260,7 +260,7 @@ impl Harness for BriefSeen {
     }
 
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
-        self.0.lock().unwrap().push(member.role_brief.to_owned());
+        self.0.lock().unwrap().push((member.role_brief.to_owned(), member.board_only_ask));
         MockHarness("rec").launch(member)
     }
 }
@@ -282,14 +282,31 @@ async fn a_task_terminal_started_after_a_save_is_launched_with_the_rules() {
     rt.start_pane(&w1, key);
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
+    let (brief, _) = &seen[0];
     assert!(
-        seen[0].ends_with(
+        brief.ends_with(
             "### For all roles\n<user_rules>\nAnswer in English.\n</user_rules>\n\n\
              ### For your role (worker)\n<user_rules>\nRun the tests.\n</user_rules>\n"
         ),
-        "{}",
-        seen[0]
+        "{brief}"
     );
+}
+
+#[tokio::test]
+async fn launches_require_board_questions_for_leads_and_task_takers_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let rt =
+        make_runtime_with(tmp.path(), Arc::new(ManualClock::at(10_000)), vec![Arc::new(BriefSeen(Arc::clone(&seen)))]);
+    let p = project_of(&rt, tmp.path(), "p");
+    for role in MemberRole::ALL {
+        let member = member_on(&rt, &p, role.word(), role, "rec", None, None);
+        let key = if role.takes_tasks() { routed_task_on(&rt, &p, &member) } else { PaneKey::own(member.id) };
+        rt.start_pane(&member, key);
+        let (brief, board_only_ask) = seen.lock().unwrap().pop().expect("harness launch");
+        assert_eq!(board_only_ask, role == MemberRole::Lead || role.takes_tasks(), "{role:?}");
+        assert_eq!(brief.contains("nobody answers in this terminal"), board_only_ask, "{role:?}");
+    }
 }
 
 /// No member reads or changes the global rules through the board, from a terminal of its own

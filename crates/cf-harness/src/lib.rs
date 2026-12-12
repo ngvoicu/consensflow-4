@@ -200,7 +200,8 @@ pub struct MemberLaunch<'a> {
     /// The effort its model was picked at, in the harness's own words; the harness's own when
     /// none. Each adapter passes it as its harness takes one for a single run.
     pub effort: Option<&'a str>,
-    /// The person's own arguments for this member, passed on as they are, last.
+    /// The person's own arguments for this member, passed on as they are. Codex's board-only
+    /// question setting follows the member's options so their own setting cannot override it.
     pub args: &'a [String],
     /// Where the pane runs, with no symbolic link in it: a harness that is told which folder
     /// to trust compares the folder as it resolves it.
@@ -217,6 +218,9 @@ pub struct MemberLaunch<'a> {
     /// What the agent is told about its place on the board, added to the harness's own
     /// instructions for this launch.
     pub role_brief: &'a str,
+    /// Whether this member must ask its delegator on the board. Where the harness supports
+    /// it, withhold native question tools for this launch.
+    pub board_only_ask: bool,
     /// The person's own settings the launch carries along, for an adapter that names a file
     /// ([`Harness::own_settings`]).
     pub own_settings: OwnSettings<'a>,
@@ -564,6 +568,25 @@ pub trait Harness: Send + Sync {
 mod tests {
     use super::*;
 
+    pub(super) fn member_launch(args: &[String], board_only_ask: bool) -> MemberLaunch<'_> {
+        MemberLaunch {
+            conversation: None,
+            model: None,
+            effort: None,
+            args,
+            cwd: Path::new("/work/demo"),
+            launch_dir: Path::new("/launch/w1"),
+            cf4: Path::new("/bin/cf4"),
+            agent_env: &[],
+            mcp: None,
+            role_brief: "",
+            board_only_ask,
+            own_settings: OwnSettings::None,
+            via_batch_shim: false,
+            specmint: None,
+        }
+    }
+
     /// What a launch adds, each in full: an option with its value, a `-c` setting whole, a
     /// variable with its value. What the host hands every harness alike (`agent_env`) is the
     /// host's, and is not counted when it is passed on unchanged.
@@ -628,6 +651,7 @@ mod tests {
                 agent_env: &[],
                 mcp: None,
                 role_brief: "You are the Chief.",
+                board_only_ask: false,
                 own_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
                 specmint: None,
@@ -751,6 +775,7 @@ mod tests {
                     agent_env: &agent_env,
                     mcp: Some(&mcp),
                     role_brief: "You are a worker.",
+                    board_only_ask: true,
                     own_settings: crate::OwnSettings::None,
                     via_batch_shim: false,
                     specmint: None,
@@ -787,23 +812,7 @@ mod tests {
     #[test]
     fn each_adapter_passes_its_models_effort_for_the_one_run_and_none_where_none_is_picked() {
         let launched = |harness: &dyn Harness, effort: Option<&str>| {
-            harness
-                .launch(&MemberLaunch {
-                    conversation: None,
-                    model: Some("m"),
-                    effort,
-                    args: &[],
-                    cwd: Path::new("/work/demo"),
-                    launch_dir: Path::new("/launch/w1"),
-                    cf4: Path::new("/bin/cf4"),
-                    agent_env: &[],
-                    mcp: None,
-                    role_brief: "",
-                    own_settings: crate::OwnSettings::None,
-                    via_batch_shim: false,
-                    specmint: None,
-                })
-                .args
+            harness.launch(&MemberLaunch { model: Some("m"), effort, ..member_launch(&[], false) }).args
         };
         let has = |args: &[String], pair: [&str; 2]| args.windows(2).any(|two| two[0] == pair[0] && two[1] == pair[1]);
         // As each harness takes an effort for one run, never saved: Muse Code's
@@ -887,6 +896,7 @@ mod tests {
                 agent_env: &[],
                 mcp: None,
                 role_brief: "",
+                board_only_ask: false,
                 own_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
                 specmint: None,

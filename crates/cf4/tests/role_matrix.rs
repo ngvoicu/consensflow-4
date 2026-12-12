@@ -225,6 +225,7 @@ fn matrix_6_harnesses_x_11_roles_x_own_hands_x_batch_shim() {
                         agent_env: &agent_env,
                         mcp: harness.meta().capabilities.supports_mcp.then_some(&mcp),
                         role_brief: &brief,
+                        board_only_ask: role.asks_on_board_only(),
                         own_settings: OwnSettings::None,
                         conversation: Some(Conversation::New { name: "conv-1" }),
                         via_batch_shim,

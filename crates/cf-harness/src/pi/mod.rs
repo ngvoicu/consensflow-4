@@ -236,10 +236,21 @@ mod tests {
             agent_env: &agent_env,
             mcp,
             role_brief: "You are a worker.",
+            board_only_ask: true,
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
         })
+    }
+
+    #[test]
+    fn board_only_ask_leaves_pi_arguments_alone() {
+        let own = ["--exclude-tools".to_owned(), "edit".to_owned()];
+        let native = Pi.launch(&crate::tests::member_launch(&own, false));
+        let board = Pi.launch(&crate::tests::member_launch(&own, true));
+        assert_eq!(board.args, native.args);
+        assert!(board.args.ends_with(&own));
+        assert_eq!(board.args.iter().filter(|arg| *arg == "--exclude-tools").count(), 1);
     }
 
     #[test]
@@ -454,6 +465,7 @@ console.log('done')
                 agent_env: &[],
                 mcp: None,
                 role_brief: "",
+                board_only_ask: false,
                 own_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
                 specmint: None,
@@ -508,6 +520,7 @@ console.log('done')
             agent_env: &[],
             mcp: Some(&mcp),
             role_brief: "",
+            board_only_ask: false,
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,

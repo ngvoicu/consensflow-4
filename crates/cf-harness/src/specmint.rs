@@ -433,6 +433,7 @@ mod tests {
             agent_env: &[],
             mcp: None,
             role_brief: "Chief brief.",
+            board_only_ask: false,
             own_settings: OwnSettings::None,
             conversation: None,
             via_batch_shim: false,
