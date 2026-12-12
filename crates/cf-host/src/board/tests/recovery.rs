@@ -1735,6 +1735,114 @@ async fn delivery_overlap_replay_during_successful_file_write() {
     assert!(!path.exists(), "B was delivered twice within pickup grace");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn delivery_overlap_working_then_done_during_successful_file_write() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut rt = disk_runtime(tmp.path());
+    let path = tmp.path().join("line");
+    let partial = tmp.path().join("line.partial");
+    assert!(cf_process::Program::new("mkfifo").arg(&partial).output().unwrap().success());
+    let (key, a, b, due) = early_with_next(&rt, "pane", DeliveryDoor::File { path: path.clone() });
+    // Advance host uptime past A's grace so reported() cannot precede the reservation.
+    Arc::get_mut(&mut rt).unwrap().began -= Duration::from_secs(10);
+    let at = rt.uptime_ms();
+    assert!(at >= due);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let writer = rt.clone();
+    let write = std::thread::spawn(move || {
+        writer.step_at(key, || {
+            tx.send(()).unwrap();
+            at
+        });
+        tx.send(()).unwrap();
+    });
+    // Working takes the board turn after reservation. The FIFO still prevents rename.
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    rt.reported(key, "pane", Some((ProgramState::Working, None)));
+    assert_eq!(rt.board.ledger().turn_under_way(key.member).unwrap(), Some((10_000, Some(a), 0)));
+    rt.reported(key, "pane", Some((ProgramState::Done, None)));
+    assert_eq!(rt.board.ledger().turn_under_way(key.member).unwrap(), None);
+    assert_eq!(rt.next_unread(key), Some(b));
+    assert!(!path.exists());
+    assert_eq!(drain_fifo(partial), text::pointer(false));
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    write.join().unwrap();
+    std::fs::remove_file(&path).unwrap();
+
+    // Pi settles after 500 ms. No status or read for B follows pickup.
+    let settled = rt.uptime_ms().saturating_add_ms(501);
+    assert!(settled < at.saturating_add_ms(9_999));
+    let pickup = |now| {
+        rt.step_at(key, || now);
+        assert_eq!(rt.next_unread(key), Some(b));
+        if !path.exists() {
+            return false;
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text::pointer(false));
+        std::fs::remove_file(&path).unwrap();
+        true
+    };
+    let deliveries = [settled, at.saturating_add_ms(9_999), at.saturating_add_ms(10_000), at.saturating_add_ms(20_000)];
+    assert_eq!(deliveries.map(pickup), [false, false, true, false], "B reserved at {at:?}, checked at {deliveries:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn delivery_overlap_failed_rename_or_new_receipt_during_file_write() {
+    for read in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut rt = disk_runtime(tmp.path());
+        let path = tmp.path().join("line");
+        let partial = tmp.path().join("line.partial");
+        assert!(cf_process::Program::new("mkfifo").arg(&partial).output().unwrap().success());
+        let (key, _, b, due) = early_with_next(&rt, "pane", DeliveryDoor::File { path: path.clone() });
+        Arc::get_mut(&mut rt).unwrap().began -= Duration::from_secs(10);
+        let at = rt.uptime_ms();
+        assert!(at >= due);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = rt.clone();
+        let write = std::thread::spawn(move || {
+            writer.step_at(key, || {
+                tx.send(()).unwrap();
+                at
+            });
+        });
+        rx.recv().unwrap();
+        rt.reported(key, "pane", Some((ProgramState::Working, None)));
+        rt.reported(key, "pane", Some((ProgramState::Done, None)));
+        if read {
+            let reply = rt.handle(Some("rg-chief"), Some("p"), None, Some("B"), BoardCall::Inbox).unwrap();
+            assert!(matches!(reply, BoardReply::Inbox { again: false, messages, .. }
+                if messages[0].id == cf_proto::board::message_label(b)));
+        } else {
+            std::fs::create_dir(&path).unwrap(); // force the rename to fail
+        }
+        assert_eq!(drain_fifo(partial.clone()), text::pointer(false));
+        write.join().unwrap();
+        let settled = rt.uptime_ms().saturating_add_ms(501);
+        if read {
+            std::fs::remove_file(&path).unwrap();
+            let slots = rt.slots();
+            let live = slots[&key].live.as_ref().unwrap();
+            assert_eq!(live.early_read.unwrap().message_id, b);
+            assert!(live.telling.at_rest(settled.as_u64()), "a late completion restored pickup grace");
+        } else {
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::remove_file(partial).unwrap();
+            assert_eq!(rt.next_unread(key), Some(b));
+            // Both the initial attempt and its retry are still available.
+            for delay in [0, 10_000] {
+                rt.step_at(key, || settled.saturating_add_ms(delay));
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), text::pointer(false));
+                std::fs::remove_file(&path).unwrap();
+            }
+            rt.step_at(key, || settled.saturating_add_ms(20_000));
+            assert!(!path.exists());
+        }
+    }
+}
+
 #[tokio::test]
 async fn delivery_overlap_replay_preserves_file_retry_and_notice() {
     let tmp = tempfile::tempdir().unwrap();

@@ -52,7 +52,7 @@ pub enum Step {
     },
     /// Write Enter alone; then [`Telling::enter_pressed`].
     PressEnter,
-    /// Write the door's file; then [`Telling::handed_in`].
+    /// Reserve with [`Telling::file_write_started`], then report [`Telling::file_write_ended`].
     HandIn {
         upto: i64,
     },
@@ -80,6 +80,8 @@ enum DeliveryPhase {
     /// waiting `TYPED_GRACE_MS` for a turn to start (a first turn: up to `first_turn_within_ms`
     /// after the first Enter).
     Entered { upto: i64, at_ms: u64, first_at_ms: u64, attempts: u32 },
+    /// Reserved while the host writes the file. Only a successful rename spends an attempt.
+    WritingFile { upto: i64, at_ms: u64 },
     /// Handed in via a file or command door; waiting `grace_ms` for a turn to start.
     HandedIn { upto: i64, at_ms: u64, grace_ms: u64, unsure: bool, stuck: bool },
     /// Exhausted Enter retries with no turn started; waiting for person intervention.
@@ -187,7 +189,8 @@ impl Telling {
                 // nobody pressed Enter on was not sent: the harness started this turn by
                 // itself (a background task that ended, a hook, Codex's moment of work as it
                 // starts), and the line is in the prompt still, owed its Enter.
-                if !self.line_waits_for_enter() {
+                // A report during a file write can belong to the previous turn.
+                if !self.line_waits_for_enter() && !matches!(self.phase, DeliveryPhase::WritingFile { .. }) {
                     self.phase = DeliveryPhase::Idle;
                 }
             }
@@ -293,6 +296,9 @@ impl Telling {
             // screen that stays.
             if self.session.is_some() {
                 self.screen_open = false;
+                if matches!(self.phase, DeliveryPhase::WritingFile { .. }) {
+                    self.phase = DeliveryPhase::Idle;
+                }
             }
             self.session = Some(session.to_owned());
             self.pending_command = None;
@@ -313,7 +319,7 @@ impl Telling {
         self.screen_open = false;
         self.told_upto = None;
         self.told_again = 0;
-        if !self.in_turn && !self.line_waits_for_enter() {
+        if matches!(self.phase, DeliveryPhase::WritingFile { .. }) || (!self.in_turn && !self.line_waits_for_enter()) {
             self.phase = DeliveryPhase::Idle;
         }
     }
@@ -424,7 +430,7 @@ impl Telling {
     pub fn next(&mut self, now_ms: u64, newest: Option<i64>, door_full: bool) -> Step {
         match self.phase {
             DeliveryPhase::Idle => {}
-            DeliveryPhase::NotStarted => return Step::Nothing,
+            DeliveryPhase::WritingFile { .. } | DeliveryPhase::NotStarted => return Step::Nothing,
             DeliveryPhase::LineInPrompt { at_ms, person_entered, .. } => {
                 let since = now_ms.saturating_sub(at_ms);
                 if person_entered {
@@ -554,6 +560,23 @@ impl Telling {
         };
     }
 
+    /// The pane's input gate serializes file writes. Keep the reservation time for pickup grace.
+    pub fn file_write_started(&mut self, now_ms: u64, upto: i64) {
+        self.phase = DeliveryPhase::WritingFile { upto, at_ms: now_ms };
+    }
+
+    /// A read, sibling rearm or session switch may already have cancelled this reservation.
+    /// Return true only when this write handed in the line.
+    pub fn file_write_ended(&mut self, written: bool) -> bool {
+        let DeliveryPhase::WritingFile { upto, at_ms } = self.phase else { return false };
+        if written {
+            self.handed_in(at_ms, upto);
+        } else {
+            self.phase = DeliveryPhase::Idle;
+        }
+        written
+    }
+
     /// The host runs at most one command for this pane at a time.
     pub fn command_started(&mut self, upto: i64) {
         self.pending_command = Some(upto);
@@ -622,7 +645,7 @@ impl Telling {
         match self.phase {
             DeliveryPhase::NotStarted => return Some(Hold::ToldNotStarted),
             DeliveryPhase::HandedIn { stuck: true, .. } => return Some(Hold::DoorNotTaken),
-            DeliveryPhase::HandedIn { stuck: false, .. } => return None,
+            DeliveryPhase::WritingFile { .. } | DeliveryPhase::HandedIn { stuck: false, .. } => return None,
             // Its first turn may still begin: starting, not stuck (whatever else holds it, a
             // question or the person at it, is said first).
             DeliveryPhase::Entered { .. } if self.first_turn_until_ms().is_some() => {
@@ -673,7 +696,7 @@ impl Telling {
             DeliveryPhase::HandedIn { at_ms, grace_ms, .. } => {
                 consider(at_ms.saturating_add(grace_ms));
             }
-            DeliveryPhase::Idle | DeliveryPhase::NotStarted => {}
+            DeliveryPhase::Idle | DeliveryPhase::WritingFile { .. } | DeliveryPhase::NotStarted => {}
         }
         if matches!(self.state, Some(ProgramState::Idle | ProgramState::Done))
             || (self.state == Some(ProgramState::Error) && self.error_stood.is_some())
@@ -1205,6 +1228,47 @@ mod tests {
         t.line_typed(1000, 5);
         t.more_arrived();
         assert_eq!(t.next(1300, Some(5), false), Step::PressEnter);
+    }
+
+    #[test]
+    fn a_file_reservation_survives_prior_reports_but_a_submitted_file_yields_to_working() {
+        let mut t = idle(Way::File);
+        t.file_write_started(1_000, 2);
+        t.status(1_100, Some(Working));
+        t.status(1_200, Some(Done));
+        t.more_arrived();
+        assert!(!t.at_rest(1_700));
+        assert!(t.file_write_ended(true));
+        assert!(!t.file_write_ended(true));
+        // Even a new head waits through pickup grace once the pane has settled.
+        assert_eq!(t.next(1_700, Some(3), false), Step::Nothing);
+        assert_eq!(t.next_deadline_ms(1_700), Some(11_000));
+        assert_eq!(t.next(10_999, Some(3), false), Step::Nothing);
+        assert_eq!(t.next(11_000, Some(3), false), Step::HandIn { upto: 3 });
+        t.file_write_started(11_000, 3);
+        assert!(t.file_write_ended(true));
+        t.status(11_100, Some(Working));
+        t.status(11_200, Some(Done));
+        assert_eq!(t.next(11_699, Some(3), false), Step::Nothing);
+        assert_eq!(t.next(11_700, Some(3), false), Step::HandIn { upto: 3 });
+    }
+
+    #[test]
+    fn a_session_change_cancels_the_file_reservation_even_during_a_turn() {
+        for switch in [false, true] {
+            let mut t = idle(Way::File);
+            t.session("one");
+            t.file_write_started(1_000, 2);
+            t.status(1_100, Some(Working));
+            if switch {
+                t.session_switched("one");
+            } else {
+                t.session("two");
+            }
+            assert!(!t.file_write_ended(true));
+            t.status(1_200, Some(Done));
+            assert_eq!(t.next(1_700, Some(2), false), Step::HandIn { upto: 2 });
+        }
     }
 
     #[test]

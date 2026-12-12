@@ -691,7 +691,7 @@ impl BoardRuntime {
                         return;
                     };
                     let path = path.clone();
-                    live.telling.handed_in(now.as_u64(), upto);
+                    live.telling.file_write_started(now.as_u64(), upto);
                     if early_before.is_none() {
                         live.read_this_turn = None;
                     }
@@ -748,7 +748,7 @@ impl BoardRuntime {
         };
         drop(turn);
         let typing_line = matches!(write, Write::Line(..));
-        let submitting = matches!(write, Write::File(_, _)) || early_before.is_some_and(|read| read.next_line);
+        let file_write = matches!(write, Write::File(..));
         let written = match write {
             Write::Line(pane, bytes) => pane.is_some_and(|pane| pane.write_input(bytes).is_ok()),
             Write::Enter(pane) => pane.is_some_and(|pane| pane.write_input(b"\r").is_ok()),
@@ -758,7 +758,7 @@ impl BoardRuntime {
                 std::fs::write(&partial, pointer).is_ok() && std::fs::rename(&partial, &path).is_ok()
             }
         };
-        if !written || early_before.is_some() {
+        if file_write || !written || early_before.is_some() {
             // The input gate orders this result with the next keystroke.
             // Rejoin the board turn only after I/O. Working, Done or a new
             // read during the write may already have taken over this pane.
@@ -769,16 +769,18 @@ impl BoardRuntime {
             {
                 // Restore the exact pre-write snapshot only if nothing else (such as OSC 7501
                 // `Working`) advanced `telling` while `slots()` was released (`T-132 #2`).
-                if !written {
-                    if live.telling == after && live.early_read == early_before {
-                        live.telling = before;
-                        live.read_this_turn = read_before;
-                    }
-                } else if let Some(early) = early_before.filter(|_| live.early_read == early_before) {
-                    if typing_line {
-                        live.early_read = Some(EarlyRead { next_line: true, ..early });
-                    } else if submitting {
-                        live.submitted_after_read(early);
+                if !written && live.telling == after && live.early_read == early_before {
+                    live.telling = before;
+                    live.read_this_turn = read_before;
+                } else {
+                    // Finish the file reservation even if the previous turn took its receipt.
+                    let delivered = if file_write { live.telling.file_write_ended(written) } else { written };
+                    if let Some(early) = early_before.filter(|_| delivered && live.early_read == early_before) {
+                        if typing_line {
+                            live.early_read = Some(EarlyRead { next_line: true, ..early });
+                        } else if file_write || early.next_line {
+                            live.submitted_after_read(early);
+                        }
                     }
                 }
             }
