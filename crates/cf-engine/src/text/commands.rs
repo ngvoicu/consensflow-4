@@ -3,7 +3,7 @@
 //! `cf4`'s parity test verifies `commands(role, has_leads)` stays aligned with
 //! `catalog::OPERATIONS` for every role and both `has_leads` values.
 
-use cf_proto::{MemberRole, MessageKind};
+use cf_proto::{BoardLinkAction, BoardLinkState, BoardLinkView, MemberRole, MessageKind};
 
 use super::Channel;
 
@@ -241,6 +241,102 @@ pub fn role_brief_too_long_for_a_hook(channel: Channel) -> &'static str {
     }
 }
 
+/// A board link's state in a word, and why where the word does not say it (`BC-12`, `BC-13`). A
+/// lost link never says its terminal ended, and a held first line never says that it is still in
+/// the prompt: neither is known.
+pub fn board_link_state(state: BoardLinkState) -> (&'static str, Option<&'static str>) {
+    match state {
+        BoardLinkState::Connecting => ("connecting", None),
+        BoardLinkState::AwaitingReceipt => ("connected", Some("its first message is not read yet")),
+        BoardLinkState::PromptHeld => ("held", Some("the board typed its first message but did not enter it")),
+        BoardLinkState::Unverified => {
+            ("unverified", Some("its board tools have not connected since its first message (not proof of failure)"))
+        }
+        BoardLinkState::Lost => ("lost", None),
+        BoardLinkState::Restarting => ("restarting", Some("its terminal is being started again")),
+        BoardLinkState::EndUnconfirmed => {
+            ("restart held", Some("its previous terminal could not be confirmed stopped"))
+        }
+        BoardLinkState::RestartFailed => ("restart failed", None),
+    }
+}
+
+/// What is to be done about a terminal's board link of `member`'s, and by whom, as its typed
+/// action says: nothing when it says none. The board's restart is promised only of a lost link,
+/// the one it ever starts again; what only the person can do is told to the person with its
+/// commands, and to a team member as the user's. A stop is the whole member's, and says so; it
+/// may leave an end unconfirmed again, so the start after it waits for the board to confirm it.
+/// With no `screen` to look at of that very terminal (a pane of its own, running or kept as it
+/// ended), nobody is sent to one: what there is to see is on the Board.
+pub fn board_link_action(link: &BoardLinkView, member: &str, person: bool, screen: bool) -> Option<String> {
+    match link.action {
+        BoardLinkAction::None => None,
+        BoardLinkAction::BoardRestartsWhenSafe => (link.state == BoardLinkState::Lost)
+            .then(|| "the board starts its terminal again on the same task once, when nothing is in flight".to_owned()),
+        BoardLinkAction::PersonStopThenStart if person => Some(format!(
+            "run cf4 team stop {member} to stop all its terminals. Run cf4 team start {member} only after the board \
+             confirms all have stopped"
+        )),
+        BoardLinkAction::PersonStopThenStart => Some(
+            "only the user can stop all its terminals and start it again after the board confirms all have stopped"
+                .to_owned(),
+        ),
+        BoardLinkAction::PersonInspect if !screen => {
+            let only = if person { "" } else { "only the user can " };
+            Some(format!("no screen is available; {only}check this member's status and holds on the Board"))
+        }
+        BoardLinkAction::PersonInspect if person => {
+            let look = if link.state == BoardLinkState::PromptHeld { "check its prompt" } else { "see" };
+            let task = link.task.as_ref().map_or_else(String::new, |task| format!(" {task}"));
+            Some(format!("{look}: cf4 screen {member}{task}"))
+        }
+        BoardLinkAction::PersonInspect => Some("only the user can inspect the terminal".to_owned()),
+    }
+}
+
+/// Whether a Start of a member with these board links is not to be advised by itself: the end of
+/// one of its terminals is still awaited, or that terminal is being started again. A Start is of
+/// the whole member, so this is of all its terminals; what to do is said by that link's own
+/// [`board_link_action`]. The window goes by the same two (`restartPending` in `words.ts`).
+pub fn start_waits_for_an_end(links: &[BoardLinkView]) -> bool {
+    links.iter().any(|link| matches!(link.state, BoardLinkState::EndUnconfirmed | BoardLinkState::Restarting))
+}
+
+/// The reason a terminal's `held` leads with for its board link, for clients that do not read
+/// the typed entry. `cf4` takes the same words off again beside the entry, and the window keeps
+/// a copy of them (`linkInHeld` in `apps/ui/src/app/words.ts`): all three change together.
+pub fn board_link_reason(link: &BoardLinkView, member: &str, person: bool, screen: bool) -> String {
+    let (word, why) = board_link_state(link.state);
+    let reason = match (link.state, why) {
+        (BoardLinkState::PromptHeld | BoardLinkState::Unverified, Some(why)) => why.to_owned(),
+        (_, Some(why)) => format!("board link {word}; {why}"),
+        (_, None) => format!("board link {word}"),
+    };
+    match board_link_action(link, member, person, screen) {
+        Some(action) => format!("{reason}; {action}"),
+        None => reason,
+    }
+}
+
+/// The same reason as an older host has it, where its words were others: what to do of an end
+/// that is not confirmed. Nobody is told these any more: `cf4`, like the window, only takes them
+/// off beside the entry, so they stay as that host sends them, word for word.
+pub fn older_board_link_reason(link: &BoardLinkView, member: &str, person: bool) -> Option<String> {
+    if (link.state, link.action) != (BoardLinkState::EndUnconfirmed, BoardLinkAction::PersonStopThenStart) {
+        return None;
+    }
+    let state_alone = BoardLinkView { action: BoardLinkAction::None, ..link.clone() };
+    let reason = board_link_reason(&state_alone, member, person, false);
+    Some(if person {
+        format!(
+            "{reason}; stop it, then start it: cf4 team stop {member}, then cf4 team start {member} (this stops all \
+             its terminals)"
+        )
+    } else {
+        format!("{reason}; only the user can stop it and start it")
+    })
+}
+
 /// How a task holder finishes `task` or asks when blocked, in its own `channel`.
 pub(super) fn finish_or_ask(channel: Channel, task: &str) -> String {
     match channel {
@@ -292,5 +388,109 @@ pub fn guidance_for(
             Some(format!("Answer by calling `answer` with `message_id: \"{message}\"`."))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// BC-12 (`.specs/board-connection`): the words a terminal's `held` leads with for its board
+    /// link, literally, for every state as the host sends it, of a task's terminal and of a
+    /// standing seat's, to the person and to a team member, with a screen to look at and with
+    /// none. The window's own copy (`apps/ui/src/app/words.ts`) and older clients go by them.
+    #[test]
+    fn board_link_reasons_are_these_words() {
+        use BoardLinkAction as Action;
+        use BoardLinkState as State;
+        const INSPECT: &str = "only the user can inspect the terminal";
+        let cases = [
+            (State::Connecting, Action::None, "board link connecting", "", ""),
+            (State::AwaitingReceipt, Action::None, "board link connected; its first message is not read yet", "", ""),
+            (
+                State::PromptHeld,
+                Action::PersonInspect,
+                "the board typed its first message but did not enter it",
+                "; check its prompt: cf4 screen w3",
+                INSPECT,
+            ),
+            (
+                State::Unverified,
+                Action::PersonInspect,
+                "its board tools have not connected since its first message (not proof of failure)",
+                "; see: cf4 screen w3",
+                INSPECT,
+            ),
+            (State::Lost, Action::PersonInspect, "board link lost", "; see: cf4 screen w3", INSPECT),
+            (State::Restarting, Action::None, "board link restarting; its terminal is being started again", "", ""),
+            (
+                State::EndUnconfirmed,
+                Action::PersonStopThenStart,
+                "board link restart held; its previous terminal could not be confirmed stopped",
+                "; run cf4 team stop w3 to stop all its terminals. Run cf4 team start w3 only after the board confirms \
+                 all have stopped",
+                "only the user can stop all its terminals and start it again after the board confirms all have stopped",
+            ),
+            (State::RestartFailed, Action::PersonInspect, "board link restart failed", "; see: cf4 screen w3", INSPECT),
+        ];
+        for (state, action, reason, person, member) in cases {
+            for task in [Some("T-9"), None] {
+                let link = BoardLinkView { task: task.map(str::to_owned), state, since_ms: 1, action };
+                let screen = if action == Action::PersonInspect { task.map_or("", |_| " T-9") } else { "" };
+                assert_eq!(board_link_reason(&link, "w3", true, true), format!("{reason}{person}{screen}"));
+                let member = if member.is_empty() { String::new() } else { format!("; {member}") };
+                assert_eq!(board_link_reason(&link, "w3", false, true), format!("{reason}{member}"));
+                // With no screen of that terminal's nobody is sent to one, whatever its state;
+                // anything else that is to be done is as it was.
+                if action == Action::PersonInspect {
+                    let person = "; no screen is available; check this member's status and holds on the Board";
+                    let member = "; no screen is available; only the user can check this member's status and holds on \
+                                  the Board";
+                    assert_eq!(board_link_reason(&link, "w3", true, false), format!("{reason}{person}"));
+                    assert_eq!(board_link_reason(&link, "w3", false, false), format!("{reason}{member}"));
+                } else {
+                    for for_person in [true, false] {
+                        assert_eq!(
+                            board_link_reason(&link, "w3", for_person, false),
+                            board_link_reason(&link, "w3", for_person, true)
+                        );
+                    }
+                }
+            }
+        }
+        // An older host's words are known for the one entry that had others, and are not today's.
+        for (state, ..) in cases {
+            for action in
+                [Action::None, Action::BoardRestartsWhenSafe, Action::PersonStopThenStart, Action::PersonInspect]
+            {
+                for task in [Some("T-9"), None] {
+                    let link = BoardLinkView { task: task.map(str::to_owned), state, since_ms: 1, action };
+                    let older = [true, false].map(|person| older_board_link_reason(&link, "w3", person));
+                    if (state, action) == (State::EndUnconfirmed, Action::PersonStopThenStart) {
+                        let held = "board link restart held; its previous terminal could not be confirmed stopped";
+                        assert_eq!(
+                            older,
+                            [
+                                "stop it, then start it: cf4 team stop w3, then cf4 team start w3 (this stops all its \
+                                 terminals)",
+                                "only the user can stop it and start it",
+                            ]
+                            .map(|said| Some(format!("{held}; {said}")))
+                        );
+                    } else {
+                        assert_eq!(older, [None, None], "{state:?} {action:?}");
+                    }
+                }
+            }
+        }
+        // The board's restart is promised of a lost link alone.
+        for (state, ..) in cases {
+            let link = BoardLinkView { task: None, state, since_ms: 1, action: Action::BoardRestartsWhenSafe };
+            let promised = board_link_action(&link, "w3", true, true);
+            assert_eq!(promised.is_some(), state == State::Lost, "{state:?}: {promised:?}");
+            for (person, screen) in [(true, false), (false, true), (false, false)] {
+                assert_eq!(promised, board_link_action(&link, "w3", person, screen));
+            }
+        }
     }
 }

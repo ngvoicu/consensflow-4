@@ -1,4 +1,7 @@
+use super::member_link::LinkState;
 use super::*;
+use cf_engine::text::{board_link_reason, start_waits_for_an_end};
+use cf_proto::{BoardLinkAction, BoardLinkState, BoardLinkView};
 
 /// Who a member's view is shown to, for what it says of a terminal that is not getting on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +30,66 @@ impl Viewer {
 /// what its inbox tells of the team (`BFR-08`).
 pub(super) fn hidden_from(viewer: &Member, member: &Member) -> bool {
     viewer.role.is_counsel() && member.role.is_counsel() && member.id != viewer.id
+}
+
+/// Where the board link of `slot`'s terminal stands as the board shows it, what is to be done
+/// about it, and since when (`BC-12`). `None` when there is nothing to say: nothing was told to
+/// its run yet, or it is connected and waits for no first read, whatever went wrong before.
+///
+/// The board is said to start it again ([`BoardLinkAction::BoardRestartsWhenSafe`]) only where
+/// it would as things stand (`restarts`): the person looks at any other terminal whose link is
+/// lost, and at one the board ended, whatever comes of it.
+fn link_shown(
+    slot: &TerminalSlot,
+    stopped: bool,
+    restarts: bool,
+) -> Option<(BoardLinkState, BoardLinkAction, EpochMs)> {
+    use BoardLinkAction as Action;
+    use BoardLinkState as Shown;
+    use FirstAttempt::{Cancelled, Done, LineAwaitingEnter, Submitted};
+    if let (Some(guard), Some(since)) = (&slot.stop_guard, slot.link_stop_since) {
+        // Nothing is started here until the end of the terminal before is confirmed.
+        return Some(match guard.state {
+            StopState::Ending if !stopped => (Shown::Restarting, Action::None, since),
+            StopState::Ending | StopState::EndUnconfirmed => {
+                (Shown::EndUnconfirmed, Action::PersonStopThenStart, since)
+            }
+        });
+    }
+    let Some(live) = &slot.live else {
+        let incident = slot.link_incident?;
+        let (state, since) = match slot.link_restart {
+            _ if incident.restart_failed.is_some() => (Shown::RestartFailed, incident.since_ms),
+            Some(lifecycle::LinkRestart::Held) => match incident.last_warning {
+                (text::BoardLinkNotice::Unverified, since) => (Shown::Unverified, since),
+                (text::BoardLinkNotice::Lost, since) => (Shown::Lost, since),
+            },
+            _ if incident.relaunched => (Shown::Lost, incident.since_ms),
+            _ => return None,
+        };
+        return Some((state, Action::PersonInspect, since));
+    };
+    let link = live.link.as_ref()?;
+    // A read takes the first message, not what is in the prompt: that waits for the person.
+    let prompt_held = live.first == Cancelled || live.first == Done && live.telling.prompt_held();
+    let (state, action) = match (link.state, live.first) {
+        // A confirmed loss is said before anything of a first message.
+        (LinkState::Lost(_), _) if restarts => (Shown::Lost, Action::BoardRestartsWhenSafe),
+        (LinkState::Lost(_), _) => (Shown::Lost, Action::PersonInspect),
+        _ if prompt_held => (Shown::PromptHeld, Action::PersonInspect),
+        (LinkState::Unverified, _) => (Shown::Unverified, Action::PersonInspect),
+        (LinkState::Pending, LineAwaitingEnter { .. } | Submitted { .. }) => (Shown::Connecting, Action::None),
+        (LinkState::Ready, LineAwaitingEnter { .. } | Submitted { .. }) => (Shown::AwaitingReceipt, Action::None),
+        (LinkState::Pending | LinkState::Ready, _) => return None,
+    };
+    Some((state, action, link.since_ms))
+}
+
+/// Whether `slot`'s terminal has an end to be confirmed that its board link's entry tells of:
+/// only where the board ended it for that link, whatever else a terminal is stopped for. Its own
+/// reason is all it says then.
+fn says_its_stop(slot: &TerminalSlot) -> bool {
+    slot.stop_guard.is_some() && slot.link_stop_since.is_some()
 }
 
 impl BoardRuntime {
@@ -61,10 +124,22 @@ impl BoardRuntime {
         };
         let runs = self.runs_on(member);
         let first = keys.first().copied().unwrap_or(PaneKey::own(member.id));
+        let links = self.board_links(member, &keys);
+        let start_waits = start_waits_for_an_end(&links);
+        // One that ran is over, not ready for its first start, also once its pane was closed. Read
+        // before the terminals are: one that starts meanwhile is then seen to run.
+        let ran = self.slots().get(&first).is_some_and(|slot| slot.live.is_some() || slot.ended_pane.is_some());
         let mut shown = Vec::with_capacity(keys.len());
         for key in &keys {
-            shown.push((*key, self.terminal_shown(member, *key, viewer)?));
+            shown.push((*key, self.terminal_shown(member, *key, viewer, start_waits)?));
         }
+        // What a terminal says in `held`: its board link's reason first, which names its screen
+        // only where it has one, then its own.
+        let link_first = |task: Option<&str>, held: Option<String>, screen: bool| {
+            let Some(link) = links.iter().find(|link| link.task.as_deref() == task) else { return held };
+            let reason = board_link_reason(link, &member.name, viewer.for_the_person(), screen);
+            Some(held.map_or_else(|| reason.clone(), |held| format!("{reason}; {held}")))
+        };
         let restarts_at_rest =
             self.slots().get(&PaneKey::own(member.id)).is_some_and(|slot| slot.change_at_rest && slot.live.is_some());
         let switching_to = self.board.ledger().switch_of(member.id)?.map(|switch| {
@@ -108,13 +183,10 @@ impl BoardRuntime {
         let terminals = shown
             .into_iter()
             .filter_map(|(key, shown)| {
-                Some(TerminalView {
-                    task: key.task.map(cf_proto::board::task_label),
-                    pane_id: shown.pane_id?,
-                    running: shown.running,
-                    status: shown.status,
-                    held: shown.held,
-                })
+                let task = key.task.map(cf_proto::board::task_label);
+                let pane_id = shown.pane_id?;
+                let held = link_first(task.as_deref(), shown.held, true);
+                Some(TerminalView { task, pane_id, running: shown.running, status: shown.status, held })
             })
             .collect();
         let backup_of = match member.backup_of {
@@ -135,8 +207,7 @@ impl BoardRuntime {
             has_place
         };
         let has_start_error = keys.iter().any(|k| self.slots().get(k).is_some_and(|s| s.start_error.is_some()));
-        let waiting_first_start =
-            !has_start_error && pane_id.is_none() && held.as_deref() == Some(Hold::NoPane.reason());
+        let waiting_first_start = !has_start_error && !ran && held.as_deref() == Some(Hold::NoPane.reason());
         let off = if running {
             None
         } else if member.stopped {
@@ -148,13 +219,15 @@ impl BoardRuntime {
             || (member.standing()
                 && member.role == MemberRole::Lead
                 && !has_start_error
-                && pane_id.is_none()
+                && !ran
                 && !self.starts_unasked(member))
         {
             Some(cf_proto::Off::Ready)
         } else {
             Some(cf_proto::Off::Ended)
         };
+        // Last: what `off` says above is read from the terminal's own reason alone.
+        let held = link_first(first.task.map(cf_proto::board::task_label).as_deref(), held, pane_id.is_some());
         Ok(MemberView {
             name: member.name.clone(),
             role: member.role,
@@ -180,49 +253,96 @@ impl BoardRuntime {
             off,
             cooldown_reason,
             cooldown_until_ms,
+            board_links: (!links.is_empty()).then_some(links),
         })
+    }
+
+    /// The board links of `member`'s terminals that have something to say ([`link_shown`]), in the
+    /// order of their tasks: of each of `keys`, whether or not it has something to read or a
+    /// pane, and of any other whose terminal's end is still to be confirmed
+    /// ([`says_its_stop`]).
+    fn board_links(&self, member: &Member, keys: &[PaneKey]) -> Vec<BoardLinkView> {
+        let now = self.uptime_ms();
+        // The ledger is looked at with `slots()` let go, and only for those it decides on.
+        let mut restart: Vec<PaneKey> = {
+            let slots = self.slots();
+            let may = |key: &&PaneKey| slots.get(key).is_some_and(|slot| slot.restarts_for_its_link(now).is_some());
+            keys.iter().filter(may).copied().collect()
+        };
+        restart.retain(|key| self.may_recover(member, *key));
+        let mut links: Vec<_> = self
+            .slots()
+            .iter()
+            .filter(|(key, slot)| key.member == member.id && (says_its_stop(slot) || keys.contains(key)))
+            .filter_map(|(key, slot)| {
+                let restarts = restart.contains(key) && slot.restarts_for_its_link(now).is_some();
+                Some((key.task, link_shown(slot, member.stopped, restarts)?))
+            })
+            .collect();
+        links.sort_by_key(|(task, _)| *task);
+        links
+            .into_iter()
+            .map(|(task, (state, action, since))| BoardLinkView {
+                task: task.map(cf_proto::board::task_label),
+                state,
+                since_ms: since.as_u64(),
+                action,
+            })
+            .collect()
     }
 
     /// One terminal of a member's as the board shows it: its pane (running, or ended with its
     /// last screen kept), what its harness reports, and why it is not getting on, when it is
-    /// not.
-    pub(super) fn terminal_shown(&self, member: &Member, key: PaneKey, viewer: Viewer) -> Result<Shown, BoardError> {
+    /// not. While a start of its member waits for an end ([`start_waits_for_an_end`]) only what
+    /// is so is said, not how to start it again.
+    fn terminal_shown(
+        &self,
+        member: &Member,
+        key: PaneKey,
+        viewer: Viewer,
+        start_waits: bool,
+    ) -> Result<Shown, BoardError> {
         let for_the_person = viewer.for_the_person();
         let unread = self.board.waiting_for(key.member, key.task)?;
         // What it is to be brought next: the telling is of that one.
         let newest = self.next_unread(key);
         let has_place = self.has_place_for(member, key);
-        let (pane_id, start_error, ended_unread) = {
+        let (named, start_error, ended_unread, stopping, spent, held_on_close) = {
             let slots = self.slots();
             let slot = slots.get(&key);
             (
                 slot.and_then(|s| s.live.as_ref().map(|live| live.pane_id.clone()).or_else(|| s.ended_pane.clone())),
                 slot.and_then(|s| s.start_error.clone()),
                 slot.is_some_and(|s| s.ended_unread),
+                slot.is_some_and(says_its_stop),
+                // Started again for its lost board link once, or ended for that and not started:
+                // nothing that is written to it has the board start it once more.
+                slot.is_some_and(|s| s.link_incident.is_some_and(|incident| incident.relaunched)),
+                slot.is_some_and(|s| matches!(s.link_restart, Some(lifecycle::LinkRestart::Held))),
             )
         };
-        // The command that shows its last screen: a task's names the task. Only the person
-        // is told it; other viewers are told only the user can inspect the terminal.
-        let screen = match key.task {
+        // Looked up once, with the slots let go, for all that is said of it below. One that ended
+        // by itself is still held, with its last screen; one that was closed is not, and the ID
+        // its slot may still name it by is of no screen.
+        let pane = named.and_then(|id| self.panes.get(&id)).map(|pane| pane.snapshot());
+        let pane_id = pane.as_ref().map(|snapshot| snapshot.pane_id.clone());
+        // The command that shows its last screen, where it has one: a task's names the task.
+        // Only the person is told it; other viewers are told only the user can inspect the
+        // terminal. With no pane there is nothing to look at, and why it is so is said alone.
+        let screen = pane_id.as_ref().map(|_| match key.task {
             Some(task) if !member.standing() => {
                 format!("cf4 screen {} {}", member.name, cf_proto::board::task_label(task))
             }
             _ => format!("cf4 screen {}", member.name),
-        };
-        let start_error = start_error.map(|why| {
-            if why != ENDED_AS_IT_STARTED {
-                why
-            } else if viewer.for_the_person() {
-                format!("{why}; last screen: {screen}")
-            } else {
-                format!("{why}; only the user can inspect the terminal")
-            }
         });
-        let live = pane_id
-            .as_deref()
-            .and_then(|id| self.panes.get(id))
-            .map(|pane| pane.snapshot())
-            .filter(|snapshot| snapshot.alive);
+        let look = |why: &str, at: &str| match &screen {
+            None => why.to_owned(),
+            Some(screen) if for_the_person => format!("{why}; {at}: {screen}"),
+            Some(_) => format!("{why}; only the user can inspect the terminal"),
+        };
+        let start_error =
+            start_error.map(|why| if why == ENDED_AS_IT_STARTED { look(&why, "last screen") } else { why });
+        let live = pane.filter(|snapshot| snapshot.alive);
         let running = live.is_some();
         let status = live.and_then(|snapshot| snapshot.root_status);
         // In a paused project no terminal is started by the board: said of each terminal that
@@ -235,7 +355,8 @@ impl BoardRuntime {
         } else {
             has_place
         };
-        let waits_for_resume = !running && !member.stopped && self.is_paused(member.project_id) && starts_on_resume;
+        let waits_for_resume =
+            !running && !held_on_close && !member.stopped && self.is_paused(member.project_id) && starts_on_resume;
         let held = if waits_for_resume {
             Some(if for_the_person {
                 "project is paused; resume with: cf4 project resume".to_owned()
@@ -247,29 +368,34 @@ impl BoardRuntime {
                 None
             } else if let Some(why) = start_error {
                 Some(why)
+            } else if stopping {
+                // No start would be taken now: its board link's reason says what is.
+                None
             } else {
                 self.board.under_way_with_nothing_to_read(member, key.task)?.map(|task| {
                     let task = cf_proto::board::task_label(task.id);
-                    if for_the_person {
-                        format!(
-                            "terminal exited while {task} is in progress; restart with: cf4 team start {}",
-                            member.name
-                        )
+                    let exited = format!("terminal exited while {task} is in progress");
+                    if start_waits {
+                        exited
+                    } else if for_the_person {
+                        format!("{exited}; restart with: cf4 team start {}", member.name)
+                    } else if spent {
+                        format!("{exited}; only the user can start it")
                     } else {
-                        format!(
-                            "terminal exited while {task} is in progress; a message to @{} about {task} restarts it",
-                            member.name
-                        )
+                        format!("{exited}; a message to @{} about {task} restarts it", member.name)
                     }
                 })
             }
         } else if !has_place {
             Some("no active task; unread messages will be read with the next task".to_owned())
         } else if member.stopped {
-            Some(if for_the_person {
-                format!("stopped by you; start again with: cf4 team start {}", member.name)
+            let stopped = if for_the_person { "stopped by you" } else { "stopped by the user" };
+            Some(if start_waits {
+                stopped.to_owned()
+            } else if for_the_person {
+                format!("{stopped}; start again with: cf4 team start {}", member.name)
             } else {
-                "stopped by the user; only the user can start it".to_owned()
+                format!("{stopped}; only the user can start it")
             })
         } else {
             let from_pane = self
@@ -277,13 +403,6 @@ impl BoardRuntime {
                 .get(&key)
                 .and_then(|slot| slot.live.as_ref())
                 .map(|live| live.telling.held(self.uptime_ms().as_u64(), newest));
-            let look = |why: &str| {
-                if viewer.for_the_person() {
-                    format!("{why}; see: {screen}")
-                } else {
-                    format!("{why}; only the user can inspect the terminal")
-                }
-            };
             let reason = |why: Hold| {
                 if for_the_person {
                     why.reason()
@@ -298,13 +417,15 @@ impl BoardRuntime {
                     | Hold::ToldNotRead
                     | Hold::ScreenOpen
                     | Hold::DoorNotTaken),
-                )) => Some(look(reason(why))),
+                )) => Some(look(reason(why), "see")),
                 Some(why) => why.map(|why| reason(why).to_owned()),
-                None => Some(match start_error {
-                    Some(why) if ended_unread => look(&why),
-                    Some(why) => why,
-                    None => Hold::NoPane.reason().to_owned(),
-                }),
+                None => match start_error {
+                    Some(why) if ended_unread => Some(look(&why, "see")),
+                    Some(why) => Some(why),
+                    // Its board link's reason says what is: no start of it is on its way.
+                    None if stopping || spent => None,
+                    None => Some(Hold::NoPane.reason().to_owned()),
+                },
             }
         };
         Ok(Shown { pane_id, running, status, held })
@@ -346,5 +467,552 @@ impl BoardRuntime {
             change,
             pending_approvals,
         })
+    }
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use cf_base::time::ManualClock;
+    use cf_harness::{Flag, LaunchSpec, StatusSource};
+
+    use super::super::member_link::{fixture, LinkLoss};
+    use super::super::tests::{dummy_live_pane, make_runtime_with, member_on, project_of, routed_task_on};
+    use super::*;
+
+    const AT: u64 = 1_000_000;
+    const FOR_PERSON: &str = "no screen is available; check this member's status and holds on the Board";
+    const FOR_AGENT: &str =
+        "no screen is available; only the user can check this member's status and holds on the Board";
+    const LOOK: &str = "only the user can inspect the terminal";
+    const NOT_INSTALLED: &str = "cf4-test-not-installed is not installed";
+
+    /// A harness whose program is not installed.
+    #[derive(Default)]
+    struct NotInstalled {
+        launches: AtomicUsize,
+    }
+
+    impl Harness for NotInstalled {
+        fn id(&self) -> &'static str {
+            "mock"
+        }
+
+        fn flags(&self) -> &'static [Flag] {
+            &[]
+        }
+
+        fn launch(&self, _member: &MemberLaunch<'_>) -> LaunchSpec {
+            self.launches.fetch_add(1, Ordering::Relaxed);
+            LaunchSpec {
+                program: "cf4-test-not-installed".to_owned(),
+                args: Vec::new(),
+                env: Vec::new(),
+                files: Vec::new(),
+                door: DeliveryDoor::TypedLine { enter_after_ms: 250 },
+                status: StatusSource { settle_ms: 0, first_turn_within_ms: 0 },
+                briefed: true,
+                conversation: Named::NotKept,
+            }
+        }
+    }
+
+    struct Team {
+        rt: Arc<BoardRuntime>,
+        project: Project,
+        _tmp: tempfile::TempDir,
+    }
+
+    impl Team {
+        fn runtime(harness: Arc<NotInstalled>) -> (Arc<BoardRuntime>, tempfile::TempDir) {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-scratch");
+            std::fs::create_dir_all(&root).unwrap();
+            let tmp = tempfile::tempdir_in(cf_base::paths::canonical(root).unwrap()).unwrap();
+            let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(AT)), vec![harness]);
+            (rt, tmp)
+        }
+
+        fn new() -> Self {
+            let (rt, tmp) = Self::runtime(Arc::default());
+            let project = project_of(&rt, tmp.path(), "p");
+            Self { rt, project, _tmp: tmp }
+        }
+
+        /// Let the board capture the detached run and its conversation, then confirm its end.
+        fn after_loss(name: &str, role: MemberRole, harness: Arc<NotInstalled>) -> (Self, Member, PaneKey) {
+            let (rt, tmp) = Self::runtime(harness);
+            let runs = fixture::Team::with_runtime(tmp.path(), rt.clone());
+            let pane = runs.spawn(name, role);
+            let key = pane.key;
+            let member = rt.board.ledger().member(key.member).unwrap().unwrap();
+            let project = rt.board.ledger().project(member.project_id).unwrap().unwrap();
+            let (scope, conn) = runs.ready(&pane);
+            conn.close();
+            rt.member_closed(&scope);
+            let (generation, due) = {
+                let mut slots = rt.slots();
+                let live = slots.get_mut(&key).unwrap().live.as_mut().unwrap();
+                live.telling.status(0, Some(ProgramState::Idle));
+                (live.run_gen().unwrap(), live.link_deadline().unwrap())
+            };
+            // The fixture issued this grant directly.
+            rt.run_gen.store(generation, Ordering::Relaxed);
+            let taken = rt.take_lost_link(key, pane.handle.pane_id(), generation, due).unwrap();
+            rt.end_lost_link(&taken);
+            assert!(rt.slots()[&key].link_start_owed);
+            (Self { rt, project, _tmp: tmp }, member, key)
+        }
+
+        fn member(&self, name: &str, role: MemberRole) -> Member {
+            member_on(&self.rt, &self.project, name, role, "mock", None, None)
+        }
+
+        fn task(&self, member: &Member) -> PaneKey {
+            routed_task_on(&self.rt, &self.project, member)
+        }
+
+        fn queue(&self, key: PaneKey) {
+            let message = cf_ledger::NewMessage {
+                project_id: self.project.id,
+                to: Party::Member(key.member),
+                from: Party::Person,
+                task_id: key.task,
+                kind: cf_proto::MessageKind::Note,
+                body: "Read me.",
+                reply_to: None,
+            };
+            self.rt.board.ledger().message_add(&message, 1).unwrap();
+        }
+
+        fn view(&self, member: &Member, viewer: Viewer) -> MemberView {
+            self.rt.member_view(member, viewer).unwrap()
+        }
+
+        /// What `cf4 screen <member> [<T-n>]` shows the person of `key`'s terminal.
+        fn screen(&self, member: &Member, key: PaneKey) -> Result<String, BoardError> {
+            let call = BoardCall::Screen { member: member.name.clone(), task_id: label(key) };
+            self.rt.handle(None, Some(&self.project.slug), None, None, call).map(|reply| match reply {
+                BoardReply::Screen { text, .. } => text,
+                reply => panic!("{reply:?}"),
+            })
+        }
+
+        /// A pane of the test's own: it says `says`, then stays until it is given a line.
+        fn pane(&self, says: &str) -> Arc<PaneHandle> {
+            let mut config = PaneConfig::new("/bin/sh", self.project.dir.clone()).with_env(self.rt.env());
+            config.args = vec!["-c".to_owned(), format!("echo '{says}'; read -r line")];
+            config.inherit = Some(Vec::new());
+            let id = self.rt.panes.spawn(config).unwrap();
+            self.rt.panes.get(&id).unwrap()
+        }
+
+        /// One whose program is over, its last screen kept.
+        async fn ended(&self, says: &str) -> Arc<PaneHandle> {
+            let pane = self.pane(says);
+            end(&pane).await;
+            pane
+        }
+
+        /// A terminal in `key`, started again for its lost board link.
+        fn restarted(&self, key: PaneKey, says: &str) -> Arc<PaneHandle> {
+            let pane = self.pane(says);
+            let live = Some(run(pane.pane_id()));
+            self.rt.slots().insert(key, TerminalSlot { live, ..ended_by_the_board(false, None) });
+            pane
+        }
+    }
+
+    impl Drop for Team {
+        fn drop(&mut self) {
+            self.rt.panes.kill_all();
+        }
+    }
+
+    /// Gives `pane` the line it waits for, and waits until its program is over.
+    async fn end(pane: &PaneHandle) {
+        let mut ends = pane.subscribe_lifecycle();
+        pane.write_input(b"\n").unwrap();
+        let exited = async { while !matches!(ends.recv().await.unwrap(), PaneLifecycleEvent::Exited { .. }) {} };
+        tokio::time::timeout(Duration::from_secs(90), exited).await.expect("it ends once it has its line");
+    }
+
+    fn label(key: PaneKey) -> Option<String> {
+        key.task.map(cf_proto::board::task_label)
+    }
+
+    /// The name of `key`'s terminal as `cf4 screen` takes it.
+    fn named(member: &Member, key: PaneKey) -> String {
+        label(key).map_or_else(|| member.name.clone(), |task| format!("{} {task}", member.name))
+    }
+
+    /// A run whose board link is lost.
+    fn run(pane_id: &str) -> LivePane {
+        let mut live = dummy_live_pane(pane_id, "rg-1", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
+        let mut link = MemberLink::pending(1, MemberRole::Worker, EpochMs::from_raw(AT));
+        link.state = LinkState::Lost(LinkLoss::ConnectionClosed);
+        live.link = Some(link);
+        live
+    }
+
+    /// Ended by the board for its lost board link, with nothing running since: its one start
+    /// was not made, or `failed`. `kept` is the pane that ended by itself, if one did.
+    fn ended_by_the_board(failed: bool, kept: Option<&str>) -> TerminalSlot {
+        let link_incident = Some(LinkIncident {
+            noticed: true,
+            relaunched: true,
+            restart_failed: failed.then_some("not said"),
+            ..LinkIncident::new(text::BoardLinkNotice::Lost, EpochMs::from_raw(AT))
+        });
+        TerminalSlot { link_incident, ended_pane: kept.map(str::to_owned), ..Default::default() }
+    }
+
+    /// `BC-12`: a lost board link, or a restart of it that failed, sends nobody to a screen that
+    /// is not there. Whose terminal it is and whether it has a screen is told by its own pane,
+    /// running or kept: of the first task and of one that is not, and of a standing seat, beside
+    /// another task's terminal that has a pane, or whose end is awaited. What is typed stays as it
+    /// was, and no start, stop or retry is advised for it.
+    #[tokio::test]
+    async fn a_board_link_names_a_screen_only_where_its_own_terminal_has_one() {
+        let team = Team::new();
+        let (w1, chief) = (team.member("w1", MemberRole::Worker), team.member("chief", MemberRole::Chief));
+        let (first, second) = (team.task(&w1), team.task(&w1));
+        let own = PaneKey::own(chief.id);
+        let put = |key, slot| team.rt.slots().insert(key, slot);
+        let (runs, beside_runs) = (team.pane("it runs"), team.pane("the one beside it runs"));
+        let (its_last, beside_last) = (team.ended("its last").await, team.ended("the last beside it").await);
+        for (member, key, beside) in [(&w1, first, Some(second)), (&w1, second, Some(first)), (&chief, own, None)] {
+            for sibling in ["none", "running", "kept", "awaited"] {
+                let guard = StopGuard { pane_id: "p-old".to_owned(), run_gen: 1, state: StopState::EndUnconfirmed };
+                let awaited = beside.is_some() && sibling == "awaited";
+                if let Some(beside) = beside {
+                    put(
+                        beside,
+                        match sibling {
+                            "none" => TerminalSlot::default(),
+                            "running" => {
+                                let mut live = run(beside_runs.pane_id());
+                                live.link = None;
+                                TerminalSlot { live: Some(live), ..Default::default() }
+                            }
+                            "kept" => TerminalSlot {
+                                ended_pane: Some(beside_last.pane_id().to_owned()),
+                                ..Default::default()
+                            },
+                            _ => TerminalSlot {
+                                stop_guard: Some(guard),
+                                link_stop_since: Some(EpochMs::from_raw(AT)),
+                                ..Default::default()
+                            },
+                        },
+                    );
+                }
+                let kept = Some(its_last.pane_id());
+                for (failed, pane) in [(false, None), (false, kept), (true, None), (true, kept)] {
+                    put(key, ended_by_the_board(failed, pane));
+                    let case = format!("{} beside: {sibling}, failed: {failed}, pane: {pane:?}", named(member, key));
+                    let state = if failed { BoardLinkState::RestartFailed } else { BoardLinkState::Lost };
+                    let word = if failed { "board link restart failed" } else { "board link lost" };
+                    for viewer in [Viewer::Person, Viewer::Member] {
+                        let view = team.view(member, viewer);
+                        let links = view.board_links.clone().unwrap();
+                        let link = links.iter().find(|link| link.task == label(key)).unwrap();
+                        assert_eq!((link.state, link.action), (state, BoardLinkAction::PersonInspect), "{case}");
+                        assert_eq!(links.len(), 1 + usize::from(awaited), "{case}");
+
+                        let shown = view.terminals.iter().find(|shown| shown.task == label(key));
+                        assert_eq!(shown.is_some(), pane.is_some(), "{case}");
+                        let screen = format!("see: cf4 screen {}", named(member, key));
+                        let action = match (viewer, pane) {
+                            (Viewer::Person, Some(_)) => screen.as_str(),
+                            (Viewer::Member, Some(_)) => LOOK,
+                            (Viewer::Person, None) => FOR_PERSON,
+                            (Viewer::Member, None) => FOR_AGENT,
+                        };
+                        // The member's own `held` is its first terminal's, with a pane or not.
+                        let is_first = key != second;
+                        let held = if is_first { view.held.as_ref() } else { shown.and_then(|s| s.held.as_ref()) };
+                        assert_eq!(held.is_some(), is_first || pane.is_some(), "{case}");
+                        if let Some(held) = held {
+                            let after = held.strip_prefix(&format!("{word}; {action}")).expect(&case);
+                            assert!(after.is_empty() || after.starts_with("; "), "{case}: {held}");
+                            for not in ["cf4 team stop", "board link", "screen", "inspect"] {
+                                assert!(!after.contains(not), "{case}: {held}");
+                            }
+                        }
+                        let all = serde_json::to_string(&view).unwrap();
+                        assert_eq!(all.matches(&screen).count() > 0, pane.is_some() && viewer == Viewer::Person);
+                        assert_eq!(all.contains("no screen is available"), is_first && pane.is_none(), "{case}");
+                        assert!(viewer == Viewer::Person || !all.contains("cf4 "), "{case}: {all}");
+                        // A Start is not advised by itself while a sibling's end is awaited.
+                        let after_the_stop = "cf4 team stop w1 to stop all its terminals. Run cf4 team start w1 only \
+                                              after the board confirms all have stopped";
+                        let starts = all.matches("cf4 team start w1").count();
+                        assert!(!awaited || starts == all.matches(after_the_stop).count(), "{case}: {all}");
+                    }
+                }
+                // Running, its link lost: there is a screen, and it is this one.
+                put(key, TerminalSlot { live: Some(run(runs.pane_id())), ..Default::default() });
+                let view = team.view(member, Viewer::Person);
+                let shown = view.terminals.iter().find(|shown| shown.task == label(key)).unwrap();
+                let said = format!("board link lost; see: cf4 screen {}", named(member, key));
+                assert!(shown.held.as_ref().unwrap().starts_with(&said), "{:?}", shown.held);
+            }
+        }
+    }
+
+    /// `BC-12`: the two ways the board's own start after a lost link leaves no pane, by that
+    /// start itself: its program is not installed, or what let it be ended holds no more. There
+    /// is no screen then, as asking for it says, and none is named; why it did not start is said
+    /// after the link's reason, once.
+    #[tokio::test]
+    async fn a_restart_that_left_no_pane_names_no_screen() {
+        for standing in [false, true] {
+            for vetoed in [false, true] {
+                let harness = Arc::new(NotInstalled::default());
+                let (name, role) = if standing { ("chief", MemberRole::Chief) } else { ("w1", MemberRole::Worker) };
+                let (team, member, key) = Team::after_loss(name, role, harness.clone());
+                assert_eq!(key.task.is_none(), standing);
+                assert_eq!(harness.launches.load(Ordering::Relaxed), 0);
+                if vetoed {
+                    team.rt.board.ledger().turn_began(member.id, AT).unwrap();
+                }
+                assert_eq!(team.rt.may_recover(&member, key), !vetoed);
+                team.rt.start_for(key);
+                let check_spent = || {
+                    assert_eq!(harness.launches.load(Ordering::Relaxed), usize::from(!vetoed));
+                    let slots = team.rt.slots();
+                    let slot = &slots[&key];
+                    assert!(!slot.link_start_owed);
+                    assert_eq!(slot.failed_starts, 0);
+                    assert!(!slot.told_unread);
+                };
+                check_spent();
+
+                let (state, word) = if vetoed {
+                    (BoardLinkState::Lost, "board link lost")
+                } else {
+                    (BoardLinkState::RestartFailed, "board link restart failed")
+                };
+                for (viewer, action) in [(Viewer::Person, FOR_PERSON), (Viewer::Member, FOR_AGENT)] {
+                    let view = team.view(&member, viewer);
+                    let links: Vec<_> = view
+                        .board_links
+                        .iter()
+                        .flatten()
+                        .map(|link| (link.task.clone(), link.state, link.action))
+                        .collect();
+                    assert_eq!(links, [(label(key), state, BoardLinkAction::PersonInspect)]);
+                    assert_eq!((&view.pane_id, view.terminals.len()), (&None, 0));
+                    let why = if vetoed { String::new() } else { format!("; {NOT_INSTALLED}") };
+                    assert_eq!(view.held, Some(format!("{word}; {action}{why}")));
+                }
+                let refused = team.screen(&member, key).unwrap_err().to_string();
+                assert!(refused.contains("has no terminal running"), "{refused}");
+
+                // Even with the veto lifted and work still unread, the one decision is spent.
+                if vetoed {
+                    team.rt.board.ledger().turn_ended(member.id).unwrap();
+                }
+                assert!(team.rt.may_recover(&member, key));
+                team.rt.start_for(key);
+                check_spent();
+            }
+        }
+    }
+
+    /// `BC-12`: one started again that ends early is kept to be looked at, and the command the
+    /// person is given shows the last screen of that very terminal, not of the one beside it. Once
+    /// that pane is closed (`PaneKill`), which leaves its ID behind in the slot, there is no screen
+    /// of it, as asking for it says: it has no terminal to show, its ID is said nowhere, and
+    /// whoever reads is sent to no screen. All else of the member stays as it was, the working
+    /// terminal beside it least of all touched.
+    #[tokio::test]
+    async fn the_screen_named_for_a_restart_over_early_is_its_own_observed() {
+        // Of a standing seat, and of the first of a member's two tasks and the second.
+        for (standing, is_first) in [(true, true), (false, true), (false, false)] {
+            let team = Team::new();
+            let (name, role) = if standing { ("chief", MemberRole::Chief) } else { ("w1", MemberRole::Worker) };
+            let member = team.member(name, role);
+            let mut keys =
+                if standing { vec![PaneKey::own(member.id)] } else { vec![team.task(&member), team.task(&member)] };
+            let key = keys.remove(usize::from(!is_first));
+            let beside = keys.pop().map(|beside| {
+                let pane = team.restarted(beside, "the one beside it");
+                team.rt.slots().get_mut(&beside).unwrap().live.as_mut().unwrap().link = None;
+                (beside, pane)
+            });
+            let pane = team.restarted(key, "why it ended");
+            end(&pane).await;
+            team.rt.pane_ended(key, pane.pane_id());
+
+            let view = team.view(&member, Viewer::Person);
+            let link = view.board_links.iter().flatten().find(|link| link.task == label(key)).unwrap();
+            assert_eq!(
+                (link.state, link.action),
+                (BoardLinkState::RestartFailed, BoardLinkAction::PersonInspect),
+                "{view:?}"
+            );
+            let shown = view.terminals.iter().find(|shown| shown.task == label(key)).unwrap();
+            assert_eq!((shown.pane_id.as_str(), shown.running), (pane.pane_id(), false));
+            let look = format!("cf4 screen {}", named(&member, key));
+            let held = shown.held.as_deref().unwrap();
+            assert!(held.starts_with(&format!("board link restart failed; see: {look}; ")), "{held}");
+            assert_eq!(held.matches(ENDED_AS_IT_STARTED).count(), 1, "{held}");
+            assert!(!held.contains("no screen is available"), "{held}");
+            let screen = team.screen(&member, key).unwrap();
+            assert!(screen.contains("why it ended") && !screen.contains("beside"), "{screen}");
+
+            // Closed, by what `PaneKill` calls.
+            let before = [Viewer::Person, Viewer::Member].map(|viewer| (viewer, team.view(&member, viewer)));
+            assert!(team.rt.panes.kill(pane.pane_id()));
+            assert_eq!(team.rt.slots()[&key].ended_pane.as_deref(), Some(pane.pane_id()), "its ID is left behind");
+            for (viewer, before) in before {
+                let case = format!("{} {viewer:?}", named(&member, key));
+                let none = if viewer == Viewer::Person { FOR_PERSON } else { FOR_AGENT };
+                // What is gone from the view with its pane; everything else is as it was.
+                let mut want = before;
+                want.terminals.retain(|shown| shown.task != label(key));
+                if is_first {
+                    want.pane_id = None;
+                    want.held = Some(format!("board link restart failed; {none}; {ENDED_AS_IT_STARTED}"));
+                }
+                let view = team.view(&member, viewer);
+                assert_eq!(view, want, "{case}");
+                assert_eq!(view.terminals.len(), usize::from(!standing), "{case}");
+                let all = serde_json::to_string(&view).unwrap();
+                for never in [pane.pane_id(), look.as_str()] {
+                    assert!(!all.contains(never), "{case}: {never} in {all}");
+                }
+            }
+            let refused = team.screen(&member, key).unwrap_err().to_string();
+            assert!(refused.contains("terminal is no longer running"), "{refused}");
+            if let Some((beside, pane)) = beside {
+                let view = team.view(&member, Viewer::Person);
+                assert_eq!((view.terminals[0].pane_id.as_str(), view.terminals[0].running), (pane.pane_id(), true));
+                let screen = team.screen(&member, beside).unwrap();
+                assert!(screen.contains("the one beside it") && !screen.contains("why it ended"), "{screen}");
+            }
+        }
+    }
+
+    /// `BC-12`: a pane closed under its slot is no screen, whichever way the slot still names it:
+    /// as kept after it ended, or as the one that runs, until its end is told. A member that ran
+    /// and is over is not said to be ready to start for that, and its own reason is as it was,
+    /// without the screen it named.
+    #[tokio::test]
+    async fn a_closed_pane_is_no_screen_and_leaves_the_rest_as_it_was() {
+        for role in [MemberRole::Worker, MemberRole::Lead, MemberRole::Chief] {
+            for queued in [false, true] {
+                for (live, linked) in [(false, false), (true, false), (true, true)] {
+                    let team = Team::new();
+                    let member = team.member("m1", role);
+                    let key = if role.takes_tasks() { team.task(&member) } else { PaneKey::own(member.id) };
+                    if queued {
+                        team.queue(key);
+                    }
+                    let pane = team.ended("its last").await;
+                    let mut slot = TerminalSlot::default();
+                    if live {
+                        let mut live = run(pane.pane_id());
+                        live.link = live.link.filter(|_| linked);
+                        slot.live = Some(live);
+                    } else {
+                        slot.ended_pane = Some(pane.pane_id().to_owned());
+                    }
+                    team.rt.slots().insert(key, slot);
+                    let before = [Viewer::Person, Viewer::Member].map(|viewer| (viewer, team.view(&member, viewer)));
+                    assert!(team.screen(&member, key).unwrap().contains("its last"));
+                    assert!(team.rt.panes.kill(pane.pane_id()));
+                    let see = format!("see: cf4 screen {}", named(&member, key));
+                    for (viewer, before) in before {
+                        let case = format!("{role:?} queued: {queued}, live: {live}, linked: {linked}, {viewer:?}");
+                        assert_eq!((before.terminals.len(), before.off), (1, Some(cf_proto::Off::Ended)), "{case}");
+                        assert_eq!(before.pane_id.as_deref(), Some(pane.pane_id()), "{case}");
+                        // With something to read and no run, it waits for a start, as before its first.
+                        let waits = before.held.as_deref() == Some(Hold::NoPane.reason());
+                        assert_eq!(waits, queued && !live, "{case}");
+                        let (look, none) =
+                            if viewer == Viewer::Person { (see.as_str(), FOR_PERSON) } else { (LOOK, FOR_AGENT) };
+                        let mut want = before;
+                        (want.pane_id, want.terminals) = (None, Vec::new());
+                        if linked {
+                            let held = want.held.unwrap();
+                            let own = held.strip_prefix(&format!("board link lost; {look}")).expect(&case);
+                            want.held = Some(format!("board link lost; {none}{own}"));
+                        }
+                        want.held = want.held.map(|held| held.replace(&format!("; {look}"), ""));
+                        assert_eq!(team.view(&member, viewer), want, "{case}");
+                    }
+                    assert!(team.screen(&member, key).is_err());
+                }
+            }
+        }
+    }
+
+    /// `BC-12`: the same of a terminal closed while it runs: no screen at once, and none when its
+    /// end is told, which keeps the ID of a pane that is held no more.
+    #[tokio::test]
+    async fn a_terminal_closed_while_it_runs_has_no_screen_before_or_after_its_end_is_told() {
+        let team = Team::new();
+        let w1 = team.member("w1", MemberRole::Worker);
+        let key = team.task(&w1);
+        let pane = team.restarted(key, "it ran");
+        assert!(team.view(&w1, Viewer::Person).running);
+        assert!(team.rt.panes.kill(pane.pane_id()));
+        for (told, word) in [(false, "board link lost"), (true, "board link restart failed")] {
+            if told {
+                team.rt.pane_ended(key, pane.pane_id());
+                assert_eq!(team.rt.slots()[&key].ended_pane.as_deref(), Some(pane.pane_id()));
+            }
+            for (viewer, none) in [(Viewer::Person, FOR_PERSON), (Viewer::Member, FOR_AGENT)] {
+                let view = team.view(&w1, viewer);
+                assert_eq!((view.running, view.off), (false, Some(cf_proto::Off::Ended)), "{word} {viewer:?}");
+                assert_eq!((&view.pane_id, view.terminals.len()), (&None, 0), "{word} {viewer:?}");
+                let held = view.held.unwrap();
+                assert!(held.starts_with(&format!("{word}; {none}; ")), "{held}");
+                assert!(!held.contains("cf4 screen") && !held.contains(LOOK), "{held}");
+            }
+            assert!(team.screen(&w1, key).is_err());
+        }
+    }
+
+    /// Why a start did not come up is said whether or not there is a screen that says more: the
+    /// screen is named only where there is one, also for a terminal with no board link.
+    #[tokio::test]
+    async fn a_failed_start_names_its_last_screen_only_where_it_is_kept() {
+        let team = Team::new();
+        let w1 = team.member("w1", MemberRole::Worker);
+        let key = team.task(&w1);
+        let look = format!("cf4 screen {}", named(&w1, key));
+        let last = team.ended("its last").await;
+        let unread = "harness exited 2 times in a row without reading its inbox";
+        for queued in [false, true] {
+            if queued {
+                team.queue(key);
+            }
+            for (why, ended_unread, person) in [
+                (ENDED_AS_IT_STARTED, false, format!("last screen: {look}")),
+                (unread, true, format!("see: {look}")),
+                (NOT_INSTALLED, false, String::new()),
+            ] {
+                for kept in [false, true] {
+                    let slot = TerminalSlot {
+                        start_error: Some(why.to_owned()),
+                        ended_unread,
+                        ended_pane: kept.then(|| last.pane_id().to_owned()),
+                        ..Default::default()
+                    };
+                    team.rt.slots().insert(key, slot);
+                    // With nothing to read, what `ended_unread` adds was never said.
+                    let says_where = kept && !person.is_empty() && (queued || !ended_unread);
+                    for (viewer, action) in [(Viewer::Person, person.as_str()), (Viewer::Member, LOOK)] {
+                        let want = if says_where { format!("{why}; {action}") } else { why.to_owned() };
+                        assert_eq!(team.view(&w1, viewer).held, Some(want), "queued: {queued}, kept: {kept}");
+                    }
+                }
+            }
+        }
     }
 }

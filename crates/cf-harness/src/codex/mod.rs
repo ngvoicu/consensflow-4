@@ -469,6 +469,10 @@ impl Harness for Codex {
         Some("default")
     }
 
+    fn board_link(&self) -> bool {
+        true
+    }
+
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
         let mut args = vec!["--no-daemon".to_owned()];
         // Without asking first and with no sandbox, always: a member's own approval or sandbox
@@ -785,6 +789,38 @@ mod tests {
         let at = spec.args.iter().position(|arg| arg.starts_with("projects={\"")).unwrap();
         assert!(at < spec.args.len() - 2, "{:?}", spec.args);
         assert_eq!(spec.args[spec.args.len() - 2..], own);
+    }
+
+    #[test]
+    fn codex_launch_opts_in() {
+        assert!(Codex.board_link());
+        // The server the host hands an opted-in adapter, with the same grant in the pane.
+        let grant = "synthetic-member-grant";
+        let mcp = McpServer {
+            args: vec!["mcp".to_owned(), "member".to_owned()],
+            env: vec![
+                ("CF4_SOCKET".to_owned(), "/cf/host.sock".to_owned()),
+                ("CF4_MEMBER".to_owned(), grant.to_owned()),
+                ("CF4_ROLE".to_owned(), "worker".to_owned()),
+                ("CF4_CHANNEL".to_owned(), "mcp".to_owned()),
+            ],
+            ..board()
+        };
+        let spec = Codex.launch(&MemberLaunch {
+            agent_env: &mcp.env,
+            mcp: Some(&mcp),
+            ..crate::tests::member_launch(&[], false)
+        });
+        assert!(spec.args.iter().all(|arg| !arg.contains(grant)));
+        assert!(spec.env.contains(&("CF4_MEMBER".to_owned(), grant.to_owned())));
+        assert_eq!(
+            config(&spec, "mcp_servers.cf-board"),
+            Some(
+                "{command=\"/app/cf4\",args=[\"mcp\",\"member\"],\
+                 env_vars=[\"CF4_SOCKET\",\"CF4_MEMBER\",\"CF4_ROLE\",\"CF4_CHANNEL\",\"CF4_SESSION_META\"],\
+                 default_tools_approval_mode=\"approve\"}"
+            )
+        );
     }
 
     #[test]

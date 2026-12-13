@@ -1,5 +1,6 @@
 // Plain-English labels for board views. Nothing here decides state — the host does.
 
+import type { BoardLinkView } from "../bindings/BoardLinkView";
 import type { BoardReply } from "../bindings/BoardReply";
 import type { HarnessView } from "../bindings/HarnessView";
 import type { MemberView } from "../bindings/MemberView";
@@ -178,19 +179,187 @@ export function restingSlotWords(task: TaskView, members: readonly MemberView[],
   return lines.join("\n");
 }
 
-/** Current status text and lamp state for a member (strictly host-driven; no `holdsTask` heuristics). */
-export function memberNow(member: MemberView, nowMs = Date.now()): { text: string; lamp: Lamp } {
+const linkStateWords: Record<BoardLinkView["state"], string> = {
+  connecting: "Board link connecting",
+  awaitingReceipt: "Board link connected. Waiting for the first read.",
+  promptHeld: "The board typed its first message but did not enter it.",
+  unverified: "Board link unverified since the first message. This does not prove the link failed.",
+  lost: "Board link lost.",
+  restarting: "The board is restarting this terminal.",
+  endUnconfirmed: "The board could not confirm that the previous terminal stopped.",
+  restartFailed: "The board could not restart this terminal.",
+};
+
+const memberStatusAndHolds = "this member's status and holds on the Board";
+
+// Also used verbatim in the host's fallback below, after its state and separator.
+function stopThenStart(name: string, reader: "person" | "member"): string {
+  return reader === "person"
+    ? `run cf4 team stop ${name} to stop all its terminals. Run cf4 team start ${name} only after the board confirms all have stopped`
+    : "only the user can stop all its terminals and start it again after the board confirms all have stopped";
+}
+
+/** The action belongs to this key. A lost connection alone says nothing about a restart. */
+export function boardLinkWords(name: string, link: BoardLinkView, reader: "person" | "member" = "person", hasPane = true): string {
+  const who = link.task === null ? `@${name}` : `@${name} · ${link.task}`;
+  const state = `${who} · ${linkStateWords[link.state]}`;
+  switch (link.action) {
+    case "none":
+      return state;
+    case "personInspect":
+      if (!hasPane) {
+        const check = reader === "member" ? "Only the user can check" : "Check";
+        return `${state} No screen is available. ${check} ${memberStatusAndHolds}.`;
+      }
+      if (reader === "member") return `${state} Only the user can inspect this terminal.`;
+      return `${state} ${link.state === "promptHeld" ? "Check the prompt." : "Check this terminal."}`;
+    case "personStopThenStart": {
+      const action = stopThenStart(name, reader);
+      return `${state} ${action.charAt(0).toUpperCase()}${action.slice(1)}.`;
+    }
+    case "boardRestartsWhenSafe":
+      // Only a confirmed loss allows this one conditional restart.
+      if (link.state !== "lost") return state;
+      return `${state} The board can restart this terminal once${link.task ? " on the same task" : ""} when safe.`;
+  }
+}
+
+function neutralLink({ state }: BoardLinkView): boolean {
+  return state === "connecting" || state === "awaitingReceipt";
+}
+
+export function linkNeedsAttention(link: BoardLinkView): boolean {
+  return !neutralLink(link) && link.state !== "restarting";
+}
+
+function restartPendingFor({ state }: BoardLinkView): boolean {
+  return state === "endUnconfirmed" || state === "restarting";
+}
+
+/** A bare Start would contradict a restart underway or a stop that still needs confirmation. */
+export function restartPending(member: MemberView): boolean {
+  return member.boardLinks?.some(restartPendingFor) ?? false;
+}
+
+/** Project Close keeps these incidents for inspection. Resume cannot clear them. */
+export function heldOnResume({ state, action }: BoardLinkView): boolean {
+  return action === "personInspect" && (state === "lost" || state === "unverified" || state === "restartFailed");
+}
+
+export function boardLinkLabels(member: MemberView, collapsed = false) {
+  return (member.boardLinks ?? [])
+    .filter((link) => !collapsed || !neutralLink(link))
+    .map((link) => {
+      // The list includes retained screens. The member's summary pane can belong to another task.
+      const hasPane = member.terminals.some((one) => one.task === link.task);
+      const words = boardLinkWords(member.name, link, "person", hasPane);
+      const paused = member.off === "paused" && heldOnResume(link);
+      return { ...link, words: paused ? `${words} Resume leaves this terminal on hold.` : words };
+    });
+}
+
+// Mirror cf_engine::text::board_link_reason for clients that also get a typed
+// entry. Never use this compatibility text to decide the state or action.
+const linkInHeld: Record<BoardLinkView["state"], string> = {
+  connecting: "board link connecting",
+  awaitingReceipt: "board link connected; its first message is not read yet",
+  promptHeld: "the board typed its first message but did not enter it",
+  unverified: "its board tools have not connected since its first message (not proof of failure)",
+  lost: "board link lost",
+  restarting: "board link restarting; its terminal is being started again",
+  endUnconfirmed: "board link restart held; its previous terminal could not be confirmed stopped",
+  restartFailed: "board link restart failed",
+};
+
+function linkPrefixes(name: string, link: BoardLinkView): string[] {
+  const reason = linkInHeld[link.state];
+  switch (link.action) {
+    case "none":
+      return [reason];
+    case "personInspect": {
+      const look = link.state === "promptHeld" ? "check its prompt" : "see";
+      return [
+        `${reason}; ${look}: cf4 screen ${name}${link.task ? ` ${link.task}` : ""}`,
+        `${reason}; only the user can inspect the terminal`,
+        `${reason}; no screen is available; check ${memberStatusAndHolds}`,
+        `${reason}; no screen is available; only the user can check ${memberStatusAndHolds}`,
+      ];
+    }
+    case "personStopThenStart":
+      return [
+        `${reason}; ${stopThenStart(name, "person")}`,
+        `${reason}; ${stopThenStart(name, "member")}`,
+        // Older hosts did not spell out the need for confirmation.
+        `${reason}; stop it, then start it: cf4 team stop ${name}, then cf4 team start ${name} (this stops all its terminals)`,
+        `${reason}; only the user can stop it and start it`,
+      ];
+    case "boardRestartsWhenSafe":
+      return link.state === "lost"
+        ? [`${reason}; the board starts its terminal again on the same task once, when nothing is in flight`]
+        : [reason];
+  }
+}
+
+/** Strip the exact fallback only on the matching key. Keep the rest, including any semicolons. */
+function withoutLinkFallback({ name, paneId, terminals, boardLinks, held, off }: MemberView): string | null {
+  if (!held || !boardLinks?.length) return held;
+  const pane = terminals.find((one) => one.paneId === paneId);
+  for (const link of boardLinks) {
+    if (pane ? pane.task !== link.task : terminals.some((one) => one.task === link.task)) continue;
+    for (const prefix of linkPrefixes(name, link)) {
+      if (held === prefix) return null;
+      if (held.startsWith(`${prefix}; `)) {
+        const own = held.slice(prefix.length + 2);
+        // Only this key's generic Resume advice conflicts with its typed hold.
+        const genericResume = own === "project is paused; resume with: cf4 project resume" ||
+          own === "project is paused; only the user can resume it";
+        if (off === "paused" && genericResume && (heldOnResume(link) || restartPendingFor(link))) return null;
+        return own;
+      }
+    }
+  }
+  return held;
+}
+
+function stopStatus(member: MemberView): string {
+  return restartPending(member) ? "Stop requested" : "Stopped";
+}
+
+/** Keep the task's own hold. While a start is blocked, omit the stop status
+ * already on display and the older host's generic Start advice. */
+export function heldBesideLink(member: MemberView, whole = member, statusShown = member.role !== "chief"): string | null {
+  const held = withoutLinkFallback(member);
+  if (!held || !restartPending(whole)) return held;
+  if (member.stopped && (held === "stopped by you" || held === `stopped by you; start again with: cf4 team start ${member.name}`)) {
+    // The Chief's row has a lamp but no separate activity line.
+    return statusShown ? null : stopStatus(member);
+  }
+  const exit = /^(terminal exited while T-\d+ is in progress); restart with: cf4 team start (.+)$/.exec(held);
+  return exit?.[2] === member.name && exit[1] ? exit[1] : held;
+}
+
+/** Keep the harness's report and lamp independent of every terminal's board connection. */
+export function memberNow(member: MemberView, nowMs = Date.now(), collapsed = false): {
+  text: string; lamp: Lamp; links?: ReturnType<typeof boardLinkLabels>;
+} {
+  const activity = memberActivity(member, nowMs);
+  const links = boardLinkLabels(member, collapsed);
+  return links.length ? { ...activity, links } : activity;
+}
+
+function memberActivity(member: MemberView, nowMs: number): { text: string; lamp: Lamp } {
   if (!member.running) {
     // The host says why whenever no terminal runs; not said, the terminal is taken as closed.
     switch (member.off ?? "ended") {
       case "stopped":
-        return { text: "Stopped", lamp: "stopped" };
+        return { text: stopStatus(member), lamp: "stopped" };
       case "paused":
         return { text: "Paused", lamp: "paused" };
       case "ready":
         // Resting: new work goes past it to its backup, so it does not look ready.
         return cooldownWords(member, nowMs) !== null ? { text: "Cooling down", lamp: "cooldown" } : { text: "Ready", lamp: "ready" };
       case "ended":
+        if (!member.paneId && member.boardLinks?.length) return { text: "No terminal to show", lamp: "unknown" };
         return { text: "Terminal closed", lamp: "out" };
     }
   }
@@ -213,10 +382,19 @@ export function memberNow(member: MemberView, nowMs = Date.now()): { text: strin
 }
 
 /** Heading and helper line shown inside a terminal card when the terminal is not running. */
-export function notRunningWords(member: MemberView, paused = false): [string, string] {
+export function notRunningWords(member: MemberView, paused = false, whole = member): [string, string] {
+  if (restartPending(whole)) {
+    // Every card already shows this key's status in its header.
+    const why = heldBesideLink(member, whole, true) ?? (paused || member.off === "paused" ? "Project paused." : "");
+    return ["No terminal to show.", why];
+  }
   if (paused || member.off === "paused") {
     if (member.stopped || member.off === "stopped") {
       return ["Stopped.", "Resume the project first; stopped members stay stopped until you start them."];
+    }
+    // The card is scoped to one key. A different task's incident does not block this one.
+    if (member.boardLinks?.some(heldOnResume)) {
+      return ["Project paused.", heldBesideLink(member) ?? ""];
     }
     if (member.off === "ready") {
       return member.role === "lead"
@@ -227,6 +405,10 @@ export function notRunningWords(member: MemberView, paused = false): [string, st
   }
   if (member.stopped || member.off === "stopped") {
     return ["Stopped.", "Start it to resume delivery."];
+  }
+  if (!member.paneId && member.boardLinks?.length) {
+    // The key survived the pane. Do not promise another start.
+    return ["No terminal to show.", heldBesideLink(member) ?? ""];
   }
   if (member.off === "ready") {
     if (member.role === "lead") {
@@ -292,9 +474,29 @@ export function taskTerminals(member: MemberView): TerminalView[] {
   return member.terminals.filter((terminal) => terminal.task !== null);
 }
 
+/** A key can outlast its pane during recovery. It has no screen to attach. */
+export type TerminalSlot = TerminalView | { task: string; paneId: null; running: false; status: null; held: string | null };
+
+/** Rows and cards use the same keys, without treating a missing screen as a pane. */
+export function taskTerminalSlots(member: MemberView): TerminalSlot[] {
+  const slots: TerminalSlot[] = taskTerminals(member);
+  const missing = member.boardLinks?.filter((link) => link.task !== null && !slots.some((one) => one.task === link.task));
+  if (!missing?.length) return slots;
+  // A stop guard can outlast the task itself. The first link need not belong to
+  // the member's first open task. Leave ambiguous holds in the member's summary.
+  const matches = member.paneId ? [] : missing.filter((link) => withoutLinkFallback({ ...member, boardLinks: [link] }) !== member.held);
+  for (const link of missing) {
+    if (link.task === null) continue;
+    const held = matches.length === 1 && matches[0] === link ? member.held : null;
+    slots.push({ task: link.task, paneId: null, running: false, status: null, held });
+  }
+  return slots;
+}
+
 /** Projects a member view onto one of its task-scoped terminals. */
-export function asTerminal(member: MemberView, terminal: TerminalView): MemberView {
-  const { off: memberOff, ...rest } = member;
+export function asTerminal(member: MemberView, terminal: TerminalSlot): MemberView {
+  const { off: memberOff, boardLinks, ...rest } = member;
+  const link = boardLinks?.find((one) => one.task === terminal.task);
   const off: Off = member.stopped ? "stopped" : memberOff === "paused" ? "paused" : "ended";
   return {
     ...rest,
@@ -302,6 +504,7 @@ export function asTerminal(member: MemberView, terminal: TerminalView): MemberVi
     running: terminal.running,
     status: terminal.status,
     held: terminal.held,
+    ...(link ? { boardLinks: [link] } : {}),
     ...(terminal.running ? {} : { off }),
   };
 }
@@ -313,7 +516,8 @@ export function terminalTitle(member: MemberView, task: string): string {
 
 /** Avoids repeating an error message already displayed in `member.held`. */
 export function unsaid(problem: string | null, member: MemberView): string | null {
-  return problem !== null && member.held !== null && problem.includes(member.held) ? null : problem;
+  const held = heldBesideLink(member);
+  return problem !== null && held !== null && problem.includes(held) ? null : problem;
 }
 
 /**

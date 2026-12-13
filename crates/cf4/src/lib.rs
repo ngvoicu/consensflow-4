@@ -19,6 +19,7 @@ pub mod catalog;
 pub mod demo;
 pub mod doctor;
 pub mod mcp;
+mod member_mcp;
 pub mod render;
 
 use args::{Command, Invocation, RulesBlock, TextSource};
@@ -93,10 +94,162 @@ fn apply_text_source(invocation: &mut Invocation, cwd: &Path, input: &mut dyn Bu
     Ok(())
 }
 
+/// Why a call on the host came back with no reply. Its kind is read from the host's code or from
+/// what happened to the connection, never from words. Its message is always safe to show: a
+/// genuine board refusal's own words, or `cf4`'s fixed words; never a grant, session, path, store
+/// error or raw IPC text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallError {
+    pub kind: CallErrorKind,
+    message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallErrorKind {
+    /// The host answered with an error. `code` is its wire word when it is one of
+    /// [`catalog::HOST_REASONS`]; `None` for any other (unknown, empty or malformed).
+    Host { code: Option<&'static str> },
+    /// No answer from the host, or none that could be read.
+    Transport(TransportKind),
+    /// Not sent: `cf4` itself kept it back, with `code` ([`catalog::CatalogError`]'s), as a member
+    /// line that is not bound and Ready keeps every call back (`BC-04`).
+    Local { code: &'static str },
+}
+
+/// What happened to the connection when the host gave no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportKind {
+    /// It could not be reached.
+    Unavailable,
+    /// It closed before answering.
+    Closed,
+    /// It did not answer in time.
+    Timeout,
+    /// What it answered could not be read, or it speaks another protocol.
+    Protocol,
+    /// It does not take what was asked (a capability it does not advertise).
+    Unsupported,
+}
+
+impl TransportKind {
+    /// Its code, for MCP's `_meta.errorCode` and the command line.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Unavailable => catalog::CatalogError::HOST_UNAVAILABLE,
+            Self::Closed => catalog::CatalogError::HOST_CLOSED,
+            Self::Timeout => catalog::CatalogError::HOST_TIMEOUT,
+            Self::Protocol => catalog::CatalogError::HOST_PROTOCOL,
+            Self::Unsupported => catalog::CatalogError::HOST_UNSUPPORTED,
+        }
+    }
+
+    /// What happened, in `cf4`'s own fixed words; never the error's own text, which can carry a
+    /// path, a machine's address or what the host sent.
+    fn of(e: &cf_host::ClientError) -> (Self, String) {
+        match e {
+            cf_host::ClientError::Io(_) => (Self::Unavailable, "the connection to the host failed".to_owned()),
+            cf_host::ClientError::Json(_) => (Self::Protocol, "the host's answer could not be read".to_owned()),
+            cf_host::ClientError::Closed => (Self::Closed, cf_host::ClientError::Closed.to_string()),
+            cf_host::ClientError::Timeout(after) => (Self::Timeout, cf_host::ClientError::Timeout(*after).to_string()),
+            cf_host::ClientError::Protocol(_) => {
+                (Self::Protocol, "the host here is of another ConsensFlow 4".to_owned())
+            }
+        }
+    }
+}
+
+impl CallError {
+    /// The host's answer `HostResponse::Error { code, message }`: a genuine board refusal keeps
+    /// the board's words; any other code, known or not, is said in fixed words
+    /// ([`catalog::HOST_REASONS`]) and the host's are dropped.
+    pub fn from_host(code: &str, message: String) -> Self {
+        match catalog::host_reason(code) {
+            Some(reason) => Self {
+                kind: CallErrorKind::Host { code: Some(reason.wire) },
+                message: match reason.says {
+                    Some(says) => says.to_owned(),
+                    None => message,
+                },
+            },
+            None => Self {
+                kind: CallErrorKind::Host { code: None },
+                message: catalog::UNKNOWN_HOST_CODE.says.unwrap_or_default().to_owned(),
+            },
+        }
+    }
+
+    /// Kept back by `cf4` itself with `code`, said in `message`: `cf4`'s own fixed words only.
+    pub(crate) fn local(code: &'static str, message: impl Into<String>) -> Self {
+        Self { kind: CallErrorKind::Local { code }, message: message.into() }
+    }
+
+    /// A failure of the connection, said in `message`: `cf4`'s own fixed words only.
+    pub(crate) fn transport(kind: TransportKind, message: impl Into<String>) -> Self {
+        Self { kind: CallErrorKind::Transport(kind), message: message.into() }
+    }
+
+    /// The connection's failure `e`, said as `the host did not answer: <what happened><after>`.
+    fn no_answer(e: &cf_host::ClientError, after: &str) -> Self {
+        let (kind, what) = TransportKind::of(e);
+        Self::transport(kind, format!("the host did not answer: {what}{after}"))
+    }
+
+    /// Said of a durable call whose first try's reply was lost, and whose try after it failed:
+    /// `how` that try went, this failure (of that try alone), then that the call's outcome is not
+    /// known. Its kind and code stay; nothing is sent for it.
+    fn after_lost_reply(mut self, how: &str) -> Self {
+        let end = if self.message.ends_with('.') { "" } else { "." };
+        self.message = format!(
+            "{how}{}{end} Whether the call was done is not known: the reply to its first try was lost. \
+             Look at the board before sending it again.",
+            self.message
+        );
+        self
+    }
+
+    /// What can be shown of it.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// Its code, for MCP's `_meta.errorCode` and the command line.
+    pub fn code(&self) -> &'static str {
+        match self.kind {
+            CallErrorKind::Host { code: Some(code) } => {
+                catalog::host_reason(code).unwrap_or(catalog::UNKNOWN_HOST_CODE).code
+            }
+            CallErrorKind::Host { code: None } => catalog::UNKNOWN_HOST_CODE.code,
+            CallErrorKind::Transport(kind) => kind.code(),
+            CallErrorKind::Local { code } => code,
+        }
+    }
+
+    /// A genuine board refusal's own code from the host (`_meta.hostCode`); none for anything else.
+    pub fn host_code(&self) -> Option<&'static str> {
+        match self.kind {
+            CallErrorKind::Host { code: Some(code) } => {
+                catalog::host_reason(code).filter(|reason| reason.says.is_none()).map(|reason| reason.wire)
+            }
+            _ => None,
+        }
+    }
+
+    /// As a tool's error for MCP, and as the command line says it ([`render::call_failed`]).
+    pub fn tool_error(&self) -> catalog::CatalogError {
+        catalog::CatalogError { host_code: self.host_code(), ..catalog::CatalogError::new(self.code(), &self.message) }
+    }
+}
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 /// Makes the line to the host anew, as it was first made: the local socket, or the saved remote
 /// machine, with what that host advertises at hello. Asked when the line closes under a durable
 /// call ([`Line::send`]).
-type Reconnect = Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(HostClient, Vec<String>), String>>>>>;
+type Reconnect = Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(HostClient, Vec<String>), CallError>>>>>;
 
 /// What a host advertises at hello, beyond its protocol; nothing from any other answer.
 fn capabilities_of(hello: &HostResponse) -> Vec<String> {
@@ -122,7 +275,7 @@ fn host_id(client: &HostClient) -> Option<&str> {
 
 /// Draft ids and operation receipts belong to one host. Its socket or saved machine can
 /// reach another host after a disconnect, while its own boot id can change on restart.
-fn check_draft_retry(request: &HostRequest, original: &HostClient, fresh: &HostClient) -> Result<(), String> {
+fn check_draft_retry(request: &HostRequest, original: &HostClient, fresh: &HostClient) -> Result<(), CallError> {
     let HostRequest::Board { call, .. } = request else { return Ok(()) };
     let message_id = match call {
         BoardCall::MessageApprove { message_id, .. }
@@ -138,10 +291,13 @@ fn check_draft_retry(request: &HostRequest, original: &HostClient, fresh: &HostC
     let label = cf_proto::board::parse_label('m', message_id)
         .map(cf_proto::board::message_label)
         .unwrap_or_else(|| "<m-n>".to_owned());
-    Err(format!(
-        "the connection closed before a reply and {why}. The request was not repeated. \
-         Its outcome is not known. Before trying again, run cf4 history --message {label} \
-         on the original host in the same project."
+    Err(CallError::transport(
+        TransportKind::Closed,
+        format!(
+            "the connection closed before a reply and {why}. The request was not repeated. \
+             Its outcome is not known. Before trying again, run cf4 history --message {label} \
+             on the original host in the same project."
+        ),
     ))
 }
 
@@ -156,7 +312,10 @@ fn reconnect_local(socket: &Path, any: bool) -> Reconnect {
             } else {
                 HostClient::connect(&socket, "cf4").await
             };
-            connected.map(|(client, hello)| (client, capabilities_of(&hello))).map_err(|e| e.to_string())
+            connected.map(|(client, hello)| (client, capabilities_of(&hello))).map_err(|e| {
+                let (kind, what) = TransportKind::of(&e);
+                CallError::transport(kind, what)
+            })
         })
     })
 }
@@ -165,7 +324,15 @@ fn reconnect_local(socket: &Path, any: bool) -> Reconnect {
 fn reconnect_remote(machine: RemoteMachine) -> Reconnect {
     Box::new(move || {
         let machine = machine.clone();
-        Box::pin(async move { machine.connect().await.map(|(client, hello)| (client, capabilities_of(&hello))) })
+        Box::pin(async move {
+            // Why it could not be reached is said in words alone, which name the machine: not
+            // passed on, and not read for a kind.
+            machine
+                .connect()
+                .await
+                .map(|(client, hello)| (client, capabilities_of(&hello)))
+                .map_err(|_| CallError::transport(TransportKind::Unavailable, "the saved machine could not be reached"))
+        })
     })
 }
 
@@ -183,6 +350,9 @@ struct Line {
     /// What the host on the line advertised at hello: as the line was made, then as it was made
     /// anew. None where it was not looked at.
     capabilities: RefCell<Vec<String>>,
+    /// A team member's own MCP line's binding (`BC-04`): the link its connection was Ready as,
+    /// none before; nothing goes to the board without it. `None` for every other line.
+    bound: Option<member_mcp::Bound>,
 }
 
 impl Line {
@@ -194,6 +364,7 @@ impl Line {
             project: None,
             session: None,
             capabilities: RefCell::new(Vec::new()),
+            bound: None,
         }
     }
 
@@ -207,13 +378,13 @@ impl Line {
         Rc::clone(&self.client.borrow())
     }
 
-    async fn call(&self, call: BoardCall) -> Result<BoardReply, String> {
+    async fn call(&self, call: BoardCall) -> Result<BoardReply, CallError> {
         self.call_from(call, None).await
     }
 
     /// One call, with the session the harness named for it, when it named one.
     /// Attaches a caller-scoped UUID `op_id` on durable mutations (`RM-04`).
-    async fn call_from(&self, call: BoardCall, session: Option<String>) -> Result<BoardReply, String> {
+    async fn call_from(&self, call: BoardCall, session: Option<String>) -> Result<BoardReply, CallError> {
         let op_id = call.is_durable_mutation().then(|| uuid::Uuid::new_v4().to_string());
         let request = HostRequest::Board {
             member: self.member.clone(),
@@ -224,8 +395,12 @@ impl Line {
         };
         match self.send(request).await? {
             HostResponse::Board { reply } => Ok(*reply),
-            HostResponse::Error { message, .. } => Err(message),
-            other => Err(format!("the host answered something else: {other:?}")),
+            HostResponse::Error { code, message } => Err(CallError::from_host(&code, message)),
+            // What it was is not said: an answer of another kind can carry anything.
+            _ => Err(CallError::transport(
+                TransportKind::Protocol,
+                "the host answered something other than the board's reply",
+            )),
         }
     }
 
@@ -237,16 +412,37 @@ impl Line {
     /// require the same known host on both connections (see [`check_draft_retry`]). Nothing else is
     /// sent again: not a call that changes the board with no `op_id` (a member stopped or
     /// started, a team notice), not a refusal, not a timeout, and nothing closed under twice.
-    async fn send(&self, request: HostRequest) -> Result<HostResponse, String> {
+    async fn send(&self, request: HostRequest) -> Result<HostResponse, CallError> {
+        // A member's own line sends the board nothing until its connection is bound and Ready,
+        // and nothing with no pass (`BC-04`). Its connection made anew is bound again first.
+        if let (Some(bound), HostRequest::Board { member, .. }) = (&self.bound, &request) {
+            if member.is_none() {
+                return Err(CallError::local(
+                    catalog::CatalogError::MEMBER_CONTEXT_MISSING,
+                    "this call names no team member, so it was not sent",
+                ));
+            }
+            if bound.get().is_none() {
+                return Err(CallError::local(
+                    catalog::CatalogError::LINK_NOT_READY,
+                    "this terminal's board connection is not ready, so this call was not sent",
+                ));
+            }
+        }
         let needs = match &request {
             HostRequest::Board { call, .. } => needs_of(call),
             _ => None,
         };
         if needs.is_some_and(|capability| !self.can(capability)) {
-            return Err("this host does not take revised drafts (it is of a ConsensFlow from before them): \
-                        nothing was sent"
-                .to_owned());
+            return Err(CallError::transport(
+                TransportKind::Unsupported,
+                "this host does not take revised drafts (it is of a ConsensFlow from before them): nothing was sent",
+            ));
         }
+        // A durable call's first try may have been done with its reply lost: what the try after it
+        // meets says nothing of that, so it is said to be not known.
+        let durable = matches!(&request, HostRequest::Board { op_id: Some(_), .. });
+        let lost = |why: CallError, how: &str| if durable { why.after_lost_reply(how) } else { why };
         let again = match (&request, &self.reconnect) {
             (HostRequest::Board { op_id: Some(_), .. }, Some(reconnect)) => Some((request.clone(), reconnect)),
             (HostRequest::Board { call, .. }, Some(reconnect)) if call.is_read_only() => {
@@ -257,36 +453,62 @@ impl Line {
         let client = self.client();
         match (client.request(request).await, again) {
             (Err(cf_host::ClientError::Closed), Some((request, reconnect))) => {
-                let fresh = match reconnect().await {
-                    Ok((fresh, capabilities)) => {
-                        check_draft_retry(&request, &client, &fresh)?;
-                        *self.capabilities.borrow_mut() = capabilities;
-                        Rc::new(fresh)
-                    }
-                    Err(why) => {
-                        return Err(format!(
-                            "the host did not answer: {}; and it could not be reached again: {why}",
-                            cf_host::ClientError::Closed
-                        ))
-                    }
-                };
+                let fresh =
+                    match reconnect().await {
+                        Ok((fresh, capabilities)) => {
+                            check_draft_retry(&request, &client, &fresh)?;
+                            *self.capabilities.borrow_mut() = capabilities;
+                            Rc::new(fresh)
+                        }
+                        // Of the kind it could not be reached again with, in fixed words.
+                        Err(again) => return Err(match again.kind {
+                            CallErrorKind::Transport(kind) => lost(
+                                CallError::transport(
+                                    kind,
+                                    format!(
+                                        "the host did not answer: {}; and it could not be reached again: {}",
+                                        cf_host::ClientError::Closed,
+                                        again.message
+                                    ),
+                                ),
+                                "",
+                            ),
+                            CallErrorKind::Host { .. } | CallErrorKind::Local { .. } => lost(
+                                again,
+                                "the host did not answer: host connection closed; and a new connection was refused: ",
+                            ),
+                        }),
+                    };
                 if let Ok(mut kept) = self.client.try_borrow_mut() {
                     *kept = Rc::clone(&fresh);
                 }
                 // Reached again on a host that no longer takes it: not sent to it again.
                 if needs.is_some_and(|capability| !self.can(capability)) {
-                    return Err(format!(
-                        "the host did not answer: {}; it was reached again, but no longer takes revised drafts: \
-                         nothing was sent again, and whether the first try was done is not known (see cf4 board)",
-                        cf_host::ClientError::Closed
+                    return Err(CallError::transport(
+                        TransportKind::Unsupported,
+                        format!(
+                            "the host did not answer: {}; it was reached again, but no longer takes revised drafts: \
+                             nothing was sent again, and whether the first try was done is not known (see cf4 board)",
+                            cf_host::ClientError::Closed
+                        ),
                     ));
                 }
-                fresh
-                    .request(request)
-                    .await
-                    .map_err(|e| format!("the host did not answer: {e} (asked once more, on a new connection)"))
+                match fresh.request(request).await {
+                    // The board's genuine refusal answers this very call, of its `op_id` (`RM-04`):
+                    // as it is. Any other error is of this try alone.
+                    Ok(HostResponse::Error { code, message })
+                        if durable && catalog::host_reason(&code).is_none_or(|reason| reason.says.is_some()) =>
+                    {
+                        Err(lost(
+                            CallError::from_host(&code, message),
+                            "the host did not answer: host connection closed; asked once more, on a new connection: ",
+                        ))
+                    }
+                    answered => answered
+                        .map_err(|e| lost(CallError::no_answer(&e, " (asked once more, on a new connection)"), "")),
+                }
             }
-            (answered, _) => answered.map_err(|e| format!("the host did not answer: {e}")),
+            (answered, _) => answered.map_err(|e| CallError::no_answer(&e, "")),
         }
     }
 }
@@ -310,7 +532,8 @@ pub fn read_whole_log(mut page: impl FnMut(BoardCall) -> Result<BoardReply, Stri
         };
         let (messages, has_more) = match page(call)? {
             BoardReply::LogPage { messages, has_more } => (messages, has_more),
-            other => return Err(format!("the host answered something else: {other:?}")),
+            // What it was is not said: an answer of another kind can carry anything.
+            _ => return Err("the host answered something else than a page of the log".to_owned()),
         };
         let oldest = messages.first().map(|message| message.id.clone());
         pages.push(messages);
@@ -320,12 +543,17 @@ pub fn read_whole_log(mut page: impl FnMut(BoardCall) -> Result<BoardReply, Stri
         let Some(oldest) = oldest else {
             return Err("the host says older messages remain, and gave an empty page".to_owned());
         };
-        let number = cf_proto::board::parse_label('m', &oldest)
-            .ok_or_else(|| format!("the host gave a message cf4 cannot read back from: {oldest:?}"))?;
-        if let Some((earlier, earlier_number)) = &before {
+        // Said in cf4's own words alone: an id is named only as made anew from its number, never
+        // as the host gave it.
+        let number = cf_proto::board::parse_label('m', &oldest).ok_or_else(|| {
+            "the host gave a message id cf4 cannot read back from; the log was not read whole".to_owned()
+        })?;
+        if let Some((_, earlier_number)) = &before {
             if number >= *earlier_number {
                 return Err(format!(
-                    "the host's page before {earlier} began at {oldest}, which is not older; the log was not read whole"
+                    "the host's page before {} began at {}, which is not older; the log was not read whole",
+                    cf_proto::board::message_label(*earlier_number),
+                    cf_proto::board::message_label(number)
                 ));
             }
         }
@@ -645,6 +873,12 @@ pub fn run(
             return 2;
         }
     };
+    // A team member's own server, before anything that could make it another's: no default
+    // socket, remote machine, project or person, no empty-pass exit before it serves, and no
+    // session told at its start (`BC-04`). It serves, whatever its launch lacks.
+    if invocation.command == Command::McpMember {
+        return member_mcp::serve(env, input, out);
+    }
     if matches!(invocation.command, Command::SessionRole { .. }) {
         say_the_role(input, out, env, &invocation, cwd);
         return 0;
@@ -794,13 +1028,16 @@ pub fn run(
     };
     // One call, and its reply.
     let ask = |call: BoardCall, session: Option<String>| runtime.block_on(line.call_from(call, session));
+    // A call that failed, as the person, a team member or `--json` is told it.
+    let failed = |why: &CallError| render::call_failed(&why.tool_error(), caller_role.is_some(), invocation.json);
     match invocation.command {
         // Each was done above, with no line of cf4's own to the host.
         Command::Help
         | Command::SessionRole { .. }
         | Command::Relay
         | Command::RemoteStart { .. }
-        | Command::Doctor => 0,
+        | Command::Doctor
+        | Command::McpMember => 0,
         Command::Mcp => {
             let role =
                 env.text("CF4_ROLE").and_then(cf_proto::MemberRole::from_word).unwrap_or(cf_proto::MemberRole::Worker);
@@ -811,11 +1048,11 @@ pub fn run(
             if line.session.is_some() && line.member.is_some() {
                 let _ = runtime.block_on(line.call_from(BoardCall::Started, None));
             }
-            mcp::serve_as(input, out, &served, &mut |call, session| {
-                let reply = ask(call.clone(), session)?;
+            mcp::serve_typed(input, out, &served, &mut |call, session| {
+                let reply = ask(call.clone(), session).map_err(|why| why.tool_error())?;
                 let text = render::reply_for_call(cf_engine::text::Channel::Mcp, Some(role), &call, &reply);
                 if not_done(&reply) {
-                    Err(text)
+                    Err(catalog::CatalogError::new(catalog::CatalogError::BOARD_REFUSED, text))
                 } else {
                     Ok(text)
                 }
@@ -847,7 +1084,7 @@ pub fn run(
                     0
                 }
                 Err(why) => {
-                    let _ = writeln!(err, "cf4: {why}");
+                    let _ = write!(err, "{}", failed(&why));
                     1
                 }
             }
@@ -874,14 +1111,25 @@ pub fn run(
                     0
                 }
                 Err(why) => {
-                    let _ = writeln!(err, "cf4: {why}");
+                    let _ = write!(err, "{}", failed(&why));
                     1
                 }
             }
         }
         Command::MessagesFull => {
             let call = BoardCall::LogPage { task_id: None, before_id: None, limit: None, find: None };
-            match read_whole_log(|page| runtime.block_on(line.call_from(page, None))) {
+            // A page's failure as the host gave it; the paging's own (a host that pages badly) in
+            // `read_whole_log`'s fixed words, which name no id as the host gave it.
+            let mut page_failed = None;
+            let whole = read_whole_log(|page| {
+                runtime.block_on(line.call_from(page, None)).map_err(|why| {
+                    let said = why.message().to_owned();
+                    page_failed = Some(why);
+                    said
+                })
+            })
+            .map_err(|said| page_failed.take().unwrap_or_else(|| CallError::transport(TransportKind::Protocol, said)));
+            match whole {
                 Ok(reply) if not_done(&reply) => {
                     let _ = write!(err, "{}", show(&call, &reply));
                     1
@@ -891,7 +1139,7 @@ pub fn run(
                     0
                 }
                 Err(why) => {
-                    let _ = writeln!(err, "cf4: {why}");
+                    let _ = write!(err, "{}", failed(&why));
                     1
                 }
             }
@@ -906,7 +1154,7 @@ pub fn run(
                 0
             }
             Err(why) => {
-                let _ = writeln!(err, "cf4: {why}");
+                let _ = write!(err, "{}", failed(&why));
                 1
             }
         },
@@ -927,7 +1175,7 @@ pub fn run(
                         }
                     }
                     Err(why) => {
-                        let _ = writeln!(err, "cf4: {why}");
+                        let _ = write!(err, "{}", failed(&why));
                         return 1;
                     }
                 }
@@ -1074,14 +1322,27 @@ mod tests {
         let mut pages = vec![vec![message(10)], vec![message(9)], vec![message(11)]].into_iter();
         let forward = read_whole_log(|_| Ok(BoardReply::LogPage { messages: pages.next().unwrap(), has_more: true }));
         assert!(forward.unwrap_err().contains("began at m-11"));
-        // An id that is no message's, another reply, or a refusal: given back as it is.
-        let odd = read_whole_log(|_| {
-            Ok(BoardReply::LogPage {
-                messages: vec![cf_proto::MessageView { id: "x".to_owned(), ..message(1) }],
-                has_more: true,
+        // An id that is no message's: refused in fixed words, naming no id as the host gave it
+        // (`BC-01`); one that reads back is named as made anew from its number.
+        for id in ["x", "rg-SECRET /Users/someone/board.db", "m-1\u{1b}[2J"] {
+            let odd = read_whole_log(|_| {
+                Ok(BoardReply::LogPage {
+                    messages: vec![cf_proto::MessageView { id: id.to_owned(), ..message(1) }],
+                    has_more: true,
+                })
             })
-        });
-        assert!(odd.unwrap_err().contains("\"x\""));
+            .unwrap_err();
+            assert_eq!(odd, "the host gave a message id cf4 cannot read back from; the log was not read whole");
+        }
+        let mut pages =
+            vec![vec![message(10)], vec![cf_proto::MessageView { id: " M-0011 ".to_owned(), ..message(1) }]]
+                .into_iter();
+        let forward = read_whole_log(|_| Ok(BoardReply::LogPage { messages: pages.next().unwrap(), has_more: true }));
+        assert_eq!(
+            forward.unwrap_err(),
+            "the host's page before m-10 began at m-11, which is not older; the log was not read whole"
+        );
+        // Another reply, or a refusal: given back as it is.
         assert!(read_whole_log(|_| Ok(BoardReply::Heard)).unwrap_err().contains("something else"));
         assert_eq!(read_whole_log(|_| Err("not allowed".to_owned())).unwrap_err(), "not allowed");
     }
@@ -1146,6 +1407,17 @@ mod tests {
         Drops,
         Refuses,
         Answers,
+        /// Answers with this error code and these words.
+        Errs {
+            code: &'static str,
+            message: &'static str,
+        },
+        /// Answers with something that is not the board's reply.
+        Pongs,
+        /// Answers with a page of the log whose one message has this id, older ones remaining.
+        Pages {
+            id: &'static str,
+        },
     }
 
     /// A made-up host on an in-memory connection: it greets, hands each board call to `heard`,
@@ -1165,49 +1437,84 @@ mod tests {
         advertises: &'static [&'static str],
         heard: tokio::sync::mpsc::UnboundedSender<HostRequest>,
     ) -> Result<(HostClient, Vec<String>), String> {
-        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
         let (ours, theirs) = tokio::io::duplex(64 * 1024);
-        tokio::spawn(async move {
-            let (read, mut write) = tokio::io::split(theirs);
-            let mut lines = tokio::io::BufReader::new(read).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let Ok(cf_host::server::WireFrame::Request { id, req }) = serde_json::from_str(&line) else {
-                    return;
-                };
-                let res = match req {
-                    HostRequest::Hello { .. } => serde_json::from_value(serde_json::json!({
-                        "kind": "hello",
-                        "protocol_version": cf_proto::PROTOCOL_VERSION,
-                        "min_protocol": cf_proto::PROTOCOL_VERSION,
-                        "max_protocol": cf_proto::PROTOCOL_VERSION,
-                        "host_id": host_id,
-                        "boot_id": boot_id,
-                        "host_version": "4.0.0",
-                        "host_pid": 1,
-                        "capabilities": advertises,
-                    }))
-                    .unwrap(),
-                    req @ HostRequest::Board { .. } => {
-                        let _ = heard.send(req);
-                        match does {
-                            Does::Drops => return,
-                            Does::Refuses => {
-                                HostResponse::Error { code: "refused".to_owned(), message: "not yours".to_owned() }
-                            }
-                            Does::Answers => HostResponse::Board { reply: Box::new(BoardReply::Heard) },
-                        }
-                    }
-                    other => HostResponse::Error { code: "unknown".to_owned(), message: format!("{other:?}") },
-                };
-                let frame = serde_json::to_string(&cf_host::server::WireFrame::Response { id, res }).unwrap() + "\n";
-                if write.write_all(frame.as_bytes()).await.is_err() {
-                    return;
-                }
-            }
-        });
+        tokio::spawn(serve_made_up(theirs, does, host_id, boot_id, advertises, heard));
         let (session, hello) =
             HostSession::from_stream(ours, HelloOptions::local("cf4-test")).await.map_err(|e| e.to_string())?;
         Ok((HostClient::from_session(session), capabilities_of(&hello.to_response())))
+    }
+
+    /// A made-up host's side of one connection `theirs`.
+    async fn serve_made_up<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static>(
+        theirs: S,
+        does: Does,
+        host_id: &'static str,
+        boot_id: &'static str,
+        advertises: &'static [&'static str],
+        heard: tokio::sync::mpsc::UnboundedSender<HostRequest>,
+    ) {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        let (read, mut write) = tokio::io::split(theirs);
+        let mut lines = tokio::io::BufReader::new(read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Some(frame) = made_up_answer(&line, does, host_id, boot_id, advertises, &heard) else {
+                return;
+            };
+            if write.write_all(frame.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// A made-up host's answer to the frame `line`, as a line to write; none where it closes
+    /// the connection.
+    fn made_up_answer(
+        line: &str,
+        does: Does,
+        host_id: &'static str,
+        boot_id: &'static str,
+        advertises: &'static [&'static str],
+        heard: &tokio::sync::mpsc::UnboundedSender<HostRequest>,
+    ) -> Option<String> {
+        let Ok(cf_host::server::WireFrame::Request { id, req }) = serde_json::from_str(line) else {
+            return None;
+        };
+        let res = match req {
+            HostRequest::Hello { .. } => serde_json::from_value(serde_json::json!({
+                "kind": "hello",
+                "protocol_version": cf_proto::PROTOCOL_VERSION,
+                "min_protocol": cf_proto::PROTOCOL_VERSION,
+                "max_protocol": cf_proto::PROTOCOL_VERSION,
+                "host_id": host_id,
+                "boot_id": boot_id,
+                "host_version": "4.0.0",
+                "host_pid": 1,
+                "capabilities": advertises,
+            }))
+            .unwrap(),
+            req @ HostRequest::Board { .. } => {
+                let _ = heard.send(req);
+                match does {
+                    Does::Drops => return None,
+                    Does::Refuses => {
+                        HostResponse::Error { code: "refused".to_owned(), message: "not yours".to_owned() }
+                    }
+                    Does::Answers => HostResponse::Board { reply: Box::new(BoardReply::Heard) },
+                    Does::Errs { code, message } => {
+                        HostResponse::Error { code: code.to_owned(), message: message.to_owned() }
+                    }
+                    Does::Pongs => HostResponse::Pong,
+                    Does::Pages { id } => HostResponse::Board {
+                        reply: Box::new(BoardReply::LogPage {
+                            messages: vec![cf_proto::MessageView { id: id.to_owned(), ..message(1) }],
+                            has_more: true,
+                        }),
+                    },
+                }
+            }
+            other => HostResponse::Error { code: "unknown".to_owned(), message: format!("{other:?}") },
+        };
+        Some(serde_json::to_string(&cf_host::server::WireFrame::Response { id, res }).unwrap() + "\n")
     }
 
     /// A line on a host that does `first`, made anew on one that does `then`; how many times it
@@ -1238,7 +1545,10 @@ mod tests {
             made_up_host_advertising(first, host, boot, first_advertises, tell.clone()).await.unwrap();
         let reconnect: Reconnect = Box::new(move || {
             counted.set(counted.get() + 1);
-            Box::pin(made_up_host_advertising(then, next_host, next_boot, then_advertises, tell.clone()))
+            let made = made_up_host_advertising(then, next_host, next_boot, then_advertises, tell.clone());
+            Box::pin(async move {
+                made.await.map_err(|_| CallError::transport(TransportKind::Unavailable, "no made-up host"))
+            })
         });
         let line = Line {
             member: Some("w1".to_owned()),
@@ -1352,13 +1662,44 @@ mod tests {
         assert!(all(&mut heard).is_empty());
     }
 
-    /// One call on `line`, failing the test rather than hanging it.
+    /// One call on `line`, failing the test rather than hanging it; a failure as its words.
     async fn within(line: &Line, call: BoardCall) -> Result<BoardReply, String> {
+        within_typed(line, call).await.map_err(|why| why.message().to_owned())
+    }
+
+    /// As [`within`], its failure as it is.
+    async fn within_typed(line: &Line, call: BoardCall) -> Result<BoardReply, CallError> {
         tokio::time::timeout(std::time::Duration::from_secs(5), line.call(call)).await.unwrap()
     }
 
     fn all(heard: &mut tokio::sync::mpsc::UnboundedReceiver<HostRequest>) -> Vec<HostRequest> {
         std::iter::from_fn(|| heard.try_recv().ok()).collect()
+    }
+
+    /// `BC-04`: a member's own line sends the board nothing before its connection is Ready, and
+    /// no call with no pass: `cf4` keeps it back itself, typed, with no frame on the wire. Once
+    /// Ready, its call goes.
+    #[tokio::test]
+    async fn a_member_line_sends_nothing_until_ready_nor_with_no_pass() {
+        let (tell, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        let client = made_up_host(Does::Answers, tell).await.unwrap();
+        let bound: member_mcp::Bound = Rc::new(std::cell::Cell::new(None));
+        let mut line =
+            Line { member: Some("rg-pass".to_owned()), bound: Some(Rc::clone(&bound)), ..Line::new(client, None) };
+        for call in [BoardCall::Inbox, BoardCall::Show] {
+            let kept = within_typed(&line, call).await.unwrap_err();
+            assert_eq!((kept.code(), kept.host_code()), ("LINK_NOT_READY", None), "{kept}");
+            assert_eq!(kept.kind, CallErrorKind::Local { code: "LINK_NOT_READY" });
+        }
+        bound.set(Some(7));
+        line.member = None;
+        let kept = within_typed(&line, BoardCall::Inbox).await.unwrap_err();
+        assert_eq!((kept.code(), kept.host_code()), ("MEMBER_CONTEXT_MISSING", None), "{kept}");
+        line.member = Some("rg-pass".to_owned());
+        within_typed(&line, BoardCall::Inbox).await.unwrap();
+        let asked = all(&mut heard);
+        assert_eq!(asked.len(), 1, "only the call made once Ready, with its pass: {asked:?}");
+        assert!(matches!(&asked[0], HostRequest::Board { member: Some(pass), .. } if pass == "rg-pass"));
     }
 
     #[tokio::test]
@@ -1503,5 +1844,374 @@ mod tests {
         // `task show` keeps both.
         let shown = json_of(&BoardReply::Task { task });
         assert!(shown.contains("A LONG BRIEF") && shown.contains("A LONG RESULT"), "{shown}");
+    }
+
+    /// What a host or a connection may carry that no failure may show.
+    const SECRETS: &[&str] = &["rg-SECRET", "/Users/someone", "s-SECRET", "board.db", "os error", "Pong"];
+    const SECRET: &str = "grant rg-SECRET of /Users/someone/.consensflow4/board.db, session s-SECRET";
+
+    fn assert_no_secret(said: &str) {
+        for secret in SECRETS {
+            assert!(!said.contains(secret), "{secret} shown: {said}");
+        }
+    }
+
+    /// `BC-01`: the host's code reaches the caller of the line, typed. Only a genuine board
+    /// refusal keeps the board's words and gives its host code; a route, store or unknown code
+    /// is said in fixed words; an answer that is not the board's reply is a protocol failure,
+    /// not shown. None of them is sent again.
+    #[tokio::test]
+    async fn a_host_code_reaches_the_caller_typed_and_only_a_refusal_keeps_its_words() {
+        let cases = [
+            ("refused", "not yours", Some("refused"), "BOARD_REFUSED", Some("refused")),
+            ("not-allowed", "only the person may ask it", Some("not-allowed"), "BOARD_REFUSED", Some("not-allowed")),
+            ("grant-invalid", SECRET, Some("grant-invalid"), "GRANT_INVALID", None),
+            ("scope-mismatch", SECRET, Some("scope-mismatch"), "SCOPE_MISMATCH", None),
+            ("store-failed", SECRET, Some("store-failed"), "BOARD_FAILED", None),
+            ("no-board", SECRET, Some("no-board"), "NO_BOARD", None),
+            ("teapot", SECRET, None, "BOARD_FAILED", None),
+            ("Refused", SECRET, None, "BOARD_FAILED", None),
+        ];
+        for (code, message, kept, served, host_code) in cases {
+            let (line, made, mut heard) = line_on(Does::Errs { code, message }, Does::Answers).await;
+            let failed = within_typed(&line, BoardCall::Inbox).await.unwrap_err();
+            assert_eq!(failed.kind, CallErrorKind::Host { code: kept }, "{code}");
+            assert_eq!((failed.code(), failed.host_code()), (served, host_code), "{code}");
+            if host_code.is_some() {
+                assert_eq!(failed.message(), message);
+            } else {
+                assert_no_secret(failed.message());
+                assert_no_secret(&format!("{failed:?}"));
+            }
+            assert_eq!((made.get(), all(&mut heard).len()), (0, 1), "{code}: not sent again");
+        }
+        let (line, made, _) = line_on(Does::Pongs, Does::Answers).await;
+        let failed = within_typed(&line, BoardCall::Inbox).await.unwrap_err();
+        assert_eq!((failed.kind, failed.code()), (CallErrorKind::Transport(TransportKind::Protocol), "HOST_PROTOCOL"));
+        assert_no_secret(&format!("{failed:?}"));
+        assert_eq!(made.get(), 0);
+    }
+
+    /// `BC-01`: a connection that fails is typed by what happened to it, said in `cf4`'s fixed
+    /// words, and never with the error's own text; the retry and the draft guard are as they were.
+    #[tokio::test]
+    async fn a_connection_that_fails_is_typed_and_said_in_fixed_words() {
+        // Closed under twice: closed, said as asked once more.
+        let (line, made, _) = line_on(Does::Drops, Does::Drops).await;
+        let failed = within_typed(&line, BoardCall::Inbox).await.unwrap_err();
+        assert_eq!((failed.kind, failed.code()), (CallErrorKind::Transport(TransportKind::Closed), "HOST_CLOSED"));
+        assert!(failed.message().contains("asked once more"), "{failed}");
+        assert_eq!(made.get(), 1);
+        // Closed under, and not reached again: of the kind it was not reached with.
+        let (tell, _heard) = tokio::sync::mpsc::unbounded_channel();
+        let client = made_up_host(Does::Drops, tell).await.unwrap();
+        let reconnect: Reconnect = Box::new(|| {
+            Box::pin(async {
+                let gone = cf_host::ClientError::Io(std::io::Error::other("/Users/someone/host.sock (os error 2)"));
+                let (kind, what) = TransportKind::of(&gone);
+                Err(CallError::transport(kind, what))
+            })
+        });
+        let line = Line { member: Some("rg-SECRET".to_owned()), ..Line::new(client, Some(reconnect)) };
+        let failed = within_typed(&line, BoardCall::Inbox).await.unwrap_err();
+        assert_eq!(failed.kind, CallErrorKind::Transport(TransportKind::Unavailable));
+        assert!(failed.message().contains("could not be reached again"), "{failed}");
+        assert_no_secret(&format!("{failed:?}"));
+        // The draft guard, and a host that does not take revised drafts.
+        let (mut line, _, _) = line_between(
+            (Does::Drops, "h1", "b1", &["message-revise"]),
+            (Does::Answers, "h2", "b2", &["message-revise"]),
+        )
+        .await;
+        line.member = None;
+        let failed = within_typed(&line, approve(None)).await.unwrap_err();
+        assert_eq!(failed.code(), "HOST_CLOSED");
+        assert!(failed.message().contains("cf4 history --message m-7"), "{failed}");
+        let (line, _, _) = line_advertising((Does::Answers, &[]), (Does::Answers, &[])).await;
+        assert_eq!(within_typed(&line, approve(Some(1))).await.unwrap_err().code(), "HOST_UNSUPPORTED");
+        // Each failure of a connection, in fixed words.
+        let json = serde_json::from_str::<serde_json::Value>("{\"rg-SECRET\": ").unwrap_err();
+        for (e, kind) in [
+            (cf_host::ClientError::Io(std::io::Error::other(SECRET)), TransportKind::Unavailable),
+            (cf_host::ClientError::Json(json), TransportKind::Protocol),
+            (cf_host::ClientError::Closed, TransportKind::Closed),
+            (cf_host::ClientError::Timeout(std::time::Duration::from_secs(30)), TransportKind::Timeout),
+            (cf_host::ClientError::Protocol(SECRET.to_owned()), TransportKind::Protocol),
+        ] {
+            let failed = CallError::no_answer(&e, "");
+            assert_eq!(failed.kind, CallErrorKind::Transport(kind), "{e}");
+            assert!(failed.message().starts_with("the host did not answer: "), "{failed}");
+            assert_no_secret(&format!("{failed:?}"));
+        }
+    }
+
+    /// `BC-01`: as `cf4 mcp` serves it, on one thread as `run` does: a made-up host's refusal
+    /// and failure reach the tool's error through the line with their codes.
+    #[test]
+    fn a_host_failure_reaches_mcp_typed_through_the_line() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let call = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inbox_read","arguments":{}}});
+        for (does, code, host_code, says) in [
+            (Does::Refuses, "BOARD_REFUSED", Some("refused"), "[BOARD_REFUSED] not yours"),
+            (
+                Does::Errs { code: "store-failed", message: SECRET },
+                "BOARD_FAILED",
+                None,
+                "[BOARD_FAILED] the board could not",
+            ),
+            (
+                Does::Errs { code: "link-not-ready", message: SECRET },
+                "LINK_NOT_READY",
+                None,
+                "[LINK_NOT_READY] this board",
+            ),
+            (Does::Pongs, "HOST_PROTOCOL", None, "[HOST_PROTOCOL] the host answered something other"),
+        ] {
+            let (line, _, _) = runtime.block_on(line_on(does, Does::Answers));
+            let mut out = Vec::new();
+            mcp::serve_typed(
+                &mut format!("{call}\n").as_bytes(),
+                &mut out,
+                &mcp::Served::default(),
+                &mut |call, session| {
+                    runtime
+                        .block_on(line.call_from(call, session))
+                        .map(|_| String::new())
+                        .map_err(|why| why.tool_error())
+                },
+            );
+            let written = String::from_utf8(out).unwrap();
+            assert_no_secret(&written);
+            let answer: serde_json::Value = serde_json::from_str(written.trim()).unwrap();
+            assert_eq!(answer["result"]["_meta"]["errorCode"], code, "{answer}");
+            assert_eq!(answer["result"]["_meta"].get("hostCode").and_then(|c| c.as_str()), host_code, "{answer}");
+            assert!(answer["result"]["content"][0]["text"].as_str().unwrap().starts_with(says), "{answer}");
+        }
+    }
+
+    /// A made-up host on a socket of its own, in a folder of its own, that serves `connections`
+    /// connections, one after another, as `does` says.
+    #[cfg(unix)]
+    struct SocketHost {
+        _folder: tempfile::TempDir,
+        socket: PathBuf,
+        serving: std::thread::JoinHandle<()>,
+    }
+
+    #[cfg(unix)]
+    fn socket_host(does: Does, connections: usize) -> SocketHost {
+        use std::io::Write as _;
+        let folder = tempfile::tempdir().unwrap();
+        let socket = folder.path().join("h.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let serving = std::thread::spawn(move || {
+            let (heard, _) = tokio::sync::mpsc::unbounded_channel();
+            for _ in 0..connections {
+                let Ok((stream, _)) = listener.accept() else { return };
+                let mut write = stream.try_clone().unwrap();
+                for line in std::io::BufReader::new(stream).lines() {
+                    let Ok(line) = line else { break };
+                    let Some(frame) = made_up_answer(&line, does, "h1", "b1", &[], &heard) else { break };
+                    if write.write_all(frame.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        SocketHost { _folder: folder, socket, serving }
+    }
+
+    /// `cf4 <args>` on `host`'s socket, as the person or, given a `member` pass, a team member:
+    /// its exit code, stdout and stderr.
+    #[cfg(unix)]
+    fn cf4_on(host: &SocketHost, member: Option<&str>, args: &[&str], stdin: &str) -> (u8, String, String) {
+        let home = host._folder.path();
+        let mut pairs = vec![
+            ("CF4_SOCKET", host.socket.to_string_lossy().into_owned()),
+            ("HOME", home.to_string_lossy().into_owned()),
+        ];
+        if let Some(member) = member {
+            pairs.push(("CF4_MEMBER", member.to_owned()));
+            pairs.push(("CF4_ROLE", "worker".to_owned()));
+        }
+        let env = Env::from_pairs(pairs);
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(&args, &env, home, &mut stdin.as_bytes(), &mut out, &mut err);
+        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+
+    /// `BC-01`: on the command line a call that fails keeps its exit code (1). The person reads
+    /// its words as ever; a team member reads its code before them; `--json` gives one object
+    /// with its code and, for a genuine refusal, the host's. A route, store or unknown failure
+    /// shows no grant, path or session, to anyone. `cf4 mcp` serves the same codes.
+    #[cfg(unix)]
+    #[test]
+    fn a_call_that_fails_on_the_command_line_keeps_its_exit_code_and_says_its_code() {
+        let pass = Some("rg-SECRET-pass");
+        let host = socket_host(Does::Refuses, 5);
+        assert_eq!(cf4_on(&host, None, &["inbox"], ""), (1, String::new(), "cf4: not yours\n".to_owned()));
+        assert_eq!(
+            cf4_on(&host, pass, &["inbox"], ""),
+            (1, String::new(), "cf4: [BOARD_REFUSED] not yours\n".to_owned())
+        );
+        for member in [None, pass] {
+            let (code, out, err) = cf4_on(&host, member, &["--json", "inbox"], "");
+            assert_eq!((code, out.as_str()), (1, ""), "{err}");
+            let said: serde_json::Value = serde_json::from_str(&err).unwrap();
+            assert_eq!(
+                said,
+                serde_json::json!({"error": {"code": "BOARD_REFUSED", "hostCode": "refused", "message": "not yours"}})
+            );
+        }
+        let mcp_in = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"inbox_read","arguments":{}}}"#,
+            "\n",
+        );
+        let (code, out, err) = cf4_on(&host, pass, &["mcp"], mcp_in);
+        assert_eq!((code, err.as_str()), (0, ""), "{out}");
+        let answer: serde_json::Value = serde_json::from_str(out.lines().nth(1).unwrap()).unwrap();
+        assert_eq!(answer["result"]["_meta"], serde_json::json!({"errorCode": "BOARD_REFUSED", "hostCode": "refused"}));
+        assert_eq!(answer["result"]["content"][0]["text"], "[BOARD_REFUSED] not yours");
+        host.serving.join().unwrap();
+
+        for (does, code) in [
+            (Does::Errs { code: "store-failed", message: SECRET }, "BOARD_FAILED"),
+            (Does::Errs { code: "grant-invalid", message: SECRET }, "GRANT_INVALID"),
+            (Does::Errs { code: "x-secret", message: SECRET }, "BOARD_FAILED"),
+            (Does::Pongs, "HOST_PROTOCOL"),
+        ] {
+            let host = socket_host(does, 4);
+            let (exit, out, person) = cf4_on(&host, None, &["inbox"], "");
+            assert_eq!((exit, out.as_str()), (1, ""), "{person}");
+            assert!(person.starts_with("cf4: ") && !person.contains(&format!("[{code}]")), "{person}");
+            let (exit, _, member) = cf4_on(&host, pass, &["inbox"], "");
+            assert_eq!(exit, 1, "{member}");
+            assert!(member.starts_with(&format!("cf4: [{code}] ")), "{member}");
+            let (exit, _, json) = cf4_on(&host, pass, &["--json", "inbox"], "");
+            assert_eq!(exit, 1, "{json}");
+            let said: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(said["error"]["code"], code, "{said}");
+            assert!(said["error"].get("hostCode").is_none(), "{said}");
+            let (exit, mcp_out, mcp_err) = cf4_on(&host, pass, &["mcp"], mcp_in);
+            assert_eq!((exit, mcp_err.as_str()), (0, ""));
+            for said in [&person, &member, &json, &mcp_out] {
+                assert_no_secret(said);
+                assert!(!said.contains("x-secret"), "{said}");
+            }
+            host.serving.join().unwrap();
+        }
+
+        // Done: as before.
+        let host = socket_host(Does::Answers, 1);
+        let (exit, _, err) = cf4_on(&host, pass, &["inbox"], "");
+        assert_eq!((exit, err.as_str()), (0, ""));
+        host.serving.join().unwrap();
+    }
+
+    /// `BC-01` (lead2 m-2092): a durable call whose first try reached the host and whose reply was
+    /// lost is sent once more, as it was. When that try meets a route, store or other refusal of
+    /// the host's (not the board's own answer), its code stays, its words are of that try alone,
+    /// and the call's outcome is said to be not known, with the board to be looked at first: no
+    /// "nothing was done", no restart, no call again. Nothing more is sent. The board's genuine
+    /// refusal, of the call's `op_id`, is given as it is; a call that only looks says nothing of
+    /// a first try.
+    #[tokio::test]
+    async fn a_lost_reply_then_a_refused_try_says_the_calls_outcome_is_not_known() {
+        let truthful = |failed: &CallError, unknown: bool| {
+            let said = failed.tool_error().display_text();
+            assert_no_secret(&said);
+            assert_eq!(said.contains("Whether the call was done is not known"), unknown, "{said}");
+            if unknown {
+                assert!(said.contains("Look at the board before sending it again."), "{said}");
+            }
+            for wrong in ["Nothing was done", "started again", "restart", "call again", "calling again", "made again"] {
+                assert!(!said.contains(wrong), "{said}");
+            }
+        };
+        for (code, served) in [
+            ("grant-invalid", "GRANT_INVALID"),
+            ("link-not-ready", "LINK_NOT_READY"),
+            ("pane-gone", "PANE_GONE"),
+            ("no-board", "NO_BOARD"),
+            ("store-failed", "BOARD_FAILED"),
+            ("teapot", "BOARD_FAILED"),
+        ] {
+            let (line, made, mut heard) = line_on(Does::Drops, Does::Errs { code, message: SECRET }).await;
+            let failed = within_typed(&line, BoardCall::Inbox).await.unwrap_err();
+            assert_eq!(failed.code(), served, "{code}");
+            assert_eq!(failed.host_code(), None, "{code}");
+            assert!(failed.message().contains("asked once more, on a new connection"), "{failed}");
+            truthful(&failed, true);
+            // Sent twice, as it was, its `op_id` with it; never a third time.
+            let asked = all(&mut heard);
+            assert_eq!((made.get(), asked.len()), (1, 2), "{code}: {asked:?}");
+            assert!(matches!(&asked[0], HostRequest::Board { op_id: Some(_), .. }) && asked[0] == asked[1]);
+            assert_eq!(within_typed(&line, BoardCall::Show).await.map(|_| ()).unwrap_err().code(), served);
+            assert_eq!(all(&mut heard).len(), 1, "a later call goes on the new connection, once");
+        }
+        // The board's genuine refusal of the call sent once more: as it is.
+        let (line, _, mut heard) = line_on(Does::Drops, Does::Refuses).await;
+        let refused = within_typed(&line, BoardCall::Inbox).await.unwrap_err();
+        assert_eq!((refused.message(), refused.host_code()), ("not yours", Some("refused")));
+        assert_eq!(all(&mut heard).len(), 2);
+        // A call that only looks: refused on the new connection, said of that try alone.
+        let (line, _, mut heard) = line_on(Does::Drops, Does::Errs { code: "grant-invalid", message: SECRET }).await;
+        let failed = within_typed(&line, BoardCall::Show).await.unwrap_err();
+        assert_eq!(failed.code(), "GRANT_INVALID");
+        truthful(&failed, false);
+        assert_eq!(all(&mut heard).len(), 2);
+
+        // Not reached again, refused or failing at the new connection itself: nothing more is sent.
+        for (again, served) in [
+            (CallError::from_host("connection-replaced", SECRET.to_owned()), "CONNECTION_REPLACED"),
+            (CallError::from_host("grant-invalid", SECRET.to_owned()), "GRANT_INVALID"),
+            (CallError::transport(TransportKind::Unavailable, "the connection to the host failed"), "HOST_UNAVAILABLE"),
+        ] {
+            for (call, durable) in [(BoardCall::Inbox, true), (BoardCall::Show, false)] {
+                let (tell, mut heard) = tokio::sync::mpsc::unbounded_channel();
+                let client = made_up_host(Does::Drops, tell).await.unwrap();
+                let tried = Rc::new(std::cell::Cell::new(0));
+                let counted = Rc::clone(&tried);
+                let again = again.clone();
+                let reconnect: Reconnect = Box::new(move || {
+                    counted.set(counted.get() + 1);
+                    let again = again.clone();
+                    Box::pin(async move { Err(again) })
+                });
+                let line = Line { member: Some("rg-SECRET".to_owned()), ..Line::new(client, Some(reconnect)) };
+                let failed = within_typed(&line, call.clone()).await.unwrap_err();
+                assert_eq!((failed.code(), failed.host_code()), (served, None), "{call:?}");
+                truthful(&failed, durable);
+                assert_eq!((tried.get(), all(&mut heard).len()), (1, 1), "{served} {call:?}: sent once only");
+            }
+        }
+    }
+
+    /// `BC-01` (lead2 m-2092): `cf4 messages --all --full` on a host whose page names an id cf4
+    /// cannot read back: refused with its code, naming nothing the host gave.
+    #[cfg(unix)]
+    #[test]
+    fn a_page_with_an_unreadable_id_is_refused_naming_nothing_the_host_gave() {
+        let host = socket_host(Does::Pages { id: "rg-SECRET /Users/someone/board.db" }, 3);
+        let full = ["messages", "--all", "--full"];
+        let (exit, out, person) = cf4_on(&host, None, &full, "");
+        assert_eq!(
+            (exit, out.as_str(), person.as_str()),
+            (1, "", "cf4: the host gave a message id cf4 cannot read back from; the log was not read whole\n")
+        );
+        let (exit, _, member) = cf4_on(&host, Some("rg-pass"), &full, "");
+        assert_eq!(exit, 1);
+        assert!(member.starts_with("cf4: [HOST_PROTOCOL] the host gave a message id"), "{member}");
+        let (exit, _, json) = cf4_on(&host, None, &["--json", "messages", "--all", "--full"], "");
+        assert_eq!(exit, 1);
+        let said: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(said["error"]["code"], "HOST_PROTOCOL", "{said}");
+        for said in [&person, &member, &json] {
+            assert_no_secret(said);
+        }
+        host.serving.join().unwrap();
     }
 }

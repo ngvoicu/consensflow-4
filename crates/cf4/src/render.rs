@@ -3,11 +3,14 @@
 use std::fmt::Write as _;
 
 use cf_base::time::{Clock as _, SystemClock};
-use cf_engine::text::{from_the_person, global_rules_changed_body, guidance_for, reread_role_brief, Channel};
+use cf_engine::text::{
+    board_link_action, board_link_reason, board_link_state, from_the_person, global_rules_changed_body, guidance_for,
+    older_board_link_reason, reread_role_brief, start_waits_for_an_end, Channel,
+};
 use cf_proto::board::{BOARD, PERSON};
 use cf_proto::{
-    BoardCall, BoardReply, BoardView, GlobalRulesView, MemberRole, MemberView, MessageKind, MessageView, ProgramState,
-    RouteView, TaskState, TaskView,
+    BoardCall, BoardLinkState, BoardLinkView, BoardReply, BoardView, GlobalRulesView, MemberRole, MemberView,
+    MessageKind, MessageView, ProgramState, RouteView, TaskState, TaskView,
 };
 
 use crate::args::RulesBlock;
@@ -81,13 +84,16 @@ fn member_status(member: &MemberView, held_tasks: &[&TaskView], reader: Reader, 
         // 4. otherwise -> available (never "not running")
         if !held_tasks.is_empty() {
             let tasks = task_ids(held_tasks);
+            // A board link still connecting, or waiting for its first read, holds nothing back.
+            let (own, link) = first_held(member, held_tasks, reader);
+            let is_held = own.is_some() || link.is_some_and(board_link_is_why_held);
             let detail = if member.stopped {
                 "paused by person".to_owned()
             } else if let Some(status) = member.status.as_ref() {
                 osc_status_words(status)
             } else if member.running {
                 reports_nothing(reader.screen_of(&member.name, None))
-            } else if member.held.is_some() {
+            } else if is_held {
                 "held".to_owned()
             } else {
                 "starting".to_owned()
@@ -102,15 +108,14 @@ fn member_status(member: &MemberView, held_tasks: &[&TaskView], reader: Reader, 
                     format!("error on {tasks} ({detail})")
                 };
             }
-            if member.held.is_some() && member.status.as_ref().map(|status| status.state) != Some(ProgramState::Working)
-            {
+            if is_held && member.status.as_ref().map(|status| status.state) != Some(ProgramState::Working) {
                 return if detail == "held" {
                     format!("held on {tasks}")
                 } else {
                     format!("held on {tasks} ({detail})")
                 };
             }
-            if member.held.is_none() && held_tasks.iter().all(|task| task.state == TaskState::Done) {
+            if !is_held && held_tasks.iter().all(|task| task.state == TaskState::Done) {
                 return format!("holding {tasks} (awaiting accept)");
             }
             return format!("busy on {tasks} ({detail})");
@@ -190,7 +195,9 @@ fn osc_status_words(status: &cf_proto::Osc7501Record) -> String {
     word
 }
 
-/// What a terminal of a member's reports: its oldest task's, or `task`'s.
+/// What a terminal of a member's reports: its oldest task's, or `task`'s. A task's terminal is
+/// listed only with its pane (`terminals`): one that does not run has ended, its last screen
+/// kept, and is not said to be starting.
 fn terminal_status(
     member: &MemberView,
     running: bool,
@@ -204,12 +211,104 @@ fn terminal_status(
         } else if member.stopped {
             "paused by person".to_owned()
         } else if task.is_some() {
-            "starting".to_owned()
+            "ended".to_owned()
         } else {
             "not started".to_owned()
         };
     };
     osc_status_words(status)
+}
+
+/// Said of a Stop that did not see everything end.
+const NOT_ALL_SEEN_GONE: &str = "Not everything its terminal started is seen to be gone: something could not be \
+                                 ended, or the board could not tell.\n";
+
+/// A terminal's board link as `reader` reads it (`BC-13`), from its typed entry and whether that
+/// terminal has a screen ([`has_screen`]), never from `held`: where it stands, then what is to be
+/// done about it and by whom, as "board link lost on T-9 · …". Nothing ticks: when it came to its
+/// state is not said.
+fn board_link_words(link: &BoardLinkView, member: &MemberView, reader: Reader) -> String {
+    let mut words = board_link_state_words(link);
+    if let Some(action) = board_link_action(link, &member.name, reader.person, has_screen(member, link)) {
+        let _ = write!(words, " · {action}");
+    }
+    words
+}
+
+/// Whether a terminal's board link is itself why it is not getting on. One connecting, waiting
+/// for its first read, or being started again is no such reason.
+fn board_link_is_why_held(link: &BoardLinkView) -> bool {
+    !matches!(link.state, BoardLinkState::Connecting | BoardLinkState::AwaitingReceipt | BoardLinkState::Restarting)
+}
+
+/// What a terminal's `held` says of its own, beside its board link's entry, which is said from
+/// its typed data: for clients that do not read that, the host puts the link's reason first and
+/// the terminal's own after it, in the words of [`board_link_reason`]. An older host's name a
+/// screen also where there is none, and have others for an end that is not confirmed
+/// ([`older_board_link_reason`]): those are the same reason, and only taken off here. A `held`
+/// that does not begin with that reason is kept whole: better said twice than lost.
+fn held_beside_link<'a>(
+    held: Option<&'a str>,
+    link: Option<&BoardLinkView>,
+    member: &MemberView,
+    reader: Reader,
+) -> Option<&'a str> {
+    let held = held?;
+    let Some(link) = link else { return Some(held) };
+    let after = |reason: String| held.strip_prefix(reason.as_str());
+    let today = |screen| after(board_link_reason(link, &member.name, reader.person, screen));
+    let older = || older_board_link_reason(link, &member.name, reader.person).and_then(after);
+    match today(has_screen(member, link)).or_else(|| today(true)).or_else(older) {
+        Some("") => None,
+        Some(rest) => Some(rest.strip_prefix("; ").unwrap_or(held)),
+        None => Some(held),
+    }
+}
+
+/// Whether there is a screen to look at of the very terminal `link` is of: one that runs, or one
+/// that ended with its last screen kept. A member's `terminals` are those, each with its task (a
+/// standing seat's own with none); another's is never taken for it.
+fn has_screen(member: &MemberView, link: &BoardLinkView) -> bool {
+    member.terminals.iter().any(|terminal| terminal.task == link.task)
+}
+
+/// The board link entry of a member's terminal for `task`, or of its own.
+fn board_link_of<'a>(member: &'a MemberView, task: Option<&str>) -> Option<&'a BoardLinkView> {
+    member.board_links.as_deref().unwrap_or_default().iter().find(|link| link.task.as_deref() == task)
+}
+
+/// The task of the terminal a member's own line says (`pane_id`, `running`, `status`, `held`):
+/// its oldest task's, or none, its own, when it holds none or takes no tasks.
+fn first_task<'a>(member: &MemberView, held_tasks: &[&'a TaskView]) -> Option<&'a str> {
+    if member.role.takes_tasks() {
+        held_tasks.first().map(|task| task.id.as_str())
+    } else {
+        None
+    }
+}
+
+/// What a member's `held` says of its first terminal's own, and that terminal's board link
+/// entry: its oldest task's, or its own when it holds none.
+fn first_held<'a>(
+    member: &'a MemberView,
+    held_tasks: &[&TaskView],
+    reader: Reader,
+) -> (Option<&'a str>, Option<&'a BoardLinkView>) {
+    let link = board_link_of(member, first_task(member, held_tasks));
+    (held_beside_link(member.held.as_deref(), link, member, reader), link)
+}
+
+/// Where a terminal's board link stands, with its task.
+fn board_link_state_words(link: &BoardLinkView) -> String {
+    let (word, why) = board_link_state(link.state);
+    let mut words = format!("board link {word}");
+    if let Some(task) = &link.task {
+        let _ = write!(words, " on {task}");
+    }
+    if let Some(why) = why {
+        let _ = write!(words, ": {why}");
+    }
+    words
 }
 
 /// A task's state as the board says it: a lead's feature is finished by its lead, and
@@ -499,13 +598,35 @@ fn board_as(view: &BoardView, reader: Reader, now_ms: u64) -> String {
         if member.unread > 0 {
             let _ = write!(out, "  {} unread", member.unread);
         }
-        if let Some(why) = &member.held {
+        // Per-task terminal sub-lines unless the member's line already says the only one: not
+        // the same status and held text again right beneath a single-task row (`B8`). The host
+        // keeps that line of its first terminal's, its oldest task's, also once that one has no
+        // pane: a later task's then listed alone is not the one it says, and has its own (`BC-13`).
+        let task_terminals: Vec<&cf_proto::TerminalView> =
+            member.terminals.iter().filter(|terminal| terminal.task.is_some()).collect();
+        let own_lines = match task_terminals.as_slice() {
+            [] => false,
+            [only] => only.task.as_deref() != first_task(member, &held),
+            _ => true,
+        };
+        // Its terminals' board links (`BC-13`), each said once from its typed entry: a task's
+        // terminal with a line of its own on that line; any other (a terminal with no pane, or
+        // a member's one) on the member's. `held` then says only what is not the link's.
+        let links = member.board_links.as_deref().unwrap_or_default();
+        let on_own_line =
+            |link: &BoardLinkView| own_lines && task_terminals.iter().any(|terminal| terminal.task == link.task);
+        if let Some(why) = first_held(member, &held, reader).0 {
             let _ = write!(out, "  held: {why}");
+        }
+        for link in links.iter().filter(|link| !on_own_line(link)) {
+            let _ = write!(out, "  {}", board_link_words(link, member, reader));
         }
         if let Some(why) = &member.cooldown_reason {
             let free = member.role.takes_tasks() && held.is_empty() && !member.stopped;
             let why = cooldown_words(why, member.cooldown_until_ms, now_ms);
-            match (free, reader.person) {
+            // The Start that clears it is the person's, and not while one has to wait.
+            let clears = reader.person && !start_waits_for_an_end(links);
+            match (free, clears) {
                 // A free member's status says the cooldown already, with its time left.
                 (true, true) => {
                     let _ = write!(out, "  (clear with: cf4 team start {})", member.name);
@@ -523,20 +644,20 @@ fn board_as(view: &BoardView, reader: Reader, now_ms: u64) -> String {
             let _ = write!(out, "  note: {note}");
         }
         out.push('\n');
-        // Show per-task terminal sub-lines only when a member holds more than one terminal,
-        // avoiding duplicating the same status and held text right beneath a single-task row (`B8`).
-        let task_terminals: Vec<&cf_proto::TerminalView> =
-            member.terminals.iter().filter(|terminal| terminal.task.is_some()).collect();
-        if task_terminals.len() > 1 {
-            for terminal in task_terminals {
+        if own_lines {
+            for terminal in &task_terminals {
                 let task = terminal.task.as_deref().unwrap_or_default();
                 let _ = write!(
                     out,
                     "    {task}'s terminal: {}",
                     terminal_status(member, terminal.running, terminal.status.as_ref(), Some(task), reader)
                 );
-                if let Some(why) = &terminal.held {
+                let link = board_link_of(member, Some(task));
+                if let Some(why) = held_beside_link(terminal.held.as_deref(), link, member, reader) {
                     let _ = write!(out, "  held: {why}");
+                }
+                if let Some(link) = link {
+                    let _ = write!(out, "  {}", board_link_words(link, member, reader));
                 }
                 out.push('\n');
             }
@@ -757,6 +878,26 @@ fn runs_on(member: &cf_proto::MemberView) -> String {
 
 pub fn reply(reply: &BoardReply) -> String {
     reply_for(Channel::Cli, reply)
+}
+
+/// A call that failed (`crate::CallError::tool_error`), as the command line writes it to stderr:
+/// to the person, its words as ever (`cf4: <words>`); to a team member, its code before them
+/// (`cf4: [CODE] <words>`); with `--json`, for either, one object
+/// `{"error": {"code", "hostCode" (a genuine refusal's), "message"}}`. Its exit code is the
+/// caller's, as before.
+pub fn call_failed(failed: &crate::catalog::CatalogError, member: bool, json: bool) -> String {
+    if json {
+        let mut error = serde_json::json!({ "code": failed.code, "message": failed.message });
+        if let Some(host_code) = failed.host_code {
+            error["hostCode"] = serde_json::json!(host_code);
+        }
+        return serde_json::to_string_pretty(&serde_json::json!({ "error": error })).unwrap_or_default() + "\n";
+    }
+    if member {
+        format!("cf4: {}\n", failed.display_text())
+    } else {
+        format!("cf4: {}\n", failed.message)
+    }
 }
 
 /// Renders a [`BoardReply`] tailored for either the CLI (`cf4 ...`) or MCP (`task_finish`, etc.)
@@ -1052,15 +1193,29 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
                 format!("{} runs on {on} from its next start.{still}\n", member.name)
             }
         }
+        // An end of its is still awaited, whatever this Stop found to end: what to do is its
+        // link's to say, and not a Start by itself.
+        BoardReply::MemberStopped { member, all_ended }
+            if start_waits_for_an_end(member.board_links.as_deref().unwrap_or_default()) =>
+        {
+            let mut out = format!("{} is stopped.\n", member.name);
+            if !all_ended {
+                out.push_str(NOT_ALL_SEEN_GONE);
+            }
+            for link in member.board_links.iter().flatten() {
+                if start_waits_for_an_end(std::slice::from_ref(link)) {
+                    let _ = writeln!(out, "  {}", board_link_words(link, member, reader));
+                }
+            }
+            out
+        }
         BoardReply::MemberStopped { member, all_ended: true } => format!(
             "{name} is stopped: its terminal is ended, and it is not started again until you \
              run: cf4 team start {name}\n",
             name = member.name
         ),
         BoardReply::MemberStopped { member, .. } => format!(
-            "{name} is stopped, and is not started again until you run: cf4 team start {name}\n\
-             Not everything its terminal started is seen to be gone: something could not be \
-             ended, or the board could not tell.\n",
+            "{name} is stopped, and is not started again until you run: cf4 team start {name}\n{NOT_ALL_SEEN_GONE}",
             name = member.name
         ),
         BoardReply::MemberStarted { member, failed: Some(why) } => {
@@ -1271,7 +1426,7 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
 
 #[cfg(test)]
 mod tests {
-    use cf_proto::ProjectView;
+    use cf_proto::{BoardLinkAction, ProjectView};
 
     use super::*;
 
@@ -1590,6 +1745,7 @@ mod tests {
             off: None,
             cooldown_reason: None,
             cooldown_until_ms: None,
+            board_links: None,
         };
         // A stop that could not end everything does not say the terminal is ended.
         let stopped = |all_ended| reply(&BoardReply::MemberStopped { member: member(false), all_ended });
@@ -1633,6 +1789,7 @@ mod tests {
             off: None,
             cooldown_reason: None,
             cooldown_until_ms: None,
+            board_links: None,
         };
         let text = board(&BoardView {
             project: ProjectView {
@@ -1758,7 +1915,8 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("\n    T-1's terminal: reports nothing; see: cf4 screen w1 T-1\n"), "{text}");
-        assert!(text.contains("\n    T-2's terminal: starting  held: its harness ended as it started\n"), "{text}");
+        assert!(text.contains("\n    T-2's terminal: ended  held: its harness ended as it started\n"), "{text}");
+        assert!(!text.contains("starting"), "{text}");
         assert!(!text.contains("not running"), "{text}");
     }
 
@@ -1959,6 +2117,7 @@ mod tests {
             off: None,
             cooldown_reason: Some("quota exhausted".to_owned()),
             cooldown_until_ms: None,
+            board_links: None,
         }
     }
 
@@ -2182,6 +2341,7 @@ mod tests {
             off: None,
             cooldown_reason: None,
             cooldown_until_ms: None,
+            board_links: None,
         };
         // Devin's launch id holds the effort: the model is shown as Devin lists it.
         assert_eq!(runs_on(&member(Some("swe-2-1-low"), Some("swe-2-1"), Some("low"))), "devin (swe-2-1 · low)");
@@ -2578,5 +2738,1114 @@ mod tests {
         assert!(none.ends_with("}\n"), "{none}");
         let none: serde_json::Value = serde_json::from_str(&none).unwrap();
         assert_eq!(none, serde_json::json!({ "block": "designer", "text": "", "blockMaxBytes": 2500 }));
+    }
+
+    /// `BC-01`: a call that failed is said to the person as ever, to a team member with its
+    /// code, and as `--json` as one object with its code and, for a genuine refusal, the host's.
+    #[test]
+    fn a_failed_call_is_said_with_its_code_to_a_member_and_as_json() {
+        use crate::catalog::CatalogError;
+        let refused = crate::CallError::from_host("not-found", "no task T-9 on this board".to_owned()).tool_error();
+        assert_eq!(call_failed(&refused, false, false), "cf4: no task T-9 on this board\n");
+        assert_eq!(call_failed(&refused, true, false), "cf4: [BOARD_REFUSED] no task T-9 on this board\n");
+        for member in [false, true] {
+            let said: serde_json::Value = serde_json::from_str(&call_failed(&refused, member, true)).unwrap();
+            assert_eq!(
+                said,
+                serde_json::json!({"error": {"code": "BOARD_REFUSED", "hostCode": "not-found", "message": "no task T-9 on this board"}})
+            );
+        }
+        let route = crate::CallError::from_host("peer-unverified", "rg-SECRET /Users/someone".to_owned()).tool_error();
+        let said = call_failed(&route, true, false);
+        assert!(said.starts_with("cf4: [PEER_UNVERIFIED] the board could not confirm"), "{said}");
+        let said: serde_json::Value = serde_json::from_str(&call_failed(&route, false, true)).unwrap();
+        assert_eq!(said["error"]["code"], CatalogError::PEER_UNVERIFIED);
+        assert!(said["error"].get("hostCode").is_none(), "{said}");
+        for said in [call_failed(&route, false, false), call_failed(&route, true, true)] {
+            assert!(!said.contains("SECRET") && !said.contains("/Users/someone"), "{said}");
+        }
+    }
+
+    const BOARD_LINK_STATES: [BoardLinkState; 8] = [
+        BoardLinkState::Connecting,
+        BoardLinkState::AwaitingReceipt,
+        BoardLinkState::PromptHeld,
+        BoardLinkState::Unverified,
+        BoardLinkState::Lost,
+        BoardLinkState::Restarting,
+        BoardLinkState::EndUnconfirmed,
+        BoardLinkState::RestartFailed,
+    ];
+    const BOARD_LINK_ACTIONS: [BoardLinkAction; 4] = [
+        BoardLinkAction::None,
+        BoardLinkAction::BoardRestartsWhenSafe,
+        BoardLinkAction::PersonStopThenStart,
+        BoardLinkAction::PersonInspect,
+    ];
+    /// When an entry came to its state: never said, so never a countdown.
+    const BOARD_LINK_SINCE_MS: u64 = 1_765_500_123_456;
+
+    fn a_board_link(task: Option<&str>, state: BoardLinkState, action: BoardLinkAction) -> BoardLinkView {
+        BoardLinkView { task: task.map(str::to_owned), state, since_ms: BOARD_LINK_SINCE_MS, action }
+    }
+
+    const NO_SCREEN: &str = "no screen is available; check this member's status and holds on the Board";
+    const NO_SCREEN_FOR_AN_AGENT: &str =
+        "no screen is available; only the user can check this member's status and holds on the Board";
+
+    /// A terminal with a pane, running or ended with its last screen kept.
+    fn a_terminal(task: Option<&str>, running: bool, held: Option<String>) -> cf_proto::TerminalView {
+        cf_proto::TerminalView {
+            task: task.map(str::to_owned),
+            pane_id: format!("pane-{}", task.unwrap_or("own")),
+            running,
+            status: None,
+            held,
+        }
+    }
+
+    /// `name`, with a terminal of another task's that has a pane, and `task`'s own (a standing
+    /// seat's: none) where there is a `screen` of it.
+    fn with_screen(name: &str, task: Option<&str>, screen: bool) -> MemberView {
+        let mut terminals = vec![a_terminal(Some("T-77"), true, None)];
+        terminals.extend(screen.then(|| a_terminal(task, false, None)));
+        MemberView { terminals, ..a_member(name, MemberRole::Worker) }
+    }
+
+    /// `BC-13`, `BC-A25`: every state and action of a terminal's board link, in the person's
+    /// words and in a team member's. Each state has words of its own; the action is said only
+    /// as typed, the board's restart only of a lost link, and what only the person can do with
+    /// the person's commands, or to a member as the user's, with none of them. A screen is named
+    /// only where that terminal has one: another task's beside it is not its own.
+    #[test]
+    fn board_link_words() {
+        let agent = Reader::of(Some(MemberRole::Chief), Channel::Mcp);
+        let restart = "the board starts its terminal again on the same task once, when nothing is in flight";
+        let mut state_words = std::collections::BTreeSet::new();
+        for state in BOARD_LINK_STATES {
+            for action in BOARD_LINK_ACTIONS {
+                for task in [Some("T-9"), None] {
+                    let link = a_board_link(task, state, action);
+                    let said = board_link_state_words(&link);
+                    state_words.insert(board_link_state_words(&a_board_link(Some("T-9"), state, action)));
+                    for (reader, screen) in
+                        [(Reader::PERSON, true), (Reader::PERSON, false), (agent, true), (agent, false)]
+                    {
+                        let words = super::board_link_words(&link, &with_screen("w3", task, screen), reader);
+                        let case =
+                            format!("{state:?} {action:?} {task:?} person={} screen={screen}: {words}", reader.person);
+                        assert!(words.starts_with(&said), "{case}");
+                        assert_eq!(said.contains(" on T-9"), task.is_some(), "{case}");
+                        // Nothing ticks, and nothing is claimed that is not known.
+                        assert!(!words.contains("1765500123456") && !words.contains(" ago"), "{case}");
+                        assert!(!words.contains("left") && !words.contains("ended"), "{case}");
+                        assert!(!words.contains("still"), "{case}");
+                        let action_words = words.strip_prefix(&said).unwrap();
+                        match action {
+                            BoardLinkAction::None => assert_eq!(action_words, "", "{case}"),
+                            BoardLinkAction::BoardRestartsWhenSafe if state == BoardLinkState::Lost => {
+                                assert_eq!(action_words, format!(" · {restart}"), "{case}");
+                            }
+                            // Never promised before it may happen.
+                            BoardLinkAction::BoardRestartsWhenSafe => assert_eq!(action_words, "", "{case}"),
+                            BoardLinkAction::PersonStopThenStart if reader.person => assert_eq!(
+                                action_words,
+                                " · run cf4 team stop w3 to stop all its terminals. Run cf4 team start w3 only after \
+                                 the board confirms all have stopped",
+                                "{case}"
+                            ),
+                            BoardLinkAction::PersonStopThenStart => assert_eq!(
+                                action_words,
+                                " · only the user can stop all its terminals and start it again after the board \
+                                 confirms all have stopped",
+                                "{case}"
+                            ),
+                            BoardLinkAction::PersonInspect if !screen => {
+                                let said = if reader.person { NO_SCREEN } else { NO_SCREEN_FOR_AN_AGENT };
+                                assert_eq!(action_words, format!(" · {said}"), "{case}");
+                            }
+                            BoardLinkAction::PersonInspect if reader.person => {
+                                let screen = match task {
+                                    Some(task) => format!("cf4 screen w3 {task}"),
+                                    None => "cf4 screen w3".to_owned(),
+                                };
+                                let look = if state == BoardLinkState::PromptHeld { "check its prompt" } else { "see" };
+                                assert_eq!(action_words, format!(" · {look}: {screen}"), "{case}");
+                            }
+                            BoardLinkAction::PersonInspect => {
+                                assert_eq!(action_words, " · only the user can inspect the terminal", "{case}");
+                            }
+                        }
+                        if !reader.person {
+                            assert!(!words.contains("cf4 "), "{case}");
+                        }
+                        if action != BoardLinkAction::BoardRestartsWhenSafe {
+                            assert!(!words.contains(restart), "{case}");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(state_words.len(), BOARD_LINK_STATES.len(), "{state_words:?}");
+        let w3 = with_screen("w3", Some("T-9"), true);
+        let said =
+            |state, action, reader| super::board_link_words(&a_board_link(Some("T-9"), state, action), &w3, reader);
+        assert_eq!(said(BoardLinkState::Lost, BoardLinkAction::None, Reader::PERSON), "board link lost on T-9");
+        assert_eq!(
+            said(BoardLinkState::Lost, BoardLinkAction::BoardRestartsWhenSafe, agent),
+            format!("board link lost on T-9 · {restart}")
+        );
+        assert_eq!(
+            said(BoardLinkState::PromptHeld, BoardLinkAction::PersonInspect, Reader::PERSON),
+            "board link held on T-9: the board typed its first message but did not enter it · check its prompt: cf4 \
+             screen w3 T-9"
+        );
+        assert_eq!(
+            said(BoardLinkState::Unverified, BoardLinkAction::PersonInspect, agent),
+            "board link unverified on T-9: its board tools have not connected since its first message (not proof of \
+             failure) · only the user can inspect the terminal"
+        );
+        assert_eq!(
+            said(BoardLinkState::EndUnconfirmed, BoardLinkAction::PersonStopThenStart, Reader::PERSON),
+            "board link restart held on T-9: its previous terminal could not be confirmed stopped · run cf4 team \
+             stop w3 to stop all its terminals. Run cf4 team start w3 only after the board confirms all have stopped"
+        );
+        assert_eq!(
+            said(BoardLinkState::AwaitingReceipt, BoardLinkAction::None, Reader::PERSON),
+            "board link connected on T-9: its first message is not read yet"
+        );
+        assert_eq!(said(BoardLinkState::Connecting, BoardLinkAction::None, agent), "board link connecting on T-9");
+    }
+
+    const UNSENT: &str = "you have unsent text in its terminal";
+
+    /// What the host puts first in `held` for each entry it makes, word for word as its own
+    /// tests have it, of `member`'s terminal for `task`.
+    fn host_reasons(member: &str, task: Option<&str>, person: bool) -> [(BoardLinkState, BoardLinkAction, String); 8] {
+        use BoardLinkAction as Action;
+        use BoardLinkState as Shown;
+        let screen = task.map_or_else(|| format!("cf4 screen {member}"), |task| format!("cf4 screen {member} {task}"));
+        let (stop, see, check) = if person {
+            (
+                format!(
+                    "run cf4 team stop {member} to stop all its terminals. Run cf4 team start {member} only after the \
+                     board confirms all have stopped"
+                ),
+                format!("see: {screen}"),
+                format!("check its prompt: {screen}"),
+            )
+        } else {
+            let look = "only the user can inspect the terminal".to_owned();
+            let stop = "only the user can stop all its terminals and start it again after the board confirms all have \
+                        stopped";
+            (stop.to_owned(), look.clone(), look)
+        };
+        [
+            (Shown::Connecting, Action::None, "board link connecting".to_owned()),
+            (
+                Shown::AwaitingReceipt,
+                Action::None,
+                "board link connected; its first message is not read yet".to_owned(),
+            ),
+            (
+                Shown::PromptHeld,
+                Action::PersonInspect,
+                format!("the board typed its first message but did not enter it; {check}"),
+            ),
+            (
+                Shown::Unverified,
+                Action::PersonInspect,
+                format!("its board tools have not connected since its first message (not proof of failure); {see}"),
+            ),
+            (Shown::Lost, Action::PersonInspect, format!("board link lost; {see}")),
+            (Shown::Restarting, Action::None, "board link restarting; its terminal is being started again".to_owned()),
+            (
+                Shown::EndUnconfirmed,
+                Action::PersonStopThenStart,
+                format!("board link restart held; its previous terminal could not be confirmed stopped; {stop}"),
+            ),
+            (Shown::RestartFailed, Action::PersonInspect, format!("board link restart failed; {see}")),
+        ]
+    }
+
+    /// `BC-13`: the link's reason at the head of `held` is not said beside its typed entry, and
+    /// the terminal's own reason after it is always kept. A `held` with any other head is kept
+    /// whole, and so is one with no entry. A link connecting, waiting for its first read, or
+    /// being started again does not make a working member "held".
+    #[test]
+    fn board_link_words_leave_held_its_own_reason() {
+        let agent = Reader::of(Some(MemberRole::Lead), Channel::Cli);
+        for reader in [Reader::PERSON, agent] {
+            for (state, action, reason) in host_reasons("w1", Some("T-1"), reader.person) {
+                let link = a_board_link(Some("T-1"), state, action);
+                let w1 = with_screen("w1", Some("T-1"), true);
+                let own = |held: &str| held_beside_link(Some(held), Some(&link), &w1, reader).map(str::to_owned);
+                assert_eq!(own(&reason), None, "{reason}");
+                assert_eq!(own(&format!("{reason}; {UNSENT}")).as_deref(), Some(UNSENT), "{reason}");
+                // Not the host's words for this entry: nothing of it is dropped.
+                let older = "board link lost; stop it, then start it: cf4 team stop w1, then cf4 team start w1";
+                for other in [UNSENT.to_owned(), format!("{reason}x"), format!("now {reason}"), older.to_owned()] {
+                    assert_eq!(own(&other), Some(other.clone()));
+                }
+                assert_eq!(held_beside_link(Some(&reason), None, &w1, reader), Some(reason.as_str()));
+                assert_eq!(held_beside_link(None, Some(&link), &w1, reader), None);
+
+                let mut member = MemberView { cooldown_reason: None, ..w1 };
+                member.board_links = Some(vec![link]);
+                member.held = Some(reason.clone());
+                let task = TaskView { state: TaskState::Working, ..a_task() };
+                let neutral = action == BoardLinkAction::None;
+                let status = member_status(&member, &[&task], reader, 0);
+                assert!(status.starts_with(if neutral { "busy on T-1" } else { "held on T-1" }), "{state:?}: {status}");
+                member.held = Some(format!("{reason}; {UNSENT}"));
+                let status = member_status(&member, &[&task], reader, 0);
+                assert!(status.starts_with("held on T-1"), "{state:?}: {status}");
+            }
+        }
+    }
+
+    /// `BC-13`, `BC-A25`: each of the eight states, on the line of a member's one terminal, of a
+    /// standing seat's, and of a task's terminal beside a healthy sibling's: its entry is said
+    /// once, what the terminal's own `held` says is kept beside it and said once, and the link's
+    /// reason is not said again from `held`.
+    #[test]
+    fn board_link_words_say_each_state_once_on_every_line() {
+        let terminal = |id: &str, held: Option<String>| a_terminal(Some(id), true, held);
+        let task = |id: &str| TaskView {
+            id: id.to_owned(),
+            state: TaskState::Working,
+            assignee: Some("w1".to_owned()),
+            ..a_task()
+        };
+        for person in [true, false] {
+            let reader = if person { Reader::PERSON } else { Reader::of(Some(MemberRole::Lead), Channel::Mcp) };
+            // Whose line it is, how it begins, and of which task.
+            for (name, line, of) in
+                [("w1", "  w1  ", Some("T-1")), ("chief", "  chief  ", None), ("w1", "    T-2's", Some("T-2"))]
+            {
+                let cases = host_reasons(name, of, person);
+                assert_eq!(cases.clone().map(|(state, ..)| state), BOARD_LINK_STATES);
+                for (state, action, reason) in cases {
+                    for own in [None, Some(UNSENT)] {
+                        let link = a_board_link(of, state, action);
+                        let held = Some(own.map_or_else(|| reason.clone(), |own| format!("{reason}; {own}")));
+                        let role = if of.is_some() { MemberRole::Worker } else { MemberRole::Chief };
+                        let mut member = MemberView {
+                            board_links: Some(vec![link.clone()]),
+                            cooldown_reason: None,
+                            held: held.clone(),
+                            ..a_member(name, role)
+                        };
+                        let mut tasks = vec![task("T-1")];
+                        if of == Some("T-1") {
+                            member.terminals = vec![terminal("T-1", held)];
+                        } else if of == Some("T-2") {
+                            // The member's own `held` is its first terminal's, which has none.
+                            member.held = None;
+                            member.terminals = vec![terminal("T-1", None), terminal("T-2", held)];
+                            tasks.push(task("T-2"));
+                        } else {
+                            member.terminals = vec![a_terminal(None, true, held)];
+                        }
+                        let view = BoardView { members: vec![member], tasks, ..a_board() };
+                        let text =
+                            if person { board(&view) } else { board_for(&view, Some(MemberRole::Lead), Channel::Mcp) };
+                        let case = format!("{state:?} {of:?} {own:?} person={person}: {text}");
+                        let its = text.lines().find(|said| said.starts_with(line)).expect("its line");
+                        let words = super::board_link_words(&link, &view.members[0], reader);
+                        let want = own.map_or_else(|| format!("  {words}"), |own| format!("  held: {own}  {words}"));
+                        assert!(its.ends_with(&want), "{case}");
+                        assert_eq!(text.matches(&words).count(), 1, "{case}");
+                        assert_eq!(text.matches("  held: ").count(), usize::from(own.is_some()), "{case}");
+                        assert!(!text.contains(&format!("held: {reason}")), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    const NOT_CONNECTED: &str = "its board tools have not connected since its first message (not proof of failure)";
+
+    /// `BC-13`: with no screen of a lost, unverified or failed terminal's own, the board sends nobody to one:
+    /// of the first task and of one that is not, and of a standing seat, beside another task's
+    /// terminal that has a pane, and beside one whose end is awaited, which keeps its own words.
+    /// What the terminal says of itself is said once, from today's host and from one that still
+    /// names the screen there is not. With a screen, running or kept, all is as it was.
+    #[test]
+    fn board_link_words_name_a_screen_only_where_there_is_one() {
+        use BoardLinkAction as Action;
+        use BoardLinkState as Shown;
+        let why = "codex is not installed";
+        let task = |id: &str| TaskView { id: id.to_owned(), state: TaskState::Working, ..a_task() };
+        for person in [true, false] {
+            let reader = if person { Reader::PERSON } else { Reader::of(Some(MemberRole::Lead), Channel::Mcp) };
+            let none = if person { NO_SCREEN } else { NO_SCREEN_FOR_AN_AGENT };
+            // Its state as its entry says it, after the word and its task too, and as `held` leads.
+            for (state, word, more, head) in [
+                (Shown::Lost, "lost", String::new(), "board link lost"),
+                (Shown::Unverified, "unverified", format!(": {NOT_CONNECTED}"), NOT_CONNECTED),
+                (Shown::RestartFailed, "restart failed", String::new(), "board link restart failed"),
+            ] {
+                for (name, role, of, beside) in [
+                    ("w1", MemberRole::Worker, Some("T-1"), Some("T-2")),
+                    ("w1", MemberRole::Worker, Some("T-2"), Some("T-1")),
+                    ("chief", MemberRole::Chief, None, None),
+                ] {
+                    let look = match (person, of) {
+                        (false, _) => "only the user can inspect the terminal".to_owned(),
+                        (true, Some(task)) => format!("see: cf4 screen {name} {task}"),
+                        (true, None) => format!("see: cf4 screen {name}"),
+                    };
+                    let on = of.map_or_else(String::new, |task| format!(" on {task}"));
+                    let is_first = of != Some("T-2");
+                    for (screen, older, awaited) in [
+                        (None, false, false),
+                        (None, true, false),
+                        (None, false, true),
+                        (None, true, true),
+                        (Some(false), false, false),
+                        (Some(true), false, false),
+                    ] {
+                        if awaited && beside.is_none() {
+                            continue;
+                        }
+                        // What the host puts first in that terminal's `held`, and its own after it.
+                        let said = if screen.is_some() || older { look.as_str() } else { none };
+                        let held = Some(format!("{head}; {said}; {why}"));
+                        let mut links = vec![a_board_link(of, state, Action::PersonInspect)];
+                        let mut terminals = Vec::new();
+                        terminals.extend(screen.map(|running| a_terminal(of, running, held.clone())));
+                        match beside {
+                            Some(beside) if awaited => links.push(a_board_link(
+                                Some(beside),
+                                Shown::EndUnconfirmed,
+                                Action::PersonStopThenStart,
+                            )),
+                            Some(beside) => terminals.push(a_terminal(Some(beside), true, None)),
+                            None => {}
+                        }
+                        links.sort_by(|a, b| a.task.cmp(&b.task));
+                        terminals.sort_by(|a, b| a.task.cmp(&b.task));
+                        let member = MemberView {
+                            held: held.filter(|_| is_first),
+                            board_links: Some(links),
+                            terminals,
+                            cooldown_reason: None,
+                            running: false,
+                            ..a_member(name, role)
+                        };
+                        let tasks = if of.is_some() { vec![task("T-1"), task("T-2")] } else { Vec::new() };
+                        let text = board_as(&BoardView { members: vec![member], tasks, ..a_board() }, reader, 0);
+                        let case = format!("{of:?} screen={screen:?} older={older} awaited={awaited}: {text}");
+
+                        let action = if screen.is_some() { look.as_str() } else { none };
+                        let words = format!("  board link {word}{on}{more} · {action}");
+                        assert_eq!(text.matches(&words).count(), 1, "{case}");
+                        assert_eq!(text.matches(&format!("board link {word}")).count(), 1, "{case}");
+                        assert_eq!(text.matches(NOT_CONNECTED).count(), usize::from(!more.is_empty()), "{case}");
+                        assert_eq!(text.contains("no screen is available"), screen.is_none(), "{case}");
+                        // A terminal that is not the first, and has no pane, has no `held` to say.
+                        // The first's is the member's too: said there again where it has a line.
+                        let has_held = is_first || screen.is_some();
+                        let also_on_its_line = is_first && screen.is_some() && beside.is_some();
+                        let times = usize::from(has_held) + usize::from(also_on_its_line);
+                        assert_eq!(text.matches(why).count(), times, "{case}");
+                        assert_eq!(text.contains(&format!("  held: {why}  board link ")), has_held, "{case}");
+                        // No other command comes with it: only the awaited one's stop and start.
+                        assert_eq!(text.matches("cf4 team ").count(), usize::from(person && awaited) * 2, "{case}");
+                        assert_eq!(text.contains("board link restart held"), awaited, "{case}");
+                        assert!(person || !text.contains("cf4 "), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// `BC-13`: a later task's terminal that is lost, or not verified, and has no pane, beside its
+    /// member's first that works, and another member's in the same state that has one. The entry is
+    /// of that member and that task, and sends nobody to the sibling's screen. The sibling's own
+    /// reason stays the sibling's. No restart, retry or Resume is promised, a Start is not advised,
+    /// and one not verified is not said to be lost or to have failed.
+    #[test]
+    fn a_later_terminal_with_no_screen_is_said_as_itself_beside_its_sibling() {
+        use BoardLinkAction as Action;
+        use BoardLinkState as Shown;
+        let task = |id: &str, assignee: &str| TaskView {
+            id: id.to_owned(),
+            state: TaskState::Working,
+            assignee: Some(assignee.to_owned()),
+            ..a_task()
+        };
+        for person in [true, false] {
+            let reader = if person { Reader::PERSON } else { Reader::of(Some(MemberRole::Lead), Channel::Mcp) };
+            let (none, runs, look) = if person {
+                (NO_SCREEN, "reports nothing; see: cf4 screen", "see: cf4 screen w2 T-3")
+            } else {
+                (NO_SCREEN_FOR_AN_AGENT, "reports nothing", "only the user can inspect the terminal")
+            };
+            let runs = |name: &str| if person { format!("{runs} {name}") } else { runs.to_owned() };
+            for (state, word, more, head) in [
+                (Shown::Lost, "lost", String::new(), "board link lost"),
+                (Shown::Unverified, "unverified", format!(": {NOT_CONNECTED}"), NOT_CONNECTED),
+            ] {
+                for own in [None, Some(UNSENT)] {
+                    // As the host has it: the member's summary is of its first terminal, T-1's.
+                    let first = a_terminal(Some("T-1"), true, own.map(str::to_owned));
+                    let w1 = MemberView {
+                        pane_id: Some(first.pane_id.clone()),
+                        running: true,
+                        held: first.held.clone(),
+                        terminals: vec![first],
+                        board_links: Some(vec![a_board_link(Some("T-2"), state, Action::PersonInspect)]),
+                        cooldown_reason: None,
+                        ..a_member("w1", MemberRole::Worker)
+                    };
+                    let its = a_terminal(Some("T-3"), true, Some(format!("{head}; {look}")));
+                    let w2 = MemberView {
+                        pane_id: Some(its.pane_id.clone()),
+                        running: true,
+                        held: its.held.clone(),
+                        terminals: vec![its],
+                        board_links: Some(vec![a_board_link(Some("T-3"), state, Action::PersonInspect)]),
+                        cooldown_reason: None,
+                        ..a_member("w2", MemberRole::Worker)
+                    };
+                    let tasks = vec![task("T-1", "w1"), task("T-2", "w1"), task("T-3", "w2")];
+                    let text = board_as(&BoardView { members: vec![w1, w2], tasks, ..a_board() }, reader, 0);
+                    let team = text.split_once("Team\n").unwrap().1.split_once("Tasks\n").unwrap().0;
+                    // Its sibling alone is why the member is held, or not.
+                    let (is, held) = match own {
+                        Some(own) => ("held", format!("held: {own}  ")),
+                        None => ("busy", String::new()),
+                    };
+                    let want = format!(
+                        "  w1  standard worker  pi  {is} on T-1, T-2 ({})  {held}board link {word} on T-2{more} · {none}\n  \
+                         w2  standard worker  pi  held on T-3 ({})  board link {word} on T-3{more} · {look}\n",
+                        runs("w1"),
+                        runs("w2"),
+                    );
+                    assert_eq!(team, want, "person={person}");
+                    let said = team.to_lowercase();
+                    for never in ["starts its terminal again", "restart", "retry", "resume", "cf4 team", "cf4 project"]
+                    {
+                        assert!(!said.contains(never), "{never}: {team}");
+                    }
+                    for another in ["cf4 screen w1 T-1", "cf4 screen w1 T-2"] {
+                        assert!(!team.contains(another), "{another}: {team}");
+                    }
+                    if state == Shown::Unverified {
+                        let rest = said.replace("not proof of failure", "");
+                        assert!(!rest.contains("lost") && !rest.contains("fail"), "{team}");
+                    }
+                    assert!(person || !team.contains("cf4 "), "{team}");
+                }
+            }
+        }
+    }
+
+    /// `BC-13`, `B8`: the host keeps a member's summary (`pane_id`, `running`, `status`, `held`) of
+    /// its first terminal, its oldest task's, also once that terminal's pane is gone, and lists in
+    /// `terminals` only those that have one. A later task's terminal that is then the only one
+    /// listed is not the one the member's line says: it has a line of its own, with its own
+    /// status, `held` and board link, said once, as it had beside the first. The first's link
+    /// stays on the member's line and names no screen. The shapes are made here as the host's
+    /// `member_view` makes them (its words from the same `board_link_reason`), for the person and
+    /// for a team member, from today's host and from one that sends no entries; no host is run.
+    #[test]
+    fn a_later_terminal_left_alone_after_the_first_is_removed_keeps_its_own_line() {
+        use BoardLinkAction as Action;
+        use BoardLinkState as Shown;
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Second {
+            Unsent,
+            Exited,
+            Status,
+            Linked,
+        }
+        let task = |id: &str| TaskView {
+            id: id.to_owned(),
+            state: TaskState::Working,
+            assignee: Some("w1".to_owned()),
+            ..a_task()
+        };
+        let tasks = || vec![task("T-1"), task("T-2")];
+        let team_of = |text: &str| text.split_once("Team\n").unwrap().1.split_once("Tasks\n").unwrap().0.to_owned();
+        let stop = |person: bool| {
+            if person {
+                "run cf4 team stop w1 to stop all its terminals. Run cf4 team start w1 only after the board confirms \
+                 all have stopped"
+            } else {
+                "only the user can stop all its terminals and start it again after the board confirms all have stopped"
+            }
+        };
+        for person in [true, false] {
+            let reader = if person { Reader::PERSON } else { Reader::of(Some(MemberRole::Lead), Channel::Mcp) };
+            let none = if person { NO_SCREEN } else { NO_SCREEN_FOR_AN_AGENT };
+            let (reports, check) = if person {
+                ("reports nothing; see: cf4 screen w1 T-2", "check its prompt: cf4 screen w1 T-2")
+            } else {
+                ("reports nothing", "only the user can inspect the terminal")
+            };
+            for (first_state, first_action, first_words) in [
+                (Shown::Lost, Action::PersonInspect, format!("board link lost on T-1 · {none}")),
+                (
+                    Shown::Unverified,
+                    Action::PersonInspect,
+                    format!("board link unverified on T-1: {NOT_CONNECTED} · {none}"),
+                ),
+                // As the host's own test has it: the first's end is awaited, and it has no pane.
+                (
+                    Shown::EndUnconfirmed,
+                    Action::PersonStopThenStart,
+                    format!(
+                        "board link restart held on T-1: its previous terminal could not be confirmed stopped · {}",
+                        stop(person)
+                    ),
+                ),
+            ] {
+                let guarded = first_state == Shown::EndUnconfirmed;
+                let first_link = a_board_link(Some("T-1"), first_state, first_action);
+                for second in [Second::Unsent, Second::Exited, Second::Status, Second::Linked] {
+                    let exited = match (guarded, person) {
+                        (true, _) => "terminal exited while T-2 is in progress".to_owned(),
+                        (false, true) => {
+                            "terminal exited while T-2 is in progress; restart with: cf4 team start w1".to_owned()
+                        }
+                        (false, false) => {
+                            "terminal exited while T-2 is in progress; a message to @w1 about T-2 restarts it"
+                                .to_owned()
+                        }
+                    };
+                    let (running, status, own) = match second {
+                        Second::Unsent | Second::Linked => (true, None, Some(UNSENT.to_owned())),
+                        Second::Exited => (false, None, Some(exited.clone())),
+                        Second::Status => (true, Some(osc(ProgramState::Blocked, Some("approve the edit"))), None),
+                    };
+                    let second_link = (second == Second::Linked)
+                        .then(|| a_board_link(Some("T-2"), Shown::PromptHeld, Action::PersonInspect));
+                    // The host's: its board link's reason first, naming the screen it has, then its own.
+                    let second_held = match (&second_link, &own) {
+                        (Some(link), own) => {
+                            let reason = board_link_reason(link, "w1", person, true);
+                            Some(own.as_ref().map_or_else(|| reason.clone(), |own| format!("{reason}; {own}")))
+                        }
+                        (None, own) => own.clone(),
+                    };
+                    let second_terminal = cf_proto::TerminalView {
+                        status: status.clone(),
+                        ..a_terminal(Some("T-2"), running, second_held.clone())
+                    };
+                    for entries in [true, false] {
+                        let links: Vec<BoardLinkView> =
+                            [Some(first_link.clone()), second_link.clone()].into_iter().flatten().collect();
+                        let board_links = entries.then_some(links);
+                        let case = format!("person={person} {first_state:?} {second:?} entries={entries}");
+                        let render = |member: MemberView| {
+                            let view = BoardView { members: vec![member], tasks: tasks(), ..a_board() };
+                            team_of(&board_as(&view, reader, 0))
+                        };
+
+                        // T-2's own line, as it is beside the first and once it is alone.
+                        let its_held = if entries { own.clone() } else { second_held.clone() };
+                        let mut second_line = format!(
+                            "    T-2's terminal: {}",
+                            match second {
+                                Second::Status => "blocked: approve the edit",
+                                // Listed with its pane, and not running: it ended, its last screen kept.
+                                Second::Exited => "ended",
+                                Second::Unsent | Second::Linked => reports,
+                            }
+                        );
+                        if let Some(held) = &its_held {
+                            let _ = write!(second_line, "  held: {held}");
+                        }
+                        if entries && second == Second::Linked {
+                            let _ = write!(
+                                second_line,
+                                "  board link held on T-2: the board typed its first message but did not enter it \
+                                 · {check}"
+                            );
+                        }
+                        second_line.push('\n');
+
+                        // Before: T-1's terminal runs, with a screen; both have a line of their own.
+                        if !guarded {
+                            let first_held = Some(board_link_reason(&first_link, "w1", person, true));
+                            let first = a_terminal(Some("T-1"), true, first_held.clone());
+                            let before = render(MemberView {
+                                pane_id: Some(first.pane_id.clone()),
+                                running: true,
+                                held: first_held,
+                                terminals: vec![first, second_terminal.clone()],
+                                board_links: board_links.clone(),
+                                cooldown_reason: None,
+                                ..a_member("w1", MemberRole::Worker)
+                            });
+                            assert!(before.contains(&second_line), "{case}: {before}");
+                            assert!(before.contains("\n    T-1's terminal: "), "{case}: {before}");
+                        }
+
+                        // After: T-1's pane is gone; the member's summary is still T-1's, with
+                        // no pane, nothing running, no status, and its link's reason with no screen.
+                        let after = render(MemberView {
+                            pane_id: None,
+                            running: false,
+                            status: None,
+                            held: Some(board_link_reason(&first_link, "w1", person, false)),
+                            terminals: vec![second_terminal.clone()],
+                            board_links,
+                            cooldown_reason: None,
+                            ..a_member("w1", MemberRole::Worker)
+                        });
+                        let first_said = if entries {
+                            first_words.clone()
+                        } else {
+                            format!("held: {}", board_link_reason(&first_link, "w1", person, false))
+                        };
+                        let want = format!("  w1  standard worker  pi  held on T-1, T-2  {first_said}\n{second_line}");
+                        assert_eq!(after, want, "{case}");
+
+                        // Each thing is said once, of its own terminal; no screen of the first's.
+                        if entries {
+                            let links_said = 1 + usize::from(second == Second::Linked);
+                            assert_eq!(after.matches(" · ").count(), links_said, "{case}: {after}");
+                            assert_eq!(after.matches("board link ").count(), links_said, "{case}: {after}");
+                        }
+                        if let Some(own) = &own {
+                            assert_eq!(after.matches(own.as_str()).count(), 1, "{case}: {after}");
+                        }
+                        assert!(!after.contains("cf4 screen w1 T-1"), "{case}: {after}");
+                        assert!(!after.contains("cf4 screen w1)") && !after.contains("cf4 screen w1\n"), "{case}");
+                        // While an end is awaited, a Start is said only as the Stop's, and once.
+                        if guarded {
+                            assert_eq!(after.matches("cf4 team start").count(), usize::from(person), "{case}: {after}");
+                        }
+                        assert!(person || !after.contains("cf4 "), "{case}: {after}");
+                    }
+                }
+            }
+
+            // Controls: the one task terminal listed is the one the member's line says.
+            let only_line = |member: MemberView, tasks: Vec<TaskView>| {
+                let view = BoardView { members: vec![member], tasks, ..a_board() };
+                let team = team_of(&board_as(&view, reader, 0));
+                assert!(!team.contains("'s terminal: "), "person={person}: {team}");
+                assert_eq!(team.matches(UNSENT).count(), 1, "person={person}: {team}");
+                team
+            };
+            // Only the first is listed (T-2 has no pane): its own reasons are the member's.
+            let first = a_terminal(Some("T-1"), true, Some(UNSENT.to_owned()));
+            let team = only_line(
+                MemberView {
+                    pane_id: Some(first.pane_id.clone()),
+                    held: first.held.clone(),
+                    terminals: vec![first.clone()],
+                    board_links: Some(vec![a_board_link(Some("T-2"), Shown::Lost, Action::PersonInspect)]),
+                    cooldown_reason: None,
+                    ..a_member("w1", MemberRole::Worker)
+                },
+                tasks(),
+            );
+            assert!(team.contains(&format!("  held: {UNSENT}  board link lost on T-2 · {none}\n")), "{team}");
+            // One task, one terminal (`B8`).
+            only_line(
+                MemberView {
+                    pane_id: Some(first.pane_id.clone()),
+                    held: first.held.clone(),
+                    terminals: vec![first],
+                    cooldown_reason: None,
+                    ..a_member("w1", MemberRole::Worker)
+                },
+                vec![task("T-1")],
+            );
+            // A standing seat's own terminal, which has no task.
+            let own = a_terminal(None, true, Some(UNSENT.to_owned()));
+            only_line(
+                MemberView {
+                    pane_id: Some(own.pane_id.clone()),
+                    held: own.held.clone(),
+                    terminals: vec![own],
+                    cooldown_reason: None,
+                    ..a_member("chief", MemberRole::Chief)
+                },
+                Vec::new(),
+            );
+
+            // Only an ended pane's line says it ended: one of a member the person stopped says
+            // so, and the member's own summary still says a start that is under way.
+            let ended = a_terminal(Some("T-2"), false, None);
+            let stopped = MemberView {
+                pane_id: None,
+                running: false,
+                stopped: true,
+                terminals: vec![ended.clone()],
+                cooldown_reason: None,
+                ..a_member("w1", MemberRole::Worker)
+            };
+            let view = BoardView { members: vec![stopped], tasks: tasks(), ..a_board() };
+            let team = team_of(&board_as(&view, reader, 0));
+            assert!(team.contains("  paused on T-1, T-2 (paused by person)"), "person={person}: {team}");
+            assert!(team.ends_with("\n    T-2's terminal: paused by person\n"), "person={person}: {team}");
+            let starting = MemberView {
+                pane_id: None,
+                running: false,
+                terminals: Vec::new(),
+                cooldown_reason: None,
+                ..a_member("w1", MemberRole::Worker)
+            };
+            let view = BoardView { members: vec![starting], tasks: vec![task("T-1")], ..a_board() };
+            let team = team_of(&board_as(&view, reader, 0));
+            assert_eq!(team, "  w1  standard worker  pi  busy on T-1 (starting)\n", "person={person}");
+        }
+    }
+
+    /// `BC-13`: only the very words of this link's reason are taken off `held`, with or without
+    /// a screen: those that name a screen there is not are an older host's for the same entry.
+    /// Those of another task's, another state's or another reader's are kept whole.
+    #[test]
+    fn an_older_hosts_screen_words_are_taken_off_only_word_for_word() {
+        let agent = Reader::of(Some(MemberRole::Chief), Channel::Mcp);
+        for reader in [Reader::PERSON, agent] {
+            let (none, look) = if reader.person {
+                (NO_SCREEN, "see: cf4 screen w1 T-1")
+            } else {
+                (NO_SCREEN_FOR_AN_AGENT, "only the user can inspect the terminal")
+            };
+            let link = a_board_link(Some("T-1"), BoardLinkState::Lost, BoardLinkAction::PersonInspect);
+            let own = |held: &str, screen: bool| {
+                let w1 = with_screen("w1", Some("T-1"), screen);
+                held_beside_link(Some(held), Some(&link), &w1, reader).map(str::to_owned)
+            };
+            for said in [none, look] {
+                let reason = format!("board link lost; {said}");
+                assert_eq!(own(&reason, false), None);
+                assert_eq!(own(&format!("{reason}; {UNSENT}"), false).as_deref(), Some(UNSENT));
+                for other in [format!("{reason}x"), format!("now {reason}"), format!("{reason} {UNSENT}")] {
+                    assert_eq!(own(&other, false), Some(other.clone()));
+                }
+            }
+            assert_eq!(own(&format!("board link lost; {look}; {UNSENT}"), true).as_deref(), Some(UNSENT));
+            for other in [
+                "board link lost; see: cf4 screen w1 T-2".to_owned(),
+                "board link lost; see: cf4 screen w1".to_owned(),
+                format!("board link restart failed; {none}"),
+                format!("board link restart failed; {look}"),
+                "board link lost".to_owned(),
+            ] {
+                assert_eq!(own(&other, false), Some(other.clone()));
+                assert_eq!(own(&other, true), Some(other.clone()));
+            }
+        }
+    }
+
+    /// `BC-13`: an older host's words for a terminal whose end is not confirmed are the same
+    /// reason, and taken off `held` beside the entry: whole, of this member, to this reader, and of
+    /// this entry's state and action. The terminal's own reason after them is always kept, and
+    /// what to do is said once, in today's words.
+    #[test]
+    fn an_older_hosts_stop_words_are_taken_off_only_word_for_word() {
+        use BoardLinkAction as Action;
+        use BoardLinkState as Shown;
+        let head = "board link restart held; its previous terminal could not be confirmed stopped";
+        let for_person = |name: &str| {
+            format!(
+                "stop it, then start it: cf4 team stop {name}, then cf4 team start {name} (this stops all its \
+                 terminals)"
+            )
+        };
+        let for_agent = "only the user can stop it and start it".to_owned();
+        let agent = Reader::of(Some(MemberRole::Lead), Channel::Mcp);
+        for (reader, older, another_readers) in
+            [(Reader::PERSON, for_person("w1"), &for_agent), (agent, for_agent.clone(), &for_person("w1"))]
+        {
+            for (task, screen) in [(Some("T-1"), false), (Some("T-1"), true), (None, false)] {
+                let link = a_board_link(task, Shown::EndUnconfirmed, Action::PersonStopThenStart);
+                let w1 = with_screen("w1", task, screen);
+                let own = |held: &str, link: &BoardLinkView| {
+                    held_beside_link(Some(held), Some(link), &w1, reader).map(str::to_owned)
+                };
+                let [.., (_, _, today), _] = host_reasons("w1", task, reader.person);
+                for reason in [today, format!("{head}; {older}")] {
+                    assert_eq!(own(&reason, &link), None);
+                    for its in [UNSENT, "stopped by you", "one thing; and another"] {
+                        assert_eq!(own(&format!("{reason}; {its}"), &link).as_deref(), Some(its), "{reason}");
+                    }
+                    for other in [format!("{reason}x"), format!("now {reason}"), format!("{reason} {UNSENT}")] {
+                        assert_eq!(own(&other, &link), Some(other.clone()));
+                    }
+                    // Another entry's: nothing is taken for this one's.
+                    for (state, action) in [
+                        (Shown::Restarting, Action::None),
+                        (Shown::RestartFailed, Action::PersonInspect),
+                        (Shown::Lost, Action::PersonStopThenStart),
+                        (Shown::EndUnconfirmed, Action::PersonInspect),
+                    ] {
+                        let other = a_board_link(task, state, action);
+                        assert_eq!(own(&reason, &other).as_ref(), Some(&reason), "{state:?} {action:?}");
+                    }
+                }
+                for other in [
+                    // Another reader's, another member's, another state's, and half of it.
+                    format!("{head}; {another_readers}"),
+                    format!("{head}; {}", for_person("w2")),
+                    format!("board link lost; {older}"),
+                    older.clone(),
+                    head.to_owned(),
+                    format!("{head}; stop it, then start it: cf4 team stop w1, then cf4 team start w1"),
+                ] {
+                    assert_eq!(own(&other, &link), Some(other.clone()));
+                }
+
+                // On the board: today's words once, the terminal's own reason, and no more.
+                let role = if task.is_some() { MemberRole::Worker } else { MemberRole::Lead };
+                let member = MemberView {
+                    held: Some(format!("{head}; {older}; {UNSENT}")),
+                    board_links: Some(vec![link.clone()]),
+                    cooldown_reason: None,
+                    ..a_member("w1", role)
+                };
+                let words = super::board_link_words(&link, &member, reader);
+                let tasks: Vec<_> =
+                    task.map(|_| TaskView { state: TaskState::Working, ..a_task() }).into_iter().collect();
+                let text = board_as(&BoardView { members: vec![member], tasks, ..a_board() }, reader, 0);
+                assert!(text.contains(&format!("  held: {UNSENT}  {words}\n")), "{text}");
+                assert_eq!(text.matches("only after the board confirms").count(), usize::from(reader.person), "{text}");
+                assert!(!text.contains(&older) && !text.contains(head), "{text}");
+                assert!(reader.person || !text.contains("cf4 "), "{text}");
+            }
+        }
+    }
+
+    /// `BC-13`: while the end of one of a member's terminals is awaited, even of a task it holds
+    /// no more, its cooldown is said without the Start that clears it, as a Start is of the
+    /// whole member. What to do is said once, by the link; `held` is kept as the host sent it,
+    /// and another member's line as ever. With no end awaited, the Start is said again.
+    #[test]
+    fn a_cooldowns_start_is_not_said_while_an_end_is_awaited() {
+        use BoardLinkAction as Action;
+        use BoardLinkState as Shown;
+        let start = "cf4 team start w1";
+        let board_of = |links: Option<Vec<BoardLinkView>>, holds: bool, stopped: bool, reader| {
+            // An older host's words: not this reader's to take apart.
+            let held = stopped.then(|| "stopped by you; ask again".to_owned());
+            let w1 = MemberView { board_links: links, stopped, held, ..a_member("w1", MemberRole::Worker) };
+            let tasks = if holds { vec![TaskView { state: TaskState::Working, ..a_task() }] } else { Vec::new() };
+            let members = vec![w1, a_member("w2", MemberRole::Worker)];
+            let text = board_as(&BoardView { members, tasks, ..a_board() }, reader, 0);
+            let line = |name: &str| text.lines().find(|line| line.starts_with(name)).unwrap().to_owned();
+            let other = "cooling down (quota exhausted)";
+            let clear = if reader.person { "  (clear with: cf4 team start w2)" } else { "" };
+            assert!(line("  w2").ends_with(&format!("{other}{clear}")), "{text}");
+            line("  w1")
+        };
+        let agent = Reader::of(Some(MemberRole::Lead), Channel::Cli);
+        for (holds, stopped) in [(true, false), (false, false), (true, true), (false, true)] {
+            for (state, action, _) in host_reasons("w1", None, true) {
+                for task in [Some("T-1"), Some("T-9"), None] {
+                    let link = a_board_link(task, state, action);
+                    let case = format!("{state:?} {task:?} holds={holds} stopped={stopped}");
+                    let line = board_of(Some(vec![link.clone()]), holds, stopped, Reader::PERSON);
+                    assert!(line.contains("quota exhausted"), "{case}: {line}");
+                    assert!(!stopped || line.contains("  held: stopped by you; ask again"), "{case}: {line}");
+                    let awaited = matches!(state, Shown::EndUnconfirmed | Shown::Restarting);
+                    assert_eq!(line.contains("(clear with: "), !awaited, "{case}: {line}");
+                    let starts = usize::from(!awaited || action == Action::PersonStopThenStart);
+                    assert_eq!(line.matches(start).count(), starts, "{case}: {line}");
+                    assert_eq!(
+                        line.matches(&super::board_link_words(&link, &worker_member(), Reader::PERSON)).count(),
+                        1,
+                        "{case}"
+                    );
+                    let line = board_of(Some(vec![link]), holds, stopped, agent);
+                    assert!(line.contains("quota exhausted") && !line.contains("cf4 team"), "{case}: {line}");
+                }
+            }
+            for links in [None, Some(Vec::new())] {
+                let line = board_of(links, holds, stopped, Reader::PERSON);
+                assert!(line.ends_with("(clear with: cf4 team start w1)"), "{line}");
+            }
+        }
+    }
+
+    /// `BC-13`: the reply to a Stop whose member still has an end awaited says so from its typed
+    /// entry, whether or not the Stop itself ended all it found, and does not go on to a bare
+    /// Start. With none awaited it reads as ever.
+    #[test]
+    fn a_stop_that_awaits_an_end_does_not_advise_a_bare_start() {
+        use BoardLinkAction as Action;
+        use BoardLinkState as Shown;
+        let stopped = |links: Option<Vec<BoardLinkView>>, all_ended| {
+            let member = MemberView { stopped: true, board_links: links, ..worker_member() };
+            reply(&BoardReply::MemberStopped { member, all_ended })
+        };
+        let ordinary = [
+            "w1 is stopped: its terminal is ended, and it is not started again until you run: cf4 team start w1\n",
+            "w1 is stopped, and is not started again until you run: cf4 team start w1\n\
+             Not everything its terminal started is seen to be gone: something could not be \
+             ended, or the board could not tell.\n",
+        ];
+        let unseen = "Not everything its terminal started is seen to be gone: something could not be ended, or the \
+                      board could not tell.\n";
+        let words = |on: &str| {
+            format!(
+                "  board link restart held on {on}: its previous terminal could not be confirmed stopped · run cf4 \
+                 team stop w1 to stop all its terminals. Run cf4 team start w1 only after the board confirms all have \
+                 stopped\n"
+            )
+        };
+        let awaited = a_board_link(Some("T-1"), Shown::EndUnconfirmed, Action::PersonStopThenStart);
+        let lost = a_board_link(Some("T-2"), Shown::Lost, Action::PersonInspect);
+        for (all_ended, ordinary) in [(true, ordinary[0]), (false, ordinary[1])] {
+            for links in [None, Some(Vec::new()), Some(vec![lost.clone()])] {
+                assert_eq!(stopped(links, all_ended), ordinary);
+            }
+            let unseen = if all_ended { "" } else { unseen };
+            let said = stopped(Some(vec![awaited.clone(), lost.clone()]), all_ended);
+            assert_eq!(said, format!("w1 is stopped.\n{unseen}{}", words("T-1")));
+            let restarting = a_board_link(Some("T-1"), Shown::Restarting, Action::None);
+            let said = stopped(Some(vec![restarting]), all_ended);
+            assert!(said.starts_with("w1 is stopped.\n") && !said.contains("cf4 team"), "{said}");
+        }
+    }
+
+    /// `BC-13`, `BC-A25`, `BC-A27`, `BC-A30`: the board and its status lines say each terminal's
+    /// board link once, from its typed entry, with its member and its task: a Chief's own, one
+    /// with nothing unread, a sibling that is not the first, and one with no pane, to the person
+    /// and to a team member. A board with no entries, or empty lists, reads as before.
+    #[test]
+    fn board_link_words_on_the_board_and_status_lines() {
+        let view = |person: bool| {
+            // An entry, and the `held` the host sends with it.
+            let link = |task: &str, state, action| a_board_link(Some(task), state, action);
+            let held = |name: &str, task: Option<&str>, state: BoardLinkState, own: Option<&str>| {
+                let (_, _, reason) =
+                    host_reasons(name, task, person).into_iter().find(|(of, _, _)| *of == state).unwrap();
+                Some(own.map_or_else(|| reason.clone(), |own| format!("{reason}; {own}")))
+            };
+            let member = |name: &str, role, links| MemberView {
+                board_links: Some(links),
+                cooldown_reason: None,
+                ..a_member(name, role)
+            };
+            let task = |id: &str, assignee: &str| TaskView {
+                id: id.to_owned(),
+                title: format!("Do {id}"),
+                state: TaskState::Working,
+                assignee: Some(assignee.to_owned()),
+                ..a_task()
+            };
+            let terminal = |id: &str, held: Option<String>| a_terminal(Some(id), true, held);
+            use BoardLinkAction as Action;
+            use BoardLinkState as Shown;
+
+            // A Chief's own terminal, which has no task.
+            let mut chief =
+                member("chief", MemberRole::Chief, vec![a_board_link(None, Shown::Lost, Action::PersonInspect)]);
+            chief.held = held("chief", None, Shown::Lost, None);
+            chief.terminals = vec![a_terminal(None, true, chief.held.clone())];
+            // One terminal, nothing unread; its sibling T-2 has no pane, so no line of its own.
+            let mut w1 = member(
+                "w1",
+                MemberRole::Worker,
+                vec![
+                    link("T-1", Shown::AwaitingReceipt, Action::None),
+                    link("T-2", Shown::EndUnconfirmed, Action::PersonStopThenStart),
+                ],
+            );
+            w1.held = held("w1", Some("T-1"), Shown::AwaitingReceipt, None);
+            w1.terminals = vec![terminal("T-1", w1.held.clone())];
+            // Two terminals, each on its own line; T-5 has no pane.
+            let mut w2 = member(
+                "w2",
+                MemberRole::Worker,
+                vec![
+                    link("T-3", Shown::PromptHeld, Action::PersonInspect),
+                    link("T-4", Shown::Lost, Action::PersonInspect),
+                    link("T-5", Shown::RestartFailed, Action::PersonInspect),
+                ],
+            );
+            w2.unread = 2;
+            w2.held = held("w2", Some("T-3"), Shown::PromptHeld, Some(UNSENT));
+            w2.terminals =
+                vec![terminal("T-3", w2.held.clone()), terminal("T-4", held("w2", Some("T-4"), Shown::Lost, None))];
+            // The first terminal has no entry: its own reason is not its sibling's link.
+            let mut w3 =
+                member("w3", MemberRole::Worker, vec![link("T-7", Shown::Lost, Action::BoardRestartsWhenSafe)]);
+            w3.held = Some(UNSENT.to_owned());
+            w3.terminals = vec![terminal("T-6", w3.held.clone())];
+            BoardView {
+                members: vec![chief, w1, w2, w3],
+                tasks: [("T-1", "w1"), ("T-2", "w1"), ("T-3", "w2"), ("T-4", "w2"), ("T-5", "w2"), ("T-6", "w3")]
+                    .into_iter()
+                    .chain([("T-7", "w3")])
+                    .map(|(id, assignee)| task(id, assignee))
+                    .collect(),
+                ..a_board()
+            }
+        };
+        let team = |text: String| {
+            let team = text.split_once("Team\n").unwrap().1.split_once("Tasks\n").unwrap().0;
+            team.lines().map(str::to_owned).collect::<Vec<_>>()
+        };
+        let person = team(board(&view(true)));
+        let agent = team(board_for(&view(false), Some(MemberRole::Lead), Channel::Mcp));
+        let restart = "the board starts its terminal again on the same task once, when nothing is in flight";
+        assert_eq!(
+            person,
+            [
+                "  chief  chief (own hands: off)  pi  reports nothing; see: cf4 screen chief  board link lost · see: \
+                 cf4 screen chief",
+                "  w1  standard worker  pi  busy on T-1, T-2 (reports nothing; see: cf4 screen w1)  board link connected \
+                 on T-1: its first message is not read yet  board link restart held on T-2: its previous terminal could \
+                 not be confirmed stopped · run cf4 team stop w1 to stop all its terminals. Run cf4 team start w1 \
+                 only after the board confirms all have stopped",
+                "  w2  standard worker  pi  held on T-3, T-4, T-5 (reports nothing; see: cf4 screen w2)  2 unread  held: \
+                 you have unsent text in its terminal  board link restart failed on T-5 · no screen is available; check \
+                 this member's status and holds on the Board",
+                "    T-3's terminal: reports nothing; see: cf4 screen w2 T-3  held: you have unsent text in its terminal  \
+                 board link held on T-3: the board typed its first message but did not enter it · check its prompt: cf4 \
+                 screen w2 T-3",
+                "    T-4's terminal: reports nothing; see: cf4 screen w2 T-4  board link lost on T-4 · see: cf4 \
+                 screen w2 T-4",
+                &format!(
+                    "  w3  standard worker  pi  held on T-6, T-7 (reports nothing; see: cf4 screen w3)  held: you have \
+                     unsent text in its terminal  board link lost on T-7 · {restart}"
+                ),
+            ]
+        );
+        assert_eq!(
+            agent,
+            [
+                "  chief  chief (own hands: off)  pi  reports nothing  board link lost · only the user can inspect the \
+                 terminal",
+                "  w1  standard worker  pi  busy on T-1, T-2 (reports nothing)  board link connected on T-1: its first \
+                 message is not read yet  board link restart held on T-2: its previous terminal could not be confirmed \
+                 stopped · only the user can stop all its terminals and start it again after the board confirms all \
+                 have stopped",
+                "  w2  standard worker  pi  held on T-3, T-4, T-5 (reports nothing)  2 unread  held: you have unsent \
+                 text in its terminal  board link restart failed on T-5 · no screen is available; only the user can \
+                 check this member's status and holds on the Board",
+                "    T-3's terminal: reports nothing  held: you have unsent text in its terminal  board link held on T-3: \
+                 the board typed its first message but did not enter it · only the user can inspect the terminal",
+                "    T-4's terminal: reports nothing  board link lost on T-4 · only the user can inspect the terminal",
+                &format!(
+                    "  w3  standard worker  pi  held on T-6, T-7 (reports nothing)  held: you have unsent text in its \
+                     terminal  board link lost on T-7 · {restart}"
+                ),
+            ]
+        );
+
+        // No entries, or empty lists: `held` is all there is, whole, as from an older host.
+        let with = |links: Option<Vec<BoardLinkView>>| {
+            let mut view = view(true);
+            for member in &mut view.members {
+                member.board_links = links.clone();
+            }
+            board(&view)
+        };
+        let none = with(None);
+        assert_eq!(none, with(Some(Vec::new())));
+        assert!(none.contains("  held: board link lost; see: cf4 screen chief\n"), "{none}");
+        assert!(none.contains("  held: board link connected; its first message is not read yet\n"), "{none}");
     }
 }

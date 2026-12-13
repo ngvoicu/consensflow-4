@@ -10,7 +10,7 @@ import type { TaskState } from "../bindings/TaskState";
 import type { TaskView } from "../bindings/TaskView";
 import { roleName, TAKING_ROLES, TIERS } from "./projectForms";
 import { hasTier } from "./roles";
-import { asTerminal, columnOf, inHand, taskTerminals } from "./words";
+import { asTerminal, columnOf, heldBesideLink, inHand, linkNeedsAttention, taskTerminals } from "./words";
 
 /** A row's tasks keyed by Kanban column state. */
 export type Cells = Record<TaskState, TaskView[]>;
@@ -202,9 +202,15 @@ export function groupMarks(board: BoardView, lanes: Lane[]): Array<{ mark: Mark;
       working += 1;
     } else if (state === "blocked") {
       waiting += 1;
-    } else if (
+    }
+    // The band counts members. A sibling's link must survive a working first pane,
+    // but two bad links or a simultaneous harness error still count only once.
+    const withoutPane = !member.paneId && member.boardLinks?.length;
+    if (
+      member.boardLinks?.some(linkNeedsAttention) ||
       state === "error" ||
-      (!member.running && (member.off === "ended" || (!member.off && !member.stopped && member.held !== null && holdsTask(board, member))))
+      (!member.running && ((!withoutPane && member.off === "ended") ||
+        (!member.off && !member.stopped && heldBesideLink(member) !== null && holdsTask(board, member))))
     ) {
       attention += 1;
     }

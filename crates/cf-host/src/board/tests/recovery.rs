@@ -1910,3 +1910,2787 @@ async fn delivery_overlap_sibling_refusal_invalidates_a_pending_command() {
     assert!(!telling.command_ended(1_000, Some(true)));
     assert_eq!(telling.next(1_001, Some(id), false), Step::Run { session: "one".into(), upto: id });
 }
+
+/// BC-11 (`.specs/board-connection`): a terminal whose board link is lost is ended and started
+/// again once, on the same task and conversation, and only where that crosses nothing. Every
+/// terminal here is a child of the test's own, ended for real ([`teardown`]).
+#[cfg(unix)]
+mod lost_link {
+    use super::super::teardown::{assert_kept, inject_unconfirmed, ControlledPane, Ends, Launched, Snapshot, PATIENCE};
+    use super::*;
+    use crate::board::member_link::LinkState;
+    use cf_proto::{BoardLinkAction as Action, BoardLinkState as Shown};
+    use std::sync::atomic::Ordering::SeqCst;
+
+    const WHEN_SAFE: Option<(Shown, Action)> = Some((Shown::Lost, Action::BoardRestartsWhenSafe));
+    const INSPECT: Option<(Shown, Action)> = Some((Shown::Lost, Action::PersonInspect));
+    const FAILED: Option<(Shown, Action)> = Some((Shown::RestartFailed, Action::PersonInspect));
+    const UNCONFIRMED: Option<(Shown, Action)> = Some((Shown::EndUnconfirmed, Action::PersonStopThenStart));
+
+    fn incident(e: &Ends) -> Option<LinkIncident> {
+        e.slot(e.key, |slot| slot.link_incident)
+    }
+
+    /// The notices of a lost link its owner was sent.
+    fn notices(e: &Ends) -> usize {
+        e.rt.board.ledger().unread_for_member(e.owner).unwrap().len()
+    }
+
+    /// The launch of `key`'s that takes its conversation up.
+    fn same_again(e: &Ends, key: PaneKey) -> Launched {
+        Launched { task: key.task.map(|task| task.to_string()), takes_up: Some(e.conversation(key)) }
+    }
+
+    /// Nothing it says of a terminal whose one start is spent has the board start it, or has a
+    /// message do so.
+    fn promises_no_start(e: &Ends) {
+        for viewer in [Viewer::Person, Viewer::Member] {
+            let held = e.rt.member_view(&e.member(), viewer).unwrap().held.unwrap();
+            for promise in ["restarts it", "not started yet", "starts its terminal"] {
+                assert!(!held.contains(promise), "{viewer:?}: {held}");
+            }
+        }
+    }
+
+    /// With one to read, and its loss having stood its time.
+    fn due(role: MemberRole) -> (Ends, ControlledPane, UptimeMs) {
+        let e = Ends::new(role);
+        e.queue(e.key, "Read me.");
+        let (pane, at) = e.lost(e.key);
+        assert_eq!(e.shown(e.key), WHEN_SAFE);
+        (e, pane, at)
+    }
+
+    /// The whole way round by the delivery passes themselves: ended off the pass, started by a
+    /// later one, once. What its member is to read stays as it was and in its order, the same
+    /// task is its own, a sibling's turn is left alone, and nothing is counted or moved.
+    #[tokio::test]
+    async fn relaunch_once_same_task_order_kept() {
+        let e = Ends::new(MemberRole::Worker);
+        let (rt, key, sibling) = (&e.rt, e.key, e.task());
+        let ledger = rt.board.ledger();
+        let spare = member_on(rt, &e.project, "spare", MemberRole::Worker, "stand", None, Some(e.seat));
+        let other = e.pane(sibling);
+        e.connect(&other);
+        e.live(sibling, |live| {
+            live.telling.status(0, Some(ProgramState::Working));
+        });
+        let read = e.queue(sibling, "The sibling's.");
+        ledger.turn_began(e.seat, NOW).unwrap();
+        ledger.turn_read(e.seat, read).unwrap();
+        e.queue(key, "First.");
+        e.queue(key, "Second.");
+        let ahead = rt.board.say_about(&Caller::Person, &e.project, "seat", "Ahead.", key.task).unwrap().id;
+        let (pane, _) = e.lost(key);
+        e.live(key, |live| live.link.as_mut().unwrap().lost_at = Some(UptimeMs::from_raw(1)));
+        assert_eq!((e.shown(key), rt.next_unread(key)), (WHEN_SAFE, Some(ahead)));
+        let before = Snapshot::of(rt, key);
+        assert_eq!(before.unread.len(), 4);
+
+        rt.deliver();
+        assert!(e.slot(key, |slot| slot.live.is_none()), "taken by the pass itself");
+        assert!(ledger.run_grant_lookup(&pane.pass).unwrap().unwrap().revoked_at_ms.is_some());
+        e.until(|e| e.slot(key, |slot| slot.link_start_owed)).await;
+        pane.assert_ended();
+        assert_eq!(e.shown(key), INSPECT, "nothing is promised between the two");
+        assert_kept(&before, &Snapshot::of(rt, key));
+        assert!(e.launches().is_empty());
+
+        e.passes();
+        let again = e.started(key);
+        again.assert_runs();
+        e.passes();
+        let after = Snapshot::of(rt, key);
+        assert_kept(&before, &after);
+        assert_eq!(e.launches(), [same_again(&e, key)]);
+        assert_eq!((after.starts, after.live.len()), (before.starts + 1, before.live.len()));
+        assert_eq!((after.pane(key), after.pane(sibling)), (Some(again.id.as_str()), Some(other.id.as_str())));
+        assert_eq!((after.stop_guard, notices(&e), rt.next_unread(key)), (None, 1, Some(ahead)));
+        assert!(incident(&e).is_some_and(|now| now.noticed && now.relaunched && now.restart_failed.is_none()));
+        let fresh = e.live(key, |live| (live.link.as_ref().unwrap().state, live.first));
+        assert!(matches!(fresh, (LinkState::Pending, FirstAttempt::Unused)), "{fresh:?}");
+        assert!(ledger.open_tasks_of(spare.id).unwrap().is_empty());
+        other.assert_runs();
+
+        // Lost again before anything was read: the same incident, whose one start is spent.
+        e.live(key, |live| {
+            live.telling.status(0, Some(ProgramState::Idle));
+        });
+        let at = e.lose(&again);
+        assert!(rt.lost_links_due(at).is_empty() && !e.recover(&again, at));
+        assert_eq!((e.shown(key), notices(&e)), (INSPECT, 1));
+        again.assert_runs();
+        // A later incident has its own.
+        e.slot(key, |slot| slot.link_incident = None);
+        let at = e.lose(&again);
+        assert!(e.recover(&again, at));
+        again.assert_ended();
+        e.passes();
+        assert_eq!(e.launches(), [same_again(&e, key), same_again(&e, key)]);
+        e.started(key).assert_runs();
+    }
+
+    /// One case for each guard: with that alone in the way nothing is ended and no restart is
+    /// promised; out of the way, it is eligible again, and at the end it is ended and started.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn each_guard_blocks_relaunch() {
+        let e = Ends::new(MemberRole::Worker);
+        let (rt, key, sibling) = (&e.rt, e.key, e.task());
+        let ledger = rt.board.ledger();
+        let task = key.task.unwrap();
+        let queued = e.queue(key, "Read me.");
+        let (pane, at) = e.lost(key);
+        let check = |name: &str| {
+            let before = (Snapshot::of(rt, key), incident(&e), notices(&e));
+            assert!(rt.take_lost_link(key, &pane.id, pane.run_gen, at).is_none(), "{name}");
+            assert_ne!(e.shown(key).map(|(_, action)| action), Some(Action::BoardRestartsWhenSafe), "{name}");
+            assert_eq!((Snapshot::of(rt, key), incident(&e), notices(&e)), before, "{name}");
+            pane.assert_runs();
+        };
+        let eligible = |name: &str| assert_eq!(e.shown(key), WHEN_SAFE, "{name}");
+        eligible("as it is");
+
+        // Evidence: its own run, lost, and for as long as a loss must stand.
+        let before = at.as_u64() - 1;
+        assert!(rt.lost_links_due(UptimeMs::from_raw(before)).is_empty());
+        assert_eq!(rt.lost_links_due(at), [(key, pane.id.clone(), pane.run_gen)]);
+        for (of, id, run_gen, at) in [
+            (key, pane.id.as_str(), pane.run_gen, before),
+            (key, "another", pane.run_gen, at.as_u64()),
+            (key, pane.id.as_str(), pane.run_gen + 1, at.as_u64()),
+            (sibling, pane.id.as_str(), pane.run_gen, at.as_u64()),
+        ] {
+            assert!(rt.take_lost_link(of, id, run_gen, UptimeMs::from_raw(at)).is_none(), "{id} {run_gen} {at}");
+        }
+        let lost = e.live(key, |live| live.link.as_ref().unwrap().state);
+        for state in [LinkState::Pending, LinkState::Unverified, LinkState::Ready] {
+            e.live(key, |live| live.link.as_mut().unwrap().state = state);
+            check(&format!("{state:?}"));
+            e.live(key, |live| live.link.as_mut().unwrap().state = lost);
+        }
+        eligible("lost");
+
+        // In flight, or the person's: by what is known of its telling.
+        type Change = fn(&mut Telling);
+        let tellings: [(&str, Change); 14] = [
+            ("in a turn", |t| _ = t.status(1, Some(ProgramState::Working))),
+            ("a question of its harness's", |t| _ = t.status(1, Some(ProgramState::Blocked))),
+            ("an error", |t| _ = t.status(1, Some(ProgramState::Error))),
+            ("an error that stood", |t| {
+                t.status(1, Some(ProgramState::Error));
+                t.error_stood(true);
+            }),
+            ("no status", |t| *t = Telling::new(Way::Typed { enter_after_ms: 250 }, 0, 0)),
+            ("Entered", |t| {
+                t.line_typed(1, 1);
+                t.enter_pressed(2);
+            }),
+            ("HandedIn", |t| t.handed_in(1, 1)),
+            ("a file being written", |t| t.file_write_started(1, 1)),
+            ("the person's Enter on the board's line", |t| {
+                t.line_typed(1, 1);
+                t.keys(2, b"\r");
+            }),
+            ("a draft of the person's", |t| t.keys(1, b"half a")),
+            ("a draft beside the board's line", |t| {
+                t.line_typed(1, 1);
+                t.keys(2, b"half a");
+            }),
+            ("a screen the person opened", |t| t.keys(1, b"/status\r")),
+            ("a prompt held", |t| t.hold_prompt()),
+            ("the person at it", |t| {
+                t.keys(u64::MAX, b"a");
+                t.keys(u64::MAX, b"\x7f");
+            }),
+        ];
+        for (name, change) in tellings {
+            let kept = e.live(key, |live| live.telling.clone());
+            e.live(key, |live| change(&mut live.telling));
+            check(name);
+            e.live(key, |live| live.telling = kept);
+            eligible(name);
+        }
+        // The board's own line that nobody entered is nobody's.
+        let kept = e.live(key, |live| live.telling.clone());
+        e.live(key, |live| live.telling.line_typed(1, queued));
+        eligible("the board's own line");
+        e.live(key, |live| live.telling = kept);
+
+        // The rest of what is known of the run, and of its slot.
+        type On = fn(&mut LivePane);
+        let runs: [(&str, On, On); 11] = [
+            ("a command running", |l| l.command_running = true, |l| l.command_running = false),
+            ("a refusal looked for", |l| l.refusal_check = true, |l| l.refusal_check = false),
+            ("an error looked at", |l| l.error_check = true, |l| l.error_check = false),
+            ("a quota rest", |l| l.quota_error_until_ms = Some(NOW_EPOCH), |l| l.quota_error_until_ms = None),
+            ("quota, once unread", |l| l.quota_recover_on_unread = true, |l| l.quota_recover_on_unread = false),
+            ("an unread submission", |l| l.submitted_after = Some(1), |l| l.submitted_after = None),
+            (
+                "an early read",
+                |l| {
+                    let (began, deliver_at) = (NOW_EPOCH, UptimeMs::from_raw(1));
+                    l.early_read = Some(EarlyRead { message_id: 1, began, deliver_at, next_line: false });
+                },
+                |l| l.early_read = None,
+            ),
+            (
+                "a read in this turn",
+                |l| l.read_this_turn = Some(Brought { messages: vec![1], brief: None, standing: None }),
+                |l| l.read_this_turn = None,
+            ),
+            (
+                "a first line that waits",
+                |l| l.first = FirstAttempt::LineAwaitingEnter { line: 1 },
+                |l| l.first = FirstAttempt::NotNeeded,
+            ),
+            ("a first line cancelled", |l| l.first = FirstAttempt::Cancelled, |l| l.first = FirstAttempt::Done),
+            (
+                "a first line submitted",
+                |l| l.first = FirstAttempt::Submitted { at: UptimeMs::from_raw(1) },
+                |l| l.first = FirstAttempt::Unused,
+            ),
+        ];
+        for (name, block, lift) in runs {
+            e.live(key, block);
+            check(name);
+            e.live(key, lift);
+            eligible(name);
+        }
+        type Of = fn(&mut TerminalSlot);
+        let slots: [(&str, Of, Of); 9] = [
+            ("being moved", |s| s.moving = true, |s| s.moving = false),
+            (
+                "to its backup at rest",
+                |s| s.move_to_backup_at_rest = Some("why".to_owned()),
+                |s| s.move_to_backup_at_rest = None,
+            ),
+            ("to be started as new", |s| s.start_as_new = true, |s| s.start_as_new = false),
+            ("to be changed at rest", |s| s.change_at_rest = true, |s| s.change_at_rest = false),
+            ("given up on", |s| s.failed_starts = START_TRIES, |s| s.failed_starts = 0),
+            ("another end awaited", |s| BoardRuntime::stop_guard_begin(s, "another", 1), |s| s.stop_guard = None),
+            (
+                "started again before",
+                |s| s.link_incident.as_mut().unwrap().relaunched = true,
+                |s| s.link_incident.as_mut().unwrap().relaunched = false,
+            ),
+            (
+                "a start that failed",
+                |s| s.link_incident.as_mut().unwrap().restart_failed = Some("why"),
+                |s| s.link_incident.as_mut().unwrap().restart_failed = None,
+            ),
+            ("the host closing", |_| (), |_| ()),
+        ];
+        for (name, block, lift) in slots {
+            e.slot(key, block);
+            rt.closing.store(name == "the host closing", SeqCst);
+            check(name);
+            rt.closing.store(false, SeqCst);
+            e.slot(key, lift);
+            eligible(name);
+        }
+
+        // The board's own record.
+        type Do<'a> = Box<dyn Fn() + 'a>;
+        let record: [(&str, Do<'_>, Do<'_>); 8] = [
+            ("paused", Box::new(|| rt.set_paused(e.project.id, true)), Box::new(|| rt.set_paused(e.project.id, false))),
+            (
+                "stopped",
+                Box::new(|| ledger.member_set_stopped(e.seat, true).unwrap()),
+                Box::new(|| ledger.member_set_stopped(e.seat, false).unwrap()),
+            ),
+            (
+                "a handoff staged",
+                Box::new(|| ledger.pending_handoff_set(task, e.seat, e.owner, "quota", NOW).unwrap()),
+                Box::new(|| ledger.pending_handoff_clear(task).unwrap()),
+            ),
+            (
+                "a Switch asked for",
+                Box::new(|| {
+                    let to = cf_ledger::Switch {
+                        harness: "stand".to_owned(),
+                        model: None,
+                        effort: None,
+                        model_name: None,
+                        asked_at_ms: NOW,
+                        swap: false,
+                        why: None,
+                        skip_history: false,
+                    };
+                    ledger.switch_set(e.seat, &to).unwrap();
+                }),
+                Box::new(|| ledger.switch_clear(e.seat).unwrap()),
+            ),
+            (
+                "resting",
+                Box::new(|| ledger.member_cooldown_set(e.seat, NOW + 60_000, "quota").unwrap()),
+                Box::new(|| ledger.member_cooldown_clear(e.seat).unwrap()),
+            ),
+            (
+                "a turn of its own noted",
+                Box::new(|| {
+                    ledger.turn_began(e.seat, NOW).unwrap();
+                    ledger.turn_read(e.seat, queued).unwrap();
+                }),
+                Box::new(|| ledger.turn_ended(e.seat).unwrap()),
+            ),
+            (
+                "its task given to another",
+                Box::new(|| ledger.task_set_assignee(task, Some(e.owner), 4).unwrap()),
+                Box::new(|| ledger.task_set_assignee(task, Some(e.seat), 4).unwrap()),
+            ),
+            (
+                "its task over",
+                Box::new(|| ledger.task_set_state(task, cf_proto::TaskState::Finished, 4).unwrap()),
+                Box::new(|| ledger.task_set_state(task, cf_proto::TaskState::Working, 4).unwrap()),
+            ),
+        ];
+        for (name, block, lift) in &record {
+            block();
+            check(name);
+            lift();
+            eligible(name);
+        }
+        assert!(rt.may_recover(&e.member(), key));
+        assert!(!rt.may_recover(&cf_ledger::Member { left: true, ..e.member() }, key), "off the team");
+
+        // Somebody else at the board, or typing there, this moment: tried again, and not waited for.
+        {
+            let _turn = rt.turn.lock().unwrap();
+            check_taken_not(&e, &pane, at);
+        }
+        assert!(rt.turn_contended.swap(false, SeqCst), "looked at again in a moment");
+        let gate = rt.input_owner.gate(&pane.id);
+        {
+            let _held = gate.lock().unwrap();
+            check_taken_not(&e, &pane, at);
+        }
+        assert!(rt.turn_contended.swap(false, SeqCst));
+
+        // A turn noted of a sibling terminal's is no reason, and is left as it is.
+        let other = e.pane(sibling);
+        e.live(sibling, |live| {
+            live.telling.status(0, Some(ProgramState::Working));
+        });
+        let read = e.queue(sibling, "The sibling's.");
+        ledger.turn_began(e.seat, NOW).unwrap();
+        ledger.turn_read(e.seat, read).unwrap();
+        eligible("a sibling's turn");
+        let before = Snapshot::of(rt, key);
+        assert!(e.recover(&pane, at));
+        pane.assert_ended();
+        e.passes();
+        assert_eq!(e.launches(), [same_again(&e, key)]);
+        e.started(key).assert_runs();
+        other.assert_runs();
+        assert_kept(&before, &Snapshot::of(rt, key));
+    }
+
+    /// [`take_lost_link`](BoardRuntime::take_lost_link) alone: what is shown does not say who is
+    /// at the terminal this moment.
+    fn check_taken_not(e: &Ends, pane: &ControlledPane, at: UptimeMs) {
+        assert!(e.rt.take_lost_link(pane.key, &pane.id, pane.run_gen, at).is_none());
+        pane.assert_runs();
+    }
+
+    /// A first line that was submitted, by the board or by the person, has an outcome nobody
+    /// knows until it is read: its terminal is never ended for a lost link, whatever else.
+    #[tokio::test]
+    async fn a_submitted_first_line_blocks_relaunch() {
+        for by_the_person in [false, true] {
+            let e = Ends::new(MemberRole::Worker);
+            let (rt, key) = (&e.rt, e.key);
+            e.queue(key, "Read me.");
+            let pane = e.pane(key);
+            rt.step_at(key, || UptimeMs::from_raw(1_000));
+            assert!(matches!(e.live(key, |live| live.first), FirstAttempt::LineAwaitingEnter { .. }));
+            if by_the_person {
+                rt.write_person_input_at(&pane.id, b"\r", || UptimeMs::from_raw(1_300)).unwrap();
+            } else {
+                rt.step_at(key, || UptimeMs::from_raw(1_300));
+            }
+            let submitted = e.live(key, |live| live.first);
+            assert!(matches!(submitted, FirstAttempt::Submitted { .. }), "{by_the_person}: {submitted:?}");
+            let at = e.lose(&pane);
+            // As if it had long been at rest since.
+            e.live(key, |live| {
+                live.telling = Telling::new(Way::Typed { enter_after_ms: 250 }, 0, 0);
+                live.telling.status(0, Some(ProgramState::Idle));
+            });
+            assert!(rt.lost_links_due(at).is_empty() && !e.recover(&pane, at));
+            assert_eq!(e.shown(key).map(|(_, action)| action), Some(Action::PersonInspect));
+            pane.assert_runs();
+            assert!(e.launches().is_empty());
+            // That alone was in its way.
+            e.live(key, |live| live.first = FirstAttempt::Done);
+            assert_eq!((e.shown(key), rt.lost_links_due(at).len()), (WHEN_SAFE, 1));
+        }
+    }
+
+    /// With nothing to read it is left running, for as long as that is so; nor is one ended that
+    /// was never proven, or is only silent.
+    #[tokio::test]
+    async fn no_unread_no_relaunch() {
+        for role in [MemberRole::Worker, MemberRole::Lead] {
+            let e = Ends::new(role);
+            let (pane, at) = e.lost(e.key);
+            let before = Snapshot::of(&e.rt, e.key);
+            assert!(before.unread.is_empty());
+            for later in [0, 2_000, 200_000, 2_000_000] {
+                assert!(!e.recover(&pane, at.saturating_add_ms(later)));
+            }
+            assert_eq!((e.shown(e.key), Snapshot::of(&e.rt, e.key)), (INSPECT, before));
+            assert!(incident(&e).is_some_and(|now| !now.relaunched));
+            pane.assert_runs();
+            // The first that comes makes it due.
+            e.queue(e.key, "Read me.");
+            assert_eq!(e.shown(e.key), WHEN_SAFE);
+            assert!(e.recover(&pane, at));
+            pane.assert_ended();
+
+            let silent = Ends::new(role);
+            silent.queue(silent.key, "Read me.");
+            let pane = silent.pane(silent.key);
+            for later in [0, 2_000, 200_000, 2_000_000] {
+                assert!(!silent.recover(&pane, at.saturating_add_ms(later)));
+            }
+            assert_eq!(silent.rt.lost_links_due(at), []);
+            pane.assert_runs();
+        }
+    }
+
+    /// Step by step, of a task's terminal and of a standing seat's: while its end is awaited
+    /// nothing starts; its own end seen, all is looked at again, and one start follows.
+    #[tokio::test]
+    async fn relaunch_end_observed() {
+        for role in [MemberRole::Worker, MemberRole::Lead] {
+            let (e, pane, at) = due(role);
+            let (rt, key) = (&e.rt, e.key);
+            let before = Snapshot::of(rt, key);
+            let taken = rt.take_lost_link(key, &pane.id, pane.run_gen, at).unwrap();
+            assert_eq!(Snapshot::of(rt, key).stop_guard, Some((pane.id.clone(), pane.run_gen, false)));
+            assert_eq!(e.shown(key), Some((Shown::Restarting, Action::None)));
+            assert!(rt.take_lost_link(key, &pane.id, pane.run_gen, at).is_none(), "taken once");
+            e.passes();
+            assert!(matches!(e.start(), Err(BoardError::Refused(_))));
+            pane.assert_runs();
+            assert!(e.launches().is_empty());
+
+            rt.end_lost_link(&taken);
+            pane.assert_ended();
+            assert_eq!((Snapshot::of(rt, key).stop_guard, e.shown(key)), (None, INSPECT));
+            assert!(e.launches().is_empty(), "looked at again first");
+            rt.start_for(key);
+            rt.start_for(key);
+            e.passes();
+            // Said once more, late: it starts nothing.
+            rt.stop_guard_end(key, &pane.id, pane.run_gen, true);
+            rt.seen_ended(&pane.id);
+            e.passes();
+            assert_eq!(e.launches(), [same_again(&e, key)], "{role:?}");
+            e.started(key).assert_runs();
+            let after = Snapshot::of(rt, key);
+            assert_kept(&before, &after);
+            assert_eq!((after.starts, after.live.len()), (before.starts + 1, before.live.len()));
+        }
+    }
+
+    /// Its child ended for real, and that one result alone reported as not confirmed: nothing
+    /// starts, on later passes too, and all is kept, until its own end is confirmed. After that
+    /// one start follows at most, and only if all still holds; after the person's Stop, none does
+    /// until their Start.
+    #[tokio::test]
+    async fn relaunch_end_injected() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Then {
+            Confirmed,
+            ConfirmedWhilePaused,
+            Stopped,
+        }
+        for then in [Then::Confirmed, Then::ConfirmedWhilePaused, Then::Stopped] {
+            let (e, pane, at) = due(MemberRole::Worker);
+            let (rt, key, sibling) = (&e.rt, e.key, PaneKey::own(e.seat));
+            e.slot(sibling, |slot| assert!(slot.live.is_none()));
+            e.queue(key, "And me.");
+            let before = Snapshot::of(rt, key);
+            let gate = rt.input_owner.gate(&pane.id);
+            // What is kept for a terminal until its end is confirmed: the record of its program,
+            // which is how a later stop can see that end, and its input's gate.
+            let kept = || (rt.pane_program(&pane.id).is_some(), Arc::strong_count(&gate) > 1);
+            inject_unconfirmed(rt, &pane.id, pane.run_gen);
+            assert!(e.recover(&pane, at));
+            pane.assert_ended();
+            assert_eq!(kept(), (true, true));
+            let held = Some((pane.id.clone(), pane.run_gen, true));
+            let still_held = || {
+                e.passes();
+                let after = Snapshot::of(rt, key);
+                assert_kept(&before, &after);
+                assert_eq!((&after.stop_guard, after.starts, e.shown(key)), (&held, before.starts, UNCONFIRMED));
+                assert!(e.launches().is_empty(), "{then:?}");
+            };
+            still_held();
+            rt.stop_guard_end(key, &pane.id, pane.run_gen - 1, true);
+            rt.stop_guard_end(key, "another", pane.run_gen, true);
+            rt.stop_guard_end(sibling, &pane.id, pane.run_gen, true);
+            assert!(matches!(e.start(), Err(BoardError::Refused(_))));
+            assert!(e.call(BoardCall::ProjectResume).is_ok());
+            still_held();
+            assert_eq!(kept(), (true, true), "another's end is not its own");
+
+            match then {
+                Then::Confirmed => {
+                    rt.stop_guard_end(key, &pane.id, pane.run_gen, true);
+                    e.passes();
+                    assert_eq!(e.launches(), [same_again(&e, key)]);
+                    assert_kept(&before, &Snapshot::of(rt, key));
+                }
+                Then::ConfirmedWhilePaused => {
+                    rt.set_paused(e.project.id, true);
+                    rt.stop_guard_end(key, &pane.id, pane.run_gen, true);
+                    e.passes();
+                    rt.set_paused(e.project.id, false);
+                    e.passes();
+                    assert_eq!((e.launches(), e.shown(key)), (vec![], INSPECT));
+                }
+                Then::Stopped => {
+                    assert!(e.stop(), "the record of it that was kept is its evidence");
+                    assert_eq!((Snapshot::of(rt, key).stop_guard, incident(&e), e.shown(key)), (None, None, None));
+                    assert!(e.member().stopped);
+                    e.queue(key, "Later.");
+                    e.passes();
+                    rt.start_for(key);
+                    assert!(e.call(BoardCall::ProjectResume).is_ok());
+                    e.passes();
+                    assert!(e.launches().is_empty());
+                    // The person's own.
+                    assert_eq!(e.start().unwrap(), None);
+                    e.passes();
+                    assert_eq!(e.launches(), [same_again(&e, key)]);
+                }
+            }
+            assert_eq!(kept(), (false, false), "{then:?}: nothing is kept for one seen to be gone");
+        }
+    }
+
+    /// Whatever comes between the confirmed end and the start, at either of the two looks before
+    /// it, and nothing starts: nor once it is over. It is the person's from then.
+    #[tokio::test]
+    async fn restart_rechecks_eligibility_observed() {
+        type Now = fn(&BoardRuntime, PaneKey, i64);
+        let cases: [(&str, Now, Now); 6] = [
+            ("paused", |rt, _, project| rt.set_paused(project, true), |rt, _, project| rt.set_paused(project, false)),
+            (
+                "stopped",
+                |rt, key, _| rt.board.ledger().member_set_stopped(key.member, true).unwrap(),
+                |rt, key, _| rt.board.ledger().member_set_stopped(key.member, false).unwrap(),
+            ),
+            (
+                "a handoff staged",
+                |rt, key, _| {
+                    let to = rt.board.ledger().member_by_name(1, "owner").unwrap().unwrap().id;
+                    rt.board.ledger().pending_handoff_set(key.task.unwrap(), key.member, to, "quota", NOW).unwrap();
+                },
+                |rt, key, _| rt.board.ledger().pending_handoff_clear(key.task.unwrap()).unwrap(),
+            ),
+            (
+                "resting",
+                |rt, key, _| rt.board.ledger().member_cooldown_set(key.member, NOW + 60_000, "quota").unwrap(),
+                |rt, key, _| rt.board.ledger().member_cooldown_clear(key.member).unwrap(),
+            ),
+            (
+                "a turn noted",
+                |rt, key, _| rt.board.ledger().turn_began(key.member, NOW).unwrap(),
+                |rt, key, _| rt.board.ledger().turn_ended(key.member).unwrap(),
+            ),
+            (
+                "to be moved",
+                |rt, key, _| rt.slots().get_mut(&key).unwrap().moving = true,
+                |rt, key, _| rt.slots().get_mut(&key).unwrap().moving = false,
+            ),
+        ];
+        for (name, block, lift) in cases {
+            for between_looks in [false, true] {
+                let (e, pane, at) = due(MemberRole::Worker);
+                let (rt, key, project) = (&e.rt, e.key, e.project.id);
+                assert!(e.recover(&pane, at));
+                pane.assert_ended();
+                assert_eq!(Snapshot::of(rt, key).stop_guard, None);
+                if between_looks {
+                    let of = Arc::clone(rt);
+                    e.between_looks(move || block(&of, key, project));
+                } else {
+                    block(rt, key, project);
+                }
+                rt.start_for(key);
+                assert!(!between_looks || e.looked_between(), "{name}");
+                assert!(e.launches().is_empty(), "{name} {between_looks}");
+                lift(rt, key, project);
+                e.passes();
+                assert!(e.launches().is_empty(), "{name} {between_looks}: never made late");
+                assert_eq!((e.shown(key), Snapshot::of(rt, key).failed_starts), (INSPECT, 0), "{name}");
+                promises_no_start(&e);
+                assert!(e.call(BoardCall::ProjectResume).is_ok());
+                e.passes();
+                assert!(e.launches().is_empty(), "{name}: a resume is no Start of it");
+                assert_eq!(e.start().unwrap(), None, "{name}");
+                assert_eq!(e.launches(), [same_again(&e, key)], "{name}");
+            }
+        }
+        // Read meanwhile, by whoever: there is nothing to start it for.
+        let (e, pane, at) = due(MemberRole::Worker);
+        assert!(e.recover(&pane, at));
+        let queued = e.rt.next_unread(e.key).unwrap();
+        e.rt.board.ledger().mark_read(&[queued], NOW).unwrap();
+        e.passes();
+        promises_no_start(&e);
+        e.queue(e.key, "Later.");
+        e.passes();
+        assert_eq!((e.launches(), e.shown(e.key)), (vec![], INSPECT));
+    }
+
+    fn close_project(e: &Ends) -> bool {
+        let BoardReply::ProjectClosed { all_ended, .. } = e.call(BoardCall::ProjectClose).unwrap() else {
+            panic!("expected Close");
+        };
+        assert!(e.rt.is_paused(e.project.id));
+        all_ended
+    }
+
+    fn resume_held(e: &Ends, expected: LinkIncident) {
+        let before = Snapshot::of(&e.rt, e.key);
+        let launches = || e.launches().into_iter().filter(|launch| launch.task.is_some()).count();
+        let counts = (notices(e), launches());
+        for _ in 0..2 {
+            let BoardReply::ProjectResumed { started, not_started, .. } = e.call(BoardCall::ProjectResume).unwrap()
+            else {
+                panic!("expected Resume");
+            };
+            assert!(started.iter().any(|name| name == "chief"), "{started:?}");
+            assert!(!started.iter().any(|name| name == "seat"), "{started:?}");
+            assert!(not_started.iter().any(|held| held.member == "seat" && !held.why.is_empty()));
+            let resumed = e.launches().len();
+            e.passes();
+            if e.key.task.is_none() {
+                // With a Lead the Chief has the notice and already started on
+                // Resume. A worker's owner can start here to read its notice.
+                assert_eq!(e.launches().len(), resumed);
+            }
+            let after = Snapshot::of(&e.rt, e.key);
+            assert_kept(&before, &after);
+            assert_eq!(after.pane(e.key), None);
+            assert_eq!(incident(e), Some(expected));
+            assert_eq!((notices(e), launches()), counts);
+        }
+    }
+
+    fn seat_switch(harness: &str, now: bool, skip_history: bool) -> BoardCall {
+        BoardCall::MemberSwitch {
+            name: "seat".into(),
+            harness: harness.into(),
+            model: None,
+            effort: None,
+            read: None,
+            now,
+            skip_history,
+        }
+    }
+
+    fn plain_resume(e: &Ends) {
+        assert_eq!(e.shown(e.key), None, "no link on a paused plain seat");
+        let BoardReply::ProjectResumed { started, not_started, .. } = e.call(BoardCall::ProjectResume).unwrap() else {
+            panic!("expected Resume");
+        };
+        assert!(not_started.is_empty(), "{not_started:?}");
+        assert!(started.iter().any(|name| name == "seat"));
+        e.passes();
+        assert_eq!(e.shown(e.key), None);
+        e.live(e.key, |live| assert!(live.link.is_none()));
+    }
+
+    fn plain_switch(close_first: bool, fresh: bool) {
+        let mut e = Ends::new(MemberRole::Lead);
+        let plain = e.add_plain();
+        let (rt, key) = (&e.rt, e.key);
+        let ledger = rt.board.ledger();
+        let chief = ledger.chief(e.project.id).unwrap().unwrap().id;
+        let reports = || {
+            ledger
+                .unread_for_member(chief)
+                .unwrap()
+                .into_iter()
+                .filter(|m| m.body.contains("lost its board connection"))
+                .count()
+        };
+        let task = ledger.task_add(e.project.id, "Review", "Check", NOW).unwrap().id;
+        ledger.task_set_given_by(task, Some(e.seat)).unwrap();
+        ledger.task_set_result(task, "Awaiting decision", NOW).unwrap();
+        ledger.task_set_state(task, cf_proto::TaskState::Done, NOW).unwrap();
+        let decision = ledger.task(task).unwrap().unwrap();
+        let pending = [e.queue(key, "First."), e.queue(key, "Second.")];
+        let (pane, at) = e.lost(key);
+        let taken = rt.take_lost_link(key, &pane.id, pane.run_gen, at).unwrap();
+        let spent = incident(&e).unwrap();
+        assert!(spent.noticed && spent.relaunched);
+        assert!(matches!(e.call(seat_switch("plain", false, fresh)), Ok(BoardReply::MemberSwitched { member })
+            if member.switching_to.is_some()));
+        if close_first {
+            // The real stop succeeds. Report its result and the Close sweep as unconfirmed.
+            inject_unconfirmed(rt, &pane.id, pane.run_gen);
+            rt.end_lost_link(&taken);
+            pane.assert_ended();
+            assert_eq!(e.shown(key), UNCONFIRMED);
+            inject_unconfirmed(rt, &pane.id, pane.run_gen);
+            assert!(!close_project(&e));
+            assert!(rt.start_blocked(key).is_some());
+        }
+        assert!(matches!(e.call(seat_switch("plain", true, !fresh)), Err(BoardError::Refused(_))));
+        e.passes();
+        assert_eq!(e.member().harness, "stand");
+        assert_eq!(incident(&e), Some(spent));
+        assert_eq!(plain.launch_count(), 0);
+        rt.end_lost_link(&taken);
+        pane.assert_ended();
+        e.passes();
+        assert_eq!(e.member().harness, "plain");
+        assert_eq!(plain.launch_count(), usize::from(!close_first));
+        let history = ledger.earlier_conversations(e.seat).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].name, Some(e.conversation(key)));
+        let unread = ledger.unread_for_member(e.seat).unwrap();
+        assert_eq!(unread.iter().filter(|m| m.kind == cf_proto::MessageKind::Handover).count(), usize::from(!fresh));
+        assert_eq!(unread.iter().filter_map(|m| pending.contains(&m.id).then_some(m.id)).collect::<Vec<_>>(), pending);
+        if close_first {
+            plain_resume(&e);
+        }
+        assert_eq!(plain.launch_count(), 1);
+        let pass = e.live(key, |live| {
+            assert!(live.link.is_none());
+            live.grant.clone()
+        });
+        let read = rt.handle(Some(&pass), Some("p"), None, Some("plain"), BoardCall::Inbox).unwrap();
+        assert!(matches!(read, BoardReply::Inbox { again: false, .. }));
+        let remaining = Snapshot::of(rt, key).unread;
+        assert!(close_project(&e));
+        plain_resume(&e);
+        let resumed = Snapshot::of(rt, key).unread;
+        assert!(resumed.ends_with(&remaining), "pending order {remaining:?} after Resume {resumed:?}");
+        assert_eq!(plain.launch_count(), 2);
+        assert_eq!(reports(), 1);
+        assert_eq!(Snapshot::of(rt, key).failed_starts, 0);
+        e.queue(key, "After Resume.");
+        let linked_starts = e.launches().len();
+        e.call(seat_switch("stand", true, true)).unwrap();
+        e.passes();
+        assert_eq!(e.launches().len(), linked_starts + 1);
+        let again = e.started(key);
+        e.live(key, |live| live.telling.status(0, Some(ProgramState::Idle)));
+        let at = e.lose(&again);
+        rt.links_due(at);
+        assert_eq!(incident(&e), Some(spent));
+        assert_eq!(e.shown(key), INSPECT);
+        assert!(!e.recover(&again, at));
+        assert_eq!(reports(), 1);
+        let (scope, conn) = e.connect(&again);
+        let read = rt.handle_member(&scope, Some(&again.pass), None, None, Some("verified"), BoardCall::Inbox).unwrap();
+        assert!(matches!(read, BoardReply::Inbox { again: false, .. }));
+        assert_eq!(incident(&e), None);
+        conn.close();
+        rt.member_closed(&scope);
+        rt.links_due(e.live(key, |live| live.link_deadline().unwrap()));
+        assert!(!incident(&e).unwrap().relaunched);
+        assert_eq!(reports(), 2);
+        assert_eq!(e.launches().len(), linked_starts + 1);
+        assert_eq!(ledger.task(task).unwrap().unwrap(), decision);
+        assert_eq!(plain.launch_count(), 2);
+        assert_eq!(Snapshot::of(rt, key).failed_starts, 0);
+    }
+
+    #[tokio::test]
+    async fn switch_plain_then_close_observed() {
+        for fresh in [true, false] {
+            plain_switch(false, fresh);
+        }
+    }
+
+    #[tokio::test]
+    async fn switch_plain_while_closed_injected() {
+        for fresh in [true, false] {
+            plain_switch(true, fresh);
+        }
+    }
+
+    #[tokio::test]
+    async fn switch_plain_exit_and_person_controls_observed() {
+        for stop in [true, false] {
+            let mut e = Ends::new(MemberRole::Lead);
+            let plain = e.add_plain();
+            let (rt, key) = (&e.rt, e.key);
+            let pending = e.queue(key, "Pending.");
+            let (pane, at) = e.lost(key);
+            let taken = rt.take_lost_link(key, &pane.id, pane.run_gen, at).unwrap();
+            e.call(seat_switch("plain", false, true)).unwrap();
+            rt.end_lost_link(&taken);
+            pane.assert_ended();
+            e.passes();
+            let id = e.live(key, |live| live.pane_id.clone());
+            assert_eq!(rt.panes.kill_and_wait(&id), Some(true));
+            rt.pane_ended(key, &id);
+            assert_eq!(Snapshot::of(rt, key).failed_starts, 1, "ordinary unread exit");
+            assert_eq!(e.shown(key), None);
+            e.passes();
+            assert_eq!(plain.launch_count(), 2);
+            assert_eq!(rt.next_unread(key), Some(pending));
+            assert!(e.slot(key, |s| s.parked_incident.unwrap().relaunched));
+            if stop {
+                assert!(e.stop());
+            } else {
+                assert_eq!(e.start().unwrap(), None);
+            }
+            e.call(seat_switch("stand", true, true)).unwrap();
+            e.passes();
+            assert_eq!(e.member().stopped, stop);
+            assert_eq!(e.launches().len(), usize::from(!stop));
+            assert_eq!(incident(&e), None);
+            if stop {
+                assert_eq!(e.start().unwrap(), None);
+            }
+            let again = e.started(key);
+            e.live(key, |live| live.telling.status(0, Some(ProgramState::Idle)));
+            let due = e.lose(&again);
+            assert!(e.recover(&again, due));
+            again.assert_ended();
+        }
+    }
+
+    #[tokio::test]
+    async fn switch_plain_stop_before_confirmation_injected() {
+        let mut e = Ends::new(MemberRole::Lead);
+        let plain = e.add_plain();
+        let (rt, key) = (&e.rt, e.key);
+        e.queue(key, "Pending.");
+        let (pane, at) = e.lost(key);
+        let taken = rt.take_lost_link(key, &pane.id, pane.run_gen, at).unwrap();
+        e.call(seat_switch("plain", false, true)).unwrap();
+        inject_unconfirmed(rt, &pane.id, pane.run_gen);
+        assert!(!e.stop());
+        pane.assert_ended();
+        assert!(matches!(e.start(), Err(BoardError::Refused(_))));
+        e.passes();
+        assert_eq!(e.member().harness, "stand");
+        rt.end_lost_link(&taken);
+        e.passes();
+        assert_eq!(e.member().harness, "plain");
+        assert!(e.member().stopped);
+        assert_eq!(plain.launch_count(), 0);
+        assert_eq!(e.shown(key), None);
+        assert_eq!(e.slot(key, |s| (s.link_incident, s.parked_incident)), (None, None));
+    }
+
+    #[derive(PartialEq)]
+    enum ClosedLink {
+        Lost,
+        Unverified,
+        Spent,
+        ViaPlain,
+    }
+
+    #[tokio::test]
+    async fn project_close_linked_switch_observed() {
+        for fresh in [true, false] {
+            for state in [ClosedLink::Lost, ClosedLink::Unverified, ClosedLink::Spent, ClosedLink::ViaPlain] {
+                closed_linked_switch(fresh, state);
+            }
+        }
+    }
+
+    fn closed_linked_switch(fresh: bool, state: ClosedLink) {
+        let via_plain = state == ClosedLink::ViaPlain;
+        let clock = Arc::new(ManualClock::at(NOW));
+        let mut e = Ends::by_clock(MemberRole::Lead, clock.clone());
+        let plain = e.add_plain();
+        let (rt, key) = (&e.rt, e.key);
+        let ledger = rt.board.ledger();
+        let chief = ledger.chief(e.project.id).unwrap().unwrap().id;
+        let reports = || ledger.unread_for_member(chief).unwrap().len();
+        let task = ledger.task_add(e.project.id, "Review", "Check", NOW).unwrap().id;
+        ledger.task_set_given_by(task, Some(e.seat)).unwrap();
+        ledger.task_set_result(task, "Awaiting decision", NOW).unwrap();
+        ledger.task_set_state(task, cf_proto::TaskState::Done, NOW).unwrap();
+        let decision = ledger.task(task).unwrap().unwrap();
+        let pending = [e.queue(key, "First."), e.queue(key, "Second.")];
+        let pane = e.pane(key);
+        if state == ClosedLink::Unverified {
+            let at = e.live(key, |live| {
+                assert!(live.first_event(member_link::FirstEvent::ReserveRun { at: rt.uptime_ms() }));
+                live.link_deadline().unwrap()
+            });
+            rt.links_due(at);
+        } else {
+            let at = e.lose(&pane);
+            rt.links_due(at);
+            if state == ClosedLink::Spent {
+                assert!(e.recover(&pane, at));
+                assert!(e.slot(key, |s| s.link_start_owed));
+            }
+        }
+        let open = incident(&e).unwrap();
+        assert!(open.noticed);
+        assert_eq!(open.relaunched, state == ClosedLink::Spent);
+        clock.advance(250);
+        assert!(close_project(&e));
+        pane.assert_ended();
+        let before = rt.member_view(&e.member(), Viewer::Person).unwrap().board_links.unwrap();
+        let shown = if state == ClosedLink::Unverified { Shown::Unverified } else { Shown::Lost };
+        assert_eq!(e.shown(key), Some((shown, Action::PersonInspect)));
+        assert_eq!(before[0].since_ms, NOW);
+        if via_plain {
+            e.call(seat_switch("plain", true, true)).unwrap();
+            assert_eq!(e.shown(key), None);
+            assert_eq!(e.slot(key, |s| s.parked_incident), Some(open));
+        }
+        e.call(super::super::terminals::switch_seat(true, fresh)).unwrap();
+        assert_eq!(e.member().model.as_deref(), Some("new-model"));
+        assert!(ledger.switch_of(e.seat).unwrap().is_none());
+        let earlier = ledger.earlier_conversations(e.seat).unwrap();
+        assert_eq!(earlier.len(), 1 + usize::from(via_plain));
+        assert_eq!(earlier[usize::from(via_plain)].name, Some(e.conversation(key)));
+        if via_plain {
+            assert_eq!(earlier[0].harness, "plain");
+            assert_eq!(earlier[0].name, None);
+        }
+        let unread = ledger.unread_for_member(e.seat).unwrap();
+        assert_eq!(unread.iter().filter(|m| m.kind == cf_proto::MessageKind::Handover).count(), usize::from(!fresh));
+        assert_eq!(unread.iter().filter_map(|m| pending.contains(&m.id).then_some(m.id)).collect::<Vec<_>>(), pending);
+        let ordered = Snapshot::of(rt, key).unread;
+        assert!(e.launches().is_empty());
+        assert_eq!(plain.launch_count(), 0);
+        assert!(!e.slot(key, |s| s.link_start_owed));
+        for viewer in [Viewer::Person, Viewer::Member] {
+            let view = rt.member_view(&e.member(), viewer).unwrap();
+            assert_eq!(view.board_links.unwrap(), before);
+            let held = view.held.unwrap();
+            assert!(held.contains("no screen is available"), "{held}");
+            assert!(!held.contains("cf4 screen") && !held.contains("resume with"), "{held}");
+        }
+        resume_held(&e, open);
+        let third = e.queue(key, "Third.");
+        resume_held(&e, open);
+        let after = Snapshot::of(rt, key);
+        assert_eq!(after.unread, [ordered, vec![third]].concat());
+        assert_eq!(after.failed_starts, 0);
+        assert_eq!(ledger.task(task).unwrap().unwrap(), decision);
+        assert_eq!(ledger.earlier_conversations(e.seat).unwrap(), earlier);
+        assert_eq!(reports(), 1);
+        assert_eq!(rt.member_view(&e.member(), Viewer::Person).unwrap().board_links.unwrap(), before);
+        promises_no_start(&e);
+        let starts = e.launches().len();
+        assert_eq!(e.start().unwrap(), None);
+        e.started(key).assert_runs();
+        assert_eq!(e.launches().len(), starts + 1);
+        assert_eq!(e.launches().last().unwrap().takes_up, None);
+        assert_eq!(incident(&e), None);
+        assert_eq!(Snapshot::of(rt, key).unread, after.unread);
+    }
+
+    #[tokio::test]
+    async fn linked_switch_after_resume_starts_its_own_conversation() {
+        for fresh in [true, false] {
+            let (e, pane, at) = due(MemberRole::Lead);
+            e.rt.links_due(at);
+            let open = incident(&e).unwrap();
+            assert!(close_project(&e));
+            pane.assert_ended();
+            resume_held(&e, open);
+            let starts = e.launches().len();
+            e.call(super::super::terminals::switch_seat(true, fresh)).unwrap();
+            e.passes();
+            assert_eq!(e.launches()[starts..], [Launched { task: None, takes_up: None }]);
+            e.started(e.key).assert_runs();
+            assert_eq!(incident(&e), Some(open));
+        }
+    }
+
+    #[tokio::test]
+    async fn project_close_keeps_each_unspent_link_observed() {
+        close_each_unspent_link(false);
+    }
+
+    #[tokio::test]
+    async fn project_close_after_ready_before_receipt_observed() {
+        close_each_unspent_link(true);
+    }
+
+    fn close_each_unspent_link(reconnect: bool) {
+        for role in [MemberRole::Worker, MemberRole::Lead] {
+            for first_lost in [false, true] {
+                let clock = Arc::new(ManualClock::at(NOW));
+                let e = Ends::by_clock(role, clock.clone());
+                let (rt, key) = (&e.rt, e.key);
+                let mut keys = vec![key];
+                if role == MemberRole::Worker {
+                    keys.push(e.task());
+                }
+                let mut panes = vec![];
+                for &of in &keys {
+                    e.queue(of, "Pending.");
+                    let pane = e.pane(of);
+                    let deadline = e.live(of, |live| {
+                        assert!(live.first_event(member_link::FirstEvent::ReserveRun { at: rt.uptime_ms() }));
+                        live.link_deadline().unwrap()
+                    });
+                    rt.links_due(deadline);
+                    assert_eq!(e.shown(of), Some((Shown::Unverified, Action::PersonInspect)));
+                    if first_lost == (of == key) {
+                        clock.advance(250);
+                        let at = e.lose(&pane);
+                        rt.links_due(at);
+                    }
+                    panes.push(pane);
+                }
+                let before = rt.member_view(&e.member(), Viewer::Person).unwrap().board_links.unwrap();
+                let open: Vec<_> = keys.iter().map(|&of| e.slot(of, |s| s.link_incident.unwrap())).collect();
+                assert!(open.iter().all(|i| i.noticed && !i.relaunched));
+                if reconnect {
+                    for pane in &panes {
+                        clock.advance(250);
+                        let _ready = e.connect(pane);
+                        assert_eq!(e.shown(pane.key), Some((Shown::AwaitingReceipt, Action::None)));
+                    }
+                }
+                assert!(close_project(&e));
+                for pane in panes {
+                    pane.assert_ended();
+                }
+                let owner = if role == MemberRole::Lead {
+                    rt.board.ledger().chief(e.project.id).unwrap().unwrap().id
+                } else {
+                    e.owner
+                };
+                let reports = || rt.board.ledger().unread_for_member(owner).unwrap().len();
+                assert_eq!(reports(), keys.len());
+                for pass in 0..3 {
+                    if pass == 2 {
+                        assert!(close_project(&e));
+                        e.queue(*keys.last().unwrap(), "Later.");
+                    }
+                    if pass > 0 {
+                        resume_held(&e, open[0]);
+                    }
+                    assert_eq!(reports(), keys.len());
+                    for viewer in [Viewer::Person, Viewer::Member] {
+                        let view = rt.member_view(&e.member(), viewer).unwrap();
+                        let links = view.board_links.unwrap_or_default();
+                        assert_eq!(links.len(), keys.len());
+                        for (i, link) in links.iter().enumerate() {
+                            assert_eq!(
+                                (&link.task, link.state, link.since_ms),
+                                (&before[i].task, before[i].state, before[i].since_ms)
+                            );
+                            assert_eq!(link.action, Action::PersonInspect);
+                            assert_eq!(e.slot(keys[i], |s| s.link_incident), Some(open[i]));
+                        }
+                        assert!(view.terminals.is_empty());
+                        let held = view.held.unwrap();
+                        assert!(held.contains("no screen is available"), "{held}");
+                        assert!(!held.contains("cf4 screen") && !held.contains("resume with"), "{held}");
+                    }
+                }
+                if first_lost {
+                    assert!(e.stop());
+                } else {
+                    assert_eq!(e.start().unwrap(), None);
+                }
+                for of in keys {
+                    assert_eq!(e.shown(of), None);
+                    assert_eq!(e.slot(of, |s| s.link_incident), None);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn project_close_after_ready_only_fresh_receipt_clears_loss() {
+        let clock = Arc::new(ManualClock::at(NOW));
+        let e = Ends::by_clock(MemberRole::Worker, clock.clone());
+        let (rt, first, later) = (&e.rt, e.key, e.task());
+        let head = e.queue(first, "First.");
+        e.queue(later, "Later.");
+        let (read, at) = e.lost(first);
+        rt.links_due(at);
+        let (unread, at) = e.lost(later);
+        rt.links_due(at);
+        clock.advance(250);
+        let (scope, _conn) = e.connect(&read);
+        let reply = rt.handle_member(&scope, Some(&read.pass), None, None, Some("fresh"), BoardCall::Inbox).unwrap();
+        assert!(matches!(reply, BoardReply::Inbox { again: false, messages, .. }
+            if messages.len() == 1 && messages[0].id == cf_proto::board::message_label(head)));
+        assert_eq!(incident(&e), None);
+        let at = e.lose(&unread);
+        rt.links_due(at);
+        let since = rt.wall_now().as_u64();
+        clock.advance(250);
+        let _ready = e.connect(&unread);
+        assert_eq!(e.shown(later), None);
+        let mut before = Snapshot::of(rt, later);
+        // Close ends the first terminal's turn.
+        assert_eq!(before.marker.take().unwrap().1, first.task);
+        assert!(close_project(&e));
+        read.assert_ended();
+        unread.assert_ended();
+        for resumed in [false, true] {
+            if resumed {
+                for _ in 0..2 {
+                    e.call(BoardCall::ProjectResume).unwrap();
+                    e.passes();
+                    e.started(first).assert_runs();
+                }
+                // Only the healthy task receives the ordinary Resume nudge.
+                before.unread.push(rt.next_unread(first).unwrap());
+            }
+            assert_eq!(e.shown(first), None);
+            assert_eq!(e.shown(later), INSPECT);
+            let view = rt.member_view(&e.member(), Viewer::Person).unwrap();
+            let links = view.board_links.unwrap();
+            assert_eq!(links.len(), 1);
+            assert_eq!(links[0].since_ms, since);
+            assert_eq!(view.terminals.len(), usize::from(resumed));
+            assert_kept(&before, &Snapshot::of(rt, later));
+            assert_eq!(notices(&e), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn project_close_keeps_only_the_later_unspent_link_observed() {
+        let e = Ends::new(MemberRole::Worker);
+        let first = e.pane(e.key);
+        e.queue(e.key, "First task only.");
+        let later = e.task();
+        let (lost, _) = e.lost(later);
+        let before = Snapshot::of(&e.rt, later);
+        assert!(close_project(&e));
+        first.assert_ended();
+        lost.assert_ended();
+        for paused in [true, false] {
+            if !paused {
+                e.call(BoardCall::ProjectResume).unwrap();
+                e.passes();
+                e.started(e.key).assert_runs();
+            }
+            assert_eq!(e.shown(e.key), None);
+            assert_eq!(e.shown(later), INSPECT);
+            let view = e.rt.member_view(&e.member(), Viewer::Person).unwrap();
+            assert!(!view.held.unwrap_or_default().contains("board connection"));
+            assert_eq!(view.terminals.len(), usize::from(!paused));
+            assert_kept(&before, &Snapshot::of(&e.rt, later));
+        }
+        let tasks: Vec<_> = e.launches().into_iter().filter(|launch| launch.task.is_some()).collect();
+        assert_eq!(tasks, [same_again(&e, e.key)]);
+    }
+
+    #[tokio::test]
+    async fn project_close_keeps_spent_restart_observed() {
+        let (e, pane, at) = due(MemberRole::Worker);
+        e.not_installed(true);
+        assert!(e.recover(&pane, at));
+        pane.assert_ended();
+        e.passes();
+        let failed = incident(&e).unwrap();
+        assert!(failed.restart_failed.is_some() && failed.noticed && failed.relaunched);
+        assert_eq!((e.launches(), notices(&e)), (vec![same_again(&e, e.key)], 1));
+        e.not_installed(false);
+        e.slot(e.key, |slot| slot.failed_starts = 1);
+        assert!(close_project(&e));
+        resume_held(&e, failed);
+        // As with Resume alone, ordinary start failures are reset independently.
+        assert_eq!(e.slot(e.key, |slot| slot.failed_starts), 0);
+        assert_eq!(e.shown(e.key), FAILED);
+        assert_eq!(e.start().unwrap(), None);
+        assert_eq!(incident(&e), None);
+        e.started(e.key).assert_runs();
+    }
+
+    #[tokio::test]
+    async fn project_close_keeps_live_incident_observed() {
+        for queued in [true, false] {
+            let (e, pane, at) = due(MemberRole::Worker);
+            if queued {
+                e.rt.links_due(at);
+            } else {
+                let id = e.rt.next_unread(e.key).unwrap();
+                e.rt.board.ledger().mark_read(&[id], NOW).unwrap();
+                e.rt.board.ledger().task_set_state(e.key.task.unwrap(), cf_proto::TaskState::Working, NOW).unwrap();
+            }
+            let open = incident(&e).unwrap();
+            assert_eq!((open.noticed, open.relaunched), (queued, false));
+            let before = Snapshot::of(&e.rt, e.key);
+            assert!(close_project(&e));
+            pane.assert_ended();
+            assert_kept(&before, &Snapshot::of(&e.rt, e.key));
+            resume_held(&e, open);
+            e.queue(e.key, "Later.");
+            resume_held(&e, open);
+            promises_no_start(&e);
+            if queued {
+                assert!(e.stop());
+            } else {
+                e.rt.forget_slot(e.key);
+            }
+            assert_eq!(incident(&e), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn project_close_before_confirmation_injected() {
+        let (e, pane, at) = due(MemberRole::Worker);
+        let taken = e.rt.take_lost_link(e.key, &pane.id, pane.run_gen, at).unwrap();
+        let open = incident(&e).unwrap();
+        // The Close itself can observe the real end. Report each sweep as unconfirmed.
+        inject_unconfirmed(&e.rt, &pane.id, pane.run_gen);
+        inject_unconfirmed(&e.rt, &pane.id, pane.run_gen);
+        assert!(!close_project(&e));
+        pane.assert_ended();
+        assert!(e.rt.start_blocked(e.key).is_some());
+        resume_held(&e, open);
+        e.rt.end_lost_link(&taken);
+        assert!(e.rt.start_blocked(e.key).is_none());
+        assert!(!e.slot(e.key, |slot| slot.link_start_owed));
+        resume_held(&e, open);
+        assert_eq!(e.start().unwrap(), None);
+        e.started(e.key).assert_runs();
+    }
+
+    #[tokio::test]
+    async fn project_close_cancels_pending_restart_observed() {
+        let (e, pane, at) = due(MemberRole::Worker);
+        assert!(e.recover(&pane, at));
+        pane.assert_ended();
+        let open = incident(&e).unwrap();
+        assert!(e.slot(e.key, |slot| slot.link_start_owed));
+        assert!(close_project(&e));
+        assert!(!e.slot(e.key, |slot| slot.link_start_owed));
+        resume_held(&e, open);
+        assert!(e.stop());
+        assert_eq!(incident(&e), None);
+    }
+
+    #[tokio::test]
+    async fn project_close_confirms_unconfirmed_stop_injected() {
+        let (e, pane, at) = due(MemberRole::Worker);
+        inject_unconfirmed(&e.rt, &pane.id, pane.run_gen);
+        assert!(e.recover(&pane, at));
+        pane.assert_ended();
+        let open = incident(&e).unwrap();
+        assert_eq!(e.shown(e.key), UNCONFIRMED);
+        assert!(close_project(&e));
+        assert!(e.rt.start_blocked(e.key).is_none());
+        resume_held(&e, open);
+    }
+
+    #[tokio::test]
+    async fn project_close_reports_an_unnamed_lead_with_an_incident() {
+        let (e, pane, _) = due(MemberRole::Lead);
+        change_conversation(&e.rt, e.key, None);
+        let open = incident(&e).unwrap();
+        assert!(close_project(&e));
+        pane.assert_ended();
+        resume_held(&e, open);
+    }
+
+    #[tokio::test]
+    async fn project_close_unaffected_task_resumes_observed() {
+        let e = Ends::new(MemberRole::Worker);
+        let pane = e.pane(e.key);
+        assert!(close_project(&e));
+        pane.assert_ended();
+        let BoardReply::ProjectResumed { started, not_started, .. } = e.call(BoardCall::ProjectResume).unwrap() else {
+            panic!("expected Resume");
+        };
+        assert!(started.iter().any(|m| m == "seat") && not_started.is_empty());
+        assert!(e.launches().contains(&same_again(&e, e.key)));
+        e.started(e.key).assert_runs();
+    }
+
+    fn held_conversation(e: &Ends, before: &Snapshot) {
+        let (rt, key) = (&e.rt, e.key);
+        e.passes();
+        // Even a stale fallback request cannot turn an unsafe resume into New.
+        assert!(!e.slot(key, |slot| std::mem::replace(&mut slot.start_as_new, true)));
+        rt.start_as_new(key);
+        e.slot(key, |slot| slot.start_as_new = false);
+        rt.start_pane(&e.member(), key);
+        assert!(e.launches().is_empty(), "{:?}", e.launches());
+        assert_eq!(Snapshot::of(rt, key), *before);
+        assert_eq!(e.shown(key), FAILED);
+        let why = rt.member_view(&e.member(), Viewer::Person).unwrap().held.unwrap();
+        assert!(why.contains("conversation"), "{why}");
+        assert!(!e.slot(key, |slot| slot.start_as_new || slot.link_start_owed));
+        assert!(rt.board.ledger().earlier_conversations(e.seat).unwrap().is_empty());
+        let ledger = rt.board.ledger();
+        let owner = if key.task.is_some() { e.owner } else { ledger.chief(e.project.id).unwrap().unwrap().id };
+        assert_eq!(ledger.unread_for_member(owner).unwrap().len(), 1);
+        promises_no_start(e);
+    }
+
+    #[tokio::test]
+    async fn pinned_record_missing_observed() {
+        for role in [MemberRole::Worker, MemberRole::Lead] {
+            let (e, pane, at) = due(role);
+            let (rt, key) = (&e.rt, e.key);
+            let spare = member_on(rt, &e.project, "spare", role, "stand", None, Some(e.seat));
+            let record = e.record_path(key);
+            if let Some(task) = key.task {
+                rt.board.ledger().task_set_said(task, Some("original decision")).unwrap();
+            }
+            let original = key.task.map(|task| rt.board.ledger().task(task).unwrap().unwrap());
+            assert_eq!(rt.check_conversation_off_turn(key), Some((e.conversation(key), false)));
+            assert!(e.recover(&pane, at));
+            pane.assert_ended();
+            let before = Snapshot::of(rt, key);
+            held_conversation(&e, &before);
+            if let Some(task) = original {
+                assert_eq!(rt.board.ledger().task(task.id).unwrap().unwrap(), task);
+            }
+            std::fs::write(&record, "original decision").unwrap();
+            held_conversation(&e, &before);
+            assert!(rt.board.ledger().open_tasks_of(spare.id).unwrap().is_empty());
+            assert_eq!(e.start().unwrap(), None);
+            assert_eq!(e.launches(), [same_again(&e, key)]);
+            e.started(key).assert_runs();
+        }
+    }
+
+    fn change_conversation(rt: &BoardRuntime, key: PaneKey, name: Option<&str>) {
+        let ledger = rt.board.ledger();
+        if let Some(name) = name {
+            ledger.conversation_set(key.member, key.task, "stand", name, NOW).unwrap();
+        } else {
+            ledger.conversation_forget(key.member, key.task).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn pinned_record_changed_or_gone_observed() {
+        for between in [false, true] {
+            for name in [Some("other"), None] {
+                let (e, pane, at) = due(MemberRole::Worker);
+                let (rt, key) = (&e.rt, e.key);
+                let taken = rt.take_lost_link(key, &pane.id, pane.run_gen, at).unwrap();
+                if between {
+                    let of = Arc::clone(rt);
+                    e.between_looks(move || {
+                        let _turn = of.turn.try_lock().expect("lookup outside the turn");
+                        change_conversation(&of, key, name);
+                    });
+                } else {
+                    change_conversation(rt, key, name);
+                }
+                rt.end_lost_link(&taken);
+                pane.assert_ended();
+                let mut before = Snapshot::of(rt, key);
+                before.conversation = name.map(|n| ("stand".to_owned(), n.to_owned()));
+                held_conversation(&e, &before);
+                assert!(e.looked_between());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pinned_record_cannot_be_replaced_under_the_same_name() {
+        let (e, pane, at) = due(MemberRole::Worker);
+        let (rt, key) = (&e.rt, e.key);
+        assert!(e.recover(&pane, at));
+        pane.assert_ended();
+        let before = Snapshot::of(rt, key);
+        let of = Arc::clone(rt);
+        let same = e.conversation(key);
+        e.between_looks(move || {
+            change_conversation(&of, key, None);
+            change_conversation(&of, key, Some(&same));
+        });
+        held_conversation(&e, &before);
+        assert_eq!(rt.board.ledger().conversation_began(key.member, key.task).unwrap(), Some(NOW));
+    }
+
+    fn change_args(rt: &Arc<BoardRuntime>, key: PaneKey, command: &str) {
+        drop(rt.turn.try_lock().expect("settings can change outside the turn"));
+        let args = vec![command.to_owned(), "other".to_owned()];
+        let change = BoardCall::MemberChange {
+            name: "seat".into(),
+            new_name: None,
+            harness: "stand".into(),
+            model: None,
+            effort: None,
+            read: None,
+            args: args.clone(),
+        };
+        let reply = rt.handle(None, Some("p"), None, None, change).unwrap();
+        assert!(matches!(reply, BoardReply::MemberChanged { .. }));
+        let member = rt.board.ledger().member(key.member).unwrap().unwrap();
+        assert_eq!(member.harness, "stand");
+        assert_eq!(member.args, args);
+        // Person calls rearm ordinary failed starts across the project.
+        assert_eq!(rt.slots()[&key].failed_starts, 0);
+    }
+
+    fn override_held(role: MemberRole, command: &'static str, named: bool, during: bool) {
+        let (e, pane, at) = due(role);
+        let (rt, key) = (&e.rt, e.key);
+        let ledger = rt.board.ledger();
+        let spare = member_on(rt, &e.project, "spare", role, "stand", None, Some(e.seat));
+        e.queue(key, "Second.");
+        e.slot(key, |slot| slot.failed_starts = 1);
+        let task = key.task.map(|id| {
+            ledger.task_set_said(id, Some("original decision")).unwrap();
+            ledger.task(id).unwrap().unwrap()
+        });
+        if !named {
+            change_conversation(rt, key, None);
+        }
+        let record = named.then(|| e.single_record(key));
+        let began = ledger.conversation_began(key.member, key.task).unwrap();
+        let before = Snapshot::of(rt, key);
+        assert_eq!(before.unread.len(), 2);
+        assert!(e.recover(&pane, at));
+        pane.assert_ended();
+        let owner = if key.task.is_some() { e.owner } else { ledger.chief(e.project.id).unwrap().unwrap().id };
+        let notice = ledger.unread_for_member(owner).unwrap()[0].id;
+        let mut ended = Snapshot::of(rt, key);
+        assert_kept(&before, &ended);
+        assert_eq!(before.starts, ended.starts);
+        ended.failed_starts = 0; // MemberChange rearms them. Recovery must not charge one.
+        assert!(ledger.run_grant_lookup(&pane.pass).unwrap().unwrap().revoked_at_ms.is_some());
+        if during {
+            let of = Arc::clone(rt);
+            e.between_looks(move || change_args(&of, key, command));
+        } else {
+            change_args(rt, key, command);
+        }
+        rt.start_for(key);
+        assert!(e.looked_between());
+        assert_eq!(e.member().args[0], command);
+        assert!(e.launches().is_empty(), "{role:?} {command} {:?}", e.launches());
+        held_conversation(&e, &ended);
+        let reason = "the member's arguments select a conversation";
+        assert_eq!(incident(&e).unwrap().restart_failed, Some(reason));
+        for viewer in [Viewer::Person, Viewer::Member] {
+            let held = rt.member_view(&e.member(), viewer).unwrap().held.unwrap();
+            assert!(held.contains(reason), "{held}");
+        }
+        assert_eq!(ledger.unread_for_member(owner).unwrap()[0].id, notice);
+        assert_eq!(ledger.conversation_began(key.member, key.task).unwrap(), began);
+        if let Some(record) = record {
+            assert_eq!(std::fs::read_to_string(record).unwrap(), format!("{}\noriginal decision", e.conversation(key)));
+        }
+        if let Some(task) = task {
+            assert_eq!(ledger.task(task.id).unwrap().unwrap(), task);
+        }
+        assert!(ledger.open_tasks_of(spare.id).unwrap().is_empty());
+
+        // Lifting the guard cannot revive the spent automatic start. The
+        // person may also choose to start explicitly with the override intact.
+        if command == "pick-up" {
+            change_args(rt, key, "ordinary");
+            held_conversation(&e, &ended);
+        }
+        assert_eq!(e.start().unwrap(), None);
+        let args = e.member().args;
+        e.live(key, |live| assert_eq!(live.started_on.1.args, args));
+        let takes_up = (named && command == "pick-up").then(|| e.conversation(key));
+        assert_eq!(e.launches(), [Launched { task: key.task.map(|id| id.to_string()), takes_up }]);
+        e.started(key).assert_runs();
+    }
+
+    #[tokio::test]
+    async fn pinned_record_override_during_worker_lookup() {
+        override_held(MemberRole::Worker, "pick-up", true, true);
+    }
+
+    #[tokio::test]
+    async fn pinned_record_override_during_lead_lookup() {
+        override_held(MemberRole::Lead, "branch-off", true, true);
+    }
+
+    #[tokio::test]
+    async fn pinned_record_override_before_lookup() {
+        override_held(MemberRole::Worker, "branch-off", true, false);
+    }
+
+    #[tokio::test]
+    async fn pinned_record_override_without_a_prior_name() {
+        override_held(MemberRole::Worker, "branch-off", false, false);
+        override_held(MemberRole::Lead, "pick-up", false, false);
+    }
+
+    #[tokio::test]
+    async fn pinned_record_ordinary_change_during_lookup_still_takes_up() {
+        for role in [MemberRole::Worker, MemberRole::Lead] {
+            let (e, pane, at) = due(role);
+            let (rt, key) = (&e.rt, e.key);
+            e.single_record(key);
+            assert!(e.recover(&pane, at));
+            pane.assert_ended();
+            let of = Arc::clone(rt);
+            e.between_looks(move || change_args(&of, key, "ordinary"));
+            rt.start_for(key);
+            assert!(e.looked_between());
+            assert_eq!(e.member().args[0], "ordinary");
+            assert_eq!(e.launches(), [same_again(&e, key)]);
+            e.started(key).assert_runs();
+        }
+    }
+
+    #[tokio::test]
+    async fn pinned_record_still_required_if_the_live_resume_lost_its_pointer() {
+        let e = Ends::new(MemberRole::Worker);
+        let (pane, _) = after_one_failed_start(&e);
+        let at = e.lose(&pane);
+        let (rt, key) = (&e.rt, e.key);
+        assert!(e.live(key, |live| live.took_up.is_some()));
+        change_conversation(rt, key, None);
+        assert!(e.recover(&pane, at));
+        pane.assert_ended();
+        let before = Snapshot::of(rt, key);
+        e.passes();
+        assert_eq!(Snapshot::of(rt, key), before);
+        assert_eq!((e.launches().len(), e.shown(key)), (2, FAILED));
+    }
+
+    #[tokio::test]
+    async fn pinned_record_cannot_fall_back_to_an_earlier_task() {
+        let (e, pane, at) = due(MemberRole::Worker);
+        let (rt, key) = (&e.rt, e.key);
+        let ledger = rt.board.ledger();
+        let earlier = ledger.task_add(e.project.id, "Earlier", "Decide.", 1).unwrap();
+        ledger.task_set_continue_from(key.task.unwrap(), Some(earlier.id)).unwrap();
+        ledger
+            .earlier_conversation_add(
+                e.seat,
+                &cf_ledger::EarlierConversation {
+                    harness: "stand".into(),
+                    name: Some("earlier".to_owned()),
+                    model: None,
+                    effort: None,
+                    began_at_ms: Some(1),
+                    ended_at_ms: 2,
+                    cut: false,
+                    task_id: Some(earlier.id),
+                },
+            )
+            .unwrap();
+        assert!(e.recover(&pane, at));
+        pane.assert_ended();
+        change_conversation(rt, key, None);
+        let before = Snapshot::of(rt, key);
+        e.passes();
+        assert_eq!(Snapshot::of(rt, key), before);
+        assert_eq!((e.launches().len(), e.shown(key)), (0, FAILED));
+        // The person's ordinary Start may still choose the --after record.
+        assert_eq!(e.start().unwrap(), None);
+        assert_eq!(e.launches()[0].takes_up.as_deref(), Some("earlier"));
+        e.started(key).assert_runs();
+    }
+
+    #[tokio::test]
+    async fn pinned_record_and_unnamed_recovery_observed() {
+        for named in [true, false] {
+            let (e, pane, at) = due(MemberRole::Worker);
+            let (rt, key) = (&e.rt, e.key);
+            if named {
+                std::fs::write(e.record_path(key), "original decision").unwrap();
+                assert_eq!(rt.check_conversation_off_turn(key), Some((e.conversation(key), true)));
+            } else {
+                change_conversation(rt, key, None);
+            }
+            assert!(e.recover(&pane, at));
+            pane.assert_ended();
+            e.passes();
+            let expected =
+                Launched { task: key.task.map(|id| id.to_string()), takes_up: named.then(|| e.conversation(key)) };
+            assert_eq!(e.launches(), [expected]);
+            let restarted = e.started(key);
+            restarted.assert_runs();
+            if named {
+                // A failed resume before idle normally retires the name and retries as New.
+                std::fs::remove_file(e.record_path(key)).unwrap();
+                exits(&e, &restarted).await;
+                e.passes();
+                assert_eq!(e.shown(key), FAILED);
+                assert_eq!(e.launches().len(), 1);
+                assert_eq!(Snapshot::of(rt, key).conversation, Some(("stand".into(), e.conversation(key))));
+                assert!(!e.slot(key, |slot| slot.start_as_new));
+            }
+        }
+    }
+
+    /// The one start does not come up, or is over before it reaches the board: the person's from
+    /// then, with nothing tried again, counted or moved. Their Start clears it.
+    #[tokio::test]
+    async fn failed_relaunch_does_not_loop() {
+        for (ended_early, idle) in [(false, false), (true, false), (true, true)] {
+            let (e, pane, at) = due(MemberRole::Worker);
+            let (rt, key) = (&e.rt, e.key);
+            let spare = member_on(rt, &e.project, "spare", MemberRole::Worker, "stand", None, Some(e.seat));
+            let before = Snapshot::of(rt, key);
+            e.not_installed(!ended_early);
+            assert!(e.recover(&pane, at));
+            pane.assert_ended();
+            e.passes();
+            if ended_early {
+                let again = e.started(key);
+                if idle {
+                    e.live(key, |live| {
+                        live.telling.status(0, Some(ProgramState::Idle));
+                    });
+                }
+                again.handle.kill();
+                e.until(|e| incident(e).is_some_and(|now| now.restart_failed.is_some())).await;
+                again.assert_ended();
+            }
+            let failed = incident(&e).and_then(|now| now.restart_failed).unwrap();
+            assert_eq!(failed.contains("before it reached the board"), ended_early, "{failed}");
+            if ended_early {
+                assert_eq!(failed, "the restarted terminal ended before it reached the board");
+                // Before the prompt the host keeps its more specific startup failure.
+                let held = rt.member_view(&e.member(), Viewer::Person).unwrap().held.unwrap();
+                assert!(held.contains(if idle { failed } else { ENDED_AS_IT_STARTED }), "{held}");
+            }
+            e.queue(key, "Later.");
+            e.passes();
+            rt.start_as_new(key);
+            assert!(e.call(BoardCall::ProjectResume).is_ok());
+            e.passes();
+            assert_eq!((e.launches(), e.shown(key)), (vec![same_again(&e, key)], FAILED));
+            promises_no_start(&e);
+            let after = Snapshot::of(rt, key);
+            assert_eq!(
+                (after.failed_starts, after.pane(key), after.conversation.as_ref()),
+                (0, None, before.conversation.as_ref())
+            );
+            assert_eq!(after.task, before.task);
+            assert!(rt.board.ledger().open_tasks_of(spare.id).unwrap().is_empty());
+            assert!(rt.board.ledger().pending_handoff_get(key.task.unwrap()).unwrap().is_none());
+
+            e.not_installed(false);
+            assert_eq!(e.start().unwrap(), None);
+            assert_eq!((e.launches().len(), incident(&e)), (2, None));
+            e.started(key).assert_runs();
+        }
+    }
+
+    /// A terminal of `e`'s seat started by the board, its start before it having failed, and its
+    /// backup.
+    fn after_one_failed_start(e: &Ends) -> (ControlledPane, i64) {
+        let (rt, key) = (&e.rt, e.key);
+        let spare = member_on(rt, &e.project, "spare", MemberRole::Worker, "stand", None, Some(e.seat)).id;
+        rt.board.ledger().conversation_set(e.seat, key.task, "stand", &e.conversation(key), 1).unwrap();
+        e.queue(key, "First.");
+        e.queue(key, "Second.");
+        e.not_installed(true);
+        rt.start_for(key);
+        e.not_installed(false);
+        rt.start_for(key);
+        assert_eq!((e.launches().len(), e.slot(key, |slot| slot.failed_starts)), (2, 1));
+        e.live(key, |live| {
+            live.telling.status(0, Some(ProgramState::Idle));
+        });
+        (e.started(key), spare)
+    }
+
+    /// `pane`'s program ends by itself, at the end of its input.
+    async fn exits(e: &Ends, pane: &ControlledPane) {
+        pane.handle.write_input(b"\x04").unwrap();
+        e.until(|e| e.slot(pane.key, |slot| slot.live.is_none())).await;
+        pane.assert_ended();
+    }
+
+    /// The one started again reaches the board and is over before it read: that is no proof that
+    /// its link works, so its incident is open still and its one start is spent. Its exit is
+    /// counted for nothing, also where one start had failed before, and moves nothing: its task
+    /// stays its own, with all it is to read. The person is told where to look, of that terminal
+    /// alone, and their Start clears it.
+    #[tokio::test]
+    async fn a_restart_over_before_it_read_is_the_persons_observed() {
+        for (lost_first, idle) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("its link lost first: {lost_first}, at its prompt: {idle}");
+            let e = Ends::new(MemberRole::Worker);
+            let (rt, key, sibling) = (&e.rt, e.key, e.task());
+            let ledger = rt.board.ledger();
+            let other = e.pane(sibling);
+            e.connect(&other);
+            let (pane, spare) = after_one_failed_start(&e);
+            let at = e.lose(&pane);
+            assert_eq!(e.shown(key), WHEN_SAFE);
+            let before = Snapshot::of(rt, key);
+            assert!(e.recover(&pane, at));
+            pane.assert_ended();
+            e.passes();
+            let again = e.started(key);
+            if idle {
+                e.live(key, |live| {
+                    live.telling.status(0, Some(ProgramState::Idle));
+                });
+            }
+            let (scope, conn) = e.connect(&again);
+            assert_eq!(e.live(key, |live| live.link.as_ref().unwrap().state), LinkState::Ready);
+            if lost_first {
+                conn.close();
+                rt.member_closed(&scope);
+            }
+            exits(&e, &again).await;
+            e.passes();
+            let spares = ledger.open_tasks_of(spare).unwrap().len();
+            let after = Snapshot::of(rt, key);
+            assert_eq!(
+                (after.failed_starts, after.task.as_ref(), spares, e.launches().len()),
+                (1, before.task.as_ref(), 0, 3),
+                "{case}"
+            );
+            assert_kept(&before, &after);
+
+            // Nor does a Resume start it, though it forgets what was counted, as any call of the
+            // person's does.
+            for _ in 0..2 {
+                assert!(e.call(BoardCall::ProjectResume).is_ok());
+                e.passes();
+            }
+            let after = Snapshot::of(rt, key);
+            assert_eq!(after.pane(key), None, "{case}");
+            assert_kept(&Snapshot { failed_starts: 0, ..before }, &after);
+            assert_eq!(e.launches().len(), 3, "{case}");
+            assert_eq!(e.launches()[2], same_again(&e, key), "{case}");
+            assert!(ledger.open_tasks_of(spare).unwrap().is_empty(), "{case}");
+            assert!(ledger.pending_handoff_get(key.task.unwrap()).unwrap().is_none(), "{case}");
+            let told = told(&e);
+            assert!(told.len() == 1 && told[0].contains("lost its board connection"), "{case}: {told:?}");
+            assert!(ledger.unread_for_person(e.project.id).unwrap().is_empty(), "{case}");
+
+            assert_eq!((e.shown(key), e.shown(sibling)), (FAILED, None), "{case}");
+            let why = incident(&e).and_then(|now| now.restart_failed).unwrap();
+            assert!(why.contains("reached the board") && !why.contains("before it reached"), "{case}: {why}");
+            assert_eq!(why, "the restarted terminal reached the board, then ended without reading its inbox");
+            promises_no_start(&e);
+            let terminals = rt.member_view(&e.member(), Viewer::Person).unwrap().terminals;
+            let held = |of: PaneKey| {
+                let task = of.task.map(cf_proto::board::task_label);
+                terminals.iter().find(|shown| shown.task == task).unwrap().held.clone()
+            };
+            let look = format!("cf4 screen seat {}", cf_proto::board::task_label(key.task.unwrap()));
+            let said = held(key).unwrap();
+            assert!(said.contains(why) && said.contains(&look), "{case}: {said}");
+            assert!(held(sibling).is_none_or(|said| !said.contains("restart")), "{case}");
+            other.assert_runs();
+
+            assert_eq!(e.start().unwrap(), None, "{case}");
+            assert_eq!((incident(&e), e.slot(key, |slot| slot.failed_starts)), (None, 0), "{case}");
+            assert_eq!(e.launches()[3..], [same_again(&e, key)], "{case}");
+            e.started(key).assert_runs();
+        }
+    }
+
+    /// What a spent start does not change: an exit after a fresh read closed its incident, one
+    /// with no incident at all, and a provider's own refusal are each taken as ever.
+    #[tokio::test]
+    async fn only_a_spent_restart_is_not_counted_observed() {
+        // Read afresh, over its proven link: the incident is over, and what was counted is too.
+        let e = Ends::new(MemberRole::Worker);
+        let (rt, key) = (&e.rt, e.key);
+        let (pane, spare) = after_one_failed_start(&e);
+        let at = e.lose(&pane);
+        assert!(e.recover(&pane, at));
+        pane.assert_ended();
+        e.passes();
+        let again = e.started(key);
+        e.live(key, |live| {
+            live.telling.status(0, Some(ProgramState::Idle));
+        });
+        let (scope, _conn) = e.connect(&again);
+        let unread = Snapshot::of(rt, key).unread;
+        let read = rt.handle_member(&scope, Some(&again.pass), None, None, Some("read"), BoardCall::Inbox).unwrap();
+        assert!(matches!(read, BoardReply::Inbox { again: false, .. }), "{read:?}");
+        assert_eq!((incident(&e), Snapshot::of(rt, key).unread), (None, unread[1..].to_vec()));
+        exits(&e, &again).await;
+        assert_eq!((incident(&e), e.slot(key, |slot| slot.failed_starts)), (None, 0));
+        e.passes();
+        assert_eq!(e.launches()[2..], [same_again(&e, key), same_again(&e, key)], "started for what is left to read");
+        assert!(rt.board.ledger().open_tasks_of(spare).unwrap().is_empty());
+
+        // With no board link, its read alone is what it has: one that read is over as any other.
+        let e = Ends::new(MemberRole::Worker);
+        let pane = e.pane(e.key);
+        e.live(e.key, |live| (live.link, live.has_read) = (None, true));
+        let spent = LinkIncident {
+            noticed: true,
+            relaunched: true,
+            ..LinkIncident::new(text::BoardLinkNotice::Lost, NOW_EPOCH)
+        };
+        e.slot(e.key, |slot| (slot.link_incident, slot.failed_starts) = (Some(spent), 1));
+        e.rt.panes.kill(&pane.id);
+        pane.assert_ended();
+        e.rt.pane_ended(e.key, &pane.id);
+        assert_eq!((incident(&e), e.slot(e.key, |slot| slot.failed_starts)), (Some(spent), 0));
+
+        // Never lost: its second start over with nothing read is the last one, and its task moves.
+        let e = Ends::new(MemberRole::Worker);
+        let (pane, spare) = after_one_failed_start(&e);
+        e.connect(&pane);
+        exits(&e, &pane).await;
+        assert_eq!(e.slot(e.key, |slot| slot.link_incident), None);
+        let moved = |e: &Ends, spare: i64| {
+            let open = e.rt.board.ledger().open_tasks_of(spare).unwrap();
+            open.iter().any(|task| Some(task.id) == e.key.task)
+        };
+        e.until(|e| moved(e, spare)).await;
+
+        // Refused by its provider while it is the one started again.
+        let e = Ends::new(MemberRole::Worker);
+        let (pane, spare) = after_one_failed_start(&e);
+        let at = e.lose(&pane);
+        assert!(e.recover(&pane, at));
+        e.passes();
+        let again = e.started(e.key);
+        e.connect(&again);
+        let outcome = e.rt.moved_to_backup_for(e.key, "quota", Some(&again.id), None);
+        assert!(matches!(outcome, FailoverOutcome::Moved), "{outcome:?}");
+        again.assert_ended();
+        assert!(moved(&e, spare));
+    }
+
+    /// When the board looks next, if it does with nothing else to wake it: how long from now.
+    fn wakes_in(rt: &BoardRuntime) -> Option<Duration> {
+        let base = Instant::now();
+        rt.next_delivery_deadline(rt.uptime_ms(), base).map(|at| at.saturating_duration_since(base))
+    }
+
+    /// One to read, its loss having stood its time long ago, and its member resting until
+    /// `until`: nothing waits in line, and no spent quota's error is waited for.
+    fn rests(e: &Ends, until: u64) -> ControlledPane {
+        let ledger = e.rt.board.ledger();
+        e.queue(e.key, "First.");
+        e.queue(e.key, "Second.");
+        let (pane, _) = e.lost(e.key);
+        e.live(e.key, |live| live.link.as_mut().unwrap().lost_at = Some(UptimeMs::from_raw(1)));
+        assert_eq!((e.shown(e.key), wakes_in(&e.rt)), (WHEN_SAFE, None));
+        ledger.member_cooldown_set(e.seat, until, "by hand").unwrap();
+        assert!(ledger.tasks(e.project.id).unwrap().iter().all(|task| task.state != cf_proto::TaskState::Lined));
+        assert_eq!(e.rt.board.next_cooldown_expiry().unwrap(), None);
+        assert_eq!(e.live(e.key, |live| live.quota_error_until_ms), None);
+        pane
+    }
+
+    /// Its member's rest alone is in the way: the board looks again as that rest ends, by itself,
+    /// and no sooner, and then ends and starts it, once. Never for the rest of another member,
+    /// nor once its one start is spent.
+    #[tokio::test]
+    async fn a_rest_that_ends_lets_its_restart_go() {
+        const REST: u64 = 60_000;
+        for (made_longer, again_after) in [(false, false), (true, false), (false, true)] {
+            let case = format!("made longer: {made_longer}, resting again after it was ended: {again_after}");
+            let clock = Arc::new(ManualClock::at(NOW));
+            let e = Ends::by_clock(MemberRole::Worker, Arc::clone(&clock));
+            let (rt, key) = (&e.rt, e.key);
+            let ledger = rt.board.ledger();
+            let spare = member_on(rt, &e.project, "spare", MemberRole::Worker, "stand", None, Some(e.seat)).id;
+            let pane = rests(&e, NOW + REST);
+            for other in [spare, e.owner] {
+                ledger.member_cooldown_set(other, NOW + 1_000, "theirs").unwrap();
+            }
+            let before = Snapshot::of(rt, key);
+            let in_about = |ms: u64, when: &str| {
+                let wait = wakes_in(rt).unwrap_or_else(|| panic!("{case}: {when}: nothing wakes it"));
+                let least = Duration::from_millis(ms);
+                assert!(wait >= least && wait < least + Duration::from_secs(5), "{case}: {when}: {wait:?}");
+            };
+            let rests_still = |when: &str| {
+                e.passes();
+                assert_eq!((Snapshot::of(rt, key), e.shown(key)), (before.clone(), INSPECT), "{case}: {when}");
+                pane.assert_runs();
+                assert!(e.launches().is_empty(), "{case}: {when}");
+            };
+            rests_still("as it begins");
+            in_about(REST, "as it begins");
+            clock.advance(REST - 1);
+            rests_still("just before its end");
+            in_about(1, "just before its end");
+            if made_longer {
+                ledger.member_cooldown_set(e.seat, NOW + 2 * REST, "by hand").unwrap();
+                clock.advance(1);
+                rests_still("made longer");
+                in_about(REST, "made longer");
+                clock.advance(REST - 1);
+                rests_still("just before its later end");
+            }
+            // Over between a pass that still found it and the look at when the next one is.
+            clock.advance(1);
+            in_about(0, "over");
+
+            rt.deliver();
+            assert!(e.slot(key, |slot| slot.live.is_none()), "{case}: taken by that pass");
+            e.until(|e| e.slot(key, |slot| slot.link_start_owed)).await;
+            pane.assert_ended();
+            if again_after {
+                ledger.member_cooldown_set(e.seat, NOW + 3 * REST, "by hand").unwrap();
+                e.passes();
+                assert_eq!(wakes_in(rt), None, "{case}");
+                clock.advance(3 * REST);
+                e.passes();
+                assert_eq!((e.launches(), e.shown(key), wakes_in(rt)), (vec![], INSPECT, None), "{case}");
+                continue;
+            }
+            e.passes();
+            e.passes();
+            assert_eq!(e.launches(), [same_again(&e, key)], "{case}");
+            assert_kept(&before, &Snapshot::of(rt, key));
+            assert!(ledger.open_tasks_of(spare).unwrap().is_empty(), "{case}");
+            e.started(key).assert_runs();
+        }
+    }
+
+    /// Keep the clock still through setup and until a pass actually records the rest.
+    /// From then on real time elapses, with no external wake or input to the host loop.
+    #[tokio::test]
+    async fn the_loop_wakes_by_itself_as_a_rest_ends_observed() {
+        use std::sync::{OnceLock, Weak};
+
+        #[derive(Default, Debug)]
+        struct RestClock {
+            watch: OnceLock<(Weak<BoardRuntime>, PaneKey)>,
+            began: OnceLock<Instant>,
+        }
+        impl cf_base::time::Clock for RestClock {
+            fn now_ms(&self) -> u64 {
+                if self.began.get().is_none() {
+                    if let Some((rt, key)) = self.watch.get() {
+                        // The clock may also be read under the slots lock. Never wait for it.
+                        let rest = rt.upgrade().and_then(|rt| rt.terminals.try_lock().ok()?.get(key)?.link_rest_until);
+                        if rest.is_some() {
+                            self.began.get_or_init(Instant::now);
+                        }
+                    }
+                }
+                NOW + self.began.get().map_or(0, |at| u64::try_from(at.elapsed().as_millis()).unwrap())
+            }
+        }
+        let clock = Arc::new(RestClock::default());
+        let e = Ends::by_clock(MemberRole::Worker, Arc::clone(&clock));
+        let (rt, key) = (&e.rt, e.key);
+        let until = NOW + 1_500;
+        let pane = rests(&e, until);
+        let before = Snapshot::of(rt, key);
+        assert_eq!(e.slot(key, |slot| slot.link_rest_until), None);
+        clock.watch.set((Arc::downgrade(rt), key)).unwrap();
+        // Consume any permit left over from setup before running the loop.
+        rt.wake.notify_one();
+        rt.wake.notified().await;
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let looping = tokio::spawn(Arc::clone(rt).run(stopped));
+        tokio::time::timeout(PATIENCE, e.stand.launched.notified()).await.expect("nothing woke it");
+        // Shutdown joins the pass that called launch, including installation under the turn.
+        stop.send(true).unwrap();
+        tokio::time::timeout(PATIENCE, looping).await.unwrap().unwrap();
+        assert!(clock.began.get().is_some(), "no pass found the rest");
+        let revoked = rt.board.ledger().run_grant_lookup(&pane.pass).unwrap().unwrap().revoked_at_ms;
+        assert!(revoked.is_some_and(|at| at >= until), "{revoked:?} {until}");
+        pane.assert_ended();
+        assert_eq!(e.launches(), [same_again(&e, key)]);
+        assert_kept(&before, &Snapshot::of(rt, key));
+        e.started(key).assert_runs();
+    }
+
+    /// Its link comes back before it is taken: it goes on as it is.
+    #[tokio::test]
+    async fn rebind_cancels_relaunch() {
+        let (e, pane, at) = due(MemberRole::Worker);
+        assert_eq!(e.rt.lost_links_due(at).len(), 1);
+        e.connect(&pane);
+        assert!(!e.recover(&pane, at), "found due before it came back");
+        assert!(e.rt.lost_links_due(at).is_empty());
+        pane.assert_runs();
+        assert_eq!((e.shown(e.key), Snapshot::of(&e.rt, e.key).stop_guard), (None, None));
+        assert!(incident(&e).is_none_or(|now| !now.relaunched));
+        e.passes();
+        assert!(e.launches().is_empty());
+        pane.assert_runs();
+    }
+
+    /// The person away from it long enough is the last thing it waits for: the board looks again
+    /// then, and not before, with no other event to wake it. Once its one start is spent, never.
+    #[tokio::test]
+    async fn a_lost_link_is_looked_at_again_once_the_person_left_it() {
+        let (e, pane, at) = due(MemberRole::Worker);
+        let wakes = |now: UptimeMs| {
+            let base = Instant::now();
+            let next = e.rt.next_delivery_deadline(now, base)?;
+            Some(now.as_u64() + u64::try_from(next.duration_since(base).as_millis()).unwrap())
+        };
+        assert_eq!(wakes(at), None, "nothing is in its way");
+        let typed = at.as_u64() - 1;
+        e.live(e.key, |live| {
+            live.telling.keys(typed, b"a");
+            live.telling.keys(typed, b"\x7f");
+        });
+        let left = typed + cf_engine::telling::PERSON_QUIET_MS;
+        assert!(!e.recover(&pane, at) && !e.recover(&pane, UptimeMs::from_raw(left - 1)));
+        assert_eq!(wakes(at), Some(left));
+        e.slot(e.key, |slot| slot.link_incident.as_mut().unwrap().relaunched = true);
+        assert_eq!(wakes(at), None);
+        e.slot(e.key, |slot| slot.link_incident.as_mut().unwrap().relaunched = false);
+        assert!(e.recover(&pane, UptimeMs::from_raw(left)));
+        pane.assert_ended();
+    }
+
+    /// The person closes its pane just as it is taken: nothing of it is left to end, and what
+    /// was seen of its end is its evidence all the same, whichever of the two is first.
+    #[tokio::test]
+    async fn a_pane_closed_meanwhile_is_confirmed_observed() {
+        for followed in [false, true] {
+            let (e, pane, at) = due(MemberRole::Worker);
+            let (rt, key) = (&e.rt, e.key);
+            let taken = rt.take_lost_link(key, &pane.id, pane.run_gen, at).unwrap();
+            rt.panes.kill(&pane.id);
+            if followed {
+                // As whoever follows a terminal does once it is gone.
+                assert!(rt.end_leftovers(&pane.handle));
+                assert_eq!(rt.start_blocked(key), None);
+            }
+            rt.end_lost_link(&taken);
+            pane.assert_ended();
+            assert_eq!(rt.start_blocked(key), None, "{followed}");
+            e.passes();
+            assert_eq!(e.launches(), [same_again(&e, key)]);
+        }
+    }
+
+    /// A slot can still claim to be live after its program was ended behind its back.
+    /// Check the child and its registration, then actually use the terminal and grant.
+    fn survives(e: &Ends, pane: &ControlledPane, cleanup: impl FnOnce()) {
+        let (rt, key) = (&e.rt, pane.key);
+        let gate = rt.input_owner.gate(&pane.id);
+        let check = || {
+            assert!(pane.handle.snapshot().alive, "the running terminal was reaped");
+            assert_eq!(rt.pane_program(&pane.id), pane.handle.program(), "program still registered");
+            assert!(Arc::ptr_eq(&rt.panes.get(&pane.id).unwrap(), &pane.handle));
+            assert!(Arc::ptr_eq(&rt.input_owner.gate(&pane.id), &gate));
+            let grant = rt.board.ledger().run_grant_lookup(&pane.pass).unwrap().unwrap();
+            assert_eq!(
+                (grant.member_id, grant.task_id, grant.run_gen, grant.revoked_at_ms),
+                (key.member, key.task, pane.run_gen, None)
+            );
+            let state = e.slot(key, |slot| {
+                let live = slot.live.as_ref().unwrap();
+                (
+                    slot.link_incident,
+                    slot.link_start_owed,
+                    slot.told_kind,
+                    slot.newest_seen,
+                    live.first,
+                    live.telling.clone(),
+                )
+            });
+            (Snapshot::of(rt, key), state, e.launches(), notices(e))
+        };
+        let before = check();
+        cleanup();
+        assert_eq!(check(), before);
+        e.connect(pane);
+        rt.write_person_input(&pane.id, b"still running").unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn leftover_cleanup_keeps_a_program_registered_before_its_rows() {
+        use crate::board::recovery::selection;
+        use cf_ledger::{Closed, SeenProcess};
+        use cf_process::identity;
+
+        let e = Ends::new(MemberRole::Worker);
+        let pane = e.pane(e.key);
+        let rt = e.rt.clone();
+        let member = e.seat;
+        let leader = identity::of(pane.handle.program().unwrap().pid).unwrap();
+        rt.programs().known.iter_mut().find(|p| p.pane_id == pane.id).unwrap().identity = Some(leader);
+        let prior = identity::Identity { unique: u64::MAX, ..leader };
+        let legacy = identity::Identity { unique: u64::MAX - 1, ..leader };
+        let child = identity::Identity { unique: u64::MAX - 2, ..leader };
+        let selected = selection::observe(
+            move || {
+                // The live leader was in the programs snapshot. Its ledger write
+                // arrives later, along with a descendant and two older rows.
+                for (its, terminal) in
+                    [(leader, leader.unique), (child, leader.unique), (legacy, 0), (prior, prior.unique)]
+                {
+                    let row = SeenProcess {
+                        boot: rt.identities.as_ref().unwrap().boot.clone(),
+                        pid: its.pid,
+                        unique: its.unique,
+                        version: its.version,
+                        closed: Closed::No,
+                        terminal,
+                    };
+                    rt.board.ledger().member_process_seen(member, &row).unwrap();
+                }
+                vec![leader, child, legacy, prior]
+            },
+            || {
+                assert!(e.rt.see_to_what_was_left(member).is_none());
+            },
+        );
+        assert_eq!(selected, [prior]);
+        pane.assert_runs();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    /// The detached tree is already confirmed. Pause the automatic start's separate
+    /// leftover check after it lists programs, then let a real MemberStart publish.
+    fn public_start_during_leftover_cleanup(with_sibling: bool) {
+        use crate::board::recovery::selection;
+        use std::sync::mpsc::channel;
+
+        let (e, old, at) = due(MemberRole::Worker);
+        let (rt, key) = (&e.rt, e.key);
+        let ledger = rt.board.ledger();
+        let target = if with_sibling {
+            let sibling = e.task();
+            ledger.conversation_set(e.seat, sibling.task, "stand", &e.conversation(sibling), 1).unwrap();
+            e.queue(sibling, "Its own.");
+            sibling
+        } else {
+            key
+        };
+        let before = Snapshot::of(rt, key);
+        let taken = rt.take_lost_link(key, &old.id, old.run_gen, at).unwrap();
+        rt.end_lost_link(&taken);
+        old.assert_ended();
+        assert!(rt.start_blocked(key).is_none());
+        assert!(ledger.run_grant_lookup(&old.pass).unwrap().unwrap().revoked_at_ms.is_some());
+
+        std::thread::scope(|scope| {
+            let (paused, ready) = channel();
+            let (resume, published) = channel();
+            let automatic = scope.spawn(move || {
+                selection::observe(
+                    move || {
+                        paused.send(()).unwrap();
+                        published.recv_timeout(PATIENCE).unwrap()
+                    },
+                    || rt.start_for(key),
+                )
+            });
+            ready.recv_timeout(PATIENCE).unwrap();
+            assert!(rt.turn.try_lock().is_ok());
+            assert_eq!(e.start().unwrap(), None);
+            let fresh = e.started(target);
+            let identity = rt.programs().known.iter().find(|p| p.pane_id == fresh.id).unwrap().identity.unwrap();
+            assert!(ledger.member_processes(e.seat).unwrap().iter().any(|row| {
+                row.terminal == identity.unique && row.unique == identity.unique && row.closed == cf_ledger::Closed::No
+            }));
+            survives(&e, &fresh, || {
+                resume.send(vec![identity]).unwrap();
+                assert!(automatic.join().unwrap().is_empty(), "fresh terminal selected for termination");
+            });
+            fresh.assert_runs();
+        });
+        let after = Snapshot::of(rt, key);
+        assert_kept(&before, &after);
+        assert_eq!(after.stop_guard, None);
+        assert_eq!(e.launches().len(), if with_sibling { 2 } else { 1 });
+        e.started(key).assert_runs();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn leftover_cleanup_spares_public_replacement() {
+        public_start_during_leftover_cleanup(false);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn leftover_cleanup_spares_public_sibling() {
+        public_start_during_leftover_cleanup(true);
+    }
+
+    fn replacement_before_cleanup(person: bool) {
+        let (e, old, at) = due(MemberRole::Worker);
+        let (rt, key) = (&e.rt, e.key);
+        e.queue(key, "Second.");
+        let before = Snapshot::of(rt, key);
+        let taken = rt.take_lost_link(key, &old.id, old.run_gen, at).unwrap();
+        if person {
+            assert!(e.stop());
+            assert!(e.member().stopped);
+        } else {
+            assert!(rt.panes.kill(&old.id));
+            assert!(rt.end_leftovers(&old.handle));
+        }
+        old.assert_ended();
+        assert!(rt.start_blocked(key).is_none());
+        e.passes();
+        if person {
+            assert!(e.launches().is_empty());
+            assert_eq!(e.start().unwrap(), None);
+        }
+        let new = e.started(key);
+        assert_ne!(old.run_gen, new.run_gen);
+        assert!(rt.board.ledger().run_grant_lookup(&old.pass).unwrap().unwrap().revoked_at_ms.is_some());
+        assert_kept(&before, &Snapshot::of(rt, key));
+        survives(&e, &new, || rt.end_lost_link(&taken));
+        assert!(rt.panes.get(&old.id).is_none() && rt.pane_program(&old.id).is_none());
+        e.passes();
+        assert_eq!(e.launches(), [same_again(&e, key)]);
+        new.assert_runs();
+    }
+
+    #[tokio::test]
+    async fn delayed_cleanup_after_automatic_start_observed() {
+        replacement_before_cleanup(false);
+    }
+
+    #[tokio::test]
+    async fn delayed_cleanup_after_person_start_observed() {
+        replacement_before_cleanup(true);
+    }
+
+    #[tokio::test]
+    async fn delayed_cleanup_during_sibling_start_observed() {
+        let (e, old, at) = due(MemberRole::Worker);
+        let (rt, key, sibling) = (&e.rt, e.key, e.task());
+        let ledger = rt.board.ledger();
+        ledger.conversation_set(e.seat, sibling.task, "stand", &e.conversation(sibling), 1).unwrap();
+        let read = e.queue(sibling, "Its own.");
+        let taken = rt.take_lost_link(key, &old.id, old.run_gen, at).unwrap();
+        std::thread::scope(|scope| {
+            // Hold the existing test-only stop-result boundary. Only this cleanup asks
+            // the old child to exit. Its exit puts us after any initial sibling snapshot,
+            // and the result cannot be acted on until the new sibling is running.
+            let pause = rt.unconfirmed_ends.lock().unwrap();
+            let ending = scope.spawn(|| rt.end_lost_link(&taken));
+            old.wait_reaped();
+            rt.start_for(sibling);
+            let new = e.started(sibling);
+            ledger.turn_began(e.seat, NOW).unwrap();
+            ledger.turn_read(e.seat, read).unwrap();
+            assert_eq!(Snapshot::of(rt, sibling).marker, Some((NOW, Some(read), 0)));
+            survives(&e, &new, || {
+                drop(pause);
+                ending.join().unwrap();
+            });
+        });
+        old.assert_ended();
+        assert!(rt.start_blocked(key).is_none() && rt.pane_program(&old.id).is_none());
+        assert_eq!(e.launches(), [same_again(&e, sibling)]);
+    }
+
+    #[tokio::test]
+    async fn delayed_cleanup_during_newer_guard_observed() {
+        let (e, old, at) = due(MemberRole::Worker);
+        let (rt, key) = (&e.rt, e.key);
+        let earlier = rt.take_lost_link(key, &old.id, old.run_gen, at).unwrap();
+        rt.end_lost_link(&earlier);
+        old.assert_ended();
+        e.passes();
+        let new = e.started(key);
+        e.slot(key, |slot| slot.link_incident = None);
+        e.live(key, |live| {
+            live.telling.status(0, Some(ProgramState::Idle));
+        });
+        let at = e.lose(&new);
+        let taken = rt.take_lost_link(key, &new.id, new.run_gen, at).unwrap();
+        let held = Snapshot::of(rt, key);
+        assert_eq!(held.stop_guard, Some((new.id.clone(), new.run_gen, false)));
+        rt.end_lost_link(&earlier);
+        assert!(new.handle.snapshot().alive, "the newly guarded terminal was reaped");
+        assert_eq!(Snapshot::of(rt, key), held);
+        assert_eq!(rt.pane_program(&new.id), new.handle.program());
+        rt.end_lost_link(&taken);
+        new.assert_ended();
+        assert!(rt.start_blocked(key).is_none());
+    }
+
+    #[tokio::test]
+    async fn delayed_cleanup_leaves_sibling_guard_injected() {
+        let e = Ends::new(MemberRole::Worker);
+        let (rt, key, sibling) = (&e.rt, e.key, e.task());
+        e.queue(sibling, "Its own.");
+        let (other, at) = e.lost(sibling);
+        let gate = rt.input_owner.gate(&other.id);
+        inject_unconfirmed(rt, &other.id, other.run_gen);
+        assert!(e.recover(&other, at));
+        other.assert_ended();
+        e.queue(key, "First.");
+        let (old, at) = e.lost(key);
+        let taken = rt.take_lost_link(key, &old.id, old.run_gen, at).unwrap();
+        let held = Snapshot::of(rt, sibling);
+        assert_eq!(held.stop_guard, Some((other.id.clone(), other.run_gen, true)));
+        rt.end_lost_link(&taken);
+        old.assert_ended();
+        assert_eq!(Snapshot::of(rt, sibling), held);
+        assert_eq!(rt.pane_program(&other.id), other.handle.program());
+        assert!(Arc::ptr_eq(&rt.input_owner.gate(&other.id), &gate));
+        assert!(rt.end_leftovers(&other.handle));
+        assert!(rt.start_blocked(sibling).is_none());
+    }
+
+    /// The registry entry is gone. The retained pane must give a positive tree
+    /// result before we can inject a failure, and it remains for the next attempt.
+    #[tokio::test]
+    async fn delayed_cleanup_without_handle_injected() {
+        let (e, old, at) = due(MemberRole::Worker);
+        let (rt, key) = (&e.rt, e.key);
+        let gate = rt.input_owner.gate(&old.id);
+        let taken = rt.take_lost_link(key, &old.id, old.run_gen, at).unwrap();
+        assert_eq!(rt.panes.kill_and_wait(&old.id), Some(true));
+        old.assert_ended();
+        inject_unconfirmed(rt, &old.id, old.run_gen);
+        rt.end_lost_link(&taken);
+        rt.seen_ended(&old.id);
+        e.passes();
+        assert_eq!(e.shown(key), UNCONFIRMED);
+        assert!(e.launches().is_empty());
+        assert_eq!(rt.pane_program(&old.id), old.handle.program());
+        assert!(Arc::ptr_eq(&rt.input_owner.gate(&old.id), &gate));
+        rt.end_lost_link(&taken);
+        assert!(rt.start_blocked(key).is_none() && rt.pane_program(&old.id).is_none());
+        assert_eq!(Arc::strong_count(&gate), 1);
+        e.passes();
+        assert_eq!(e.launches(), [same_again(&e, key)]);
+    }
+
+    #[tokio::test]
+    async fn delayed_cleanup_without_stop_evidence_observed() {
+        let (e, old, at) = due(MemberRole::Worker);
+        let (rt, key) = (&e.rt, e.key);
+        let taken = rt.take_lost_link(key, &old.id, old.run_gen, at).unwrap();
+        assert_eq!(rt.panes.kill_and_wait(&old.id), Some(true));
+        old.assert_ended();
+        // Simulate missing evidence, first with a known root, then without it.
+        e.slot(key, |slot| slot.guarded_tree = None);
+        rt.end_lost_link(&taken);
+        rt.seen_ended(&old.id);
+        assert_eq!(e.shown(key), UNCONFIRMED);
+        assert!(rt.pane_program(&old.id).is_some());
+        rt.forget_program(&old.id);
+        rt.end_lost_link(&taken);
+        e.passes();
+        assert_eq!(e.shown(key), UNCONFIRMED);
+        assert!(e.launches().is_empty());
+        assert!(rt.end_leftovers(&old.handle));
+        e.passes();
+        assert_eq!(e.launches(), [same_again(&e, key)]);
+    }
+
+    /// Delay only publication of the real full-tree result, modelling the interval
+    /// after the leader exits while a descendant's end is still being checked.
+    /// Both processes have actually ended by the time the assertions run.
+    async fn pending_tree_result(close_first: bool, person: bool) {
+        let e = Ends::new(MemberRole::Worker);
+        let (rt, key) = (&e.rt, e.key);
+        e.queue(key, "First.");
+        e.queue(key, "Second.");
+        let (old, child) = e.tree(key).await;
+        let at = e.lose(&old);
+        let gate = rt.input_owner.gate(&old.id);
+        let taken = rt.take_lost_link(key, &old.id, old.run_gen, at).unwrap();
+        let watcher_first = close_first && person;
+        if close_first {
+            assert!(rt.panes.kill(&old.id));
+            if watcher_first {
+                // The registry has let go. Nobody has consumed the first wait yet.
+                assert!(!e.stop());
+                assert!(rt.start_blocked(key).is_some());
+            }
+        }
+        std::thread::scope(|scope| {
+            let (ready, pending) = std::sync::mpsc::channel();
+            let (release, resume) = std::sync::mpsc::channel();
+            let job = &taken;
+            let handle = &old.handle;
+            let ending = scope.spawn(move || {
+                teardown::with_delayed_result(ready, resume, || {
+                    if watcher_first {
+                        assert!(rt.end_leftovers(handle));
+                    } else {
+                        rt.end_lost_link(job);
+                    }
+                });
+            });
+            pending.recv_timeout(PATIENCE).unwrap();
+            assert!(rt.panes.get(&old.id).is_none());
+            assert!(old.handle.wait_ended());
+            old.assert_ended();
+            assert_ne!(cf_process::tree::known(child.pid).as_ref(), Some(&child));
+            let before = Snapshot::of(rt, key);
+            assert!(before.stop_guard.is_some());
+            if person {
+                assert!(!e.stop(), "the full result is outstanding");
+                assert!(e.member().stopped);
+            } else {
+                // A sweep on another terminal cannot confirm this one's tree.
+                rt.end_pane(PaneKey::own(e.seat));
+            }
+            assert_eq!(Snapshot::of(rt, key).stop_guard, before.stop_guard);
+            rt.seen_ended(&old.id);
+            assert_eq!(Snapshot::of(rt, key).stop_guard, before.stop_guard);
+            assert_eq!(rt.pane_program(&old.id), old.handle.program());
+            assert!(Arc::ptr_eq(&rt.input_owner.gate(&old.id), &gate));
+            assert!(matches!(e.start(), Err(BoardError::Refused(_))));
+            e.passes();
+            assert!(e.launches().is_empty());
+            // The other off-turn caller can join the same result. Neither
+            // waits for the board turn until the result is available.
+            let other = scope.spawn(move || {
+                if watcher_first {
+                    rt.end_lost_link(job);
+                } else {
+                    assert!(rt.end_leftovers(handle));
+                }
+            });
+            release.send(()).unwrap();
+            ending.join().unwrap();
+            other.join().unwrap();
+        });
+        assert!(rt.start_blocked(key).is_none() && rt.pane_program(&old.id).is_none());
+        assert_eq!(Arc::strong_count(&gate), 1);
+        e.passes();
+        if person {
+            assert!(e.member().stopped && e.launches().is_empty());
+            assert_eq!(e.start().unwrap(), None);
+        }
+        e.passes();
+        assert_eq!(e.launches(), [same_again(&e, key)]);
+        e.started(key).assert_runs();
+    }
+
+    #[tokio::test]
+    async fn pending_tree_after_registry_close_injected() {
+        pending_tree_result(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn pending_tree_during_person_stop_injected() {
+        pending_tree_result(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn pending_tree_watcher_first_injected() {
+        pending_tree_result(true, true).await;
+    }
+
+    /// What its owner was told, in order.
+    fn told(e: &Ends) -> Vec<String> {
+        let messages = e.rt.board.ledger().unread_for_member(e.owner).unwrap();
+        messages.into_iter().map(|message| message.body).collect()
+    }
+
+    #[track_caller]
+    fn check_unconfirmed(body: &str, name: &str, person: bool) {
+        assert!(body.contains("could not confirm that a terminal stopped"), "{body}");
+        assert!(body.contains(&format!("Stop affects all of {name}'s terminals.")), "{body}");
+        assert!(body.to_lowercase().contains(&format!("stop {name} again")), "{body}");
+        assert!(
+            body.to_lowercase().contains("only after the board has confirmed that all its terminals have stopped"),
+            "{body}"
+        );
+        if person {
+            let stop = body.find(&format!("cf4 team stop {name}")).unwrap_or_else(|| panic!("{body}"));
+            let start = body.find(&format!("cf4 team start {name}")).unwrap_or_else(|| panic!("{body}"));
+            assert!(stop < start && !body.contains("Start it with"), "{body}");
+        } else {
+            assert!(body.contains("Only the user can stop") && !body.contains("cf4 "), "{body}");
+            assert!(body.contains("tell the user") || body.contains("report it to @chief"), "{body}");
+        }
+    }
+
+    /// The person reads the worker's task notice or the lead's seat notice on a board
+    /// without a Chief. With a Chief, the same notices go there without person commands.
+    fn stopped_notice(role: MemberRole, person: bool) {
+        let e = Ends::new(role);
+        let (rt, key) = (&e.rt, e.key);
+        let ledger = rt.board.ledger();
+        let chief = ledger.chief(e.project.id).unwrap().unwrap().id;
+        if person {
+            ledger.member_leave(chief, NOW).unwrap();
+        }
+        if let Some(task) = key.task {
+            ledger.task_set_given_by(task, None).unwrap();
+            ledger.task_set_nudged(task, true).unwrap();
+            ledger.task_set_said(task, Some("kept")).unwrap();
+        }
+        let messages =
+            || if person { ledger.unread_for_person(e.project.id) } else { ledger.unread_for_member(chief) }.unwrap();
+        e.queue(key, "First.");
+        e.queue(key, "Second.");
+        let (pane, at) = e.lost(key);
+        inject_unconfirmed(rt, &pane.id, pane.run_gen);
+        assert!(e.recover(&pane, at));
+        pane.assert_ended();
+        rt.forget_program(&pane.id);
+        assert!(!e.stop());
+        assert!(e.member().stopped && rt.start_blocked(key).is_some());
+        let before = Snapshot::of(rt, key);
+        e.passes();
+        assert!(matches!(e.start(), Err(BoardError::Refused(_))));
+        e.passes();
+        let after = messages();
+        assert_eq!(after.len(), 2, "{after:?}");
+        assert!(after[0].body.contains("lost its board connection"));
+        assert_eq!((after[1].task_id, after[1].from), (key.task, Party::Board));
+        let body = &after[1].body;
+        let who = if person { "you stopped it" } else { "the user stopped it" };
+        assert!(body.contains("has not read the last message") && body.contains(who), "{body}");
+        assert_eq!(Snapshot::of(rt, key), Snapshot { told_unread: true, ..before });
+        if let Some(task) = key.task {
+            let row = ledger.task(task).unwrap().unwrap();
+            assert!(row.told && row.nudged && row.said.as_deref() == Some("kept"));
+        }
+        rt.stop_guard_end(key, &pane.id, pane.run_gen, true);
+        e.passes();
+        assert!(e.member().stopped && e.launches().is_empty());
+        assert_eq!(e.start().unwrap(), None);
+        assert_eq!(e.launches(), [same_again(&e, key)]);
+        assert_eq!(messages().len(), 2);
+        check_unconfirmed(body, "seat", person);
+    }
+
+    #[tokio::test]
+    async fn stopped_task_to_person_injected() {
+        stopped_notice(MemberRole::Worker, true);
+    }
+
+    #[tokio::test]
+    async fn stopped_task_to_chief_injected() {
+        stopped_notice(MemberRole::Worker, false);
+    }
+
+    #[tokio::test]
+    async fn stopped_seat_to_person_injected() {
+        stopped_notice(MemberRole::Lead, true);
+    }
+
+    #[tokio::test]
+    async fn stopped_seat_to_chief_injected() {
+        stopped_notice(MemberRole::Lead, false);
+    }
+
+    #[tokio::test]
+    async fn sibling_exit_while_an_end_is_pending_observed() {
+        let (e, pane, at) = due(MemberRole::Worker);
+        let rt = &e.rt;
+        let ledger = rt.board.ledger();
+        let sibling = e.task();
+        ledger.task_set_given_by(sibling.task.unwrap(), None).unwrap();
+        ledger.member_leave(ledger.chief(e.project.id).unwrap().unwrap().id, NOW).unwrap();
+        let other = e.pane(sibling);
+        let taken = rt.take_lost_link(e.key, &pane.id, pane.run_gen, at).unwrap();
+        let before = Snapshot::of(rt, e.key);
+        rt.panes.kill(&other.id);
+        other.assert_ended();
+        rt.pane_ended(sibling, &other.id);
+        rt.pane_ended(sibling, &other.id);
+        assert_kept(&before, &Snapshot::of(rt, e.key));
+        assert!(matches!(e.start(), Err(BoardError::Refused(_))));
+        let messages = ledger.unread_for_person(e.project.id).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].task_id, sibling.task);
+        let body = &messages[0].body;
+        assert!(body.contains("terminal ended") && body.contains("Send a message to restart it"), "{body}");
+        e.queue(sibling, "Continue this task.");
+        rt.start_for(sibling);
+        assert_eq!(e.launches(), [same_again(&e, sibling)]);
+        assert!(rt.start_blocked(e.key).is_some());
+        rt.end_lost_link(&taken);
+        pane.assert_ended();
+        assert!(body.contains("still being stopped") && body.contains("wait"), "{body}");
+        assert!(!body.contains("cf4 team") && !body.contains("stop it again"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn pending_stop_tells_the_chief_to_wait_observed() {
+        let (e, pane, at) = due(MemberRole::Lead);
+        let rt = &e.rt;
+        let ledger = rt.board.ledger();
+        let chief = ledger.chief(e.project.id).unwrap().unwrap().id;
+        let taken = rt.take_lost_link(e.key, &pane.id, pane.run_gen, at).unwrap();
+        // A Stop has marked the member stopped, before its work to confirm the end.
+        ledger.member_set_stopped(e.seat, true).unwrap();
+        rt.tell_of_what_did_not_arrive(e.key);
+        rt.end_lost_link(&taken);
+        pane.assert_ended();
+        let messages = ledger.unread_for_member(chief).unwrap();
+        assert_eq!(messages.len(), 2);
+        let body = &messages[1].body;
+        for part in ["the user stopped it", "still being stopped", "once the board confirms", "tell the user"] {
+            assert!(body.contains(part), "{body}");
+        }
+        for wrong in ["cf4 ", "again", "will start", "restarts"] {
+            assert!(!body.contains(wrong), "{body}");
+        }
+    }
+
+    /// Once the guarded task is retired only the guard remains. A different task
+    /// failing to start still needs its own report, but Start is member-wide.
+    #[tokio::test]
+    async fn retired_guard_changes_only_the_siblings_advice_injected() {
+        let (e, pane, at) = due(MemberRole::Worker);
+        let rt = &e.rt;
+        let ledger = rt.board.ledger();
+        inject_unconfirmed(rt, &pane.id, pane.run_gen);
+        assert!(e.recover(&pane, at));
+        pane.assert_ended();
+        ledger.task_set_state(e.key.task.unwrap(), cf_proto::TaskState::Finished, NOW).unwrap();
+        rt.forget_slot(e.key);
+        assert!(matches!(e.start(), Err(BoardError::Refused(_))));
+        let sibling = e.task();
+        e.queue(sibling, "Still waiting.");
+        e.slot(sibling, |slot| {
+            slot.failed_starts = START_TRIES;
+            slot.start_error = Some("fixture failure".to_owned());
+        });
+        for _ in 0..2 {
+            rt.tell_of_what_did_not_arrive(sibling);
+        }
+        let messages = told(&e);
+        assert_eq!(messages.len(), 2);
+        assert!(messages[1].contains("fixture failure") && !messages[1].contains("the user stopped it"));
+        assert!(rt.start_blocked(e.key).is_some() && e.launches().is_empty());
+        check_unconfirmed(&messages[1], "seat", false);
+    }
+
+    /// A worker serving as a backup has its own tasks. A manual switch to that
+    /// already stopped backup must still be refused, with advice for the backup.
+    #[tokio::test]
+    async fn stopped_backup_with_an_unconfirmed_end_injected() {
+        let e = Ends::new(MemberRole::Worker);
+        let rt = &e.rt;
+        let ledger = rt.board.ledger();
+        let spare = member_on(rt, &e.project, "spare", MemberRole::Worker, "stand", None, Some(e.seat));
+        let key = routed_task_on(rt, &e.project, &spare);
+        e.queue(key, "Read this.");
+        let (pane, at) = e.lost(key);
+        inject_unconfirmed(rt, &pane.id, pane.run_gen);
+        assert!(e.recover(&pane, at));
+        pane.assert_ended();
+        rt.forget_program(&pane.id);
+        e.call(BoardCall::MemberStop { name: spare.name.clone() }).unwrap();
+        assert!(matches!(e.call(BoardCall::MemberStart { name: spare.name.clone() }), Err(BoardError::Refused(_))));
+        let chief = Caller::Member(ledger.chief(e.project.id).unwrap().unwrap());
+        let refused = |caller: &Caller| match rt.member_to_backup_call(caller, &e.project, "seat", true) {
+            Err(BoardError::Refused(why)) => why,
+            other => panic!("{other:?}"),
+        };
+        let before = [e.key, key].map(|key| Snapshot::of(rt, key));
+        let (person, agent) = (refused(&Caller::Person), refused(&chief));
+        assert_eq!(before, [e.key, key].map(|key| Snapshot::of(rt, key)));
+        assert!(person.contains("spare is stopped") && agent.contains("spare is stopped"));
+        rt.stop_guard_end(key, &pane.id, pane.run_gen, true);
+        assert!(refused(&Caller::Person).contains("start it first (cf4 team start spare)"));
+        assert!(refused(&chief).contains("only the user can start it"));
+        check_unconfirmed(&person, "spare", true);
+        check_unconfirmed(&agent, "spare", false);
+    }
+
+    /// An end that is awaited is nobody's failure: its owner is told of the lost link, once, and
+    /// neither that the terminal ended nor that its member did not read, whatever is heard of
+    /// the pane late and whether or not something is unread. The person's Stop is its own reason
+    /// and is told as ever, once, whether or not that Stop could confirm the end.
+    #[tokio::test]
+    async fn a_held_end_blames_nobody_injected() {
+        for confirmed in [false, true] {
+            let (e, pane, at) = due(MemberRole::Worker);
+            let (rt, key) = (&e.rt, e.key);
+            let only_lost = |when: &str| {
+                for _ in 0..2 {
+                    rt.pane_ended(key, &pane.id);
+                    rt.tell_of_what_did_not_arrive(key);
+                    e.passes();
+                }
+                let told = told(&e);
+                assert!(told.len() == 1 && told[0].contains("lost its board connection"), "{when}: {told:?}");
+            };
+            let taken = rt.take_lost_link(key, &pane.id, pane.run_gen, at).unwrap();
+            only_lost("still ending");
+            inject_unconfirmed(rt, &pane.id, pane.run_gen);
+            rt.end_lost_link(&taken);
+            pane.assert_ended();
+            only_lost("not confirmed");
+            let queued = rt.next_unread(key).unwrap();
+            rt.board.ledger().mark_read(&[queued], NOW).unwrap();
+            only_lost("with nothing unread");
+            e.queue(key, "Later.");
+            only_lost("with something unread again");
+
+            let kept = rt.pane_program(&pane.id).unwrap();
+            if !confirmed {
+                // Nothing is left for the Stop to see its end by.
+                rt.forget_program(&pane.id);
+            }
+            e.stop();
+            assert_eq!(rt.start_blocked(key).is_none(), confirmed);
+            e.passes();
+            let after = told(&e);
+            assert_eq!(after.len(), 2, "{after:?}");
+            for part in ["the user stopped it", "The board does not start stopped members."] {
+                assert!(after[1].contains(part), "{}", after[1]);
+            }
+            if !confirmed {
+                // A Start that is refused, and the end confirmed at last: neither has it told again.
+                assert!(matches!(e.start(), Err(BoardError::Refused(_))));
+                e.passes();
+                rt.programs().known.push(MemberProgram {
+                    member_id: e.seat,
+                    pane_id: pane.id.clone(),
+                    program: kept,
+                    identity: None,
+                });
+                assert!(e.stop());
+                check_unconfirmed(&after[1], "seat", false);
+                assert!(after[1].contains("report it to @chief"), "{}", after[1]);
+            } else {
+                assert!(after[1].contains("Only the user can start it"), "{}", after[1]);
+            }
+            e.passes();
+            assert!(e.launches().is_empty());
+            assert_eq!(e.start().unwrap(), None);
+            e.passes();
+            assert_eq!((told(&e), e.launches().len()), (after, 1));
+        }
+    }
+
+    /// One whose link is lost, with nothing to read, that ends by itself is told of as any other,
+    /// and what that says is so: a message starts it again.
+    #[tokio::test]
+    async fn a_lost_one_that_ends_by_itself_is_told_of_observed() {
+        let e = Ends::new(MemberRole::Worker);
+        let (pane, _) = e.lost(e.key);
+        e.rt.panes.kill(&pane.id);
+        pane.assert_ended();
+        e.rt.pane_ended(e.key, &pane.id);
+        e.rt.pane_ended(e.key, &pane.id);
+        let told = told(&e);
+        assert!(told.len() == 1 && told[0].contains("Send a message to restart it"), "{told:?}");
+        e.queue(e.key, "Go on.");
+        e.passes();
+        assert_eq!(e.launches(), [same_again(&e, e.key)]);
+        assert!(incident(&e).is_some_and(|now| !now.relaunched), "its one start is not spent by that");
+    }
+
+    /// The person's Stop while its end is awaited, before that end: it is theirs, and the board
+    /// starts nothing, whoever sees the end and whenever.
+    #[tokio::test]
+    async fn person_stop_ends_a_relaunch_observed() {
+        let (e, pane, at) = due(MemberRole::Worker);
+        let (rt, key) = (&e.rt, e.key);
+        let taken = rt.take_lost_link(key, &pane.id, pane.run_gen, at).unwrap();
+        assert!(e.stop());
+        pane.assert_ended();
+        rt.end_lost_link(&taken);
+        assert_eq!((Snapshot::of(rt, key).stop_guard, incident(&e)), (None, None));
+        e.queue(key, "Later.");
+        e.passes();
+        // No longer stopped, by anything but their Start, it would be started as any other is:
+        // nothing of its board link is owed.
+        assert!(!e.slot(key, |slot| slot.link_start_owed));
+        assert!(e.launches().is_empty() && e.member().stopped);
+        assert_eq!(e.start().unwrap(), None);
+        assert_eq!(e.launches(), [same_again(&e, key)]);
+    }
+}

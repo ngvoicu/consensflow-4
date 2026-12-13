@@ -63,7 +63,82 @@ pub fn serve_as(
     served: &Served<'_>,
     board: &mut dyn FnMut(BoardCall, Option<String>) -> Result<String, String>,
 ) -> u8 {
-    let Served { role, session_key } = *served;
+    serve_typed(input, out, served, &mut |call, session| {
+        board(call, session).map_err(|why| CatalogError::new(CatalogError::BOARD_REFUSED, why))
+    })
+}
+
+/// As [`serve_as`], with `board`'s failure typed: its code goes as `_meta.errorCode`, and a
+/// genuine board refusal's own code from the host as `_meta.hostCode` (`crate::CallError::tool_error`).
+pub fn serve_typed(
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    served: &Served<'_>,
+    board: &mut dyn FnMut(BoardCall, Option<String>) -> Result<String, CatalogError>,
+) -> u8 {
+    /// The plain server's board: every call goes, and the handshake is answered alone.
+    struct Plain<'b>(&'b mut dyn FnMut(BoardCall, Option<String>) -> Result<String, CatalogError>);
+    impl Board for Plain<'_> {
+        fn call(&mut self, call: BoardCall, session: Option<String>) -> Result<String, CatalogError> {
+            (self.0)(call, session)
+        }
+    }
+    serve_board(input, out, Some(served.role), served.session_key, &mut Plain(board))
+}
+
+/// How far a client's MCP handshake has come, as a server tells its [`Board`] (`BC-04`): each
+/// once, in this order, and only once its answer is out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handshake {
+    /// The client's first `initialize` (JSON-RPC 2.0, with an id and a `protocolVersion`) was
+    /// answered, and the answer flushed.
+    Initialize,
+    /// After that, the client said `notifications/initialized`, or a `tools/list` of its was
+    /// answered and the answer flushed: whichever came first.
+    Initialized,
+}
+
+/// What a server does with the board: the tool calls it makes, and, for a team member's own
+/// server, what it does as the client's handshake comes and whether a call may go at all.
+pub trait Board {
+    /// Makes one call, and gives back its reply as text, or why it failed, typed.
+    fn call(&mut self, call: BoardCall, session: Option<String>) -> Result<String, CatalogError>;
+
+    /// Told of the client's handshake, as it comes ([`Handshake`]). Nothing by default. Never
+    /// told of a ping, a line that is not one request, a message out of order, or an answer
+    /// that could not be written.
+    fn handshake(&mut self, _reached: Handshake) {}
+
+    /// Asked before a tool call is read: why it may not go, when it may not. The call is then
+    /// answered with that, and neither read nor made.
+    fn refuses(&mut self) -> Option<CatalogError> {
+        None
+    }
+}
+
+/// Whether `message` is JSON-RPC 2.0's.
+fn is_json_rpc(message: &Value) -> bool {
+    message.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+}
+
+/// Whether `message`'s params, if it has any, are an object, as MCP's always are: a step of the
+/// handshake is not proved by one whose params are anything else.
+fn params_are_structured(message: &Value) -> bool {
+    message.get("params").is_none_or(Value::is_object)
+}
+
+/// Serves until stdin ends, with `board`. `role` says whose tools are offered and read; with
+/// none, `inbox_read` alone is offered, and a call that `board` does not refuse is refused as
+/// from no known team member.
+pub fn serve_board(
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    role: Option<MemberRole>,
+    session_key: Option<&str>,
+    board: &mut dyn Board,
+) -> u8 {
+    // How far the client's handshake has come: its `initialize` answered, then initialized.
+    let (mut initialize_answered, mut initialized) = (false, false);
     let mut line = String::new();
     loop {
         line.clear();
@@ -98,12 +173,49 @@ pub fn serve_as(
                 continue;
             }
         };
-        // A message without an id is a notification: nothing is answered.
+        let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+        // A message without an id is a notification: nothing is answered. The one that says the
+        // client is initialized is told, once its `initialize` was answered.
         let Some(id) = message.get("id").cloned() else {
+            if method == "notifications/initialized"
+                && is_json_rpc(&message)
+                && params_are_structured(&message)
+                && initialize_answered
+                && !initialized
+            {
+                initialized = true;
+                board.handshake(Handshake::Initialized);
+            }
             continue;
         };
-        let method = message.get("method").and_then(Value::as_str).unwrap_or("");
         let params = message.get("params").cloned().unwrap_or(Value::Null);
+        // What the client's handshake comes to once this is answered: its first `initialize`,
+        // or a list of tools after it. An id is a string or a number in a request.
+        // Its params, if any, an object: as JSON-RPC and MCP have them.
+        let well_formed =
+            is_json_rpc(&message) && (id.is_string() || id.is_number()) && params_are_structured(&message);
+        let reaches = match method {
+            "initialize"
+                if well_formed
+                    && !initialize_answered
+                    && params
+                        .get("protocolVersion")
+                        .and_then(Value::as_str)
+                        .is_some_and(|version| !version.trim().is_empty()) =>
+            {
+                Some(Handshake::Initialize)
+            }
+            // A page asked for is named by a cursor, a string.
+            "tools/list"
+                if well_formed
+                    && initialize_answered
+                    && !initialized
+                    && params.get("cursor").is_none_or(Value::is_string) =>
+            {
+                Some(Handshake::Initialized)
+            }
+            _ => None,
+        };
         let result = match method {
             "initialize" => {
                 let protocol = negotiate_protocol(params.get("protocolVersion").and_then(Value::as_str));
@@ -114,7 +226,11 @@ pub fn serve_as(
                 }))
             }
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": catalog::tools_for(role) })),
+            // With no role, no role's tools: `inbox_read` alone, the same for every role, so that a
+            // client that lists before it calls can reach why its calls are not served.
+            "tools/list" => {
+                Ok(json!({ "tools": role.map_or_else(|| json!([catalog::inbox_read_tool()]), catalog::tools_for) }))
+            }
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
@@ -122,17 +238,30 @@ pub fn serve_as(
                     .and_then(|key| params.get("_meta")?.get(key)?.as_str())
                     .filter(|id| !id.is_empty())
                     .map(str::to_owned);
-                let outcome = match catalog::call_for(role, name, &arguments) {
-                    Ok(call) => board(call, session).map_err(|why| CatalogError::new(CatalogError::BOARD_REFUSED, why)),
-                    Err(err) => Err(err),
+                let outcome = match (board.refuses(), role) {
+                    (Some(refused), _) => Err(refused),
+                    (None, None) => Err(CatalogError::new(
+                        CatalogError::MEMBER_CONTEXT_MISSING,
+                        "this server knows no team member role, so this call was not sent",
+                    )),
+                    (None, Some(role)) => match catalog::call_for(role, name, &arguments) {
+                        Ok(call) => board.call(call, session),
+                        Err(err) => Err(err),
+                    },
                 };
                 match outcome {
                     Ok(text) => Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": false })),
-                    Err(err) => Ok(json!({
-                        "content": [{ "type": "text", "text": err.display_text() }],
-                        "isError": true,
-                        "_meta": { "errorCode": err.code }
-                    })),
+                    Err(err) => {
+                        let mut meta = json!({ "errorCode": err.code });
+                        if let Some(host_code) = err.host_code {
+                            meta["hostCode"] = json!(host_code);
+                        }
+                        Ok(json!({
+                            "content": [{ "type": "text", "text": err.display_text() }],
+                            "isError": true,
+                            "_meta": meta
+                        }))
+                    }
                 }
             }
             other => Err(json!({ "code": -32601, "message": format!("no method {other}") })),
@@ -143,6 +272,18 @@ pub fn serve_as(
         };
         if writeln!(out, "{answer}").and_then(|()| out.flush()).is_err() {
             return 0;
+        }
+        // Out, and flushed: only now does the handshake come to it.
+        match reaches {
+            Some(Handshake::Initialize) => {
+                initialize_answered = true;
+                board.handshake(Handshake::Initialize);
+            }
+            Some(Handshake::Initialized) => {
+                initialized = true;
+                board.handshake(Handshake::Initialized);
+            }
+            None => {}
         }
     }
 }
@@ -407,5 +548,367 @@ mod tests {
                 BoardCall::TaskFinish { task_id: Some("T-1".to_owned()), result: "fixed".to_owned() }
             ]
         );
+    }
+
+    /// `BC-04`: a [`Board`] is told the client's handshake once each, in order, and only once
+    /// its answer is out: `Initialize` after the first well-formed `initialize` is answered;
+    /// `Initialized` on `notifications/initialized` after it, or after the first list answered
+    /// after it. Nothing on a bare start, a ping, a line that is no request, a message out of
+    /// order, or an answer not written. A call it refuses is answered so, neither read nor made;
+    /// with no role, no tools are offered and no call goes.
+    #[test]
+    fn the_handshake_is_told_once_each_in_order_once_answered() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        /// What the board was told, with how many answers were out by then.
+        #[derive(Default)]
+        struct Told {
+            answers: usize,
+            seen: Vec<(Handshake, usize)>,
+            calls: Vec<BoardCall>,
+            refuse: bool,
+        }
+        struct Recording(Rc<RefCell<Told>>);
+        impl Board for Recording {
+            fn call(&mut self, call: BoardCall, _: Option<String>) -> Result<String, CatalogError> {
+                self.0.borrow_mut().calls.push(call);
+                Ok("done".to_owned())
+            }
+            fn handshake(&mut self, reached: Handshake) {
+                let mut told = self.0.borrow_mut();
+                let answers = told.answers;
+                told.seen.push((reached, answers));
+                // Once initialized, as a member's line is Ready, it takes calls.
+                if reached == Handshake::Initialized {
+                    told.refuse = false;
+                }
+            }
+            fn refuses(&mut self) -> Option<CatalogError> {
+                self.0.borrow().refuse.then(|| CatalogError::new(CatalogError::LINK_NOT_READY, "not ready"))
+            }
+        }
+        /// Where the output fails: never, or on the n-th answer's write, or on its flush once
+        /// it is written.
+        #[derive(Clone, Copy)]
+        enum Fails {
+            Never,
+            Write(usize),
+            Flush(usize),
+        }
+        /// Keeps what is written, counting the answers, and fails as told.
+        struct Out(Rc<RefCell<Told>>, Fails, Vec<u8>);
+        impl Write for Out {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let mut told = self.0.borrow_mut();
+                if matches!(self.1, Fails::Write(n) if n == told.answers) {
+                    return Err(std::io::Error::other("closed"));
+                }
+                if bytes.ends_with(b"\n") {
+                    told.answers += 1;
+                }
+                self.2.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                match self.1 {
+                    Fails::Flush(n) if n + 1 == self.0.borrow().answers => Err(std::io::Error::other("closed")),
+                    _ => Ok(()),
+                }
+            }
+        }
+        let run_out = |lines: &[Value], role: Option<MemberRole>, fails: Fails| {
+            let told = Rc::new(RefCell::new(Told { refuse: true, ..Told::default() }));
+            let input: String = lines.iter().map(|line| format!("{line}\n")).collect();
+            let mut out = Out(Rc::clone(&told), fails, Vec::new());
+            serve_board(&mut input.as_bytes(), &mut out, role, None, &mut Recording(Rc::clone(&told)));
+            let written = std::mem::take(&mut out.2);
+            drop(out);
+            let answers: Vec<Value> =
+                String::from_utf8(written).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+            (Rc::try_unwrap(told).ok().unwrap().into_inner(), answers)
+        };
+        let run = |lines: &[Value], role: Option<MemberRole>, fails: Fails| run_out(lines, role, fails).0;
+        let initialize =
+            |id: i64| json!({"jsonrpc":"2.0","id":id,"method":"initialize","params":{"protocolVersion":"2025-06-18"}});
+        let initialized = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+        let list = |id: i64| json!({"jsonrpc":"2.0","id":id,"method":"tools/list"});
+        let inbox = |id: i64| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"inbox_read","arguments":{}}});
+        let worker = Some(MemberRole::Worker);
+
+        // In order, each once, each after its answer; a call refused before, made after.
+        let told = run(
+            &[
+                inbox(1),
+                initialize(2),
+                inbox(3),
+                initialized.clone(),
+                initialized.clone(),
+                list(4),
+                initialize(5),
+                inbox(6),
+            ],
+            worker,
+            Fails::Never,
+        );
+        assert_eq!(told.seen, [(Handshake::Initialize, 2), (Handshake::Initialized, 3)]);
+        assert_eq!(told.calls, [BoardCall::Inbox]);
+        // The first list after `initialize` answers for the notification.
+        let told = run(&[initialize(1), list(2), initialized.clone(), list(3)], worker, Fails::Never);
+        assert_eq!(told.seen, [(Handshake::Initialize, 1), (Handshake::Initialized, 2)]);
+        // Minimal params, as MCP has them, prove each step as no params do.
+        let with_params = |method: &str, params: Value| json!({"jsonrpc":"2.0","method":method,"params":params});
+        let told = run(
+            &[
+                json!({"jsonrpc":"2.0","id":"a","method":"initialize","params":{"protocolVersion":"2024-11-05"}}),
+                with_params("notifications/initialized", json!({})),
+            ],
+            worker,
+            Fails::Never,
+        );
+        assert_eq!(told.seen, [(Handshake::Initialize, 1), (Handshake::Initialized, 1)]);
+        for params in [json!({}), json!({"cursor":"next"}), json!({"_meta":{}})] {
+            let mut listed = with_params("tools/list", params.clone());
+            listed["id"] = json!(2);
+            let told = run(&[initialize(1), listed], worker, Fails::Never);
+            assert_eq!(told.seen, [(Handshake::Initialize, 1), (Handshake::Initialized, 2)], "{params}");
+        }
+
+        // Nothing for a bare start, a ping, what is no request, or out of order.
+        let told = run(
+            &[
+                initialized.clone(),
+                list(1),
+                json!({"jsonrpc":"2.0","id":2,"method":"ping"}),
+                json!({"jsonrpc":"2.0","id":3,"method":"initialize","params":{}}),
+                json!({"jsonrpc":"2.0","id":4,"method":"initialize","params":{"protocolVersion":7}}),
+                json!({"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+                json!({"jsonrpc":"1.0","id":5,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+                json!({"jsonrpc":"2.0","id":null,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+                json!([initialize(6)]),
+                initialized.clone(),
+            ],
+            worker,
+            Fails::Never,
+        );
+        assert_eq!(told.seen, []);
+        assert_eq!(told.answers, 7, "each request is still answered");
+
+        // Nor for an `initialize` whose version is blank, or whose params are not an object:
+        // each is answered as before, with the version this server speaks.
+        let (told, answers) = run_out(
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":""}}),
+                json!({"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":" \t "}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"initialize","params":["2025-06-18"]}),
+                json!({"jsonrpc":"2.0","id":4,"method":"initialize","params":false}),
+                initialized.clone(),
+                list(5),
+            ],
+            worker,
+            Fails::Never,
+        );
+        assert_eq!(told.seen, []);
+        for answer in &answers[..4] {
+            assert_eq!(answer["result"]["protocolVersion"], PROTOCOL, "{answer}");
+        }
+
+        // After a good `initialize`, a notification or a list whose params are not an object, or
+        // whose cursor is no string, readies nothing: each list is answered as before, and a call
+        // is refused until a later one that is good.
+        let mut malformed = Vec::new();
+        for params in [json!(false), json!(null), json!([]), json!("x"), json!(1)] {
+            malformed.push(with_params("notifications/initialized", params.clone()));
+            let mut listed = with_params("tools/list", params);
+            listed["id"] = json!(10 + malformed.len());
+            malformed.push(listed);
+        }
+        let mut paged = with_params("tools/list", json!({"cursor":5}));
+        paged["id"] = json!(30);
+        malformed.push(paged);
+        let mut lines = vec![initialize(1)];
+        lines.extend(malformed);
+        lines.extend([inbox(40), initialized.clone(), inbox(41)]);
+        let (told, answers) = run_out(&lines, worker, Fails::Never);
+        assert_eq!(told.seen, [(Handshake::Initialize, 1), (Handshake::Initialized, 8)]);
+        assert_eq!(told.calls, [BoardCall::Inbox], "only the call after the good notification goes");
+        let listed: Vec<&Value> = answers.iter().filter(|answer| answer["result"]["tools"].is_array()).collect();
+        assert_eq!(listed.len(), 6, "each list is answered: {answers:?}");
+        for answer in listed {
+            assert_eq!(answer["result"]["tools"], catalog::tools_for(MemberRole::Worker));
+        }
+        let refused = answers.iter().find(|answer| answer["id"] == 40).unwrap();
+        assert_eq!(refused["result"]["_meta"]["errorCode"], CatalogError::LINK_NOT_READY);
+        // And the same for the list: a good one after the bad ones readies.
+        let mut lines = vec![initialize(1), with_params("tools/list", json!(false)), list(3)];
+        lines[1]["id"] = json!(2);
+        assert_eq!(run(&lines, worker, Fails::Never).seen, [(Handshake::Initialize, 1), (Handshake::Initialized, 3)]);
+
+        // An answer that could not be written, or not flushed, proves nothing.
+        for fails in [Fails::Write(0), Fails::Flush(0)] {
+            assert_eq!(run(&[initialize(1), initialized.clone(), list(2)], worker, fails).seen, []);
+        }
+        for fails in [Fails::Write(1), Fails::Flush(1)] {
+            assert_eq!(
+                run(&[initialize(1), list(2), initialized.clone()], worker, fails).seen,
+                [(Handshake::Initialize, 1)]
+            );
+        }
+
+        // With no role: `inbox_read` alone, as every role has it, and a call that is not refused
+        // still does not go.
+        let told = run(&[initialize(1), initialized.clone(), list(2), inbox(3)], None, Fails::Never);
+        assert!(told.calls.is_empty());
+        let input: String = [list(1), inbox(2)].iter().map(|line| format!("{line}\n")).collect();
+        let mut out = Vec::new();
+        struct Open;
+        impl Board for Open {
+            fn call(&mut self, _: BoardCall, _: Option<String>) -> Result<String, CatalogError> {
+                panic!("no call goes with no role")
+            }
+        }
+        serve_board(&mut input.as_bytes(), &mut out, None, None, &mut Open);
+        let answers: Vec<Value> =
+            String::from_utf8(out).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(answers[0]["result"]["tools"], json!([catalog::inbox_read_tool()]));
+        for role in MemberRole::ALL {
+            assert_eq!(catalog::tools_for(role)[0], catalog::inbox_read_tool(), "{role:?}");
+        }
+        assert_eq!(answers[1]["result"]["_meta"]["errorCode"], CatalogError::MEMBER_CONTEXT_MISSING);
+    }
+
+    /// What a host or a connection may carry that no tool error may show.
+    const SECRETS: &[&str] = &["rg-SECRET", "/Users/someone", "s-SECRET", "board.db", "os error"];
+
+    /// `BC-01`: a board call's failure reaches MCP with its code. A genuine board refusal keeps
+    /// the board's words and gives its host code (allowlisted); a route, transport, store or
+    /// unknown failure gives its own code and fixed words, and nothing of what the host or the
+    /// connection said. A bad call is the catalog's error, as before.
+    #[test]
+    fn mcp_errors_keep_codes() {
+        use crate::{CallError, TransportKind};
+
+        let secret = "grant rg-SECRET of /Users/someone/.consensflow4/board.db, session s-SECRET";
+        let store = cf_engine::BoardError::Ledger(cf_ledger::LedgerError::Io(std::io::Error::other(
+            "/Users/someone/.consensflow4/board.db: disk I/O error",
+        )));
+        let io = cf_host::ClientError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "connect /Users/someone/.consensflow4/host.sock (os error 61)",
+        ));
+        let mut failures = vec![
+            // (what the board call gives, its errorCode, its hostCode, a word of what it says)
+            (
+                CallError::from_host("refused", "this team member holds no such task".to_owned()),
+                "BOARD_REFUSED",
+                Some("refused"),
+                "holds no such task",
+            ),
+            (
+                CallError::from_host("not-found", "no task T-9 on this board".to_owned()),
+                "BOARD_REFUSED",
+                Some("not-found"),
+                "no task T-9",
+            ),
+            (
+                CallError::from_host("slot-taken", "the worker slot is full".to_owned()),
+                "BOARD_REFUSED",
+                Some("slot-taken"),
+                "slot is full",
+            ),
+            (
+                CallError::from_host("not-allowed", "only the person may ask it".to_owned()),
+                "BOARD_REFUSED",
+                Some("not-allowed"),
+                "only the person",
+            ),
+            (CallError::from_host("grant-invalid", secret.to_owned()), "GRANT_INVALID", None, "current one"),
+            (
+                CallError::from_host("member-context-missing", secret.to_owned()),
+                "MEMBER_CONTEXT_MISSING",
+                None,
+                "no team member's pass",
+            ),
+            (CallError::from_host("scope-mismatch", secret.to_owned()), "SCOPE_MISMATCH", None, "task or role"),
+            (CallError::from_host("pane-gone", secret.to_owned()), "PANE_GONE", None, "has ended"),
+            (CallError::from_host("peer-unverified", secret.to_owned()), "PEER_UNVERIFIED", None, "could not confirm"),
+            (
+                CallError::from_host("connection-replaced", secret.to_owned()),
+                "CONNECTION_REPLACED",
+                None,
+                "newer board connection",
+            ),
+            (CallError::from_host("link-not-ready", secret.to_owned()), "LINK_NOT_READY", None, "not ready yet"),
+            (CallError::from_host(store.code(), store.to_string()), "BOARD_FAILED", None, "records"),
+            (
+                CallError::from_host("board-failed", "task 7 panicked at board/tasks.rs:42".to_owned()),
+                "BOARD_FAILED",
+                None,
+                "is not known",
+            ),
+            (CallError::from_host("no-board", secret.to_owned()), "NO_BOARD", None, "runs no board"),
+            (CallError::from_host("teapot", secret.to_owned()), "BOARD_FAILED", None, "does not know"),
+            (CallError::from_host("", secret.to_owned()), "BOARD_FAILED", None, "does not know"),
+            (CallError::from_host("REFUSED", secret.to_owned()), "BOARD_FAILED", None, "does not know"),
+            (CallError::no_answer(&io, ""), "HOST_UNAVAILABLE", None, "connection to the host failed"),
+            (CallError::no_answer(&cf_host::ClientError::Closed, ""), "HOST_CLOSED", None, "host connection closed"),
+            (
+                CallError::no_answer(&cf_host::ClientError::Timeout(std::time::Duration::from_secs(30)), ""),
+                "HOST_TIMEOUT",
+                None,
+                "timed out",
+            ),
+            (
+                CallError::transport(TransportKind::Unsupported, "this host does not take revised drafts"),
+                "HOST_UNSUPPORTED",
+                None,
+                "revised drafts",
+            ),
+        ]
+        .into_iter();
+        let mut lines = Vec::new();
+        let count = failures.len();
+        for id in 0..count {
+            lines.push(
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"inbox_read","arguments":{}}}),
+            );
+        }
+        // A bad call: the catalog's error, the board never asked.
+        lines.push(json!({"jsonrpc":"2.0","id":count,"method":"tools/call","params":{"name":"ask","arguments":{}}}));
+        let input: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let mut expected = Vec::new();
+        let mut out = Vec::new();
+        let served = Served::default();
+        serve_typed(&mut input.as_bytes(), &mut out, &served, &mut |_, _| {
+            let (failed, code, host_code, says) = failures.next().unwrap();
+            expected.push((code, host_code, says));
+            Err(failed.tool_error())
+        });
+        let written = String::from_utf8(out).unwrap();
+        for secret in SECRETS {
+            assert!(!written.contains(secret), "{secret} shown: {written}");
+        }
+        let answers: Vec<Value> = written.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(answers.len(), count + 1);
+        assert_eq!(expected.len(), count, "the bad call never reached the board");
+        for (answer, (code, host_code, says)) in answers.iter().zip(&expected) {
+            let result = &answer["result"];
+            assert_eq!(result["isError"], true, "{answer}");
+            assert_eq!(result["_meta"]["errorCode"], *code, "{answer}");
+            match host_code {
+                Some(host_code) => assert_eq!(result["_meta"]["hostCode"], *host_code, "{answer}"),
+                None => assert!(result["_meta"].get("hostCode").is_none(), "{answer}"),
+            }
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert!(text.starts_with(&format!("[{code}] ")) && text.contains(says), "{text}");
+        }
+        let bad = &answers[count]["result"];
+        assert_eq!(bad["_meta"], json!({ "errorCode": CatalogError::MISSING_ARGUMENT }));
+        assert_eq!(bad["content"][0]["text"], "[MISSING_ARGUMENT] ask needs question");
+
+        // The plain server's refusal is as it was: BOARD_REFUSED, its words, no host code.
+        let answers = talk(&lines[..1], &mut |_| Err("this team member holds no such task".to_owned()));
+        assert_eq!(answers[0]["result"]["_meta"], json!({ "errorCode": CatalogError::BOARD_REFUSED }));
+        assert_eq!(answers[0]["result"]["content"][0]["text"], "[BOARD_REFUSED] this team member holds no such task");
     }
 }

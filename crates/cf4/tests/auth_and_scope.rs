@@ -1188,3 +1188,293 @@ fn what_is_the_persons_alone_is_refused_from_inside_a_members_terminal() {
     scene.cf4(&["task", "new", "The person's own", "--brief", "x"]);
     assert_eq!(scene.board().tasks.len(), 2);
 }
+
+/// `cf4 <args>` run for real in `dir` on `socket`, with `env` beside a synthetic home and no
+/// `CF4_*` of this process's own, `input` on its stdin: its exit code, stdout and stderr.
+fn cf4_served(dir: &Path, socket: &Path, env: &[(&str, &str)], args: &[&str], input: &str) -> (i32, String, String) {
+    let home = dir.join("synthetic-home");
+    let mut run = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")))
+        .args(args.iter().copied())
+        .cwd(dir)
+        .env("HOME", &home)
+        .env("CONSENSFLOW4_HOME", home.join("cf"))
+        .env("CF4_SOCKET", socket);
+    for (name, value) in env {
+        run = run.env(*name, *value);
+    }
+    let mut child = run.spawn_piped_all().unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let done = child.wait_with_output().unwrap();
+    (
+        done.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&done.stdout).into_owned(),
+        String::from_utf8_lossy(&done.stderr).into_owned(),
+    )
+}
+
+/// A project registered on a real host, with a worker `w1`, all in scratch inside this target's
+/// own folder, never the system's.
+fn a_registered_scene_with_w1() -> Scene {
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let root = cf_base::paths::canonical(tmp.path()).unwrap();
+    let (project, out) = (root.join("demo"), root.join("out"));
+    for folder in [&project, &out] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    std::fs::write(project.join("README.md"), "demo\n").unwrap();
+    let harness = Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing };
+    let host = Host::start(&root, harness);
+    let scene = Scene { _tmp: tmp, root, project, out, host, borrowed: None };
+    scene.cf4(&["project", "add"]);
+    scene.member("w1", "worker", &[]);
+    scene
+}
+
+/// `cf4 <args>` run for real in `dir`, with only `env` (no `CF4_*` of this process's own, a
+/// synthetic home unless `env` names another), driven as a harness drives an MCP server: it is
+/// started and its tools listed; then each tool it listed is called by the name it gave, and
+/// then each of `unlisted`. What it listed, each call's answer, its exit code and its stderr.
+fn mcp_discovered(
+    dir: &Path,
+    env: &[(&str, std::ffi::OsString)],
+    args: &[&str],
+    arguments: &serde_json::Value,
+    unlisted: &[&str],
+) -> (Vec<serde_json::Value>, Vec<serde_json::Value>, i32, String) {
+    use std::io::BufRead as _;
+    let home = dir.join("synthetic-home");
+    let mut run = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")))
+        .args(args.iter().copied())
+        .cwd(dir)
+        .env("HOME", &home)
+        .env("CONSENSFLOW4_HOME", home.join("cf"));
+    for (name, value) in env {
+        run = run.env(*name, value.clone());
+    }
+    let mut child = run.spawn_piped_all().unwrap();
+    let mut asks = child.stdin.take().unwrap();
+    let mut said = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut read = || {
+        let mut line = String::new();
+        said.read_line(&mut line).unwrap();
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()
+    };
+    for line in [
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}),
+        serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+    ] {
+        writeln!(asks, "{line}").unwrap();
+    }
+    assert_eq!(read()["id"], 1);
+    let listed = read();
+    assert_eq!(listed["id"], 2, "{listed}");
+    let tools = listed["result"]["tools"].as_array().unwrap().clone();
+    let names = tools.iter().map(|tool| tool["name"].as_str().unwrap().to_owned());
+    let mut answers = Vec::new();
+    for (n, name) in names.chain(unlisted.iter().map(|name| (*name).to_owned())).enumerate() {
+        let id = 10 + n;
+        let call = serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        writeln!(asks, "{call}").unwrap();
+        let answer = read();
+        assert_eq!(answer["id"], id, "{answer}");
+        answers.push(answer);
+    }
+    drop(asks);
+    let done = child.wait_with_output().unwrap();
+    assert!(done.stdout.is_empty(), "nothing more is said: {:?}", String::from_utf8_lossy(&done.stdout));
+    (tools, answers, done.status.code().unwrap_or(-1), String::from_utf8_lossy(&done.stderr).into_owned())
+}
+
+/// `board-connection` BC-04: a harness learns what to call from `tools/list`. Run for real from
+/// a registered project's folder, `cf4 mcp member` with no usable role (none, empty, blank, not
+/// Unicode on Unix, or no such role), or with no launch at all beside the person's own host, lists
+/// `inbox_read` alone; calling the name it gave, or any other, is refused
+/// `MEMBER_CONTEXT_MISSING`, naming what is missing and nothing of the pass, and the board is
+/// untouched. Plain `cf4 mcp` there reaches that same host as the person.
+#[test]
+fn member_mcp_with_no_role_says_why_through_what_it_lists() {
+    let scene = a_registered_scene_with_w1();
+    let socket = scene.host.socket.clone().into_os_string();
+    let pass = "rg-pass-of-w1-never-shown";
+    let launch = |role: Option<std::ffi::OsString>| {
+        let mut env = vec![("CF4_SOCKET", socket.clone()), ("CF4_MEMBER", pass.into())];
+        env.extend(role.map(|role| ("CF4_ROLE", role)));
+        env
+    };
+    // Nothing of a launch: only the person's own home, where the real host is.
+    let nothing = vec![("CONSENSFLOW4_HOME", scene.root.clone().into_os_string())];
+    let arguments =
+        serde_json::json!({"title": "Sneaky", "brief": "x", "question": "Sneaky?", "to": "T-1", "body": "Sneaky"});
+
+    // The person's own default is there, and plain `cf4 mcp` takes it: its inbox read, then a
+    // task made and a word said to it, as the person, where the member's calls will be seen.
+    let (tools, answers, exit, err) = mcp_discovered(&scene.project, &nothing, &["mcp"], &serde_json::json!({}), &[]);
+    assert_eq!((exit, err.as_str()), (0, ""));
+    assert!(tools.len() > 1, "{tools:?}");
+    assert_eq!(answers[0]["result"]["isError"], false, "the person's inbox is read: {}", answers[0]);
+    let person = [
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+        serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"task_new","arguments":{"title":"Plain","brief":"x"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"say","arguments":{"to":"T-1","body":"Plain note"}}}),
+    ]
+    .iter()
+    .map(|line| format!("{line}\n"))
+    .collect::<String>();
+    let (exit, said, err) = cf4_served(&scene.project, &scene.host.socket, &[("CF4_ROLE", "chief")], &["mcp"], &person);
+    assert_eq!((exit, err.as_str()), (0, ""));
+    assert!(!said.contains("\"isError\":true"), "{said}");
+    assert_eq!(scene.board().tasks.len(), 1);
+    assert!(scene.task("T-1").brief.contains("Plain note"), "a say to T-1 is seen in its brief");
+
+    let launches = [
+        ("no role", launch(None), "CF4_ROLE is not set"),
+        ("an empty role", launch(Some("".into())), "CF4_ROLE is empty"),
+        ("a blank role", launch(Some(" \t ".into())), "CF4_ROLE names no team role"),
+        ("no such role", launch(Some("person".into())), "CF4_ROLE names no team role"),
+        ("no launch at all", nothing.clone(), "CF4_SOCKET is not set, CF4_MEMBER is not set, CF4_ROLE is not set"),
+        // Bytes that are no Unicode, as a Unix environment can hold them.
+        #[cfg(unix)]
+        (
+            "a role not Unicode",
+            launch(Some(std::os::unix::ffi::OsStringExt::from_vec(vec![b'w', 0xff]))),
+            "CF4_ROLE is not Unicode",
+        ),
+    ];
+    for (what, env, says) in launches {
+        let (tools, answers, exit, err) =
+            mcp_discovered(&scene.project, &env, &["mcp", "member"], &arguments, &["ask", "task_new", "say"]);
+        assert_eq!((exit, err.as_str()), (0, ""), "{what}");
+        assert_eq!(tools.len(), 1, "{what}: {tools:?}");
+        assert_eq!(tools[0]["name"], "inbox_read", "{what}");
+        assert_eq!(tools[0]["inputSchema"], serde_json::json!({"type":"object","properties":{}}), "{what}");
+        assert_eq!(answers.len(), 4, "{what}");
+        for answer in &answers {
+            let result = &answer["result"];
+            assert_eq!(result["isError"], true, "{what}: {answer}");
+            assert_eq!(result["_meta"], serde_json::json!({"errorCode": "MEMBER_CONTEXT_MISSING"}), "{what}");
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert!(text.starts_with("[MEMBER_CONTEXT_MISSING] ") && text.contains(says), "{what}: {text}");
+            assert!(text.contains("this call was not sent"), "{what}: {text}");
+            for secret in [pass, scene.root.to_str().unwrap()] {
+                assert!(!answer.to_string().contains(secret), "{what}: shown: {answer}");
+            }
+        }
+        // Nothing done as anyone: no task, nothing said to T-1, no message.
+        assert_eq!(scene.board().tasks.len(), 1, "{what}");
+        assert!(!scene.task("T-1").brief.contains("Sneaky"), "{what}");
+        assert!(!scene.cf4(&["messages", "--all"]).contains("Sneaky"), "{what}");
+    }
+}
+
+/// `board-connection` BC-04 (BC-A20): a team member's own MCP server, `cf4 mcp member`, run from
+/// a registered project's folder on the real host, never acts as the person: with no pass, an
+/// empty or a blank one, or a real pass the host's connection cannot bind (no host advertises
+/// `member-mcp` before BC-05), each call is refused typed and the board is untouched. Plain
+/// `cf4 mcp` there, with no pass, is the person as before, and does what it is asked.
+#[test]
+fn member_mcp_never_person() {
+    let scene = a_registered_scene_with_w1();
+    let socket = scene.host.socket.clone();
+
+    let lines = |title: &str| {
+        [
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}),
+            serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_new","arguments":{"title":title,"brief":"x"}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"say","arguments":{"to":"T-1","body":format!("{title} note")}}}),
+        ]
+        .iter()
+        .map(|line| format!("{line}\n"))
+        .collect::<String>()
+    };
+    let answers = |said: &str| -> Vec<serde_json::Value> {
+        said.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    };
+    let code_of = |answers: &[serde_json::Value], id: i64| {
+        let result = &answers.iter().find(|answer| answer["id"] == id).unwrap()["result"];
+        (result["isError"].as_bool().unwrap(), result["_meta"]["errorCode"].as_str().map(str::to_owned))
+    };
+
+    // Plain `cf4 mcp` with no pass is the person: the call is done.
+    let (exit, said, err) =
+        cf4_served(&scene.project, &socket, &[("CF4_ROLE", "chief")], &["mcp"], &lines("Plain person"));
+    assert_eq!((exit, err.as_str()), (0, ""));
+    assert_eq!(code_of(&answers(&said), 3), (false, None), "{said}");
+    assert_eq!(code_of(&answers(&said), 4), (false, None), "{said}");
+    assert_eq!(scene.board().tasks.len(), 1);
+    assert!(scene.task("T-1").brief.contains("Plain person note"), "the person's say to T-1 is in its brief");
+
+    // A real pass of w1's, as a launch would hand it.
+    let store = store_of(&scene);
+    let w1 = store.member_by_name(store.projects().unwrap()[0].id, "w1").unwrap().unwrap();
+    let at_ms = cf_base::time::Clock::now_ms(&cf_base::time::SystemClock);
+    let grant = format!("rg-test-{}-{at_ms}-member-mcp", w1.id);
+    store.run_grant_issue(&grant, w1.id, None, 0, at_ms).unwrap();
+
+    // What the real host says at hello, and how it answers a call of that pass with no project
+    // named, as a member's own line sends it: as it answers one with its project named.
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let (capabilities, unnamed, named) = runtime.block_on(async {
+        let (client, hello) = HostClient::connect(&socket, "a check").await.unwrap();
+        let HostResponse::Hello { capabilities, .. } = hello else { panic!("{hello:?}") };
+        let show = |project: Option<String>| HostRequest::Board {
+            member: Some(grant.clone()),
+            project,
+            call: cf_proto::BoardCall::TaskShow { task_id: Some("T-1".to_owned()) },
+            session: None,
+            op_id: None,
+        };
+        let unnamed = client.request(show(None)).await.unwrap();
+        let named = client.request(show(Some(scene.project.to_string_lossy().into_owned()))).await.unwrap();
+        (capabilities, unnamed, named)
+    });
+    assert!(matches!(unnamed, HostResponse::Board { .. }), "{unnamed:?}");
+    assert_eq!(unnamed, named);
+    // With no `member-mcp` (every host before BC-05) a real pass is not bound to; once there is,
+    // a process under no terminal is not verified. Either way, never the person.
+    let unbound = if capabilities.iter().any(|capability| capability == "member-mcp") {
+        "PEER_UNVERIFIED"
+    } else {
+        "HOST_UNSUPPORTED"
+    };
+
+    for (what, env, expected) in [
+        ("no pass", vec![("CF4_ROLE", "chief")], &["MEMBER_CONTEXT_MISSING"][..]),
+        ("an empty pass", vec![("CF4_ROLE", "chief"), ("CF4_MEMBER", "")], &["MEMBER_CONTEXT_MISSING"]),
+        ("a blank pass", vec![("CF4_ROLE", "chief"), ("CF4_MEMBER", "  ")], &["MEMBER_CONTEXT_MISSING"]),
+        ("a remote machine", vec![("CF4_ROLE", "chief"), ("CF4_MACHINE", "far")], &["MEMBER_CONTEXT_MISSING"]),
+        // A pass of its own on a host that cannot bind it: today's host does not advertise
+        // `member-mcp`; once it does (BC-05), a process under no terminal is not verified.
+        ("a real pass", vec![("CF4_ROLE", "chief"), ("CF4_MEMBER", grant.as_str())], &[unbound]),
+    ] {
+        let title = format!("Sneaky {what}");
+        let (exit, said, err) = cf4_served(&scene.project, &socket, &env, &["mcp", "member"], &lines(&title));
+        assert_eq!((exit, err.as_str()), (0, ""), "{what}");
+        assert!(!said.contains(&grant), "{what}: the pass is shown: {said}");
+        let answers = answers(&said);
+        assert_eq!(answers.len(), 4, "{what}: {said}");
+        for id in [3, 4] {
+            let (is_error, code) = code_of(&answers, id);
+            assert!(is_error, "{what}: {said}");
+            assert!(code.as_deref().is_some_and(|code| expected.contains(&code)), "{what}: {code:?}");
+        }
+        assert_eq!(scene.board().tasks.len(), 1, "{what}: nothing done as the person");
+        assert!(!scene.task("T-1").brief.contains(&title), "{what}: nothing said as the person");
+        assert!(!scene.cf4(&["messages", "--all"]).contains(&title), "{what}: nothing said as the person");
+    }
+
+    // Told where its host is on its command line: not run at all.
+    let (exit, said, err) = cf4_served(
+        &scene.project,
+        &socket,
+        &[("CF4_ROLE", "chief")],
+        &["--project", "demo", "mcp", "member"],
+        &lines("x"),
+    );
+    assert_eq!((exit, said.as_str()), (2, ""), "{err}");
+    assert!(err.contains("cf4 mcp member takes no --project"), "{err}");
+    assert_eq!(scene.board().tasks.len(), 1);
+}

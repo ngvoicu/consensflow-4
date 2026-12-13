@@ -14,7 +14,7 @@ import {
   type UpdatesApi,
 } from "../host/updates";
 import { InboxRead, type InboxShown } from "../state/inboxRead";
-import { BoardPage, useApprovalReviews } from "./Board";
+import { BoardPage, BoardRailLinks, useApprovalReviews } from "./Board";
 import { ChiefColumn } from "./ChiefColumn";
 import { BoardRailReports } from "./Cooldowns";
 import { InboxDialog, StackDialog } from "./Dialogs";
@@ -830,6 +830,7 @@ export function App({
                   {boardCol?.collapsed ? (
                     <button type="button" className="col-rail-label" onClick={() => toggleWorkspaceColumn(boardCol)} title="Expand Board">
                       Board
+                      {board && !boardProblem ? <BoardRailLinks members={board.members} /> : null}
                       {board && !boardProblem ? <BoardRailReports members={board.members} /> : null}
                     </button>
                   ) : null}

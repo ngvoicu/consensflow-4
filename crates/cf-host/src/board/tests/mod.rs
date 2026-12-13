@@ -24,6 +24,8 @@ mod history;
 mod projects;
 mod recovery;
 mod sessions;
+#[cfg(unix)]
+mod teardown;
 mod terminals;
 
 fn noop_program() -> String {
@@ -74,7 +76,7 @@ fn make_runtime(tmp: &Path, clock: Arc<ManualClock>) -> Arc<BoardRuntime> {
 
 pub(super) fn make_runtime_with(
     tmp: &Path,
-    clock: Arc<ManualClock>,
+    clock: Arc<impl cf_base::time::Clock + 'static>,
     harnesses: Vec<Arc<dyn Harness>>,
 ) -> Arc<BoardRuntime> {
     let cfg = BoardConfig {
@@ -123,7 +125,7 @@ fn file_runtime(tmp: &Path) -> (Arc<BoardRuntime>, PathBuf) {
     (rt, db)
 }
 
-fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> LivePane {
+pub(super) fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> LivePane {
     LivePane {
         pane_id: pane_id.to_owned(),
         grant: grant.to_owned(),
@@ -170,6 +172,8 @@ fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> LivePane {
         auto_answer_suppress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         quota_error_until_ms: None,
         quota_recover_on_unread: false,
+        link: None,
+        first: FirstAttempt::Unused,
     }
 }
 
@@ -211,13 +215,13 @@ fn bucket_runtime(tmp: &Path) -> Arc<BoardRuntime> {
     )
 }
 
-fn project_of(rt: &BoardRuntime, tmp: &Path, slug: &str) -> cf_ledger::Project {
+pub(super) fn project_of(rt: &BoardRuntime, tmp: &Path, slug: &str) -> cf_ledger::Project {
     let dir = tmp.join(slug);
     std::fs::create_dir_all(&dir).unwrap();
     rt.board.ledger().project_add(slug, slug, &dir.to_string_lossy(), 1).unwrap()
 }
 
-fn member_on(
+pub(super) fn member_on(
     rt: &BoardRuntime,
     project: &cf_ledger::Project,
     name: &str,
@@ -260,7 +264,7 @@ fn refusal(refused: cf_harness::record::Refused) -> cf_harness::record::Refusal 
 }
 
 /// A routed task under way on `member`, as the board gives one.
-fn routed_task_on(rt: &BoardRuntime, p: &cf_ledger::Project, member: &cf_ledger::Member) -> PaneKey {
+pub(super) fn routed_task_on(rt: &BoardRuntime, p: &cf_ledger::Project, member: &cf_ledger::Member) -> PaneKey {
     let ledger = rt.board.ledger();
     let task = ledger.task_add(p.id, "Build", "Build it.", 2).unwrap();
     ledger

@@ -311,6 +311,7 @@ mod tests {
             terminals: Vec::new(),
             cooldown_reason: None,
             cooldown_until_ms: None,
+            board_links: None,
         }
     }
 

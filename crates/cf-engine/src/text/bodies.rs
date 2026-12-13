@@ -4,6 +4,42 @@ use cf_proto::MemberRole;
 
 use super::{and_list, finish_or_ask, quoted, role_object, role_subject, Channel};
 
+/// A connection problem is independent of task progress and missed-read notices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoardLinkNotice {
+    Unverified,
+    Lost,
+}
+
+pub fn board_link_body(
+    name: &str,
+    task: Option<&str>,
+    kind: BoardLinkNotice,
+    person: bool,
+    hold: Option<StartHold>,
+) -> String {
+    let on = task.map_or_else(String::new, |task| format!(" on {task}"));
+    match kind {
+        BoardLinkNotice::Unverified => {
+            let action = if person {
+                let arg = task.map_or_else(String::new, |task| format!(" {task}"));
+                let screen = format!("See `cf4 screen {name}{arg}`");
+                match hold {
+                    Some(hold) => format!("{screen}. {}", hold.advice(name, Reader::Person)),
+                    None => format!("{screen}, or stop it and start it."),
+                }
+            } else {
+                "Only the user can inspect it.".to_owned()
+            };
+            format!("@{name}'s board tools have not connected since its first message{on} (not proof of failure). Messages stay queued. Resending does not help. The board will not restart it on its own. {action}")
+        }
+        BoardLinkNotice::Lost => {
+            let same = if task.is_some() { " on the same task" } else { "" };
+            format!("@{name} lost its board connection{on}. Messages stay queued. Resending does not help. The board restarts this terminal{same} once, only when nothing is in flight. The Board shows when the user is needed.")
+        }
+    }
+}
+
 pub fn task_body(task: &str, title: &str, brief: &str) -> String {
     if brief.trim().is_empty() {
         format!("{task}: {title}")
@@ -346,6 +382,44 @@ pub enum Reader<'a> {
     Lead { chief: Option<&'a str> },
 }
 
+/// Why the person's Start must wait, even when it is a different terminal of this member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartHold {
+    Ending,
+    EndUnconfirmed,
+}
+
+impl StartHold {
+    pub(crate) fn advice(self, member: &str, reader: Reader<'_>) -> String {
+        match self {
+            Self::Ending => {
+                let next = if reader.is_person() {
+                    format!("Please wait for confirmation before starting {member}.")
+                } else {
+                    format!(
+                        "Only the user can start {member} once the board confirms the stop. Please {}.",
+                        reader.escalate(None)
+                    )
+                };
+                format!("A terminal is still being stopped. {next}")
+            }
+            Self::EndUnconfirmed => {
+                let next = if reader.is_person() {
+                    format!("Stop {member} again with cf4 team stop {member}. \
+                        Only after the board has confirmed that all its terminals have stopped, run cf4 team start {member}.")
+                } else {
+                    format!(
+                        "Only the user can stop {member} again. They should start it only after the board has \
+                        confirmed that all its terminals have stopped. Please {}.",
+                        reader.escalate(None)
+                    )
+                };
+                format!("The board could not confirm that a terminal stopped. Stop affects all of {member}'s terminals. {next}")
+            }
+        }
+    }
+}
+
 impl Reader<'_> {
     pub fn is_person(self) -> bool {
         self == Reader::Person
@@ -408,6 +482,14 @@ fn reported(with: &TroubleWith<'_>) -> &'static str {
 
 /// Notice delivered to a task's owner when its assignee stalls, errors, or loses its terminal.
 pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>) -> String {
+    trouble_body_with_hold(with, trouble, None)
+}
+
+pub(crate) fn trouble_body_with_hold(
+    with: &TroubleWith<'_>,
+    trouble: &crate::board::Trouble<'_>,
+    hold: Option<StartHold>,
+) -> String {
     use crate::board::Trouble;
     let TroubleWith { task, worker, role, reader, .. } = *with;
     let subj = role_subject(role, worker);
@@ -463,7 +545,7 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
                 "The board has stopped retrying automatically."
             };
             let terminal = if role.takes_tasks() { format!("{worker} {task}") } else { worker.to_owned() };
-            let next = what_would_help(worker, role, Some(task), &terminal, *gave_up, reader);
+            let next = what_would_help(worker, role, Some(task), &terminal, *gave_up, reader, hold);
             format!("{what} {gave_up_how} {next}")
         }
         Trouble::HarnessError { said } => {
@@ -493,7 +575,9 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
         }
         Trouble::TerminalEnded => {
             let line = format!("Send a message to restart it: {say_cmd}");
-            let next = if reader.is_person() {
+            let next = if let Some(hold) = hold {
+                format!("{line}. {}", hold.advice(worker, reader))
+            } else if reader.is_person() {
                 format!("{line}; or start it with: cf4 team start {worker}.")
             } else {
                 format!("{line}.")
@@ -510,8 +594,12 @@ fn what_would_help(
     terminal: &str,
     gave_up: crate::delivery::GaveUp,
     reader: Reader<'_>,
+    hold: Option<StartHold>,
 ) -> String {
     use crate::delivery::GaveUp;
+    if let (GaveUp::NotStarted | GaveUp::Stopped, Some(hold)) = (gave_up, hold) {
+        return hold.advice(member, reader);
+    }
     let say_cmd = write_to(member, role, task, reader, "text");
     let escalate = reader.escalate(task);
     match (gave_up, reader.is_person()) {
@@ -547,6 +635,17 @@ pub fn unread_body(
     gave_up: crate::delivery::GaveUp,
     reader: Reader<'_>,
 ) -> String {
+    unread_body_with_hold(member, role, why, gave_up, reader, None)
+}
+
+pub(crate) fn unread_body_with_hold(
+    member: &str,
+    role: MemberRole,
+    why: &str,
+    gave_up: crate::delivery::GaveUp,
+    reader: Reader<'_>,
+    hold: Option<StartHold>,
+) -> String {
     let who = role_subject(role, member);
     let waits = if role == MemberRole::Chief { " Pending reports wait there until it reads." } else { "" };
     let stopped = gave_up == crate::delivery::GaveUp::Stopped;
@@ -562,7 +661,7 @@ pub fn unread_body(
     };
     format!(
         "{who} has not read the last message: {why}.{waits} {gave_up_how} {}",
-        what_would_help(member, role, None, member, gave_up, reader)
+        what_would_help(member, role, None, member, gave_up, reader, hold)
     )
 }
 

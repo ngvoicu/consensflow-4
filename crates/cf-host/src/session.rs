@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cf_base::time::{Clock as _, SystemClock};
-use cf_proto::{HostEvent, HostRequest, HostResponse, SessionMode, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
+use cf_proto::{
+    HostErrorCode, HostEvent, HostRequest, HostResponse, SessionMode, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
+};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -219,6 +221,7 @@ impl HostSession {
         let (close_tx, mut close_writer) = watch::channel(false);
         let mut close_reader = close_tx.subscribe();
 
+        let pending_writer = Arc::clone(&pending);
         tokio::spawn(async move {
             loop {
                 let frame = tokio::select! {
@@ -235,6 +238,20 @@ impl HostSession {
                     continue;
                 };
                 line.push('\n');
+                // The host lets go of a client whose line is past its limit, and cannot say whose
+                // request it was. A board request that long is refused here instead, none of it sent.
+                if let WireFrame::Request { id, req: HostRequest::Board { .. } } = &frame {
+                    if line.len() > wire::MAX_REQUEST_LINE_BYTES {
+                        let tx = pending_writer.lock().ok().and_then(|mut state| state.map.remove(id));
+                        if let Some(tx) = tx {
+                            let _ = tx.send(HostResponse::Error {
+                                code: HostErrorCode::FrameTooLarge.as_str().to_owned(),
+                                message: format!("IPC frame exceeded {} bytes", wire::MAX_REQUEST_LINE_BYTES),
+                            });
+                        }
+                        continue;
+                    }
+                }
                 if write_half.write_all(line.as_bytes()).await.is_err() {
                     break;
                 }
@@ -388,6 +405,9 @@ impl HostSession {
     }
 
     /// Sends one RPC request and awaits its response.
+    ///
+    /// A board request whose line would be past the host's limit is not sent: it is answered with
+    /// the host's own `frame-too-large`, and the connection stays as it was.
     pub async fn request(&self, req: HostRequest) -> Result<HostResponse, SessionError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
@@ -481,5 +501,211 @@ impl HostSession {
 impl Drop for HostSession {
     fn drop(&mut self) {
         let _ = self.close_tx.send(true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::{poll_fn, Future};
+    use std::task::Poll;
+
+    use cf_proto::BoardCall;
+    use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
+
+    use super::*;
+
+    const MOST: usize = wire::MAX_REQUEST_LINE_BYTES;
+
+    /// The host's end of a connection, read as the host reads it.
+    struct Host {
+        read: BufReader<ReadHalf<DuplexStream>>,
+        write: WriteHalf<DuplexStream>,
+    }
+
+    impl Host {
+        /// The next request the host takes, and how many bytes its line is, its newline with them.
+        async fn next(&mut self, most: usize) -> (u64, HostRequest, usize) {
+            let line = match wire::read_bounded_line(&mut self.read, &mut Vec::new(), most).await.unwrap() {
+                LineRead::Line(line) => line,
+                other => panic!("the host lets this client go: {other:?}"),
+            };
+            let Ok(WireFrame::Request { id, req }) = serde_json::from_str(&line) else { panic!("no request") };
+            (id, req, line.len() + 1)
+        }
+
+        async fn answer(&mut self, id: u64, res: HostResponse) {
+            let line = serde_json::to_string(&WireFrame::Response { id, res }).unwrap() + "\n";
+            self.write.write_all(line.as_bytes()).await.unwrap();
+        }
+    }
+
+    async fn connected() -> (HostSession, Host) {
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let (read, write) = tokio::io::split(far);
+        let mut host = Host { read: BufReader::new(read), write };
+        let hello = HostHelloInfo {
+            protocol_version: PROTOCOL_VERSION,
+            min_protocol: MIN_PROTOCOL_VERSION,
+            max_protocol: PROTOCOL_VERSION,
+            host_id: "h".into(),
+            boot_id: "b".into(),
+            host_version: "4.0.0".into(),
+            host_pid: 1,
+            os: String::new(),
+            arch: String::new(),
+            hostname: String::new(),
+            home_dir: String::new(),
+            path_sep: "/".into(),
+            capabilities: Vec::new(),
+            max_frame_bytes: MOST as u64,
+        };
+        let (session, ()) = tokio::join!(HostSession::from_stream(near, HelloOptions::local("test")), async {
+            let (id, _, _) = host.next(MOST).await;
+            host.answer(id, hello.to_response()).await;
+        });
+        (session.unwrap().0, host)
+    }
+
+    /// Nothing here is timed: this only bounds a failure.
+    async fn within<T>(test: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(60), test).await.expect("waited too long")
+    }
+
+    /// A finished task whose result is `unit` over and over, which as request `id` is a line of
+    /// exactly `bytes`, its newline with them.
+    fn finish(id: u64, unit: &str, bytes: usize) -> HostRequest {
+        let with = |result: String| HostRequest::Board {
+            member: Some("rg-test".into()),
+            project: None,
+            session: None,
+            op_id: Some("op".into()),
+            call: BoardCall::TaskFinish { task_id: None, result },
+        };
+        let line = |req: HostRequest| serde_json::to_string(&WireFrame::Request { id, req }).unwrap().len() + 1;
+        let empty = line(with(String::new()));
+        let each = line(with(unit.to_owned())) - empty;
+        let room = bytes - empty;
+        let req = with(unit.repeat(room / each) + &"x".repeat(room % each));
+        assert_eq!(line(req.clone()), bytes);
+        req
+    }
+
+    fn next_id(session: &HostSession) -> u64 {
+        session.next_id.load(Ordering::Relaxed)
+    }
+
+    fn waiting(session: &HostSession) -> usize {
+        session.pending.lock().unwrap().map.len()
+    }
+
+    #[track_caller]
+    fn refused(answer: Result<HostResponse, SessionError>) {
+        let Ok(HostResponse::Error { code, message }) = answer else { panic!("{answer:?}") };
+        assert_eq!(code, "frame-too-large");
+        assert_eq!(message, "IPC frame exceeded 1048576 bytes");
+    }
+
+    /// The host takes a line of its limit, newline and all, and lets go of a client whose line is
+    /// one byte more. So the first is sent, and the second is refused here with none of it sent:
+    /// the next thing the host hears is the request after it. What counts is the line as it is
+    /// sent, whatever the text in it takes there.
+    #[tokio::test]
+    async fn a_board_request_past_the_hosts_limit_is_refused_and_not_sent() {
+        within(async {
+            let (session, mut host) = connected().await;
+            for unit in ["x", "\n", "\"", "\u{1}", "é", "😀"] {
+                let id = next_id(&session);
+                let fits = finish(id, unit, MOST);
+                let (answer, ()) = tokio::join!(session.request(fits.clone()), async {
+                    assert!(host.next(MOST).await == (id, fits, MOST), "{unit:?}: not what was sent");
+                    host.answer(id, HostResponse::Ok).await;
+                });
+                assert_eq!(answer.unwrap(), HostResponse::Ok, "{unit:?}");
+
+                let over = finish(id + 1, unit, MOST + 1);
+                let (answer, after, ()) =
+                    tokio::join!(session.request(over), session.request(HostRequest::Ping), async {
+                        let (heard, req, _) = host.next(MOST).await;
+                        assert_eq!((heard, req), (id + 2, HostRequest::Ping), "{unit:?}");
+                        host.answer(heard, HostResponse::Pong).await;
+                    });
+                refused(answer);
+                assert_eq!(after.unwrap(), HostResponse::Pong, "{unit:?}");
+            }
+            assert!(!session.is_closed());
+        })
+        .await;
+    }
+
+    /// Each refusal is its own request's alone: one already with the host, and one asked after,
+    /// get their own answers, in whatever order the host gives them.
+    #[tokio::test]
+    async fn a_refused_board_request_leaves_the_others_their_own_answers() {
+        within(async {
+            let (session, mut host) = connected().await;
+            let id = next_id(&session);
+            let (before, one, other, after, ()) = tokio::join!(
+                session.request(finish(id, "x", 1024)),
+                session.request(finish(id + 1, "x", MOST + 1)),
+                session.request(finish(id + 2, "é", 2 * MOST)),
+                session.request(HostRequest::Ping),
+                async {
+                    let heard = [host.next(MOST).await.0, host.next(MOST).await.0];
+                    assert_eq!(heard, [id, id + 3]);
+                    // The two refused came before the last of these, and are done with.
+                    assert_eq!(waiting(&session), 2);
+                    host.answer(id + 3, HostResponse::Pong).await;
+                    host.answer(id, HostResponse::Ok).await;
+                }
+            );
+            refused(one);
+            refused(other);
+            assert_eq!((before.unwrap(), after.unwrap()), (HostResponse::Ok, HostResponse::Pong));
+            assert_eq!(waiting(&session), 0);
+        })
+        .await;
+    }
+
+    /// One given up before it is refused leaves nothing behind, and the connection goes on. On one
+    /// that has ended, a large request is told so as any other is: it was not too large to send,
+    /// there was nowhere to send it.
+    #[tokio::test]
+    async fn a_large_board_request_given_up_or_on_an_ended_connection() {
+        within(async {
+            let (session, mut host) = connected().await;
+            let id = next_id(&session);
+            let mut given_up = Box::pin(session.request(finish(id, "x", MOST + 1)));
+            assert!(poll_fn(|cx| Poll::Ready(given_up.as_mut().poll(cx).is_pending())).await);
+            assert_eq!(waiting(&session), 1);
+            drop(given_up);
+            assert_eq!(waiting(&session), 0);
+            let (after, ()) = tokio::join!(session.request(HostRequest::Ping), async {
+                assert_eq!(host.next(MOST).await.0, id + 1);
+                host.answer(id + 1, HostResponse::Pong).await;
+            });
+            assert_eq!(after.unwrap(), HostResponse::Pong);
+
+            drop(host);
+            session.closed().await;
+            let ended = session.request(finish(id + 2, "x", MOST + 1)).await;
+            assert!(matches!(ended, Err(SessionError::Closed)), "{ended:?}");
+        })
+        .await;
+    }
+
+    /// Only the board's requests are looked at: any other goes out whole, as it always did.
+    #[tokio::test]
+    async fn a_large_request_that_is_not_the_boards_is_still_sent() {
+        within(async {
+            let (session, mut host) = connected().await;
+            let typed = HostRequest::PaneInput { pane_id: "p".into(), data_base64: "A".repeat(MOST) };
+            let (answer, ()) = tokio::join!(session.request(typed.clone()), async {
+                let (id, req, bytes) = host.next(wire::MAX_IPC_LINE_BYTES).await;
+                assert!(req == typed && bytes > MOST, "{bytes}");
+                host.answer(id, HostResponse::Ok).await;
+            });
+            assert_eq!(answer.unwrap(), HostResponse::Ok);
+        })
+        .await;
     }
 }

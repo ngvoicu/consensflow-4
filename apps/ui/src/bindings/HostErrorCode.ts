@@ -3,4 +3,4 @@
 /**
  * Typed wire error codes returned in `HostResponse::Error { code, .. }` (`RM-01`).
  */
-export type HostErrorCode = "handshake-required" | "protocol-mismatch" | "auth-required" | "frame-too-large" | "invalid-frame" | "not-allowed" | "pane-not-found" | "spawn-failed" | "write-failed" | "resize-failed" | "bad-base64" | "lease-failed" | "lease-renew-failed" | "lease-release-failed" | "no-board" | "board-failed" | "fs-error";
+export type HostErrorCode = "handshake-required" | "protocol-mismatch" | "auth-required" | "frame-too-large" | "invalid-frame" | "not-allowed" | "pane-not-found" | "spawn-failed" | "write-failed" | "resize-failed" | "bad-base64" | "lease-failed" | "lease-renew-failed" | "lease-release-failed" | "no-board" | "board-failed" | "fs-error" | "member-context-missing" | "grant-invalid" | "scope-mismatch" | "pane-gone" | "peer-unverified" | "connection-replaced" | "link-not-ready";

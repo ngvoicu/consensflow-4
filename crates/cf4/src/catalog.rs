@@ -12,6 +12,9 @@ use serde_json::{json, Value};
 pub struct CatalogError {
     pub code: &'static str,
     pub message: String,
+    /// A genuine board refusal's own code from the host (`_meta.hostCode`), allowlisted in
+    /// [`HOST_REASONS`]; none for anything else.
+    pub host_code: Option<&'static str>,
 }
 
 impl CatalogError {
@@ -19,15 +22,185 @@ impl CatalogError {
     pub const MISSING_ARGUMENT: &'static str = "MISSING_ARGUMENT";
     pub const INVALID_ARGUMENT: &'static str = "INVALID_ARGUMENT";
     pub const BOARD_REFUSED: &'static str = "BOARD_REFUSED";
+    /// The board's store or the host's own handling failed, or the host gave a code this `cf4`
+    /// does not know.
+    pub const BOARD_FAILED: &'static str = "BOARD_FAILED";
+    /// The host on the socket runs no board.
+    pub const NO_BOARD: &'static str = "NO_BOARD";
+    // The member's own board connection (`board-connection` reason table).
+    pub const MEMBER_CONTEXT_MISSING: &'static str = "MEMBER_CONTEXT_MISSING";
+    pub const GRANT_INVALID: &'static str = "GRANT_INVALID";
+    pub const SCOPE_MISMATCH: &'static str = "SCOPE_MISMATCH";
+    pub const PANE_GONE: &'static str = "PANE_GONE";
+    pub const PEER_UNVERIFIED: &'static str = "PEER_UNVERIFIED";
+    pub const CONNECTION_REPLACED: &'static str = "CONNECTION_REPLACED";
+    pub const LINK_NOT_READY: &'static str = "LINK_NOT_READY";
+    // `cf4`'s own: what happened to the connection, with no word from the host.
+    pub const HOST_UNAVAILABLE: &'static str = "HOST_UNAVAILABLE";
+    pub const HOST_CLOSED: &'static str = "HOST_CLOSED";
+    pub const HOST_TIMEOUT: &'static str = "HOST_TIMEOUT";
+    pub const HOST_PROTOCOL: &'static str = "HOST_PROTOCOL";
+    pub const HOST_UNSUPPORTED: &'static str = "HOST_UNSUPPORTED";
 
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self { code, message: message.into() }
+        Self { code, message: message.into(), host_code: None }
     }
 
     /// Formats the error as `[CODE] message` for tool output text.
     pub fn display_text(&self) -> String {
         format!("[{}] {}", self.code, self.message)
     }
+}
+
+/// One error code the host may answer a board call with (`HostResponse::Error { code }`), as
+/// `cf4` serves it. Only a code in [`HOST_REASONS`] is ever passed on; any other is served as
+/// [`UNKNOWN_HOST_CODE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostReason {
+    /// The host's word on the wire, matched exactly.
+    pub wire: &'static str,
+    /// What MCP gives as `_meta.errorCode`, and the command line as the code.
+    pub code: &'static str,
+    /// What is said in place of the host's own words. `None` only for a genuine board refusal,
+    /// whose words are the board's answer and are kept, and whose `wire` goes as `hostCode`.
+    pub says: Option<&'static str>,
+}
+
+/// Every host code `cf4` knows, and how it is served. The genuine refusals are
+/// `BoardError::code` (`cf-engine` `board/mod.rs`) and the server's refusal of a call only the
+/// person may make; the route codes are `board-connection`'s; the rest are the host's own
+/// (`HostErrorCode`, and the remote proxy's `proxy-disconnected`).
+///
+/// The words are of this attempt alone: where the host did not take it, that it did not;
+/// where it may have, that this is not known and the board is to be looked at first. They name
+/// no remedy that may not be the one (no restart, no blind call again).
+pub const HOST_REASONS: &[HostReason] = &[
+    // A genuine board refusal: the board's own words, with its code.
+    HostReason { wire: "not-allowed", code: CatalogError::BOARD_REFUSED, says: None },
+    HostReason { wire: "not-found", code: CatalogError::BOARD_REFUSED, says: None },
+    HostReason { wire: "refused", code: CatalogError::BOARD_REFUSED, says: None },
+    HostReason { wire: "slot-taken", code: CatalogError::BOARD_REFUSED, says: None },
+    // The member's own board connection, refused before the call was looked at.
+    HostReason {
+        wire: "member-context-missing",
+        code: CatalogError::MEMBER_CONTEXT_MISSING,
+        says: Some(
+            "this connection carries no team member's pass, so the board cannot tell who is calling and did not \
+             take this attempt.",
+        ),
+    },
+    HostReason {
+        wire: "grant-invalid",
+        code: CatalogError::GRANT_INVALID,
+        says: Some(
+            "this connection's pass is not this terminal's current one, so the board did not take this attempt.",
+        ),
+    },
+    HostReason {
+        wire: "scope-mismatch",
+        code: CatalogError::SCOPE_MISMATCH,
+        says: Some(
+            "this connection is not for the task or role this terminal now holds, so the board did not take this \
+             attempt.",
+        ),
+    },
+    HostReason {
+        wire: "pane-gone",
+        code: CatalogError::PANE_GONE,
+        says: Some(
+            "this team member's terminal run has ended, or the host is closing, so the board did not take this \
+             attempt.",
+        ),
+    },
+    HostReason {
+        wire: "peer-unverified",
+        code: CatalogError::PEER_UNVERIFIED,
+        says: Some(
+            "the board could not confirm that this connection comes from this team member's own terminal, so it \
+             did not take this attempt.",
+        ),
+    },
+    HostReason {
+        wire: "connection-replaced",
+        code: CatalogError::CONNECTION_REPLACED,
+        says: Some(
+            "a newer board connection of this terminal replaced this one, so the board did not take this attempt.",
+        ),
+    },
+    HostReason {
+        wire: "link-not-ready",
+        code: CatalogError::LINK_NOT_READY,
+        says: Some("this board connection was not ready yet, so the board did not take this attempt."),
+    },
+    // The board's store, or the host's own handling.
+    HostReason {
+        wire: "store-failed",
+        code: CatalogError::BOARD_FAILED,
+        says: Some(
+            "the board could not read or save its records. Whether this attempt was done is not known: \
+             look at the board before sending it again.",
+        ),
+    },
+    HostReason {
+        wire: "board-failed",
+        code: CatalogError::BOARD_FAILED,
+        says: Some(
+            "the board failed while handling this attempt. Whether this attempt was done is not known: \
+             look at the board before sending it again.",
+        ),
+    },
+    HostReason {
+        wire: "no-board",
+        code: CatalogError::NO_BOARD,
+        says: Some("the host on this socket runs no board, so it did not take this attempt."),
+    },
+    // The host could not take the request as it was sent.
+    HostReason {
+        wire: "handshake-required",
+        code: CatalogError::HOST_PROTOCOL,
+        says: Some("the host did not take this attempt as cf4 sent it."),
+    },
+    HostReason {
+        wire: "protocol-mismatch",
+        code: CatalogError::HOST_PROTOCOL,
+        says: Some("the host is of another ConsensFlow 4 and did not take this attempt."),
+    },
+    HostReason {
+        wire: "invalid-frame",
+        code: CatalogError::HOST_PROTOCOL,
+        says: Some("the host did not take this attempt as cf4 sent it."),
+    },
+    HostReason {
+        wire: "frame-too-large",
+        code: CatalogError::HOST_PROTOCOL,
+        says: Some("the request is larger than the host takes, so it did not take this attempt."),
+    },
+    // A remote machine's proxy lost its line to the host under the call.
+    HostReason {
+        wire: "proxy-disconnected",
+        code: CatalogError::HOST_CLOSED,
+        says: Some(
+            "the remote host's line closed before it answered. Whether this attempt was done is not known: \
+             look at the board before sending it again.",
+        ),
+    },
+];
+
+/// What is said for a code the host gave that is not in [`HOST_REASONS`] (unknown, empty or
+/// malformed): its words are not shown, and its code is not passed on.
+pub const UNKNOWN_HOST_CODE: HostReason = HostReason {
+    wire: "",
+    code: CatalogError::BOARD_FAILED,
+    says: Some(
+        "the host refused this attempt for a reason this cf4 does not know. Whether this attempt was done is \
+         not known: look at the board before sending it again.",
+    ),
+};
+
+/// The host's `wire` code as `cf4` knows it: its entry in [`HOST_REASONS`], matched exactly (no
+/// trimming, no case folding). None for any other, which is served as [`UNKNOWN_HOST_CODE`].
+pub fn host_reason(wire: &str) -> Option<HostReason> {
+    HOST_REASONS.iter().find(|reason| reason.wire == wire).copied()
 }
 
 /// Which team roles are offered an operation.
@@ -112,14 +285,21 @@ fn text_prop(description: &str) -> Value {
     json!({ "type": "string", "description": description })
 }
 
+/// `inbox_read` as every role is offered it, the same for each: it takes nothing and says
+/// nothing of a role. A member's own server whose launch names no usable role lists it alone, so
+/// that a client that lists before it calls reaches why nothing is served.
+pub fn inbox_read_tool() -> Value {
+    json!({
+        "name": "inbox_read",
+        "description": "Read what is new for you on the ConsensFlow board. Call this when you are told to read your board inbox.",
+        "inputSchema": { "type": "object", "properties": {} }
+    })
+}
+
 fn tool_schema(role: MemberRole, name: &str) -> Value {
     let nothing = json!({ "type": "object", "properties": {} });
     match name {
-        "inbox_read" => json!({
-            "name": "inbox_read",
-            "description": "Read what is new for you on the ConsensFlow board. Call this when you are told to read your board inbox.",
-            "inputSchema": nothing
-        }),
+        "inbox_read" => inbox_read_tool(),
         "role_read" => json!({
             "name": "role_read",
             "description": "Read your current role brief and team capabilities live from the board.",
@@ -883,5 +1063,78 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `BC-01`: each code the host may give a board call is served by its own code, matched
+    /// exactly; only the board's genuine refusals keep the host's words, and only theirs go on
+    /// as `hostCode`. Every other code is said in fixed words, and an unknown one is
+    /// `BOARD_FAILED`.
+    #[test]
+    fn every_host_code_is_served_by_its_own_code_and_only_refusals_keep_their_words() {
+        use cf_engine::BoardError;
+        use cf_proto::HostErrorCode;
+
+        // The board's refusals, as the engine names them.
+        let refusals = [
+            BoardError::NotAllowed(String::new()).code(),
+            BoardError::NotFound(String::new()).code(),
+            BoardError::Refused(String::new()).code(),
+            BoardError::UnreadBeforeFinish(String::new()).code(),
+            BoardError::SlotTaken(String::new()).code(),
+        ];
+        for wire in refusals {
+            let reason = host_reason(wire).unwrap_or_else(|| panic!("{wire}"));
+            assert_eq!((reason.code, reason.says), (CatalogError::BOARD_REFUSED, None), "{wire}");
+        }
+        // The route codes, as the board-connection plan spells them, and the store's and host's.
+        let store = BoardError::Ledger(cf_ledger::LedgerError::Unknown(String::new())).code();
+        let fixed = [
+            (HostErrorCode::MemberContextMissing.as_str(), CatalogError::MEMBER_CONTEXT_MISSING),
+            (HostErrorCode::GrantInvalid.as_str(), CatalogError::GRANT_INVALID),
+            (HostErrorCode::ScopeMismatch.as_str(), CatalogError::SCOPE_MISMATCH),
+            (HostErrorCode::PaneGone.as_str(), CatalogError::PANE_GONE),
+            (HostErrorCode::PeerUnverified.as_str(), CatalogError::PEER_UNVERIFIED),
+            (HostErrorCode::ConnectionReplaced.as_str(), CatalogError::CONNECTION_REPLACED),
+            (HostErrorCode::LinkNotReady.as_str(), CatalogError::LINK_NOT_READY),
+            (store, CatalogError::BOARD_FAILED),
+            (HostErrorCode::BoardFailed.as_str(), CatalogError::BOARD_FAILED),
+            (HostErrorCode::NoBoard.as_str(), CatalogError::NO_BOARD),
+            (HostErrorCode::HandshakeRequired.as_str(), CatalogError::HOST_PROTOCOL),
+            (HostErrorCode::ProtocolMismatch.as_str(), CatalogError::HOST_PROTOCOL),
+            (HostErrorCode::InvalidFrame.as_str(), CatalogError::HOST_PROTOCOL),
+            (HostErrorCode::FrameTooLarge.as_str(), CatalogError::HOST_PROTOCOL),
+            ("proxy-disconnected", CatalogError::HOST_CLOSED),
+        ];
+        // Each is said of this attempt alone: not taken, or not known to have been, with the board
+        // to be looked at first. None names a remedy that may not be the one.
+        let unknown = ["store-failed", "board-failed", "proxy-disconnected"];
+        for (wire, code) in fixed {
+            let reason = host_reason(wire).unwrap_or_else(|| panic!("{wire}"));
+            assert_eq!(reason.code, code, "{wire}");
+            let says = reason.says.unwrap_or_else(|| panic!("{wire} keeps the host's words"));
+            if unknown.contains(&wire) {
+                assert!(says.contains("this attempt was done is not known: look at the board"), "{wire}: {says}");
+            } else {
+                assert!(says.contains("did not take this attempt"), "{wire}: {says}");
+            }
+            for remedy in ["Nothing was done", "started again", "restart", "call again", "calling again", "made again"]
+            {
+                assert!(!says.contains(remedy), "{wire}: {says}");
+            }
+            assert!(says.starts_with(|c: char| c.is_lowercase()) && says.ends_with('.'), "{wire}: {says}");
+        }
+        assert!(UNKNOWN_HOST_CODE.says.unwrap().contains("not known: look at the board"));
+        // Exactly these, each once.
+        assert_eq!(HOST_REASONS.len(), refusals.len() - 1 + fixed.len());
+        for (at, reason) in HOST_REASONS.iter().enumerate() {
+            assert!(HOST_REASONS[at + 1..].iter().all(|other| other.wire != reason.wire), "{}", reason.wire);
+        }
+        // Unknown, empty or malformed: not passed on; said as the board having failed.
+        let long = "refused".repeat(4096);
+        for wire in ["", " ", "REFUSED", " refused", "refused\n", "grant_invalid", "GRANT_INVALID", "teapot", &long] {
+            assert_eq!(host_reason(wire), None, "{wire:?}");
+        }
+        assert_eq!(UNKNOWN_HOST_CODE.code, CatalogError::BOARD_FAILED);
+        assert!(UNKNOWN_HOST_CODE.says.is_some());
     }
 }

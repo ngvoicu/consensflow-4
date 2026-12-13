@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::board::{BoardCall, BoardReply};
+use crate::board::{BoardCall, BoardReply, MemberRole};
 use crate::lease::DesktopLeaseSnapshot;
 use crate::osc7501::Osc7501Record;
 
@@ -57,6 +57,8 @@ use crate::osc7501::Osc7501Record;
 // draft never revised.
 pub const PROTOCOL_VERSION: u32 = 21;
 pub const MIN_PROTOCOL_VERSION: u32 = 21;
+/// Only send `MemberMcpBind` and `MemberMcpReady` to a host advertising this capability.
+pub const MEMBER_MCP_CAPABILITY: &str = "member-mcp";
 /// Hard ceiling on a single client request or chunked replay wire frame (1 MiB, `RM-01`/`RM-02`).
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// Maximum raw byte payload inside a single `PaneAttached` / `PaneReplayChunk` replay frame (256 KiB).
@@ -107,6 +109,13 @@ pub enum HostErrorCode {
     NoBoard,
     BoardFailed,
     FsError,
+    MemberContextMissing,
+    GrantInvalid,
+    ScopeMismatch,
+    PaneGone,
+    PeerUnverified,
+    ConnectionReplaced,
+    LinkNotReady,
 }
 
 impl HostErrorCode {
@@ -129,6 +138,13 @@ impl HostErrorCode {
             Self::NoBoard => "no-board",
             Self::BoardFailed => "board-failed",
             Self::FsError => "fs-error",
+            Self::MemberContextMissing => "member-context-missing",
+            Self::GrantInvalid => "grant-invalid",
+            Self::ScopeMismatch => "scope-mismatch",
+            Self::PaneGone => "pane-gone",
+            Self::PeerUnverified => "peer-unverified",
+            Self::ConnectionReplaced => "connection-replaced",
+            Self::LinkNotReady => "link-not-ready",
         }
     }
 }
@@ -282,6 +298,22 @@ pub enum HostRequest {
         #[ts(optional)]
         op_id: Option<String>,
     },
+    /// Prepare a dedicated local member MCP connection after Hello. Missing launch context
+    /// can only report a failure. It never identifies the caller as the person.
+    MemberMcpBind {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        member: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        role: Option<MemberRole>,
+        // The previous link only when reconnecting the same child.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        prior: Option<u64>,
+    },
+    /// Confirm MCP initialization on the same connection that returned `MemberMcpBound`.
+    MemberMcpReady,
     /// Lists the host's home folder and filesystem roots for remote folder browsing (`RM-07`).
     FsRoots,
     /// Lists directory entries on the host (expanding `~` on the host, paginated, `RM-07`).
@@ -374,6 +406,11 @@ pub enum HostResponse {
     },
     DesktopLeaseStatus {
         snapshot: DesktopLeaseSnapshot,
+    },
+    /// Opaque connection number for reconnecting. The member still needs its launch pass.
+    MemberMcpBound {
+        #[ts(type = "number")]
+        link: u64,
     },
     Board {
         // In a box: a board's answer is several times the size of any other.
@@ -482,7 +519,8 @@ pub enum HostEvent {
 #[cfg(test)]
 mod tests {
     use super::{
-        negotiate_protocol, HostErrorCode, HostRequest, HostResponse, SessionMode, UpdateBlocker, PROTOCOL_VERSION,
+        negotiate_protocol, HostErrorCode, HostRequest, HostResponse, MemberRole, SessionMode, UpdateBlocker,
+        MEMBER_MCP_CAPABILITY, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
     };
 
     /// The window's pages say the wire's version in one place of their own; it is this one.
@@ -535,6 +573,65 @@ mod tests {
             serde_json::from_str(r#"{"kind":"hello","protocol_version":15,"host_version":"4.0.0","host_pid":42}"#)
                 .unwrap();
         assert!(matches!(res, HostResponse::Hello { protocol_version: 15, host_pid: 42, .. }));
+    }
+
+    #[test]
+    fn member_mcp_wire_round_trips() {
+        use serde_json::{from_value, json, to_value};
+
+        // An older v21 Hello still negotiates, but grants no member MCP capability.
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (21, 21));
+        assert_eq!(MEMBER_MCP_CAPABILITY, "member-mcp");
+        let hello = json!({"kind":"hello", "protocol_version":21, "host_version":"4", "host_pid":1});
+        assert!(matches!(
+            from_value::<HostResponse>(hello).unwrap(),
+            HostResponse::Hello { min_protocol, max_protocol, capabilities, .. }
+                if capabilities.is_empty()
+                    && negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, min_protocol, max_protocol) == Some(21)
+        ));
+
+        let empty = HostRequest::MemberMcpBind { member: None, role: None, prior: None };
+        assert_eq!(to_value(&empty).unwrap(), json!({"op":"memberMcpBind"}));
+        assert_eq!(from_value::<HostRequest>(json!({"op":"memberMcpBind"})).unwrap(), empty);
+        assert_eq!(
+            from_value::<HostRequest>(json!({"op":"memberMcpBind", "member":null, "role":null, "prior":null})).unwrap(),
+            empty
+        );
+        for (role, prior, expected) in [
+            (MemberRole::Lead, None, json!({"op":"memberMcpBind", "member":"fixture", "role":"lead"})),
+            (
+                MemberRole::Worker,
+                Some(u64::MAX),
+                json!({"op":"memberMcpBind", "member":"fixture", "role":"worker", "prior":u64::MAX}),
+            ),
+        ] {
+            let bind = HostRequest::MemberMcpBind { member: Some("fixture".into()), role: Some(role), prior };
+            assert_eq!(to_value(&bind).unwrap(), expected);
+            assert_eq!(from_value::<HostRequest>(expected).unwrap(), bind);
+        }
+        let ready = json!({"op":"memberMcpReady"});
+        assert_eq!(to_value(HostRequest::MemberMcpReady).unwrap(), ready);
+        assert_eq!(from_value::<HostRequest>(ready).unwrap(), HostRequest::MemberMcpReady);
+        let bound = HostResponse::MemberMcpBound { link: u64::MAX };
+        let reply = json!({"kind":"memberMcpBound", "link":u64::MAX});
+        assert_eq!(to_value(&bound).unwrap(), reply);
+        assert_eq!(from_value::<HostResponse>(reply).unwrap(), bound);
+        assert!(from_value::<HostRequest>(json!({"op":"memberMcpBind", "prior":-1})).is_err());
+        assert!(from_value::<HostResponse>(json!({"kind":"memberMcpBound"})).is_err());
+
+        for (code, wire) in [
+            (HostErrorCode::MemberContextMissing, "member-context-missing"),
+            (HostErrorCode::GrantInvalid, "grant-invalid"),
+            (HostErrorCode::ScopeMismatch, "scope-mismatch"),
+            (HostErrorCode::PaneGone, "pane-gone"),
+            (HostErrorCode::PeerUnverified, "peer-unverified"),
+            (HostErrorCode::ConnectionReplaced, "connection-replaced"),
+            (HostErrorCode::LinkNotReady, "link-not-ready"),
+        ] {
+            assert_eq!(code.as_str(), wire);
+            assert_eq!(to_value(code).unwrap(), wire);
+            assert_eq!(from_value::<HostErrorCode>(json!(wire)).unwrap(), code);
+        }
     }
 
     #[test]

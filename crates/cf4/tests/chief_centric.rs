@@ -347,7 +347,14 @@ fn missing_record_resets_silently_without_note_for_standing_seat_and_after() {
 #[test]
 fn two_counsels_are_isolated_and_draft_only_to_chief() {
     let scene = Scene::new(Door::TypedLine);
-    scene.member("chief", "chief", &["cf4 inbox > /dev/null"]);
+    // The Chief's first turn waits at this pipe, and reads its inbox once the test has written to
+    // it. The test holds both ends: neither side waits for the other to open it, and a test that
+    // fails first leaves no step to read.
+    let pipe = scene.root.join("chief-may-read");
+    assert!(Program::new("mkfifo").arg(&pipe).output().unwrap().success());
+    let mut chief_may_read = std::fs::OpenOptions::new().read(true).write(true).open(&pipe).unwrap();
+    let reads_when_let = format!("read -r go < '{}' && cf4 --json inbox > '{}'", pipe.display(), scene.o("chief-read"));
+    scene.member("chief", "chief", &[&reads_when_let]);
     scene.member("lead1", "lead", &["cf4 inbox > /dev/null"]);
     scene.member("counsel1", "counsel", &["cf4 inbox > /dev/null"]);
     scene.member("counsel2", "counsel", &["cf4 inbox > /dev/null"]);
@@ -471,6 +478,24 @@ fn two_counsels_are_isolated_and_draft_only_to_chief() {
     let brought = store_of(&scene).unread_for_member(chief.id).unwrap();
     assert_eq!(brought.iter().filter(|m| m.id == draft.id).count(), 1);
     assert!(store_of(&scene).pending_approvals(1).unwrap().is_empty());
+    // Let through, the Chief reads it in its own terminal: that message alone, as approved, once.
+    writeln!(chief_may_read, "go").unwrap();
+    scene.wait_board(20, "the Chief to read and end its turn", |board| {
+        board.members.iter().any(|member| {
+            member.name == "chief"
+                && member.unread == 0
+                && member.status.as_ref().is_some_and(|status| status.state == cf_proto::ProgramState::Done)
+        })
+    });
+    match serde_json::from_str::<BoardReply>(&scene.out("chief-read")).unwrap() {
+        BoardReply::Inbox { messages, more, again, .. } => {
+            let read: Vec<(&str, &str)> = messages.iter().map(|m| (m.id.as_str(), m.body.as_str())).collect();
+            assert_eq!((read, more, again), (vec![(id.as_str(), second)], 0, false));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(store_of(&scene).message(draft.id).unwrap().unwrap().read_at_ms.is_some());
+    assert!(store_of(&scene).unread_for_member(chief.id).unwrap().is_empty());
 
     // counsel2 CANNOT see counsel1's private message to person or draft to chief in `messages --all`!
     let (ok_c1_log, c1_log, err_c1_log) = scene.cf4_as_raw("counsel1", &["messages", "--all"]);

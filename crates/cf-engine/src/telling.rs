@@ -115,6 +115,10 @@ pub struct Telling {
     session: Option<String>,
     /// Current phase of the delivery attempt (`ARCH-26`).
     phase: DeliveryPhase,
+    /// Identifies a line in this prompt. A replacement line or session invalidates it.
+    prompt_revision: u64,
+    /// The line may have been edited or partially written. Only the person may finish it.
+    prompt_held: bool,
     /// The message this pane was last told of: the one its member is to be brought. What a
     /// pane was told is known here and nowhere else: it ends with the pane.
     told_upto: Option<i64>,
@@ -154,6 +158,8 @@ impl Telling {
             keys_at_ms: None,
             session: None,
             phase: DeliveryPhase::Idle,
+            prompt_revision: 0,
+            prompt_held: false,
             told_upto: None,
             told_again: 0,
             pending_command: None,
@@ -243,6 +249,7 @@ impl Telling {
     /// changed within its harness is started again on its conversation then.
     pub fn at_rest(&self, now_ms: u64) -> bool {
         self.idle_seen
+            && !self.prompt_held
             && !self.in_turn
             && matches!(self.phase, DeliveryPhase::Idle | DeliveryPhase::NotStarted)
             && self.may_write_with(now_ms, self.error_stood.is_some()).is_ok()
@@ -254,7 +261,17 @@ impl Telling {
         // While the harness reports a question of its own (may it run this, which of these,
         // sign in), the keys go to the question and not to the prompt: the key that answers
         // it is no draft, and an Enter there is not the Enter for a line in the prompt.
-        let enter_sent = if self.state == Some(ProgramState::Blocked) {
+        // A held board line may have no tracked text. Only a standalone Ctrl+C
+        // outside a paste or escape sequence clears it. The parser accepts a lone
+        // CR in precisely those states, even after a completed CSI with parameters.
+        // Query a copy so no Enter is recorded on the real draft.
+        let blocked = self.state == Some(ProgramState::Blocked);
+        let cleared = self.prompt_held && !blocked && bytes == b"\x03" && {
+            let mut probe = self.draft.clone();
+            probe.feed(b"\r");
+            probe.take_enter_sent()
+        };
+        let enter_sent = if blocked {
             self.draft.feed_elsewhere(bytes);
             false
         } else {
@@ -263,6 +280,12 @@ impl Telling {
             // `\r` inside bracketed or multi-byte pastes (`ARCH-26`).
             self.draft.take_enter_sent()
         };
+        if self.prompt_held && (enter_sent || cleared) {
+            self.prompt_held = false;
+            if self.line_waits_for_enter() {
+                self.phase = DeliveryPhase::Idle;
+            }
+        }
         if enter_sent {
             if let DeliveryPhase::LineInPrompt { person_entered, at_ms, .. } = &mut self.phase {
                 *person_entered = true;
@@ -283,6 +306,19 @@ impl Telling {
         }
     }
 
+    /// Reopen the missed-read budget without dropping any in-flight delivery or refusal.
+    pub fn link_restored(&mut self) {
+        self.told_again = 0;
+        if self.phase == DeliveryPhase::Idle {
+            self.told_upto = None;
+        }
+    }
+
+    /// The head and number of repeat tellings already charged to it.
+    pub fn told(&self) -> (Option<i64>, u32) {
+        (self.told_upto, self.told_again)
+    }
+
     /// Something more was written to the member. That is a new reason to tell it of what it
     /// is to be brought next, and once more: a member that was told and did not read gets
     /// another try when somebody writes to it. A telling under way is left as it is, and
@@ -301,6 +337,7 @@ impl Telling {
     /// What the harness calls the agent's session, as the agent's own call said.
     pub fn session(&mut self, session: &str) {
         if self.session.as_deref() != Some(session) {
+            self.prompt_revision = self.prompt_revision.wrapping_add(1);
             // Another session than the one known: the person's command that began it (`/clear`,
             // `/new` typed in the pane, which reports no work and no idle again) opened no
             // screen that stays.
@@ -324,6 +361,9 @@ impl Telling {
     /// board's in the prompt still owed its Enter, and a turn under way, keep their telling; the
     /// person's last key still keeps the board's hands off it for its while.
     pub fn session_switched(&mut self, session: &str) {
+        if self.session.as_deref() == Some(session) {
+            self.prompt_revision = self.prompt_revision.wrapping_add(1);
+        }
         self.session(session);
         self.pending_command = None;
         self.screen_open = false;
@@ -368,10 +408,25 @@ impl Telling {
     /// right now: never over a human's unsent draft, open slash-command screen, an already-typed
     /// board line awaiting Enter, or recent human keystrokes (`PERSON_QUIET_MS`).
     pub fn may_auto_answer(&self, now_ms: u64) -> bool {
-        !self.draft.pending()
+        !self.prompt_held
+            && !self.draft.pending()
             && !self.screen_open
             && !self.line_waits_for_enter()
             && self.keys_at_ms.is_none_or(|at| now_ms.saturating_sub(at) >= PERSON_QUIET_MS)
+    }
+
+    /// Stable through a background turn, different after another line or a session change.
+    pub fn prompt_revision(&self) -> u64 {
+        self.prompt_revision
+    }
+
+    /// Keep automated input away even if a write failed ambiguously and was rolled back.
+    pub fn hold_prompt(&mut self) {
+        self.prompt_held = true;
+    }
+
+    pub fn prompt_held(&self) -> bool {
+        self.prompt_held
     }
 
     /// Whether the board's line is in the prompt with no Enter pressed on it, by the board
@@ -554,6 +609,7 @@ impl Telling {
 
     /// The line is in the prompt.
     pub fn line_typed(&mut self, now_ms: u64, upto: i64) {
+        self.prompt_revision = self.prompt_revision.wrapping_add(1);
         self.record_told(upto);
         self.phase = DeliveryPhase::LineInPrompt { upto, at_ms: now_ms, person_entered: false };
     }
@@ -727,6 +783,80 @@ impl Telling {
 mod tests {
     use super::*;
     use ProgramState::{Blocked, Done, Idle, Working};
+
+    #[test]
+    fn held_prompt_requires_an_actual_enter_or_clear() {
+        let mut t = Telling::new(Way::Typed { enter_after_ms: 300 }, 0, 0);
+        t.status(0, Some(Idle));
+        t.line_typed(1, 4);
+        t.hold_prompt();
+        t.read();
+        t.status(2, Some(Blocked));
+        t.keys(2, b"\x03");
+        t.keys(2, b"\r");
+        assert!(t.prompt_held());
+        t.status(2, Some(Idle));
+        t.keys(2, b"\x1b[200~");
+        t.keys(3, b"\x03");
+        t.keys(4, b"\r");
+        t.keys(5, b"\x1b[201~");
+        assert!(t.prompt_held());
+        assert!(!t.may_auto_answer(30_000));
+        t.keys(30_100, b"\x03");
+        assert!(!t.prompt_held() && !t.line_waits_for_enter());
+        assert!(t.may_auto_answer(50_000));
+
+        // A completed escape sequence can leave parameters buffered even though
+        // there is no draft. A subsequent Ctrl+C still clears this prompt.
+        for keys in [b"\x1b[3~".as_slice(), b"\x1b[200~\x1b[201~"] {
+            t.line_typed(60_000, 5);
+            t.hold_prompt();
+            t.keys(60_001, keys);
+            assert!(t.prompt_held());
+            t.keys(60_002, b"\x03");
+            assert!(!t.prompt_held() && !t.line_waits_for_enter(), "{keys:?}");
+        }
+    }
+
+    #[test]
+    fn link_restored_rearms_idle_head() {
+        use DeliveryPhase::*;
+        for phase in [
+            Idle,
+            LineInPrompt { upto: 4, at_ms: 10, person_entered: false },
+            LineInPrompt { upto: 4, at_ms: 10, person_entered: true },
+            Entered { upto: 4, at_ms: 500, first_at_ms: 10, attempts: 2 },
+            WritingFile { upto: 4, at_ms: 10 },
+            HandedIn { upto: 4, at_ms: 10, grace_ms: 500, unsure: true, stuck: false },
+            NotStarted,
+        ] {
+            for state in [ProgramState::Idle, Working] {
+                let mut t = Telling::new(Way::Typed { enter_after_ms: 300 }, 0, 0);
+                t.status(0, Some(state));
+                t.phase = phase;
+                t.told_upto = Some(4);
+                t.told_again = 1;
+                t.session("one");
+                t.command_started(4);
+                t.keys(2, b"draft");
+                t.error_stood = Some(false);
+                let mut expected = t.clone();
+                expected.told_again = 0;
+                if phase == Idle {
+                    expected.told_upto = None;
+                }
+                t.link_restored();
+                assert_eq!(t, expected);
+            }
+        }
+        let mut t = Telling::new(Way::Typed { enter_after_ms: 300 }, 0, 0);
+        t.status(0, Some(ProgramState::Idle));
+        t.line_typed(0, 4);
+        t.line_typed(10, 4);
+        t.link_restored();
+        assert_eq!(t.next(309, Some(4), false), Step::Nothing);
+        assert_eq!(t.next(310, Some(4), false), Step::PressEnter);
+    }
 
     const TYPED: Way = Way::Typed { enter_after_ms: 300 };
     const SETTLE: u64 = 500;

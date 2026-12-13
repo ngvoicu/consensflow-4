@@ -509,7 +509,7 @@ impl BoardRuntime {
         now: bool,
     ) -> Result<BoardReply, BoardError> {
         let board = &self.board;
-        let (member, backup) = board.member_to_backup(caller, project, name)?;
+        let (member, backup) = board.member_to_backup_with_hold(caller, project, name, |id| self.start_hold(id))?;
         // Its work goes to its backup: what its harness's errors in a row were is over.
         self.error_streaks.clear(member.id);
         let now_ms = self.wall_now();

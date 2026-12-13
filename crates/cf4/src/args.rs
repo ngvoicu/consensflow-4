@@ -173,12 +173,20 @@ Anywhere
   --json                              the reply as JSON
   cf4 remote start <machine>          serve a saved remote machine locally over one persistent SSH session
   cf4 mcp                             the same board as an MCP server on stdin/stdout
+  cf4 mcp member                      a team member's own board MCP server, as its terminal
+                                      starts it: its host is CF4_SOCKET alone, its pass
+                                      CF4_MEMBER and its role CF4_ROLE; never the person
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Help,
     Mcp,
+    /// `cf4 mcp member`: a team member's own board MCP server, as an opted-in terminal starts it
+    /// (`BC-04`). Its host, pass and role come from the terminal's launch alone
+    /// (`CF4_SOCKET`, `CF4_MEMBER`, `CF4_ROLE`): never the person, a default socket, a project or
+    /// a remote machine.
+    McpMember,
     /// Run by a harness's own hook as a session starts, and by nobody else: it prints the
     /// member's live role (falling back to this file if offline) for a session of the terminal's
     /// own. Never an error.
@@ -689,6 +697,20 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 },
                 text_source: None,
             });
+        }
+        // Exactly these two words, before any `--`: read before the plain server, which a
+        // member's own must never become. Where its host and project are is the launch's to say.
+        ["mcp", "member"] if words.len() == 2 && after.is_empty() => {
+            if let Some(routed) =
+                [("--socket", socket.is_some()), ("--project", project.is_some()), ("--machine", machine.is_some())]
+                    .into_iter()
+                    .find_map(|(name, given)| given.then_some(name))
+            {
+                return Err(format!(
+                    "cf4 mcp member takes no {routed}: its host is CF4_SOCKET alone, as its terminal was started"
+                ));
+            }
+            Command::McpMember
         }
         ["mcp", ..] => {
             no_more(&all, 1, "mcp")?;
@@ -2021,5 +2043,52 @@ mod tests {
             );
         }
         assert_eq!(parsed(&["rules", "set", "worker"]).unwrap_err(), "the rules' text is missing");
+    }
+
+    /// `BC-04` (BC-A20): `cf4 mcp member`, exactly those two words, is a member's own server,
+    /// read before the plain one; it takes no host, project or machine of the command line's.
+    /// Plain `cf4 mcp` is as it was, and nothing else is taken for the member's.
+    #[test]
+    fn mcp_member_parses_before_mcp() {
+        let command = |line: &[&str]| parsed(line).map(|invocation| invocation.command);
+        assert_eq!(command(&["mcp", "member"]), Ok(Command::McpMember));
+        // Plain `cf4 mcp`, with what it took before.
+        assert_eq!(command(&["mcp"]), Ok(Command::Mcp));
+        let plain = parsed(&["--socket", "/s.sock", "--project", "demo", "--json", "mcp"]).unwrap();
+        assert_eq!(
+            (plain.command, plain.socket, plain.project.as_deref(), plain.json),
+            (Command::Mcp, Some(PathBuf::from("/s.sock")), Some("demo"), true)
+        );
+        assert_eq!(parsed(&["--machine", "far", "mcp"]).unwrap().machine.as_deref(), Some("far"));
+        // A member's own server is told where its host is by its launch alone.
+        for line in [
+            &["mcp", "member", "--socket", "/s.sock"][..],
+            &["--socket=/s.sock", "mcp", "member"],
+            &["mcp", "member", "--project", "demo"],
+            &["--machine", "far", "mcp", "member"],
+        ] {
+            let why = parsed(line).unwrap_err();
+            assert!(
+                why.starts_with("cf4 mcp member takes no --") && why.contains("CF4_SOCKET alone"),
+                "{line:?}: {why}"
+            );
+        }
+        // Only the two words, as they stand: anything else is not the member's server, nor
+        // the plain one with a word dropped.
+        for line in [
+            &["mcp", "member", "extra"][..],
+            &["mcp", "--", "member"],
+            &["mcp", "member", "--", "x"],
+            &["mcp", "members"],
+            &["mcp", "Member"],
+            &["mcp", "person"],
+        ] {
+            let why = parsed(line).unwrap_err();
+            assert!(why.contains("takes nothing more"), "{line:?}: {why}");
+        }
+        assert_eq!(command(&["member", "mcp"]), Err("cf4 has no command \"member mcp\"".to_owned()));
+        // Asking for help runs neither.
+        assert_eq!(command(&["mcp", "member", "--help"]), Ok(Command::Help));
+        assert!(USAGE.contains("\n  cf4 mcp member "), "the help names it");
     }
 }

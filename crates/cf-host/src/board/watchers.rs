@@ -1,5 +1,27 @@
 use super::*;
 
+/// Frozen at Done, before the receipt buffer or the connection can change.
+/// The transcript may arrive after recovery, another loss, or another turn.
+pub(super) struct TurnEnd {
+    key: PaneKey,
+    pane_id: String,
+    generation: Option<i64>,
+    seq: u64,
+    began: Option<EpochMs>,
+    prev_reply: Option<ReplyCursor>,
+    line: Option<String>,
+    pub(super) failed: bool,
+    pub(super) refusal_first: bool,
+}
+
+impl TurnEnd {
+    fn current(&self, live: &LivePane) -> bool {
+        live.pane_id == self.pane_id
+            && live.run_gen() == self.generation
+            && (!self.refusal_first && self.generation.is_none() || live.refusal_seq == self.seq)
+    }
+}
+
 /// A terminal's conversation as its harness's record says it, read once: its harness, the
 /// record's text (its end), and whose terminal it is.
 struct TerminalRecord {
@@ -372,20 +394,31 @@ impl BoardRuntime {
         pane_id: &str,
         report: Option<(ProgramState, Option<String>)>,
     ) {
+        if let Some(end) = self.record_report(key, pane_id, report) {
+            if end.refusal_first {
+                self.rt.spawn(Arc::clone(self).turn_ended_unless_refused(end));
+            } else {
+                self.rt.spawn(Arc::clone(self).turn_ended_from_record(end));
+            }
+        }
+    }
+
+    /// Apply the synchronous report. Only the record lookup is deferred.
+    pub(super) fn record_report(
+        self: &Arc<Self>,
+        key: PaneKey,
+        pane_id: &str,
+        report: Option<(ProgramState, Option<String>)>,
+    ) -> Option<TurnEnd> {
         let member_id = key.member;
         let (state, line) = match report {
             Some((state, line)) => (Some(state), line),
             None => (None, None),
         };
-        // A turn that ended without refusal check whose reply is read from the harness transcript.
-        let mut from_record_turn_end = None;
+        let mut completed = None;
         // A coordinator's turn that ended cleanly: check its record asynchronously for a provider
         // quota/credit refusal so the person receives a durable attention alert (`ARCH-21`).
         let mut coordinator_refusal = None;
-        // A worker's turn that ended in the middle of its task with nothing to say of it: its
-        // provider may have refused it (quota, credit), as its harness's record says. That is
-        // read first, outside everything held, and the board's rule waits for it.
-        let mut refusal_first = None;
         // Its harness just entered an error spell of its own, named by its sequence number.
         let mut errored = None;
         // A turn of a harness that names its conversation in its record ended: whose
@@ -403,8 +436,6 @@ impl BoardRuntime {
         let mut turn_began_ms = None;
         let mut turn_ended_row = false;
         let mut submitted_after = None;
-        let mut worker_turn_ended = None;
-        let mut non_worker_turn_ended = None;
         let mut fresh_proven = false;
         // A turn that ended well once it had read: its member got over any errors in a row.
         let mut went_well = false;
@@ -412,15 +443,12 @@ impl BoardRuntime {
         // Inbox. Never reset a receipt while the host is shutting down.
         let turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
-            return;
+            return None;
         }
         {
             let mut slots = self.slots();
-            let Some(live) =
-                slots.get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| live.pane_id == pane_id)
-            else {
-                return;
-            };
+            let live =
+                slots.get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| live.pane_id == pane_id)?;
             // A harness that asks the person something in the middle of a turn reports that
             // it waits, and that it works again once it is answered: the turn that asked
             // goes on (the telling knows; see `Telling::in_turn`). Taken for a new turn, what
@@ -450,6 +478,7 @@ impl BoardRuntime {
                 // Adopt that receipt once. Only a genuinely new start resets it.
                 live.submitted_after = None;
                 let early = live.early_read.take();
+                live.begin_link_turn(early.is_some());
                 live.turn_began_ms = Some(early.map_or_else(|| self.wall_now(), |early| early.began));
                 if early.is_none() {
                     turn_began_ms = live.turn_began_ms;
@@ -472,6 +501,7 @@ impl BoardRuntime {
                 });
                 discover = discover.or_else(|| self.to_discover(live));
             }
+            let failed = turn_ended && live.failed_link_turn();
             // Idle or withdrawal ends an active turn too. A fresh Done can
             // complete an early read even when no Working was observed. Do not
             // synthesize the separate Done-only board callbacks below.
@@ -504,17 +534,25 @@ impl BoardRuntime {
                     live.error_seq = live.error_seq.wrapping_add(1);
                 }
             }
-            if turn_ended && key.task.is_some() {
-                // Hold delivery briefly with `refusal_check = true` while we check `work_under_way`
-                // outside `slots`; cleared immediately below if no refusal check is needed.
-                live.refusal_seq = live.refusal_seq.wrapping_add(1);
-                live.refusal_check = true;
-                worker_turn_ended = Some((live.turn_began_ms, live.refusal_seq, live.last_seen_reply));
-            } else if turn_ended {
-                if key.task.is_none() {
+            if turn_ended {
+                if key.task.is_some() {
+                    // Hold delivery until work_under_way has been checked outside slots.
+                    live.refusal_seq = live.refusal_seq.wrapping_add(1);
+                    live.refusal_check = true;
+                } else {
                     coordinator_refusal = Some((live.turn_began_ms, live.refusal_seq));
                 }
-                non_worker_turn_ended = Some((live.turn_began_ms, live.last_seen_reply));
+                completed = Some(TurnEnd {
+                    key,
+                    pane_id: pane_id.to_owned(),
+                    generation: live.run_gen(),
+                    seq: live.refusal_seq,
+                    began: live.turn_began_ms,
+                    prev_reply: live.last_seen_reply,
+                    line: line.clone(),
+                    failed,
+                    refusal_first: key.task.is_some(),
+                });
             }
             // A turn that ended well (idle or done), once it had read: two such, and a fresh
             // conversation of a Chief's, a lead's or a Counsel's is shown to be well.
@@ -574,45 +612,21 @@ impl BoardRuntime {
         if went_well {
             self.error_streaks.clear(member_id);
         }
-        if let Some((began, refusal_seq, prev)) = worker_turn_ended {
-            if self.board.work_under_way(member_id, key.task).unwrap_or(false) {
-                refusal_first = Some((began, refusal_seq, prev));
-            } else {
-                // Task already finished/not under way: clear temporary refusal_check guard and apply
-                // regular turn-end handling.
+        if let Some(end) = completed.as_mut().filter(|end| end.refusal_first) {
+            if !self.board.work_under_way(member_id, key.task).unwrap_or(false) {
+                if let Some(live) =
+                    self.slots().get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| end.current(live))
                 {
-                    let mut slots = self.slots();
-                    if let Some(live) = slots
-                        .get_mut(&key)
-                        .and_then(|slot| slot.live.as_mut())
-                        .filter(|live| live.pane_id == pane_id && live.refusal_seq == refusal_seq)
-                    {
-                        live.refusal_check = false;
-                    }
+                    live.refusal_check = false;
                 }
-                from_record_turn_end = Some((began, prev));
+                end.refusal_first = false;
             }
-        } else if let Some((began, prev)) = non_worker_turn_ended {
-            from_record_turn_end = Some((began, prev));
-        }
-        if let Some((began, prev)) = from_record_turn_end {
-            self.rt.spawn(Arc::clone(self).turn_ended_from_record(key, pane_id.to_owned(), line.clone(), began, prev));
         }
         if let Some((began, seq)) = coordinator_refusal {
             self.rt.spawn(Arc::clone(self).check_coordinator_refusal(key, pane_id.to_owned(), began, seq));
         }
         if let Some((of_task, harness, launched_at_ms, runs)) = discover {
             self.discover_session_soon(key, of_task, harness, launched_at_ms, runs);
-        }
-        if let Some((began, refusal_seq, prev)) = refusal_first {
-            self.rt.spawn(Arc::clone(self).turn_ended_unless_refused(
-                key,
-                pane_id.to_owned(),
-                line.clone(),
-                began,
-                refusal_seq,
-                prev,
-            ));
         }
         // What runs under its terminal is written down at each report: its harness as it
         // is once started, and what a turn has running as it begins and ends.
@@ -631,6 +645,7 @@ impl BoardRuntime {
         }
         self.wake.notify_one();
         self.announce(member_id);
+        completed
     }
 
     /// What to look for a session by, read-only on disk, for a live terminal whose harness names
@@ -760,6 +775,7 @@ impl BoardRuntime {
         }
         let mut named_in_record = None;
         let mut ended_turn = false;
+        let mut failed_turn = false;
         let mut submitted_after = None;
         {
             let mut slots = self.slots();
@@ -777,6 +793,7 @@ impl BoardRuntime {
                     || live.early_read.is_some()
                     || live.submitted_after.is_some();
                 if ended_turn {
+                    failed_turn = live.failed_link_turn();
                     live.read_this_turn = None;
                     live.early_read = None;
                     submitted_after = live.submitted_after.take();
@@ -794,11 +811,11 @@ impl BoardRuntime {
         } else if ended_turn && key.task.is_none() {
             self.copy_standing_soon(key.member);
         }
-        drop(turn);
-        if ended_turn && key.task.is_none() && refused.is_none() {
+        if ended_turn && !failed_turn && key.task.is_none() && refused.is_none() {
             // A lead holding a feature gets the same reminder as at a normal turn's end.
             warn_err("board_turn_ended_on_error", self.board.turn_ended(key.member, None));
         }
+        drop(turn);
         self.announce(key.member);
         // Whoever was written to (and this member, if a new message waits) is told in turn.
         self.wake.notify_one();
@@ -837,16 +854,8 @@ impl BoardRuntime {
     /// told once; the member is not reminded, as a reminder would be refused too. Otherwise the
     /// board's rule, as at any turn's end. Not once the pane is no longer the member's, or a new
     /// turn of it began.
-    #[allow(clippy::too_many_arguments, reason = "turn-end refusal check parameters")]
-    pub(super) async fn turn_ended_unless_refused(
-        self: Arc<Self>,
-        key: PaneKey,
-        pane_id: String,
-        line: Option<String>,
-        began: Option<EpochMs>,
-        refusal_seq: u64,
-        prev_reply: Option<ReplyCursor>,
-    ) {
+    async fn turn_ended_unless_refused(self: Arc<Self>, end: TurnEnd) {
+        let (key, began, prev_reply) = (end.key, end.began, end.prev_reply);
         // Its harness writes the refusal into its record as the turn ends.
         tokio::time::sleep(REFUSAL_LOOK).await;
         let me = Arc::clone(&self);
@@ -892,51 +901,40 @@ impl BoardRuntime {
                 }
             }
         }
-        let (me, pid) = (Arc::clone(&self), pane_id.clone());
         let _ = tokio::task::spawn_blocking(move || {
-            me.turn_ended_as_known(key, &pid, refusal, from_record.as_deref(), line.as_deref(), refusal_seq, cursor);
-            // Known, and done: clear `refusal_check` ONLY if this check's `refusal_seq` is still
-            // current so a newer turn's check is never cleared early (`ARCH-09`).
-            if let Some(live) = me
-                .slots()
-                .get_mut(&key)
-                .and_then(|slot| slot.live.as_mut())
-                .filter(|live| live.pane_id == pid && live.refusal_seq == refusal_seq)
-            {
-                live.refusal_check = false;
-            }
-            me.wake.notify_one();
-            me.announce(key.member);
+            self.turn_ended_as_known(end, refusal, from_record.as_deref(), cursor);
         })
         .await;
     }
 
-    /// [`Board::turn_ended_unless_refused`], once the record was read: the task moved to the
-    /// backup (or whoever decides on it told) on a refusal; otherwise the board's rule for the
-    /// turn's end.
-    #[allow(clippy::too_many_arguments, reason = "turn-end refusal check parameters")]
+    /// Both record readers land here. The turn orders the final check and engine
+    /// call with Working. A real refusal instead enters its own guarded path.
     pub(super) fn turn_ended_as_known(
         self: &Arc<Self>,
-        key: PaneKey,
-        pane_id: &str,
+        end: TurnEnd,
         refusal: Option<cf_harness::record::Refusal>,
         from_record: Option<&str>,
-        line: Option<&str>,
-        refusal_seq: u64,
         cursor: Option<ReplyCursor>,
     ) {
+        let (key, pane_id) = (end.key, end.pane_id.as_str());
+        let turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         {
             let mut slots = self.slots();
-            let Some(live) = slots.get_mut(&key).and_then(|slot| slot.live.as_mut()) else {
+            let Some(slot) = slots.get_mut(&key) else { return };
+            let Some(live) = slot.live.as_mut().filter(|live| end.current(live) && !live.telling.in_turn()) else {
                 return;
             };
-            if live.pane_id != pane_id || live.refusal_seq != refusal_seq || live.telling.in_turn() {
-                return;
-            }
             if cursor.is_some() {
                 live.last_seen_reply = cursor;
             }
+            if end.refusal_first && refusal.is_none() {
+                slot.attention_until_ms = None;
+            }
         }
+        if refusal.is_none() && !end.failed {
+            self.turn_ended_saying_what_is_known(key, pane_id, from_record, end.line.as_deref());
+        }
+        drop(turn);
         if let Some(refusal) = refusal {
             let now_ms = self.wall_now();
             let refused = self.refused(key.member, &refusal, now_ms);
@@ -953,12 +951,16 @@ impl BoardRuntime {
                     ),
                 );
             }
-            return;
         }
-        if let Some(slot) = self.slots().get_mut(&key) {
-            slot.attention_until_ms = None;
+        if end.refusal_first {
+            if let Some(live) =
+                self.slots().get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| end.current(live))
+            {
+                live.refusal_check = false;
+            }
         }
-        self.turn_ended_saying_what_is_known(key, pane_id, from_record, line);
+        self.wake.notify_one();
+        self.announce(key.member);
     }
 
     /// The board's rule for a turn's end, with what the agent said: its last reply read from
@@ -1119,14 +1121,8 @@ impl BoardRuntime {
     }
 
     /// Off-lock turn-end reply reader for non-refusal-checked turns (`ARCH-14`).
-    pub(super) async fn turn_ended_from_record(
-        self: Arc<Self>,
-        key: PaneKey,
-        pane_id: String,
-        line: Option<String>,
-        began: Option<EpochMs>,
-        prev_reply: Option<ReplyCursor>,
-    ) {
+    async fn turn_ended_from_record(self: Arc<Self>, end: TurnEnd) {
+        let (key, began, prev_reply) = (end.key, end.began, end.prev_reply);
         let me = Arc::clone(&self);
         let (mut said, mut cursor) =
             tokio::task::spawn_blocking(move || me.last_reply_from_record(key, began, prev_reply))
@@ -1151,24 +1147,8 @@ impl BoardRuntime {
                 cursor = retry_cursor;
             }
         }
-        let me = Arc::clone(&self);
         let _ = tokio::task::spawn_blocking(move || {
-            {
-                let mut slots = me.slots();
-                let Some(live) = slots
-                    .get_mut(&key)
-                    .and_then(|slot| slot.live.as_mut())
-                    .filter(|live| live.pane_id == pane_id && !live.telling.in_turn())
-                else {
-                    return;
-                };
-                if cursor.is_some() {
-                    live.last_seen_reply = cursor;
-                }
-            }
-            me.turn_ended_saying_what_is_known(key, &pane_id, said.as_deref(), line.as_deref());
-            me.wake.notify_one();
-            me.announce(key.member);
+            self.turn_ended_as_known(end, None, said.as_deref(), cursor);
         })
         .await;
     }
@@ -1370,9 +1350,35 @@ impl BoardRuntime {
                 // conversation and any interrupted turn for the next host to resume.
                 gave_up = None;
                 replaced_ended = slot.ended_pane.replace(live.pane_id);
-            } else if let (Some(old), false) = (live.took_up, live.telling.idle_seen()) {
+            } else if let Some(incident) = slot
+                .link_incident
+                .as_mut()
+                .filter(|incident| incident.relaunched && (live.link.is_some() || !live.has_read))
+            {
+                // Started again for its lost board link, and over before it read: the person's
+                // from here. Nothing is counted against its member, its task stays where it is,
+                // and its conversation is left as it was. A fresh read over a proven link would
+                // have ended the incident: that its link was proven is no such read. (A run with
+                // no board link has its read alone to go by.)
+                let reached = live.link.as_ref().is_some_and(|link| link.conn.is_some());
+                let over = if reached { lifecycle::RESTART_ENDED_UNREAD } else { lifecycle::RESTART_ENDED_EARLY };
+                incident.restart_failed = Some(over);
+                let why = if reached || live.telling.idle_seen() { over } else { ENDED_AS_IT_STARTED };
+                slot.start_error = Some(why.to_owned());
+                // Its last screen says why, where it got that far.
+                slot.ended_unread = reached;
+                slot.note = None;
+                // What its line and its first read were to say is still to be said.
+                slot.ended_before = live.ended_at_start;
+                slot.cut_turn_before = live.cut_turn_at_start.or(slot.cut_turn_before.take());
+                gave_up = None;
+                replaced_ended = slot.ended_pane.replace(live.pane_id);
+            } else if let (Some(old), false, false) =
+                (live.took_up, live.telling.idle_seen(), slot.link_incident.is_some_and(|now| now.relaunched))
+            {
                 // A genuine exit before idle means the harness could not resume. Retire
                 // the name and retry once on a new conversation without charging a failure.
+                // Not where the one start again for a lost board link is spent.
                 // What was done about what the terminals before it left is still to be
                 // said: the start that follows finds nothing more to do about it.
                 slot.ended_before = live.ended_at_start.clone();
@@ -1452,7 +1458,12 @@ impl BoardRuntime {
                 if let Ok(Some(_)) = self.board.under_way_with_nothing_to_read(&member, key.task) {
                     warn_err(
                         "tell_of_terminal_ended",
-                        self.board.tell_of(member_id, key.task, &Trouble::TerminalEnded),
+                        self.board.tell_of_with_hold(
+                            member_id,
+                            key.task,
+                            &Trouble::TerminalEnded,
+                            self.start_hold(member_id),
+                        ),
                     );
                 }
             }

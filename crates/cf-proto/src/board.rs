@@ -546,6 +546,71 @@ pub struct MemberView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub cooldown_until_ms: Option<u64>,
+    /// Its terminals' board links that have something to say, one entry for each (`BC-12`): a
+    /// task's whether or not it has unread messages, a pane now, or is the oldest. `None`, and
+    /// left off the wire, when none has; an older host never sends it. For clients that do not
+    /// read this, that terminal's `held` leads with the same reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub board_links: Option<Vec<BoardLinkView>>,
+}
+
+/// One terminal's board link, as the Board shows it (`BC-12`): what the board knows of that
+/// terminal's own connection to the board, and who can do what about it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BoardLinkView {
+    /// The task whose terminal it is (`T-<n>`); none for the Chief's or a lead's own.
+    pub task: Option<String>,
+    pub state: BoardLinkState,
+    /// Milliseconds since epoch when it came to this state.
+    #[ts(type = "number")]
+    pub since_ms: u64,
+    /// What is to be done about it, and by whom.
+    pub action: BoardLinkAction,
+}
+
+/// Where a terminal's board link stands (`BC-12`). `Connecting` and `AwaitingReceipt` hold
+/// nobody's attention; the others do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum BoardLinkState {
+    /// Its board tools have not connected yet, and the time allowed them since its first
+    /// message is not over.
+    Connecting,
+    /// Its board tools are connected, and its first message is not read yet.
+    AwaitingReceipt,
+    /// The board typed its first message and did not enter it: other input reached that
+    /// prompt first. The line may or may not still be there.
+    PromptHeld,
+    /// Its board tools have not connected in the time allowed since its first message. Not
+    /// proof that they failed.
+    Unverified,
+    /// Its board connection is lost. Its terminal may still run.
+    Lost,
+    /// The board is starting its terminal again on the same task.
+    Restarting,
+    /// Its terminal was to be started again, and its end could not be confirmed.
+    EndUnconfirmed,
+    /// Starting its terminal again failed.
+    RestartFailed,
+}
+
+/// What is to be done about a terminal's board link, and by whom (`BC-12`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum BoardLinkAction {
+    /// Nothing yet.
+    None,
+    /// The board starts its terminal again on the same task, once, when nothing is in flight.
+    BoardRestartsWhenSafe,
+    /// Only the person can help: stop the member, then start it.
+    PersonStopThenStart,
+    /// Only the person can help: look at its terminal.
+    PersonInspect,
 }
 
 /// Why a team member has no running terminal: `None` while one runs.
@@ -1908,5 +1973,100 @@ mod tests {
         let value = serde_json::to_value(&told).unwrap();
         assert_eq!(value["notified"], serde_json::json!(["shop/@chief"]));
         assert_eq!(serde_json::from_value::<BoardReply>(value).unwrap(), told);
+    }
+
+    /// `BC-12`: a member's board links are additive under protocol 21. `None` is left off the
+    /// wire, so what an older client reads is as it was; a view from an older host, with no
+    /// `boardLinks` or with `null`, reads as `None`; and every state and action has its one word.
+    #[test]
+    fn board_links_are_additive_and_every_state_and_action_round_trips() {
+        let states = [
+            (BoardLinkState::Connecting, "connecting"),
+            (BoardLinkState::AwaitingReceipt, "awaitingReceipt"),
+            (BoardLinkState::PromptHeld, "promptHeld"),
+            (BoardLinkState::Unverified, "unverified"),
+            (BoardLinkState::Lost, "lost"),
+            (BoardLinkState::Restarting, "restarting"),
+            (BoardLinkState::EndUnconfirmed, "endUnconfirmed"),
+            (BoardLinkState::RestartFailed, "restartFailed"),
+        ];
+        let actions = [
+            (BoardLinkAction::None, "none"),
+            (BoardLinkAction::BoardRestartsWhenSafe, "boardRestartsWhenSafe"),
+            (BoardLinkAction::PersonStopThenStart, "personStopThenStart"),
+            (BoardLinkAction::PersonInspect, "personInspect"),
+        ];
+        for (state, word) in states {
+            assert_eq!(serde_json::to_value(state).unwrap(), serde_json::json!(word));
+            assert_eq!(serde_json::from_value::<BoardLinkState>(serde_json::json!(word)).unwrap(), state);
+        }
+        for (action, word) in actions {
+            assert_eq!(serde_json::to_value(action).unwrap(), serde_json::json!(word));
+            assert_eq!(serde_json::from_value::<BoardLinkAction>(serde_json::json!(word)).unwrap(), action);
+        }
+        // Each type's TypeScript names exactly the words above: nothing on the wire is left out.
+        let words = |ts: String| -> Vec<String> { ts.split('"').skip(1).step_by(2).map(str::to_owned).collect() };
+        assert_eq!(words(BoardLinkState::inline(&ts_rs::Config::new())), states.map(|(_, word)| word));
+        assert_eq!(words(BoardLinkAction::inline(&ts_rs::Config::new())), actions.map(|(_, word)| word));
+        for unknown in ["Lost", "lost-link", "needsPerson", ""] {
+            assert!(serde_json::from_value::<BoardLinkState>(serde_json::json!(unknown)).is_err(), "{unknown}");
+        }
+        assert!(serde_json::from_value::<BoardLinkAction>(serde_json::json!("None")).is_err());
+
+        // A view from an older host: no `boardLinks`, or `null`.
+        let legacy = serde_json::json!({
+            "name": "w3", "role": "worker", "tier": "standard", "harness": "codex", "model": null,
+            "args": [], "paneId": null, "running": false, "status": null, "unread": 0, "held": null,
+            "stopped": false
+        });
+        let old: MemberView = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(old.board_links, None);
+        assert!(serde_json::to_value(&old).unwrap().get("boardLinks").is_none());
+        let mut null = legacy;
+        null["boardLinks"] = serde_json::Value::Null;
+        assert_eq!(serde_json::from_value::<MemberView>(null).unwrap().board_links, None);
+
+        // Every state and action round-trips in a member's view, a no-task entry (a Chief's or
+        // a lead's own) included, with its time in epoch milliseconds past 2^32.
+        let links: Vec<BoardLinkView> = states
+            .iter()
+            .zip(actions.iter().cycle())
+            .enumerate()
+            .map(|(n, ((state, _), (action, _)))| BoardLinkView {
+                task: (n > 0).then(|| format!("T-{n}")),
+                state: *state,
+                since_ms: 1_765_500_000_000 + n as u64,
+                action: *action,
+            })
+            .collect();
+        let linked = MemberView { board_links: Some(links.clone()), ..old };
+        let value = serde_json::to_value(&linked).unwrap();
+        assert_eq!(
+            value["boardLinks"][0],
+            serde_json::json!({"task": null, "state": "connecting", "sinceMs": 1_765_500_000_000_u64, "action": "none"})
+        );
+        assert_eq!(
+            value["boardLinks"][4],
+            serde_json::json!({"task": "T-4", "state": "lost", "sinceMs": 1_765_500_000_004_u64, "action": "none"})
+        );
+        assert_eq!(value["boardLinks"].as_array().map(Vec::len), Some(states.len()));
+        let back: MemberView = serde_json::from_value(value).unwrap();
+        assert_eq!(back, linked);
+        assert_eq!(back.board_links.as_deref(), Some(&links[..]));
+        // An empty list is said as one, and is not `None`.
+        let empty = MemberView { board_links: Some(Vec::new()), ..linked };
+        let value = serde_json::to_value(&empty).unwrap();
+        assert_eq!(value["boardLinks"], serde_json::json!([]));
+        assert_eq!(serde_json::from_value::<MemberView>(value).unwrap().board_links, Some(Vec::new()));
+        // An entry is all four fields: one with no state or no time is refused, not guessed.
+        for missing in ["state", "sinceMs", "action"] {
+            let mut entry = serde_json::json!({"task": "T-9", "state": "lost", "sinceMs": 1, "action": "none"});
+            entry.as_object_mut().unwrap().remove(missing);
+            assert!(serde_json::from_value::<BoardLinkView>(entry).is_err(), "{missing}");
+        }
+        assert!(serde_json::from_value::<BoardLinkView>(
+            serde_json::json!({"task": "T-9", "state": "lost", "sinceMs": -1, "action": "none"})
+        )
+        .is_err());
     }
 }

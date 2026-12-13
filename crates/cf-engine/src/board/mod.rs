@@ -26,6 +26,9 @@ use crate::text;
 pub enum BoardError {
     #[error(transparent)]
     Ledger(#[from] LedgerError),
+    /// The caller did not reach the board through a current run's verified connection.
+    #[error("{text}")]
+    Route { code: &'static str, text: &'static str },
     /// The caller is not who may do this.
     #[error("{0}")]
     NotAllowed(String),
@@ -49,6 +52,7 @@ impl BoardError {
     pub fn code(&self) -> &'static str {
         match self {
             BoardError::Ledger(_) => "store-failed",
+            BoardError::Route { code, .. } => code,
             BoardError::NotAllowed(_) => "not-allowed",
             BoardError::NotFound(_) => "not-found",
             BoardError::Refused(_) | BoardError::UnreadBeforeFinish(_) => "refused",

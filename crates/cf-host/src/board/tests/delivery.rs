@@ -450,3 +450,3390 @@ async fn sibling_conflict_leaves_an_enter_owed_before_the_hold() {
     assert!(!rt.slots()[&b].live.as_ref().unwrap().telling.line_waits_for_enter());
     rt.panes.kill(&pane);
 }
+
+#[cfg(unix)]
+mod member_calls {
+    use super::*;
+    use crate::board::fixture::{Pane, State, Team};
+    use crate::server::{board_response, WireFrame};
+    use cf_proto::HostResponse;
+
+    pub(super) fn project_scratch() -> tempfile::TempDir {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-scratch");
+        std::fs::create_dir_all(&root).unwrap();
+        tempfile::tempdir_in(cf_base::paths::canonical(root).unwrap()).unwrap()
+    }
+
+    fn ask() -> BoardCall {
+        BoardCall::Ask { task_id: None, question: "Which job?".to_owned() }
+    }
+
+    fn call(
+        team: &Team,
+        scope: &BoundMember,
+        pane: &Pane,
+        op: &str,
+        call: BoardCall,
+    ) -> Result<BoardReply, BoardError> {
+        team.rt.handle_member(scope, Some(&pane.pass), None, Some("fixture-session"), Some(op), call)
+    }
+
+    #[tokio::test]
+    async fn route_codes_reach_the_wire() {
+        let tmp = project_scratch();
+        let (rt, db) = file_runtime(tmp.path());
+        let team = Team::with_runtime(tmp.path(), rt);
+        let pane = team.spawn("worker", MemberRole::Worker);
+        let (scope, _) = team.ready(&pane);
+        let check = |action, expected: &str| {
+            let res = board_response(call(&team, &scope, &pane, "fixture-op", action));
+            let bytes = serde_json::to_vec(&WireFrame::Response { id: 21, res }).unwrap();
+            let WireFrame::Response { id: 21, res: HostResponse::Error { code, message } } =
+                serde_json::from_slice(&bytes).unwrap()
+            else {
+                panic!("expected a wire error")
+            };
+            assert_eq!(code, expected);
+            assert!(!message.contains(&pane.pass));
+            match expected {
+                "not-allowed" => assert_eq!(message, "only the person may dismiss a question"),
+                "store-failed" => assert_eq!(message, "board store failed"),
+                _ => assert_eq!(message, "member board connection refused"),
+            }
+        };
+        check(BoardCall::QuestionDismiss { message_id: "m-1".into() }, "not-allowed");
+        team.unassign(&pane);
+        check(BoardCall::Show, "scope-mismatch");
+        team.rt.board.ledger().task_set_assignee(pane.key.task.unwrap(), Some(pane.key.member), 3).unwrap();
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute_batch("ALTER TABLE run_grants RENAME TO missing_grants").unwrap();
+        check(BoardCall::Started, "store-failed");
+        team.wrong_generation(&pane);
+        check(BoardCall::Inbox, "pane-gone");
+        team.untouched(&pane);
+    }
+
+    #[tokio::test]
+    async fn inbox_on_member_line_requires_bound_grant() {
+        let tmp = project_scratch();
+        let team = Team::new(tmp.path());
+        let older = team.spawn("worker", MemberRole::Worker);
+        let ledger = team.rt.board.ledger();
+        // A valid grant alone cannot route a plain Ask or Inbox to a missing pane.
+        team.uninstall(&older);
+        for action in [ask(), BoardCall::Inbox] {
+            let result = team.rt.handle(Some(&older.pass), None, Some("bad"), Some("fixture-op"), action);
+            assert_eq!(result.unwrap_err().code(), "pane-gone");
+        }
+        team.install(&older);
+        team.untouched(&older);
+        assert!(ledger.unanswered_questions_from(older.key.member).unwrap().is_empty());
+        // A separate plain Ask can succeed on an opted-in run without proving
+        // its line, consuming the first attempt or acknowledging the head.
+        team.rt.handle(Some(&older.pass), None, None, Some("plain-ask"), ask()).unwrap();
+        assert_eq!(ledger.unanswered_questions_from(older.key.member).unwrap().len(), 1);
+        assert_eq!(team.state(&older), (State::Pending, None));
+        team.untouched(&older);
+        let pane = team.sibling(&older);
+        let (scope, conn) = team.ready(&pane);
+        let first = team.rt.next_unread(older.key).unwrap();
+        let second = team.rt.next_unread(pane.key).unwrap();
+        assert_ne!(first, second);
+        for pass in [None, Some(older.pass.as_str()), Some("wrong")] {
+            let result = team.rt.handle_member(&scope, pass, None, Some("bad"), Some("fixture-op"), BoardCall::Inbox);
+            assert_eq!(result.unwrap_err().code(), "scope-mismatch");
+        }
+        let plain = || team.rt.handle(Some(&pane.pass), None, Some("bad"), Some("fixture-op"), BoardCall::Inbox);
+        assert_eq!(plain().unwrap_err().code(), "link-not-ready");
+        assert_eq!(team.state(&pane), (State::Ready, Some(conn.id)));
+        assert_eq!(team.state(&older), (State::Pending, None));
+        assert_eq!(ledger.unread_for_member(pane.key.member).unwrap().len(), 2);
+        let read = call(&team, &scope, &pane, "fixture-op", BoardCall::Inbox).unwrap();
+        assert!(matches!(read, BoardReply::Inbox { again: false, .. }));
+        assert_eq!(plain().unwrap_err().code(), "link-not-ready");
+        assert_eq!(team.rt.next_unread(older.key), Some(first));
+        assert_eq!(team.rt.next_unread(pane.key), None);
+        assert_eq!(ledger.turn_under_way(pane.key.member).unwrap(), Some((10_000, Some(second), 0)));
+        assert!(ledger.conversation_of(older.key.member, older.key.task).unwrap().is_none());
+        assert_eq!(ledger.conversation_of(pane.key.member, pane.key.task).unwrap().unwrap().1, "fixture-session");
+        // A sibling already owns this turn. Its refusal is a board decision
+        // and leaves both current lines and the original receipt alone.
+        let (other, other_conn) = team.ready(&older);
+        let delivery = || {
+            let slots = team.rt.slots();
+            [older.key, pane.key].map(|key| {
+                let slot = &slots[&key];
+                assert!(slot.link_incident.is_none());
+                let live = slot.live.as_ref().unwrap();
+                (
+                    live.telling.clone(),
+                    live.first,
+                    live.has_read,
+                    live.early_read,
+                    live.read_this_turn.as_ref().and_then(Brought::kept),
+                    live.submitted_after,
+                    slot.told_unread,
+                    slot.newest_seen,
+                )
+            })
+        };
+        let before = delivery();
+        let receipt = |key: PaneKey, op: &str| {
+            let scope = format!("m:{}:t:{}", key.member, key.task.unwrap());
+            ledger.operation_receipt_get(&scope, op).unwrap()
+        };
+        let original = receipt(pane.key, "fixture-op").unwrap();
+        let mut changes = team.rt.subscribe();
+        // Consume Ready's permit before watching for a spurious delivery wake.
+        let mut prior = std::pin::pin!(team.rt.wake.notified());
+        assert!(prior.as_mut().enable());
+        let mut wake = std::pin::pin!(team.rt.wake.notified());
+        assert!(!wake.as_mut().enable());
+        let err = call(&team, &other, &older, "other", BoardCall::Inbox).unwrap_err();
+        assert_eq!(err.code(), "refused");
+        assert!(!wake.as_mut().enable());
+        assert!(matches!(changes.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+        assert_eq!(team.state(&older), (State::Ready, Some(other_conn.id)));
+        assert_eq!(team.state(&pane), (State::Ready, Some(conn.id)));
+        assert_eq!(delivery(), before);
+        assert!(receipt(older.key, "other").is_none());
+        assert_eq!(receipt(pane.key, "fixture-op"), Some(original));
+        assert_eq!(ledger.turn_under_way(pane.key.member).unwrap(), Some((10_000, Some(second), 0)));
+        assert_eq!(team.rt.next_unread(pane.key), None);
+        assert_eq!(team.rt.next_unread(older.key), Some(first));
+        assert!(!team.rt.slots()[&older.key].live.as_ref().unwrap().has_read);
+        assert!(ledger.conversation_of(older.key.member, older.key.task).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn only_current_line_can_replay_and_same_turn_takes_one_head() {
+        let tmp = project_scratch();
+        let team = Team::new(tmp.path());
+        let pane = team.spawn("worker", MemberRole::Worker);
+        let (scope, _) = team.ready(&pane);
+        let ledger = team.rt.board.ledger();
+        let mut next = ledger.unread_for_member(pane.key.member).unwrap().remove(0);
+        next.body = "next".to_owned();
+        let second = ledger
+            .message_add(
+                &cf_ledger::NewMessage {
+                    project_id: next.project_id,
+                    from: next.from,
+                    to: next.to,
+                    task_id: next.task_id,
+                    kind: next.kind,
+                    body: &next.body,
+                    reply_to: None,
+                },
+                2,
+            )
+            .unwrap();
+        let read = call(&team, &scope, &pane, "fixture-op", BoardCall::Inbox).unwrap();
+        let BoardReply::Inbox { messages, more: 1, again: false, .. } = &read else { panic!("expected first head") };
+        assert_eq!(messages.len(), 1);
+        assert_eq!(team.rt.next_unread(pane.key), Some(second.id));
+        team.rt.slots().get_mut(&pane.key).unwrap().told_unread = true;
+        let (current, _) = team.ready(&pane);
+        for action in [BoardCall::Inbox, ask(), BoardCall::Started, BoardCall::RoleBrief] {
+            let result =
+                team.rt.handle_member(&scope, Some(&pane.pass), None, Some("stale"), Some("fixture-op"), action);
+            assert_eq!(result.unwrap_err().code(), "connection-replaced");
+        }
+        assert_eq!(call(&team, &current, &pane, "fixture-op", BoardCall::Inbox).unwrap(), read);
+        let again = call(&team, &current, &pane, "another", BoardCall::Inbox).unwrap();
+        let mut expected = read;
+        // The second call reads the same message from the store, now stamped
+        // with the first call's receipt. Identity, content and brief stay exact.
+        if let BoardReply::Inbox { messages, again, .. } = &mut expected {
+            *again = true;
+            assert_eq!(messages[0].read_at_ms, None);
+            messages[0].read_at_ms = Some(10_000);
+        }
+        assert_eq!(again, expected);
+        assert_eq!(team.rt.next_unread(pane.key), Some(second.id));
+        assert!(team.rt.slots()[&pane.key].told_unread);
+        let asked = call(&team, &current, &pane, "ask", ask()).unwrap();
+        assert_eq!(call(&team, &current, &pane, "ask", ask()).unwrap(), asked);
+        assert_eq!(ledger.unanswered_questions_from(pane.key.member).unwrap().len(), 1);
+        team.revoke(&pane);
+        for (op, action) in [("fixture-op", BoardCall::Inbox), ("ask", ask()), ("look", BoardCall::Started)] {
+            let result = team.rt.handle_member(&current, Some(&pane.pass), None, Some("stale"), Some(op), action);
+            assert_eq!(result.unwrap_err().code(), "grant-invalid");
+        }
+        assert_eq!(ledger.conversation_of(pane.key.member, pane.key.task).unwrap().unwrap().1, "fixture-session");
+    }
+
+    #[tokio::test]
+    async fn lost_grant_at_receipt_rolls_back_bound_inbox_and_ask() {
+        let tmp = project_scratch();
+        let (rt, db) = file_runtime(tmp.path());
+        let team = Team::with_runtime(tmp.path(), rt);
+        let pane = team.spawn("worker", MemberRole::Worker);
+        let (scope, _) = team.ready(&pane);
+        let ledger = team.rt.board.ledger();
+        let original = ledger.task(pane.key.task.unwrap()).unwrap().unwrap();
+        let head = team.rt.next_unread(pane.key);
+        let mut changes = team.rt.subscribe();
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER lose_grant AFTER INSERT ON operation_receipts BEGIN
+          UPDATE run_grants SET revoked_at_ms = 10001;
+          END;",
+        )
+        .unwrap();
+        for action in [BoardCall::Inbox, ask()] {
+            assert_eq!(call(&team, &scope, &pane, "fixture-op", action).unwrap_err().code(), "grant-invalid");
+            team.untouched(&pane);
+            assert_eq!(team.rt.next_unread(pane.key), head);
+            assert_eq!(ledger.task(original.id).unwrap().unwrap(), original);
+            assert!(ledger.unanswered_questions_from(pane.key.member).unwrap().is_empty());
+            assert!(matches!(changes.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+        }
+        conn.execute_batch("DROP TRIGGER lose_grant").unwrap();
+        call(&team, &scope, &pane, "fixture-op", BoardCall::Inbox).unwrap();
+        team.read(&pane);
+        assert!(changes.try_recv().is_ok());
+    }
+    // Pause the real session probe between authentication and the board turn.
+    // The test can take the turn here, so no sleeps or guesses about lock order.
+    struct Probe {
+        entered: std::sync::mpsc::Sender<()>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Harness for Probe {
+        fn id(&self) -> &'static str {
+            "mock"
+        }
+        fn flags(&self) -> &'static [Flag] {
+            &[]
+        }
+        fn launch(&self, _: &MemberLaunch<'_>) -> LaunchSpec {
+            unreachable!()
+        }
+        fn names_a_conversation(&self, _: &[String]) -> bool {
+            self.entered.send(()).unwrap();
+            self.release.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn ask_on_replaced_run_is_refused_once() {
+        for (case, action, expected) in [
+            ("legacy", ask(), "pane-gone"),
+            ("restart", ask(), "pane-gone"),
+            ("replace", ask(), "connection-replaced"),
+            ("revoke", BoardCall::Inbox, "grant-invalid"),
+            ("close", BoardCall::Inbox, "connection-replaced"),
+            ("replace", BoardCall::RoleBrief, "connection-replaced"),
+            ("role", BoardCall::Started, "scope-mismatch"),
+            ("reassign", BoardCall::Show, "scope-mismatch"),
+            ("shutdown", ask(), "pane-gone"),
+        ] {
+            let tmp = project_scratch();
+            let (entered, waiting) = std::sync::mpsc::channel();
+            let (resume, release) = std::sync::mpsc::channel();
+            let probe = Arc::new(Probe { entered, release: Mutex::new(release) });
+            let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(10_000)), vec![probe]);
+            let team = Team::with_runtime(tmp.path(), rt.clone());
+            let pane = team.spawn("worker", MemberRole::Worker);
+            let key = pane.key;
+            let (scope, conn) = team.ready(&pane);
+            let scope = if case == "legacy" {
+                team.opt_out(&pane);
+                None
+            } else {
+                Some(scope)
+            };
+            let ledger = rt.board.ledger();
+            ledger.conversation_set(key.member, key.task, "mock", "kept", 1).unwrap();
+            let task = ledger.task(key.task.unwrap()).unwrap().unwrap();
+            let pass = pane.pass.clone();
+            let run = rt.clone();
+            let pending = tokio::task::spawn_blocking(move || match scope.as_ref() {
+                Some(scope) => run.handle_member(scope, Some(&pass), None, Some("stale"), Some("fixture-op"), action),
+                None => run.handle(Some(&pass), None, Some("stale"), Some("fixture-op"), action),
+            });
+            waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(rt.turn.try_lock().is_ok());
+            match case {
+                "legacy" | "restart" => {
+                    let replacement = team.restart(&pane);
+                    if case == "legacy" {
+                        team.opt_out(&replacement);
+                    }
+                }
+                "replace" => {
+                    team.ready(&pane);
+                }
+                "revoke" => team.revoke(&pane),
+                "close" => conn.close(),
+                "role" => team.change_role(&pane),
+                "reassign" => team.unassign(&pane),
+                "shutdown" => rt.closing(),
+                _ => unreachable!(),
+            }
+            resume.send(()).unwrap();
+            assert_eq!(pending.await.unwrap().unwrap_err().code(), expected, "{case}");
+            assert!(ledger.unanswered_questions_from(key.member).unwrap().is_empty());
+            assert_eq!(ledger.unread_for_member(key.member).unwrap().len(), 1);
+            let receipt = format!("m:{}:t:{}", key.member, task.id);
+            assert!(ledger.operation_receipt_get(&receipt, "fixture-op").unwrap().is_none());
+            assert!(ledger.turn_under_way(key.member).unwrap().is_none());
+            assert_eq!(ledger.conversation_of(key.member, key.task).unwrap().unwrap().1, "kept");
+            if case != "reassign" {
+                assert_eq!(ledger.task(task.id).unwrap().unwrap(), task);
+            }
+            let slots = rt.slots();
+            let live = slots[&key].live.as_ref().unwrap();
+            assert!(!live.has_read && !live.session_used && !live.briefed);
+            assert_eq!(live.brief_revision, 0);
+            assert_eq!(live.telling, Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
+        }
+    }
+}
+
+#[cfg(unix)]
+mod links {
+    use super::*;
+    use crate::board::member_link::{LinkLoss, LinkState};
+    use crate::board::watchers::TurnEnd;
+    use cf_proto::{MessageKind, TaskState};
+    use FirstAttempt::*;
+    use ProgramState::{Blocked, Error, Idle, Working};
+
+    /// Same host, ledger, grant and process proof as the member socket fixtures.
+    /// A cat PTY stays live across human Enters. Automated writes are recorded
+    /// at reservation, so we can fail a write and control each completion.
+    struct Run {
+        rt: Arc<BoardRuntime>,
+        key: PaneKey,
+        pane: String,
+        pid: u32,
+        grant: &'static str,
+        role: MemberRole,
+        owner: i64,
+        project: Project,
+        clock: Arc<ManualClock>,
+        inbox_calls: std::cell::Cell<usize>,
+        team: fixture::Team,
+        _tmp: tempfile::TempDir,
+    }
+
+    type Connection = (BoundMember, LinkConn);
+
+    impl Run {
+        fn new(role: MemberRole) -> Self {
+            let tmp = member_calls::project_scratch();
+            let clock = Arc::new(ManualClock::at(10_000));
+            let mut rt = make_runtime_with(tmp.path(), clock.clone(), vec![]);
+            // Leave room for an older, expired 180s deadline before a current loss.
+            Arc::get_mut(&mut rt).unwrap().began = Instant::now() - Duration::from_secs(300);
+            let team = fixture::Team::with_runtime(tmp.path(), rt.clone());
+            let project = rt.board.ledger().project(1).unwrap().unwrap();
+            let owner = member_on(&rt, &project, "owner", MemberRole::Lead, "mock", None, None).id;
+            let member = member_on(&rt, &project, "seat", role, "mock", None, None);
+            let key = if member.standing() {
+                PaneKey::own(member.id)
+            } else {
+                let key = routed_task_on(&rt, &project, &member);
+                rt.board.ledger().task_set_given_by(key.task.unwrap(), Some(owner)).unwrap();
+                key
+            };
+            let grant = "rg-test";
+            let (pane, pid) = Self::install(&rt, &project, key, role, grant, 7);
+            Self {
+                rt,
+                key,
+                pane,
+                pid,
+                grant,
+                role,
+                owner,
+                project,
+                clock,
+                inbox_calls: std::cell::Cell::new(0),
+                team,
+                _tmp: tmp,
+            }
+        }
+
+        fn install(
+            rt: &BoardRuntime,
+            project: &Project,
+            key: PaneKey,
+            role: MemberRole,
+            pass: &str,
+            generation: i64,
+        ) -> (String, u32) {
+            let mut cfg = PaneConfig::new("/bin/cat", project.dir.clone()).with_env(rt.env());
+            cfg.inherit = Some(Vec::new());
+            let pane = rt.panes.spawn(cfg).unwrap();
+            let program = rt.panes.get(&pane).unwrap().program().unwrap();
+            let pid = program.pid;
+            rt.programs().known.push(MemberProgram {
+                member_id: key.member,
+                pane_id: pane.clone(),
+                program,
+                identity: None,
+            });
+            rt.board.ledger().run_grant_issue(pass, key.member, key.task, generation, 1).unwrap();
+            let mut live = dummy_live_pane(&pane, pass, Telling::new(Way::Typed { enter_after_ms: 300 }, 0, 0));
+            live.supports_mcp = true;
+            live.telling.status(0, Some(Idle));
+            let mut link = MemberLink::pending(generation, role, rt.wall_now());
+            link.writes = Some(Default::default());
+            live.link = Some(link);
+            rt.slots().entry(key).or_default().live = Some(live);
+            (pane, pid)
+        }
+
+        fn worker() -> Self {
+            let run = Self::new(MemberRole::Worker);
+            run.queue("m1");
+            run
+        }
+
+        fn live<T>(&self, f: impl FnOnce(&mut LivePane) -> T) -> T {
+            f(self.rt.slots().get_mut(&self.key).unwrap().live.as_mut().unwrap())
+        }
+
+        fn first(&self) -> FirstAttempt {
+            self.live(|live| live.first)
+        }
+
+        fn state(&self) -> LinkState {
+            self.live(|live| live.link.as_ref().unwrap().state)
+        }
+
+        fn shown(&self) -> Option<cf_proto::BoardLinkState> {
+            let member = self.rt.board.ledger().member(self.key.member).unwrap().unwrap();
+            let links = self.rt.member_view(&member, Viewer::Person).unwrap().board_links?;
+            links.iter().find(|link| link.task == self.key.task.map(cf_proto::board::task_label)).map(|link| link.state)
+        }
+
+        fn incident(&self) -> Option<LinkIncident> {
+            self.rt.slots()[&self.key].link_incident
+        }
+
+        fn telling(&self) -> Telling {
+            self.live(|live| live.telling.clone())
+        }
+
+        fn actions(&self) -> Vec<Step> {
+            self.live(|live| {
+                live.link
+                    .as_ref()
+                    .unwrap()
+                    .writes
+                    .as_ref()
+                    .unwrap()
+                    .actions
+                    .iter()
+                    .map(|(step, pointer)| {
+                        assert_eq!(*pointer, text::POINTER_MCP);
+                        step.clone()
+                    })
+                    .collect()
+            })
+        }
+
+        fn note(&self, key: PaneKey, from: Party, body: &str) -> i64 {
+            self.rt
+                .board
+                .ledger()
+                .message_add(
+                    &cf_ledger::NewMessage {
+                        project_id: self.project.id,
+                        to: Party::Member(key.member),
+                        from,
+                        task_id: key.task,
+                        kind: MessageKind::Note,
+                        body,
+                        reply_to: None,
+                    },
+                    1,
+                )
+                .unwrap()
+                .id
+        }
+
+        fn queue(&self, body: &str) -> i64 {
+            self.note(self.key, Party::Member(self.owner), body)
+        }
+
+        fn owner_inbox(&self) -> Vec<cf_ledger::Message> {
+            self.rt.board.ledger().unread_for_member(self.owner).unwrap()
+        }
+
+        fn unread(&self) -> Vec<i64> {
+            self.rt
+                .board
+                .ledger()
+                .unread_for_member(self.key.member)
+                .unwrap()
+                .into_iter()
+                .filter(|m| m.task_id == self.key.task)
+                .map(|m| m.id)
+                .collect()
+        }
+
+        fn task(&self) -> cf_ledger::Task {
+            self.rt.board.ledger().task(self.key.task.unwrap()).unwrap().unwrap()
+        }
+
+        fn ready(&self) -> Connection {
+            self.reconnect(None)
+        }
+
+        fn bind(&self, prior: Option<u64>) -> Connection {
+            let conn = LinkConn::new();
+            let scope =
+                self.rt.bind_member(self.pid, conn.clone(), Some(self.grant.into()), Some(self.role), prior).unwrap();
+            (scope, conn)
+        }
+
+        fn reconnect(&self, prior: Option<u64>) -> Connection {
+            let bound = self.bind(prior);
+            self.rt.ready_member(&bound.0).unwrap();
+            bound
+        }
+
+        fn close(&self, (scope, conn): &Connection) -> UptimeMs {
+            conn.close();
+            self.rt.member_closed(scope);
+            self.live(|live| live.link.as_ref().unwrap().lost_at.unwrap())
+        }
+
+        fn fault(&self) {
+            let result = self.rt.bind_member(self.pid, LinkConn::new(), None, None, None);
+            assert!(matches!(result, Err(cf_proto::HostErrorCode::MemberContextMissing)));
+        }
+
+        fn call(&self, scope: &BoundMember, op: &str, call: BoardCall) -> Result<BoardReply, BoardError> {
+            if matches!(call, BoardCall::Inbox) {
+                self.inbox_calls.set(self.inbox_calls.get() + 1);
+            }
+            self.rt.handle_member(scope, Some(self.grant), None, None, Some(op), call)
+        }
+
+        fn read(&self, scope: &BoundMember, op: &str, again: bool) -> cf_proto::board::MessageView {
+            let BoardReply::Inbox { mut messages, again: replay, .. } = self.call(scope, op, BoardCall::Inbox).unwrap()
+            else {
+                panic!("expected Inbox")
+            };
+            assert_eq!(replay, again);
+            assert_eq!(messages.len(), 1);
+            messages.remove(0)
+        }
+
+        fn step(&self, at: u64) {
+            self.rt.step_at(self.key, || UptimeMs(at));
+        }
+
+        fn pass(&self, at: u64) {
+            self.rt.more_may_have_arrived(self.key);
+            self.step(at);
+            self.rt.tell_of_what_did_not_arrive(self.key);
+        }
+
+        fn keys(&self, at: u64, bytes: &[u8]) {
+            self.rt.write_person_input_at(&self.pane, bytes, || UptimeMs(at)).unwrap();
+        }
+
+        fn status(&self, state: ProgramState) {
+            assert!(self.rt.record_report(self.key, &self.pane, Some((state, None))).is_none());
+        }
+
+        fn done(&self) -> TurnEnd {
+            self.rt.record_report(self.key, &self.pane, Some((ProgramState::Done, None))).unwrap()
+        }
+
+        fn callback(&self, end: TurnEnd, said: Option<&str>) {
+            self.rt.turn_ended_as_known(end, None, said, Some((7, None, 2)));
+        }
+
+        fn deadline(&self, now: u64) -> Option<u64> {
+            let base = Instant::now();
+            self.rt
+                .next_delivery_deadline(UptimeMs(now), base)
+                .map(|at| now + u64::try_from(at.duration_since(base).as_millis()).unwrap())
+        }
+
+        fn line(&self) {
+            self.pass(1_000);
+            assert!(matches!(self.first(), LineAwaitingEnter { .. }));
+            assert_eq!(self.actions(), [Step::TypeLine { upto: self.unread()[0] }]);
+        }
+
+        fn submitted(&self) {
+            self.line();
+            self.pass(1_299);
+            assert_eq!(self.actions().len(), 1);
+            self.pass(1_300);
+            assert_eq!(self.first(), Submitted { at: UptimeMs(1_300) });
+            assert_eq!(self.actions()[1..], [Step::PressEnter]);
+        }
+
+        fn attempts_frozen(&self, since: u64) {
+            let before = self.telling();
+            let writes = self.actions();
+            for delta in [300, 4000, 8000, 12000, 16000, 200_000] {
+                self.pass(since + delta);
+                assert_eq!(self.actions(), writes);
+                assert_eq!(self.telling(), before);
+            }
+            assert!(!self.rt.slots()[&self.key].told_unread);
+            assert!(self.owner_inbox().is_empty());
+        }
+
+        fn queue_door(taken_within_ms: u64) -> DeliveryDoor {
+            DeliveryDoor::Command {
+                program: "synthetic".into(),
+                args: vec!["{session}".into(), "{line}".into()],
+                enter_after_ms: 300,
+                taken_within_ms,
+            }
+        }
+
+        fn command(&self) {
+            self.live(|live| {
+                live.door = Self::queue_door(2_000);
+                live.telling = Telling::new(way_of(&live.door), 0, 0);
+                live.telling.status(0, Some(Idle));
+                live.session_heard("current");
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn first_pointer_once_then_held() {
+        let r = Run::worker();
+        r.submitted();
+        r.attempts_frozen(1_300);
+        r.queue("coordinator");
+        let first = r.note(r.key, Party::Person, "ahead");
+        assert_eq!(r.rt.next_unread(r.key), Some(first));
+        r.rt.on_session_switched(r.key, "cleared");
+        r.attempts_frozen(1_300);
+        r.ready();
+        r.ready();
+        r.attempts_frozen(1_300);
+        assert_eq!(r.actions().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn first_attempt_rechecks_pause_stop_handoff() {
+        let r = Run::worker();
+        let ledger = r.rt.board.ledger();
+        for at in [1_000, 1_300] {
+            let before = r.first();
+            r.rt.set_paused(r.project.id, true);
+            r.step(at);
+            r.rt.set_paused(r.project.id, false);
+            ledger.member_set_stopped(r.key.member, true).unwrap();
+            r.step(at);
+            ledger.member_set_stopped(r.key.member, false).unwrap();
+            ledger.pending_handoff_set(r.key.task.unwrap(), r.key.member, r.owner, "held", 1).unwrap();
+            r.step(at);
+            ledger.pending_handoff_clear(r.key.task.unwrap()).unwrap();
+            r.rt.closing.store(true, std::sync::atomic::Ordering::SeqCst);
+            r.step(at);
+            r.rt.closing.store(false, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(r.first(), before);
+            r.step(at);
+            assert_ne!(r.first(), before);
+        }
+        assert_eq!(r.actions().len(), 2);
+    }
+
+    fn sibling(r: &Run) -> (PaneKey, i64) {
+        let member = r.rt.board.ledger().member(r.key.member).unwrap().unwrap();
+        let key = routed_task_on(&r.rt, &r.project, &member);
+        let id = r.note(key, Party::Person, "other");
+        r.rt.slots().entry(key).or_default().live =
+            Some(dummy_live_pane("other", "rg-sibling", Telling::new(Way::Typed { enter_after_ms: 300 }, 0, 0)));
+        (key, id)
+    }
+
+    #[tokio::test]
+    async fn first_enter_held_for_sibling_and_person_keys() {
+        for edit in [false, true] {
+            let r = Run::worker();
+            r.line();
+            let (_, id) = sibling(&r);
+            let ledger = r.rt.board.ledger();
+            ledger.turn_cut(r.key.member, 1, Some(id), text::CutBy::Host.code()).unwrap();
+            r.step(1_300);
+            assert!(matches!(r.first(), LineAwaitingEnter { .. }));
+            if edit {
+                r.keys(1_301, b"x");
+            }
+            ledger.turn_ended(r.key.member).unwrap();
+            r.step(20_000);
+            assert_eq!(r.first(), if edit { Cancelled } else { Submitted { at: UptimeMs(20_000) } });
+            assert_eq!(r.actions().len(), if edit { 1 } else { 2 });
+        }
+    }
+
+    #[tokio::test]
+    async fn known_session_uses_one_run_no_enter() {
+        for result in [Some(true), Some(false), None] {
+            let r = Run::worker();
+            r.command();
+            r.step(1_000);
+            assert_eq!(r.first(), Submitted { at: UptimeMs(1_000) });
+            assert_eq!(r.actions(), [Step::Run { session: "current".into(), upto: r.unread()[0] }]);
+            r.rt.command_ended(r.key, &r.pane, result, None);
+            assert_eq!(r.deadline(1_000), Some(181_000));
+            r.attempts_frozen(1_000);
+            r.ready();
+            r.attempts_frozen(1_000);
+        }
+    }
+
+    #[tokio::test]
+    async fn held_steps_take_nothing() {
+        for hold in 0..3 {
+            let r = Run::worker();
+            match hold {
+                0 => {
+                    r.close(&r.ready());
+                }
+                1 => {
+                    r.submitted();
+                    r.rt.links_due(UptimeMs(181_300));
+                    assert_eq!(r.state(), LinkState::Unverified);
+                }
+                _ => {
+                    r.submitted();
+                }
+            }
+            let writes = r.actions();
+            let head = r.unread()[0];
+            for phase in 0..7 {
+                let way = if phase == 4 { Way::File } else { Way::Typed { enter_after_ms: 300 } };
+                r.live(|live| {
+                    let mut t = Telling::new(way, 0, 0);
+                    t.status(0, Some(Idle));
+                    match phase {
+                        1 => t.line_typed(0, head),
+                        2 => {
+                            t.line_typed(0, head);
+                            t.enter_pressed(0);
+                        }
+                        3 => t.handed_in(0, head),
+                        4 => live.door = DeliveryDoor::File { path: r._tmp.path().join("door") },
+                        5 => {
+                            t.line_typed(0, head);
+                            t.enter_pressed(0);
+                            t.status(1, Some(Working));
+                            t.status(2, Some(Idle));
+                        }
+                        _ => {}
+                    }
+                    live.telling = t;
+                });
+                if phase == 6 {
+                    r.command();
+                }
+                let before = r.telling();
+                r.pass(200_000);
+                assert_eq!(r.telling(), before);
+                assert_eq!(r.actions(), writes);
+                assert!(!r.rt.slots()[&r.key].told_unread);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_ready_with_closed_conn_is_held() {
+        let r = Run::worker();
+        let conn = r.ready();
+        r.pass(1_000);
+        conn.1.close();
+        assert_eq!(r.state(), LinkState::Ready);
+        r.attempts_frozen(1_000);
+        assert!(r.telling().line_waits_for_enter());
+        r.rt.member_closed(&conn.0);
+        r.ready();
+        r.pass(1_300);
+        assert_eq!(r.actions()[1..], [Step::PressEnter]);
+    }
+
+    #[tokio::test]
+    async fn loss_freezes_in_flight_markers() {
+        let r = Run::worker();
+        let conn = r.ready();
+        r.pass(1_000);
+        r.pass(1_300);
+        r.close(&conn);
+        r.attempts_frozen(1_300);
+        let before = r.telling();
+        r.ready();
+        assert_eq!(r.telling(), before);
+        r.pass(5_299);
+        assert_eq!(r.actions().len(), 2);
+        r.pass(5_300);
+        assert_eq!(r.actions()[2..], [Step::PressEnter]);
+    }
+
+    #[tokio::test]
+    async fn late_proof_sends_nothing_while_outstanding() {
+        let r = Run::worker();
+        r.submitted();
+        let before = r.telling();
+        r.close(&r.ready());
+        r.ready();
+        assert_eq!(r.telling(), before);
+        r.attempts_frozen(1_300);
+        assert_eq!(r.first(), Submitted { at: UptimeMs(1_300) });
+    }
+
+    #[tokio::test]
+    async fn restriction_survives_resend_ambiguous_write_callbacks() {
+        for enter in [false, true] {
+            let r = Run::worker();
+            if enter {
+                r.line();
+            }
+            r.live(|live| live.link.as_mut().unwrap().writes.as_mut().unwrap().fail = true);
+            r.step(1_300);
+            assert_eq!(r.first(), if enter { Submitted { at: UptimeMs(1_300) } } else { Cancelled });
+            r.queue("behind");
+            r.note(r.key, Party::Person, "new head");
+            r.rt.on_session_switched(r.key, "changed");
+            r.status(Working);
+            let end = r.done();
+            assert!(end.failed);
+            r.ready();
+            r.callback(end, Some("failed"));
+            assert!(r.task().said.is_none());
+            r.attempts_frozen(1_300);
+            assert_eq!(r.actions().len(), if enter { 2 } else { 1 });
+        }
+        let r = Run::worker();
+        r.command();
+        r.step(1_000);
+        r.rt.on_session_switched(r.key, "changed");
+        r.rt.command_ended(r.key, &r.pane, None, None);
+        r.attempts_frozen(1_000);
+    }
+
+    #[tokio::test]
+    async fn cancelled_line_is_held_for_person() {
+        for keys in [
+            b"x".as_slice(),
+            b"\x1b[D",
+            b"\x1b[A",
+            b"\x1b[200~\r\x1b[201~",
+            b"all\r",
+            b"\x7f",
+            b"\x1b[3~",
+            b"\x15",
+            b"\x0b",
+            b"\x17",
+        ] {
+            let r = Run::worker();
+            r.line();
+            r.keys(1_100, keys);
+            assert_eq!(r.first(), Cancelled);
+            assert!(r.telling().prompt_held());
+            r.keys(1_150, b"\r");
+            assert_eq!(r.first(), Cancelled);
+            assert_eq!(r.deadline(1_200), None);
+            r.rt.links_due(UptimeMs(300_000));
+            assert!(r.incident().is_none());
+            r.attempts_frozen(1_200);
+        }
+        for cause in 0..4 {
+            let r = Run::worker();
+            r.line();
+            match cause {
+                0 => r.rt.on_session_switched(r.key, "new"),
+                1 => r.live(|live| live.telling.line_typed(1_001, 7)),
+                2 => r.live(|live| live.telling.session("another")),
+                _ => r.rt.board.ledger().run_grant_revoke_token("rg-test", 2).unwrap(),
+            }
+            r.step(1_300);
+            assert_eq!(r.first(), Cancelled);
+            assert_eq!(r.deadline(1_300), None);
+            r.attempts_frozen(1_300);
+        }
+        for (rollback, release) in [(false, b"\r".as_slice()), (true, b"\x1b[13u")] {
+            let r = Run::worker();
+            if rollback {
+                r.live(|live| live.link.as_mut().unwrap().writes.as_mut().unwrap().fail = true);
+                r.step(1_000);
+                r.live(|live| live.link.as_mut().unwrap().writes.as_mut().unwrap().fail = false);
+                assert!(!r.telling().line_waits_for_enter());
+            } else {
+                r.line();
+                r.keys(1_100, b"\x7f");
+            }
+            assert_eq!(r.first(), Cancelled);
+            assert!(r.telling().prompt_held());
+            let (scope, _) = r.ready();
+            assert!(r.telling().prompt_held());
+            assert_eq!(r.shown(), Some(cf_proto::BoardLinkState::PromptHeld));
+            let next = r.queue("m2");
+            r.status(Working);
+            r.read(&scope, "read", false);
+            assert_eq!(r.first(), Done);
+            r.status(Idle);
+            r.ready();
+            r.status(Blocked);
+            r.keys(1_200, b"\r");
+            r.status(Idle);
+            for keys in [b"\x1b[I".as_slice(), b"\x1b[200~", b"\r", b"\x1b[201~", b"all\r", b"\x1b[3~"] {
+                r.keys(1_250, keys);
+                assert!(r.telling().prompt_held());
+            }
+            assert_eq!(r.shown(), Some(cf_proto::BoardLinkState::PromptHeld));
+            r.attempts_frozen(1_300);
+            r.keys(202_000, release);
+            assert!(!r.telling().prompt_held());
+            assert_eq!(r.shown(), None);
+            r.pass(213_000);
+            assert_eq!(r.actions().len(), 2);
+            assert_eq!(r.actions()[1], Step::TypeLine { upto: next });
+        }
+    }
+
+    #[tokio::test]
+    async fn person_enter_submits_first_attempt() {
+        for key in [b"\r".as_slice(), b"\x1b[13u", b"\x1b[13;1u"] {
+            let r = Run::worker();
+            r.keys(1, b"\r");
+            assert_eq!(r.first(), Unused);
+            r.live(|live| live.telling = Telling::new(Way::Typed { enter_after_ms: 300 }, 0, 0));
+            r.status(Idle);
+            r.line();
+            r.status(Blocked);
+            r.keys(1_050, b"\r");
+            assert!(matches!(r.first(), LineAwaitingEnter { .. }));
+            r.status(Idle);
+            r.keys(1_075, b"\x1b[I");
+            assert!(matches!(r.first(), LineAwaitingEnter { .. }));
+            assert!(r.rt.write_person_input_at("gone", b"\r", || UptimeMs(1_090)).is_err());
+            r.keys(1_100, key);
+            assert_eq!(r.first(), Submitted { at: UptimeMs(1_100) });
+            assert!(!r.telling().prompt_held());
+            assert_eq!(r.shown(), Some(cf_proto::BoardLinkState::Connecting));
+            r.keys(1_200, b"\r");
+            r.keys(1_205, b"edit");
+            r.queue("another");
+            r.note(r.key, Party::Person, "ahead");
+            assert_eq!(r.deadline(1_205), Some(181_100));
+            assert_eq!(r.deadline(181_099), Some(181_100));
+            r.rt.links_due(UptimeMs(181_099));
+            assert_eq!(r.state(), LinkState::Pending);
+            r.attempts_frozen(1_100);
+            let (scope, _) = r.ready();
+            assert_eq!(r.deadline(1_205), None);
+            r.attempts_frozen(1_100);
+            assert_eq!(r.actions().len(), 1);
+            r.read(&scope, "read", false);
+            r.keys(2_000, b"\r");
+            assert_eq!(r.first(), Done);
+        }
+        let r = Run::worker();
+        r.ready();
+        r.keys(1, b"\r");
+        assert_eq!(r.first(), NotNeeded);
+
+        let r = Run::worker();
+        r.line();
+        let pane = r.rt.panes.get(&r.pane).unwrap();
+        pane.kill();
+        assert!(pane.wait_ended());
+        assert_eq!(r.rt.write_person_input(&r.pane, b"\r").unwrap_err().0, "write-failed");
+        assert!(matches!(r.first(), LineAwaitingEnter { .. }));
+        assert_eq!(r.live(|live| live.link_deadline()), None);
+    }
+
+    #[tokio::test]
+    async fn held_terminal_keeps_first_chance() {
+        let r = Run::worker();
+        let ledger = r.rt.board.ledger();
+        let at = 500_000;
+        r.rt.slots().get_mut(&r.key).unwrap().stop_guard =
+            Some(StopGuard { pane_id: "prior".into(), run_gen: 6, state: StopState::Ending });
+        r.step(at);
+        r.rt.slots().get_mut(&r.key).unwrap().stop_guard = None;
+        ledger.task_set_assignee(r.key.task.unwrap(), None, 2).unwrap();
+        r.step(at);
+        ledger.task_set_assignee(r.key.task.unwrap(), Some(r.key.member), 3).unwrap();
+        ledger.pending_handoff_set(r.key.task.unwrap(), r.key.member, r.owner, "held", 1).unwrap();
+        r.step(at);
+        ledger.pending_handoff_clear(r.key.task.unwrap()).unwrap();
+        r.keys(1, b"draft");
+        r.step(at);
+        r.rt.links_due(UptimeMs(at));
+        assert_eq!(r.first(), Unused);
+        assert!(r.actions().is_empty());
+        r.keys(at, b"\x15");
+        r.step(at + 9_999);
+        assert_eq!(r.first(), Unused);
+        r.step(at + 10_000);
+        assert!(matches!(r.first(), LineAwaitingEnter { .. }));
+    }
+
+    #[tokio::test]
+    async fn only_fresh_verified_read_completes_first() {
+        let r = Run::worker();
+        let (other, id) = sibling(&r);
+        let ledger = r.rt.board.ledger();
+        r.submitted();
+        let conn = r.ready();
+        let before = r.first();
+        r.live(|live| live.telling.more_arrived());
+        r.rt.on_session_switched(r.key, "new");
+        let denied = r.call(&conn.0, "denied", BoardCall::QuestionDismiss { message_id: "m-1".into() });
+        assert_eq!(denied.unwrap_err().code(), "not-allowed");
+        ledger.turn_cut(other.member, 1, Some(id), text::CutBy::Host.code()).unwrap();
+        assert_eq!(r.call(&conn.0, "conflict", BoardCall::Inbox).unwrap_err().code(), "refused");
+        assert_eq!(r.first(), before);
+        ledger.turn_ended(other.member).unwrap();
+        r.status(Working);
+        let read = r.read(&conn.0, "first", false);
+        assert_eq!(r.first(), Done);
+        let next = r.queue("next");
+        r.close(&conn);
+        let (scope, _) = r.ready();
+        let incident = r.incident().unwrap();
+        assert_eq!(r.read(&scope, "first", false), read);
+        let replay = r.read(&scope, "again", true);
+        assert_eq!((replay.id, replay.body), (read.id, read.body));
+        assert_eq!(r.unread(), [next]);
+        assert_eq!(r.incident(), Some(incident));
+        assert_eq!(r.rt.next_unread(other), Some(id));
+        r.pass(2_000);
+        assert_eq!(r.actions().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn no_deadline_churn() {
+        let r = Run::worker();
+        r.submitted();
+        assert_eq!(r.deadline(1_300), Some(181_300));
+        assert_eq!(r.deadline(181_300), None);
+        r.rt.links_due(UptimeMs(181_300));
+        let mut changes = r.rt.subscribe();
+        for at in [181_301, 300_000, 900_000] {
+            r.rt.links_due(UptimeMs(at));
+            assert_eq!(r.deadline(at), None);
+        }
+        assert!(changes.try_recv().is_err());
+        assert_eq!(r.owner_inbox().len(), 1);
+    }
+
+    /// On a board without a Chief a worker's task with no giving coordinator
+    /// reports to the person. A legacy sibling may still be stopping.
+    #[tokio::test]
+    async fn member_guard_priority_on_unverified_notice() {
+        use text::StartHold::{EndUnconfirmed, Ending};
+        for (person, hold, lost) in [
+            (true, Some(EndUnconfirmed), false),
+            (true, Some(Ending), false),
+            (true, None, false),
+            (false, Some(EndUnconfirmed), false),
+            (true, Some(EndUnconfirmed), true),
+        ] {
+            let r = Run::new(MemberRole::Worker);
+            let rt = &r.rt;
+            let ledger = rt.board.ledger();
+            let seat = ledger.member(r.key.member).unwrap().unwrap();
+            if person {
+                ledger.task_set_given_by(r.key.task.unwrap(), None).unwrap();
+            }
+            r.note(r.key, if person { Party::Person } else { Party::Member(r.owner) }, "Read me.");
+            r.submitted();
+            let due = if lost { r.close(&r.ready()).saturating_add_ms(2_000) } else { UptimeMs(181_300) };
+            let mut guards = Vec::new();
+            if hold.is_some() {
+                let other = routed_task_on(rt, &r.project, &seat);
+                guards.push((other, "ending", 8));
+                BoardRuntime::stop_guard_begin(rt.slots().entry(other).or_default(), "ending", 8);
+            }
+            if hold == Some(EndUnconfirmed) {
+                let old = routed_task_on(rt, &r.project, &seat);
+                BoardRuntime::stop_guard_begin(rt.slots().entry(old).or_default(), "old", 9);
+                rt.stop_guard_end(old, "old", 9, false);
+                ledger.task_set_state(old.task.unwrap(), TaskState::Finished, NOW).unwrap();
+                rt.forget_slot(old);
+                guards.push((old, "old", 9));
+            }
+            let tasks = ledger.tasks(r.project.id).unwrap();
+            let unread = r.unread();
+            let grant = ledger.run_grant_lookup(r.grant).unwrap().unwrap();
+            let inbox = || ledger.unread_for_person(r.project.id).unwrap();
+            assert!(inbox().is_empty() && r.owner_inbox().is_empty());
+            rt.links_due(due);
+            let incident = r.incident().unwrap();
+            assert!(incident.noticed && !incident.relaunched);
+            // Lifting the hold after sending must neither rewrite nor repeat the notice.
+            for (key, pane, generation) in guards {
+                rt.stop_guard_end(key, pane, generation, true);
+            }
+            rt.links_due(due.saturating_add_ms(1));
+            assert_eq!(r.incident(), Some(incident));
+            assert_eq!(ledger.tasks(r.project.id).unwrap(), tasks);
+            assert_eq!(r.unread(), unread);
+            assert!(ledger.run_grant_lookup(r.grant).unwrap() == Some(grant));
+            let (notes, to) = if person {
+                assert!(r.owner_inbox().is_empty());
+                (inbox(), Party::Person)
+            } else {
+                assert!(inbox().is_empty());
+                (r.owner_inbox(), Party::Member(r.owner))
+            };
+            assert_eq!(notes.len(), 1);
+            let note = &notes[0];
+            assert_eq!(
+                (note.from, note.to, note.task_id, note.kind),
+                (Party::Board, to, r.key.task, MessageKind::Note)
+            );
+            let label = cf_proto::board::task_label(r.key.task.unwrap());
+            let body = &note.body;
+            if lost {
+                assert_eq!(
+                    body,
+                    &format!(
+                        "@seat lost its board connection on {label}. Messages stay queued. Resending does not help. \
+                     The board restarts this terminal on the same task once, only when nothing is in flight. \
+                     The Board shows when the user is needed."
+                    )
+                );
+            } else if !person {
+                assert!(body.ends_with("Only the user can inspect it.") && !body.contains("cf4 "), "{body}");
+            } else {
+                assert!(body.contains(&format!("See `cf4 screen seat {label}`")), "{body}");
+                assert_eq!(body.contains("or stop it and start it"), hold.is_none(), "{body}");
+                match hold {
+                    Some(EndUnconfirmed) => {
+                        assert!(body.contains("Stop affects all of seat's terminals."), "{body}");
+                        assert!(
+                            body.ends_with(
+                                "Stop seat again with cf4 team stop seat. Only after the board has confirmed \
+                                 that all its terminals have stopped, run cf4 team start seat."
+                            ),
+                            "{body}"
+                        );
+                    }
+                    Some(Ending) => {
+                        assert!(body.ends_with("Please wait for confirmation before starting seat."), "{body}");
+                        assert!(!body.contains("cf4 team"), "{body}");
+                    }
+                    None => assert!(body.ends_with(", or stop it and start it."), "{body}"),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn deadline_gives_unverified_and_one_notice() {
+        for person in [true, false] {
+            let r = Run::worker();
+            r.line();
+            let at = if person {
+                r.keys(1_123, b"\r");
+                1_123
+            } else {
+                r.step(1_300);
+                1_300
+            };
+            assert_eq!(r.deadline(at), Some(at + 180_000));
+            r.rt.links_due(UptimeMs(at + 179_999));
+            assert_eq!(r.state(), LinkState::Pending);
+            assert!(r.incident().is_none());
+            assert!(r.owner_inbox().is_empty());
+            r.rt.links_due(UptimeMs(at + 180_000));
+            assert_eq!(r.state(), LinkState::Unverified);
+            assert!(r.incident().unwrap().noticed);
+            let before = r.actions();
+            r.rt.links_due(UptimeMs(at + 180_001));
+            r.pass(at + 360_000);
+            assert_eq!(r.actions(), before);
+            let notices = r.owner_inbox();
+            assert_eq!(notices.len(), 1);
+            assert!(notices[0].body.contains("not proof of failure"));
+            assert!(notices[0].body.contains("Only the user can inspect it."));
+            assert!(!notices[0].body.contains("cf4 screen"));
+        }
+    }
+
+    #[tokio::test]
+    async fn no_demand_seat_never_times_out() {
+        let r = Run::new(MemberRole::Chief);
+        r.step(300_000);
+        r.rt.links_due(UptimeMs(600_000));
+        assert_eq!(r.deadline(600_000), None);
+        r.queue("first");
+        r.status(Blocked);
+        r.step(800_000);
+        r.rt.links_due(UptimeMs(1_000_000));
+        assert_eq!(r.first(), Unused);
+        assert!(r.incident().is_none());
+        r.status(Idle);
+        r.step(1_000_001);
+        assert!(matches!(r.first(), LineAwaitingEnter { .. }));
+    }
+
+    #[tokio::test]
+    async fn proof_without_read_awaits_receipt() {
+        let r = Run::worker();
+        r.submitted();
+        r.rt.links_due(UptimeMs(181_299));
+        r.ready();
+        r.rt.links_due(UptimeMs(181_300));
+        assert_eq!(r.state(), LinkState::Ready);
+        assert_eq!(r.deadline(1_300), None);
+        assert!(r.incident().is_none());
+        assert_eq!(r.first(), Submitted { at: UptimeMs(1_300) });
+        r.attempts_frozen(1_300);
+    }
+
+    #[tokio::test]
+    async fn ordinary_refusal_opens_nothing() {
+        let r = Run::worker();
+        let (scope, _) = r.ready();
+        assert_eq!(
+            r.call(&scope, "no", BoardCall::QuestionDismiss { message_id: "m-1".into() }).unwrap_err().code(),
+            "not-allowed"
+        );
+        r.rt.links_due(UptimeMs(500_000));
+        assert!(r.incident().is_none());
+        assert!(r.owner_inbox().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unverified_never_restarts() {
+        let r = Run::worker();
+        r.step(1_000);
+        r.rt.links_due(UptimeMs(1_000_000));
+        assert!(r.incident().is_none());
+        r.step(1_000_001);
+        r.rt.links_due(UptimeMs(1_180_001));
+        r.rt.links_due(UptimeMs(3_000_000));
+        assert_eq!(r.state(), LinkState::Unverified);
+        assert!(!r.incident().unwrap().relaunched);
+        assert_eq!(r.live(|l| l.pane_id.clone()), r.pane);
+        assert_eq!(r.actions().len(), 2);
+    }
+
+    fn worker_in_active_project() -> Run {
+        let r = Run::worker();
+        r.team.spawn("chief", MemberRole::Chief);
+        assert!(!r.rt.is_paused(r.project.id));
+        r
+    }
+
+    fn resume_project(r: &Run) -> (Vec<String>, Vec<cf_proto::board::NotStarted>) {
+        let reply = r.rt.handle(None, Some(&r.project.slug), None, None, BoardCall::ProjectResume).unwrap();
+        let BoardReply::ProjectResumed { started, not_started, .. } = reply else { panic!("expected resume") };
+        assert!(started.iter().any(|name| name == "chief"));
+        (started, not_started)
+    }
+
+    #[tokio::test]
+    async fn project_resume_preserves_loss_before_settle() {
+        let r = worker_in_active_project();
+        let lost = r.close(&r.ready());
+        let incident = r.incident().unwrap();
+        let before = r.live(|live| (live.pane_id.clone(), live.first, live.telling.clone(), live.link.clone()));
+        let queued = r.unread();
+        let task = r.task();
+        let grant = r.rt.board.ledger().run_grant_lookup("rg-test").unwrap().unwrap();
+        r.rt.links_due(lost.saturating_add_ms(1_999));
+        let (started, failures) = resume_project(&r);
+        assert!(failures.is_empty() && started.iter().any(|name| name == "seat"));
+        assert!(r.owner_inbox().is_empty());
+        assert_eq!(r.live(|live| live.link_deadline()), Some(lost.saturating_add_ms(2_000)));
+        assert_eq!(r.live(|live| (live.pane_id.clone(), live.first, live.telling.clone(), live.link.clone())), before);
+        assert_eq!(r.unread(), queued);
+        assert_eq!(r.task(), task);
+        assert!(r.rt.board.ledger().run_grant_lookup("rg-test").unwrap() == Some(grant));
+        r.rt.links_due(lost.saturating_add_ms(2_000));
+        assert_eq!(r.owner_inbox().len(), 1);
+        assert_eq!(r.incident(), Some(LinkIncident { noticed: true, ..incident }));
+    }
+
+    #[tokio::test]
+    async fn project_resume_does_not_rearm_a_noticed_loss() {
+        let r = worker_in_active_project();
+        let lost = r.close(&r.ready());
+        r.rt.links_due(lost.saturating_add_ms(2_000));
+        assert_eq!(r.owner_inbox().len(), 1);
+        // Model the allowance already spent on this run. Ready alone does not close it.
+        r.rt.slots().get_mut(&r.key).unwrap().link_incident.as_mut().unwrap().relaunched = true;
+        let incident = r.incident().unwrap();
+        let (_, failures) = resume_project(&r);
+        assert!(failures.is_empty());
+        let next = r.close(&r.ready());
+        r.rt.links_due(next.saturating_add_ms(2_000));
+        assert_eq!(r.owner_inbox().len(), 1);
+        assert_eq!(r.incident(), Some(incident));
+        let conn = r.ready();
+        r.read(&conn.0, "fresh", false);
+        assert!(r.incident().is_none());
+        let next = r.close(&conn);
+        r.rt.links_due(next.saturating_add_ms(2_000));
+        assert_eq!(r.owner_inbox().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn project_resume_leaves_failed_relaunch_for_the_person() {
+        let r = worker_in_active_project();
+        let conn = r.ready();
+        r.read(&conn.0, "fresh", false);
+        let lost = r.close(&conn);
+        r.rt.links_due(lost.saturating_add_ms(2_000));
+        assert!(r.rt.end_pane(r.key));
+        let failed = LinkIncident { relaunched: true, restart_failed: Some("failed"), ..r.incident().unwrap() };
+        r.rt.slots().get_mut(&r.key).unwrap().link_incident = Some(failed);
+        let task = r.task();
+        let marker = r.rt.board.ledger().turn_under_way(r.key.member).unwrap();
+        assert!(r.unread().is_empty());
+        let (started, failures) = resume_project(&r);
+        assert!(!started.iter().any(|name| name == "seat"));
+        assert!(failures.iter().any(|failure| failure.member == "seat" && !failure.why.is_empty()));
+        assert!(r.unread().is_empty(), "Resume must not call started_again");
+        assert_eq!(r.task(), task);
+        assert_eq!(r.rt.board.ledger().turn_under_way(r.key.member).unwrap(), marker);
+        assert_eq!(r.incident(), Some(failed));
+        assert!(r.rt.slots()[&r.key].live.is_none());
+        assert_eq!(r.rt.slots()[&r.key].failed_starts, 0);
+        let stop = BoardCall::MemberStop { name: "seat".into() };
+        r.rt.handle(None, Some(&r.project.slug), None, None, stop).unwrap();
+        assert!(r.incident().is_none());
+    }
+
+    #[tokio::test]
+    async fn one_notice_across_flaps() {
+        let r = Run::worker();
+        let lost = r.close(&r.ready());
+        r.rt.links_due(lost.saturating_add_ms(1_999));
+        r.ready();
+        r.rt.links_due(lost.saturating_add_ms(2_000));
+        assert!(r.owner_inbox().is_empty());
+        for _ in 0..2 {
+            let at = r.close(&r.ready());
+            r.rt.links_due(at.saturating_add_ms(2_000));
+            assert_eq!(r.owner_inbox().len(), 1);
+            assert!(r.incident().unwrap().noticed);
+        }
+        let start = BoardCall::MemberStart { name: "seat".into() };
+        let reply = r.rt.handle(None, Some(&r.project.slug), None, None, start).unwrap();
+        assert!(matches!(reply, BoardReply::MemberStarted { failed: None, .. }));
+        assert!(r.incident().is_none());
+        let lost = r.close(&r.ready());
+        r.rt.slots().get_mut(&r.key).unwrap().live = None;
+        r.rt.links_due(lost.saturating_add_ms(2_000));
+        assert_eq!(r.owner_inbox().len(), 1);
+        r.rt.end_panes_of(r.key.member);
+        assert!(r.incident().is_none());
+        r.rt.forget_slot(r.key);
+        assert!(!r.rt.slots().contains_key(&r.key));
+    }
+
+    #[tokio::test]
+    async fn unverified_then_lost_is_one_incident() {
+        let r = Run::worker();
+        r.submitted();
+        r.rt.links_due(UptimeMs(181_300));
+        let first = r.incident().unwrap();
+        assert_eq!(first.last_warning, (text::BoardLinkNotice::Unverified, r.rt.wall_now()));
+        r.clock.advance(250);
+        r.fault();
+        r.rt.links_due(UptimeMs(400_000));
+        let last_warning = (text::BoardLinkNotice::Lost, r.rt.wall_now());
+        assert_eq!(r.incident(), Some(LinkIncident { last_warning, ..first }));
+        assert_eq!(r.owner_inbox().len(), 1);
+        assert_eq!(r.state(), LinkState::Lost(LinkLoss::MemberContextMissing));
+    }
+
+    #[tokio::test]
+    async fn new_incident_after_fresh_read() {
+        let r = Run::worker();
+        let at = r.close(&r.ready());
+        r.rt.links_due(at.saturating_add_ms(2_000));
+        let conn = r.ready();
+        assert!(r.incident().unwrap().noticed);
+        r.read(&conn.0, "fresh", false);
+        assert!(r.incident().is_none());
+        let at = r.close(&conn);
+        assert!(!r.incident().unwrap().noticed);
+        r.rt.links_due(at.saturating_add_ms(2_000));
+        assert_eq!(r.owner_inbox().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn wall_clock_jump_sends_no_second_notice() {
+        let r = Run::worker();
+        let at = r.close(&r.ready());
+        r.clock.advance(86_400_000);
+        r.rt.links_due(at.saturating_add_ms(1_999));
+        assert!(r.owner_inbox().is_empty());
+        r.rt.links_due(at.saturating_add_ms(2_000));
+        r.clock.advance(86_400_000);
+        r.rt.links_due(at.saturating_add_ms(2_001));
+        assert_eq!(r.owner_inbox().len(), 1);
+        assert_eq!(r.deadline(at.0 + 2_001), None);
+    }
+
+    #[tokio::test]
+    async fn lost_settle_counts_from_current_loss() {
+        for unverified in [false, true] {
+            let r = Run::worker();
+            if unverified {
+                r.submitted();
+                // Stop between the transition and the send to expose the earlier clock.
+                assert!(r.rt.slots().get_mut(&r.key).unwrap().unverify_if_due(UptimeMs(181_300), r.rt.wall_now()));
+            } else {
+                r.close(&r.ready());
+            }
+            let incident = r.incident().unwrap();
+            r.clock.advance(600_000);
+            let at = r.close(&r.ready());
+            let last_warning = (text::BoardLinkNotice::Lost, r.rt.wall_now());
+            let expected = LinkIncident { last_warning, ..incident };
+            assert_eq!(r.incident(), Some(expected));
+            assert_eq!(r.deadline(at.0), Some(at.0 + 2_000));
+            r.rt.links_due(at.saturating_add_ms(1_999));
+            assert!(r.owner_inbox().is_empty());
+            r.clock.advance(250);
+            r.fault();
+            assert_eq!(r.incident(), Some(expected));
+            assert_eq!(r.state(), LinkState::Lost(LinkLoss::MemberContextMissing));
+            assert_eq!(r.deadline(at.0), Some(at.0 + 2_000));
+            r.rt.links_due(at.saturating_add_ms(2_000));
+            assert_eq!(r.owner_inbox().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn notice_leaves_task_flags_and_siblings() {
+        let r = Run::worker();
+        let ledger = r.rt.board.ledger();
+        let (other, id) = sibling(&r);
+        ledger.task_set_nudged(r.key.task.unwrap(), true).unwrap();
+        ledger.task_set_said(r.key.task.unwrap(), Some("kept")).unwrap();
+        ledger.task_set_told(r.key.task.unwrap(), true).unwrap();
+        let task = r.task();
+        let at = r.close(&r.ready());
+        r.rt.links_due(at.saturating_add_ms(2_000));
+        assert_eq!(r.task(), task);
+        assert_eq!(r.owner_inbox().len(), 1);
+        assert_eq!(r.rt.next_unread(other), Some(id));
+        for msg in ledger.unread_for_member(r.key.member).unwrap() {
+            assert!(!msg.said_unreached);
+        }
+    }
+
+    #[tokio::test]
+    async fn sibling_untouched_by_link() {
+        let r = Run::worker();
+        let (other, id) = sibling(&r);
+        let untouched = || {
+            let slots = r.rt.slots();
+            let slot = &slots[&other];
+            (
+                slot.newest_seen,
+                slot.told_unread,
+                slot.told_kind,
+                slot.link_incident,
+                slot.live.as_ref().unwrap().telling.clone(),
+            )
+        };
+        let before = untouched();
+        let at = r.close(&r.ready());
+        r.rt.links_due(at.saturating_add_ms(2_000));
+        r.pass(at.0 + 3_000);
+        let (scope, _) = r.ready();
+        r.read(&scope, "ok", false);
+        assert_eq!(untouched(), before);
+        assert_eq!(r.rt.next_unread(other), Some(id));
+    }
+
+    fn miss(r: &Run, at: u64) {
+        r.pass(at);
+        r.pass(at + 300);
+        r.status(Working);
+        let end = r.done();
+        assert!(!end.failed);
+        r.callback(end, None);
+        r.rt.tell_of_what_did_not_arrive(r.key);
+    }
+
+    #[tokio::test]
+    async fn loss_blocks_owed_enter() {
+        let r = Run::worker();
+        r.line();
+        r.fault();
+        r.attempts_frozen(1_000);
+        r.ready();
+        r.rt.set_paused(r.project.id, true);
+        r.step(1_300);
+        assert_eq!(r.actions().len(), 1);
+        r.rt.set_paused(r.project.id, false);
+        r.step(1_400);
+        assert_eq!(r.actions()[1..], [Step::PressEnter]);
+        r.attempts_frozen(1_400);
+
+        // A verified, repeated telling already in the prompt keeps only its own Enter.
+        let r = Run::worker();
+        let head = r.unread()[0];
+        let conn = r.ready();
+        miss(&r, 1_000);
+        r.pass(2_000);
+        assert_eq!(r.telling().told(), (Some(head), 1));
+        assert!(r.telling().line_waits_for_enter());
+        r.close(&conn);
+        r.attempts_frozen(2_000);
+        r.ready();
+        assert_eq!(r.telling().told(), (Some(head), 0));
+        assert!(r.telling().line_waits_for_enter());
+        miss(&r, 2_300);
+        assert_eq!(r.actions()[3..], [Step::PressEnter]);
+        assert!(r.owner_inbox().is_empty());
+        miss(&r, 3_000);
+        assert_eq!(r.actions()[4..], [Step::TypeLine { upto: head }, Step::PressEnter]);
+        assert_eq!(r.owner_inbox().len(), 1);
+        assert_eq!(r.rt.slots()[&r.key].told_kind, Some(GaveUp::NotRead));
+    }
+
+    #[tokio::test]
+    async fn late_proof_tells_exhausted_head_once() {
+        let r = Run::worker();
+        let conn = r.ready();
+        miss(&r, 1_000);
+        miss(&r, 2_000);
+        assert_eq!(r.telling().told(), (Some(r.unread()[0]), 1));
+        r.close(&conn);
+        r.ready();
+        assert_eq!(r.telling().told(), (None, 0));
+        r.pass(3_000);
+        r.ready();
+        r.pass(3_100);
+        assert_eq!(r.actions()[4..], [Step::TypeLine { upto: r.unread()[0] }]);
+    }
+
+    fn record_only() {
+        // A lead holding a feature would be nudged on a healthy Done or error.
+        for terminal in [ProgramState::Done, Error] {
+            for fail in [true, false] {
+                let r = Run::new(MemberRole::Lead);
+                let ledger = r.rt.board.ledger();
+                let lead = ledger.member(r.key.member).unwrap().unwrap();
+                let task = routed_task_on(&r.rt, &r.project, &lead).task.unwrap();
+                let conn = r.ready();
+                r.status(Working);
+                if fail {
+                    r.close(&conn);
+                }
+                if terminal == Error {
+                    r.status(Error);
+                    let seq = r.live(|live| live.error_seq);
+                    r.rt.error_stood(r.key, &r.pane, seq, Some("independent".into()), (None, None));
+                    assert!(!r.live(|live| live.error_check || live.telling.in_turn()));
+                    assert!(ledger
+                        .unread_for_person(r.project.id)
+                        .unwrap()
+                        .iter()
+                        .any(|m| m.body.contains("independent")));
+                } else {
+                    let end = r.done();
+                    assert!(!end.refusal_first);
+                    if fail {
+                        r.ready();
+                    }
+                    r.callback(end, Some("turn"));
+                }
+                assert_eq!(ledger.task(task).unwrap().unwrap().nudged, !fail);
+                assert!(ledger.turn_under_way(lead.id).unwrap().is_none());
+            }
+        }
+
+        // A worker whose task was reported done uses the same branch. Reopen
+        // it before the callback to make any unexpected task.said visible.
+        for mode in ["failed", "stale", "new run", "healthy", "unlinked"] {
+            let r = Run::worker();
+            let ledger = r.rt.board.ledger();
+            let task = r.key.task.unwrap();
+            let conn = r.ready();
+            if mode == "unlinked" {
+                r.live(|live| live.link = None);
+            }
+            r.status(Working);
+            if mode == "failed" {
+                r.close(&conn);
+            }
+            ledger.task_set_state(task, TaskState::Done, 3).unwrap();
+            let end = r.done();
+            assert!(!end.refusal_first);
+            assert!(!r.live(|live| live.refusal_check));
+            if mode == "failed" {
+                r.ready();
+            }
+            if mode == "stale" {
+                r.status(Working);
+                let newer = r.done();
+                assert!(!newer.refusal_first);
+            }
+            if mode == "new run" {
+                r.live(|live| live.link.as_mut().unwrap().run_gen += 1);
+            }
+            ledger.task_set_state(task, TaskState::Working, 4).unwrap();
+            r.callback(end, Some("words"));
+            let healthy = matches!(mode, "healthy" | "unlinked");
+            assert_eq!(r.task().said.as_deref(), healthy.then_some("words"));
+            assert_eq!(r.live(|live| live.last_seen_reply.is_some()), !matches!(mode, "stale" | "new run"));
+        }
+    }
+
+    fn turn_edges() {
+        for mode in [
+            "already lost",
+            "closed",
+            "pending",
+            "lazy",
+            "early read",
+            "read then loss",
+            "recovered read",
+            "swap",
+            "background",
+        ] {
+            let r = Run::worker();
+            if mode == "lazy" {
+                r.submitted();
+            }
+            if mode == "background" {
+                r.line();
+            }
+            let conn = (!matches!(mode, "pending" | "lazy" | "background")).then(|| r.ready());
+            if mode == "already lost" {
+                r.close(conn.as_ref().unwrap());
+            }
+            if mode == "early read" {
+                r.read(&conn.as_ref().unwrap().0, "early", false);
+            }
+            r.status(Working);
+            match mode {
+                "already lost" => {
+                    r.fault();
+                    r.ready();
+                }
+                "lazy" | "swap" => {
+                    r.ready();
+                }
+                "closed" => conn.as_ref().unwrap().1.close(),
+                "read then loss" => {
+                    r.read(&conn.as_ref().unwrap().0, "read", false);
+                    // A refused Finish can clear the replay buffer.
+                    r.live(|live| live.read_this_turn = None);
+                    r.close(conn.as_ref().unwrap());
+                }
+                "early read" => {
+                    r.close(conn.as_ref().unwrap());
+                }
+                "recovered read" => {
+                    r.close(conn.as_ref().unwrap());
+                    r.read(&r.ready().0, "read", false);
+                }
+                _ => {}
+            }
+            let end = r.done();
+            let failed = matches!(mode, "already lost" | "closed" | "background");
+            assert_eq!(end.failed, failed, "{mode}");
+            if mode == "background" {
+                assert!(matches!(r.first(), LineAwaitingEnter { .. }));
+            }
+            r.callback(end, Some("result"));
+            assert_eq!(r.task().said.as_deref(), (!failed).then_some("result"), "{mode}");
+        }
+    }
+
+    fn held_write() {
+        let r = Run::worker();
+        let (other, _) = sibling(&r);
+        let conn = r.ready();
+        let original = r.unread()[0];
+        miss(&r, 1_000);
+        miss(&r, 2_000);
+        assert!(r.rt.slots()[&r.key].told_unread);
+        let owner = r.rt.board.ledger().member(r.owner).unwrap().unwrap();
+        let newest = r.rt.board.say_about(&Caller::Member(owner), &r.project, "seat", "write", r.key.task).unwrap().id;
+        assert!(!r.task().told);
+        let before = r.telling();
+        // Force the hold between the ledger lookups and the last slots check.
+        r.rt.check_newest(r.key, || {
+            r.close(&conn);
+        });
+        r.pass(3_000);
+        assert_eq!(r.rt.slots()[&r.key].newest_seen, Some(original));
+        assert!(r.rt.slots()[&r.key].told_unread);
+        assert_eq!(r.telling(), before);
+        r.ready();
+        r.rt.more_may_have_arrived(r.key);
+        assert!(!r.rt.slots()[&r.key].told_unread);
+        assert_eq!(r.rt.slots()[&r.key].newest_seen, Some(newest));
+        miss(&r, 4_000);
+        assert_eq!(r.owner_inbox().len(), 1);
+        miss(&r, 5_000);
+        assert_eq!(r.owner_inbox().len(), 2);
+        r.pass(6_000);
+        assert_eq!(r.owner_inbox().len(), 2);
+        r.queue("earlier");
+        let mut later = 0;
+        r.rt.check_newest(r.key, || {
+            later = r.queue("later");
+            r.rt.more_may_have_arrived(r.key);
+            r.rt.slots().get_mut(&r.key).unwrap().told_unread = true;
+        });
+        let slots = r.rt.slots();
+        assert_eq!(slots[&r.key].newest_seen, Some(later));
+        assert!(slots[&r.key].told_unread);
+        assert_eq!(slots[&other].newest_seen, None);
+        assert!(!slots[&other].told_unread);
+    }
+
+    #[tokio::test]
+    async fn no_unread_blame_while_held() {
+        held_write();
+        record_only();
+        turn_edges();
+    }
+
+    // BC-14. Automated actions are observed where step_at reserves them.
+    // Bind, proof and loss go through the host's member checks and link_event.
+    // Only the IPC suite can observe the child's frames or the resulting bytes.
+    impl Run {
+        fn timed_worker() -> Self {
+            let r = Self::worker();
+            r.timed_door(DeliveryDoor::TypedLine { enter_after_ms: 300 });
+            r
+        }
+
+        fn timed_door(&self, door: DeliveryDoor) {
+            self.live(|live| {
+                live.telling = Telling::new(way_of(&door), 1_500, 0).with_first_turn_within_ms(180_000);
+                live.door = door;
+                live.telling.status(0, Some(Idle));
+            });
+        }
+
+        fn wait_for_settle(&self, idle: u64) {
+            let before = self.actions();
+            assert_eq!(self.deadline(idle), Some(idle + 1_500));
+            self.pass(idle + 1_499);
+            assert_eq!(self.actions(), before);
+            assert_eq!(self.deadline(idle + 1_499), Some(idle + 1_500));
+        }
+
+        fn pointer(&self, at: u64) {
+            let mut expected = self.actions();
+            expected.push(Step::TypeLine { upto: self.rt.next_unread(self.key).unwrap() });
+            self.pass(at);
+            assert_eq!(self.actions(), expected);
+            assert_eq!(self.deadline(at), Some(at + 300));
+            self.pass(at + 299);
+            assert_eq!(self.actions(), expected);
+            assert_eq!(self.deadline(at + 299), Some(at + 300));
+        }
+
+        fn enter(&self, at: u64) {
+            let mut expected = self.actions();
+            expected.push(Step::PressEnter);
+            self.pass(at);
+            assert_eq!(self.actions(), expected);
+        }
+
+        fn timed_line(&self) {
+            self.wait_for_settle(0);
+            self.pointer(1_500);
+            assert!(matches!(self.first(), LineAwaitingEnter { .. }));
+        }
+
+        fn timed_submit(&self) {
+            self.timed_line();
+            self.enter(1_800);
+            assert_eq!(self.first(), Submitted { at: UptimeMs(1_800) });
+            assert_eq!(self.deadline(1_800), Some(181_800));
+        }
+
+        fn fresh_head(&self, scope: &BoundMember, op: &str) {
+            let before = self.unread();
+            let msg = self.read(scope, op, false);
+            assert_eq!(msg.id, cf_proto::board::message_label(before[0]));
+            assert_eq!(self.unread(), before[1..]);
+            let ledger = self.rt.board.ledger();
+            assert!(ledger.message(before[0]).unwrap().unwrap().read_at_ms.is_some());
+            assert_eq!(ledger.turn_under_way(self.key.member).unwrap().unwrap().1, Some(before[0]));
+            assert!(self.incident().is_none());
+        }
+
+        fn healthy_done(&self) {
+            let end = self.done();
+            assert!(!end.failed);
+            self.callback(end, Some("done"));
+            assert!(self.rt.board.ledger().turn_under_way(self.key.member).unwrap().is_none());
+        }
+
+        // Working, Done and its callback are real reports. The following Idle
+        // changes only Telling's timing origin, since record_report uses host uptime.
+        fn idle_again(&self, at: u64) {
+            self.healthy_done();
+            self.live(|live| assert!(!live.telling.status(at, Some(Idle))));
+            self.wait_for_settle(at);
+        }
+
+        fn expires_once(&self, at: u64) {
+            let before = self.actions();
+            let ids = self.unread();
+            let task = self.task();
+            assert_eq!(self.first(), Submitted { at: UptimeMs(at) });
+            for delta in [4_000, 8_000, 12_000, 16_000, 30_000, 179_999] {
+                self.rt.links_due(UptimeMs(at + delta));
+                self.pass(at + delta);
+                assert_eq!(self.deadline(at + delta), Some(at + 180_000));
+                assert_eq!(self.state(), LinkState::Pending);
+                assert!(self.incident().is_none() && self.owner_inbox().is_empty());
+                assert_eq!(self.actions(), before);
+                assert_eq!(self.unread(), ids);
+            }
+            for delta in [180_000, 180_001, 360_000] {
+                self.rt.links_due(UptimeMs(at + delta));
+                self.pass(at + delta);
+                assert_eq!(self.state(), LinkState::Unverified);
+                assert_eq!(self.deadline(at + delta), None);
+                let incident = self.incident().unwrap();
+                assert!(incident.noticed && !incident.relaunched);
+                assert_eq!(self.owner_inbox().len(), 1);
+                assert!(self.owner_inbox()[0].body.contains("not proof of failure"));
+                assert_eq!(self.live(|live| live.pane_id.clone()), self.pane);
+                assert_eq!(self.task(), task);
+                assert_eq!(self.unread(), ids);
+                assert_eq!(self.actions(), before);
+                assert!(!self.rt.slots()[&self.key].told_unread);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn early_start_delivers_once_ms() {
+        let r = Run::timed_worker();
+        let id = r.unread()[0];
+        let conn = r.ready();
+        assert_eq!(r.first(), NotNeeded);
+        assert_eq!(r.unread(), [id]);
+        assert!(!r.live(|live| live.has_read || live.session_used));
+        assert!(r.rt.board.ledger().turn_under_way(r.key.member).unwrap().is_none());
+        r.wait_for_settle(0);
+        r.pointer(1_500);
+        r.enter(1_800);
+        assert_eq!(r.deadline(1_800), Some(5_800));
+        r.status(Working);
+        r.fresh_head(&conn.0, "early");
+        r.healthy_done();
+        r.pass(5_800);
+        assert_eq!(r.actions(), [Step::TypeLine { upto: id }, Step::PressEnter]);
+        assert_eq!(r.first(), NotNeeded);
+    }
+
+    #[tokio::test]
+    async fn second_assignment_after_acceptance_ms() {
+        let mut r = Run::timed_worker();
+        r.timed_submit();
+        let old = r.ready();
+        r.status(Working);
+        r.fresh_head(&old.0, "a");
+        r.call(&old.0, "finish", BoardCall::TaskFinish { task_id: None, result: "finished".into() }).unwrap();
+        r.healthy_done();
+        let task_id = cf_proto::board::task_label(r.key.task.unwrap());
+        r.rt.handle(None, Some(&r.project.slug), None, None, BoardCall::TaskAccept { task_id }).unwrap();
+        assert_eq!(r.task().state, TaskState::Finished);
+        let ledger = r.rt.board.ledger();
+        assert!(ledger.run_grant_lookup("rg-test").unwrap().unwrap().revoked_at_ms.is_some());
+
+        // The fixture installs B under a new pane and pass on the same host.
+        let worker = ledger.member(r.key.member).unwrap().unwrap();
+        let previous = (r.key, r.pane.clone());
+        r.key = routed_task_on(&r.rt, &r.project, &worker);
+        r.grant = "rg-next";
+        (r.pane, r.pid) = Run::install(&r.rt, &r.project, r.key, r.role, r.grant, 8);
+        assert_ne!(r.key.task, previous.0.task);
+        assert_ne!(r.pane, previous.1);
+        r.timed_door(DeliveryDoor::TypedLine { enter_after_ms: 300 });
+        let b = r.queue("b");
+        let stale = r.rt.handle_member(&old.0, Some("rg-test"), None, None, Some("late"), BoardCall::Inbox);
+        assert_eq!(stale.unwrap_err().code(), "pane-gone");
+        assert_eq!((r.state(), r.first()), (LinkState::Pending, Unused));
+        r.timed_submit();
+        let new = r.ready();
+        old.1.close();
+        r.rt.member_closed(&old.0);
+        assert_eq!(r.state(), LinkState::Ready);
+        assert_eq!(r.unread(), [b]);
+        r.status(Working);
+        r.fresh_head(&new.0, "b");
+        assert_eq!(r.first(), Done);
+    }
+
+    #[tokio::test]
+    async fn on_demand_start_delivers_once_ms() {
+        for proof in ["before Enter", "during turn", "proof only", "after Done"] {
+            let r = Run::timed_worker();
+            r.timed_line();
+            let before = (proof == "before Enter").then(|| r.ready());
+            r.enter(1_800);
+            r.status(Working);
+            let during = (proof == "during turn").then(|| r.ready());
+            assert_eq!(r.first(), Submitted { at: UptimeMs(1_800) });
+            if let Some(conn) = before.or(during) {
+                r.pass(1_801);
+                assert_eq!(r.actions().len(), 2);
+                r.fresh_head(&conn.0, "first");
+                assert_eq!(r.first(), Done);
+                r.healthy_done();
+                assert_eq!(r.task().said.as_deref(), Some("done"));
+            } else {
+                // No receipt in either case. Only the turn with proof at
+                // Done may supply its words, even if both are Ready later.
+                let pending = proof == "after Done";
+                if !pending {
+                    r.ready();
+                }
+                let end = r.done();
+                assert_eq!(end.failed, pending);
+                if pending {
+                    r.ready();
+                }
+                r.callback(end, Some("late"));
+                assert_eq!(r.task().said.as_deref(), (!pending).then_some("late"));
+                r.queue("coordinator");
+                let head = r.note(r.key, Party::Person, "new head");
+                assert_eq!(r.rt.next_unread(r.key), Some(head));
+                r.rt.on_session_switched(r.key, "cleared");
+                r.ready();
+                r.attempts_frozen(1_800);
+                assert_eq!(r.first(), Submitted { at: UptimeMs(1_800) });
+                assert_eq!(r.deadline(1_800), None);
+            }
+            assert_eq!(r.actions().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn on_demand_known_session_one_run_ms() {
+        for result in [Some(true), Some(false), None] {
+            let r = Run::timed_worker();
+            r.timed_door(Run::queue_door(30_000));
+            r.live(|live| live.session_heard("current"));
+            r.wait_for_settle(0);
+            r.pass(1_500);
+            let only = [Step::Run { session: "current".into(), upto: r.unread()[0] }];
+            assert_eq!(r.actions(), only);
+            assert_eq!(r.first(), Submitted { at: UptimeMs(1_500) });
+            assert!(r.live(|live| live.command_running));
+            r.rt.command_ended(r.key, &r.pane, result, None);
+            assert!(!r.live(|live| live.command_running));
+            // command_ended uses host uptime. Capture the ordinary grace
+            // deadline from Telling, separately from the reservation clock.
+            let grace = r.telling().next_deadline_ms(1_500);
+            assert_eq!(grace.is_some(), result != Some(false));
+            for at in [1_500, 1_800, 31_499, 31_500] {
+                r.pass(at);
+                assert_eq!(r.deadline(at), Some(181_500));
+                assert_eq!(r.actions(), only);
+            }
+            let conn = r.ready();
+            let expiry = grace.unwrap_or(31_500);
+            r.pass(expiry);
+            assert_eq!(r.actions(), only);
+            assert_eq!(r.deadline(expiry), None);
+            r.status(Working);
+            r.fresh_head(&conn.0, "queued");
+            assert_eq!(r.first(), Done);
+        }
+        let r = Run::timed_worker();
+        r.timed_door(Run::queue_door(30_000));
+        r.live(|live| live.session_used = true); // resumed, no active session heard
+        r.timed_submit();
+        r.status(Working);
+        r.fresh_head(&r.ready().0, "resumed");
+        assert_eq!(r.first(), Done);
+    }
+
+    #[tokio::test]
+    async fn never_binds_unverified_once_ms() {
+        for (bound_only, key) in
+            [(false, None), (true, None), (false, Some(b"\r".as_slice())), (true, Some(b"\x1b[13u"))]
+        {
+            let r = Run::timed_worker();
+            // The child answered initialize, but never confirmed Ready.
+            let bound = bound_only.then(|| r.bind(None));
+            r.queue("m2");
+            let ids = r.unread();
+            let at = if let Some(key) = key {
+                r.wait_for_settle(0);
+                r.pass(1_500);
+                assert_eq!(r.actions(), [Step::TypeLine { upto: ids[0] }]);
+                r.keys(1_621, key);
+                r.keys(1_700, b"\r");
+                r.pass(1_800);
+                assert_eq!(r.actions().len(), 1);
+                1_621
+            } else {
+                r.timed_submit();
+                1_800
+            };
+            r.expires_once(at);
+            let conn = if let Some(conn) = bound {
+                r.rt.ready_member(&conn.0).unwrap();
+                conn
+            } else {
+                r.ready()
+            };
+            r.pass(at + 360_001);
+            assert_eq!(r.actions().len(), 1 + usize::from(key.is_none()));
+            assert_eq!(r.unread(), ids);
+            assert_eq!(r.first(), Submitted { at: UptimeMs(at) });
+            assert!(r.incident().unwrap().noticed);
+            r.status(Working);
+            r.fresh_head(&conn.0, "late");
+            assert_eq!(r.first(), Done);
+        }
+    }
+
+    fn lost_until_notice(r: &Run, loss: LinkLoss) {
+        let ids = r.unread();
+        let writes = r.actions();
+        let task = r.task();
+        let lost = r.live(|live| live.link.as_ref().unwrap().lost_at.unwrap().as_u64());
+        assert_eq!(r.state(), LinkState::Lost(loss));
+        assert_eq!(r.deadline(lost), Some(lost + 2_000));
+        for delta in [0, 1_999, 2_000, 2_001] {
+            r.rt.links_due(UptimeMs(lost + delta));
+            r.pass(lost + delta);
+            assert_eq!(r.actions(), writes);
+            assert_eq!(r.unread(), ids);
+            assert_eq!(r.task(), task);
+            assert_eq!(r.owner_inbox().len(), usize::from(delta >= 2_000));
+            assert_eq!(r.incident().unwrap().noticed, delta >= 2_000);
+            assert!(!r.rt.slots()[&r.key].told_unread);
+        }
+        assert!(r.owner_inbox()[0].body.contains("lost its board connection"));
+    }
+
+    #[tokio::test]
+    async fn missing_member_context_under_pane_ms() {
+        let r = Run::timed_worker();
+        r.wait_for_settle(0);
+        r.fault();
+        r.pass(1_500);
+        r.pass(1_800);
+        assert!(r.actions().is_empty());
+        assert_eq!(r.first(), Unused);
+        lost_until_notice(&r, LinkLoss::MemberContextMissing);
+    }
+
+    #[tokio::test]
+    async fn bad_context_never_person_ms() {
+        use cf_proto::HostErrorCode as Code;
+        for (pass, role, code, loss) in [
+            ("rg-test", None, Code::MemberContextMissing, LinkLoss::MemberContextMissing),
+            ("wrong", Some(MemberRole::Worker), Code::GrantInvalid, LinkLoss::GrantInvalid),
+            ("rg-test", Some(MemberRole::Chief), Code::ScopeMismatch, LinkLoss::ScopeMismatch),
+        ] {
+            let r = Run::timed_worker();
+            let result = r.rt.bind_member(r.pid, LinkConn::new(), Some(pass.into()), role, None);
+            assert_eq!(result.err(), Some(code));
+            for at in [1_499, 1_500, 1_800] {
+                r.pass(at);
+                assert!(r.actions().is_empty());
+            }
+            lost_until_notice(&r, loss);
+            assert!(r.rt.board.ledger().unread_for_person(r.project.id).unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn loss_after_line_no_enter_no_retry_ms() {
+        for change in ["none", "edit", "clear", "session"] {
+            let r = Run::timed_worker();
+            r.queue("next");
+            r.timed_line();
+            r.fault();
+            r.pass(1_800);
+            assert_eq!(r.actions().len(), 1);
+            let lost = r.live(|live| live.link.as_ref().unwrap().lost_at.unwrap().as_u64());
+            match change {
+                "edit" => r.keys(lost, b"\x7f"),
+                "clear" => r.keys(lost, b"\x15"),
+                "session" => r.rt.on_session_switched(r.key, "new"),
+                _ => {}
+            }
+            r.pass(lost + 1_999);
+            assert_eq!(r.actions().len(), 1);
+            let conn = r.ready();
+            let at = lost + 2_000;
+            r.rt.links_due(UptimeMs(at));
+            assert!(r.owner_inbox().is_empty());
+            if change == "none" {
+                let (_, id) = sibling(&r);
+                let ledger = r.rt.board.ledger();
+                ledger.turn_cut(r.key.member, 1, Some(id), text::CutBy::Host.code()).unwrap();
+                r.step(at);
+                assert_eq!(r.actions().len(), 1);
+                ledger.turn_ended(r.key.member).unwrap();
+                r.enter(at + 1);
+                assert_eq!(r.first(), Submitted { at: UptimeMs(at + 1) });
+                let again = r.close(&conn).as_u64();
+                r.pass(again + 1_999);
+                r.ready();
+                r.rt.links_due(UptimeMs(again + 2_000));
+                r.attempts_frozen(again + 2_000);
+                assert_eq!(r.actions().len(), 2);
+            } else {
+                assert_eq!(r.first(), Cancelled);
+                assert_eq!(r.deadline(at), None);
+                assert_eq!(r.shown(), Some(cf_proto::BoardLinkState::PromptHeld));
+                r.status(Working);
+                r.fresh_head(&conn.0, "person");
+                r.healthy_done();
+                assert_eq!(r.first(), Done);
+                assert!(r.telling().prompt_held());
+                r.rt.links_due(UptimeMs(at + 180_000));
+                r.pass(at + 180_000);
+                assert_eq!(r.actions().len(), 1);
+                assert!(r.owner_inbox().is_empty());
+            }
+        }
+
+        // A mismatch also blocks the board's Enter. A person's own
+        // Enter on the original line still counts, even before recovery.
+        let r = Run::timed_worker();
+        r.timed_line();
+        let wrong = r.rt.bind_member(r.pid, LinkConn::new(), Some(r.grant.into()), Some(MemberRole::Chief), None);
+        assert_eq!(wrong.err(), Some(cf_proto::HostErrorCode::ScopeMismatch));
+        assert_eq!(r.state(), LinkState::Lost(LinkLoss::ScopeMismatch));
+        r.pass(1_800);
+        assert_eq!(r.actions().len(), 1);
+        let at = r.live(|live| live.link.as_ref().unwrap().lost_at.unwrap().as_u64());
+        r.keys(at, b"\x1b[13u");
+        assert_eq!(r.first(), Submitted { at: UptimeMs(at) });
+        assert!(!r.telling().prompt_held());
+        r.ready();
+        r.rt.links_due(UptimeMs(at + 2_000));
+        r.attempts_frozen(at + 2_000);
+        assert_eq!(r.actions().len(), 1);
+
+        // A Ready socket closes while its first Enter is owed. Working
+        // races the new proof. A stale EOF cannot undo the replacement.
+        let r = Run::timed_worker();
+        r.timed_line();
+        let old = r.ready();
+        let lost = r.close(&old).as_u64();
+        r.pass(lost);
+        r.status(Working);
+        let current = r.ready();
+        r.rt.member_closed(&old.0);
+        r.pass(lost + 1);
+        assert_eq!(r.actions().len(), 1);
+        assert_eq!(r.state(), LinkState::Ready);
+        r.fresh_head(&current.0, "background");
+        r.healthy_done();
+        r.pass(lost + 2_000);
+        assert!(r.telling().prompt_held());
+        assert_eq!(r.actions().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reconnect_delivers_once_in_order_ms() {
+        let r = Run::timed_worker();
+        r.queue("m2");
+        r.queue("m3");
+        let ids = r.unread();
+        let old = r.ready();
+        let lost = r.close(&old).as_u64();
+        r.rt.links_due(UptimeMs(lost + 1_999));
+        r.pass(lost + 1_999);
+        let current = r.reconnect(Some(old.1.id));
+        assert!(r.actions().is_empty());
+        assert_eq!(r.unread(), ids);
+        assert!(!r.incident().unwrap().noticed);
+        let mut at = lost + 2_000;
+        r.rt.links_due(UptimeMs(at));
+        for (index, op) in ["m1", "m2", "m3"].into_iter().enumerate() {
+            assert_eq!(r.unread(), ids[index..]);
+            r.pointer(at);
+            r.enter(at + 300);
+            r.status(Working);
+            r.fresh_head(&current.0, op);
+            r.pass(at + 301);
+            assert_eq!(r.actions().len(), 2 * (index + 1));
+            if index < 2 {
+                r.idle_again(at + 500);
+                at += 2_000;
+            }
+        }
+        assert_eq!(r.inbox_calls.get(), 3);
+        assert!(r.owner_inbox().is_empty());
+
+        // With the first submission still outstanding, neither the loss
+        // nor the new proof grants the Enter retries of an ordinary turn.
+        let r = Run::timed_worker();
+        r.timed_submit();
+        let old = r.ready();
+        let lost = r.close(&old).as_u64();
+        let current = r.reconnect(Some(old.1.id));
+        r.attempts_frozen(lost);
+        assert_eq!(r.actions().len(), 2);
+        r.status(Working);
+        r.fresh_head(&current.0, "owed");
+        assert_eq!(r.first(), Done);
+    }
+
+    #[tokio::test]
+    async fn genuine_refusals_keep_link_ms() {
+        let r = Run::timed_worker();
+        r.timed_submit();
+        r.status(Working);
+        let conn = r.ready();
+        let before = r.unread();
+        for (op, call, code) in [
+            ("missing", BoardCall::TaskShow { task_id: Some("T-999".into()) }, "not-found"),
+            ("finish", BoardCall::TaskFinish { task_id: None, result: "done".into() }, "refused"),
+        ] {
+            assert_eq!(r.call(&conn.0, op, call).unwrap_err().code(), code);
+            assert_eq!(r.state(), LinkState::Ready);
+            assert!(r.incident().is_none());
+            assert_eq!(r.unread(), before);
+            assert_eq!(r.first(), Submitted { at: UptimeMs(1_800) });
+        }
+        r.rt.links_due(UptimeMs(181_800));
+        r.pass(181_800);
+        assert!(r.owner_inbox().is_empty());
+        assert_eq!(r.actions().len(), 2);
+        r.fresh_head(&conn.0, "accepted");
+    }
+
+    #[tokio::test]
+    async fn host_unreachable_or_old_host_ms() {
+        // Neither transport failure gives this host an attributable bind
+        // or fault. Exercise that silence on the command path, including
+        // a timeout, with the original reservation as the sole time origin.
+        let r = Run::timed_worker();
+        r.timed_door(Run::queue_door(30_000));
+        r.live(|live| live.session_heard("current"));
+        r.wait_for_settle(0);
+        r.pass(1_500);
+        assert_eq!(r.actions(), [Step::Run { session: "current".into(), upto: r.unread()[0] }]);
+        r.rt.command_ended(r.key, &r.pane, None, None);
+        r.queue("second");
+        r.expires_once(1_500);
+        assert_eq!(r.rt.panes.list().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn eof_while_idle_holds_with_one_notice_ms() {
+        let r = Run::timed_worker();
+        let ids = [r.queue("m2"), r.queue("m3"), r.queue("m4")];
+        let conn = r.ready();
+        r.wait_for_settle(0);
+        r.pointer(1_500);
+        r.enter(1_800);
+        r.status(Working);
+        r.fresh_head(&conn.0, "m1");
+        r.idle_again(2_000);
+        assert_eq!(r.unread(), ids);
+        r.close(&conn);
+        r.pass(3_500);
+        assert_eq!(r.actions().len(), 2);
+        lost_until_notice(&r, LinkLoss::ConnectionClosed);
+        assert_eq!(r.unread(), ids);
+    }
+
+    #[tokio::test]
+    async fn bind_and_ready_change_nothing_ms() {
+        let r = Run::timed_worker();
+        r.queue("m2");
+        r.timed_submit();
+        let ledger = r.rt.board.ledger();
+        let task = r.task();
+        let ids = r.unread();
+        let telling = r.telling();
+        let scope = format!("m:{}:t:{}", r.key.member, task.id);
+        let unchanged = || {
+            assert_eq!(r.task(), task);
+            assert_eq!(r.unread(), ids);
+            assert_eq!(r.telling(), telling);
+            assert_eq!(r.first(), Submitted { at: UptimeMs(1_800) });
+            assert!(ledger.operation_receipt_get(&scope, "read").unwrap().is_none());
+            assert!(ledger.turn_under_way(r.key.member).unwrap().is_none());
+            assert!(ledger.conversation_of(r.key.member, r.key.task).unwrap().is_none());
+            assert!(r.rt.board.active_cooldown(r.key.member).unwrap().is_none());
+            r.live(|live| {
+                assert!(!live.has_read && !live.session_used && live.briefed);
+                assert!(live.read_this_turn.is_none() && live.early_read.is_none());
+                assert!(live.quota_error_until_ms.is_none() && !live.quota_recover_on_unread);
+                assert_eq!((live.brief_revision, live.healthy_turns), (0, 0));
+            });
+        };
+        let bound = r.bind(None);
+        assert_eq!(r.state(), LinkState::Pending);
+        r.rt.links_due(UptimeMs(181_799));
+        assert_eq!(r.deadline(181_799), Some(181_800));
+        unchanged();
+        r.rt.ready_member(&bound.0).unwrap();
+        r.rt.links_due(UptimeMs(181_800));
+        r.pass(181_800);
+        assert_eq!(r.state(), LinkState::Ready);
+        assert_eq!(r.deadline(181_800), None);
+        assert!(r.incident().is_none() && r.owner_inbox().is_empty());
+        unchanged();
+        r.status(Working);
+        r.fresh_head(&bound.0, "read");
+        assert!(ledger.operation_receipt_get(&scope, "read").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn standing_seat_first_attempt_once_ms() {
+        let eligible = |r: &Run, at| {
+            assert!(r.actions().is_empty());
+            assert_eq!(r.first(), Unused);
+            r.pointer(at);
+            r.enter(at + 300);
+            assert_eq!(r.first(), Submitted { at: UptimeMs(at + 300) });
+            assert_eq!(r.deadline(at + 300), Some(at + 180_300));
+            r.rt.links_due(UptimeMs(at + 180_299));
+            r.pass(at + 180_299);
+            assert_eq!(r.actions().len(), 2);
+            assert_eq!(r.state(), LinkState::Pending);
+            assert!(r.incident().is_none());
+        };
+        for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel] {
+            let r = Run::new(role);
+            r.timed_door(DeliveryDoor::TypedLine { enter_after_ms: 300 });
+            r.wait_for_settle(0);
+            r.pass(1_500);
+            r.rt.links_due(UptimeMs(180_001));
+            r.pass(180_001);
+            assert_eq!(r.deadline(180_001), None);
+            r.queue("first");
+            eligible(&r, 180_002);
+        }
+
+        for hold in ["stop", "handoff", "unassigned", "draft"] {
+            let r = Run::timed_worker();
+            let ledger = r.rt.board.ledger();
+            let task = r.key.task.unwrap();
+            match hold {
+                "stop" => {
+                    r.rt.slots().get_mut(&r.key).unwrap().stop_guard =
+                        Some(StopGuard { pane_id: "prior".into(), run_gen: 6, state: StopState::Ending });
+                }
+                "handoff" => ledger.pending_handoff_set(task, r.key.member, r.owner, "held", 1).unwrap(),
+                "unassigned" => ledger.task_set_assignee(task, None, 2).unwrap(),
+                _ => r.keys(1, b"draft"),
+            }
+            r.pass(1_500);
+            r.rt.links_due(UptimeMs(200_000));
+            r.pass(200_000);
+            assert!(r.incident().is_none());
+            match hold {
+                "stop" => r.rt.slots().get_mut(&r.key).unwrap().stop_guard = None,
+                "handoff" => ledger.pending_handoff_clear(task).unwrap(),
+                "unassigned" => ledger.task_set_assignee(task, Some(r.key.member), 3).unwrap(),
+                _ => {
+                    r.keys(200_000, b"\x15");
+                    assert_eq!(r.deadline(200_000), Some(210_000));
+                    r.pass(209_999);
+                }
+            }
+            eligible(&r, if hold == "draft" { 210_000 } else { 200_001 });
+        }
+    }
+
+    #[tokio::test]
+    async fn verified_idle_delivery_ordinary_ms() {
+        for verified_first in [true, false] {
+            let r = Run::timed_worker();
+            let second = r.queue("m2");
+            let third = r.queue("m3");
+            let conn = if verified_first {
+                let conn = r.ready();
+                r.wait_for_settle(0);
+                r.pointer(1_500);
+                r.enter(1_800);
+                conn
+            } else {
+                r.timed_submit();
+                r.ready()
+            };
+            r.status(Working);
+            r.fresh_head(&conn.0, "m1");
+            assert_eq!(r.first(), if verified_first { NotNeeded } else { Done });
+
+            // Miss m2 once. Exactly one tell-again, with the same Enter
+            // delay, can reach it. Its receipt gives m3 a fresh budget.
+            r.idle_again(2_000);
+            r.pointer(3_500);
+            r.enter(3_800);
+            r.status(Working);
+            r.idle_again(4_000);
+            assert_eq!(r.telling().told(), (Some(second), 0));
+            r.pointer(5_500);
+            assert_eq!(r.telling().told(), (Some(second), 1));
+            r.enter(5_800);
+            r.status(Working);
+            r.pass(5_801);
+            assert!(r.owner_inbox().is_empty());
+            r.fresh_head(&conn.0, "m2");
+            r.idle_again(6_000);
+            r.pointer(7_500);
+            assert_eq!(r.telling().told(), (Some(third), 0));
+            r.enter(7_800);
+            r.status(Working);
+            r.fresh_head(&conn.0, "m3");
+            assert_eq!(r.inbox_calls.get(), 3);
+            assert_eq!(r.actions().len(), 8);
+            assert!(r.unread().is_empty() && r.owner_inbox().is_empty());
+
+            // A later line that never starts gets three more Enters.
+            // At +16 s it is stuck. There is no first-turn extension.
+            r.queue("no turn");
+            r.idle_again(8_000);
+            r.pointer(9_500);
+            r.enter(9_800);
+            for due in [13_800, 17_800, 21_800, 25_800] {
+                let before = r.actions();
+                r.pass(due - 1);
+                assert_eq!(r.actions(), before);
+                assert_eq!(r.deadline(due - 1), Some(due));
+                assert!(r.owner_inbox().is_empty());
+                if due < 25_800 {
+                    r.enter(due);
+                } else {
+                    r.pass(due);
+                    assert_eq!(r.actions(), before);
+                }
+            }
+            assert_eq!(r.actions().len(), 13);
+            assert_eq!(r.rt.slots()[&r.key].told_kind, Some(GaveUp::Stuck));
+            r.pass(189_800);
+            assert_eq!(r.owner_inbox().len(), 1);
+            assert_eq!(r.actions().len(), 13);
+            assert_eq!(r.state(), LinkState::Ready);
+            assert!(r.incident().is_none());
+        }
+    }
+
+    /// BC-A30, the deterministic host half. Each stage checks actual message
+    /// acknowledgements; operation-receipt rows can include replays.
+    struct Five {
+        run: Run,
+        ids: Vec<i64>,
+        task: cf_ledger::Task,
+        receipts: HashSet<i64>,
+    }
+
+    impl Five {
+        fn start(words: Option<&str>) -> (Self, Connection) {
+            let r = Run::worker();
+            for body in ["m2", "m3", "m4", "m5"] {
+                r.queue(body);
+            }
+            let conn = r.ready();
+            let mut s = Self { ids: r.unread(), task: r.task(), run: r, receipts: HashSet::new() };
+            assert_eq!(s.ids.len(), 5);
+            s.notify(1_000);
+            s.fresh(&conn.0, "m1");
+            let end = s.run.done();
+            s.check(None, true, None);
+            s.run.callback(end, words);
+            s.task.said = words.map(str::to_owned);
+            s.check(None, false, None); // B1
+            s.notify(2_000); // B2
+            (s, conn)
+        }
+
+        fn check(&self, told: Option<i64>, checking: bool, noticed: Option<bool>) {
+            let r = &self.run;
+            let ledger = r.rt.board.ledger();
+            assert_eq!(r.unread(), self.ids[self.receipts.len()..]);
+            for &id in &self.ids {
+                let message = ledger.message(id).unwrap().unwrap();
+                assert_eq!(message.read_at_ms.is_some(), self.receipts.contains(&id));
+                assert!(!message.said_unreached);
+            }
+            assert_eq!(r.task(), self.task);
+            assert_eq!(r.rt.board.owner_of(&self.task).unwrap(), Party::Member(r.owner));
+            assert!(ledger.unanswered_questions_from(r.key.member).unwrap().is_empty());
+            assert!(ledger.pending_handoff_get(self.task.id).unwrap().is_none());
+            assert!(r.rt.board.active_cooldown(r.key.member).unwrap().is_none());
+            assert!(ledger.unread_for_person(r.project.id).unwrap().is_empty());
+            assert_eq!(r.rt.panes.list().len(), 1);
+            let owner = r.owner_inbox();
+            assert_eq!(owner.len(), usize::from(noticed == Some(true)));
+            if let Some(msg) = owner.first() {
+                assert_eq!(msg.to, Party::Member(r.owner));
+                assert!(msg.body.contains("lost its board connection"));
+            }
+            let slots = r.rt.slots();
+            let slot = &slots[&r.key];
+            let live = slot.live.as_ref().unwrap();
+            assert_eq!(live.pane_id, r.pane);
+            assert_eq!(live.run_gen(), Some(7));
+            assert_eq!(live.first, NotNeeded);
+            assert_eq!(live.telling.told(), (told, 0));
+            assert_eq!(live.refusal_check, checking);
+            assert!(!live.error_check && !live.command_running && !live.quota_recover_on_unread);
+            assert!(live.quota_error_until_ms.is_none());
+            assert_eq!((slot.told_unread, slot.told_kind, slot.newest_seen), (false, None, self.ids.last().copied()));
+            assert_eq!(slot.link_incident.map(|incident| incident.noticed), noticed);
+            assert!(slot.link_incident.is_none_or(|incident| !incident.relaunched));
+            assert!(!slot.moving && slot.move_to_backup_at_rest.is_none());
+        }
+
+        fn notify(&self, at: u64) {
+            let r = &self.run;
+            let before = r.actions().len();
+            let head = self.ids[self.receipts.len()];
+            r.pass(at);
+            r.pass(at + 300);
+            assert_eq!(r.actions()[before..], [Step::TypeLine { upto: head }, Step::PressEnter]);
+            r.status(Working);
+            self.check(Some(head), false, r.incident().map(|inc| inc.noticed));
+        }
+
+        fn fresh(&mut self, scope: &BoundMember, op: &str) -> cf_proto::board::MessageView {
+            let id = self.ids[self.receipts.len()];
+            let msg = self.run.read(scope, op, false);
+            assert_eq!(msg.id, cf_proto::board::message_label(id));
+            assert!(self.receipts.insert(id));
+            assert_eq!(msg.body, format!("m{}", self.receipts.len()));
+            let marker = self.run.rt.board.ledger().turn_under_way(self.run.key.member).unwrap().unwrap();
+            assert_eq!(marker.1, Some(id));
+            self.check(None, false, None);
+            msg
+        }
+
+        fn unavailable(&self, old: &Connection) -> UptimeMs {
+            let r = &self.run;
+            let at = r.close(old);
+            // B3
+            self.check(Some(self.ids[1]), false, Some(false));
+            // The real child's unavailable socket and its uncertainty words
+            // belong to BL. Here no reconnect is delivered until the barrier.
+            for (op, call) in
+                [("m2", BoardCall::Inbox), ("question", BoardCall::Ask { task_id: None, question: "which?".into() })]
+            {
+                assert_eq!(r.call(&old.0, op, call).unwrap_err().code(), "connection-replaced");
+                r.pass(2_450);
+                self.check(Some(self.ids[1]), false, Some(false));
+            }
+            at
+        }
+
+        fn failed_done(&self) -> TurnEnd {
+            let end = self.run.done();
+            assert!(end.refusal_first && end.failed);
+            self.check(Some(self.ids[1]), true, Some(false)); // B4
+            assert!(self.run.rt.board.ledger().turn_under_way(self.run.key.member).unwrap().is_none());
+            end
+        }
+
+        fn counts(&self) -> (usize, usize, usize, usize, usize) {
+            let r = &self.run;
+            let actions = r.actions();
+            let pointers = actions.iter().filter(|s| matches!(s, Step::TypeLine { .. })).count();
+            assert_eq!(pointers, actions.iter().filter(|s| **s == Step::PressEnter).count());
+            assert_eq!(actions.len(), pointers * 2);
+            let owner = r.owner_inbox();
+            let notices = owner.iter().filter(|m| m.body.contains("board connection")).count();
+            (pointers, r.inbox_calls.get(), self.receipts.len(), notices, owner.len() - notices)
+        }
+    }
+
+    fn recover_inside_settle(words: Option<&str>) {
+        let (mut s, old) = Five::start(words);
+        let at = s.unavailable(&old);
+        let end = s.failed_done();
+        s.run.rt.links_due(at.saturating_add_ms(499));
+        let conn = s.run.reconnect(Some(old.1.id));
+        s.check(None, true, Some(false)); // B5
+        s.run.pass(2_500);
+        assert_eq!(s.run.actions().len(), 4);
+        s.run.callback(end, Some("failed words"));
+        s.check(None, false, Some(false)); // B6
+        s.run.rt.links_due(at.saturating_add_ms(2_000));
+        for n in 2..=5 {
+            s.notify(1_000 + n * 1_000); // B7 and later
+            let msg = s.fresh(&conn.0, &format!("m{n}"));
+            if n == 2 {
+                let mut replay = s.run.read(&conn.0, "replay", true);
+                assert!(replay.read_at_ms.is_some());
+                replay.read_at_ms = msg.read_at_ms;
+                assert_eq!(replay, msg);
+                s.run.pass(3_900);
+                s.check(None, false, None);
+            }
+            if n < 5 {
+                let end = s.run.done();
+                assert!(!end.failed);
+                s.run.callback(end, Some("later words"));
+                s.task.said.get_or_insert_with(|| "later words".into());
+                s.check(None, false, None);
+            }
+        }
+        let counts = s.counts();
+        assert_eq!(counts, (6, 7, 5, 0, 0));
+        let heads: Vec<_> = s
+            .run
+            .actions()
+            .into_iter()
+            .filter_map(|step| match step {
+                Step::TypeLine { upto } => Some(upto),
+                _ => None,
+            })
+            .collect();
+        let mut order = s.ids.clone();
+        order.insert(2, s.ids[1]);
+        assert_eq!(heads, order);
+        eprintln!("R (pointers, Inbox calls, fresh receipts, notices, NotReached) = {counts:?}");
+    }
+
+    fn still_lost_at_settle() {
+        let (s, old) = Five::start(Some("initial"));
+        let at = s.unavailable(&old);
+        let end = s.failed_done();
+        s.run.callback(end, Some("failed words"));
+        s.run.rt.links_due(at.saturating_add_ms(1_999));
+        s.check(Some(s.ids[1]), false, Some(false));
+        s.run.rt.links_due(at.saturating_add_ms(2_000));
+        s.run.pass(6_000);
+        s.run.rt.links_due(at.saturating_add_ms(2_001));
+        s.check(Some(s.ids[1]), false, Some(true));
+        let counts = s.counts();
+        assert_eq!(counts, (2, 2, 1, 1, 0));
+        eprintln!("N at settle (pointers, Inbox calls, fresh receipts, notices, NotReached) = {counts:?}");
+    }
+
+    fn reconnect_first_try() {
+        let (mut s, old) = Five::start(None);
+        let at = s.run.close(&old);
+        assert_eq!(s.run.call(&old.0, "m2", BoardCall::Inbox).unwrap_err().code(), "connection-replaced");
+        let (scope, _) = s.run.reconnect(Some(old.1.id));
+        let second = s.fresh(&scope, "m2");
+        assert_eq!(s.run.read(&scope, "m2", false), second); // stored reply, not another commit
+        let end = s.run.done();
+        assert!(!end.failed);
+        s.run.callback(end, Some("second"));
+        s.task.said = Some("second".into());
+        s.run.rt.links_due(at.saturating_add_ms(2_000));
+        s.check(None, false, None);
+        // Four host calls: m1, the failed request, its retry, and the stored-reply control.
+        assert_eq!(s.counts(), (2, 4, 2, 0, 0));
+    }
+
+    fn swap_before_close() {
+        for current_read in [false, true] {
+            let (mut s, old) = Five::start(Some("initial"));
+            let conn = s.run.ready();
+            let mut changes = s.run.rt.subscribe();
+            let before = s.run.telling();
+            // The previous status already left a permit. Park an observer
+            // after consuming it to detect even a wake without an announcement.
+            let rt = Arc::clone(&s.run.rt);
+            let mut prior = std::pin::pin!(rt.wake.notified());
+            assert!(prior.as_mut().enable());
+            let mut wake = std::pin::pin!(rt.wake.notified());
+            assert!(!wake.as_mut().enable());
+            for call in [BoardCall::Inbox, BoardCall::Ask { task_id: None, question: "which?".into() }] {
+                assert_eq!(s.run.call(&old.0, "stale", call).unwrap_err().code(), "connection-replaced");
+            }
+            old.1.close();
+            s.run.rt.member_closed(&old.0);
+            assert!(changes.try_recv().is_err());
+            assert!(!wake.as_mut().enable());
+            assert_eq!(s.run.telling(), before);
+            assert_eq!(s.run.live(|live| live.link.as_ref().unwrap().losses), 0);
+            s.check(Some(s.ids[1]), false, None);
+            if current_read {
+                s.fresh(&conn.0, "current");
+            }
+            let end = s.run.done();
+            assert!(!end.failed);
+            s.run.callback(end, Some("other"));
+            if current_read {
+                s.check(None, false, None);
+            } else {
+                s.check(Some(s.ids[1]), false, None);
+                miss(&s.run, 3_000);
+                assert_eq!(s.run.telling().told(), (Some(s.ids[1]), 1));
+                assert_eq!(s.run.owner_inbox().len(), 1);
+                assert_eq!(s.run.rt.slots()[&s.run.key].told_kind, Some(GaveUp::NotRead));
+            }
+        }
+    }
+
+    fn healthy_late_end() {
+        let r = Run::worker();
+        let conn = r.ready();
+        r.status(Working);
+        r.read(&conn.0, "m1", false);
+        let end = r.done();
+        assert!(!end.failed);
+        let at = r.close(&conn);
+        r.rt.links_due(at.saturating_add_ms(499));
+        r.callback(end, Some("healthy"));
+        assert!(r.task().nudged);
+        assert_eq!(r.task().said.as_deref(), Some("healthy"));
+        assert!(r.owner_inbox().is_empty());
+        assert_eq!(r.rt.board.ledger().unread_for_member(r.key.member).unwrap()[0].kind, MessageKind::Nudge);
+    }
+
+    fn lead_write_in_loss() {
+        let (s, old) = Five::start(Some("initial"));
+        s.unavailable(&old);
+        let end = s.failed_done();
+        let r = &s.run;
+        r.callback(end, Some("failed"));
+        let (other, _) = sibling(r);
+        let extra = r.queue("write");
+        r.pass(3_000);
+        assert_eq!(r.rt.slots()[&r.key].newest_seen, s.ids.last().copied());
+        assert_eq!(s.counts(), (2, 2, 1, 0, 0));
+        r.ready();
+        r.rt.more_may_have_arrived(r.key);
+        assert_eq!(r.rt.slots()[&r.key].newest_seen, Some(extra));
+        miss(r, 4_000);
+        r.rt.more_may_have_arrived(r.key);
+        assert_eq!(r.telling().told(), (Some(s.ids[1]), 0));
+        assert_eq!(r.rt.slots()[&other].newest_seen, None);
+        assert_eq!(r.task(), s.task);
+    }
+
+    fn genuine_misses(recover: bool, read_again: bool) {
+        let (s, old) = Five::start(Some("initial"));
+        let rconn;
+        if recover {
+            s.unavailable(&old);
+            let end = s.failed_done();
+            s.run.callback(end, Some("failed words"));
+            rconn = s.run.ready();
+            miss(&s.run, 3_000);
+        } else {
+            rconn = old;
+            let end = s.run.done();
+            assert!(!end.failed);
+            s.run.callback(end, Some("first miss"));
+        }
+        let r = &s.run;
+        assert!(r.owner_inbox().is_empty());
+        assert_eq!(r.telling().told(), (Some(s.ids[1]), 0));
+        r.pass(4_000);
+        r.pass(4_300);
+        assert_eq!(r.telling().told(), (Some(s.ids[1]), 1));
+        r.status(Working);
+        if read_again {
+            r.read(&rconn.0, "read", false);
+        }
+        let end = r.done();
+        r.callback(end, Some("told again"));
+        r.rt.tell_of_what_did_not_arrive(r.key);
+        r.rt.tell_of_what_did_not_arrive(r.key);
+        assert_eq!(r.owner_inbox().len(), usize::from(!read_again));
+        if !read_again {
+            assert_eq!(r.rt.slots()[&r.key].told_kind, Some(GaveUp::NotRead));
+            assert!(r.rt.board.ledger().message(s.ids[1]).unwrap().unwrap().said_unreached);
+            r.status(Working);
+            r.read(&rconn.0, "read", false);
+            assert_eq!(r.owner_inbox().len(), 2);
+            assert!(r.owner_inbox()[1].body.contains("earlier alert is resolved"));
+        }
+        assert_eq!(r.unread(), s.ids[2..]);
+        assert_eq!(r.task().said, s.task.said);
+    }
+
+    fn independent_errors() {
+        use cf_harness::record::Refused;
+        for mode in ["route", "harness", "refused"] {
+            let (s, old) = Five::start(None);
+            s.unavailable(&old);
+            let r = &s.run;
+            match mode {
+                "route" => {
+                    let end = s.failed_done();
+                    r.callback(end, Some("board failure"));
+                    s.check(Some(s.ids[1]), false, Some(false));
+                }
+                "harness" => {
+                    r.status(Error);
+                    let seq = r.live(|live| live.error_seq);
+                    r.rt.error_stood(r.key, &r.pane, seq, Some("independent".into()), (None, None));
+                    assert_eq!(r.owner_inbox().len(), 1);
+                    assert!(r.owner_inbox()[0].body.contains("independent"));
+                    assert!(r.rt.board.active_cooldown(r.key.member).unwrap().is_none());
+                }
+                _ => {
+                    let end = s.failed_done();
+                    r.rt.turn_ended_as_known(end, Some(refusal(Refused::Quota)), None, None);
+                    assert_eq!(r.owner_inbox().len(), 1);
+                    assert!(r.owner_inbox()[0].body.contains("provider refused"));
+                    assert!(r.rt.board.active_cooldown(r.key.member).unwrap().is_some());
+                }
+            }
+            assert!(r.rt.board.ledger().turn_under_way(r.key.member).unwrap().is_none());
+            assert!(!r.live(|live| live.error_check || live.refusal_check || live.telling.in_turn()));
+            assert!(r.task().said.is_none() && !r.task().nudged);
+            assert_eq!(r.task().assignee, Some(r.key.member));
+            assert_eq!(r.unread(), s.ids[1..]);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_second_read_holds_then_delivers_once_ms() {
+        recover_inside_settle(Some("initial")); // R
+        recover_inside_settle(None);
+        still_lost_at_settle(); // N, stop before BC-11 recovery
+        reconnect_first_try(); // F
+        genuine_misses(true, false); // M
+        swap_before_close(); // S
+        healthy_late_end(); // L
+        lead_write_in_loss(); // W
+        independent_errors(); // E
+        genuine_misses(false, false); // H
+        genuine_misses(false, true);
+    }
+
+    /// A first attempt that only its member's rest holds, with something to read and nothing in
+    /// line: nothing but the end of that rest is left to wake the board for it.
+    mod rests {
+        use super::super::super::teardown::{Ends, PATIENCE};
+        use super::*;
+        use std::sync::OnceLock;
+
+        const REST: u64 = 60_000;
+        /// Later than any of the times a step is given here, and than this host's own uptime.
+        const LATER: u64 = 900_000;
+
+        /// The member rests from now on, for `ms`. No work in line waits for the same.
+        fn rests(r: &Run, ms: u64) -> EpochMs {
+            let until = r.rt.wall_now().saturating_add_ms(ms);
+            let ledger = r.rt.board.ledger();
+            ledger.member_cooldown_set(r.key.member, until.as_u64(), "by hand").unwrap();
+            assert!(ledger.tasks(r.project.id).unwrap().iter().all(|task| task.state != TaskState::Lined));
+            assert_eq!(r.rt.board.next_cooldown_expiry().unwrap(), None);
+            until
+        }
+
+        /// How long from now the board looks again, if it does with nothing else to wake it.
+        fn wakes_in(rt: &BoardRuntime) -> Option<Duration> {
+            let base = Instant::now();
+            rt.next_delivery_deadline(rt.uptime_ms(), base).map(|at| at.saturating_duration_since(base))
+        }
+
+        #[track_caller]
+        fn wakes_in_about(r: &Run, ms: u64, when: &str) {
+            let wait = wakes_in(&r.rt).unwrap_or_else(|| panic!("{when}: nothing wakes it"));
+            let least = Duration::from_millis(ms);
+            assert!(wait >= least && wait < least + Duration::from_secs(5), "{when}: {wait:?}");
+        }
+
+        /// What a pass does for this one terminal, at a time of the test's own. Gives the end of
+        /// the rest that the pass left the board to wake for.
+        fn look(r: &Run) -> Option<EpochMs> {
+            assert!(r.rt.lost_links_due(UptimeMs(1)).is_empty());
+            r.step(LATER);
+            r.rt.slots()[&r.key].link_rest_until
+        }
+
+        /// The first attempt's next step, as it was left before the rest began.
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Owes {
+            Line,
+            Enter,
+            /// The same, its link proven since the line went in.
+            EnterProven,
+            /// Its harness's own command, for a session that is known.
+            Run,
+        }
+
+        impl Owes {
+            const ALL: [Self; 4] = [Self::Line, Self::Enter, Self::EnterProven, Self::Run];
+
+            fn run(self) -> Run {
+                let r = Run::worker();
+                match self {
+                    Self::Line => {}
+                    Self::Enter => r.line(),
+                    Self::EnterProven => {
+                        r.line();
+                        r.ready();
+                    }
+                    Self::Run => r.command(),
+                }
+                r
+            }
+
+            /// It was done, at `at`, and nothing more was.
+            #[track_caller]
+            fn assert_done(self, r: &Run, at: impl std::ops::RangeBounds<u64>) {
+                let upto = r.unread()[0];
+                let line = Step::TypeLine { upto };
+                let submitted = |r: &Run| matches!(r.first(), Submitted { at: then } if at.contains(&then.as_u64()));
+                match self {
+                    Self::Line => {
+                        assert!(matches!(r.first(), LineAwaitingEnter { .. }), "{self:?}: {:?}", r.first());
+                        assert_eq!(r.actions(), [line], "{self:?}");
+                        assert_eq!(r.live(|live| live.link_deadline()), None, "not submitted yet");
+                    }
+                    Self::Enter | Self::EnterProven => {
+                        assert!(submitted(r), "{self:?}: {:?}", r.first());
+                        assert_eq!(r.actions(), [line, Step::PressEnter], "{self:?}");
+                    }
+                    Self::Run => {
+                        assert!(submitted(r), "{self:?}: {:?}", r.first());
+                        assert_eq!(r.actions(), [Step::Run { session: "current".into(), upto }]);
+                    }
+                }
+                if let Submitted { at } = r.first() {
+                    // Never counted from the rest, nor from when the line went in.
+                    let proof_by = (self != Self::EnterProven).then(|| at.saturating_add_ms(180_000));
+                    assert_eq!(r.live(|live| live.link_deadline()), proof_by, "{self:?}");
+                }
+            }
+        }
+
+        /// Whole passes, by the host's own uptime, where an Enter for a line typed at 1,000 is long
+        /// due. The board looks again as the rest ends and no sooner, and does what was owed, once.
+        /// A rest of another member says nothing about this one.
+        #[tokio::test]
+        async fn a_rest_that_ends_lets_its_first_attempt_go() {
+            let asleep = Owes::ALL.into_iter().filter(|owes| {
+                let r = owes.run();
+                rests(&r, REST);
+                r.rt.deliver();
+                wakes_in(&r.rt).is_none()
+            });
+            assert_eq!(asleep.collect::<Vec<_>>(), [], "held by a rest, with nothing to wake it");
+            for owes in Owes::ALL {
+                for made_longer in [false, true] {
+                    let case = format!("{owes:?}, made longer: {made_longer}");
+                    let r = owes.run();
+                    let other = rests(&r, REST).saturating_sub_ms(REST - 1_000);
+                    r.rt.board.ledger().member_cooldown_set(r.owner, other.as_u64(), "theirs").unwrap();
+                    let before = (r.first(), r.state(), r.telling(), r.actions());
+                    assert_eq!(wakes_in(&r.rt), None, "{case}: nothing else is waited for");
+                    let rests_still = |ms: u64, when: &str| {
+                        r.rt.deliver();
+                        r.rt.deliver();
+                        assert_eq!((r.first(), r.state(), r.telling(), r.actions()), before, "{case}: {when}");
+                        wakes_in_about(&r, ms, &format!("{case}: {when}"));
+                    };
+                    rests_still(REST, "as it begins");
+                    r.clock.advance(REST - 1);
+                    rests_still(1, "just before its end");
+                    if made_longer {
+                        rests(&r, REST + 1);
+                        r.clock.advance(1);
+                        rests_still(REST, "made longer");
+                        r.clock.advance(REST - 1);
+                        rests_still(1, "just before its later end");
+                    }
+                    // Over between a pass that still found it and the look at when the next one is.
+                    r.clock.advance(1);
+                    wakes_in_about(&r, 0, &format!("{case}: over"));
+
+                    let from = r.rt.uptime_ms().as_u64();
+                    r.rt.deliver();
+                    owes.assert_done(&r, from..=r.rt.uptime_ms().as_u64());
+                    assert_eq!(r.rt.slots()[&r.key].link_rest_until, None, "{case}");
+                    // That rest is over, and wakes nothing again: only the attempt's own times do.
+                    let pass = r.rt.uptime_ms().as_u64();
+                    let own = r.live(|live| match owes {
+                        Owes::Line => live.telling.next_deadline_ms(pass),
+                        _ => live.link_deadline().map(UptimeMs::as_u64),
+                    });
+                    assert_eq!(r.deadline(pass), own, "{case}");
+                    r.rt.deliver();
+                    owes.assert_done(&r, from..=r.rt.uptime_ms().as_u64());
+                    assert!(r.incident().is_none() && r.owner_inbox().is_empty(), "{case}");
+                }
+            }
+        }
+
+        /// Frozen until a step, with the pane's input held, looks whether the member rests: from
+        /// that look on it is real time. It keeps each such look, so that a pass which came to the
+        /// terminal in between would show.
+        #[derive(Debug, Default)]
+        struct RestClock {
+            watch: OnceLock<(std::sync::Weak<BoardRuntime>, String)>,
+            began: OnceLock<Instant>,
+            looks: Mutex<Vec<u64>>,
+        }
+
+        impl cf_base::time::Clock for RestClock {
+            fn now_ms(&self) -> u64 {
+                // Neither lock is ever waited for here: whoever reads the clock may hold them.
+                let in_a_step = self.watch.get().is_some_and(|(rt, pane)| {
+                    let gate = rt.upgrade().map(|rt| rt.input_owner.gate(pane));
+                    gate.is_some_and(|gate| matches!(gate.try_lock(), Err(std::sync::TryLockError::WouldBlock)))
+                });
+                if in_a_step {
+                    self.began.get_or_init(Instant::now);
+                }
+                let now = NOW + self.began.get().map_or(0, |at| u64::try_from(at.elapsed().as_millis()).unwrap());
+                if in_a_step {
+                    self.looks.lock().unwrap().push(now);
+                }
+                now
+            }
+        }
+
+        /// The host's own loop, in real time, over a real child: asleep from the look that finds
+        /// the rest, it is woken by the end of that rest alone, and the attempt goes to its end. The
+        /// line and its Enter are recorded, not written. The queue command is run in earnest.
+        #[tokio::test]
+        async fn the_loop_wakes_by_itself_for_a_first_attempt_as_a_rest_ends_observed() {
+            for owes in [Owes::Line, Owes::Enter, Owes::Run] {
+                let clock = Arc::new(RestClock::default());
+                let e = Ends::by_clock(MemberRole::Worker, Arc::clone(&clock));
+                let (rt, key) = (&e.rt, e.key);
+                let upto = e.queue(key, "First.");
+                let pane = e.pane(key);
+                let queued = Path::new(&e.project.dir).join("queued");
+                e.live(key, |live| {
+                    if owes == Owes::Run {
+                        let into = format!("printf '%s %s\\n' \"$0\" \"$1\" >> '{}'", queued.display());
+                        live.door = DeliveryDoor::Command {
+                            program: "/bin/sh".into(),
+                            args: vec!["-c".into(), into, "{session}".into(), "{line}".into()],
+                            enter_after_ms: 300,
+                            taken_within_ms: 2_000,
+                        };
+                        live.telling = Telling::new(way_of(&live.door), 0, 0);
+                        live.telling.status(0, Some(Idle));
+                        live.session_heard("current");
+                    } else {
+                        live.link.as_mut().unwrap().writes = Some(Default::default());
+                    }
+                });
+                if owes == Owes::Enter {
+                    rt.step_at(key, || UptimeMs(1_000));
+                }
+                let until = NOW + 700;
+                rt.board.ledger().member_cooldown_set(e.seat, until, "by hand").unwrap();
+                assert_eq!(rt.board.next_cooldown_expiry().unwrap(), None);
+                assert_eq!(wakes_in(rt), None, "{owes:?}: nothing else is waited for");
+                clock.watch.set((Arc::downgrade(rt), pane.id.clone())).unwrap();
+                // Nothing the setup did is left to wake it.
+                rt.wake.notify_one();
+                rt.wake.notified().await;
+
+                let began = rt.uptime_ms();
+                let (stop, stopped) = tokio::sync::watch::channel(false);
+                let looping = tokio::spawn(Arc::clone(rt).run(stopped));
+                // Each step announces what it did, and so does the end of the command.
+                e.until(|e| e.live(key, |live| matches!(live.first, Submitted { .. }) && !live.command_running)).await;
+                stop.send(true).unwrap();
+                tokio::time::timeout(PATIENCE, looping).await.unwrap().unwrap();
+
+                let looks = clock.looks.lock().unwrap().clone();
+                assert_eq!(looks[0], NOW, "{owes:?}: found resting");
+                assert!(looks[1] >= until, "{owes:?}: looked at again before its end: {looks:?}, {until}");
+                let (first, proof_by, writes) = e.live(key, |live| {
+                    let writes = live.link.as_mut().unwrap().writes.take();
+                    (live.first, live.link_deadline(), writes.map(|writes| writes.actions))
+                });
+                let Submitted { at } = first else { panic!("{owes:?}: {first:?}") };
+                assert!(at.saturating_sub(began) >= 700, "{owes:?}: submitted {at:?}, begun {began:?}");
+                assert_eq!(proof_by, Some(at.saturating_add_ms(180_000)), "{owes:?}");
+                // Once each.
+                if let Some(writes) = writes {
+                    let steps = [Step::TypeLine { upto }, Step::PressEnter].map(|step| (step, text::POINTER_MCP));
+                    assert_eq!(writes, steps, "{owes:?}");
+                } else {
+                    let ran = std::fs::read_to_string(&queued).unwrap();
+                    assert_eq!(ran, format!("current {}\n", text::POINTER_MCP));
+                }
+                assert!(e.launches().is_empty(), "{owes:?}");
+                pane.assert_runs();
+            }
+        }
+
+        type Act = fn(&Run);
+
+        fn slot(r: &Run, act: impl FnOnce(&mut TerminalSlot)) {
+            act(r.rt.slots().get_mut(&r.key).unwrap());
+        }
+
+        /// What else holds a first attempt, and how that is let go.
+        const HOLDS: [(&str, Act, Act); 13] = [
+            ("paused", |r| r.rt.set_paused(r.project.id, true), |r| r.rt.set_paused(r.project.id, false)),
+            (
+                "stopped",
+                |r| r.rt.board.ledger().member_set_stopped(r.key.member, true).unwrap(),
+                |r| r.rt.board.ledger().member_set_stopped(r.key.member, false).unwrap(),
+            ),
+            (
+                "handed over",
+                |r| {
+                    let ledger = r.rt.board.ledger();
+                    ledger.pending_handoff_set(r.key.task.unwrap(), r.key.member, r.owner, "held", 1).unwrap();
+                },
+                |r| r.rt.board.ledger().pending_handoff_clear(r.key.task.unwrap()).unwrap(),
+            ),
+            (
+                "switching",
+                |r| {
+                    let switch = cf_ledger::Switch {
+                        harness: "mock".into(),
+                        model: None,
+                        effort: None,
+                        model_name: None,
+                        asked_at_ms: 1,
+                        swap: false,
+                        why: None,
+                        skip_history: false,
+                    };
+                    r.rt.board.ledger().switch_set(r.key.member, &switch).unwrap();
+                },
+                |r| r.rt.board.ledger().switch_clear(r.key.member).unwrap(),
+            ),
+            (
+                "a turn under way",
+                |r| r.rt.board.ledger().turn_began(r.key.member, 1).unwrap(),
+                |r| r.rt.board.ledger().turn_ended(r.key.member).unwrap(),
+            ),
+            (
+                "a sibling's turn",
+                |r| {
+                    let (_, id) = sibling(r);
+                    r.rt.board.ledger().turn_cut(r.key.member, 1, Some(id), text::CutBy::Host.code()).unwrap();
+                },
+                |r| r.rt.board.ledger().turn_ended(r.key.member).unwrap(),
+            ),
+            (
+                "closing",
+                |r| r.rt.closing.store(true, std::sync::atomic::Ordering::SeqCst),
+                |r| r.rt.closing.store(false, std::sync::atomic::Ordering::SeqCst),
+            ),
+            (
+                "an end awaited",
+                |r| {
+                    slot(r, |slot| {
+                        slot.stop_guard =
+                            Some(StopGuard { pane_id: "prior".into(), run_gen: 6, state: StopState::Ending });
+                    });
+                },
+                |r| slot(r, |slot| slot.stop_guard = None),
+            ),
+            ("moving", |r| slot(r, |slot| slot.moving = true), |r| slot(r, |slot| slot.moving = false)),
+            (
+                "to move at rest",
+                |r| slot(r, |slot| slot.move_to_backup_at_rest = Some("asked".into())),
+                |r| slot(r, |slot| slot.move_to_backup_at_rest = None),
+            ),
+            (
+                "to start as new",
+                |r| slot(r, |slot| slot.start_as_new = true),
+                |r| slot(r, |slot| slot.start_as_new = false),
+            ),
+            (
+                "to change at rest",
+                |r| slot(r, |slot| slot.change_at_rest = true),
+                |r| slot(r, |slot| slot.change_at_rest = false),
+            ),
+            ("asking", |r| r.status(Blocked), |r| r.status(Idle)),
+        ];
+
+        /// With anything else in the way too, the end of the rest is nothing to wake for, and does
+        /// nothing. Once that is let go, the rest is found again, and its end lets the attempt go.
+        #[tokio::test]
+        async fn only_a_rest_alone_wakes_for_a_first_attempt() {
+            for owes in Owes::ALL {
+                for (name, hold, let_go) in HOLDS {
+                    let case = format!("{owes:?}, {name}");
+                    let r = owes.run();
+                    let before = (r.first(), r.actions());
+                    rests(&r, REST);
+                    hold(&r);
+                    assert_eq!(look(&r), None, "{case}: held by both");
+                    r.clock.advance(REST);
+                    assert_eq!(look(&r), None, "{case}: the rest is over");
+                    assert_eq!((r.first(), r.actions()), before, "{case}");
+                    let until = rests(&r, REST);
+                    let_go(&r);
+                    assert_eq!(look(&r), Some(until), "{case}: let go");
+                    assert_eq!((r.first(), r.actions()), before, "{case}");
+                    r.clock.advance(REST);
+                    assert_eq!(look(&r), None, "{case}: acted");
+                    owes.assert_done(&r, LATER..=LATER);
+                }
+            }
+        }
+
+        /// What is no longer owed, or was never held by the rest, is not waited for.
+        #[tokio::test]
+        async fn a_rest_wakes_for_nothing_that_is_not_owed() {
+            // Already submitted: its 180 s run through the rest, and its one attempt is spent.
+            let r = Run::worker();
+            r.submitted();
+            let before = (r.first(), r.telling(), r.actions());
+            rests(&r, REST);
+            assert_eq!(look(&r), None);
+            assert_eq!(r.live(|live| live.link_deadline()), Some(UptimeMs(181_300)));
+            r.clock.advance(REST);
+            assert_eq!(look(&r), None);
+            assert_eq!((r.first(), r.telling(), r.actions()), before);
+            r.rt.links_due(UptimeMs(181_300));
+            assert_eq!(r.state(), LinkState::Unverified);
+            rests(&r, REST);
+            assert_eq!((look(&r), r.actions()), (None, before.2));
+
+            // Its link proven before any attempt: no rest holds an ordinary line, as ever.
+            let r = Run::worker();
+            r.ready();
+            rests(&r, REST);
+            assert_eq!(look(&r), None);
+            assert_eq!((r.first(), r.actions().len()), (NotNeeded, 1));
+
+            // Nothing to read.
+            let r = Run::new(MemberRole::Worker);
+            rests(&r, REST);
+            assert_eq!((look(&r), r.first()), (None, Unused));
+
+            // No longer this run's to send: its pass revoked, or its task another's.
+            for owes in [Owes::Line, Owes::Enter, Owes::Run] {
+                for revoked in [true, false] {
+                    let r = owes.run();
+                    let writes = r.actions();
+                    let until = rests(&r, REST);
+                    assert_eq!(look(&r), Some(until), "{owes:?}");
+                    let ledger = r.rt.board.ledger();
+                    if revoked {
+                        ledger.run_grant_revoke_token(r.grant, 2).unwrap();
+                    } else {
+                        ledger.task_set_assignee(r.key.task.unwrap(), Some(r.owner), 4).unwrap();
+                    }
+                    r.clock.advance(REST);
+                    assert_eq!((look(&r), r.actions()), (None, writes), "{owes:?}, revoked: {revoked}");
+                    assert_eq!(r.first(), if owes == Owes::Enter { Cancelled } else { Unused });
+                }
+            }
+        }
+
+        /// Its link lost while it rests: nothing goes as the rest ends. Proven again, the rest, if
+        /// there is one, is what holds the line's Enter once more. A first line not yet typed is
+        /// then an ordinary one.
+        #[tokio::test]
+        async fn a_link_lost_during_the_rest_holds_its_first_attempt() {
+            for typed in [false, true] {
+                let r = Run::worker();
+                let proven = typed.then(|| {
+                    r.line();
+                    r.ready()
+                });
+                let until = rests(&r, REST);
+                assert_eq!(look(&r), Some(until), "typed: {typed}");
+                let before = (r.first(), r.telling(), r.actions());
+                match &proven {
+                    Some(link) => {
+                        r.close(link);
+                    }
+                    None => r.fault(),
+                }
+                assert!(matches!(r.state(), LinkState::Lost(_)), "typed: {typed}");
+                assert_eq!(look(&r), None, "typed: {typed}");
+                r.clock.advance(REST);
+                assert_eq!(look(&r), None, "typed: {typed}");
+                assert_eq!((r.first(), r.telling(), r.actions()), before, "typed: {typed}");
+                let until = rests(&r, REST);
+                r.ready();
+                if typed {
+                    assert_eq!(look(&r), Some(until));
+                    assert_eq!((r.first(), r.actions()), (before.0, before.2));
+                    r.clock.advance(REST);
+                    assert_eq!(look(&r), None);
+                    Owes::EnterProven.assert_done(&r, LATER..=LATER);
+                } else {
+                    assert_eq!(look(&r), None);
+                    assert_eq!((r.first(), r.actions().len()), (NotNeeded, 1));
+                }
+            }
+        }
+
+        /// The person at the prompt while its line waits for the end of the rest. Their own Enter
+        /// submits it then and there, and the board sends none. Edited or cleared, it is given up.
+        #[tokio::test]
+        async fn the_persons_hand_decides_a_first_line_that_rests() {
+            for keys in [b"\r".as_slice(), b"x", b"\x7f", b"\x15", b"\x03"] {
+                let r = Owes::Enter.run();
+                let until = rests(&r, REST);
+                assert_eq!(look(&r), Some(until));
+                r.keys(2_000, keys);
+                let first = if keys == b"\r" { Submitted { at: UptimeMs(2_000) } } else { Cancelled };
+                assert_eq!(r.first(), first, "{keys:?}");
+                let proof_by = (keys == b"\r").then_some(UptimeMs(182_000));
+                for _ in 0..2 {
+                    assert_eq!(look(&r), None, "{keys:?}");
+                    assert_eq!(r.live(|live| live.link_deadline()), proof_by, "{keys:?}");
+                    assert_eq!((r.first(), r.actions().len()), (first, 1), "{keys:?}");
+                    r.clock.advance(REST);
+                }
+            }
+            // A draft where no line went in yet: cleared, and left alone long enough, the rest is all
+            // that holds it again.
+            let r = Owes::Line.run();
+            let until = rests(&r, REST);
+            assert_eq!(look(&r), Some(until));
+            r.keys(LATER - 10_000, b"draft");
+            assert_eq!(look(&r), None);
+            r.keys(LATER - 9_999, b"\x15");
+            assert_eq!(look(&r), None, "not left alone for long enough");
+            assert_eq!(r.live(|live| live.telling.next_deadline_ms(LATER)), Some(LATER + 1));
+            r.rt.step_at(r.key, || UptimeMs(LATER + 1));
+            assert_eq!(r.rt.slots()[&r.key].link_rest_until, Some(until));
+            assert!(r.actions().is_empty());
+            r.clock.advance(REST);
+            r.rt.step_at(r.key, || UptimeMs(LATER + 1));
+            Owes::Line.assert_done(&r, ..);
+        }
+
+        /// Two terminals of the same member, each with a first attempt of its own: the end of the one
+        /// rest lets each go, once.
+        #[tokio::test]
+        async fn a_rest_lets_each_terminal_of_its_member_go_once() {
+            let r = Owes::Enter.run();
+            let member = r.rt.board.ledger().member(r.key.member).unwrap().unwrap();
+            let other = routed_task_on(&r.rt, &r.project, &member);
+            let head = r.note(other, Party::Person, "theirs");
+            Run::install(&r.rt, &r.project, other, r.role, "rg-other", 8);
+            let writes = || {
+                let slots = r.rt.slots();
+                let link = slots[&other].live.as_ref().unwrap().link.as_ref().unwrap();
+                link.writes.as_ref().unwrap().actions.iter().map(|(step, _)| step.clone()).collect::<Vec<_>>()
+            };
+            let until = rests(&r, REST);
+            r.rt.deliver();
+            for key in [r.key, other] {
+                assert_eq!(r.rt.slots()[&key].link_rest_until, Some(until), "{key:?}");
+            }
+            wakes_in_about(&r, REST, "both rest");
+            assert_eq!((r.actions().len(), writes()), (1, vec![]));
+            r.clock.advance(REST);
+            let from = r.rt.uptime_ms().as_u64();
+            r.rt.deliver();
+            Owes::Enter.assert_done(&r, from..=r.rt.uptime_ms().as_u64());
+            assert_eq!(writes(), [Step::TypeLine { upto: head }]);
+            r.rt.deliver();
+            assert!(r.rt.slots().values().all(|slot| slot.link_rest_until.is_none()));
+            assert_eq!((r.actions().len(), writes().len()), (2, 1));
+        }
+    }
+}

@@ -478,6 +478,13 @@ pub trait Harness: Send + Sync {
     /// Everything this adapter adds to a launch, listed in one place.
     fn flags(&self) -> &'static [Flag];
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec;
+    /// Whether the board's MCP server is started in member mode for this harness, so that the
+    /// host holds each run as unproven until that server shows it reaches the board. Honoured
+    /// only for a harness with MCP support. Off unless an adapter opts in. How long the host
+    /// waits for that proof is the host's own rule, not the adapter's.
+    fn board_link(&self) -> bool {
+        false
+    }
     /// Whether the person's own arguments for a member already say which conversation the
     /// harness is to be in (a session to resume, to continue, or not to keep). The host
     /// then adds none of its own.
@@ -1014,6 +1021,7 @@ mod tests {
                 _ => &[],
             };
             assert_eq!(meta.login_args, login, "{}", meta.id);
+            assert_eq!(harness.board_link(), meta.id == "codex", "{}", meta.id);
             // Claude and agy count models separately. Pi has many user-chosen providers.
             let buckets: [Option<&str>; 4] = match meta.id {
                 "claude" => [None, None, None, Some("Opus")],

@@ -258,6 +258,7 @@ async fn handle_proxy_client(
     let mut reader = BufReader::new(read_half);
     let mut line_buf = Vec::new();
     let mut hello_ok = false;
+    let mut dedicated = false;
     let mut from_local_pane: Option<bool> = None;
 
     loop {
@@ -288,6 +289,15 @@ async fn handle_proxy_client(
         let Ok(WireFrame::Request { id, req }) = serde_json::from_str::<WireFrame>(trimmed) else {
             break;
         };
+
+        if dedicated || matches!(req, HostRequest::MemberMcpBind { .. } | HostRequest::MemberMcpReady) {
+            let res = HostResponse::Error {
+                code: HostErrorCode::PeerUnverified.as_str().into(),
+                message: "member board connections require a local host".into(),
+            };
+            let _ = out_tx.send(WireFrame::Response { id, res }).await;
+            break;
+        }
 
         if !hello_ok && !matches!(req, HostRequest::Hello { .. }) {
             let res = HostResponse::Error {
@@ -320,7 +330,8 @@ async fn handle_proxy_client(
             }
         }
 
-        if let HostRequest::Hello { protocol_version, min_protocol, max_protocol, .. } = req {
+        if let HostRequest::Hello { protocol_version, min_protocol, max_protocol, client_name, .. } = req {
+            dedicated = client_name == crate::server::MEMBER_CLIENT;
             let c_min = min_protocol.unwrap_or(protocol_version);
             let c_max = max_protocol.unwrap_or(protocol_version);
             let (h_min, h_max) = cached_hello
@@ -331,6 +342,7 @@ async fn handle_proxy_client(
                 if let Some(info) = &cached_hello {
                     let mut reply = info.clone();
                     reply.protocol_version = negotiated;
+                    reply.capabilities.retain(|cap| cap != cf_proto::host::MEMBER_MCP_CAPABILITY);
                     reply.to_response()
                 } else {
                     HostResponse::Hello {
@@ -478,5 +490,46 @@ mod tests {
         let _ = child.wait();
         let _ = sibling.kill();
         let _ = sibling.wait();
+    }
+
+    #[tokio::test]
+    async fn proxy_neither_advertises_nor_forwards_member_requests() {
+        use super::{handle_proxy_client, HelloOptions, HostSession, LocalSide};
+        use cf_proto::{host::MEMBER_MCP_CAPABILITY, HostRequest};
+        use std::{sync::Arc, time::Duration};
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-scratch");
+        std::fs::create_dir_all(&root).unwrap();
+        let tmp = tempfile::tempdir_in(cf_base::paths::canonical(root).unwrap()).unwrap();
+        let host = tmp.path().join("up");
+        a_local_host(&host, std::process::id());
+        let (upstream, mut cached) = HostSession::connect_local(&host, HelloOptions::local("fixture")).await.unwrap();
+        cached.capabilities.push(MEMBER_MCP_CAPABILITY.into());
+        let upstream = Arc::new(upstream);
+        let path = tmp.path().join("near");
+        let mut listener = Listener::bind(&path).unwrap();
+        for request in
+            [HostRequest::MemberMcpBind { member: None, role: None, prior: None }, HostRequest::MemberMcpReady]
+        {
+            let client = tokio::spawn(crate::HostClient::connect(path.clone(), "fixture"));
+            let (socket, pid) = listener.accept().await.unwrap();
+            let (_stop, shutdown) = tokio::sync::watch::channel(false);
+            let task = tokio::spawn(handle_proxy_client(
+                socket,
+                pid,
+                upstream.clone(),
+                LocalSide { board: None, host_sockets: Vec::new() },
+                Some(cached.clone()),
+                shutdown,
+            ));
+            let (client, hello) = client.await.unwrap().unwrap();
+            assert!(matches!(hello, HostResponse::Hello { capabilities, .. }
+                if !capabilities.iter().any(|c| c == MEMBER_MCP_CAPABILITY)));
+            // The upstream fixture always says Hello, whatever it receives.
+            let reply = client.request_timeout(request, Duration::from_secs(5)).await.unwrap();
+            assert!(matches!(reply, HostResponse::Error { code, .. } if code == "peer-unverified"));
+            tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+        }
+        upstream.close();
     }
 }

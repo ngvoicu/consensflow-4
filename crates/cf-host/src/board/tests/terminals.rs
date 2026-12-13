@@ -629,3 +629,1958 @@ fn member_of_caller(caller: &Caller) -> &cf_ledger::Member {
         Caller::Person => panic!("the person is not a team member"),
     }
 }
+
+/// A folder of the test's own under the workspace's `target/`, never the system's temporary
+/// folder (`.specs/board-connection`, Testing Strategy).
+fn project_scratch() -> tempfile::TempDir {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-scratch");
+    std::fs::create_dir_all(&root).unwrap();
+    tempfile::tempdir_in(cf_base::paths::canonical(root).unwrap()).unwrap()
+}
+
+/// The board's MCP server each launch handed its harness, by the harness it was for.
+type McpSeen = Arc<Mutex<Vec<(&'static str, McpServer)>>>;
+
+/// The mock harness, keeping the board's MCP server each launch hands it: opted in or not
+/// ([`Harness::board_link`]), with MCP support or without.
+struct McpKept {
+    id: &'static str,
+    opts_in: bool,
+    supports_mcp: bool,
+    seen: McpSeen,
+}
+
+impl Harness for McpKept {
+    fn id(&self) -> &'static str {
+        self.id
+    }
+
+    fn meta(&self) -> cf_harness::HarnessMeta {
+        cf_harness::HarnessMeta {
+            capabilities: cf_harness::HarnessCapabilities { supports_mcp: self.supports_mcp, ..Default::default() },
+            ..MockHarness(self.id).meta()
+        }
+    }
+
+    fn flags(&self) -> &'static [Flag] {
+        &[]
+    }
+
+    fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
+        self.seen.lock().unwrap().push((self.id, member.mcp.cloned().expect("the board's MCP server")));
+        MockHarness(self.id).launch(member)
+    }
+
+    fn board_link(&self) -> bool {
+        self.opts_in
+    }
+}
+
+/// One of the real adapters under a name of the test's own: its own `board_link` and MCP
+/// support, launched as the mock is, so that no installed harness is looked for or run.
+struct AsAdapter {
+    id: &'static str,
+    adapter: Arc<dyn Harness>,
+    seen: McpSeen,
+}
+
+impl AsAdapter {
+    fn new(adapter: Arc<dyn Harness>, seen: &McpSeen) -> Self {
+        let id = match adapter.id() {
+            "claude" => "as-claude",
+            "codex" => "as-codex",
+            "pi" => "as-pi",
+            "devin" => "as-devin",
+            "muse" => "as-muse",
+            "agy" => "as-agy",
+            other => panic!("a new adapter, {other}: add it to this test"),
+        };
+        Self { id, adapter, seen: Arc::clone(seen) }
+    }
+}
+
+impl Harness for AsAdapter {
+    fn id(&self) -> &'static str {
+        self.id
+    }
+
+    fn meta(&self) -> cf_harness::HarnessMeta {
+        cf_harness::HarnessMeta { capabilities: self.adapter.meta().capabilities, ..MockHarness(self.id).meta() }
+    }
+
+    fn flags(&self) -> &'static [Flag] {
+        &[]
+    }
+
+    fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
+        self.seen.lock().unwrap().push((self.adapter.id(), member.mcp.cloned().expect("the board's MCP server")));
+        MockHarness(self.id).launch(member)
+    }
+
+    fn board_link(&self) -> bool {
+        self.adapter.board_link()
+    }
+}
+
+/// What a started run holds, read from its slot at once, before anything else is heard of it.
+struct Started {
+    grant: String,
+    link: Option<MemberLink>,
+    first: FirstAttempt,
+    /// What its launch left of what it was told and read, which a link's proof must not change.
+    told: (bool, bool, bool, Option<ProgramState>, bool, bool, bool),
+}
+
+fn start(rt: &Arc<BoardRuntime>, member: &cf_ledger::Member, key: PaneKey) -> Started {
+    rt.start_pane(member, key);
+    let slots = rt.slots();
+    let slot = slots.get(&key).expect("its slot");
+    let live = slot.live.as_ref().unwrap_or_else(|| panic!("not started: {:?}", slot.start_error));
+    Started {
+        grant: live.grant.clone(),
+        link: live.link.clone(),
+        first: live.first,
+        told: (
+            live.has_read,
+            live.read_this_turn.is_none(),
+            live.early_read.is_none(),
+            live.telling.state(),
+            live.telling.in_turn(),
+            live.telling.line_waits_for_enter(),
+            live.telling.idle_seen(),
+        ),
+    }
+}
+
+/// The last MCP server handed to a launch: whose, its arguments, and its environment.
+fn last_mcp(seen: &McpSeen) -> (&'static str, McpServer) {
+    seen.lock().unwrap().last().cloned().expect("a launch")
+}
+
+/// The board's MCP server's environment, by name, as every launch is given it.
+const MCP_ENV: [&str; 4] = ["CF4_SOCKET", "CF4_MEMBER", "CF4_ROLE", "CF4_CHANNEL"];
+
+fn env_of<'a>(mcp: &'a McpServer, name: &str) -> &'a str {
+    mcp.env.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str()).unwrap_or_default()
+}
+
+/// BC-03 (`.specs/board-connection`): a harness that opts in, with MCP support, has the board's
+/// MCP server started in member mode, and its run is held as Pending with its first attempt
+/// unused, for a task's terminal and a standing seat alike. The link names the run's grant
+/// generation and its launch role, never the grant, which reaches the server in its environment
+/// alone. The launch proves nothing and changes nothing else of the run. The same terminal
+/// started again is a new run: a newer generation, a fresh Pending, and the old grant revoked.
+#[tokio::test]
+async fn opted_in_launch_marks_member_mcp() {
+    let tmp = project_scratch();
+    let seen: McpSeen = Arc::default();
+    let kept = |id, opts_in| McpKept { id, opts_in, supports_mcp: true, seen: Arc::clone(&seen) };
+    let rt = make_runtime_with(
+        tmp.path(),
+        Arc::new(ManualClock::at(NOW)),
+        vec![Arc::new(kept("linked", true)), Arc::new(kept("plain", false))],
+    );
+    let p = project_of(&rt, tmp.path(), "p");
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "linked", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "linked", None, None);
+    let w2 = member_on(&rt, &p, "w2", MemberRole::Worker, "plain", None, None);
+    let ledger = rt.board.ledger();
+
+    // The same launch of a harness that does not opt in, for what a launch leaves of a run.
+    let plain = start(&rt, &w2, routed_task_on(&rt, &p, &w2));
+    assert_eq!((plain.link, plain.first), (None, FirstAttempt::Unused));
+
+    let task = routed_task_on(&rt, &p, &w1);
+    let seat = PaneKey::own(chief.id);
+    let mut links = Vec::new();
+    for (member, key, role) in [(&w1, task, MemberRole::Worker), (&chief, seat, MemberRole::Chief)] {
+        let run = start(&rt, member, key);
+        let (whose, mcp) = last_mcp(&seen);
+        assert_eq!(whose, "linked");
+        assert_eq!(mcp.args, ["mcp", "member"], "{role:?}");
+        assert_eq!((mcp.name.as_str(), mcp.command.as_str()), ("cf-board", "/usr/bin/true"));
+        let names: Vec<&str> = mcp.env.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, MCP_ENV);
+        assert_eq!((env_of(&mcp, "CF4_ROLE"), env_of(&mcp, "CF4_CHANNEL")), (role.word(), "mcp"));
+        // The grant is in the server's environment alone: not in its arguments or command,
+        // and not in what the run holds of its link.
+        assert_eq!(env_of(&mcp, "CF4_MEMBER"), run.grant);
+        assert!(!mcp.args.iter().chain([&mcp.command]).any(|said| said.contains(&run.grant)));
+        let link = run.link.clone().expect("an opted-in run has a link");
+        assert!(!format!("{link:?} {:?}", run.first).contains(&run.grant));
+
+        // Pending, for this run: its grant's own generation and its launch role.
+        let grant = ledger.run_grant_lookup(&run.grant).unwrap().expect("its grant");
+        assert_eq!((grant.member_id, grant.task_id, grant.revoked_at_ms), (member.id, key.task, None));
+        assert_eq!(link.state, member_link::LinkState::Pending);
+        assert_eq!((link.run_gen, link.role), (grant.run_gen, role));
+        assert_eq!(link.role.word(), env_of(&mcp, "CF4_ROLE"));
+        assert_eq!(link.since_ms, NOW_EPOCH);
+        // Its first attempt unused, and nothing proven or told by the launch.
+        assert_eq!(run.first, FirstAttempt::Unused);
+        assert_eq!(run.told, plain.told, "{role:?}");
+        assert!(!run.told.0, "nothing read");
+        links.push((key, run.grant, link));
+    }
+    let (_, task_grant, task_link) = &links[0];
+    let (_, _, seat_link) = &links[1];
+    assert!(seat_link.run_gen > task_link.run_gen, "each run its own generation");
+
+    // The task's terminal ends, and is started again: a new run.
+    let ended = rt.slots().get_mut(&task).unwrap().live.take().expect("its run");
+    assert_eq!(ended.link.as_ref(), Some(task_link));
+    drop(ended);
+    let again = start(&rt, &w1, task);
+    let link = again.link.clone().expect("a new link");
+    assert_ne!(&again.grant, task_grant);
+    assert!(link.run_gen > seat_link.run_gen, "a newer generation than any before");
+    assert_eq!(link.run_gen, ledger.run_grant_lookup(&again.grant).unwrap().unwrap().run_gen);
+    assert_eq!(
+        (link.state, link.role, again.first),
+        (member_link::LinkState::Pending, MemberRole::Worker, FirstAttempt::Unused)
+    );
+    assert!(ledger.run_grant_lookup(task_grant).unwrap().unwrap().revoked_at_ms.is_some(), "the old run's grant");
+    assert_eq!(last_mcp(&seen).1.args, ["mcp", "member"]);
+}
+
+/// BC-A19, BC-A26 (`.specs/board-connection`). Only Codex starts the board's MCP server in
+/// member mode and gets a link. The other five adapters, the mocks and the fixture panes
+/// keep their original launches, for a task's terminal and a standing seat alike.
+#[tokio::test]
+async fn not_opted_in_launch_is_unchanged() {
+    let tmp = project_scratch();
+    let seen: McpSeen = Arc::default();
+    let mut harnesses: Vec<Arc<dyn Harness>> = vec![
+        Arc::new(MockHarness("mock")),
+        Arc::new(McpKept { id: "plain", opts_in: false, supports_mcp: true, seen: Arc::clone(&seen) }),
+        Arc::new(McpKept { id: "no-mcp", opts_in: true, supports_mcp: false, seen: Arc::clone(&seen) }),
+    ];
+    let adapters = cf_harness::all();
+    for adapter in &adapters {
+        assert_eq!(adapter.board_link(), adapter.id() == "codex", "{}", adapter.id());
+        harnesses.push(Arc::new(AsAdapter::new(Arc::clone(adapter), &seen)));
+    }
+    let ids: Vec<&'static str> = harnesses.iter().map(|harness| harness.id()).collect();
+    let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(NOW)), harnesses);
+    let p = project_of(&rt, tmp.path(), "p");
+
+    for id in ids {
+        let worker = member_on(&rt, &p, &format!("w-{id}"), MemberRole::Worker, id, None, None);
+        let lead = member_on(&rt, &p, &format!("l-{id}"), MemberRole::Lead, id, None, None);
+        for (member, key) in [(&worker, routed_task_on(&rt, &p, &worker)), (&lead, PaneKey::own(lead.id))] {
+            let before = seen.lock().unwrap().len();
+            let run = start(&rt, member, key);
+            assert_eq!(run.first, FirstAttempt::Unused, "{id}");
+            let expected: &[&str] = if id == "as-codex" {
+                let link = run.link.expect("Codex has a link");
+                assert_eq!((link.state, link.role), (member_link::LinkState::Pending, member.role));
+                &["mcp", "member"]
+            } else {
+                assert_eq!(run.link, None, "{id}");
+                &["mcp"]
+            };
+            if id == "mock" {
+                assert_eq!(seen.lock().unwrap().len(), before);
+                continue;
+            }
+            let (_, mcp) = last_mcp(&seen);
+            assert_eq!(mcp.args, expected, "{id}");
+            assert_eq!(mcp.command, "/usr/bin/true");
+            let names: Vec<&str> = mcp.env.iter().map(|(name, _)| name.as_str()).collect();
+            assert_eq!(names, MCP_ENV, "{id}");
+            assert_eq!(env_of(&mcp, "CF4_MEMBER"), run.grant);
+            assert_eq!(env_of(&mcp, "CF4_ROLE"), member.role.word());
+        }
+    }
+
+    // Each real adapter's board MCP server, as its launch is handed it.
+    let mut by_adapter: Vec<(&str, Vec<String>)> = Vec::new();
+    for (whose, mcp) in seen.lock().unwrap().iter() {
+        if adapters.iter().any(|adapter| adapter.id() == *whose) && !by_adapter.iter().any(|(id, _)| id == whose) {
+            by_adapter.push((whose, mcp.args.clone()));
+        }
+    }
+    let mcp = || vec!["mcp".to_owned()];
+    assert_eq!(
+        by_adapter,
+        [
+            ("claude", mcp()),
+            ("codex", vec!["mcp".to_owned(), "member".to_owned()]),
+            ("pi", mcp()),
+            ("devin", mcp()),
+            ("muse", mcp()),
+            ("agy", mcp())
+        ]
+    );
+    // Twelve adapter launches and four mock launches recorded the server.
+    assert_eq!(seen.lock().unwrap().len(), 16);
+
+    // The fixture panes have no link.
+    let pane = dummy_live_pane("p-1", "rg-1", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
+    assert_eq!((pane.link, pane.first), (None, FirstAttempt::Unused));
+}
+
+/// A pane whose program is over, held with its last screen: a terminal is shown only with one
+/// that is held. It is `was` again, where that one still is.
+fn ended_pane(rt: &BoardRuntime, was: Option<String>) -> String {
+    let pane_id = was.filter(|id| rt.panes.get(id).is_some()).unwrap_or_else(|| {
+        let mut cfg = PaneConfig::new(noop_program(), env!("CARGO_MANIFEST_DIR")).with_env(rt.env());
+        cfg.args = noop_args();
+        rt.panes.spawn(cfg).unwrap()
+    });
+    let pane = rt.panes.get(&pane_id).unwrap();
+    // Its end is listened for before it is looked at, once. A pane is over before it says so: one
+    // that was over already is seen to be, and any other has yet to say it.
+    let mut ends = pane.subscribe_lifecycle();
+    if pane.snapshot().alive {
+        let (over, told) = std::sync::mpsc::channel();
+        // On a thread of its own: the test's runs its runtime, where the channel cannot be waited on.
+        std::thread::spawn(move || {
+            while !matches!(ends.blocking_recv().unwrap(), PaneLifecycleEvent::Exited { .. }) {}
+            let _ = over.send(());
+        });
+        told.recv_timeout(Duration::from_secs(90)).expect("its program is over at once");
+    }
+    assert!(!pane.snapshot().alive);
+    pane_id
+}
+
+/// A run of `key`'s in its slot, opted in, with its link and first attempt as given. Its pane is
+/// held, its program over.
+fn linked_terminal(rt: &BoardRuntime, key: PaneKey, state: member_link::LinkState, first: FirstAttempt, since: u64) {
+    let was = rt.slots().get(&key).and_then(|slot| slot.live.as_ref().map(|live| live.pane_id.clone()));
+    let pane_id = ended_pane(rt, was);
+    let mut live = dummy_live_pane(&pane_id, "rg-SECRET", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
+    let mut link = MemberLink::pending(4_242, MemberRole::Worker, EpochMs::from_raw(since));
+    link.state = state;
+    live.link = Some(link);
+    live.first = first;
+    rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+}
+
+/// BC-12 (`.specs/board-connection`): what the board says of a terminal's link, for every link
+/// state with every first attempt, read through the member's view: the typed entry, since when
+/// by the board's clock, and the same reason first in `held` with the terminal's own after it.
+/// A loss is said before anything of a first message: no restart is promised for one, and the
+/// person is sent to that terminal, never told first to stop the member with all its others.
+#[tokio::test]
+async fn board_links_say_each_link_and_first_attempt() {
+    use cf_proto::{BoardLinkAction as Action, BoardLinkState as Shown};
+    use member_link::{LinkLoss, LinkState};
+    let tmp = project_scratch();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let key = routed_task_on(&rt, &p, &w1);
+    let task = cf_proto::board::task_label(key.task.unwrap());
+
+    let line = FirstAttempt::LineAwaitingEnter { line: 1 };
+    let submitted = FirstAttempt::Submitted { at: UptimeMs::from_raw(7) };
+    let (unused, cancelled, not_needed, done) =
+        (FirstAttempt::Unused, FirstAttempt::Cancelled, FirstAttempt::NotNeeded, FirstAttempt::Done);
+    let every = [unused, line, cancelled, submitted, not_needed, done];
+    let lost = "board link lost";
+    let see = format!("see: cf4 screen w1 {task}");
+    let expected = |state: LinkState, first: FirstAttempt| -> Option<(Shown, Action, String)> {
+        let outstanding = [line, cancelled, submitted].contains(&first);
+        match state {
+            LinkState::Lost(_) => Some((Shown::Lost, Action::PersonInspect, format!("{lost}; {see}"))),
+            _ if first == cancelled => {
+                let why = "the board typed its first message but did not enter it";
+                let check = format!("check its prompt: cf4 screen w1 {task}");
+                Some((Shown::PromptHeld, Action::PersonInspect, format!("{why}; {check}")))
+            }
+            LinkState::Unverified => {
+                let why = "its board tools have not connected since its first message (not proof of failure)";
+                Some((Shown::Unverified, Action::PersonInspect, format!("{why}; {see}")))
+            }
+            // Connected with no first read to wait for, or nothing told yet: nothing to say.
+            _ if !outstanding => None,
+            LinkState::Pending => Some((Shown::Connecting, Action::None, "board link connecting".to_owned())),
+            LinkState::Ready => {
+                let why = "board link connected; its first message is not read yet";
+                Some((Shown::AwaitingReceipt, Action::None, why.to_owned()))
+            }
+        }
+    };
+
+    let losses =
+        [LinkLoss::ConnectionClosed, LinkLoss::MemberContextMissing, LinkLoss::GrantInvalid, LinkLoss::ScopeMismatch];
+    let states =
+        [LinkState::Pending, LinkState::Ready, LinkState::Unverified].into_iter().chain(losses.map(LinkState::Lost));
+    let mut seen = Vec::new();
+    for unread in [false, true] {
+        if unread {
+            rt.board.say(&Caller::Person, &p, "w1", "Read me.").unwrap();
+        }
+        // What the same terminal's `held` says with no link: its own reason, whatever it is.
+        linked_terminal(&rt, key, LinkState::Pending, unused, NOW);
+        rt.slots().get_mut(&key).unwrap().live.as_mut().unwrap().link = None;
+        let own = rt.member_view(&w1, Viewer::Person).unwrap().held.expect("a reason of its own");
+        for (n, (state, first)) in states.clone().flat_map(|state| every.map(|first| (state, first))).enumerate() {
+            let case = format!("{state:?} {first:?} unread: {unread}");
+            let since = NOW + 1 + n as u64;
+            linked_terminal(&rt, key, state, first, since);
+            let view = rt.member_view(&w1, Viewer::Person).unwrap();
+            assert_eq!(view.unread, u32::from(unread), "{case}");
+            let (links, reason) = match expected(state, first) {
+                Some((shown, action, reason)) => {
+                    seen.push(shown);
+                    let link =
+                        cf_proto::BoardLinkView { task: Some(task.clone()), state: shown, since_ms: since, action };
+                    (Some(vec![link]), Some(reason))
+                }
+                None => (None, None),
+            };
+            assert_eq!(view.board_links, links, "{case}");
+            let held: Vec<&str> = reason.as_deref().into_iter().chain([own.as_str()]).collect();
+            let held = Some(held.join("; "));
+            assert_eq!(view.held, held, "{case}");
+            assert_eq!(view.terminals.len(), 1, "{case}");
+            assert_eq!(view.terminals[0].held, held, "{case}");
+
+            // An agent is told the same state and action, and no command only the person has.
+            let agent = rt.member_view(&w1, Viewer::Member).unwrap();
+            assert_eq!(agent.board_links, view.board_links, "{case}");
+            let said = agent.held.unwrap_or_default();
+            assert!(!said.contains("cf4 "), "{case}: {said}");
+            let needs_the_person =
+                !matches!(links.as_deref(), None | Some([cf_proto::BoardLinkView { action: Action::None, .. }]));
+            assert_eq!(said.contains("only the user can"), needs_the_person, "{case}: {said}");
+
+            // Nothing of what confirmed a loss, of the run's pass, or of its generation. With
+            // nothing to say, the field is left off.
+            let wire = serde_json::to_value(&view).unwrap();
+            assert_eq!(wire.get("boardLinks").is_some(), links.is_some(), "{case}");
+            // The pane's own ID is random, and may hold any of these digits.
+            let wire = wire.to_string().replace(&view.terminals[0].pane_id, "its pane");
+            for secret in ["SECRET", "grant", "4242", "ScopeMismatch", "boardRestartsWhenSafe"] {
+                assert!(!wire.contains(secret), "{case}: {secret} in {wire}");
+            }
+        }
+    }
+    for shown in [Shown::Connecting, Shown::AwaitingReceipt, Shown::PromptHeld, Shown::Unverified, Shown::Lost] {
+        assert!(seen.contains(&shown), "{shown:?}");
+    }
+}
+
+/// BC-12 (`.specs/board-connection`): a first line that was given up stays said as held once its
+/// message was read, until the person enters or clears the prompt; what else they type there
+/// changes nothing. A loss is said before it, and it is back when the link is. Until that read
+/// it is said whatever the person did to the prompt, and a line they entered never is.
+#[tokio::test]
+async fn a_given_up_first_line_stays_held_until_the_person_clears_it() {
+    use cf_proto::BoardLinkState as Shown;
+    use member_link::{LinkLoss, LinkState};
+    let tmp = project_scratch();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    // Beside it, and before it, a terminal of the same member that is well.
+    let sibling = routed_task_on(&rt, &p, &w1);
+    let key = routed_task_on(&rt, &p, &w1);
+    linked_terminal(&rt, sibling, LinkState::Ready, FirstAttempt::Done, NOW);
+    let well = rt.member_view(&w1, Viewer::Person).unwrap().terminals;
+    assert_eq!(well.len(), 1);
+    let with = |act: &dyn Fn(&mut LivePane)| act(rt.slots().get_mut(&key).unwrap().live.as_mut().unwrap());
+    let said = || {
+        let view = rt.member_view(&w1, Viewer::Person).unwrap();
+        assert_eq!((view.terminals.len(), &view.terminals[0]), (2, &well[0]), "its sibling is as it was");
+        assert!(!view.held.unwrap_or_default().contains("first message"));
+        let links = view.board_links.unwrap_or_default();
+        assert!(links.len() < 2 && links.iter().all(|link| link.task == view.terminals[1].task), "{links:?}");
+        let held = view.terminals[1].held.as_deref().unwrap_or_default();
+        let state = links.first().map(|link| link.state);
+        assert_eq!(held.contains("typed its first message but did not enter it"), state == Some(Shown::PromptHeld));
+        state
+    };
+    for clears in [b"\r".as_slice(), b"\x03"] {
+        for given_up_before in [false, true] {
+            // The board's line is in the prompt, not entered, as its message is read.
+            linked_terminal(&rt, key, LinkState::Ready, FirstAttempt::Unused, NOW);
+            with(&|live| {
+                live.link.as_mut().unwrap().conn = Some(member_link::LinkConn::new());
+                live.telling.line_typed(1, 7);
+                live.first = FirstAttempt::LineAwaitingEnter { line: live.telling.prompt_revision() };
+            });
+            assert_eq!(said(), Some(Shown::AwaitingReceipt));
+            if given_up_before {
+                with(&|live| assert!(live.cancel_first_line()));
+                assert_eq!(said(), Some(Shown::PromptHeld));
+            }
+            with(&|live| {
+                live.verified_read();
+                assert_eq!((live.first, live.telling.prompt_held()), (FirstAttempt::Done, true));
+            });
+            assert_eq!(said(), Some(Shown::PromptHeld), "read, and still in the prompt");
+            with(&|live| live.telling.keys(2, b"\x1b[D"));
+            assert_eq!(said(), Some(Shown::PromptHeld), "a cursor key clears nothing");
+            with(&|live| live.link.as_mut().unwrap().state = LinkState::Lost(LinkLoss::ConnectionClosed));
+            assert_eq!(said(), Some(Shown::Lost));
+            with(&|live| live.link.as_mut().unwrap().state = LinkState::Ready);
+            assert_eq!(said(), Some(Shown::PromptHeld));
+            with(&|live| live.telling.keys(3, clears));
+            assert_eq!(said(), None, "{clears:?}");
+        }
+    }
+    linked_terminal(&rt, key, LinkState::Ready, FirstAttempt::Cancelled, NOW);
+    with(&|live| {
+        live.telling.hold_prompt();
+        live.telling.keys(1, b"\r");
+        assert!(!live.telling.prompt_held());
+    });
+    assert_eq!(said(), Some(Shown::PromptHeld), "its message is still to be read");
+    linked_terminal(&rt, key, LinkState::Ready, FirstAttempt::Submitted { at: UptimeMs::from_raw(7) }, NOW);
+    assert_eq!(said(), Some(Shown::AwaitingReceipt));
+}
+
+/// BC-12, part of BC-A25 (`.specs/board-connection`): each terminal's link is its own. A
+/// sibling that is not the first, one with nothing unread and a standing seat are each said, in
+/// the order of their tasks; a healthy sibling, one that does not opt in and another member are
+/// untouched by them. A link that is ready again, or whose run is gone, is said no more.
+#[tokio::test]
+async fn board_links_cover_siblings_and_standing_seats() {
+    use cf_proto::{BoardLinkAction as Action, BoardLinkState as Shown};
+    use member_link::{LinkLoss, LinkState};
+    let tmp = project_scratch();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let w2 = member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let keys: Vec<PaneKey> = (0..5).map(|_| routed_task_on(&rt, &p, &w1)).collect();
+    let other = routed_task_on(&rt, &p, &w2);
+    let plain = |key: PaneKey| {
+        let pane_id = ended_pane(&rt, None);
+        let live = dummy_live_pane(&pane_id, "rg-plain", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
+        rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+    };
+    plain(other);
+    for key in &keys {
+        plain(*key);
+    }
+    let view_of = |member: &cf_ledger::Member| rt.member_view(member, Viewer::Person).unwrap();
+    let before = (view_of(&w1), view_of(&w2));
+    assert_eq!((&before.0.board_links, &before.1.board_links), (&None, &None));
+
+    // The first is ready, the second does not opt in, the rest have something to say: put in
+    // their slots last task first, and none with anything unread.
+    let submitted = FirstAttempt::Submitted { at: UptimeMs::from_raw(7) };
+    let lost = LinkState::Lost(LinkLoss::ConnectionClosed);
+    linked_terminal(&rt, keys[4], lost, FirstAttempt::Done, NOW + 4);
+    linked_terminal(&rt, keys[3], LinkState::Pending, FirstAttempt::Cancelled, NOW + 3);
+    linked_terminal(&rt, keys[2], LinkState::Ready, submitted, NOW + 2);
+    linked_terminal(&rt, keys[0], LinkState::Ready, FirstAttempt::NotNeeded, NOW);
+    linked_terminal(&rt, PaneKey::own(chief.id), lost, FirstAttempt::NotNeeded, NOW + 9);
+
+    let label = |key: PaneKey| key.task.map(cf_proto::board::task_label);
+    let entry =
+        |key: PaneKey, state, since_ms, action| cf_proto::BoardLinkView { task: label(key), state, since_ms, action };
+    let w1_links = vec![
+        entry(keys[2], Shown::AwaitingReceipt, NOW + 2, Action::None),
+        entry(keys[3], Shown::PromptHeld, NOW + 3, Action::PersonInspect),
+        entry(keys[4], Shown::Lost, NOW + 4, Action::PersonInspect),
+    ];
+    let shown = view_of(&w1);
+    assert_eq!((shown.unread, shown.board_links.as_ref()), (0, Some(&w1_links)));
+    // The member's own `held` is its first terminal's, whose link has nothing to say. Each
+    // other terminal leads with its own link's reason, and keeps what it said before.
+    assert_eq!(shown.held, before.0.held);
+    assert_eq!(
+        shown.terminals.iter().map(|t| t.task.clone()).collect::<Vec<_>>(),
+        keys.iter().map(|k| label(*k)).collect::<Vec<_>>()
+    );
+    let leads = ["", "", "board link connected; ", "the board typed its first message ", "board link lost; "];
+    for ((now, was), leads) in shown.terminals.iter().zip(&before.0.terminals).zip(leads) {
+        let (now, was) = (now.held.as_deref().unwrap(), was.held.as_deref().unwrap());
+        assert!(now.starts_with(leads) && now.ends_with(was), "{now}");
+        assert_eq!(now == was, leads.is_empty(), "{now}");
+    }
+    assert_eq!(serde_json::to_value(view_of(&w2)).unwrap(), serde_json::to_value(&before.1).unwrap());
+
+    // A standing seat's has no task, and its reason is the member's own.
+    let seat = view_of(&chief);
+    assert_eq!(
+        seat.board_links,
+        Some(vec![entry(PaneKey::own(chief.id), Shown::Lost, NOW + 9, Action::PersonInspect)])
+    );
+    assert!(seat.held.is_some_and(|held| held.starts_with("board link lost; ")));
+
+    // The whole board says the same to the person and to an agent.
+    for caller in [Caller::Person, Caller::Member(w2.clone())] {
+        let board = rt.view(&p, &caller).unwrap();
+        let links: Vec<_> =
+            board.members.iter().map(|member| (member.name.as_str(), member.board_links.clone())).collect();
+        assert!(links.contains(&("w1", Some(w1_links.clone()))) && links.contains(&("w2", None)), "{links:?}");
+        assert!(links.contains(&("chief", seat.board_links.clone())), "{links:?}");
+    }
+
+    // Ready again with nothing outstanding, and a run that is gone: neither is said any more,
+    // and the terminal between them keeps its own.
+    let set = |key: PaneKey, state, since| {
+        let mut slots = rt.slots();
+        let link = slots.get_mut(&key).unwrap().live.as_mut().unwrap().link.as_mut().unwrap();
+        (link.state, link.since_ms) = (state, EpochMs::from_raw(since));
+    };
+    set(keys[4], LinkState::Ready, NOW + 20);
+    rt.slots().get_mut(&keys[2]).unwrap().live = None;
+    assert_eq!(view_of(&w1).board_links, Some(w1_links[1..2].to_vec()));
+    // Lost once more, it is said from then; and the first terminal's reason is the member's too.
+    set(keys[4], lost, NOW + 30);
+    set(keys[0], lost, NOW + 31);
+    let again = view_of(&w1);
+    assert_eq!(
+        again.board_links,
+        Some(vec![
+            entry(keys[0], Shown::Lost, NOW + 31, Action::PersonInspect),
+            w1_links[1].clone(),
+            entry(keys[4], Shown::Lost, NOW + 30, Action::PersonInspect),
+        ])
+    );
+    assert_eq!(again.held, again.terminals[0].held);
+    assert!(again.held.is_some_and(|held| held.starts_with("board link lost; ")));
+}
+
+/// BC-12 (`.specs/board-connection`): a terminal that runs with nothing unread has no reason of
+/// its own, and its link's is said all the same, in the entry and alone in `held`. It stays a
+/// running terminal, and one that does not opt in says nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_running_terminal_with_nothing_unread_says_its_board_link() {
+    use member_link::{LinkLoss, LinkState};
+    let tmp = project_scratch();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let key = routed_task_on(&rt, &p, &w1);
+    // Runs until it is killed: it waits for a line nobody types.
+    let mut cfg = PaneConfig::new("/bin/sh", p.dir.clone()).with_env(rt.env());
+    cfg.args = vec!["-c".to_owned(), "read -r line".to_owned()];
+    let pane_id = rt.panes.spawn(cfg).unwrap();
+    linked_terminal(&rt, key, LinkState::Ready, FirstAttempt::Done, NOW);
+    let set = |link: Option<LinkState>| {
+        let mut slots = rt.slots();
+        let live = slots.get_mut(&key).unwrap().live.as_mut().unwrap();
+        live.pane_id.clone_from(&pane_id);
+        match link {
+            Some(state) => live.link.as_mut().unwrap().state = state,
+            None => live.link = None,
+        }
+    };
+    let said = || {
+        let view = rt.member_view(&w1, Viewer::Person).unwrap();
+        assert_eq!((view.running, view.unread, view.off), (true, 0, None));
+        assert_eq!((view.terminals.len(), &view.terminals[0].held), (1, &view.held));
+        (view.board_links.map(|links| links.iter().map(|link| link.state).collect::<Vec<_>>()), view.held)
+    };
+    set(Some(LinkState::Ready));
+    let ready = said();
+    set(Some(LinkState::Lost(LinkLoss::ConnectionClosed)));
+    let lost = said();
+    set(Some(LinkState::Ready));
+    let recovered = said();
+    set(None);
+    let plain = said();
+    rt.panes.kill(&pane_id);
+
+    assert_eq!(ready, (None, None));
+    let reason = format!("board link lost; see: cf4 screen w1 {}", cf_proto::board::task_label(key.task.unwrap()));
+    assert_eq!(lost, (Some(vec![cf_proto::BoardLinkState::Lost]), Some(reason)));
+    assert_eq!((recovered, plain), ((None, None), (None, None)));
+}
+
+/// BC-12, BC-A25 (`.specs/board-connection`): every terminal of a member with something to say of
+/// its board link is said, in all eight states: whether or not it has anything unread, a pane, a
+/// run, or is the first, a terminal whose task it holds no more but whose end is not confirmed
+/// included. One that is healthy now is not, whatever went wrong before it; nor is one that just
+/// ended, or never ran. No restart is promised. Only the board's own entry goes out, and looking
+/// changes nothing.
+#[tokio::test]
+async fn board_links_cover_every_key() {
+    use cf_proto::{BoardLinkAction as Action, BoardLinkState as Shown};
+    use member_link::{LinkLoss, LinkState};
+    let tmp = project_scratch();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let w2 = member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None, None);
+    let retired = routed_task_on(&rt, &p, &w1);
+    let keys: Vec<PaneKey> = (0..13).map(|_| routed_task_on(&rt, &p, &w1)).collect();
+    rt.board.ledger().task_set_state(retired.task.unwrap(), cf_proto::TaskState::Finished, 4).unwrap();
+    let healthy = routed_task_on(&rt, &p, &w2);
+    linked_terminal(&rt, healthy, LinkState::Ready, FirstAttempt::Done, NOW);
+    let sibling = serde_json::to_value(rt.member_view(&w2, Viewer::Person).unwrap()).unwrap();
+
+    let lost = LinkState::Lost(LinkLoss::GrantInvalid);
+    let submitted = FirstAttempt::Submitted { at: UptimeMs::from_raw(7) };
+    let incident = |since, relaunched, restart_failed| {
+        Some(LinkIncident {
+            noticed: true,
+            relaunched,
+            restart_failed,
+            ..LinkIncident::new(text::BoardLinkNotice::Lost, EpochMs::from_raw(since))
+        })
+    };
+    let guard = |state| Some(StopGuard { pane_id: "p-SECRET".to_owned(), run_gen: 4_242, state });
+    // With no run in it: what is kept of an incident, and whose end is awaited, since a second
+    // after it.
+    let empty = |key, link_incident: Option<LinkIncident>, stop_guard: Option<StopGuard>| {
+        let link_stop_since =
+            stop_guard.as_ref().map(|_| EpochMs::from_raw(link_incident.unwrap().since_ms.as_u64() + 1_000));
+        rt.slots().insert(key, TerminalSlot { link_incident, stop_guard, link_stop_since, ..Default::default() });
+    };
+    // Runs, the first of them healthy again after a restart of an incident that is still open.
+    linked_terminal(&rt, keys[0], LinkState::Ready, FirstAttempt::NotNeeded, NOW + 100);
+    rt.slots().get_mut(&keys[0]).unwrap().link_incident = incident(NOW + 1, true, Some("SECRET"));
+    linked_terminal(&rt, keys[1], lost, FirstAttempt::Done, NOW + 101);
+    rt.slots().get_mut(&keys[1]).unwrap().link_incident = incident(NOW + 1, false, None);
+    linked_terminal(&rt, keys[2], LinkState::Pending, FirstAttempt::Cancelled, NOW + 102);
+    linked_terminal(&rt, keys[3], LinkState::Pending, submitted, NOW + 103);
+    linked_terminal(&rt, keys[4], LinkState::Ready, submitted, NOW + 104);
+    linked_terminal(&rt, keys[5], LinkState::Unverified, submitted, NOW + 105);
+    // No run and no pane: being started again, its end not confirmed, its start failed, and
+    // ended by the board with nothing started after.
+    empty(keys[6], incident(NOW + 106, true, None), guard(StopState::Ending));
+    empty(keys[7], incident(NOW + 107, true, None), guard(StopState::EndUnconfirmed));
+    empty(keys[8], incident(NOW + 108, true, Some("SECRET")), None);
+    empty(keys[9], incident(NOW + 109, true, None), None);
+    // Nothing to say: its run ended by itself, its run has yet to be told anything, and the last
+    // has no slot at all.
+    empty(keys[10], incident(NOW + 110, false, None), None);
+    linked_terminal(&rt, keys[11], LinkState::Pending, FirstAttempt::Unused, NOW + 111);
+    empty(retired, incident(NOW + 99, true, None), guard(StopState::EndUnconfirmed));
+
+    let entry = |key: PaneKey, state, since_ms, action| {
+        let task = key.task.map(cf_proto::board::task_label);
+        cf_proto::BoardLinkView { task, state, since_ms, action }
+    };
+    let expected = vec![
+        entry(retired, Shown::EndUnconfirmed, NOW + 1_099, Action::PersonStopThenStart),
+        entry(keys[1], Shown::Lost, NOW + 101, Action::PersonInspect),
+        entry(keys[2], Shown::PromptHeld, NOW + 102, Action::PersonInspect),
+        entry(keys[3], Shown::Connecting, NOW + 103, Action::None),
+        entry(keys[4], Shown::AwaitingReceipt, NOW + 104, Action::None),
+        entry(keys[5], Shown::Unverified, NOW + 105, Action::PersonInspect),
+        entry(keys[6], Shown::Restarting, NOW + 1_106, Action::None),
+        entry(keys[7], Shown::EndUnconfirmed, NOW + 1_107, Action::PersonStopThenStart),
+        entry(keys[8], Shown::RestartFailed, NOW + 108, Action::PersonInspect),
+        entry(keys[9], Shown::Lost, NOW + 109, Action::PersonInspect),
+    ];
+    assert!(!rt.keys_of(&w1).contains(&retired) && keys.iter().all(|key| rt.keys_of(&w1).contains(key)));
+    let mut changes = rt.subscribe();
+    for caller in [Caller::Person, Caller::Member(w2.clone())] {
+        let board = rt.view(&p, &caller).unwrap();
+        let of = |name: &str| board.members.iter().find(|member| member.name == name).unwrap();
+        let shown = of("w1");
+        assert_eq!((shown.unread, shown.board_links.as_ref()), (0, Some(&expected)), "{caller:?}");
+        // A terminal with no pane has no line of its own, and is in the entries all the same.
+        let panes: Vec<_> = shown.terminals.iter().map(|terminal| terminal.task.clone()).collect();
+        let label = |key: &PaneKey| key.task.map(cf_proto::board::task_label);
+        assert_eq!(panes, keys[..6].iter().chain([&keys[11]]).map(label).collect::<Vec<_>>());
+        // Its own healthy terminals say nothing of their siblings' links in `held`.
+        for terminal in [&shown.terminals[0], &shown.terminals[6]] {
+            let held = terminal.held.as_deref().unwrap_or_default();
+            assert!(!held.contains("board link") && !held.contains("first message"), "{held}");
+        }
+        let wire = serde_json::to_value(shown).unwrap();
+        assert_eq!(serde_json::from_value::<MemberView>(wire.clone()).unwrap().board_links, shown.board_links);
+        let links = wire["boardLinks"].to_string();
+        for never in ["SECRET", "4242", "rantInvalid", "pane", "boardRestartsWhenSafe"] {
+            assert!(!links.contains(never), "{never} in {links}");
+        }
+        assert!(!wire.to_string().contains("SECRET"), "{wire}");
+    }
+    assert_eq!(serde_json::to_value(rt.member_view(&w2, Viewer::Person).unwrap()).unwrap(), sibling);
+    assert!(changes.try_recv().is_err(), "a look announces nothing");
+    let slots = rt.slots();
+    assert_eq!(slots[&keys[7]].stop_guard, guard(StopState::EndUnconfirmed));
+    assert_eq!(slots[&keys[8]].link_incident, incident(NOW + 108, true, Some("SECRET")));
+    assert!(!slots.contains_key(&keys[12]));
+}
+
+/// BC-12 (`.specs/board-connection`): a terminal with no run in it, whose end the board waits to
+/// have confirmed: what its `held` says then, for clients that read no entry. The link's reason
+/// is first, with no other "start it" beside it, and what is the member's own (stopped by the
+/// person) or the project's (paused) is kept as a fact. A stopped member's terminal is not
+/// said to be starting again. The same of a standing seat, and once the person closed the
+/// incident; but nothing is said of an end awaited for anything but a lost board link.
+#[tokio::test]
+async fn a_terminal_awaiting_its_end_says_so_in_held() {
+    use cf_proto::{BoardLinkAction as Action, BoardLinkState as Shown};
+    let tmp = project_scratch();
+    let seen: McpSeen = Arc::default();
+    let kept = |id, opts_in| McpKept { id, opts_in, supports_mcp: true, seen: Arc::clone(&seen) };
+    let rt = make_runtime_with(
+        tmp.path(),
+        Arc::new(ManualClock::at(NOW)),
+        vec![Arc::new(kept("linked", true)), Arc::new(kept("plain", false))],
+    );
+    let p = project_of(&rt, tmp.path(), "p");
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "linked", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "linked", None, None);
+    let plain = member_on(&rt, &p, "w2", MemberRole::Worker, "plain", None, None);
+    let key = routed_task_on(&rt, &p, &w1);
+    let other = routed_task_on(&rt, &p, &plain);
+    let incident = Some(LinkIncident {
+        noticed: true,
+        relaunched: true,
+        ..LinkIncident::new(text::BoardLinkNotice::Lost, NOW_EPOCH)
+    });
+    let put = |key, link_incident, state: Option<StopState>| {
+        // The last is stopped for something else than its board link.
+        let link_stop_since = (state.is_some() && key != other).then_some(NOW_EPOCH);
+        let stop_guard = state.map(|state| StopGuard { pane_id: "p-1".to_owned(), run_gen: 1, state });
+        rt.slots().insert(key, TerminalSlot { link_incident, stop_guard, link_stop_since, ..Default::default() });
+    };
+    let restarting = "board link restarting; its terminal is being started again";
+    let unconfirmed = "board link restart held; its previous terminal could not be confirmed stopped";
+    let stop_start = |name: &str| {
+        format!(
+            "run cf4 team stop {name} to stop all its terminals. Run cf4 team start {name} only after the board \
+             confirms all have stopped"
+        )
+    };
+    let only_the_user = "only the user can stop all its terminals and start it again after the board confirms all \
+                         have stopped";
+    let said = |member: &cf_ledger::Member, viewer| {
+        let view = rt.member_view(member, viewer).unwrap();
+        assert_eq!((view.running, &view.pane_id, view.terminals.len()), (false, &None, 0));
+        // It ran and is over, with or without something to read: not one never started yet.
+        let off = if member.stopped { cf_proto::Off::Stopped } else { cf_proto::Off::Ended };
+        if view.board_links.is_some() && !rt.is_paused(p.id) {
+            assert_eq!(view.off, Some(off), "{}", member.name);
+        }
+        let links = view.board_links.unwrap_or_default();
+        (links.into_iter().map(|link| (link.state, link.action, link.since_ms)).collect::<Vec<_>>(), view.held)
+    };
+
+    for unread in [false, true] {
+        if unread {
+            rt.board.say(&Caller::Person, &p, "w1", "Read me.").unwrap();
+            rt.board.say(&Caller::Person, &p, "chief", "Read me.").unwrap();
+        }
+        for (member, key) in [(&w1, key), (&chief, PaneKey::own(chief.id))] {
+            put(key, incident, Some(StopState::Ending));
+            let want = (vec![(Shown::Restarting, Action::None, NOW)], Some(restarting.to_owned()));
+            assert_eq!(said(member, Viewer::Person), want, "{} {unread}", member.name);
+            assert_eq!(said(member, Viewer::Member), want, "{} {unread}", member.name);
+            put(key, incident, Some(StopState::EndUnconfirmed));
+            let links = vec![(Shown::EndUnconfirmed, Action::PersonStopThenStart, NOW)];
+            let person = format!("{unconfirmed}; {}", stop_start(&member.name));
+            assert_eq!(said(member, Viewer::Person), (links.clone(), Some(person)), "{} {unread}", member.name);
+            let agent = format!("{unconfirmed}; {only_the_user}");
+            assert_eq!(said(member, Viewer::Member), (links, Some(agent)), "{} {unread}", member.name);
+        }
+    }
+
+    // Paused: the project's own reason stays, after the link's.
+    rt.set_paused(p.id, true);
+    put(key, incident, Some(StopState::EndUnconfirmed));
+    let held = said(&w1, Viewer::Person).1.unwrap();
+    assert!(
+        held.starts_with(unconfirmed) && held.ends_with("; project is paused; resume with: cf4 project resume"),
+        "{held}"
+    );
+    rt.set_paused(p.id, false);
+
+    // Stopped by the person, which closed the incident: not starting again, and still held by
+    // the end that is not confirmed, since the board began it.
+    rt.board.ledger().member_set_stopped(w1.id, true).unwrap();
+    let w1 = rt.board.ledger().member(w1.id).unwrap().unwrap();
+    for state in [StopState::Ending, StopState::EndUnconfirmed] {
+        put(key, None, Some(state));
+        let (links, held) = said(&w1, Viewer::Person);
+        assert_eq!(links, [(Shown::EndUnconfirmed, Action::PersonStopThenStart, NOW)]);
+        assert_eq!(held, Some(format!("{unconfirmed}; {}; stopped by you", stop_start("w1"))));
+        let (_, held) = said(&w1, Viewer::Member);
+        let agent = format!("{unconfirmed}; {only_the_user}; stopped by the user");
+        assert_eq!(held, Some(agent));
+    }
+    // Its end confirmed, nothing is left to say of the link.
+    put(key, None, None);
+    let (links, held) = said(&w1, Viewer::Person);
+    assert_eq!((links, held.as_deref()), (vec![], Some("stopped by you; start again with: cf4 team start w1")));
+
+    // The same wait of a terminal stopped for anything else is not its link's: nothing at all of
+    // its member's view is changed, its own reason least of all.
+    let shown = || {
+        let view = rt.member_view(&plain, Viewer::Person).unwrap();
+        assert!(view.held.is_some() && view.board_links.is_none(), "{view:?}");
+        serde_json::to_value(view).unwrap()
+    };
+    for unread in [false, true] {
+        if unread {
+            rt.board.say(&Caller::Person, &p, "w2", "Read me.").unwrap();
+        }
+        put(other, None, None);
+        let before = shown();
+        for state in [StopState::Ending, StopState::EndUnconfirmed] {
+            put(other, None, Some(state));
+            assert_eq!(shown(), before, "unread: {unread}");
+        }
+    }
+}
+
+/// BC-12 (`.specs/board-connection`): a Start is of the whole member, so while the end of any of
+/// its terminals is awaited none of them advises one by itself: not a sibling that ended, before
+/// or after it, nor a stopped member's, and not for a task the member holds no more. Each still
+/// says what is so of it, and what to do is said once, by the link it is to be done for. The
+/// reply to a Stop shows the same. Once the end is confirmed, each advises as it always did.
+#[tokio::test]
+async fn no_bare_start_is_advised_while_an_end_is_awaited() {
+    let tmp = project_scratch();
+    let linked = McpKept { id: "linked", opts_in: true, supports_mcp: true, seen: Arc::default() };
+    let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(NOW)), vec![Arc::new(linked)]);
+    let p = project_of(&rt, tmp.path(), "p");
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "linked", None, None);
+    let keys = [routed_task_on(&rt, &p, &w1), routed_task_on(&rt, &p, &w1), routed_task_on(&rt, &p, &w1)];
+    let [retired, first, second] = keys;
+    rt.board.ledger().task_set_state(retired.task.unwrap(), cf_proto::TaskState::Finished, 4).unwrap();
+    let label = |key: PaneKey| cf_proto::board::task_label(key.task.unwrap());
+
+    // Each of its terminals ended with its last screen kept, but the one whose end is awaited,
+    // which has no pane.
+    let kept = std::cell::RefCell::new(HashMap::new());
+    let awaited = |at: Option<(PaneKey, StopState)>| {
+        for key in keys {
+            let state = at.as_ref().filter(|(of, _)| *of == key).map(|(_, state)| match state {
+                StopState::Ending => StopState::Ending,
+                StopState::EndUnconfirmed => StopState::EndUnconfirmed,
+            });
+            let ended_pane = (state.is_none() && key != retired).then(|| {
+                let mut kept = kept.borrow_mut();
+                let pane_id = ended_pane(&rt, kept.remove(&key));
+                kept.insert(key, pane_id.clone());
+                pane_id
+            });
+            let link_stop_since = state.is_some().then_some(NOW_EPOCH);
+            let stop_guard = state.map(|state| StopGuard { pane_id: "p-1".to_owned(), run_gen: 1, state });
+            rt.slots().insert(key, TerminalSlot { ended_pane, stop_guard, link_stop_since, ..Default::default() });
+        }
+    };
+    // What each terminal shown says in `held`, after the member's own.
+    let said = |member: &cf_ledger::Member, viewer| {
+        let view = rt.member_view(member, viewer).unwrap();
+        let each = view.terminals.into_iter().map(|terminal| (terminal.task.unwrap(), terminal.held));
+        (view.held, each.collect::<Vec<_>>())
+    };
+    let unconfirmed = "board link restart held; its previous terminal could not be confirmed stopped";
+    let stop_start = "run cf4 team stop w1 to stop all its terminals. Run cf4 team start w1 only after the board \
+                      confirms all have stopped";
+    let only_the_user = "only the user can stop all its terminals and start it again after the board confirms all \
+                         have stopped";
+    let restarting = "board link restarting; its terminal is being started again";
+    let exited = |key: PaneKey| format!("terminal exited while {} is in progress", label(key));
+    let advised = |key: PaneKey, viewer| match viewer {
+        Viewer::Person => format!("{}; restart with: cf4 team start w1", exited(key)),
+        Viewer::Member => format!("{}; a message to @w1 about {} restarts it", exited(key), label(key)),
+    };
+
+    for viewer in [Viewer::Person, Viewer::Member] {
+        let ordinary = || {
+            awaited(None);
+            let each = [first, second].map(|key| (label(key), Some(advised(key, viewer))));
+            assert_eq!(said(&w1, viewer), (Some(advised(first, viewer)), each.to_vec()), "{viewer:?}");
+        };
+        ordinary();
+        let action = if viewer == Viewer::Person { stop_start } else { only_the_user };
+        let held_up = format!("{unconfirmed}; {action}");
+        for (state, reason) in [(StopState::Ending, restarting), (StopState::EndUnconfirmed, held_up.as_str())] {
+            let case = format!("{viewer:?} {state:?}");
+            let again = || if state == StopState::Ending { StopState::Ending } else { StopState::EndUnconfirmed };
+            // The first's: its sibling after it only says that it ended.
+            awaited(Some((first, again())));
+            let want = (Some(reason.to_owned()), vec![(label(second), Some(exited(second)))]);
+            assert_eq!(said(&w1, viewer), want, "{case}");
+            // The second's, which has no line of its own: the first is the member's.
+            awaited(Some((second, again())));
+            assert_eq!(said(&w1, viewer), (Some(exited(first)), vec![(label(first), Some(exited(first)))]), "{case}");
+            // One of a task that is over: so are both of those it holds.
+            awaited(Some((retired, again())));
+            let each = [first, second].map(|key| (label(key), Some(exited(key))));
+            assert_eq!(said(&w1, viewer), (Some(exited(first)), each.to_vec()), "{case}");
+        }
+        ordinary();
+    }
+
+    // Stopped by the person, with something to read: by the real Stop, whose reply shows it.
+    rt.board.say_about(&Caller::Person, &p, "w1", "Read me.", first.task).unwrap();
+    for key in [first, second, retired] {
+        awaited(Some((key, StopState::EndUnconfirmed)));
+        let reply = rt.handle(None, Some("p"), None, None, BoardCall::MemberStop { name: "w1".to_owned() }).unwrap();
+        let cf_proto::BoardReply::MemberStopped { member: shown, all_ended } = reply else { panic!("{reply:?}") };
+        let links = shown.board_links.unwrap_or_default();
+        assert_eq!(links.len(), 1, "all ended: {all_ended}");
+        assert_eq!(
+            (links[0].task.clone(), links[0].state),
+            (Some(label(key)), cf_proto::BoardLinkState::EndUnconfirmed)
+        );
+        let stopped = rt.board.ledger().member(w1.id).unwrap().unwrap();
+        let before = |viewer, own: &str| match (key == first, viewer) {
+            (true, Viewer::Person) => Some(format!("{unconfirmed}; {stop_start}; {own}")),
+            (true, Viewer::Member) => Some(format!("{unconfirmed}; {only_the_user}; {own}")),
+            (false, _) => Some(own.to_owned()),
+        };
+        assert_eq!(shown.held, before(Viewer::Person, "stopped by you"));
+        assert_eq!(said(&stopped, Viewer::Person).0, before(Viewer::Person, "stopped by you"));
+        assert_eq!(said(&stopped, Viewer::Member).0, before(Viewer::Member, "stopped by the user"));
+        awaited(None);
+        let advice = |viewer| said(&stopped, viewer).0;
+        assert_eq!(advice(Viewer::Person).as_deref(), Some("stopped by you; start again with: cf4 team start w1"));
+        assert_eq!(advice(Viewer::Member).as_deref(), Some("stopped by the user; only the user can start it"));
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn switch_seat(now: bool, skip_history: bool) -> BoardCall {
+    BoardCall::MemberSwitch {
+        name: "seat".into(),
+        harness: "stand".into(),
+        model: Some("new-model".into()),
+        effort: None,
+        read: None,
+        now,
+        skip_history,
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn public_switch_waits_for_confirmed_end() {
+    use teardown::{inject_unconfirmed, Ends, Snapshot};
+    for unconfirmed in [false, true] {
+        for fresh in [false, true] {
+            let e = Ends::new(MemberRole::Lead);
+            let (rt, key) = (&e.rt, e.key);
+            let ledger = rt.board.ledger();
+            let id = e.queue(key, "Pending.");
+            let (pane, at) = e.lost(key);
+            let taken = rt.take_lost_link(key, &pane.id, pane.run_gen, at).unwrap();
+            if unconfirmed {
+                inject_unconfirmed(rt, &pane.id, pane.run_gen);
+                rt.end_lost_link(&taken);
+                pane.assert_ended();
+            }
+            let before = Snapshot::of(rt, key);
+            let BoardReply::MemberSwitched { member } = e.call(switch_seat(false, fresh)).unwrap() else {
+                panic!("expected Switch");
+            };
+            assert!(member.switching_to.is_some());
+            assert_eq!(member.model, None);
+            assert!(matches!(e.call(switch_seat(true, !fresh)), Err(BoardError::Refused(_))));
+            e.passes();
+            assert_eq!(ledger.switch_of(e.seat).unwrap().unwrap().skip_history, fresh);
+            assert_eq!(e.member().model, None);
+            assert!(ledger.earlier_conversations(e.seat).unwrap().is_empty());
+            assert_eq!(Snapshot::of(rt, key), before);
+            assert!(e.launches().is_empty());
+            if !unconfirmed {
+                pane.assert_runs();
+            }
+            rt.end_lost_link(&taken);
+            pane.assert_ended();
+            e.passes();
+            assert!(ledger.switch_of(e.seat).unwrap().is_none());
+            assert_eq!(e.member().model.as_deref(), Some("new-model"));
+            let earlier = ledger.earlier_conversations(e.seat).unwrap();
+            assert_eq!(earlier.len(), 1);
+            assert_eq!(earlier[0].name, Some(e.conversation(key)));
+            let unread = ledger.unread_for_member(e.seat).unwrap();
+            assert_eq!(
+                unread.iter().filter(|m| m.kind == cf_proto::MessageKind::Handover).count(),
+                usize::from(!fresh)
+            );
+            assert!(unread.iter().any(|m| m.id == id));
+            assert_eq!(e.launches(), [teardown::Launched { task: None, takes_up: None }]);
+            assert!(!e.slot(key, |slot| slot.link_start_owed));
+            e.started(key).assert_runs();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn public_switch_now_refused_before_any_change() {
+    use teardown::{inject_unconfirmed, Ends, Snapshot};
+    for unconfirmed in [false, true] {
+        let e = Ends::new(MemberRole::Lead);
+        let (rt, key) = (&e.rt, e.key);
+        let ledger = rt.board.ledger();
+        e.queue(key, "Pending.");
+        let (pane, at) = e.lost(key);
+        let taken = rt.take_lost_link(key, &pane.id, pane.run_gen, at).unwrap();
+        if unconfirmed {
+            inject_unconfirmed(rt, &pane.id, pane.run_gen);
+            rt.end_lost_link(&taken);
+            pane.assert_ended();
+        }
+        e.slot(key, |slot| slot.failed_starts = 1);
+        let before = Snapshot::of(rt, key);
+        let reason = rt.start_blocked(key).unwrap();
+        assert!(matches!(e.call(switch_seat(true, true)), Err(BoardError::Refused(why)) if why.contains(reason)));
+        assert_eq!(Snapshot::of(rt, key), before);
+        assert!(ledger.switch_of(e.seat).unwrap().is_none());
+        assert!(ledger.earlier_conversations(e.seat).unwrap().is_empty());
+        assert!(e.launches().is_empty());
+        rt.end_lost_link(&taken);
+        pane.assert_ended();
+        e.passes();
+        assert_eq!(e.launches(), [teardown::Launched { task: None, takes_up: Some(e.conversation(key)) }]);
+        let again = e.started(key);
+        assert!(
+            matches!(e.call(switch_seat(true, true)), Ok(BoardReply::MemberSwitched { member }) if member.switching_to.is_none())
+        );
+        again.assert_ended();
+        e.passes();
+        assert_eq!(e.launches().len(), 2);
+        assert_eq!(e.launches()[1].takes_up, None);
+        e.started(key).assert_runs();
+    }
+}
+
+/// An upgraded board can still have multiple open tasks on one worker. Start is
+/// member-wide even after a guarded task has left the set that would be started.
+#[cfg(unix)]
+#[tokio::test]
+async fn member_guard_priority_on_public_start() {
+    use teardown::{Ends, Snapshot};
+
+    for (first_failed, second_failed, retired) in
+        [(false, true, false), (true, false, false), (false, true, true), (true, true, false), (false, false, false)]
+    {
+        let e = Ends::new(MemberRole::Worker);
+        let rt = &e.rt;
+        let ledger = rt.board.ledger();
+        let (first, second, healthy) = (e.key, e.task(), e.task());
+        let pane = e.pane(healthy);
+        let grant = ledger.run_grant_lookup(&pane.pass).unwrap().unwrap();
+        e.queue(first, "Pending.");
+        for (key, id, failed) in [(second, "second", second_failed), (first, "first", first_failed)] {
+            e.slot(key, |slot| {
+                BoardRuntime::stop_guard_begin(slot, id, 7);
+                slot.link_incident = Some(LinkIncident {
+                    noticed: true,
+                    relaunched: true,
+                    ..LinkIncident::new(text::BoardLinkNotice::Lost, NOW_EPOCH)
+                });
+                slot.link_stop_since = Some(NOW_EPOCH);
+            });
+            if failed {
+                rt.stop_guard_end(key, id, 7, false);
+            }
+        }
+        if retired {
+            ledger.task_set_state(second.task.unwrap(), cf_proto::TaskState::Finished, NOW).unwrap();
+            rt.forget_slot(second);
+        }
+
+        let snapshot = || {
+            [first, second, healthy].map(|key| {
+                let state = Snapshot::of(rt, key);
+                let link = e.slot(key, |slot| (slot.link_incident, slot.link_stop_since, slot.link_start_owed));
+                (state, link)
+            })
+        };
+        let refused = |key: PaneKey, failed: bool| {
+            let before = snapshot();
+            let Err(BoardError::Refused(said)) = e.start() else { panic!("expected Start refusal") };
+            let label = cf_proto::board::task_label(key.task.unwrap());
+            assert!(said.starts_with(&format!("seat on {label}: ")), "{said}");
+            if failed {
+                assert!(said.contains("stop the whole member again"), "{said}");
+                assert!(said.contains("start only after the board confirms all terminals have stopped"), "{said}");
+                assert!(!said.contains("try again"), "{said}");
+            } else {
+                assert!(said.contains("still being stopped") && said.contains("try again"), "{said}");
+            }
+            assert_eq!(snapshot(), before);
+            assert!(ledger.run_grant_lookup(&pane.pass).unwrap().as_ref() == Some(&grant));
+            pane.assert_runs();
+            assert!(e.launches().is_empty());
+        };
+        let priority = if second_failed && !first_failed { second } else { first };
+        refused(priority, first_failed || second_failed);
+        rt.stop_guard_end(second, "second", 6, true);
+        rt.stop_guard_end(second, "first", 7, true);
+        refused(priority, first_failed || second_failed);
+        rt.stop_guard_end(second, "second", 7, true);
+        refused(first, first_failed);
+        rt.stop_guard_end(first, "first", 7, true);
+        assert_eq!(e.start().unwrap(), None);
+        assert_eq!(e.launches().len(), if retired { 1 } else { 2 });
+        pane.assert_runs();
+    }
+}
+
+/// BC-10 (`.specs/board-connection`): while the end of a terminal is awaited, or known not to be
+/// confirmed, nothing starts it, whoever asks. The person's Start is of the whole member: it is
+/// refused, with why, before the first thing it changes, its project's failed starts included.
+/// The end confirmed, the same Start goes through.
+#[cfg(unix)]
+#[tokio::test]
+async fn stop_guard_blocks_every_start() {
+    use teardown::{assert_kept, Ends, Snapshot};
+    for unconfirmed in [false, true] {
+        let e = Ends::new(MemberRole::Worker);
+        let (rt, key, sibling) = (&e.rt, e.key, e.task());
+        let ledger = rt.board.ledger();
+        let lead = Caller::Member(ledger.member(e.owner).unwrap().unwrap());
+        let lined = rt.board.task_new_given(&lead, &e.project, "Behind", "Do.", "seat").unwrap();
+        assert_eq!(lined.state, cf_proto::TaskState::Lined);
+        for of in [key, sibling, key] {
+            e.queue(of, "Read me.");
+        }
+        ledger.turn_began(e.seat, NOW).unwrap();
+        ledger.member_set_stopped(e.seat, true).unwrap();
+        ledger.member_cooldown_set(e.seat, NOW + 60_000, "by hand").unwrap();
+        assert!(!rt.error_streaks.record(e.seat, 5));
+        let incident = LinkIncident {
+            noticed: true,
+            relaunched: true,
+            ..LinkIncident::new(text::BoardLinkNotice::Lost, NOW_EPOCH)
+        };
+        for of in [key, sibling, PaneKey::own(e.owner), PaneKey::own(e.seat)] {
+            e.slot(of, |slot| {
+                slot.failed_starts = START_TRIES;
+                slot.start_error = Some("kept".to_owned());
+                slot.note = Some("kept".to_owned());
+                slot.told_unread = true;
+                slot.attention_until_ms = Some(NOW_EPOCH);
+            });
+        }
+        e.slot(key, |slot| {
+            slot.link_incident = Some(incident);
+            slot.start_as_new = true;
+            BoardRuntime::stop_guard_begin(slot, "gone", 7);
+            slot.link_stop_since = Some(NOW_EPOCH);
+        });
+        if unconfirmed {
+            rt.stop_guard_end(key, "gone", 7, false);
+        }
+        let all = || {
+            let of_slots: Vec<_> = [key, sibling, PaneKey::own(e.owner), PaneKey::own(e.seat)]
+                .map(|of| {
+                    e.slot(of, |slot| {
+                        (
+                            (slot.failed_starts, slot.start_error.clone(), slot.note.clone(), slot.told_unread),
+                            (slot.attention_until_ms, slot.link_incident, slot.link_stop_since, slot.link_start_owed),
+                            (slot.start_as_new, slot.start_blocked()),
+                        )
+                    })
+                })
+                .into();
+            let cooldown = ledger.member_cooldown_active(e.seat, NOW).unwrap().map(|rest| rest.until_ms);
+            let lined = ledger.task(lined.id).unwrap().unwrap().state;
+            (
+                (Snapshot::of(rt, key), Snapshot::of(rt, sibling), of_slots),
+                (e.member().stopped, cooldown, rt.error_streaks.count(e.seat), lined),
+            )
+        };
+        let before = all();
+        let why = if unconfirmed { "could not be confirmed stopped" } else { "is still being stopped" };
+        let label = cf_proto::board::task_label(key.task.unwrap());
+
+        // The person's own Start, and what starts by itself after it. Nothing is changed.
+        match e.start() {
+            Err(BoardError::Refused(said)) => {
+                assert!(said.contains(why) && said.contains(&label), "{said}");
+                if unconfirmed {
+                    assert!(said.contains("stop the whole member again"), "{said}");
+                    assert!(said.contains("start only after the board confirms all terminals have stopped"), "{said}");
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(all(), before);
+        e.passes();
+        assert_eq!(all(), before);
+
+        // Each start by itself, with nothing else in its way.
+        ledger.member_set_stopped(e.seat, false).unwrap();
+        ledger.member_cooldown_clear(e.seat).unwrap();
+        e.slot(key, |slot| slot.failed_starts = 0);
+        let before = all();
+        let member = e.member();
+        rt.start_for(key);
+        rt.start_as_new(key);
+        rt.start_pane(&member, key);
+        for request in [lifecycle::StartRequest::MemberStart, lifecycle::StartRequest::ProjectResume] {
+            let said = rt.start_by_the_person(&member, key, lifecycle::ConvCheck::Unchecked, request).unwrap().unwrap();
+            assert!(said.contains(why) && said.contains(&label), "{said}");
+        }
+        assert_eq!(all(), before);
+        assert!(before.0 .0.marker.is_some());
+        ledger.turn_ended(e.seat).unwrap();
+        // So too of a terminal whose task the member holds no more.
+        ledger.task_set_state(key.task.unwrap(), cf_proto::TaskState::Finished, 4).unwrap();
+        assert!(matches!(e.start(), Err(BoardError::Refused(said)) if said.contains(why)));
+        rt.end_what_is_held_no_more();
+        assert!(rt.start_blocked(key).is_some(), "what it awaits is not forgotten with its task");
+        ledger.task_set_state(key.task.unwrap(), cf_proto::TaskState::Working, 4).unwrap();
+        assert!(e.launches().is_empty());
+
+        // Only that run's own end lets it start.
+        rt.stop_guard_end(key, "gone", 7, true);
+        assert_eq!(e.start().unwrap(), None);
+        let tasks: Vec<_> = e.launches().into_iter().map(|launched| launched.task.unwrap()).collect();
+        assert_eq!(tasks, [key, sibling].map(|of| of.task.unwrap().to_string()));
+        assert_eq!(ledger.member_cooldown_active(e.seat, NOW).unwrap().map(|rest| rest.until_ms), None);
+        // The person's Start that goes through has the rest of its project's tried again too.
+        assert_eq!(e.slot(PaneKey::own(e.owner), |slot| slot.failed_starts), 0);
+        let started = Snapshot { failed_starts: 0, told_unread: false, marker: None, ..before.0 .0 };
+        assert_kept(&started, &Snapshot::of(rt, key));
+
+        // A standing seat's change of model and its Switch wait for it too, both kept.
+        let e = Ends::new(MemberRole::Lead);
+        let (rt, key) = (&e.rt, e.key);
+        let pane = e.pane(key);
+        e.slot(key, |slot| {
+            slot.change_at_rest = true;
+            BoardRuntime::stop_guard_begin(slot, "gone", 7);
+        });
+        let to = cf_ledger::Switch {
+            harness: "stand".to_owned(),
+            model: None,
+            effort: None,
+            model_name: None,
+            asked_at_ms: NOW,
+            swap: false,
+            why: None,
+            skip_history: true,
+        };
+        rt.board.ledger().switch_set(e.seat, &to).unwrap();
+        if unconfirmed {
+            rt.stop_guard_end(key, "gone", 7, false);
+        }
+        rt.change_at_rest(e.seat);
+        rt.switch_when_at_rest(e.seat);
+        e.passes();
+        pane.assert_runs();
+        // Its Start is refused for its project first, as ever, then for the end it awaits; and
+        // neither refusal has anything of its project's tried again.
+        for of in [key, PaneKey::own(e.owner)] {
+            e.slot(of, |slot| slot.failed_starts = START_TRIES);
+        }
+        for (paused, said_why) in [(true, "is paused"), (false, why)] {
+            rt.set_paused(e.project.id, paused);
+            assert!(matches!(e.start(), Err(BoardError::Refused(said)) if said.contains(said_why)), "{said_why}");
+            for of in [key, PaneKey::own(e.owner)] {
+                assert_eq!(e.slot(of, |slot| slot.failed_starts), START_TRIES, "{said_why}");
+            }
+        }
+        e.slot(key, |slot| slot.failed_starts = 0);
+        assert!(e.slot(key, |slot| slot.change_at_rest));
+        assert!(rt.board.ledger().switch_of(e.seat).unwrap().is_some());
+        assert!(e.launches().is_empty());
+        rt.stop_guard_end(key, "gone", 7, true);
+        rt.switch_when_at_rest(e.seat);
+        pane.assert_ended();
+        assert_eq!((e.launches().len(), rt.board.ledger().switch_of(e.seat).unwrap().is_none()), (1, true));
+        e.started(key).assert_runs();
+    }
+}
+
+/// BC-10 (`.specs/board-connection`): the guard is lifted by the end of the very run it was set
+/// for, seen to: by whoever ended it, or by the person's Stop that ends it first. Both ends are
+/// observed ones, of a child of the test's own.
+#[cfg(unix)]
+#[tokio::test]
+async fn stop_guard_clears_on_matching_end_observed() {
+    let e = teardown::Ends::new(MemberRole::Worker);
+    let (rt, key) = (&e.rt, e.key);
+    for by_the_person in [false, true] {
+        let pane = e.pane(key);
+        let live = e.slot(key, |slot| {
+            BoardRuntime::stop_guard_begin(slot, &pane.id, pane.run_gen);
+            slot.live.take()
+        });
+        let taken = rt.detach_pane(key, live);
+        assert_eq!(taken.as_deref(), Some(pane.id.as_str()));
+        pane.assert_runs();
+        assert!(rt.start_blocked(key).is_some());
+        if by_the_person {
+            assert!(e.stop(), "all of it is seen to be gone");
+            assert_eq!(rt.start_blocked(key), None);
+        }
+        assert!(rt.end_taken_pane(key, taken));
+        pane.assert_ended();
+        assert_eq!(rt.start_blocked(key), None);
+        assert!(!e.slot(key, |slot| slot.link_start_owed), "not ended for its board link");
+    }
+    e.passes();
+    assert!(e.launches().is_empty());
+}
+
+/// BC-10 (`.specs/board-connection`): an end of any other run changes nothing of the guard: an
+/// earlier one of the same terminal, confirmed late, another generation or pane, and a sibling
+/// terminal's, really ended. Nor does the person's Start. The children are ended for real, and
+/// the first one's result alone is reported as not confirmed.
+#[cfg(unix)]
+#[tokio::test]
+async fn stop_guard_ignores_stale_and_sibling_ends_injected() {
+    let e = teardown::Ends::new(MemberRole::Worker);
+    let (rt, key, sibling) = (&e.rt, e.key, e.task());
+    let end = |pane: &teardown::ControlledPane| {
+        let live = e.slot(pane.key, |slot| {
+            BoardRuntime::stop_guard_begin(slot, &pane.id, pane.run_gen);
+            slot.live.take()
+        });
+        let taken = rt.detach_pane(pane.key, live);
+        let gone = rt.end_taken_pane(pane.key, taken);
+        rt.stop_guard_end(pane.key, &pane.id, pane.run_gen, gone);
+        gone
+    };
+    let earlier = e.pane(key);
+    assert!(end(&earlier));
+    earlier.assert_ended();
+    let later = e.pane(key);
+    teardown::inject_unconfirmed(rt, &later.id, later.run_gen);
+    assert!(!end(&later));
+    later.assert_ended();
+    let guard = || teardown::Snapshot::of(rt, key).stop_guard;
+    let held = Some((later.id.clone(), later.run_gen, true));
+    assert_eq!(guard(), held);
+
+    for confirmed in [true, false] {
+        rt.stop_guard_end(key, &earlier.id, earlier.run_gen, confirmed);
+        rt.stop_guard_end(key, &later.id, earlier.run_gen, confirmed);
+        rt.stop_guard_end(key, &earlier.id, later.run_gen, confirmed);
+        rt.stop_guard_end(sibling, &later.id, later.run_gen, confirmed);
+        rt.stop_guard_end(PaneKey::own(e.seat), &later.id, later.run_gen, confirmed);
+    }
+    rt.seen_ended(&earlier.id);
+    assert_eq!(guard(), held);
+    // Nothing is left to look at of the one awaited: the sibling's own end is its own alone.
+    let kept = rt.pane_program(&later.id).expect("kept of a terminal whose end was not confirmed");
+    rt.forget_program(&later.id);
+    let other = e.pane(sibling);
+    assert!(rt.end_pane(sibling));
+    other.assert_ended();
+    assert_eq!(guard(), held);
+    assert!(matches!(e.start(), Err(BoardError::Refused(_))));
+    assert_eq!(guard(), held);
+
+    // What was kept of it is its evidence, whoever finds it.
+    rt.programs().known.push(MemberProgram {
+        member_id: e.seat,
+        pane_id: later.id.clone(),
+        program: kept,
+        identity: None,
+    });
+    assert!(e.stop());
+    assert_eq!(guard(), None);
+}
+
+/// BC-10 (`.specs/board-connection`): an end that is not confirmed keeps all of the member's: its
+/// terminal's slot, a sibling's turn under way, what it is to read and in which order, its task
+/// and who holds it, its conversation. Nothing is moved to its backup, and nothing starts. The
+/// child is ended for real; only the result is reported as not confirmed.
+#[cfg(unix)]
+#[tokio::test]
+async fn stop_guard_keeps_slot_marker_order_injected() {
+    use teardown::{assert_kept, Ends, Snapshot};
+    let e = Ends::new(MemberRole::Worker);
+    let (rt, key, sibling) = (&e.rt, e.key, e.task());
+    let spare = member_on(rt, &e.project, "spare", MemberRole::Worker, "stand", None, Some(e.seat));
+    let pane = e.pane(key);
+    let other = e.pane(sibling);
+    e.live(sibling, |live| {
+        live.telling.status(0, Some(ProgramState::Working));
+    });
+    let read = e.queue(sibling, "The sibling's.");
+    e.queue(key, "First.");
+    let ahead = rt.board.say_about(&Caller::Person, &e.project, "seat", "Ahead.", key.task).unwrap().id;
+    let ledger = rt.board.ledger();
+    ledger.turn_began(e.seat, NOW).unwrap();
+    ledger.turn_read(e.seat, read).unwrap();
+    assert_eq!(rt.next_unread(key), Some(ahead));
+    e.slot(key, |slot| {
+        slot.told_unread = true;
+        slot.failed_starts = 1;
+    });
+    let before = Snapshot::of(rt, key);
+    assert_eq!((before.marker, before.unread.len()), (Some((NOW, Some(read), 0)), 3));
+
+    let live = e.slot(key, |slot| {
+        BoardRuntime::stop_guard_begin(slot, &pane.id, pane.run_gen);
+        slot.live.take()
+    });
+    teardown::inject_unconfirmed(rt, &pane.id, pane.run_gen);
+    let taken = rt.detach_pane(key, live);
+    let gone = rt.end_taken_pane(key, taken);
+    assert!(!gone);
+    rt.stop_guard_end(key, &pane.id, pane.run_gen, gone);
+    pane.assert_ended();
+    other.assert_runs();
+    e.passes();
+    let after = Snapshot::of(rt, key);
+    assert_kept(&before, &after);
+    assert_eq!(after.stop_guard, Some((pane.id.clone(), pane.run_gen, true)));
+    assert_eq!((after.starts, after.pane(key), rt.next_unread(key)), (before.starts, None, Some(ahead)));
+    assert!(ledger.open_tasks_of(spare.id).unwrap().is_empty());
+    assert!(ledger.pending_handoff_get(key.task.unwrap()).unwrap().is_none());
+    assert!(e.launches().is_empty());
+    // The terminal forgotten, its end is awaited all the same.
+    rt.forget_slot(key);
+    assert_eq!(Snapshot::of(rt, key).stop_guard, after.stop_guard);
+}
+
+/// Register two waiters before the synchronous call so even a duplicate notify_one
+/// (which would otherwise coalesce with the first permit) can be seen. No time waits.
+#[cfg(unix)]
+#[track_caller]
+fn publishes<T>(rt: &BoardRuntime, change: bool, action: impl FnOnce() -> T) -> T {
+    let mut changes = rt.subscribe();
+    let mut one = std::pin::pin!(rt.wake.notified());
+    let mut two = std::pin::pin!(rt.wake.notified());
+    assert!(!one.as_mut().enable() && !two.as_mut().enable());
+    let result = action();
+    assert_eq!(changes.len(), usize::from(change));
+    if change {
+        assert_eq!(changes.try_recv().unwrap().0, "fixture");
+    }
+    assert_eq!(one.as_mut().enable(), change);
+    assert!(!two.as_mut().enable());
+    result
+}
+
+#[cfg(unix)]
+fn link_snapshot(
+    rt: &BoardRuntime,
+    key: PaneKey,
+) -> (MemberLink, FirstAttempt, Option<LinkIncident>, Option<UptimeMs>) {
+    let slots = rt.slots();
+    let slot = &slots[&key];
+    let live = slot.live.as_ref().unwrap();
+    (live.link.clone().unwrap(), live.first, slot.link_incident, live.link_deadline())
+}
+
+/// The current socket has cleared open, but its Closed callback loses the race
+/// for slots to another verified Ready. Exercise both fresh Bind and reconnect.
+#[cfg(unix)]
+fn ready_before_delayed_close(
+    rt: &BoardRuntime,
+    pane: &fixture::Pane,
+    old: &BoundMember,
+    previous: LinkConn,
+    reconnect: bool,
+) {
+    let before = link_snapshot(rt, pane.key);
+    assert!(before.0.ready());
+    previous.close();
+    assert!(!link_snapshot(rt, pane.key).0.ready());
+    let pid = pane.handle.program().unwrap().pid;
+    let prior = reconnect.then_some(previous.id);
+    let bind = |conn| rt.bind_member(pid, conn, Some(pane.pass.clone()), Some(pane.role), prior).unwrap();
+    let next = LinkConn::new();
+    let scope = publishes(rt, false, || {
+        let half = LinkConn::new();
+        let unfinished = bind(half.clone());
+        half.close();
+        rt.member_closed(&unfinished);
+        bind(next.clone())
+    });
+    assert_eq!(link_snapshot(rt, pane.key), before);
+
+    publishes(rt, true, || {
+        rt.ready_member(&scope).unwrap();
+        assert_eq!(link_snapshot(rt, pane.key).0.losses, before.0.losses + 1);
+    });
+    let recovered = link_snapshot(rt, pane.key);
+    assert!(recovered.0.ready());
+    assert_eq!(recovered.0.conn.as_ref(), Some(&next));
+    assert_eq!((recovered.0.since_ms, recovered.0.lost_at, recovered.3), (rt.wall_now(), None, None));
+    assert_eq!(recovered.1, before.1);
+    assert_eq!(
+        recovered.2,
+        Some(LinkIncident {
+            last_warning: (text::BoardLinkNotice::Lost, rt.wall_now()),
+            ..before.2.unwrap_or_else(|| LinkIncident::new(text::BoardLinkNotice::Lost, rt.wall_now()))
+        })
+    );
+    publishes(rt, false, || rt.member_closed(old));
+    assert_eq!(link_snapshot(rt, pane.key), recovered);
+    assert_eq!(rt.check_member_line(&scope, Some(&pane.pass)), Ok(()));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn link_transitions_follow_table() {
+    use cf_proto::HostErrorCode as Code;
+    use fixture::{Loss, State, Team};
+    use member_link::FirstEvent;
+
+    let tmp = project_scratch();
+    let clock = Arc::new(ManualClock::at(NOW));
+    let mut team = Team::with_runtime(tmp.path(), make_runtime(tmp.path(), clock.clone()));
+    let pane = team.spawn("worker", MemberRole::Worker);
+    let key = pane.key;
+    let pid = pane.handle.program().unwrap().pid;
+    let fault = |rt: &BoardRuntime| {
+        let refused = rt.bind_member(pid, LinkConn::new(), None, Some(pane.role), None);
+        assert_eq!(refused.err(), Some(Code::MemberContextMissing));
+    };
+    let lost = State::Lost(Loss::MemberContextMissing);
+
+    // Silence, no demand submitted, no attributable peer, transport gone before bind,
+    // a replaced prior and a plain (non-member-line) Inbox cannot make a transition.
+    let rt = &team.rt;
+    let pending = link_snapshot(rt, key);
+    assert_eq!((pending.0.state, pending.1, pending.2, pending.3), (State::Pending, FirstAttempt::Unused, None, None));
+    publishes(rt, false, || {
+        clock.advance(1_000_000);
+        assert!(!rt.slots().get_mut(&key).unwrap().unverify_if_due(UptimeMs::from_raw(999_999), rt.wall_now()));
+        let gone = LinkConn::new();
+        gone.close();
+        for (peer, conn, prior, code) in [
+            (std::process::id(), LinkConn::new(), None, Code::PeerUnverified),
+            (pid, gone, None, Code::PaneGone),
+            (pid, LinkConn::new(), Some(1), Code::ConnectionReplaced),
+        ] {
+            assert_eq!(rt.bind_member(peer, conn, None, None, prior).err(), Some(code));
+        }
+        let err = rt.handle(Some(&pane.pass), None, None, None, BoardCall::Inbox).unwrap_err();
+        assert_eq!(err.code(), Code::LinkNotReady.as_str());
+    });
+    assert_eq!(link_snapshot(rt, key), pending);
+
+    // Neither ordinary nor route refusals of Board calls are Bind faults. A healthy
+    // swap also leaves the transition time, first allowance and incident untouched.
+    let (current, _) = publishes(rt, true, || team.ready(&pane));
+    let mut ready = link_snapshot(rt, key);
+    assert_eq!((ready.0.state, ready.1, ready.2), (State::Ready, FirstAttempt::NotNeeded, None));
+    for (pass, call, code) in [
+        (pane.pass.as_str(), BoardCall::QuestionDismiss { message_id: "m-1".into() }, "not-allowed"),
+        ("wrong", BoardCall::Show, "scope-mismatch"),
+    ] {
+        let result = publishes(rt, false, || rt.handle_member(&current, Some(pass), None, None, None, call));
+        assert_eq!(result.unwrap_err().code(), code);
+        assert_eq!(link_snapshot(rt, key), ready);
+    }
+    clock.advance(50_000);
+    let (fresh, newer) = publishes(rt, false, || team.ready(&pane));
+    ready.0.conn = Some(newer.clone());
+    assert_eq!(link_snapshot(rt, key), ready);
+    clock.advance(1);
+    ready_before_delayed_close(rt, &pane, &fresh, newer, false);
+
+    // A failure of the store during Bind is not evidence against this pane, even
+    // when the peer is known. No host event exists for a client-only I/O failure.
+    {
+        let scratch = project_scratch();
+        let (rt, db) = file_runtime(scratch.path());
+        let scene = Team::with_runtime(scratch.path(), rt);
+        let worker = scene.spawn("worker", MemberRole::Worker);
+        let before = link_snapshot(&scene.rt, worker.key);
+        let db = rusqlite::Connection::open(db).unwrap();
+        db.execute_batch("ALTER TABLE run_grants RENAME TO missing_grants").unwrap();
+        let refused = publishes(&scene.rt, false, || {
+            let pid = worker.handle.program().unwrap().pid;
+            scene.rt.bind_member(pid, LinkConn::new(), Some(worker.pass.clone()), Some(worker.role), None)
+        });
+        assert_eq!(refused.err(), Some(Code::BoardFailed));
+        assert_eq!(link_snapshot(&scene.rt, worker.key), before);
+    }
+
+    // Pending -> Lost, Unverified -> Lost, Unverified -> Ready. A deadline must
+    // be reached in uptime even when the wall clock jumps, and fire only once.
+    for (submitted, fails) in [(false, true), (true, true), (true, false)] {
+        team.install(&pane);
+        rt.slots().get_mut(&key).unwrap().link_incident = None;
+        let at = UptimeMs::from_raw(123);
+        if submitted {
+            let mut slots = rt.slots();
+            let slot = slots.get_mut(&key).unwrap();
+            let live = slot.live.as_mut().unwrap();
+            assert!(live.first_event(FirstEvent::ReserveRun { at }));
+            assert_eq!(live.link_deadline(), Some(at.saturating_add_ms(180_000)));
+            clock.advance(500_000);
+            assert!(!slot.unverify_if_due(at.saturating_add_ms(179_999), rt.wall_now()));
+            assert!(slot.link_incident.is_none());
+            assert!(slot.unverify_if_due(at.saturating_add_ms(180_000), rt.wall_now()));
+            assert!(!slot.unverify_if_due(at.saturating_add_ms(180_001), rt.wall_now()));
+            let live = slot.live.as_ref().unwrap();
+            assert_eq!(live.link.as_ref().unwrap().state, State::Unverified);
+            assert_eq!(live.link_deadline(), None);
+            assert_eq!(slot.link_incident.unwrap().since_ms, rt.wall_now());
+        }
+        let earlier = link_snapshot(rt, key).2;
+        clock.advance(50_000);
+        if fails {
+            publishes(rt, true, || fault(rt));
+            let (link, _, incident, deadline) = link_snapshot(rt, key);
+            assert_eq!((link.state, link.losses, link.since_ms), (lost, 1, rt.wall_now()));
+            assert_eq!(deadline, Some(link.lost_at.unwrap().saturating_add_ms(2_000)));
+            assert_eq!(incident.unwrap().since_ms, earlier.map_or(rt.wall_now(), |i| i.since_ms));
+        }
+        let before_ready = link_snapshot(rt, key).2;
+        clock.advance(1);
+        let (scope, conn) = publishes(rt, true, || team.ready(&pane));
+        let (link, first, incident, deadline) = link_snapshot(rt, key);
+        assert_eq!((link.state, link.since_ms, link.lost_at), (State::Ready, rt.wall_now(), None));
+        assert_eq!(first, if submitted { FirstAttempt::Submitted { at } } else { FirstAttempt::NotNeeded });
+        assert_eq!((incident, deadline), (before_ready, None));
+        assert!(!rt.slots().get_mut(&key).unwrap().unverify_if_due(at.saturating_add_ms(200_000), rt.wall_now()));
+        if submitted && !fails {
+            rt.slots().get_mut(&key).unwrap().link_incident.as_mut().unwrap().noticed = true;
+            clock.advance(1);
+            ready_before_delayed_close(rt, &pane, &scope, conn, true);
+        }
+    }
+
+    // Both orders of the same race. The socket clears open before its close can
+    // take the slots. Only the first event starts a loss, even with a later fault.
+    for fault_first in [false, true] {
+        team.install(&pane);
+        team.rt.slots().get_mut(&key).unwrap().link_incident = None;
+        let (scope, conn) = publishes(&team.rt, true, || team.ready(&pane));
+        publishes(&team.rt, false, || fault(&team.rt));
+        assert_eq!(team.state(&pane), (State::Ready, Some(conn.id)));
+        conn.close();
+        assert!(!link_snapshot(&team.rt, key).0.ready());
+        let before = team.rt.uptime_ms();
+        publishes(&team.rt, true, || {
+            if fault_first {
+                fault(&team.rt);
+            } else {
+                team.rt.member_closed(&scope);
+            }
+        });
+        let (first, _, incident, settle) = link_snapshot(&team.rt, key);
+        assert_eq!(first.state, if fault_first { lost } else { State::Lost(Loss::ConnectionClosed) });
+        let entered = first.lost_at.unwrap();
+        assert!((before..=team.rt.uptime_ms()).contains(&entered));
+        assert_eq!((first.losses, settle), (1, Some(entered.saturating_add_ms(2_000))));
+        assert_eq!(incident, Some(LinkIncident::new(text::BoardLinkNotice::Lost, team.rt.wall_now())));
+
+        // Move both clocks without sleeping. A delayed or duplicate notification
+        // cannot restart the settle or the incident.
+        Arc::get_mut(&mut team.rt).unwrap().began -= Duration::from_secs(3);
+        clock.advance(600_000);
+        let rt = &team.rt;
+        publishes(rt, false, || {
+            if fault_first {
+                rt.member_closed(&scope);
+            } else {
+                fault(rt);
+            }
+            rt.member_closed(&scope);
+            fault(rt);
+        });
+        let (again, _, same, due) = link_snapshot(rt, key);
+        let mut expected = first;
+        expected.state = lost;
+        assert_eq!(again, expected);
+        assert_eq!((same, due), (incident, settle));
+        assert!(due.unwrap() <= rt.uptime_ms());
+
+        // An actual recovery ends the settle, even if a noticed incident stays open.
+        rt.slots().get_mut(&key).unwrap().link_incident.as_mut().unwrap().noticed = true;
+        let (fresh, new) = publishes(rt, true, || team.ready(&pane));
+        assert_eq!(link_snapshot(rt, key).3, None);
+        publishes(rt, false, || rt.member_closed(&scope));
+        new.close();
+        let before = rt.uptime_ms();
+        publishes(rt, true, || rt.member_closed(&fresh));
+        let (link, first, same, due) = link_snapshot(rt, key);
+        assert_eq!((link.losses, first), (2, FirstAttempt::NotNeeded));
+        assert_eq!(
+            same,
+            Some(LinkIncident {
+                noticed: true,
+                last_warning: (text::BoardLinkNotice::Lost, rt.wall_now()),
+                ..incident.unwrap()
+            })
+        );
+        let latest = link.lost_at.unwrap();
+        assert!((before..=rt.uptime_ms()).contains(&latest) && latest > entered);
+        assert_eq!(due, Some(latest.saturating_add_ms(2_000)));
+        team.untouched(&pane);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn first_attempt_follows_table() {
+    use member_link::FirstEvent::*;
+    use FirstAttempt::*;
+
+    let tmp = project_scratch();
+    let team = fixture::Team::new(tmp.path());
+    let pane = team.spawn("worker", MemberRole::Worker);
+    let rt = &team.rt;
+    let key = pane.key;
+    let send = |event| rt.slots().get_mut(&key).unwrap().live.as_mut().unwrap().first_event(event);
+    let first = || link_snapshot(rt, key).1;
+    let deadline = || rt.slots()[&key].live.as_ref().unwrap().link_deadline();
+    let at = UptimeMs::from_raw(400);
+    let later = at.saturating_add_ms(1);
+    let line = 33;
+    let waiting = LineAwaitingEnter { line };
+    let submitted = Submitted { at };
+
+    // The slot and the proof are real. Only the delivery events and the already
+    // verified, committed read event are injected here. None performs any I/O.
+    for (event, expected) in [
+        (None, waiting),
+        (Some(ReserveEnter { line, at }), submitted),
+        (Some(PromptWrite { line, entered: Some(at) }), submitted),
+        (Some(PromptWrite { line, entered: None }), Cancelled),
+        (Some(CancelLine { line }), Cancelled),
+    ] {
+        team.install(&pane);
+        assert!(send(ReserveLine { line }));
+        assert_eq!((first(), deadline()), (waiting, None));
+        assert!(!send(ReserveEnter { line, at })); // not even in the prompt yet
+        rt.slots().get_mut(&key).unwrap().live.as_mut().unwrap().telling.line_typed(1, 1);
+        assert!(!send(ReserveEnter { line: line + 1, at }));
+        assert!(!send(CancelLine { line: line + 1 }));
+        assert!(!send(PromptWrite { line: line + 1, entered: Some(at) }));
+        if let Some(event) = event {
+            assert!(send(event));
+            assert!(!send(PromptWrite { line, entered: Some(later) }));
+            assert!(!send(ReserveEnter { line, at: later }));
+        }
+        assert!(!send(ReserveRun { at: later }));
+        assert!(!send(ReserveLine { line: line + 1 }));
+        assert!(!send(VerifiedRead));
+        assert_eq!(first(), expected);
+        assert_eq!(deadline(), (expected == submitted).then_some(at.saturating_add_ms(180_000)));
+
+        let (scope, conn) = team.ready(&pane);
+        assert_eq!((first(), deadline()), (expected, None));
+        conn.close();
+        assert!(!send(ReserveEnter { line, at: later })); // closed flag before Closed
+        rt.member_closed(&scope);
+        assert!(!send(ReserveEnter { line, at: later }));
+        team.ready(&pane);
+        assert_eq!(first(), expected);
+        assert!(send(VerifiedRead));
+        assert_eq!(first(), Done);
+        assert!(!send(VerifiedRead));
+        assert!(!send(ReserveLine { line }));
+    }
+
+    // Only the original owned Enter can finish after a confirmed loss and revalidation.
+    team.install(&pane);
+    assert!(send(ReserveLine { line }));
+    rt.slots().get_mut(&key).unwrap().live.as_mut().unwrap().telling.line_typed(1, 1);
+    let (scope, conn) = team.ready(&pane);
+    conn.close();
+    rt.member_closed(&scope);
+    assert!(!send(ReserveEnter { line, at }));
+    team.ready(&pane);
+    assert!(send(ReserveEnter { line, at }));
+    assert_eq!(first(), submitted);
+
+    team.install(&pane);
+    assert!(send(ReserveRun { at }));
+    assert!(!send(ReserveRun { at: later }));
+    assert!(!send(ReserveLine { line }));
+    assert_eq!((first(), deadline()), (submitted, Some(at.saturating_add_ms(180_000))));
+    let (scope, conn) = team.ready(&pane);
+    assert_eq!((first(), deadline()), (submitted, None));
+    conn.close();
+    rt.member_closed(&scope);
+    assert!(send(VerifiedRead)); // final verification and commit preceded this EOF
+    assert_eq!(first(), Done);
+
+    team.install(&pane);
+    team.ready(&pane);
+    assert_eq!(first(), NotNeeded);
+    assert!(!send(ReserveLine { line }));
+    assert!(!send(ReserveRun { at }));
+    team.opt_out(&pane);
+    assert!(!send(ReserveLine { line }));
+    assert_eq!(deadline(), None);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn newer_child_exit_with_older_open() {
+    use cf_proto::HostErrorCode as Code;
+    use fixture::{Loss, State, Team};
+
+    let tmp = project_scratch();
+    let team = Team::new(tmp.path());
+    let pane = team.spawn("worker", MemberRole::Worker);
+    let rt = &team.rt;
+    let (old, older) = publishes(rt, true, || team.ready(&pane));
+    let before = link_snapshot(rt, pane.key);
+    let (current, newer) = publishes(rt, false, || team.ready(&pane));
+    assert_eq!(team.state(&pane), (State::Ready, Some(newer.id)));
+    let mut expected = before.0;
+    expected.conn = Some(newer.clone());
+    assert_eq!(link_snapshot(rt, pane.key).0, expected);
+    publishes(rt, false, || {
+        assert_eq!(rt.ready_member(&current), Err(Code::ConnectionReplaced));
+        assert_eq!(rt.check_member_line(&old, Some(&pane.pass)), Err(Code::ConnectionReplaced));
+    });
+
+    newer.close();
+    publishes(rt, true, || rt.member_closed(&current));
+    assert_eq!(team.state(&pane), (State::Lost(Loss::ConnectionClosed), Some(newer.id)));
+    let incident = link_snapshot(rt, pane.key).2.unwrap();
+    publishes(rt, false, || {
+        assert_eq!(rt.check_member_line(&old, Some(&pane.pass)), Err(Code::ConnectionReplaced));
+        let pid = pane.handle.program().unwrap().pid;
+        let prior = rt.bind_member(pid, LinkConn::new(), Some(pane.pass.clone()), Some(pane.role), Some(older.id));
+        assert_eq!(prior.err(), Some(Code::ConnectionReplaced));
+        rt.member_closed(&current);
+    });
+    let (fresh, conn) = publishes(rt, true, || team.ready(&pane));
+    publishes(rt, false, || {
+        older.close();
+        rt.member_closed(&old);
+        assert_eq!(rt.check_member_line(&fresh, Some(&pane.pass)), Ok(()));
+    });
+    assert_eq!(team.state(&pane), (State::Ready, Some(conn.id)));
+    assert_eq!(link_snapshot(rt, pane.key).2, Some(incident));
+    team.untouched(&pane);
+
+    // A close for this same pane but a stale generation cannot touch the new run.
+    team.wrong_generation(&pane);
+    conn.close();
+    let before = link_snapshot(rt, pane.key);
+    publishes(rt, false, || rt.member_closed(&fresh));
+    assert_eq!(link_snapshot(rt, pane.key), before);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn refused_or_half_open_keeps_current() {
+    use cf_proto::HostErrorCode as Code;
+    let tmp = project_scratch();
+    let team = fixture::Team::new(tmp.path());
+    let pane = team.spawn("worker", MemberRole::Worker);
+    let rt = &team.rt;
+    let pid = pane.handle.program().unwrap().pid;
+    let (current, _) = publishes(rt, true, || team.ready(&pane));
+    let before = link_snapshot(rt, pane.key);
+    let check = || {
+        assert_eq!(link_snapshot(rt, pane.key), before);
+        assert_eq!(rt.check_member_line(&current, Some(&pane.pass)), Ok(()));
+    };
+    for (pass, role, code) in [
+        (None, Some(pane.role), Code::MemberContextMissing),
+        (Some("wrong"), Some(pane.role), Code::GrantInvalid),
+        (Some(pane.pass.as_str()), Some(MemberRole::Chief), Code::ScopeMismatch),
+    ] {
+        let result = publishes(rt, false, || rt.bind_member(pid, LinkConn::new(), pass.map(str::to_owned), role, None));
+        assert_eq!(result.err(), Some(code));
+        check();
+    }
+    let half = LinkConn::new();
+    let bound = publishes(rt, false, || {
+        rt.bind_member(pid, half.clone(), Some(pane.pass.clone()), Some(pane.role), None).unwrap()
+    });
+    check();
+    publishes(rt, false, || {
+        half.close();
+        rt.member_closed(&bound);
+        assert_eq!(rt.ready_member(&bound), Err(Code::PaneGone));
+    });
+    check();
+
+    team.untouched(&pane);
+}

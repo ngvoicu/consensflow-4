@@ -334,20 +334,35 @@ impl BoardRuntime {
         use cf_ledger::Closed;
         use cf_process::identity::{self, Identity, Seen, Sent};
         let identities = self.identities.as_ref()?;
-        // Never touch processes belonging to another terminal of this member that is currently
-        // running (e.g. a sibling task terminal on a concurrent multi-task worker), while still
-        // cleaning up processes left behind by earlier dead terminals of this member.
-        let running_terminals: HashSet<u64> = self
+        // A terminal live before the read stays protected even if a Stop removes it
+        // while we read. Also exclude new registrations AFTER freezing the rows:
+        // Start registers the program before publishing its first row. A still later
+        // start cannot be in these rows. Never nest the programs and ledger locks.
+        let before: HashMap<u64, u32> = self
             .programs()
             .known
             .iter()
             .filter(|known| known.member_id == member_id)
-            .filter_map(|known| known.identity)
-            .filter(|its| identity::of(its.pid).is_some_and(|now| now.unique == its.unique))
-            .map(|its| its.unique)
+            .filter_map(|known| known.identity.map(|its| (its.unique, its.pid)))
             .collect();
-        let rows: Vec<SeenRow> = self
-            .seen_of(member_id, identities)
+        let mut running_terminals: HashSet<u64> = before
+            .iter()
+            .filter_map(|(&unique, &pid)| identity::of(pid).filter(|now| now.unique == unique).map(|_| unique))
+            .collect();
+        #[cfg(test)]
+        let probe = selection::after_programs();
+        let rows = self.seen_of(member_id, identities);
+        // Keep earlier dead terminals eligible. New registrations need no second
+        // OS lookup, and a missing startup identity publishes no terminal row.
+        running_terminals.extend(
+            self.programs()
+                .known
+                .iter()
+                .filter(|known| known.member_id == member_id)
+                .filter_map(|known| known.identity.map(|its| its.unique))
+                .filter(|unique| !before.contains_key(unique)),
+        );
+        let rows: Vec<SeenRow> = rows
             .into_iter()
             .filter(|row| {
                 if running_terminals.is_empty() {
@@ -374,6 +389,14 @@ impl BoardRuntime {
                 .collect()
         };
         let ends = self.cfg.leftovers == Leftovers::End && identities.signals;
+
+        #[cfg(test)]
+        if let Some(live) = probe {
+            if ends {
+                selection::SELECTED.set(to_end(&live));
+            }
+            return None;
+        }
 
         // Each process is named for the version it is in when it is named ([`verified_name`]),
         // once for each version.
@@ -712,6 +735,34 @@ impl BoardRuntime {
     }
 }
 
+/// Pause one cleanup after it has let go of the programs lock. Its first look
+/// uses only the supplied identities and stops before naming or signalling any.
+#[cfg(test)]
+pub(super) mod selection {
+    use cf_process::identity::Identity;
+    use std::cell::Cell;
+
+    type Look = Box<dyn FnOnce() -> Vec<Identity>>;
+    thread_local! {
+        static LOOK: Cell<Option<Look>> = const { Cell::new(None) };
+        pub(super) static SELECTED: Cell<Vec<Identity>> = const { Cell::new(Vec::new()) };
+    }
+
+    pub(super) fn after_programs() -> Option<Vec<Identity>> {
+        LOOK.take().map(|look| look())
+    }
+
+    pub(in crate::board) fn observe(
+        look: impl FnOnce() -> Vec<Identity> + 'static,
+        cleanup: impl FnOnce(),
+    ) -> Vec<Identity> {
+        LOOK.set(Some(Box::new(look)));
+        cleanup();
+        assert!(LOOK.take().is_none(), "cleanup never took its programs snapshot");
+        SELECTED.take()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -762,6 +813,54 @@ mod tests {
     fn identity(unique: u64, version: u32) -> cf_process::identity::Identity {
         let pid = u32::try_from(unique).unwrap();
         cf_process::identity::Identity { pid, unique, starter: 1, version, forker_version: 0 }
+    }
+
+    #[tokio::test]
+    async fn leftover_selection_respects_the_host_and_legacy_rows() {
+        use super::super::tests::{make_runtime_with, member_on, project_of};
+        use cf_ledger::{Closed, SeenProcess};
+        let tmp = tempfile::tempdir().unwrap();
+        let clock = Arc::new(cf_base::time::ManualClock::at(1));
+        let mut rt = make_runtime_with(tmp.path(), clock, Vec::new());
+        let rt = Arc::get_mut(&mut rt).unwrap();
+        let project = project_of(rt, tmp.path(), "p");
+        let member = member_on(rt, &project, "seat", MemberRole::Worker, "stand", None, None).id;
+        rt.identities = Some(Identities { boot: "test".into(), me: 4, signals: true });
+        let live = [identity(1, 1), identity(2, 1), identity(3, 1), identity(4, 1)];
+        for (its, terminal, closed) in [
+            (live[0], 11, Closed::No),
+            (live[1], 0, Closed::No),
+            (live[2], 12, Closed::ByAHost),
+            (live[3], 13, Closed::No),
+        ] {
+            let row = SeenProcess {
+                boot: "test".into(),
+                pid: its.pid,
+                unique: its.unique,
+                version: its.version,
+                closed,
+                terminal,
+            };
+            rt.board.ledger().member_process_seen(member, &row).unwrap();
+        }
+        let selected = |rt: &BoardRuntime| {
+            selection::observe(
+                move || live.to_vec(),
+                || {
+                    assert!(rt.see_to_what_was_left(member).is_none());
+                },
+            )
+        };
+        // With no live terminal a legacy row is still eligible. Neither the host
+        // nor a row from a terminal it closed is eligible.
+        assert_eq!(selected(rt), live[..2]);
+        rt.cfg.leftovers = Leftovers::ListOnly;
+        assert!(selected(rt).is_empty());
+        rt.cfg.leftovers = Leftovers::End;
+        rt.identities.as_mut().unwrap().signals = false;
+        assert!(selected(rt).is_empty());
+        rt.identities = None;
+        assert!(rt.see_to_what_was_left(member).is_none());
     }
 
     #[test]

@@ -104,6 +104,76 @@ async fn screen_is_person_only_and_reads_ended_panes_unmasked() {
     rt.panes.kill_all();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn screen_skips_a_removed_worker_pane_only_when_no_task_is_named() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    // An upgraded board can still have two open tasks on one worker (A2-01).
+    let first = routed_task_on(&rt, &p, &worker);
+    let second = routed_task_on(&rt, &p, &worker);
+
+    // Keep each last screen through the normal exit path. Give the shell its line only
+    // after subscribing, so even a fast exit is observed.
+    for (key, marker) in [(first, "first-task"), (second, "second-task")] {
+        let mut cfg = PaneConfig::new("/bin/sh", p.dir.clone()).with_env(rt.env());
+        cfg.args = vec!["-c".into(), format!("read -r line; echo {marker}")];
+        cfg.inherit = Some(Vec::new());
+        let id = rt.panes.spawn(cfg).unwrap();
+        let pane = rt.panes.get(&id).unwrap();
+        let live = dummy_live_pane(&id, "rg-test", Telling::new(Way::File, 0, 0));
+        rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+        let mut events = pane.subscribe_lifecycle();
+        pane.write_input(b"\n").unwrap();
+        let exited = async { while !matches!(events.recv().await.unwrap(), PaneLifecycleEvent::Exited { .. }) {} };
+        tokio::time::timeout(Duration::from_secs(30), exited).await.unwrap();
+        rt.pane_ended(key, &id);
+    }
+
+    // Neither retained pane belongs to the other worker.
+    member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None, None);
+    let other = BoardCall::Screen { member: "w2".into(), task_id: None };
+    assert!(matches!(
+        rt.handle(None, Some("p"), None, None, other),
+        Err(BoardError::Refused(why)) if why == "w2 has no terminal running"
+    ));
+
+    let screen = |task: Option<i64>| {
+        let task_id = task.map(cf_proto::board::task_label);
+        let call = BoardCall::Screen { member: "w1".into(), task_id: task_id.clone() };
+        rt.handle(None, Some("p"), None, None, call).map(|reply| {
+            let BoardReply::Screen { member, task, text } = reply else { panic!("expected Screen") };
+            assert_eq!(member, "w1");
+            assert_eq!(task, task_id);
+            text
+        })
+    };
+    let close = |key| {
+        let id = rt.slots()[&key].ended_pane.clone().unwrap();
+        assert!(rt.panes.kill(&id)); // PaneKill removes the handle but leaves the slot.
+        assert_eq!(rt.slots()[&key].ended_pane.as_ref(), Some(&id));
+    };
+    let refused = |task| {
+        assert!(matches!(screen(task), Err(BoardError::Refused(why)) if why == "w1's terminal is no longer running"));
+    };
+
+    assert!(screen(None).unwrap().contains("first-task"));
+    assert!(screen(second.task).unwrap().contains("second-task"));
+    close(first);
+    refused(first.task);
+    assert!(screen(None).unwrap().contains("second-task"));
+
+    // With no open tasks the same rule applies to the remaining slots.
+    for key in [first, second] {
+        rt.board.ledger().task_set_state(key.task.unwrap(), cf_proto::TaskState::Finished, NOW).unwrap();
+    }
+    assert!(screen(None).unwrap().contains("second-task"));
+    close(second);
+    refused(None);
+}
+
 #[tokio::test]
 async fn counsel_history_of_chief_holds_no_sibling_quote_after_a_chief_switch() {
     let tmp = tempfile::tempdir().unwrap();
@@ -402,4 +472,70 @@ async fn a_refused_approval_keeps_failed_starts_and_a_sent_one_rearms_only_its_p
     given_up();
     assert!(rt.handle(None, Some("p"), None, Some("approve-again"), approve(Some(1))).is_err());
     assert_eq!(failed_starts(), [START_TRIES; 3], "an approval of a draft already sent rearms nothing");
+}
+
+#[tokio::test]
+async fn notice_recipient_matrix() {
+    use text::BoardLinkNotice::{Lost, Unverified};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-scratch");
+    std::fs::create_dir_all(&root).unwrap();
+    let tmp = tempfile::tempdir_in(root).unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let project = project_of(&rt, tmp.path(), "matrix");
+    let seat = |name, role| member_on(&rt, &project, name, role, "mock", None, None);
+    let worker = seat("worker", MemberRole::Worker);
+    let ledger = rt.board.ledger();
+    let task = routed_task_on(&rt, &project, &worker).task.unwrap();
+    let check = |member: &Member, key: Option<i64>, to: Party| {
+        let inbox = || match to {
+            Party::Member(id) => ledger.unread_for_member(id).unwrap(),
+            Party::Person => ledger.unread_for_person(project.id).unwrap(),
+            Party::Board => unreachable!(),
+        };
+        let before = inbox().len();
+        let name = &member.name;
+        let label = key.map(cf_proto::board::task_label);
+        let on = label.as_ref().map_or_else(String::new, |id| format!(" on {id}"));
+        for kind in [Lost, Unverified] {
+            assert!(rt.board.tell_of_board_link(member.id, key, kind, None).unwrap());
+            let note = inbox().pop().unwrap();
+            assert_eq!(note.to, to);
+            assert_eq!(note.from, Party::Board);
+            assert_eq!(note.task_id, key);
+            assert_eq!(note.kind, cf_proto::MessageKind::Note);
+            let body = note.body;
+            assert!(body.contains("Messages stay queued. Resending does not help."));
+            match kind {
+                Lost => {
+                    assert!(body.starts_with(&format!("@{name} lost its board connection{on}.")));
+                    assert!(body.contains("once, only when nothing is in flight"));
+                    assert_eq!(body.contains("on the same task"), key.is_some());
+                    assert!(body.ends_with("The Board shows when the user is needed."));
+                }
+                Unverified => {
+                    assert!(body.starts_with(&format!(
+                        "@{name}'s board tools have not connected since its first message{on} (not proof of failure)."
+                    )));
+                    assert!(body.contains("will not restart it on its own"));
+                    if to == Party::Person {
+                        let arg = label.as_ref().map_or_else(String::new, |id| format!(" {id}"));
+                        assert!(body.ends_with(&format!("See `cf4 screen {name}{arg}`, or stop it and start it.")));
+                    } else {
+                        assert!(body.ends_with("Only the user can inspect it."));
+                        assert!(!body.contains("cf4 screen"));
+                    }
+                }
+            }
+        }
+        assert_eq!(inbox().len(), before + 2);
+    };
+    check(&worker, Some(task), Party::Person);
+    let chief = seat("chief", MemberRole::Chief);
+    check(&worker, Some(task), Party::Member(chief.id));
+    let lead = seat("lead", MemberRole::Lead);
+    ledger.task_set_given_by(task, Some(lead.id)).unwrap();
+    check(&worker, Some(task), Party::Member(lead.id));
+    check(&chief, None, Party::Person);
+    check(&lead, None, Party::Member(chief.id));
+    check(&seat("counsel", MemberRole::Counsel), None, Party::Person);
 }

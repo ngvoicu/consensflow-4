@@ -1,4 +1,150 @@
 use super::*;
+use member_link::{FirstEvent, LinkState};
+
+/// Bound under the turn when a lost link is taken. The cleanup job cannot
+/// select another pane, even if this key has already been reused.
+pub(super) struct TakenLink {
+    key: PaneKey,
+    pane_id: String,
+    run_gen: i64,
+}
+
+#[derive(PartialEq, Eq)]
+enum MayStep {
+    Ordinary,
+    FirstOnly,
+    Hold,
+}
+
+/// The same read-only gate protects reservation, timers and missed-read accounting.
+/// Telling::next can retire a delivery even when it returns Nothing.
+fn may_step(live: &LivePane) -> MayStep {
+    let Some(link) = &live.link else { return MayStep::Ordinary };
+    if live.telling.prompt_held() {
+        return MayStep::Hold;
+    }
+    match live.first {
+        FirstAttempt::NotNeeded | FirstAttempt::Done if link.ready() => MayStep::Ordinary,
+        FirstAttempt::Unused if link.state == LinkState::Pending => MayStep::FirstOnly,
+        FirstAttempt::LineAwaitingEnter { line }
+            if (link.state == LinkState::Pending || link.ready()) && live.owns_first_line(line) =>
+        {
+            MayStep::FirstOnly
+        }
+        _ => MayStep::Hold,
+    }
+}
+
+fn first_step_fits(first: FirstAttempt, step: &Step) -> bool {
+    matches!(
+        (first, step),
+        (FirstAttempt::Unused, Step::TypeLine { .. } | Step::Run { .. })
+            | (FirstAttempt::LineAwaitingEnter { .. }, Step::PressEnter)
+    )
+}
+
+/// Revalidated under the turn, before taking slots. Temporary holds don't
+/// abandon an owed line. A retired grant or task can never authorize it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Launch {
+    Current,
+    /// Of what the store says, its member's rest alone is in the way: until then, by the
+    /// board's clock.
+    Resting(EpochMs),
+    Held,
+    Invalid,
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct RecordedWrites {
+    pub(super) actions: Vec<(Step, &'static str)>,
+    pub(super) fail: bool,
+}
+
+impl LivePane {
+    fn first_eligible(&self, now: UptimeMs, head: i64) -> bool {
+        self.supports_mcp
+            && !self.has_read
+            && self.read_this_turn.is_none()
+            && self.early_read.is_none()
+            && self.submitted_after.is_none()
+            && self.quota_error_until_ms.is_none()
+            && !self.quota_recover_on_unread
+            && !self.telling.in_turn()
+            && matches!(self.telling.state(), Some(ProgramState::Idle | ProgramState::Done))
+            && self.telling.held(now.as_u64(), Some(head)).is_none()
+    }
+
+    /// Whether its board link is lost, and ending this terminal now would cut nothing: its
+    /// harness waits at its prompt, with no turn, read, command or look at its record under way
+    /// and no quota to wait for; nothing of the board's was submitted, though a line nobody
+    /// entered may be there; and the person left the prompt alone, with nothing of theirs in it.
+    fn lost_with_nothing_in_flight(&self, now: UptimeMs) -> bool {
+        let (telling, now) = (&self.telling, now.as_u64());
+        // What is next is not asked for a line that only waits for its Enter.
+        let line_waits = || {
+            telling.line_waits_for_enter()
+                && !telling.prompt_held()
+                && !telling.in_turn()
+                && telling.held(now, Some(0)).is_none()
+        };
+        self.link.as_ref().is_some_and(|link| matches!(link.state, LinkState::Lost(_)))
+            && matches!(self.first, FirstAttempt::Unused | FirstAttempt::NotNeeded | FirstAttempt::Done)
+            && !self.command_running
+            && !self.refusal_check
+            && !self.error_check
+            && self.early_read.is_none()
+            && self.read_this_turn.is_none()
+            && self.submitted_after.is_none()
+            && self.quota_error_until_ms.is_none()
+            && !self.quota_recover_on_unread
+            && matches!(telling.state(), Some(ProgramState::Idle | ProgramState::Done))
+            && (telling.at_rest(now) || line_waits())
+    }
+
+    fn person_keys(&mut self, now: UptimeMs, bytes: &[u8]) -> Option<EarlyRead> {
+        self.had_person_input = true;
+        let waiting = self.telling.line_waits_for_enter();
+        let early = self.early_read.filter(|read| read.next_line && waiting);
+        let prompt = self.telling.state() != Some(ProgramState::Blocked);
+        let first = match self.first {
+            FirstAttempt::LineAwaitingEnter { line } if prompt => Some((line, self.owns_first_line(line))),
+            _ => None,
+        };
+        if first.is_some() && bytes == b"\x03" {
+            // Let keys distinguish clearing the original prompt from paste data.
+            self.telling.hold_prompt();
+        }
+        self.telling.keys(now.as_u64(), bytes);
+        let entered = waiting && !self.telling.line_waits_for_enter() && cf_engine::unsent::is_enter_alone(bytes);
+        if let Some((line, owned)) = first {
+            let submitted = owned && entered;
+            self.first_event(FirstEvent::PromptWrite { line, entered: submitted.then_some(now) });
+            if !entered && self.telling.line_waits_for_enter() {
+                self.telling.hold_prompt();
+            }
+        }
+        early.filter(|_| entered)
+    }
+}
+
+impl TerminalSlot {
+    /// The terminal that runs here, if the board may end it and start it again for its lost
+    /// board link, by all that is known of it here: once for each incident, and with nothing cut
+    /// or crossed. Whether the loss has stood its time is not looked at.
+    pub(super) fn restarts_for_its_link(&self, now: UptimeMs) -> Option<&LivePane> {
+        let unspent = self.link_incident.is_some_and(|incident| !incident.relaunched);
+        self.live.as_ref().filter(|live| unspent && self.free_to_recover() && live.lost_with_nothing_in_flight(now))
+    }
+
+    /// The same, once the loss has stood its time: its run.
+    fn lost_link_due(&self, now: UptimeMs) -> Option<(&str, i64)> {
+        let live = self.restarts_for_its_link(now)?;
+        live.link_deadline().filter(|at| *at <= now)?;
+        Some((&live.pane_id, live.run_gen()?))
+    }
+}
 
 impl BoardRuntime {
     /// Runs the delivery passes for as long as the host lives, sleeping indefinitely on `Notify`
@@ -55,6 +201,10 @@ impl BoardRuntime {
         // The earliest end of a spent quota's rest that a terminal left in its error waits for
         // (board clock), whether or not anything waits in line for it.
         let mut quota_error_until: Option<EpochMs> = None;
+        // The earliest end of a rest that alone keeps a terminal whose board link is lost from
+        // being started again, or a first attempt from going (the same clock), by what the pass
+        // that was just made found.
+        let mut link_rest_until: Option<EpochMs> = None;
         {
             let slots = self.slots();
             for slot in slots.values() {
@@ -67,9 +217,26 @@ impl BoardRuntime {
                 if let Some(at) = live.quota_error_until_ms {
                     quota_error_until = Some(quota_error_until.map_or(at, |was| was.min(at)));
                 }
+                if let Some(at) = slot.link_rest_until {
+                    link_rest_until = Some(link_rest_until.map_or(at, |was| was.min(at)));
+                }
+                if let Some(at) = live.link_deadline().filter(|at| *at > pass_now) {
+                    consider(pass_instant + Duration::from_millis(at.saturating_sub(pass_now)));
+                }
+                let held = may_step(live) == MayStep::Hold;
+                // Nothing is told to one that is held, but one whose link is lost may be started
+                // again once its harness, and the person, have left it alone long enough.
+                let may_restart = live.link.as_ref().is_some_and(|link| matches!(link.state, LinkState::Lost(_)))
+                    && slot.link_incident.is_some_and(|incident| !incident.relaunched);
+                if held && !may_restart {
+                    continue;
+                }
                 if let Some(deadline_ms) = live.telling.next_deadline_ms(pass_now.as_u64()) {
                     let delta = UptimeMs::from_raw(deadline_ms).saturating_sub(pass_now);
                     consider(pass_instant + Duration::from_millis(delta));
+                }
+                if held {
+                    continue;
                 }
                 if let Some(early) = live.early_read.filter(|early| early.deliver_at > pass_now) {
                     consider(pass_instant + Duration::from_millis(early.deliver_at.saturating_sub(pass_now)));
@@ -108,12 +275,185 @@ impl BoardRuntime {
             consider(Instant::now() + Duration::from_millis(wait_ms));
         }
         // Kept by the board's wall clock too. Each pass takes every one that is due
-        // ([`Self::quota_recoveries_due`]), so one in the past never wakes a pass again.
-        if let Some(until_ms) = quota_error_until {
+        // ([`Self::quota_recoveries_due`]), or finds it anew ([`Self::lost_links_due`],
+        // [`Self::step_at`]), so one in the past never wakes a pass again and again. One that
+        // ended since the pass that found it wakes one at once.
+        for until_ms in [quota_error_until, link_rest_until].into_iter().flatten() {
             let wait_ms = until_ms.saturating_sub(self.wall_now());
             consider(Instant::now() + Duration::from_millis(wait_ms));
         }
         earliest
+    }
+
+    /// Independent of unread demand. Serialize the final eligibility check and the
+    /// notice with Ready, Inbox and teardown. Never touch the ledger under slots.
+    pub(super) fn links_due(&self, now: UptimeMs) {
+        use text::BoardLinkNotice;
+        let due: Vec<_> = self
+            .slots()
+            .iter()
+            .filter_map(|(&key, slot)| {
+                let live = slot.live.as_ref()?;
+                let expired = live.link_deadline().is_some_and(|at| at <= now);
+                let unnotified = slot.link_incident.is_some_and(|incident| !incident.noticed);
+                let state = live.link.as_ref()?.state;
+                let pending = state == LinkState::Pending;
+                ((expired && (pending || unnotified)) || (state == LinkState::Unverified && unnotified))
+                    .then(|| (key, live.pane_id.clone(), live.run_gen()))
+            })
+            .collect();
+        for (key, pane_id, generation) in due {
+            let _turn = match self.turn.try_lock() {
+                Ok(turn) => turn,
+                Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    self.turn_contended.store(true, std::sync::atomic::Ordering::Release);
+                    return;
+                }
+            };
+            if self.closing.load(std::sync::atomic::Ordering::SeqCst)
+                || !self.panes.get(&pane_id).is_some_and(|pane| pane.snapshot().alive)
+            {
+                continue;
+            }
+            let Ok(Some(member)) = self.board.ledger().member(key.member) else { continue };
+            if member.left || member.stopped || !self.has_place_for(&member, key) {
+                continue;
+            }
+            let wall = self.wall_now();
+            let (changed, notice) = {
+                let mut slots = self.slots();
+                let Some(slot) = slots.get_mut(&key) else { continue };
+                if !slot.live.as_ref().is_some_and(|live| live.pane_id == pane_id && live.run_gen() == generation) {
+                    continue;
+                }
+                let changed = slot.unverify_if_due(now, wall);
+                let Some(live) = slot.live.as_ref() else { continue };
+                let notice = slot.link_incident.filter(|incident| !incident.noticed).and_then(|_| {
+                    match live.link.as_ref()?.state {
+                        LinkState::Unverified => Some(BoardLinkNotice::Unverified),
+                        LinkState::Lost(_) if live.link_deadline()? <= now => Some(BoardLinkNotice::Lost),
+                        _ => None,
+                    }
+                });
+                (changed, notice)
+            };
+            let sent = notice.is_some_and(|kind| self.notice_of_link(key, kind));
+            if changed || sent {
+                self.announce(key.member);
+            }
+        }
+    }
+
+    /// Sends the one notice of `key`'s open incident, with the board's turn held, and says
+    /// whether it was sent.
+    fn notice_of_link(&self, key: PaneKey, kind: text::BoardLinkNotice) -> bool {
+        let hold = self.start_hold(key.member);
+        let result = self.board.tell_of_board_link(key.member, key.task, kind, hold);
+        let sent = matches!(result, Ok(true));
+        if sent {
+            if let Some(incident) = self.slots().get_mut(&key).and_then(|slot| slot.link_incident.as_mut()) {
+                incident.noticed = true;
+            }
+        }
+        warn_err("tell_of_board_link", result);
+        sent
+    }
+
+    /// The runs whose lost board link has stood its time, each to be ended and started again
+    /// once ([`Self::take_lost_link`]), by what is known of the terminals alone. Also forgets
+    /// every rest the last pass found in the way, of a first attempt too: this one looks anew.
+    pub(super) fn lost_links_due(&self, now: UptimeMs) -> Vec<(PaneKey, String, i64)> {
+        let mut slots = self.slots();
+        slots
+            .iter_mut()
+            .filter_map(|(key, slot)| {
+                slot.link_rest_until = None;
+                slot.lost_link_due(now).map(|(pane_id, run_gen)| (*key, pane_id.to_owned(), run_gen))
+            })
+            .collect()
+    }
+
+    /// Takes the run `(pane_id, run_gen)` of `key`'s out of the member's hands, to be ended
+    /// ([`Self::end_lost_link`]) and then started again on the same task and conversation
+    /// ([`Self::start_for`]). Only while its board link is lost still, and everything it must
+    /// cross nothing of is looked at here, with the person's input to it and the board's turn
+    /// both held: nothing comes between the look and the taking. Its one start again for this
+    /// incident is spent by this, whatever comes of it. `now` may be a little behind: that only
+    /// makes it wait longer. Returns the run to end.
+    pub(super) fn take_lost_link(&self, key: PaneKey, pane_id: &str, run_gen: i64, now: UptimeMs) -> Option<TakenLink> {
+        // Neither is waited for here: this is tried again in a moment.
+        let contended = || self.turn_contended.store(true, std::sync::atomic::Ordering::Release);
+        let gate = self.input_owner.gate(pane_id);
+        let _held = match gate.try_lock() {
+            Ok(held) => held,
+            Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                contended();
+                return None;
+            }
+        };
+        let _turn = match self.turn.try_lock() {
+            Ok(turn) => turn,
+            Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                contended();
+                return None;
+            }
+        };
+        let due = |slot: &TerminalSlot| slot.lost_link_due(now) == Some((pane_id, run_gen));
+        // One that ended by itself just now is that, and not the board's to end.
+        let pane = self.panes.get(pane_id).filter(|pane| pane.snapshot().alive)?;
+        let Ok(Some(member)) = self.board.ledger().member(key.member) else { return None };
+        if !self.may_recover_once_rested(&member, key) {
+            return None;
+        }
+        match self.board.active_cooldown(member.id) {
+            Ok(None) => {}
+            // That alone is in the way: looked at again, all of it, as that rest ends. Nothing
+            // else would have the board look then, where no work waits in line for it.
+            Ok(Some(rest)) => {
+                if let Some(slot) = self.slots().get_mut(&key).filter(|slot| due(slot)) {
+                    slot.link_rest_until = Some(EpochMs::from_raw(rest.until_ms));
+                }
+                return None;
+            }
+            Err(err) => {
+                tracing::warn!(member_id = member.id, error = %err, "lost board link: cooldown unread");
+                return None;
+            }
+        }
+        let incident = self.slots().get(&key).filter(|slot| due(slot))?.link_incident?;
+        // Once it is ended nobody could be told of the loss any more.
+        if !incident.noticed {
+            self.notice_of_link(key, text::BoardLinkNotice::Lost);
+        }
+        let since = self.wall_now();
+        let live = {
+            let mut slots = self.slots();
+            // Its link may have come back meanwhile: that waits for no turn.
+            let slot = slots.get_mut(&key).filter(|slot| due(slot))?;
+            let live = slot.live.take();
+            Self::stop_guard_begin(slot, pane_id, run_gen);
+            slot.guarded_tree = Some(Arc::new(GuardedTree { pane, result: Mutex::new(None) }));
+            slot.link_stop_since = Some(since);
+            if let Some(incident) = &mut slot.link_incident {
+                incident.relaunched = true;
+            }
+            live
+        };
+        let pane_id = self.detach_pane(key, live)?;
+        self.announce(key.member);
+        Some(TakenLink { key, pane_id, run_gen })
+    }
+
+    /// Ends the run [`Self::take_lost_link`] took, with neither the board's turn nor the
+    /// person's input held meanwhile, and says under the turn what came of it: only its own end,
+    /// confirmed, lets anything be started there again.
+    pub(super) fn end_lost_link(&self, taken: &TakenLink) {
+        let gone = self.end_detached_run(taken.key, &taken.pane_id);
+        let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.stop_guard_end(taken.key, &taken.pane_id, taken.run_gen, gone);
     }
 
     /// The terminals left in a spent quota's error whose quota has reset, to be started again on
@@ -329,6 +669,15 @@ impl BoardRuntime {
     /// Writes human input to a pane and updates `Telling`/`UnsentInput` atomically under the
     /// pane's `PaneInputOwner` gate so automated Enter can never race with human typing (`ARCH-04`).
     pub fn write_person_input(&self, pane_id: &str, bytes: &[u8]) -> Result<(), (&'static str, String)> {
+        self.write_person_input_at(pane_id, bytes, || self.uptime_ms())
+    }
+
+    pub(super) fn write_person_input_at(
+        &self,
+        pane_id: &str,
+        bytes: &[u8],
+        now: impl FnOnce() -> UptimeMs,
+    ) -> Result<(), (&'static str, String)> {
         let Some(pane) = self.panes.get(pane_id) else {
             return Err(("pane-not-found", format!("unknown pane {pane_id}")));
         };
@@ -338,17 +687,22 @@ impl BoardRuntime {
         // What the window's terminal reports by itself (focus, the pointer) reaches the harness
         // that asked for it, and is not the person typing.
         if !cf_engine::is_report(bytes) {
+            let mut changed = None;
             let submitted = {
                 let mut slots = self.slots();
-                slots.values_mut().filter_map(|slot| slot.live.as_mut()).find(|live| live.pane_id == pane_id).and_then(
-                    |live| {
-                        live.had_person_input = true;
-                        let early =
-                            live.early_read.filter(|read| read.next_line && live.telling.line_waits_for_enter());
-                        live.telling.keys(self.uptime_ms().as_u64(), bytes);
-                        early.filter(|_| !live.telling.line_waits_for_enter())
-                    },
-                )
+                slots
+                    .iter_mut()
+                    .find_map(|(&key, slot)| {
+                        slot.live.as_mut().filter(|live| live.pane_id == pane_id).map(|live| (key, live))
+                    })
+                    .and_then(|(key, live)| {
+                        let before = (live.first, live.telling.prompt_held());
+                        let read = live.person_keys(now(), bytes);
+                        if before != (live.first, live.telling.prompt_held()) {
+                            changed = Some(key.member);
+                        }
+                        read
+                    })
             };
             if let Some(read) = submitted {
                 let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -358,7 +712,11 @@ impl BoardRuntime {
                     live.submitted_after_read(read);
                 }
             }
-            self.wake.notify_one();
+            if let Some(member) = changed {
+                self.announce(member);
+            } else {
+                self.wake.notify_one();
+            }
         }
         Ok(())
     }
@@ -391,15 +749,20 @@ impl BoardRuntime {
     /// not a new try: a Chief that does not read is not typed to again for each result that
     /// arrives, at a turn each, and the person is told of it once, however many wait.
     pub(super) fn more_may_have_arrived(&self, key: PaneKey) {
+        self.check_newest(key, || {});
+    }
+
+    pub(super) fn check_newest(&self, key: PaneKey, after_lookup: impl FnOnce()) {
         let newest = self.newest_unread(key);
-        {
+        let run = {
             let mut slots = self.slots();
             let slot = slots.entry(key).or_default();
-            if newest <= slot.newest_seen {
+            if newest <= slot.newest_seen || slot.live.as_ref().is_some_and(|live| may_step(live) != MayStep::Ordinary)
+            {
                 return;
             }
-            slot.newest_seen = newest;
-        }
+            slot.live.as_ref().map(|live| (live.pane_id.clone(), live.run_gen()))
+        };
         let ledger = self.board.ledger();
         // Whoever leads the member: the person, or the owner of the work it holds there. The
         // board's rule says who that is.
@@ -411,10 +774,18 @@ impl BoardRuntime {
                 }
                 _ => false,
             };
-        if !from_who_leads_it {
-            return;
-        }
+        after_lookup();
         if let Some(slot) = self.slots().get_mut(&key) {
+            if newest <= slot.newest_seen
+                || slot.live.as_ref().map(|live| (live.pane_id.clone(), live.run_gen())) != run
+                || slot.live.as_ref().is_some_and(|live| may_step(live) != MayStep::Ordinary)
+            {
+                return;
+            }
+            slot.newest_seen = newest;
+            if !from_who_leads_it {
+                return;
+            }
             if let Some(live) = slot.live.as_mut() {
                 live.telling.more_arrived();
             }
@@ -428,6 +799,8 @@ impl BoardRuntime {
     /// is. What to do is the telling's to say; this only does it.
     pub(super) fn deliver(self: &Arc<Self>) {
         self.write_down_those_in_a_turn();
+        let now = self.uptime_ms();
+        self.links_due(now);
         // Expired operation receipts: on the first pass, then once an hour of uptime.
         self.prune_receipts_when_due();
         self.give_after_rest();
@@ -446,6 +819,22 @@ impl BoardRuntime {
                     me.wake.notify_one();
                 }
             });
+        }
+        // A terminal whose lost board link has stood its time, with something to read and nothing
+        // under way, is ended off this pass too, and a later one starts it again, once.
+        for (key, pane_id, run_gen) in self.lost_links_due(now) {
+            if let Some(taken) = self.take_lost_link(key, &pane_id, run_gen, now) {
+                recovering.insert(key);
+                let me = Arc::clone(self);
+                self.rt.spawn_blocking(move || me.end_lost_link(&taken));
+            }
+        }
+        // One whose end was just confirmed: whether it is started is decided now, also where
+        // nothing waits for it any more.
+        let owed: Vec<PaneKey> =
+            self.slots().iter().filter(|(_, slot)| slot.link_start_owed).map(|(key, _)| *key).collect();
+        for key in owed {
+            self.start_for(key);
         }
         // A terminal of a task its member no longer holds (accepted, or given to another by a
         // path that did not end it) is ended, and forgotten.
@@ -539,6 +928,9 @@ impl BoardRuntime {
         let gave_up: Option<(String, GaveUp)> = {
             let mut slots = self.slots();
             let slot = slots.entry(key).or_default();
+            if slot.live.as_ref().is_some_and(|live| may_step(live) != MayStep::Ordinary) {
+                return;
+            }
             let gave_up = match &slot.live {
                 Some(live) => live
                     .telling
@@ -580,15 +972,49 @@ impl BoardRuntime {
         };
         let written = if self.board.work_under_way(key.member, key.task).unwrap_or(false) {
             // Told of by its task, and marked there: a host started again finds the mark.
-            self.board.tell_of(key.member, key.task, &Trouble::NotReached { why: &why, gave_up })
+            self.board.tell_of_with_hold(
+                key.member,
+                key.task,
+                &Trouble::NotReached { why: &why, gave_up },
+                self.start_hold(key.member),
+            )
         } else {
             // The Chief, or a worker that holds no work under way there.
-            self.board.tell_of_member(key.member, key.task, &why, gave_up)
+            self.board.tell_of_member_with_hold(key.member, key.task, &why, gave_up, self.start_hold(key.member))
         };
         if let Ok(true) = written {
             self.announce(key.member);
             // Whoever was written to is told in turn.
             self.wake.notify_one();
+        }
+    }
+
+    fn first_launch(&self, key: PaneKey, pane_id: &str, grant: &str, generation: i64, role: MemberRole) -> Launch {
+        let ledger = self.board.ledger();
+        let Ok(Some(member)) = ledger.member(key.member) else { return Launch::Held };
+        let Ok(issued) = ledger.run_grant_lookup(grant) else { return Launch::Held };
+        if !issued.is_some_and(|g| {
+            g.revoked_at_ms.is_none() && g.run_gen == generation && g.member_id == key.member && g.task_id == key.task
+        }) || member.left
+            || !self.has_place_for(&member, key)
+            || self.role_in(&member, Some(key)) != role
+            || !self.panes.get(pane_id).is_some_and(|pane| pane.snapshot().alive)
+        {
+            return Launch::Invalid;
+        }
+        if member.stopped
+            || self.is_paused(member.project_id)
+            || !matches!(ledger.project(member.project_id), Ok(Some(_)))
+            || key.task.is_some_and(|task| !matches!(ledger.pending_handoff_get(task), Ok(None)))
+            || !matches!(ledger.switch_of(key.member), Ok(None))
+            || !matches!(ledger.turn_under_way(key.member), Ok(None))
+        {
+            return Launch::Held;
+        }
+        match self.board.active_cooldown(key.member) {
+            Ok(None) => Launch::Current,
+            Ok(Some(rest)) => Launch::Resting(EpochMs::from_raw(rest.until_ms)),
+            Err(_) => Launch::Held,
         }
     }
 
@@ -612,7 +1038,9 @@ impl BoardRuntime {
             /// To the door's file: whole or not at all, the extension never reads half a line.
             File(PathBuf, &'static str),
         }
-        let (pane_id, file) = {
+        #[cfg(test)]
+        let recorded;
+        let (pane_id, file, run, first_candidate) = {
             let slots = self.slots();
             let Some(live) = slots.get(&key).and_then(|slot| slot.live.as_ref()) else {
                 return;
@@ -620,11 +1048,20 @@ impl BoardRuntime {
             if live.command_running || live.refusal_check || live.error_check {
                 return;
             }
+            // Avoid even the contention timer for held runs. A stale line still
+            // needs to be cancelled under the gate below.
+            if may_step(live) == MayStep::Hold
+                && !matches!(live.first, FirstAttempt::LineAwaitingEnter { line } if !live.owns_first_line(line))
+            {
+                return;
+            }
             let file = match &live.door {
                 DeliveryDoor::File { path } => Some(path.clone()),
                 _ => None,
             };
-            (live.pane_id.clone(), file)
+            let run = live.link.as_ref().map(|link| (link.run_gen, link.role, live.grant.clone()));
+            let first_candidate = matches!(live.first, FirstAttempt::Unused | FirstAttempt::LineAwaitingEnter { .. });
+            (live.pane_id.clone(), file, run, first_candidate)
         };
         let gate = self.input_owner.gate(&pane_id);
         let _held = match gate.try_lock() {
@@ -647,19 +1084,65 @@ impl BoardRuntime {
                 return;
             }
         };
+        let launch = run
+            .as_ref()
+            .filter(|_| first_candidate)
+            .map(|(generation, role, grant)| self.first_launch(key, &pane_id, grant, *generation, *role));
         let sibling = self.sibling_owns_turn(key).unwrap_or(true);
         let newest = if sibling { None } else { self.next_unread(key) };
         let now = now();
         let (before, read_before, early_before, after, write) = {
             let mut slots = self.slots();
-            let Some(live) =
-                slots.get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| live.pane_id == pane_id)
-            else {
-                return;
-            };
-            if live.command_running || live.refusal_check || live.error_check {
+            let Some(slot) = slots.get_mut(&key) else { return };
+            let Some(live) = slot.live.as_mut().filter(|live| live.pane_id == pane_id) else { return };
+            if live.run_gen() != run.as_ref().map(|(generation, ..)| *generation)
+                || run.as_ref().is_some_and(|(_, role, grant)| {
+                    live.grant != *grant || live.link.as_ref().is_none_or(|link| link.role != *role)
+                })
+                || live.command_running
+                || live.refusal_check
+                || live.error_check
+            {
                 return;
             }
+            if matches!(live.first, FirstAttempt::LineAwaitingEnter { line }
+                if launch == Some(Launch::Invalid) || !live.owns_first_line(line))
+            {
+                if live.cancel_first_line() {
+                    drop(slots);
+                    self.announce(key.member);
+                }
+                return;
+            }
+            let first = match may_step(live) {
+                MayStep::Hold => return,
+                MayStep::Ordinary => false,
+                MayStep::FirstOnly => {
+                    let rests_until = match launch {
+                        Some(Launch::Current) => None,
+                        Some(Launch::Resting(until)) => Some(until),
+                        _ => return,
+                    };
+                    if self.closing.load(std::sync::atomic::Ordering::SeqCst)
+                        || slot.stop_guard.is_some()
+                        || slot.moving
+                        || slot.move_to_backup_at_rest.is_some()
+                        || slot.start_as_new
+                        || slot.change_at_rest
+                        || sibling
+                        || !newest.is_some_and(|head| live.first_eligible(now, head))
+                    {
+                        return;
+                    }
+                    // That alone is in the way: looked at again, all of it, as that rest ends.
+                    // Nothing else would have the board look then, where no work waits in line.
+                    if rests_until.is_some() {
+                        slot.link_rest_until = rests_until;
+                        return;
+                    }
+                    true
+                }
+            };
             // Only an Enter already owed to a line in the prompt may go
             // through while a sibling owns the member's sole marker.
             if sibling && !live.telling.line_waits_for_enter() {
@@ -673,10 +1156,42 @@ impl BoardRuntime {
             // period an otherwise writable but silent pane may be told again.
             // Expiry alone never retires the receipt.
             let newest = newest.filter(|_| early_before.is_none_or(|early| now >= early.deliver_at));
-            let write = match live.telling.next(now.as_u64(), newest, door_full) {
+            let step = live.telling.next(now.as_u64(), newest, door_full);
+            if first {
+                let allowed = first_step_fits(live.first, &step)
+                    && match (live.first, &step) {
+                        (FirstAttempt::LineAwaitingEnter { line }, Step::PressEnter) => {
+                            live.first_event(FirstEvent::ReserveEnter { line, at: now })
+                        }
+                        (_, Step::Run { .. }) => {
+                            matches!(live.door, DeliveryDoor::Command { .. })
+                                && live.first_event(FirstEvent::ReserveRun { at: now })
+                        }
+                        (_, Step::TypeLine { .. }) => true,
+                        _ => false,
+                    };
+                if !allowed {
+                    live.telling = before;
+                    return;
+                }
+            }
+            #[cfg(test)]
+            {
+                recorded = live.link.as_mut().and_then(|link| link.writes.as_mut()).map(|writes| {
+                    if step != Step::Nothing {
+                        writes.actions.push((step.clone(), pointer));
+                    }
+                    !writes.fail
+                });
+            }
+            let write = match step {
                 Step::Nothing => return,
                 Step::TypeLine { upto } => {
                     live.telling.line_typed(now.as_u64(), upto);
+                    if first && !live.first_event(FirstEvent::ReserveLine { line: live.telling.prompt_revision() }) {
+                        live.telling = before;
+                        return;
+                    }
                     if early_before.is_none() {
                         live.read_this_turn = None;
                     }
@@ -701,6 +1216,12 @@ impl BoardRuntime {
                     let DeliveryDoor::Command { program, args, .. } = &live.door else {
                         return;
                     };
+                    #[cfg(test)]
+                    if recorded.is_some() {
+                        live.command_running = true;
+                        live.telling.command_started(upto);
+                        return;
+                    }
                     let filled: Vec<String> =
                         args.iter().map(|arg| arg.replace("{session}", &session).replace("{line}", pointer)).collect();
                     let program = program.clone();
@@ -750,6 +1271,8 @@ impl BoardRuntime {
         let typing_line = matches!(write, Write::Line(..));
         let file_write = matches!(write, Write::File(..));
         let written = match write {
+            #[cfg(test)]
+            _ if recorded.is_some() => recorded == Some(true),
             Write::Line(pane, bytes) => pane.is_some_and(|pane| pane.write_input(bytes).is_ok()),
             Write::Enter(pane) => pane.is_some_and(|pane| pane.write_input(b"\r").is_ok()),
             Write::File(path, pointer) => {
@@ -767,6 +1290,9 @@ impl BoardRuntime {
             if let Some(live) =
                 slots.get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| live.pane_id == pane_id)
             {
+                if live.run_gen() != run.as_ref().map(|(generation, ..)| *generation) {
+                    return;
+                }
                 // Restore the exact pre-write snapshot only if nothing else (such as OSC 7501
                 // `Working`) advanced `telling` while `slots()` was released (`T-132 #2`).
                 if !written && live.telling == after && live.early_read == early_before {
@@ -783,6 +1309,9 @@ impl BoardRuntime {
                         }
                     }
                 }
+                if !written {
+                    live.cancel_first_line();
+                }
             }
         }
         drop(_held);
@@ -792,7 +1321,13 @@ impl BoardRuntime {
     /// The harness's own command for handing a line in is over. `ended_well` is `None` when
     /// it was stopped at its limit: it may have handed the line in before that, so the line
     /// is not typed on top; a turn that does not follow is what says it was not.
-    fn command_ended(&self, key: PaneKey, pane_id: &str, ended_well: Option<bool>, prior: Option<EarlyRead>) {
+    pub(super) fn command_ended(
+        &self,
+        key: PaneKey,
+        pane_id: &str,
+        ended_well: Option<bool>,
+        prior: Option<EarlyRead>,
+    ) {
         {
             let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut slots = self.slots();

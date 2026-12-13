@@ -9,6 +9,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { Terminal } from "@xterm/xterm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BoardCall } from "../bindings/BoardCall";
+import type { BoardLinkView } from "../bindings/BoardLinkView";
 import type { BoardView } from "../bindings/BoardView";
 import type { HarnessView } from "../bindings/HarnessView";
 import type { HostEvent } from "../bindings/HostEvent";
@@ -22,7 +23,7 @@ import type { TerminalView } from "../bindings/TerminalView";
 import type { Bridge } from "../host/bridge";
 import type { Link, LinkState } from "../host/link";
 import { App } from "./App";
-import { type BoardActions, BoardPage } from "./Board";
+import { type BoardActions, BoardPage, BoardRailLinks } from "./Board";
 import { ChiefColumn } from "./ChiefColumn";
 import { cardAsked, cardsOf, TerminalCard } from "./TerminalCard";
 import { TerminalsColumn } from "./TerminalsColumn";
@@ -576,6 +577,842 @@ describe("a task's terminal, from the board", () => {
     expect(text(strip?.querySelector(".strip-title"))).toContain("@w1 · T-2 waits for you in its terminal: Allow writing b.txt?");
     press(page, "Show terminal");
     expect(shown).toEqual([["w1", "T-2"]]);
+  });
+});
+
+describe("board link displays", () => {
+  const link = (state: BoardLinkView["state"], action: BoardLinkView["action"], task: string | null = "T-2"): BoardLinkView =>
+    ({ task, state, action, sinceMs: 1_800_000_000_000 });
+  const tasks = [task(1, "working", "w1"), task(2, "working", "w1")];
+  const first = terminal("T-1", "pane-1");
+  const second = terminal("T-2", "pane-2", { status: { state: "idle" } });
+  const ready: MemberView = { ...w1, unread: 4, terminals: [first, second] };
+  const lost: MemberView = {
+    ...ready, boardLinks: [link("lost", "personInspect")],
+    terminals: [first, { ...second, held: "board link lost; see: cf4 screen w1 T-2" }],
+  };
+  const warning = "@w1 · T-2 · Board link lost. Check this terminal.";
+  const noScreen = "No screen is available. Check this member's status and holds on the Board.";
+  const noScreenHold = "no screen is available; check this member's status and holds on the Board";
+  const unconfirmed = "board link restart held; its previous terminal could not be confirmed stopped; " +
+    "stop it, then start it: cf4 team stop w1, then cf4 team start w1 (this stops all its terminals)";
+  const stopThenStart = "The board could not confirm that the previous terminal stopped. " +
+    "Run cf4 team stop w1 to stop all its terminals. Run cf4 team start w1 only after the board confirms all have stopped.";
+  const startAdvice = "stopped by you; start again with: cf4 team start w1";
+  const stoppedHolds = ["stopped by you", startAdvice]; // Current guarded host and the earlier wording.
+  const labels = (within: Element | null) => [...(within?.querySelectorAll("[data-board-link]") ?? [])].map(text);
+  const actions: BoardActions = {
+    shown: ["w1"], onShowTerminal: nothing, onHideTerminal: nothing, onOpenTask: nothing,
+    onOpenStack: nothing, onInbox: nothing, onChanged: nothing,
+  };
+  const attached: string[] = [];
+  const starts: string[] = [];
+  const stops: string[] = [];
+  afterEach(() => { attached.length = 0; starts.length = 0; stops.length = 0; });
+  const host: Bridge = {
+    onEvent: () => () => undefined,
+    async request(req) {
+      if (req.op === "board" && req.call.call === "projectResume") {
+        return { kind: "board", reply: {
+          reply: "projectResumed", project: board([], []).project, started: ["chief"],
+          not_started: [{ member: "w1", why: "T-2's terminal: inspect this terminal's board connection before starting the member" }],
+        } };
+      }
+      if (req.op === "board" && req.call.call === "memberStop") {
+        stops.push(req.call.name);
+        return { kind: "board", reply: { reply: "memberStopped", member: member(req.call.name, { stopped: true }), all_ended: true } };
+      }
+      if (req.op === "board" && req.call.call === "memberStart") {
+        starts.push(req.call.name);
+        return { kind: "board", reply: { reply: "memberStarted", member: member(req.call.name), failed: null } };
+      }
+      if (req.op !== "paneAttach") return { kind: "ok" };
+      attached.push(req.pane_id);
+      const alive = req.pane_id !== "kept";
+      return {
+        kind: "paneAttached", attach: attached.length,
+        pane: { paneId: req.pane_id, cols: 80, rows: 24, seq: 1, alive, exitCode: alive ? null : 1, rootStatus: null, subStatuses: [] },
+        replay_base64: "", replay_end_seq: 1, truncated: false, replay_chunked: false,
+      };
+    },
+  };
+  // Mount the real cards with their individual fold prop, independently of folding
+  // the Board column or hiding the whole Terminals column.
+  const screen = (who: MemberView, collapsed = false, paused = false, setup = { tasks, actions }) => {
+    const view = board([who], who.role === "worker" ? setup.tasks : []);
+    view.project.paused = paused;
+    if (paused && who.role !== "chief") view.members.push(member("chief", { role: "chief", tier: null, off: "paused" }));
+    return (
+      <>
+        <BoardPage bridge={host} board={view} actions={setup.actions} />
+        {cardsOf(view.members).map(({ key, member, terminal }) => (
+          <TerminalCard key={key} bridge={host} project="p" member={member} terminal={terminal} since={1} lit={false}
+            paused={paused} collapsed={collapsed} onToggleCollapse={nothing} onKeys={nothing} onChanged={nothing} />
+        ))}
+      </>
+    );
+  };
+  const row = "tr[data-member='w1']";
+  const card = ".terminal-card[data-task='T-2']";
+  const band = ".role-group[data-group='worker'] .group-head";
+  const fold = (page: HTMLElement) => act(() => page.querySelector<HTMLButtonElement>(`${band} .fold-group`)!.click());
+
+  it("board link lost after a failed second read", async () => {
+    const page = live(screen(ready));
+    const mounted = page.querySelector(`${card} .terminal-host`);
+    expect(mounted).not.toBeNull();
+    expect(labels(page)).toEqual([]);
+    await act(async () => root?.render(screen(lost)));
+    const siblingRows = page.querySelectorAll(`${row} .row-terminals li`);
+    expect(labels(siblingRows[0]!)).toEqual([]);
+    expect(labels(siblingRows[1]!)).toEqual([warning]);
+    expect(labels(page.querySelector(row))).toEqual([warning]);
+    expect(labels(page.querySelector(".terminal-card[data-task='T-1']"))).toEqual([]);
+    expect(labels(page.querySelector(`${card} .terminal-about`))).toEqual([warning]);
+    expect(text(page.querySelector(`${card} .terminal-status`))).toBe("Idle");
+    expect(text(page.querySelector(`${row} .row-status`))).toBe("Working: on T-1");
+    expect(text(page)).not.toMatch(/cf4 screen|Held:|not read|stuck|silent|restart|stop this|closed|quota/i);
+    expect(page.querySelectorAll('[data-board-link][role="status"]')).toHaveLength(1);
+    const status = page.querySelector('[data-board-link][role="status"]');
+    const changed = new MutationObserver(nothing);
+    changed.observe(status!, { childList: true, characterData: true, subtree: true });
+    act(() => root?.render(screen({ ...lost, boardLinks: [{ ...lost.boardLinks![0]!, sinceMs: 9 }] }, true)));
+    expect(page.querySelector('[data-board-link][role="status"]')).toBe(status);
+    expect(changed.takeRecords()).toEqual([]);
+    changed.disconnect();
+    expect(labels(page.querySelector(`${card}[data-collapsed='true'] .terminal-head`))).toEqual([warning]);
+    expect(labels(page.querySelector(`${card} .terminal-about`))).toEqual([]);
+    fold(page);
+    expect(page.querySelector(row)).toBeNull();
+    expect(labels(page.querySelector(band))).toEqual([warning]);
+    expect(text(page.querySelector(`${band} [data-mark='attention']`))).toBe("1 needs attention");
+    expect(page.querySelectorAll('[data-board-link][role="status"]')).toHaveLength(1);
+
+    // Ready is shown by the entry disappearing, before any of the four queued reads.
+    act(() => root?.render(screen(ready, true)));
+    expect(labels(page)).toEqual([]);
+    expect(page.querySelector("[data-mark='attention']")).toBeNull();
+    fold(page);
+    act(() => root?.render(screen(ready)));
+    expect(labels(page)).toEqual([]);
+    expect(text(page.querySelector(`${row} .row-unread`))).toBe("4 unread");
+    expect(page.querySelector(`${card} .terminal-host`)).toBe(mounted);
+    expect(attached).toEqual(["pane-1", "pane-2"]);
+  });
+
+  it("board link lost on the actual Board rail shares the expand button with an independent report and clears on Ready", async () => {
+    const other = member("w2", { off: "ready", cooldownReason: "Fable limit reached" });
+    let view = board([ready], tasks);
+    const connected: LinkState = { kind: "connected", hostVersion: "test", since: 1 };
+    const events = new Set<(event: HostEvent) => void>();
+    const connection: Link = {
+      state: () => connected,
+      onState: () => () => undefined,
+      onEvent: (fn) => { events.add(fn); return () => events.delete(fn); },
+      async request(req) {
+        if (req.op === "board" && req.call.call === "projectList") {
+          return { kind: "board", reply: { reply: "projects", projects: [view.project] } };
+        }
+        if (req.op === "board" && req.call.call === "show") return { kind: "board", reply: { reply: "board", board: view } };
+        return host.request(req);
+      },
+    };
+    const update = async (...members: MemberView[]) => {
+      view = { ...view, members, change: view.change + 1 };
+      await act(async () => {
+        for (const fn of events) fn({ event: "boardChanged", project: "p", change: view.change, listed: false });
+      });
+    };
+    const page = live(<App link={connection} />);
+    await act(async () => {});
+    await act(async () => press(page, "Show T-2's terminal"));
+    press(page, "Hide Board");
+    const rail = page.querySelector<HTMLButtonElement>(".board-col[data-collapsed='true'] .col-rail-label")!;
+    expect(text(rail)).toBe("Board");
+    await update({ ...ready, boardLinks: [link("connecting", "none", "T-1"), link("awaitingReceipt", "none")] });
+    expect(text(rail)).toBe("Board");
+    await update(lost, other);
+    expect(labels(rail)).toEqual([warning]);
+    expect(labels(page.querySelector(card))).toEqual([warning]);
+    expect(text(rail)).toContain("Reported · Fable limit reached · @w2");
+    expect(rail.querySelector("button, a, [tabindex]")).toBeNull();
+    await update(ready, other);
+    expect(labels(rail)).toEqual([]);
+    expect(labels(page.querySelector(card))).toEqual([]);
+    expect(text(rail)).toContain("Reported · Fable limit reached · @w2");
+    act(() => rail.click());
+    expect(page.querySelector(".board-col .col-rail-label")).toBeNull();
+    expect(labels(page.querySelector(row))).toEqual([]);
+    press(page, "Hide Board");
+    await update({ ...lost, terminals: [first] }, other);
+    const missing = [`@w1 · T-2 · Board link lost. ${noScreen}`];
+    expect(labels(page.querySelector(".board-col .col-rail-label"))).toEqual(missing);
+    expect(labels(page.querySelector(card))).toEqual(missing);
+    expect(page.querySelector(`${card} .terminal-host`)).toBeNull();
+    expect(attached).toEqual(["pane-1", "pane-2"]);
+
+    const held = member("w1", { off: "paused", boardLinks: [link("unverified", "personInspect")] });
+    const advice = `@w1 · T-2 · Board link unverified since the first message. This does not prove the link failed. ${noScreen}`;
+    view = { ...view, project: { ...view.project, paused: true } };
+    await update(held, other);
+    const folded = page.querySelector(".board-col .col-rail-label");
+    expect(labels(folded)).toEqual([`${advice} Resume leaves this terminal on hold.`]);
+    expect(labels(page.querySelector(card))).toEqual(labels(folded));
+    view = { ...view, project: { ...view.project, paused: false } };
+    await update({ ...held, off: "ended" }, other);
+    expect(labels(folded)).toEqual([advice]);
+    expect(labels(page.querySelector(card))).toEqual([advice]);
+    expect(attached).toEqual(["pane-1", "pane-2"]);
+  });
+
+  it.each([
+    ["connecting", "none", "board link connecting", false],
+    ["awaitingReceipt", "none", "board link connected; its first message is not read yet", false],
+    ["promptHeld", "personInspect", "the board typed its first message but did not enter it; check its prompt: cf4 screen w1 T-2", true],
+    ["unverified", "personInspect", "its board tools have not connected since its first message (not proof of failure); see: cf4 screen w1 T-2", true],
+  ] as const)("board link %s preserves an independent hold with nothing unread", async (state, action, fallback, attention) => {
+    const own = "you have unsent text in its terminal";
+    const held = `${fallback}; ${own}`;
+    const who = { ...w1, paneId: second.paneId, status: second.status, held, terminals: [{ ...second, held }], boardLinks: [link(state, action)] };
+    const page = live(screen(who));
+    const words = labels(page.querySelector(row));
+    expect(words).toHaveLength(1);
+    expect(words[0]).toContain("@w1 · T-2");
+    expect(labels(page.querySelector(card))).toEqual(words);
+    expect(page.querySelectorAll(`[data-board-link='${state}']`)).toHaveLength(2);
+    for (const selector of [row, card]) {
+      const line = text(page.querySelector(selector));
+      expect(line.split(own)).toHaveLength(2);
+      expect(line).not.toMatch(/cf4 screen|first message is not read yet|not proof of failure|restart|retry/i);
+      expect(line.includes("did not enter it")).toBe(state === "promptHeld");
+    }
+    fold(page);
+    await act(async () => root?.render(screen(who, true)));
+    expect(labels(page.querySelector(card))).toEqual(attention ? words : []);
+    expect(labels(page.querySelector(band))).toEqual(attention ? words : []);
+    expect(!!page.querySelector("[data-mark='attention']")).toBe(attention);
+  });
+
+  it.each([
+    ["restarting", "none", "board link restarting; its terminal is being started again", "The board is restarting this terminal."],
+    ["endUnconfirmed", "personStopThenStart", unconfirmed, stopThenStart],
+    ["restartFailed", "personInspect", "board link restart failed; see: cf4 screen w1 T-2",
+      `The board could not restart this terminal. ${noScreen}`],
+    ["lost", "personInspect", "board link lost; see: cf4 screen w1 T-2", `Board link lost. ${noScreen}`],
+  ] as const)("board link %s keeps a no-pane key separate from its live sibling", async (state, action, held, reason) => {
+    const entry = link(state, action);
+    const who = { ...w1, terminals: [first], boardLinks: [entry] };
+    const page = live(screen(who));
+    const words = `@w1 · T-2 · ${reason}`;
+    expect(cardAsked(cardsOf([who]), "w1", "T-2")).toBe("w1 · T-2");
+    expect(labels(page.querySelector(row))).toEqual([words]);
+    expect(labels(page.querySelector(card))).toEqual([words]);
+    expect(labels(page.querySelector(".terminal-card[data-task='T-1']"))).toEqual([]);
+    expect(page.querySelector(`${card} .terminal-host`)).toBeNull();
+    expect(text(page.querySelector(card))).not.toMatch(/Terminal closed|automatically|no active task/i);
+    await act(async () => root?.render(screen(member("w1", { off: "ended", boardLinks: [entry], held }), true)));
+    expect(labels(page.querySelector(card))).toEqual([words]);
+    expect(labels(page.querySelector(row))).toEqual([words]);
+    expect(text(page)).not.toContain(held);
+    expect(attached).toEqual(["pane-1"]);
+    if (state === "restarting" || state === "endUnconfirmed") {
+      expect(page.querySelector(".terminal-off button, .row-tools .quiet-button")).toBeNull();
+    }
+    fold(page);
+    expect(labels(page.querySelector(band))).toEqual([words]);
+  });
+
+  it.each([
+    ["lost", "Board link lost."],
+    ["unverified", "Board link unverified since the first message. This does not prove the link failed."],
+    ["restartFailed", "The board could not restart this terminal."],
+  ] as const)("keeps a closed later task's %s board link visible through Resume without its own pane or hold", async (state, reason) => {
+    const boardLinks = [link(state, "personInspect")];
+    const pause = "project is paused; resume with: cf4 project resume";
+    const paused = member("w1", { off: "paused", held: pause, boardLinks });
+    const page = live(screen(paused, false, true));
+    const message = `@w1 · T-2 · ${reason} ${noScreen}`;
+    const onHold = [`${message} Resume leaves this terminal on hold.`];
+    expect(labels(page.querySelector(row))).toEqual(onHold);
+    expect(labels(page.querySelector(`${card} .terminal-about`))).toEqual(onHold);
+    expect(text(page.querySelector(row))).toContain(pause); // T-1 still starts on Resume.
+    expect(text(page.querySelector(card))).not.toMatch(/cf4 project resume|Resume the project|automatically|cf4 screen/);
+    expect(text(page.querySelector(".paused-words"))).toBe("No terminals run while paused. Resume skips stopped members and terminals held for a board link check.");
+    expect(text(page.querySelector(".terminal-card:not([data-task]) .terminal-off-why"))).toBe("Resume the project to start this terminal.");
+    expect(page.querySelector(".terminal-off button, .row-tools .quiet-button")).toBeNull();
+    fold(page);
+    await act(async () => root?.render(screen(paused, true, true)));
+    expect(labels(page.querySelector(band))).toEqual(onHold);
+    expect(labels(page.querySelector(`${card} .terminal-head`))).toEqual(onHold);
+    expect(text(page.querySelector(`${band} [data-mark='attention']`))).toBe("1 needs attention");
+    expect(attached).toEqual([]);
+
+    await act(async () => press(page, "Resume"));
+    expect(text(page.querySelector(".paused"))).toContain("Not started: @w1");
+    // T-1 started. Another Resume and more unread still leave T-2 held.
+    const own = "you have unsent text in its terminal";
+    const resumed = { ...w1, held: own, terminals: [{ ...first, held: own }], boardLinks };
+    await act(async () => root?.render(screen(resumed, true)));
+    expect(labels(page.querySelector(band))).toEqual([message]);
+    expect(labels(page.querySelector(`${card} .terminal-head`))).toEqual([message]);
+    fold(page);
+    await act(async () => root?.render(screen({ ...resumed, unread: 2 })));
+    expect(labels(page.querySelector(row))).toEqual([message]);
+    expect(labels(page.querySelector(`${card} .terminal-about`))).toEqual([message]);
+    expect(text(page.querySelector(row)).split(own)).toHaveLength(2);
+    expect(text(page.querySelector(card))).not.toContain(own);
+    expect(text(page.querySelector(`${card} .terminal-off-why`))).toBe("");
+    expect(page.querySelector(`${card} .terminal-host`)).toBeNull();
+    expect(attached).toEqual(["pane-1"]);
+
+    if (state === "unverified") {
+      press(page, "Stop");
+      await act(async () => press(page, "Yes, stop"));
+      expect(stops).toEqual(["w1"]);
+      await act(async () => root?.render(screen(member("w1", { stopped: true, off: "stopped" }))));
+      expect(attached).toEqual(["pane-1"]);
+    } else {
+      await act(async () => page.querySelector<HTMLButtonElement>(`${card} .terminal-off button`)!.click());
+      expect(starts).toEqual(["w1"]);
+      await act(async () => root?.render(screen(ready)));
+      expect(attached).toEqual(["pane-1", "pane-2"]);
+    }
+    expect(labels(page)).toEqual([]);
+    fold(page);
+    expect(page.querySelector("[data-mark='attention']")).toBeNull();
+  });
+
+  // As in App, keep the Board mounted behind its rail. Fold worker bands and cards separately.
+  const recovery = (who: MemberView, compact = false, setup = { tasks, actions }) => (
+    <>
+      {screen(who, compact, who.off === "paused", setup)}
+      {compact ? <BoardRailLinks members={[who]} /> : null}
+    </>
+  );
+
+  it.each([
+    ["lost", "unverified"], ["unverified", "lost"], ["lost", null], ["unverified", null],
+  ] as const)("keeps the first board link %s and later link %s distinct through Close and Resume", async (state, later) => {
+    const name = later ? "w1" : "chief";
+    const line = later ? row : ".chief-lane";
+    const entries = later
+      ? [link(state, "personInspect", "T-1"), link(later, "personInspect", "T-2")]
+      : [link(state, "personInspect", null)];
+    const panels = later ? [".terminal-card[data-task='T-1']", card] : [".terminal-card"];
+    const reason = state === "lost" ? "board link lost" : "its board tools have not connected since its first message (not proof of failure)";
+    const prefix = `${reason}; ${noScreenHold}`;
+    const detail = "inspect this terminal's board connection before starting the member";
+    const page = live(recovery(later ? ready : chief));
+    for (const [paused, unread] of [[true, 0], [false, 0], [false, 2]] as const) {
+      const own = paused ? "project is paused; resume with: cf4 project resume" : detail;
+      const who = member(name, {
+        ...(later ? {} : { role: "chief", tier: null }), boardLinks: entries,
+        off: paused ? "paused" : "ended", unread, held: `${prefix}; ${own}`,
+      });
+      const messages = entries.map((entry) => {
+        const key = entry.task ? `@w1 · ${entry.task}` : "@chief";
+        const status = entry.state === "lost" ? "Board link lost." : "Board link unverified since the first message. This does not prove the link failed.";
+        return `${key} · ${status} ${noScreen}${paused ? " Resume leaves this terminal on hold." : ""}`;
+      });
+      await act(async () => root?.render(recovery(who)));
+      expect(labels(page.querySelector(line))).toEqual(messages);
+      expect(text(page.querySelector(line)).split(detail)).toHaveLength(paused ? 1 : 2);
+      for (const [index, panel] of panels.entries()) {
+        expect(labels(page.querySelector(`${panel} .terminal-about`))).toEqual([messages[index]]);
+        expect(text(page.querySelector(`${panel} .terminal-off-why`))).toBe(paused || index ? "" : detail);
+        expect(text(page.querySelector(panel))).not.toMatch(/Resume the project|automatically|cf4 screen|cf4 project resume/);
+        expect(page.querySelector(`${panel} .terminal-host`)).toBeNull();
+      }
+      if (later) fold(page);
+      await act(async () => root?.render(recovery(who, true)));
+      expect(labels(page.querySelector(".board-rail-report"))).toEqual(messages);
+      expect(labels(page.querySelector(later ? band : line))).toEqual(messages);
+      for (const [index, panel] of panels.entries()) {
+        expect(labels(page.querySelector(`${panel}[data-collapsed='true'] .terminal-head`))).toEqual([messages[index]]);
+      }
+      if (later) {
+        expect(text(page.querySelector(`${band} [data-mark='attention']`))).toBe("1 needs attention");
+        fold(page);
+      }
+    }
+    expect(attached).toEqual(later ? ["pane-1", "pane-2"] : ["pane-chief"]);
+  });
+
+  const draft = "you have unsent text in the terminal; send it, or clear it and press Enter";
+  const startup = "harness exited during startup; last screen: cf4 screen w1 T-2";
+  const retainedPane = (taskId: string, held: string | null = null) => terminal(taskId, "kept", { running: false, status: null, held });
+
+  it.each([
+    {
+      kind: "live with a lost board link", later: { ...second, held: `board link lost; see: cf4 screen w1 T-2; ${draft}` },
+      entry: link("lost", "personInspect"), words: [warning], own: draft,
+    },
+    {
+      kind: "live without a board link", later: { ...second, held: draft },
+      entry: null, words: [], own: draft,
+    },
+    {
+      kind: "retained after a failed restart", later: retainedPane("T-2", `board link restart failed; see: cf4 screen w1 T-2; ${startup}`),
+      entry: link("restartFailed", "personInspect"), words: ["@w1 · T-2 · The board could not restart this terminal. Check this terminal."],
+      own: startup,
+    },
+  ])("keeps T-2 ($kind) on the row after T-1 loses its pane but still awaits acceptance", async ({ later, entry, words, own }) => {
+    const onShowTerminal = vi.fn();
+    const setup = {
+      tasks: [{ ...task(1, "done", "w1"), result: "For review" }, task(2, "working", "w1")],
+      actions: { ...actions, onShowTerminal },
+    };
+    // The host still summarizes T-1. Removing its last screen leaves no T-1 link or hold.
+    const details = { unread: later.running ? 1 : 0, ...(entry ? { boardLinks: [entry] } : {}) };
+    const after = member("w1", { ...details, off: "ended", terminals: [later] });
+    const before = later.running
+      ? { ...after, paneId: "kept", terminals: [retainedPane("T-1"), later] }
+      : { ...w1, ...details, status: second.status, terminals: [{ ...first, status: second.status }, later] };
+    const page = live(recovery(before, false, setup));
+    const mounted = page.querySelector(`${card} .terminal-host`);
+    expect(mounted).not.toBeNull();
+    expect(page.querySelectorAll(`${row} .row-terminal`)).toHaveLength(2);
+    expect(labels(page.querySelector(row))).toEqual(words);
+    const announcement = page.querySelector(`${row} [data-board-link][role="status"]`);
+
+    await act(async () => root?.render(recovery(after, false, setup)));
+    const head = page.querySelector(`${row} .row-head`)!;
+    const activity = later.running ? "Idle" : "Terminal closed";
+    expect.soft(text(head.querySelector(":scope > .row-status"))).toBe("");
+    expect(head.querySelector(".row-title .lamp")?.getAttribute("data-state")).toBe("unknown");
+    const holds = head.querySelectorAll(".row-terminals .row-held:not([data-board-link])");
+    expect.soft([...holds].map(text)).toEqual([later.running ? `Held: ${own}` : own]);
+    expect([...head.querySelectorAll(".row-terminal")].map(text)).toEqual([`T-2${activity}`]);
+    expect(labels(head.querySelector(".row-terminals li"))).toEqual(words);
+    expect(head.querySelectorAll('[data-board-link][role="status"]')).toHaveLength(words.length);
+    expect(head.querySelector('[data-board-link][role="status"]')).toBe(announcement);
+    expect(text(head.querySelector(".row-unread"))).toBe(later.running ? "1 unread" : "");
+    expect(text(head)).not.toMatch(/No terminal to show|board link (lost|restart failed);/);
+    const panel = page.querySelector(card)!;
+    expect(text(panel.querySelector(".terminal-status"))).toBe(activity);
+    expect(page.querySelectorAll(".terminal-card")).toHaveLength(1);
+    expect(page.querySelector(`${row} [aria-label="Show T-1's terminal"]`)).toBeNull();
+    for (const surface of [head, panel]) {
+      expect(labels(surface)).toEqual(words);
+      expect(text(surface).split(own)).toHaveLength(2);
+    }
+    const show = head.querySelector<HTMLButtonElement>(".row-terminal")!;
+    expect(show.title).toBe("Show T-2's terminal");
+    act(() => show.click());
+    const eye = page.querySelector<HTMLButtonElement>(`${row} .card-terminal [aria-label="Show T-2's terminal"]`)!;
+    act(() => eye.click());
+    expect(onShowTerminal.mock.calls).toEqual([["w1", "T-2"], ["w1", "T-2"]]);
+    expect(cardAsked(cardsOf([after]), "w1", "T-2")).toBe("w1 · T-2");
+
+    fold(page);
+    await act(async () => root?.render(recovery(after, true, setup)));
+    for (const selector of [band, ".board-rail-report", `${card}[data-collapsed='true'] .terminal-head`]) {
+      expect(labels(page.querySelector(selector))).toEqual(words);
+    }
+    expect(text(page.querySelector(`${band} [data-mark='attention']`))).toBe("1 needs attention");
+    expect(text(page.querySelector(`${card} .terminal-collapsed-status`))).toBe(activity);
+    expect(page.querySelector(`${card} .terminal-host`)).toBe(mounted);
+
+    // After both screens go away, the link points to the Board and no screen can be opened.
+    if (entry) {
+      fold(page);
+      await act(async () => root?.render(recovery({ ...after, terminals: [] }, false, setup)));
+      const reason = entry.state === "lost" ? "Board link lost." : "The board could not restart this terminal.";
+      expect(text(page.querySelector(`${row} .row-head > .row-status`))).toBe("No terminal to show");
+      for (const selector of [row, card]) {
+        expect(labels(page.querySelector(selector))).toEqual([`@w1 · T-2 · ${reason} ${noScreen}`]);
+        expect(text(page.querySelector(selector))).not.toContain(own);
+      }
+      expect(page.querySelector(".row-terminal, .card-terminal, .terminal-host")).toBeNull();
+    }
+    expect(attached).toEqual([before.paneId, later.paneId]);
+  });
+
+  it("uses the summary once when only the first pane remains or it was the only task", async () => {
+    const held = `board link lost; see: cf4 screen w1 T-1; ${draft}`;
+    const earlier = { ...first, held };
+    const who = { ...w1, unread: 1, status: earlier.status, held, terminals: [earlier], boardLinks: [link("lost", "personInspect", "T-1")] };
+    const page = live(screen({ ...who, terminals: [earlier, second] }));
+    for (const open of [tasks, [task(1, "working", "w1")]]) {
+      await act(async () => root?.render(screen(who, false, false, { tasks: open, actions })));
+      const head = page.querySelector(`${row} .row-head`)!;
+      expect(head.querySelector(".row-terminals")).toBeNull();
+      expect(text(head.querySelector(".row-status"))).toBe("Working");
+      expect(text(head).split(draft)).toHaveLength(2);
+      expect(labels(head)).toEqual(["@w1 · T-1 · Board link lost. Check this terminal."]);
+      expect(labels(page.querySelector(".terminal-card[data-task='T-1']"))).toEqual(labels(head));
+      expect(page.querySelector(card)).toBeNull();
+    }
+    expect(attached).toEqual(["pane-1", "pane-2"]);
+  });
+
+  it("keeps first-task startup guidance and member stop controls beside a later terminal", async () => {
+    const waiting = "terminal has not started yet";
+    const starting = member("w1", { off: "ready", held: waiting, unread: 1, terminals: [second] });
+    const page = live(screen(starting));
+    const head = page.querySelector(`${row} .row-head`)!;
+    expect(text(head.querySelector(".row-status"))).toBe("Ready");
+    expect(text(head.querySelector(":scope > .row-held"))).toBe(waiting);
+    expect(text(head.querySelector(".row-tools .quiet-button"))).toBe("Start");
+    expect(text(head.querySelector(".row-terminal"))).toBe("T-2Idle");
+    expect(text(page.querySelector(card))).not.toContain(waiting);
+
+    const stopped = member("w1", { off: "stopped", stopped: true, terminals: [retainedPane("T-2")] });
+    await act(async () => root?.render(screen(stopped)));
+    expect(text(head.querySelector(".row-status"))).toBe("Stopped");
+    expect(text(head.querySelector(".row-tools .quiet-button"))).toBe("Start");
+    const paused = member("w1", { off: "paused", terminals: stopped.terminals });
+    await act(async () => root?.render(screen(paused, false, true)));
+    expect(text(page.querySelector(`${row} .row-status`))).toBe("Paused");
+    expect(page.querySelector(`${row} .row-tools .quiet-button`)).toBeNull();
+    expect(attached).toEqual(["pane-2", "kept"]);
+  });
+
+  it.each([["w1", "T-1"], ["w1", "T-2"], ["chief", null]] as const)(
+    "replaces the retained board link screen for @%s %s with its own status on removal", async (name, taskId) => {
+      const later = taskId === "T-2";
+      const who = taskId ? `@w1 · ${taskId}` : "@chief";
+      const line = taskId ? row : ".chief-lane";
+      const panel = taskId ? `.terminal-card[data-task='${taskId}']` : ".terminal-card";
+      const sibling = taskId ? [second] : [];
+      const own = "harness exited during startup";
+      const command = `cf4 screen ${name}${taskId ? ` ${taskId}` : ""}`;
+      const held = `board link restart failed; see: ${command}; ${own}; last screen: ${command}`;
+      const kept = terminal(taskId, "kept", { running: false, status: null, held });
+      const boardLinks = [link("restartFailed", "personInspect", taskId)];
+      const before = later ? { ...w1, boardLinks, terminals: [first, kept] } : member(name, {
+        ...(taskId ? {} : { role: "chief", tier: null }), off: "ended", held, paneId: kept.paneId,
+        boardLinks, terminals: [kept, ...sibling],
+      });
+      const page = live(recovery(before));
+      const message = `${who} · The board could not restart this terminal.`;
+      expect(labels(page.querySelector(line))).toEqual([`${message} Check this terminal.`]);
+      expect(text(page.querySelector(panel))).toContain(`${own}; last screen: ${command}`);
+      expect(page.querySelector(`${panel} .terminal-host`)).not.toBeNull();
+
+      const prefix = `board link restart failed; ${noScreenHold}`;
+      const removed = later ? { ...w1, boardLinks, terminals: [first] } :
+        { ...before, paneId: null, held: `${prefix}; ${own}`, terminals: sibling };
+      if (taskId) fold(page);
+      for (const [view, action] of [[before, "Check this terminal."], [removed, noScreen]] as const) {
+        await act(async () => root?.render(recovery(view, true)));
+        for (const selector of [taskId ? band : line, ".board-rail-report", `${panel}[data-collapsed='true'] .terminal-head`]) {
+          expect(labels(page.querySelector(selector))).toEqual([`${message} ${action}`]);
+        }
+        if (taskId) expect(text(page.querySelector(`${band} [data-mark='attention']`))).toBe("1 needs attention");
+        expect(!!page.querySelector(`${panel} .terminal-host`)).toBe(view === before);
+      }
+      if (taskId) fold(page);
+      await act(async () => root?.render(recovery(removed)));
+      for (const selector of [line, panel]) {
+        const surface = page.querySelector(selector);
+        expect(labels(surface)).toEqual([`${message} ${noScreen}`]);
+        // A later key has no TerminalView or own held once its screen is gone.
+        expect(text(surface).split(own)).toHaveLength(later ? 1 : 2);
+        expect(text(surface)).not.toMatch(/cf4 screen|Check this terminal|last screen|board link restart failed;/);
+      }
+      expect(page.querySelector(`${panel} .terminal-host`)).toBeNull();
+      if (later) {
+        expect(attached).toEqual(["pane-1", "kept"]);
+        return;
+      }
+      const paused = { ...removed, off: "paused" as const, terminals: [], held: `${prefix}; project is paused; resume with: cf4 project resume` };
+      await act(async () => root?.render(recovery(paused, true)));
+      const onHold = [`${message} ${noScreen} Resume leaves this terminal on hold.`];
+      expect(labels(page.querySelector(line))).toEqual(onHold);
+      expect(labels(page.querySelector(`${panel} .terminal-head`))).toEqual(onHold);
+      expect(text(page.querySelector(line))).not.toContain("cf4 project resume");
+      expect(text(page.querySelector(panel))).not.toMatch(/cf4 project resume|Resume the project|automatically|cf4 screen/);
+      // The first task or seat gets its own hold again after Resume, even with no pane.
+      const resumed = { ...removed, terminals: taskId ? [terminal("T-2", "resumed-2")] : [] };
+      for (const unread of [0, 1]) {
+        await act(async () => root?.render(recovery({ ...resumed, unread })));
+        expect(labels(page.querySelector(line))).toEqual([`${message} ${noScreen}`]);
+        expect(text(page.querySelector(`${panel} .terminal-off-why`))).toBe(own);
+        expect(text(page.querySelector(line)).split(own)).toHaveLength(2);
+      }
+      expect(attached).toEqual(taskId ? ["kept", "pane-2", "resumed-2"] : ["kept"]);
+    },
+  );
+
+  it("distinguishes the first task's missing screen from a retained sibling with the same board link state", async () => {
+    const failure = "could not start the terminal; no such file";
+    const ended = "harness exited during startup; last screen: cf4 screen w1 T-2";
+    const retained = terminal("T-2", "pane-2", {
+      running: false, status: null, held: `board link restart failed; see: cf4 screen w1 T-2; ${ended}`,
+    });
+    const who = member("w1", {
+      off: "ended", held: `board link restart failed; ${noScreenHold}; ${failure}`, terminals: [retained],
+      boardLinks: [link("restartFailed", "personInspect", "T-1"), link("restartFailed", "personInspect")],
+    });
+    const missing = `@w1 · T-1 · The board could not restart this terminal. ${noScreen}`;
+    const kept = "@w1 · T-2 · The board could not restart this terminal. Check this terminal.";
+    const firstCard = ".terminal-card[data-task='T-1']";
+    const page = live(screen(who));
+    const line = page.querySelector(row);
+    expect(labels(line).sort()).toEqual([missing, kept]);
+    expect(text(line?.querySelector(".row-head > .row-status"))).toBe("");
+    expect([...line!.querySelectorAll(".row-terminal")].map(text).sort()).toEqual(["T-1No terminal to show", "T-2Terminal closed"]);
+    expect(labels(page.querySelector(`${firstCard} .terminal-about`))).toEqual([missing]);
+    expect(labels(page.querySelector(`${card} .terminal-about`))).toEqual([kept]);
+    expect(text(page.querySelector(`${firstCard} .terminal-off-why`))).toBe(failure);
+    expect(text(page.querySelector(`${card} .terminal-about .terminal-note:not([data-board-link])`))).toBe(`Held: ${ended}`);
+    for (const diagnostic of [failure, ended]) expect(text(line).split(diagnostic)).toHaveLength(2);
+    expect(text(page)).not.toContain("board link restart failed;");
+    expect(page.querySelector(`${firstCard} .terminal-host`)).toBeNull();
+    expect(page.querySelector(`${card} .terminal-host`)).not.toBeNull();
+    fold(page);
+    await act(async () => root?.render(screen(who, true)));
+    expect(labels(page.querySelector(band))).toEqual([missing, kept]);
+    expect(text(page.querySelector(`${band} [data-mark='attention']`))).toBe("1 needs attention");
+    expect(labels(page.querySelector(`${firstCard} .terminal-head`))).toEqual([missing]);
+    expect(labels(page.querySelector(`${card} .terminal-head`))).toEqual([kept]);
+    expect(page.querySelector(".terminal-about [data-board-link]")).toBeNull();
+    expect(attached).toEqual(["pane-2"]);
+  });
+
+  it("directs a standing seat without a screen to its own Board status in both modes", async () => {
+    const seat = member("chief", {
+      role: "chief", tier: null, off: "ended", held: `board link lost; ${noScreenHold}`,
+      boardLinks: [link("lost", "personInspect", null)],
+    });
+    const page = live(screen(seat));
+    const words = [`@chief · Board link lost. ${noScreen}`];
+    expect(labels(page.querySelector(".chief-lane"))).toEqual(words);
+    expect(labels(page.querySelector(".terminal-card .terminal-about"))).toEqual(words);
+    expect(text(page)).not.toMatch(/board link lost;|cf4 screen|T-\d|automatically/i);
+    await act(async () => root?.render(screen(seat, true)));
+    expect(labels(page.querySelector(".terminal-card .terminal-head"))).toEqual(words);
+    expect(page.querySelectorAll('[data-board-link][role="status"]')).toHaveLength(1);
+    expect(attached).toEqual([]);
+  });
+
+  it("board link on the Chief's seat uses no task, and an older host's hold stands on its own", async () => {
+    const held = "board link lost; see: cf4 screen chief; you have unsent text in its terminal";
+    const seat = { ...chief, held, boardLinks: [link("lost", "personInspect", null)] };
+    const page = live(screen(seat));
+    const words = ["@chief · Board link lost. Check this terminal."];
+    expect(labels(page.querySelector(".chief-lane"))).toEqual(words);
+    expect(labels(page.querySelector(".terminal-card"))).toEqual(words);
+    expect(text(page)).not.toMatch(/cf4 screen|T-\d/);
+    expect(text(page).match(/you have unsent text/g)).toHaveLength(2);
+    await act(async () => root?.render(screen({ ...chief, held })));
+    expect(labels(page)).toEqual([]);
+    expect(text(page.querySelector(".terminal-card .terminal-note"))).toBe(`Held: ${held}`);
+  });
+
+  it("keeps the live sibling's hold when the first board link has no pane", async () => {
+    const own = "you have unsent text in its terminal";
+    const held = `the board typed its first message but did not enter it; check its prompt: cf4 screen w1 T-2; ${own}`;
+    const who = member("w1", {
+      off: "ended", held: unconfirmed, terminals: [{ ...second, held }],
+      boardLinks: [link("endUnconfirmed", "personStopThenStart", "T-1"), link("promptHeld", "personInspect")],
+    });
+    const page = live(screen(who));
+    const lines = labels(page.querySelector(row));
+    expect(lines).toHaveLength(2);
+    expect(lines).toContain("@w1 · T-2 · The board typed its first message but did not enter it. Check the prompt.");
+    expect(text(page.querySelector(row)).split(own)).toHaveLength(2);
+    expect(text(page.querySelector(card))).toContain(own);
+    expect(text(page.querySelector(".terminal-card[data-task='T-1']"))).not.toContain(own);
+    expect(text(page)).not.toContain("cf4 screen");
+    fold(page);
+    await act(async () => root?.render(screen(who, true)));
+    expect(labels(page.querySelector(band)).sort()).toEqual(lines.sort());
+    expect(text(page.querySelector(`${band} [data-mark='attention']`))).toBe("1 needs attention");
+    expect(attached).toEqual(["pane-2"]);
+  });
+
+  it("keeps the hold with its task when an older board link outlives the task's pane", async () => {
+    const own = "could not start the terminal";
+    const failed = link("restartFailed", "personInspect");
+    const who = member("w1", {
+      off: "ended", held: `board link restart failed; see: cf4 screen w1 T-2; ${own}`,
+      boardLinks: [link("endUnconfirmed", "personStopThenStart", "T-1"), failed],
+    });
+    const page = live(screen(who));
+    expect(text(page.querySelector(row)).split(own)).toHaveLength(2);
+    expect(text(page.querySelector(`${card} .terminal-off-why`))).toBe(own);
+    expect(text(page.querySelector(".terminal-card[data-task='T-1']"))).not.toContain(own);
+    expect(text(page)).not.toContain("board link restart failed; see:");
+    const secondCard = page.querySelector(card)!;
+    expect(secondCard.querySelector("[data-board-link='restartFailed']")).not.toBeNull();
+    expect(text(secondCard)).not.toContain("T-1");
+    expect(page.querySelector(".terminal-off button, .row-tools .quiet-button")).toBeNull();
+    act(() => root?.render(screen({ ...who, boardLinks: [failed] })));
+    expect(text(secondCard.querySelector(".terminal-off-why"))).toBe(own);
+    expect(text(page.querySelector(".row-tools .quiet-button"))).toBe("Start");
+    const start = secondCard.querySelector<HTMLButtonElement>(".terminal-off button")!;
+    expect(text(start)).toBe("Start");
+    await act(async () => start.click());
+    expect(starts).toEqual(["w1"]);
+    expect(attached).toEqual([]);
+  });
+
+  it.each(stoppedHolds)("keeps a stopped sibling's own status without advice to start the whole member (%s)", (held) => {
+    const failed = link("restartFailed", "personInspect");
+    const reason = held === startAdvice ? "board link restart failed; see: cf4 screen w1 T-2" : `board link restart failed; ${noScreenHold}`;
+    const who = member("w1", {
+      off: "stopped", stopped: true, unread: 1, held: `${reason}; ${held}`,
+      boardLinks: [link("endUnconfirmed", "personStopThenStart", "T-1"), failed],
+    });
+    const page = live(screen(who));
+    const sibling = page.querySelector(card)!;
+    expect(text(sibling.querySelector(".terminal-status"))).toBe("Stopped");
+    expect(labels(sibling)).toEqual([`@w1 · T-2 · The board could not restart this terminal. ${noScreen}`]);
+    expect(text(sibling)).not.toMatch(/T-1|Stop requested|Start it to resume|cf4 team start/);
+    expect(text(page)).not.toMatch(/stopped by you|start again with:/);
+    expect(text(sibling.querySelector(".terminal-off"))).toBe("No terminal to show.");
+    expect(sibling.querySelector(".terminal-off button")).toBeNull();
+    act(() => root?.render(screen({ ...who, boardLinks: [failed], held: `${reason}; ${startAdvice}` })));
+    expect(text(sibling.querySelector(".terminal-off-what"))).toBe("Stopped.");
+    expect(text(sibling.querySelector(".terminal-off-why"))).toBe("Start it to resume delivery.");
+    expect(text(sibling.querySelector(".terminal-off button"))).toBe("Start");
+  });
+
+  const pending = [link("endUnconfirmed", "personStopThenStart", "T-1"), link("restarting", "none", "T-1")];
+  it.each(pending)("withholds a retained sibling's header Start while T-1 is $state", async (guard) => {
+    const fact = "terminal exited while T-2 is in progress";
+    const held = `${fact}; restart with: cf4 team start w1`;
+    const ended = { ...second, running: false, status: null, held };
+    const who = member("w1", { off: "ended", paneId: ended.paneId, held, terminals: [ended] });
+    // The first task has no pane. Only the second has a last screen to show.
+    const reason = guard.state === "endUnconfirmed" ? unconfirmed : "board link restarting; its terminal is being started again";
+    const page = live(screen(member("w1", { off: "ended", held: reason, terminals: [{ ...ended, held: fact }], boardLinks: [guard] })));
+    const sibling = page.querySelector(card)!;
+    const buttons = () => [...sibling.querySelectorAll<HTMLButtonElement>(".terminal-tools button")].map(text);
+    expect(labels(sibling)).toEqual([]);
+    expect(text(sibling.querySelector(".terminal-status"))).toBe("Terminal closed");
+    expect(buttons()).toEqual(["History"]);
+    const endedRow = page.querySelector(`${row} [title="Show T-2's terminal"]`)?.closest("li");
+    expect(text(endedRow?.querySelector(".row-held"))).toBe(fact);
+    const action = guard.state === "endUnconfirmed" ? stopThenStart : "The board is restarting this terminal.";
+    expect(labels(page.querySelector(row))).toEqual([`@w1 · T-1 · ${action}`]);
+    expect(labels(page.querySelector(".terminal-card[data-task='T-1']"))).toEqual([`@w1 · T-1 · ${action}`]);
+    expect(page.querySelector(".terminal-off button, .row-tools .quiet-button")).toBeNull();
+    expect(attached).toEqual(["pane-2"]);
+    // Older hosts include a bare restart command even while a sibling is guarded.
+    await act(async () => root?.render(screen({ ...who, boardLinks: [guard] })));
+    expect(buttons()).toEqual(["History"]);
+    expect(text(page.querySelector(row))).toContain(fact);
+    expect(text(page.querySelector(row))).not.toContain("restart with:");
+    await act(async () => root?.render(screen(who)));
+    expect(buttons()).toEqual(["History", "Start"]);
+    expect(text(page.querySelector(row))).toContain(held);
+    expect(attached).toEqual(["pane-2"]);
+  });
+
+  it.each(pending)("keeps the same member's cooldown report but withholds Try again while T-1 is $state", async (guard) => {
+    const who = member("w1", {
+      running: true, paneId: second.paneId, status: second.status, terminals: [second], cooldownReason: "Fable limit reached",
+    });
+    const page = live(screen({ ...who, boardLinks: [guard] }));
+    const sibling = page.querySelector(card)!;
+    const report = "Reported · Fable limit reached";
+    expect(text(page.querySelector(row))).toContain(report);
+    expect(text(page.querySelector(".board-cooldowns"))).toContain(report);
+    expect(labels(sibling)).toEqual([]);
+    expect(text(sibling.querySelector(".terminal-status"))).toBe("Idle");
+    expect(text(sibling.querySelector(".terminal-tools"))).toContain("Stop");
+    expect(page.querySelector(".row-tools .quiet-button")).toBeNull();
+    await act(async () => root?.render(screen(who)));
+    expect(text(page.querySelector(row))).toContain(report);
+    expect(text(page.querySelector(".row-tools .quiet-button"))).toBe("Try again");
+    await act(async () => press(page, "Try again"));
+    expect(starts).toEqual(["w1"]);
+    expect(attached).toEqual(["pane-2"]);
+  });
+
+  it("keeps the confirmation requirement above Start on every card when another board link is held", async () => {
+    const prefix = "board link restart held; its previous terminal could not be confirmed stopped; " +
+      "run cf4 team stop w1 to stop all its terminals. Run cf4 team start w1 only after the board confirms all have stopped";
+    const own = "another reason; details";
+    const who = member("w1", {
+      off: "ended", held: `${prefix}; ${own}`,
+      boardLinks: [link("endUnconfirmed", "personStopThenStart", "T-1"), link("lost", "personInspect")],
+    });
+    const pause = `${prefix}; project is paused; resume with: cf4 project resume`;
+    const page = live(screen({ ...who, off: "paused", held: pause }, false, true));
+    const guarded = ".terminal-card[data-task='T-1']";
+    const messages = [`@w1 · T-1 · ${stopThenStart}`, `@w1 · T-2 · Board link lost. ${noScreen}`];
+    expect(labels(page.querySelector(guarded))).toEqual([messages[0]]);
+    expect(text(page.querySelector(row))).not.toContain("cf4 project resume");
+    expect(text(page.querySelector(guarded))).not.toContain("cf4 project resume");
+    expect(page.querySelector(".terminal-off button, .row-tools .quiet-button")).toBeNull();
+    await act(async () => root?.render(screen(who)));
+    expect(labels(page.querySelector(row))).toEqual(messages);
+    for (const selector of [row, guarded]) {
+      const shown = text(page.querySelector(selector));
+      expect(shown.split(own)).toHaveLength(2);
+      expect(shown.match(/cf4 team start w1/g)).toHaveLength(1);
+      expect(shown).not.toContain("board link restart held;");
+    }
+    expect(text(page.querySelector(card))).not.toContain(own);
+    expect(page.querySelector(".terminal-off button, .row-tools .quiet-button")).toBeNull();
+    fold(page);
+    await act(async () => root?.render(screen(who, true)));
+    expect(labels(page.querySelector(band))).toEqual(messages);
+    expect(labels(page.querySelector(`${guarded} .terminal-head`))).toEqual([messages[0]]);
+    expect(labels(page.querySelector(`${card} .terminal-head`))).toEqual([messages[1]]);
+    expect(text(page.querySelector(`${band} [data-mark='attention']`))).toBe("1 needs attention");
+    expect(attached).toEqual([]);
+  });
+
+  it.each(stoppedHolds)("shows one stop request and the board link's recovery action for an unconfirmed end (%s)", (held) => {
+    const who = member("w1", {
+      stopped: true, off: "stopped", unread: 1, held: `${unconfirmed}; ${held}`,
+      boardLinks: [{ ...link("endUnconfirmed", "personStopThenStart"), sinceMs: 0 }],
+    });
+    const page = live(screen(who));
+    expect(text(page.querySelector(`${row} .row-unread`))).toBe("1 unread");
+    expect(page.querySelectorAll('[data-board-link="endUnconfirmed"][role="status"]')).toHaveLength(1);
+    // The fold label is CSS-hidden while the card is expanded.
+    for (const selector of [row, `${card} .terminal-about`]) {
+      const line = text(page.querySelector(selector));
+      expect(line.match(/Stop requested/g)).toHaveLength(1);
+      expect(labels(page.querySelector(selector))).toEqual([`@w1 · T-2 · ${stopThenStart}`]);
+      expect(line.match(/cf4 team start w1/g)).toHaveLength(1);
+      expect(line).not.toMatch(/stopped by you|Start it to resume|start again with|closed/i);
+    }
+    expect(text(page.querySelector(`${card} .terminal-off`))).toBe("No terminal to show.");
+    expect(page.querySelector(".terminal-off button, .row-tools .quiet-button")).toBeNull();
+    act(() => root?.render(screen(member("w1", { stopped: true, off: "stopped", unread: 1, held: startAdvice }))));
+    expect(labels(page)).toEqual([]);
+    expect(text(page.querySelector(`${row} .row-held`))).toBe(startAdvice);
+    expect(text(page.querySelector(".row-tools .quiet-button"))).toBe("Start");
+    expect(text(page.querySelector(".terminal-off-why"))).toBe("Start it to resume delivery.");
+    expect(text(page.querySelector(".terminal-off button"))).toBe("Start");
+    expect(attached).toEqual([]);
+  });
+
+  it("keeps the stop request in the Chief's row, which has no separate activity line", () => {
+    const page = live(screen(member("chief", {
+      role: "chief", tier: null, stopped: true, off: "stopped", unread: 1,
+      held: `${unconfirmed.replaceAll("w1", "chief")}; stopped by you`,
+      boardLinks: [link("endUnconfirmed", "personStopThenStart", null)],
+    })));
+    for (const selector of [".chief-lane", ".terminal-card .terminal-about"]) {
+      const surface = page.querySelector(selector);
+      expect(text(surface).match(/Stop requested/g)).toHaveLength(1);
+      expect(labels(surface)).toEqual([`@chief · ${stopThenStart.replaceAll("w1", "chief")}`]);
+    }
+    expect(text(page.querySelector(".terminal-off"))).toBe("No terminal to show.");
+  });
+
+  it("changes a lost board link's action only when the host changes it", async () => {
+    const page = live(screen(lost));
+    const status = page.querySelector(`${row} [data-board-link][role='status']`);
+    const held = "board link lost; the board starts its terminal again on the same task once, when nothing is in flight";
+    const changed = {
+      ...lost, boardLinks: [link("lost", "boardRestartsWhenSafe")],
+      terminals: [first, { ...second, held }],
+    };
+    await act(async () => root?.render(screen(changed, true)));
+    expect(page.querySelector(`${row} [data-board-link][role='status']`)).toBe(status);
+    const words = "@w1 · T-2 · Board link lost. The board can restart this terminal once on the same task when safe.";
+    expect(labels(page.querySelector(row))).toEqual([words]);
+    expect(labels(page.querySelector(card))).toEqual([words]);
+    expect(text(page)).not.toMatch(/Held:|Check this terminal|Stop this member|retry/i);
   });
 });
 

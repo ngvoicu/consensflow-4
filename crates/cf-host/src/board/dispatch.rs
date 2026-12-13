@@ -1,4 +1,6 @@
 use super::*;
+use cf_proto::HostErrorCode as Code;
+use member_link::route;
 
 /// Whether a call only looks. A call that only looks changes nothing on the board and announces
 /// nothing (a history told copies what was said first: `crate::said`).
@@ -94,32 +96,60 @@ pub(super) struct InboxRead {
     early_read: Option<EarlyRead>,
 }
 
-impl InboxRead {
+/// Plain CLI/MCP calls have no bound socket. Pin the original pane for Ask and
+/// Inbox before waiting for the turn, and check it again inside their commit.
+struct LegacyRun {
+    key: PaneKey,
+    pane_id: String,
+    inbox: bool,
+}
+
+impl LegacyRun {
     fn check(&self, rt: &BoardRuntime, pass: Option<&str>) -> Result<(), BoardError> {
         let granted = rt.board.ledger().run_grant_lookup(pass.unwrap_or_default())?.is_some_and(|run| {
             run.revoked_at_ms.is_none() && run.member_id == self.key.member && run.task_id == self.key.task
         });
-        let same = rt
-            .slots()
-            .get(&self.key)
-            .and_then(|s| s.live.as_ref())
-            .is_some_and(|live| live.pane_id == self.pane_id && Some(live.grant.as_str()) == pass);
+        let (same, opted_in) = rt.slots().get(&self.key).and_then(|s| s.live.as_ref()).map_or((false, false), |live| {
+            (live.pane_id == self.pane_id && Some(live.grant.as_str()) == pass, live.link.is_some())
+        });
+        if self.inbox && opted_in {
+            return Err(route(Code::LinkNotReady));
+        }
         // The PTY may already have exited while its exit event waits behind this call.
         // Unit tests also use synthetic live slots with no registered PTY.
         let alive = rt.panes.get(&self.pane_id).map_or(cfg!(test), |pane| pane.snapshot().alive);
         if !granted || !same || !alive || rt.closing.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(refused("the terminal that asked for its inbox is gone"));
+            // Preserve the plain Inbox refusal for a retired run.
+            return Err(if self.inbox {
+                refused("the terminal that asked for its inbox is gone")
+            } else {
+                route(Code::PaneGone)
+            });
         }
         Ok(())
     }
+}
 
-    fn committed(self, rt: &BoardRuntime, again: bool) {
+impl InboxRead {
+    fn committed(self, rt: &BoardRuntime, again: bool, verified: bool) {
         let mut slots = rt.slots();
         let Some(slot) = slots.get_mut(&self.key) else { return };
         let Some(live) = slot.live.as_mut().filter(|live| live.pane_id == self.pane_id) else { return };
         // A replay can overlap the next delivery. Only a fresh read
         // acknowledges that attempt and resets its retry budget.
         if !again {
+            if verified {
+                live.verified_read();
+                // A close after the last in-transaction check belongs to a
+                // new incident. Don't swallow it while publishing the read.
+                if let Some(link) =
+                    live.link.as_ref().filter(|link| matches!(link.state, member_link::LinkState::Lost(_)))
+                {
+                    slot.link_incident = Some(LinkIncident::new(text::BoardLinkNotice::Lost, link.since_ms));
+                } else {
+                    slot.link_incident = None;
+                }
+            }
             slot.told_unread = false;
             live.telling.read();
         }
@@ -268,12 +298,58 @@ impl BoardRuntime {
         op_id: Option<&str>,
         call: BoardCall,
     ) -> Result<BoardReply, BoardError> {
-        // A member calls through the host with the grant its terminal was issued, and only
-        // that: a member's own pass names no terminal, and is never taken here (`A11-08`).
-        if pass.is_some_and(|token| !token.starts_with(GRANT_PREFIX)) {
-            return Err(BoardError::NotAllowed("a team member calls with its terminal's pass".to_owned()));
-        }
-        let caller = self.board.caller(pass)?;
+        self.dispatch(None, pass, project, session, op_id, call)
+    }
+
+    /// Only the dedicated socket calls here, after Ready. Even a missing grant
+    /// on the new frame must go through the bound check before waiting.
+    pub(crate) fn handle_member(
+        self: &Arc<Self>,
+        scope: &BoundMember,
+        pass: Option<&str>,
+        project: Option<&str>,
+        session: Option<&str>,
+        op_id: Option<&str>,
+        call: BoardCall,
+    ) -> Result<BoardReply, BoardError> {
+        self.check_member_line(scope, pass).map_err(route)?;
+        self.dispatch(Some(scope), pass, project, session, op_id, call)
+    }
+
+    fn dispatch(
+        self: &Arc<Self>,
+        bound: Option<&BoundMember>,
+        pass: Option<&str>,
+        project: Option<&str>,
+        session: Option<&str>,
+        op_id: Option<&str>,
+        call: BoardCall,
+    ) -> Result<BoardReply, BoardError> {
+        // A dedicated socket never uses the legacy caller lookup (including its person
+        // fallback). Serialize even a fast retry with Ready, replacement and retirement.
+        let lock_turn = || self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let inbox = matches!(call, BoardCall::Inbox);
+        let guarded = inbox || matches!(call, BoardCall::Ask { .. });
+        // A plain terminal can also call during launch, before installation.
+        // Wait for that turn before pinning the pane its Ask or Inbox came from.
+        let auth = (bound.is_some() || guarded && pass.is_some()).then(lock_turn);
+        let mut caller = if let Some(scope) = bound {
+            Caller::Member(self.bound_caller(scope, pass)?)
+        } else {
+            if pass.is_some_and(|token| !token.starts_with(GRANT_PREFIX)) {
+                return Err(BoardError::NotAllowed("a team member calls with its terminal's pass".to_owned()));
+            }
+            self.board.caller(pass)?
+        };
+        let legacy = match (&caller, bound) {
+            (Caller::Member(member), None) if guarded => {
+                let key = self.key_of_caller(member);
+                let slots = self.slots();
+                let live = slots.get(&key).and_then(|s| s.live.as_ref()).ok_or_else(|| route(Code::PaneGone))?;
+                Some(LegacyRun { key, pane_id: live.pane_id.clone(), inbox })
+            }
+            _ => None,
+        };
         // A dismissal changes only the person's read receipt. Refuse a member before
         // recording a session and leave failed terminal starts alone.
         let dismissing = matches!(call, BoardCall::QuestionDismiss { .. });
@@ -295,11 +371,21 @@ impl BoardRuntime {
             .map(|id| (caller_scope(&caller), id.to_owned(), request_digest(project, &call)));
         // Fast-path replay before any pre-turn checks (e.g. a retried `TaskAccept` whose task
         // is already finished).
-        if let Some((scope, id, digest)) = &receipt_key {
-            if let Some(reply) = self.replay_receipt(scope, id, digest)? {
-                return Ok(reply);
+        let replay = || -> Result<Option<BoardReply>, BoardError> {
+            if let Some(run) = &legacy {
+                run.check(self, pass)?;
             }
+            let Some((scope, id, digest)) = &receipt_key else { return Ok(None) };
+            let reply = self.replay_receipt(scope, id, digest)?;
+            if let Some(scope) = bound {
+                self.check_member_line(scope, pass).map_err(route)?;
+            }
+            Ok(reply)
+        };
+        if let Some(reply) = replay()? {
+            return Ok(reply);
         }
+        drop(auth);
         // Probe harness model lists and saved session records OUTSIDE `self.turn` so slow
         // subprocesses and disk checks never stall concurrent board calls.
         let prefetched = self.prefetch_models(&caller, project, &call);
@@ -321,7 +407,7 @@ impl BoardRuntime {
                 // An accept retried with its `op_id` while the first try still ends the task's
                 // terminal (the task is finished, its receipt not yet written) waits for that
                 // try's turn and is given its reply.
-                if receipt_key.is_none() {
+                if receipt_key.is_none() && bound.is_none() {
                     return Err(err);
                 }
                 refused_before_turn = Some(err);
@@ -333,11 +419,17 @@ impl BoardRuntime {
             (Caller::Member(member), Some(session)) => self.checked_before_leaving(member, session),
             _ => lifecycle::ConvCheck::Unchecked,
         };
-        // One change at a time. A call that only looks waits for nobody.
-        let _turn = (!looks).then(|| self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-        // Re-check receipt under `self.turn` in case two retries with the same `op_id` raced.
-        if let Some((scope, id, digest)) = &receipt_key {
-            if let Some(reply) = self.replay_receipt(scope, id, digest)? {
+        // A look can probe a harness or read history. Keep that work off the turn,
+        // then validate its result before returning it or adopting its session.
+        let _turn = (!looks).then(lock_turn);
+        if let Some(scope) = bound {
+            // Only a mutation keeps the lock through execution. Session probes
+            // may have waited while this connection or its pane was replaced.
+            let _look = looks.then(lock_turn);
+            caller = Caller::Member(self.bound_caller(scope, pass)?);
+        }
+        if !looks {
+            if let Some(reply) = replay()? {
                 return Ok(reply);
             }
         }
@@ -368,12 +460,12 @@ impl BoardRuntime {
                     brought: live.read_this_turn.clone(),
                     early_read: live.early_read,
                 };
-                drop(slots);
-                read.check(self, pass)?;
                 changes.inbox = Some(read);
             }
         }
-        if let (Caller::Member(member), Some(session)) = (&caller, session) {
+        // A rolled-back Inbox or Ask must leave no trace of the caller's session.
+        let hear_session = || {
+            let (Caller::Member(member), Some(session)) = (&caller, session) else { return };
             // The agent's own call says what its harness calls its session. Where that is
             // the name its conversation is taken up by (Codex), it is written down as it is
             // heard: kept in the store, for a host that comes after this one.
@@ -404,6 +496,10 @@ impl BoardRuntime {
                     self.wake.notify_one();
                 }
             }
+        };
+        let defer_session = bound.is_some() && looks || guarded;
+        if !defer_session {
+            hear_session();
         }
         let pure_ledger = is_pure_ledger_mutation(&call);
         let task_given_step = matches!(
@@ -419,6 +515,11 @@ impl BoardRuntime {
         let approving = matches!(call, BoardCall::MessageApprove { .. });
         let mut rearm_after_commit: Option<HashSet<i64>> = None;
         let execute = |changes: &mut Changes| -> Result<BoardReply, BoardError> {
+            // Socket cancellation is independent of the turn, including while
+            // waiting to enter the ledger transaction.
+            if let Some(scope) = bound {
+                self.check_member_line(scope, pass).map_err(route)?;
+            }
             match call {
                 BoardCall::ProjectAdd { dir, name } => {
                     let dir = self.project_folder(&dir)?;
@@ -582,7 +683,9 @@ impl BoardRuntime {
                 other => {
                     let named = project.map(str::to_owned);
                     let project = self.project_for(&caller, named.as_deref())?;
-                    if caller == Caller::Person && !looks && !dismissing {
+                    // Start and Switch do it themselves, once the stop guard has passed.
+                    let starting = matches!(other, BoardCall::MemberStart { .. } | BoardCall::MemberSwitch { .. });
+                    if caller == Caller::Person && !looks && !dismissing && !starting {
                         // Reset failed_starts ONLY for this project's members (`ARCH-09`).
                         let member_ids: HashSet<i64> =
                             self.board.ledger().members(project.id)?.into_iter().map(|member| member.id).collect();
@@ -611,7 +714,7 @@ impl BoardRuntime {
                     }
                     if in_the_list {
                         self.touched_in_the_list(&project);
-                    } else if dismissing || revising {
+                    } else if dismissing || revising || guarded {
                         // Publish the new unread count, or the draft's new text, only once its
                         // receipt is saved.
                         changes.touched_after_commit = Some(project);
@@ -632,13 +735,28 @@ impl BoardRuntime {
                         .map_err(|e| BoardError::Refused(format!("failed to serialize receipt: {e}")))?;
                     self.board.ledger().operation_receipt_put(scope, id, digest, &reply_json, self.board.now())?;
                 }
-                if let Some(read) = &changes.inbox {
-                    read.check(self, pass)?;
+                if let Some(run) = &legacy {
+                    run.check(self, pass)?;
+                }
+                if let Some(scope) = bound.filter(|_| guarded) {
+                    self.bound_caller(scope, pass)?;
                 }
                 Ok(reply)
             })?
         } else {
-            let reply = execute(&mut changes)?;
+            let result = execute(&mut changes);
+            let _look = (looks && bound.is_some()).then(lock_turn);
+            if let Some(scope) = bound.filter(|_| looks) {
+                self.bound_caller(scope, pass)?;
+                hear_session();
+            }
+            let reply = result?;
+            if let (Caller::Member(member), BoardReply::RoleBrief { revision, .. }) = (&caller, &reply) {
+                let key = self.key_of_caller(member);
+                if let Some(live) = self.slots().get_mut(&key).and_then(|s| s.live.as_mut()) {
+                    live.brief_revision = *revision;
+                }
+            }
             if let Some((scope, id, digest)) = &receipt_key {
                 if let Ok(reply_json) = serde_json::to_string(&reply) {
                     let _ = self.board.ledger().operation_receipt_put(scope, id, digest, &reply_json, self.board.now());
@@ -646,13 +764,16 @@ impl BoardRuntime {
             }
             reply
         };
+        if guarded && bound.is_none_or(|scope| self.check_member_line(scope, pass).is_ok()) {
+            hear_session();
+        }
         // The approval and its receipt are saved. Rearmed before the turn is released, so the
         // pass it wakes may start a terminal that had given up, to bring the draft.
         if let Some(member_ids) = rearm_after_commit {
             self.rearm_failed_starts(&member_ids);
         }
         if let Some(read) = changes.inbox {
-            read.committed(self, matches!(reply, BoardReply::Inbox { again: true, .. }));
+            read.committed(self, matches!(reply, BoardReply::Inbox { again: true, .. }), bound.is_some());
         }
         if let Some(project) = changes.touched_after_commit {
             self.touched(&project);
@@ -1072,6 +1193,14 @@ impl BoardRuntime {
             BoardCall::MemberSwitch { name, harness, model, effort, read, now, skip_history } => {
                 self.known_harness(&harness)?;
                 let member = board.member_to_switch(caller, project, &name)?;
+                let key = PaneKey::own(member.id);
+                // An immediate request cannot replace a queued Switch while
+                // the earlier terminal's end is still outstanding.
+                if now {
+                    if let Some(why) = self.start_blocked(key) {
+                        return Err(refused(format!("{}: {why}", member.name)));
+                    }
+                }
                 // Onto what it runs on now, kept as it is: its list is not read again.
                 let (model, effort, model_name) = self.checked(
                     &harness,
@@ -1081,6 +1210,8 @@ impl BoardRuntime {
                     Some(&member),
                     prefetched.get(&harness),
                 )?;
+                let members = board.ledger().members(project.id)?.iter().map(|one| one.id).collect();
+                self.rearm_failed_starts(&members);
                 // Onto what it runs on now, it is a new session on the same runs (`A2-04`): no
                 // refusal, and turn-end waiting, History archiving and `copy_said_soon` stay one.
                 board.ledger().switch_set(
@@ -1104,15 +1235,12 @@ impl BoardRuntime {
                 let uptime = self.uptime_ms();
                 let waits = {
                     let mut slots = self.slots();
-                    let slot = slots.entry(PaneKey::own(member.id)).or_default();
+                    let slot = slots.entry(key).or_default();
                     slot.change_at_rest = false;
-                    slot.live.as_ref().is_some_and(|live| !live.is_at_rest(uptime))
+                    slot.start_blocked().is_some() || slot.live.as_ref().is_some_and(|live| !live.is_at_rest(uptime))
                 };
                 if now || !waits {
-                    self.switch_member(
-                        member.id,
-                        &lifecycle::ConvCheck::from(pre_convs.get(&PaneKey::own(member.id)).cloned()),
-                    )?;
+                    self.switch_member(member.id, &lifecycle::ConvCheck::from(pre_convs.get(&key).cloned()))?;
                 } else {
                     self.wake.notify_one();
                 }
@@ -1231,7 +1359,12 @@ impl BoardRuntime {
                 let (mut started, mut not_started) = (Vec::new(), Vec::new());
                 for member in members {
                     let should_start = if member.role.outlives_tasks() {
+                        // A Lead can have an incident even before its first
+                        // session is named. Report the held terminal too.
                         self.starts_unasked(&member)
+                            || self.slots().get(&PaneKey::own(member.id)).is_some_and(|slot| {
+                                member.standing() && slot.live.is_none() && slot.link_incident.is_some()
+                            })
                     } else {
                         self.has_place(&member)
                     };
@@ -1244,6 +1377,7 @@ impl BoardRuntime {
                             &member,
                             key,
                             lifecycle::ConvCheck::from(pre_convs.get(&key).cloned()),
+                            lifecycle::StartRequest::ProjectResume,
                         )? {
                             failures.push(why);
                         }
@@ -1272,7 +1406,7 @@ impl BoardRuntime {
                     // Ended with everything they started, as a Stop ends them; the member is
                     // not marked as stopped, and comes back with the project. Named once,
                     // however many terminals it had.
-                    let (had_pane, gone) = self.end_panes_of(member.id);
+                    let (had_pane, gone) = self.close_panes_of(member.id);
                     all_ended &= gone;
                     if had_pane {
                         ended.push(member.name);
@@ -1288,6 +1422,14 @@ impl BoardRuntime {
                         project.name, member.name
                     )));
                 }
+                // While the end of any of its terminals is awaited. A Start that is refused, for
+                // this or for what is above, changes nothing: what follows is its first effect.
+                if let Some(why) = self.member_start_blocked(&member) {
+                    return Err(refused(why));
+                }
+                // As for any other call of the person's: of this project's members alone.
+                let members: HashSet<i64> = board.ledger().members(project.id)?.iter().map(|one| one.id).collect();
+                self.rearm_failed_starts(&members);
                 board.ledger().member_set_stopped(member.id, false)?;
                 // Manual start clears any active quota cooldown early (`ARCH-21`), its own and that
                 // of each member resting with it on the same harness and quota bucket.
@@ -1310,6 +1452,7 @@ impl BoardRuntime {
                             &member,
                             key,
                             lifecycle::ConvCheck::from(pre_convs.get(&key).cloned()),
+                            lifecycle::StartRequest::MemberStart,
                         )? {
                             failures.push(why);
                         }
@@ -1643,14 +1786,14 @@ impl BoardRuntime {
                         if !self.update_turn(key, |ledger| {
                             ledger.turn_cut(key.member, at.as_u64(), Some(last.id), text::CutBy::Host.code())
                         })? {
-                            // The line may already have reached its pane before the
-                            // sibling took the marker. It did reach the agent, so
-                            // rearm delivery without charging a failed attempt.
+                            // Keep the plain terminal's existing rearm for a line
+                            // already sent before the sibling took the marker. On a
+                            // verified line only a fresh committed read acknowledges.
                             if let Some(live) = self
                                 .slots()
                                 .get_mut(&key)
                                 .and_then(|s| s.live.as_mut())
-                                .filter(|live| live.pane_id == receipt.pane_id)
+                                .filter(|live| live.pane_id == receipt.pane_id && live.link.is_none())
                             {
                                 live.telling.read();
                             }
@@ -1707,9 +1850,6 @@ impl BoardRuntime {
                         .unwrap_or_else(|| self.harness_supports_mcp(&member.harness));
                     let (brief, _) = self.role_brief_for(project, member, role, &held, channel_of(supports_mcp), true);
                     let revision = fnv1a_64(brief.as_bytes());
-                    if let Some(live) = self.slots().get_mut(&key).and_then(|s| s.live.as_mut()) {
-                        live.brief_revision = revision;
-                    }
                     Ok(BoardReply::RoleBrief { brief, revision })
                 }
                 Caller::Person => Err(refused("role brief is for a team member")),
@@ -1783,43 +1923,43 @@ impl BoardRuntime {
                 let pane_id_of = |slot: &TerminalSlot| {
                     slot.live.as_ref().map(|live| live.pane_id.clone()).or_else(|| slot.ended_pane.clone())
                 };
-                let task_keys =
-                    if tid.is_none() && target.role.takes_tasks() { self.keys_of(&target) } else { Vec::new() };
-                let pane_id = {
+                let any_task = tid.is_none() && target.role.takes_tasks();
+                let task_keys = if any_task { self.keys_of(&target) } else { Vec::new() };
+                // PaneKill can leave an ID behind. Try the member's own or exact key first,
+                // then open tasks in order. Drop the slot lock before each registry lookup.
+                let mut keys = std::iter::once(&key).chain(&task_keys);
+                let mut preferred = std::iter::from_fn(|| {
                     let slots = self.slots();
-                    slots
-                        .get(&key)
-                        .and_then(pane_id_of)
-                        .or_else(|| task_keys.iter().find_map(|k| slots.get(k).and_then(pane_id_of)))
-                        .or_else(|| {
-                            if tid.is_none() && target.role.takes_tasks() {
-                                let live_first = slots
-                                    .iter()
-                                    .filter(|(k, slot)| k.member == target.id && slot.live.is_some())
-                                    .min_by_key(|(k, _)| k.task)
-                                    .and_then(|(_, slot)| pane_id_of(slot));
-                                live_first.or_else(|| {
-                                    slots
-                                        .iter()
-                                        .filter(|(k, slot)| k.member == target.id && slot.ended_pane.is_some())
-                                        .min_by_key(|(k, _)| k.task)
-                                        .and_then(|(_, slot)| pane_id_of(slot))
-                                })
-                            } else {
-                                None
-                            }
-                        })
-                }
-                .ok_or_else(|| {
-                    refused(match tid {
-                        Some(id) => format!("{} has no terminal running for T-{id}", target.name),
-                        None => format!("{} has no terminal running", target.name),
+                    keys.find_map(|k| slots.get(k).and_then(pane_id_of))
+                });
+                let mut had_id = false;
+                let mut registered = |id: String| {
+                    had_id = true;
+                    self.panes.get(&id)
+                };
+                let pane = preferred
+                    .find_map(&mut registered)
+                    .or_else(|| {
+                        if !any_task {
+                            return None;
+                        }
+                        // Remaining slots of this member, live before ended and oldest first within each.
+                        let mut rest: Vec<_> = self
+                            .slots()
+                            .iter()
+                            .filter(|(k, _)| k.member == target.id && **k != key && !task_keys.contains(k))
+                            .filter_map(|(k, slot)| Some((slot.live.is_none(), k.task, pane_id_of(slot)?)))
+                            .collect();
+                        rest.sort_unstable_by_key(|(ended, task, _)| (*ended, *task));
+                        rest.into_iter().find_map(|(_, _, id)| registered(id))
                     })
-                })?;
-                let pane = self
-                    .panes
-                    .get(&pane_id)
-                    .ok_or_else(|| refused(format!("{}'s terminal is no longer running", target.name)))?;
+                    .ok_or_else(|| {
+                        refused(match tid {
+                            _ if had_id => format!("{}'s terminal is no longer running", target.name),
+                            Some(id) => format!("{} has no terminal running for T-{id}", target.name),
+                            None => format!("{} has no terminal running", target.name),
+                        })
+                    })?;
                 let snap = pane.snapshot();
                 let replay = pane.replay_since(None);
                 let mut parser = vt100::Parser::new(snap.rows.max(1), snap.cols.max(1), 0);

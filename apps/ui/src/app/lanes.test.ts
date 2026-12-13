@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { BoardLinkView } from "../bindings/BoardLinkView";
 import type { BoardView } from "../bindings/BoardView";
 import type { MemberView } from "../bindings/MemberView";
 import type { TaskState } from "../bindings/TaskState";
@@ -148,6 +149,74 @@ describe("a cell of the board", () => {
 
 describe("what a folded group says beside its name", () => {
   const running = (name: string, state: "working" | "blocked" | "error" | "done"): MemberView => ({ ...member(name, "worker"), running: true, paneId: `p-${name}`, status: { state } });
+  const marks = (view: BoardView) => groupMarks(view, lanesOf(view).workers);
+  const link = (state: BoardLinkView["state"], task: string | null, action: BoardLinkView["action"]): BoardLinkView =>
+    ({ task, state, action, sinceMs: 1_800_000_000_000 });
+
+  it("board link lost after a failed second read", () => {
+    const first = { task: "T-1", paneId: "p-w1", status: { state: "working" }, running: true, held: null } as const;
+    const second = { ...first, task: "T-2", paneId: "p2", status: { state: "idle" } } as const;
+    const tasks = [task(1, "working", "w1"), task(2, "working", "w1")];
+    const ready = { ...running("w1", "working"), unread: 4, terminals: [first, second] };
+    const lost = {
+      ...ready, boardLinks: [link("lost", second.task, "personInspect")],
+      terminals: [first, { ...second, held: "board link lost; see: cf4 screen w1 T-2" }],
+    };
+    const working = { mark: "working", text: "1 working" };
+    expect(marks(board([ready], tasks))).toEqual([working]);
+    const held = board([lost], tasks);
+    expect(marks(held)).toEqual([working, { mark: "attention", text: "1 needs attention" }]);
+    expect(waitingForYou(held).count).toBe(0);
+    // Ready removes the entry, even with those same messages still unread.
+    expect(marks(board([ready], tasks))).toEqual([working]);
+  });
+
+  it("counts a member with several closed board links once through pause and Resume, then clears on Start or Stop", () => {
+    const tasks = [task(1, "working", "w1"), task(2, "working", "w1")];
+    const idle = member("w1", "worker");
+    const boardLinks = [link("lost", "T-1", "personInspect"), link("unverified", "T-2", "personInspect")];
+    const once = [{ mark: "attention", text: "1 needs attention" }];
+    const paused = board([{ ...idle, off: "paused", boardLinks }, { ...member("w2", "worker"), off: "paused" }], tasks);
+    paused.project.paused = true;
+    expect(marks(paused)).toEqual(once);
+    expect(marks(board([{ ...idle, off: "ended", boardLinks }], tasks))).toEqual(once);
+    expect(marks(board([{ ...idle, off: "ended", unread: 2, boardLinks }], tasks))).toEqual(once);
+    expect(marks(board([{ ...idle, off: "stopped", stopped: true }], tasks))).toEqual([]);
+    expect(marks(board([running("w1", "working")], tasks))).toEqual([{ mark: "working", text: "1 working" }]);
+  });
+
+  it("counts a missing or retained board link screen once beside a working sibling", () => {
+    const first = { task: "T-1", paneId: "p-w1", status: { state: "working" }, running: true, held: null } as const;
+    const ended = { task: "T-2", paneId: "p2", status: null, running: false, held: "harness exited during startup" };
+    const boardLinks = [link("restartFailed", "T-2", "personInspect")];
+    for (const terminals of [[first], [first, ended]]) {
+      const who = { ...running("w1", "working"), terminals, boardLinks };
+      const view = board([who], [task(1, "working", "w1"), task(2, "working", "w1")]);
+      expect(marks(view)).toEqual([{ mark: "working", text: "1 working" }, { mark: "attention", text: "1 needs attention" }]);
+      expect(waitingForYou(view).count).toBe(0);
+    }
+  });
+
+  it.each([
+    ["connecting", "none", false],
+    ["awaitingReceipt", "none", false],
+    ["promptHeld", "personInspect", true],
+    ["unverified", "personInspect", true],
+    ["lost", "personInspect", true],
+    ["restarting", "none", false],
+    ["endUnconfirmed", "personStopThenStart", true],
+    ["restartFailed", "personInspect", true],
+  ] as const)("board link %s counts correctly without unread messages or a pane", (state, action, attention) => {
+    const who: MemberView = { ...member("w1", "worker"), off: "ended", boardLinks: [link(state, "T-2", action)] };
+    expect(marks(board([who], [task(2, "working", "w1")]))).toEqual(attention ? [{ mark: "attention", text: "1 needs attention" }] : []);
+  });
+
+  it("board link lost counts the affected member once alongside a real error and a standing seat", () => {
+    const worker = { ...running("w1", "error"), boardLinks: [link("lost", "T-1", "personInspect"), link("promptHeld", "T-2", "personInspect")] };
+    const lead = { ...member("lead1", "lead"), boardLinks: [link("lost", null, "personInspect")] };
+    expect(marks(board([worker, lead], []))).toEqual([{ mark: "attention", text: "2 need attention" }]);
+    expect(marks(board([running("w1", "error")], []))).toEqual([{ mark: "attention", text: "1 needs attention" }]);
+  });
 
   it("says nothing of a group at rest", () => {
     const view = board([member("w1", "worker")], []);

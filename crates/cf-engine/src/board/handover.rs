@@ -323,6 +323,17 @@ impl Board {
     /// The task is the one of the terminal that is not getting on: `task`'s (none: the
     /// member's oldest).
     pub fn tell_of(&self, member_id: i64, task: Option<i64>, trouble: &Trouble<'_>) -> Result<bool, BoardError> {
+        self.tell_of_with_hold(member_id, task, trouble, None)
+    }
+
+    /// As [`Self::tell_of`], with the host's current reason a member-wide Start must wait.
+    pub fn tell_of_with_hold(
+        &self,
+        member_id: i64,
+        task: Option<i64>,
+        trouble: &Trouble<'_>,
+        hold: Option<text::StartHold>,
+    ) -> Result<bool, BoardError> {
         self.ledger.atomic(|| {
             let Some(member) = self.in_terminal(member_id, task)? else {
                 return Ok(false);
@@ -331,7 +342,7 @@ impl Board {
                 return Ok(false);
             }
             match self.held_task(&member)? {
-                Some(task) => self.tell_of_task(&member, &task, trouble),
+                Some(task) => self.tell_of_task(&member, &task, trouble, hold),
                 None => Ok(false),
             }
         })
@@ -362,6 +373,17 @@ impl Board {
         caller: &Caller,
         project: &Project,
         name: &str,
+    ) -> Result<(Member, Member), BoardError> {
+        self.member_to_backup_with_hold(caller, project, name, |_| None)
+    }
+
+    /// Consult the host only for the advice in an already refused switch to a stopped backup.
+    pub fn member_to_backup_with_hold(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        name: &str,
+        start_hold: impl FnOnce(i64) -> Option<text::StartHold>,
     ) -> Result<(Member, Member), BoardError> {
         let member = self
             .ledger
@@ -410,6 +432,14 @@ impl Board {
             });
         };
         if backup.stopped {
+            if let Some(hold) = start_hold(backup.id) {
+                let role = match caller {
+                    Caller::Person => None,
+                    Caller::Member(member) => Some(member.role),
+                };
+                let advice = hold.advice(&backup.name, reader(role, &None));
+                return refused(format!("{} is stopped. {advice}", backup.name));
+            }
             return refused(match caller {
                 Caller::Person => {
                     format!("{} is stopped: start it first (cf4 team start {})", backup.name, backup.name)
@@ -697,6 +727,45 @@ impl Board {
                 .is_some_and(|task| matches!(task.state, TaskState::Queued | TaskState::Working | TaskState::Waiting)))
     }
 
+    /// One notice per incident, deduplicated by the host. This never marks work
+    /// as told or a message as unreached.
+    pub fn tell_of_board_link(
+        &self,
+        member_id: i64,
+        task: Option<i64>,
+        kind: text::BoardLinkNotice,
+        hold: Option<text::StartHold>,
+    ) -> Result<bool, BoardError> {
+        self.ledger.atomic(|| {
+            let Some(member) = self.in_terminal(member_id, task)?.filter(|m| !m.left && !m.stopped) else {
+                return Ok(false);
+            };
+            let to = match self.held_task(&member)?.filter(|held| Some(held.id) == task) {
+                Some(held) => self.owner_of(&held)?,
+                None => self.answers_to(&member, None)?,
+            };
+            self.send(
+                &NewMessage {
+                    project_id: member.project_id,
+                    to,
+                    from: Party::Board,
+                    task_id: task,
+                    kind: MessageKind::Note,
+                    body: &text::board_link_body(
+                        &member.name,
+                        task.map(task_label).as_deref(),
+                        kind,
+                        to == Party::Person,
+                        hold,
+                    ),
+                    reply_to: None,
+                },
+                self.now(),
+            )?;
+            Ok(true)
+        })
+    }
+
     /// What was written to a member that holds no work under way (in the terminal of `task`)
     /// did not get to it, and the board has stopped trying: the person is told of the Chief,
     /// since whatever its workers report waits there; the Chief (the person where there is
@@ -709,6 +778,18 @@ impl Board {
         task: Option<i64>,
         why: &str,
         gave_up: GaveUp,
+    ) -> Result<bool, BoardError> {
+        self.tell_of_member_with_hold(member_id, task, why, gave_up, None)
+    }
+
+    /// As [`Self::tell_of_member`], with the same Start advice as [`Self::tell_of_with_hold`].
+    pub fn tell_of_member_with_hold(
+        &self,
+        member_id: i64,
+        task: Option<i64>,
+        why: &str,
+        gave_up: GaveUp,
+        hold: Option<text::StartHold>,
     ) -> Result<bool, BoardError> {
         self.ledger.atomic(|| {
             let Some(member) = self.in_terminal(member_id, task)? else {
@@ -727,7 +808,14 @@ impl Board {
                     from: Party::Board,
                     task_id: None,
                     kind: MessageKind::Note,
-                    body: &text::unread_body(&member.name, member.role, why, gave_up, reader(reader_role, &chief)),
+                    body: &text::unread_body_with_hold(
+                        &member.name,
+                        member.role,
+                        why,
+                        gave_up,
+                        reader(reader_role, &chief),
+                        hold,
+                    ),
                     reply_to: None,
                 },
                 self.now(),
@@ -781,7 +869,13 @@ impl Board {
         Ok(())
     }
 
-    fn tell_of_task(&self, member: &Member, task: &Task, trouble: &Trouble<'_>) -> Result<bool, BoardError> {
+    fn tell_of_task(
+        &self,
+        member: &Member,
+        task: &Task,
+        trouble: &Trouble<'_>,
+        hold: Option<text::StartHold>,
+    ) -> Result<bool, BoardError> {
         // Work under way: a task reported done waits for whoever decides, not for its worker.
         let under_way = matches!(task.state, TaskState::Queued | TaskState::Working | TaskState::Waiting);
         if !under_way || task.told {
@@ -801,7 +895,7 @@ impl Board {
                 from: Party::Board,
                 task_id: Some(task.id),
                 kind: MessageKind::Note,
-                body: &text::trouble_body(
+                body: &text::trouble_body_with_hold(
                     &text::TroubleWith {
                         task: &task_label(task.id),
                         worker: &member.name,
@@ -817,6 +911,7 @@ impl Board {
                         reported_before: task.result.is_some(),
                     },
                     trouble,
+                    hold,
                 ),
                 reply_to: None,
             },
@@ -1192,7 +1287,7 @@ impl Board {
             // Reminded already, and silent again: whoever decides on the task is told,
             // with what the worker said when it did the work and what it said now.
             let trouble = Trouble::Silent { said_then: said_then.as_deref(), said_after: said, first_line };
-            return self.tell_of_task(&member, &task, &trouble);
+            return self.tell_of_task(&member, &task, &trouble, None);
         }
         self.ledger.task_set_nudged(task.id, true)?;
         self.send(

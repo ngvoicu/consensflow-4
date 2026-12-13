@@ -1,6 +1,5 @@
 import { useState } from "react";
 import type { MemberView } from "../bindings/MemberView";
-import type { TerminalView } from "../bindings/TerminalView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { TerminalPane } from "../terminal/TerminalPane";
@@ -9,20 +8,23 @@ import { MemberNote } from "./MemberNote";
 import { Icon, ICONS, IconButton, Lamp } from "./parts";
 import { HistoryDialog, SwitchDialog } from "./ProjectDialogs";
 import { hasOwnHands, outlivesTasks, takesTasks } from "./roles";
-import { asTerminal, memberLine, memberNow, notRunningWords, runsNow, taskTerminals, terminalTitle, unsaid } from "./words";
+import {
+  asTerminal, heldBesideLink, linkNeedsAttention, memberLine, memberNow, notRunningWords,
+  restartPending, runsNow, taskTerminalSlots, type TerminalSlot, terminalTitle, unsaid,
+} from "./words";
 
 /** A card in a terminal column: a member's one terminal, or one task's terminal of a taking member. */
 export interface Card {
   /** Stable key: the member's name, or `<member> · <T-n>` for a task's terminal. */
   key: string;
   member: MemberView;
-  terminal: TerminalView | null;
+  terminal: TerminalSlot | null;
 }
 
 /** Cards for `members` in order: one per standing seat; one per task terminal for taking members. */
 export function cardsOf(members: MemberView[]): Card[] {
   return members.flatMap((member): Card[] => {
-    const terminals = takesTasks(member.role) ? taskTerminals(member) : [];
+    const terminals = takesTasks(member.role) ? taskTerminalSlots(member) : [];
     if (terminals.length === 0) {
       return [{ key: member.name, member, terminal: null }];
     }
@@ -76,7 +78,7 @@ export function TerminalCard({
   project: string;
   paused?: boolean | undefined;
   member: MemberView;
-  terminal?: TerminalView | null;
+  terminal?: TerminalSlot | null;
   /** CSS-hides unshown running Lead cards without unmounting `TerminalPane` (`#17`, `#30`). */
   hidden?: boolean | undefined;
   since: number;
@@ -117,16 +119,28 @@ export function TerminalCard({
     }
   };
 
-  const now = memberNow(member, nowMs);
-  const [what, why] = notRunningWords(member, paused);
+  const now = memberNow(member, nowMs, collapsed);
+  const held = heldBesideLink(member, whole);
+  // The Board announces each change. Counsel has no Board row of its own.
+  const links = now.links?.map((link) => (
+    <span
+      key={link.task ?? "seat"}
+      className={linkNeedsAttention(link) ? "terminal-note" : "terminal-status"}
+      data-board-link={link.state}
+      role={isCounsel ? "status" : undefined}
+    >
+      {link.words}
+    </span>
+  ));
+  // A card shows one task, but Start acts on all of the member's tasks.
+  const [what, why] = notRunningWords(member, paused, whole);
   const canStart =
     !paused &&
     !member.running &&
-    (member.role === "lead" && member.backupOf === null
-      ? member.stopped || member.off === "ended" || member.off === "ready" || member.held !== null
-      : member.stopped || member.off === "ended" || member.held !== null);
+    !restartPending(whole) &&
+    (member.stopped || member.off === "ended" || (member.role === "lead" && standing && member.off === "ready") || held !== null);
   const title = isChief ? "Chief of Staff" : task !== null ? terminalTitle(member, task) : `@${member.name}`;
-  const all = task !== null && taskTerminals(whole).length > 1;
+  const all = task !== null && taskTerminalSlots(whole).length > 1;
   const canHide = !isChief && !isCounsel && onHide !== undefined;
   const paneId = member.paneId;
   const notSentNow = notSent !== null && paneId !== null && notSent.paneId === paneId ? notSent.text : null;
@@ -178,6 +192,7 @@ export function TerminalCard({
             {now.text}
           </span>
         ) : null}
+        {collapsed ? links : null}
         <span className="terminal-tools">
           {member.unread > 0 ? (
             <span className="terminal-chip" data-tone="unread" title="Unread board messages">
@@ -269,7 +284,8 @@ export function TerminalCard({
           </span>
           <span className="terminal-meta">{runsNow(member) ?? memberLine(member)}</span>
           {runsNow(member) ? <span className="terminal-meta">{memberLine(member)}</span> : null}
-          {member.held && member.running ? <span className="terminal-note">Held: {member.held}</span> : null}
+          {collapsed ? null : links}
+          {held && (member.running || (now.links && member.paneId)) ? <span className="terminal-note">Held: {held}</span> : null}
           <MemberNote member={member} />
           {notSentNow ? (
             <span className="terminal-note" data-tone="bad">

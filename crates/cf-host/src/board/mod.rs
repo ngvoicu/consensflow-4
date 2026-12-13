@@ -34,6 +34,7 @@ mod error_streak;
 mod failover;
 mod input_owner;
 mod lifecycle;
+mod member_link;
 mod recovery;
 mod views;
 use views::{hidden_from, Viewer};
@@ -44,6 +45,10 @@ mod tests;
 
 use error_streak::{ErrorStreaks, CONSECUTIVE_ERROR_COOLDOWN_AFTER, REPEATED_ERRORS};
 use input_owner::PaneInputOwner;
+#[cfg(all(test, unix))]
+pub(crate) use member_link::fixture;
+pub(crate) use member_link::{BoundMember, LinkConn};
+use member_link::{FirstAttempt, MemberLink};
 use recovery::{said_line, Identities, SeenTo};
 
 /// How long a harness's own command for handing a message in is waited for. One that hangs
@@ -358,6 +363,11 @@ struct LivePane {
     /// what arrives wakes the pass itself. Forgotten as `quota_error_until_ms` is, and whenever
     /// that is set anew.
     quota_recover_on_unread: bool,
+    /// Whether its board MCP server reaches the board, for a run whose harness opts in
+    /// ([`Harness::board_link`]): none for every other run.
+    link: Option<MemberLink>,
+    /// The one first delivery this run may be given before its link is proven.
+    first: FirstAttempt,
 }
 
 impl LivePane {
@@ -389,6 +399,9 @@ impl LivePane {
     /// told afresh in it ([`Telling::session_switched`]).
     fn session_heard(&mut self, session: &str) -> Option<SessionToKeep> {
         self.telling.session(session);
+        if matches!(self.first, FirstAttempt::LineAwaitingEnter { line } if !self.owns_first_line(line)) {
+            self.cancel_first_line();
+        }
         let named = self.session_slot.clone()?;
         let mut replaced_new = false;
         if let Some((_, _, pending)) = &self.to_keep {
@@ -396,6 +409,7 @@ impl LivePane {
                 return None;
             }
             self.to_keep = None;
+            self.cancel_first_line();
             self.telling.session_switched(session);
             replaced_new = true;
         }
@@ -827,11 +841,70 @@ impl PaneKey {
     }
 }
 
+/// One incident can span several losses, reconnects and even a replacement run on this key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LinkIncident {
+    /// When the incident opened. Each confirmed loss has its own monotonic settle time.
+    since_ms: EpochMs,
+    /// Ready hides this warning while live. Close still needs it until a fresh receipt.
+    last_warning: (text::BoardLinkNotice, EpochMs),
+    noticed: bool,
+    relaunched: bool,
+    restart_failed: Option<&'static str>,
+}
+
+impl LinkIncident {
+    fn new(warning: text::BoardLinkNotice, since_ms: EpochMs) -> Self {
+        Self { since_ms, last_warning: (warning, since_ms), noticed: false, relaunched: false, restart_failed: None }
+    }
+}
+
+/// A detached pane may still be executing. Only its own confirmed end can release this key.
+#[derive(Debug, PartialEq, Eq)]
+struct StopGuard {
+    pane_id: String,
+    run_gen: i64,
+    state: StopState,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StopState {
+    Ending,
+    EndUnconfirmed,
+}
+
+/// Only this handle remembers the first tree wait, including descendants which a
+/// later scan of the root cannot find. Retain it independently of the registry.
+struct GuardedTree {
+    pane: Arc<PaneHandle>,
+    /// Held across the tree wait and its result. A concurrent Stop must neither
+    /// wait for that work under the turn nor substitute a fresh process scan.
+    result: Mutex<Option<bool>>,
+}
+
 /// What the board knows of one terminal ([`PaneKey`]): the pane that runs in it, and what was
 /// said of its starts and of what did not reach it.
 #[derive(Default)]
 struct TerminalSlot {
     live: Option<LivePane>,
+    link_incident: Option<LinkIncident>,
+    /// A Switch to an unchecked harness keeps the previous incident's accounting
+    /// for a return to a checked harness. It has no effect on the plain run.
+    parked_incident: Option<LinkIncident>,
+    stop_guard: Option<StopGuard>,
+    guarded_tree: Option<Arc<GuardedTree>>,
+    /// When the board began to end this terminal for its lost board link, by the board's clock:
+    /// shown with `stop_guard`, and cleared with it. None for a guard of any other stop.
+    link_stop_since: Option<EpochMs>,
+    /// When the member's cooldown ends, by the board's clock, if it alone held up the first
+    /// delivery (including its owed Enter) or recovery of a lost board link after its settle.
+    /// The board looks again then. Each pass finds this time anew.
+    link_rest_until: Option<EpochMs>,
+    /// That end is confirmed, and the one start it allows is still to be decided: by the next
+    /// pass, under the turn, once, whatever it finds.
+    link_start_owed: bool,
+    /// What an automatic restart may resume, or a hold for the person.
+    link_restart: Option<lifecycle::LinkRestart>,
     /// Log and export readers share this turn's name. Only an outstanding
     /// unnamed launch's first capture can pass to its next turn.
     naming_log: std::sync::Weak<conversations::LogName>,
@@ -947,6 +1020,10 @@ pub struct BoardRuntime {
     /// The host is ending, and its terminals with it: a terminal that ends now did not end
     /// by itself, and nobody is told of it.
     closing: std::sync::atomic::AtomicBool,
+    /// The ends the tests have reported as not confirmed, once each, after they were
+    /// (`tests/teardown.rs`).
+    #[cfg(test)]
+    unconfirmed_ends: Mutex<Vec<(String, i64)>>,
     /// Each change of a board: which, its number, and whether the list of projects changed
     /// with it.
     changed: broadcast::Sender<(String, u64, bool)>,
@@ -1129,6 +1206,8 @@ impl BoardRuntime {
             error_streaks: ErrorStreaks::default(),
             last_inbox_for_you: Mutex::new(HashMap::new()),
             closing: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            unconfirmed_ends: Mutex::new(Vec::new()),
             changed,
             changes: std::sync::atomic::AtomicU64::new(0),
             rt,
@@ -2010,6 +2089,10 @@ impl BoardRuntime {
         self.programs.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn pane_program(&self, pane_id: &str) -> Option<cf_process::tree::Root> {
+        self.programs().known.iter().find(|p| p.pane_id == pane_id).map(|p| p.program.clone())
+    }
+
     /// The program of every member's terminal that may still have something running under it,
     /// and whether there is a member's terminal whose program is not known: with one of those
     /// running, a caller that is under none of the known programs may still be an agent's.
@@ -2022,6 +2105,7 @@ impl BoardRuntime {
 
     /// Everything a member's terminal started is seen to be gone: its program holds nobody.
     fn forget_program(&self, pane_id: &str) {
+        self.input_owner.forget(pane_id);
         let mut programs = self.programs();
         programs.known.retain(|known| known.pane_id != pane_id);
         programs.unknown.retain(|(_, id)| id != pane_id);
@@ -2178,6 +2262,7 @@ impl BoardRuntime {
         let Some(live) = slots.get_mut(&key).and_then(|slot| slot.live.as_mut()) else {
             return;
         };
+        live.cancel_first_line();
         live.telling.session_switched(session);
         // The role its harness brings into the new session is the one it was launched with:
         // where that is not the brief as it is now (the global rules, the specs or the team

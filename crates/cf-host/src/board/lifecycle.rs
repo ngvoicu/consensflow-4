@@ -9,6 +9,128 @@ pub(super) enum ConvCheck {
     Checked(String, bool),
     /// Skip resume and start a fresh conversation (`start_as_new` after an unresumable exit).
     ForceNew,
+    /// The exact candidate rechecked for this lost run. No fallback or retirement.
+    Recover(Option<(String, Option<i64>)>),
+}
+
+/// Whether the harness uses MCP, and whether that connection is checked.
+/// A Switch can commit while paused, before there is a launch to ask.
+fn board_channels(harness: &dyn Harness) -> (bool, bool) {
+    let mcp = harness.meta().capabilities.supports_mcp;
+    (mcp, mcp && harness.board_link())
+}
+
+pub(super) enum LinkRestart {
+    /// The project was closed or the conversation was unsafe to resume.
+    /// Even a later stop confirmation cannot authorize a start after Resume.
+    Held,
+    /// The run being stopped, and its identity at detachment. An unreadable
+    /// identity is different from a run with no previous conversation.
+    Taken { run_gen: i64, prior: Option<PreviousConversation> },
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct PreviousConversation {
+    harness: String,
+    candidate: Option<(String, Option<i64>)>,
+    began_at_ms: Option<u64>,
+}
+
+pub(super) enum StartRequest {
+    MemberStart,
+    ProjectResume,
+}
+
+/// Why a terminal is not started while the end of the one before it is awaited.
+const STILL_ENDING: &str = "its previous terminal is still being stopped; try again in a moment";
+const END_NOT_CONFIRMED: &str = "its previous terminal could not be confirmed stopped; stop the whole member again and start only after the board confirms all terminals have stopped";
+/// Why a terminal ended for its lost board link is the person's to start
+/// ([`LinkIncident::restart_failed`]).
+const RESTART_NOT_STARTED: &str = "the terminal could not be started again";
+const CONVERSATION_CHANGED: &str = "the previous conversation changed or could not be verified";
+const RECORD_MISSING: &str = "the previous conversation's record is missing";
+const CONVERSATION_OVERRIDE: &str = "the member's arguments select a conversation";
+const CLOSED_WITH_INCIDENT: &str = "inspect this terminal's board connection before starting the member";
+pub(super) const RESTART_ENDED_EARLY: &str = "the restarted terminal ended before it reached the board";
+pub(super) const RESTART_ENDED_UNREAD: &str =
+    "the restarted terminal reached the board, then ended without reading its inbox";
+
+/// What came of ending a terminal, and what the member's earlier ones had left running.
+pub(super) struct Ended {
+    /// Whether all of it is seen to be gone.
+    pub(super) all: bool,
+    /// The terminals seen to be gone, each with everything it started.
+    pub(super) panes: Vec<String>,
+}
+
+struct AwaitedEnd {
+    key: PaneKey,
+    run_gen: i64,
+    tree: Option<Arc<GuardedTree>>,
+}
+
+impl StopState {
+    fn start_refusal(&self) -> &'static str {
+        match self {
+            Self::Ending => STILL_ENDING,
+            Self::EndUnconfirmed => END_NOT_CONFIRMED,
+        }
+    }
+}
+
+/// Include retired tasks. An unconfirmed stop needs action even if another is
+/// still in progress. For equal priority, report the oldest task first.
+fn member_stop_guard(slots: &HashMap<PaneKey, TerminalSlot>, member: i64) -> Option<(PaneKey, &StopState)> {
+    slots
+        .iter()
+        .filter(|(key, _)| key.member == member)
+        .filter_map(|(&key, slot)| Some((key, &slot.stop_guard.as_ref()?.state)))
+        .min_by_key(|(key, state)| (matches!(state, StopState::Ending), key.task))
+}
+
+impl TerminalSlot {
+    /// Why nothing at all is started in this terminal now, the person's Start included: the
+    /// end of the one before it is not confirmed.
+    pub(super) fn start_blocked(&self) -> Option<&'static str> {
+        self.stop_guard.as_ref().map(|guard| guard.state.start_refusal())
+    }
+
+    /// Whether nothing else is being done with this terminal that its recovery from a lost
+    /// board link would cross.
+    pub(super) fn free_to_recover(&self) -> bool {
+        self.start_blocked().is_none()
+            && !self.moving
+            && self.move_to_backup_at_rest.is_none()
+            && !self.start_as_new
+            && !self.change_at_rest
+            && self.failed_starts < START_TRIES
+            && self.link_incident.is_none_or(|incident| incident.restart_failed.is_none())
+    }
+
+    fn hold_closed_link(&mut self) {
+        self.link_start_owed = false;
+        self.link_restart = Some(LinkRestart::Held);
+        self.start_error.get_or_insert_with(|| CLOSED_WITH_INCIDENT.to_owned());
+    }
+
+    fn restart_run(&self) -> Option<i64> {
+        match self.link_restart {
+            Some(LinkRestart::Taken { run_gen, .. }) => Some(run_gen),
+            _ => None,
+        }
+    }
+
+    fn decide_restart(&mut self) -> Option<LinkRestart> {
+        if std::mem::take(&mut self.link_start_owed) {
+            return self.link_restart.take();
+        }
+        None
+    }
+
+    /// All that is left of it is the end it awaits.
+    fn only_awaits_its_end(&self) -> bool {
+        self.stop_guard.is_some() && self.live.is_none() && self.ended_pane.is_none() && self.link_incident.is_none()
+    }
 }
 
 /// A start of `key`'s terminal is making and writing `dir`, its launch folder: its slot says so
@@ -98,20 +220,157 @@ impl BoardRuntime {
         })
     }
 
+    /// The terminal that runs in `slot` is about to be ended, and nothing is started there until
+    /// its own end is confirmed ([`Self::stop_guard_end`]), whoever asks. Called with the
+    /// board's turn held, before the pane is detached. `run_gen` is the generation of the run's
+    /// grant: [`LivePane::run_gen`], or the grant's own row for a run with no board link.
+    pub(super) fn stop_guard_begin(slot: &mut TerminalSlot, pane_id: &str, run_gen: i64) {
+        debug_assert!(slot.stop_guard.is_none(), "nothing runs where an end is awaited");
+        slot.stop_guard = Some(StopGuard { pane_id: pane_id.to_owned(), run_gen, state: StopState::Ending });
+    }
+
+    /// What came of ending the run `(pane_id, run_gen)` of `key`'s. Only its own end, confirmed,
+    /// lets that terminal be started again, and what was kept for it until then (the record of its
+    /// program, its input's gate) goes with it. One not confirmed keeps it held, and one of any
+    /// other run changes nothing. Where the board had ended it for its lost board link, and that
+    /// incident is still open, the next pass decides on its one start ([`Self::start_for`]).
+    ///
+    /// It only ever lifts a hold that was set under the board's turn, so a caller that does not
+    /// hold the turn is safe too.
+    pub(super) fn stop_guard_end(&self, key: PaneKey, pane_id: &str, run_gen: i64, confirmed: bool) {
+        let released = {
+            let mut slots = self.slots();
+            let Some(slot) = slots.get_mut(&key) else { return };
+            let Some(guard) =
+                slot.stop_guard.as_mut().filter(|guard| guard.pane_id == pane_id && guard.run_gen == run_gen)
+            else {
+                return;
+            };
+            if confirmed {
+                slot.stop_guard = None;
+                slot.link_start_owed = slot.link_stop_since.take().is_some()
+                    && slot.link_incident.is_some_and(|now| now.relaunched)
+                    && slot.restart_run().is_some();
+                slot.guarded_tree.take()
+            } else {
+                guard.state = StopState::EndUnconfirmed;
+                None
+            }
+        };
+        drop(released);
+        if confirmed {
+            self.forget_program(pane_id);
+        }
+        tracing::info!(member_id = key.member, task_id = key.task, pane_id, confirmed, "terminal's end looked at");
+        self.wake.notify_one();
+        self.announce(key.member);
+    }
+
+    /// A terminal is seen to be gone, with everything it started: whichever of the member's
+    /// terminals was waiting for that end waits no more.
+    pub(super) fn seen_ended(&self, pane_id: &str) {
+        let Some(end) = self.awaited_end(pane_id) else { return };
+        if end.tree.is_some_and(|tree| tree.result.try_lock().is_ok_and(|result| *result == Some(true))) {
+            self.stop_guard_end(end.key, pane_id, end.run_gen, true);
+        }
+    }
+
+    /// Where the end of `pane_id` is awaited, and the generation of its run.
+    fn awaited_end(&self, pane_id: &str) -> Option<AwaitedEnd> {
+        self.slots().iter().find_map(|(key, slot)| {
+            let guard = slot.stop_guard.as_ref().filter(|guard| guard.pane_id == pane_id)?;
+            Some(AwaitedEnd { key: *key, run_gen: guard.run_gen, tree: slot.guarded_tree.clone() })
+        })
+    }
+
+    /// Why nothing is started in `key`'s terminal now: [`TerminalSlot::start_blocked`]. Every
+    /// start looks at it before anything of the start's is done.
+    pub(super) fn start_blocked(&self, key: PaneKey) -> Option<&'static str> {
+        self.slots().get(&key).and_then(TerminalSlot::start_blocked)
+    }
+
+    /// Why the person's Start of a member is refused as it is now: it is of all its terminals,
+    /// one of a task it holds no more included. Refused before anything of the Start's is done.
+    pub(super) fn member_start_blocked(&self, member: &Member) -> Option<String> {
+        let slots = self.slots();
+        let (key, state) = member_stop_guard(&slots, member.id)?;
+        let why = state.start_refusal();
+        Some(match key.task {
+            Some(task) => format!("{} on {}: {why}", member.name, cf_proto::board::task_label(task)),
+            None => format!("{}: {why}", member.name),
+        })
+    }
+
+    /// Advice in board notices follows the same guard as the person's Start.
+    pub(super) fn start_hold(&self, member: i64) -> Option<text::StartHold> {
+        let slots = self.slots();
+        let (_, state) = member_stop_guard(&slots, member)?;
+        Some(match state {
+            StopState::Ending => text::StartHold::Ending,
+            StopState::EndUnconfirmed => text::StartHold::EndUnconfirmed,
+        })
+    }
+
+    /// Whether the board's own record lets it end and start `key`'s terminal again by itself for
+    /// a lost board link: there is something to read there, and nobody stopped, paused, moved or
+    /// rests that member or its task, nor is a turn of that terminal's noted as under way (a
+    /// sibling's is, and is left alone). Anything that cannot be told says no. Never with
+    /// `slots()` held.
+    pub(super) fn may_recover(&self, member: &Member, key: PaneKey) -> bool {
+        self.may_recover_once_rested(member, key) && matches!(self.board.active_cooldown(member.id), Ok(None))
+    }
+
+    /// The same, whether or not the member rests: the one of these that is over by itself.
+    pub(super) fn may_recover_once_rested(&self, member: &Member, key: PaneKey) -> bool {
+        let ledger = self.board.ledger();
+        !self.closing.load(std::sync::atomic::Ordering::SeqCst)
+            && !member.left
+            && !member.stopped
+            && !self.is_paused(member.project_id)
+            && self.has_place_for(member, key)
+            && self.next_unread(key).is_some()
+            && key.task.is_none_or(|task| matches!(ledger.pending_handoff_get(task), Ok(None)))
+            && matches!(ledger.switch_of(member.id), Ok(None))
+            && (matches!(ledger.turn_under_way(member.id), Ok(None)) || matches!(self.sibling_owns_turn(key), Ok(true)))
+    }
+
     /// The person's start of one terminal of a member's (Start, or a project resumed): what was
     /// said of what did not reach it is said anew; a terminal not running is started, and a
     /// worker in the middle of that terminal's task with nothing to read there is written one
     /// line, so that it reads its task with it (a terminal is told only of what is unread).
-    /// Says why it did not come up, when it did not: of a task's terminal, with the task.
+    /// Says why it did not come up, when it did not: of a task's terminal, with the task. While
+    /// the end of the one before it is awaited, nothing is changed.
     pub(super) fn start_by_the_person(
         self: &Arc<Self>,
         member: &Member,
         key: PaneKey,
         pre_conv: ConvCheck,
+        request: StartRequest,
     ) -> Result<Option<String>, BoardError> {
+        let failure = |why: String| match key.task {
+            Some(task) => format!("{}'s terminal: {why}", cf_proto::board::task_label(task)),
+            None => why,
+        };
         let has_pane = {
             let mut slots = self.slots();
             let slot = slots.entry(key).or_default();
+            if let Some(why) = slot.start_blocked() {
+                return Ok(Some(failure(why.to_owned())));
+            }
+            // Only an explicit member Start closes a link incident. Project Resume
+            // leaves a running pane alone and cannot retry a held restart or nudge its task.
+            match request {
+                StartRequest::MemberStart => {
+                    slot.link_incident = None;
+                    slot.parked_incident = None;
+                    slot.link_start_owed = false;
+                    slot.link_restart = None;
+                }
+                StartRequest::ProjectResume if slot.link_incident.is_some() => {
+                    return Ok(slot.live.is_none().then(|| failure(CLOSED_WITH_INCIDENT.into())));
+                }
+                StartRequest::ProjectResume => {}
+            }
             slot.told_unread = false;
             // What was said of a terminal that is gone is over, unless the start that comes is
             // the one on a new conversation it was said for.
@@ -129,16 +388,21 @@ impl BoardRuntime {
             .get(&key)
             .filter(|slot| slot.live.is_none())
             .map(|slot| slot.start_error.clone().unwrap_or_else(|| "terminal failed to start".to_owned()));
-        Ok(failed.map(|why| match key.task {
-            Some(task) => format!("{}'s terminal: {why}", cf_proto::board::task_label(task)),
-            None => why,
-        }))
+        Ok(failed.map(failure))
     }
 
-    /// Ends every terminal of a member's, as a Stop or a Close does, with everything they
-    /// started; what was said of their starts is over. Says whether any of them was running,
-    /// and whether all of what they started is seen to be gone.
+    /// A member Stop (or removal) ends every terminal and its incident.
     pub(super) fn end_panes_of(&self, member_id: i64) -> (bool, bool) {
+        self.end_member_panes(member_id, false)
+    }
+
+    /// Project Close cancels pending starts but keeps open incidents.
+    pub(super) fn close_panes_of(&self, member_id: i64) -> (bool, bool) {
+        self.end_member_panes(member_id, true)
+    }
+
+    /// Whether a terminal was running, and whether everything is seen to be gone.
+    fn end_member_panes(&self, member_id: i64, closing_project: bool) -> (bool, bool) {
         let mut keys: Vec<PaneKey> = self.slots().keys().filter(|key| key.member == member_id).copied().collect();
         let had_pane = keys.iter().any(|key| self.slots().get(key).is_some_and(|slot| slot.live.is_some()));
         // Its own last, pane or no pane: what its earlier terminals left is ended there too.
@@ -146,8 +410,19 @@ impl BoardRuntime {
         keys.push(PaneKey::own(member_id));
         let mut gone = true;
         for key in keys {
-            gone &= self.end_pane(key);
+            let live = self.slots().get_mut(&key).and_then(|slot| slot.live.take());
+            gone &= self.end_removed_pane(key, live);
             if let Some(slot) = self.slots().get_mut(&key) {
+                if closing_project && slot.link_incident.is_some() {
+                    slot.hold_closed_link();
+                    continue;
+                }
+                slot.link_start_owed = false;
+                slot.link_restart = None;
+                slot.link_incident = None;
+                if !closing_project {
+                    slot.parked_incident = None;
+                }
                 slot.failed_starts = 0;
                 slot.start_error = None;
                 slot.move_to_backup_at_rest = None;
@@ -171,32 +446,42 @@ impl BoardRuntime {
         }
     }
 
-    /// Removes one slot and frees any ended pane buffer it still held (`ARCH-09`).
+    /// Removes one slot and frees any ended pane buffer it still held (`ARCH-09`). An end still
+    /// awaited there is kept, alone: the task may come back to that terminal.
     pub(super) fn forget_slot(&self, key: PaneKey) {
-        let ended = self.slots().remove(&key).and_then(|slot| slot.ended_pane);
+        let ended = {
+            let mut slots = self.slots();
+            slots.remove(&key).and_then(|slot| {
+                if slot.stop_guard.is_some() {
+                    let TerminalSlot { stop_guard, guarded_tree, link_stop_since, .. } = slot;
+                    slots.insert(key, TerminalSlot { stop_guard, guarded_tree, link_stop_since, ..Default::default() });
+                }
+                slot.ended_pane
+            })
+        };
         self.drop_ended_pane(ended);
     }
 
-    /// Removes all slots of `member_id` and frees every ended pane buffer they held (`ARCH-09`).
+    /// Frees the member's ended buffers, retaining any outstanding guard as for one task.
     pub(super) fn forget_slots_of(&self, member_id: i64) {
-        let ended: Vec<String> = {
-            let mut slots = self.slots();
-            let keys: Vec<PaneKey> = slots.keys().filter(|key| key.member == member_id).copied().collect();
-            keys.into_iter().filter_map(|key| slots.remove(&key).and_then(|slot| slot.ended_pane)).collect()
-        };
-        for pane_id in ended {
-            self.drop_ended_pane(Some(pane_id));
+        let keys: Vec<PaneKey> = self.slots().keys().filter(|key| key.member == member_id).copied().collect();
+        for key in keys {
+            self.forget_slot(key);
         }
     }
 
     /// Ends a terminal's pane and comes back only when everything it started has ended; so
     /// too for whatever an earlier pane of the member left running, but never what a pane of
     /// the member that runs now in another terminal (another task's) started. Says whether
-    /// all of it is seen to be gone.
+    /// all of it is seen to be gone: not while an end asked for there before is not confirmed.
     pub(super) fn end_pane(&self, key: PaneKey) -> bool {
         let live = self.slots().get_mut(&key).and_then(|slot| slot.live.take());
+        self.end_removed_pane(key, live)
+    }
+
+    fn end_removed_pane(&self, key: PaneKey, live: Option<LivePane>) -> bool {
         let pane_id = self.detach_pane(key, live);
-        self.end_taken_pane(key, pane_id)
+        self.end_taken_pane(key, pane_id) && self.start_blocked(key).is_none()
     }
 
     /// Finalize the grant and marker while the board turn still protects
@@ -207,6 +492,30 @@ impl BoardRuntime {
         // so any late CLI/MCP call during shutdown is rejected (`ARCH-02`).
         let now = self.board.now();
         if let Some(live) = &live {
+            // take_lost_link has reserved this exact run under the turn. Read
+            // only the ledger here. Disk lookup stays outside the turn.
+            if self.slots().get(&key).is_some_and(|slot| slot.link_stop_since.is_some()) {
+                let prior = self.previous_conversation(key).filter(|prior| {
+                    prior.harness == live.started_on.0
+                        && live.took_up.as_ref().is_none_or(|old| {
+                            prior.candidate.as_ref().is_some_and(|(name, _)| *name == old.name)
+                                && prior.began_at_ms == old.began_at_ms
+                        })
+                });
+                if let Some(slot) = self.slots().get_mut(&key) {
+                    if let Some(guard) = slot.stop_guard.as_ref().filter(|guard| guard.pane_id == live.pane_id) {
+                        slot.link_restart = Some(LinkRestart::Taken { run_gen: guard.run_gen, prior });
+                    }
+                }
+            }
+            // A guarded caller may already have pinned the handle at its eligibility
+            // check. Keep that reference through any intervening registry removal.
+            let pane = self.panes.get(&live.pane_id);
+            if let Some(slot) = self.slots().get_mut(&key).filter(|slot| {
+                slot.guarded_tree.is_none() && slot.stop_guard.as_ref().is_some_and(|g| g.pane_id == live.pane_id)
+            }) {
+                slot.guarded_tree = pane.map(|pane| Arc::new(GuardedTree { pane, result: Mutex::new(None) }));
+            }
             warn_err("revoke_live_grant", self.board.ledger().run_grant_revoke_token(&live.grant, now));
         }
         warn_err("revoke_slot_grants", self.board.ledger().run_grant_revoke_for(member_id, key.task, now));
@@ -238,8 +547,69 @@ impl BoardRuntime {
         live.map(|live| live.pane_id)
     }
 
-    /// End the detached terminal and what it left running.
+    /// End the detached terminal and what it left running. Each terminal seen to be gone by
+    /// this is confirmed to whoever awaits its end.
     pub(super) fn end_taken_pane(&self, key: PaneKey, live: Option<String>) -> bool {
+        let ended = self.end_taken(key, live);
+        for pane_id in &ended.panes {
+            self.seen_ended(pane_id);
+        }
+        ended.all
+    }
+
+    /// What to mark as ended by the host. A program that ended by itself already is
+    /// not the host's doing, whatever else the host ends.
+    fn ending_identity(&self, pane_id: &str) -> Option<u64> {
+        let its = self.programs().known.iter().find(|known| known.pane_id == pane_id)?.identity?;
+        cf_process::identity::of(its.pid).filter(|now| now.unique == its.unique).map(|now| now.unique)
+    }
+
+    /// None means no guard. Otherwise only the original pane's full tree wait
+    /// counts. A sweep can still be first to stop a registered pane as usual,
+    /// or use its completed wait. It never joins a pending wait under the turn.
+    fn end_guarded_tree(&self, pane_id: &str, off_turn: bool) -> Option<bool> {
+        let end = self.awaited_end(pane_id)?;
+        Some(end.tree.is_some_and(|tree| self.finish_tree(&tree, off_turn)))
+    }
+
+    fn finish_tree(&self, tree: &GuardedTree, off_turn: bool) -> bool {
+        let held = if off_turn { tree.result.lock().ok() } else { tree.result.try_lock().ok() };
+        let Some(mut result) = held else { return false };
+        if *result == Some(true) {
+            return true;
+        }
+        let ended = if let Some(gone) = self.panes.kill_and_wait(tree.pane.pane_id()) {
+            gone
+        } else if off_turn || result.is_some() {
+            // PaneKill removes before calling kill. Both operations are
+            // idempotent on this handle, even after the leader has exited.
+            tree.pane.kill();
+            tree.pane.wait_ended()
+        } else {
+            return false;
+        };
+        #[cfg(all(test, unix))]
+        let ended = self.stop_result(&tree.pane, ended);
+        *result = Some(ended);
+        ended
+    }
+
+    /// End only this detached run. Its pane id is unique to the launch, even if a
+    /// different observer has already confirmed its end and released its slot.
+    /// A prior confirmation may still leave its old registry entry to remove.
+    pub(super) fn end_detached_run(&self, key: PaneKey, pane_id: &str) -> bool {
+        let ends_now = self.ending_identity(pane_id);
+        let gone = self.end_guarded_tree(pane_id, true).or_else(|| self.panes.kill_and_wait(pane_id)) == Some(true);
+        if gone {
+            self.forget_program(pane_id);
+        }
+        self.ended_by_the_host(key.member, ends_now);
+        gone
+    }
+
+    /// Includes earlier terminals' leftovers. Never use this sweep for a lost link:
+    /// a successor or another task can start while the detached program ends.
+    pub(super) fn end_taken(&self, key: PaneKey, live: Option<String>) -> Ended {
         let member_id = key.member;
         // The member's panes that run on in its other terminals: what they started is theirs.
         let others: HashSet<String> = self
@@ -248,24 +618,15 @@ impl BoardRuntime {
             .filter(|(other, _)| other.member == member_id && **other != key)
             .filter_map(|(_, slot)| slot.live.as_ref().map(|live| live.pane_id.clone()))
             .collect();
-        // The terminal the host is about to end, when its own program still runs: one
-        // that ended by itself already is not the host's doing, whatever is ended below.
-        let ends_now: Option<u64> = live.as_ref().and_then(|pane_id| {
-            self.programs()
-                .known
-                .iter()
-                .find(|known| &known.pane_id == pane_id)
-                .and_then(|known| known.identity)
-                .filter(|its| cf_process::identity::of(its.pid).is_some_and(|now| now.unique == its.unique))
-                .map(|its| its.unique)
-        });
+        let ends_now = live.as_deref().and_then(|pane_id| self.ending_identity(pane_id));
         let mut gone = true;
+        let mut panes = Vec::new();
         let mut done_with = None;
         if let Some(pane_id) = live {
-            match self.panes.kill_and_wait(&pane_id) {
+            match self.end_guarded_tree(&pane_id, false).or_else(|| self.panes.kill_and_wait(&pane_id)) {
                 Some(true) => {
                     self.forget_program(&pane_id);
-                    self.input_owner.forget(&pane_id);
+                    panes.push(pane_id);
                 }
                 Some(false) => {
                     gone = false;
@@ -294,8 +655,9 @@ impl BoardRuntime {
             .map(|known| (known.pane_id.clone(), known.program.clone()))
             .collect();
         for (pane_id, program) in programs {
-            if end_program(&program) {
+            if self.end_guarded_tree(&pane_id, false).unwrap_or_else(|| end_program(&program)) {
                 self.forget_program(&pane_id);
+                panes.push(pane_id);
             } else {
                 gone = false;
             }
@@ -306,15 +668,29 @@ impl BoardRuntime {
             gone = false;
         }
         self.ended_by_the_host(member_id, ends_now);
-        gone
+        Ended { all: gone, panes }
     }
 
-    /// Ends whatever a pane's program left running, and says whether all of it is gone.
+    /// Ends whatever a pane's program left running, and says whether all of it is gone. Not
+    /// with the board's turn held: an end that is awaited is confirmed under it.
     pub(super) fn end_leftovers(&self, pane: &PaneHandle) -> bool {
-        pane.kill();
-        let gone = pane.wait_ended();
+        let awaited = self.awaited_end(pane.pane_id());
+        let gone = if let Some(tree) = awaited.as_ref().and_then(|end| end.tree.as_deref()) {
+            self.finish_tree(tree, true)
+        } else {
+            // The watcher itself holds the original handle even when the
+            // registry had lost it before a guard could capture it.
+            pane.kill();
+            pane.wait_ended()
+        };
         if gone {
             self.forget_program(pane.pane_id());
+            // Whoever ends it may find nothing of it any more, where the person closed the pane
+            // meanwhile: what was seen here is said for it.
+            if let Some(end) = awaited {
+                let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.stop_guard_end(end.key, pane.pane_id(), end.run_gen, true);
+            }
         }
         gone
     }
@@ -322,8 +698,14 @@ impl BoardRuntime {
     /// Ends the terminals of tasks their members no longer hold, and forgets them: one whose
     /// task was accepted is ended by the accept itself; this is for whatever else took a task
     /// out of a member's hand. Not waited for: whoever holds the board's turn may be doing it.
+    /// Where only an end is still awaited, nothing is left to end or to forget.
     pub(super) fn end_what_is_held_no_more(&self) {
-        let of_tasks: Vec<PaneKey> = self.slots().keys().filter(|key| key.task.is_some()).copied().collect();
+        let of_tasks: Vec<PaneKey> = self
+            .slots()
+            .iter()
+            .filter(|(key, slot)| key.task.is_some() && !slot.only_awaits_its_end())
+            .map(|(key, _)| *key)
+            .collect();
         let held_no_more: Vec<PaneKey> = of_tasks
             .into_iter()
             .filter(|key| {
@@ -389,6 +771,11 @@ impl BoardRuntime {
             return Ok(());
         };
         let key = PaneKey::own(member_id);
+        if !switch.swap {
+            if let Some(why) = self.start_blocked(key) {
+                return Err(refused(format!("{}: {why}", member.name)));
+            }
+        }
         let live_backup = if switch.swap {
             match ledger.backup_of(member.id)?.filter(|b| !b.left && !b.stopped) {
                 Some(backup) => Some(backup),
@@ -519,9 +906,32 @@ impl BoardRuntime {
             let of = said::Conversation::new(&member, harness, name, None);
             self.copy_scheduled(vec![self.pending_copies.register(of, began, false)], None);
         }
+        let linked = self.harnesses.get(switched.harness.as_str()).is_some_and(|h| board_channels(h.as_ref()).1);
+        let paused = self.is_paused(switched.project_id);
+        let mut switch_after_loss = false;
         if let Some(slot) = self.slots().get_mut(&key) {
             slot.failed_starts = 0;
             slot.start_error = None;
+            if !switch.swap && (slot.link_incident.is_some() || slot.parked_incident.is_some()) {
+                // Only a committed Switch changes which incident applies. A plain
+                // Inbox read cannot acknowledge an earlier checked connection.
+                let incident = slot.link_incident.take().or(slot.parked_incident.take());
+                if linked {
+                    slot.link_incident = incident;
+                } else {
+                    slot.parked_incident = incident;
+                }
+                // The old conversation's pending restart cannot authorize the
+                // new one. While paused, even a return from plain to linked
+                // must keep the incident held across Resume.
+                if linked && paused {
+                    slot.hold_closed_link();
+                } else {
+                    slot.link_start_owed = false;
+                    slot.link_restart = None;
+                }
+                switch_after_loss = linked;
+            }
             slot.note = None;
             slot.change_at_rest = false;
             slot.moving = false;
@@ -531,10 +941,11 @@ impl BoardRuntime {
         // With no hand-over, nothing may wait for it to read, and a start waits for that
         // (`start_for`): a terminal that ran, or one started unasked, is started again at once,
         // on its new conversation, idle until it is told something. The board's turn is held.
-        if switch.skip_history
-            && (had_terminal || self.starts_unasked(&switched))
+        // A spent restart would otherwise hold the Switch's own hand-over.
+        if ((switch.skip_history && (had_terminal || self.starts_unasked(&switched)))
+            || (switch_after_loss && self.next_unread(key).is_some()))
             && !switched.stopped
-            && !self.is_paused(switched.project_id)
+            && !paused
             && self.has_place_for(&switched, key)
         {
             self.start_pane_with(&switched, key, None, ConvCheck::ForceNew);
@@ -548,12 +959,15 @@ impl BoardRuntime {
     }
 
     /// A Switch asked for after the turn: done once the Chief's or lead's terminal is at rest,
-    /// or at once where it has none (a host started again has none).
+    /// or at once where it has none (a host started again has none). It waits too while the end
+    /// of the terminal it had is awaited: the one it starts could not be.
     pub(super) fn switch_when_at_rest(self: &Arc<Self>, member_id: i64) {
         let key = PaneKey::own(member_id);
         let waits = || {
             let now = self.uptime_ms();
-            self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| !live.is_at_rest(now))
+            self.slots().get(&key).is_some_and(|slot| {
+                slot.start_blocked().is_some() || slot.live.as_ref().is_some_and(|live| !live.is_at_rest(now))
+            })
         };
         if waits() {
             return;
@@ -627,7 +1041,11 @@ impl BoardRuntime {
         let key = PaneKey::own(member_id);
         let ready = {
             let now = self.uptime_ms();
-            self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| live.is_at_rest(now))
+            self.slots()
+                .get(&key)
+                .filter(|slot| slot.start_blocked().is_none())
+                .and_then(|slot| slot.live.as_ref())
+                .is_some_and(|live| live.is_at_rest(now))
         };
         if !ready {
             return;
@@ -656,7 +1074,7 @@ impl BoardRuntime {
         let key = PaneKey::own(member_id);
         {
             let mut slots = self.slots();
-            let Some(slot) = slots.get_mut(&key) else {
+            let Some(slot) = slots.get_mut(&key).filter(|slot| slot.start_blocked().is_none()) else {
                 return;
             };
             let Some(live) = slot.live.as_ref() else {
@@ -691,6 +1109,11 @@ impl BoardRuntime {
         let wanted = self
             .slots()
             .get_mut(&key)
+            .filter(|slot| {
+                slot.start_blocked().is_none()
+                    && slot.link_restart.is_none()
+                    && !slot.link_incident.is_some_and(|incident| incident.relaunched)
+            })
             .is_some_and(|slot| slot.live.is_none() && std::mem::take(&mut slot.start_as_new));
         if !wanted {
             return;
@@ -706,11 +1129,33 @@ impl BoardRuntime {
     /// the board, made with the board's turn held from the look to the terminal being the
     /// member's: a task is never accepted in between. Leftover cleanup runs before taking
     /// `self.turn` so waiting on stubborn earlier processes never stalls concurrent board calls.
+    ///
+    /// A terminal the board ended for its lost board link is started once, where its end was
+    /// just confirmed ([`TerminalSlot::link_start_owed`]) and everything that let it be ended is
+    /// looked at again and still holds. If anything does not, that start is not made later
+    /// either: it is the person's.
     pub(super) fn start_for(self: &Arc<Self>, key: PaneKey) {
-        let can_start = || -> Option<Member> {
-            if self.slots().get(&key).is_some_and(|slot| slot.live.is_some() || slot.failed_starts >= START_TRIES) {
-                return None;
-            }
+        let can_start = || -> Option<(Member, Option<i64>)> {
+            let recovery = {
+                let slots = self.slots();
+                let slot = slots.get(&key);
+                if slot.is_some_and(|slot| {
+                    slot.live.is_some()
+                        || slot.failed_starts >= START_TRIES
+                        || slot.start_blocked().is_some()
+                        || matches!(slot.link_restart, Some(LinkRestart::Held))
+                }) {
+                    return None;
+                }
+                let recovers = slot.filter(|slot| {
+                    slot.link_incident.is_some_and(|now| now.relaunched || now.restart_failed.is_some())
+                });
+                match recovers {
+                    Some(slot) if slot.link_start_owed && slot.free_to_recover() => Some(slot.restart_run()?),
+                    Some(_) => return None,
+                    None => None,
+                }
+            };
             self.next_unread(key)?;
             if let Some(task_id) = key.task {
                 // Do not auto-restart a task whose failover is held pending human stop confirmation.
@@ -719,14 +1164,17 @@ impl BoardRuntime {
                 }
             }
             let member = self.board.ledger().member(key.member).ok().flatten()?;
-            (!member.stopped && self.has_place_for(&member, key) && !self.is_paused(member.project_id))
-                .then_some(member)
+            (!member.stopped
+                && self.has_place_for(&member, key)
+                && !self.is_paused(member.project_id)
+                && (recovery.is_none() || self.may_recover(&member, key)))
+            .then_some((member, recovery))
         };
         // Claim start eligibility under a quick `self.turn.try_lock()` first so we NEVER race
         // with `ProjectResume` / `MemberStart` (which hold `self.turn` while starting members),
         // then drop `self.turn` during `see_to_what_was_left` so slow leftover cleanup never
         // stalls concurrent board calls (`ARCH-09`).
-        {
+        let recovery = {
             let _turn = match self.turn.try_lock() {
                 Ok(turn) => turn,
                 Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
@@ -735,18 +1183,50 @@ impl BoardRuntime {
                     return;
                 }
             };
-            if can_start().is_none() {
+            let Some((_, recovery)) = can_start() else {
+                self.slots().get_mut(&key).and_then(TerminalSlot::decide_restart);
                 return;
-            }
-        }
+            };
+            recovery
+        };
         // Clean up leftovers and check record existence OUTSIDE `self.turn` (`ARCH-09`, rules T1–T5).
         let seen_to = self.see_to_what_was_left(key.member).unwrap_or_default();
         let pre_conv = ConvCheck::from(self.check_conversation_off_turn(key));
         let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // Looked at again, now that nothing else changes.
-        if let Some(member) = can_start() {
-            self.start_pane_with(&member, key, Some(seen_to), pre_conv);
-        } else if !seen_to.ended.is_empty() {
+        let starts = can_start();
+        // A different run taken while we were looking gets its own decision.
+        let decision = self
+            .slots()
+            .get_mut(&key)
+            .filter(|slot| slot.restart_run() == recovery)
+            .and_then(TerminalSlot::decide_restart);
+        if let Some((member, _)) = starts.filter(|(_, current)| *current == recovery) {
+            let check = match (recovery, decision) {
+                (Some(_), Some(LinkRestart::Taken { prior, .. })) => self.check_restart(&member, key, prior, pre_conv),
+                (None, _) => Ok(pre_conv),
+                _ => Err(CONVERSATION_CHANGED),
+            };
+            match check {
+                Ok(check) => {
+                    self.start_pane_with(&member, key, Some(seen_to), check);
+                    return;
+                }
+                Err(why) => {
+                    let mut slots = self.slots();
+                    let slot = slots.entry(key).or_default();
+                    if let Some(incident) = &mut slot.link_incident {
+                        incident.restart_failed = Some(why);
+                    }
+                    slot.link_restart = Some(LinkRestart::Held);
+                    slot.start_error = Some(why.to_owned());
+                    slot.ended_unread = false;
+                    drop(slots);
+                    self.announce(key.member);
+                }
+            }
+        }
+        if !seen_to.ended.is_empty() {
             // Preserve any processes we just ended so the next start still tells the agent.
             self.slots().entry(key).or_default().ended_before.extend(seen_to.ended);
         }
@@ -898,6 +1378,9 @@ impl BoardRuntime {
         pre_seen: Option<SeenTo>,
         pre_conv: ConvCheck,
     ) {
+        if self.slots().get(&key).is_some_and(|slot| slot.start_blocked().is_some() || slot.link_restart.is_some()) {
+            return;
+        }
         // A Chief or a lead taking its conversation up keeps the model the person picked in its
         // terminal (the harness's own /model), as ConsensFlow 3 does.
         let own = self.own_model_at_reopen(member);
@@ -1036,19 +1519,28 @@ impl BoardRuntime {
                 }
             }
             Err(why) => {
+                let recovers = slot.link_incident.is_some_and(|incident| incident.relaunched);
                 tracing::warn!(
                     member_id = member.id,
                     task_id = key.task,
                     harness = %member.harness,
-                    failed_starts = slot.failed_starts + 1,
+                    failed_starts = slot.failed_starts + u32::from(!recovers),
                     "member terminal start failed"
                 );
-                // Counted like a harness that ended at start: not tried over and over.
-                slot.failed_starts += 1;
                 // On one line, whatever the system wrote: a member is shown on one.
                 let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
                 slot.start_error = Some(why.clone());
                 slot.ended_unread = false;
+                // The one start again for a lost board link: the person's from here, with
+                // nothing counted against the member and its task where it is.
+                if let Some(incident) = slot.link_incident.as_mut().filter(|_| recovers) {
+                    incident.restart_failed = Some(RESTART_NOT_STARTED);
+                    drop(slots);
+                    self.announce(member.id);
+                    return;
+                }
+                // Counted like a harness that ended at start: not tried over and over.
+                slot.failed_starts += 1;
                 // Given up on: its member cannot run the task, which goes to its backup.
                 // `start_pane` is always invoked with `self.turn` held, so use `_under_turn`.
                 if slot.failed_starts >= START_TRIES {
@@ -1059,6 +1551,47 @@ impl BoardRuntime {
                 }
             }
         }
+    }
+
+    fn previous_conversation(&self, key: PaneKey) -> Option<PreviousConversation> {
+        let ledger = self.board.ledger();
+        let member = ledger.member(key.member).ok()??;
+        if ledger.conversation_of(key.member, key.task).ok()?.is_some_and(|(on, _)| on != member.harness) {
+            return None;
+        }
+        let candidate = self.candidate_conversation(&member, key.task).ok()?;
+        let began_at_ms = ledger.conversation_began(key.member, key.task).ok()?;
+        Some(PreviousConversation { harness: member.harness, candidate, began_at_ms })
+    }
+
+    fn check_restart(
+        &self,
+        member: &Member,
+        key: PaneKey,
+        prior: Option<PreviousConversation>,
+        checked: ConvCheck,
+    ) -> Result<ConvCheck, &'static str> {
+        let prior = prior.ok_or(CONVERSATION_CHANGED)?;
+        if self.previous_conversation(key).as_ref() != Some(&prior) {
+            return Err(CONVERSATION_CHANGED);
+        }
+        // A same-harness change during the record lookup can leave the ledger
+        // untouched but make try_start defer to the arguments. Even an unnamed
+        // recovery must not let those arguments choose another conversation.
+        let harness = self.harnesses.get(member.harness.as_str()).ok_or(CONVERSATION_CHANGED)?;
+        if harness.names_a_conversation(&member.args) {
+            return Err(CONVERSATION_OVERRIDE);
+        }
+        match (&prior.candidate, checked) {
+            (Some((name, _)), ConvCheck::Checked(checked, exists)) if *name == checked => {
+                if !exists {
+                    return Err(RECORD_MISSING);
+                }
+            }
+            (None, ConvCheck::Unchecked) => {}
+            _ => return Err(CONVERSATION_CHANGED),
+        }
+        Ok(ConvCheck::Recover(prior.candidate))
     }
 
     /// Reads the candidate conversation `(name, from_after_task_id)` for `(member, of_task)`
@@ -1183,13 +1716,16 @@ impl BoardRuntime {
         harness: &dyn cf_harness::Harness,
         pre_checked: &ConvCheck,
     ) -> Result<Option<TakeUp>, String> {
-        if matches!(pre_checked, ConvCheck::ForceNew) {
-            return Ok(None);
-        }
-        let Some((name, prev_task)) = self.candidate_conversation(member, of_task)? else {
+        let candidate = match pre_checked {
+            ConvCheck::ForceNew => None,
+            ConvCheck::Recover(prior) => prior.clone(),
+            _ => self.candidate_conversation(member, of_task)?,
+        };
+        let Some((name, prev_task)) = candidate else {
             return Ok(None);
         };
         let exists = match pre_checked {
+            ConvCheck::Recover(_) => true,
             ConvCheck::Checked(checked, ok) if *checked == name => *ok,
             _ => crate::history::Folders::of(&self.cfg.env).is_none_or(|f| {
                 let record_key = PaneKey { member: member.id, task: prev_task.or(of_task) };
@@ -1251,7 +1787,7 @@ impl BoardRuntime {
         let path = cf_base::paths::with_first(cf4_dir, Some(&crate::found::programs_path(&self.cfg.env)));
         let role_in = self.role_in(member, Some(key));
         let role = role_in.word();
-        let supports_mcp = harness.meta().capabilities.supports_mcp;
+        let (supports_mcp, linked) = board_channels(harness.as_ref());
         // Which of the board's interfaces this terminal gets, for `cf4` to word what it says.
         let channel = if supports_mcp { "mcp" } else { "cli" };
         // Issue an opaque revocable per-run grant (`ARCH-02`) bound to `(member.id, key.task, gen)`
@@ -1278,10 +1814,14 @@ impl BoardRuntime {
             agent_env.push(("CF4_TASK".to_owned(), task.to_string()));
         }
         let held = self.roles_held(member.project_id);
+        // A harness that opts in starts the board's MCP server in member mode, and its run is
+        // held as unproven until that server shows it reaches the board. The run's grant reaches
+        // it in its environment, as for every other harness, and never in its arguments.
+        let mcp_args: &[&str] = if linked { &["mcp", "member"] } else { &["mcp"] };
         let mcp = McpServer {
             name: "cf-board".to_owned(),
             command: self.cfg.cf4.to_string_lossy().into_owned(),
-            args: vec!["mcp".to_owned()],
+            args: mcp_args.iter().map(|&arg| arg.to_owned()).collect(),
             env: vec![
                 ("CF4_SOCKET".to_owned(), socket),
                 ("CF4_MEMBER".to_owned(), grant.clone()),
@@ -1493,6 +2033,7 @@ impl BoardRuntime {
         // Started: its slot holds the folder until the pane is put in it, in the same lock
         // ([`Self::start_pane_with`]).
         launching.started();
+        let launched_at_ms = self.wall_now();
         Ok((
             LivePane {
                 pane_id,
@@ -1528,7 +2069,7 @@ impl BoardRuntime {
                 session_used: took_up.is_some(),
                 named_by_its_record: (spec.conversation == Named::FromItsRecord && named)
                     .then(|| (of_task, member.harness.clone())),
-                launched_at_ms: self.wall_now(),
+                launched_at_ms,
                 launch_dir,
                 took_up,
                 turn_began_ms: None,
@@ -1544,6 +2085,8 @@ impl BoardRuntime {
                 auto_answer_suppress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 quota_error_until_ms: None,
                 quota_recover_on_unread: false,
+                link: linked.then(|| MemberLink::pending(run_gen, role_in, launched_at_ms)),
+                first: FirstAttempt::Unused,
             },
             pane,
         ))

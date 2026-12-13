@@ -6,6 +6,7 @@ use std::time::Duration;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use cf_panes::{PaneConfig, PaneEvent, PaneHandle};
+use cf_proto::host::MEMBER_MCP_CAPABILITY;
 use cf_proto::{
     negotiate_protocol, HostErrorCode, HostEvent, HostRequest, HostResponse, SessionMode, MAX_FRAME_BYTES,
     MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, REPLAY_CHUNK_BYTES,
@@ -15,10 +16,17 @@ use thiserror::Error;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, mpsc, watch};
 
-use crate::board::{BoardConfig, BoardRuntime};
+use crate::board::{BoardConfig, BoardRuntime, LinkConn};
 use crate::lease::DesktopLeaseManager;
 use crate::registry::PaneRegistry;
 use crate::wire::{self, Accepted, LineRead, Listener};
+
+mod member;
+#[cfg(all(test, unix))]
+pub(crate) use member::board_response;
+
+/// The client's name can restrict the line before Bind. It never authenticates a caller.
+pub(crate) const MEMBER_CLIENT: &str = "cf4 mcp member";
 
 /// Authenticated identity of an IPC client connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,7 +53,7 @@ pub enum ServerError {
     Io(#[from] std::io::Error),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "frame", rename_all = "camelCase")]
 #[allow(clippy::large_enum_variant, reason = "a frame is read, handled and dropped one at a time; none are kept")]
 pub enum WireFrame {
@@ -63,6 +71,17 @@ pub enum WireFrame {
         #[serde(flatten)]
         ev: HostEvent,
     },
+}
+
+// The payload can include a grant, a launch environment, a private path or a board reply.
+impl std::fmt::Debug for WireFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Request { id, .. } => f.debug_struct("Request").field("id", id).finish_non_exhaustive(),
+            Self::Response { id, .. } => f.debug_struct("Response").field("id", id).finish_non_exhaustive(),
+            Self::Event { .. } => f.debug_struct("Event").finish_non_exhaustive(),
+        }
+    }
 }
 
 /// Stable per-home host identity + ephemeral per-boot metadata exchanged in `Hello` (`RM-01`).
@@ -97,6 +116,7 @@ impl HostIdentity {
             "global-rules".to_owned(),
             "question-dismiss".to_owned(),
             "message-revise".to_owned(),
+            MEMBER_MCP_CAPABILITY.to_owned(),
         ];
         Self {
             host_id,
@@ -160,12 +180,66 @@ fn detect_hostname(env: &cf_base::env::Env) -> String {
         .to_owned()
 }
 
+/// The connections one host has open, for a test to break the one a process of its own has to
+/// it: the client sees its line end, and the host a client gone. Only in `fault-inject` builds,
+/// and there only of a host that was asked for them ([`HostServer::open_lines`]).
+#[cfg(all(unix, feature = "fault-inject"))]
+#[derive(Clone, Default)]
+pub struct OpenLines(Arc<std::sync::Mutex<Vec<OpenLine>>>);
+
+#[cfg(all(unix, feature = "fault-inject"))]
+struct OpenLine {
+    peer: u32,
+    /// The host's end. Held by the client's own task, and by nothing that outlives it.
+    socket: std::sync::Weak<std::os::unix::net::UnixStream>,
+    over: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(all(unix, feature = "fault-inject"))]
+impl OpenLines {
+    /// Notes a connection as it is taken, and forgets those that are over. What it gives is kept
+    /// until the host is done with it.
+    fn opened(&self, stream: &Accepted, peer: Option<u32>) -> Option<impl Send> {
+        use std::os::fd::AsFd as _;
+        let peer = peer?;
+        let socket = Arc::new(std::os::unix::net::UnixStream::from(stream.as_fd().try_clone_to_owned().ok()?));
+        let (done, over) = tokio::sync::oneshot::channel::<()>();
+        let mut open = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        open.retain(|line| line.socket.strong_count() > 0);
+        open.push(OpenLine { peer, socket: Arc::downgrade(&socket), over });
+        Some((socket, done))
+    }
+
+    /// Breaks the one connection process `peer` has open, and comes back once the host has
+    /// cleaned up after it and let it go. False, with nothing broken, unless it has exactly one.
+    pub async fn cut(&self, peer: u32) -> bool {
+        let over = {
+            let mut open = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            open.retain(|line| line.socket.strong_count() > 0);
+            let mut of_peer = open.iter().enumerate().filter(|(_, line)| line.peer == peer).map(|(at, _)| at);
+            let (Some(at), None) = (of_peer.next(), of_peer.next()) else { return false };
+            let line = open.swap_remove(at);
+            let broken = line.socket.upgrade().is_some_and(|socket| socket.shutdown(std::net::Shutdown::Both).is_ok());
+            if !broken {
+                return false;
+            }
+            line.over
+        };
+        // Nothing is ever sent: it ends as the client's task does.
+        let _ = over.await;
+        true
+    }
+}
+
 pub struct HostServer {
     socket_path: PathBuf,
     panes: Arc<PaneRegistry>,
     leases: Arc<DesktopLeaseManager>,
     shutdown_tx: watch::Sender<bool>,
     board: std::sync::Mutex<Option<BoardConfig>>,
+    /// Empty, and nothing noted, until a test asks for it.
+    #[cfg(all(unix, feature = "fault-inject"))]
+    open_lines: std::sync::OnceLock<OpenLines>,
 }
 
 impl HostServer {
@@ -177,7 +251,15 @@ impl HostServer {
             leases: Arc::new(DesktopLeaseManager::new()),
             shutdown_tx,
             board: std::sync::Mutex::new(None),
+            #[cfg(all(unix, feature = "fault-inject"))]
+            open_lines: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Has this host, and no other, note each connection it takes from now on.
+    #[cfg(all(unix, feature = "fault-inject"))]
+    pub fn open_lines(&self) -> OpenLines {
+        self.open_lines.get_or_init(OpenLines::default).clone()
     }
 
     /// Gives this host a board to run. Without one, board calls are answered with an error.
@@ -357,7 +439,11 @@ impl HostServer {
                     match accept_res {
                         Ok((stream, peer)) => {
                             let ctx = Arc::clone(&ctx);
+                            #[cfg(all(unix, feature = "fault-inject"))]
+                            let open = self.open_lines.get().and_then(|lines| lines.opened(&stream, peer));
                             tokio::spawn(async move {
+                                #[cfg(all(unix, feature = "fault-inject"))]
+                                let _open = open;
                                 handle_client(stream, CallerPrincipal::LocalPeer { pid: peer }, ctx).await;
                             });
                         }
@@ -422,6 +508,8 @@ pub(crate) fn persons_alone(req: &HostRequest) -> bool {
     match req {
         HostRequest::Board { member, .. } => member.is_none(),
         HostRequest::Hello { .. }
+        | HostRequest::MemberMcpBind { .. }
+        | HostRequest::MemberMcpReady
         | HostRequest::Ping
         | HostRequest::DesktopLeaseAcquire { .. }
         | HostRequest::DesktopLeaseRenew { .. }
@@ -634,11 +722,13 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
         CallerPrincipal::LocalPeer { pid } => *pid,
         CallerPrincipal::RemoteDesktop { .. } => None,
     };
+    let conn = LinkConn::new();
     let (read_half, mut write_half) = tokio::io::split(stream);
     // Split high-priority control lane from bounded display lane (`RM-02`).
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<WireFrame>(256);
     let (disp_tx, mut disp_rx) = mpsc::channel::<WireFrame>(128);
 
+    let writer_link = conn.clone();
     let writer_task = tokio::spawn(async move {
         let mut ctrl_open = true;
         let mut disp_open = true;
@@ -671,6 +761,7 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
             };
             line.push('\n');
             if write_half.write_all(line.as_bytes()).await.is_err() {
+                writer_link.close();
                 break;
             }
         }
@@ -717,6 +808,9 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
         })
     });
 
+    let _writer = member::AbortOnDrop(writer_task.abort_handle());
+    let _lease = member::AbortOnDrop(lease_task.abort_handle());
+    let _changes = board_task.as_ref().map(|t| member::AbortOnDrop(t.abort_handle()));
     let mut attached: HashMap<String, (u64, tokio::task::JoinHandle<()>)> = HashMap::new();
     let mut lease_waiters: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let mut reader = BufReader::new(read_half);
@@ -724,6 +818,10 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
     let mut stopping = shutdown_tx.subscribe();
     let mut hello_ok = false;
     let mut hello_seen = false;
+    let mut first = true;
+    let mut fresh = false;
+    let mut local = false;
+    let mut dedicated = false;
 
     loop {
         let read = tokio::select! {
@@ -732,6 +830,7 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
                 Err(_) => break,
             },
             _ = stopping.wait_for(|stop| *stop) => break,
+            () = ctrl_tx.closed() => break,
         };
         let line = match read {
             LineRead::Line(line) => line,
@@ -750,20 +849,25 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
         if trimmed.is_empty() {
             continue;
         }
+        let was_first = std::mem::take(&mut first);
+        let after_hello = std::mem::take(&mut fresh);
         let WireFrame::Request { id, req } = (match serde_json::from_str::<WireFrame>(trimmed) {
             Ok(frame @ WireFrame::Request { .. }) => frame,
+            Ok(_) if dedicated => break,
             Ok(_) => continue,
-            Err(err) => {
-                tracing::warn!(error = %err, "malformed IPC request frame");
+            Err(_) => {
+                tracing::warn!("malformed IPC request frame");
                 // Report malformed frames explicitly when an id is recoverable, then drop unknown garbage.
-                if let Some(id) =
-                    serde_json::from_str::<serde_json::Value>(trimmed).ok().and_then(|v| v.get("id")?.as_u64())
-                {
+                let Ok(raw) = serde_json::from_str::<serde_json::Value>(trimmed) else { break };
+                if let Some(id) = raw.get("id").and_then(serde_json::Value::as_u64) {
                     let res = HostResponse::Error {
                         code: HostErrorCode::InvalidFrame.as_str().to_owned(),
-                        message: format!("malformed request frame: {err}"),
+                        message: "malformed request frame".to_owned(),
                     };
                     if ctrl_tx.send(WireFrame::Response { id, res }).await.is_err() {
+                        break;
+                    }
+                    if dedicated || matches!(raw["op"].as_str(), Some("memberMcpBind" | "memberMcpReady")) {
                         break;
                     }
                     continue;
@@ -773,6 +877,34 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
         }) else {
             continue;
         };
+
+        let member_frame = matches!(req, HostRequest::MemberMcpBind { .. } | HostRequest::MemberMcpReady);
+        if dedicated || member_frame {
+            let code = if !hello_ok {
+                HostErrorCode::HandshakeRequired
+            } else if !local || peer.is_none() {
+                HostErrorCode::PeerUnverified
+            } else if !after_hello {
+                HostErrorCode::InvalidFrame
+            } else if let (Some(board), Some(pid)) = (board.as_ref(), peer) {
+                // A dedicated connection has no display, lease or board subscriptions.
+                lease_task.abort();
+                if let Some(task) = &board_task {
+                    task.abort();
+                }
+                tokio::select! {
+                    biased;
+                    _ = stopping.wait_for(|stop| *stop) => writer_task.abort(),
+                    () = ctrl_tx.closed() => (),
+                    () = member::serve(board, pid, conn, &mut reader, &ctrl_tx, (id, req)) => (),
+                }
+                break;
+            } else {
+                HostErrorCode::NoBoard
+            };
+            let _ = ctrl_tx.send(WireFrame::Response { id, res: member::refusal(code) }).await;
+            break;
+        }
 
         // Enforce mandatory `Hello` as the first frame (`RM-01`). `Shutdown` is also permitted
         // after a mismatched `Hello` so `cf4 host stop` can stop an incompatible host cleanly.
@@ -823,6 +955,10 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
         let response = match req {
             HostRequest::Hello { protocol_version, min_protocol, max_protocol, session_mode, client_name, .. } => {
                 hello_seen = true;
+                dedicated = client_name == MEMBER_CLIENT;
+                local = matches!(principal, CallerPrincipal::LocalPeer { .. })
+                    && session_mode.unwrap_or_default() == SessionMode::Local;
+                fresh = was_first;
                 let c_min = min_protocol.unwrap_or(protocol_version);
                 let c_max = max_protocol.unwrap_or(protocol_version);
                 if let Some(negotiated) = negotiate_protocol(c_min, c_max, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION) {
@@ -861,7 +997,12 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
                             hostname: identity.hostname.clone(),
                             home_dir: identity.home_dir.clone(),
                             path_sep: identity.path_sep.clone(),
-                            capabilities: identity.capabilities.clone(),
+                            capabilities: identity
+                                .capabilities
+                                .iter()
+                                .filter(|cap| local || cap.as_str() != MEMBER_MCP_CAPABILITY)
+                                .cloned()
+                                .collect(),
                             max_frame_bytes: identity.max_frame_bytes,
                         }
                     }
@@ -877,6 +1018,7 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
                 }
             }
             HostRequest::Ping => HostResponse::Pong,
+            HostRequest::MemberMcpBind { .. } | HostRequest::MemberMcpReady => unreachable!("dedicated member line"),
             HostRequest::PaneSpawn { program, args, cwd, env, cols, rows } => {
                 let mut cfg = PaneConfig::new(program, cwd).with_env(&host_env);
                 if let Some(board) = &board {
@@ -1209,7 +1351,6 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
         }
     }
 
-    let _ = &principal;
     for waiter in lease_waiters {
         waiter.abort();
     }
@@ -1225,3 +1366,7 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
     drop(disp_tx);
     let _ = writer_task.await;
 }
+
+#[cfg(test)]
+#[cfg(unix)]
+mod tests;

@@ -1,4 +1,4 @@
-import { useId, useMemo, useState, useSyncExternalStore } from "react";
+import { Fragment, useId, useMemo, useState, useSyncExternalStore } from "react";
 import type { BoardView } from "../bindings/BoardView";
 import type { KeptTask } from "../bindings/KeptTask";
 import type { MemberView } from "../bindings/MemberView";
@@ -16,8 +16,8 @@ import { MemberNote } from "./MemberNote";
 import { Dialog, Icon, ICONS, IconButton, Lamp, Problem } from "./parts";
 import { outlivesTasks } from "./roles";
 import {
-  asTerminal, cardNeeds, columnOf, COLUMNS, cooldownWords, inHand, memberLine,
-  memberNow, restingCardWords, runsNow, stateWords, taskTerminals, terminalTitle, unsaid,
+  asTerminal, boardLinkLabels, cardNeeds, columnOf, COLUMNS, cooldownWords, heldBesideLink, heldOnResume, inHand, linkNeedsAttention, memberLine,
+  memberNow, restartPending, restingCardWords, runsNow, stateWords, taskTerminals, taskTerminalSlots, type TerminalSlot, terminalTitle, unsaid,
 } from "./words";
 import { roleName } from "./projectForms";
 
@@ -101,14 +101,14 @@ export function BoardPage({ bridge, board, actions }: { bridge: Bridge; board: B
 
 /**
  * A paused project: the host opens every project paused, and a closed one is paused, so
- * that no member is started until the person says so. One Resume brings back the Chief and
- * each worker with unfinished work; a member the person stopped stays stopped. What came of
- * it for a member that was not started is said here.
+ * that no member is started until the person says so. Resume leaves stopped members and
+ * terminals held for inspection alone. Say here which members could not start.
  */
 export function Paused({ bridge, board, onChanged }: { bridge: Bridge; board: BoardView; onChanged: () => void }) {
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const hasChief = board.members.some((m) => m.role === "chief" && m.backupOf === null);
+  const hasHold = board.members.some((member) => restartPending(member) || member.boardLinks?.some(heldOnResume));
   const resume = async () => {
     setBusy(true);
     setProblem(null);
@@ -126,9 +126,11 @@ export function Paused({ bridge, board, onChanged }: { bridge: Bridge; board: Bo
       <div className="paused-line">
         <h2 className="paused-name">Paused</h2>
         <span className="paused-words">
-          {hasChief
-            ? "No terminals run while paused. Resume restarts active seats; stopped members stay stopped."
-            : "This project has no Chief yet. Hire a Chief in Project settings before resuming."}
+          {!hasChief
+            ? "This project has no Chief yet. Hire a Chief in Project settings before resuming."
+            : hasHold
+              ? "No terminals run while paused. Resume skips stopped members and terminals held for a board link check."
+              : "No terminals run while paused. Resume restarts active seats; stopped members stay stopped."}
         </span>
         <button
           type="button"
@@ -445,6 +447,33 @@ export function ForYou({
 
 const groupKey = (project: string) => `board.groups.${project}`;
 
+/** The visible Board owns the live status. Cards repeat the words without a second announcement. */
+function BoardLinks({ links }: { links: ReturnType<typeof boardLinkLabels> | undefined }) {
+  return links?.map((link) => (
+    <span key={link.task ?? "seat"} className={linkNeedsAttention(link) ? "row-held" : "row-status"} data-board-link={link.state} role="status">
+      {link.words}
+    </span>
+  ));
+}
+
+/** The rail is the existing Expand Board button. Keep the full wording available if clipped. */
+export function BoardRailLinks({ members }: { members: readonly MemberView[] }) {
+  const links = members.flatMap((member) => boardLinkLabels(member, true).map((link) => ({ ...link, member })));
+  if (!links.length) return null;
+  return (
+    <span className="board-rail-report" title={links.map((link) => link.words).join(" / ")}>
+      <span>
+        {links.map((link, index) => (
+          <Fragment key={`${link.member.name} ${link.task}`}>
+            {index ? " / " : null}
+            <span data-board-link={link.state} role={link.member.role === "counsel" ? undefined : "status"}>{link.words}</span>
+          </Fragment>
+        ))}
+      </span>
+    </span>
+  );
+}
+
 /** Reads per-role folded groups for a project (`"folded"` legacy sentinel folds all groups). */
 function readFoldedGroups(project: string, roles: readonly GroupRole[]): Set<GroupRole> {
   const raw = kept(groupKey(project));
@@ -548,6 +577,9 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
                       ))}
                     </ul>
                   ) : null}
+                  {isFolded ? group.lanes.map(({ member }) => (
+                    <BoardLinks key={member.name} links={boardLinkLabels(member, true)} />
+                  )) : null}
                 </div>
               </th>
             </tr>
@@ -684,19 +716,29 @@ function DeleteFinishedDialog({
 
 /** Permanent top Chief lane when a Chief is staffed (or unassigned/departed tasks when no Chief exists). */
 function ChiefRow({ lane, cards, actions }: { lane: ChiefLane; cards: CardData; actions: BoardActions }) {
+  const now = lane.member && memberNow(lane.member, cards.nowMs);
   return (
     <tr className="chief-lane" data-role="chief">
       <th className="row-head" scope="row">
         <div className="row-title">
-          {lane.member ? <Lamp state={memberNow(lane.member, cards.nowMs).lamp} /> : null}
+          {now ? <Lamp state={now.lamp} /> : null}
           <span className="row-name">{lane.member ? "Chief of Staff" : "Unassigned"}</span>
         </div>
         <span className="row-meta">Unassigned tasks</span>
+        <BoardLinks links={now?.links} />
+        {lane.member && now?.links ? <MemberHeld member={lane.member} /> : null}
         {lane.member ? <MemberNote member={lane.member} /> : null}
       </th>
       <CellsOf cells={lane.cells} cards={cards} who={lane.member ? "Chief of Staff" : "unassigned"} actions={actions} />
     </tr>
   );
+}
+
+/** The summary covers a single matching pane or a lone link with no screen. */
+function rowTerminals(member: MemberView): TerminalSlot[] {
+  const slots = taskTerminalSlots(member);
+  const otherPane = slots.some((one) => one.paneId !== null && one.paneId !== member.paneId);
+  return slots.length > 1 || otherPane ? slots : [];
 }
 
 function WorkerRow({
@@ -714,19 +756,25 @@ function WorkerRow({
 }) {
   const { member } = lane;
   const now = memberNow(member, cards.nowMs);
+  const terminals = rowTerminals(member);
+  // The oldest task still owns the summary after its pane goes away. A sibling can still have a screen.
+  const missingSummary = !member.running && member.paneId === null && (member.off ?? "ended") === "ended" &&
+    terminals.some((one) => one.paneId !== null);
+  const summaryLinks = now.links?.filter((link) => !terminals.some((one) => one.task === link.task));
+  const heldBelow = terminals.some((one) => one.paneId === member.paneId && one.held === member.held);
   const cooldown = cooldownWords(member, cards.nowMs);
   const { problem, busy, stopOrStart } = useStopStart(bridge, board.project.slug, member.name, actions.onChanged);
   const isShown = actions.shown.includes(member.name);
   const isBackup = member.backupOf !== null;
   const isLeadBackup = member.role === "lead" && isBackup;
   const standing = outlivesTasks(member.role) && !isBackup;
+  // Both Start and Try again ask the host to start the whole member.
+  const canRequestStart = !board.project.paused && !restartPending(member);
   const startable =
-    !board.project.paused &&
+    canRequestStart &&
     !member.running &&
     !isLeadBackup &&
-    (standing
-      ? member.stopped || member.off === "ended" || member.off === "ready" || member.held !== null
-      : member.stopped || member.off === "ended" || member.held !== null);
+    (member.stopped || member.off === "ended" || (standing && member.off === "ready") || heldBesideLink(member) !== null);
   const label = roleName(member.role);
   return (
     <tr
@@ -737,7 +785,7 @@ function WorkerRow({
     >
       <th className="row-head" scope="row">
         <div className="row-title">
-          <Lamp state={now.lamp} />
+          <Lamp state={missingSummary ? "unknown" : now.lamp} />
           <span className="row-name">@{member.name}</span>
           {member.unread > 0 ? (
             <span className="row-unread" title="Unread board messages">
@@ -749,13 +797,16 @@ function WorkerRow({
           {isBackup ? `backup of @${member.backupOf}` : member.tier ? `${member.tier} ${label}` : label} · {memberLine(member)}
         </span>
         {runsNow(member) ? <span className="row-runs">{runsNow(member)}</span> : null}
-        <span className="row-status" data-state={now.lamp}>
-          {now.text}
-        </span>
+        {missingSummary ? null : (
+          <span className="row-status" data-state={now.lamp}>
+            {now.text}
+          </span>
+        )}
+        <BoardLinks links={summaryLinks} />
         {cooldown ? <span className="row-held">{cooldown}</span> : null}
-        <MemberHeld member={member} />
+        {heldBelow ? null : <MemberHeld member={member} />}
         <MemberNote member={member} />
-        <MemberTerminals member={member} onShow={(task) => actions.onShowTerminal(member.name, task)} />
+        <MemberTerminals member={member} terminals={terminals} onShow={(task) => actions.onShowTerminal(member.name, task)} />
         {unsaid(problem, member) ? <span className="row-refused">{unsaid(problem, member)}</span> : null}
         <div className="row-tools">
           {isLeadBackup ? null : isShown ? (
@@ -767,7 +818,7 @@ function WorkerRow({
             <button type="button" className="quiet-button" disabled={busy} onClick={() => void stopOrStart("memberStart")}>
               Start
             </button>
-          ) : cooldown && !board.project.paused ? (
+          ) : cooldown && canRequestStart ? (
             <button type="button" className="quiet-button" title="End the cooldown and try this member now" disabled={busy} onClick={() => void stopOrStart("memberStart")}>
               Try again
             </button>
@@ -783,21 +834,19 @@ function WorkerRow({
  * Why a member is not getting on. For a running member it is a message held back; for one with
  * no terminal it is the board's own sentence, which says what to do.
  */
-export function MemberHeld({ member }: { member: MemberView }) {
-  if (!member.held) {
+export function MemberHeld({ member, whole = member }: { member: MemberView; whole?: MemberView }) {
+  const held = heldBesideLink(member, whole);
+  if (!held) {
     return null;
   }
-  return <span className="row-held">{member.running ? `Held: ${member.held}` : member.held}</span>;
+  return <span className="row-held">{member.running ? `Held: ${held}` : held}</span>;
 }
 
-/**
- * The terminals of a member that takes tasks, one for each task it holds, each with what it is
- * doing and what holds it: shown in the dock by a press. Nothing for one with a terminal or none
- * alone, which its row says already.
- */
-export function MemberTerminals({ member, onShow }: { member: MemberView; onShow: (task: string) => void }) {
-  const terminals = taskTerminals(member);
-  if (terminals.length < 2) {
+/** Show each listed task's activity and holds. Pressing its line reveals its card in the dock. */
+export function MemberTerminals({ member, terminals = rowTerminals(member), onShow }: {
+  member: MemberView; terminals?: TerminalSlot[]; onShow: (task: string) => void;
+}) {
+  if (terminals.length === 0) {
     return null;
   }
   return (
@@ -808,12 +857,13 @@ export function MemberTerminals({ member, onShow }: { member: MemberView; onShow
         const now = memberNow(shown);
         return (
           <li key={task}>
-            <button type="button" className="row-terminal" title={`Show ${task}'s terminal`} onClick={() => onShow(task)}>
+            <button type="button" className="row-terminal" title={`Show ${task}'s terminal${shown.paneId ? "" : " status"}`} onClick={() => onShow(task)}>
               <Lamp state={now.lamp} />
               <span className="row-terminal-task">{task}</span>
               <span className="row-terminal-now">{now.text}</span>
             </button>
-            {terminal.held ? <span className="row-held">{terminal.running ? `Held: ${terminal.held}` : terminal.held}</span> : null}
+            <BoardLinks links={now.links} />
+            <MemberHeld member={shown} whole={member} />
           </li>
         );
       })}
