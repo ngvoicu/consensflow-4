@@ -1,10 +1,80 @@
-use cf_ledger::{EarlierConversation, Member, Message, NewMessage, Party, Project, Task};
+use cf_ledger::{
+    BackupHold, EarlierConversation, HandoffOutcome, HeldWhy, Member, Message, NewMessage, Party, Project, Refusal,
+    RefusalCoverage, StopProtection, StopRun, Task,
+};
 use cf_proto::board::{message_label, task_label, PERSON};
 use cf_proto::{MemberRole, MessageKind, TaskState};
 
 use super::{refused, state_word, Board, BoardError, Caller, SwitchCause, Switching, Trouble};
 use crate::delivery::GaveUp;
 use crate::text;
+
+enum Transfer {
+    Ordinary { manual: bool, skip_notify: Option<Party> },
+    Refusal,
+}
+
+/// How [`Board::moved_brief`] gives a task to the member it moved to.
+#[derive(Debug, Clone, Copy)]
+struct MovedBrief {
+    /// Opened with where it comes from: a move for a usage or credit limit.
+    said_moved: bool,
+    /// Its member had begun it: the new one looks for changes it made.
+    began: bool,
+    /// Made from what the task's history held before this message, the board's record of a
+    /// held move ([`HeldMoveRecord::record`]); none: from all of it.
+    upto: Option<i64>,
+    /// Given back to the very member it was moved from (from the line it waited in): told it is
+    /// given back, and that it began the task itself, never as if another member had.
+    back: bool,
+}
+
+/// The latest held move of a task (QM-05), as the task's history records it
+/// ([`Board::held_move_of`]).
+pub(super) struct HeldMoveRecord {
+    /// The member it was moved from.
+    pub(super) from: Member,
+    /// The board's record of the move: a note on the task to `from`, about the task as `from` was
+    /// given it.
+    pub(super) record: i64,
+    /// Each member the task was given to before the move, in the order first given.
+    pub(super) holders: Vec<i64>,
+    /// Each member the task was given to since, in order: the member the move's brief went to
+    /// first. None while the move's brief waits in line.
+    pub(super) given_since: Vec<i64>,
+}
+
+/// Whether `message` is the board's record of a held move (QM-05), in `history`, its task's
+/// messages: a note of the board's on the task to a member, about a task message that member
+/// was given ([`Board::move_held_task`]).
+fn is_move_record(message: &Message, history: &[Message]) -> bool {
+    message.kind == MessageKind::Note
+        && message.from == Party::Board
+        && matches!(message.to, Party::Member(_))
+        && message.reply_to.is_some_and(|given| {
+            history.iter().any(|told| {
+                told.id == given && told.kind == MessageKind::Task && told.withheld.is_none() && told.to == message.to
+            })
+        })
+}
+
+/// A held task's reassignment as [`Board::held_move_current`] finds it, all checked.
+struct HeldMove {
+    task: Task,
+    /// The member it is held on.
+    from: Member,
+    /// The member named.
+    to: Member,
+    /// The held member's own fact on it.
+    fact: Refusal,
+    /// The hold's own stop, which the stage joined.
+    stop: StopProtection,
+}
+
+/// The host's reply to a held task's reassignment, made from the task as the store records the
+/// outcome ([`Board::move_held_task`], [`Board::block_held_move`]): given when, and only when,
+/// the stage reserved one.
+type HeldReply<'a> = Option<&'a dyn Fn(&Task) -> Result<String, BoardError>>;
 
 impl Board {
     /// A Switch of a Chief or a lead, done in one change once its terminal is ended: the
@@ -20,6 +90,7 @@ impl Board {
                 .ledger
                 .member(member_id)?
                 .ok_or_else(|| BoardError::NotFound(format!("no team member {member_id}")))?;
+            let refusal = self.ledger.refusal(member_id, None)?;
             let kept = self.ledger.conversation_of(member.id, None)?;
             let began_at_ms = self.ledger.conversation_began(member.id, None)?;
             self.ledger.earlier_conversation_add(
@@ -54,7 +125,25 @@ impl Board {
                 )?;
                 self.ledger.member_cooldown_clear(member.id)?;
                 rests_no_more = true;
+                // A quota exchange has no rest. Only the transaction that
+                // exchanges the rows can say where the refused runs went.
+                self.ledger.refusal_end(member.id, None)?;
                 match switching.cause {
+                    SwitchCause::ToBackup { by: Party::Board } => {
+                        let mut fact = refusal
+                            .filter(|r| r.coverage == RefusalCoverage::Blocked)
+                            .ok_or_else(|| BoardError::Refused("missing refusal".into()))?;
+                        if fact.to_member_id != Some(backup.id)
+                            || self.ledger.stop_unproven(member.id, None)?
+                            || self.ledger.latest_stop(member.id, None)?.is_none_or(|p| p.proven_at_ms.is_none())
+                        {
+                            return refused("the Lead exchange is no longer current");
+                        }
+                        self.ledger.member_cooldown_clear(backup.id)?;
+                        fact.coverage = RefusalCoverage::Swapped;
+                        fact.told = false;
+                        self.ledger.refusal_record(&fact)?;
+                    }
                     SwitchCause::Failed { why, cooldown_until_ms } => {
                         self.ledger.member_cooldown_set(backup.id, *cooldown_until_ms, why)?;
                     }
@@ -68,6 +157,7 @@ impl Board {
                 // A rest was for what it ran on: on another harness or model it rests no more.
                 rests_no_more = to.harness != member.harness || to.model != member.model.as_deref();
                 if rests_no_more {
+                    self.ledger.refusal_end(member.id, None)?;
                     self.ledger.member_cooldown_clear(member.id)?;
                 }
             }
@@ -366,18 +456,9 @@ impl Board {
         Ok(Some(backup))
     }
 
-    /// Validates a manual `MemberToBackup` request without mutating ledger state.
-    /// Does not reject a resting backup: rule B5 clears its rest on manual switch.
-    pub fn member_to_backup(
-        &self,
-        caller: &Caller,
-        project: &Project,
-        name: &str,
-    ) -> Result<(Member, Member), BoardError> {
-        self.member_to_backup_with_hold(caller, project, name, |_| None)
-    }
-
-    /// Consult the host only for the advice in an already refused switch to a stopped backup.
+    /// Validates a manual `MemberToBackup` request without mutating ledger state. Does not
+    /// reject a resting backup: rule B5 clears its rest on manual switch. The host is consulted
+    /// only for the advice in an already refused switch to a stopped backup (`start_hold`).
     pub fn member_to_backup_with_hold(
         &self,
         caller: &Caller,
@@ -492,6 +573,97 @@ impl Board {
         Ok(self.ledger.open_task_of(backup.id)?.is_none().then_some(backup))
     }
 
+    /// Only the configured backup can take a refused task. Named and continued
+    /// work qualify too. This grants none of a manual move's exceptions.
+    pub fn refusal_backup(&self, member: &Member, task: i64) -> Result<Result<Member, HeldWhy>, BoardError> {
+        if member.backup_of.is_some()
+            || self.ledger.task_refusal(task)?.is_some_and(|r| matches!(r.coverage, RefusalCoverage::Moved(_)))
+        {
+            return Ok(Err(HeldWhy::AlreadyMoved));
+        }
+        self.refusal_reserve(member)
+    }
+
+    /// The configured backup alone, ignoring historical quota rows. A
+    /// standing Lead and a managed task share exactly this check.
+    pub fn refusal_reserve(&self, member: &Member) -> Result<Result<Member, HeldWhy>, BoardError> {
+        let Some(backup) = self.ledger.backup_of(member.id)? else {
+            let left = self
+                .ledger
+                .all_members_in_project(member.project_id)?
+                .iter()
+                .any(|b| b.left && b.backup_of == Some(member.id));
+            return Ok(Err(if left { HeldWhy::BackupLeft } else { HeldWhy::NoBackup }));
+        };
+        if backup.stopped {
+            return Ok(Err(HeldWhy::BackupStopped));
+        }
+        if let Some(other) = self.ledger.open_task_of(backup.id)? {
+            return Ok(Err(HeldWhy::BackupBusy(other.id)));
+        }
+        if let Some(rest) = self.ledger.member_cooldown_active(backup.id, self.now())? {
+            let hold = match rest.reason.as_str() {
+                "model unavailable or moved" | "its model is unavailable or has been moved" => BackupHold::Model,
+                "repeated harness errors" => BackupHold::Errors,
+                _ => BackupHold::Other,
+            };
+            return Ok(Err(HeldWhy::BackupHeld(hold)));
+        }
+        Ok(Ok(backup))
+    }
+
+    /// The caller rechecks its host conditions in the same transaction. The
+    /// ledger requires a proven stop of this stage before assignment or relay.
+    pub fn move_refused_task(&self, task: i64, stage: i64) -> Result<Option<Member>, BoardError> {
+        self.ledger.atomic(|| {
+            let Some(h) = self
+                .ledger
+                .pending_handoff_get(task)?
+                .filter(|h| h.stage_id == stage && h.asked_by == Party::Board && !h.after_turn && !h.blocked)
+            else {
+                return Ok(None);
+            };
+            let Some(member) = self.ledger.member(h.from_member)?.filter(|m| !m.left && !m.stopped) else {
+                return Ok(None);
+            };
+            if !self.work_under_way(member.id, Some(task))? {
+                return Ok(None);
+            }
+            let Some(fact) = self.ledger.refusal(member.id, Some(task))?.filter(|r| {
+                r.coverage == RefusalCoverage::Moving
+                    && r.stage_id == Some(stage)
+                    && r.to_member_id == Some(h.to_member)
+            }) else {
+                return Ok(None);
+            };
+            let backup = match self.refusal_backup(&member, task)? {
+                Ok(backup) if backup.id == h.to_member => backup,
+                changed => {
+                    let why = changed.err().unwrap_or(HeldWhy::BackupLeft);
+                    // Consume this exact proven stage before replacing the moving
+                    // fact. The coordinator's note and told bit share this commit.
+                    self.ledger.pending_handoff_finish(
+                        task,
+                        stage,
+                        cf_ledger::HandoffOutcome::MoveNotCommitted,
+                        None,
+                        self.now(),
+                    )?;
+                    self.ledger.refusal_end(member.id, Some(task))?;
+                    self.ledger.refusal_record(&cf_ledger::Refusal {
+                        coverage: RefusalCoverage::Held(why),
+                        stage_id: None,
+                        ..fact.clone()
+                    })?;
+                    self.tell_of(member.id, Some(task), &Trouble::Refused { why: &fact.heading, said: &fact.heading })?;
+                    return Ok(None);
+                }
+            };
+            self.ledger.pending_handoff_finish(task, stage, cf_ledger::HandoffOutcome::Moved, None, self.now())?;
+            self.transfer_to_backup(member.id, task, backup, &fact.heading, Transfer::Refusal)
+        })
+    }
+
     /// Durable notice when failover to a backup was held because the previous terminal's process
     /// tree could not be confirmed stopped (`ARCH-03`), preventing concurrent writers in the
     /// shared project folder.
@@ -583,6 +755,25 @@ impl Board {
             if allow_named {
                 self.ledger.member_cooldown_clear(backup.id)?;
             }
+            self.transfer_to_backup(
+                member_id,
+                task_id,
+                backup,
+                why,
+                Transfer::Ordinary { manual: allow_named, skip_notify },
+            )
+        })
+    }
+
+    fn transfer_to_backup(
+        &self,
+        member_id: i64,
+        task_id: i64,
+        backup: Member,
+        why: &str,
+        transfer: Transfer,
+    ) -> Result<Option<Member>, BoardError> {
+        self.ledger.atomic(|| {
             let (Some(task), Some(member)) = (self.ledger.task(task_id)?, self.ledger.member(member_id)?) else {
                 return Ok(None);
             };
@@ -594,86 +785,22 @@ impl Board {
                 .into_iter()
                 .filter(|message| message.task_id == Some(task.id))
                 .collect();
-            // Each question the member asked of it, in the order asked, with its answer, read or
-            // not: a decision taken for the task is the backup's too.
-            let messages = self.ledger.messages_of(task.project_id)?;
-            let asked: Vec<(&Message, Option<&Message>)> = messages
-                .iter()
-                .filter(|message| {
-                    message.kind == MessageKind::Question
-                        && message.task_id == Some(task.id)
-                        && message.from == Party::Member(member.id)
-                })
-                .map(|question| {
-                    let answer = messages
-                        .iter()
-                        .find(|message| message.kind == MessageKind::Answer && message.reply_to == Some(question.id));
-                    (question, answer)
-                })
-                .collect();
             self.ledger.mark_read(&unread.iter().map(|message| message.id).collect::<Vec<_>>(), now)?;
             self.ledger.conversation_archive_one(member.id, task.id, now, true)?;
             self.ledger.task_set_assignee(task.id, Some(backup.id), now)?;
             self.new_round(task.id)?;
             self.ledger.task_set_state(task.id, TaskState::Queued, now)?;
             let label = task_label(task.id);
-            let mut body = text::task_body(&label, &task.title, &task.brief);
-            // Each note that sent it back to the member, and each note or answer written to it on
-            // the task (not the board's, not withheld; read or not), the latest last: the backup
-            // is to do the task as it stands, not as it was first given. An answer to a question
-            // listed below comes with its question there.
-            let told = self.ledger.instructions(member.id, task.id)?;
-            let sent_back = told.len() > 1;
-            let mut since: Vec<&Message> = told.iter().skip(1).collect();
-            since.extend(messages.iter().filter(|message| {
-                message.to == Party::Member(member.id)
-                    && message.task_id == Some(task.id)
-                    && message.from != Party::Board
-                    && message.withheld.is_none()
-                    && match message.kind {
-                        MessageKind::Note => true,
-                        MessageKind::Answer => {
-                            !asked.iter().any(|(question, _)| message.reply_to == Some(question.id))
-                        }
-                        _ => false,
-                    }
-            }));
-            since.sort_by_key(|message| message.id);
-            if !since.is_empty() {
-                body.push_str(&format!("\n\nSince it was given to @{}, it was told, the latest last:", member.name));
-                for message in &since {
-                    let who = self.writer_name(message.from)?;
-                    body.push_str(&match message.kind {
-                        MessageKind::Note => text::told_line(&who, "wrote", &message.body),
-                        MessageKind::Answer => text::told_line(&who, "answered", &message.body),
-                        _ => format!("\n- {}", message.body.trim()),
-                    });
-                }
-            }
-            if task.state != TaskState::Queued || sent_back {
-                body.push_str(&format!(
-                    "\n\n@{} began this task and could not go on: look in the project's folder for changes it made, keep what is right, and go on from there.",
-                    member.name
-                ));
-            }
-            for (question, answer) in &asked {
-                match answer {
-                    Some(answer) => body.push_str(&format!(
-                        "\n\n@{} asked {}: \"{}\"; it was answered: {}",
-                        member.name,
-                        message_label(question.id),
-                        question.body.trim(),
-                        answer.body.trim()
-                    )),
-                    // Answered, the answer comes here.
-                    None => body.push_str(&format!(
-                        "\n\n@{} asked {}, which waits for its answer: \"{}\". Its answer comes to you.",
-                        member.name,
-                        message_label(question.id),
-                        question.body.trim()
-                    )),
-                }
-            }
+            let body = self.moved_brief(
+                &task,
+                &member,
+                MovedBrief {
+                    said_moved: matches!(transfer, Transfer::Refusal),
+                    began: task.state != TaskState::Queued,
+                    upto: None,
+                    back: false,
+                },
+            )?;
             self.send(
                 &NewMessage {
                     project_id: task.project_id,
@@ -687,10 +814,14 @@ impl Board {
                 now,
             )?;
             let owner = self.owner_of(&task)?;
+            let (manual, skip_notify) = match transfer {
+                Transfer::Ordinary { manual, skip_notify } => (manual, skip_notify),
+                Transfer::Refusal => (false, Some(Party::Person)),
+            };
             if skip_notify == Some(owner) {
                 return Ok(Some(backup));
             }
-            let notice = if allow_named {
+            let notice = if manual {
                 format!("{label} is moved to @{}, {}'s backup ({why}). It finishes there.", backup.name, member.name)
             } else {
                 format!(
@@ -711,6 +842,530 @@ impl Board {
                 now,
             )?;
             Ok(Some(backup))
+        })
+    }
+
+    /// The task as a member it moved to is given it, from `from`, the member it was moved from,
+    /// made from the task's own history, every member that held it before (each member it was
+    /// given to, `from` too):
+    /// - the task itself;
+    /// - each note that sent it back to one of them, and each note or answer written to one of
+    ///   them on it (not the board's, not withheld; read or not), the latest last;
+    /// - each question one of them asked on it, in the order asked, with its answer, read or not:
+    ///   a decision taken for the task is the new member's too. One still waiting is the new
+    ///   member's to be answered.
+    ///
+    /// Not the brief each of them was given (a move's re-brief is made from the same history):
+    /// each decision once. One brief for the board's move to a backup
+    /// ([`Board::moved_to_backup_with`], [`Board::move_refused_task`]) and for a held task's
+    /// reassignment, given at once ([`Board::move_held_task`]) or later from the line
+    /// ([`Board::given_body`]).
+    fn moved_brief(&self, task: &Task, from: &Member, how: MovedBrief) -> Result<String, BoardError> {
+        let history = self.task_history(task)?;
+        let before = |message: &Message| how.upto.is_none_or(|upto| message.id < upto);
+        // Each time a member held it, in order, with what it was told to do then: the task as
+        // given to it (its first brief, or a move's re-brief), then each note that sent it back.
+        // A holding begins with a task message to another member than the one before, or to the
+        // same one after the board's record of a held move: told by the history's own shape,
+        // never by what a message says.
+        let mut given: Vec<(i64, Vec<&Message>)> = Vec::new();
+        let mut moved_since = false;
+        for message in history.iter().filter(|message| before(message)) {
+            if is_move_record(message, &history) {
+                moved_since = true;
+                continue;
+            }
+            let Party::Member(to) = message.to else { continue };
+            if message.kind != MessageKind::Task || message.withheld.is_some() {
+                continue;
+            }
+            match given.last_mut() {
+                Some((member, told)) if *member == to && !moved_since => told.push(message),
+                _ => given.push((to, vec![message])),
+            }
+            moved_since = false;
+        }
+        if !given.iter().any(|(member, _)| *member == from.id) {
+            given.push((from.id, Vec::new()));
+        }
+        let held_it = |party: Party| matches!(party, Party::Member(id) if given.iter().any(|(m, _)| *m == id));
+        let asked: Vec<(&Message, Option<&Message>)> = history
+            .iter()
+            .filter(|message| {
+                message.kind == MessageKind::Question
+                    && held_it(message.from)
+                    && message.withheld.is_none()
+                    && before(message)
+            })
+            .map(|question| {
+                let answer = history.iter().find(|message| {
+                    message.kind == MessageKind::Answer
+                        && message.reply_to == Some(question.id)
+                        && message.withheld.is_none()
+                });
+                (question, answer)
+            })
+            .collect();
+        let label = task_label(task.id);
+        let mut body = text::task_body(&label, &task.title, &task.brief);
+        if how.said_moved {
+            let given =
+                if how.back { "Given back to you".to_owned() } else { format!("Moved to you from @{}", from.name) };
+            body.insert_str(0, &format!("{given} — same task, same coordinator.\n\n"));
+        }
+        // The new member is to do the task as it stands, not as it was first given. An answer to
+        // a question listed below comes with its question there.
+        let sent_back = given.iter().any(|(_, told)| told.len() > 1);
+        let mut since: Vec<&Message> = given.iter().flat_map(|(_, told)| told.iter().skip(1).copied()).collect();
+        since.extend(history.iter().filter(|message| {
+            held_it(message.to)
+                && message.from != Party::Board
+                && message.withheld.is_none()
+                && before(message)
+                && match message.kind {
+                    MessageKind::Note => true,
+                    MessageKind::Answer => !asked.iter().any(|(question, _)| message.reply_to == Some(question.id)),
+                    _ => false,
+                }
+        }));
+        since.sort_by_key(|message| message.id);
+        if !since.is_empty() {
+            let first = given.first().map_or(from.id, |(member, _)| *member);
+            body.push_str(&format!(
+                "\n\nSince it was given to {}, it was told, the latest last:",
+                self.writer_name(Party::Member(first))?
+            ));
+            for message in &since {
+                let who = self.writer_name(message.from)?;
+                body.push_str(&match message.kind {
+                    MessageKind::Note => text::told_line(&who, "wrote", &message.body),
+                    MessageKind::Answer => text::told_line(&who, "answered", &message.body),
+                    _ => format!("\n- {}", message.body.trim()),
+                });
+            }
+        }
+        if how.began || sent_back {
+            body.push_str(&if how.back {
+                "\n\nYou began this task and could not go on: look in the project's folder for changes you made, keep what is right, and go on from there.".to_owned()
+            } else {
+                format!(
+                    "\n\n@{} began this task and could not go on: look in the project's folder for changes it made, keep what is right, and go on from there.",
+                    from.name
+                )
+            });
+        }
+        for (question, answer) in &asked {
+            let asker = self.writer_name(question.from)?;
+            match answer {
+                Some(answer) => body.push_str(&format!(
+                    "\n\n{asker} asked {}: \"{}\"; it was answered: {}",
+                    message_label(question.id),
+                    question.body.trim(),
+                    self.answer_as_given(question, answer)?
+                )),
+                // Answered, the answer comes here: to whoever holds the task by the board's move
+                // or by this one ([`Board::carried_to`]).
+                None => body.push_str(&format!(
+                    "\n\n{asker} asked {}, which waits for its answer: \"{}\". Its answer comes to you.",
+                    message_label(question.id),
+                    question.body.trim()
+                )),
+            }
+        }
+        Ok(body)
+    }
+
+    /// What an answer said: as written, when written to its asker; written to whoever held the
+    /// task by a move since, the answerer's own words, out of the words that said whose
+    /// question it was ([`text::moved_question_answer`]).
+    fn answer_as_given(&self, question: &Message, answer: &Message) -> Result<String, BoardError> {
+        let (Party::Member(asker), Some(task_id)) = (question.from, question.task_id) else {
+            return Ok(answer.body.trim().to_owned());
+        };
+        if answer.to == question.from {
+            return Ok(answer.body.trim().to_owned());
+        }
+        let Some(asker) = self.ledger.member(asker)? else {
+            return Ok(answer.body.trim().to_owned());
+        };
+        let said = text::moved_question_answer(
+            &message_label(question.id),
+            &asker.name,
+            &task_label(task_id),
+            question.body.trim(),
+            "",
+        );
+        Ok(answer.body.strip_prefix(&said).unwrap_or(&answer.body).trim().to_owned())
+    }
+
+    /// Every message about a task, to anyone, oldest first: its history.
+    fn task_history(&self, task: &Task) -> Result<Vec<Message>, BoardError> {
+        let mut history = self.ledger.messages_page(task.project_id, Some(task.id), None, usize::MAX)?;
+        history.reverse();
+        Ok(history)
+    }
+
+    /// The re-brief of a held task given on by whoever asked ([`Board::move_held_task`]), from
+    /// `from`, the member it was held on, made from the task's history before `record`, the
+    /// board's record of the move: opened with where it comes from, and told to look for changes
+    /// `from` made (its attempt began and was refused). The same whether it is given at once or
+    /// later from the line, as [`Board::given_body`] gives it. `task` as it is given: its
+    /// assignee the member given it. Given back from the line to `from` itself, that member is
+    /// told it is given back, and of its own changes as its own.
+    pub(super) fn held_moved_brief(&self, task: &Task, from: &Member, record: i64) -> Result<String, BoardError> {
+        let back = task.assignee == Some(from.id);
+        self.moved_brief(task, from, MovedBrief { said_moved: true, began: true, upto: Some(record), back })
+    }
+
+    /// The latest held move of a task (QM-05), as its history records it: the board's record of
+    /// the move, a note on the task to the member it was moved from about the task as that member
+    /// was given it, with who was given the task before and since. None when no held move was
+    /// recorded for it. Read from the task's own messages: no member is looked through.
+    pub(super) fn held_move_of(&self, task: &Task) -> Result<Option<HeldMoveRecord>, BoardError> {
+        let history = self.task_history(task)?;
+        let given_to = |message: &Message| match message.to {
+            Party::Member(to) if message.kind == MessageKind::Task && message.withheld.is_none() => Some(to),
+            _ => None,
+        };
+        let record = history.iter().rev().find(|message| is_move_record(message, &history));
+        let Some((record, Party::Member(from))) = record.map(|record| (record.id, record.to)) else {
+            return Ok(None);
+        };
+        let Some(from) = self.ledger.member(from)? else {
+            return Ok(None);
+        };
+        let mut holders = Vec::new();
+        let mut given_since = Vec::new();
+        for message in &history {
+            let Some(to) = given_to(message) else { continue };
+            if message.id > record {
+                given_since.push(to);
+            } else if !holders.contains(&to) {
+                holders.push(to);
+            }
+        }
+        Ok(Some(HeldMoveRecord { from, record, holders, given_since }))
+    }
+
+    /// Whom the answer to `question` reaches, its asker having lost its task by a held move
+    /// (QM-05): the member that holds `task` by that move now, when the question was put on
+    /// `task` by a member that held it before the move, and asked before it. Since the move, the
+    /// task was given only to the member the move gave it to (or will, from the line), then by
+    /// the board to that member's backup, in turn: never by anything else. While the task waits
+    /// in line its holder is the member whose line it is in. Only a task in hand or in line;
+    /// none for any other question.
+    pub(super) fn carried_to(&self, question: &Message, task: &Task) -> Result<Option<Member>, BoardError> {
+        let (Party::Member(asker), Some(assignee)) = (question.from, task.assignee) else {
+            return Ok(None);
+        };
+        if question.kind != MessageKind::Question
+            || question.withheld.is_some()
+            || question.task_id != Some(task.id)
+            || !(super::in_hand(task.state) || task.state == TaskState::Lined)
+        {
+            return Ok(None);
+        }
+        let Some(moved) = self.held_move_of(task)? else {
+            return Ok(None);
+        };
+        if question.id > moved.record || !moved.holders.contains(&asker) {
+            return Ok(None);
+        }
+        let mut holder = None;
+        for &to in &moved.given_since {
+            holder = match holder {
+                None => Some(to),
+                Some(held) if held == to => Some(held),
+                Some(held) if self.ledger.member(to)?.is_some_and(|backup| backup.backup_of == Some(held)) => Some(to),
+                Some(_) => return Ok(None),
+            };
+        }
+        if holder.is_some_and(|holder| holder != assignee) {
+            return Ok(None);
+        }
+        Ok(self.ledger.member(assignee)?.filter(|member| !member.left))
+    }
+
+    /// Whether `task` waits in line for the member a held move named (QM-05): that move's fact
+    /// stands, naming the member it is assigned to. It is that member's, resting or not: never
+    /// given to its backup by the line, as a continuation is not.
+    pub(super) fn held_move_waits_for_its_member(&self, task: &Task) -> Result<bool, BoardError> {
+        Ok(self.ledger.task_refusal(task.id)?.is_some_and(|fact| {
+            matches!(fact.coverage, RefusalCoverage::Moved(by) if by != Party::Board)
+                && fact.to_member_id.is_some()
+                && fact.to_member_id == task.assignee
+        }))
+    }
+
+    /// Commits the reassignment of a task held for a usage or credit limit to the member named
+    /// (QM-05, QM-A32), once the hold's own stop is confirmed. In one change, kept whole or not
+    /// at all; it begins, joins and awaits no stop, launches nothing and calls no host.
+    ///
+    /// `run` is the hold's own run (its `member_id` the member it is held on, its `task_id` the
+    /// task), `to_member` the member named and `stage` the stage the request staged:
+    ///
+    /// 1. Under the board's turn the host checks the request with [`Board::may_assign_held`] and
+    ///    stages it with [`cf_ledger::Ledger::pending_handoff_stage`]: `HandoffRun::Join(run)` of
+    ///    the hold's own stop, `asked_by` the caller's party, its reply reserved when an `op_id`
+    ///    came with it, replacing (`expected_stage`) a pending or blocked stage of the task,
+    ///    whose reserved reply it finishes as superseded. The task's fact stays `held` (a
+    ///    blocked one takes the new stage).
+    /// 2. The hold's stop is proven (its proof recorded for `run`): in the staging transaction
+    ///    or, once a joined wait ended, back under the turn, the host calls this. Unproven, it
+    ///    calls [`Board::block_held_move`] instead.
+    ///
+    /// Before anything is written this checks again, as things are now: [`Board::may_assign_held`]
+    /// for the caller, the project, the task's owner, the hold and the member named; that the
+    /// task is still given to `run`'s member and the fact is that member's own on it; that the
+    /// task's stage is `stage`, current (not blocked, not After turn), from that member, to
+    /// `to_member`, asked by the caller; that `run` is the hold's latest stop and the stop the
+    /// stage joined; and that its proof is recorded, with no stop of that terminal unproven.
+    /// Any other request (stale, superseded, replaced for the same member, cancelled,
+    /// unauthorized, not held, blocked under its frozen stage, unproven, another member or run)
+    /// is refused, and nothing is written: no move, note, delivery or receipt.
+    ///
+    /// The move: what the held member had not read on the task is read, its conversation of it
+    /// kept for its history, and any older fact on the task ends (an origin it was moved from
+    /// before), so this move is the one the task shows. The task keeps its ID, `given_by`,
+    /// feature and needs; its route is cleared and it goes to the end of the named member's
+    /// line. The task's history keeps the move: the board's record of it, written to the held
+    /// member (read: nothing is brought to it), about the task as that member was given it,
+    /// saying who asked and whether it is given or waits in line. When the named member's slot
+    /// is free, it does not rest, and nothing the task needs is unfinished, the task is given at
+    /// once, with the move's re-brief; otherwise it waits in line, given to nobody now, and the
+    /// line's own pass gives it later to that member, with the same re-brief (`given_body`), never
+    /// to its backup while it rests. An open question of a member that held it is answered to
+    /// whoever holds it by this move (`carried_to`). A member coordinator that owns
+    /// the task is written the same line, unless it moved the task itself; the person is
+    /// written nothing. The held member's slot, freed, is given its next task in line, once, in
+    /// FIFO order, also when the member named shares it: never the task moved. Then
+    /// [`cf_ledger::Ledger::pending_handoff_finish`] ends the stage `Moved`: the fact becomes
+    /// `moved` to the member named, by the caller.
+    ///
+    /// `reply` is given when the stage reserved a reply, and only then: it makes the reply from
+    /// the task exactly as this change records it (assignee, state, the fact `moved`, and what it
+    /// waits behind, the work the freed slot was just given included), and that reply finishes
+    /// the reservation in the same change. Returns the task as recorded, and that reply.
+    pub fn move_held_task(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        run: &StopRun,
+        to_member: i64,
+        stage: i64,
+        reply: HeldReply<'_>,
+    ) -> Result<(Task, Option<String>), BoardError> {
+        self.ledger.atomic(|| {
+            let HeldMove { task, from, to, fact, stop } =
+                self.held_move_current(caller, project, run, to_member, stage)?;
+            let label = task_label(task.id);
+            if stop.proven_at_ms.is_none() || self.ledger.stop_unproven(from.id, Some(task.id))? {
+                return refused(format!("{label} was not moved: @{}'s terminal did not confirm its stop", from.name));
+            }
+            let now = self.now();
+            let owner = self.owner_of(&task)?;
+            // Nothing of it is the held member's any more: what it had not read, and its conversation.
+            let unread: Vec<i64> = self
+                .ledger
+                .unread_for_member(from.id)?
+                .into_iter()
+                .filter(|message| message.task_id == Some(task.id))
+                .map(|message| message.id)
+                .collect();
+            self.ledger.mark_read(&unread, now)?;
+            self.ledger.conversation_archive_one(from.id, task.id, now, true)?;
+            // An origin it was moved from before, or any older fact on it, is over: this move
+            // is the one it shows, and the only one left on it.
+            for member in self.ledger.all_members_in_project(project.id)? {
+                if member.id != from.id {
+                    self.ledger.refusal_end(member.id, Some(task.id))?;
+                }
+            }
+            if task.route.is_some() {
+                self.ledger.task_set_route(task.id, None)?;
+            }
+            self.ledger.task_set_assignee(task.id, Some(to.id), now)?;
+            self.new_round(task.id)?;
+            self.ledger.task_line_up(task.id, now)?;
+            // In line, it holds no slot: whether the named member's slot is free counts the others.
+            let given = self.ledger.task_dependencies_unfinished(task.id)?.is_empty()
+                && self.ledger.member_cooldown_active(to.id, now)?.is_none()
+                && self.slot_is_free(&to)?;
+            let there = if given {
+                "It finishes there.".to_owned()
+            } else {
+                format!("It waits in @{}'s line, and finishes there.", to.name)
+            };
+            let line = format!(
+                "{label} is moved from @{} to @{}, as {} asked: @{} could not run it ({}). {there}",
+                from.name,
+                to.name,
+                self.writer_name(caller.party())?,
+                from.name,
+                fact.heading
+            );
+            // The task's history keeps the move, whoever is told of it: the board's record, to
+            // the member it was held on, about the task as that member was given it. Read as it
+            // is written: that member's terminal of it is ended, and nothing is brought to it.
+            let record = self.send(
+                &NewMessage {
+                    project_id: task.project_id,
+                    to: Party::Member(from.id),
+                    from: Party::Board,
+                    task_id: Some(task.id),
+                    kind: MessageKind::Note,
+                    body: &line,
+                    reply_to: self.ledger.instructions(from.id, task.id)?.last().map(|told| told.id),
+                },
+                now,
+            )?;
+            self.ledger.mark_read(&[record.id], now)?;
+            if given {
+                self.ledger.task_set_state(task.id, TaskState::Queued, now)?;
+                let task = self.reread(task.id)?;
+                self.send(
+                    &NewMessage {
+                        project_id: task.project_id,
+                        to: Party::Member(to.id),
+                        from: task.given_by.map_or(Party::Person, Party::Member),
+                        task_id: Some(task.id),
+                        kind: MessageKind::Task,
+                        body: &self.held_moved_brief(&task, &from, record.id)?,
+                        reply_to: None,
+                    },
+                    now,
+                )?;
+            }
+            // A member coordinator is written the one line, unless it moved the task itself; the
+            // person never is (QM-05).
+            if matches!(owner, Party::Member(_)) && owner != caller.party() {
+                self.send(
+                    &NewMessage {
+                        project_id: task.project_id,
+                        to: owner,
+                        from: Party::Board,
+                        task_id: Some(task.id),
+                        kind: MessageKind::Note,
+                        body: &line,
+                        reply_to: None,
+                    },
+                    now,
+                )?;
+            }
+            // Its slot is free: its next task in line tries it, in FIFO order, in this change, also
+            // when it is the named member's own slot (the member it was held on is that member's
+            // backup). No other slot, and no other tier. Never the task moved: given above, or in
+            // line for the member named, whose move's fact is written only below, this pass
+            // cannot tell it waits for that member alone, and must not give it to the held one.
+            self.dispatch_next_for_slot_but(from.id, Some(task.id))?;
+            let said = self.finish_held_stage(task.id, stage, HandoffOutcome::Moved, reply, now)?;
+            Ok((self.reread(task.id)?, said))
+        })
+    }
+
+    /// Records a held task's reassignment as blocked (QM-A33): the hold's stop did not confirm
+    /// (its result unconfirmed, or its proof lost with no wait to join). The same request as
+    /// [`Board::move_held_task`], checked again the same way, with the stop the stage joined
+    /// unproven. In one change: the stage is kept, frozen, and the fact becomes `blocked` to the
+    /// member named, with its stage; the task stays where it is. Nothing else is written: no
+    /// note, no delivery. A later request moves it only under a new stage of its own, after
+    /// the proof. `reply`, as for [`Board::move_held_task`], from the task as recorded.
+    pub fn block_held_move(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        run: &StopRun,
+        to_member: i64,
+        stage: i64,
+        reply: HeldReply<'_>,
+    ) -> Result<(Task, Option<String>), BoardError> {
+        self.ledger.atomic(|| {
+            let HeldMove { task, from, stop, .. } = self.held_move_current(caller, project, run, to_member, stage)?;
+            if stop.proven_at_ms.is_some() {
+                return refused(format!(
+                    "{}'s move is not blocked: @{}'s terminal confirmed its stop",
+                    task_label(task.id),
+                    from.name
+                ));
+            }
+            let said = self.finish_held_stage(task.id, stage, HandoffOutcome::Blocked, reply, self.now())?;
+            Ok((self.reread(task.id)?, said))
+        })
+    }
+
+    /// [`Board::move_held_task`]'s and [`Board::block_held_move`]'s checks, before anything is
+    /// written: the request as it stands now.
+    fn held_move_current(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        run: &StopRun,
+        to_member: i64,
+        stage: i64,
+    ) -> Result<HeldMove, BoardError> {
+        let Some(task_id) = run.task_id else {
+            return refused("a held task is moved from the run of its own terminal");
+        };
+        let stale =
+            || refused(format!("{}'s move is no longer the one asked for: nothing was done", task_label(task_id)));
+        let to = self
+            .ledger
+            .member(to_member)?
+            .filter(|member| member.project_id == project.id && !member.left)
+            .ok_or_else(|| BoardError::NotFound(format!("no team member {to_member} is on this board")))?;
+        // The caller, the project, the task's owner, the hold, and the member named, as they are now.
+        let (task, named, fact) = self.may_assign_held(caller, project, task_id, &to.name)?;
+        if named.id != to.id || task.assignee != Some(run.member_id) || fact.member_id != run.member_id {
+            return stale();
+        }
+        let Some(staged) = self.ledger.pending_handoff_get(task_id)? else {
+            return stale();
+        };
+        if staged.stage_id != stage
+            || staged.from_member != run.member_id
+            || staged.to_member != to.id
+            || staged.asked_by != caller.party()
+            || staged.after_turn
+            || staged.blocked
+        {
+            return stale();
+        }
+        // Held, with no stage of its own; or blocked, under this new stage.
+        let own = match fact.coverage {
+            RefusalCoverage::Held(_) => fact.stage_id.is_none(),
+            RefusalCoverage::Blocked => fact.stage_id == Some(stage),
+            _ => false,
+        };
+        if !own {
+            return stale();
+        }
+        let Some(stop) = self
+            .ledger
+            .latest_stop(run.member_id, Some(task_id))?
+            .filter(|stop| stop.run == *run && staged.protection_id == Some(stop.id))
+        else {
+            return stale();
+        };
+        let from = self
+            .ledger
+            .member(run.member_id)?
+            .ok_or_else(|| BoardError::NotFound(format!("no team member {}", run.member_id)))?;
+        Ok(HeldMove { task, from, to, fact, stop })
+    }
+
+    /// Ends a held task's stage with `outcome`, finishing its reserved reply with what `reply`
+    /// makes of the task as the outcome records it, in the same change. With no `reply`, the
+    /// stage must have reserved none.
+    fn finish_held_stage(
+        &self,
+        task: i64,
+        stage: i64,
+        outcome: HandoffOutcome,
+        reply: HeldReply<'_>,
+        now: u64,
+    ) -> Result<Option<String>, BoardError> {
+        self.ledger.pending_handoff_finish_with(task, stage, outcome, now, || {
+            reply.map(|reply| reply(&self.reread(task)?)).transpose()
         })
     }
 
@@ -886,6 +1541,46 @@ impl Board {
         self.ledger.task_set_told(task.id, true)?;
         if matches!(trouble, Trouble::NotReached { .. }) {
             self.mark_what_did_not_arrive(member)?;
+        }
+        if matches!(trouble, Trouble::Refused { .. }) {
+            if let Some(fact) = self.ledger.refusal(member.id, Some(task.id))? {
+                if let RefusalCoverage::Held(why) = fact.coverage {
+                    let reason = match why {
+                        HeldWhy::NoBackup => "There is no backup.".to_owned(),
+                        HeldWhy::BackupLeft => "The backup left the team.".to_owned(),
+                        HeldWhy::BackupStopped => "The backup is stopped.".to_owned(),
+                        HeldWhy::BackupBusy(other) => format!("The backup is busy with {}.", task_label(other)),
+                        HeldWhy::BackupHeld(hold) => match hold {
+                            BackupHold::Model => "The backup's model is unavailable.",
+                            BackupHold::Errors => "The backup is on hold after repeated harness errors.",
+                            BackupHold::Other => "The backup has an unrecognised hold.",
+                        }
+                        .to_owned(),
+                        HeldWhy::AlreadyMoved => "This task has already moved to its backup.".to_owned(),
+                        HeldWhy::MoveNotCommitted | HeldWhy::AlreadySwapped => return Ok(false),
+                    };
+                    let label = task_label(task.id);
+                    let body = format!(
+                        "@{} holds {label} because its provider refused the turn ({}). {reason} \
+                         New tasks for this slot wait. Give {label} to another member with task assign {label} <member>, \
+                         or resume it on @{} by writing to it once it can run. Nothing will retry it on its own.",
+                        member.name, fact.heading, member.name
+                    );
+                    self.send(
+                        &NewMessage {
+                            project_id: member.project_id,
+                            to,
+                            from: Party::Board,
+                            task_id: Some(task.id),
+                            kind: MessageKind::Note,
+                            body: &body,
+                            reply_to: None,
+                        },
+                        self.now(),
+                    )?;
+                    return Ok(true);
+                }
+            }
         }
         let (reader_role, chief) = self.reader_of(to, member.project_id)?;
         self.send(
@@ -1070,6 +1765,10 @@ impl Board {
                 Party::Person
             };
             let has_backup = member.role == MemberRole::Lead
+                && !self
+                    .ledger
+                    .refusal(member.id, None)?
+                    .is_some_and(|f| matches!(f.coverage, RefusalCoverage::Held(_)))
                 && self.ledger.backup_of(member.id)?.is_some_and(|b| !b.left && !b.stopped);
             self.send(
                 &NewMessage {
@@ -1117,6 +1816,18 @@ impl Board {
                 self.now(),
             )?;
             Ok(true)
+        })
+    }
+
+    /// Only a blocked automatic exchange needs attention from the person.
+    pub fn tell_blocked_exchange(&self, id: i64) -> Result<(), BoardError> {
+        self.ledger.atomic(|| -> Result<(), BoardError> {
+            if self.ledger.refusal(id, None)?.is_some_and(|r| r.coverage == RefusalCoverage::Blocked)
+                && self.ledger.refusal_mark_told(id)? {
+                self.tell_person_terminal_note(id, None, |m, _, _| format!(
+                    "@{} has not switched to its backup because its terminal did not confirm its stop. Stop the member again before starting it.",m.name))?;
+            }
+            Ok(())
         })
     }
 

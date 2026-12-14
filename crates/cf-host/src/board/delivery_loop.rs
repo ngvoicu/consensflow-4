@@ -69,7 +69,7 @@ impl LivePane {
             && self.read_this_turn.is_none()
             && self.early_read.is_none()
             && self.submitted_after.is_none()
-            && self.quota_error_until_ms.is_none()
+            && !self.quota_recover_now
             && !self.quota_recover_on_unread
             && !self.telling.in_turn()
             && matches!(self.telling.state(), Some(ProgramState::Idle | ProgramState::Done))
@@ -97,7 +97,7 @@ impl LivePane {
             && self.early_read.is_none()
             && self.read_this_turn.is_none()
             && self.submitted_after.is_none()
-            && self.quota_error_until_ms.is_none()
+            && !self.quota_recover_now
             && !self.quota_recover_on_unread
             && matches!(telling.state(), Some(ProgramState::Idle | ProgramState::Done))
             && (telling.at_rest(now) || line_waits())
@@ -198,9 +198,6 @@ impl BoardRuntime {
         };
         let mut any_in_turn = false;
         let mut file_doors = Vec::new();
-        // The earliest end of a spent quota's rest that a terminal left in its error waits for
-        // (board clock), whether or not anything waits in line for it.
-        let mut quota_error_until: Option<EpochMs> = None;
         // The earliest end of a rest that alone keeps a terminal whose board link is lost from
         // being started again, or a first attempt from going (the same clock), by what the pass
         // that was just made found.
@@ -213,9 +210,6 @@ impl BoardRuntime {
                 };
                 if live.telling.in_turn() {
                     any_in_turn = true;
-                }
-                if let Some(at) = live.quota_error_until_ms {
-                    quota_error_until = Some(quota_error_until.map_or(at, |was| was.min(at)));
                 }
                 if let Some(at) = slot.link_rest_until {
                     link_rest_until = Some(link_rest_until.map_or(at, |was| was.min(at)));
@@ -274,11 +268,11 @@ impl BoardRuntime {
             let wait_ms = until_ms.saturating_sub(self.wall_now());
             consider(Instant::now() + Duration::from_millis(wait_ms));
         }
-        // Kept by the board's wall clock too. Each pass takes every one that is due
-        // ([`Self::quota_recoveries_due`]), or finds it anew ([`Self::lost_links_due`],
+        // Kept by the board's wall clock too. Each pass finds it anew ([`Self::lost_links_due`],
         // [`Self::step_at`]), so one in the past never wakes a pass again and again. One that
-        // ended since the pass that found it wakes one at once.
-        for until_ms in [quota_error_until, link_rest_until].into_iter().flatten() {
+        // ended since the pass that found it wakes one at once. No quota refusal sets a time
+        // here: nothing restarts refused work by a clock (`QM-11`).
+        if let Some(until_ms) = link_rest_until {
             let wait_ms = until_ms.saturating_sub(self.wall_now());
             consider(Instant::now() + Duration::from_millis(wait_ms));
         }
@@ -456,30 +450,185 @@ impl BoardRuntime {
         self.stop_guard_end(taken.key, &taken.pane_id, taken.run_gen, gone);
     }
 
-    /// The terminals left in a spent quota's error whose quota has reset, to be started again on
-    /// their conversations now ([`Self::recover_after_quota_rest`]): each with something to
-    /// read, or holding a task under way (a worker cut off in the middle of its turn, which is
-    /// written one line as it starts again). Each that is due (or waits for something unread,
-    /// `quota_recover_on_unread`) is taken here, whatever comes of it, so it is tried once for
-    /// the refusal that set it. Passed over (and forgotten): a terminal no longer in its error,
-    /// and one of a member gone, stopped or of a paused project. One whose member still rests
-    /// (a later refusal on the same quota bucket made the rest longer) is looked at again when
-    /// that rest ends; one with nothing to read and no task under way (a Chief's or a lead's,
-    /// whose workers' results and questions come later) waits for the first thing that arrives.
+    pub(super) fn fresh_for_seat(&self, key: PaneKey) -> bool {
+        let through = self.slots().get(&key).and_then(|s| s.refused_through);
+        through.is_none_or(|last| self.newest_for_retry(key).ok().flatten().is_some_and(|n| n > last))
+    }
+
+    /// The newest message waiting in `key`'s terminal, as a retry is measured: a seat's all, a
+    /// task's its own.
+    pub(super) fn newest_for_retry(&self, key: PaneKey) -> Result<Option<i64>, BoardError> {
+        match key.task {
+            None => Ok(self.board.ledger().newest_unread(key.member)?),
+            Some(_) => self.board.newest_unread(key.member, key.task),
+        }
+    }
+
+    /// The caller holds the turn. A new message may retry a standing seat
+    /// without ending its incident, or a worker's task in its live rate error
+    /// (`QM-06`): that terminal, `only`. The person's Start takes the first of the
+    /// member's that waits for one. Never consume a backlog as a new request.
+    pub(super) fn take_seat_retry(
+        &self,
+        member: &Member,
+        only: Option<PaneKey>,
+    ) -> Result<Option<cf_ledger::StopRun>, BoardError> {
+        let ledger = self.board.ledger();
+        let keys = only.map_or_else(|| self.keys_of(member), |key| vec![key]);
+        let (key, pane) = {
+            let slots = self.slots();
+            let found = keys.into_iter().find_map(|key| {
+                let slot = slots.get(&key).filter(|s| s.refused_through.is_some())?;
+                Some((key, slot.live.as_ref()?))
+            });
+            let Some((key, live)) = found else { return Ok(None) };
+            if live.telling.in_turn() || live.command_running || live.refusal_check || live.error_check {
+                return Err(refused("the terminal is busy"));
+            }
+            (key, live.pane_id.clone())
+        };
+        let gate = self.input_owner.gate(&pane);
+        let _held = gate.try_lock().map_err(|_| refused("the terminal is receiving input"))?;
+        if member.left
+            || member.stopped
+            || self.is_paused(member.project_id)
+            || self.closing.load(std::sync::atomic::Ordering::SeqCst)
+            || ledger.switch_of(member.id)?.is_some()
+        {
+            return Err(refused("its terminal cannot be retried now"));
+        }
+        let newest = self.newest_for_retry(key)?.unwrap_or(0);
+        let (run, _) = self.detach_protected(key, &pane, |run| Ok(ledger.protect_stop(run)?))?;
+        self.slots().entry(key).or_default().refused_through = Some(newest);
+        Ok(Some(run))
+    }
+
+    /// The retry's run, ended off the turn, looked at with the turn again. Only its own confirmed
+    /// end, with the retry still eligible, lets it start ([`Self::start_retried`]). It keeps
+    /// waiting for a newer message (`refused_through`) until a start succeeds, so that nothing
+    /// tries it again by itself. Errors name the task of a task's terminal.
+    pub(super) fn finish_seat_retry(
+        &self,
+        member: &Member,
+        run: &cf_ledger::StopRun,
+        gone: bool,
+    ) -> Result<(), BoardError> {
+        let key = PaneKey { member: run.member_id, task: run.task_id };
+        let named = |why: &str| match key.task {
+            Some(task) => refused(format!("{}'s terminal: {why}", cf_proto::board::task_label(task))),
+            None => refused(why),
+        };
+        self.stop_guard_end(key, &run.pane_id, run.run_gen, gone);
+        if !gone || self.start_blocked(key).is_some() {
+            self.slots().entry(key).or_default().start_error = Some(lifecycle::STOP_NOT_CONFIRMED.into());
+            return Err(named(lifecycle::STOP_NOT_CONFIRMED));
+        }
+        // Its run in that error is over.
+        self.slots().entry(key).or_default().rate_limited = false;
+        let ledger = self.board.ledger();
+        if self.is_paused(member.project_id)
+            || self.closing.load(std::sync::atomic::Ordering::SeqCst)
+            || ledger.member(member.id)?.as_ref() != Some(member)
+            || ledger.switch_of(member.id)?.is_some()
+            || !ledger.latest_stop(member.id, key.task)?.is_some_and(|p| p.run == *run && p.proven_at_ms.is_some())
+            || self.slots().get(&key).is_none_or(|s| s.live.is_some() || s.refused_through.is_none())
+        {
+            return Err(named("its retry was superseded"));
+        }
+        Ok(())
+    }
+
+    /// After a retry's confirmed stop and its recheck ([`Self::finish_seat_retry`]): `key`'s
+    /// terminal started once, as any start, with a fresh grant. A worker's task begins its new
+    /// round ([`cf_engine::Board::started_again`]) only with a start that succeeded; one that
+    /// fails changes nothing more and is not tried again by itself. Says why it did not come up.
+    pub(super) fn start_retried(
+        self: &Arc<Self>,
+        member: &Member,
+        key: PaneKey,
+        pre_conv: lifecycle::ConvCheck,
+    ) -> Option<String> {
+        self.start_pane_with(member, key, None, pre_conv);
+        let failed = self
+            .slots()
+            .get(&key)
+            .filter(|slot| slot.live.is_none())
+            .map(|slot| slot.start_error.clone().unwrap_or_else(|| "terminal failed to start".to_owned()));
+        if failed.is_none() {
+            warn_err("started_again", self.board.started_again(member.id, key.task));
+        }
+        failed
+    }
+
+    /// Only a new arrival authorizes the retry. It is started once, here, after its run's
+    /// confirmed end and a recheck, including a Stop or Close.
+    pub(super) fn waiting_seat(self: &Arc<Self>, key: PaneKey) -> bool {
+        if self.slots().get(&key).is_none_or(|s| s.refused_through.is_none()) {
+            return false;
+        }
+        if !self.fresh_for_seat(key) {
+            return true;
+        }
+        let Ok(_turn) = self.turn.try_lock() else {
+            self.turn_contended.store(true, std::sync::atomic::Ordering::Release);
+            return true;
+        };
+        let Ok(Some(member)) = self.board.ledger().member(key.member) else { return true };
+        if !self.fresh_for_seat(key) || self.start_blocked(key).is_some() {
+            return true;
+        }
+        match self.take_seat_retry(&member, Some(key)) {
+            Ok(Some(run)) => {
+                let me = Arc::clone(self);
+                self.rt.spawn_blocking(move || me.retry_taken_seat(&member, key, &run));
+                true
+            }
+            Ok(None) => false,
+            Err(_) => true,
+        }
+    }
+
+    /// Off the turn, holding nothing: the run a new message's retry took
+    /// ([`Self::take_seat_retry`]) ended, that run alone, and the retry finished with the turn
+    /// again ([`Self::finish_seat_retry`]).
+    pub(super) fn retry_taken_seat(self: &Arc<Self>, member: &Member, key: PaneKey, run: &cf_ledger::StopRun) {
+        let gone = self.end_protected_run(run);
+        let pre_conv = lifecycle::ConvCheck::from(gone.then(|| self.check_conversation_off_turn(key)).flatten());
+        let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let failed = match self.finish_seat_retry(member, run, gone) {
+            Err(why) => Some(why.to_string()),
+            Ok(()) => self.start_retried(member, key, pre_conv),
+        };
+        if let Some(why) = failed {
+            // The message keeps its receipt and its place; its terminal shows why.
+            tracing::warn!(member_id = key.member, task_id = key.task, %why, "retry on a new message");
+        }
+        self.announce(key.member);
+        self.wake.notify_one();
+    }
+
+    /// The terminals left in their error that the person's Try again asked for, to be started
+    /// again on their conversations now ([`Self::recover_after_quota_rest`]): each with something
+    /// to read, or holding a task under way (a worker cut off in the middle of its turn, which is
+    /// written one line as it starts again). Each that is due (`quota_recover_now`, or waiting
+    /// for something unread, `quota_recover_on_unread`) is taken here, whatever comes of it, so
+    /// it is tried once for that Try again. Passed over (and forgotten): a terminal no longer in
+    /// its error, one of a member gone, stopped or of a paused project, and one whose member is
+    /// on an operative hold: it is not armed again, for no timer restarts it (`QM-11`). One with
+    /// nothing to read and no task under way (a Chief's or a lead's, whose workers' results and
+    /// questions come later) waits for the first thing that arrives.
     pub(super) fn quota_recoveries_due(&self) -> Vec<(PaneKey, String)> {
-        let now = self.wall_now();
         let due: Vec<(PaneKey, String)> = {
             let mut slots = self.slots();
             slots
                 .iter_mut()
                 .filter_map(|(key, slot)| {
                     let live = slot.live.as_mut()?;
-                    let due = live.quota_error_until_ms.is_some_and(|at| at <= now) || live.quota_recover_on_unread;
+                    let due =
+                        std::mem::take(&mut live.quota_recover_now) | std::mem::take(&mut live.quota_recover_on_unread);
                     if !due {
                         return None;
                     }
-                    live.quota_error_until_ms = None;
-                    live.quota_recover_on_unread = false;
                     (live.telling.state() == Some(ProgramState::Error)).then(|| (*key, live.pane_id.clone()))
                 })
                 .collect()
@@ -498,10 +647,7 @@ impl BoardRuntime {
             }
             match self.board.active_cooldown(member.id) {
                 Ok(None) => {}
-                Ok(Some(rest)) => {
-                    self.quota_rearm(key, &pane_id, EpochMs::from_raw(rest.until_ms));
-                    continue;
-                }
+                Ok(Some(_)) => continue,
                 Err(err) => {
                     tracing::warn!(member_id = member.id, error = %err, "quota recovery: cooldown unread");
                     continue;
@@ -513,29 +659,13 @@ impl BoardRuntime {
             }
             let mut slots = self.slots();
             let live = slots.get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| {
-                live.pane_id == pane_id
-                    && live.quota_error_until_ms.is_none()
-                    && live.telling.state() == Some(ProgramState::Error)
+                live.pane_id == pane_id && !live.quota_recover_now && live.telling.state() == Some(ProgramState::Error)
             });
             if let Some(live) = live {
                 live.quota_recover_on_unread = true;
             }
         }
         recover
-    }
-
-    /// Sets `key`'s terminal, while it is still `pane_id` and nothing set it anew, to be looked
-    /// at again as its member's rest ends at `until_ms`.
-    fn quota_rearm(&self, key: PaneKey, pane_id: &str, until_ms: EpochMs) {
-        let mut slots = self.slots();
-        let live = slots
-            .get_mut(&key)
-            .and_then(|slot| slot.live.as_mut())
-            .filter(|live| live.pane_id == pane_id && live.quota_error_until_ms.is_none());
-        if let Some(live) = live {
-            live.quota_error_until_ms = Some(until_ms);
-            live.quota_recover_on_unread = false;
-        }
     }
 
     /// Whether `key` is a task's terminal of a member that takes tasks, and that task is held by
@@ -555,49 +685,70 @@ impl BoardRuntime {
                 .is_some_and(|task| task.assignee == Some(member.id) && task.state == cf_proto::TaskState::Working)
     }
 
-    /// Ends a terminal left in a spent quota's error once its rest is over, so that the next
-    /// pass starts it again on its conversation ([`Self::start_for`]) and it reads what waits
-    /// for it; a worker cut off in the middle of its task, with nothing to read there, is
-    /// written one line about it (`Board::started_again`) once its terminal is ended. Looked at
-    /// again under a short hold of the board's turn (nothing the person does comes between the
-    /// look and itself), then ended with the turn let go, and only while `pane_id` is still the
-    /// pane there: a terminal the person started again meanwhile is never ended, nor written
-    /// to. A member that rests again is looked at again when that rest ends. Says whether it
-    /// was ended.
+    /// Ends a terminal left in its error that the person's Try again, or a new message after it,
+    /// asked for ([`Self::quota_recoveries_due`]), so that the next pass starts it again on its
+    /// conversation ([`Self::start_for`]) and it reads what waits for it; a worker cut off in
+    /// the middle of its task, with nothing to read there, is written one line about it
+    /// (`Board::started_again`) once its terminal's end is proven. Its run is taken as any
+    /// protected stop's (T-700): under the board's turn and its input's gate, only while
+    /// `pane_id` is still the pane there with its own grant ([`Self::detach_protected`]), so a
+    /// terminal the person started again meanwhile is never ended, nor written to. It is ended
+    /// with neither held ([`Self::end_protected_run`]), and looked at under the turn again: only
+    /// its own end, confirmed and proven, with the member still to be started there, lets
+    /// anything be started there. One not confirmed keeps its terminal held by its stop, and all
+    /// else as it was. A member on an operative hold is let be, and not armed again: no timer
+    /// reaches here (`QM-11`). Says whether it was ended and may be started again.
     pub(super) fn recover_after_quota_rest(&self, key: PaneKey, pane_id: &str) -> bool {
-        let detached = {
+        let ledger = self.board.ledger();
+        // Whether `member` may be started again in `key`'s terminal: asked before its run is
+        // taken, and again once its end is confirmed.
+        let may_start = |member: &Member| {
+            !member.left
+                && !member.stopped
+                && !self.is_paused(member.project_id)
+                && !self.closing.load(std::sync::atomic::Ordering::SeqCst)
+                && self.start_blocked(key).is_none()
+                && !self.task_awaits_recovery(key)
+                && matches!(self.board.active_cooldown(member.id), Ok(None))
+                && (self.next_unread(key).is_some() || self.holds_working_task(member, key))
+        };
+        let run = {
             let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
-                return false;
-            }
             let still = self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| {
                 live.pane_id == pane_id && !live.command_running && live.telling.state() == Some(ProgramState::Error)
             });
-            let Ok(Some(member)) = self.board.ledger().member(key.member) else {
+            let Ok(Some(member)) = ledger.member(key.member) else {
                 return false;
             };
-            if !still || member.left || member.stopped || self.is_paused(member.project_id) {
+            if !still || !may_start(&member) {
                 return false;
             }
-            match self.board.active_cooldown(member.id) {
-                Ok(None) => {}
-                Ok(Some(rest)) => {
-                    self.quota_rearm(key, pane_id, EpochMs::from_raw(rest.until_ms));
+            let gate = self.input_owner.gate(pane_id);
+            let Ok(_held) = gate.try_lock() else {
+                return false;
+            };
+            match self.detach_protected(key, pane_id, |run| Ok(ledger.protect_stop(run)?)) {
+                Ok((run, _)) => run,
+                Err(error) => {
+                    tracing::warn!(member_id = key.member, task_id = key.task, %error, "quota recovery: run not taken");
                     return false;
                 }
-                Err(_) => return false,
             }
-            if self.next_unread(key).is_none() && !self.holds_working_task(&member, key) {
-                return false;
-            }
-            let Some(live) =
-                self.slots().get_mut(&key).and_then(|slot| slot.live.take_if(|live| live.pane_id == pane_id))
-            else {
-                return false;
-            };
-            self.detach_pane(key, Some(live))
         };
-        self.end_taken_pane(key, detached);
+        let gone = self.end_protected_run(&run);
+        let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.stop_guard_end(key, &run.pane_id, run.run_gen, gone);
+        let proven = ledger
+            .latest_stop(key.member, key.task)
+            .ok()
+            .flatten()
+            .is_some_and(|p| p.run == run && p.proven_at_ms.is_some());
+        let Ok(Some(member)) = ledger.member(key.member) else {
+            return false;
+        };
+        if !gone || !proven || self.slots().get(&key).is_some_and(|slot| slot.live.is_some()) || !may_start(&member) {
+            return false;
+        }
         tracing::info!(
             member_id = key.member,
             task_id = key.task,
@@ -620,20 +771,19 @@ impl BoardRuntime {
         true
     }
 
-    /// The person's "Try again now" (`MemberStart`) for `members`, their rests just cleared: a
-    /// terminal of theirs left in its error is started again by the next pass
-    /// ([`Self::quota_recoveries_due`]): one on a spent quota not at its reset, and one on credit
-    /// spent or another error, which is never started again by itself, now that the person asks.
-    pub(super) fn quota_recovery_now(&self, members: &[i64]) {
+    /// The person's Try again (`MemberStart`) for `member`, its own hold just cleared: a terminal
+    /// of its left in its error, which is never started again by itself, is started again by the
+    /// next pass ([`Self::quota_recoveries_due`]), once. Its own terminals only: no sibling's
+    /// (`QM-11`). Not one that waits for its own retry (`refused_through`): a refused seat, or a
+    /// worker in its rate error, is retried only by its own Start or a new message
+    /// ([`Self::take_seat_retry`]).
+    pub(super) fn quota_recovery_now(&self, member: i64) {
         let mut slots = self.slots();
-        for (key, slot) in slots.iter_mut().filter(|(key, _)| members.contains(&key.member)) {
-            if let Some(live) = slot
-                .live
-                .as_mut()
-                .filter(|live| live.quota_error_until_ms.is_some() || live.telling.state() == Some(ProgramState::Error))
-            {
+        let due = slots.iter_mut().filter(|(key, slot)| key.member == member && slot.refused_through.is_none());
+        for (key, slot) in due {
+            if let Some(live) = slot.live.as_mut().filter(|live| live.telling.state() == Some(ProgramState::Error)) {
                 tracing::debug!(member_id = key.member, task_id = key.task, "quota recovery due now");
-                live.quota_error_until_ms = Some(EpochMs::from_raw(0));
+                live.quota_recover_now = true;
             }
         }
     }
@@ -804,10 +954,11 @@ impl BoardRuntime {
         // Expired operation receipts: on the first pass, then once an hour of uptime.
         self.prune_receipts_when_due();
         self.give_after_rest();
-        // A terminal left in a spent quota's error, its rest over, is ended off this pass and
-        // the board's turn, and a later pass starts it again on its conversation. Not told
-        // anything by this pass meanwhile. One that was not ended after all, with something to
-        // read, has a pass of its own: what this one passed over is not left waiting.
+        // A terminal left in its error that Try again asked for is ended off this pass and the
+        // board's turn, and a later pass starts it again on its conversation. Not told anything
+        // by this pass meanwhile. One that was not ended after all, with something to read, has
+        // a pass of its own: what this one passed over is not left waiting. No timer brings one
+        // here (`QM-11`).
         let mut recovering = HashSet::new();
         for (key, pane_id) in self.quota_recoveries_due() {
             recovering.insert(key);
@@ -855,21 +1006,17 @@ impl BoardRuntime {
         for (member_id, _) in self.board.ledger().switches().unwrap_or_default() {
             self.switch_when_at_rest(member_id);
         }
-        // A manual worker backup move (`cf4 team use-backup` without `--now`) waiting for rest.
-        let deferred_moves: Vec<PaneKey> = self
-            .slots()
-            .iter()
-            .filter(|(key, slot)| key.task.is_some() && slot.move_to_backup_at_rest.is_some())
-            .map(|(key, _)| *key)
-            .collect();
-        for key in deferred_moves {
-            self.move_worker_to_backup_at_rest(key);
-        }
-        // A Chief or a lead changed within its harness, once its terminal is at rest.
+        // A manual worker backup move (`cf4 team use-backup` without `--now`) waiting for its
+        // terminal's turn, as the ledger keeps it: before any ordinary start of this pass.
+        self.after_turn_moves();
+        // A Chief or a lead changed within its harness, once its terminal is at rest; and one
+        // whose terminal that change ended, once that end is looked at.
         let changed: Vec<i64> = self
             .slots()
             .iter()
-            .filter(|(key, slot)| key.task.is_none() && slot.change_at_rest)
+            .filter(|(key, slot)| {
+                key.task.is_none() && (slot.change_at_rest || slot.changing.as_ref().is_some_and(|c| !c.waiting))
+            })
             .map(|(key, _)| key.member)
             .collect();
         for member_id in changed {
@@ -883,7 +1030,11 @@ impl BoardRuntime {
                 continue;
             };
             for key in self.keys_of(&member) {
-                if recovering.contains(&key) || self.next_unread(key).is_none() {
+                if recovering.contains(&key)
+                    || self.next_unread(key).is_none()
+                    || self.task_awaits_recovery(key)
+                    || self.waiting_seat(key)
+                {
                     continue;
                 }
                 let has_pane = self.slots().get(&key).is_some_and(|slot| slot.live.is_some());
@@ -903,6 +1054,11 @@ impl BoardRuntime {
     /// came of it, or the terminal could not be started. Reasons that wait on the person, on
     /// work under way or on a moment passing are not this.
     pub(super) fn tell_of_what_did_not_arrive(&self, key: PaneKey) {
+        if self.task_awaits_recovery(key)
+            || self.slots().get(&key).is_some_and(|s| s.refused_through.is_some() || s.exchange.is_some())
+        {
+            return;
+        }
         let newest = self.next_unread(key);
         let Ok(Some(member)) = self.board.ledger().member(key.member) else {
             return;
@@ -1005,7 +1161,8 @@ impl BoardRuntime {
         if member.stopped
             || self.is_paused(member.project_id)
             || !matches!(ledger.project(member.project_id), Ok(Some(_)))
-            || key.task.is_some_and(|task| !matches!(ledger.pending_handoff_get(task), Ok(None)))
+            || self.task_awaits_recovery(key)
+            || ledger.stop_unproven(key.member, key.task).unwrap_or(true)
             || !matches!(ledger.switch_of(key.member), Ok(None))
             || !matches!(ledger.turn_under_way(key.member), Ok(None))
         {
@@ -1045,7 +1202,11 @@ impl BoardRuntime {
             let Some(live) = slots.get(&key).and_then(|slot| slot.live.as_ref()) else {
                 return;
             };
-            if live.command_running || live.refusal_check || live.error_check {
+            if slots.get(&key).is_some_and(|s| s.refused_through.is_some())
+                || live.command_running
+                || live.refusal_check
+                || live.error_check
+            {
                 return;
             }
             // Avoid even the contention timer for held runs. A stale line still
@@ -1095,7 +1256,8 @@ impl BoardRuntime {
             let mut slots = self.slots();
             let Some(slot) = slots.get_mut(&key) else { return };
             let Some(live) = slot.live.as_mut().filter(|live| live.pane_id == pane_id) else { return };
-            if live.run_gen() != run.as_ref().map(|(generation, ..)| *generation)
+            if slot.refused_through.is_some()
+                || live.run_gen() != run.as_ref().map(|(generation, ..)| *generation)
                 || run.as_ref().is_some_and(|(_, role, grant)| {
                     live.grant != *grant || live.link.as_ref().is_none_or(|link| link.role != *role)
                 })

@@ -249,7 +249,7 @@ export function StackDialog({ title, tasks, members = [], onOpen, onClose }: {
   onOpen: (task: TaskView) => void;
   onClose: () => void;
 }) {
-  const nowMs = useCooldownNow(members, 30_000, tasks);
+  const nowMs = useCooldownNow(members, tasks);
   return (
     <Dialog labelledBy="stack-title" onClose={onClose}>
       <div className="dialog-form">

@@ -129,61 +129,48 @@ fn matrix_6_harnesses_x_11_roles_x_own_hands_x_batch_shim() {
                 };
                 let brief = cf_engine::text::role_brief(&name, role, own_hands, &ALL_ROLES, channel);
 
-                // 1. Prompt invariants: exact identity, the single shared-folder git-safety rule (`#16`),
-                //    top-of-prompt own_hands rule.
-                for clause in [
-                    "per-task worktrees unless explicitly asked",
-                    "Do not switch branches while another teammate is actively editing this folder",
-                    "When committing, leave out files a teammate is still changing",
-                    "resetting, stashing, or cleaning",
-                ] {
-                    assert!(brief.contains(clause), "{id}/{role:?}: role brief must include shared-folder {clause:?}");
+                // 1. Prompt invariants: exact identity, no shared-folder or Git rule (built-in Shared
+                //    is empty), and the Chief's own-hands sentence at the top of its prompt.
+                assert!(
+                    brief.starts_with(&format!("You are **@{name}**, ")),
+                    "{id}/{role:?}: brief must open with handle @{name}:\n{brief}"
+                );
+                for gone in ["## Shared folder", "worktree", "switch branches", "When committing", "OPERATING RULE"] {
+                    assert!(!brief.contains(gone), "{id}/{role:?}/own_hands={own_hands}: brief holds {gone:?}");
                 }
-                if role.coordinates() {
-                    assert!(
-                        !brief.contains("commit, push") && !brief.contains("No worktrees, branches, or merges"),
-                        "{id}/{role:?}/own_hands={own_hands}: coordinator brief must not forbid normal git operations"
-                    );
-                    if !(role.has_own_hands() && own_hands) {
-                        assert!(
-                            brief.contains("normal git operations (branch, commit, merge, push)"),
-                            "{id}/{role:?}: delegating coordinator must keep git operations its own call"
-                        );
-                    }
-                }
-                if role != MemberRole::Chief {
-                    assert!(brief.contains(&format!("@{name}")), "{id}/{role:?}: brief must name handle @{name}");
-                } else {
+                assert!(
+                    !brief.to_ascii_lowercase().contains("git"),
+                    "{id}/{role:?}: brief must give no Git instructions"
+                );
+                if role == MemberRole::Chief {
                     assert!(brief.contains("the Chief"), "{id}/chief: brief must name the Chief");
                 }
+                let off = "Delegate project implementation, releases and deployments to your team through the \
+                           ConsensFlow board.";
+                let on = "Perform the work yourself. Delegate only when explicitly requested by the user.";
                 if role.has_own_hands() {
                     let top: String = brief.chars().take(900).collect();
-                    let top_lower = top.to_ascii_lowercase();
+                    let (said, unsaid) = if own_hands { (on, off) } else { (off, on) };
                     assert!(
-                        top_lower.contains("own hands"),
-                        "{id}/{role:?}/own_hands={own_hands}: own-hands rule must be promoted to top of prompt:\n{top}"
+                        top.contains(said),
+                        "{id}/{role:?}/own_hands={own_hands}: own-hands sentence must be at the top of the prompt:\n{top}"
                     );
-                    if !own_hands {
+                    assert!(
+                        !brief.contains(unsaid) && !brief.contains("yourself or with"),
+                        "{id}/{role:?}/own_hands={own_hands}: must never contradict its own-hands sentence"
+                    );
+                } else {
+                    assert!(
+                        !brief.contains(on) && !brief.contains(off),
+                        "{id}/{role:?}: only the Chief is given an own-hands sentence"
+                    );
+                    if role == MemberRole::Lead {
+                        let top: String = brief.chars().take(1000).collect();
                         assert!(
-                            !brief.contains("yourself or with"),
-                            "{id}/{role:?}/own_hands=false: must never contain self-contradictory 'yourself or with'"
-                        );
-                        assert!(
-                            top_lower.contains("off") || top_lower.contains("do not"),
-                            "{id}/{role:?}/own_hands=false: top rule must forbid direct work:\n{top}"
-                        );
-                    } else {
-                        assert!(
-                            top_lower.contains("on") || top_lower.contains("yourself"),
-                            "{id}/{role:?}/own_hands=true: top rule must permit direct work:\n{top}"
+                            top.contains("Delegate implementation, releases and deployments to your team"),
+                            "{id}/Lead: brief must always delegate:\n{top}"
                         );
                     }
-                } else if role == MemberRole::Lead {
-                    let top: String = brief.chars().take(1000).collect();
-                    assert!(
-                        top.to_ascii_lowercase().contains("delegate") && !brief.contains("own hands is on"),
-                        "{id}/Lead: brief must always delegate:\n{top}"
-                    );
                 }
 
                 // 2. Role-appropriate MCP tool catalog invariants.
@@ -280,16 +267,13 @@ fn matrix_6_harnesses_x_11_roles_x_own_hands_x_batch_shim() {
                             assert!(!spec.args.iter().any(|a| a == "--append-system-prompt" || a.contains(&brief)));
                         }
                         "pi" | "devin" | "muse" | "agy" => {
-                            // File/hook/rule based harnesses always write their brief inside launch files
-                            // or fall back cleanly without bloating argv.
-                            let brief_in_files = spec
-                                .files
-                                .iter()
-                                .any(|f| f.contents.contains("ConsensFlow") || f.contents.contains("cf4"));
+                            // File/hook/rule based harnesses write the whole brief inside a launch file
+                            // (pi and muse as the file itself, agy after its rule's front matter), or
+                            // fall back cleanly to first-inbox delivery without bloating argv.
                             if spec.briefed {
                                 assert!(
-                                    brief_in_files || spec.args.iter().any(|a| a.contains(&name)),
-                                    "{id}/{role:?}: briefed=true harness must place brief in launch files or args"
+                                    spec.files.iter().any(|f| f.contents.contains(&brief)),
+                                    "{id}/{role:?}: briefed=true harness must place its whole brief in a launch file"
                                 );
                             }
                         }
@@ -307,11 +291,12 @@ fn standin_board_lifecycle_exercises_all_11_roles_own_hands_fifo_after_ask_rewor
     let scene = Scene::new(Door::TypedLine);
 
     // 1. Chief (checks T-1 when lead finishes), Lead (opens T-1, finishes T-1), and all taking roles.
-    scene.member(
-        "chief",
-        "chief",
-        &["cf4 inbox && cf4 task check T-1 'Verified all role outputs and tests.'", "cf4 inbox", "cf4 inbox"],
-    );
+    // The Chief's turns are taken by its messages in the order they reach it: w1's question may
+    // come before lead1's result, as a standing seat's turn end is first looked at for a
+    // refusal (`QM-A12`, `QM-A13`). So each turn reads, and checks T-1 on the one bringing it.
+    let chief_turn = "cf4 inbox | grep -F 'result from lead1 · T-1' > /dev/null \
+                      && cf4 task check T-1 'Verified all role outputs and tests.'";
+    scene.member("chief", "chief", &[chief_turn; 6]);
     scene.member(
         "lead1",
         "lead",

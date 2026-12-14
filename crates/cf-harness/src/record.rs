@@ -379,12 +379,13 @@ pub(crate) fn text_of<'a>(value: Option<&'a Value>, name: &str) -> Option<&'a st
     field(value, name).and_then(Value::as_str)
 }
 
-/// What a provider refused a turn for, as its harness's record says it: why a team member
-/// cannot go on with its task, and its work goes to its backup.
+/// What a provider refused a turn for, as its harness's record says it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refused {
-    /// A usage or rate limit, which resets with time.
-    Quota,
+    /// Explicit exhaustion of a usage allowance.
+    Usage,
+    /// A throttle, without evidence of a spent allowance.
+    Rate,
     /// The account's credit or billing: nothing but the person resets it.
     Credits,
     /// The configured model was moved, deprecated, retired, or is unavailable on this account.
@@ -410,7 +411,7 @@ impl Refusal {
     /// `at_ms`. None where it is no refusal.
     pub fn of(status: Option<u16>, code: Option<&str>, words: &str, at_ms: Option<u64>) -> Option<Self> {
         let refused = refused_for(status, code, words)?;
-        let resets_at_ms = at_ms.filter(|_| refused == Refused::Quota).and_then(|at| resets_in_ms(words, at));
+        let resets_at_ms = at_ms.filter(|_| refused == Refused::Usage).and_then(|at| resets_in_ms(words, at));
         Some(Self { refused, said: one_line(words), at_ms, resets_at_ms })
     }
 }
@@ -456,7 +457,7 @@ impl TurnFailure {
 
 /// What a refusal is, from what its line says: a status, a harness's or provider's code, and
 /// its words. Credits first (OpenAI's `insufficient_quota` comes as a 429 and resets with
-/// nothing); then a limit that resets; then a moved, deprecated, or unavailable model. A refusal
+/// nothing); then explicit usage or model evidence before a bare throttle. A refusal
 /// for a moment (a 5xx, an overloaded model), a login and any other error are none of these.
 pub fn refused_for(status: Option<u16>, code: Option<&str>, words: &str) -> Option<Refused> {
     let status = status.or_else(|| status_in(words));
@@ -464,13 +465,22 @@ pub fn refused_for(status: Option<u16>, code: Option<&str>, words: &str) -> Opti
     let words = words.to_ascii_lowercase();
     let coded = |codes: &[&str]| code.as_deref().is_some_and(|code| codes.contains(&code));
     let said = |phrases: &[&str]| phrases.iter().any(|phrase| words.contains(phrase));
+    if coded(&["board_refused"]) || words.contains("board_refused") {
+        return None;
+    }
     let model_404 = (status == Some(404) || code.as_deref() == Some("not_found_error")) && words.contains("model");
     if status == Some(402) || coded(&CREDIT_CODES) || said(&CREDIT_WORDS) {
         Some(Refused::Credits)
-    } else if status == Some(429) || coded(&QUOTA_CODES) || said(&QUOTA_WORDS) {
-        Some(Refused::Quota)
+    } else if coded(&["usage_limit_exceeded"]) || said(&QUOTA_WORDS) || allowance_spent(&words) {
+        Some(Refused::Usage)
     } else if coded(&MODEL_CODES) || said(&MODEL_WORDS) || model_404 {
         Some(Refused::ModelUnavailable)
+    } else if status == Some(429)
+        || code.as_deref().is_some_and(|code| code.starts_with("rate_limit") || code == "resource_exhausted")
+        || said(&RATE_WORDS)
+        || (words.contains("limit") && short_window(&words))
+    {
+        Some(Refused::Rate)
     } else {
         None
     }
@@ -504,22 +514,34 @@ const CREDIT_WORDS: [&str; 12] = [
     "project_spend_limit_exceeded",
     "organization_spend_limit_exceeded",
 ];
-/// The codes of a limit that resets: Claude Code's `rate_limit`, Anthropic's
-/// `rate_limit_error`, Codex's `usage_limit_exceeded` and `rate_limit_exceeded`,
-/// and Google/Gemini's `resource_exhausted`.
-const QUOTA_CODES: [&str; 5] =
-    ["rate_limit", "rate_limit_error", "usage_limit_exceeded", "rate_limit_exceeded", "resource_exhausted"];
-/// The same in a provider's words: Anthropic's spent extra usage (sent as a 400), a
-/// subscription's usage limit, Claude Code's individual spend limit (its five-hour window,
-/// which resets with time; its monthly one is the account's credit, read first), Gemini/Devin
-/// rate-limit or quota exhaustion text, and agy's spent quota ("exhausted your quota", and
-/// "Individual quota reached. … Resets in 28h25m2s.").
-const QUOTA_WORDS: [&str; 8] = [
+const RATE_WORDS: [&str; 4] = ["rate limit", "rate_limit", "resource_exhausted", "too many requests"];
+
+fn short_window(words: &str) -> bool {
+    ["minute", "hourly", "per hour", "per-hour", "per min", "per-min"].iter().any(|unit| words.contains(unit))
+}
+
+fn allowance_spent(words: &str) -> bool {
+    if words.split_once("reached your ").is_some_and(|(_, rest)| rest.contains("allowance")) {
+        return true;
+    }
+    // Require a heading, so a sentence quoting one is not evidence of exhaustion.
+    let heading = words.trim_start();
+    let heading = heading.strip_prefix("api error: 429 ").or_else(|| heading.strip_prefix("429 ")).unwrap_or(heading);
+    ["you've hit your ", "you’ve hit your ", "you have hit your ", "hit your "]
+        .into_iter()
+        .find_map(|prefix| heading.strip_prefix(prefix))
+        .and_then(|title| title.split_once(" limit"))
+        .is_some_and(|(name, rest)| {
+            !rest.starts_with(char::is_alphanumeric) && !name.contains("rate") && !short_window(name)
+        })
+}
+
+/// Subscription windows and spent quota. Account spend limits take precedence.
+const QUOTA_WORDS: [&str; 7] = [
     "out of extra usage",
     "usage limit",
     "individual spend limit",
-    "resource_exhausted",
-    "rate limit exceeded",
+    "quota exhausted",
     "quota exceeded",
     "exhausted your quota",
     "quota reached",
@@ -685,22 +707,60 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_is_credits_quota_or_unavailable_model_and_nothing_else_is() {
-        use Refused::{Credits, ModelUnavailable, Quota};
+    fn qm_rate_is_distinct_from_usage() {
+        use Refused::{Credits, Rate, Usage};
+        assert_eq!(refused_for(None, Some("usage_limit_exceeded"), ""), Some(Usage));
+        for code in ["rate_limit", "rate_limit_error", "rate_limit_exceeded", "RESOURCE_EXHAUSTED"] {
+            assert_eq!(refused_for(None, Some(code), ""), Some(Rate));
+            assert_eq!(refused_for(Some(429), Some(code), "Subscription quota exhausted"), Some(Usage));
+            assert_eq!(refused_for(Some(429), Some(code), "Usage limit reached: out of credits"), Some(Credits));
+        }
+        for words in [
+            "429 Too Many Requests",
+            "RESOURCE_EXHAUSTED",
+            "Rate limit exceeded",
+            "You've hit your hourly request limit",
+            "You've hit your requests per minute limit",
+            "You've hit your rate limit",
+            "You’ve hit your per-hour limit",
+        ] {
+            assert_eq!(refused_for(None, None, words), Some(Rate), "{words}");
+        }
+        for words in ["You've hit your monthly limit", "You've reached your monthly allowance", "Quota exhausted"] {
+            assert_eq!(refused_for(None, None, words), Some(Usage), "{words}");
+        }
+        for words in [
+            "",
+            "Connection refused",
+            "CF4 board unavailable",
+            "[BOARD_REFUSED] Usage limit reached",
+            "Check your allowance",
+            "You've reached your destination",
+            "Retrying in 2 minutes",
+        ] {
+            assert_eq!(refused_for(None, None, words), None, "{words}");
+        }
+        let rate = Refusal::of(Some(429), None, "Too many requests. Resets in 2h.", Some(1)).unwrap();
+        assert_eq!((rate.refused, rate.resets_at_ms), (Rate, None));
+    }
+
+    #[test]
+    fn a_refusal_is_credits_usage_rate_or_unavailable_model_and_nothing_else_is() {
+        use Refused::{Credits, ModelUnavailable, Rate, Usage};
         /// A refusal's status, its code, its words, and what it is.
         type Case<'a> = (Option<u16>, Option<&'a str>, &'a str, Option<Refused>);
         let cases: &[Case<'_>] = &[
-            // A limit that resets.
-            (Some(429), None, "Too Many Requests", Some(Quota)),
-            (None, Some("rate_limit"), "", Some(Quota)),
-            (None, Some("usage_limit_exceeded"), "You've hit your usage limit.", Some(Quota)),
-            (None, Some("rate_limit_exceeded"), "", Some(Quota)),
-            (None, None, "429: Rate limit reached for gpt-5 on tokens per min", Some(Quota)),
-            (None, None, "OpenAI API error (429): slow down", Some(Quota)),
-            (None, None, "You're out of extra usage. Add more at claude.ai/settings/usage", Some(Quota)),
-            (None, None, "Claude AI usage limit reached|1793640000", Some(Quota)),
+            // A throttle alone says nothing of allowance exhaustion.
+            (Some(429), None, "Too Many Requests", Some(Rate)),
+            (None, Some("rate_limit"), "", Some(Rate)),
+            (None, Some("usage_limit_exceeded"), "You've hit your usage limit.", Some(Usage)),
+            (None, Some("rate_limit_exceeded"), "", Some(Rate)),
+            (None, None, "429: Rate limit reached for gpt-5 on tokens per min", Some(Rate)),
+            (None, None, "OpenAI API error (429): slow down", Some(Rate)),
+            (None, None, "You're out of extra usage. Add more at claude.ai/settings/usage", Some(Usage)),
+            (None, None, "Claude AI usage limit reached|1793640000", Some(Usage)),
             // Claude Code's five-hour spend limit resets with time; its monthly one does not.
-            (None, None, "You've hit your individual spend limit · resets 4:20pm (Europe/Bucharest)", Some(Quota)),
+            (None, None, "You've hit your individual spend limit · resets 4:20pm (Europe/Bucharest)", Some(Usage)),
             (None, None, "You've reached your monthly spend limit (individual spend limit set by your admin)", Some(Credits)),
             // The account's credit: nothing resets it.
             (Some(402), None, "Payment Required", Some(Credits)),
@@ -718,12 +778,12 @@ mod tests {
             (None, Some("organization_spend_limit_exceeded"), "", Some(Credits)),
             (None, None, "error: project_spend_limit_exceeded", Some(Credits)),
             // agy's spent quota resets with time.
-            (None, None, "You have exhausted your quota on this model.", Some(Quota)),
+            (None, None, "You have exhausted your quota on this model.", Some(Usage)),
             (
                 None,
                 None,
                 "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 28h25m2s.",
-                Some(Quota),
+                Some(Usage),
             ),
             // The account's credit is read first, words of a quota among it or not.
             (None, None, "insufficient_quota: quota reached", Some(Credits)),
@@ -819,7 +879,7 @@ mod tests {
         let agy =
             "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 28h25m2s.";
         let quota = Refusal::of(None, None, agy, Some(base)).expect("a quota refusal");
-        assert_eq!(quota.refused, Refused::Quota);
+        assert_eq!(quota.refused, Refused::Usage);
         assert_eq!(quota.said, agy);
         assert_eq!((quota.at_ms, quota.resets_at_ms), (Some(base), Some(base + 102_302_000)));
         // Not known when they were written: no reset said.

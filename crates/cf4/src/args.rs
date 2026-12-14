@@ -54,7 +54,14 @@ For the Chief, a lead, and for you
                                       prerequisite tasks in an earlier call); --after
                                       continues a worker's archived session; --for names the
                                       feature it is for, needed only by a lead holding two or more
-  cf4 task assign <T-n> <name>        give a task to a worker
+  cf4 task assign <T-n> <name>        give a task in the backlog to a worker. The task's owner
+                                      (whoever gave it if still a coordinator, otherwise the
+                                      Chief) or the user may also reassign it while it is still
+                                      in line (lined), or give it to another worker while it is
+                                      under way (queued, working or waiting) and a quota or
+                                      credit refusal holds it (held) or its stop was not
+                                      confirmed (blocked). A question asked or a rate limit
+                                      alone never makes a task assignable
   cf4 task show [T-n]
   cf4 task accept <T-n>               accept a done task's result: it is finished. The work is
                                       in the project's folder already
@@ -64,8 +71,11 @@ For the Chief, a lead, and for you
   cf4 task cancel <T-n> [\"<reason>\"|-|--file <path>]
                                       cancel an unfinished task or feature, revoking its
                                       terminal grant and freeing any blocked slot
-  cf4 team use-backup <name> [--now]  switch a lead or taking worker to its configured backup
-                                      (after its current turn, or immediately with --now)
+  cf4 team use-backup <name> [--now]  move a taking worker's current tasks, or switch a lead's
+                                      seat, to its configured backup only, after the current
+                                      turn or at once with --now. Only the Chief or the user
+                                      switches a lead's seat. A lead may move a worker only
+                                      while that worker holds a task the lead owns
 
 For the Chief, and for you
   cf4 task check <T-n> [\"<what>\"|-|--file <path>]

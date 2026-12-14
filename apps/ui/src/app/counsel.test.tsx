@@ -157,6 +157,10 @@ describe("Counsel in CounselColumn", () => {
     expect(counsel1Card?.getAttribute("data-role")).toBe("counsel");
     expect(counsel2Card?.getAttribute("data-role")).toBe("counsel");
     expect(counsel1Card?.querySelector('.terminal-chip[data-tone="counsel"]')?.textContent).toBe("Counsel");
+    // What stays read-only is the project, not all the Counsel may keep.
+    expect(counsel1Card?.querySelector('.terminal-chip[data-tone="counsel"]')?.getAttribute("title")).toBe(
+      "Private advisor; project stays read-only. Drafts to Chief wait for your approval.",
+    );
     expect(counsel1Card?.querySelector(".hands-switch")).toBeNull();
     expect(counsel2Card?.querySelector(".hands-switch")).toBeNull();
     expect([...(counsel1Card?.querySelectorAll("button") ?? [])].map((b) => b.textContent)).toContain("Switch");
@@ -271,5 +275,31 @@ describe("Counsel in ProjectSettingsDialog", () => {
     await act(async () => fireCounsel?.click());
     await act(async () => page.querySelector<HTMLButtonElement>('button[aria-label="Confirm fire counsel"]')?.click());
     expect(calls).toContainEqual({ call: "memberRemove", name: "counsel" });
+  });
+
+  it("says the project stays read-only, never that the Counsel is read-only", async () => {
+    const { bridge } = makeHost();
+    const board: BoardView = {
+      project: { slug: "p", name: "Proj", dir: "/p", description: null, paused: false },
+      members: [makeMember("chief", "chief"), makeMember("counsel", "counsel")],
+      tasks: [],
+      unreadForYou: 0,
+      change: 1,
+    };
+    const page = await mount(<ProjectSettingsDialog bridge={bridge} board={board} onChanged={() => undefined} onClose={() => undefined} />);
+    const helps = () => [...page.querySelectorAll(".dialog-help")].map((one) => one.textContent);
+    expect(helps()).toContain(
+      "One mandatory Chief of Staff and up to 2 optional Counsels (private advisors; project stays read-only; drafts to Chief wait for your approval).",
+    );
+    expect(page.querySelector('.leader-card[data-role="counsel"] .member-meta')?.textContent).toBe("project read-only · approval-gated drafts to Chief");
+
+    // The form for one more Counsel says it the same way.
+    const hire = [...page.querySelectorAll<HTMLButtonElement>(".leader-empty button")].find((one) => one.textContent === "Hire Counsel");
+    await act(async () => hire?.click());
+    expect(page.querySelector(".staff-add-title")?.textContent).toBe("Hire Counsel");
+    expect(helps()).toContain(
+      "Private advisor: inspects board, history, and live terminals; project stays read-only. Drafts to Chief wait for your approval.",
+    );
+    expect(page.textContent).not.toMatch(/read-only (advisor|counsel)/i);
   });
 });

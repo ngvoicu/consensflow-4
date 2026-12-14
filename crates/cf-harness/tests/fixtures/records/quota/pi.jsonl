@@ -1,0 +1,5 @@
+{"type":"session","version":3,"id":"00000000-0000-4000-8000-000000000023","timestamp":"2026-12-01T15:59:58.000Z"}
+{"type":"message","id":"aaa00001","parentId":null,"timestamp":"2026-12-01T15:59:59.000Z","message":{"role":"user","content":[{"type":"text","text":"Say OK."}],"timestamp":1796140799000}}
+{"type":"message","id":"aaa00002","parentId":"aaa00001","timestamp":"2026-12-01T16:00:00.000Z","message":{"role":"assistant","content":[],"provider":"fake","model":"fake-model","stopReason":"error","timestamp":1796140800000,"errorMessage":"429 Rate limit reached for requests"}}
+{"type":"context_edit","id":"aaa00003","parentId":"aaa00002","timestamp":"2026-12-01T16:00:00.003Z","targetId":"aaa00002","replacement":null}
+{"type":"message","id":"aaa00004","parentId":"aaa00003","timestamp":"2026-12-01T16:00:02.008Z","message":{"role":"assistant","content":[],"provider":"fake","model":"fake-model","stopReason":"error","timestamp":1796140802008,"errorMessage":"429 You've reached your monthly Google AI Ultra allowance in third-party apps"}}

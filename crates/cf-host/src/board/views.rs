@@ -180,13 +180,22 @@ impl BoardRuntime {
             .first()
             .map(|(_, shown)| (shown.pane_id.clone(), shown.running, shown.status.clone(), shown.held.clone()))
             .unwrap_or_default();
+        // A worker task's move that waits for its turn to end, as the ledger keeps it (`QM-07`).
+        let mut moving_to = HashMap::new();
+        for task in keys.iter().filter_map(|key| key.task) {
+            let stage = ledger.pending_handoff_get(task)?;
+            if let Some(stage) = stage.filter(|h| h.after_turn && !h.blocked && h.from_member == member.id) {
+                moving_to.insert(task, self.board.party_name(Party::Member(stage.to_member))?);
+            }
+        }
         let terminals = shown
             .into_iter()
             .filter_map(|(key, shown)| {
                 let task = key.task.map(cf_proto::board::task_label);
                 let pane_id = shown.pane_id?;
                 let held = link_first(task.as_deref(), shown.held, true);
-                Some(TerminalView { task, pane_id, running: shown.running, status: shown.status, held })
+                let moving_to = key.task.and_then(|task| moving_to.remove(&task));
+                Some(TerminalView { task, pane_id, running: shown.running, status: shown.status, held, moving_to })
             })
             .collect();
         let backup_of = match member.backup_of {
@@ -198,6 +207,15 @@ impl BoardRuntime {
             Some(cd) => (Some(cd.reason), Some(cd.until_ms)),
             None => (None, None),
         };
+        // A task terminal whose live error is a rate limit now: this host's own indication, which
+        // ends when the error clears or a turn begins, and which no ledger row keeps (`QM-07`).
+        let rate_task = {
+            let slots = self.slots();
+            let live_rate =
+                |key: &&PaneKey| slots.get(key).is_some_and(|slot| slot.rate_limited && slot.live.is_some());
+            keys.iter().filter(|key| key.task.is_some()).find(live_rate).and_then(|key| key.task)
+        };
+        let limit = self.board.member_limit(member, rate_task, self.is_paused(member.project_id))?;
         let has_place = self.has_place(member);
         let starts_on_resume = if member.standing() {
             self.starts_unasked(member) || unread_count > 0
@@ -254,6 +272,7 @@ impl BoardRuntime {
             cooldown_reason,
             cooldown_until_ms,
             board_links: (!links.is_empty()).then_some(links),
+            limit,
         })
     }
 
@@ -1014,5 +1033,120 @@ mod tests {
                 }
             }
         }
+    }
+
+    impl Team {
+        /// In a folder of its own under the temporary folder its run is given (`TMPDIR`), not in
+        /// one shared with other runs.
+        fn private() -> Self {
+            let root = cf_base::paths::canonical(std::env::temp_dir()).unwrap();
+            let tmp = tempfile::tempdir_in(root).unwrap();
+            let rt =
+                make_runtime_with(tmp.path(), Arc::new(ManualClock::at(AT)), vec![Arc::new(NotInstalled::default())]);
+            let project = project_of(&rt, tmp.path(), "p");
+            Self { rt, project, _tmp: tmp }
+        }
+    }
+
+    /// `QM-07`: the host fills a member's limit and its terminals' waiting move itself, alike for
+    /// the person, for a member and in the whole board: a refused attempt on its own member only,
+    /// never its backup; a task terminal's live rate error, and nothing once it does not run; a
+    /// move that waits for its turn to end, from the ledger's durable stage. While its project is
+    /// paused it takes nothing next.
+    #[tokio::test]
+    async fn a_members_limit_and_its_terminals_waiting_move_are_the_hosts_own() {
+        use cf_ledger::{HandoffRequest, HandoffRun, HeldWhy as KeptWhy, Refusal, RefusalCoverage, RefusalKind};
+        use cf_proto::board::HeldWhy;
+        use cf_proto::{Coverage, LimitKind, LimitView, NextTry};
+
+        let team = Team::private();
+        let (w1, w2) = (team.member("w1", MemberRole::Worker), team.member("w2", MemberRole::Worker));
+        let backup = |of: &Member| {
+            let name = format!("{}-b", of.name);
+            member_on(&team.rt, &team.project, &name, MemberRole::Worker, "mock", None, Some(of.id))
+        };
+        let (w1b, w2b) = (backup(&w1), backup(&w2));
+        let (t1, t2) = (team.task(&w1), team.task(&w2));
+        let ledger = team.rt.board.ledger();
+        let refused = Refusal {
+            member_id: w1.id,
+            task_id: t1.task,
+            kind: RefusalKind::Usage,
+            heading: "quota reached".to_owned(),
+            at_ms: AT,
+            provider_reset_ms: None,
+            coverage: RefusalCoverage::Held(KeptWhy::NoBackup),
+            to_member_id: None,
+            told: false,
+            stage_id: None,
+        };
+        ledger.refusal_record(&refused).unwrap();
+        let runs = team.pane("it runs");
+        let telling = Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0);
+        let live = Some(dummy_live_pane(runs.pane_id(), "grant-2", telling));
+        team.rt.slots().insert(t2, TerminalSlot { live, rate_limited: true, ..Default::default() });
+        let after_turn = HandoffRequest {
+            task_id: t2.task.unwrap(),
+            from_member: w2.id,
+            to_member: w2b.id,
+            why: "after this turn",
+            asked_by: Party::Person,
+            run: HandoffRun::AfterTurn,
+            reservation: None,
+        };
+        ledger.pending_handoff_stage(after_turn, None, None, AT).unwrap();
+
+        let held = LimitView {
+            kind: LimitKind::Usage,
+            heading: "Usage limit reached".to_owned(),
+            at_ms: Some(AT),
+            task: label(t1),
+            provider_reset_ms: None,
+            pause_until_ms: None,
+            coverage: Some(Coverage::Held { why: HeldWhy::NoBackup }),
+            next: NextTry::AfterHeld { task: label(t1).unwrap() },
+        };
+        let rate = LimitView {
+            kind: LimitKind::Rate,
+            heading: "Rate limited by provider".to_owned(),
+            at_ms: None,
+            task: label(t2),
+            provider_reset_ms: None,
+            pause_until_ms: None,
+            coverage: None,
+            next: NextTry::AfterTask { task: label(t2).unwrap(), on: "w2".to_owned() },
+        };
+        let board = team.rt.view(&team.project, &Caller::Person).unwrap();
+        for viewer in [Viewer::Person, Viewer::Member] {
+            let shown: Vec<_> = [&w1, &w2, &w1b, &w2b].map(|member| team.view(member, viewer).limit).into();
+            assert_eq!(shown, [Some(held.clone()), Some(rate.clone()), None, None], "{viewer:?}");
+        }
+        for member in &board.members {
+            let alone =
+                team.view(&ledger.member_by_name(team.project.id, &member.name).unwrap().unwrap(), Viewer::Person);
+            assert_eq!(member.limit, alone.limit, "{}", member.name);
+            assert_eq!(member.terminals, alone.terminals, "{}", member.name);
+        }
+        let terminal = |view: &MemberView, key: PaneKey| view.terminals.iter().find(|t| t.task == label(key)).cloned();
+        let w2_shown = board.members.iter().find(|member| member.name == "w2").unwrap();
+        assert_eq!(terminal(w2_shown, t2).and_then(|t| t.moving_to).as_deref(), Some("w2-b"));
+        let task = board.tasks.iter().find(|task| Some(&task.id) == label(t1).as_ref()).unwrap();
+        let carried = task.refusal.as_ref().map(|refusal| (refusal.member.as_str(), &refusal.coverage));
+        assert_eq!(carried, Some(("w1", &Coverage::Held { why: HeldWhy::NoBackup })));
+        assert_eq!(board.tasks.iter().filter(|task| task.refusal.is_some()).count(), 1);
+
+        team.rt.set_paused(team.project.id, true);
+        let paused = [&w1, &w2].map(|member| team.view(member, Viewer::Person).limit.map(|limit| limit.next));
+        assert_eq!(paused, [Some(NextTry::NotRunning), Some(NextTry::NotRunning)]);
+        team.rt.set_paused(team.project.id, false);
+
+        // Its error over, or its terminal gone: nothing is kept of a rate limit.
+        team.rt.slots().get_mut(&t2).unwrap().rate_limited = false;
+        assert_eq!(team.view(&w2, Viewer::Person).limit, None);
+        let slot = TerminalSlot { rate_limited: true, ..Default::default() };
+        team.rt.slots().insert(t2, slot);
+        assert_eq!(team.view(&w2, Viewer::Person).limit, None);
+        ledger.pending_handoff_clear(t2.task.unwrap()).unwrap();
+        assert!(team.view(&w2, Viewer::Person).terminals.iter().all(|terminal| terminal.moving_to.is_none()));
     }
 }

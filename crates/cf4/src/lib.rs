@@ -1810,6 +1810,7 @@ mod tests {
             continue_from: None,
             slot_wait: None,
             answer_queued: false,
+            refusal: None,
             result: Some("A LONG RESULT".to_owned()),
             changed_at_ms: 0,
             checked: None,

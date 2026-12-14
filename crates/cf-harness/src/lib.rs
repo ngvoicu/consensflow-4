@@ -376,7 +376,7 @@ pub fn sh_quoted(word: &str) -> String {
 /// How a provider's refusal relates to the model's usual quota bucket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuotaScope {
-    /// Use the adapter's usual `quota_bucket` rule.
+    /// No more specific evidence from the adapter: the ordinary quota heading.
     Bucket,
     /// A named model family. This is a fixed, display-safe bucket key from the adapter.
     Model(&'static str),
@@ -558,17 +558,22 @@ pub trait Harness: Send + Sync {
         None
     }
     /// The refusal the last turn of the conversation whose record is `text` ended in: its
-    /// provider refused it for quota or for credit. None where it did not, or where this
+    /// provider refused it for usage, credit, rate or model availability. None where it did not, or where this
     /// adapter reads none (the refusal is then any other error of the harness's).
     fn record_refusal(&self, _text: &str) -> Option<record::Refusal> {
         None
+    }
+    /// Whether this record positively supersedes the error status (e.g. an omitted
+    /// retry). A missing or inconclusive record leaves the usual status fallback intact.
+    fn supersedes_error(&self, _text: &str, _said: Option<&str>, _since_ms: Option<u64>) -> bool {
+        false
     }
     /// A refusal on the harness's error status line, when no record supplied one.
     fn status_refusal(&self, said: &str, now_ms: u64) -> Option<record::Refusal> {
         record::Refusal::of(None, None, said, Some(now_ms))
     }
-    /// The scope of a quota or credit refusal. Only adapters with more specific evidence
-    /// override the ordinary bucket rule.
+    /// The scope of a quota or credit refusal, for its display-safe heading only: it never
+    /// rests or routes another member. Only adapters with more specific evidence override it.
     fn quota_scope(&self, _model: Option<&str>, _refusal: &record::Refusal) -> QuotaScope {
         QuotaScope::Bucket
     }
@@ -582,13 +587,6 @@ pub trait Harness: Send + Sync {
     /// How the host asks the harness when its spent quota resets, where its record of a quota
     /// refusal does not say. None where the adapter knows no way.
     fn quota_reset_probe(&self) -> Option<QuotaResetProbe> {
-        None
-    }
-    /// Quota bucket key shared by members running this harness on the same machine, so a
-    /// quota/credit refusal on one cools down its siblings using the same bucket. `None` keeps
-    /// cooldowns scoped strictly to the individual member (e.g. multi-provider BYOK harnesses
-    /// or unknown default model on a multi-bucket harness).
-    fn quota_bucket(&self, _model: Option<&str>) -> Option<&'static str> {
         None
     }
 }
@@ -1022,17 +1020,6 @@ mod tests {
             };
             assert_eq!(meta.login_args, login, "{}", meta.id);
             assert_eq!(harness.board_link(), meta.id == "codex", "{}", meta.id);
-            // Claude and agy count models separately. Pi has many user-chosen providers.
-            let buckets: [Option<&str>; 4] = match meta.id {
-                "claude" => [None, None, None, Some("Opus")],
-                "codex" | "muse" | "devin" => [Some("default"); 4],
-                "agy" => [None, Some("gemini-"), Some("gemini-"), Some("3p-")],
-                _ => [None; 4],
-            };
-            let models = [None, Some("gemini-3.1-pro-high"), Some("agent-orchestrator"), Some("claude-opus-4-6")];
-            for (model, bucket) in models.into_iter().zip(buckets) {
-                assert_eq!(harness.quota_bucket(model), bucket, "{} on {model:?}", meta.id);
-            }
         }
     }
 

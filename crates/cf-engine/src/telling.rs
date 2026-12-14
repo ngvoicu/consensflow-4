@@ -2130,4 +2130,130 @@ mod tests {
         assert_eq!(again.next(given_up, Some(1), false), Step::Nothing);
         assert_eq!(again, now);
     }
+
+    /// The three doors, the command door with its session not known.
+    const DOORS: [Way; 3] = [TYPED, Way::File, CODEX];
+    const HOUR: u64 = 3_600_000;
+
+    /// What each door does for message 1 when nothing holds it.
+    fn tells(way: Way) -> Step {
+        match way {
+            Way::File => Step::HandIn { upto: 1 },
+            Way::Typed { .. } | Way::Command { .. } => Step::TypeLine { upto: 1 },
+        }
+    }
+
+    /// A path pasted as a terminal sends it, then `deletions` DEL, each a key of its own.
+    fn paste_a_path_less(t: &mut Telling, at: u64, deletions: u64) {
+        t.keys(at, b"\x1b[200~/Users/a/shot.png\x1b[201~");
+        for n in 1..=deletions {
+            t.keys(at + n * 100, b"\x7f");
+        }
+    }
+
+    #[test]
+    fn a_pasted_path_two_deletions_may_have_emptied_is_held_until_enter_alone_and_opens_no_screen() {
+        // T-624, Codex 0.177.1: the pasted path became an image, and two DEL emptied the
+        // input; the tracker keeps the rest of the path. Held for as long as the person is
+        // away. Their Enter alone ends it, and the path it sends is no command.
+        for way in DOORS {
+            let mut t = idle(way);
+            paste_a_path_less(&mut t, 5000, 2);
+            assert!(t.draft.unsure(), "{way:?}");
+            for later in [5300, 5200 + PERSON_QUIET_MS, HOUR, 8 * HOUR] {
+                assert_eq!(t.held(later, Some(1)), Some(Hold::UnsentInput), "{way:?} at {later}");
+                assert_eq!(t.next(later, Some(1), false), Step::Nothing, "{way:?} at {later}");
+            }
+            let enter = 8 * HOUR + 1000;
+            t.keys(enter, b"\r");
+            assert_eq!(t.held(enter + PERSON_QUIET_MS - 1, Some(1)), Some(Hold::PersonAtIt), "{way:?}");
+            assert_eq!(t.next(enter + PERSON_QUIET_MS - 1, Some(1), false), Step::Nothing, "{way:?}");
+            for later in [enter + PERSON_QUIET_MS, enter + HOUR] {
+                assert_eq!(t.held(later, Some(1)), None, "{way:?} at {later}");
+            }
+            assert_eq!(t.next(enter + HOUR, Some(1), false), tells(way), "{way:?}");
+        }
+    }
+
+    #[test]
+    fn a_pasted_path_one_deletion_left_an_image_of_is_held_until_enter_and_told_after_that_turn() {
+        // T-624: one DEL leaves a genuine image, which Enter sends.
+        for way in DOORS {
+            let mut t = idle(way);
+            paste_a_path_less(&mut t, 5000, 1);
+            assert!(t.draft.unsure(), "{way:?}");
+            for later in [5200, 5100 + PERSON_QUIET_MS, HOUR, 8 * HOUR] {
+                assert_eq!(t.held(later, Some(1)), Some(Hold::UnsentInput), "{way:?} at {later}");
+                assert_eq!(t.next(later, Some(1), false), Step::Nothing, "{way:?} at {later}");
+            }
+            let enter = 8 * HOUR + 1000;
+            t.keys(enter, b"\r");
+            t.status(enter + 200, Some(Working));
+            let working = enter + 200 + PERSON_QUIET_MS;
+            assert_eq!(t.held(working, Some(1)), Some(Hold::Working), "{way:?}");
+            assert_eq!(t.next(working, Some(1), false), Step::Nothing, "{way:?}");
+            let done = enter + 60_000;
+            t.status(done, Some(Done));
+            assert_eq!(t.held(done, Some(1)), Some(Hold::Settling), "{way:?}");
+            assert_eq!(t.held(done + SETTLE, Some(1)), None, "{way:?}");
+            assert_eq!(t.next(done + SETTLE, Some(1), false), tells(way), "{way:?}");
+        }
+    }
+
+    #[test]
+    fn a_draft_typed_key_by_key_is_held_unchanged_for_hours_and_told_after_its_turn() {
+        for way in DOORS {
+            let mut t = idle(way);
+            for (n, ch) in "half a thought".chars().enumerate() {
+                t.keys(5000 + n as u64 * 100, ch.to_string().as_bytes());
+            }
+            let draft = t.draft.clone();
+            assert!(!draft.unsure(), "{way:?}");
+            for later in [7000, 7000 + PERSON_QUIET_MS, HOUR, 24 * HOUR] {
+                assert_eq!(t.held(later, Some(1)), Some(Hold::UnsentInput), "{way:?} at {later}");
+                assert_eq!(t.next(later, Some(1), false), Step::Nothing, "{way:?} at {later}");
+            }
+            assert_eq!(t.draft, draft, "{way:?}");
+            let enter = 24 * HOUR + 1000;
+            t.keys(enter, b"\r");
+            t.status(enter + 200, Some(Working));
+            assert_eq!(t.next(enter + 30_000, Some(1), false), Step::Nothing, "{way:?}");
+            t.status(enter + 40_000, Some(Done));
+            assert_eq!(t.held(enter + 40_000 + SETTLE, Some(1)), None, "{way:?}");
+            assert_eq!(t.next(enter + 40_000 + SETTLE, Some(1), false), tells(way), "{way:?}");
+        }
+    }
+
+    #[test]
+    fn a_sent_path_opens_no_screen_and_a_sent_command_does_until_esc_on_every_door() {
+        for way in DOORS {
+            // A path, pasted whole or typed a key at a time with words after it, is a message.
+            let mut pasted = idle(way);
+            paste_a_path_less(&mut pasted, 5000, 0);
+            let mut typed = idle(way);
+            for ch in "/Users/a/shot.png what is in it".chars() {
+                typed.keys(5000, ch.to_string().as_bytes());
+            }
+            for mut t in [pasted, typed] {
+                t.keys(5100, b"\r");
+                let later = 5100 + PERSON_QUIET_MS;
+                assert_eq!(t.held(later, Some(1)), None, "{way:?}");
+                assert_eq!(t.next(later, Some(1), false), tells(way), "{way:?}");
+            }
+            // A command of the harness's own may have opened a screen: held until Esc.
+            for command in ["/model", "/", "/prompts:name", "/model fast"] {
+                let mut t = idle(way);
+                t.keys(5000, command.as_bytes());
+                t.keys(5000, b"\r");
+                for later in [5000 + PERSON_QUIET_MS, HOUR] {
+                    assert_eq!(t.held(later, Some(1)), Some(Hold::ScreenOpen), "{way:?} {command}");
+                    assert_eq!(t.next(later, Some(1), false), Step::Nothing, "{way:?} {command}");
+                }
+                t.keys(HOUR + 1000, b"\x1b");
+                let later = HOUR + 1000 + PERSON_QUIET_MS;
+                assert_eq!(t.held(later, Some(1)), None, "{way:?} {command}");
+                assert_eq!(t.next(later, Some(1), false), tells(way), "{way:?} {command}");
+            }
+        }
+    }
 }

@@ -205,9 +205,18 @@ fn a_switch_waiting_for_a_cut_turn_is_done_by_a_host_started_again(crash: bool) 
         ("other", Some("m-2"), None)
     );
     scene.ensure_stopped_chief();
+    // Paused (`QM-A19`, m-2029): the configuration it applied is checked apart from launches.
+    // Before Resume no terminal starts and nothing is delivered: only the first launch is there.
+    let read = |what: &str| std::fs::read_to_string(format!("{steps}.{what}")).unwrap_or_default();
+    assert!(scene.board().project.paused, "the host opened again with its project paused");
+    assert!(!member_shown(&scene, "lead1").running, "lead1 runs while paused");
+    assert_eq!(read("harnesses").lines().collect::<Vec<_>>(), ["scripted"], "a terminal started while paused");
+    assert!(scene.out("handover.txt").is_empty() && scene.out("again.txt").is_empty(), "delivered while paused");
     scene.cf4(&["project", "resume"]);
     wait(30, "the hand-over to be read", || !scene.out("handover.txt").is_empty());
     let handover = scene.out("handover.txt");
+    // The first thing read after Resume is the hand-over.
+    assert!(handover.lines().next().is_some_and(|line| line.contains(" · hand-over from ")), "{handover}");
     // It is told which turn was cut, and which brief still needs it; and is brought that again.
     for words in [
         "from scripted (m-1 · low) to you, other (m-2)",
@@ -218,8 +227,13 @@ fn a_switch_waiting_for_a_cut_turn_is_done_by_a_host_started_again(crash: bool) 
         assert!(handover.contains(words), "{words:?} in {handover}");
     }
     wait(30, "the brief to be brought again", || scene.out("again.txt").contains("Think about it."));
-    let read = |what: &str| std::fs::read_to_string(format!("{steps}.{what}")).unwrap_or_default();
-    assert_eq!(read("harnesses").lines().last(), Some("other"));
+    // The brief itself, after the hand-over; and exactly one terminal started after Resume, on
+    // the configuration the switch applied.
+    let again = scene.out("again.txt");
+    assert!(again.lines().next().is_some_and(|line| line.starts_with("m-1 · ")), "{again}");
+    assert!(!again.contains(" · hand-over from "), "{again}");
+    assert_eq!(read("harnesses").lines().collect::<Vec<_>>(), ["scripted", "other"]);
+    assert_eq!(read("models").lines().last().and_then(|line| line.split_whitespace().next()), Some("m-2"));
 }
 
 #[test]

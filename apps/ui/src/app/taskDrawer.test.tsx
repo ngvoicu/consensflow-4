@@ -5,9 +5,10 @@
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BoardCall } from "../bindings/BoardCall";
 import type { BoardView } from "../bindings/BoardView";
+import type { Coverage } from "../bindings/Coverage";
 import type { HostEvent } from "../bindings/HostEvent";
 import type { HostResponse } from "../bindings/HostResponse";
 import type { MemberView } from "../bindings/MemberView";
@@ -1082,5 +1083,226 @@ describe("local time", () => {
     expect(dayWords("2026-12-08", now)).toBe("Yesterday · 2026-12-08");
     expect(dayWords("2026-12-07", now)).toBe("Monday · 2026-12-07");
     expect(dayWords(UNKNOWN_TIME, now)).toBe("Unknown day");
+  });
+});
+
+// `QM-08`, `QM-13`: the refused attempt a task carries, and "Give T-9 to" for a task the host
+// holds in place. Times are local clock times, built from local parts: 13 January 2027, 15:00.
+describe("a task's refused attempt in its drawer", () => {
+  const at = (hour: number, minute: number) => new Date(2027, 0, 13, hour, minute).getTime();
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"], now: at(15, 0) });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const refusal = (coverage: Coverage): NonNullable<TaskView["refusal"]> => ({ member: "w3", heading: "Usage limit reached", atMs: at(14, 2), coverage });
+  const heldTask = (over: Partial<TaskView> = {}) => task("T-9", "working", { assignee: "w3", refusal: refusal({ state: "held", why: { reason: "noBackup" } }), ...over });
+  const team = () => [
+    member("chief", { role: "chief" }), member("lead1", { role: "lead" }),
+    member("w3"), member("w3-b", { backupOf: "w3" }), member("w4", { harness: "pi" }), member("w5", { harness: "claude" }),
+  ];
+  /** A host that answers `taskAssign` as the test says, and reads an empty thread. */
+  function giving(answer: () => HostResponse) {
+    const calls: BoardCall[] = [];
+    const bridge: Bridge = {
+      onEvent: () => () => undefined,
+      request: (request): Promise<HostResponse> => {
+        if (request.op !== "board") return Promise.resolve({ kind: "ok" });
+        if (request.call.call === "logPage") return Promise.resolve({ kind: "board", reply: { reply: "logPage", messages: [], has_more: false } });
+        calls.push(request.call);
+        return Promise.resolve(request.call.call === "taskAssign" ? answer() : { kind: "ok" });
+      },
+    };
+    return { bridge, calls };
+  }
+  const drawer = (bridge: Bridge, of: TaskView, members = team()) => (
+    <TaskDrawer bridge={bridge} board={makeBoard([of], members)} task={of} onClose={() => undefined} onChanged={() => undefined} />
+  );
+  const lines = (page: ParentNode) => [...page.querySelectorAll(".drawer-refusal > span")].map((one) => one.textContent);
+  const give = (page: ParentNode) => page.querySelector<HTMLElement>('[data-give="held"]');
+  /** The give's buttons, each as its words and whatever is set to be read over or beside them. */
+  const presses = (page: ParentNode) =>
+    [...(give(page)?.querySelectorAll("button") ?? [])].map((one) => [one.textContent, ...["aria-label", "aria-labelledby", "aria-describedby", "title"].map((set) => one.getAttribute(set))]);
+  /** One button, with nothing set over its words: what is seen is the whole of its name. */
+  const worded = (words: string) => [[words, null, null, null, null]];
+  /** Picks a member in the give's list, as a person does. */
+  const choose = (page: ParentNode, name: string) =>
+    act(() => {
+      const list = give(page)!.querySelector<HTMLSelectElement>("select")!;
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set?.call(list, name);
+      list.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  const pressGive = async (page: ParentNode) => {
+    act(() => give(page)!.querySelector<HTMLButtonElement>("button")!.click());
+    await settle();
+  };
+
+  it("says whose attempt was refused and what holds the task, and offers to give it to another member (QM-A23)", async () => {
+    const host = giving(() => ({ kind: "ok" }));
+    const page = mount(drawer(host.bridge, heldTask()));
+    await settle();
+    expect(page.querySelector(".drawer-refusal")?.getAttribute("data-tone")).toBe("hold");
+    expect(lines(page)).toEqual(["Usage limit reached · refused 14:02 on @w3", "T-9 on hold · no backup"]);
+    const when = page.querySelector(".drawer-refusal time")!;
+    expect([when.textContent, when.getAttribute("datetime")]).toEqual(["14:02", new Date(at(14, 2)).toISOString()]);
+    // Any other member that takes tasks: never the refused one, a backup, a Lead or the Chief.
+    const pick = give(page)!.querySelector<HTMLSelectElement>("select")!;
+    expect(pick.getAttribute("aria-label")).toBe("Give T-9 to");
+    expect([...pick.options].map((one) => [one.value, one.textContent])).toEqual([["w4", "@w4 · Pi"], ["w5", "@w5 · Claude Code"]]);
+    // Its one button says the task and the member chosen, the first as it opens, and is named by those words.
+    expect(presses(page)).toEqual(worded("Give T-9 to @w4"));
+    expect(give(page)!.querySelector(".drawer-hint")?.textContent).toBe(
+      "T-9 keeps its number, coordinator, history and answers. It moves only once @w3's terminal is confirmed stopped.",
+    );
+    // Trying the member again is the member's own control, on its row and its card: not the task's.
+    expect(page.textContent).not.toMatch(/Try (@\S+ )?again|cooldown|Reported|in ~\d/i);
+    expect(host.calls).toEqual([]);
+    // Pressed as it opened, it asks for the member it names, once.
+    await pressGive(page);
+    expect(host.calls).toEqual([{ call: "taskAssign", task_id: "T-9", member: "w4" }]);
+  });
+
+  it("tells the host's own reply to a give: moved, in line, still blocked with its reason, or refused", async () => {
+    let answer: HostResponse = { kind: "ok" };
+    const host = giving(() => answer);
+    const page = mount(drawer(host.bridge, heldTask()));
+    await settle();
+    const pick = () => give(page)!.querySelector<HTMLSelectElement>("select")!;
+    const told = () => [page.querySelector(".drawer-said")?.textContent ?? null, page.querySelector('.problem[role="alert"]')?.textContent ?? null];
+    const replied = (now: TaskView): HostResponse => ({ kind: "board", reply: { reply: "task", task: now } });
+
+    // Moved at once: the chosen member has it. The list keeps its name, and the button says the choice.
+    choose(page, "w5");
+    expect([pick().getAttribute("aria-label"), pick().value]).toEqual(["Give T-9 to", "w5"]);
+    expect(presses(page)).toEqual(worded("Give T-9 to @w5"));
+    answer = replied(heldTask({ assignee: "w5", refusal: refusal({ state: "moved", to: "w5", by: "you" }) }));
+    await pressGive(page);
+    expect(host.calls).toEqual([{ call: "taskAssign", task_id: "T-9", member: "w5" }]);
+    expect(told()).toEqual(["T-9 moved to @w5.", null]);
+    // The chosen member is busy: the task waits in its line.
+    answer = replied(heldTask({ assignee: "w5", state: "lined" }));
+    await pressGive(page);
+    expect(told()).toEqual(["T-9 waits in @w5's line.", null]);
+    // The outgoing terminal's stop was not confirmed: the task stays, and the reason is the host's record.
+    answer = replied(heldTask({ refusal: refusal({ state: "blocked", to: "w5" }) }));
+    await pressGive(page);
+    expect(told()).toEqual([null, "Move of T-9 to @w5 blocked: its terminal did not confirm its stop."]);
+    // Still with its member and no record why: only what the reply shows is said.
+    const bare = heldTask();
+    delete bare.refusal;
+    answer = replied(bare);
+    await pressGive(page);
+    expect(told()).toEqual([null, "T-9 was not moved to @w5 and is with @w3."]);
+    // A refusal is said in the host's words, and no success with it.
+    answer = { kind: "error", code: "refused", message: "T-9 was not moved: @w3's terminal did not confirm its stop" };
+    await pressGive(page);
+    expect(told()).toEqual([null, "T-9 was not moved: @w3's terminal did not confirm its stop"]);
+    expect(host.calls).toHaveLength(5);
+  });
+
+  it("offers the give for a blocked move too, and says so when no other member can take the task", async () => {
+    const host = giving(() => ({ kind: "ok" }));
+    const blocked = heldTask({ refusal: refusal({ state: "blocked", to: "w3-b" }) });
+    const page = mount(drawer(host.bridge, blocked));
+    await settle();
+    expect(page.querySelector(".drawer-refusal")?.getAttribute("data-tone")).toBe("hold");
+    expect(lines(page)).toEqual(["Usage limit reached · refused 14:02 on @w3", "Move of T-9 to @w3-b blocked: its terminal did not confirm its stop"]);
+    // Worded as for a held task: the first member that can take it, then the one chosen, each asked for as named.
+    expect(give(page)?.querySelector("select")?.getAttribute("aria-label")).toBe("Give T-9 to");
+    expect(presses(page)).toEqual(worded("Give T-9 to @w4"));
+    await pressGive(page);
+    choose(page, "w5");
+    expect(presses(page)).toEqual(worded("Give T-9 to @w5"));
+    await pressGive(page);
+    expect(host.calls).toEqual([
+      { call: "taskAssign", task_id: "T-9", member: "w4" },
+      { call: "taskAssign", task_id: "T-9", member: "w5" },
+    ]);
+
+    act(() => root?.render(drawer(host.bridge, heldTask(), [member("chief", { role: "chief" }), member("w3"), member("w3-b", { backupOf: "w3" })])));
+    await settle();
+    expect(give(page)?.querySelector("select, button")).toBeNull();
+    expect(give(page)?.textContent).toBe("No other member can take T-9. Hire one in Project settings, or try @w3 again.");
+  });
+
+  it("keeps whose attempt was refused apart from who has the task now, once the Chief or the person gave it on (QM-A32)", async () => {
+    const host = giving(() => ({ kind: "ok" }));
+    const given = (by: string, over: Partial<TaskView> = {}) => heldTask({ assignee: "w4", refusal: refusal({ state: "moved", to: "w4", by }), ...over });
+    const meta = (page: ParentNode) => page.querySelector(".drawer-meta")?.textContent ?? "";
+    const page = mount(drawer(host.bridge, given("chief")));
+    await settle();
+    // The refusal is still @w3's, and the move is said with who made it. Nothing is on hold any more.
+    expect(page.querySelector(".drawer-refusal")?.getAttribute("data-tone")).toBe("neutral");
+    expect(lines(page)).toEqual(["Usage limit reached · refused 14:02 on @w3", "T-9 moved to @w4 by @chief"]);
+    // Who has it now is the task's own line, from its assignee: @w3 is named only as where it was refused.
+    expect(meta(page)).toContain("assigned to @w4 (Pi)");
+    expect(meta(page)).not.toContain("@w3");
+    // It is no longer the host's held task: nothing to give, and no retry of the task's own.
+    expect(give(page)).toBeNull();
+    expect([...page.querySelectorAll("button")].map((one) => one.textContent).filter((words) => words?.startsWith("Give "))).toEqual([]);
+    expect(page.textContent).not.toMatch(/Try (@\S+ )?again|on hold|blocked|cooldown|in ~\d/i);
+
+    // Given by the person to a busy member: it waits in that member's line, with the same two facts.
+    act(() => root?.render(drawer(host.bridge, given("you", { state: "lined" }))));
+    await settle();
+    expect(page.querySelector(".drawer-refusal")?.getAttribute("data-tone")).toBe("neutral");
+    expect(lines(page)).toEqual(["Usage limit reached · refused 14:02 on @w3", "T-9 moved to @w4 by you"]);
+    expect(meta(page)).toContain("assigned to @w4 (Pi)");
+    expect(give(page)).toBeNull();
+
+    // A refusal from an earlier day is dated here as on the Board (QM-A25), with its own instant.
+    const yesterday = new Date(2027, 0, 12, 14, 2).getTime();
+    act(() => root?.render(drawer(host.bridge, heldTask({ refusal: { ...refusal({ state: "held", why: { reason: "noBackup" } }), atMs: yesterday } }))));
+    await settle();
+    expect(lines(page)).toEqual(["Usage limit reached · refused Tue 14:02 on @w3", "T-9 on hold · no backup"]);
+    const when = page.querySelector(".drawer-refusal time")!;
+    expect([when.textContent, when.getAttribute("datetime")]).toEqual(["Tue 14:02", new Date(yesterday).toISOString()]);
+    expect(host.calls).toEqual([]);
+  });
+
+  it.each<[string, TaskView, string[] | null, string | null]>([
+    ["a task its backup took over", task("T-9", "working", { assignee: "w3-b", refusal: { member: "w3", heading: "Usage limit reached", atMs: new Date(2027, 0, 13, 14, 2).getTime(), coverage: { state: "moved", to: "w3-b" } } }),
+      ["Usage limit reached · refused 14:02 on @w3", "T-9 now with @w3-b (backup)"], "neutral"],
+    ["a task whose move is under way", task("T-9", "working", { assignee: "w3", refusal: { member: "w3", heading: "Usage limit reached", atMs: new Date(2027, 0, 13, 14, 2).getTime(), coverage: { state: "moving", to: "w3-b" } } }),
+      ["Usage limit reached · refused 14:02 on @w3", "Moving T-9 to @w3-b"], "neutral"],
+    ["a rate retry, which marks no task", task("T-9", "working", { assignee: "w3" }), null, null],
+    ["an older host's task, which carries none", task("T-9", "lined", { assignee: "w3" }), null, null],
+    ["a held task that was cancelled since", task("T-9", "cancelled", { assignee: "w3", refusal: { member: "w3", heading: "Usage limit reached", atMs: new Date(2027, 0, 13, 14, 2).getTime(), coverage: { state: "held", why: { reason: "noBackup" } } } }),
+      ["Usage limit reached · refused 14:02 on @w3", "T-9 on hold · no backup"], "neutral"],
+  ])("offers no give for %s", async (_what, of, said, tone) => {
+    const host = giving(() => ({ kind: "ok" }));
+    // The member itself shows a live rate error: that is its own row's to say and to retry.
+    const rated = member("w3", { limit: { kind: "rate", heading: "Rate limited by provider", task: "T-9", next: { kind: "afterTask", task: "T-9", on: "w3" } } });
+    const page = mount(drawer(host.bridge, of, [member("chief", { role: "chief" }), rated, member("w3-b", { backupOf: "w3" }), member("w4")]));
+    await settle();
+    expect(give(page)).toBeNull();
+    expect(page.querySelector('select[aria-label^="Give T-9"], button[aria-label^="Give T-9"]')).toBeNull();
+    expect([...page.querySelectorAll("button")].map((one) => one.textContent).filter((words) => words?.startsWith("Give "))).toEqual([]);
+    expect(said ? lines(page) : page.querySelector(".drawer-refusal")).toEqual(said);
+    expect(page.querySelector(".drawer-refusal")?.getAttribute("data-tone") ?? null).toBe(tone);
+    expect(page.textContent).not.toMatch(/Try (@\S+ )?again|Rate limited/);
+    expect(host.calls).toEqual([]);
+  });
+
+  describe("names and words that agree", () => {
+    it.each<[string, string, Coverage, string]>([
+      ["a held task", "w3", { state: "held", why: { reason: "noBackup" } }, "T-9 on hold · no backup"],
+      ["a blocked move", "w3", { state: "blocked", to: "w3-b" }, "Move of T-9 to @w3-b blocked: its terminal did not confirm its stop"],
+      ["a task its backup took", "w3-b", { state: "moved", to: "w3-b" }, "T-9 now with @w3-b (backup)"],
+    ])("parts the two lines of %s with a space, so that read or copied they are separate words", async (_what, assignee, coverage, second) => {
+      const host = giving(() => ({ kind: "ok" }));
+      const page = mount(drawer(host.bridge, heldTask({ assignee, refusal: refusal(coverage) })));
+      await settle();
+      const whole = page.querySelector(".drawer-refusal")!;
+      // Read as one run, the last word of a line never joins the first of the next ("@w3T-9").
+      expect(whole.textContent).toBe(`Usage limit reached · refused 14:02 on @w3 ${second}`);
+      // Each is still a line of its own, with its facts and its time as they were.
+      expect(lines(page)).toEqual(["Usage limit reached · refused 14:02 on @w3", second]);
+      expect([...whole.querySelectorAll("time")].map((one) => [one.textContent, one.getAttribute("datetime")])).toEqual([["14:02", new Date(at(14, 2)).toISOString()]]);
+      // Only a space parts them: nothing else is added to what is read.
+      expect([...whole.childNodes].filter((node) => node.nodeType === 3).map((node) => node.textContent)).toEqual([" "]);
+    });
   });
 });

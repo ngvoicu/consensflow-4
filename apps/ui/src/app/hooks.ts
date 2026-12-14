@@ -8,7 +8,7 @@ import type { Bridge } from "../host/bridge";
 import type { Link, LinkState } from "../host/link";
 import { BoardWatch } from "../state/boardWatch";
 import { ProjectsWatch } from "../state/projectsWatch";
-import { stoppedOrStartedBut } from "./words";
+import { pauseEndsMs, stoppedOrStartedBut } from "./words";
 
 /** The connection as it stands, followed as it changes. */
 export function useLinkState(link: Link): LinkState {
@@ -123,15 +123,18 @@ export function useBoard(link: Link, project: string | null, since: number | nul
 const LONGEST_WAIT_MS = 2_147_483_647;
 
 /**
- * The time now, drawn again when the next member or slot cooldown ends, and no later than
- * every `maxWaitMs` until then where a countdown is shown. No timer while none of them rests.
+ * The time now, drawn again once as the board's own pause of a member or a slot ends: a model,
+ * repeated-errors or unrecognised hold, or an older host's `cooldownUntilMs`. Times are shown
+ * as clock times, so nothing counts down, and a usage, credit or rate limit sets no timer at
+ * all. No timer while the board pauses none of them, and no view is drawn sooner than that end.
  */
-export function useCooldownNow(members: readonly MemberView[], maxWaitMs = LONGEST_WAIT_MS, tasks: readonly TaskView[] = []): number {
+export function useCooldownNow(members: readonly MemberView[], tasks: readonly TaskView[] = []): number {
   const nowMs = Date.now();
   const [tick, redraw] = useState(0);
   let earliest = Infinity;
-  for (const { cooldownUntilMs } of members) {
-    if (cooldownUntilMs !== undefined && cooldownUntilMs > nowMs) earliest = Math.min(earliest, cooldownUntilMs);
+  for (const member of members) {
+    const ends = pauseEndsMs(member);
+    if (ends !== undefined && ends > nowMs) earliest = Math.min(earliest, ends);
   }
   for (const task of tasks) {
     const wait = task.slotWait;
@@ -144,10 +147,10 @@ export function useCooldownNow(members: readonly MemberView[], maxWaitMs = LONGE
       return;
     }
     // At least 1 ms: a timer that fires a moment early waits out the rest, and does not spin.
-    const wait = Math.max(1, Math.min(earliest - Date.now(), maxWaitMs, LONGEST_WAIT_MS));
+    const wait = Math.max(1, Math.min(earliest - Date.now(), LONGEST_WAIT_MS));
     const waiting = setTimeout(() => redraw((n) => n + 1), wait);
     return () => clearTimeout(waiting);
-  }, [earliest, maxWaitMs, tick]);
+  }, [earliest, tick]);
   return nowMs;
 }
 

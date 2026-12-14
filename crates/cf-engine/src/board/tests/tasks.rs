@@ -999,3 +999,1010 @@ fn a_question_left_unread_on_a_task_accepted_before_t378_is_not_brought_nor_coun
     assert!(!brought.contains(&question.id), "{brought:?}");
     assert_eq!(demo.board.waiting_for(chief, None).unwrap(), 0);
 }
+
+/// QM-05: `task`'s current assignee's own usage attempt on it, held with no backup to move it
+/// to, as the ledger records it. No refusal pipeline runs here.
+fn hold(board: &Board, task: &Task) -> cf_ledger::Refusal {
+    let fact = cf_ledger::Refusal {
+        member_id: task.assignee.unwrap(),
+        task_id: Some(task.id),
+        kind: cf_ledger::RefusalKind::Usage,
+        heading: "Usage limit reached".into(),
+        at_ms: 1_000,
+        provider_reset_ms: None,
+        coverage: cf_ledger::RefusalCoverage::Held(cf_ledger::HeldWhy::NoBackup),
+        to_member_id: None,
+        told: false,
+        stage_id: None,
+    };
+    board.ledger().refusal_record(&fact).unwrap();
+    fact
+}
+
+/// QM-A32's T-9: a task lead1 gave w1, read and under way, then held there for a usage limit.
+/// The Chief, two leads (each with a feature open) and three workers.
+fn held_on_w1() -> (Board, Project, [Caller; 5], Task, cf_ledger::Refusal) {
+    let (board, project, callers) = two_leads_three_workers();
+    let task = board.task_new_given(&callers[0], &project, "Build", "Write it.", "w1").unwrap();
+    board.inbox(&callers[2], &project).unwrap();
+    let task = board.reread(task.id).unwrap();
+    assert_eq!(task.state, TaskState::Working);
+    let fact = hold(&board, &task);
+    (board, project, callers, task, fact)
+}
+
+/// Everything a validation or a refused assignment must leave as it was: every task and message
+/// of the project, every member's facts, and `task`'s stage and latest stop.
+#[allow(clippy::type_complexity, reason = "a snapshot compared whole")]
+fn qm05_state(
+    board: &Board,
+    project: &Project,
+    task: &Task,
+) -> (
+    Vec<Task>,
+    Vec<Message>,
+    Vec<Vec<cf_ledger::Refusal>>,
+    Option<cf_ledger::PendingHandoff>,
+    Option<cf_ledger::StopProtection>,
+) {
+    let ledger = board.ledger();
+    let facts = ledger.members(project.id).unwrap().iter().map(|m| ledger.member_refusals(m.id).unwrap()).collect();
+    (
+        ledger.tasks(project.id).unwrap(),
+        ledger.messages_of(project.id).unwrap(),
+        facts,
+        ledger.pending_handoff_get(task.id).unwrap(),
+        task.assignee.and_then(|holder| ledger.latest_stop(holder, Some(task.id)).unwrap()),
+    )
+}
+
+/// QM-05: no ordinary path gives a held task to another member, so none can leave two
+/// executors or skip the hold's confirmed stop: not the ordinary validation, not a direct
+/// `assigned` (refused before any change), not a rework (only a done task is sent back, to its
+/// own member), and not a task continuing after it (it waits in line behind it).
+#[test]
+fn qm05_no_ordinary_path_gives_a_held_task_to_another_member() {
+    let (board, project, [l1, _l2, _w1, w2, _w3], task, fact) = held_on_w1();
+    let label = task_label(task.id);
+    let before = qm05_state(&board, &project, &task);
+
+    let Err(BoardError::Refused(why)) = board.may_assign(&l1, &project, task.id, "w2") else {
+        panic!("the ordinary validation gave a held task on")
+    };
+    assert_eq!(why, format!("{label} is already given out"));
+    let direct = board.assigned(&l1, &task, member_of(&w2));
+    let Err(BoardError::Refused(why)) = direct else { panic!("assigned gave a held task on: {direct:?}") };
+    assert_eq!(why, format!("{label} is on hold on w1: it is given to another member only once its stop is confirmed"));
+    assert_eq!(qm05_state(&board, &project, &task), before);
+
+    let Err(BoardError::Refused(why)) = board.rework(&l1, &project, task.id, "Again.") else {
+        panic!("a held task was sent back")
+    };
+    assert!(why.contains("only a done task is sent back"), "{why}");
+    assert_eq!(qm05_state(&board, &project, &task), before);
+
+    let next = board.task_new_after(&l1, &project, "Continue", "Then this.", task.id, None, &[], None).unwrap();
+    assert_eq!((next.state, next.assignee), (TaskState::Lined, task.assignee));
+    assert_eq!(board.reread(task.id).unwrap(), task);
+    assert_eq!(board.ledger().refusal(fact.member_id, Some(task.id)).unwrap(), Some(fact));
+}
+
+/// QM-05, QM-A32: a held task is validated for the person and for the coordinator that owns
+/// it (the lead that gave it; the Chief, for one the Chief gave), to a free worker or a busy
+/// one (there it would wait at the end of the line), and for nobody else. Validating changes
+/// nothing, and the ordinary validation still refuses it.
+#[test]
+fn qm05_a_held_task_is_validated_for_its_owner_or_the_person_to_a_free_or_busy_worker() {
+    let (board, project, [l1, _l2, _w1, w2, _w3], task, fact) = held_on_w1();
+    let you = Caller::Person;
+    let chief = board.caller(Some("p-chief")).unwrap();
+    // w3 busy with a task of its own; w2 under way on one the Chief gave it, held there too.
+    let busy = board.task_new_given(&l1, &project, "Busy", "", "w3").unwrap();
+    assert_eq!(busy.state, TaskState::Queued);
+    let chiefs = board.task_new_given(&chief, &project, "Chief's", "", "w2").unwrap();
+    board.inbox(&w2, &project).unwrap();
+    let chiefs = board.reread(chiefs.id).unwrap();
+    let chiefs_fact = hold(&board, &chiefs);
+    let before = qm05_state(&board, &project, &task);
+
+    for (caller, held, to, fact) in [
+        (&l1, &task, "w2", &fact),
+        (&you, &task, "w3", &fact),
+        (&chief, &chiefs, "w3", &chiefs_fact),
+        (&you, &chiefs, "w1", &chiefs_fact),
+    ] {
+        let (given, member, found) = board.may_assign_held(caller, &project, held.id, to).unwrap();
+        assert_eq!((&given, member.name.as_str(), &found), (held, to, fact));
+    }
+    assert_eq!(qm05_state(&board, &project, &task), before);
+
+    let Err(BoardError::Refused(why)) = board.may_assign_held(&chief, &project, task.id, "w3") else {
+        panic!("the Chief gave on a task lead1 owns")
+    };
+    assert_eq!(why, format!("{} is lead1's to give out: its result goes to lead1", task_label(task.id)));
+    let Err(BoardError::Refused(why)) = board.may_assign_held(&l1, &project, chiefs.id, "w3") else {
+        panic!("lead1 gave on a task the Chief owns")
+    };
+    assert_eq!(why, format!("{} is chief's to give out: its result goes to chief", task_label(chiefs.id)));
+    for held in [&task, &chiefs] {
+        let Err(BoardError::Refused(why)) = board.may_assign(&you, &project, held.id, "w3") else {
+            panic!("the ordinary validation gave a held task on")
+        };
+        assert_eq!(why, format!("{} is already given out", task_label(held.id)));
+    }
+    assert_eq!(qm05_state(&board, &project, &task), before);
+}
+
+/// QM-05, QM-A32, QM-A33: a held task stays eligible by the same checks while its member waits
+/// for an answer, while the hold's own stop is still ending (no proof yet), while a stage
+/// joined to that stop is pending with its reply reserved (the fact stays `held`, never
+/// `moving`), and once that stage is blocked. Validating begins, joins, finishes and writes
+/// nothing; a direct assignment is refused all along.
+#[test]
+fn qm05_a_held_task_stays_eligible_while_its_stop_is_ending_staged_or_blocked() {
+    use cf_ledger::{HandoffOutcome, HandoffRequest, HandoffRun, RefusalCoverage, Reservation, StopRun};
+    let (board, project, [l1, _l2, w1, w2, _w3], task, fact) = held_on_w1();
+    let ledger = board.ledger();
+    let eligible = |to: &str| {
+        let before = qm05_state(&board, &project, &task);
+        let (given, member, held) = board.may_assign_held(&l1, &project, task.id, to).unwrap();
+        assert_eq!(qm05_state(&board, &project, &task), before, "validating changed something");
+        assert_eq!((given.id, given.assignee, member.name.as_str()), (task.id, task.assignee, to));
+        held
+    };
+    board.ask(&w1, Some(task.id), "Which file?").unwrap();
+    assert_eq!(board.reread(task.id).unwrap().state, TaskState::Waiting);
+    assert_eq!(eligible("w2"), fact);
+
+    let run = StopRun {
+        member_id: fact.member_id,
+        task_id: Some(task.id),
+        pane_id: "original".into(),
+        run_gen: 1,
+        host_open: ledger.host_open(),
+    };
+    ledger.protect_stop(&run).unwrap();
+    assert!(ledger.stop_unproven(fact.member_id, Some(task.id)).unwrap());
+    assert_eq!(eligible("w2"), fact);
+
+    let request = HandoffRequest {
+        task_id: task.id,
+        from_member: fact.member_id,
+        to_member: member_of(&w2).id,
+        why: "move",
+        asked_by: Party::Member(member_of(&l1).id),
+        run: HandoffRun::Join(&run),
+        reservation: Some(Reservation {
+            caller_scope: "lead1",
+            op_id: "X",
+            request_digest: "X",
+            interrupted_json: "{}",
+        }),
+    };
+    let stage = ledger.pending_handoff_stage(request, None, None, 1_000).unwrap();
+    assert_eq!(ledger.refusal(fact.member_id, Some(task.id)).unwrap(), Some(fact.clone()));
+    assert_eq!(eligible("w2"), fact);
+    assert_eq!(eligible("w3"), fact);
+
+    ledger.pending_handoff_finish(task.id, stage, HandoffOutcome::Blocked, Some("{}"), 1_000).unwrap();
+    let blocked = eligible("w2");
+    assert_eq!(
+        (blocked.member_id, blocked.coverage, blocked.stage_id),
+        (fact.member_id, RefusalCoverage::Blocked, Some(stage))
+    );
+    assert_eq!(eligible("w3"), blocked);
+    assert!(matches!(board.may_assign(&l1, &project, task.id, "w2"), Err(BoardError::Refused(_))));
+    let direct = board.assigned(&l1, &board.reread(task.id).unwrap(), member_of(&w2));
+    assert!(matches!(direct, Err(BoardError::Refused(ref why)) if why.contains("is on hold on w1")), "{direct:?}");
+    assert_eq!(board.reread(task.id).unwrap().assignee, task.assignee);
+}
+
+/// QM-05, QM-A32: refused before anything changes: a worker (the held one too) and a
+/// coordinator that does not own it; naming the held worker (Try again resumes it), its backup
+/// (Move to backup moves it there), another member's backup, a lead, the Chief, Counsel or
+/// nobody.
+#[test]
+fn qm05_held_assignment_refuses_other_callers_and_targets_and_says_what_to_use() {
+    let (board, project, [l1, l2, w1, w2, _w3], task, _) = held_on_w1();
+    let you = Caller::Person;
+    let chief = board.caller(Some("p-chief")).unwrap();
+    let w1_backup = board.member_backup(&you, &project, "w1", None, &runs_on("codex"), "p-w1b").unwrap();
+    let w2_backup = board.member_backup(&you, &project, "w2", None, &runs_on("codex"), "p-w2b").unwrap();
+    board.member_add(&you, &project, "counsel", MemberRole::Counsel, "pi", None, &[], "p-counsel").unwrap();
+    let before = qm05_state(&board, &project, &task);
+    let label = task_label(task.id);
+    let refusal = |caller: &Caller, to: &str| board.may_assign_held(caller, &project, task.id, to).unwrap_err();
+
+    for worker in [&w1, &w2] {
+        assert!(matches!(refusal(worker, "w3"), BoardError::NotAllowed(_)));
+    }
+    for other in [&l2, &chief] {
+        let error = refusal(other, "w3");
+        assert!(matches!(error, BoardError::Refused(_)), "{error:?}");
+        assert_eq!(error.to_string(), format!("{label} is lead1's to give out: its result goes to lead1"));
+    }
+    let to_a_lead = format!("{label} is a worker's task on hold: it is given to another worker, not to a lead");
+    for (to, says) in [
+        ("w1", format!("Use Try again to resume {label} on @w1")),
+        (w1_backup.name.as_str(), format!("@{} is @w1's backup: use Move to backup to move {label} to it", w1_backup.name)),
+        (
+            w2_backup.name.as_str(),
+            format!(
+                "{} is a backup: it takes w2's tasks only when the board moves one to it, as w2 cannot run it. Give it to w2",
+                w2_backup.name
+            ),
+        ),
+        ("lead1", to_a_lead.clone()),
+        ("lead2", to_a_lead.clone()),
+        ("chief", "a task is given to a worker or to a lead; the Chief gives tasks out".to_owned()),
+        ("counsel", "a task cannot be given to Counsel: Counsel is the person's read-only advisor".to_owned()),
+    ] {
+        for caller in [&l1, &you] {
+            let error = refusal(caller, to);
+            assert!(matches!(error, BoardError::Refused(_)), "{error:?}");
+            assert_eq!(error.to_string(), says);
+        }
+    }
+    assert!(matches!(refusal(&l1, "nobody"), BoardError::NotFound(_)));
+    assert_eq!(qm05_state(&board, &project, &task), before);
+}
+
+/// QM-05: only the current assignee's own `held` or `blocked` fact on this very task, given
+/// out, makes it eligible. Each other case is refused with where the task stands, and nothing
+/// changes: ordinary work under way or waiting for an answer, a rate pause, a fact on no task
+/// or on other work, another member's fact on it, a backlog or lined task (given the ordinary
+/// way), another project's task, one being moved, and a stale `moved` fact: on its own member,
+/// or on the member it was moved from.
+#[test]
+fn qm05_only_the_assignees_own_hold_on_the_task_makes_it_eligible() {
+    use cf_ledger::{HandoffOutcome, HandoffRequest, HandoffRun, Refusal, RefusalCoverage, StopRun};
+    let (board, project, [l1, _l2, w1, w2, w3]) = two_leads_three_workers();
+    let you = Caller::Person;
+    let ledger = board.ledger();
+    let id = |who: &Caller| member_of(who).id;
+    let refusal = |task: &Task, to: &str| {
+        let before = qm05_state(&board, &project, task);
+        let error = board.may_assign_held(&l1, &project, task.id, to).unwrap_err();
+        assert_eq!(qm05_state(&board, &project, task), before, "refusing changed something");
+        error.to_string()
+    };
+    let work = board.task_new_given(&l1, &project, "Work", "", "w1").unwrap();
+    board.inbox(&w1, &project).unwrap();
+    let work = board.reread(work.id).unwrap();
+    let ordinary = |says: &str| {
+        format!("{} is already given out, and not on hold for a usage or credit limit: {says}", task_label(work.id))
+    };
+    assert_eq!(refusal(&work, "w2"), ordinary("w1 holds it"));
+
+    board.record_cooldown(id(&w1), 999_999, "rate limit").unwrap();
+    assert_eq!(refusal(&work, "w2"), ordinary("w1 holds it"));
+    let fact = |member: i64, task: Option<i64>| Refusal {
+        member_id: member,
+        task_id: task,
+        kind: cf_ledger::RefusalKind::Credit,
+        heading: "Account out of credit".into(),
+        at_ms: 1_000,
+        provider_reset_ms: None,
+        coverage: RefusalCoverage::Held(cf_ledger::HeldWhy::NoBackup),
+        to_member_id: None,
+        told: false,
+        stage_id: None,
+    };
+    ledger.refusal_record(&fact(id(&w1), None)).unwrap();
+    assert_eq!(refusal(&work, "w2"), ordinary("w1 holds it"));
+    let lined = board.task_new_given(&l1, &project, "Next", "", "w1").unwrap();
+    assert_eq!(lined.state, TaskState::Lined);
+    ledger.refusal_record(&fact(id(&w1), Some(lined.id))).unwrap();
+    assert_eq!(refusal(&work, "w2"), ordinary("w1 holds it"));
+    ledger.refusal_record(&fact(id(&w2), Some(work.id))).unwrap();
+    assert_eq!(refusal(&work, "w2"), ordinary("w1 holds it"));
+    board.ask(&w1, Some(work.id), "Which file?").unwrap();
+    let work = board.reread(work.id).unwrap();
+    assert_eq!(refusal(&work, "w2"), ordinary("w1 waits for an answer"));
+
+    // Backlog and lined work is given the ordinary way, as before.
+    assert_eq!(refusal(&lined, "w2"), format!("{} is not on hold: it is waiting in line", task_label(lined.id)));
+    assert_eq!(board.may_assign(&l1, &project, lined.id, "w2").unwrap().0, lined);
+    let backlog = board.task_new(&l1, &project, "Later", "").unwrap();
+    assert_eq!(
+        refusal(&backlog, "w2"),
+        format!("{} is not on hold: it is not given to anyone yet", task_label(backlog.id))
+    );
+    let other = board.project_add(&you, "/work/other", None).unwrap();
+    let elsewhere = board.task_new(&you, &other, "Elsewhere", "").unwrap();
+    assert_eq!(refusal(&elsewhere, "w2"), format!("{} is not on this board", task_label(elsewhere.id)));
+
+    // Being moved by the board: its stage began the stop, and the fact is `moving`.
+    let moving = board.task_new_given(&l1, &project, "Moving", "", "w3").unwrap();
+    board.inbox(&w3, &project).unwrap();
+    let moving = board.reread(moving.id).unwrap();
+    let run = StopRun {
+        member_id: id(&w3),
+        task_id: Some(moving.id),
+        pane_id: "p".into(),
+        run_gen: 1,
+        host_open: ledger.host_open(),
+    };
+    let request = HandoffRequest {
+        task_id: moving.id,
+        from_member: id(&w3),
+        to_member: id(&w2),
+        why: "move",
+        asked_by: Party::Board,
+        run: HandoffRun::Begin(&run),
+        reservation: None,
+    };
+    let stage = ledger.pending_handoff_stage(request, None, None, 1_000).unwrap();
+    let on_w3 = Refusal {
+        coverage: RefusalCoverage::Moving,
+        to_member_id: Some(id(&w2)),
+        stage_id: Some(stage),
+        ..fact(id(&w3), Some(moving.id))
+    };
+    ledger.refusal_record(&on_w3).unwrap();
+    let label = task_label(moving.id);
+    assert_eq!(refusal(&moving, "w1"), format!("{label} is being moved from w3 to w2"));
+    // Moved: a stale `moved` fact on its own member, then on the member it was moved from.
+    assert!(ledger.record_stop_proof(&run, 1_000).unwrap());
+    ledger.pending_handoff_finish(moving.id, stage, HandoffOutcome::Moved, None, 1_000).unwrap();
+    assert!(matches!(ledger.refusal(id(&w3), Some(moving.id)).unwrap().unwrap().coverage, RefusalCoverage::Moved(_)));
+    assert_eq!(
+        refusal(&moving, "w1"),
+        format!("{label} is already given out, and not on hold for a usage or credit limit: w3 holds it")
+    );
+    ledger.task_set_assignee(moving.id, Some(id(&w2)), 1_000).unwrap();
+    let moved = board.reread(moving.id).unwrap();
+    assert_eq!(
+        refusal(&moved, "w1"),
+        format!("{label} was moved from w3 to w2 already, and is not on hold: w2 holds it")
+    );
+}
+
+/// QM-05: the hold's own run, its stop protected as the hold began it; its proof recorded when
+/// `proven`, as that stop's confirmed end records it. Seeded: no terminal runs here.
+fn hold_stop(board: &Board, task: &Task, proven: bool) -> cf_ledger::StopRun {
+    let ledger = board.ledger();
+    let run = hold_stop_run(board, task);
+    ledger.protect_stop(&run).unwrap();
+    if proven {
+        assert!(ledger.record_stop_proof(&run, 1_000).unwrap());
+    }
+    run
+}
+
+/// The run of `task`'s terminal on its member: pane `original`, its first run.
+fn hold_stop_run(board: &Board, task: &Task) -> cf_ledger::StopRun {
+    cf_ledger::StopRun {
+        member_id: task.assignee.unwrap(),
+        task_id: Some(task.id),
+        pane_id: "original".into(),
+        run_gen: 1,
+        host_open: board.ledger().host_open(),
+    }
+}
+
+/// The host's stage of a held task's move to `to`, asked by `by`: joined to the hold's own stop
+/// `run`, its reply reserved under `op` when one came with it, replacing `replacing` (whose
+/// reserved reply, when it has one, is finished as the second value says).
+fn stage_held(
+    board: &Board,
+    run: &cf_ledger::StopRun,
+    to: i64,
+    by: Party,
+    op: Option<&str>,
+    replacing: Option<(i64, Option<&str>)>,
+) -> i64 {
+    let request = cf_ledger::HandoffRequest {
+        task_id: run.task_id.unwrap(),
+        from_member: run.member_id,
+        to_member: to,
+        why: "usage limit",
+        asked_by: by,
+        run: cf_ledger::HandoffRun::Join(run),
+        reservation: op.map(|op| cf_ledger::Reservation {
+            caller_scope: "caller",
+            op_id: op,
+            request_digest: op,
+            interrupted_json: "interrupted",
+        }),
+    };
+    let (expected, superseded) = replacing.map_or((None, None), |(stage, said)| (Some(stage), said));
+    board.ledger().pending_handoff_stage(request, expected, superseded, 1_000).unwrap()
+}
+
+/// The host's reply in these tests: the task's view, as the store holds it when asked, written out.
+fn view_reply(board: &Board) -> impl Fn(&Task) -> Result<String, BoardError> + '_ {
+    move |task| Ok(format!("{:?}", board.task_view(task)?))
+}
+
+/// Every message of `kind` written about `task` to `to`, oldest first.
+fn written(board: &Board, project: &Project, task: &Task, to: Party, kind: MessageKind) -> Vec<Message> {
+    let all = board.ledger().messages_of(project.id).unwrap();
+    all.into_iter().filter(|m| m.task_id == Some(task.id) && m.to == to && m.kind == kind).collect()
+}
+
+/// QM-A32, free destination: T-9, which lead1 gave w1 with a need already met, held on w1, is
+/// given by lead1 to w2, free, once the hold's own stop is proven. One change: it keeps its ID,
+/// giver, feature and need, and goes to w2 at once with the move's re-brief: the task, the note
+/// written to w1, each question w1 asked with its answer (read or not) and the one never
+/// answered. w1's fact becomes `moved` to w2 by lead1, the stage ends and its reserved reply is
+/// finished with the task as recorded. lead1 is written one line; the person nothing; no stop
+/// is begun. The brief the line would give later is the same one.
+#[test]
+fn qm05_a_held_task_given_to_a_free_worker_moves_once_with_its_decisions_after_its_proven_stop() {
+    let (board, project, [l1, _l2, w1, w2, w3]) = two_leads_three_workers();
+    let ledger = board.ledger();
+    let id = |who: &Caller| member_of(who).id;
+    let met = board.task_new_given(&l1, &project, "Met", "", "w3").unwrap();
+    board.inbox(&w3, &project).unwrap();
+    board.task_finish(&w3, Some(met.id), "met").unwrap();
+    board.accepted(board.may_accept(&l1, &project, met.id).unwrap().id).unwrap();
+    let task = board.task_new_given_as(&l1, &project, "Build", "Write it.", "w1", None, &[met.id], None).unwrap();
+    board.inbox(&w1, &project).unwrap();
+    let read = board.ask(&w1, Some(task.id), "Which file?").unwrap();
+    board.answer(&l1, &project, read.id, "a.txt").unwrap();
+    board.inbox(&w1, &project).unwrap();
+    let unread = board.ask(&w1, Some(task.id), "Capitals?").unwrap();
+    board.answer(&Caller::Person, &project, unread.id, "No capitals").unwrap();
+    let waits = board.ask(&w1, Some(task.id), "Which folder?").unwrap();
+    board.say_about(&l1, &project, "w1", "Use tabs.", Some(task.id)).unwrap();
+    let task = board.reread(task.id).unwrap();
+    let fact = hold(&board, &task);
+    let run = hold_stop(&board, &task, true);
+    let stop = ledger.latest_stop(id(&w1), Some(task.id)).unwrap();
+    let to_person = ledger.messages_for_person(project.id).unwrap();
+    let lines_before = written(&board, &project, &task, Party::Member(id(&l1)), MessageKind::Note);
+    let stage = stage_held(&board, &run, id(&w2), Party::Member(id(&l1)), Some("X"), None);
+
+    let reply = view_reply(&board);
+    let (moved, said) = board.move_held_task(&l1, &project, &run, id(&w2), stage, Some(&reply)).unwrap();
+    let label = task_label(task.id);
+    assert_eq!(
+        (moved.id, moved.state, moved.assignee, moved.given_by, moved.parent_feature_id, moved.route),
+        (task.id, TaskState::Queued, Some(id(&w2)), task.given_by, task.parent_feature_id, None)
+    );
+    assert_eq!((moved.first_given_to, ledger.task_dependencies_of(task.id).unwrap()), (Some(id(&w1)), vec![met.id]));
+    assert_eq!(board.reread(task.id).unwrap(), moved);
+    // The fact: moved to w2, by lead1; the stage gone; the reply as the store holds the task.
+    let now = ledger.refusal(id(&w1), Some(task.id)).unwrap().unwrap();
+    assert_eq!(
+        (now.coverage, now.to_member_id, now.heading.as_str(), now.at_ms),
+        (cf_ledger::RefusalCoverage::Moved(Party::Member(id(&l1))), Some(id(&w2)), fact.heading.as_str(), fact.at_ms)
+    );
+    assert_eq!(ledger.task_refusal(task.id).unwrap(), Some(now));
+    assert!(!ledger.task_held(task.id).unwrap());
+    assert!(ledger.pending_handoff_get(task.id).unwrap().is_none());
+    assert_eq!(said, Some(format!("{:?}", board.task_view(&moved).unwrap())));
+    let receipt = ledger.operation_receipt_get("caller", "X").unwrap().unwrap();
+    assert_eq!((Some(receipt.reply_json), receipt.pending_stage), (said, None));
+
+    // w2 is given it once: the move's re-brief, with every decision, read or not.
+    let given = written(&board, &project, &task, Party::Member(id(&w2)), MessageKind::Task);
+    assert_eq!(given.len(), 1, "{given:?}");
+    let mut brief = format!("Moved to you from @w1 — same task, same coordinator.\n\n{label}: Build\n\nWrite it.");
+    brief.push_str("\n\nSince it was given to @w1, it was told, the latest last:");
+    brief.push_str(&text::told_line("@lead1", "wrote", "Use tabs."));
+    brief.push_str("\n\n@w1 began this task and could not go on: look in the project's folder for changes it made, keep what is right, and go on from there.");
+    brief.push_str(&format!("\n\n@w1 asked {}: \"Which file?\"; it was answered: a.txt", message_label(read.id)));
+    brief.push_str(&format!("\n\n@w1 asked {}: \"Capitals?\"; it was answered: No capitals", message_label(unread.id)));
+    brief.push_str(&format!(
+        "\n\n@w1 asked {}, which waits for its answer: \"Which folder?\". Its answer comes to you.",
+        message_label(waits.id)
+    ));
+    assert_eq!((given[0].body.as_str(), given[0].from), (brief.as_str(), Party::Member(id(&l1))));
+    assert_eq!(board.given_body(&moved).unwrap(), brief, "the line gives the same re-brief");
+    assert!(ledger.unread_for_member(id(&w1)).unwrap().iter().all(|m| m.task_id != Some(task.id)));
+
+    // lead1 moved it itself: no line to it, nothing to the person, and no stop begun. The task's
+    // history keeps the move: the board's record of it, written to w1 (read: nothing is woken),
+    // about the task as w1 was given it.
+    let lines = written(&board, &project, &task, Party::Member(id(&l1)), MessageKind::Note);
+    assert_eq!(lines, lines_before, "no echo to the coordinator that moved it");
+    assert_eq!(ledger.messages_for_person(project.id).unwrap(), to_person);
+    let given_w1 = written(&board, &project, &task, Party::Member(id(&w1)), MessageKind::Task);
+    let records = written(&board, &project, &task, Party::Member(id(&w1)), MessageKind::Note);
+    let record = records.iter().filter(|m| m.from == Party::Board).collect::<Vec<_>>();
+    assert_eq!(record.len(), 1, "{records:?}");
+    assert_eq!(
+        (record[0].body.as_str(), record[0].reply_to, record[0].read_at_ms.is_some()),
+        (
+            format!("{label} is moved from @w1 to @w2, as @lead1 asked: @w1 could not run it (Usage limit reached). It finishes there.")
+                .as_str(),
+            Some(given_w1[0].id),
+            true
+        )
+    );
+    assert_eq!(ledger.latest_stop(id(&w1), Some(task.id)).unwrap(), stop);
+    assert_eq!(ledger.latest_stop(id(&w2), Some(task.id)).unwrap(), None);
+
+    // The same request again finds nothing to move, and changes nothing.
+    let before = qm05_state(&board, &project, &moved);
+    let again = board.move_held_task(&l1, &project, &run, id(&w2), stage, Some(&reply));
+    assert!(matches!(again, Err(BoardError::Refused(_))), "{again:?}");
+    assert_eq!(qm05_state(&board, &project, &moved), before);
+
+    // The question w1 left waiting is answered after the move: the answer reaches w2, which holds
+    // the task now, once; w1 is written nothing, and the question waits no more.
+    let answer = board.answer(&l1, &project, waits.id, "src/").unwrap();
+    assert_eq!((answer.to, answer.read_at_ms, answer.task_id), (Party::Member(id(&w2)), None, Some(task.id)));
+    assert_eq!(
+        answer.body,
+        text::moved_question_answer(&message_label(waits.id), "w1", &label, "Which folder?", "src/")
+    );
+    let answers = |member: &Caller| {
+        let unread = ledger.unread_for_member(id(member)).unwrap();
+        unread.into_iter().filter(|m| m.kind == MessageKind::Answer).map(|m| m.id).collect::<Vec<_>>()
+    };
+    assert_eq!((answers(&w2), answers(&w1)), (vec![answer.id], vec![]));
+    assert!(!board.question_waits(&ledger.message(waits.id).unwrap().unwrap()).unwrap());
+}
+
+/// QM-A32, lined destination: w2 busy with a task of its own and one more in its line. T-9,
+/// held on w1, goes to the end of w2's line, given to nobody, and lead1 is told it waits there.
+/// The answer to w1's question that came while the move was staged, and what lead1 tells the
+/// task in line, are in the brief w2 is given once the two before it are done: the same
+/// re-brief, given once, and no later pass gives it again.
+#[test]
+fn qm05_a_held_task_given_to_a_busy_worker_waits_at_the_end_of_its_line_and_is_given_the_re_brief_once() {
+    let (board, project, [l1, _l2, w1, w2, _w3]) = two_leads_three_workers();
+    let ledger = board.ledger();
+    let id = |who: &Caller| member_of(who).id;
+    let task = board.task_new_given(&l1, &project, "Build", "Write it.", "w1").unwrap();
+    board.inbox(&w1, &project).unwrap();
+    let asked = board.ask(&w1, Some(task.id), "Which file?").unwrap();
+    let open = board.ask(&w1, Some(task.id), "Which folder?").unwrap();
+    let task = board.reread(task.id).unwrap();
+    hold(&board, &task);
+    let busy = board.task_new_given(&l1, &project, "Busy", "", "w2").unwrap();
+    let second = board.task_new_given(&l1, &project, "Second", "", "w2").unwrap();
+    assert_eq!((busy.state, second.state), (TaskState::Queued, TaskState::Lined));
+    let run = hold_stop(&board, &task, true);
+    let stage = stage_held(&board, &run, id(&w2), Party::Member(id(&l1)), Some("X"), None);
+    // Answered while the move waits: to w1, which holds it still.
+    let answer = board.answer(&l1, &project, asked.id, "a.txt").unwrap();
+    assert_eq!(answer.to, Party::Member(id(&w1)));
+    let lines_before = written(&board, &project, &task, Party::Member(id(&l1)), MessageKind::Note);
+
+    let reply = view_reply(&board);
+    let (moved, said) = board.move_held_task(&l1, &project, &run, id(&w2), stage, Some(&reply)).unwrap();
+    let label = task_label(task.id);
+    assert_eq!((moved.state, moved.assignee), (TaskState::Lined, Some(id(&w2))));
+    assert!(moved.lined_seq > board.reread(second.id).unwrap().lined_seq, "at the end of w2's line");
+    assert_eq!(said, Some(format!("{:?}", board.task_view(&moved).unwrap())));
+    assert!(matches!(
+        ledger.refusal(id(&w1), Some(task.id)).unwrap().unwrap().coverage,
+        cf_ledger::RefusalCoverage::Moved(Party::Member(by)) if by == id(&l1)
+    ));
+    let given = || written(&board, &project, &task, Party::Member(id(&w2)), MessageKind::Task);
+    assert!(given().is_empty());
+    // lead1 moved it itself: no line to it. The history keeps the move, and says it waits in line.
+    assert_eq!(written(&board, &project, &task, Party::Member(id(&l1)), MessageKind::Note), lines_before);
+    let records = written(&board, &project, &task, Party::Member(id(&w1)), MessageKind::Note);
+    assert_eq!(
+        records.iter().filter(|m| m.from == Party::Board).map(|m| (m.body.as_str(), m.read_at_ms.is_some())).collect::<Vec<_>>(),
+        vec![(
+            format!("{label} is moved from @w1 to @w2, as @lead1 asked: @w1 could not run it (Usage limit reached). It waits in @w2's line, and finishes there.")
+                .as_str(),
+            true
+        )]
+    );
+    // w1 goes on with new work. The question it left waits for w2, and its answer, given while
+    // the task waits in line, wakes nobody: not w2 at its own work, not w1 at its next task.
+    let next = board.task_new_given(&l1, &project, "Next", "", "w1").unwrap();
+    assert_eq!((next.state, next.assignee), (TaskState::Queued, Some(id(&w1))));
+    let late = board.answer(&Caller::Person, &project, open.id, "src/").unwrap();
+    assert_eq!((late.to, late.read_at_ms.is_some()), (Party::Member(id(&w2)), true));
+    assert!(ledger.unread_for_member(id(&w2)).unwrap().iter().all(|m| m.task_id != Some(task.id)));
+    assert!(ledger.unread_for_member(id(&w1)).unwrap().iter().all(|m| m.task_id == Some(next.id)));
+    assert!(!board.question_waits(&ledger.message(open.id).unwrap().unwrap()).unwrap());
+    let said_to_it = board.say_or_tell(&l1, &project, &label, "Mind the tabs.", None).unwrap();
+    assert!(matches!(said_to_it, Said::Brief(_)), "{said_to_it:?}");
+    board.give_next_in_line(id(&w2)).unwrap();
+    assert!(given().is_empty());
+
+    // The two before it, done in turn: then it is given, once, with the re-brief.
+    for (done, next) in [(&busy, &second), (&second, &task)] {
+        board.inbox(&w2, &project).unwrap();
+        board.task_finish(&w2, Some(done.id), "done").unwrap();
+        board.accepted(board.may_accept(&l1, &project, done.id).unwrap().id).unwrap();
+        assert_eq!(board.reread(next.id).unwrap().state, TaskState::Queued);
+    }
+    let now = board.reread(task.id).unwrap();
+    assert_eq!((now.state, now.assignee), (TaskState::Queued, Some(id(&w2))));
+    for member in [&w1, &w2] {
+        board.give_next_in_line(id(member)).unwrap();
+    }
+    let given = given();
+    assert_eq!(given.len(), 1, "{given:?}");
+    let body = &given[0].body;
+    assert!(body.starts_with(&format!("Moved to you from @w1 — same task, same coordinator.\n\n{label}: Build\n\n")));
+    assert!(body.contains("Mind the tabs."), "{body}");
+    assert!(body.contains(&format!("@w1 asked {}: \"Which file?\"; it was answered: a.txt", message_label(asked.id))));
+    assert!(body.contains(&format!("@w1 asked {}: \"Which folder?\"; it was answered: src/", message_label(open.id))));
+    assert_eq!(body.matches("src/").count(), 1, "{body}");
+    assert_eq!(board.given_body(&now).unwrap(), *body);
+}
+
+/// QM-A32, blocked by needs: T-9 needs a task not yet done. The person gives it, held on w1, to
+/// w3, free: it waits in w3's line, given to nobody, through a later pass. With no reply
+/// reserved, a reply given is refused and nothing is written. lead1, which owns it, is told
+/// it waits there; the person is written nothing. Once its need is accepted it is given once,
+/// to w3, with the re-brief.
+#[test]
+fn qm05_a_held_task_needing_unfinished_work_waits_in_the_free_workers_line_and_is_given_once() {
+    let (board, project, [l1, _l2, w1, w2, w3], task, _) = held_on_w1();
+    let ledger = board.ledger();
+    let id = |who: &Caller| member_of(who).id;
+    let you = Caller::Person;
+    let need = board.task_new(&l1, &project, "Need", "").unwrap();
+    // Seeded: a need added to the task under way, as a store may hold it.
+    ledger.task_dependencies_add(task.id, &[need.id]).unwrap();
+    let run = hold_stop(&board, &task, true);
+    let stage = stage_held(&board, &run, id(&w3), Party::Person, None, None);
+    let to_person = ledger.messages_for_person(project.id).unwrap();
+    let before = qm05_state(&board, &project, &task);
+    let reply = view_reply(&board);
+    assert!(board.move_held_task(&you, &project, &run, id(&w3), stage, Some(&reply)).is_err());
+    assert_eq!(qm05_state(&board, &project, &task), before);
+
+    let (moved, said) = board.move_held_task(&you, &project, &run, id(&w3), stage, None).unwrap();
+    let label = task_label(task.id);
+    assert_eq!((moved.state, moved.assignee, said), (TaskState::Lined, Some(id(&w3)), None));
+    assert!(matches!(
+        ledger.refusal(id(&w1), Some(task.id)).unwrap().unwrap().coverage,
+        cf_ledger::RefusalCoverage::Moved(Party::Person)
+    ));
+    assert_eq!(ledger.open_task_of(id(&w3)).unwrap(), None);
+    board.give_next_in_line(id(&w3)).unwrap();
+    let given = || written(&board, &project, &task, Party::Member(id(&w3)), MessageKind::Task);
+    assert!(given().is_empty());
+    let line = written(&board, &project, &task, Party::Member(id(&l1)), MessageKind::Note);
+    let moved_line = format!("{label} is moved from @w1 to @w3, as the user asked: @w1 could not run it (Usage limit reached). It waits in @w3's line, and finishes there.");
+    assert_eq!(line.iter().filter(|m| m.from == Party::Board).map(|m| &m.body).collect::<Vec<_>>(), vec![&moved_line]);
+    assert_eq!(line.last().unwrap().read_at_ms, None, "lead1 is told: the person moved it");
+    assert_eq!(ledger.messages_for_person(project.id).unwrap(), to_person);
+    // The task's history keeps the move apart from lead1's line.
+    let records = written(&board, &project, &task, Party::Member(id(&w1)), MessageKind::Note);
+    assert_eq!(
+        records
+            .iter()
+            .filter(|m| m.from == Party::Board)
+            .map(|m| (&m.body, m.read_at_ms.is_some()))
+            .collect::<Vec<_>>(),
+        vec![(&moved_line, true)]
+    );
+
+    let (need, member) = board.may_assign(&l1, &project, need.id, "w2").unwrap();
+    board.assigned(&l1, &need, &member).unwrap();
+    board.inbox(&w2, &project).unwrap();
+    board.task_finish(&w2, Some(need.id), "done").unwrap();
+    board.accepted(board.may_accept(&l1, &project, need.id).unwrap().id).unwrap();
+    for member in [&w1, &w3] {
+        board.give_next_in_line(id(member)).unwrap();
+    }
+    let now = board.reread(task.id).unwrap();
+    assert_eq!((now.state, now.assignee), (TaskState::Queued, Some(id(&w3))));
+    let given = given();
+    assert_eq!(given.len(), 1, "{given:?}");
+    assert!(given[0]
+        .body
+        .starts_with(&format!("Moved to you from @w1 — same task, same coordinator.\n\n{label}: Build")));
+    assert_eq!(board.given_body(&now).unwrap(), given[0].body);
+}
+
+/// QM-05, QM-A33 identity: nothing is written for a request that is not the current one, as
+/// things are now: unproven; the earlier stage X that a fresh Y replaced for the same member;
+/// another member named; another caller (another lead, the Chief, the person, a worker);
+/// another run; no reply for the one reserved; or a move its caller's own change then undoes.
+/// Only Y, proven, moves T-9, once; afterwards X and Y again change nothing.
+#[test]
+fn qm05_a_stale_replaced_or_unproven_held_move_writes_nothing_and_only_the_current_one_commits() {
+    let (board, project, [l1, l2, w1, w2, w3], task, _) = held_on_w1();
+    let ledger = board.ledger();
+    let id = |who: &Caller| member_of(who).id;
+    let chief = board.caller(Some("p-chief")).unwrap();
+    let lead1 = Party::Member(id(&l1));
+    let run = hold_stop(&board, &task, false);
+    let x = stage_held(&board, &run, id(&w2), lead1, Some("X"), None);
+    let reply = view_reply(&board);
+    let state = || {
+        (
+            qm05_state(&board, &project, &task),
+            ledger.operation_receipt_get("caller", "X").unwrap(),
+            ledger.operation_receipt_get("caller", "Y").unwrap(),
+        )
+    };
+    let unchanged = |result: Result<(Task, Option<String>), BoardError>, before: &_| -> BoardError {
+        assert_eq!(&state(), before);
+        result.unwrap_err()
+    };
+
+    let before = state();
+    let error = unchanged(board.move_held_task(&l1, &project, &run, id(&w2), x, Some(&reply)), &before);
+    assert_eq!(
+        error.to_string(),
+        format!("{} was not moved: @w1's terminal did not confirm its stop", task_label(task.id))
+    );
+    assert!(ledger.record_stop_proof(&run, 1_000).unwrap());
+    let y = stage_held(&board, &run, id(&w2), lead1, Some("Y"), Some((x, Some("superseded"))));
+    assert_ne!(x, y);
+    assert_eq!(ledger.operation_receipt_get("caller", "X").unwrap().unwrap().reply_json, "superseded");
+
+    let before = state();
+    let stale = format!("{}'s move is no longer the one asked for: nothing was done", task_label(task.id));
+    let other_run = cf_ledger::StopRun { run_gen: 2, ..run.clone() };
+    for (caller, run, to, stage) in [
+        (&l1, &run, id(&w2), x),
+        (&l1, &run, id(&w3), y),
+        (&Caller::Person, &run, id(&w2), y),
+        (&l1, &other_run, id(&w2), y),
+    ] {
+        let error = unchanged(board.move_held_task(caller, &project, run, to, stage, Some(&reply)), &before);
+        assert_eq!(error.to_string(), stale);
+    }
+    for other in [&l2, &chief] {
+        let error = unchanged(board.move_held_task(other, &project, &run, id(&w2), y, Some(&reply)), &before);
+        assert!(matches!(error, BoardError::Refused(ref why) if why.contains("is lead1's to give out")), "{error:?}");
+    }
+    for worker in [&w1, &w2] {
+        let error = unchanged(board.move_held_task(worker, &project, &run, id(&w2), y, Some(&reply)), &before);
+        assert!(matches!(error, BoardError::NotAllowed(_)), "{error:?}");
+    }
+    let error = unchanged(board.move_held_task(&l1, &project, &run, id(&w2), y, None), &before);
+    assert!(matches!(error, BoardError::Ledger(_)), "{error:?}");
+    let undone = ledger.atomic::<(), BoardError>(|| {
+        board.move_held_task(&l1, &project, &run, id(&w2), y, Some(&reply))?;
+        Err(BoardError::Refused("undone".into()))
+    });
+    assert_eq!(unchanged(undone.map(|()| (task.clone(), None)), &before).to_string(), "undone");
+
+    let (moved, said) = board.move_held_task(&l1, &project, &run, id(&w2), y, Some(&reply)).unwrap();
+    assert_eq!((moved.assignee, moved.state), (Some(id(&w2)), TaskState::Queued));
+    let receipt = ledger.operation_receipt_get("caller", "Y").unwrap().unwrap();
+    assert_eq!((Some(receipt.reply_json), receipt.pending_stage), (said, None));
+    assert_eq!(ledger.operation_receipt_get("caller", "X").unwrap().unwrap().reply_json, "superseded");
+    assert_eq!(written(&board, &project, &task, Party::Member(id(&w2)), MessageKind::Task).len(), 1);
+    let after = (qm05_state(&board, &project, &moved), ledger.operation_receipt_get("caller", "Y").unwrap());
+    for stage in [x, y] {
+        assert!(board.move_held_task(&l1, &project, &run, id(&w2), stage, Some(&reply)).is_err());
+        assert_eq!((qm05_state(&board, &project, &moved), ledger.operation_receipt_get("caller", "Y").unwrap()), after);
+    }
+}
+
+/// QM-A33: the hold's stop not confirmed. The move is blocked in one change: the fact becomes
+/// `blocked` to w2 under its stage, the stage is kept, frozen, and the reply is finished from
+/// the task as recorded (still w1's); nothing else is written. That frozen stage never
+/// commits, not even once the proof comes. A new request, a stage replacing it, does, once:
+/// and only then (a proven stop is not blocked).
+#[test]
+fn qm05_a_blocked_held_move_commits_only_under_a_new_stage_after_the_proof() {
+    let (board, project, [l1, _l2, w1, w2, _w3], task, _) = held_on_w1();
+    let ledger = board.ledger();
+    let id = |who: &Caller| member_of(who).id;
+    let lead1 = Party::Member(id(&l1));
+    let run = hold_stop(&board, &task, false);
+    let x = stage_held(&board, &run, id(&w2), lead1, Some("X"), None);
+    let messages = ledger.messages_of(project.id).unwrap();
+    let reply = view_reply(&board);
+
+    let (blocked, said) = board.block_held_move(&l1, &project, &run, id(&w2), x, Some(&reply)).unwrap();
+    assert_eq!(blocked, task, "the task stays with w1");
+    assert_eq!(said, Some(format!("{:?}", board.task_view(&blocked).unwrap())));
+    let fact = ledger.refusal(id(&w1), Some(task.id)).unwrap().unwrap();
+    assert_eq!(
+        (fact.coverage, fact.to_member_id, fact.stage_id),
+        (cf_ledger::RefusalCoverage::Blocked, Some(id(&w2)), Some(x))
+    );
+    assert!(ledger.task_held(task.id).unwrap());
+    let staged = ledger.pending_handoff_get(task.id).unwrap().unwrap();
+    assert!(staged.blocked && staged.stage_id == x);
+    let receipt = ledger.operation_receipt_get("caller", "X").unwrap().unwrap();
+    assert_eq!((Some(receipt.reply_json), receipt.pending_stage), (said, None));
+    assert_eq!(ledger.messages_of(project.id).unwrap(), messages, "no note, no delivery");
+
+    // Frozen: neither blocked again nor moved, even with the proof.
+    let before = qm05_state(&board, &project, &task);
+    assert!(board.block_held_move(&l1, &project, &run, id(&w2), x, None).is_err());
+    assert!(ledger.record_stop_proof(&run, 1_000).unwrap());
+    let before_proof = qm05_state(&board, &project, &task);
+    assert_ne!(before, before_proof);
+    assert!(board.move_held_task(&l1, &project, &run, id(&w2), x, None).is_err());
+    assert_eq!(qm05_state(&board, &project, &task), before_proof);
+
+    // A fresh request: its own stage, which the blocked fact takes; proven, it is not blocked.
+    let y = stage_held(&board, &run, id(&w2), lead1, Some("Y"), Some((x, None)));
+    assert_eq!(ledger.refusal(id(&w1), Some(task.id)).unwrap().unwrap().stage_id, Some(y));
+    let before = qm05_state(&board, &project, &task);
+    let error = board.block_held_move(&l1, &project, &run, id(&w2), y, Some(&reply)).unwrap_err();
+    assert!(error.to_string().contains("terminal confirmed its stop"), "{error}");
+    assert_eq!(qm05_state(&board, &project, &task), before);
+    let (moved, said) = board.move_held_task(&l1, &project, &run, id(&w2), y, Some(&reply)).unwrap();
+    assert_eq!((moved.assignee, moved.state), (Some(id(&w2)), TaskState::Queued));
+    assert!(matches!(
+        ledger.refusal(id(&w1), Some(task.id)).unwrap().unwrap().coverage,
+        cf_ledger::RefusalCoverage::Moved(Party::Member(by)) if by == id(&l1)
+    ));
+    assert_eq!(ledger.operation_receipt_get("caller", "Y").unwrap().unwrap().reply_json, said.unwrap());
+}
+
+/// QM-A32: w1's slot, freed by the move, gives its next task in line: the fresh routed task
+/// that waited for that one slot, in FIFO order, before the one named for w1 later. Nothing
+/// spills to the free complex worker, and the task after it keeps waiting.
+#[test]
+fn qm05_the_slot_a_held_task_leaves_gives_its_own_next_task_and_nothing_spills_to_another_tier() {
+    let (board, project, lead) = tiered(&[
+        ("w1", MemberRole::Worker, Tier::Standard, "pi"),
+        ("w-light", MemberRole::Worker, Tier::Light, "pi"),
+        ("w-complex", MemberRole::Worker, Tier::Complex, "pi"),
+    ]);
+    let ledger = board.ledger();
+    let id = |name: &str| ledger.member_by_name(project.id, name).unwrap().unwrap().id;
+    let (w1, light, complex) = (id("w1"), id("w-light"), id("w-complex"));
+    let routed =
+        |title: &str| board.task_new_routed(&lead, &project, title, "", MemberRole::Worker, Tier::Standard).unwrap();
+    let held = routed("Held");
+    board.inbox(&board.caller(Some("p-w1")).unwrap(), &project).unwrap();
+    let held = board.reread(held.id).unwrap();
+    hold(&board, &held);
+    let fresh = routed("Fresh");
+    let later = routed("Later");
+    let named = board.task_new_given(&lead, &project, "Named", "", "w1").unwrap();
+    for waiting in [&fresh, &later, &named] {
+        assert_eq!(waiting.state, TaskState::Lined);
+    }
+    let run = hold_stop(&board, &held, true);
+    let stage = stage_held(&board, &run, light, Party::Member(member_of(&lead).id), None, None);
+
+    let (moved, _) = board.move_held_task(&lead, &project, &run, light, stage, None).unwrap();
+    assert_eq!((moved.state, moved.assignee), (TaskState::Queued, Some(light)));
+    let fresh = board.reread(fresh.id).unwrap();
+    assert_eq!((fresh.state, fresh.assignee), (TaskState::Queued, Some(w1)));
+    assert_eq!(written(&board, &project, &fresh, Party::Member(w1), MessageKind::Task).len(), 1);
+    for waiting in [&later, &named] {
+        let waiting = board.reread(waiting.id).unwrap();
+        assert_eq!(waiting.state, TaskState::Lined, "{waiting:?}");
+    }
+    assert_eq!(ledger.open_task_of(complex).unwrap(), None);
+    assert_eq!(ledger.open_tasks_of(w1).unwrap().iter().map(|t| t.id).collect::<Vec<_>>(), [fresh.id]);
+}
+
+/// QM-05, QM-A01's notes for a held move: in a project with no Chief, work the person gave is
+/// the person's. The person moves T-9, held on w1, to w2, free, and T-10, held on w3, to w2,
+/// busy now: the first is given at once, the second waits in w2's line. Neither move writes the
+/// person anything, nor any member a line: each is kept in the task's history only, as the
+/// board's record written to the member it was moved from, read.
+#[test]
+fn qm05_a_held_move_of_the_persons_own_work_tells_nobody_and_its_history_keeps_it() {
+    let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
+    let you = Caller::Person;
+    let project = board.project_add(&you, "/work/own", None).unwrap();
+    for name in ["w1", "w2", "w3"] {
+        board.member_add(&you, &project, name, MemberRole::Worker, "pi", None, &[], &format!("p-{name}")).unwrap();
+    }
+    let ledger = board.ledger();
+    let caller = |name: &str| board.caller(Some(&format!("p-{name}"))).unwrap();
+    let id = |name: &str| member_of(&caller(name)).id;
+    let held = |on: &str, title: &str| {
+        let task = board.task_new_given(&you, &project, title, "Write it.", on).unwrap();
+        board.inbox(&caller(on), &project).unwrap();
+        let task = board.reread(task.id).unwrap();
+        assert_eq!((task.given_by, board.owner_of(&task).unwrap()), (None, Party::Person));
+        hold(&board, &task);
+        task
+    };
+    let first = held("w1", "First");
+    let second = held("w3", "Second");
+    let to_person = ledger.messages_for_person(project.id).unwrap();
+    let notes = |task: &Task| {
+        let all = ledger.messages_of(project.id).unwrap();
+        all.into_iter().filter(|m| m.task_id == Some(task.id) && m.kind == MessageKind::Note).collect::<Vec<_>>()
+    };
+    assert!(notes(&first).is_empty() && notes(&second).is_empty());
+
+    let run = hold_stop(&board, &first, true);
+    let stage = stage_held(&board, &run, id("w2"), Party::Person, None, None);
+    let (moved, _) = board.move_held_task(&you, &project, &run, id("w2"), stage, None).unwrap();
+    assert_eq!((moved.state, moved.assignee), (TaskState::Queued, Some(id("w2"))));
+    // w3's own terminal: another pane than w1's.
+    let run = cf_ledger::StopRun { pane_id: "w3's".into(), ..hold_stop_run(&board, &second) };
+    ledger.protect_stop(&run).unwrap();
+    assert!(ledger.record_stop_proof(&run, 1_000).unwrap());
+    let stage = stage_held(&board, &run, id("w2"), Party::Person, None, None);
+    let (lined, _) = board.move_held_task(&you, &project, &run, id("w2"), stage, None).unwrap();
+    assert_eq!((lined.state, lined.assignee), (TaskState::Lined, Some(id("w2"))));
+
+    assert_eq!(ledger.messages_for_person(project.id).unwrap(), to_person, "the person is written nothing");
+    for (task, from, there) in
+        [(&first, "w1", "It finishes there."), (&second, "w3", "It waits in @w2's line, and finishes there.")]
+    {
+        let label = task_label(task.id);
+        let notes = notes(task);
+        assert_eq!(
+            notes.iter().map(|m| (m.to, m.from, m.body.clone(), m.read_at_ms.is_some())).collect::<Vec<_>>(),
+            vec![(
+                Party::Member(id(from)),
+                Party::Board,
+                format!("{label} is moved from @{from} to @w2, as the user asked: @{from} could not run it (Usage limit reached). {there}"),
+                true
+            )],
+            "only the move's record, in the task's history"
+        );
+    }
+    for name in ["w1", "w2", "w3"] {
+        let unread = ledger.unread_for_member(id(name)).unwrap();
+        assert!(unread.iter().all(|m| m.kind == MessageKind::Task), "{name}: {unread:?}");
+    }
+}
+
+/// QM-05 step 5, given on from the line: T-9, held on w1 with a question it left waiting, is
+/// moved by lead1 to w2, busy, and waits in w2's line; lead1 then gives it on to w3, busy too.
+/// That ends the move's fact (no stale destination, no new refusal), w2 is given nothing, and
+/// once w3 is free it is given T-9 once, with the move's re-brief from w1, its question still
+/// open; later passes give it nobody again, and no stop is begun. The answer to w1's question
+/// then reaches w3, which holds it, once.
+#[test]
+fn qm05_a_moved_task_given_on_from_the_line_ends_its_move_and_is_given_its_re_brief_once() {
+    let (board, project, [l1, _l2, w1, w2, w3]) = two_leads_three_workers();
+    let ledger = board.ledger();
+    let id = |who: &Caller| member_of(who).id;
+    let task = board.task_new_given(&l1, &project, "Build", "Write it.", "w1").unwrap();
+    board.inbox(&w1, &project).unwrap();
+    let open = board.ask(&w1, Some(task.id), "Which folder?").unwrap();
+    let task = board.reread(task.id).unwrap();
+    hold(&board, &task);
+    let busy2 = board.task_new_given(&l1, &project, "Busy two", "", "w2").unwrap();
+    let busy3 = board.task_new_given(&l1, &project, "Busy three", "", "w3").unwrap();
+    assert_eq!((busy2.state, busy3.state), (TaskState::Queued, TaskState::Queued));
+    let run = hold_stop(&board, &task, true);
+    let stop = ledger.latest_stop(id(&w1), Some(task.id)).unwrap();
+    let stage = stage_held(&board, &run, id(&w2), Party::Member(id(&l1)), None, None);
+    let (moved, _) = board.move_held_task(&l1, &project, &run, id(&w2), stage, None).unwrap();
+    assert_eq!((moved.state, moved.assignee), (TaskState::Lined, Some(id(&w2))));
+    let label = task_label(task.id);
+
+    // Given on from w2's line to w3's: the move's fact ends with it.
+    let (lined, member) = board.may_assign(&l1, &project, task.id, "w3").unwrap();
+    let onward = board.assigned(&l1, &lined, &member).unwrap();
+    assert_eq!((onward.state, onward.assignee), (TaskState::Lined, Some(id(&w3))));
+    assert_eq!(ledger.refusal(id(&w1), Some(task.id)).unwrap(), None, "the move's fact ended");
+    assert_eq!(ledger.task_refusal(task.id).unwrap(), None);
+    assert!(ledger.member_refusals(id(&w1)).unwrap().is_empty());
+    assert!(!ledger.task_held(task.id).unwrap());
+    let given = |to: &Caller| written(&board, &project, &task, Party::Member(id(to)), MessageKind::Task);
+    assert!(given(&w2).is_empty() && given(&w3).is_empty());
+    board.give_next_in_line(id(&w3)).unwrap();
+    assert!(given(&w3).is_empty(), "w3 is busy");
+
+    // w3 done with its own: T-9 is given to w3, once, with the move's re-brief.
+    board.inbox(&w3, &project).unwrap();
+    board.task_finish(&w3, Some(busy3.id), "done").unwrap();
+    board.accepted(board.may_accept(&l1, &project, busy3.id).unwrap().id).unwrap();
+    for member in [&w1, &w2, &w3] {
+        board.give_next_in_line(id(member)).unwrap();
+    }
+    let now = board.reread(task.id).unwrap();
+    assert_eq!((now.state, now.assignee), (TaskState::Queued, Some(id(&w3))));
+    let to_w3 = given(&w3);
+    assert_eq!(to_w3.len(), 1, "{to_w3:?}");
+    let mut brief = format!("Moved to you from @w1 — same task, same coordinator.\n\n{label}: Build\n\nWrite it.");
+    brief.push_str("\n\n@w1 began this task and could not go on: look in the project's folder for changes it made, keep what is right, and go on from there.");
+    brief.push_str(&format!(
+        "\n\n@w1 asked {}, which waits for its answer: \"Which folder?\". Its answer comes to you.",
+        message_label(open.id)
+    ));
+    assert_eq!((to_w3[0].body.as_str(), to_w3[0].from), (brief.as_str(), Party::Member(id(&l1))));
+    assert_eq!(board.given_body(&now).unwrap(), brief);
+    assert!(given(&w2).is_empty());
+    assert_eq!(ledger.task_refusal(task.id).unwrap(), None);
+    assert_eq!(ledger.latest_stop(id(&w1), Some(task.id)).unwrap(), stop);
+    assert_eq!(ledger.latest_stop(id(&w2), Some(task.id)).unwrap(), None);
+    assert_eq!(ledger.latest_stop(id(&w3), Some(task.id)).unwrap(), None);
+
+    // The answer to w1's question reaches w3, once; w1 and w2 are written nothing of it.
+    let answer = board.answer(&l1, &project, open.id, "src/").unwrap();
+    assert_eq!((answer.to, answer.read_at_ms), (Party::Member(id(&w3)), None));
+    for member in [&w1, &w2] {
+        assert!(ledger.unread_for_member(id(member)).unwrap().iter().all(|m| m.task_id != Some(task.id)));
+    }
+    assert!(!board.question_waits(&ledger.message(open.id).unwrap().unwrap()).unwrap());
+}

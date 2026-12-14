@@ -64,6 +64,9 @@ enum AnswerRoute {
     Asker,
     /// To `to`, which holds `task` now, as the answer to `asker`'s question about it.
     Moved { to: i64, asker: String, task: i64 },
+    /// As `Moved`, to `to`, in whose line `task` waits by a held move (QM-05): kept for the brief
+    /// `to` is given with it, read as it is written, so nothing is brought to `to` before then.
+    InLine { to: i64, asker: String, task: i64 },
 }
 
 /// Whether a task is over: finished, checked or cancelled.
@@ -656,7 +659,10 @@ impl Board {
     /// finished, checked or cancelled: its asker is done with it. A worker that no longer holds
     /// the task it asked about has no terminal of that task's to read the answer in: where the
     /// task moved to the worker's backup, the answer goes there, as the answer to the worker's
-    /// question; otherwise none is sent, as it would be read at the head of other work. A worker
+    /// question; where it was moved on by whoever asked, from a member that held it then, the
+    /// answer goes to whoever holds it by that move ([`Board::carried_to`]): while the task
+    /// waits in that member's line, kept for the brief it is given with the task; otherwise none
+    /// is sent, as it would be read at the head of other work. A worker
     /// asks only in a task's terminal, so one of its questions about no task lost its task to a
     /// delete made before such a question was closed. A removed lead's goes to whichever standing
     /// lead now holds the feature (`T-132 #4` / `T-134 F-05`).
@@ -691,6 +697,13 @@ impl Board {
             }
             if let Some(backup) = self.ledger.backup_of(asker.id)?.filter(|backup| holds(backup.id)) {
                 return Ok(Ok(AnswerRoute::Moved { to: backup.id, asker: asker.name, task: task.id }));
+            }
+            if let Some(holder) = self.carried_to(question, &task)? {
+                return Ok(Ok(if task.state == TaskState::Lined {
+                    AnswerRoute::InLine { to: holder.id, asker: asker.name, task: task.id }
+                } else {
+                    AnswerRoute::Moved { to: holder.id, asker: asker.name, task: task.id }
+                }));
             }
             let about = if in_hand(task.state) {
                 format!("{}, which it no longer holds", task_label(task.id))
@@ -808,26 +821,28 @@ impl Board {
                 message_label(message_id)
             )));
         }
-        let (to, said) = match self.answer_route(&question)? {
+        let moved = |to: i64, asker: &str, task: i64| {
+            let said = text::moved_question_answer(
+                &message_label(question.id),
+                asker,
+                &task_label(task),
+                question.body.trim(),
+                body,
+            );
+            (Party::Member(to), said)
+        };
+        let ((to, said), in_line) = match self.answer_route(&question)? {
             Err(why) => return refused(why),
-            Ok(AnswerRoute::Asker) => (question.from, body.to_owned()),
-            Ok(AnswerRoute::Moved { to, asker, task }) => (
-                Party::Member(to),
-                text::moved_question_answer(
-                    &message_label(question.id),
-                    &asker,
-                    &task_label(task),
-                    question.body.trim(),
-                    body,
-                ),
-            ),
+            Ok(AnswerRoute::Asker) => ((question.from, body.to_owned()), false),
+            Ok(AnswerRoute::Moved { to, asker, task }) => (moved(to, &asker, task), false),
+            Ok(AnswerRoute::InLine { to, asker, task }) => (moved(to, &asker, task), true),
         };
         let now = self.now();
         self.ledger.mark_read(&[question.id], now)?;
         if let Some(task_id) = question.task_id {
             self.new_round(task_id)?;
         }
-        self.send(
+        let answer = self.send(
             &NewMessage {
                 project_id: project.id,
                 to,
@@ -838,7 +853,13 @@ impl Board {
                 reply_to: Some(question.id),
             },
             now,
-        )
+        )?;
+        if !in_line {
+            return Ok(answer);
+        }
+        // Its task waits in line: the answer comes with it, in its brief, and wakes nobody now.
+        self.ledger.mark_read(&[answer.id], now)?;
+        Ok(Message { read_at_ms: Some(now), ..answer })
     }
 
     /// Approves a pending Counsel draft message and releases it for delivery to the Chief or lead.

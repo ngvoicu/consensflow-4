@@ -13,13 +13,15 @@ fn own_hands_is_the_chiefs_alone_set_by_the_person_and_told_once_for_each_change
     let told = l.unread_for(l.chief());
     assert_eq!(told.len(), 1);
     assert_eq!((told[0].from, told[0].kind), (Party::Board, MessageKind::Note));
-    assert!(told[0].body.contains("own hands\" on: do the work yourself"), "{}", told[0].body);
+    assert!(told[0].body.contains(&format!("own hands\" on: {OWN_HANDS_ON}")), "{}", told[0].body);
     // The same again writes nothing.
     l.board.member_hands(&you, &l.project, "chief", true).unwrap();
     assert_eq!(l.unread_for(l.chief()).len(), 1);
     let off = l.board.member_hands(&you, &l.project, "chief", false).unwrap();
     assert!(!off.own_hands);
-    assert_eq!(l.unread_for(l.chief()).len(), 2);
+    let told = l.unread_for(l.chief());
+    assert_eq!(told.len(), 2);
+    assert!(told[1].body.contains(&format!("own hands\" off: {OWN_HANDS_OFF}")), "{}", told[1].body);
     assert!(l.board.ledger().member(chief_id).unwrap().is_some_and(|m| !m.own_hands));
     // A lead, worker, and Counsel do not have own_hands; nobody but the person sets it.
     assert!(matches!(l.board.member_hands(&you, &l.project, "lead1", true), Err(BoardError::Refused(_))));
@@ -30,13 +32,21 @@ fn own_hands_is_the_chiefs_alone_set_by_the_person_and_told_once_for_each_change
         text::role_brief("chief", MemberRole::Chief, true, &[], text::Channel::Cli),
         text::role_brief("chief", MemberRole::Chief, false, &[], text::Channel::Cli),
     );
-    assert!(with.contains("own hands is on") && !with.contains("own hands is off"), "{with}");
-    assert!(without.contains("own hands is off") && !without.contains("own hands is on"), "{without}");
-    assert!(!text::role_brief("lead1", MemberRole::Lead, true, &[], text::Channel::Cli).contains("own hands is on"));
-    assert!(!text::role_brief("w1", MemberRole::Worker, false, &[], text::Channel::Cli).contains("own hands"));
+    assert!(with.contains(OWN_HANDS_ON) && !with.contains(OWN_HANDS_OFF), "{with}");
+    assert!(without.contains(OWN_HANDS_OFF) && !without.contains(OWN_HANDS_ON), "{without}");
+    let lead = text::role_brief("lead1", MemberRole::Lead, true, &[], text::Channel::Cli);
+    assert!(lead.contains("Delegate implementation, releases and deployments to your team"), "{lead}");
+    assert!(!lead.contains(OWN_HANDS_ON) && !lead.contains(OWN_HANDS_OFF), "{lead}");
+    let worker = text::role_brief("w1", MemberRole::Worker, false, &[], text::Channel::Cli);
+    assert!(!worker.contains(OWN_HANDS_ON) && !worker.contains(OWN_HANDS_OFF), "{worker}");
 }
 
-/// Own hands turned off, the Chief is told spec files stay its own to edit only while the
+/// The Chief's operating sentence with "do with your own hands" on, and off.
+const OWN_HANDS_ON: &str = "Perform the work yourself. Delegate only when explicitly requested by the user.";
+const OWN_HANDS_OFF: &str = "Delegate project implementation, releases and deployments to your team through the \
+     ConsensFlow board. You may investigate, review and verify work directly.";
+
+/// Own hands turned off, the Chief is told spec files stay its own to manage only while the
 /// project's specs are on, and in which folder (`BFR-03`).
 #[test]
 fn own_hands_turned_off_names_the_spec_folder_only_while_specs_are_on() {
@@ -49,69 +59,76 @@ fn own_hands_turned_off_names_the_spec_folder_only_while_specs_are_on() {
     };
     let (off, _) = l.board.project_specs_set(&you, &l.project, Some(false), Some("design"), None).unwrap();
     let told = turned_off(&off);
-    assert!(told.contains("do not edit project files directly") && !told.contains("spec"), "{told}");
+    assert!(told.contains(OWN_HANDS_OFF) && !told.contains("spec"), "{told}");
     let (on, _) = l.board.project_specs_set(&you, &l.project, Some(true), Some("design"), None).unwrap();
     let told = turned_off(&on);
-    assert!(told.contains("do not edit project files (except spec files in `design`) directly"), "{told}");
+    assert!(
+        told.contains(OWN_HANDS_OFF)
+            && told.contains("Manage specifications in `design` directly, regardless of this setting."),
+        "{told}"
+    );
 }
 
 #[test]
 fn a_coordinator_is_told_only_of_the_roles_its_team_holds_and_when_to_ask_for_each() {
     let held = [MemberRole::Chief, MemberRole::Worker, MemberRole::Researcher, MemberRole::Integrator];
+    let available = |brief: &str| -> Vec<String> {
+        let at = brief.find("## Available roles\n").expect("an available roles section");
+        let section = &brief[at + "## Available roles\n".len()..];
+        let section = &section[..section.find("\n## ").unwrap_or(section.len())];
+        section.lines().filter(|line| !line.is_empty()).map(str::to_owned).collect()
+    };
     for role in [MemberRole::Chief, MemberRole::Lead] {
         let brief = text::role_brief("coord", role, false, &held, text::Channel::Cli);
-        assert!(brief.contains("--role <worker|researcher|integrator>"), "{brief}");
-        assert!(
-            brief.contains("**Staffed roles (this team only; other roles in --help are not staffed here):**"),
+        assert_eq!(
+            available(&brief),
+            [
+                "- Worker — General implementation, bug fixes, integration, scripts and documentation.",
+                "- Researcher — Read-only investigation across code, documentation and the web, returning sourced \
+                 findings.",
+                "- Integrator — Combining accepted work, resolving conflicts and running the project's checks without \
+                 changing product behavior.",
+            ],
             "{brief}"
         );
-        assert!(brief.contains("**researcher:** read-only investigation"), "{brief}");
-        assert!(brief.contains("**integrator:** combining accepted changes"), "{brief}");
-        assert!(
-            !brief.contains("**architect:**") && !brief.contains("**reviewer:**") && !brief.contains("{role"),
-            "{brief}"
-        );
+        assert!(!brief.contains("- Architect —") && !brief.contains("- Reviewer —") && !brief.contains('{'), "{brief}");
     }
-    // With own_hands=off and no taking members, delegation guidance explains none exist yet.
+    // With no taking members, the brief says none are staffed yet, own hands off or on.
     let alone_off = text::role_brief("chief", MemberRole::Chief, false, &[MemberRole::Chief], text::Channel::Cli);
-    assert!(alone_off.contains("--role <worker>") && alone_off.contains("no task-taking members yet"), "{alone_off}");
-    // With own_hands=on, redundant delegation boilerplate is trimmed (`ARCH-20`).
+    assert_eq!(available(&alone_off), ["No task-taking roles are staffed yet."], "{alone_off}");
     let alone_on = text::role_brief("chief", MemberRole::Chief, true, &[MemberRole::Chief], text::Channel::Cli);
-    assert!(
-        alone_on.contains("--role <worker>")
-            && alone_on.contains("Do with your own hands is on")
-            && !alone_on.contains("**Staffed roles (this team only; other roles in --help are not staffed here):**"),
-        "{alone_on}"
-    );
-    // A Chief whose team has leads is told how to route features to --role lead or --to <lead>.
+    assert!(alone_on.contains(OWN_HANDS_ON), "{alone_on}");
+    assert_eq!(available(&alone_on), ["No task-taking roles are staffed yet."], "{alone_on}");
+    // A Chief whose team has leads is told to give them features, and how: role lead, then check.
     let with_leads =
         text::role_brief("chief", MemberRole::Chief, false, &[MemberRole::Chief, MemberRole::Lead], text::Channel::Cli);
     assert!(
-        with_leads.contains("**Leads:**") && with_leads.contains("--role lead") && with_leads.contains("--to <lead>"),
+        with_leads.contains("- Delegate larger features to Leads for end-to-end delivery.")
+            && with_leads.contains("a feature to leads (role lead, no tier)")
+            && with_leads.contains("cf4 task check <T-n>"),
         "{with_leads}"
     );
     let no_leads = text::role_brief("chief", MemberRole::Chief, false, &held, text::Channel::Cli);
-    assert!(!no_leads.contains("**Leads:**") && !no_leads.contains("{leads}"), "{no_leads}");
+    assert!(
+        !no_leads.contains("Delegate larger features to Leads") && !no_leads.contains("cf4 task check"),
+        "{no_leads}"
+    );
     assert!(!text::role_brief("lead1", MemberRole::Lead, false, &[MemberRole::Lead], text::Channel::Cli)
-        .contains("**Leads:**"));
-    // Each role that takes tasks has its own text and never names git; the shared-folder rule may
-    // still say not to switch branches while a teammate is editing (the single place for git safety).
+        .contains("Delegate larger features to Leads"));
+    // Each role that takes tasks opens with its own prompt, asks on the board when blocked, and is
+    // given no shared-folder or Git rule.
     for role in MemberRole::TAKING {
         let brief = text::role_brief(role.word(), role, false, &[], text::Channel::Cli);
+        let opening = brief.lines().next().unwrap();
         assert!(
-            brief.starts_with(&format!(
-                "You are a{} {} (**@{}**) on a ConsensFlow board.",
-                if role.name().starts_with(['a', 'e', 'i', 'o', 'u']) { "n" } else { "" },
-                role.name(),
-                role.word()
-            )),
+            opening.starts_with(&format!("You are **@{}**, ", role.word())) && opening.ends_with(" on this project."),
             "{brief}"
         );
-        assert!(!brief.to_lowercase().contains("git"), "{role:?}: {brief}");
         assert!(
-            brief.contains("Do not switch branches while another teammate is actively editing this folder"),
+            brief.contains("- When blocked or in need of a decision, run `cf4 ask \"<question>\"` and end your turn."),
             "{role:?}: {brief}"
         );
+        assert!(!brief.to_lowercase().contains("git") && !brief.contains("## Shared folder"), "{role:?}: {brief}");
     }
 }
 

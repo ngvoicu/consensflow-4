@@ -58,7 +58,8 @@
   text-overflow: ellipsis;
 }
 .terminal-collapsed-status[data-state="working"] { color: var(--violet); }
-.terminal-collapsed-status:is([data-state="waiting"], [data-state="cooldown"]) { color: var(--amber); }
+/* Amber is for a member that waits on the person. The board's own pause is plain here too: only a hold is amber. */
+.terminal-collapsed-status[data-state="waiting"] { color: var(--amber); }
 .terminal-collapsed-status[data-state="out"] { color: var(--danger); }
 .terminal-card[data-collapsed="true"] {
   grid-template-rows: max-content;
@@ -72,6 +73,9 @@
   padding: 4px 10px;
 }
 .terminal-card[data-collapsed="true"] .terminal-collapsed-status { display: inline; min-width: 0; }
+/* Folded to its head, a limit is one line whatever its tone: a long hold is cut short as a plain
+   limit is, never broken over lines in a head that does not wrap. All of it is in its tip. */
+.terminal-card[data-collapsed="true"] .terminal-head > [data-limit] { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-card[data-collapsed="true"] .terminal-tools { flex: none; flex-wrap: nowrap; }
 .terminal-card[data-collapsed="true"] .terminal-tools > button,
 .terminal-card[data-collapsed="true"] .terminal-about,

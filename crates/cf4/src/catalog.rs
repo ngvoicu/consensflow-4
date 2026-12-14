@@ -386,18 +386,29 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
             }
             schema
         }
-        "task_assign" => json!({
-            "name": "task_assign",
-            "description": "Give a task that is in the backlog to a team member.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "task_id": text_prop("The task (T-<n>)"),
-                    "member": text_prop("The team member's name")
-                },
-                "required": ["task_id", "member"]
-            }
-        }),
+        "task_assign" => {
+            // A task's owner (`owner_of`) is the coordinator that gave it while it still
+            // coordinates, otherwise the Chief: a lead owns only what it gave.
+            let owned = if role == MemberRole::Lead {
+                "a task you gave"
+            } else {
+                "a task (one you gave, or one no current lead gave)"
+            };
+            json!({
+                "name": "task_assign",
+                "description": format!(
+                    "Give a task in the backlog to a team member. As the owner of {owned}, you may also reassign it while it is still in line (`lined`), or give it to another worker while it is under way (`queued`, `working` or `waiting`) and a quota or credit refusal holds it (`held`) or its stop was not confirmed (`blocked`). A question asked or a rate limit alone never makes a task assignable."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "task_id": text_prop("The task (T-<n>)"),
+                        "member": text_prop("The team member's name")
+                    },
+                    "required": ["task_id", "member"]
+                }
+            })
+        }
         "task_show" => match role {
             MemberRole::Chief | MemberRole::Counsel => json!({
                 "name": "task_show",
@@ -497,7 +508,13 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         }),
         "team_use_backup" => json!({
             "name": "team_use_backup",
-            "description": "Switch a lead or taking worker to its configured backup, after its current turn or immediately with `now`. For a lead, exchanges runs and arguments with the backup row in place. For a taking worker, rests the primary and moves its open task to the backup.",
+            // Only the Chief (or the user) switches a lead's seat; a lead moves only a worker
+            // holding a task it owns (`member_to_backup`).
+            "description": if role == MemberRole::Lead {
+                "Move the current tasks of a taking worker that holds a task you own to its configured backup only, after the current turn or immediately with `now`. Only the Chief or the user switches a lead's seat."
+            } else {
+                "Move a taking worker's current tasks, or switch a lead's seat, to its configured backup only, after the current turn or immediately with `now`."
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {

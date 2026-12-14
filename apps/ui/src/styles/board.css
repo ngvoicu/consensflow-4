@@ -78,11 +78,17 @@
   color: var(--amber);
   font: 600 12px/1.25 var(--ui);
 }
-.board-rail-report span:last-child {
+/* A report of board links gives way where the rail is short: its words are cut, with all of them
+   in its tip. A count has no such words: its last span is its hidden names, never clipped here. */
+.board-rail-report:not([data-tone]) > span {
   min-height: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* A count of limits: "· 1 on hold" in amber, "· 2 limits" neutral, close after what precedes it.
+   It is short and stays whole: it does not shrink under a long report beside it. */
+.board-rail-report[data-tone] { flex: none; margin-inline-start: -8px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.board-rail-report[data-tone="neutral"] { color: var(--muted); }
 /* On narrow screens the workspace stacks whole columns, giving the rail a full row. */
 @media (max-width: 760px) {
   .board-col .col-rail-label:has(.board-rail-report) {
@@ -94,35 +100,50 @@
   .board-rail-report { min-width: 0; }
 }
 
-/* The same report list appears above the role bands and in Project settings. */
+/* The same list of limits appears above the role bands and in Project settings: a row for
+   each member with one of its own. Neutral; amber only where a task or a seat is on hold. */
 .board-cooldowns {
   container-type: inline-size;
   margin: 0;
   padding: 0 12px;
   list-style: none;
-  border: 1px solid rgba(252, 211, 77, .25);
+  border: 1px solid var(--line-soft);
   border-radius: 8px;
   background: var(--deep);
   font: 12px/1.45 var(--ui);
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
 }
+.board-cooldowns[data-hold="true"] { border-color: rgba(252, 211, 77, .25); }
 .board-cooldowns li {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, .8fr) minmax(0, 1.3fr);
+  grid-template-columns: minmax(0, .8fr) minmax(0, 1.7fr) minmax(0, 1.2fr) minmax(0, 1.2fr);
   gap: 2px 14px;
   padding: 8px 0;
 }
 .board-cooldowns li + li { border-top: 1px solid var(--line-soft); }
-.cooldown-member { display: flex; flex-wrap: wrap; gap: 0 12px; font: 600 11px/1.55 var(--mono); }
-.cooldown-tasks, .cooldown-backup { font-weight: 400; color: var(--muted); }
-.board-cooldowns strong { color: var(--amber); font-weight: 600; }
-.cooldown-reset { color: var(--muted); }
+.cooldown-member { display: flex; flex-wrap: wrap; align-content: start; gap: 0 12px; font: 600 11px/1.55 var(--mono); }
+.cooldown-tasks { font-weight: 400; color: var(--muted); }
+/* Its lines take the row's own columns: the facts, what the host did, what the slot does next. */
+.strip-limit { display: contents; }
+/* Each kind of line keeps its own column, so the rows read down as well as across. */
+.board-cooldowns .limit-line { grid-column: 2; }
+.board-cooldowns .limit-coverage { grid-column: 3; }
+.board-cooldowns .limit-next { grid-column: 4; }
+.board-cooldowns .limit-line, .board-cooldowns .limit-next { color: var(--muted); }
+.board-cooldowns .limit-heading { color: var(--text); font-weight: 600; }
+.board-cooldowns .limit-coverage { color: var(--text); }
+.board-cooldowns [data-tone="hold"] :is(.limit-heading, .limit-coverage) { color: var(--amber); font-weight: 600; }
 @container (max-width: 860px) {
-  .board-cooldowns li { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .board-cooldowns li { grid-template-columns: minmax(0, .8fr) minmax(0, 2fr); }
+  /* The member on the left, its lines stacked on the right. */
+  .board-cooldowns .cooldown-member { grid-row: 1 / span 3; }
+  .board-cooldowns :is(.limit-line, .limit-coverage, .limit-next) { grid-column: 2; }
 }
 @container (max-width: 500px) {
   .board-cooldowns li { grid-template-columns: minmax(0, 1fr); }
+  .board-cooldowns .cooldown-member { grid-row: auto; }
+  .board-cooldowns :is(.limit-line, .limit-coverage, .limit-next) { grid-column: 1; }
 }
 
 /* The kanban: a row per member, a column per state. A board too narrow for its columns
@@ -226,6 +247,9 @@
 .group-name { font: 700 11px/1 var(--mono); letter-spacing: .16em; text-transform: uppercase; color: var(--text); }
 .group-count { font: 11px/1 var(--mono); color: var(--muted); }
 .group-marks { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
+/* A count of limits is its item's one mark, drawn as any other: the item only holds it, with the
+   words a screen reader is given beside it. */
+.group-mark-item { display: flex; }
 .group-mark {
   --mark: var(--muted);
   --mark-ground: rgba(161, 161, 170, .1);
@@ -246,6 +270,8 @@
 .group-mark[data-mark="waiting"] { --mark: var(--amber); --mark-ground: rgba(252, 211, 77, .1); }
 .group-mark[data-mark="done"] { --mark: var(--ok); --mark-ground: rgba(110, 231, 183, .1); }
 .group-mark[data-mark="attention"] { --mark: var(--danger); --mark-ground: rgba(248, 113, 113, .12); }
+/* A folded band's limits: a task or a seat on hold in amber; any other limit stays neutral. */
+.group-mark[data-mark="hold"] { --mark: var(--amber); --mark-ground: rgba(252, 211, 77, .1); }
 .kanban tbody td, .kanban tbody th {
   vertical-align: top;
   padding: 8px;
@@ -273,10 +299,27 @@ tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), tran
 .row-runs { display: block; margin-top: 4px; font: 11px/1.45 var(--mono); color: var(--sky); overflow-wrap: anywhere; }
 .row-status { display: block; margin-top: 6px; font: 600 11px var(--mono); color: var(--muted); overflow-wrap: anywhere; }
 :is(.row-status, .terminal-status)[data-state="working"] { color: var(--violet); }
-:is(.row-status, .terminal-status):is([data-state="waiting"], [data-state="cooldown"]) { color: var(--amber); }
+/* The board's own pause of a member is plain, its lamp and its words: it is no hold. Amber words
+   are for what waits for the person, and for a task or a seat on hold. */
+:is(.row-status, .terminal-status)[data-state="waiting"] { color: var(--amber); }
 :is(.row-status, .terminal-status)[data-state="out"] { color: var(--danger); }
 /* Why a member is not getting on: a message held back, a terminal that could not be started. */
 .row-held { display: block; margin-top: 4px; font: 600 11px/1.4 var(--mono); color: var(--amber); overflow-wrap: anywhere; }
+/* A member's own limit, a line for each of its facts, what the host did and what its slot does
+   next. Clock times, so nothing moves. Neutral; amber only while its task or its seat is on hold. */
+.row-limit, .terminal-limit {
+  display: grid;
+  gap: 1px;
+  margin-top: 4px;
+  font: 11px/1.4 var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.terminal-limit { flex: 1 0 100%; margin-top: 0; font: inherit; font-variant-numeric: tabular-nums; }
+:is(.row-limit, .terminal-limit) .limit-heading { color: var(--text); font-weight: 600; }
+:is(.row-limit, .terminal-limit) .limit-coverage { color: var(--text); }
+:is(.row-limit, .terminal-limit)[data-tone="hold"] :is(.limit-heading, .limit-coverage) { color: var(--amber); font-weight: 600; }
 .row-note {
   display: inline-flex;
   align-items: flex-start;
@@ -308,6 +351,10 @@ tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), tran
 .row-tools { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; align-items: center; }
 .row-tools > button { max-width: 100%; }
 .row-tools .quiet-button { padding: 3px 9px; }
+/* Try again names its member, so its words can be longer than its place: on a row, a terminal card
+   and a slot card they wrap inside the button, which stays within its place. */
+button[data-retry] { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.quiet-button[data-retry] { text-align: start; }
 /* A member that takes tasks has a terminal for each task it holds: one line each, a press shows it. */
 .row-terminals { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 3px; }
 .row-terminal { display: flex; align-items: center; gap: 6px; max-width: 100%; padding: 1px 0; border: 0; background: none; color: var(--muted); font: 11px/1.4 var(--mono); text-align: left; cursor: pointer; }
@@ -341,7 +388,10 @@ tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), tran
 /* Off, held and waiting-to-start lamps read at 10px on the dark panels: a full-strength ring
    and a faint fill, never a grey on grey. */
 .lamp[data-state="stopped"] { border-color: var(--muted); background: rgba(161, 161, 170, .28); }
-.lamp:is([data-state="paused"], [data-state="cooldown"]) { border-color: var(--amber); background: rgba(252, 211, 77, .16); }
+.lamp[data-state="paused"] { border-color: var(--amber); background: rgba(252, 211, 77, .16); }
+/* The board's own pause of a member: lit, and plain. Among limits amber is only for a held task,
+   which this is not; a paused project keeps its amber. Fainter than Stopped, beside its own words. */
+.lamp[data-state="cooldown"] { border-color: var(--muted); background: rgba(161, 161, 170, .1); }
 .lamp[data-state="ready"] { border-color: var(--ok); background: rgba(110, 231, 183, .16); }
 @keyframes lamp-pulse {
   50% { box-shadow: 0 0 0 5px rgba(167, 139, 250, .07), 0 0 20px rgba(139, 92, 246, .45); }
@@ -412,6 +462,21 @@ tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), tran
   overflow-wrap: anywhere;
 }
 .card .card-resting { margin-top: 2px; }
+/* The refused attempt a task carries: where a moved task came from, or what holds one in place.
+   Neutral; amber, with the card's edge, only while the task is on hold. */
+.card-refusal {
+  grid-area: refusal;
+  padding-bottom: 6px;
+  font: 600 11px/1.4 var(--ui);
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+.card-refusal[data-tone="hold"] { color: var(--amber); }
+.card[data-hold="true"] { border-color: rgba(252, 211, 77, .4); }
+.card:has(.card-refusal) { grid-template-areas: "number title" "number route" "number result" "number refusal"; }
+.card:has(.card-refusal) :is(.card-route, .card-mark, .card-result) { padding-bottom: 0; }
 .card[data-state="cancelled"] .card-mark { color: var(--muted); }
 .card-result {
   grid-area: result;
@@ -424,7 +489,8 @@ tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), tran
 }
 .card-result[data-tone="kept"] { color: var(--amber); }
 .card:has(.card-needs) { grid-template-areas: "number title" "number route" "number result" "number needs"; }
-.card:has(.card-needs) :is(.card-mark, .card-result) { padding-bottom: 0; }
+.card:has(.card-needs) :is(.card-mark, .card-result, .card-refusal) { padding-bottom: 0; }
+.card:has(.card-refusal):has(.card-needs) { grid-template-areas: "number title" "number route" "number result" "number refusal" "number needs"; }
 .card-needs { grid-area: needs; padding-bottom: 6px; font: 600 11px/1.35 var(--ui); color: var(--amber); overflow-wrap: anywhere; text-wrap: balance; }
 .card-need-id { font-family: var(--mono); white-space: nowrap; }
 .card-needs [data-cancelled="true"] { color: var(--danger); }
@@ -445,8 +511,10 @@ tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), tran
 @container (max-width: 150px) {
   .card { grid-template-columns: minmax(0, 1fr); grid-template-areas: "number" "title" "route" "result"; padding: 0; }
   .card:has(.card-needs) { grid-template-areas: "number" "title" "route" "result" "needs"; }
+  .card:has(.card-refusal) { grid-template-areas: "number" "title" "route" "result" "refusal"; }
+  .card:has(.card-refusal):has(.card-needs) { grid-template-areas: "number" "title" "route" "result" "refusal" "needs"; }
   .card-number { padding: 3px 6px; }
-  .card-title, .card-route, .card-mark, .card-result, .card-needs { padding-left: 6px; padding-right: 6px; }
+  .card-title, .card-route, .card-mark, .card-result, .card-refusal, .card-needs { padding-left: 6px; padding-right: 6px; }
   .card-title { padding-top: 4px; -webkit-line-clamp: 4; }
   .cards > li:has(.card-terminal) .card[data-state="waiting"] .card-number { margin-right: 32px; min-height: 24px; }
 }
@@ -465,6 +533,15 @@ tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), tran
   .card:is([data-state="waiting"], :has(.card-resting)) .card-title { padding: 4px 6px 3px 0; }
   .cards > li:has(.card-terminal) .card[data-state="waiting"] .card-title { padding-right: 32px; }
   .card:is([data-state="waiting"], :has(.card-resting)) :is(.card-route, .card-mark, .card-needs) { padding-inline: 6px; }
+  /* The refused attempt needs the full line too, as the queue and the wait do. */
+  .card:has(.card-refusal), .card:has(.card-refusal):has(.card-needs) {
+    grid-template-areas: "number title" "route route" "result result" "refusal refusal" "needs needs";
+    column-gap: 6px;
+    padding-right: 0;
+  }
+  .card:has(.card-refusal) .card-number { padding: 3px 6px; }
+  .card:has(.card-refusal) .card-title { padding: 4px 6px 3px 0; }
+  .card:has(.card-refusal) :is(.card-route, .card-mark, .card-refusal, .card-needs) { padding-inline: 6px; }
 }
 
 /* Medium board (680px–860px): tighten column tracks so all 6 Kanban columns stay visible
@@ -557,6 +634,7 @@ tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), tran
   .kanban tbody tr[data-backup="true"] > th.row-head { padding-left: 18px; }
   .row-meta { margin-top: 3px; font-size: 10.5px; line-height: 1.35; }
   .row-status { margin-top: 3px; font-size: 10.5px; }
+  .row-limit { margin-top: 3px; font-size: 10.5px; line-height: 1.35; }
   .kanban tbody td {
     padding: 4px 10px 8px;
     border: 0;
@@ -766,6 +844,17 @@ tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), tran
 .drawer[data-state="checked"] { --state: var(--ok); --state-ink: var(--ink); }
 .drawer[data-state="reopened"] { --state: var(--amber); --state-ink: var(--ink); }
 .drawer-meta { margin: 8px 0 0; font: 11px var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+/* The refused attempt the task carries, a line each: whose it was and when, then what the host did. */
+.drawer-refusal {
+  display: grid;
+  gap: 1px;
+  margin: 6px 0 0;
+  font: 600 11px/1.45 var(--ui);
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.drawer-refusal[data-tone="hold"] { color: var(--amber); }
 /* Its buttons under the line that says how it stands. */
 .drawer-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
 .drawer-actions[data-actions="views"] { margin-top: 10px; }

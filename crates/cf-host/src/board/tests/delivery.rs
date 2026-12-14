@@ -1135,7 +1135,7 @@ mod links {
             ledger.member_set_stopped(r.key.member, true).unwrap();
             r.step(at);
             ledger.member_set_stopped(r.key.member, false).unwrap();
-            ledger.pending_handoff_set(r.key.task.unwrap(), r.key.member, r.owner, "held", 1).unwrap();
+            ledger.pending_handoff_seed_legacy(r.key.task.unwrap(), r.key.member, r.owner, "held", 1).unwrap();
             r.step(at);
             ledger.pending_handoff_clear(r.key.task.unwrap()).unwrap();
             r.rt.closing.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1465,7 +1465,7 @@ mod links {
         ledger.task_set_assignee(r.key.task.unwrap(), None, 2).unwrap();
         r.step(at);
         ledger.task_set_assignee(r.key.task.unwrap(), Some(r.key.member), 3).unwrap();
-        ledger.pending_handoff_set(r.key.task.unwrap(), r.key.member, r.owner, "held", 1).unwrap();
+        ledger.pending_handoff_seed_legacy(r.key.task.unwrap(), r.key.member, r.owner, "held", 1).unwrap();
         r.step(at);
         ledger.pending_handoff_clear(r.key.task.unwrap()).unwrap();
         r.keys(1, b"draft");
@@ -2044,12 +2044,16 @@ mod links {
                         .iter()
                         .any(|m| m.body.contains("independent")));
                 } else {
+                    // A standing seat checks for a refusal at each turn's end
+                    // too; the record reader's callback ends that check.
                     let end = r.done();
-                    assert!(!end.refusal_first);
+                    assert!(end.refusal_first);
+                    assert!(r.live(|live| live.refusal_check));
                     if fail {
                         r.ready();
                     }
                     r.callback(end, Some("turn"));
+                    assert!(!r.live(|live| live.refusal_check));
                 }
                 assert_eq!(ledger.task(task).unwrap().unwrap().nudged, !fail);
                 assert!(ledger.turn_under_way(lead.id).unwrap().is_none());
@@ -2778,7 +2782,7 @@ mod links {
             r.live(|live| {
                 assert!(!live.has_read && !live.session_used && live.briefed);
                 assert!(live.read_this_turn.is_none() && live.early_read.is_none());
-                assert!(live.quota_error_until_ms.is_none() && !live.quota_recover_on_unread);
+                assert!(!live.quota_recover_now && !live.quota_recover_on_unread);
                 assert_eq!((live.brief_revision, live.healthy_turns), (0, 0));
             });
         };
@@ -2835,7 +2839,7 @@ mod links {
                     r.rt.slots().get_mut(&r.key).unwrap().stop_guard =
                         Some(StopGuard { pane_id: "prior".into(), run_gen: 6, state: StopState::Ending });
                 }
-                "handoff" => ledger.pending_handoff_set(task, r.key.member, r.owner, "held", 1).unwrap(),
+                "handoff" => ledger.pending_handoff_seed_legacy(task, r.key.member, r.owner, "held", 1).unwrap(),
                 "unassigned" => ledger.task_set_assignee(task, None, 2).unwrap(),
                 _ => r.keys(1, b"draft"),
             }
@@ -2991,7 +2995,7 @@ mod links {
             assert_eq!(live.telling.told(), (told, 0));
             assert_eq!(live.refusal_check, checking);
             assert!(!live.error_check && !live.command_running && !live.quota_recover_on_unread);
-            assert!(live.quota_error_until_ms.is_none());
+            assert!(!live.quota_recover_now);
             assert_eq!((slot.told_unread, slot.told_kind, slot.newest_seen), (false, None, self.ids.last().copied()));
             assert_eq!(slot.link_incident.map(|incident| incident.noticed), noticed);
             assert!(slot.link_incident.is_none_or(|incident| !incident.relaunched));
@@ -3281,14 +3285,23 @@ mod links {
                 }
                 _ => {
                     let end = s.failed_done();
-                    r.rt.turn_ended_as_known(end, Some(refusal(Refused::Quota)), None, None);
+                    r.rt.turn_ended_as_known(end, Some(refusal(Refused::Usage)), None, None);
                     assert_eq!(r.owner_inbox().len(), 1);
                     assert!(r.owner_inbox()[0].body.contains("provider refused"));
-                    assert!(r.rt.board.active_cooldown(r.key.member).unwrap().is_some());
+                    // No rest (`QM-11`): with no backup, the refused task is held.
+                    assert!(r.rt.board.active_cooldown(r.key.member).unwrap().is_none());
+                    let fact = r.rt.board.ledger().refusal(r.key.member, r.key.task).unwrap().unwrap();
+                    assert_eq!(fact.coverage, cf_ledger::RefusalCoverage::Held(cf_ledger::HeldWhy::NoBackup));
+                    assert!(r.owner_inbox()[0].body.contains(&fact.heading));
                 }
             }
             assert!(r.rt.board.ledger().turn_under_way(r.key.member).unwrap().is_none());
-            assert!(!r.live(|live| live.error_check || live.refusal_check || live.telling.in_turn()));
+            // Holding a refused task ends its run; the other errors keep theirs.
+            let live = r.rt.slots()[&r.key]
+                .live
+                .as_ref()
+                .map(|live| live.error_check || live.refusal_check || live.telling.in_turn());
+            assert_eq!(live, (mode != "refused").then_some(false));
             assert!(r.task().said.is_none() && !r.task().nudged);
             assert_eq!(r.task().assignee, Some(r.key.member));
             assert_eq!(r.unread(), s.ids[1..]);
@@ -3584,7 +3597,7 @@ mod links {
                 "handed over",
                 |r| {
                     let ledger = r.rt.board.ledger();
-                    ledger.pending_handoff_set(r.key.task.unwrap(), r.key.member, r.owner, "held", 1).unwrap();
+                    ledger.pending_handoff_seed_legacy(r.key.task.unwrap(), r.key.member, r.owner, "held", 1).unwrap();
                 },
                 |r| r.rt.board.ledger().pending_handoff_clear(r.key.task.unwrap()).unwrap(),
             ),

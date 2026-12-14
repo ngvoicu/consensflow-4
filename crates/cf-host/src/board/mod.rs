@@ -31,9 +31,13 @@ mod conversations;
 mod delivery_loop;
 mod dispatch;
 mod error_streak;
+mod exchange;
 mod failover;
+mod held_assignment;
+mod held_recovery;
 mod input_owner;
 mod lifecycle;
+mod manual;
 mod member_link;
 mod recovery;
 mod views;
@@ -349,19 +353,15 @@ struct LivePane {
     /// its harness's in hand: it answers it, or tells the person of it itself, and the board's
     /// note of a member that waits is held back meanwhile.
     auto_answer_suppress: Arc<std::sync::atomic::AtomicBool>,
-    /// Its harness's error stood on a provider's spent quota and no backup took its work: when
-    /// (board clock: wall-clock epoch ms) that quota resets, and the terminal is ended once so the
-    /// next pass starts it again on its conversation to read what waits for it
-    /// ([`BoardRuntime::quota_recoveries_due`]). Set only where the error stood
-    /// (`told_of_an_error_that_stands`, [`quota_recovery_at`]); forgotten when its harness
-    /// reports anything but an error, and when it falls due.
-    quota_error_until_ms: Option<EpochMs>,
-    /// Its spent quota's rest ended while nothing waited for it to read and it held no task under
-    /// way (a Chief's or a lead's own terminal, most of all): it is started again on its
-    /// conversation by the first pass that finds something unread there, from whoever it comes
-    /// (a worker's result or question, the board's note), once. Not looked at for a deadline:
-    /// what arrives wakes the pass itself. Forgotten as `quota_error_until_ms` is, and whenever
-    /// that is set anew.
+    /// The person's Try again (`MemberStart`) for this terminal left in its error: the next pass
+    /// takes it once ([`BoardRuntime::quota_recoveries_due`]), whatever comes of it. A one-shot
+    /// flag, never a deadline: no timer starts a terminal again (`QM-11`). Forgotten when its
+    /// harness reports anything but an error, and when an error stands anew.
+    quota_recover_now: bool,
+    /// Try again found nothing for it to read and no task under way (a Chief's or a lead's own
+    /// terminal, most of all): it is started again on its conversation by the first pass that
+    /// finds something unread there, from whoever it comes, once. Not looked at for a deadline:
+    /// what arrives wakes the pass itself. Forgotten as `quota_recover_now` is.
     quota_recover_on_unread: bool,
     /// Whether its board MCP server reaches the board, for a run whose harness opts in
     /// ([`Harness::board_link`]): none for every other run.
@@ -651,76 +651,58 @@ const REFUSAL_CLOCK_SLACK_MS: u64 = 2_000;
 
 /// The bound on a harness's own command asked when its spent quota resets (`A11-16`).
 const QUOTA_PROBE_BOUND: Duration = Duration::from_secs(5);
-/// Fallback cooldown when a provider reports quota exhaustion without a reset timestamp (`TEAM-34`).
+/// The hold after harness errors (an automatic move's, a lead's exchange, errors in a row) and
+/// the window of a coordinator's attention note. Never a provider's usage or credit refusal,
+/// which rests no one (`QM-11`).
 const DEFAULT_QUOTA_COOLDOWN_MS: u64 = 15 * 60 * 1000;
-/// The longest a spent quota or credit rests routed work off its member (`TEAM-34`): the
-/// primary is tried again on the next real task at most an hour on, so signing in with another
-/// account or topping up credit recovers it by itself, with no probe turn of the board's.
-const MAX_ACCOUNT_COOLDOWN_MS: u64 = 60 * 60 * 1000;
-/// Cooldown for a moved/unavailable model, and for the person's `use-backup`, until the person
-/// acts ("Try again now" or changing the member's model) (`TEAM-34`).
-const MANUAL_COOLDOWN_MS: u64 = 24 * 60 * 60 * 1000;
-
-/// Separates the fixed limit heading from the duration in persisted scoped reasons.
-/// A manual retry uses the heading to distinguish account, model and member holds.
-const ROUTING_PAUSE: &str = " · routing pause ";
+/// The hold for a moved or unavailable model, until the person acts (Try again, or changing
+/// the member's model) (`TEAM-34`). The model's only: no other refusal or move holds a member.
+const MODEL_UNAVAILABLE_HOLD_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Why a member cannot go on, from its provider's refusal, in the board's words (when a limit
 /// resets, where its record says), and what its harness wrote of it.
 struct Refused {
     reason: String,
     said: String,
-    until_ms: EpochMs,
+    until_ms: Option<EpochMs>,
     scope: QuotaScope,
 }
 
 impl BoardRuntime {
     fn refused(&self, id: i64, refusal: &cf_harness::record::Refusal, now: EpochMs) -> Refused {
-        let scope = self
-            .board
-            .ledger()
-            .member(id)
-            .ok()
-            .flatten()
+        let member = self.board.ledger().member(id).ok().flatten();
+        let scope = member
+            .as_ref()
             .and_then(|member| {
                 let harness = self.harnesses.get(member.harness.as_str())?;
-                Some(harness.quota_scope(self.runs_on(&member).model.as_deref(), refusal))
+                Some(harness.quota_scope(self.runs_on(member).model.as_deref(), refusal))
             })
             .unwrap_or(QuotaScope::Member);
+        use cf_harness::record::Refused as Kind;
+        if member.is_some_and(|m| m.standing()) && matches!(refusal.refused, Kind::Usage | Kind::Credits) {
+            let reason = Refused::heading(refusal.refused, scope);
+            return Refused { said: reason.clone(), reason, scope, until_ms: None };
+        }
         Refused::of(refusal, now, scope)
     }
 }
 
 impl Refused {
+    fn heading(kind: cf_harness::record::Refused, scope: QuotaScope) -> String {
+        match (kind, scope) {
+            (cf_harness::record::Refused::Credits, _) => "account out of credit".to_owned(),
+            (_, QuotaScope::Account) => "account quota reached".to_owned(),
+            (_, QuotaScope::Model(name)) => format!("{name} limit reached"),
+            _ => "quota reached".to_owned(),
+        }
+    }
+
     fn of(refusal: &cf_harness::record::Refusal, now: EpochMs, scope: QuotaScope) -> Self {
         use cf_harness::record::Refused as R;
         let until_ms = Self::cooldown_until(refusal, now);
         let scope = if refusal.refused == R::ModelUnavailable { QuotaScope::Member } else { scope };
-        // A scoped refusal may also become the reason on a swapped Lead's backup row.
-        // Keep only an adapter's fixed name and the two distinct clocks, never raw API text.
-        if scope != QuotaScope::Bucket && refusal.refused != R::ModelUnavailable {
-            let heading = match (refusal.refused, scope) {
-                (R::Credits, _) => "account out of credit".to_owned(),
-                (_, QuotaScope::Account) => "account quota reached".to_owned(),
-                (_, QuotaScope::Model(name)) => format!("{name} limit reached"),
-                _ => "quota reached".to_owned(),
-            };
-            let minutes = until_ms.saturating_sub(now).div_ceil(60_000);
-            let mut reason = format!("{heading}{ROUTING_PAUSE}{minutes} min");
-            if refusal.refused == R::Quota {
-                if let Some(at) = refusal.resets_at_ms.map(EpochMs::from_raw).filter(|at| *at > now) {
-                    let mins = at.saturating_sub(now).div_ceil(60_000);
-                    reason.push_str(&format!(
-                        " · provider reset about {} h {} min after refusal",
-                        mins / 60,
-                        mins % 60
-                    ));
-                }
-            }
-            return Self { reason, said: heading, until_ms, scope };
-        }
         let reason = match refusal.refused {
-            cf_harness::record::Refused::Quota => {
+            cf_harness::record::Refused::Usage => {
                 match refusal.resets_at_ms.map(EpochMs::from_raw).filter(|at| *at > now) {
                     Some(at) => {
                         let minutes = at.saturating_sub(now).div_ceil(60_000);
@@ -729,71 +711,38 @@ impl Refused {
                     None => "quota reached".to_owned(),
                 }
             }
+            cf_harness::record::Refused::Rate => "temporary rate limit".to_owned(),
             cf_harness::record::Refused::Credits => "account out of credit".to_owned(),
             cf_harness::record::Refused::ModelUnavailable => "model unavailable or moved".to_owned(),
         };
-        Self { reason, said: refusal.said.clone(), until_ms, scope }
+        let said = if refusal.refused == R::Rate { "Too many requests".to_owned() } else { refusal.said.clone() };
+        Self { reason, said, until_ms, scope }
     }
 
-    /// Epoch timestamp until which routed tasks should bypass this member for its backup (`TEAM-34`):
-    /// a spent quota's reset, or credit spent, no later than [`MAX_ACCOUNT_COOLDOWN_MS`] on.
-    fn cooldown_until(refusal: &cf_harness::record::Refusal, now: EpochMs) -> EpochMs {
-        let most = now.saturating_add_ms(MAX_ACCOUNT_COOLDOWN_MS);
-        match refusal.refused {
-            cf_harness::record::Refused::Quota => quota_resets_at(refusal, now).min(most),
-            cf_harness::record::Refused::Credits => most,
-            cf_harness::record::Refused::ModelUnavailable => now.saturating_add_ms(MANUAL_COOLDOWN_MS),
-        }
+    /// Until when (epoch ms) routed tasks bypass this member for its backup: an unavailable
+    /// model's hold only. A usage, credit or rate refusal holds nothing (`QM-11`); a reset its
+    /// provider stated is information, never a time the board acts on.
+    fn cooldown_until(refusal: &cf_harness::record::Refusal, now: EpochMs) -> Option<EpochMs> {
+        use cf_harness::record::Refused as R;
+        (refusal.refused == R::ModelUnavailable).then(|| now.saturating_add_ms(MODEL_UNAVAILABLE_HOLD_MS))
     }
 
-    fn cooldown(&self) -> Cooldown<'_> {
-        Cooldown { until_ms: self.until_ms, reason: &self.reason, scope: self.scope }
+    fn cooldown(&self) -> Option<Cooldown<'_>> {
+        Some(Cooldown { until_ms: self.until_ms?, reason: &self.reason })
     }
 
-    /// Scoped reasons already contain the safe heading. Other refusals retain the
-    /// harness's one-line explanation for a task moved to a backup.
+    /// The board's words with the harness's one-line explanation, for a task moved to a backup.
     fn why(&self) -> String {
-        if self.reason.contains(ROUTING_PAUSE) {
-            self.reason.clone()
-        } else {
-            format!("{}: {}", self.reason, self.said)
-        }
+        format!("{}: {}", self.reason, self.said)
     }
 }
 
-/// When a spent quota resets: where its record says, if still ahead, else
-/// [`DEFAULT_QUOTA_COOLDOWN_MS`] on. Not capped, unlike the member's rest.
-fn quota_resets_at(refusal: &cf_harness::record::Refusal, now: EpochMs) -> EpochMs {
-    refusal
-        .resets_at_ms
-        .map(EpochMs::from_raw)
-        .filter(|at| *at > now)
-        .unwrap_or_else(|| now.saturating_add_ms(DEFAULT_QUOTA_COOLDOWN_MS))
-}
-
-/// When a terminal whose harness's error stood on `refusal`, and whose work no backup took, is
-/// started again on its conversation: as its spent quota resets ([`quota_resets_at`]), not at
-/// the end of the member's capped rest, so it is not started again each hour to be refused.
-/// None for anything else: a credit spent or a model gone waits for the person, and an error
-/// that is no provider's refusal is not one time mends.
-fn quota_recovery_at(
-    refusal: Option<&cf_harness::record::Refusal>,
-    cooldown: Option<Cooldown<'_>>,
-    now: EpochMs,
-) -> Option<EpochMs> {
-    let refusal = refusal.filter(|_| cooldown.is_some())?;
-    (refusal.refused == cf_harness::record::Refused::Quota).then(|| quota_resets_at(refusal, now))
-}
-
-/// A rest recorded on a member (`TEAM-34`): until when (board clock, epoch ms), why, and
-/// whether the members of its project running the same harness on the same quota bucket
-/// ([`cf_harness::Harness::quota_bucket`]) rest with it. Shared only for a provider's quota or
-/// credit refusal; never for a model that is gone, nor for the person's `use-backup`.
+/// A hold recorded on one member alone (`TEAM-34`): until when (board clock, epoch ms) and why.
+/// For an unavailable model or harness errors only, never shared with another member (`QM-11`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Cooldown<'a> {
     until_ms: EpochMs,
     reason: &'a str,
-    scope: QuotaScope,
 }
 
 /// How long a harness may wait to be signed in before its member is taken not to be able to
@@ -882,6 +831,32 @@ struct GuardedTree {
     result: Mutex<Option<bool>>,
 }
 
+/// Authority captured while the reporting worker was still running. The
+/// original handle caches its whole-tree result even after registry removal.
+#[derive(Clone)]
+struct ReportedRun {
+    grant: cf_ledger::RunGrant,
+    pane: Arc<PaneHandle>,
+}
+
+/// A decision applies to one observation. In particular a retry can leave
+/// Error for Working without beginning a new turn.
+struct Dismissed {
+    pane_id: String,
+    error_seq: u64,
+    refusal_seq: u64,
+}
+
+impl Dismissed {
+    fn of(live: &LivePane) -> Self {
+        Self { pane_id: live.pane_id.clone(), error_seq: live.error_seq, refusal_seq: live.refusal_seq }
+    }
+
+    fn matches(&self, live: &LivePane) -> bool {
+        self.pane_id == live.pane_id && self.error_seq == live.error_seq && self.refusal_seq == live.refusal_seq
+    }
+}
+
 /// What the board knows of one terminal ([`PaneKey`]): the pane that runs in it, and what was
 /// said of its starts and of what did not reach it.
 #[derive(Default)]
@@ -893,6 +868,27 @@ struct TerminalSlot {
     parked_incident: Option<LinkIncident>,
     stop_guard: Option<StopGuard>,
     guarded_tree: Option<Arc<GuardedTree>>,
+    /// The original execution, retained even if its task ends during teardown.
+    protected_run: Option<cf_ledger::StopRun>,
+    /// The stage an automatic move took this terminal's run for, still its own to finish.
+    automatic_move: Option<i64>,
+    /// What took this terminal's run (an automatic move, a Lead's exchange, a change at rest)
+    /// was spent by a pause, the person's Stop, a removal or a Close since: it commits and
+    /// starts nothing, even where Resume or Start comes before that end is looked at. Each
+    /// protected stop begins unspent ([`BoardRuntime::detach_protected`]).
+    op_spent: bool,
+    /// The stage of a manual move whose operation took this terminal's run under the turn and
+    /// finishes it with the turn again: no pass makes that stage meanwhile (`QM-05`). Its owner
+    /// is that operation's stop while it lives, and no longer.
+    manual_owner: Option<(i64, std::sync::Weak<()>)>,
+    /// A rejected observation or a rate refusal cannot subsequently become
+    /// an ordinary startup failure on this pane's exit.
+    dismissed: Option<Dismissed>,
+    /// The pane exited while its last Error or Done was being classified.
+    /// Keep its slot occupied until that check disposes of the exit.
+    pending_exit: Option<String>,
+    reported_run: Option<ReportedRun>,
+    rate_limited: bool,
     /// When the board began to end this terminal for its lost board link, by the board's clock:
     /// shown with `stop_guard`, and cleared with it. None for a guard of any other stop.
     link_stop_since: Option<EpochMs>,
@@ -913,6 +909,9 @@ struct TerminalSlot {
     /// is at rest (`Telling::at_rest`): between turns, nothing being told to it, the person
     /// away from it. A start of any other kind takes the change with it.
     change_at_rest: bool,
+    /// That change took its terminal: the run it ended, which alone, its end proven, lets it
+    /// start again ([`BoardRuntime::change_at_rest`]).
+    changing: Option<lifecycle::ChangeStop>,
     /// The member's last pane, kept so its last screen can still be read.
     ended_pane: Option<String>,
     failed_starts: u32,
@@ -925,6 +924,10 @@ struct TerminalSlot {
     /// nobody is told meanwhile that the task has not reached the member. Cleared where it was
     /// not moved.
     moving: bool,
+    /// An automatic move of its task, with no terminal of its own running, could not confirm
+    /// that what its member's earlier terminals left is gone: the task awaits recovery
+    /// ([`BoardRuntime::task_awaits_recovery`]) until the person's Start sees all of it gone.
+    ends_unconfirmed: bool,
     /// Somebody was told that what is unread did not get to this member: told once for each
     /// such spell, until the member reads, is being told again, or is started.
     told_unread: bool,
@@ -953,7 +956,16 @@ struct TerminalSlot {
     session_before: Option<String>,
     /// Caller that requested a pending manual Lead backup exchange (`MemberToBackup { now: false }`).
     swap_by: Option<Party>,
-    /// Reason string for a pending deferred manual worker backup move (`MemberToBackup { now: false }`).
+    /// Original request, runs and tree while a Lead exchange waits for proof.
+    exchange: Option<exchange::Exchange>,
+    /// Highest unread ID at refusal (or reopen). Only a newer arrival
+    /// retries this seat. The durable fact outlives that retry.
+    refused_through: Option<i64>,
+    /// A successful turn after the person's retry can end AlreadySwapped.
+    tried_swapped: bool,
+    /// Why a manual worker backup move (`MemberToBackup { now: false }`) waits for this
+    /// terminal's turn to end: what holds its other work back meanwhile. The ledger's request
+    /// (`pending_handoffs.after_turn`) alone decides the move (`QM-05`).
     move_to_backup_at_rest: Option<String>,
     /// Earliest wall-clock timestamp (ms) when another coordinator attention note may be sent
     /// for this slot (rule B3: at most once per rest window).
@@ -1002,6 +1014,14 @@ pub struct BoardRuntime {
     /// system in between: two at once would both pass the check. Starting a member's terminal
     /// is such a change too: it is never under way while a task is being accepted.
     turn: Mutex<()>,
+    /// Each `op_id` a call is being carried out under now, by its caller's scope, with its
+    /// request's digest: claimed under the turn when the call finds no receipt, and given up,
+    /// under the turn again, once its receipt is saved or the call fails (`ARCH-08`, T-943). Only
+    /// this host's calls, never saved: the ledger's receipts alone are replayed.
+    op_claims: Mutex<HashMap<(String, String), String>>,
+    /// Each held task's assignment that waits, off the turn, for its hold's own stop (`QM-05`):
+    /// its current stage, and the word of that stop's owner it hears. Never saved.
+    held_joins: Mutex<HashMap<i64, held_assignment::Joined>>,
     /// The projects whose members the board does not start: every project that was on the
     /// board when this host opened it, until the person resumes it; and one the person
     /// closed. Kept for this run of the host and nowhere else: a host that is started
@@ -1195,6 +1215,8 @@ impl BoardRuntime {
             recording: Mutex::new(()),
             lived_at_closing: Mutex::new(Vec::new()),
             turn: Mutex::new(()),
+            op_claims: Mutex::new(HashMap::new()),
+            held_joins: Mutex::new(HashMap::new()),
             paused: Mutex::new(paused),
             wake: Notify::new(),
             turn_contended: std::sync::atomic::AtomicBool::new(false),
@@ -1230,6 +1252,12 @@ impl BoardRuntime {
         for project in runtime.board.ledger().projects()? {
             for member in runtime.board.ledger().members(project.id)? {
                 if member.standing() {
+                    if matches!(
+                        runtime.board.ledger().refusal(member.id, None)?.map(|f| f.coverage),
+                        Some(cf_ledger::RefusalCoverage::Held(_))
+                    ) {
+                        runtime.mark_standing_refusal(member.id)?;
+                    }
                     all.extend(runtime.said_conversations(member.id));
                 }
             }
@@ -1278,6 +1306,20 @@ impl BoardRuntime {
         let mut all = self.paused.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if paused {
             all.insert(project_id);
+            drop(all);
+            // Its members' terminals; every terminal, where they cannot be read.
+            let members: Option<HashSet<i64>> = self
+                .board
+                .ledger()
+                .all_members_in_project(project_id)
+                .ok()
+                .map(|members| members.iter().map(|m| m.id).collect());
+            for (key, slot) in self.slots().iter_mut() {
+                if members.as_ref().is_none_or(|members| members.contains(&key.member)) {
+                    slot.op_spent = true;
+                }
+            }
+            self.held_joins_paused(project_id);
         } else {
             all.remove(&project_id);
         }
@@ -1352,6 +1394,12 @@ impl BoardRuntime {
     /// of them live now is kept, for [`BoardRuntime::closed`].
     pub fn closing(&self) {
         self.closing.store(true, std::sync::atomic::Ordering::SeqCst);
+        // A run a waiting manual move is bound to: pinned before every terminal is ended, and its
+        // end proven by [`BoardRuntime::closed`]; the next host makes the move on it (`QM-05`).
+        drop({
+            let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.pin_bound_runs(None)
+        });
         *self.lived_at_closing.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = self.terminals_that_live();
     }
 
@@ -1361,6 +1409,7 @@ impl BoardRuntime {
     /// none of it. **Not** the rows of a terminal that had ended by itself before: nobody
     /// ended that one, and its command is ended at the member's next start.
     pub fn closed(&self) {
+        self.finish_protected_stops();
         let lived: Vec<(i64, u64)> =
             std::mem::take(&mut *self.lived_at_closing.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         for (member_id, terminal) in lived {

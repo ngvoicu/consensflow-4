@@ -30,7 +30,7 @@ pub(super) fn family(model: &str) -> Option<&'static str> {
 }
 
 /// Match a provider limit heading, never a suggestion to switch models or a model mentioned
-/// elsewhere in the message. An unqualified 429 falls back to the configured model.
+/// elsewhere in the message.
 pub(super) fn limit(words: &str) -> Option<QuotaScope> {
     let lower = words.trim().to_ascii_lowercase();
     let heading = lower.strip_prefix("api error: 429 ").unwrap_or(&lower);
@@ -62,10 +62,10 @@ pub(super) fn limit(words: &str) -> Option<QuotaScope> {
 pub(super) fn scope(model: Option<&str>, refusal: &Refusal) -> QuotaScope {
     match refusal.refused {
         Refused::Credits => QuotaScope::Account,
-        Refused::Quota => {
+        Refused::Usage => {
             limit(&refusal.said).or_else(|| model.and_then(family).map(QuotaScope::Model)).unwrap_or(QuotaScope::Member)
         }
-        Refused::ModelUnavailable => QuotaScope::Member,
+        Refused::Rate | Refused::ModelUnavailable => QuotaScope::Member,
     }
 }
 
@@ -79,15 +79,14 @@ mod tests {
         for model in
             ["opus", "OPUS[1m]", "claude-opus-5-5", "claude-opus-4-6-20260101", "opus-5.5:high", "opus[1m]:max"]
         {
-            assert_eq!(Claude.quota_bucket(Some(model)), Some("Opus"), "{model}");
+            assert_eq!(family(model), Some("Opus"), "{model}");
         }
         for model in ["Fable", "claude-fable-5-1", "claude-fable-5-2-max", "fable-latest"] {
-            assert_eq!(Claude.quota_bucket(Some(model)), Some("Fable"), "{model}");
+            assert_eq!(family(model), Some("Fable"), "{model}");
         }
         for model in ["", "default", "opusplan", "fablet", "other/opus", "claude-opus-fable", "claude-fable-5-dev"] {
-            assert_eq!(Claude.quota_bucket(Some(model)), None, "{model}");
+            assert_eq!(family(model), None, "{model}");
         }
-        assert_eq!(Claude.quota_bucket(None), None);
     }
 
     #[test]
@@ -125,7 +124,7 @@ mod tests {
         }
         assert!(Claude.status_refusal("Please explain You've hit your Fable limit", 0).is_none());
         let generic = Claude.status_refusal("API Error: 429 try Opus instead", 0).unwrap();
-        assert_eq!(Claude.quota_scope(Some("fable"), &generic), QuotaScope::Model("Fable"));
+        assert_eq!(Claude.quota_scope(Some("fable"), &generic), QuotaScope::Member);
         assert_eq!(Claude.quota_scope(None, &generic), QuotaScope::Member);
     }
 }

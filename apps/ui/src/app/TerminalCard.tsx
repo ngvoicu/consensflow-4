@@ -3,13 +3,14 @@ import type { MemberView } from "../bindings/MemberView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { TerminalPane } from "../terminal/TerminalPane";
+import { LimitLines, TryAgain } from "./Cooldowns";
 import { useCooldownNow, useStopStart } from "./hooks";
 import { MemberNote } from "./MemberNote";
 import { Icon, ICONS, IconButton, Lamp } from "./parts";
 import { HistoryDialog, SwitchDialog } from "./ProjectDialogs";
 import { hasOwnHands, outlivesTasks, takesTasks } from "./roles";
 import {
-  asTerminal, heldBesideLink, linkNeedsAttention, memberLine, memberNow, notRunningWords,
+  asTerminal, heldBesideLink, limitPlain, limitWords, linkNeedsAttention, memberLine, memberNow, movingWords, notRunningWords,
   restartPending, runsNow, taskTerminalSlots, type TerminalSlot, terminalTitle, unsaid,
 } from "./words";
 
@@ -106,8 +107,12 @@ export function TerminalCard({
   const [notSent, setNotSent] = useState<{ paneId: string; text: string } | null>(null);
   const [stopping, setStopping] = useState(false);
   const { problem, busy, stopOrStart } = useStopStart(bridge, project, member.name, onChanged);
-  // Drawn again as its cooldown ends: no countdown is shown here, so nothing ticks until then.
+  // Drawn again once, as the board's own pause of it ends: nothing counts down, and a usage,
+  // credit or rate limit sets no timer.
   const nowMs = useCooldownNow([member]);
+  // This card's own limit: its task's, or the member's pause. Another task's is on that task's card.
+  const limit = limitWords(member, nowMs);
+  const moving = movingWords(terminal);
 
   const turnHands = async () => {
     setHandsProblem(null);
@@ -139,6 +144,14 @@ export function TerminalCard({
     !member.running &&
     !restartPending(whole) &&
     (member.stopped || member.off === "ended" || (member.role === "lead" && standing && member.off === "ready") || held !== null);
+  // Try again from the host's facts. After the person's Stop, Start is the one button; a lead's
+  // backup row is never started by itself.
+  const retry = !paused && !member.stopped && member.off !== "stopped" && !restartPending(whole) && !(member.role === "lead" && member.backupOf !== null)
+    ? (limit?.retry ?? null)
+    : null;
+  const tryAgain = retry ? (
+    <TryAgain member={member.name} name={retry} disabled={busy} onClick={() => void stopOrStart("memberStart")} />
+  ) : null;
   const title = isChief ? "Chief of Staff" : task !== null ? terminalTitle(member, task) : `@${member.name}`;
   const all = task !== null && taskTerminalSlots(whole).length > 1;
   const canHide = !isChief && !isCounsel && onHide !== undefined;
@@ -183,7 +196,7 @@ export function TerminalCard({
         <Lamp state={now.lamp} />
         <span className="terminal-name">{title}</span>
         {isCounsel ? (
-          <span className="terminal-chip" data-tone="counsel" title="Private read-only advisor. Drafts to Chief wait for your approval.">
+          <span className="terminal-chip" data-tone="counsel" title="Private advisor; project stays read-only. Drafts to Chief wait for your approval.">
             Counsel
           </span>
         ) : null}
@@ -193,6 +206,12 @@ export function TerminalCard({
           </span>
         ) : null}
         {collapsed ? links : null}
+        {collapsed && limit ? (
+          // Folded to its head: the one fact, in amber only while on hold, with the rest in its tip.
+          <span className={limit.onHold ? "terminal-note" : "terminal-meta"} data-limit={limit.kind} title={limitPlain(limit)}>
+            {limit.coverage ?? limit.heading}
+          </span>
+        ) : null}
         <span className="terminal-tools">
           {member.unread > 0 ? (
             <span className="terminal-chip" data-tone="unread" title="Unread board messages">
@@ -229,6 +248,8 @@ export function TerminalCard({
           >
             History
           </button>
+          {/* With no screen at all, the panel below holds the one button. */}
+          {member.running || (member.paneId !== null && !canStart) ? tryAgain : null}
           {member.running ? (
             stopping ? (
               <>
@@ -258,6 +279,8 @@ export function TerminalCard({
                 Stop
               </button>
             )
+          ) : canStart && member.paneId && retry ? (
+            tryAgain
           ) : canStart && member.paneId ? (
             // The pane ended and is kept on screen: Start is here, as the off panel is not (`R4`).
             <button
@@ -285,6 +308,8 @@ export function TerminalCard({
           <span className="terminal-meta">{runsNow(member) ?? memberLine(member)}</span>
           {runsNow(member) ? <span className="terminal-meta">{memberLine(member)}</span> : null}
           {collapsed ? null : links}
+          {limit ? <LimitLines words={limit} className="terminal-limit" next={false} /> : null}
+          {moving ? <span className="terminal-status" data-moving="true">{moving}</span> : null}
           {held && (member.running || (now.links && member.paneId)) ? <span className="terminal-note">Held: {held}</span> : null}
           <MemberNote member={member} />
           {notSentNow ? (
@@ -338,7 +363,9 @@ export function TerminalCard({
         <div className="terminal-off">
           <div className="terminal-off-what">{what}</div>
           <div className="terminal-off-why">{why}</div>
-          {canStart ? (
+          {retry ? (
+            <TryAgain member={member.name} name={retry} className="primary-button" disabled={busy} onClick={() => void stopOrStart("memberStart")} />
+          ) : canStart ? (
             <button type="button" className="primary-button" disabled={busy} onClick={() => void stopOrStart("memberStart")}>
               Start
             </button>

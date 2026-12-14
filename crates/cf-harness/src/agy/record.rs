@@ -132,23 +132,21 @@ fn failure(text: &str) -> TurnFailure {
             }
             Some("ERROR_MESSAGE") => {
                 let words = text_of(Some(&step), "error")
+                    .filter(|words| !words.trim().is_empty())
                     .or_else(|| text_of(Some(&step), "content"))
-                    .map(str::trim)
-                    .filter(|w| !w.is_empty());
-                if let Some(words) = words {
-                    let at_ms = text_of(Some(&step), "created_at").and_then(iso_ms);
-                    last.erred(words, at_ms);
-                    let status = step
-                        .get("status_code")
-                        .or_else(|| step.get("status"))
-                        .and_then(Value::as_u64)
-                        .and_then(|s| u16::try_from(s).ok());
-                    let code = text_of(Some(&step), "code");
-                    // A spent quota's reset, where its words say it ("Resets in 28h25m2s"), is
-                    // counted from when its step was written: no `agy usage` is asked of it.
-                    if let Some(refusal) = Refusal::of(status, code, words, at_ms) {
-                        last.refusal = Some(refusal);
-                    }
+                    .unwrap_or_default()
+                    .trim();
+                let at_ms = text_of(Some(&step), "created_at").and_then(iso_ms);
+                last.erred(words, at_ms);
+                let status = step
+                    .get("status_code")
+                    .and_then(Value::as_u64)
+                    .or_else(|| step.get("status").and_then(Value::as_u64))
+                    .and_then(|s| u16::try_from(s).ok());
+                let code = text_of(Some(&step), "code");
+                // Status and code can stand alone. Only stated usage words supply a reset.
+                if let Some(refusal) = Refusal::of(status, code, words, at_ms) {
+                    last.refusal = Some(refusal);
                 }
             }
             _ => {}

@@ -350,8 +350,14 @@ pub(super) fn turn_error(text: &str) -> Option<crate::record::TurnError> {
 fn failure(text: &str) -> crate::record::TurnFailure {
     let mut last = crate::record::TurnFailure::default();
     for line in lines(text) {
+        if line.get("isSidechain") == Some(&Value::Bool(true)) {
+            continue;
+        }
+        if text_of(Some(&line), "type") == Some("user") && matches!(user(&line), Some((Some(Who::Person), _))) {
+            last = crate::record::TurnFailure::default();
+        }
         let line = Some(&line);
-        if text_of(line, "type") != Some("assistant") || field(line, "isSidechain") == Some(&Value::Bool(true)) {
+        if text_of(line, "type") != Some("assistant") {
             continue;
         }
         if field(line, "isApiErrorMessage") != Some(&Value::Bool(true)) {
@@ -378,13 +384,22 @@ pub(super) fn api_refusal(
     use crate::record::{one_line, refused_for, resets_in_ms, Refusal, Refused};
 
     let (shown, epoch) = trailing_reset(words).map_or((words, None), |(prefix, ms)| (prefix, Some(ms)));
-    let refused = refused_for(status, code, words).or_else(|| super::quota::limit(shown).map(|_| Refused::Quota))?;
-    let resets_at_ms = if refused == Refused::Quota {
+    let refused = match refused_for(status, code, words) {
+        None | Some(Refused::Rate) if super::quota::limit(shown).is_some() => Refused::Usage,
+        other => other?,
+    };
+    let resets_at_ms = if refused == Refused::Usage {
         epoch.or_else(|| at_ms.and_then(|at| text_reset(words, at).or_else(|| resets_in_ms(words, at))))
     } else {
         None
     };
-    Some(Refusal { refused, said: one_line(shown), at_ms, resets_at_ms })
+    // Keep the heading boundary for quota::scope when folding text blocks
+    // onto one line. The body (e.g. a reset or another model) is not part of it.
+    let said = match shown.trim().split_once('\n') {
+        Some((heading, body)) if refused == Refused::Usage => one_line(&format!("{heading} · {body}")),
+        _ => one_line(shown),
+    };
+    Some(Refusal { refused, said, at_ms, resets_at_ms })
 }
 
 /// When a subscription's usage limit resets, where Claude Code's words end in it: `…|<seconds
@@ -1368,13 +1383,13 @@ mod tests {
     /// The format ConsensFlow 3's reader takes (`claude/record/project.rs`); no refusal of
     /// Claude Code's has been recorded by ConsensFlow 4.
     #[test]
-    fn a_turn_claude_code_ended_on_an_api_refusal_for_quota_or_credit_is_that_refusal() {
+    fn a_turn_claude_code_ended_on_an_api_refusal_for_rate_or_credit_is_that_refusal() {
         use crate::record::Refused;
         let limit = refused(429, "rate_limit", "API Error: 429 {\"type\":\"error\"}", "2026-12-03T10:00:05.000Z");
         let read = refusal(&text(&[typed("go on"), limit.clone()])).unwrap();
         assert_eq!(
             (read.refused, read.at_ms, read.resets_at_ms),
-            (Refused::Quota, iso_ms("2026-12-03T10:00:05.000Z"), None)
+            (Refused::Rate, iso_ms("2026-12-03T10:00:05.000Z"), None)
         );
         assert!(read.said.starts_with("API Error: 429"), "{}", read.said);
         let credit = refused(
@@ -1409,7 +1424,7 @@ mod tests {
         let limit = refused(429, "rate_limit", "API Error: 429 rate limited", at);
         assert_eq!(
             crate::Claude.record_refusal(&text(std::slice::from_ref(&limit))).map(|r| r.refused),
-            Some(crate::record::Refused::Quota)
+            Some(crate::record::Refused::Rate)
         );
         assert_eq!(
             crate::Claude.record_turn_error(&text(&[limit])).map(|e| e.said),
@@ -1426,7 +1441,7 @@ mod tests {
         let at = "2026-12-03T10:00:05.000Z";
         let limit = refused(429, "rate_limit", "Claude AI usage limit reached|1793640000", at);
         let read = refusal(&text(&[limit])).unwrap();
-        assert_eq!((read.refused, read.resets_at_ms), (Refused::Quota, Some(1_793_640_000_000)));
+        assert_eq!((read.refused, read.resets_at_ms), (Refused::Usage, Some(1_793_640_000_000)));
         assert_eq!(read.said, "Claude AI usage limit reached");
         // No time, a time of no sense, or a time not at the end: no reset.
         for words in [
@@ -1439,7 +1454,7 @@ mod tests {
             "Claude AI usage limit reached|1793640000 later",
         ] {
             let read = refusal(&text(&[refused(429, "rate_limit", words, at)])).unwrap();
-            assert_eq!((read.refused, read.resets_at_ms), (Refused::Quota, None), "{words}");
+            assert_eq!((read.refused, read.resets_at_ms), (Refused::Usage, None), "{words}");
         }
         // A line's end after it is no matter.
         assert_eq!(trailing_reset("limit|1793640000\n"), Some(("limit", 1_793_640_000_000)));
@@ -1472,17 +1487,17 @@ mod tests {
         ] {
             // Its words alone say what it is: no status, no code of a limit's.
             let read = refusal(&text(&[refused(400, "invalid_request", words, at)])).unwrap();
-            assert_eq!((read.refused, read.resets_at_ms), (Refused::Quota, resets.map(utc)), "{at}");
+            assert_eq!((read.refused, read.resets_at_ms), (Refused::Usage, resets.map(utc)), "{at}");
             assert_eq!(read.said, words);
         }
         // A trailing reset in seconds goes first, whatever the words before it say.
-        let both = refused(429, "rate_limit", "limit · resets 4pm (UTC)|1793640000", "2026-12-09T15:46:00.000Z");
+        let both = refused(429, "rate_limit", "Usage limit · resets 4pm (UTC)|1793640000", "2026-12-09T15:46:00.000Z");
         assert_eq!(refusal(&text(&[both])).unwrap().resets_at_ms, Some(1_793_640_000_000));
         // A line with no time of its own has nothing to read the time of day from.
         let mut untimed = refused(400, "invalid_request", words, "2026-12-09T15:46:00.000Z");
         untimed.as_object_mut().unwrap().remove("timestamp");
         let read = refusal(&text(&[untimed])).unwrap();
-        assert_eq!((read.refused, read.at_ms, read.resets_at_ms), (Refused::Quota, None, None));
+        assert_eq!((read.refused, read.at_ms, read.resets_at_ms), (Refused::Usage, None, None));
         // A credit refusal carries none.
         let credit = refused(
             400,
@@ -1795,5 +1810,59 @@ mod tests {
                 (Who::Agent, "Done."),
             ]
         );
+    }
+
+    #[test]
+    fn qm_claude_refusal() {
+        use crate::{Claude, Harness as _, QuotaScope};
+        let log = include_str!("../../tests/fixtures/records/quota/claude.jsonl");
+        let read = Claude.record_refusal(log).unwrap();
+        assert_eq!(read.refused, crate::record::Refused::Usage);
+        assert_eq!((read.at_ms, read.resets_at_ms), (Some(1_796_140_800_000), Some(1_796_142_000_000)));
+        assert_eq!(Claude.quota_scope(Some("opus"), &read), QuotaScope::Model("Fable"));
+        // This form is a Claude heading only, with none of the generic usage phrases.
+        let heading = log.replace("You've hit your Fable limit", "Fable limit reached");
+        let named = Claude.record_refusal(&heading).unwrap();
+        assert_eq!((named.refused, named.resets_at_ms), (read.refused, read.resets_at_ms));
+        assert_eq!(Claude.quota_scope(Some("opus"), &named), QuotaScope::Model("Fable"));
+        let rate = Claude.status_refusal("API Error: 429 Too Many Requests", 0).unwrap();
+        assert_eq!(Claude.quota_scope(Some("opus"), &rate), QuotaScope::Member);
+        assert_eq!((rate.refused, rate.resets_at_ms), (crate::record::Refused::Rate, None));
+        let bare = log.replace(&read.said, "API Error: 429 Too Many Requests · resets 4:20pm (UTC)");
+        let rate = Claude.record_refusal(&bare).unwrap();
+        assert_eq!((rate.refused, rate.resets_at_ms), (crate::record::Refused::Rate, None));
+        assert_eq!(Claude.quota_scope(Some("fable"), &rate), QuotaScope::Member);
+        assert_eq!(Claude.record_refusal(&format!("{log}\n{}", typed("Usage limit reached"))), None);
+        let tool =
+            json!({"type":"user","message":{"content":[{"type":"tool_result","content":"429 Usage limit reached"}]}});
+        assert_eq!(Claude.record_refusal(&tool.to_string()), None);
+    }
+
+    #[test]
+    fn qm_claude_multiline_heading_keeps_its_model() {
+        use crate::{record::Refused, Claude, Harness as _, QuotaScope};
+        let log = include_str!("../../tests/fixtures/records/quota/claude.jsonl");
+        let mut line: Value = serde_json::from_str(log).unwrap();
+        let heading = "Fable limit reached";
+        let reset = "resets 4:20pm (UTC)";
+        line["message"]["content"] = json!([{"type":"text","text":heading},{"type":"text","text":reset}]);
+        let at = 1_796_140_800_000;
+        let record = Claude.record_refusal(&line.to_string()).unwrap();
+        let status = Claude.status_refusal(&format!("{heading}\n{reset}"), at).unwrap();
+        assert_eq!(record, status);
+        assert_eq!((record.refused, record.resets_at_ms), (Refused::Usage, Some(1_796_142_000_000)));
+        assert_eq!(Claude.quota_scope(Some("opus"), &record), QuotaScope::Model("Fable"));
+        assert!(!record.said.contains('\n'));
+        let long = Claude.status_refusal(&format!("{heading}\n{reset}\n{}", "x".repeat(500)), at).unwrap();
+        assert_eq!(Claude.quota_scope(Some("opus"), &long), QuotaScope::Model("Fable"));
+        assert!(long.said.chars().count() <= crate::record::SAID_MOST + 1);
+        assert!(!long.said.contains('\n'));
+        let bare = Claude.status_refusal(&format!("API Error: 429\n{heading}\n{reset}"), at).unwrap();
+        assert_eq!((bare.refused, bare.resets_at_ms), (Refused::Rate, None));
+        assert_eq!(Claude.quota_scope(Some("opus"), &bare), QuotaScope::Member);
+        line["error"] = json!("billing_error");
+        let credit = Claude.record_refusal(&line.to_string()).unwrap();
+        assert_eq!((credit.refused, credit.resets_at_ms), (Refused::Credits, None));
+        assert_eq!(Claude.quota_scope(Some("opus"), &credit), QuotaScope::Account);
     }
 }

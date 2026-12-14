@@ -194,6 +194,8 @@ fn lead_auto_failover_no_ping_pong_and_manual_use_backup_for_lead_and_named_work
     scene.cf4_as_chief(&["task", "new", "Auth", "--brief", "Build auth", "--to", "lead1"]);
     wait(20, "lead1 auto-swapped to backup runs", || member_shown(&scene, "lead1").harness == "other");
     assert_eq!(member_shown(&scene, "lead1-backup").harness, "scripted");
+    // An ordinary harness error, no quota refusal: the Lead exchange's rest of the moved-out runs
+    // stays (`QM-11` removes it for usage and credit only).
     assert!(
         member_shown(&scene, "lead1-backup").cooldown_until_ms.is_some(),
         "moved-out runs must rest on backup row (rule B2)"
@@ -219,7 +221,7 @@ fn lead_auto_failover_no_ping_pong_and_manual_use_backup_for_lead_and_named_work
     });
 
     // Named (`--to w1`) worker task: manual `cf4 team use-backup w1 --now` moves it to `w1-backup`
-    // even if `w1-backup` is resting, and rests `w1` for MANUAL_COOLDOWN_MS.
+    // even if `w1-backup` is resting, and puts no rest on `w1` (`m-1822`: it moves current work only).
     {
         let store = store_of(&scene);
         let pid = store.projects().unwrap()[0].id;
@@ -236,7 +238,7 @@ fn lead_auto_failover_no_ping_pong_and_manual_use_backup_for_lead_and_named_work
     );
     // Person/Chief succeeds -> moves named T-2 to w1-backup and clears w1-backup cooldown!
     scene.cf4(&["team", "use-backup", "w1", "--now"]);
-    assert!(member_shown(&scene, "w1").cooldown_until_ms.is_some());
+    assert!(member_shown(&scene, "w1").cooldown_until_ms.is_none());
     assert!(member_shown(&scene, "w1-backup").cooldown_until_ms.is_none());
     scene.wait_task("T-2", TaskState::Done);
     let t2 = scene.board().tasks.into_iter().find(|t| t.id == "T-2").unwrap();

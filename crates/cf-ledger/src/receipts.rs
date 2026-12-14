@@ -5,14 +5,64 @@ use rusqlite::params;
 use crate::schema::{from_ms, ms};
 use crate::{Ledger, LedgerError, OperationReceipt, RunGrant};
 
+/// A held assignment reserves its reply before leaving the turn. The host supplies
+/// the blocked reply up front so an interrupted request can never become a success.
+#[derive(Clone, Copy, Debug)]
+pub struct Reservation<'a> {
+    pub caller_scope: &'a str,
+    pub op_id: &'a str,
+    pub request_digest: &'a str,
+    pub interrupted_json: &'a str,
+}
+
 impl Ledger {
+    pub(crate) fn reserve_receipt(&self, stage: i64, op: Reservation<'_>, now_ms: u64) -> Result<(), LedgerError> {
+        if let Some(old) = self.operation_receipt_get(op.caller_scope, op.op_id)? {
+            return Err(if old.request_digest == op.request_digest {
+                LedgerError::ReceiptExists
+            } else {
+                LedgerError::ReceiptMismatch
+            });
+        }
+        self.exec(
+            "INSERT INTO operation_receipts
+             (caller_scope, op_id, request_digest, interrupted_json, created_at_ms, state, stage_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)",
+            params![op.caller_scope, op.op_id, op.request_digest, op.interrupted_json, ms(now_ms), stage],
+        )
+    }
+
+    /// The unique stage owns at most one reservation. Require exactly the corresponding
+    /// reply, even for supersession. An error rolls back the surrounding stage transaction.
+    pub(crate) fn finish_receipt(&self, stage: i64, reply: Option<&str>, now_ms: u64) -> Result<(), LedgerError> {
+        let conn = self.conn();
+        let matched = match reply {
+            Some(json) => {
+                conn.execute(
+                    "UPDATE operation_receipts SET state = 'final', reply_json = ?2, created_at_ms = ?3,
+                    interrupted_json = NULL, stage_id = NULL WHERE stage_id = ?1 AND state = 'pending'",
+                    params![stage, json, ms(now_ms)],
+                )? == 1
+            }
+            None => !conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM operation_receipts WHERE stage_id = ?1)",
+                [stage],
+                |row| row.get::<_, bool>(0),
+            )?,
+        };
+        if !matched {
+            return Err(LedgerError::StaleHandoff);
+        }
+        Ok(())
+    }
+
     pub fn operation_receipt_get(
         &self,
         caller_scope: &str,
         op_id: &str,
     ) -> Result<Option<OperationReceipt>, LedgerError> {
         self.one(
-            "SELECT caller_scope, op_id, request_digest, reply_json, created_at_ms
+            "SELECT caller_scope, op_id, request_digest, reply_json, created_at_ms, stage_id
              FROM operation_receipts WHERE caller_scope = ?1 AND op_id = ?2",
             params![caller_scope, op_id],
             |row| {
@@ -20,7 +70,8 @@ impl Ledger {
                     caller_scope: row.get(0)?,
                     op_id: row.get(1)?,
                     request_digest: row.get(2)?,
-                    reply_json: row.get(3)?,
+                    reply_json: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    pending_stage: row.get(5)?,
                     created_at_ms: from_ms(row.get(4)?),
                 }))
             },
@@ -35,19 +86,30 @@ impl Ledger {
         reply_json: &str,
         now_ms: u64,
     ) -> Result<(), LedgerError> {
-        self.exec(
-            "INSERT OR IGNORE INTO operation_receipts (caller_scope, op_id, request_digest, reply_json, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+        let conn = self.conn();
+        let inserted = conn.execute(
+            "INSERT INTO operation_receipts (caller_scope, op_id, request_digest, reply_json, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(caller_scope, op_id) DO NOTHING",
             params![caller_scope, op_id, request_digest, reply_json, ms(now_ms)],
-        )
+        )?;
+        if inserted == 0 {
+            let existing = self.operation_receipt_get(caller_scope, op_id)?.ok_or(LedgerError::ReceiptExists)?;
+            if existing.request_digest != request_digest {
+                return Err(LedgerError::ReceiptMismatch);
+            }
+            if existing.pending_stage.is_some() {
+                return Err(LedgerError::ReceiptExists);
+            }
+        }
+        Ok(())
     }
 
-    /// Deletes every receipt written before `before_ms`, returning how many were deleted:
+    /// Deletes every final receipt written before `before_ms`, returning how many were deleted:
     /// the TTL prune for `operation_receipts` (its `created_at_ms` index is layout 35's).
     pub fn operation_receipts_prune(&self, before_ms: u64) -> Result<usize, LedgerError> {
         let conn = self.conn();
         let deleted = conn
-            .prepare_cached("DELETE FROM operation_receipts WHERE created_at_ms < ?1")?
+            .prepare_cached("DELETE FROM operation_receipts WHERE state = 'final' AND created_at_ms < ?1")?
             .execute(params![ms(before_ms)])?;
         Ok(deleted)
     }

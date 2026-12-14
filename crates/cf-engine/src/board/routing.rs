@@ -2,7 +2,8 @@
 //! runs a slot now, and giving each free slot its next task in line.
 
 use cf_ledger::{Member, Party, Route, Task};
-use cf_proto::{MemberRole, Tier};
+use cf_proto::board::task_label;
+use cf_proto::{MemberRole, NextTry, Tier};
 
 use super::{Board, BoardError};
 
@@ -78,6 +79,39 @@ impl Board {
         Ok(Some(primary.clone()))
     }
 
+    /// What `member`'s slot does with its next new task (`QM-07`), read from the slot rule
+    /// itself: the task in hand that keeps the slot busy (a held one by the ledger's one test,
+    /// [`cf_ledger::Ledger::task_held`]), or else whether [`Self::slot_runner`] would give it to
+    /// `member`. A member that holds no work (a lead's backup row included: it swaps in place),
+    /// is stopped or has left, or whose free slot runs another member next, takes nothing:
+    /// [`NextTry::NotRunning`]. Whether its project is paused is the host's to add.
+    pub fn next_try(&self, member: &Member) -> Result<NextTry, BoardError> {
+        let swaps_in_place = member.backup_of.is_some() && !member.role.takes_tasks();
+        if member.left || member.stopped || !member.role.holds_work() || swaps_in_place {
+            return Ok(NextTry::NotRunning);
+        }
+        let primary = self.slot_primary_of(member)?;
+        if primary.left || primary.stopped {
+            return Ok(NextTry::NotRunning);
+        }
+        // The same members, in the same order, as `slot_is_free` asks.
+        let backup = if primary.role.takes_tasks() { self.ledger.backup_of(primary.id)? } else { None };
+        for holder in std::iter::once(&primary).chain(backup.as_ref()) {
+            if let Some(task) = self.ledger.open_task_of(holder.id)? {
+                let label = task_label(task.id);
+                return Ok(if self.ledger.task_held(task.id)? {
+                    NextTry::AfterHeld { task: label }
+                } else {
+                    NextTry::AfterTask { task: label, on: holder.name.clone() }
+                });
+            }
+        }
+        Ok(match self.slot_runner(&primary)? {
+            Some(runner) if runner.id == member.id => NextTry::TriesFirst,
+            _ => NextTry::NotRunning,
+        })
+    }
+
     /// The backup that runs `primary`'s next task while `primary` rests: its unstopped,
     /// un-resting backup. Only taking roles move a task to a separate backup row (a lead swaps
     /// runs in place), and a backup has none of its own (`A11-06`).
@@ -93,12 +127,13 @@ impl Board {
 
     /// Who runs a task given by name to `member` now, its slot being free: `member`; while
     /// `member` rests, its eligible backup, except for a continuation (`--after`), whose
-    /// archived session is `member`'s; else nobody, and the task waits in `member`'s line.
+    /// archived session is `member`'s, and for a held task moved to `member` by whoever asked
+    /// (QM-05), whose move named `member`; else nobody, and the task waits in `member`'s line.
     pub(super) fn named_runner(&self, task: &Task, member: &Member, now: u64) -> Result<Option<Member>, BoardError> {
         if self.ledger.member_cooldown_active(member.id, now)?.is_none() {
             return Ok(Some(member.clone()));
         }
-        if task.continue_from_task_id.is_some() {
+        if task.continue_from_task_id.is_some() || self.held_move_waits_for_its_member(task)? {
             return Ok(None);
         }
         self.eligible_backup_for(member, now)
@@ -128,6 +163,13 @@ impl Board {
     /// picks the single unblocked `Lined` task with the lowest `(lined_seq, id)` across BOTH
     /// named tasks for the slot and routed waiting tasks targeting the slot, and gives it.
     pub(super) fn dispatch_next_for_slot(&self, member_id: i64) -> Result<(), BoardError> {
+        self.dispatch_next_for_slot_but(member_id, None)
+    }
+
+    /// [`Self::dispatch_next_for_slot`], never giving `but`: a task the change that frees the slot
+    /// has just put in line for a member of that slot, before its own fact says whose it is
+    /// ([`Board::move_held_task`]). Every other task goes as that dispatch gives it.
+    pub(super) fn dispatch_next_for_slot_but(&self, member_id: i64, but: Option<i64>) -> Result<(), BoardError> {
         let Some(member) = self.ledger.member(member_id)?.filter(|m| !m.left && m.role.holds_work()) else {
             return Ok(());
         };
@@ -162,13 +204,14 @@ impl Board {
         };
 
         // 1. Named tasks lined for this slot's primary (or legacy backup line): the first that can
-        // run now. While its member rests one goes to the backup, or waits; a continuation waits
-        // for its own member, and the next behind it may go.
+        // run now. While its member rests one goes to the backup, or waits; a continuation, or a
+        // held task moved to its member by hand, waits for its own member, and the next behind
+        // it may go.
         let now = self.now();
         let lines = [Some(&primary).filter(|p| !p.stopped), backup.as_ref().filter(|b| !b.stopped && !b.left)];
         for member in lines.into_iter().flatten() {
             for task in self.ledger.lined_for(member.id)? {
-                if !self.ledger.task_dependencies_unfinished(task.id)?.is_empty() {
+                if Some(task.id) == but || !self.ledger.task_dependencies_unfinished(task.id)?.is_empty() {
                     continue;
                 }
                 if let Some(target) = self.named_runner(&task, member, now)? {
@@ -181,7 +224,7 @@ impl Board {
         // 2. Routed tasks waiting for a slot that currently resolves to `primary`.
         if let Some(runner) = self.slot_runner(&primary)? {
             for task in self.ledger.waiting_for_a_slot(primary.project_id)? {
-                if !self.ledger.task_dependencies_unfinished(task.id)?.is_empty() {
+                if Some(task.id) == but || !self.ledger.task_dependencies_unfinished(task.id)?.is_empty() {
                     continue;
                 }
                 let Some(was) = task.route else { continue };

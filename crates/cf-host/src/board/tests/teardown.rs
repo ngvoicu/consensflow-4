@@ -232,7 +232,13 @@ impl Ends {
 
     /// The same, its board's time of day by `clock`.
     pub fn by_clock(role: MemberRole, clock: Arc<impl cf_base::time::Clock + 'static>) -> Self {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-scratch");
+        let target = cf_base::paths::canonical(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target")).unwrap();
+        let root = Env::from_process()
+            .os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .filter(|dir| dir.starts_with(&target))
+            .unwrap_or(target)
+            .join("test-scratch");
         std::fs::create_dir_all(&root).unwrap();
         let tmp = tempfile::tempdir_in(cf_base::paths::canonical(root).unwrap()).unwrap();
         let stand = Arc::new(Stand::default());

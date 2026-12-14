@@ -258,7 +258,64 @@ dialog.dialog-wide .project-section { padding: 14px 18px 16px; gap: 12px; }
 .leader-empty:hover { border-color: rgba(167, 139, 250, .55); background: rgba(124, 58, 237, .04); }
 .leader-empty-label { font: 600 11px var(--mono); color: var(--muted); letter-spacing: .06em; text-transform: uppercase; }
 .leader-fields { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; margin-top: 4px; }
-/* The team's slots: a row for each role, a column for each tier; a held slot is a raised card. */
+/* The team's slots, in three parts divided by a line: the roles without tiers each in a
+   section of their own (Leads above, image designer below), and between them the table with
+   a row for each tiered role and a column for each tier. A held slot is a raised card. */
+.slot-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  min-width: 0;
+}
+.slot-grid > * + * { padding-top: 14px; border-top: 1px solid var(--line-soft); }
+/* A role without tiers: its heading with count and limit, then its cards, which wrap to the
+   section's own width and so line up with no tier column, at any width. */
+.slot-band {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  min-width: 0;
+}
+.slot-band-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 3px 12px;
+  min-width: 0;
+  padding: 0 4px;
+}
+.slot-band-title {
+  margin: 0;
+  font: 700 10px/1.35 var(--mono);
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.slot-band-count {
+  margin-left: 5px;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .04em;
+}
+.slot-band-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 236px), 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+.slot-band-cards > .slot-card {
+  display: flex;
+  flex-direction: column;
+  margin-bottom: 0;
+}
+.slot-band-cards > .slot-card > :is(.slot-tools, .slot-fire-confirm) { margin-top: auto; }
+.slot-band-cards > .slot-card > .slot-tools { padding-top: 4px; }
+/* The role's next free place: an empty well the size of a card beside the cards, a slim one
+   where it wraps to a line of its own. */
+.slot-band-free { min-height: 52px; }
+.slot-band > .slot-open-row { min-width: 0; }
+.slot-band .slot-open-panel { margin-top: 2px; }
+.slot-band .slot-open-panel::before { display: none; }
 .slots-scroll {
   overflow-x: auto;
   overscroll-behavior-x: contain;
@@ -287,24 +344,12 @@ dialog.dialog-wide .project-section { padding: 14px 18px 16px; gap: 12px; }
 .slots td { padding: 7px 6px; border-top: 1px solid var(--line-soft); vertical-align: top; }
 .slots tbody tr:not(.slot-open-row):hover > td,
 .slots tbody tr:not(.slot-open-row):hover > th { background: rgba(255, 255, 255, .012); }
-.slots tbody tr[data-role="designer"] .slot-empty { min-height: 48px; }
-.slots tbody tr[data-role="designer"] .slot-card { max-width: 380px; }
-.slots tbody tr[data-role="lead"] .slot-empty { min-height: 52px; }
 .slot-role-hint {
-  display: block;
-  margin-top: 3px;
-  font: 400 9.5px/1.3 var(--mono);
+  font: 400 9.5px/1.35 var(--mono);
   letter-spacing: .02em;
   text-transform: none;
   color: var(--muted);
 }
-.slot-cards-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-  gap: 8px;
-  margin-bottom: 6px;
-}
-.slot-cards-grid .slot-card { margin-bottom: 0; }
 .slot-card[data-role="lead"] { border-color: color-mix(in srgb, #34d399 35%, var(--line)); }
 .slot-card[data-role="lead"] .member-name { color: #34d399; }
 .slots .slot-open-row td { border-top: 0; padding: 2px 6px 14px; }
@@ -476,13 +521,24 @@ dialog.dialog-wide .project-section { padding: 14px 18px 16px; gap: 12px; }
 }
 .slot-tools { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 4px; }
 .slot-tools .quiet-button, .slot-empty .quiet-button, .slot-fire-confirm .quiet-button, .slot-fire-confirm .danger-button { padding: 3px 9px; font-size: 11px; }
+/* A move names its tasks and its backup: in a narrow card it wraps inside the card, not past it. */
+.slot-tools .quiet-button[data-move] { white-space: normal; text-align: start; overflow-wrap: anywhere; }
+/* A member's own limit on its card, a line each: neutral, and amber only while its task or its
+   seat is on hold. A backup's own stands under the backup's name. */
 .member-cooldown {
-  color: var(--amber);
+  display: grid;
+  gap: 1px;
+  color: var(--muted);
   font: 500 12px/1.45 var(--ui);
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
 }
+.member-cooldown .limit-heading { color: var(--text); font-weight: 600; }
+.member-cooldown .limit-coverage { color: var(--text); }
+.member-cooldown[data-tone="hold"] :is(.limit-heading, .limit-coverage) { color: var(--amber); font-weight: 600; }
 .dialog-note[role="status"] { color: var(--ok); }
+/* Not done yet, or nothing to do: said plainly, and never in the colour of a success. */
+.dialog-note[role="status"][data-tone="pending"] { color: var(--text); }
 .dialog-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; align-items: center; }
 .dialog-actions > .danger-button:first-child { margin-right: auto; }
 dialog.dialog-wide > .dialog-form > .dialog-actions {
@@ -1204,6 +1260,28 @@ dialog.app-settings[open] { display: flex; flex-direction: column; }
 
 /* Global rules: the thirteen blocks on the left, the one picked on the right. */
 .rules-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 284px minmax(0, 1fr); }
+/* Software Engineering Best Practices: one offer for the whole page, above the blocks. What it
+   is and what a press does on the left, the press on the right; under the words, what a press
+   would fill now, or has just filled. That line keeps its room, so the blocks never jump. */
+.rules-recommend {
+  flex: none;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas: "title use" "help use" "state use";
+  align-items: center;
+  gap: 2px 24px;
+  padding: 10px 24px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.rules-recommend h3 { grid-area: title; margin: 0; font-size: 13px; font-weight: 600; letter-spacing: -.005em; line-height: 1.45; }
+.rules-recommend > .dialog-help { grid-area: help; max-width: 96ch; }
+.rules-recommend-state { grid-area: state; min-height: 18px; }
+.rules-recommend-state > .dialog-note { line-height: 1.5; }
+.rules-recommend-state > .dialog-note[role="status"]:not(:empty) { animation: rules-builtin-in 160ms ease-out; }
+/* The offer's own press: outlined in violet, a step under Save, which stays the one lit act. */
+.rules-recommend > .quiet-button { grid-area: use; padding: 6px 13px; border-color: rgba(167, 139, 250, .5); }
+.rules-recommend > .quiet-button:hover:not(:disabled) { border-color: var(--violet); background: rgba(124, 58, 237, .14); }
+.rules-recommend > .quiet-button:disabled { border-color: var(--line); }
 .rules-rail {
   min-height: 0;
   overflow: auto;
@@ -1391,6 +1469,8 @@ dialog.app-settings[open] { display: flex; flex-direction: column; }
   .settings-head, .settings-foot, .settings-leave { padding-left: 16px; padding-right: 16px; }
   .settings-tabs { padding: 0 8px; }
   .settings-specs { padding: 16px; }
+  /* The press beside the heading, the words under both at the window's full width. */
+  .rules-recommend { grid-template-areas: "title use" "help help" "state state"; gap: 4px 12px; padding: 9px 16px; }
   .rules-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .rules-rail { max-height: 168px; border-right: 0; border-bottom: 1px solid var(--line-soft); }
   .rules-editor { padding: 14px 16px 12px; }

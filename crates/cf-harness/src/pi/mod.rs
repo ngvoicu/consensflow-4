@@ -134,6 +134,9 @@ impl Harness for Pi {
     fn record_refusal(&self, text: &str) -> Option<crate::record::Refusal> {
         record::refusal(text)
     }
+    fn supersedes_error(&self, text: &str, said: Option<&str>, since_ms: Option<u64>) -> bool {
+        record::supersedes_error(text, said, since_ms)
+    }
     fn record_turn_error(&self, text: &str) -> Option<crate::record::TurnError> {
         record::turn_error(text)
     }

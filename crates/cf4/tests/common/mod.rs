@@ -1323,9 +1323,11 @@ pub fn conversations_of_each_task(scene: &Scene) -> Vec<(String, String)> {
     seen
 }
 
-/// The scene's store, read while its host is stopped.
+/// The scene's store, read or written beside its host, whether that host runs or is stopped.
+/// It is never opened as a host's own: that would claim a new host generation, and the running
+/// host would then have every protected stop of its own refused.
 pub fn store_of(scene: &Scene) -> cf_ledger::Ledger {
-    cf_ledger::Ledger::open(&scene.root.join("board.sqlite3")).unwrap()
+    cf_ledger::Ledger::open_beside_its_host(&scene.root.join("board.sqlite3")).unwrap()
 }
 
 /// A worker that has read its task, been nudged once and read that, and now rests with the

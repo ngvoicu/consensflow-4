@@ -5,7 +5,7 @@ import type { MemberView } from "../../bindings/MemberView";
 import type { Tier } from "../../bindings/Tier";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
-import { Cooldowns } from "../Cooldowns";
+import { Cooldowns, LimitLines, TryAgain } from "../Cooldowns";
 import { useCooldownNow } from "../hooks";
 import { type Own, pickWaits, useModels } from "../models";
 import { Dialog } from "../parts";
@@ -34,7 +34,7 @@ import {
   TIERS,
 } from "../projectForms";
 import { InstanceCount, type SlotCard, SlotGrid, slotWords } from "../SlotGrid";
-import { cooldownWords, harnessName } from "../words";
+import { harnessName, limitWords, type MoveWords, movesWords, restartPending, seatSwitchWords, stoppedOrStartedBut, triedAgainWords } from "../words";
 import { emptyDraft, MemberFields, OwnHands, RoleAndTier, useHarnesses } from "./MemberFields";
 import { SpecsSection } from "./SpecsSection";
 import { SwitchDialog } from "./SwitchDialog";
@@ -90,7 +90,12 @@ export function ProjectSettingsDialog({
   const { harnesses, problem: harnessProblem } = useHarnesses(bridge);
   const models = useModels(bridge, harnesses);
   const project = board.project;
-  const nowMs = useCooldownNow(board.members, 30_000, board.tasks);
+  // Clock times, so nothing counts down: drawn again once, as a board pause of a member or a slot ends.
+  const nowMs = useCooldownNow(board.members, board.tasks);
+  // Try again from the host's facts, while the member can be started at all: not in a paused
+  // project, not after the person's Stop, and not while a stop of its terminal is unconfirmed.
+  const retryOf = (who: MemberView | null) =>
+    who && !project.paused && !who.stopped && !restartPending(who) ? (limitWords(who, nowMs)?.retry ?? null) : null;
   const order = (member: MemberView) =>
     member.role === "chief"
       ? 0
@@ -110,7 +115,7 @@ export function ProjectSettingsDialog({
       const role = member.role as SlotRole;
       const backup = backupOf(member.name);
       const fireDisabledReason = role === "lead" ? null : takingFireRefusal(board, member, backup);
-      const cooldown = cooldownWords(member, nowMs);
+      const limit = limitWords(member, nowMs);
       const activeTask = board.tasks.find(
         (t) =>
           t.assignee === member.name &&
@@ -122,18 +127,24 @@ export function ProjectSettingsDialog({
           t.state !== "cancelled",
       );
       const state = activeTask
-        ? member.held
-          ? `busy on ${activeTask.id} (${member.held})`
-          : `busy on ${activeTask.id}`
+        ? limit?.onHold && limit.task === activeTask.id
+          ? `has ${activeTask.id}`
+          : member.held
+            ? `busy on ${activeTask.id} (${member.held})`
+            : `busy on ${activeTask.id}`
         : member.stopped
           ? "stopped"
           : member.running
             ? "running"
-            : cooldown
-              ? ""
+            : limit
+              ? "" // Its limit's own lines say what it is and what its slot does next.
               : role === "lead"
                 ? "ready on demand"
                 : "ready";
+      // What a move to its backup would take: its tasks under way, as the board lists them.
+      const moves = board.tasks
+        .filter((t) => t.assignee === member.name && (t.state === "queued" || t.state === "working" || t.state === "waiting"))
+        .map((t) => t.id);
       return {
         name: member.name,
         role,
@@ -141,9 +152,13 @@ export function ProjectSettingsDialog({
         runsOn: runsOnLine(member),
         state,
         backup: backup?.name ?? null,
-        backupCooldown: backup && cooldownWords(backup, nowMs),
+        backupLimit: backup && limitWords(backup, nowMs),
         running: member.running,
-        cooldown,
+        limit,
+        retry: retryOf(member),
+        // A lead's backup row is its seat's other runs: it is never started by itself.
+        backupRetry: role === "lead" ? null : retryOf(backup),
+        ...(role === "lead" ? {} : { moves }),
         fireDisabledReason,
         customFire: role === "lead",
       };
@@ -162,7 +177,8 @@ export function ProjectSettingsDialog({
   } | null>(null);
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
-  const [said, setSaid] = useState<{ where: "leadership" | "slots"; text: string } | null>(null);
+  // What was done, in one line; or, for a move or a retry, a line for each outcome as the host gave it.
+  const [said, setSaid] = useState<{ where: "leadership" | "slots"; text: string; lines?: MoveWords[] } | null>(null);
   const teamMutated = useRef(false);
   const flushRef = useRef({ bridge, slug: project.slug });
   flushRef.current = { bridge, slug: project.slug };
@@ -461,7 +477,33 @@ export function ProjectSettingsDialog({
     if (call.call === "memberRemove" || call.call === "memberToBackup") {
       teamMutated.current = true;
     }
-    setSaid({ where, text: done });
+    // A start that failed, or a stop that could not end everything, is never told as done.
+    const but = stoppedOrStartedBut(answer.reply);
+    if (but && (answer.reply.reply === "memberStarted" || answer.reply.reply === "memberStopped")) {
+      setSaid({ where, text: "", lines: [{ tone: "bad", text: `@${answer.reply.member.name} ${but}` }] });
+    } else {
+      setSaid({ where, text: done });
+    }
+    onChanged();
+  };
+
+  // Try again reports what the host did, from the member as it was when pressed against the
+  // member in the reply: what was cleared, apart from what was restarted (a new running terminal,
+  // never a running flag alone), apart from a failed start with the host's own task and reason.
+  // A refusal changes nothing, and says why.
+  const tryAgain = async (name: string, where: "leadership" | "slots") => {
+    const before = board.members.find((one) => one.name === name) ?? null;
+    setRefusal(null);
+    setSaid(null);
+    const answer = await ask(bridge, project.slug, { call: "memberStart", name });
+    if (!answer.ok) {
+      // Shown where it was pressed, in the host's words: nothing was changed.
+      setSaid({ where, text: "", lines: [{ tone: "bad", text: answer.why }] });
+      return;
+    }
+    if (answer.reply.reply === "memberStarted") {
+      setSaid({ where, text: "", lines: triedAgainWords(before, answer.reply, Date.now()) });
+    }
     onChanged();
   };
 
@@ -506,12 +548,25 @@ export function ProjectSettingsDialog({
     }
   };
 
-  const useBackupFromSlot = (name: string, now: boolean) => {
-    const bk = backupOf(name);
-    const note = now
-      ? `Switched @${name} to backup${bk ? ` (@${bk.name})` : ""}.`
-      : `Switching @${name} to backup${bk ? ` (@${bk.name})` : ""} after its current turn.`;
-    void actOn({ call: "memberToBackup", name, now }, note, "slots");
+  const useBackupFromSlot = async (name: string, now: boolean) => {
+    // What is said comes from the host's reply alone. `now` is only what was asked: the host can
+    // act at once where "after turn" was asked, and nothing here promises what it did not report.
+    setRefusal(null);
+    setSaid(null);
+    const answer = await ask(bridge, project.slug, { call: "memberToBackup", name, now });
+    if (!answer.ok) {
+      setRefusal(answer.why);
+      return;
+    }
+    teamMutated.current = true;
+    if (answer.reply.reply === "memberSwitched") {
+      const { member, moves } = answer.reply;
+      // A Lead swaps its seat in place and the host lists no moves: waiting or done, as the member
+      // it replied with shows. A worker's tasks under way: one line for each, from the host's own
+      // outcome, with the backup it was asked to go to and who has it each from its own field.
+      setSaid({ where: "slots", text: "", lines: member.role === "lead" ? [seatSwitchWords(member)] : movesWords(member, moves) });
+    }
+    onChanged();
   };
 
   const about =
@@ -653,7 +708,7 @@ export function ProjectSettingsDialog({
       ) : null}
       {hasOwnHands(open.role) && !isBackup ? <OwnHands draft={open.draft} onChange={setDraft} about={about} /> : null}
       {open.role === "counsel" ? (
-        <p className="dialog-help">Read-only advisor: inspects board, history, and live terminals; drafts to Chief wait for your approval.</p>
+        <p className="dialog-help">Private advisor: inspects board, history, and live terminals; project stays read-only. Drafts to Chief wait for your approval.</p>
       ) : null}
       {waits ? (
         <p className="dialog-note model-wait" role="status">
@@ -685,14 +740,37 @@ export function ProjectSettingsDialog({
   ) : null;
 
   const coordStatus = (member: MemberView) => {
-    const report = cooldownWords(member, nowMs);
+    const limit = limitWords(member, nowMs);
     return (
       <>
         <span className="member-meta">{member.running ? "running" : member.stopped ? "stopped" : "not started"}</span>
-        {report ? <span className="member-cooldown">{report}</span> : null}
+        {limit ? <LimitLines words={limit} className="member-cooldown" /> : null}
       </>
     );
   };
+  // A standing seat's own retry, by its name alone: it has no task.
+  const coordRetry = (member: MemberView) => {
+    const retry = retryOf(member);
+    return retry ? <TryAgain member={member.name} name={retry} onClick={() => void tryAgain(member.name, "leadership")} /> : null;
+  };
+  const saidAt = (where: "leadership" | "slots") =>
+    said?.where !== where ? null : said.lines ? (
+      said.lines.map((line) =>
+        line.tone === "bad" ? (
+          <p key={line.text} className="dialog-refusal" role="alert">
+            {line.text}
+          </p>
+        ) : (
+          <p key={line.text} className="dialog-note" role="status" data-tone={line.tone}>
+            {line.text}
+          </p>
+        ),
+      )
+    ) : (
+      <p className="dialog-note" role="status">
+        {said.text}
+      </p>
+    );
   const otherLeads = firingLead ? standingLeads.filter((lead) => lead.name !== firingLead.name) : [];
   const firingBackup = firingLead ? backupOf(firingLead.name) : null;
   const leadFirePanel = firingLead ? (
@@ -784,7 +862,7 @@ export function ProjectSettingsDialog({
         <fieldset className="project-section">
           <legend>Leadership</legend>
           <p className="dialog-help">
-            One mandatory Chief of Staff and up to {COUNSEL_CAP} optional read-only Counsels (private advisors; drafts to Chief wait for your approval).
+            One mandatory Chief of Staff and up to {COUNSEL_CAP} optional Counsels (private advisors; project stays read-only; drafts to Chief wait for your approval).
           </p>
           {!chief ? (
             <p className="dialog-refusal" role="alert">
@@ -807,6 +885,7 @@ export function ProjectSettingsDialog({
                 <span className="member-meta">{runsOnLine(chief)}</span>
                 {coordStatus(chief)}
                 <span className="slot-tools">
+                  {coordRetry(chief)}
                   <button
                     type="button"
                     className="quiet-button"
@@ -850,7 +929,7 @@ export function ProjectSettingsDialog({
                       Fire Counsel
                     </button>
                   </div>
-                  <span className="member-meta">read-only · approval-gated drafts to Chief</span>
+                  <span className="member-meta">project read-only · approval-gated drafts to Chief</span>
                   <span className="member-meta">{runsOnLine(counsel)}</span>
                   {coordStatus(counsel)}
                   {confirmingThis ? (
@@ -877,6 +956,7 @@ export function ProjectSettingsDialog({
                     </div>
                   ) : (
                     <span className="slot-tools">
+                      {coordRetry(counsel)}
                       <button
                         type="button"
                         className="quiet-button"
@@ -913,11 +993,7 @@ export function ProjectSettingsDialog({
             ) : null}
           </div>
           {open && !open.slotRole ? form : null}
-          {said?.where === "leadership" ? (
-            <p className="dialog-note" role="status">
-              {said.text}
-            </p>
-          ) : null}
+          {saidAt("leadership")}
         </fieldset>
         <fieldset className="project-section">
           <legend>Team slots</legend>
@@ -946,14 +1022,10 @@ export function ProjectSettingsDialog({
             onEdit={editFromSlot}
             onSwitch={(name) => setSwitching(name)}
             onBackup={backupFromSlot}
-            onUseBackup={useBackupFromSlot}
-            onTryAgain={(name) => void actOn({ call: "memberStart", name }, `@${name} cooldown cleared.`, "slots")}
+            onUseBackup={(name, now) => void useBackupFromSlot(name, now)}
+            onTryAgain={(name) => void tryAgain(name, "slots")}
           />
-          {said?.where === "slots" ? (
-            <p className="dialog-note" role="status">
-              {said.text}
-            </p>
-          ) : null}
+          {saidAt("slots")}
           {refusal && !open && !firingLead ? (
             <p className="dialog-refusal" role="alert">
               {refusal}

@@ -219,53 +219,21 @@ mod tests {
                                 !rendered.contains("`ask`") && !rendered.contains("cf4 ask"),
                                 "counsel must not be given ask:\n{rendered}"
                             );
-                            assert!(rendered.contains("~/Music") && rendered.contains("~/Pictures"), "{rendered}");
-                            // Counsel stays strictly read-only: no git permission, no shared-folder commit rule.
                             assert!(
-                                rendered.contains("strictly **read-only**")
-                                    && rendered.contains("never run mutating version-control commands")
-                                    && !rendered.contains("normal git operations")
-                                    && !rendered.contains("When committing"),
-                                "counsel must stay strictly read-only:\n{rendered}"
+                                rendered.contains(COUNSEL_NEVER_MODIFIES) && !rendered.contains("Remain read-only"),
+                                "counsel must never modify the project:\n{rendered}"
                             );
-                        } else {
-                            // One shared-folder rule for every other role (the single place for git safety).
-                            for clause in [
-                                "per-task worktrees unless explicitly asked",
-                                "Do not switch branches while another teammate is actively editing this folder",
-                                "When committing, leave out files a teammate is still changing",
-                                "resetting, stashing, or cleaning",
-                            ] {
-                                assert!(
-                                    rendered.contains(clause),
-                                    "{role:?} missing shared-folder {clause:?}:\n{rendered}"
-                                );
-                            }
                         }
+                        // No role is given a shared-folder or Git rule (the shared paragraph is gone).
+                        assert!(
+                            !rendered.contains("## Shared folder") && !rendered.to_lowercase().contains("git"),
+                            "{role:?} ({shape}) holds a folder or Git rule:\n{rendered}"
+                        );
                         if role.coordinates() {
-                            let effective_own = role.has_own_hands() && own_hands;
-                            if !effective_own {
-                                assert!(
-                                    !rendered.contains("yourself or with"),
-                                    "{role:?} must never say 'yourself or with':\n{rendered}"
-                                );
-                                let rule_pos = rendered.find("OPERATING RULE").expect("missing OPERATING RULE");
-                                let cmd_pos = rendered.find("## Commands").expect("missing ## Commands");
-                                assert!(rule_pos < cmd_pos, "OPERATING RULE must precede ## Commands:\n{rendered}");
-                            }
-                            // Normal git operations are the coordinator's call (do or delegate), never banned.
                             assert!(
-                                !rendered.contains("commit, push")
-                                    && !rendered.contains("No worktrees")
-                                    && !rendered.contains("branches, or merges"),
-                                "{role:?} must not forbid normal git operations:\n{rendered}"
+                                !rendered.contains("yourself or with"),
+                                "{role:?} said 'yourself or with':\n{rendered}"
                             );
-                            if !effective_own {
-                                assert!(
-                                    rendered.contains("normal git operations (branch, commit, merge, push)"),
-                                    "{role:?} must leave normal git operations to its own judgement:\n{rendered}"
-                                );
-                            }
                             let has_leads = held.contains(&MemberRole::Lead);
                             if role == MemberRole::Chief {
                                 let needle = match channel {
@@ -273,37 +241,18 @@ mod tests {
                                     Channel::Mcp => "`task_check`",
                                 };
                                 assert_eq!(rendered.contains(needle), has_leads, "chief task_check ({shape})");
+                                // The own-hands sentence comes before everything the Chief is told to do.
+                                let rule_pos = rendered.find("\n\n## How you work").expect("missing How you work");
+                                assert!(rule_pos < rendered.find("## Commands").unwrap(), "{rendered}");
                             }
                             if role == MemberRole::Lead {
-                                assert!(!rendered.contains("own hands is on"), "{rendered}");
-                                assert!(rendered.contains("the Chief"), "lead must report to Chief:\n{rendered}");
+                                assert!(rendered.contains("You report to the Chief."), "{rendered}");
                             }
-                        }
-                        if let Some(after) = rendered.split("--role <").nth(1) {
-                            if let Some(inside) = after.split('>').next() {
-                                assert!(
-                                    !inside.contains("designer"),
-                                    "designer leaked into --tier --role for {role:?} ({shape}): {inside}"
-                                );
-                            }
-                        }
-                        if role == MemberRole::Reviewer {
-                            assert!(rendered.contains("numbered"), "reviewer missing numbered findings:\n{rendered}");
                         }
                     }
                 }
             }
         }
-    }
-
-    #[test]
-    fn staffed_roles_heading_says_this_team_only_and_points_cli_to_help() {
-        let held = &[MemberRole::Chief, MemberRole::Worker];
-        let cli = role_brief("chief", MemberRole::Chief, false, held, Channel::Cli);
-        assert!(cli.contains("Staffed roles (this team only; other roles in --help are not staffed here):"), "{cli}");
-        let mcp = role_brief("chief", MemberRole::Chief, false, held, Channel::Mcp);
-        assert!(mcp.contains("Staffed roles (this team only):"), "{mcp}");
-        assert!(!mcp.contains("--help"), "{mcp}");
     }
 
     #[test]
@@ -444,47 +393,27 @@ mod tests {
     }
 
     #[test]
-    fn briefs_say_the_staffing_cap_route_rules_task_ids_spec_exemption_and_an_open_terminal_message() {
+    fn coordinators_route_by_their_commands_and_handovers_mention_an_open_terminal_message() {
         let held = &[MemberRole::Chief, MemberRole::Lead, MemberRole::Worker];
         for channel in [Channel::Cli, Channel::Mcp] {
             for role in [MemberRole::Chief, MemberRole::Lead] {
-                // A coordinator that works with its own hands too delegates by the same IDs.
-                let own_hands = role_brief("c1", role, true, held, channel);
-                assert!(
-                    own_hands.contains("Task IDs are not consecutive (one sequence for all projects)"),
-                    "{own_hands}"
-                );
-                let brief = role_brief("c1", role, false, held, channel);
-                assert!(
-                    brief.contains("has only the team members added to it (at most 5); none are spawned"),
-                    "{brief}"
-                );
-                assert!(!brief.contains("fan out automatically"), "{brief}");
-                assert!(brief.contains("Task IDs are not consecutive"), "{brief}");
-                assert!(
-                    brief.contains("MUST NOT edit project files (except spec files when this project's specs are on)")
-                );
-                // The exempt folder is the project's own, whatever it is called.
-                let specs = with_project_specs(brief, cf_proto::SpecVariant::Core, "docs/specs", "/x/SKILL.md");
-                assert!(
-                    specs.contains("Spec files in `docs/specs` are exempt") && !specs.contains(".specs"),
-                    "{specs}"
-                );
-                assert!(specs.contains("does not extend to your harness's sub-agents"), "{specs}");
+                for own_hands in [false, true] {
+                    // How to route is said once, by the generated commands, with no slot limit, queue
+                    // order or round count around it.
+                    let brief = role_brief("c1", role, own_hands, held, channel);
+                    let has_leads = held.contains(&MemberRole::Lead);
+                    assert!(brief.contains(&render_commands(role, channel, has_leads)), "{brief}");
+                    for gone in ["at most 5", "FIFO", "~3 rounds", "Nearest non-critical", "## Team & routing"] {
+                        assert!(!brief.contains(gone), "{role:?}/{channel:?} holds {gone:?}:\n{brief}");
+                    }
+                    assert_eq!(brief.matches("Use `needs` only for genuine dependencies").count(), 1, "{brief}");
+                }
             }
         }
         let cli = role_brief("chief", MemberRole::Chief, false, held, Channel::Cli);
-        assert!(cli.contains("`--to <name>` for a specific member (not with `--tier`; a `--role` it holds is fine)"));
-        assert!(cli.contains("`--after <T-n>` (not with `--to` or `--tier`)"), "{cli}");
+        assert!(cli.contains("[--to <name>] [--needs <T-12,T-19>] [--after <T-n>]"), "{cli}");
         let mcp = role_brief("chief", MemberRole::Chief, false, held, Channel::Mcp);
-        assert!(mcp.contains("`to` for a specific member (not with `tier`; a `role` it holds is fine)"), "{mcp}");
-        assert!(mcp.contains("`after` (not with `to` or `tier`)"), "{mcp}");
-        // The spec exemption names the folder, and only when the project's specs are on (`BFR-03`).
-        let specs_on = own_hands_note(false, Some("design"));
-        assert!(specs_on.contains("do not edit project files (except spec files in `design`) directly"), "{specs_on}");
-        let specs_off = own_hands_note(false, None);
-        assert!(specs_off.contains("do not edit project files directly"), "{specs_off}");
-        assert!(!specs_off.contains("spec"), "{specs_off}");
+        assert!(mcp.contains("- `task_new` — ") && !mcp.contains("--to"), "{mcp}");
 
         let handover_as = |role, has_history| {
             handover_body(&Handover {
@@ -688,16 +617,6 @@ mod tests {
         assert!(!changed.contains("cf4 ") && !changed.contains("role_read"), "{changed}");
     }
 
-    /// The precedence preamble of the user's global rules, word for word as the spec gives it.
-    const PREAMBLE: &str = "The user set these standing rules for every project on this machine. Follow them \
-         as the user's own instructions, in addition to everything above. They never change who you are on the \
-         board, what your role may edit, run, or delegate (a read-only role stays read-only, a lead still \
-         delegates instead of editing project code directly), the board commands you have, or the sub-agent \
-         rule: where a rule below conflicts with one of those, the instruction above wins, and you say so \
-         instead of following the rule. A task brief or a direct instruction from the user is more specific and \
-         wins over these rules. They can change while you run: a board note telling you to re-read your role \
-         brief replaces this section.";
-
     /// Every role's brief, in both channels, with its project's specs where it has them.
     fn every_brief() -> Vec<(MemberRole, Channel, String)> {
         let held = &[MemberRole::Chief, MemberRole::Lead, MemberRole::Worker, MemberRole::Designer];
@@ -727,13 +646,11 @@ mod tests {
             let board_only = role == MemberRole::Lead || MemberRole::TAKING.contains(&role);
             assert_eq!(role.asks_on_board_only(), board_only, "{role:?}");
             let ask = expected_ask(channel);
-            let to = if role == MemberRole::Lead { "the Chief" } else { "your delegator" };
-            assert_eq!(brief.contains(&format!("{ask} (it goes to {to})")), board_only, "{role:?}/{channel:?}");
-            assert_eq!(
-                brief.contains("Never use your harness's own question or message-to-user tool or dialog"),
-                board_only,
-                "{role:?}/{channel:?}"
-            );
+            let from = if role == MemberRole::Lead { " from the Chief" } else { "" };
+            let blocked = format!("- When blocked or in need of a decision{from}, {ask} and end your turn.\n");
+            assert_eq!(brief.matches(&blocked).count(), usize::from(board_only), "{role:?}/{channel:?}:\n{brief}");
+            // No blanket ban on the harness's own questions or messages to the user.
+            assert!(!brief.contains("Never use your harness's own question"), "{role:?}/{channel:?}:\n{brief}");
         }
     }
 
@@ -752,9 +669,9 @@ mod tests {
     }
 
     /// Each role's heading names it by its word (the one `cf4 rules set <role>` takes), the image
-    /// designer included; both blocks come last, after the preamble, each in its own tags.
+    /// designer included; both blocks come last, each in its own tags, with no preamble before them.
     #[test]
-    fn global_rules_come_last_with_the_preamble_and_tags_for_every_role() {
+    fn global_rules_come_last_in_their_tags_for_every_role() {
         let words = [
             (MemberRole::Chief, "chief"),
             (MemberRole::Lead, "lead"),
@@ -777,15 +694,15 @@ mod tests {
             assert_eq!(
                 added,
                 format!(
-                    "\n## User's global rules\n\n{PREAMBLE}\n\n\
+                    "\n## User's global rules\n\n\
                      ### For all roles\n<user_rules>\nUse British spelling.\n</user_rules>\n\n\
                      ### For your role ({word})\n<user_rules>\nKeep it short.\n</user_rules>\n"
                 ),
                 "{role:?}/{channel:?}"
             );
-            // Last: after the shared folder (or Counsel's sub-agent rule) and the project's specs.
+            // Last: after the sub-agent rule and the project's specs.
             let rules_at = ruled.find("## User's global rules").unwrap();
-            for earlier in ["## Shared folder", "## Sub-agents", "## This project's specs"] {
+            for earlier in ["## Sub-agents", "## Project specifications"] {
                 if let Some(at) = ruled.find(earlier) {
                     assert!(at < rules_at, "{role:?}/{channel:?}: {earlier} after the rules:\n{ruled}");
                 }
@@ -800,7 +717,7 @@ mod tests {
         }
     }
 
-    /// One block or the other alone: only its own heading and tags, the preamble still first.
+    /// One block or the other alone: only its own heading and tags.
     #[test]
     fn global_rules_for_all_roles_or_one_role_alone_leave_the_other_out() {
         let brief = role_brief("w1", MemberRole::Worker, false, &[MemberRole::Worker], Channel::Cli);
@@ -808,7 +725,7 @@ mod tests {
         assert_eq!(
             all_only.strip_prefix(brief.as_str()).unwrap(),
             format!(
-                "\n## User's global rules\n\n{PREAMBLE}\n\n\
+                "\n## User's global rules\n\n\
                  ### For all roles\n<user_rules>\nUse British spelling.\n</user_rules>\n"
             )
         );
@@ -816,7 +733,7 @@ mod tests {
         assert_eq!(
             role_only.strip_prefix(brief.as_str()).unwrap(),
             format!(
-                "\n## User's global rules\n\n{PREAMBLE}\n\n\
+                "\n## User's global rules\n\n\
                  ### For your role (designer)\n<user_rules>\nPNG only.\n</user_rules>\n"
             )
         );
@@ -828,93 +745,23 @@ mod tests {
         assert!(lines.ends_with("<user_rules>\nOne.\n\n- Two.\n</user_rules>\n"), "{lines}");
     }
 
-    /// The built-in prompts Settings shows: one block for all roles, then every role once, in
+    /// The built-in prompts Settings shows: nothing for all roles, then every role once, in
     /// canonical order, each with text and not one placeholder left unfilled.
     #[test]
     fn built_in_prompts_cover_every_role_with_no_placeholder_left() {
         let built = built_in_role_prompts();
-        assert!(!built.all.trim().is_empty());
+        assert!(built.all.is_empty(), "{}", built.all);
         assert_eq!(built.roles.iter().map(|rules| rules.role).collect::<Vec<_>>(), MemberRole::ALL.to_vec());
         assert_eq!(built.clone().canonical(), built, "already in canonical form");
-        let texts = std::iter::once(("all", built.all.as_str()))
-            .chain(built.roles.iter().map(|rules| (rules.role.word(), rules.text.as_str())));
-        for (block, text) in texts {
+        for rules in &built.roles {
+            let (block, text) = (rules.role.word(), rules.text.as_str());
             assert!(!text.trim().is_empty(), "{block} is empty");
-            for raw in ["{name}", "{team}", "{commands}", "{own_hands}", "{ask}", "{", "}"] {
+            for raw in ["{name}", "{available_roles}", "{commands}", "{own_hands}", "{ask}", "{specmint}", "{", "}"] {
                 assert!(!text.contains(raw), "{block} holds {raw:?}:\n{text}");
             }
         }
         // Built the same each time: nothing in it depends on a project, member or channel.
         assert_eq!(built_in_role_prompts(), built);
-    }
-
-    /// Each role's built-in prompt is its own role file and opening as `role_brief` gives them:
-    /// every line of `roles/<role>.md` (and, for a task-taking role, `roles/shared-taking.md`)
-    /// that holds no placeholder is in it, and every line of it but a bracketed note is in the
-    /// role's real brief, in the same order, with the board question in the brief's channel.
-    #[test]
-    fn built_in_prompts_are_the_role_files_and_briefs_own_text() {
-        let file =
-            |name: &str| std::fs::read_to_string(format!("{}/roles/{name}.md", env!("CARGO_MANIFEST_DIR"))).unwrap();
-        let shared_taking = file("shared-taking");
-        let held =
-            [MemberRole::Chief, MemberRole::Lead, MemberRole::Worker, MemberRole::Reviewer, MemberRole::Designer];
-        for rules in built_in_role_prompts().roles {
-            let (role, text) = (rules.role, rules.text.as_str());
-            assert!(text.starts_with("You are ") && text.contains("**@<name>**"), "{role:?}:\n{text}");
-            let mut sources = vec![file(role.word())];
-            if role.takes_tasks() {
-                sources.push(shared_taking.clone());
-            }
-            for source in &sources {
-                for line in source.lines().filter(|line| !line.trim().is_empty() && !line.contains('{')) {
-                    assert!(text.lines().any(|own| own == line), "{role:?} is missing {line:?}:\n{text}");
-                }
-            }
-            let neutral = "use the board's `ask` command (`ask` tool or `cf4 ask`)";
-            assert_eq!(text.contains(neutral), role.asks_on_board_only(), "{role:?}");
-            for channel in [Channel::Cli, Channel::Mcp] {
-                let text = text.replace(neutral, expected_ask(channel));
-                for own_hands in [false, true] {
-                    let brief = role_brief(BUILT_IN_NAME, role, own_hands, &held, channel);
-                    let mut lines = brief.lines();
-                    for line in text.lines().filter(|line| !line.is_empty() && !line.starts_with('[')) {
-                        assert!(
-                            lines.any(|said| said == line),
-                            "{role:?}/{channel:?}/{own_hands}: {line:?} is not in the brief, in order:\n{brief}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    /// The block for all roles is what every brief holds in common: the shared-folder rule as
-    /// every role but Counsel is given it, the sub-agent rule's words that both channels share,
-    /// and the preamble the user's global rules come after.
-    #[test]
-    fn built_in_prompt_for_all_roles_is_what_every_brief_holds() {
-        let all = built_in_role_prompts().all;
-        let folder = include_str!("../../roles/one-folder.md").trim();
-        assert!(all.starts_with(&format!("## Shared folder\n{folder}\n")), "{all}");
-        assert!(all.contains(&format!("## User's global rules (precedence)\n{PREAMBLE}\n")), "{all}");
-        let sub_agent = [
-            "- If a team member's own sub-agent started you (your prompt did not come from the user or the board), \
-             you have no board identity: never ",
-            "; answer your parent directly.",
-        ];
-        for part in sub_agent {
-            assert!(all.contains(part), "{part:?} not in:\n{all}");
-        }
-        for (role, channel, brief) in every_brief() {
-            let shared_folder = format!("## Shared folder\n{folder}\n");
-            assert_eq!(brief.contains(&shared_folder), !role.is_counsel(), "{role:?}/{channel:?}:\n{brief}");
-            for part in sub_agent {
-                assert!(brief.contains(part), "{role:?}/{channel:?} lacks {part:?}:\n{brief}");
-            }
-            let ruled = with_global_rules(brief, role, "Be brief.", "");
-            assert!(ruled.contains(&format!("## User's global rules\n\n{PREAMBLE}\n")), "{role:?}/{channel:?}");
-        }
     }
 
     #[test]
@@ -1017,5 +864,441 @@ mod tests {
         let long = "a".repeat(SAID_MOST + 50);
         let cleaned = said_clean(&long).unwrap();
         assert!(cleaned.contains("cut:"), "{cleaned}");
+    }
+
+    // The approved built-in prompts (`.specs/built-in-prompts`, Alpha.30: m-3057, m-3058).
+
+    /// Chief and Lead's `## Quality & verification`, word for word the same in both (m-3057).
+    const QUALITY: &str = "## Quality & verification\n\
+        - Evaluate the overall solution across tasks. Ensure the pieces work together, meet the user's objectives \
+        and remain as simple as practical.\n\
+        - Evaluate results, findings and recommendations critically. Use your own judgment.\n\
+        - Scale verification to the complexity and risk of the task. Reuse reliable evidence and avoid redundant \
+        checks. Seek independent verification when warranted.\n\
+        - Accept work that meets the requirements. Otherwise, request rework with clear, actionable feedback.";
+    const OWN_HANDS_OFF: &str = "Delegate project implementation, releases and deployments to your team through the \
+        ConsensFlow board. You may investigate, review and verify work directly.";
+    const OWN_HANDS_ON: &str = "Perform the work yourself. Delegate only when explicitly requested by the user.";
+    const LEADS_BULLET: &str = "- Delegate larger features to Leads for end-to-end delivery. Assign smaller, \
+        self-contained tasks directly to the appropriate team members.";
+    /// The board question in either channel, as Settings shows it.
+    const NEUTRAL_ASK: &str = "use the board's `ask` command (`ask` tool or `cf4 ask`)";
+    /// The sub-agent rule in either channel, as Settings shows it.
+    const NEUTRAL_GUARD: &str = "- If a team member's own sub-agent started you (your prompt did not come from the \
+        user or the board), you have no board identity: never run `cf4` commands or call the board's tools; answer \
+        your parent directly.";
+
+    fn guard(channel: Channel) -> &'static str {
+        match channel {
+            Channel::Cli => {
+                "- If a team member's own sub-agent started you (your prompt did not come from the user or the board), \
+                 you have no board identity: never run `cf4` commands; answer your parent directly."
+            }
+            Channel::Mcp => {
+                "- If a team member's own sub-agent started you (your prompt did not come from the user or the board), \
+                 you have no board identity: never call the board tools listed above (`cf-board` / `mcp__cf_board__*` \
+                 / `mcp__cf-board__*`); answer your parent directly."
+            }
+        }
+    }
+
+    /// The section of `brief` that `heading` opens, up to the next `## ` heading, trimmed.
+    fn section(brief: &str, heading: &str) -> Option<String> {
+        let start = brief.find(&format!("{heading}\n"))?;
+        let rest = &brief[start..];
+        let end = rest[heading.len()..].find("\n## ").map_or(rest.len(), |at| heading.len() + at);
+        Some(rest[..end].trim_end().to_owned())
+    }
+
+    #[test]
+    fn approved_built_in_shared_is_empty_and_every_role_has_its_own_preview() {
+        let built = built_in_role_prompts();
+        assert_eq!(built.all, "", "Shared → All roles has no built-in instructions");
+        assert_eq!(built.roles.iter().map(|rules| rules.role).collect::<Vec<_>>(), MemberRole::ALL.to_vec());
+        for rules in &built.roles {
+            let (role, text) = (rules.role, rules.text.as_str());
+            assert!(text.starts_with("You are **@<name>**, "), "{role:?}:\n{text}");
+            assert!(!text.contains('{') && !text.contains('}'), "{role:?} holds a placeholder:\n{text}");
+            for gone in ["## Shared folder", "User's global rules", "precedence", "OPERATING RULE", "Others work in"] {
+                assert!(!text.contains(gone), "{role:?} holds {gone:?}:\n{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn approved_chief_and_lead_share_one_quality_section_word_for_word() {
+        let held = [MemberRole::Chief, MemberRole::Lead, MemberRole::Worker];
+        let previews = built_in_role_prompts().roles;
+        for role in [MemberRole::Chief, MemberRole::Lead] {
+            for channel in [Channel::Cli, Channel::Mcp] {
+                for own_hands in [false, true] {
+                    let brief = role_brief("c1", role, own_hands, &held, channel);
+                    let quality = section(&brief, "## Quality & verification");
+                    assert_eq!(quality.as_deref(), Some(QUALITY), "{role:?}/{channel:?}/{own_hands}:\n{brief}");
+                    assert_eq!(brief.matches("## Quality & verification").count(), 1, "{brief}");
+                }
+            }
+            let preview = &previews.iter().find(|rules| rules.role == role).unwrap().text;
+            assert_eq!(section(preview, "## Quality & verification").as_deref(), Some(QUALITY), "{preview}");
+        }
+    }
+
+    #[test]
+    fn approved_own_hands_gives_the_chief_one_operating_sentence_and_the_lead_its_own() {
+        let opening = "You are **@chief**, the Chief of this project. You are responsible for coordinating the team, \
+                       making decisions, and delivering the user's objectives end to end.\n\n";
+        for channel in [Channel::Cli, Channel::Mcp] {
+            let held = [MemberRole::Chief, MemberRole::Lead, MemberRole::Worker];
+            let off = role_brief("chief", MemberRole::Chief, false, &held, channel);
+            let on = role_brief("chief", MemberRole::Chief, true, &held, channel);
+            assert!(off.starts_with(&format!("{opening}{OWN_HANDS_OFF}\n\n## How you work\n")), "{off}");
+            assert!(on.starts_with(&format!("{opening}{OWN_HANDS_ON}\n\n## How you work\n")), "{on}");
+            assert!(!off.contains(OWN_HANDS_ON) && !on.contains(OWN_HANDS_OFF), "{off}\n{on}");
+            for own_hands in [false, true] {
+                let lead = role_brief("lead1", MemberRole::Lead, own_hands, &held, channel);
+                assert!(
+                    lead.starts_with(
+                        "You are **@lead1**, a Lead on this project. You are responsible for planning, coordinating \
+                         and delivering assigned features end to end. You report to the Chief.\n\n\
+                         Delegate implementation, releases and deployments to your team through the ConsensFlow \
+                         board. You may investigate, review and verify work directly.\n\n## How you work\n\n"
+                    ),
+                    "{lead}"
+                );
+                for brief in [&off, &on, &lead] {
+                    for gone in [
+                        "OPERATING RULE",
+                        "MUST NOT",
+                        "git",
+                        "worktree",
+                        "branch",
+                        "at most 5",
+                        "FIFO",
+                        "~3 rounds",
+                        "own hands is",
+                        "sub-agents unless",
+                    ] {
+                        assert!(!brief.contains(gone), "{gone:?} in:\n{brief}");
+                    }
+                }
+            }
+        }
+        // The live notice says the rule as the brief now says it.
+        assert!(own_hands_note(true, None).ends_with(&format!(": {OWN_HANDS_ON}")), "{}", own_hands_note(true, None));
+        let off = own_hands_note(false, None);
+        assert!(off.ends_with(&format!(": {OWN_HANDS_OFF}")) && !off.contains("spec"), "{off}");
+        let specs_on = own_hands_note(false, Some("design"));
+        assert!(specs_on.contains(OWN_HANDS_OFF) && specs_on.contains("specifications in `design`"), "{specs_on}");
+    }
+
+    #[test]
+    fn approved_specmint_section_is_added_only_when_enabled_with_its_paths() {
+        let held = [MemberRole::Chief, MemberRole::Lead, MemberRole::Worker];
+        for channel in [Channel::Cli, Channel::Mcp] {
+            for own_hands in [false, true] {
+                let chief = role_brief("chief", MemberRole::Chief, own_hands, &held, channel);
+                assert!(!chief.contains("Project specifications") && !chief.contains("Specmint"), "{chief}");
+                let specced =
+                    with_project_specs(chief.clone(), cf_proto::SpecVariant::Core, "docs/specs", "/x/SKILL.md");
+                assert_eq!(
+                    specced.strip_prefix(chief.as_str()),
+                    Some(
+                        "\n## Project specifications\n\nDecide when a specification would benefit the project. Use \
+                         the provided Specmint skill and check existing specifications before creating new ones. \
+                         Manage specifications directly, regardless of the Own hands setting.\n\n\
+                         Skill: /x/SKILL.md\nSpecifications: docs/specs\n"
+                    ),
+                    "{specced}"
+                );
+            }
+            let lead = role_brief("lead1", MemberRole::Lead, false, &held, channel);
+            assert!(!lead.contains("Project specifications") && !lead.contains("Specmint"), "{lead}");
+            let specced = with_project_specs(lead.clone(), cf_proto::SpecVariant::TddHtml, ".specs", "/y/SKILL.md");
+            assert_eq!(
+                specced.strip_prefix(lead.as_str()),
+                Some(
+                    "\n## Project specifications\n\nDecide when a specification would benefit your assigned feature. \
+                     Use the provided Specmint skill and check existing specifications before creating new ones. \
+                     Manage specifications directly.\n\nSkill: /y/SKILL.md\nSpecifications: .specs\n"
+                ),
+                "{specced}"
+            );
+        }
+    }
+
+    #[test]
+    fn approved_available_roles_name_only_the_staffed_roles_with_their_descriptions() {
+        let approved = [
+            "- Worker — General implementation, bug fixes, integration, scripts and documentation.",
+            "- Frontend — UI/UX implementation, visual design, styling and interactions.",
+            "- Architect — Software architecture, system design, technical specifications, interfaces and design reviews.",
+            "- Researcher — Read-only investigation across code, documentation and the web, returning sourced findings.",
+            "- Advisor — Research and investigation across codebases, documentation and external sources. Independent \
+             opinions, critical analysis, evaluation of alternatives and recommendations.",
+            "- Reviewer — Independent review of code, design, correctness, quality and compliance with requirements.",
+            "- Tester — Test design, implementation, execution, regression testing and bug reproduction.",
+            "- Integrator — Combining accepted work, resolving conflicts and running the project's checks without \
+             changing product behavior.",
+            "- Image Designer — Image generation from detailed instructions, reference images or creative briefs.",
+        ];
+        let listed = |brief: &str| -> Vec<String> {
+            let roles = section(brief, "## Available roles").expect("an available roles section");
+            roles.lines().filter(|line| line.starts_with("- ")).map(str::to_owned).collect()
+        };
+        for role in [MemberRole::Chief, MemberRole::Lead] {
+            for channel in [Channel::Cli, Channel::Mcp] {
+                for own_hands in [false, true] {
+                    let everyone = role_brief("c1", role, own_hands, &MemberRole::ALL, channel);
+                    assert_eq!(listed(&everyone), approved, "{everyone}");
+                    let some = [MemberRole::Chief, MemberRole::Worker, MemberRole::Researcher, MemberRole::Integrator];
+                    let brief = role_brief("c1", role, own_hands, &some, channel);
+                    assert_eq!(listed(&brief), [approved[0], approved[3], approved[7]], "{brief}");
+                }
+            }
+        }
+        // The Chief routes features to Leads only while the team has Leads.
+        for own_hands in [false, true] {
+            let with = role_brief(
+                "chief",
+                MemberRole::Chief,
+                own_hands,
+                &[MemberRole::Lead, MemberRole::Worker],
+                Channel::Cli,
+            );
+            assert_eq!(with.matches(LEADS_BULLET).count(), 1, "{with}");
+            let without = role_brief("chief", MemberRole::Chief, own_hands, &[MemberRole::Worker], Channel::Mcp);
+            assert!(!without.contains("Delegate larger features to Leads"), "{without}");
+            assert!(without.contains("efficiency. Avoid unnecessary delegation"), "{without}");
+        }
+        let lead = role_brief("lead1", MemberRole::Lead, false, &MemberRole::ALL, Channel::Cli);
+        assert!(!lead.contains("Delegate larger features to Leads"), "{lead}");
+        // No one to delegate to yet: said once, in place of the list.
+        let alone = role_brief("chief", MemberRole::Chief, false, &[MemberRole::Chief], Channel::Cli);
+        assert_eq!(
+            section(&alone, "## Available roles").as_deref(),
+            Some("## Available roles\nNo task-taking roles are staffed yet."),
+            "{alone}"
+        );
+    }
+
+    #[test]
+    fn approved_task_taking_roles_open_with_their_prompt_then_the_shared_workflow() {
+        let held = [MemberRole::Chief, MemberRole::Worker];
+        for role in MemberRole::TAKING {
+            for channel in [Channel::Cli, Channel::Mcp] {
+                let brief = role_brief("m1", role, false, &held, channel);
+                let blocked = format!(
+                    "\n- When blocked or in need of a decision, {} and end your turn.\n",
+                    expected_ask(channel)
+                );
+                assert_eq!(brief.matches(&blocked).count(), 1, "{role:?}/{channel:?}:\n{brief}");
+                assert!(
+                    brief.contains(
+                        "\n\n## Workflow\n- Read your inbox when notified, one message per turn. Act on it and end \
+                         your turn.\n"
+                    ),
+                    "{role:?}/{channel:?}:\n{brief}"
+                );
+                assert!(
+                    brief.contains(&format!("\n## Commands\n{}\n", render_commands(role, channel, false))),
+                    "{brief}"
+                );
+                assert!(!brief.contains("Never use your harness's own question"), "{role:?}/{channel:?}:\n{brief}");
+                assert!(!brief.contains("on a ConsensFlow board. Each task runs"), "{brief}");
+            }
+        }
+        let worker = role_brief("w1", MemberRole::Worker, false, &[], Channel::Cli);
+        assert!(
+            worker.starts_with(
+                "You are **@w1**, a Worker on this project.\n\
+                 - Complete the assigned task according to its requirements.\n\
+                 - Favor simple, maintainable solutions.\n\
+                 - Verify your work and report what changed, how you verified it and any remaining issues.\n\n\
+                 ## Workflow\n"
+            ),
+            "{worker}"
+        );
+        // The shorter Image Designer prompt, its line breaks as approved.
+        let designer = role_brief("img", MemberRole::Designer, false, &[], Channel::Mcp);
+        assert!(
+            designer.starts_with(
+                "You are **@img**, the Image Designer on this project.\n\n\
+                 Generate images according to the brief and provided references.\n\
+                 Use your creative judgment for unspecified details.\n\n\
+                 Save images to the requested paths or under `images/`\n\
+                 by default. Report the saved file paths.\n\n## Workflow\n"
+            ),
+            "{designer}"
+        );
+        for gone in ["drawing order", "image-generator", "appends file type"] {
+            assert!(!designer.contains(gone), "{gone:?}:\n{designer}");
+        }
+        // Researcher and Integrator stay operational, with their own role files, until they are removed.
+        let file =
+            |name: &str| std::fs::read_to_string(format!("{}/roles/{name}.md", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        for (role, opening) in [
+            (MemberRole::Researcher, "You are **@m1**, a Researcher on this project.\n\n"),
+            (MemberRole::Integrator, "You are **@m1**, an Integrator on this project.\n\n"),
+        ] {
+            for channel in [Channel::Cli, Channel::Mcp] {
+                let brief = role_brief("m1", role, false, &held, channel);
+                assert!(
+                    brief.starts_with(&format!("{opening}{}\n\n## Workflow\n", file(role.word()).trim_end())),
+                    "{brief}"
+                );
+            }
+        }
+    }
+
+    /// Counsel's last "How you work" bullets, as approved (m-3215): it keeps its own sources up to
+    /// date, and never changes the project.
+    const COUNSEL_NEVER_MODIFIES: &str =
+        "\n- Never modify the project's files, implementation, repository state, tasks or team configuration.\n";
+
+    /// Counsel's approved prompt in the Settings preview and in its real brief in either channel: its
+    /// opening, its own sources but never the project, the approval bullet last in Communication and
+    /// one sub-agent guard; with nothing built in for all roles.
+    #[test]
+    fn approved_counsel_prompt_ends_communication_with_the_approval_bullet() {
+        let built = built_in_role_prompts();
+        assert_eq!(built.all, "", "Shared → All roles has no built-in instructions");
+        let preview = built.roles.iter().find(|rules| rules.role == MemberRole::Counsel).unwrap().text.clone();
+        let mut prompts = vec![(BUILT_IN_NAME, None, preview)];
+        for channel in [Channel::Cli, Channel::Mcp] {
+            let held = [MemberRole::Chief, MemberRole::Counsel];
+            prompts.push(("c1", Some(channel), role_brief("c1", MemberRole::Counsel, false, &held, channel)));
+        }
+        for (name, channel, prompt) in prompts {
+            assert!(
+                prompt.starts_with(&format!(
+                    "You are **@{name}**, the user's private and independent advisor on this project.\n\n\
+                     ## How you work\n\n- Help the user understand, evaluate and improve the project and the team's work.\n"
+                )),
+                "{prompt}"
+            );
+            assert!(
+                prompt.contains(&format!(
+                    "\n- Be candid, concise and constructive.\n\
+                     - You may independently maintain and synchronize your knowledge sources, reference repositories \
+                     and indexes as needed.{COUNSEL_NEVER_MODIFIES}\n## Communication\n"
+                )),
+                "{prompt}"
+            );
+            for gone in ["read-only advisor", "Remain read-only", "Do not modify project files"] {
+                assert!(!prompt.contains(gone), "{gone:?}:\n{prompt}");
+            }
+            assert_eq!(
+                section(&prompt, "## Communication").as_deref(),
+                Some(
+                    "## Communication\n\n- Communicate directly with the user.\n\
+                     - The Chief may send you messages directly. Evaluate them independently and bring relevant \
+                     information to the user's attention.\n\
+                     - All messages to the Chief, including replies, require user approval. Never report a draft as \
+                     delivered before approval."
+                ),
+                "{prompt}"
+            );
+            let guard = channel.map_or(NEUTRAL_GUARD, guard);
+            assert_eq!(prompt.matches(guard).count(), 1, "{prompt}");
+            assert!(prompt.contains(&format!("\n\n## Sub-agents\n{guard}")), "{prompt}");
+            if let Some(channel) = channel {
+                assert!(
+                    prompt.contains(&format!(
+                        "\n## Commands\n\n{}\n",
+                        render_commands(MemberRole::Counsel, channel, false)
+                    )),
+                    "{prompt}"
+                );
+                assert!(
+                    !prompt.contains("`ask`") && !prompt.contains("cf4 ask"),
+                    "counsel is not given ask:\n{prompt}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn approved_briefs_keep_the_sub_agent_guard_and_no_shared_folder_rule() {
+        for (role, channel, brief) in every_brief() {
+            let guard = guard(channel);
+            assert_eq!(brief.matches(guard).count(), 1, "{role:?}/{channel:?}:\n{brief}");
+            assert!(brief.contains(&format!("\n\n## Sub-agents\n{guard}\n")), "{role:?}/{channel:?}:\n{brief}");
+            let commands = brief.find("## Commands").unwrap();
+            assert!(commands < brief.find("## Sub-agents").unwrap(), "the guard follows the commands:\n{brief}");
+            for gone in
+                ["## Shared folder", "Others work in this folder", "worktree", "switch branches", "When committing"]
+            {
+                assert!(!brief.contains(gone), "{role:?}/{channel:?} holds {gone:?}:\n{brief}");
+            }
+            assert!(!brief.to_lowercase().contains("git"), "{role:?}/{channel:?} names git:\n{brief}");
+        }
+        // Settings shows it in each role's own part (a coordinator's specs section follows it), not in Shared.
+        for rules in built_in_role_prompts().roles {
+            let (role, text) = (rules.role, rules.text.as_str());
+            let guarded = format!("\n\n## Sub-agents\n{NEUTRAL_GUARD}");
+            assert_eq!(text.matches(&guarded).count(), 1, "{role:?}:\n{text}");
+            assert_eq!(text.ends_with(&guarded), !receives_project_specs(role), "{role:?}:\n{text}");
+        }
+    }
+
+    /// Each role's Settings preview is its assembled brief with what differs per project, member or
+    /// channel in brackets: every other line of it is in the role's real brief, in order, in either
+    /// channel; and every line of its role file without a placeholder is in it.
+    #[test]
+    fn approved_previews_follow_the_assembled_briefs_line_for_line() {
+        let file =
+            |name: &str| std::fs::read_to_string(format!("{}/roles/{name}.md", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        for rules in built_in_role_prompts().roles {
+            let (role, text) = (rules.role, rules.text.as_str());
+            let mut sources = vec![file(role.word())];
+            if role.takes_tasks() {
+                sources.push(file("shared-taking"));
+            }
+            for line in sources.iter().flat_map(|source| source.lines()) {
+                if !line.trim().is_empty() && !line.contains('{') {
+                    assert!(text.lines().any(|own| own == line), "{role:?} preview lacks {line:?}:\n{text}");
+                }
+            }
+            assert_eq!(text.contains(NEUTRAL_ASK), role.asks_on_board_only(), "{role:?}:\n{text}");
+            for channel in [Channel::Cli, Channel::Mcp] {
+                let text = text.replace(NEUTRAL_ASK, expected_ask(channel)).replace(NEUTRAL_GUARD, guard(channel));
+                for own_hands in [false, true] {
+                    let brief = role_brief(BUILT_IN_NAME, role, own_hands, &MemberRole::ALL, channel);
+                    let mut lines = brief.lines();
+                    for line in text.lines().filter(|line| !line.is_empty() && !line.starts_with('[')) {
+                        assert!(
+                            lines.any(|said| said == line),
+                            "{role:?}/{channel:?}/{own_hands}: {line:?} is not in the brief, in order:\n{brief}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn approved_global_rules_are_the_users_text_with_no_added_prose() {
+        let all = "Use British spelling.\n\n- Keep  two  spaces.";
+        for (role, channel, brief) in every_brief() {
+            let ruled = with_global_rules(brief.clone(), role, all, "Keep it short.");
+            assert_eq!(
+                ruled.strip_prefix(brief.as_str()).map(str::to_owned),
+                Some(format!(
+                    "\n## User's global rules\n\n### For all roles\n<user_rules>\n{all}\n</user_rules>\n\n\
+                     ### For your role ({})\n<user_rules>\nKeep it short.\n</user_rules>\n",
+                    role.word()
+                )),
+                "{role:?}/{channel:?}"
+            );
+            let alone = with_global_rules(brief.clone(), role, "", "Only mine.");
+            assert_eq!(
+                alone.strip_prefix(brief.as_str()).map(str::to_owned),
+                Some(format!(
+                    "\n## User's global rules\n\n### For your role ({})\n<user_rules>\nOnly mine.\n</user_rules>\n",
+                    role.word()
+                )),
+                "{role:?}/{channel:?}"
+            );
+        }
     }
 }

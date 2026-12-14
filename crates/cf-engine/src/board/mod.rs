@@ -107,7 +107,8 @@ pub enum Caller {
 }
 
 impl Caller {
-    fn party(&self) -> Party {
+    /// Who the caller is, as the store names a party.
+    pub fn party(&self) -> Party {
         match self {
             Caller::Person => Party::Person,
             Caller::Member(member) => Party::Member(member.id),

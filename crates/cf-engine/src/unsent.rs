@@ -4,7 +4,9 @@
 //! half-written message sits in the prompt without reading the screen. A line the board types
 //! would land on top of that draft, so while there is one the board holds its line back.
 //! When in doubt this errs towards "there is a draft": only Enter sends (or an explicit line
-//! clear such as `Ctrl+U` / `Ctrl+C`, or deleting every typed character).
+//! clear such as `Ctrl+U` / `Ctrl+C`, or deleting every typed character). Once a deletion
+//! takes pasted text, the count no longer says what the prompt holds, and the draft is
+//! [`unsure`](UnsentInput::unsure) until it is sent or cleared.
 
 /// Maximum draft characters buffered verbatim for exact cursor/word/kill editing; beyond this
 /// we still count excess characters conservatively so memory stays bounded.
@@ -86,16 +88,26 @@ enum Seq {
     Ss3,
 }
 
+/// One character of the draft, and whether it came in a paste.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Char {
+    ch: char,
+    /// Between the paste marks, or in a write of more than one character. A harness may hold
+    /// pasted text as something other than its characters: Codex holds a pasted image path
+    /// as one image, which two DEL remove (T-624).
+    pasted: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UnsentInput {
-    text: Vec<char>,
+    text: Vec<Char>,
     cursor: usize,
     overflow_chars: usize,
     utf8_buf: Vec<u8>,
     seq: Seq,
     csi: Vec<u8>,
     in_paste: bool,
-    /// A line that began with a slash was sent, and nobody has asked since.
+    /// A line shaped as a command (see `command_shaped`) was sent, and nobody has asked since.
     command_sent: bool,
     /// An Enter key (plain `\r` or Kitty `\x1b[13u`/`\x1b[13;1u`, outside paste and not part
     /// of a multi-byte paste) was processed since the last `take_enter_sent()` (`ARCH-26`).
@@ -106,6 +118,14 @@ pub struct UnsentInput {
     /// The write being read is the Enter key by itself. A line end inside a larger write is
     /// part of a block pasted without brackets, and sends nothing.
     enter_alone: bool,
+    /// The write being read puts more than one character into the draft: a key puts in one
+    /// at most, so its characters are pasted.
+    write_pasted: bool,
+    /// How many characters the write being read has put into the draft so far.
+    inserted: usize,
+    /// Since the last Enter or line clear, a deletion took pasted text and left something:
+    /// what is counted may no longer be what the prompt holds.
+    unsure: bool,
 }
 
 impl UnsentInput {
@@ -133,6 +153,18 @@ impl UnsentInput {
             return;
         }
         self.enter_alone = is_enter_alone(bytes);
+        // A character is put in before the next one says it was not alone in its write, so
+        // the write is read once on a copy to count them.
+        self.write_pasted = for_the_prompt && bytes.len() > 1 && {
+            let mut probe = self.clone();
+            probe.read(bytes, true);
+            probe.inserted > 1
+        };
+        self.read(bytes, for_the_prompt);
+    }
+
+    fn read(&mut self, bytes: &[u8], for_the_prompt: bool) {
+        self.inserted = 0;
         for &byte in bytes {
             match self.seq {
                 Seq::Escape => {
@@ -207,11 +239,19 @@ impl UnsentInput {
 
     /// Enter: whatever was in the draft is sent.
     fn sent(&mut self) {
-        if self.total_chars() > 0 && self.text.first() == Some(&'/') {
+        if self.command_shaped() {
             self.command_sent = true;
         }
         self.enter_sent = true;
         self.clear();
+    }
+
+    /// Whether the draft is a command of the harness's own: it begins with `/`, and its first
+    /// word (up to the first white space) holds no other `/`. A path such as
+    /// `/Users/a/shot.png` is a message, whether pasted or typed.
+    fn command_shaped(&self) -> bool {
+        let mut word = self.text.iter().map(|c| c.ch).take_while(|ch| !ch.is_whitespace());
+        word.next() == Some('/') && word.all(|ch| ch != '/')
     }
 
     fn clear(&mut self) {
@@ -220,66 +260,93 @@ impl UnsentInput {
         self.overflow_chars = 0;
         self.utf8_buf.clear();
         self.recalled = false;
+        self.unsure = false;
     }
 
     fn insert_char(&mut self, ch: char) {
+        self.inserted += 1;
         if self.text.len() < MAX_TRACKED_CHARS {
             let at = self.cursor.min(self.text.len());
-            self.text.insert(at, ch);
+            self.text.insert(at, Char { ch, pasted: self.in_paste || self.write_pasted });
             self.cursor = at + 1;
         } else {
             self.overflow_chars += 1;
         }
     }
 
-    fn backspace(&mut self) {
-        if self.cursor > 0 && self.cursor <= self.text.len() {
-            self.cursor -= 1;
-            self.text.remove(self.cursor);
-        } else if self.overflow_chars > 0 {
-            self.overflow_chars -= 1;
+    /// A deletion took characters, `pasted` when one of them came in a paste (a character
+    /// beyond those tracked is taken for pasted: nobody types that many a key at a time).
+    /// The harness may have held that text as something else, so once something is left,
+    /// it is no longer known what.
+    fn removed(&mut self, pasted: bool) {
+        if pasted && self.pending() {
+            self.unsure = true;
         }
     }
 
-    fn delete_forward(&mut self) {
-        if self.cursor < self.text.len() {
-            self.text.remove(self.cursor);
+    fn backspace(&mut self) {
+        let pasted = if self.cursor > 0 && self.cursor <= self.text.len() {
+            self.cursor -= 1;
+            self.text.remove(self.cursor).pasted
         } else if self.overflow_chars > 0 {
             self.overflow_chars -= 1;
-        }
+            true
+        } else {
+            false
+        };
+        self.removed(pasted);
+    }
+
+    fn delete_forward(&mut self) {
+        let pasted = if self.cursor < self.text.len() {
+            self.text.remove(self.cursor).pasted
+        } else if self.overflow_chars > 0 {
+            self.overflow_chars -= 1;
+            true
+        } else {
+            false
+        };
+        self.removed(pasted);
     }
 
     fn kill_to_start(&mut self) {
         let at = self.cursor.min(self.text.len());
-        self.text.drain(..at);
+        // The drain takes the whole range out when it is dropped, wherever `any` stops.
+        let pasted = self.text.drain(..at).any(|c| c.pasted);
         self.cursor = 0;
         // Ctrl+U in shells/TUIs clears the current line (including recalled history if empty).
         if self.text.is_empty() && self.overflow_chars == 0 {
             self.recalled = false;
         }
+        self.removed(pasted);
     }
 
     fn kill_to_end(&mut self) {
         let at = self.cursor.min(self.text.len());
+        let pasted = self.overflow_chars > 0 || self.text[at..].iter().any(|c| c.pasted);
         self.text.truncate(at);
         self.overflow_chars = 0;
+        self.removed(pasted);
     }
 
     fn kill_word_backward(&mut self) {
         if self.overflow_chars > 0 && self.cursor >= self.text.len() {
             self.overflow_chars = self.overflow_chars.saturating_sub(1);
+            self.removed(true);
             return;
         }
         let mut at = self.cursor.min(self.text.len());
-        while at > 0 && self.text[at - 1].is_whitespace() {
+        let mut pasted = false;
+        while at > 0 && self.text[at - 1].ch.is_whitespace() {
             at -= 1;
-            self.text.remove(at);
+            pasted |= self.text.remove(at).pasted;
         }
-        while at > 0 && !self.text[at - 1].is_whitespace() {
+        while at > 0 && !self.text[at - 1].ch.is_whitespace() {
             at -= 1;
-            self.text.remove(at);
+            pasted |= self.text.remove(at).pasted;
         }
         self.cursor = at;
+        self.removed(pasted);
     }
 
     fn plain(&mut self, byte: u8) {
@@ -326,9 +393,19 @@ impl UnsentInput {
         self.total_chars() > 0 || self.recalled
     }
 
-    /// Whether a line that began with a slash was sent since this was last asked. Every
-    /// harness takes such a line for a command of its own, and some of those open a screen
-    /// (a list of sessions or models, its settings) that reports nothing.
+    /// Whether [`pending`](Self::pending) holds and what the prompt holds is not known: a
+    /// deletion took pasted text and left something (with two DEL a pasted image path may be
+    /// gone, with one an image is left; no count tells), or only an earlier line the up
+    /// arrow may have brought back makes it pending. It ends with the draft (Enter alone, a
+    /// line clear, every counted character deleted), never by time.
+    pub fn unsure(&self) -> bool {
+        self.pending() && (self.unsure || self.total_chars() == 0)
+    }
+
+    /// Whether a line that began with a slash, and whose first word holds no other slash, was
+    /// sent since this was last asked. Every harness takes such a line for a command of its
+    /// own, and some of those open a screen (a list of sessions or models, its settings) that
+    /// reports nothing. A path (`/Users/a/shot.png`) is a message.
     pub fn take_command_sent(&mut self) -> bool {
         std::mem::take(&mut self.command_sent)
     }
@@ -511,5 +588,167 @@ mod tests {
         input.feed(b"\x1b[201~");
         assert!(input.pending());
         assert!(!input.take_enter_sent());
+    }
+
+    const PATH: &[u8] = b"/Users/a/shot.png";
+
+    /// A path pasted as a terminal sends it, between its paste marks, then `deletions` DEL.
+    fn pasted_path_less(deletions: usize) -> UnsentInput {
+        let mut input = UnsentInput::default();
+        input.feed(b"\x1b[200~");
+        input.feed(PATH);
+        input.feed(b"\x1b[201~");
+        for _ in 0..deletions {
+            input.feed(b"\x7f");
+        }
+        input
+    }
+
+    /// Typed one key at a time: one write for each character.
+    fn typed(input: &mut UnsentInput, text: &str) {
+        for ch in text.chars() {
+            input.feed(ch.to_string().as_bytes());
+        }
+    }
+
+    #[test]
+    fn a_deletion_that_reaches_a_pasted_path_leaves_an_unsure_draft_that_enter_alone_sends_as_no_command() {
+        // T-624: Codex holds a pasted image path as one element. Two DEL empty its input,
+        // one leaves a genuine image; the tracker keeps the path less one or two characters
+        // and cannot tell which. Either way the person's Enter alone sends what is there.
+        for deletions in [2, 1] {
+            let mut input = pasted_path_less(deletions);
+            assert!(input.pending(), "{deletions} DEL");
+            assert!(input.unsure(), "{deletions} DEL");
+            input.feed(b"\r");
+            assert!(!input.pending(), "{deletions} DEL");
+            assert!(!input.unsure(), "{deletions} DEL");
+            assert!(input.take_enter_sent(), "{deletions} DEL");
+            assert!(!input.take_command_sent(), "{deletions} DEL");
+        }
+    }
+
+    #[test]
+    fn a_sent_path_is_a_message_and_no_command() {
+        let mut input = UnsentInput::default();
+        typed(&mut input, "/Users/a/shot.png");
+        input.feed(b"\r");
+        assert!(input.take_enter_sent());
+        assert!(!input.take_command_sent());
+
+        let mut input = pasted_path_less(0);
+        assert!(!input.unsure());
+        input.feed(b"\r");
+        assert!(input.take_enter_sent());
+        assert!(!input.take_command_sent());
+
+        let mut input = UnsentInput::default();
+        typed(&mut input, "/Users/a/shot.png what is in it");
+        input.feed(b"\r");
+        assert!(!input.take_command_sent());
+    }
+
+    #[test]
+    fn a_sent_line_whose_first_word_holds_no_second_slash_is_still_a_command() {
+        for line in ["/model", "/", "/prompts:name", "/model fast", "/review src/main.rs"] {
+            let mut input = UnsentInput::default();
+            typed(&mut input, line);
+            input.feed(b"\r");
+            assert!(input.take_command_sent(), "{line} typed");
+
+            let mut input = UnsentInput::default();
+            input.feed(line.as_bytes());
+            input.feed(b"\r");
+            assert!(input.take_command_sent(), "{line} in one write");
+        }
+    }
+
+    #[test]
+    fn a_deletion_of_text_typed_key_by_key_leaves_a_sure_draft() {
+        let mut input = UnsentInput::default();
+        typed(&mut input, "hello world");
+        input.feed(b"\x7f");
+        assert!(input.pending());
+        assert!(!input.unsure());
+        input.feed(b"\x17");
+        input.feed(b"\x1b[D\x1b[D");
+        input.feed(b"\x1b[3~");
+        input.feed(b"\x0b");
+        input.feed(b"\x1b[D");
+        input.feed(b"\x15");
+        assert!(input.pending());
+        assert!(!input.unsure());
+        // A character of more than one byte, typed as one key, is typed text.
+        input.feed("ă".as_bytes());
+        input.feed(b"\x7f");
+        assert!(input.pending());
+        assert!(!input.unsure());
+    }
+
+    #[test]
+    fn a_pasted_path_deleted_to_its_last_character_leaves_no_draft() {
+        let input = pasted_path_less(PATH.len());
+        assert!(!input.pending());
+        assert!(!input.unsure());
+    }
+
+    #[test]
+    fn every_deletion_that_removes_pasted_text_and_leaves_some_makes_the_draft_unsure() {
+        // Forward Delete, Ctrl+W, Ctrl+U and Ctrl+K, each over pasted text.
+        for keys in [&b"\x1b[H\x1b[3~"[..], b"\x17", b"\x1b[D\x1b[D\x15", b"\x1b[D\x1b[D\x0b"] {
+            let mut input = UnsentInput::default();
+            input.feed(b"\x1b[200~see it /Users/a/shot.png\x1b[201~");
+            input.feed(keys);
+            assert!(input.pending(), "{keys:?}");
+            assert!(input.unsure(), "{keys:?}");
+        }
+        // Text written in one write of more than one character is pasted, with or without
+        // the marks.
+        let mut input = UnsentInput::default();
+        input.feed(b"hello world");
+        input.feed(b"\x7f");
+        assert!(input.unsure());
+        let mut input = UnsentInput::default();
+        input.feed("ăb".as_bytes());
+        input.feed(b"\x7f");
+        assert!(input.unsure());
+        // A character typed after a paste and deleted again takes nothing pasted with it;
+        // the next deletion does.
+        let mut input = pasted_path_less(0);
+        input.feed(b"x");
+        input.feed(b"\x7f");
+        assert!(!input.unsure());
+        input.feed(b"\x7f");
+        assert!(input.unsure());
+    }
+
+    #[test]
+    fn enter_and_ctrl_c_end_the_doubt_and_only_a_line_brought_back_is_unsure_by_itself() {
+        for clear in [&b"\r"[..], b"\x03"] {
+            let mut input = pasted_path_less(1);
+            assert!(input.unsure());
+            input.feed(clear);
+            assert!(!input.pending());
+            assert!(!input.unsure());
+            typed(&mut input, "hi");
+            input.feed(b"\x7f");
+            assert!(input.pending());
+            assert!(!input.unsure(), "{clear:?}");
+        }
+        // The up arrow may have brought an earlier line back, which no key says.
+        let mut input = UnsentInput::default();
+        input.feed(b"\x1b[A");
+        assert!(input.pending());
+        assert!(input.unsure());
+        typed(&mut input, "x");
+        assert!(input.pending());
+        assert!(!input.unsure());
+        input.feed(b"\r");
+        assert!(!input.unsure());
+        // Keys that went to a question of the harness's own delete nothing.
+        let mut input = pasted_path_less(0);
+        input.feed_elsewhere(b"\x7f");
+        assert!(input.pending());
+        assert!(!input.unsure());
     }
 }

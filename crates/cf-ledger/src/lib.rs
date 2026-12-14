@@ -18,6 +18,7 @@ mod migrate;
 mod processes;
 mod projects;
 mod receipts;
+mod refusals;
 mod said;
 mod schema;
 mod tasks;
@@ -25,7 +26,10 @@ mod tasks;
 mod tests;
 
 pub use migrate::{inspect_readonly, LedgerHealth};
+pub use receipts::Reservation;
+pub use refusals::{BackupHold, HeldWhy, Refusal, RefusalCoverage, RefusalKind, StopProtection, StopRun};
 pub use schema::SCHEMA_VERSION;
+pub use tasks::{HandoffOutcome, HandoffRequest, HandoffRun};
 
 use schema::Raw;
 
@@ -78,6 +82,14 @@ impl Closed {
 
 #[derive(Debug, Error)]
 pub enum LedgerError {
+    #[error("the handoff or its protected run is no longer current")]
+    StaleHandoff,
+    #[error("the original terminal stop is unconfirmed")]
+    StopUnconfirmed,
+    #[error("this operation id belongs to a different request")]
+    ReceiptMismatch,
+    #[error("this operation is already reserved or final")]
+    ReceiptExists,
     #[error("the board's store failed: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("the board's store file operation failed: {0}")]
@@ -270,13 +282,21 @@ pub struct OperationReceipt {
     pub caller_scope: String,
     pub op_id: String,
     pub request_digest: String,
+    /// Empty only as a compatibility projection of a pending SQL NULL. Check pending_stage
+    /// before decoding any reply. Existing readers of final replies keep the same API.
     pub reply_json: String,
+    pub pending_stage: Option<i64>,
     pub created_at_ms: u64,
 }
 
 /// Two-phase failover record persisted before terminating the outgoing terminal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingHandoff {
+    pub stage_id: i64,
+    pub after_turn: bool,
+    pub asked_by: Party,
+    pub blocked: bool,
+    pub protection_id: Option<i64>,
     pub task_id: i64,
     pub from_member: i64,
     pub to_member: i64,
@@ -315,6 +335,24 @@ pub enum Party {
     Person,
     Board,
     Member(i64),
+}
+
+impl Party {
+    pub(crate) fn stored(self) -> Option<i64> {
+        match self {
+            Self::Person => Some(schema::THE_PERSON),
+            Self::Member(id) => Some(id),
+            Self::Board => None,
+        }
+    }
+
+    pub(crate) fn from_stored(id: Option<i64>) -> Self {
+        match id {
+            None => Self::Board,
+            Some(schema::THE_PERSON) => Self::Person,
+            Some(id) => Self::Member(id),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -484,6 +522,7 @@ pub struct NewMessage<'a> {
 }
 
 pub struct Ledger {
+    host_open: i64,
     /// One connection, held by one thread at a time. The thread that holds it may take it
     /// again: a change made of several writes holds it from its first write to its last, and
     /// everyone else, readers too, waits and then sees all of the change or none of it.

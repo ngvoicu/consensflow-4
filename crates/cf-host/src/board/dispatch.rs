@@ -77,9 +77,55 @@ pub(super) fn request_digest(project: Option<&str>, call: &BoardCall) -> String 
     hex
 }
 
+/// A call's `op_id` while the call is carried out (`ARCH-08`, T-943): from its look at its
+/// receipt under the turn, through every wait off the turn (the end of a terminal a manual move
+/// took, a Lead's exchange, a Stop's), until its reply is saved. Given up as it is dropped, on
+/// every return, before the turn is let go: a call that fails leaves nothing claimed.
+///
+/// A host's alone, never saved. A host that ends while a call waits leaves no receipt of it, and
+/// none is made up: after a reopen the same `op_id` is a new request, met by the ledger's stages
+/// and stop protections as any other is (`QM-05`: blocked without its run's proof, made once with
+/// it). A held assignment's reservation is the ledger's own, pending until its owner finishes it
+/// ([`BoardRuntime::replay_receipt`]).
+struct OpClaim<'a> {
+    claims: &'a Mutex<HashMap<(String, String), String>>,
+    key: (String, String),
+}
+
+impl Drop for OpClaim<'_> {
+    fn drop(&mut self) {
+        self.claims.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.key);
+    }
+}
+
+/// The same request again while it is carried out: nothing is done again, and nothing claimed.
+fn still_under_way(op_id: &str) -> BoardError {
+    refused(format!("op_id {op_id:?} is still being carried out: nothing was done again; ask again for its reply"))
+}
+
+fn used_for_another(op_id: &str) -> BoardError {
+    refused(format!("op_id {op_id:?} was already used for a different request"))
+}
+
 /// Changes published only after the ledger commits.
 #[derive(Default)]
 struct Changes {
+    exchange: Option<cf_ledger::StopRun>,
+    /// A worker's `use-backup` whose terminals it took are ended off the turn (`QM-05`).
+    manual: Option<super::manual::ManualMoves>,
+    /// Runs that waiting manual moves are bound to, which a Stop, a removal or a Close took
+    /// under the turn: ended off it, each alone, and settled with the turn again (`QM-05`).
+    bound: super::manual::BoundEnds,
+    seat_retry: Option<(Member, cf_ledger::StopRun)>,
+    /// A `task assign` of a task held for a usage or credit limit, given on through the hold's
+    /// own stop (`QM-05`): one that waits for that stop is finished with the turn again.
+    held: Option<super::held_assignment::HeldAsk>,
+    /// A task held for a usage or credit limit that a fresh message, read with its hold in the
+    /// message's own transaction, starts again once that transaction is committed (`QM-06`).
+    held_wake: Option<super::held_recovery::HeldWake>,
+    /// Runs a held task's start took back, its hold not ended with it: ended off the turn, each
+    /// alone, and settled with the turn again (`QM-06`).
+    held_taken: Vec<super::held_recovery::HeldTaken>,
     briefs: BriefChanges,
     inbox: Option<InboxRead>,
     /// A project whose change is announced only once it is committed with its receipt: a
@@ -181,11 +227,34 @@ impl BoardRuntime {
             return Ok(None);
         };
         if receipt.request_digest != digest {
-            return Err(refused(format!("op_id {op_id:?} was already used for a different request")));
+            return Err(used_for_another(op_id));
+        }
+        // Reserved, its reply not written yet: a held assignment that waits for its stop. Its
+        // owner alone finishes it; nothing of it is done, replayed or removed here.
+        if receipt.pending_stage.is_some() {
+            return Err(still_under_way(op_id));
         }
         let reply: BoardReply = serde_json::from_str(&receipt.reply_json)
             .map_err(|e| BoardError::Refused(format!("corrupt operation receipt for {op_id:?}: {e}")))?;
         Ok(Some(reply))
+    }
+
+    /// With the turn held, where no receipt of `op_id` is saved: `op_id` made this call's, or
+    /// refused (the same request or another) while a call of the same caller is still carried out
+    /// under it ([`OpClaim`]). Only ever looked at with the turn held: a claim seen then belongs
+    /// to a call that let the turn go for a wait, and one that keeps the turn until its receipt
+    /// is saved is waited for, its receipt replayed.
+    fn claim_op(&self, scope: &str, op_id: &str, digest: &str) -> Result<OpClaim<'_>, BoardError> {
+        let mut claims = self.op_claims.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (scope.to_owned(), op_id.to_owned());
+        match claims.get(&key) {
+            Some(claimed) if claimed == digest => Err(still_under_way(op_id)),
+            Some(_) => Err(used_for_another(op_id)),
+            None => {
+                claims.insert(key.clone(), digest.to_owned());
+                Ok(OpClaim { claims: &self.op_claims, key })
+            }
+        }
     }
 
     /// The session its agent's own call (or its harness's hook) named for `key`'s terminal,
@@ -421,18 +490,32 @@ impl BoardRuntime {
         };
         // A look can probe a harness or read history. Keep that work off the turn,
         // then validate its result before returning it or adopting its session.
-        let _turn = (!looks).then(lock_turn);
+        let mut _turn = (!looks).then(lock_turn);
         if let Some(scope) = bound {
             // Only a mutation keeps the lock through execution. Session probes
             // may have waited while this connection or its pane was replaced.
             let _look = looks.then(lock_turn);
             caller = Caller::Member(self.bound_caller(scope, pass)?);
         }
+        // A held task's assignment may wait for its hold's stop off the turn: not one transaction
+        // (`QM-05`). Its caller is the one it is now: a plain terminal's pass, looked at before the
+        // turn, is looked at again under it, before any receipt is replayed or anything is done.
+        let held_ask = match &call {
+            BoardCall::TaskAssign { task_id, .. } if !looks => self.held_to_give(&caller, project, task_id),
+            _ => false,
+        };
+        if held_ask && bound.is_none() {
+            caller = self.held_caller_again(&caller, pass)?;
+        }
         if !looks {
             if let Some(reply) = replay()? {
                 return Ok(reply);
             }
         }
+        // Its `op_id` is this call's until its receipt is saved, through any wait off the turn:
+        // claimed here alone, with the turn held and no receipt saved (`claim_op`). Declared
+        // after `_turn`, so that every return gives it up before the turn.
+        let claim = receipt_key.as_ref().map(|(scope, id, digest)| self.claim_op(scope, id, digest)).transpose()?;
         if let Some(err) = refused_before_turn {
             return Err(err);
         }
@@ -501,7 +584,8 @@ impl BoardRuntime {
         if !defer_session {
             hear_session();
         }
-        let pure_ledger = is_pure_ledger_mutation(&call);
+        changes.held = held_ask.then(|| super::held_assignment::HeldAsk::new(receipt_key.clone()));
+        let pure_ledger = is_pure_ledger_mutation(&call) && !held_ask;
         let task_given_step = matches!(
             &call,
             BoardCall::TaskNew { assignee: Some(_), tier: None, .. }
@@ -684,7 +768,12 @@ impl BoardRuntime {
                     let named = project.map(str::to_owned);
                     let project = self.project_for(&caller, named.as_deref())?;
                     // Start and Switch do it themselves, once the stop guard has passed.
-                    let starting = matches!(other, BoardCall::MemberStart { .. } | BoardCall::MemberSwitch { .. });
+                    let starting = matches!(
+                        other,
+                        BoardCall::MemberStart { .. }
+                            | BoardCall::MemberSwitch { .. }
+                            | BoardCall::MemberToBackup { .. }
+                    );
                     if caller == Caller::Person && !looks && !dismissing && !starting {
                         // Reset failed_starts ONLY for this project's members (`ARCH-09`).
                         let member_ids: HashSet<i64> =
@@ -744,7 +833,87 @@ impl BoardRuntime {
                 Ok(reply)
             })?
         } else {
-            let result = execute(&mut changes);
+            let mut result = execute(&mut changes);
+            if let Some(join) = changes.held.as_mut().and_then(|ask| ask.join.take()) {
+                // Off the turn, holding nothing, until the hold's own stop has its word; then the
+                // caller and its project as they are now, and the outcome (`QM-05`).
+                let confirmed = self.off_turn(&mut _turn, || join.wait());
+                let now = match bound {
+                    Some(scope) => self.bound_caller(scope, pass).map(Caller::Member),
+                    None => self.board.caller(pass),
+                }
+                .and_then(|now| {
+                    if let Caller::Member(member) = &now {
+                        let key = self.key_of_caller(member);
+                        if self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_none() {
+                            return Err(BoardError::Refused(format!(
+                                "{}'s terminal is gone: what was asked from it is not carried out",
+                                member.name
+                            )));
+                        }
+                    }
+                    let in_project = self.project_for(&now, project)?;
+                    Ok((now, in_project))
+                });
+                result = self.finish_held_join(join, confirmed, now);
+            }
+            if let Some(run) = changes.exchange.take() {
+                // Now: publish the request and revoke under the turn, then
+                // await just the detached tree before issuing any receipt.
+                let gone = self.off_turn(&mut _turn, || self.end_protected_run(&run));
+                self.finish_exchange(&run, gone)?;
+                let member = self.board.ledger().member(run.member_id)?.ok_or_else(|| refused("Lead removed"))?;
+                // A Lead's swap moves no task (`QM-07`).
+                result = Ok(BoardReply::MemberSwitched {
+                    member: self.member_view(&member, Viewer::of(&caller, &member))?,
+                    moves: Vec::new(),
+                });
+            }
+            if let Some(manual) = changes.manual.take() {
+                // Each run taken under the turn is ended off it, that run alone; the moves are
+                // finished, and the reply made, with the turn again.
+                let ends = self.off_turn(&mut _turn, || self.end_manual_runs(&manual));
+                result = self.finish_manual_moves(&caller, manual, &ends);
+            }
+            let taken = std::mem::take(&mut changes.bound);
+            if !taken.is_empty() {
+                let gone = self.off_turn(&mut _turn, || self.end_bound_runs(&taken));
+                self.finish_bound_ends(taken, &gone, result.as_mut().ok());
+            }
+            if let Some((member, run)) = changes.seat_retry.take() {
+                // Its outcome is the reply: a failed or unconfirmed stop starts nothing.
+                let key = PaneKey { member: run.member_id, task: run.task_id };
+                let gone = self.off_turn(&mut _turn, || self.end_protected_run(&run));
+                let failed = match self.finish_seat_retry(&member, &run, gone) {
+                    Err(why) => Some(why.to_string()),
+                    Ok(()) => self.start_by_the_person(
+                        &member,
+                        key,
+                        lifecycle::ConvCheck::from(pre_convs.get(&key).cloned()),
+                        lifecycle::StartRequest::MemberStart,
+                    )?,
+                };
+                if failed.is_none() {
+                    self.seat_started_by_person(member.id)?;
+                }
+                let current = self.board.ledger().member(member.id)?.ok_or_else(|| refused("seat removed"))?;
+                result = Ok(BoardReply::MemberStarted { member: self.member_view(&current, Viewer::Person)?, failed });
+            }
+            let taken = std::mem::take(&mut changes.held_taken);
+            if !taken.is_empty() {
+                // Each run a held task's start took back is ended off the turn, that run alone;
+                // what came of it is settled, and said in the reply, with the turn again (`QM-06`).
+                let gone: Vec<bool> =
+                    self.off_turn(&mut _turn, || taken.iter().map(|run| self.end_held_taken(run)).collect());
+                for (run, gone) in taken.iter().zip(gone) {
+                    let said = self.held_taken_ended(run, gone);
+                    if let (Some((before, now)), Ok(BoardReply::MemberStarted { failed: Some(failed), .. })) =
+                        (said, result.as_mut())
+                    {
+                        *failed = failed.replacen(&before, &now, 1);
+                    }
+                }
+            }
             let _look = (looks && bound.is_some()).then(lock_turn);
             if let Some(scope) = bound.filter(|_| looks) {
                 self.bound_caller(scope, pass)?;
@@ -779,6 +948,16 @@ impl BoardRuntime {
             self.touched(&project);
         }
         self.briefs_changed(changes.briefs);
+        // A held task the committed message woke starts again now, under the same turn and off
+        // the transaction; the reply stays the message's, saved with its receipt (`QM-06`).
+        if let Some(wake) = changes.held_wake {
+            if let Some(taken) = self.wake_held(wake) {
+                // Its run taken back, its hold not ended: ended off the turn, that run alone, and
+                // settled with the turn again. The reply stays the message's.
+                let gone = self.off_turn(&mut _turn, || self.end_held_taken(&taken));
+                self.held_taken_ended(&taken, gone);
+            }
+        }
         if let Some((proj, coord_name)) = post_commit_start {
             // Start newly hired standing seats AFTER SQLite commit so no process spawn ever runs
             // inside `ledger.atomic` (`A2-03`, `#6`). Fresh Leads stay idle until their first
@@ -795,6 +974,8 @@ impl BoardRuntime {
         if task_given_step {
             self.board.step("a task given, not yet answered");
         }
+        // Its receipt is saved: the `op_id` is given up while the turn is still held.
+        drop(claim);
         // Release `self.turn` BEFORE notifying the delivery loop so any `try_lock()` in `deliver()`
         // that raced with this mutation is guaranteed a fresh pass after `_turn` is free.
         if _turn.is_some() {
@@ -825,7 +1006,6 @@ impl BoardRuntime {
         pre_conv: Option<Arc<said::Pending>>,
     ) -> Result<(), BoardError> {
         let board = &self.board;
-        warn_err("pending_handoff_clear_cancel", board.ledger().pending_handoff_clear(cancelled.id));
         let Some(assignee_id) = cancelled.assignee else {
             return Ok(());
         };
@@ -970,6 +1150,12 @@ impl BoardRuntime {
                 self.known_harness(&harness)?;
                 let was = board.ledger().member_by_name(project.id, &name)?;
                 if let Some(was) = &was {
+                    let seat = was.backup_of.unwrap_or(was.id);
+                    if was.role.outlives_tasks() {
+                        if let Some(why) = self.start_blocked(PaneKey::own(seat)) {
+                            return Err(refused(format!("{}: {why}", was.name)));
+                        }
+                    }
                     Self::validate_member_runs(was.role, &harness, model.as_deref(), effort.as_deref())?;
                 }
                 // A Chief or a lead goes to another harness by a Switch alone, which hands its
@@ -1004,7 +1190,24 @@ impl BoardRuntime {
                 // (`TEAM-34`).
                 let runs_changed = before != Some((member.harness.clone(), self.runs_on(&member)));
                 if runs_changed {
+                    if member.role.outlives_tasks()
+                        && was.as_ref().is_some_and(|old| old.model != member.model || old.harness != member.harness)
+                    {
+                        let seat = member.backup_of.unwrap_or(member.id);
+                        let fact = board.ledger().refusal(seat, None)?;
+                        if seat == member.id || fact.is_some_and(|f| f.to_member_id == Some(member.id)) {
+                            board.ledger().refusal_end(seat, None)?;
+                            if let Some(slot) = self.slots().get_mut(&PaneKey::own(seat)) {
+                                slot.refused_through = None;
+                                slot.tried_swapped = false;
+                            }
+                        }
+                    }
                     board.ledger().switch_clear(member.id)?;
+                    let pending = self.slots().get(&PaneKey::own(member.id)).and_then(|s| s.exchange.clone());
+                    if let Some(x) = pending {
+                        self.cancel_proven_exchange(&x)?;
+                    }
                     warn_err("clear_cooldown_change", board.clear_cooldown(member.id));
                     self.error_streaks.clear(member.id);
                 }
@@ -1196,7 +1399,7 @@ impl BoardRuntime {
                 let key = PaneKey::own(member.id);
                 // An immediate request cannot replace a queued Switch while
                 // the earlier terminal's end is still outstanding.
-                if now {
+                if now || board.ledger().stop_unproven(key.member, key.task)? {
                     if let Some(why) = self.start_blocked(key) {
                         return Err(refused(format!("{}: {why}", member.name)));
                     }
@@ -1248,9 +1451,12 @@ impl BoardRuntime {
                     .ledger()
                     .member(member.id)?
                     .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
-                Ok(BoardReply::MemberSwitched { member: self.member_view(&member, Viewer::Person)? })
+                // What it runs on changes; no task moves (`QM-07`).
+                Ok(BoardReply::MemberSwitched { member: self.member_view(&member, Viewer::Person)?, moves: Vec::new() })
             }
-            BoardCall::MemberToBackup { name, now } => self.member_to_backup_call(caller, project, &name, now),
+            BoardCall::MemberToBackup { name, now } => {
+                self.member_to_backup_call(caller, project, &name, now, &mut changes.exchange, &mut changes.manual)
+            }
             BoardCall::MemberTier { name, tier } => Ok(BoardReply::Member {
                 member: self.member_view(&board.member_tier(caller, project, &name, tier)?, Viewer::Person)?,
             }),
@@ -1287,6 +1493,7 @@ impl BoardRuntime {
                 // What its terminals left on the screen goes with it, and all grants are revoked.
                 let now = self.board.now();
                 for gone in std::iter::once(&removal.member).chain(backup.as_ref()) {
+                    self.pin_bound_ends(&mut changes.bound, gone.id);
                     warn_err("revoke_member_grants", board.ledger().run_grant_revoke_all_for_member(gone.id, now));
                     self.end_panes_of(gone.id);
                     self.forget_slots_of(gone.id);
@@ -1336,6 +1543,10 @@ impl BoardRuntime {
             BoardCall::MemberStop { name } => {
                 let member = board.member_to_stop_or_start(caller, project, &name, "stop a team member")?;
                 board.ledger().member_set_stopped(member.id, true)?;
+                // Requests then waiting to give on a task held from it are spent (`QM-05`).
+                self.held_joins_stopped(member.id);
+                // A run a waiting manual move is bound to is that move's stop (`QM-05`).
+                self.pin_bound_ends(&mut changes.bound, member.id);
                 warn_err(
                     "revoke_member_grants_stop",
                     board.ledger().run_grant_revoke_all_for_member(member.id, self.board.now()),
@@ -1399,6 +1610,7 @@ impl BoardRuntime {
                 let now = self.board.now();
                 let (mut ended, mut all_ended) = (Vec::new(), true);
                 for member in board.ledger().members(project.id)? {
+                    self.pin_bound_ends(&mut changes.bound, member.id);
                     warn_err(
                         "revoke_member_grants_close",
                         board.ledger().run_grant_revoke_all_for_member(member.id, now),
@@ -1431,22 +1643,29 @@ impl BoardRuntime {
                 let members: HashSet<i64> = board.ledger().members(project.id)?.iter().map(|one| one.id).collect();
                 self.rearm_failed_starts(&members);
                 board.ledger().member_set_stopped(member.id, false)?;
-                // Manual start clears any active quota cooldown early (`ARCH-21`), its own and that
-                // of each member resting with it on the same harness and quota bucket.
-                let cleared = self.clear_bucket_cooldown(member.id);
+                // Manual start clears this member's own hold early (`ARCH-21`), and no other
+                // member's: each member's own attempt decides (`QM-11`).
+                let refused_seat = member.standing() && board.ledger().refusal(member.id, None)?.is_some();
+                board.clear_cooldown(member.id)?;
                 self.error_streaks.clear(member.id);
                 if let Some(slot) = self.slots().get_mut(&PaneKey::own(member.id)) {
                     slot.attention_until_ms = None;
                 }
-                // A terminal of theirs left in a spent quota's error, which a start here does not
-                // touch (its pane runs), is started again on its conversation by the next pass.
-                self.quota_recovery_now(&cleared);
+                // A terminal of its own left in its error, which a start here does not touch (its
+                // pane runs), is started again on its conversation by the next pass, once. A
+                // refused seat has its own protected retry below.
+                if !refused_seat {
+                    self.quota_recovery_now(member.id);
+                }
                 // It takes what waits in line for it: what was given by its tier while each of
                 // the tier was stopped.
                 board.member_started(member.id)?;
                 let member = board.member_to_stop_or_start(caller, project, &name, "start a team member")?;
                 let mut failures = Vec::new();
-                if self.has_place(&member) {
+                // A refused seat, or a worker's task in its live rate error: its run taken for one
+                // protected retry, ended and started again after this call commits (`QM-06`).
+                changes.seat_retry = self.take_seat_retry(&member, None)?.map(|run| (member.clone(), run));
+                if changes.seat_retry.is_none() && self.has_place(&member) {
                     for key in self.keys_of(&member) {
                         if let Some(why) = self.start_by_the_person(
                             &member,
@@ -1455,10 +1674,19 @@ impl BoardRuntime {
                             lifecycle::StartRequest::MemberStart,
                         )? {
                             failures.push(why);
+                            // A held task's run that started, its hold not ended: ended off the turn.
+                            changes.held_taken.extend(self.held_taken_back(key));
                         }
                     }
                 }
                 let failed = (!failures.is_empty()).then(|| failures.join("; "));
+                if failed.is_none()
+                    && refused_seat
+                    && changes.seat_retry.is_none()
+                    && self.slots().get(&PaneKey::own(member.id)).is_some_and(|s| s.live.is_some())
+                {
+                    self.seat_started_by_person(member.id)?;
+                }
                 self.wake.notify_one();
                 Ok(BoardReply::MemberStarted { member: self.member_view(&member, Viewer::Person)?, failed })
             }
@@ -1475,7 +1703,10 @@ impl BoardRuntime {
             BoardCall::Say { to, body, task_id } => {
                 let tid = task_id.as_deref().map(Self::task_id).transpose()?;
                 match board.say_or_tell(caller, project, &to, &body, tid)? {
-                    cf_engine::Said::Message(m) => message(m),
+                    cf_engine::Said::Message(m) => {
+                        changes.held_wake = self.held_wake_of(&m)?;
+                        message(m)
+                    }
                     cf_engine::Said::Brief(t) => task(t),
                 }
             }
@@ -1546,9 +1777,10 @@ impl BoardRuntime {
                     }
                 }
             }
-            BoardCall::TaskAssign { task_id, member } => {
-                task(self.assign(caller, project, Self::task_id(&task_id)?, &member)?)
-            }
+            BoardCall::TaskAssign { task_id, member } => match changes.held.as_mut() {
+                Some(ask) => self.assign_held(caller, project, Self::task_id(&task_id)?, &member, ask),
+                None => task(self.assign(caller, project, Self::task_id(&task_id)?, &member)?),
+            },
             BoardCall::TaskShow { task_id: None } => match caller {
                 // With none named, a member's own.
                 Caller::Member(member) => task(board.task_of(member)?),
@@ -1829,7 +2061,11 @@ impl BoardRuntime {
             BoardCall::Answer { message_id, body } => {
                 let id = parse_label('m', &message_id)
                     .ok_or_else(|| BoardError::NotFound(format!("{message_id:?} does not name a message (m-<n>)")))?;
-                message(board.answer(caller, project, id, &body)?)
+                let answer = board.answer(caller, project, id, &body)?;
+                // A fresh answer to the question of a member whose task is held wakes it as a
+                // note does, read as committed (`QM-06`).
+                changes.held_wake = self.held_wake_of(&answer)?;
+                message(answer)
             }
             BoardCall::QuestionDismiss { message_id } => {
                 let id = parse_label('m', &message_id)
@@ -2028,7 +2264,6 @@ impl BoardRuntime {
         // Capture the active worker task conversation before `accepted()` archives it (`A2-16`, `#9`).
         let pre_conv = key.filter(|k| k.task.is_some()).and_then(|k| self.active_copy(k));
         let finished = self.board.accepted(task.id)?;
-        warn_err("pending_handoff_clear_accept", self.board.ledger().pending_handoff_clear(task.id));
         // A task's terminal was started for it and ends with it. A lead's is its own across
         // its features, as the Chief's is, and goes on.
         if let Some(key) = key.filter(|key| key.task.is_some()) {

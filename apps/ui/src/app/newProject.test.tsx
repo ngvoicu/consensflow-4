@@ -136,6 +136,17 @@ describe("the New project form and hiring from a slot", () => {
     press(page, "Hire Counsel");
     press(page, "Hire Counsel");
     expect([...page.querySelectorAll(".leader-empty button")].length).toBe(0);
+    // Each says what stays read-only: the project, not all the Counsel may keep.
+    const counselCards = [...page.querySelectorAll('.leader-card[data-role="counsel"]')];
+    expect(counselCards.map((one) => one.querySelector(".leader-badge")?.textContent)).toEqual(["project read-only", "project read-only"]);
+    expect(counselCards.map((one) => one.querySelector(":scope > .leader-fields > .dialog-help")?.textContent)).toEqual([
+      "Private advisor; project stays read-only. Drafts to Chief wait for your approval.",
+      "Private advisor; project stays read-only. Drafts to Chief wait for your approval.",
+    ]);
+    expect([...page.querySelectorAll(".dialog-help")].map((one) => one.textContent)).toContain(
+      "Every project has one Chief of Staff and up to 2 optional Counsels (private advisors; project stays read-only; drafts to Chief wait for your approval).",
+    );
+    expect(page.textContent).not.toMatch(/read-only (advisor|counsel)/i);
     // Counsel on agy (stale/unusable models) must block submission until fixed.
     set(field(page, "Harness for Counsel 1"), "agy");
     set(field(page, "Harness for Counsel 2"), "pi");

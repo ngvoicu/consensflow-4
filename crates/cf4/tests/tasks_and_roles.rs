@@ -603,6 +603,7 @@ fn a_lead_finishes_a_and_starts_b_while_the_chief_is_away_and_the_chief_sends_a_
     assert!(scene.cf4(&["board"]).contains("T-1  finished by lead1  lead1  Say hi"), "{}", scene.cf4(&["board"]));
     assert!(member_shown(&scene, "lead1").running, "a lead's terminal is its own across its features");
     assert_eq!(waiting_for(&scene, "chief"), [(cf_proto::MessageKind::Result, Some(1))]);
+    scene.wait_task("T-4", TaskState::Working);
 
     // The planted defect, and the Chief back.
     std::fs::write(scene.project.join("hello.txt"), "hi!\n").unwrap();
@@ -786,7 +787,11 @@ fn a_project_starts_with_mandatory_chief_and_on_demand_lead() {
     let lead_view = board.members.iter().find(|m| m.name == "lead1").unwrap();
     assert!(!lead_view.running && lead_view.off == Some(cf_proto::Off::Ready), "{lead_view:?}");
     cf4(&["say", "chief", "Hello Chief."]);
-    wait(15, "chief first read", || scene.out("first-read.txt").contains("Do with your own hands is on"));
+    wait(15, "chief first read", || {
+        scene
+            .out("first-read.txt")
+            .contains("Perform the work yourself. Delegate only when explicitly requested by the user.")
+    });
     assert!(cf4(&["team", "hands", "chief", "off"]).contains("chief's own hands is off"));
     cf4(&["team", "hands", "chief", "off"]);
     wait(15, "chief notified once", || scene.out("told.txt").contains("turned \"do with your own hands\" off"));
@@ -1198,13 +1203,16 @@ fn a_task_whose_member_cannot_start_starts_over_with_its_backup_and_its_giver_is
 /// The owner, 2026-12-03: "if I answer a task question and the primary reads it before failing,
 /// the backup loses that decision. Please carry the task's questions and answers into the
 /// handoff whether the primary read them or not. Use that case to test quota failover." w1 asks
-/// you, you answer, and w1 reads the answer; then its provider refuses its next turn for quota,
-/// as its harness's record says. The task goes to its backup, on another harness, with the
-/// question and your answer; you are told once, why; w1 is not reminded into a refused turn.
+/// you, you answer, and w1 reads the answer; then its provider refuses its next turn for its
+/// usage limit (not a rate limit, which stays with w1), as its harness's record says. The task
+/// goes to its backup, on another harness, with the question and your answer, and finishes
+/// there; w1 is not reminded into a refused turn. The task is yours and there is no Chief: you
+/// are not told of the move (`QM-A01`), only given its result, once, and never the provider's
+/// words.
 #[test]
 fn a_worker_out_of_quota_after_reading_your_answer_hands_the_task_and_the_answer_to_its_backup() {
     let scene = Scene::new(Door::TypedLine);
-    let refused = "printf 'refused\\t%s\\t429 Rate limit reached for requests\\n' \"$(perl -MTime::HiRes=time -e 'printf \"%d\", time*1000')\" >> \"$STANDIN_RECORD\"";
+    let refused = "printf 'refused\\t%s\\tYou have hit your usage limit\\n' \"$(perl -MTime::HiRes=time -e 'printf \"%d\", time*1000')\" >> \"$STANDIN_RECORD\"";
     scene.member_tiered(
         "w1",
         "worker",
@@ -1243,14 +1251,17 @@ fn a_worker_out_of_quota_after_reading_your_answer_hands_the_task_and_the_answer
     let given = scene.out("backup-read.txt");
     assert!(given.contains(&format!("@w1 asked {asked}: \"Which word?\"; it was answered: hi")), "{given}");
     let told = scene.cf4(&["inbox"]);
-    let why = "T-1 is moved to @w1-backup, w1's backup: w1 could not run it (quota reached: 429 Rate limit reached for requests). It finishes there.";
-    assert_eq!(told.matches(why).count(), 1, "told once: {told}");
+    assert_eq!(told.matches("result from w1-backup").count(), 1, "its result, once: {told}");
+    assert_eq!(told.matches("T-1 is done: wrote hi").count(), 1, "its result, once: {told}");
+    assert!(!told.contains("is moved to"), "no note of the move: {told}");
+    assert!(!told.contains("hit your usage limit"), "not the provider's words: {told}");
     assert_eq!(std::fs::read_to_string(scene.root.join("w1.steps.turn")).unwrap().trim(), "2", "w1 was not reminded");
 }
 
 /// As above, but its provider refuses the turn your answer starts, before w1 can read it: the
 /// board does not type it to w1 again into refused turns; the task goes to the backup with the
-/// question and your answer.
+/// question and your answer, unread, and finishes there. You get its result once, and no note
+/// of the move.
 #[test]
 fn a_worker_refused_before_it_reads_your_answer_hands_the_task_and_the_answer_to_its_backup() {
     let scene = Scene::new(Door::TypedLine);
@@ -1289,14 +1300,19 @@ fn a_worker_refused_before_it_reads_your_answer_hands_the_task_and_the_answer_to
     let given = scene.out("backup-read.txt");
     assert!(given.contains(&format!("@w1 asked {asked}: \"Which word?\"; it was answered: hi")), "{given}");
     let told = scene.cf4(&["inbox"]);
-    assert!(told.contains("w1 could not run it (quota reached: You have hit your usage limit)"), "{told}");
+    assert_eq!(told.matches("result from w1-backup").count(), 1, "its result, once: {told}");
+    assert_eq!(told.matches("T-1 is done: wrote hi").count(), 1, "its result, once: {told}");
+    assert!(!told.contains("is moved to"), "no note of the move: {told}");
+    assert!(!told.contains("hit your usage limit"), "not the provider's words: {told}");
     assert_eq!(std::fs::read_to_string(scene.root.join("w1.steps.turn")).unwrap().trim(), "2", "not typed to again");
 }
 
 /// A worker whose harness reports an error that stands, after its provider refused its turn
-/// for credit, as the harness's record says: the task goes to its backup, and you are told why.
-/// The backup's own provider then refuses it for quota: it has no backup, and you are told of
-/// that once, with why and what its harness wrote; it is not reminded into a refused turn.
+/// for credit, as the harness's record says: the task goes to its backup. The backup's own
+/// provider then refuses it for its usage limit: a backup has no backup, so the task is held
+/// there. The task is yours and there is no Chief: you are not told of the move (`QM-A01`), and
+/// you are told once that it is held, in the board's words, with what you can do, never in the
+/// provider's. Neither member is started again on it, and it does not go back to w1.
 #[test]
 fn a_worker_out_of_credit_goes_to_its_backup_and_a_backup_out_of_quota_is_told_of_once() {
     let scene = Scene::new(Door::TypedLine);
@@ -1313,23 +1329,34 @@ fn a_worker_out_of_credit_goes_to_its_backup_and_a_backup_out_of_quota_is_told_o
         &[&format!("cf4 inbox > /dev/null; {}; {error}; sleep 600", refusal("402 Your credit balance is too low"))],
     );
     let steps = scene.root.join("w1-backup.steps");
-    std::fs::write(&steps, format!("cf4 inbox > /dev/null && {}\n", refusal("429 Rate limit reached"))).unwrap();
+    std::fs::write(&steps, format!("cf4 inbox > /dev/null && {}\n", refusal("You have hit your usage limit"))).unwrap();
     scene.cf4(&["team", "backup", "w1", "--harness", "other", "--", &steps.to_string_lossy()]);
     scene.cf4(&["task", "new", "Write hello.txt", "--brief", "One word.", "--tier", "standard", "--role", "worker"]);
+    let held = "@w1-backup holds T-1 because its provider refused the turn (quota reached). This task has already \
+                moved to its backup. New tasks for this slot wait. Give T-1 to another member with task assign T-1 \
+                <member>, or resume it on @w1-backup by writing to it once it can run. Nothing will retry it on its own.";
     let mut yours = String::new();
     wait(30, "the backup's refusal told of", || {
         yours = scene.cf4(&["messages"]);
-        yours.contains("provider refused")
+        yours.contains("@w1-backup holds T-1")
     });
-    let moved = "T-1 is moved to @w1-backup, w1's backup: w1 could not run it (account out of credit: 402 Your credit balance is too low). It finishes there.";
-    assert_eq!(yours.matches(moved).count(), 1, "{yours}");
-    let refused = "Worker w1-backup's provider refused its turn while holding T-1: quota reached.\nWhat its harness said (not a report):\n> 429 Rate limit reached\n";
-    assert_eq!(yours.matches(refused).count(), 1, "{yours}");
+    assert_eq!(yours.matches(held).count(), 1, "{yours}");
+    assert!(!yours.contains("is moved to"), "no note of the move: {yours}");
+    for raw in ["402 Your credit", "credit balance is too low", "hit your usage limit"] {
+        assert!(!yours.contains(raw), "not the provider's words ({raw}): {yours}");
+    }
+    // You read it, and time goes by: it is not told again.
+    assert_eq!(scene.cf4(&["inbox"]).matches(held).count(), 1);
     std::thread::sleep(std::time::Duration::from_secs(3));
-    assert_eq!(scene.cf4(&["messages"]).matches("provider refused").count(), 1, "told once");
-    let task = scene.board().tasks.into_iter().find(|t| t.id == "T-1").unwrap();
+    assert_eq!(scene.cf4(&["messages"]).matches("@w1-backup holds T-1").count(), 1, "told once");
+    assert!(!scene.cf4(&["inbox"]).contains("holds T-1"), "nothing new");
+    let task = scene.task("T-1");
     assert_eq!((task.assignee.as_deref(), task.state), (Some("w1-backup"), TaskState::Working));
+    let attempt = task.refusal.expect("T-1 carries its refused attempt");
+    assert_eq!(attempt.member, "w1-backup");
+    assert_eq!(attempt.coverage, cf_proto::Coverage::Held { why: cf_proto::board::HeldWhy::AlreadyMoved });
     assert_eq!(std::fs::read_to_string(scene.root.join("w1-backup.steps.turn")).unwrap().trim(), "1", "not reminded");
+    assert_eq!(std::fs::read_to_string(scene.root.join("w1.steps.turn")).unwrap().trim(), "1", "not back to w1");
 }
 
 /// An error of the harness's own that stands, or a sign-in it asks for that stands past a

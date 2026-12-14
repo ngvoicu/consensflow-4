@@ -8,6 +8,7 @@ import type { KeptTask } from "./KeptTask";
 import type { MemberView } from "./MemberView";
 import type { MessageView } from "./MessageView";
 import type { ModelListing } from "./ModelListing";
+import type { MoveView } from "./MoveView";
 import type { NotStarted } from "./NotStarted";
 import type { ProjectView } from "./ProjectView";
 import type { SpecsFileView } from "./SpecsFileView";
@@ -31,7 +32,13 @@ items: Array<HistoryItemView>,
 /**
  * Durable cursor to pass as `before` to load earlier items; `None` when at the oldest item.
  */
-earlier?: string, } | { "reply": "memberSwitched", member: MemberView, } | { "reply": "memberChanged", member: MemberView, } | { "reply": "projectStarted", project: ProjectView, chief_failed: string | null, 
+earlier?: string, } | { "reply": "memberSwitched", member: MemberView, 
+/**
+ * What came of each of a worker's tasks its backup was asked to take (`QM-07`), as the
+ * host did it. Empty, and left off the wire, for a Lead's swap and for a switch of what
+ * a member runs on; an older host never sends it.
+ */
+moves?: Array<MoveView>, } | { "reply": "memberChanged", member: MemberView, } | { "reply": "projectStarted", project: ProjectView, chief_failed: string | null, 
 /**
  * Each lead whose terminal could not be started with the project, and why.
  */

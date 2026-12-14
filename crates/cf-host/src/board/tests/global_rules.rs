@@ -305,7 +305,8 @@ async fn launches_require_board_questions_for_leads_and_task_takers_only() {
         rt.start_pane(&member, key);
         let (brief, board_only_ask) = seen.lock().unwrap().pop().expect("harness launch");
         assert_eq!(board_only_ask, role == MemberRole::Lead || role.takes_tasks(), "{role:?}");
-        assert_eq!(brief.contains("nobody answers in this terminal"), board_only_ask, "{role:?}");
+        assert_eq!(brief.contains("When blocked or in need of a decision"), board_only_ask, "{role:?}");
+        assert!(!brief.contains("nobody answers in this terminal"), "{role:?}: no blanket ban on native questions");
     }
 }
 
@@ -369,7 +370,7 @@ async fn reading_the_global_rules_gives_the_built_in_prompts_for_every_role() {
     assert!(none.rules.is_empty());
     let built_in = none.built_in.expect("the built-in prompts");
     assert_eq!(built_in, text::built_in_role_prompts());
-    assert!(!built_in.all.is_empty());
+    assert!(built_in.all.is_empty(), "no built-in instructions are given to all roles");
     assert_eq!(built_in.roles.iter().map(|rules| rules.role).collect::<Vec<_>>(), MemberRole::ALL.to_vec());
     assert!(built_in.roles.iter().all(|rules| !rules.text.is_empty() && !rules.text.contains('{')));
 
@@ -444,7 +445,7 @@ async fn a_new_session_in_a_terminal_briefed_at_launch_is_given_the_brief_as_it_
     rt.handle(None, Some("p"), None, None, specs_on).unwrap();
     rt.on_session_switched(PaneKey::own(lead.id), "lead-b");
     let brief = brief_with_read(&rt, &lead, "rg-lead").expect("the brief with the specs");
-    assert!(brief.contains("## This project's specs"), "{brief}");
+    assert!(brief.contains("## Project specifications"), "{brief}");
 }
 
 /// A save that fails as it is committed (its receipt, or a note, not written) is undone whole:

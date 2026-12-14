@@ -101,6 +101,31 @@ impl Ledger {
         Self::prepared(conn)
     }
 
+    /// Opens the store at `path` beside the host that holds it open, as a test looks at a live
+    /// board. Only a host opens its store with [`Ledger::open`], which claims a new host
+    /// generation and ends the waits of the host before it. This open does neither: it reads
+    /// the running host's generation as it is, and that host's protected stops, staged moves
+    /// and pending receipts stay its own. The store must already be of this layout: one of
+    /// another layout, or none, is refused and not brought up or made.
+    pub fn open_beside_its_host(path: &Path) -> Result<Self, LedgerError> {
+        let mut flags = rusqlite::OpenFlags::default();
+        flags.remove(rusqlite::OpenFlags::SQLITE_OPEN_CREATE);
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "cache_size", -32768)?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        match conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? {
+            SCHEMA_VERSION => {}
+            newer if newer > SCHEMA_VERSION => return Err(LedgerError::Newer { found: newer, known: SCHEMA_VERSION }),
+            older => return Err(LedgerError::Older { found: older, known: SCHEMA_VERSION }),
+        }
+        let host_open =
+            conn.query_row("SELECT host_open FROM host_generation WHERE singleton = 1", [], |row| row.get(0))?;
+        Ok(Self { host_open, held: ReentrantMutex::new(Held { conn, tx_depth: Cell::new(0) }) })
+    }
+
     /// A store that lives in memory, for tests.
     pub fn in_memory() -> Result<Self, LedgerError> {
         Self::prepared(Connection::open_in_memory()?)
@@ -129,6 +154,52 @@ impl Ledger {
             newer if newer > SCHEMA_VERSION => return Err(LedgerError::Newer { found: newer, known: SCHEMA_VERSION }),
             older => return Err(LedgerError::Older { found: older, known: SCHEMA_VERSION }),
         }
-        Ok(Self { held: ReentrantMutex::new(Held { conn, tx_depth: Cell::new(0) }) })
+        // A new host cannot resume the previous host's waits. Keep protected stages
+        // for explicit recovery and consume their reservations in the same transaction.
+        let tx = conn.unchecked_transaction()?;
+        let host_open = tx.query_row(
+            "UPDATE host_generation SET host_open = host_open + 1 WHERE singleton = 1 RETURNING host_open",
+            [],
+            |row| row.get(0),
+        )?;
+        // A proven automatic move cut short before commit becomes a held attempt.
+        // Never apply this to a held assignment's reservation or to After turn.
+        let interrupted = tx
+            .prepare(
+                "SELECT h.stage_id, h.task_id FROM pending_handoffs h
+             JOIN refusals r ON r.task_id = h.task_id AND r.member_id = h.from_member AND r.stage_id = h.stage_id
+             JOIN stop_protections p ON p.id = h.protection_id AND p.task_id = h.task_id AND p.member_id = h.from_member
+             WHERE h.guarded AND NOT h.blocked AND NOT h.after_turn AND h.asked_by IS NULL
+               AND r.coverage = 'moving' AND p.proven_at_ms IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM operation_receipts WHERE stage_id = h.stage_id)
+               AND NOT EXISTS (SELECT 1 FROM stop_protections
+                   WHERE member_id = h.from_member AND task_id = h.task_id AND proven_at_ms IS NULL)",
+            )?
+            .query_map([], |row| Ok([row.get::<_, i64>(0)?, row.get::<_, i64>(1)?]))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for key in interrupted {
+            if tx.execute(
+                "UPDATE refusals SET coverage = 'held', held_why = 'move_not_committed', stage_id = NULL
+                 WHERE stage_id = ?1 AND task_id = ?2 AND coverage = 'moving'",
+                key,
+            )? != 1
+                || tx.execute("DELETE FROM pending_handoffs WHERE stage_id = ?1 AND task_id = ?2", key)? != 1
+            {
+                return Err(LedgerError::StaleHandoff);
+            }
+        }
+        tx.execute_batch(
+            "UPDATE pending_handoffs SET blocked = 1
+             WHERE guarded = 1 AND after_turn = 0 AND blocked = 0;
+             UPDATE refusals AS r SET coverage = 'blocked', held_why = NULL, why_task_id = NULL,
+                stage_id = h.stage_id, to_member_id = h.to_member
+             FROM pending_handoffs AS h
+             WHERE h.blocked = 1 AND h.task_id = r.task_id AND h.from_member = r.member_id
+               AND (r.stage_id = h.stage_id OR (r.coverage = 'held' AND r.stage_id IS NULL));
+             UPDATE operation_receipts SET state = 'final', reply_json = interrupted_json,
+                interrupted_json = NULL, stage_id = NULL WHERE stage_id IS NOT NULL AND state = 'pending';",
+        )?;
+        tx.commit()?;
+        Ok(Self { host_open, held: ReentrantMutex::new(Held { conn, tx_depth: Cell::new(0) }) })
     }
 }

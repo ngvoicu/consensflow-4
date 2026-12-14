@@ -609,7 +609,17 @@ describe("a project's menu and its dialogs", () => {
     // Only Chief and Counsels live in Leadership; Leads live in Team slots.
     expect([...page.querySelectorAll(".leader-card")].map((one) => one.getAttribute("data-member"))).toEqual(["chief"]);
     expect(page.querySelector(".leader-card[data-role='chief'] .slot-fire")).toBeNull();
-    expect(page.querySelector("td[aria-label='the lead slot'] .slot-card[data-member='lead1']")).not.toBeNull();
+    // Leads hold no tier: their section stands above the tier table, in no cell or column of it.
+    expect(page.querySelector("td[aria-label='the lead slot'], table.slots [data-role='lead'], table.slots [colspan='4']")).toBeNull();
+    expect(page.querySelector("div.slot-band[aria-label='the lead slot'] .slot-card[data-member='lead1']")).not.toBeNull();
+    expect(text(page.querySelector("[aria-label='the lead slot'] .slot-band-title"))).toBe("Leads 1/5");
+    expect(texts(page, "[aria-label='the lead slot'] button[aria-label^='Hire']")).toEqual(["+ Hire"]);
+    expect(text(page.querySelector("[aria-label='the image designer slot'] .slot-band-title"))).toBe("image designer 0/1");
+    expect(page.querySelector("td[aria-label='the image designer slot'], table.slots [data-role='designer']")).toBeNull();
+    expect([...page.querySelectorAll(".slot-grid > *")].map((one) => one.getAttribute("data-role") ?? one.className)).toEqual(["lead", "slots-scroll", "designer"]);
+    // The tier headings stand directly above Worker.
+    expect(texts(page, "table.slots thead th")).toEqual(["Role", "critical", "complex", "standard", "light"]);
+    expect(page.querySelector("table.slots tbody tr")?.getAttribute("data-role")).toBe("worker");
     expect(texts(page, "td[aria-label='the standard worker slot'] .slot-card .member-meta")).toEqual(["Codex · small · args: -a never", "ready"]);
     expect(texts(page, "td[aria-label='the complex worker slot'] .slot-card .member-meta")).toEqual(["Pi · default model", "ready"]);
     expect(page.querySelector("button[aria-label='Edit w1']")).not.toBeNull();
@@ -642,7 +652,14 @@ describe("a project's menu and its dialogs", () => {
     expect(page.querySelector(".leader-card[data-role='chief'] .slot-fire")).toBeNull();
     expect(page.querySelector("input[aria-label='Do with its own hands: the Chief']")?.hasAttribute("checked")).toBe(false);
     expect(texts(page, ".leader-empty button")).toEqual(["Hire Counsel"]);
-    expect(page.querySelector("td[aria-label='the lead slot'] button")).not.toBeNull();
+    // Team slots open in the same three parts as Project settings: Leads, the tier table from Worker down, image designer.
+    expect(page.querySelector("td[aria-label='the lead slot'], table.slots [data-role='lead'], table.slots [data-role='designer'], table.slots [colspan='4']")).toBeNull();
+    expect([...page.querySelectorAll(".slot-grid > *")].map((one) => one.getAttribute("data-role") ?? one.className)).toEqual(["lead", "slots-scroll", "designer"]);
+    expect(text(page.querySelector("[aria-label='the lead slot'] .slot-band-title"))).toBe("Leads 0/5");
+    expect(texts(page, "div.slot-band[aria-label='the lead slot'] button")).toEqual(["Hire"]);
+    expect(text(page.querySelector("[aria-label='the image designer slot'] .slot-band-title"))).toBe("image designer 0/1");
+    expect(texts(page, "table.slots thead th")).toEqual(["Role", "critical", "complex", "standard", "light"]);
+    expect(page.querySelector("table.slots tbody tr")?.getAttribute("data-role")).toBe("worker");
     expect([...page.querySelectorAll("button")].some((one) => one.textContent === "Add a worker" || one.textContent === "Suggest a team")).toBe(false);
     expect(text(page.querySelector("form"))).not.toContain("copy of the project");
     expect(texts(page, ".dialog-actions button")).toEqual(["Cancel", "Start project"]);

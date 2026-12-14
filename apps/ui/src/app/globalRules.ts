@@ -166,3 +166,59 @@ export function rulesSetCall(saved: RulesByKey, drafts: Partial<RulesByKey>): Ru
   }
   return call.all === undefined && roles.length === 0 ? null : call;
 }
+
+/**
+ * Software Engineering Best Practices: the text "Use recommended rules" offers for a block, in
+ * the owner's approved wording, character for character. What all roles share stands once, in
+ * the block for all roles; each other block adds only what applies to its role. A block not
+ * named here (Researcher, Integrator) has none and is never filled. Once in a block the text
+ * is the person's own, like any they typed: nothing here is read again for it.
+ */
+export const RECOMMENDED_RULES: Readonly<Partial<RulesByKey>> = {
+  all: [
+    "- Favor simplicity, clarity and maintainability.",
+    "- Design modular, reusable and cohesive components with clear responsibilities.",
+    "- Prefer consistent patterns and standardized solutions across the project.",
+    "- Treat refactoring, simplification and optimization as part of everyday development.",
+    "- Eliminate duplication, dead code, obsolete implementations and unnecessary abstractions.",
+    "- Improve existing solutions whenever better approaches emerge.",
+    "- Focus on realistic use cases and failure scenarios. Avoid speculative complexity, unnecessary defensive programming and theoretical edge cases with no practical relevance. Account for rare failures when their impact is significant.",
+    "- Optimize where there is a tangible benefit.",
+    "- Write code that reads naturally and expresses its intent clearly.",
+    "- Leave the codebase cleaner, simpler and easier to understand than you found it.",
+    "- Independently investigate and verify information using available tools, documentation, knowledge bases and web search when useful. Respect explicit task restrictions.",
+  ].join("\n"),
+  chief:
+    "Maintain architectural and engineering consistency across the entire project. Identify systemic problems and initiate improvements when they provide lasting value.",
+  counsel:
+    "Challenge unnecessary complexity, technical debt and flawed assumptions, including those of the user and the team. Recommend simpler and more effective alternatives.",
+  lead: "Maintain consistency across related tasks and implementations. Identify opportunities to consolidate shared functionality and prevent architectural fragmentation.",
+  worker:
+    "Use meaningful names, straightforward control flow and well-structured code. Simplify existing implementations and remove obsolete code as part of your work.",
+  frontend: "Build reusable components and consistent interaction patterns. Continuously improve usability, accessibility, visual quality and responsiveness.",
+  architect:
+    "Design cohesive modules with clear boundaries and minimal coupling. Favor extensible designs grounded in actual requirements. Avoid premature abstractions.",
+  advisor: "Consider existing solutions before proposing new ones. Evaluate alternatives against simplicity, effectiveness, maintainability and long-term cost.",
+  reviewer:
+    "Identify unnecessary complexity, duplication, obsolete code and opportunities for simplification. Distinguish meaningful improvements from personal preferences.",
+  tester:
+    "Prioritize realistic workflows, regressions and meaningful failure scenarios. Write clear, reliable tests that verify observable behavior and survive internal refactoring.",
+  designer: "Maintain visual consistency, clarity and attention to detail across related assets.",
+};
+
+/**
+ * What a press of "Use recommended rules" stages, and nothing else: the recommended text for
+ * each block that is empty on the host and untouched here. A block the person has a draft for
+ * is touched, whatever the draft holds: typed text, a block cleared and not saved yet, or one
+ * typed in and emptied again. So a press replaces nothing, and a second press adds nothing.
+ */
+export function recommendedDrafts(saved: RulesByKey, drafts: Partial<RulesByKey>): Partial<RulesByKey> {
+  const out: Partial<RulesByKey> = {};
+  for (const { key } of RULE_ENTRIES) {
+    const text = RECOMMENDED_RULES[key];
+    if (text !== undefined && saved[key] === "" && drafts[key] === undefined) {
+      out[key] = text;
+    }
+  }
+  return out;
+}

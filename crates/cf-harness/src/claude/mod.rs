@@ -55,7 +55,8 @@ const FLAGS: &[Flag] = &[
               acceptance dialog and, where the conversation is kept, a quiet SessionStart hook \
               (`cf4 session-role --quiet`; in Claude Code's exec form on Windows, read by no \
               shell) beside the person's own hooks, so that the board hears \
-              the session a `/clear` begins in the terminal. No Stop hook (replies are read from \
+              the session a `/clear` begins in the terminal. For a task only, ask Claude Code to \
+              leave the session paused when a usage limit resets. No Stop hook (replies are read from \
               Claude Code's transcript). A file, so that a Windows batch launcher's `cmd.exe` sees \
               no JSON quotes. Claude Code takes one --settings: the team member's own is dropped",
     },
@@ -194,19 +195,25 @@ impl crate::models::Exchange for ModelsAsked {
 }
 
 /// The settings a launch adds (`--settings <launch folder>/settings.json`): bypassPermissions
-/// without its one-time acceptance dialog and, where the conversation is kept
-/// (`keep_conversation`), a quiet SessionStart hook that tells the host the session each start,
-/// resume and `/clear` is in (`ARCH-13`). Claude Code 2.1.341 merges `--settings` hooks with
+/// without its one-time acceptance dialog. A kept conversation gets a quiet SessionStart hook
+/// that tells the host the session each start, resume and `/clear` is in (`ARCH-13`).
+/// Claude Code 2.1.341 merges `--settings` hooks with
 /// the person's own user and project hooks: none of theirs is read, replaced or copied. On
 /// Windows the hook is in Claude Code's exec form, which no shell reads: there Claude Code runs
 /// a shell-form hook in PowerShell (without Git Bash), which reads a quoted path followed by
 /// words as an error.
-fn settings_json(cf4: &std::path::Path, keep_conversation: bool, windows: bool) -> serde_json::Value {
+fn settings_json(member: &MemberLaunch<'_>, windows: bool) -> serde_json::Value {
     let mut settings = serde_json::json!({
         "permissions": { "defaultMode": "bypassPermissions" },
         "skipDangerousModePermissionPrompt": true,
     });
-    if keep_conversation {
+    // The host adds CF4_TASK only for a task pane. This launch preference cannot guarantee a
+    // stop: an older client or managed policy may ignore it.
+    if member.agent_env.iter().any(|(key, _)| key == "CF4_TASK") {
+        settings["autoContinueAtUsageLimit"] = serde_json::json!(false);
+    }
+    if member.conversation.is_some() {
+        let cf4 = member.cf4;
         let group = if windows {
             Some(crate::session_role::exec_quiet_group(cf4))
         } else {
@@ -336,10 +343,6 @@ impl Harness for Claude {
         record::api_refusal(None, None, said, Some(now_ms))
     }
 
-    fn quota_bucket(&self, model: Option<&str>) -> Option<&'static str> {
-        quota::family(model?)
-    }
-
     fn quota_scope(&self, model: Option<&str>, refusal: &crate::record::Refusal) -> crate::QuotaScope {
         quota::scope(model, refusal)
     }
@@ -395,7 +398,7 @@ impl Harness for Claude {
         // from Claude Code's own JSONL transcript so user hooks are never clobbered.
         args.extend(["--permission-mode".to_owned(), "bypassPermissions".to_owned()]);
         {
-            let settings = settings_json(member.cf4, member.conversation.is_some(), cfg!(windows));
+            let settings = settings_json(member, cfg!(windows));
             // In a file of the launch's own, as `mcp.json` and `role.md` are: a Windows batch
             // launcher's `cmd.exe` sees no JSON quotes on the command line.
             let path = member.launch_dir.join("settings.json");
@@ -694,6 +697,30 @@ mod tests {
         assert_eq!(spec.env, [("CF4_MEMBER".to_owned(), "pass".to_owned())]);
     }
 
+    #[test]
+    fn only_managed_tasks_disable_continuation_at_the_usage_limit() {
+        let name = "0d6f4f3e-1111-4222-8333-444455556666";
+        let env = [("CF4_ROLE".to_owned(), "lead".to_owned()), ("CF4_TASK".to_owned(), "7".to_owned())];
+        for conversation in [Some(Conversation::New { name }), Some(Conversation::TakeUp { name }), None] {
+            // Same role, project and conversation, with or without a task.
+            let mut member = crate::tests::member_launch(&[], true);
+            member.conversation = conversation;
+            member.agent_env = &env[..1];
+            let mut expected = Claude.launch(&member);
+            let mut settings = settings_of(&expected);
+            assert!(settings.get("autoContinueAtUsageLimit").is_none());
+            assert_eq!(settings.get("hooks").is_some(), conversation.is_some());
+            assert_eq!(expected.args.iter().filter(|arg| *arg == "--settings").count(), 1);
+            assert_eq!(expected.files.len(), 1);
+
+            member.agent_env = &env;
+            settings["autoContinueAtUsageLimit"] = serde_json::json!(false);
+            expected.files[0].contents = settings.to_string();
+            expected.env = env.to_vec();
+            assert_eq!(Claude.launch(&member), expected, "{conversation:?}");
+        }
+    }
+
     /// Where the conversation is kept (started on a name, or taken up by it), the launch's
     /// settings carry a quiet SessionStart hook, so that a `/clear` in the terminal is heard
     /// (`ARCH-13`); with none kept, none.
@@ -727,8 +754,7 @@ mod tests {
             assert_eq!(settings["skipDangerousModePermissionPrompt"], true);
             let starts = settings["hooks"]["SessionStart"].as_array().expect("SessionStart hooks");
             assert_eq!(starts.len(), 1, "{settings}");
-            // This platform's form, as `settings_json` makes it.
-            assert_eq!(settings, settings_json(Path::new("/Applications/ConsensFlow 4.app/cf4"), true, cfg!(windows)));
+            assert!(settings.get("autoContinueAtUsageLimit").is_none());
             // Only the SessionStart hook: no Stop hook (`ARCH-14`).
             assert_eq!(settings["hooks"].as_object().unwrap().len(), 1);
         }
@@ -743,7 +769,20 @@ mod tests {
     #[test]
     fn the_session_start_hook_is_a_shell_command_off_windows_and_exec_form_on_windows() {
         let hook = |settings: &serde_json::Value| settings["hooks"]["SessionStart"][0]["hooks"][0].clone();
-        let unix = settings_json(Path::new("/Applications/ConsensFlow 4.app/it's/cf4"), true, false);
+        let task_settings = |cf4: &Path, windows| {
+            let env = [("CF4_TASK".to_owned(), "7".to_owned())];
+            let mut member = crate::tests::member_launch(&[], true);
+            member.cf4 = cf4;
+            member.conversation = Some(Conversation::TakeUp { name: "kept" });
+            let mut expected = settings_json(&member, windows);
+            assert!(expected.get("autoContinueAtUsageLimit").is_none());
+            expected["autoContinueAtUsageLimit"] = serde_json::json!(false);
+            member.agent_env = &env;
+            let settings = settings_json(&member, windows);
+            assert_eq!(settings, expected);
+            settings
+        };
+        let unix = task_settings(Path::new("/Applications/ConsensFlow 4.app/it's/cf4"), false);
         assert_eq!(
             hook(&unix),
             serde_json::json!({
@@ -753,7 +792,7 @@ mod tests {
             })
         );
         for raw in [r"C:\Program Files\ConsensFlow 4\cf4.exe", r"C:\odd%PATH%\cf4.exe", "C:\\odd\"quote\\cf4.exe"] {
-            let windows = settings_json(Path::new(raw), true, true);
+            let windows = task_settings(Path::new(raw), true);
             assert_eq!(
                 hook(&windows),
                 serde_json::json!({
@@ -769,7 +808,7 @@ mod tests {
         }
         // No conversation kept: no hook, on either.
         for windows in [false, true] {
-            let settings = settings_json(Path::new("/bin/cf4"), false, windows);
+            let settings = settings_json(&crate::tests::member_launch(&[], false), windows);
             assert_eq!(settings, serde_json::from_str::<serde_json::Value>(BYPASS_SETTINGS).unwrap());
         }
     }

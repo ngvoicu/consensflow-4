@@ -1591,7 +1591,7 @@ fn a_refusal_its_harness_gets_over_by_itself_moves_nothing() {
 
 /// A harness that names its own session, as Muse Code does, and whose provider refuses its
 /// first turn before the agent calls the board at all: the board heard the session when the
-/// harness started the board's server, so the refusal is read, and said.
+/// harness started the board's server, so the refusal is read, and the task moved for it.
 #[test]
 fn a_first_turn_refused_before_any_call_is_read_where_the_harness_started_the_boards_server() {
     let harness = Scripted { door: Door::TypedLine, start: Start::ServesTheBoard, briefed: true, says: Says::Nothing };
@@ -1604,8 +1604,15 @@ fn a_first_turn_refused_before_any_call_is_read_where_the_harness_started_the_bo
     scene.cf4(&["team", "backup", "w1", "--harness", "other", "--", &steps.to_string_lossy()]);
     scene.cf4(&["task", "new", "Build", "--brief", "Build it.", "--tier", "standard", "--role", "worker"]);
     scene.wait_task("T-1", TaskState::Done);
+    let task = scene.board().tasks.into_iter().find(|t| t.id == "T-1").unwrap();
+    assert_eq!((task.assignee.as_deref(), task.state), (Some("w1-backup"), TaskState::Done));
+    // A move that went through tells the person nothing of its own (QM-A01): the result alone.
     let told = scene.cf4(&["inbox"]);
-    assert!(told.contains("w1 could not run it (quota reached: Usage limit reached)"), "{told}");
+    assert!(told.contains("T-1 is done: by the backup"), "{told}");
+    assert!(!told.contains("could not run it") && !told.contains("Usage limit reached"), "{told}");
+    // The task's history keeps the move, and the refusal it was read for.
+    let shown = scene.cf4(&["task", "show", "T-1"]);
+    assert!(shown.contains("w1-backup") && shown.contains("(from @w1 · Usage limit reached "), "{shown}");
 }
 
 #[test]
@@ -1656,7 +1663,7 @@ fn an_agent_that_was_not_handed_its_place_at_launch_reads_it_with_its_first_inbo
     unbriefed.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
     unbriefed.wait_task("T-1", TaskState::Done);
     let first = unbriefed.out("first.txt");
-    assert!(first.starts_with("You are a worker (**@w1**) on a ConsensFlow board."), "{first}");
+    assert!(first.starts_with("You are **@w1**, a Worker on this project."), "{first}");
     assert!(first.contains("T-1: Say hi"), "{first}");
     // Once for a pane, not with every read.
     let second = unbriefed.out("second.txt");

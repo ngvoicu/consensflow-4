@@ -553,6 +553,12 @@ pub struct MemberView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub board_links: Option<Vec<BoardLinkView>>,
+    /// Its own limit, as the host knows it (`QM-07`). `None`, and left off the wire, when it has
+    /// none; an older host never sends it, and is read by `cooldown_reason` and
+    /// `cooldown_until_ms`, which are still sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub limit: Option<LimitView>,
 }
 
 /// One terminal's board link, as the Board shows it (`BC-12`): what the board knows of that
@@ -642,6 +648,11 @@ pub struct TerminalView {
     pub status: Option<Osc7501Record>,
     /// Why it is not getting on, when it is not: as `MemberView::held` says it of a member.
     pub held: Option<String>,
+    /// The member a move of its task waits for its turn to end to go to: a worker task's
+    /// pending "After turn" move, as the host keeps it (`QM-07`). An older host never sends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub moving_to: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -694,6 +705,183 @@ pub struct TaskView {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub answer_queued: bool,
+    /// The refused attempt this task carries (`QM-07`): its current assignee's own, or else the
+    /// one it was moved away from onto that assignee. An older host never sends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub refusal: Option<TaskRefusalView>,
+}
+
+/// What a member's limit is (`QM-07`): `usage` and `credit` from an attempt of its own that its
+/// provider refused; `rate` from its task terminal's live rate-limit error; `model`, `errors`
+/// and `legacy` (a hold the board does not recognise) from a board pause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum LimitKind {
+    Usage,
+    Credit,
+    Rate,
+    Model,
+    Errors,
+    Legacy,
+}
+
+/// Why a member is limited, as the host knows it (`QM-07`). Only on the member whose own attempt
+/// was refused, whose task terminal is rate limited now, or that holds a model, repeated-errors or
+/// unrecognised hold; never on a sibling, nor on a backup for taking a moved task over. A window
+/// words it, and works nothing out from it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct LimitView {
+    pub kind: LimitKind,
+    /// The host's fixed words ("Fable limit reached", "Out of credit"), never the provider's text.
+    pub heading: String,
+    /// Milliseconds since epoch when this member's own attempt was refused: `usage` and `credit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub at_ms: Option<u64>,
+    /// The task whose attempt was refused, or whose terminal is rate limited (`T-<n>`). None for a
+    /// standing seat's own terminal, and for a pause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub task: Option<String>,
+    /// Milliseconds since epoch when the provider said it resets: only where its record, status
+    /// line or usage command stated it. No time is made up for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub provider_reset_ms: Option<u64>,
+    /// Milliseconds since epoch when a model, repeated-errors or unrecognised hold ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub pause_until_ms: Option<u64>,
+    /// What the host did with the refused attempt, as it recorded it: `usage` and `credit` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub coverage: Option<Coverage>,
+    /// What its slot does with its next new task, from the board's slot rule.
+    pub next: NextTry,
+}
+
+/// What the host did with a refused attempt (`QM-07`), as it recorded it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "state", rename_all = "camelCase")]
+#[ts(export)]
+pub enum Coverage {
+    /// The task stays with this member, not running.
+    Held { why: HeldWhy },
+    /// Staged: the move to `to` waits for the outgoing terminal's confirmed stop.
+    Moving { to: String },
+    /// The outgoing terminal did not confirm its stop: nothing moved to `to`.
+    Blocked { to: String },
+    /// The move to `to` is done. `by` names who asked for it (`you` for the person); none when
+    /// the board moved it.
+    Moved {
+        to: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        by: Option<String>,
+    },
+    /// A lead's seat runs its backup's runs now; the refused runs are on `runsOn`.
+    Swapped {
+        #[serde(rename = "runsOn")]
+        runs_on: String,
+    },
+}
+
+/// Why a refused task is held with its member (`QM-07`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "reason", rename_all = "camelCase")]
+#[ts(export)]
+pub enum HeldWhy {
+    NoBackup,
+    BackupLeft,
+    BackupStopped,
+    /// The backup holds `task` (`T-<n>`).
+    BackupBusy {
+        task: String,
+    },
+    /// The backup's own hold, by its kind only: its stored text is never shown.
+    BackupHeld {
+        hold: BackupHold,
+    },
+    AlreadyMoved,
+    AlreadySwapped,
+    /// Its stop was confirmed, and a pause, a Stop or the host closing kept the move to `to`
+    /// from being completed.
+    MoveNotCommitted {
+        to: String,
+    },
+}
+
+/// The kind of a backup's own hold that keeps a task from moving to it (`QM-07`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum BackupHold {
+    Model,
+    Errors,
+    Other,
+}
+
+/// What a member's slot does with its next new task (`QM-07`), from the board's slot rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+#[ts(export)]
+pub enum NextTry {
+    /// Its next new task tries this member first.
+    TriesFirst,
+    /// New tasks wait until `on` finishes `task`.
+    AfterTask { task: String, on: String },
+    /// New tasks wait until the held `task` is reassigned, resumed or cancelled.
+    AfterHeld { task: String },
+    /// It takes no new task now: stopped, left, its project paused, or its slot runs another.
+    NotRunning,
+}
+
+/// The refused attempt a task carries (`QM-07`): on a moved task, its origin; on a held one,
+/// what marks it as one that can be given to another member.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TaskRefusalView {
+    /// The member whose attempt was refused.
+    pub member: String,
+    /// The host's fixed words, as in [`LimitView::heading`].
+    pub heading: String,
+    /// Milliseconds since epoch when that attempt was refused.
+    #[ts(type = "number")]
+    pub at_ms: u64,
+    pub coverage: Coverage,
+}
+
+/// What came of moving one task to a backup (`QM-07`). `to` is the member it was asked to go to;
+/// `assignee` is who holds it as the ledger says when the reply is made. They differ while it
+/// waits, is blocked or is not eligible; neither is worked out from the other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct MoveView {
+    pub task: String,
+    pub to: String,
+    pub assignee: String,
+    pub outcome: MoveOutcome,
+    /// Why it did not move, in the host's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub why: Option<String>,
+}
+
+/// What came of one task's move (`QM-07`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum MoveOutcome {
+    Moved,
+    AfterTurn,
+    Blocked,
+    NotEligible,
 }
 
 /// Why a `Lined` task waiting on a role/tier slot (or assigned member) has not started yet.
@@ -1409,6 +1597,12 @@ pub enum BoardReply {
     /// for its turn to end (`member.switching_to` says to what).
     MemberSwitched {
         member: MemberView,
+        /// What came of each of a worker's tasks its backup was asked to take (`QM-07`), as the
+        /// host did it. Empty, and left off the wire, for a Lead's swap and for a switch of what
+        /// a member runs on; an older host never sends it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<MoveView>>", optional)]
+        moves: Vec<MoveView>,
     },
     /// What a member runs on was changed. It runs on it from its next start: `member.running`
     /// says whether a terminal started before is still up, and `member.restarts_at_rest`
@@ -2068,5 +2262,313 @@ mod tests {
             serde_json::json!({"task": "T-9", "state": "lost", "sinceMs": -1, "action": "none"})
         )
         .is_err());
+    }
+
+    /// `QM-07`: a member's limit, a task's refusal and a terminal's "After turn" move are
+    /// additive: left off the wire when there are none, and read as none from an older host. Every
+    /// kind, coverage, held reason, next try and move outcome goes both ways in the words its
+    /// TypeScript names, with times past 2^32; unknown words are refused, not guessed.
+    #[test]
+    fn quota_facts_are_additive_and_every_shape_round_trips() {
+        use serde_json::{from_value, json, to_value};
+        let words = |ts: String| -> Vec<String> { ts.split('"').skip(1).step_by(2).map(str::to_owned).collect() };
+        let config = ts_rs::Config::new();
+
+        // Views from an older host: none of the three fields, or `null`.
+        let member = json!({
+            "name": "w3", "role": "worker", "tier": "standard", "harness": "codex", "model": null,
+            "args": [], "paneId": null, "running": false, "status": null, "unread": 0, "held": null,
+            "stopped": false, "cooldownReason": "quota reached", "cooldownUntilMs": 1_765_500_000_000_u64
+        });
+        let terminal = json!({"task": "T-9", "paneId": "pane-9", "running": true, "status": null, "held": null});
+        let task = json!({
+            "id": "T-9", "title": "Build", "state": "working", "assignee": "w3", "result": null,
+            "changedAtMs": 1, "checked": null, "routed": null
+        });
+        let old: MemberView = from_value(member.clone()).unwrap();
+        let old_terminal: TerminalView = from_value(terminal.clone()).unwrap();
+        let old_task: TaskView = from_value(task.clone()).unwrap();
+        assert_eq!((&old.limit, &old_terminal.moving_to, &old_task.refusal), (&None, &None, &None));
+        assert_eq!(old.cooldown_reason.as_deref(), Some("quota reached"));
+        assert!(to_value(&old).unwrap().get("limit").is_none());
+        assert!(to_value(&old_terminal).unwrap().get("movingTo").is_none());
+        assert!(to_value(&old_task).unwrap().get("refusal").is_none());
+        let mut null = member;
+        null["limit"] = serde_json::Value::Null;
+        assert_eq!(from_value::<MemberView>(null).unwrap().limit, None);
+        let mut null = terminal;
+        null["movingTo"] = serde_json::Value::Null;
+        assert_eq!(from_value::<TerminalView>(null).unwrap().moving_to, None);
+        let mut null = task;
+        null["refusal"] = serde_json::Value::Null;
+        assert_eq!(from_value::<TaskView>(null).unwrap().refusal, None);
+
+        // The unit words, each both ways, and as its TypeScript names them.
+        let kinds = [
+            (LimitKind::Usage, "usage"),
+            (LimitKind::Credit, "credit"),
+            (LimitKind::Rate, "rate"),
+            (LimitKind::Model, "model"),
+            (LimitKind::Errors, "errors"),
+            (LimitKind::Legacy, "legacy"),
+        ];
+        let holds = [(BackupHold::Model, "model"), (BackupHold::Errors, "errors"), (BackupHold::Other, "other")];
+        let outcomes = [
+            (MoveOutcome::Moved, "moved"),
+            (MoveOutcome::AfterTurn, "afterTurn"),
+            (MoveOutcome::Blocked, "blocked"),
+            (MoveOutcome::NotEligible, "notEligible"),
+        ];
+        for (kind, word) in kinds {
+            assert_eq!((to_value(kind).unwrap(), from_value::<LimitKind>(json!(word)).unwrap()), (json!(word), kind));
+        }
+        for (hold, word) in holds {
+            assert_eq!((to_value(hold).unwrap(), from_value::<BackupHold>(json!(word)).unwrap()), (json!(word), hold));
+        }
+        for (outcome, word) in outcomes {
+            assert_eq!(to_value(outcome).unwrap(), json!(word));
+            assert_eq!(from_value::<MoveOutcome>(json!(word)).unwrap(), outcome);
+        }
+        assert_eq!(words(LimitKind::inline(&config)), kinds.map(|(_, word)| word));
+        assert_eq!(words(BackupHold::inline(&config)), holds.map(|(_, word)| word));
+        assert_eq!(words(MoveOutcome::inline(&config)), outcomes.map(|(_, word)| word));
+        for unknown in ["Usage", "quota", "", "after_turn"] {
+            assert!(from_value::<LimitKind>(json!(unknown)).is_err(), "{unknown}");
+            assert!(from_value::<MoveOutcome>(json!(unknown)).is_err(), "{unknown}");
+        }
+
+        // Each coverage, with each held reason, and each next try: exactly these objects.
+        let held = |why: HeldWhy| Coverage::Held { why };
+        let coverages = [
+            (held(HeldWhy::NoBackup), json!({"state": "held", "why": {"reason": "noBackup"}})),
+            (held(HeldWhy::BackupLeft), json!({"state": "held", "why": {"reason": "backupLeft"}})),
+            (held(HeldWhy::BackupStopped), json!({"state": "held", "why": {"reason": "backupStopped"}})),
+            (
+                held(HeldWhy::BackupBusy { task: "T-11".to_owned() }),
+                json!({"state": "held", "why": {"reason": "backupBusy", "task": "T-11"}}),
+            ),
+            (
+                held(HeldWhy::BackupHeld { hold: BackupHold::Errors }),
+                json!({"state": "held", "why": {"reason": "backupHeld", "hold": "errors"}}),
+            ),
+            (held(HeldWhy::AlreadyMoved), json!({"state": "held", "why": {"reason": "alreadyMoved"}})),
+            (held(HeldWhy::AlreadySwapped), json!({"state": "held", "why": {"reason": "alreadySwapped"}})),
+            (
+                held(HeldWhy::MoveNotCommitted { to: "w1-b".to_owned() }),
+                json!({"state": "held", "why": {"reason": "moveNotCommitted", "to": "w1-b"}}),
+            ),
+            (Coverage::Moving { to: "w1-b".to_owned() }, json!({"state": "moving", "to": "w1-b"})),
+            (Coverage::Blocked { to: "w1-b".to_owned() }, json!({"state": "blocked", "to": "w1-b"})),
+            (Coverage::Moved { to: "fe2-b".to_owned(), by: None }, json!({"state": "moved", "to": "fe2-b"})),
+            (
+                Coverage::Moved { to: "w4".to_owned(), by: Some("chief".to_owned()) },
+                json!({"state": "moved", "to": "w4", "by": "chief"}),
+            ),
+            (Coverage::Swapped { runs_on: "lead1-b".to_owned() }, json!({"state": "swapped", "runsOn": "lead1-b"})),
+        ];
+        for (coverage, value) in &coverages {
+            assert_eq!(&to_value(coverage).unwrap(), value);
+            assert_eq!(&from_value::<Coverage>(value.clone()).unwrap(), coverage);
+        }
+        let nexts = [
+            (NextTry::TriesFirst, json!({"kind": "triesFirst"})),
+            (
+                NextTry::AfterTask { task: "T-21".to_owned(), on: "fe2-b".to_owned() },
+                json!({"kind": "afterTask", "task": "T-21", "on": "fe2-b"}),
+            ),
+            (NextTry::AfterHeld { task: "T-9".to_owned() }, json!({"kind": "afterHeld", "task": "T-9"})),
+            (NextTry::NotRunning, json!({"kind": "notRunning"})),
+        ];
+        for (next, value) in &nexts {
+            assert_eq!(&to_value(next).unwrap(), value);
+            assert_eq!(&from_value::<NextTry>(value.clone()).unwrap(), next);
+        }
+        for refused in [
+            json!({"state": "Held", "why": {"reason": "noBackup"}}),
+            json!({"state": "moved"}),
+            json!({"state": "swapped", "runs_on": "lead1-b"}),
+            json!({"state": "held", "why": {"reason": "backupHeld", "hold": "usage"}}),
+        ] {
+            assert!(from_value::<Coverage>(refused.clone()).is_err(), "{refused}");
+        }
+        assert!(from_value::<NextTry>(json!({"kind": "afterTask", "task": "T-1"})).is_err());
+
+        // The automatic move's snapshot on its member: a usage refusal with its stated reset.
+        let moved = LimitView {
+            kind: LimitKind::Usage,
+            heading: "Fable limit reached".to_owned(),
+            at_ms: Some(1_765_500_000_000),
+            task: Some("T-21".to_owned()),
+            provider_reset_ms: Some(1_765_512_000_000),
+            pause_until_ms: None,
+            coverage: Some(Coverage::Moved { to: "fe2-b".to_owned(), by: None }),
+            next: NextTry::AfterTask { task: "T-21".to_owned(), on: "fe2-b".to_owned() },
+        };
+        let limited = MemberView { limit: Some(moved), ..old };
+        let value = to_value(&limited).unwrap();
+        assert_eq!(
+            value["limit"],
+            json!({
+                "kind": "usage", "heading": "Fable limit reached", "atMs": 1_765_500_000_000_u64, "task": "T-21",
+                "providerResetMs": 1_765_512_000_000_u64,
+                "coverage": {"state": "moved", "to": "fe2-b"},
+                "next": {"kind": "afterTask", "task": "T-21", "on": "fe2-b"}
+            })
+        );
+        assert_eq!(value["cooldownReason"], json!("quota reached"), "the legacy fields are still sent");
+        assert_eq!(from_value::<MemberView>(value).unwrap(), limited);
+
+        // A live rate limit: its task alone, no coverage and no time. A pause: its end alone.
+        let rate = LimitView {
+            kind: LimitKind::Rate,
+            heading: "Rate limited by provider".to_owned(),
+            at_ms: None,
+            task: Some("T-9".to_owned()),
+            provider_reset_ms: None,
+            pause_until_ms: None,
+            coverage: None,
+            next: NextTry::AfterTask { task: "T-9".to_owned(), on: "w3".to_owned() },
+        };
+        let rate_value = json!({
+            "kind": "rate", "heading": "Rate limited by provider", "task": "T-9",
+            "next": {"kind": "afterTask", "task": "T-9", "on": "w3"}
+        });
+        let pause = LimitView {
+            kind: LimitKind::Model,
+            heading: "Model unavailable".to_owned(),
+            at_ms: None,
+            task: None,
+            provider_reset_ms: None,
+            pause_until_ms: Some(1_765_586_400_000),
+            coverage: None,
+            next: NextTry::NotRunning,
+        };
+        let pause_value = json!({
+            "kind": "model", "heading": "Model unavailable", "pauseUntilMs": 1_765_586_400_000_u64,
+            "next": {"kind": "notRunning"}
+        });
+        for (limit, value) in [(rate, rate_value), (pause, pause_value)] {
+            assert_eq!(to_value(&limit).unwrap(), value);
+            assert_eq!(from_value::<LimitView>(value).unwrap(), limit);
+        }
+        assert!(from_value::<LimitView>(json!({"kind": "rate", "heading": "Rate limited by provider"})).is_err());
+
+        // A task's refusal, a terminal's "After turn" move and a move's reply.
+        let refusal = TaskRefusalView {
+            member: "fe2".to_owned(),
+            heading: "Fable limit reached".to_owned(),
+            at_ms: 1_765_500_000_000,
+            coverage: Coverage::Moved { to: "fe2-b".to_owned(), by: None },
+        };
+        let carried = TaskView { refusal: Some(refusal), ..old_task };
+        let value = to_value(&carried).unwrap();
+        assert_eq!(
+            value["refusal"],
+            json!({
+                "member": "fe2", "heading": "Fable limit reached", "atMs": 1_765_500_000_000_u64,
+                "coverage": {"state": "moved", "to": "fe2-b"}
+            })
+        );
+        assert_eq!(from_value::<TaskView>(value).unwrap(), carried);
+        let waiting = TerminalView { moving_to: Some("w1-b".to_owned()), ..old_terminal };
+        let value = to_value(&waiting).unwrap();
+        assert_eq!(value["movingTo"], json!("w1-b"));
+        assert_eq!(from_value::<TerminalView>(value).unwrap(), waiting);
+        let reply = MoveView {
+            task: "T-9".to_owned(),
+            to: "w1-b".to_owned(),
+            assignee: "w1".to_owned(),
+            outcome: MoveOutcome::Blocked,
+            why: Some("its terminal did not confirm its stop".to_owned()),
+        };
+        let value = to_value(&reply).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "task": "T-9", "to": "w1-b", "assignee": "w1", "outcome": "blocked",
+                "why": "its terminal did not confirm its stop"
+            })
+        );
+        assert_eq!(from_value::<MoveView>(value).unwrap(), reply);
+        let pending = json!({"task": "T-9", "to": "w1-b", "assignee": "w1", "outcome": "afterTurn"});
+        let read: MoveView = from_value(pending.clone()).unwrap();
+        assert_eq!((read.why.as_deref(), to_value(&read).unwrap()), (None, pending));
+    }
+
+    /// `QM-07`, `QM-A19`: a switch reply carries each move as the host sent it, the backup asked
+    /// for apart from the assignee recorded. A reply with none, a Lead's swap or an older host's,
+    /// is on the wire exactly as before, and reads as none.
+    #[test]
+    fn a_switch_reply_carries_each_move_and_an_older_one_reads_as_none() {
+        use serde_json::{from_value, json, to_value};
+        let member = json!({
+            "name": "w1", "role": "worker", "tier": "standard", "harness": "codex", "model": null,
+            "args": [], "paneId": null, "running": false, "status": null, "unread": 0, "held": null,
+            "stopped": false, "cooldownReason": null, "cooldownUntilMs": null
+        });
+        let view: MemberView = from_value(member.clone()).unwrap();
+        let shown = to_value(&view).unwrap();
+
+        // An older host's reply, and a Lead's swap from this one: no `moves`, either way.
+        let older = json!({"reply": "memberSwitched", "member": member});
+        let read: BoardReply = from_value(older).unwrap();
+        assert_eq!(read, BoardReply::MemberSwitched { member: view.clone(), moves: Vec::new() });
+        assert_eq!(to_value(&read).unwrap(), json!({"reply": "memberSwitched", "member": shown}));
+        let empty = json!({"reply": "memberSwitched", "member": shown, "moves": []});
+        assert_eq!(from_value::<BoardReply>(empty).unwrap(), read);
+
+        // Each outcome: the target is the backup asked for, the assignee whoever the ledger said.
+        let moves = vec![
+            MoveView {
+                task: "T-1".to_owned(),
+                to: "w1-b".to_owned(),
+                assignee: "w1-b".to_owned(),
+                outcome: MoveOutcome::Moved,
+                why: None,
+            },
+            MoveView {
+                task: "T-2".to_owned(),
+                to: "w1-b".to_owned(),
+                assignee: "w1".to_owned(),
+                outcome: MoveOutcome::AfterTurn,
+                why: None,
+            },
+            MoveView {
+                task: "T-3".to_owned(),
+                to: "w1-b".to_owned(),
+                assignee: "w1".to_owned(),
+                outcome: MoveOutcome::Blocked,
+                why: Some("its terminal could not be confirmed stopped".to_owned()),
+            },
+            MoveView {
+                task: "T-4".to_owned(),
+                to: "w1-b".to_owned(),
+                assignee: "w1".to_owned(),
+                outcome: MoveOutcome::NotEligible,
+                why: None,
+            },
+        ];
+        let reply = BoardReply::MemberSwitched { member: view, moves };
+        let wire = json!({
+            "reply": "memberSwitched",
+            "member": shown,
+            "moves": [
+                {"task": "T-1", "to": "w1-b", "assignee": "w1-b", "outcome": "moved"},
+                {"task": "T-2", "to": "w1-b", "assignee": "w1", "outcome": "afterTurn"},
+                {
+                    "task": "T-3", "to": "w1-b", "assignee": "w1", "outcome": "blocked",
+                    "why": "its terminal could not be confirmed stopped"
+                },
+                {"task": "T-4", "to": "w1-b", "assignee": "w1", "outcome": "notEligible"}
+            ]
+        });
+        assert_eq!(to_value(&reply).unwrap(), wire);
+        assert_eq!(from_value::<BoardReply>(wire).unwrap(), reply);
+
+        // Its TypeScript: optional, since an older host leaves it off (its doc comes between).
+        let ts = BoardReply::decl(&ts_rs::Config::new());
+        let (_, switched) = ts.split_once(r#"{ "reply": "memberSwitched", member: MemberView, "#).unwrap();
+        let (switched, _) = switched.split_once(r#" } | { "reply": "memberChanged""#).unwrap();
+        assert!(switched.ends_with("\nmoves?: Array<MoveView>,"), "{switched}");
     }
 }

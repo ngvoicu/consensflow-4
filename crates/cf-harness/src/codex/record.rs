@@ -365,11 +365,15 @@ fn failure(text: &str) -> crate::record::TurnFailure {
         let at_ms = || text_of(Some(&line), "timestamp").and_then(iso_ms);
         match (text_of(Some(&line), "type"), text_of(payload, "type")) {
             (Some("event_msg"), Some("token_count")) => {
-                if let Some(now) = field(payload, "rate_limits").filter(|now| now.is_object()) {
-                    limits = Some(now.clone());
-                }
+                limits = field(payload, "rate_limits").filter(|now| now.is_object()).cloned();
             }
-            (Some("event_msg"), Some("task_started")) => {
+            (Some("response_item"), Some("message")) if text_of(payload, "role") == Some("user") => {
+                limits = None;
+                last = crate::record::TurnFailure::default();
+                errored_this_turn = false;
+            }
+            (Some("event_msg"), Some("task_started" | "user_message")) => {
+                limits = None;
                 last = crate::record::TurnFailure::default();
                 errored_this_turn = false;
             }
@@ -381,14 +385,16 @@ fn failure(text: &str) -> crate::record::TurnFailure {
                 last.erred(text_of(payload, "message").unwrap_or_default(), at_ms());
                 errored_this_turn = true;
             }
-            (Some("event_msg"), Some("task_complete")) => match field(payload, "error").filter(|e| !e.is_null()) {
-                Some(error) => {
+            (Some("event_msg"), Some("task_complete")) => {
+                if let Some(error) = field(payload, "error").filter(|e| !e.is_null()) {
                     last.refusal = refused(Some(error), at_ms(), limits.as_ref());
                     last.erred(text_of(Some(error), "message").unwrap_or_default(), at_ms());
+                } else if !errored_this_turn {
+                    last = crate::record::TurnFailure::default();
                 }
-                None if errored_this_turn => {}
-                None => last = crate::record::TurnFailure::default(),
-            },
+                limits = None;
+                errored_this_turn = false;
+            }
             // The agent said something after it: the turn went on.
             (Some("event_msg"), Some("agent_message")) | (Some("response_item"), Some("message"))
                 if text_of(payload, "role").is_none_or(|role| role == "assistant") =>
@@ -411,7 +417,7 @@ fn refused(error: Option<&Value>, at_ms: Option<u64>, limits: Option<&Value>) ->
         refused,
         said: crate::record::one_line(words),
         at_ms,
-        resets_at_ms: if refused == crate::record::Refused::Quota { fullest_reset(limits) } else { None },
+        resets_at_ms: if refused == crate::record::Refused::Usage { fullest_reset(limits) } else { None },
     })
 }
 
@@ -425,16 +431,20 @@ fn error_code(info: Option<&Value>) -> Option<&str> {
     }
 }
 
-/// When the fuller of the two windows of Codex's rate limits resets, in milliseconds.
+/// A reset needs a full window from this turn. Never borrow the other
+/// window's reset if the full one has none, or guess between two full ones.
 fn fullest_reset(limits: Option<&Value>) -> Option<u64> {
-    ["primary", "secondary"]
-        .into_iter()
-        .filter_map(|window| field(limits, window))
-        .filter_map(|window| {
-            Some((field(Some(window), "used_percent")?.as_f64()?, field(Some(window), "resets_at")?.as_u64()?))
-        })
-        .reduce(|fullest, next| if next.0 > fullest.0 { next } else { fullest })
-        .map(|(_, seconds)| seconds.saturating_mul(1000))
+    let mut full = ["primary", "secondary"].into_iter().filter(|name| {
+        field(field(limits, name), "used_percent").and_then(Value::as_f64).is_some_and(|used| used >= 100.0)
+    });
+    let name = match text_of(limits, "rate_limit_reached_type") {
+        Some(reached) => full.find(|name| *name == reached)?,
+        None => {
+            let only = full.next()?;
+            full.next().is_none().then_some(only)?
+        }
+    };
+    field(field(limits, name), "resets_at")?.as_u64()?.checked_mul(1000).filter(|ms| *ms > 0)
 }
 
 #[cfg(test)]
@@ -735,7 +745,7 @@ mod tests {
         let read = refusal(&text(&[full.clone(), limit.clone()])).unwrap();
         assert_eq!(
             (read.refused, read.at_ms, read.resets_at_ms, read.said.as_str()),
-            (Refused::Quota, iso_ms(at), Some(1_793_640_000_000), "You've hit your usage limit.")
+            (Refused::Usage, iso_ms(at), Some(1_793_640_000_000), "You've hit your usage limit.")
         );
         // A later turn that ended well: none.
         assert_eq!(refusal(&text(&[full.clone(), limit, ended(None, "2026-12-03T11:00:00.000Z")])), None);
@@ -764,7 +774,7 @@ mod tests {
         let read = refusal(&text(&[full.clone(), limit.clone(), ended(None, at)])).unwrap();
         assert_eq!(
             (read.refused, read.at_ms, read.resets_at_ms, read.said.as_str()),
-            (Refused::Quota, iso_ms(at), Some(1_793_640_000_000), "You've hit your usage limit.")
+            (Refused::Usage, iso_ms(at), Some(1_793_640_000_000), "You've hit your usage limit.")
         );
         // Each spend limit of the account's, by its code: credits, with no reset.
         for code in
@@ -776,7 +786,7 @@ mod tests {
         }
         // A code that carries more is read by its name.
         let carried = error_event(json!({"usage_limit_exceeded": {"plan": "plus"}}), "Limit.", at);
-        assert_eq!(refusal(&text(&[carried])).map(|r| r.refused), Some(Refused::Quota));
+        assert_eq!(refusal(&text(&[carried])).map(|r| r.refused), Some(Refused::Usage));
         // One session's own budget is no account's limit.
         let budget = error_event(json!("session_budget_exceeded"), "This session has exceeded its budget.", at);
         assert_eq!(refusal(&text(&[full.clone(), budget, ended(None, at)])), None);
@@ -818,7 +828,7 @@ mod tests {
         // A refusal, and an error after it in the same turn that is none: still that refusal.
         let limit = error_event(json!("usage_limit_exceeded"), "You've hit your usage limit.", at);
         let both = [started(at), limit, dropped.clone(), ended(None, at)];
-        assert_eq!(crate::Codex.record_refusal(&text(&both)).map(|r| r.refused), Some(crate::record::Refused::Quota));
+        assert_eq!(crate::Codex.record_refusal(&text(&both)).map(|r| r.refused), Some(crate::record::Refused::Usage));
         assert_eq!(
             crate::Codex.record_turn_error(&text(&both)).map(|e| e.said),
             Some("stream disconnected password: hunter2hunter2".to_owned())
@@ -877,5 +887,38 @@ mod tests {
                 (Tool, "image_generation prompt: A red fox in the snow"),
             ]
         );
+    }
+
+    #[test]
+    fn qm_codex_refusal() {
+        use crate::Harness as _;
+        let log = include_str!("../../tests/fixtures/records/quota/codex.jsonl");
+        let read = crate::Codex.record_refusal(log).unwrap();
+        assert_eq!(read.refused, crate::record::Refused::Usage);
+        assert_eq!((read.at_ms, read.resets_at_ms), (Some(1_796_140_800_000), Some(1_796_144_400_000)));
+        let prefix = log.lines().take(2).collect::<Vec<_>>().join("\n");
+        assert_eq!(refusal(&prefix), None);
+        let next = started("2026-12-01T16:00:00Z");
+        let error = log.lines().last().unwrap();
+        let user =
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":"Quota exhausted"}});
+        assert_eq!(refusal(&format!("{log}\n{user}")), None);
+        for boundary in [next, user, ended(None, "2026-12-01T16:00:00Z")] {
+            assert_eq!(refusal(&format!("{prefix}\n{boundary}\n{error}")).unwrap().resets_at_ms, None);
+        }
+        let rate = error_event(json!("rate_limit_exceeded"), "429 Too Many Requests", "2026-12-01T16:00:00Z");
+        let read = refusal(&format!("{prefix}\n{rate}")).unwrap();
+        assert_eq!((read.refused, read.resets_at_ms), (crate::record::Refused::Rate, None));
+        let snapshot = json!({"used_percent":100, "resets_at":1796144400});
+        for windows in [
+            json!({"primary":{"used_percent":100}, "secondary":{"used_percent":5,"resets_at":1}}),
+            json!({"primary":snapshot,"secondary":{"used_percent":100,"resets_at":1796148000}}),
+        ] {
+            let count = json!({"type":"event_msg","payload":{"type":"token_count","rate_limits":windows}});
+            assert_eq!(refusal(&format!("{count}\n{error}")).unwrap().resets_at_ms, None);
+        }
+        let tool =
+            json!({"type":"response_item","payload":{"type":"function_call_output","output":"Usage limit reached"}});
+        assert_eq!(refusal(&format!("{prefix}\n{tool}\n{}", answered("Quota exhausted"))), None);
     }
 }

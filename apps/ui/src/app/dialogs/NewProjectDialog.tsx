@@ -457,7 +457,7 @@ export function NewProjectDialog({
         <fieldset className="project-section">
           <legend>Leadership</legend>
           <p className="dialog-help">
-            Every project has one Chief of Staff and up to {COUNSEL_CAP} optional read-only Counsels (private advisors; drafts to Chief wait for your approval).
+            Every project has one Chief of Staff and up to {COUNSEL_CAP} optional Counsels (private advisors; project stays read-only; drafts to Chief wait for your approval).
           </p>
           <div className="leadership-grid leadership-grid-edit">
             <div className="leader-card" data-role="chief">
@@ -479,7 +479,7 @@ export function NewProjectDialog({
                   <div className="leader-card-head">
                     <div className="leader-card-title">
                       <span className="member-name">{label}</span>
-                      <span className="leader-badge">read-only</span>
+                      <span className="leader-badge">project read-only</span>
                     </div>
                     <button
                       type="button"
@@ -515,7 +515,7 @@ export function NewProjectDialog({
                       }
                       about={label}
                     />
-                    <p className="dialog-help">Read-only advisor. Drafts to Chief require your approval.</p>
+                    <p className="dialog-help">Private advisor; project stays read-only. Drafts to Chief wait for your approval.</p>
                   </div>
                 </div>
               );

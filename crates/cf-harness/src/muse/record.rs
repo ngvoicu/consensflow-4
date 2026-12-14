@@ -355,11 +355,14 @@ fn failure(text: &str) -> crate::record::TurnFailure {
                 refused,
                 said: crate::record::one_line(words),
                 at_ms: recorded_ms(&line),
-                resets_at_ms: if refused == crate::record::Refused::Quota { resets_at_ms(words) } else { None },
+                resets_at_ms: if refused == crate::record::Refused::Usage { resets_at_ms(words) } else { None },
             });
         };
         match (text_of(event, "kind"), text_of(event, "terminal")) {
-            (Some("started"), _) => failed_this_run = false,
+            (Some("started"), _) => {
+                last = crate::record::TurnFailure::default();
+                failed_this_run = false;
+            }
             (Some("assistant_message_committed"), _) => {
                 last = crate::record::TurnFailure::default();
                 failed_this_run = false;
@@ -797,7 +800,7 @@ mod tests {
         // A `failed` terminal that says nothing after a quota's intent: that refusal still.
         let quota = json!({"kind": "model_failure_terminal_intent", "reason": "API error 429: Subscription quota exhausted. (rate_limit_error)"});
         let refused = lines(&[started.clone(), quota, failed(Value::Null)]);
-        assert_eq!(crate::Muse.record_refusal(&refused).map(|r| r.refused), Some(crate::record::Refused::Quota));
+        assert_eq!(crate::Muse.record_refusal(&refused).map(|r| r.refused), Some(crate::record::Refused::Usage));
         assert!(crate::Muse.record_turn_error(&refused).is_some_and(|e| e.said.starts_with("API error 429")));
         // An answer, or a later run that ended well: cleared.
         let answered = json!({"kind": "assistant_message_committed", "message_id": "m9", "text": "Done."});
@@ -819,16 +822,16 @@ mod tests {
         // 2026-12-09T17:27:57Z.
         let resets = Some(1_796_837_277_000);
         let live = "API error 429 [request_id=[masked]]: Subscription quota exhausted. Your usage window resets at 2026-12-09T17:27:57Z. (rate_limit_error)";
-        assert_eq!(refused(live), (Refused::Quota, resets));
+        assert_eq!(refused(live), (Refused::Usage, resets));
         // The same time with an offset, and without `at`.
         assert_eq!(
             refused("API error 429: Usage limit reached; resets 2026-12-09T19:27:57+02:00, try later"),
-            (Refused::Quota, resets)
+            (Refused::Usage, resets)
         );
         // A later `reset` is read when an earlier one names no time.
         assert_eq!(
             refused("API error 429: Usage limit, reset soon. It resets at 2026-12-09T17:27:57Z."),
-            (Refused::Quota, resets)
+            (Refused::Usage, resets)
         );
         for words in [
             "API error 429: Subscription quota exhausted. (rate_limit_error)",
@@ -837,7 +840,7 @@ mod tests {
             "API error 429: Usage limit reached. It presets at 2026-12-09T17:27:57Z.",
             "API error 429: Usage limit reached. Your usage window resets at 1969-12-31T23:59:59Z.",
         ] {
-            assert_eq!(refused(words), (Refused::Quota, None), "{words}");
+            assert_eq!(refused(words), (Refused::Usage, None), "{words}");
         }
         let credits =
             "API error 402: Your credit balance is too low; it resets at 2026-12-09T17:27:57Z. (billing_error)";
@@ -964,5 +967,22 @@ mod tests {
         assert_eq!(log_status(&run(json!({"kind": "model_completed"}))), None);
         assert_eq!(log_status("not json"), None);
         assert_eq!(log_status(""), None);
+    }
+
+    #[test]
+    fn qm_muse_refusal() {
+        use crate::Harness as _;
+        let log = include_str!("../../tests/fixtures/records/quota/muse.jsonl");
+        let read = crate::Muse.record_refusal(log).unwrap();
+        assert_eq!(read.refused, crate::record::Refused::Usage);
+        assert_eq!((read.at_ms, read.resets_at_ms), (Some(1_796_140_800_000), Some(1_796_148_000_000)));
+        let rate = refusal(&log.replace("Subscription quota exhausted.", "Too many requests.")).unwrap();
+        assert_eq!((rate.refused, rate.resets_at_ms), (crate::record::Refused::Rate, None));
+        let credit = refusal(&log.replace("429", "402").replace("rate_limit_error", "billing_error")).unwrap();
+        assert_eq!((credit.refused, credit.resets_at_ms), (crate::record::Refused::Credits, None));
+        let started = run(json!({"kind":"started"}));
+        assert_eq!(refusal(&format!("{log}\n{started}")), None);
+        let answered = run(json!({"kind":"assistant_message_committed", "text":"Quota exhausted"}));
+        assert_eq!(refusal(&format!("{log}\n{answered}")), None);
     }
 }

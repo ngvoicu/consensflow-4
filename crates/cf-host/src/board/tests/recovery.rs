@@ -327,12 +327,12 @@ async fn a11_08_a_host_opening_the_store_revokes_every_grant_an_earlier_host_iss
     ));
 }
 
-/// A terminal in its harness's error, its spent quota's recovery set for `until`.
-fn errored_pane(pane_id: &str, until: Option<u64>) -> LivePane {
+/// A terminal in its harness's error, with the person's Try again for it taken (`due`) or not.
+fn errored_pane(pane_id: &str, due: bool) -> LivePane {
     let mut telling = Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0);
     telling.status(0, Some(ProgramState::Error));
     let mut live = dummy_live_pane(pane_id, "rg-q", telling);
-    live.quota_error_until_ms = until.map(EpochMs::from_raw);
+    live.quota_recover_now = due;
     live
 }
 
@@ -351,12 +351,8 @@ fn unread_in(rt: &BoardRuntime, p: &cf_ledger::Project, key: PaneKey) {
     assert!(rt.next_unread(key).is_some());
 }
 
-fn armed(rt: &BoardRuntime, key: PaneKey) -> Option<u64> {
-    rt.slots()
-        .get(&key)
-        .and_then(|slot| slot.live.as_ref())
-        .and_then(|live| live.quota_error_until_ms)
-        .map(EpochMs::as_u64)
+fn armed(rt: &BoardRuntime, key: PaneKey) -> bool {
+    rt.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| live.quota_recover_now)
 }
 
 fn latched(rt: &BoardRuntime, key: PaneKey) -> bool {
@@ -364,48 +360,38 @@ fn latched(rt: &BoardRuntime, key: PaneKey) -> bool {
 }
 
 #[test]
-fn only_a_spent_quota_sets_a_recovery_for_a_terminal_whose_error_stood() {
+fn no_refusal_but_an_unavailable_model_holds_its_member_and_none_sets_a_time() {
     use cf_harness::record::Refused as R;
-    let cooldown = Cooldown { until_ms: NOW_EPOCH.saturating_add_ms(5), reason: "spent", scope: QuotaScope::Bucket };
-    // At the reset its record said, whatever the member's rest is.
-    let reset = Some(NOW_EPOCH.saturating_add_ms(3_600_000));
-    assert_eq!(quota_recovery_at(Some(&refusal(R::Quota)), Some(cooldown), NOW_EPOCH), reset);
-    for refused in [R::Credits, R::ModelUnavailable] {
-        assert_eq!(quota_recovery_at(Some(&refusal(refused)), Some(cooldown), NOW_EPOCH), None, "{refused:?}");
+    for refused in [R::Rate, R::Usage, R::Credits] {
+        let refusal = refusal(refused);
+        assert_eq!(Refused::cooldown_until(&refusal, NOW_EPOCH), None, "{refused:?}");
+        assert_eq!(Refused::of(&refusal, NOW_EPOCH, QuotaScope::Bucket).cooldown(), None, "{refused:?}");
     }
-    // An error that is no provider's refusal.
-    assert_eq!(quota_recovery_at(None, None, NOW_EPOCH), None);
-    let quota = refusal(R::Quota);
-    let refused = Refused::of(&quota, NOW_EPOCH, QuotaScope::Bucket);
-    let rest = refused.cooldown();
-    assert_eq!(quota_recovery_at(Some(&quota), Some(rest), NOW_EPOCH), reset);
+    let gone = refusal(R::ModelUnavailable);
+    let until = NOW_EPOCH.saturating_add_ms(MODEL_UNAVAILABLE_HOLD_MS);
+    assert_eq!(Refused::cooldown_until(&gone, NOW_EPOCH), Some(until));
 }
 
 #[tokio::test]
-async fn a_terminal_left_in_a_quota_error_wakes_the_delivery_loop_with_nothing_in_line() {
+async fn a_terminal_left_in_its_error_never_wakes_the_delivery_loop_by_a_clock() {
     let tmp = tempfile::tempdir().unwrap();
-    let rt = bucket_runtime(tmp.path());
+    let rt = named_runtime(tmp.path());
     let base = Instant::now();
     assert_eq!(rt.next_delivery_deadline(UptimeMs::from_raw(1_000), base), None);
     // No task waits in line, and no rest holds any back.
     assert_eq!(rt.board.next_cooldown_expiry().unwrap(), None);
-    rt.slots().insert(
-        PaneKey::own(1),
-        TerminalSlot { live: Some(errored_pane("p1", Some(NOW + 5_000))), ..Default::default() },
-    );
-    let deadline = rt.next_delivery_deadline(UptimeMs::from_raw(1_000), base).unwrap();
-    let wait = deadline.saturating_duration_since(Instant::now());
-    assert!(wait > Duration::from_millis(4_000) && wait <= Duration::from_millis(5_000), "{wait:?}");
-    // A terminal in an error that set none does not wake it.
-    rt.slots().get_mut(&PaneKey::own(1)).unwrap().live.as_mut().unwrap().quota_error_until_ms = None;
+    rt.slots().insert(PaneKey::own(1), TerminalSlot { live: Some(errored_pane("p1", false)), ..Default::default() });
+    assert_eq!(rt.next_delivery_deadline(UptimeMs::from_raw(1_000), base), None);
+    // Nor one that Try again asked for: the pass that takes it is woken by the call itself.
+    rt.slots().get_mut(&PaneKey::own(1)).unwrap().live.as_mut().unwrap().quota_recover_now = true;
     assert_eq!(rt.next_delivery_deadline(UptimeMs::from_raw(1_000), base), None);
 }
 
 #[tokio::test]
-async fn a_quota_error_whose_rest_ended_is_recovered_once_and_only_where_work_waits() {
+async fn try_again_recovers_a_terminal_in_its_error_once_only_where_work_waits_and_no_clock_does() {
     let tmp = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::at(NOW));
-    let rt = make_runtime_with(tmp.path(), Arc::clone(&clock), vec![Arc::new(BucketHarness("shared", None))]);
+    let rt = make_runtime_with(tmp.path(), Arc::clone(&clock), vec![Arc::new(NamedHarness("shared"))]);
     let p = project_of(&rt, tmp.path(), "p");
     let paused = project_of(&rt, tmp.path(), "q");
     let worker = |project: &cf_ledger::Project, name: &str| {
@@ -420,183 +406,1416 @@ async fn a_quota_error_whose_rest_ended_is_recovered_once_and_only_where_work_wa
     let nothing_waits = worker(&p, "w5");
     rt.board.ledger().task_set_state(nothing_waits.task.unwrap(), cf_proto::TaskState::Waiting, 3).unwrap();
     let resting = worker(&p, "w6");
-    let later = worker(&p, "w7");
     let in_paused = worker(&paused, "w8");
-    for key in [due, unset, not_in_error, stopped, resting, later, in_paused] {
+    for key in [due, unset, not_in_error, stopped, resting, in_paused] {
         unread_in(&rt, if key == in_paused { &paused } else { &p }, key);
     }
     let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "shared", None, None);
     let lead_key = PaneKey::own(lead.id);
     unread_in(&rt, &p, lead_key);
     rt.board.ledger().member_set_stopped(stopped.member, true).unwrap();
-    rt.board.record_cooldown(resting.member, NOW + 60_000, "spent").unwrap();
+    rt.board.record_cooldown(resting.member, NOW + 60_000, REPEATED_ERRORS).unwrap();
     rt.set_paused(paused.id, true);
-    let at = |key: PaneKey, until: Option<u64>| {
-        let mut live = errored_pane(&format!("p{}", key.member), until);
+    let at = |key: PaneKey, due: bool| {
+        let mut live = errored_pane(&format!("p{}", key.member), due);
         if key == not_in_error {
             live.telling.status(1, Some(ProgramState::Idle));
         }
         rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
     };
     for key in [due, not_in_error, stopped, nothing_waits, resting, in_paused, lead_key] {
-        at(key, Some(NOW - 1));
+        at(key, true);
     }
-    at(unset, None);
-    at(later, Some(NOW + 1_000));
+    at(unset, false);
 
-    // A worker's task terminal and a lead's own, each tried once for its refusal.
+    // A worker's task terminal and a lead's own, each tried once for its Try again.
     let mut found = rt.quota_recoveries_due();
     found.sort_by_key(|(key, _)| key.member);
     let lead_pane = format!("p{}", lead.id);
     let due_pane = format!("p{}", due.member);
     assert_eq!(found, [(due, due_pane.clone()), (lead_key, lead_pane.clone())]);
-    // Taken, each that was due, whatever came of it; one still resting is looked at again when
-    // its rest ends; one not due yet is left as it is; one with nothing to read waits for what
-    // comes.
-    for key in [due, unset, not_in_error, stopped, nothing_waits, in_paused, lead_key] {
-        assert_eq!(armed(&rt, key), None, "{key:?}");
+    // Taken, each that was due, whatever came of it: one on an operative hold is not armed again;
+    // one with nothing to read waits for what comes.
+    for key in [due, unset, not_in_error, stopped, nothing_waits, in_paused, lead_key, resting] {
+        assert!(!armed(&rt, key), "{key:?}");
     }
-    for key in [due, unset, not_in_error, stopped, in_paused, lead_key, resting, later] {
+    for key in [due, unset, not_in_error, stopped, in_paused, lead_key, resting] {
         assert!(!latched(&rt, key), "{key:?}");
     }
     assert!(latched(&rt, nothing_waits));
-    assert_eq!(armed(&rt, resting), Some(NOW + 60_000));
-    assert_eq!(armed(&rt, later), Some(NOW + 1_000));
     assert_eq!(rt.quota_recoveries_due(), []);
     assert!(latched(&rt, nothing_waits));
 
-    // Its terminal is ended, only while it is still that pane, for the next pass to start it
-    // again on its conversation.
-    assert!(rt.recover_after_quota_rest(due, &due_pane));
-    assert!(rt.slots().get(&due).unwrap().live.is_none());
+    // Selection only. A terminal with no run of the board's (no pane, no grant of its own) is
+    // never taken as ended: it is left as it is. A real one's end and start: [`try_again_after_an_ordinary_error_ends_its_run_for_real_and_starts_it_once_on_its_conversation_observed`].
     assert!(!rt.recover_after_quota_rest(due, &due_pane));
-    rt.slots().get_mut(&lead_key).unwrap().live = Some(errored_pane("p-started-by-the-person", None));
+    assert_eq!(rt.slots().get(&due).unwrap().live.as_ref().unwrap().pane_id, due_pane);
+    rt.slots().get_mut(&lead_key).unwrap().live = Some(errored_pane("p-started-by-the-person", false));
     assert!(!rt.recover_after_quota_rest(lead_key, &lead_pane));
     assert_eq!(rt.slots().get(&lead_key).unwrap().live.as_ref().unwrap().pane_id, "p-started-by-the-person");
 
-    // Its rest over, the one still resting falls due then, as does the one set for later.
-    clock.advance(60_000);
-    let mut found = rt.quota_recoveries_due();
-    found.sort_by_key(|(key, _)| key.member);
-    assert_eq!(found, [(resting, format!("p{}", resting.member)), (later, format!("p{}", later.member))]);
+    // Its hold over, the one that was on it is not taken by a clock, nor is any other: nothing
+    // falls due without a new Try again (`QM-11`).
+    clock.advance(2 * HOUR_MS);
     assert_eq!(rt.quota_recoveries_due(), []);
+    assert!(!armed(&rt, resting) && !latched(&rt, resting));
+    assert_eq!(rt.next_delivery_deadline(UptimeMs::from_raw(1_000), Instant::now()), None);
+    assert!(rt.slots().get(&resting).unwrap().live.is_some());
 }
 
 #[tokio::test]
-async fn a_report_other_than_an_error_forgets_a_quota_recovery_and_try_again_now_makes_it_due() {
+async fn a_report_other_than_an_error_forgets_a_try_again_and_try_again_takes_only_its_own_member() {
     let tmp = tempfile::tempdir().unwrap();
-    let rt = bucket_runtime(tmp.path());
+    let rt = named_runtime(tmp.path());
     let p = project_of(&rt, tmp.path(), "p");
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None, None);
     let w2 = member_on(&rt, &p, "w2", MemberRole::Worker, "shared", None, None);
     let w3 = member_on(&rt, &p, "w3", MemberRole::Worker, "other", None, None);
     let w3_pane = format!("p{}", w3.id);
-    let keys = [w1, w2, w3].map(|member| {
-        let key = routed_task_on(&rt, &p, &member);
+    let unknown = "quota exceeded for key sk-SECRET";
+    let keys = [&w1, &w2, &w3].map(|member| {
+        let key = routed_task_on(&rt, &p, member);
         unread_in(&rt, &p, key);
-        rt.board.record_cooldown(member.id, NOW + 3_600_000, "spent").unwrap();
-        let live = errored_pane(&format!("p{}", member.id), Some(NOW + 3_600_000));
+        rt.board.record_cooldown(member.id, NOW + 3_600_000, unknown).unwrap();
+        let live = errored_pane(&format!("p{}", member.id), member.id == w3.id);
         rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
         key
     });
 
     // Still an error: kept. Anything else: forgotten.
     rt.reported(keys[2], &w3_pane, Some((ProgramState::Error, None)));
-    assert_eq!(armed(&rt, keys[2]), Some(NOW + 3_600_000));
+    assert!(armed(&rt, keys[2]));
     rt.reported(keys[2], &w3_pane, Some((ProgramState::Idle, None)));
-    assert_eq!(armed(&rt, keys[2]), None);
+    assert!(!armed(&rt, keys[2]));
 
-    // "Try again now" on w1: its rest and w2's (same harness and bucket) end, and both
-    // terminals are recovered by the next pass, not at the old reset.
+    // Try again on w1: its own hold ends and its terminal is recovered by the next pass. w2, on
+    // the same harness with the same hold, is left as it is (`QM-11`).
     assert_eq!(rt.quota_recoveries_due(), []);
     rt.handle(None, Some("p"), None, None, BoardCall::MemberStart { name: "w1".to_owned() }).unwrap();
-    let mut found: Vec<PaneKey> = rt.quota_recoveries_due().into_iter().map(|(key, _)| key).collect();
-    found.sort_by_key(|key| key.member);
-    assert_eq!(found, [keys[0], keys[1]]);
+    let found: Vec<PaneKey> = rt.quota_recoveries_due().into_iter().map(|(key, _)| key).collect();
+    assert_eq!(found, [keys[0]]);
+    assert!(rt.board.active_cooldown(w1.id).unwrap().is_none());
+    assert_eq!(rt.board.active_cooldown(w2.id).unwrap().map(|hold| hold.reason), Some(unknown.to_owned()));
 }
 
+/// `QM-04`, `QM-06`, `QM-A11` (T-952). Credit spent on a worker's task, with no backup: the task
+/// is held on its member, its coordinator told once, and its terminal ended for real at the hold,
+/// so no pane is left in an error for a quota recovery to find. Passes, a timer and the message
+/// left unread from before start nothing. The person's Try again starts it once, as a fresh
+/// launch with a grant of its own, and only that start ends its fact; later passes and the same
+/// request again start nothing more. The healthy terminals of a member on the same harness, one
+/// at rest and one in a turn, are not ended, started, armed or written to, nor held (`QM-11`).
+///
+/// Observed: the hold's stop of a real child, and the relaunch's real child. Seeded: tasks, the
+/// unread message and grants, through the ledger's API. Synthetic: [`teardown::Stand`].
+/// Injected: nothing.
+#[cfg(unix)]
 #[tokio::test]
 async fn try_again_now_starts_again_a_terminal_left_in_a_credit_refusal_and_no_terminal_that_is_well() {
-    let tmp = tempfile::tempdir().unwrap();
-    let rt = bucket_runtime(tmp.path());
-    let p = project_of(&rt, tmp.path(), "p");
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None, None);
-    let w2 = member_on(&rt, &p, "w2", MemberRole::Worker, "shared", None, None);
-    let spent = routed_task_on(&rt, &p, &w1);
-    rt.slots().insert(spent, TerminalSlot { live: Some(errored_pane("p1", None)), ..Default::default() });
-    let well = [ProgramState::Idle, ProgramState::Working].map(|state| {
-        let key = routed_task_on(&rt, &p, &w2);
-        let mut telling = Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0);
-        telling.status(0, Some(state));
-        let live = dummy_live_pane(&format!("p2-{state:?}"), "rg-w", telling);
-        rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
-        key
-    });
+    use held_restart::{credit_hold, held, restarted_once, Well};
+    let clock = Arc::new(ManualClock::at(NOW));
+    let e = teardown::Ends::by_clock(MemberRole::Worker, clock.clone());
+    let well = Well::of(&e);
+    let l = e.rt.board.ledger();
+    let old = e.queue(e.key, "written before the hold");
+    let pane = credit_hold(&e);
+    let notes = (l.unread_for_member(e.owner).unwrap().len(), l.unread_for_person(e.project.id).unwrap().len());
 
-    // Credit spent, with no backup: w1 and w2 (same bucket) rest, and w1's terminal stays in
-    // its error, never started again by itself.
-    let credits = refusal(cf_harness::record::Refused::Credits);
-    rt.error_stood(spent, "p1", 0, None, (Some(credits.clone()), None));
-    assert!(rt.board.active_cooldown(w2.id).unwrap().is_some());
-    assert_eq!(armed(&rt, spent), None);
-    assert_eq!(
-        quota_recovery_at(
-            Some(&credits),
-            Some(Refused::of(&credits, NOW_EPOCH, QuotaScope::Bucket).cooldown()),
-            NOW_EPOCH
-        ),
-        None
-    );
+    // Nothing restarts it by itself: not a pass, nor a timer past any rest, nor the old message.
+    clock.advance(2 * HOUR_MS);
+    e.passes();
+    assert!(e.launches().is_empty());
+    assert!(e.rt.quota_recoveries_due().is_empty());
+    assert_eq!(l.unread_for_member(e.seat).unwrap().iter().map(|m| m.id).collect::<Vec<_>>(), [old]);
+    held(&e, &pane);
+    well.unchanged(&e);
 
-    // The person tops up and asks w1 to try again: its terminal is due now; w2's are left be.
-    rt.handle(None, Some("p"), None, None, BoardCall::MemberStart { name: "w1".to_owned() }).unwrap();
-    assert_eq!(armed(&rt, spent), Some(0));
-    for key in well {
-        assert_eq!(armed(&rt, key), None);
-    }
-    assert_eq!(rt.quota_recoveries_due().into_iter().map(|(key, _)| key).collect::<Vec<_>>(), [spent]);
+    // The person tops up and asks it to try again: it starts once, as a fresh launch.
+    let again = BoardCall::MemberStart { name: "seat".to_owned() };
+    let reply = e.rt.handle(None, Some("p"), None, Some("again"), again.clone()).unwrap();
+    assert!(matches!(&reply, BoardReply::MemberStarted { failed: None, .. }), "{reply:?}");
+    let next = restarted_once(&e, &pane, 0);
+    assert_eq!((l.unread_for_member(e.owner).unwrap().len(), l.unread_for_person(e.project.id).unwrap().len()), notes);
+
+    // Later passes and the same request again start nothing more; the well are left be.
+    e.passes();
+    assert_eq!(e.rt.handle(None, Some("p"), None, Some("again"), again).unwrap(), reply);
+    e.passes();
+    assert_eq!(e.launches().len(), 1);
+    next.assert_runs();
+    assert_eq!(e.started(e.key).id, next.id);
+    well.unchanged(&e);
 }
 
-#[tokio::test]
-async fn a_terminal_ended_after_its_quota_rest_is_started_again_on_its_own_conversation() {
-    struct Recording {
-        seen: Arc<Mutex<Vec<String>>>,
+/// `QM-04`, `QM-06`, `QM-A11`, `QM-A28`, `QM-A33` (T-952): a task held for spent credit, on its
+/// own member, after its hold's stop. What starts it again, once, and what does not. Each test
+/// says what it observes (real stops and starts of real children of the test's), injects (a real
+/// stop's result reported as not confirmed, [`inject_unconfirmed`]) and seeds (the ledger's own
+/// rows, written through its API).
+#[cfg(unix)]
+mod held_restart {
+    use super::super::teardown::{
+        assert_kept, inject_unconfirmed, with_delayed_result, ControlledPane, Ends, Snapshot, Stand, PATIENCE,
+    };
+    use super::*;
+    use cf_ledger::{HeldWhy, RefusalCoverage, RefusalKind};
+    use cf_proto::board::Coverage;
+
+    fn label(e: &Ends) -> String {
+        cf_proto::board::task_label(e.key.task.unwrap())
     }
-    impl Harness for Recording {
-        fn id(&self) -> &'static str {
-            "rec"
+
+    /// A run grant of `member`'s own terminal, as a launch issues it. Seeded.
+    fn pass_of(e: &Ends, member: i64) -> String {
+        let pass = format!("{GRANT_PREFIX}{member}-{}", Uuid::new_v4());
+        e.rt.board.ledger().run_grant_issue(&pass, member, None, 1, NOW).unwrap();
+        pass
+    }
+
+    fn unread(e: &Ends) -> Vec<i64> {
+        e.rt.board.ledger().unread_for_member(e.seat).unwrap().iter().map(|m| m.id).collect()
+    }
+
+    /// `pane`'s turn ends in spent credit, and stands: the board takes it as a harness's own.
+    fn fail_credit(e: &Ends, pane: &ControlledPane) {
+        let seq = e.live(pane.key, |live| {
+            live.telling.status(1, Some(ProgramState::Error));
+            live.error_seq
+        });
+        e.rt.error_stood(pane.key, &pane.id, seq, None, (Some(refusal(cf_harness::record::Refused::Credits)), None));
+    }
+
+    /// The seat's task held for spent credit, with no backup: its terminal ended for real at the
+    /// hold and the stop proven, its coordinator told once. Observed.
+    pub(super) fn credit_hold(e: &Ends) -> ControlledPane {
+        let pane = e.pane(e.key);
+        fail_credit(e, &pane);
+        pane.assert_ended();
+        let l = e.rt.board.ledger();
+        let task = e.key.task.unwrap();
+        let fact = l.task_refusal(task).unwrap().expect("its fact");
+        assert_eq!((fact.kind, fact.heading.as_str()), (RefusalKind::Credit, "account out of credit"));
+        assert!(l.latest_stop(e.seat, Some(task)).unwrap().unwrap().proven_at_ms.is_some());
+        assert!(e.rt.start_blocked(e.key).is_none());
+        assert!(l.task(task).unwrap().unwrap().told);
+        assert_eq!(l.unread_for_member(e.owner).unwrap().len(), 1);
+        held(e, &pane);
+        pane
+    }
+
+    /// The task as the person's view of it shows its refusal.
+    fn shown(e: &Ends) -> Option<Coverage> {
+        match e.call(BoardCall::TaskShow { task_id: Some(label(e)) }).unwrap() {
+            BoardReply::Task { task } => task.refusal.map(|refusal| refusal.coverage),
+            other => panic!("not a task: {other:?}"),
         }
-        fn flags(&self) -> &'static [Flag] {
-            &[]
+    }
+
+    /// Held on its member, and shown so, with no terminal running it and its run's grant refused.
+    #[track_caller]
+    pub(super) fn held(e: &Ends, pane: &ControlledPane) {
+        let l = e.rt.board.ledger();
+        let task = e.key.task.unwrap();
+        let coverage = l.task_refusal(task).unwrap().map(|fact| fact.coverage);
+        assert_eq!(coverage, Some(RefusalCoverage::Held(HeldWhy::NoBackup)));
+        assert!(l.task_held(task).unwrap());
+        assert_eq!(l.task(task).unwrap().unwrap().assignee, Some(e.seat));
+        assert_eq!(shown(e), Some(Coverage::Held { why: cf_proto::board::HeldWhy::NoBackup }));
+        assert!(e.rt.slots().get(&e.key).is_none_or(|slot| slot.live.is_none()));
+        assert!(l.run_grant_lookup(&pane.pass).unwrap().unwrap().revoked_at_ms.is_some());
+    }
+
+    /// Started again once, after `tried` launches before it: a fresh launch of its task, with a
+    /// grant of its own, still on its member. Its fact is ended, and the held run's grant still
+    /// refused. Observed.
+    #[track_caller]
+    pub(super) fn restarted_once(e: &Ends, was: &ControlledPane, tried: usize) -> ControlledPane {
+        let l = e.rt.board.ledger();
+        let task = e.key.task.unwrap();
+        let launches = e.launches();
+        assert_eq!(launches.len(), tried + 1, "started again once: {launches:?}");
+        assert_eq!(launches[tried].task, Some(task.to_string()));
+        let next = e.started(e.key);
+        next.assert_runs();
+        assert_ne!(next.id, was.id);
+        assert_ne!(next.pass, was.pass);
+        assert!(next.run_gen > was.run_gen);
+        let grant = l.run_grant_lookup(&next.pass).unwrap().expect("its own grant");
+        assert_eq!((grant.member_id, grant.task_id, grant.run_gen), (e.seat, Some(task), next.run_gen));
+        assert_eq!(grant.revoked_at_ms, None);
+        assert!(l.run_grant_lookup(&was.pass).unwrap().unwrap().revoked_at_ms.is_some());
+        assert_eq!(l.task_refusal(task).unwrap(), None);
+        assert!(!l.task_held(task).unwrap());
+        assert_eq!(shown(e), None);
+        assert_eq!(l.task(task).unwrap().unwrap().assignee, Some(e.seat));
+        next
+    }
+
+    type Seen = (String, String, bool, bool, Option<u64>, u64);
+
+    /// The healthy terminals of another member on the same harness: one at rest and one in a
+    /// turn, real children of the test's.
+    pub(super) struct Well {
+        panes: Vec<ControlledPane>,
+        seen: Vec<(Snapshot, Seen)>,
+    }
+
+    impl Well {
+        pub fn of(e: &Ends) -> Self {
+            let w2 = member_on(&e.rt, &e.project, "w2", MemberRole::Worker, "stand", None, None);
+            let panes: Vec<_> = [ProgramState::Idle, ProgramState::Working]
+                .into_iter()
+                .map(|state| {
+                    let pane = e.pane(routed_task_on(&e.rt, &e.project, &w2));
+                    e.live(pane.key, |live| {
+                        live.telling.status(1, Some(state));
+                    });
+                    pane
+                })
+                .collect();
+            let seen = panes.iter().map(|pane| Self::look(e, pane)).collect();
+            Self { panes, seen }
         }
-        fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
-            let tag = match member.conversation {
-                Some(cf_harness::Conversation::TakeUp { name }) => format!("takeup:{name}"),
-                Some(cf_harness::Conversation::New { name }) => format!("new:{name}"),
-                None => "none".to_owned(),
+
+        /// What it runs, under which grant, whether a quota recovery is armed or latched for it,
+        /// and how much it has written.
+        fn look(e: &Ends, pane: &ControlledPane) -> (Snapshot, Seen) {
+            let (id, grant, armed, on_unread) = e.live(pane.key, |live| {
+                (live.pane_id.clone(), live.grant.clone(), live.quota_recover_now, live.quota_recover_on_unread)
+            });
+            let revoked = e.rt.board.ledger().run_grant_lookup(&grant).unwrap().unwrap().revoked_at_ms;
+            let written = pane.handle.replay_since(None).seq;
+            (Snapshot::of(&e.rt, pane.key), (id, grant, armed, on_unread, revoked, written))
+        }
+
+        /// Not ended, started, armed for a recovery or written to: as they were.
+        #[track_caller]
+        pub fn unchanged(&self, e: &Ends) {
+            let due: Vec<PaneKey> = e.rt.quota_recoveries_due().into_iter().map(|(key, _)| key).collect();
+            for (pane, (snapshot, seen)) in self.panes.iter().zip(&self.seen) {
+                pane.assert_runs();
+                let (now, looked) = Self::look(e, pane);
+                assert_kept(snapshot, &now);
+                assert_eq!((now.stop_guard, &looked), (None, seen), "{:?}", pane.key);
+                assert!(!due.contains(&pane.key), "{:?}", pane.key);
+                assert_eq!(e.rt.board.ledger().member_cooldown_raw(pane.key.member).unwrap(), None);
+                let task = pane.key.task.unwrap().to_string();
+                assert!(e.launches().iter().all(|launch| launch.task.as_deref() != Some(task.as_str())));
+            }
+        }
+    }
+
+    /// A fresh message to the held task, written after the hold's stop was proven, starts it once
+    /// as a fresh launch. Its reply is the message's, and the same request again gives that reply
+    /// and adds nothing, before the start and after it. The message waits after the one left
+    /// unread from before, in order. Nothing else starts it: passes and that old message before,
+    /// passes after. No one is told anything new. Observed: the hold's stop and the start.
+    /// Seeded: the old message, and the Lead's grant where it writes.
+    fn a_fresh_message_starts_the_held_task_once(from_lead: bool) {
+        let e = Ends::new(MemberRole::Worker);
+        let l = e.rt.board.ledger();
+        let old = e.queue(e.key, "written before the hold");
+        let pane = credit_hold(&e);
+        let notes = (l.unread_for_member(e.owner).unwrap().len(), l.unread_for_person(e.project.id).unwrap().len());
+        e.passes();
+        assert!(e.launches().is_empty());
+        held(&e, &pane);
+        let pass = from_lead.then(|| pass_of(&e, e.owner));
+        let say = BoardCall::Say { to: "seat".into(), body: "carry on".into(), task_id: Some(label(&e)) };
+        let said = e.rt.handle(pass.as_deref(), Some("p"), None, Some("S"), say.clone()).unwrap();
+        assert!(matches!(&said, BoardReply::Message { .. }), "{said:?}");
+        assert_eq!(e.rt.handle(pass.as_deref(), Some("p"), None, Some("S"), say.clone()).unwrap(), said);
+        let waiting = unread(&e);
+        assert_eq!((waiting.len(), waiting[0]), (2, old));
+        let fresh = l.message(waiting[1]).unwrap().unwrap();
+        let by = if from_lead { Party::Member(e.owner) } else { Party::Person };
+        assert_eq!((fresh.from, fresh.task_id, fresh.body.as_str()), (by, e.key.task, "carry on"));
+        e.passes();
+        let next = restarted_once(&e, &pane, 0);
+        // Whatever is still unread waits in the order it was written.
+        assert!([old, fresh.id].ends_with(&unread(&e)));
+        assert_eq!(e.rt.handle(pass.as_deref(), Some("p"), None, Some("S"), say).unwrap(), said);
+        e.passes();
+        assert_eq!(e.launches().len(), 1);
+        next.assert_runs();
+        let told = (l.unread_for_member(e.owner).unwrap().len(), l.unread_for_person(e.project.id).unwrap().len());
+        assert_eq!(told, notes);
+    }
+
+    #[tokio::test]
+    async fn a_fresh_message_from_the_person_after_the_proven_stop_starts_the_held_task_once_observed() {
+        a_fresh_message_starts_the_held_task_once(false);
+    }
+
+    #[tokio::test]
+    async fn a_fresh_message_from_its_lead_after_the_proven_stop_starts_the_held_task_once_observed() {
+        a_fresh_message_starts_the_held_task_once(true);
+    }
+
+    /// `QM-12`, row `QM-A11`: the held task, started again once by the person's fresh message,
+    /// is refused again. That is a new incident: held again on its member, its new terminal ended
+    /// for real, and its coordinator given one new note. What waits unread stays as it was, and
+    /// later passes start nothing and tell nothing more. Observed: both stops and the one start.
+    #[tokio::test]
+    async fn qm12_a11_a_held_task_started_again_and_refused_again_is_held_with_one_new_note_observed() {
+        let e = Ends::new(MemberRole::Worker);
+        let l = e.rt.board.ledger();
+        e.queue(e.key, "written before the hold");
+        let pane = credit_hold(&e);
+        let say = BoardCall::Say { to: "seat".into(), body: "carry on".into(), task_id: Some(label(&e)) };
+        assert!(matches!(e.call(say).unwrap(), BoardReply::Message { .. }));
+        e.passes();
+        let next = restarted_once(&e, &pane, 0);
+        let told = l.unread_for_member(e.owner).unwrap().len();
+        let waiting = unread(&e);
+        fail_credit(&e, &next);
+        next.assert_ended();
+        held(&e, &next);
+        assert!(l.task(e.key.task.unwrap()).unwrap().unwrap().told);
+        assert!(l.latest_stop(e.seat, e.key.task).unwrap().unwrap().proven_at_ms.is_some());
+        assert_eq!(l.unread_for_member(e.owner).unwrap().len(), told + 1);
+        assert!(l.unread_for_person(e.project.id).unwrap().is_empty());
+        e.passes();
+        assert_eq!(e.launches().len(), 1);
+        assert_eq!(unread(&e), waiting);
+        assert_eq!(l.unread_for_member(e.owner).unwrap().len(), told + 1);
+    }
+
+    /// The hold's stop not confirmed (injected): Start is refused first, naming the task, and
+    /// changes nothing, not even a count of failed starts. The same run's end then confirmed
+    /// (observed) starts nothing by itself. A Start whose launch fails keeps the hold and its
+    /// proof, and says the task and the launch's own reason; the next Start starts it once.
+    #[tokio::test]
+    async fn an_unconfirmed_hold_refuses_start_first_until_its_proof_then_starts_once_injected() {
+        let e = Ends::new(MemberRole::Worker);
+        let l = e.rt.board.ledger();
+        let task = e.key.task.unwrap();
+        e.queue(e.key, "written before the hold");
+        let pane = e.pane(e.key);
+        inject_unconfirmed(&e.rt, &pane.id, pane.run_gen);
+        fail_credit(&e, &pane);
+        pane.assert_ended();
+        assert_eq!(Snapshot::of(&e.rt, e.key).stop_guard, Some((pane.id.clone(), pane.run_gen, true)));
+        assert!(l.stop_unproven(e.seat, Some(task)).unwrap());
+        assert!(matches!(l.task_refusal(task).unwrap().unwrap().coverage, RefusalCoverage::Held(_)));
+        e.slot(e.key, |slot| slot.failed_starts = 1);
+        let state = || {
+            let rest = e.rt.board.active_cooldown(e.seat).unwrap().map(|rest| (rest.until_ms, rest.reason));
+            let told = (l.unread_for_member(e.owner).unwrap().len(), l.unread_for_person(e.project.id).unwrap().len());
+            let facts = (
+                l.task_refusal(task).unwrap(),
+                l.pending_handoff_get(task).unwrap(),
+                l.latest_stop(e.seat, Some(task)).unwrap(),
+            );
+            (Snapshot::of(&e.rt, e.key), facts, rest, told, e.member().stopped, e.launches().len())
+        };
+        let before = state();
+        match e.start() {
+            Err(BoardError::Refused(why)) => assert!(why.contains(&label(&e)), "{why}"),
+            other => panic!("not refused: {other:?}"),
+        }
+        assert_eq!(state(), before);
+        e.passes();
+        assert!(e.launches().is_empty());
+
+        // The same run's end, confirmed late: its proof starts nothing by itself.
+        e.rt.seen_ended(&pane.id);
+        assert!(e.rt.end_leftovers(&pane.handle));
+        assert!(e.rt.start_blocked(e.key).is_none());
+        let proof = l.latest_stop(e.seat, Some(task)).unwrap().unwrap();
+        assert_eq!((proof.run.pane_id.as_str(), proof.run.run_gen), (pane.id.as_str(), pane.run_gen));
+        assert!(proof.proven_at_ms.is_some());
+        e.passes();
+        assert!(e.launches().is_empty());
+        held(&e, &pane);
+
+        // A launch that fails keeps the hold and its proof, and says the task and why.
+        e.not_installed(true);
+        let failed = e.start().unwrap().expect("not started");
+        assert_eq!(e.launches().len(), 1, "a launch was tried: {failed}");
+        let why = e.slot(e.key, |slot| slot.start_error.clone()).expect("its launch's reason");
+        assert!(failed.contains(&label(&e)) && failed.contains(&why), "{failed}");
+        // Checked apart from the terminal's own note (T-953): by the program that is not there.
+        launch_failed(&failed);
+        held(&e, &pane);
+        assert_eq!(l.latest_stop(e.seat, Some(task)).unwrap(), Some(proof));
+        e.not_installed(false);
+        e.passes();
+        assert_eq!(e.launches().len(), 1);
+        assert_eq!(e.start().unwrap(), None);
+        let next = restarted_once(&e, &pane, 1);
+        e.passes();
+        assert_eq!(e.launches().len(), 2);
+        next.assert_runs();
+    }
+
+    /// A fresh message from the person wakes neither an interrupted transfer (`MoveNotCommitted`:
+    /// a pause between its staging and its commit, its stop proven, observed) nor a blocked
+    /// assignment (its stop not confirmed, injected, then its end confirmed late, observed). It
+    /// waits unread after the one from before, and nothing starts, moves or is told.
+    #[tokio::test]
+    async fn a_fresh_message_wakes_no_interrupted_transfer_or_blocked_assignment() {
+        for case in ["interrupted", "blocked"] {
+            let e = Ends::new(MemberRole::Worker);
+            let l = e.rt.board.ledger();
+            let task = e.key.task.unwrap();
+            let old = e.queue(e.key, "written before the hold");
+            let pane = e.pane(e.key);
+            if case == "interrupted" {
+                member_on(&e.rt, &e.project, "reserve", MemberRole::Worker, "stand", None, Some(e.seat));
+                let (ready, waiting) = std::sync::mpsc::channel();
+                let (release, resume) = std::sync::mpsc::channel();
+                let (e, pane) = (&e, &pane);
+                std::thread::scope(|scope| {
+                    scope.spawn(move || with_delayed_result(ready, resume, || fail_credit(e, pane)));
+                    waiting.recv_timeout(PATIENCE).unwrap();
+                    e.rt.set_paused(e.project.id, true);
+                    e.rt.set_paused(e.project.id, false);
+                    release.send(()).unwrap();
+                });
+                pane.assert_ended();
+                let coverage = l.task_refusal(task).unwrap().unwrap().coverage;
+                assert_eq!(coverage, RefusalCoverage::Held(HeldWhy::MoveNotCommitted));
+            } else {
+                member_on(&e.rt, &e.project, "w4", MemberRole::Worker, "stand", None, None);
+                inject_unconfirmed(&e.rt, &pane.id, pane.run_gen);
+                fail_credit(&e, &pane);
+                pane.assert_ended();
+                let assign = BoardCall::TaskAssign { task_id: label(&e), member: "w4".into() };
+                e.call(assign).unwrap();
+                assert_eq!(l.task_refusal(task).unwrap().unwrap().coverage, RefusalCoverage::Blocked);
+                e.rt.seen_ended(&pane.id);
+                assert!(e.rt.end_leftovers(&pane.handle));
+            }
+            assert!(l.latest_stop(e.seat, Some(task)).unwrap().unwrap().proven_at_ms.is_some(), "{case}");
+            assert!(e.rt.start_blocked(e.key).is_none(), "{case}");
+            let state = || {
+                let task = l.task(task).unwrap().unwrap();
+                let told =
+                    (l.unread_for_member(e.owner).unwrap().len(), l.unread_for_person(e.project.id).unwrap().len());
+                let facts = (l.task_refusal(task.id).unwrap(), l.pending_handoff_get(task.id).unwrap());
+                ((task.state, task.assignee), facts, told, e.launches().len())
             };
-            self.seen.lock().unwrap().push(tag);
-            LaunchSpec { conversation: Named::AsAsked, ..MockHarness("rec").launch(member) }
+            e.passes();
+            let before = state();
+            let say = BoardCall::Say { to: "seat".into(), body: "carry on".into(), task_id: Some(label(&e)) };
+            let said = e.rt.handle(None, Some("p"), None, Some("S"), say).unwrap();
+            assert!(matches!(&said, BoardReply::Message { .. }), "{case}: {said:?}");
+            e.passes();
+            e.passes();
+            assert_eq!(state(), before, "{case}");
+            assert_eq!(before.3, 0, "{case}");
+            let waiting = unread(&e);
+            assert_eq!((waiting.len(), waiting[0]), (2, old), "{case}");
+            assert!(e.rt.slots().get(&e.key).is_none_or(|slot| slot.live.is_none()), "{case}");
         }
     }
 
-    let tmp = tempfile::tempdir().unwrap();
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let harness = Arc::new(Recording { seen: Arc::clone(&seen) });
-    let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(NOW)), vec![harness]);
-    let p = project_of(&rt, tmp.path(), "p");
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "rec", None, None);
-    let key = routed_task_on(&rt, &p, &w1);
-    rt.board.ledger().conversation_set(w1.id, key.task, "rec", "sess-w1", 10).unwrap();
-    unread_in(&rt, &p, key);
-    rt.slots().insert(key, TerminalSlot { live: Some(errored_pane("p-q", Some(NOW - 1))), ..Default::default() });
+    /// A failed launch's own reason, named by the synthetic program that is not installed
+    /// ([`Ends::not_installed`]): never the words of an unconfirmed stop, of a task that awaits
+    /// recovery, or of a hold that changed.
+    #[track_caller]
+    fn launch_failed(why: &str) {
+        assert!(why.contains("cf4-test-not-installed"), "{why}");
+        for not in ["confirm", "awaits recovery", "hold changed", "could not be ended"] {
+            assert!(!why.contains(not), "{why}");
+        }
+    }
 
-    assert_eq!(rt.quota_recoveries_due(), [(key, "p-q".to_owned())]);
-    assert!(rt.recover_after_quota_rest(key, "p-q"));
-    // The next pass starts it again, on the conversation it was in, for what waits there.
-    rt.deliver();
-    assert_eq!(seen.lock().unwrap().as_slice(), ["takeup:sess-w1"]);
-    assert!(rt.slots().get(&key).unwrap().live.as_ref().is_some_and(|live| live.pane_id != "p-q"));
+    /// How many unread notes its owning Lead and the person have.
+    fn notes(e: &Ends) -> (usize, usize) {
+        let l = e.rt.board.ledger();
+        (l.unread_for_member(e.owner).unwrap().len(), l.unread_for_person(e.project.id).unwrap().len())
+    }
+
+    /// (T-953) A fresh message from the person, written to the task by its name, whose launch
+    /// fails: the message keeps its reply, its receipt and its place after the one from before; the
+    /// task keeps its hold and its hold's proof; the task's terminal says the launch's own reason,
+    /// never the stop's. Nobody is told anything. Neither the same request again nor later passes,
+    /// its harness back, try again. The person's Try again then starts it once. Observed: the
+    /// hold's stop, the failed launch and the start. Seeded: the old message.
+    #[tokio::test]
+    async fn a_fresh_message_whose_launch_fails_keeps_its_receipt_order_and_hold_and_tries_no_more_observed() {
+        let e = Ends::new(MemberRole::Worker);
+        let l = e.rt.board.ledger();
+        let task = e.key.task.unwrap();
+        let old = e.queue(e.key, "written before the hold");
+        let pane = credit_hold(&e);
+        let proof = l.latest_stop(e.seat, Some(task)).unwrap();
+        let told = notes(&e);
+        e.not_installed(true);
+        let say = BoardCall::Say { to: label(&e), body: "carry on".into(), task_id: None };
+        let said = e.rt.handle(None, Some("p"), None, Some("S"), say.clone()).unwrap();
+        assert!(matches!(&said, BoardReply::Message { .. }), "{said:?}");
+        assert_eq!(e.launches().len(), 1, "one launch was tried");
+        let why = e.slot(e.key, |slot| slot.start_error.clone()).expect("its launch's own reason");
+        launch_failed(&why);
+        held(&e, &pane);
+        assert_eq!(l.latest_stop(e.seat, Some(task)).unwrap(), proof);
+        let waiting = unread(&e);
+        assert_eq!((waiting.len(), waiting[0]), (2, old));
+        let fresh = l.message(waiting[1]).unwrap().unwrap();
+        assert_eq!((fresh.from, fresh.task_id, fresh.body.as_str()), (Party::Person, Some(task), "carry on"));
+        assert_eq!(e.rt.handle(None, Some("p"), None, Some("S"), say).unwrap(), said);
+        e.not_installed(false);
+        e.passes();
+        assert_eq!(e.launches().len(), 1);
+        held(&e, &pane);
+        assert_eq!(unread(&e), waiting);
+        assert_eq!(notes(&e), told);
+        assert_eq!(e.start().unwrap(), None);
+        let next = restarted_once(&e, &pane, 1);
+        // Its hold was spent with that start: a fresh Start and passes start nothing more.
+        assert_eq!(l.latest_stop(e.seat, Some(task)).unwrap(), proof);
+        assert_eq!(e.start().unwrap(), None);
+        e.passes();
+        assert_eq!(e.launches().len(), 2);
+        next.assert_runs();
+        assert_eq!(e.started(e.key).id, next.id);
+        assert_eq!(notes(&e), told);
+    }
+
+    /// (T-953) A fresh message wakes no work that is not to be woken: its member stopped, its
+    /// project paused (then resumed), or a writer that is not its coordinator (the Chief, for a task
+    /// its Lead gave). The message waits unread after the one from before, and nothing starts:
+    /// not then, nor with passes, the resume or the same request again. The person's own Start then
+    /// starts it once. Observed: the hold's stop and the start. Seeded: the old message, and the
+    /// Chief's grant where it writes.
+    #[tokio::test]
+    async fn a_fresh_message_to_stopped_or_paused_work_or_from_no_coordinator_wakes_nothing_later_observed() {
+        for case in ["stopped", "paused", "chief"] {
+            let e = Ends::new(MemberRole::Worker);
+            let l = e.rt.board.ledger();
+            let old = e.queue(e.key, "written before the hold");
+            let pane = credit_hold(&e);
+            let pass = match case {
+                "stopped" => {
+                    e.stop();
+                    None
+                }
+                "paused" => {
+                    e.rt.set_paused(e.project.id, true);
+                    None
+                }
+                _ => Some(pass_of(&e, l.chief(e.project.id).unwrap().unwrap().id)),
+            };
+            let told = notes(&e);
+            let say = BoardCall::Say { to: "seat".into(), body: "carry on".into(), task_id: Some(label(&e)) };
+            let said = e.rt.handle(pass.as_deref(), Some("p"), None, Some("S"), say.clone()).unwrap();
+            assert!(matches!(&said, BoardReply::Message { .. }), "{case}: {said:?}");
+            e.passes();
+            if case == "paused" {
+                e.call(BoardCall::ProjectResume).unwrap();
+            }
+            assert_eq!(e.rt.handle(pass.as_deref(), Some("p"), None, Some("S"), say).unwrap(), said, "{case}");
+            e.passes();
+            assert!(e.launches().is_empty(), "{case}");
+            held(&e, &pane);
+            let waiting = unread(&e);
+            assert_eq!((waiting.len(), waiting[0]), (2, old), "{case}");
+            assert_eq!(notes(&e), told, "{case}");
+            assert_eq!(e.start().unwrap(), None, "{case}");
+            restarted_once(&e, &pane, 0);
+        }
+    }
+
+    /// (T-953, `QM-A33`) A move of the held task that its stop's unconfirmed end blocked
+    /// (injected): the person's assignment to another worker, and separately the automatic move to
+    /// its backup. Try again is refused first until that run's end is confirmed (observed). Then it
+    /// gives the move up and starts the task once on the member it is held on, as a fresh launch
+    /// with a grant of its own: the stage and the fact are ended, nothing starts for the other
+    /// member, and neither passes nor the same request again start anything more.
+    #[tokio::test]
+    async fn try_again_gives_up_a_blocked_move_once_its_end_is_proven_and_starts_the_task_on_its_member_injected() {
+        for case in ["assignment", "automatic"] {
+            let e = Ends::new(MemberRole::Worker);
+            let l = e.rt.board.ledger();
+            let task = e.key.task.unwrap();
+            e.queue(e.key, "written before the hold");
+            let other = match case {
+                "assignment" => member_on(&e.rt, &e.project, "w4", MemberRole::Worker, "stand", None, None),
+                _ => member_on(&e.rt, &e.project, "reserve", MemberRole::Worker, "stand", None, Some(e.seat)),
+            };
+            let pane = e.pane(e.key);
+            inject_unconfirmed(&e.rt, &pane.id, pane.run_gen);
+            fail_credit(&e, &pane);
+            pane.assert_ended();
+            if case == "assignment" {
+                e.call(BoardCall::TaskAssign { task_id: label(&e), member: "w4".into() }).unwrap();
+            }
+            let stage = l.pending_handoff_get(task).unwrap().expect("its move");
+            assert!(stage.blocked && stage.to_member == other.id, "{case}");
+            assert_eq!(l.task_refusal(task).unwrap().unwrap().coverage, RefusalCoverage::Blocked, "{case}");
+            assert!(e.start().is_err(), "{case}");
+            e.rt.seen_ended(&pane.id);
+            assert!(e.rt.end_leftovers(&pane.handle), "{case}");
+            e.passes();
+            assert!(e.launches().is_empty(), "{case}");
+            let again = BoardCall::MemberStart { name: "seat".to_owned() };
+            let reply = e.rt.handle(None, Some("p"), None, Some("again"), again.clone()).unwrap();
+            assert!(matches!(&reply, BoardReply::MemberStarted { failed: None, .. }), "{case}: {reply:?}");
+            let next = restarted_once(&e, &pane, 0);
+            assert_eq!(l.pending_handoff_get(task).unwrap(), None, "{case}");
+            assert_eq!(l.refusal(e.seat, Some(task)).unwrap(), None, "{case}");
+            e.passes();
+            assert_eq!(e.rt.handle(None, Some("p"), None, Some("again"), again).unwrap(), reply, "{case}");
+            e.passes();
+            assert_eq!(e.launches().len(), 1, "{case}");
+            next.assert_runs();
+            let theirs = PaneKey { member: other.id, task: Some(task) };
+            assert!(e.rt.slots().get(&theirs).is_none_or(|slot| slot.live.is_none()), "{case}");
+        }
+    }
+
+    /// (T-953) A task moved to its member's backup for spent credit, then held there for the
+    /// backup's own refusal: the person's Start of the backup starts it again once, on the backup,
+    /// and ends the backup's own fact alone. Where it came from stays recorded: the first
+    /// member's `moved` row, to the backup. Observed: both stops, the move and the starts.
+    #[tokio::test]
+    async fn a_task_held_on_the_backup_it_was_moved_to_starts_there_and_keeps_where_it_came_from_observed() {
+        let e = Ends::new(MemberRole::Worker);
+        let l = e.rt.board.ledger();
+        let task = e.key.task.unwrap();
+        let reserve = member_on(&e.rt, &e.project, "reserve", MemberRole::Worker, "stand", None, Some(e.seat));
+        let pane = e.pane(e.key);
+        fail_credit(&e, &pane);
+        pane.assert_ended();
+        e.passes();
+        let theirs = PaneKey { member: reserve.id, task: Some(task) };
+        assert_eq!(e.launches().len(), 1);
+        let moved = l.refusal(e.seat, Some(task)).unwrap().expect("where it came from");
+        assert_eq!((moved.coverage, moved.to_member_id), (RefusalCoverage::Moved(Party::Board), Some(reserve.id)));
+        let first = e.started(theirs);
+        fail_credit(&e, &first);
+        first.assert_ended();
+        assert!(matches!(l.refusal(reserve.id, Some(task)).unwrap().unwrap().coverage, RefusalCoverage::Held(_)));
+        assert!(l.task_held(task).unwrap());
+        assert!(l.latest_stop(reserve.id, Some(task)).unwrap().unwrap().proven_at_ms.is_some());
+        e.passes();
+        assert_eq!(e.launches().len(), 1);
+        let start = BoardCall::MemberStart { name: "reserve".to_owned() };
+        let reply = e.call(start).unwrap();
+        assert!(matches!(&reply, BoardReply::MemberStarted { failed: None, .. }), "{reply:?}");
+        let launches = e.launches();
+        assert_eq!(launches.len(), 2);
+        assert_eq!(launches[1].task, Some(task.to_string()));
+        let next = e.started(theirs);
+        assert_ne!((next.id.as_str(), next.pass.as_str()), (first.id.as_str(), first.pass.as_str()));
+        let grant = l.run_grant_lookup(&next.pass).unwrap().unwrap();
+        assert_eq!((grant.member_id, grant.task_id, grant.revoked_at_ms), (reserve.id, Some(task), None));
+        assert!(l.run_grant_lookup(&first.pass).unwrap().unwrap().revoked_at_ms.is_some());
+        assert_eq!(l.refusal(reserve.id, Some(task)).unwrap(), None);
+        assert_eq!(l.refusal(e.seat, Some(task)).unwrap(), Some(moved));
+        assert!(!l.task_held(task).unwrap());
+        assert_eq!(l.task(task).unwrap().unwrap().assignee, Some(reserve.id));
+        e.passes();
+        assert_eq!(e.launches().len(), 2);
+        next.assert_runs();
+    }
+
+    /// (T-953, `QM-A28`, `QM-A33`, m-2789) The host recreated on the same store, a task held on its
+    /// member. The project's resume starts nothing of it. With the hold's proof recorded before the
+    /// close, Try again starts it once, as a launch of this host's with a grant of its own; the old
+    /// protection and its proof are left as they were, and neither the same request again, a
+    /// message nor a pass starts another. With no proof, Try again is refused first, naming the
+    /// task, and a fresh message from the person starts nothing. Seeded: the hold, its run's
+    /// protection and its proof, through the ledger's own API, as the hold writes them. Observed:
+    /// the start.
+    #[tokio::test]
+    async fn a_reopened_hold_starts_once_on_try_again_with_its_proof_and_not_without_it_seeded() {
+        for proven in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (rt, _) = file_runtime(tmp.path());
+            let p = project_of(&rt, tmp.path(), "p");
+            member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+            let seat = member_on(&rt, &p, "seat", MemberRole::Worker, "mock", None, None);
+            let key = routed_task_on(&rt, &p, &seat);
+            let task = key.task.unwrap();
+            let ledger = rt.board.ledger();
+            let run = cf_ledger::StopRun {
+                member_id: seat.id,
+                task_id: key.task,
+                pane_id: "fixture".into(),
+                run_gen: 1,
+                host_open: ledger.host_open(),
+            };
+            ledger.protect_stop(&run).unwrap();
+            ledger
+                .refusal_record(&cf_ledger::Refusal {
+                    member_id: seat.id,
+                    task_id: key.task,
+                    kind: RefusalKind::Credit,
+                    heading: "account out of credit".into(),
+                    at_ms: NOW,
+                    provider_reset_ms: None,
+                    coverage: RefusalCoverage::Held(HeldWhy::NoBackup),
+                    to_member_id: None,
+                    told: false,
+                    stage_id: None,
+                })
+                .unwrap();
+            if proven {
+                assert!(ledger.record_stop_proof(&run, NOW).unwrap());
+            }
+            let before = ledger.latest_stop(seat.id, key.task).unwrap();
+            drop(rt);
+            let (rt, _) = file_runtime(tmp.path());
+            let ledger = rt.board.ledger();
+            assert_ne!(ledger.host_open(), run.host_open);
+            // Back paused, as a reopened project is: its resume alone starts nothing of it.
+            rt.handle(None, Some("p"), None, None, BoardCall::ProjectResume).unwrap();
+            rt.deliver();
+            assert!(rt.slots().get(&key).is_none_or(|slot| slot.live.is_none()), "{proven}");
+            let label = cf_proto::board::task_label(task);
+            let start = BoardCall::MemberStart { name: "seat".into() };
+            let say = BoardCall::Say { to: "seat".into(), body: "carry on".into(), task_id: Some(label.clone()) };
+            if proven {
+                let reply = rt.handle(None, Some("p"), None, Some("again"), start.clone()).unwrap();
+                assert!(matches!(&reply, BoardReply::MemberStarted { failed: None, .. }), "{reply:?}");
+                let (pane_id, pass) = {
+                    let slots = rt.slots();
+                    let live = slots[&key].live.as_ref().expect("started again");
+                    (live.pane_id.clone(), live.grant.clone())
+                };
+                let grant = ledger.run_grant_lookup(&pass).unwrap().unwrap();
+                assert_eq!((grant.member_id, grant.task_id, grant.revoked_at_ms), (seat.id, Some(task), None));
+                assert_eq!(ledger.refusal(seat.id, Some(task)).unwrap(), None);
+                assert_eq!(ledger.latest_stop(seat.id, key.task).unwrap(), before);
+                assert_eq!(rt.handle(None, Some("p"), None, Some("again"), start).unwrap(), reply);
+                rt.handle(None, Some("p"), None, None, say).unwrap();
+                rt.deliver();
+                assert_eq!(rt.slots()[&key].live.as_ref().map(|live| live.pane_id.clone()), Some(pane_id));
+            } else {
+                match rt.handle(None, Some("p"), None, None, start) {
+                    Err(BoardError::Refused(why)) => assert!(why.contains(&label), "{why}"),
+                    other => panic!("not refused: {other:?}"),
+                }
+                rt.handle(None, Some("p"), None, None, say).unwrap();
+                rt.deliver();
+                assert!(rt.slots().get(&key).is_none_or(|slot| slot.live.is_none()));
+                assert!(ledger.task_held(task).unwrap());
+                assert_eq!(ledger.latest_stop(seat.id, key.task).unwrap(), before);
+            }
+        }
+    }
+
+    /// The seat's question on its task, asked through its own terminal's grant (observed), as it
+    /// waits with its coordinator: the Lead that gave the task.
+    fn ask(e: &Ends, pane: &ControlledPane) -> cf_ledger::Message {
+        let l = e.rt.board.ledger();
+        let ask = BoardCall::Ask { question: "which way?".into(), task_id: Some(label(e)) };
+        e.rt.handle(Some(&pane.pass), Some("p"), None, None, ask).unwrap();
+        let question = l.unread_for_member(e.owner).unwrap().pop().expect("its question");
+        assert_eq!((question.kind, question.from), (cf_proto::MessageKind::Question, Party::Member(e.seat)));
+        assert_eq!((question.to, question.task_id), (Party::Member(e.owner), e.key.task));
+        question
+    }
+
+    /// The answer `answered` gave: the seat's last unread message, to its task, in reply to
+    /// `question`, from `by`; the question itself read.
+    #[track_caller]
+    fn the_answer(e: &Ends, question: &cf_ledger::Message, by: Party) -> i64 {
+        let l = e.rt.board.ledger();
+        let answer = l.message(*unread(e).last().expect("the answer waits")).unwrap().unwrap();
+        assert_eq!((answer.kind, answer.from, answer.task_id), (cf_proto::MessageKind::Answer, by, e.key.task));
+        assert_eq!((answer.reply_to, answer.body.as_str()), (Some(question.id), "this way"));
+        assert!(l.message(question.id).unwrap().unwrap().read_at_ms.is_some());
+        answer.id
+    }
+
+    /// (T-953, m-3186 #1, `QM-06`) The seat's own question on its task, asked before the hold, is
+    /// answered after the hold's stop is proven, by its Lead or the person: that answer is a fresh
+    /// message to the task, and starts it once. Its reply is the answer's, and the same request
+    /// again gives that reply and starts nothing more; nor do passes. The answer waits after the
+    /// message from before, in order; nobody is told anything new. Observed: the question, the
+    /// hold's stop, the answer and the start. Seeded: the old message, and the Lead's grant.
+    fn an_answer_after_the_proven_stop_starts_the_held_task_once(from_lead: bool) {
+        let e = Ends::new(MemberRole::Worker);
+        let l = e.rt.board.ledger();
+        let old = e.queue(e.key, "written before the hold");
+        let pane = e.pane(e.key);
+        let question = ask(&e, &pane);
+        fail_credit(&e, &pane);
+        pane.assert_ended();
+        assert!(l.latest_stop(e.seat, e.key.task).unwrap().unwrap().proven_at_ms.is_some());
+        held(&e, &pane);
+        e.passes();
+        assert!(e.launches().is_empty());
+        let (owner, person) = notes(&e);
+        let pass = from_lead.then(|| pass_of(&e, e.owner));
+        let answer = BoardCall::Answer { message_id: format!("m-{}", question.id), body: "this way".into() };
+        let answered = e.rt.handle(pass.as_deref(), Some("p"), None, Some("A"), answer.clone()).unwrap();
+        assert!(matches!(&answered, BoardReply::Message { .. }), "{answered:?}");
+        let next = restarted_once(&e, &pane, 0);
+        let by = if from_lead { Party::Member(e.owner) } else { Party::Person };
+        let id = the_answer(&e, &question, by);
+        assert_eq!(unread(&e), [old, id]);
+        assert_eq!(e.rt.handle(pass.as_deref(), Some("p"), None, Some("A"), answer).unwrap(), answered);
+        e.passes();
+        assert_eq!(e.launches().len(), 1);
+        next.assert_runs();
+        assert_eq!(e.started(e.key).id, next.id);
+        assert_eq!(unread(&e), [old, id]);
+        // Only its question, answered, is read: nothing new was told.
+        assert_eq!(notes(&e), (owner - 1, person));
+    }
+
+    #[tokio::test]
+    async fn an_answer_from_its_lead_after_the_proven_stop_starts_the_held_task_once_observed() {
+        an_answer_after_the_proven_stop_starts_the_held_task_once(true);
+    }
+
+    #[tokio::test]
+    async fn an_answer_from_the_person_after_the_proven_stop_starts_the_held_task_once_observed() {
+        an_answer_after_the_proven_stop_starts_the_held_task_once(false);
+    }
+
+    /// (T-953, m-3186 #1) An answer to the seat's question that wakes nothing: given before the
+    /// hold's stop is confirmed, with that stop confirmed later (injected, then observed); given
+    /// while the seat is stopped, or its project paused (then resumed); given before the hold. The
+    /// answer keeps its reply and waits unread after the message from before; nothing starts, not
+    /// with passes, the resume or the same request again. The person's own Start then starts the
+    /// task once. (The person cannot dismiss a worker's question, which is its Lead's: no
+    /// dismissal reaches a held worker.) Observed: the question, the hold's stop, the late proof
+    /// and the start. Seeded: the old message, the Lead's grant.
+    #[tokio::test]
+    async fn an_answer_too_early_or_to_stopped_or_paused_work_wakes_nothing_later_observed() {
+        for case in ["unproven", "stopped", "paused", "before"] {
+            let e = Ends::new(MemberRole::Worker);
+            let l = e.rt.board.ledger();
+            let old = e.queue(e.key, "written before the hold");
+            let pane = e.pane(e.key);
+            let question = ask(&e, &pane);
+            let pass = pass_of(&e, e.owner);
+            let answer = BoardCall::Answer { message_id: format!("m-{}", question.id), body: "this way".into() };
+            let give = || e.rt.handle(Some(&pass), Some("p"), None, Some("A"), answer.clone()).unwrap();
+            let early = (case == "before").then(give);
+            if case == "unproven" {
+                inject_unconfirmed(&e.rt, &pane.id, pane.run_gen);
+            }
+            fail_credit(&e, &pane);
+            pane.assert_ended();
+            match case {
+                "stopped" => {
+                    e.stop();
+                }
+                "paused" => {
+                    e.rt.set_paused(e.project.id, true);
+                }
+                _ => {}
+            }
+            let reply = match case {
+                "before" => early.unwrap(),
+                _ => give(),
+            };
+            assert!(matches!(&reply, BoardReply::Message { .. }), "{case}: {reply:?}");
+            e.passes();
+            match case {
+                "paused" => {
+                    e.call(BoardCall::ProjectResume).unwrap();
+                }
+                "unproven" => {
+                    // Its end, confirmed late: that proof starts nothing by itself.
+                    assert!(l.stop_unproven(e.seat, e.key.task).unwrap(), "{case}");
+                    e.rt.seen_ended(&pane.id);
+                    assert!(e.rt.end_leftovers(&pane.handle));
+                    assert!(l.latest_stop(e.seat, e.key.task).unwrap().unwrap().proven_at_ms.is_some());
+                }
+                _ => {}
+            }
+            assert_eq!(e.rt.handle(Some(&pass), Some("p"), None, Some("A"), answer.clone()).unwrap(), reply);
+            e.passes();
+            assert!(e.launches().is_empty(), "{case}: {:?}", e.launches());
+            let waiting = vec![old, the_answer(&e, &question, Party::Member(e.owner))];
+            assert_eq!(unread(&e), waiting, "{case}");
+            if case != "stopped" {
+                held(&e, &pane);
+            }
+            assert_eq!(e.start().unwrap(), None, "{case}");
+            restarted_once(&e, &pane, 0);
+            assert_eq!(unread(&e), waiting, "{case}");
+        }
+    }
+
+    /// (T-953, m-3186 #2) [`Ends`]'s seat on a board whose store is a file, for a second
+    /// connection to it to make one of the board's writes fail (`file_runtime`), its own
+    /// directory under the process's temporary one. Its chief and its Lead run as far as the board
+    /// knows; the seat's terminals are [`Stand`]'s real children. Synthetic.
+    struct OnFile {
+        rt: Arc<BoardRuntime>,
+        db: PathBuf,
+        stand: Arc<Stand>,
+        seat: cf_ledger::Member,
+        owner: i64,
+        key: PaneKey,
+        _tmp: tempfile::TempDir,
+    }
+
+    impl OnFile {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let db = tmp.path().join("board.sqlite3");
+            let stand = Arc::new(Stand::default());
+            let cfg = BoardConfig {
+                ledger_path: db.clone(),
+                launches_root: tmp.path().join("launches"),
+                cf4: PathBuf::from("/usr/bin/true"),
+                env: Env::from_pairs([("HOME", tmp.path().as_os_str().to_os_string())]),
+                harnesses: vec![stand.clone()],
+                leftovers: Leftovers::End,
+                #[cfg(feature = "fault-inject")]
+                crash_at: None,
+            };
+            let mut rt = BoardRuntime::open_with(
+                Ledger::open(&db).unwrap(),
+                Arc::new(ManualClock::at(NOW)),
+                cfg,
+                &tmp.path().join("host.sock"),
+                Arc::new(PaneRegistry::new()),
+                tokio::runtime::Handle::current(),
+            )
+            .unwrap();
+            Arc::get_mut(&mut rt).unwrap().began = Instant::now() - Duration::from_secs(300);
+            let project = project_of(&rt, tmp.path(), "p");
+            let [_, owner] = [("chief", MemberRole::Chief), ("owner", MemberRole::Lead)].map(|(name, role)| {
+                let id = member_on(&rt, &project, name, role, "stand", None, None).id;
+                let live = dummy_live_pane(name, name, Telling::new(Way::Typed { enter_after_ms: 250 }, 0, 0));
+                rt.slots().entry(PaneKey::own(id)).or_default().live = Some(live);
+                id
+            });
+            let seat = member_on(&rt, &project, "seat", MemberRole::Worker, "stand", None, None);
+            let key = routed_task_on(&rt, &project, &seat);
+            rt.board.ledger().task_set_given_by(key.task.unwrap(), Some(owner)).unwrap();
+            Self { rt, db, stand, seat, owner, key, _tmp: tmp }
+        }
+
+        fn label(&self) -> String {
+            cf_proto::board::task_label(self.key.task.unwrap())
+        }
+
+        /// Something to read in the seat's task's terminal, from its Lead. Seeded.
+        fn queue(&self, body: &str) -> i64 {
+            let message = cf_ledger::NewMessage {
+                project_id: self.seat.project_id,
+                to: Party::Member(self.seat.id),
+                from: Party::Member(self.owner),
+                task_id: self.key.task,
+                kind: cf_proto::MessageKind::Note,
+                body,
+                reply_to: None,
+            };
+            self.rt.board.ledger().message_add(&message, 1).unwrap().id
+        }
+
+        /// The seat's task held for spent credit, with no backup, its hold's run (a synthetic one
+        /// of this host's) proven ended. Seeded through the store's own calls.
+        fn hold(&self) -> cf_ledger::StopProtection {
+            let l = self.rt.board.ledger();
+            let run = cf_ledger::StopRun {
+                member_id: self.seat.id,
+                task_id: self.key.task,
+                pane_id: "the held run".into(),
+                run_gen: 1,
+                host_open: l.host_open(),
+            };
+            l.protect_stop(&run).unwrap();
+            l.refusal_record(&cf_ledger::Refusal {
+                member_id: self.seat.id,
+                task_id: self.key.task,
+                kind: RefusalKind::Credit,
+                heading: "account out of credit".into(),
+                at_ms: NOW,
+                provider_reset_ms: None,
+                coverage: RefusalCoverage::Held(HeldWhy::NoBackup),
+                to_member_id: None,
+                told: false,
+                stage_id: None,
+            })
+            .unwrap();
+            assert!(l.record_stop_proof(&run, NOW).unwrap());
+            l.latest_stop(self.seat.id, self.key.task).unwrap().unwrap()
+        }
+
+        fn sql(&self, batch: &str) {
+            rusqlite::Connection::open(&self.db).unwrap().execute_batch(batch).unwrap();
+        }
+
+        /// The end of the seat's own fact on its task fails at its write, until [`Self::let_go`]:
+        /// the last write of the transaction that ends a hold with its start. Injected.
+        fn keep_hold(&self) {
+            self.sql(&format!(
+                "CREATE TRIGGER keep_hold BEFORE DELETE ON refusals
+                 WHEN OLD.member_id = {} AND OLD.task_id = {}
+                 BEGIN SELECT RAISE(ABORT, 'injected: the hold is kept'); END;",
+                self.seat.id,
+                self.key.task.unwrap()
+            ));
+        }
+
+        fn let_go(&self) {
+            self.sql("DROP TRIGGER keep_hold;");
+        }
+
+        /// The grants of the seat's task's terminal still live.
+        fn live_grants(&self) -> i64 {
+            rusqlite::Connection::open(&self.db)
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM run_grants WHERE member_id = ?1 AND task_id = ?2 AND revoked_at_ms IS NULL",
+                    [self.seat.id, self.key.task.unwrap()],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        }
+
+        fn unread(&self) -> Vec<i64> {
+            self.rt.board.ledger().unread_for_member(self.seat.id).unwrap().iter().map(|m| m.id).collect()
+        }
+
+        /// How many unread notes its Lead and the person have.
+        fn notes(&self) -> (usize, usize) {
+            let l = self.rt.board.ledger();
+            (l.unread_for_member(self.owner).unwrap().len(), l.unread_for_person(self.seat.project_id).unwrap().len())
+        }
+
+        fn call(&self, op: Option<&str>, call: BoardCall) -> Result<BoardReply, BoardError> {
+            self.rt.handle(None, Some("p"), None, op, call)
+        }
+
+        fn error(&self) -> Option<String> {
+            self.rt.slots().get(&self.key).and_then(|slot| slot.start_error.clone())
+        }
+
+        /// Kept as it was: the seat's own fact, the hold, the task on the seat.
+        #[track_caller]
+        fn still_held(&self, fact: &Option<cf_ledger::Refusal>) {
+            let l = self.rt.board.ledger();
+            let task = self.key.task.unwrap();
+            assert_eq!(&l.refusal(self.seat.id, Some(task)).unwrap(), fact);
+            assert!(l.task_held(task).unwrap());
+            assert_eq!(l.task(task).unwrap().unwrap().assignee, Some(self.seat.id));
+            assert!(self.rt.slots().get(&self.key).is_none_or(|slot| slot.live.is_none()));
+        }
+    }
+
+    impl Drop for OnFile {
+        fn drop(&mut self) {
+            let ended: Vec<_> =
+                self.rt.panes.list().iter().map(|pane| self.rt.panes.kill_and_wait(&pane.pane_id)).collect();
+            if !std::thread::panicking() {
+                assert!(ended.iter().all(|ended| *ended == Some(true)), "{ended:?}");
+                let waiting = self.rt.unconfirmed_ends.lock().unwrap();
+                assert!(waiting.is_empty(), "never asked for: {waiting:?}");
+            }
+        }
+    }
+
+    /// What a start that ran, but whose hold could not be ended with it, says: the task, the
+    /// store's own error, and never the words of a launch that failed or of a task that awaits
+    /// recovery.
+    #[track_caller]
+    fn hold_kept(f: &OnFile, why: &str) {
+        assert!(why.contains(&f.label()), "{why}");
+        assert!(why.contains("its hold could not be ended") && why.contains("injected: the hold is kept"), "{why}");
+        for not in ["cf4-test-not-installed", "awaits recovery", "hold changed"] {
+            assert!(!why.contains(not), "{why}");
+        }
+    }
+
+    /// (T-953, m-3186 #2) The person's Try again (or a fresh message from the person) starts the
+    /// held task, but the transaction that would end its hold with that start fails at its last
+    /// write (injected). The run just started is taken back under its own stop protection: its
+    /// grant revoked, its end awaited off the board's turn and proven (observed), and nothing of
+    /// it runs. The hold, its fact, what waits unread and the notes are as they were; the reply is
+    /// the call's own (the Start's names the task and the store's error, the message's is the
+    /// message's, its terminal saying the same). Neither the same request again nor passes try
+    /// again. Once that write can go through, the person's Try again starts it once, on that
+    /// run's proof. Seeded: the hold and its proof, the old message.
+    #[tokio::test]
+    async fn a_start_whose_hold_cannot_be_ended_takes_its_run_back_and_keeps_the_hold_observed() {
+        for by_message in [false, true] {
+            let f = OnFile::new();
+            let l = f.rt.board.ledger();
+            let task = f.key.task.unwrap();
+            let old = f.queue("written before the hold");
+            let proof = f.hold();
+            let fact = l.refusal(f.seat.id, Some(task)).unwrap();
+            let told = f.notes();
+            f.keep_hold();
+            let (op, call) = if by_message {
+                ("S", BoardCall::Say { to: "seat".into(), body: "carry on".into(), task_id: Some(f.label()) })
+            } else {
+                ("again", BoardCall::MemberStart { name: "seat".into() })
+            };
+            let reply = f.call(Some(op), call.clone()).unwrap();
+            assert_eq!(f.stand.launch_count(), 1, "{by_message}: one launch");
+            let error = f.error().expect("its terminal says why");
+            let waiting = match &reply {
+                BoardReply::Message { .. } if by_message => {
+                    hold_kept(&f, &format!("{}'s terminal: {error}", f.label()));
+                    let waiting = f.unread();
+                    assert_eq!((waiting.len(), waiting[0]), (2, old));
+                    waiting
+                }
+                BoardReply::MemberStarted { failed: Some(why), .. } if !by_message => {
+                    hold_kept(&f, why);
+                    assert_eq!(why, &format!("{}'s terminal: {error}", f.label()));
+                    vec![old]
+                }
+                other => panic!("{by_message}: {other:?}"),
+            };
+            assert!(!error.contains("confirm"), "{error}");
+            // Taken back under its own stop, and its end proven: nothing of it runs or may ask.
+            let taken = l.latest_stop(f.seat.id, Some(task)).unwrap().expect("its own stop");
+            assert_ne!(taken.id, proof.id);
+            assert_eq!((taken.run.member_id, taken.run.task_id), (f.seat.id, Some(task)));
+            assert_eq!(taken.run.host_open, l.host_open());
+            assert!(taken.proven_at_ms.is_some(), "{taken:?}");
+            assert!(f.rt.panes.get(&taken.run.pane_id).is_none());
+            assert!(f.rt.slots().get(&f.key).is_none_or(|slot| slot.stop_guard.is_none()));
+            assert!(f.rt.start_blocked(f.key).is_none());
+            assert_eq!(f.live_grants(), 0);
+            f.still_held(&fact);
+            assert_eq!(f.unread(), waiting);
+            assert_eq!(f.notes(), told);
+            assert_eq!(f.call(Some(op), call).unwrap(), reply);
+            f.rt.deliver();
+            assert_eq!(f.stand.launch_count(), 1, "{by_message}");
+            f.still_held(&fact);
+            // Its run's end proven, and the write possible again: the person's Try again starts it
+            // once, on that run's proof, which stays the latest.
+            f.let_go();
+            let again = f.call(Some("again2"), BoardCall::MemberStart { name: "seat".into() }).unwrap();
+            assert!(matches!(&again, BoardReply::MemberStarted { failed: None, .. }), "{again:?}");
+            assert_eq!(f.stand.launch_count(), 2);
+            assert_eq!(l.refusal(f.seat.id, Some(task)).unwrap(), None);
+            assert!(!l.task_held(task).unwrap());
+            assert_eq!(l.latest_stop(f.seat.id, Some(task)).unwrap().as_ref(), Some(&taken));
+            assert_eq!(f.live_grants(), 1);
+            f.rt.deliver();
+            assert_eq!(f.stand.launch_count(), 2);
+            assert_eq!(f.unread(), waiting);
+        }
+    }
+
+    /// (T-953, m-3186 #2) As above, by the person's Try again, but the end of the run taken back
+    /// is not confirmed (injected, as that end is awaited off the board's turn). That run is held
+    /// by its own unproven stop: neither the person's Start (refused first, naming the task), a
+    /// fresh message, the same request again nor passes start anything or give it work, and the
+    /// hold's older proof releases nothing; the reply names the task, the store's error and the
+    /// unconfirmed stop. Its end confirmed late (observed) starts nothing by itself; the person's
+    /// Try again then starts the task once. Seeded: the hold and its proof, the old message.
+    #[tokio::test]
+    async fn a_run_taken_back_whose_end_is_not_confirmed_holds_all_until_its_proof_injected() {
+        let f = OnFile::new();
+        let l = f.rt.board.ledger();
+        let task = f.key.task.unwrap();
+        let old = f.queue("written before the hold");
+        let proof = f.hold();
+        let fact = l.refusal(f.seat.id, Some(task)).unwrap();
+        let told = f.notes();
+        f.keep_hold();
+        let start = BoardCall::MemberStart { name: "seat".into() };
+        let (ready, readied) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let (rt, call) = (Arc::clone(&f.rt), start.clone());
+        let caller = std::thread::spawn(move || {
+            let mut reply = None;
+            with_delayed_result(ready, released, || {
+                reply = Some(rt.handle(None, Some("p"), None, Some("again"), call));
+            });
+            reply.unwrap()
+        });
+        readied.recv_timeout(PATIENCE).expect("the run taken back is ended under its own stop");
+        let (pane_id, run_gen, _) = Snapshot::of(&f.rt, f.key).stop_guard.expect("its end awaited");
+        inject_unconfirmed(&f.rt, &pane_id, run_gen);
+        release.send(()).unwrap();
+        let reply = caller.join().unwrap().unwrap();
+        let BoardReply::MemberStarted { failed: Some(why), .. } = &reply else { panic!("{reply:?}") };
+        hold_kept(&f, why);
+        assert!(why.contains("could not be confirmed stopped"), "{why}");
+        assert_eq!(f.error().map(|error| format!("{}'s terminal: {error}", f.label())).as_ref(), Some(why));
+        assert_eq!(f.stand.launch_count(), 1);
+        assert_eq!(Snapshot::of(&f.rt, f.key).stop_guard, Some((pane_id.clone(), run_gen, true)));
+        let taken = l.latest_stop(f.seat.id, Some(task)).unwrap().expect("its own stop");
+        assert_ne!(taken.id, proof.id);
+        assert_eq!(
+            (taken.run.pane_id.as_str(), taken.run.run_gen, taken.proven_at_ms),
+            (pane_id.as_str(), run_gen, None)
+        );
+        assert!(l.stop_unproven(f.seat.id, Some(task)).unwrap());
+        assert_eq!(f.live_grants(), 0);
+        f.still_held(&fact);
+        // The write could go through now: what holds the task is that run's unconfirmed end.
+        f.let_go();
+        match f.call(None, start.clone()) {
+            Err(BoardError::Refused(refused)) => assert!(refused.contains(&f.label()), "{refused}"),
+            other => panic!("not refused: {other:?}"),
+        }
+        let say = BoardCall::Say { to: "seat".into(), body: "carry on".into(), task_id: Some(f.label()) };
+        let said = f.call(Some("S"), say).unwrap();
+        assert!(matches!(&said, BoardReply::Message { .. }), "{said:?}");
+        assert_eq!(f.call(Some("again"), start.clone()).unwrap(), reply);
+        f.rt.deliver();
+        assert_eq!(f.stand.launch_count(), 1);
+        f.still_held(&fact);
+        let waiting = f.unread();
+        assert_eq!((waiting.len(), waiting[0]), (2, old));
+        assert_eq!(f.notes(), told);
+        // Its end, confirmed late: that starts nothing by itself; the person's Try again does, once.
+        let handle = f.rt.slots()[&f.key].guarded_tree.as_ref().map(|tree| Arc::clone(&tree.pane)).unwrap();
+        f.rt.seen_ended(&pane_id);
+        assert!(f.rt.end_leftovers(&handle));
+        assert!(f.rt.start_blocked(f.key).is_none());
+        let proven = l.latest_stop(f.seat.id, Some(task)).unwrap().unwrap();
+        assert_eq!(proven.id, taken.id);
+        assert!(proven.proven_at_ms.is_some());
+        f.rt.deliver();
+        assert_eq!(f.stand.launch_count(), 1);
+        f.still_held(&fact);
+        let again = f.call(Some("again2"), start).unwrap();
+        assert!(matches!(&again, BoardReply::MemberStarted { failed: None, .. }), "{again:?}");
+        assert_eq!(f.stand.launch_count(), 2);
+        assert_eq!(l.refusal(f.seat.id, Some(task)).unwrap(), None);
+        assert_eq!(f.live_grants(), 1);
+        assert_eq!(f.unread(), waiting);
+        assert_eq!(f.notes(), told);
+    }
+
+    /// (T-953, m-3186 #1) The Lead's answer to the seat's question, given after the hold's stop is
+    /// proven, whose call is rolled back at its receipt's write (injected): nothing of it is kept,
+    /// the question still waits unanswered, and nothing starts, not with passes either. Given
+    /// again once that write goes through, the same answer starts the task once, and again gives
+    /// its reply and starts nothing more. Seeded: the question (the board's own call, as the
+    /// seat), the hold and its proof, the Lead's grant. Observed: the start.
+    #[tokio::test]
+    async fn an_answer_rolled_back_with_its_receipt_starts_nothing_and_once_kept_starts_the_task_once_injected() {
+        let f = OnFile::new();
+        let l = f.rt.board.ledger();
+        let task = f.key.task.unwrap();
+        let question = f.rt.board.ask(&cf_engine::Caller::Member(f.seat.clone()), Some(task), "which way?").unwrap();
+        assert_eq!((question.to, question.task_id), (Party::Member(f.owner), Some(task)));
+        f.hold();
+        let fact = l.refusal(f.seat.id, Some(task)).unwrap();
+        let pass = format!("{GRANT_PREFIX}{}-{}", f.owner, Uuid::new_v4());
+        l.run_grant_issue(&pass, f.owner, None, 1, NOW).unwrap();
+        f.sql(
+            "CREATE TRIGGER lose_receipt BEFORE INSERT ON operation_receipts
+             BEGIN SELECT RAISE(ABORT, 'injected: no receipt'); END;",
+        );
+        let answer = BoardCall::Answer { message_id: format!("m-{}", question.id), body: "this way".into() };
+        let lost = f.rt.handle(Some(&pass), Some("p"), None, Some("A"), answer.clone());
+        assert!(lost.is_err(), "{lost:?}");
+        assert_eq!(f.stand.launch_count(), 0);
+        assert!(l.message(question.id).unwrap().unwrap().read_at_ms.is_none());
+        assert!(f.unread().is_empty());
+        f.rt.deliver();
+        assert_eq!(f.stand.launch_count(), 0);
+        f.still_held(&fact);
+        f.sql("DROP TRIGGER lose_receipt;");
+        let answered = f.rt.handle(Some(&pass), Some("p"), None, Some("A"), answer.clone()).unwrap();
+        assert!(matches!(&answered, BoardReply::Message { .. }), "{answered:?}");
+        assert_eq!(f.stand.launch_count(), 1);
+        assert_eq!(l.refusal(f.seat.id, Some(task)).unwrap(), None);
+        assert_eq!(f.live_grants(), 1);
+        let waiting = f.unread();
+        let given = l.message(waiting[0]).unwrap().unwrap();
+        assert_eq!((waiting.len(), given.kind, given.reply_to), (1, cf_proto::MessageKind::Answer, Some(question.id)));
+        assert_eq!(f.rt.handle(Some(&pass), Some("p"), None, Some("A"), answer).unwrap(), answered);
+        f.rt.deliver();
+        assert_eq!(f.stand.launch_count(), 1);
+        assert_eq!(f.unread(), waiting);
+    }
+}
+
+/// A worker's task left in an ordinary error (its harness's own, with no backup to move it to),
+/// and the person's Try again for it: due once. Observed.
+#[cfg(unix)]
+fn tried_again_in_an_ordinary_error(e: &teardown::Ends) -> teardown::ControlledPane {
+    let pane = e.pane(e.key);
+    let seq = e.live(e.key, |live| {
+        live.telling.status(1, Some(ProgramState::Error));
+        live.error_seq
+    });
+    e.rt.error_stood(e.key, &pane.id, seq, Some("model not found".to_owned()), (None, None));
+    assert!(e.rt.quota_recoveries_due().is_empty());
+    assert_eq!(e.start().unwrap(), None);
+    assert_eq!(e.rt.quota_recoveries_due(), [(e.key, pane.id.clone())]);
+    pane.assert_runs();
+    pane
+}
+
+/// `QM-11`, T-700: the person's Try again for a worker's task left in an ordinary error. Its run
+/// is taken under its own stop protection, the test's own child ended for real and its end
+/// proven, and only then is its terminal started again, once, on its own conversation. Cut off in
+/// its task with nothing to read, it is written one line; with a message waiting, none on top.
+/// The same recovery again and later passes start nothing more. Observed: the stop and the start
+/// of real children. Injected: nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn try_again_after_an_ordinary_error_ends_its_run_for_real_and_starts_it_once_on_its_conversation_observed() {
+    for waits in [false, true] {
+        let e = teardown::Ends::new(MemberRole::Worker);
+        let l = e.rt.board.ledger();
+        let task = e.key.task.unwrap();
+        if waits {
+            e.queue(e.key, "go on");
+        }
+        let pane = tried_again_in_an_ordinary_error(&e);
+        let waiting = || e.rt.board.waiting_for(e.seat, e.key.task).unwrap();
+        let before = waiting();
+        assert!(e.rt.recover_after_quota_rest(e.key, &pane.id), "{waits}");
+        pane.assert_ended();
+        let stop = l.latest_stop(e.seat, Some(task)).unwrap().expect("its stop");
+        assert_eq!((stop.run.pane_id.as_str(), stop.run.run_gen), (pane.id.as_str(), pane.run_gen));
+        assert!(stop.proven_at_ms.is_some());
+        assert!(l.run_grant_lookup(&pane.pass).unwrap().unwrap().revoked_at_ms.is_some());
+        assert_eq!(e.rt.start_blocked(e.key), None);
+        assert_eq!(waiting() - before, if waits { 0 } else { 1 }, "{waits}");
+        assert!(e.launches().is_empty());
+        e.passes();
+        let again = teardown::Launched { task: Some(task.to_string()), takes_up: Some(e.conversation(e.key)) };
+        assert_eq!(e.launches(), std::slice::from_ref(&again), "{waits}");
+        let next = e.started(e.key);
+        next.assert_runs();
+        assert!(next.id != pane.id && next.run_gen > pane.run_gen);
+        assert!(!e.rt.recover_after_quota_rest(e.key, &pane.id));
+        e.passes();
+        assert_eq!(e.launches(), [again]);
+        next.assert_runs();
+    }
+}
+
+/// The same Try again, its run's end not confirmed: the stop of its real child ran in full, and
+/// then that one result alone was reported as not confirmed. Its terminal stays held by that
+/// stop, unproven, with nothing started there and its unread, task, conversation and counts as
+/// they were, and no line written. Later passes, the same recovery again and the person's Start
+/// start nothing. Observed: the stop of a real child. Injected: its result, after it was reaped.
+#[cfg(unix)]
+#[tokio::test]
+async fn try_again_after_an_ordinary_error_whose_end_is_not_confirmed_starts_nothing_injected() {
+    let e = teardown::Ends::new(MemberRole::Worker);
+    let pane = tried_again_in_an_ordinary_error(&e);
+    let before = teardown::Snapshot::of(&e.rt, e.key);
+    teardown::inject_unconfirmed(&e.rt, &pane.id, pane.run_gen);
+    assert!(!e.rt.recover_after_quota_rest(e.key, &pane.id));
+    pane.assert_ended();
+    let held = |e: &teardown::Ends| {
+        let now = teardown::Snapshot::of(&e.rt, e.key);
+        teardown::assert_kept(&before, &now);
+        assert_eq!(now.stop_guard, Some((pane.id.clone(), pane.run_gen, true)));
+        assert_eq!(now.pane(e.key), None);
+        assert!(e.rt.start_blocked(e.key).is_some());
+        let stop = e.rt.board.ledger().latest_stop(e.seat, e.key.task).unwrap().expect("its stop");
+        assert_eq!((stop.run.pane_id.as_str(), stop.proven_at_ms), (pane.id.as_str(), None));
+        assert!(e.launches().is_empty());
+    };
+    held(&e);
+    e.passes();
+    assert!(!e.rt.recover_after_quota_rest(e.key, &pane.id));
+    assert!(e.start().is_err());
+    e.passes();
+    held(&e);
 }
 
 /// A message from `from`, about `about`, that waits in `key`'s terminal.
@@ -622,10 +1841,9 @@ fn message_in(
 }
 
 #[tokio::test]
-async fn a_coordinator_whose_quota_rest_ended_with_nothing_to_read_is_recovered_by_the_first_message_that_comes() {
+async fn a_coordinator_tried_again_with_nothing_to_read_is_recovered_by_the_first_message_that_comes() {
     let tmp = tempfile::tempdir().unwrap();
-    let rt =
-        make_runtime_with(tmp.path(), Arc::new(ManualClock::at(NOW)), vec![Arc::new(BucketHarness("shared", None))]);
+    let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(NOW)), vec![Arc::new(NamedHarness("shared"))]);
     let p = project_of(&rt, tmp.path(), "p");
     let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "shared", None, None);
     let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "shared", None, None);
@@ -633,15 +1851,14 @@ async fn a_coordinator_whose_quota_rest_ended_with_nothing_to_read_is_recovered_
     let (lead_key, chief_key) = (PaneKey::own(lead.id), PaneKey::own(chief.id));
     let pane = |key: PaneKey| format!("p{}", key.member);
     for key in [lead_key, chief_key] {
-        rt.slots()
-            .insert(key, TerminalSlot { live: Some(errored_pane(&pane(key), Some(NOW - 1))), ..Default::default() });
+        rt.slots().insert(key, TerminalSlot { live: Some(errored_pane(&pane(key), true)), ..Default::default() });
     }
 
-    // Its rest over with nothing to read: it waits for what comes, and sets no deadline (the
+    // Tried again with nothing to read: it waits for what comes, and sets no deadline (the
     // pass would find nothing each time it woke).
     assert_eq!(rt.quota_recoveries_due(), []);
     for key in [lead_key, chief_key] {
-        assert_eq!((armed(&rt, key), latched(&rt, key)), (None, true), "{key:?}");
+        assert_eq!((armed(&rt, key), latched(&rt, key)), (false, true), "{key:?}");
     }
     assert_eq!(rt.next_delivery_deadline(UptimeMs::from_raw(1_000), Instant::now()), None);
     // Still nothing: it waits on.
@@ -650,7 +1867,7 @@ async fn a_coordinator_whose_quota_rest_ended_with_nothing_to_read_is_recovered_
     // A report other than an error forgets it.
     rt.reported(chief_key, &pane(chief_key), Some((ProgramState::Idle, None)));
     assert!(!latched(&rt, chief_key));
-    let mut again = errored_pane("p-chief-again", None);
+    let mut again = errored_pane("p-chief-again", false);
     again.quota_recover_on_unread = true;
     rt.slots().get_mut(&chief_key).unwrap().live = Some(again);
 
@@ -664,15 +1881,12 @@ async fn a_coordinator_whose_quota_rest_ended_with_nothing_to_read_is_recovered_
     assert_eq!(found, [(lead_key, pane(lead_key)), (chief_key, "p-chief-again".to_owned())]);
     assert!(!latched(&rt, lead_key) && !latched(&rt, chief_key));
     assert_eq!(rt.quota_recoveries_due(), []);
-    assert!(rt.recover_after_quota_rest(lead_key, &pane(lead_key)));
-    assert!(rt.slots().get(&lead_key).unwrap().live.is_none());
 }
 
 #[tokio::test]
-async fn a_worker_cut_off_in_its_task_is_recovered_with_one_line_to_read_once_its_terminal_is_ended() {
+async fn a_worker_cut_off_in_its_task_with_nothing_to_read_is_due_for_its_try_again() {
     let tmp = tempfile::tempdir().unwrap();
-    let rt =
-        make_runtime_with(tmp.path(), Arc::new(ManualClock::at(NOW)), vec![Arc::new(BucketHarness("shared", None))]);
+    let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(NOW)), vec![Arc::new(NamedHarness("shared"))]);
     let p = project_of(&rt, tmp.path(), "p");
     let worker = |name: &str| {
         let member = member_on(&rt, &p, name, MemberRole::Worker, "shared", None, None);
@@ -683,11 +1897,9 @@ async fn a_worker_cut_off_in_its_task_is_recovered_with_one_line_to_read_once_it
     unread_in(&rt, &p, waited);
     rt.board.record_cooldown(started.member, NOW + 3_600_000, "spent").unwrap();
     let pane = |key: PaneKey| format!("p{}", key.member);
-    for (key, until) in
-        [(mid, NOW - 1), (replaced, NOW - 1), (waited, NOW - 1), (started, NOW + 3_600_000), (rests_again, NOW - 1)]
-    {
-        rt.slots()
-            .insert(key, TerminalSlot { live: Some(errored_pane(&pane(key), Some(until))), ..Default::default() });
+    // Each asked for by a Try again but `started`, whose hold stands.
+    for (key, due) in [(mid, true), (replaced, true), (waited, true), (started, false), (rests_again, true)] {
+        rt.slots().insert(key, TerminalSlot { live: Some(errored_pane(&pane(key), due)), ..Default::default() });
     }
     let waiting = |key: PaneKey| rt.board.waiting_for(key.member, key.task).unwrap();
 
@@ -697,33 +1909,28 @@ async fn a_worker_cut_off_in_its_task_is_recovered_with_one_line_to_read_once_it
     let keys: Vec<PaneKey> = found.iter().map(|(key, _)| *key).collect();
     assert_eq!(keys, [mid, replaced, waited, rests_again]);
 
-    // Ended, then written one line about its task, for the next pass to start it again.
-    assert_eq!(waiting(mid), 0);
-    assert!(rt.recover_after_quota_rest(mid, &pane(mid)));
-    assert!(rt.slots().get(&mid).unwrap().live.is_none());
-    assert_eq!(waiting(mid), 1);
-    assert!(!rt.recover_after_quota_rest(mid, &pane(mid)));
-    assert_eq!(waiting(mid), 1);
+    // Selection only: none of these has a run of the board's, so none is ever taken as ended,
+    // nor written to. Ended for real, with one line or none on top: [`try_again_after_an_ordinary_error_ends_its_run_for_real_and_starts_it_once_on_its_conversation_observed`].
+    for key in [mid, waited] {
+        assert!(!rt.recover_after_quota_rest(key, &pane(key)));
+        assert!(rt.slots().get(&key).unwrap().live.is_some());
+    }
+    assert_eq!((waiting(mid), waiting(waited)), (0, 1));
     // A terminal the person started again meanwhile: not ended, nor written to.
-    rt.slots().get_mut(&replaced).unwrap().live = Some(errored_pane("p-started-by-the-person", None));
+    rt.slots().get_mut(&replaced).unwrap().live = Some(errored_pane("p-started-by-the-person", false));
     assert!(!rt.recover_after_quota_rest(replaced, &pane(replaced)));
     assert_eq!(waiting(replaced), 0);
-    // Something waited already: ended, with no line on top of it.
-    assert!(rt.recover_after_quota_rest(waited, &pane(waited)));
-    assert_eq!(waiting(waited), 1);
-    // Rested again before it was ended: left as it is, and looked at again when that rest ends.
+    // Held again before it was ended: left as it is, and not armed for when that hold ends.
     rt.board.record_cooldown(rests_again.member, NOW + 60_000, "spent again").unwrap();
     assert!(!rt.recover_after_quota_rest(rests_again, &pane(rests_again)));
-    assert_eq!(armed(&rt, rests_again), Some(NOW + 60_000));
+    assert!(!armed(&rt, rests_again));
     assert!(rt.slots().get(&rests_again).unwrap().live.is_some());
     assert_eq!(waiting(rests_again), 0);
 
-    // "Try again now": due at once, and recovered the same way.
+    // "Try again now": due at once.
     assert_eq!(rt.quota_recoveries_due(), []);
     rt.handle(None, Some("p"), None, None, BoardCall::MemberStart { name: "w4".to_owned() }).unwrap();
     assert_eq!(rt.quota_recoveries_due(), [(started, pane(started))]);
-    assert!(rt.recover_after_quota_rest(started, &pane(started)));
-    assert_eq!(waiting(started), 1);
 }
 
 /// `T-378`: after a host restart, a question the Chief read in the turn cut is brought again, or
@@ -1062,14 +2269,31 @@ async fn early_read_survives_delivery_and_late_working_until_this_turn_ends() {
         assert!(brief.is_some());
         assert_eq!(rt.next_unread(key), Some(b));
         assert_eq!(ledger.turn_under_way(chief.id).unwrap(), Some((10_000, Some(a), 0)));
-        match end {
-            "idle" => report(ProgramState::Idle),
-            "withdrawn" => rt.reported(key, "pane", None),
-            _ => report(ProgramState::Done),
-        }
+        // Only a Done that ends an observed Working holds delivery for its record. Idle,
+        // withdrawal and a Done without Working end the turn with no such check.
+        let held = || rt.slots()[&key].live.as_ref().unwrap().refusal_check;
+        let done = match end {
+            "idle" => rt.record_report(key, "pane", Some((ProgramState::Idle, None))),
+            "withdrawn" => rt.record_report(key, "pane", None),
+            _ => rt.record_report(key, "pane", Some((ProgramState::Done, None))),
+        };
+        assert_eq!((done.is_some(), held()), (end == "done", end == "done"), "{end}");
         assert_eq!(ledger.turn_under_way(chief.id).unwrap(), None, "{end}");
         if end == "withdrawn" {
             report(ProgramState::Idle);
+        }
+        if let Some(done) = done {
+            // B is due, yet nothing is written nor an attempt spent before A's end is settled.
+            let telling = || rt.slots()[&key].live.as_ref().unwrap().telling.clone();
+            let before = telling();
+            rt.step(key);
+            assert!(!path.exists(), "{end}: B written before A's turn end was settled");
+            assert_eq!(telling(), before, "{end}: an attempt was spent while held");
+            assert_eq!(rt.next_unread(key), Some(b));
+            // Settled: not refused.
+            rt.turn_ended_as_known(done, None, None, None);
+            assert!(!held(), "{end}");
+            assert!(!path.exists(), "{end}: settling writes nothing itself");
         }
         rt.step(key);
         assert_eq!(std::fs::read_to_string(path).unwrap(), text::pointer(false));
@@ -1268,7 +2492,16 @@ async fn an_early_read_releases_delivery_once_after_silence_but_survives_expiry(
             "working" => {
                 assert!(!path.exists());
                 assert_eq!(ledger.turn_under_way(chief.id).unwrap(), Some((10_000, Some(a), 0)));
-                report(ProgramState::Done);
+                // Its Done: a standing seat's turn end waits, as a task's does, for its record
+                // to say whether it was refused. Nothing is told to it meanwhile.
+                let held = || rt.slots()[&key].live.as_ref().unwrap().refusal_check;
+                let end = rt.record_report(key, "pane", Some((ProgramState::Done, None))).expect("its turn ended");
+                assert!(held());
+                rt.step_at(key, || at);
+                assert!(!path.exists(), "nothing written before its end is settled");
+                // Settled: not refused.
+                rt.turn_ended_as_known(end, None, None, None);
+                assert!(!held());
                 rt.step_at(key, || at);
             }
             "write failed" => {
@@ -1777,7 +3010,10 @@ async fn delivery_overlap_working_then_done_during_successful_file_write() {
     rx.recv_timeout(Duration::from_secs(5)).unwrap();
     rt.reported(key, "pane", Some((ProgramState::Working, None)));
     assert_eq!(rt.board.ledger().turn_under_way(key.member).unwrap(), Some((10_000, Some(a), 0)));
-    rt.reported(key, "pane", Some((ProgramState::Done, None)));
+    // Its Done holds the Chief's delivery until its record says it was not refused.
+    let held = || rt.slots()[&key].live.as_ref().unwrap().refusal_check;
+    let done = rt.record_report(key, "pane", Some((ProgramState::Done, None))).expect("A's turn ended");
+    assert!(held());
     assert_eq!(rt.board.ledger().turn_under_way(key.member).unwrap(), None);
     assert_eq!(rt.next_unread(key), Some(b));
     assert!(!path.exists());
@@ -1800,7 +3036,17 @@ async fn delivery_overlap_working_then_done_during_successful_file_write() {
         true
     };
     let deliveries = [settled, at.saturating_add_ms(9_999), at.saturating_add_ms(10_000), at.saturating_add_ms(20_000)];
-    assert_eq!(deliveries.map(pickup), [false, false, true, false], "B reserved at {at:?}, checked at {deliveries:?}");
+    // Held: not even its due retry is written, and no attempt is spent.
+    let telling = || rt.slots()[&key].live.as_ref().unwrap().telling.clone();
+    let before = telling();
+    assert_eq!(deliveries.map(&pickup), [false; 4], "held, checked at {deliveries:?}");
+    assert_eq!(telling(), before, "an attempt was spent while held");
+    assert!(held());
+    // Settled: not refused. The reservation keeps its own timing.
+    rt.turn_ended_as_known(done, None, None, None);
+    assert!(!held());
+    assert!(!path.exists(), "settling writes nothing itself");
+    assert_eq!(deliveries.map(&pickup), [false, false, true, false], "B reserved at {at:?}, checked at {deliveries:?}");
 }
 
 #[cfg(unix)]
@@ -1823,7 +3069,10 @@ async fn delivery_overlap_failed_rename_or_new_receipt_during_file_write() {
         });
         rx.recv().unwrap();
         rt.reported(key, "pane", Some((ProgramState::Working, None)));
-        rt.reported(key, "pane", Some((ProgramState::Done, None)));
+        // Its Done holds the Chief's delivery until its record says it was not refused.
+        let held = || rt.slots()[&key].live.as_ref().unwrap().refusal_check;
+        let done = rt.record_report(key, "pane", Some((ProgramState::Done, None))).expect("A's turn ended");
+        assert!(held(), "read: {read}");
         if read {
             let reply = rt.handle(Some("rg-chief"), Some("p"), None, Some("B"), BoardCall::Inbox).unwrap();
             assert!(matches!(reply, BoardReply::Inbox { again: false, messages, .. }
@@ -1834,17 +3083,40 @@ async fn delivery_overlap_failed_rename_or_new_receipt_during_file_write() {
         assert_eq!(drain_fifo(partial.clone()), text::pointer(false));
         write.join().unwrap();
         let settled = rt.uptime_ms().saturating_add_ms(501);
+        let telling = || rt.slots()[&key].live.as_ref().unwrap().telling.clone();
         if read {
             std::fs::remove_file(&path).unwrap();
-            let slots = rt.slots();
-            let live = slots[&key].live.as_ref().unwrap();
-            assert_eq!(live.early_read.unwrap().message_id, b);
-            assert!(live.telling.at_rest(settled.as_u64()), "a late completion restored pickup grace");
+            let newer_receipt_kept = || {
+                let slots = rt.slots();
+                let live = slots[&key].live.as_ref().unwrap();
+                assert_eq!(live.early_read.unwrap().message_id, b);
+                assert!(live.telling.at_rest(settled.as_u64()), "a late completion restored pickup grace");
+            };
+            newer_receipt_kept();
+            assert_eq!(rt.next_unread(key), None);
+            // Settled: not refused. B's receipt stands, and nothing is due to be written.
+            rt.turn_ended_as_known(done, None, None, None);
+            assert!(!held());
+            newer_receipt_kept();
+            rt.step_at(key, || settled);
+            assert!(!path.exists());
+            newer_receipt_kept();
         } else {
             std::fs::remove_dir(&path).unwrap();
             std::fs::remove_file(partial).unwrap();
             assert_eq!(rt.next_unread(key), Some(b));
-            // Both the initial attempt and its retry are still available.
+            // Held: neither the initial attempt nor its retry is written or spent.
+            let before = telling();
+            for delay in [0, 10_000, 20_000] {
+                rt.step_at(key, || settled.saturating_add_ms(delay));
+                assert!(!path.exists(), "held, +{delay}");
+            }
+            assert_eq!(telling(), before, "an attempt was spent while held");
+            assert!(held());
+            // Settled: not refused. Both the initial attempt and its retry are still available.
+            rt.turn_ended_as_known(done, None, None, None);
+            assert!(!held());
+            assert!(!path.exists(), "settling writes nothing itself");
             for delay in [0, 10_000] {
                 rt.step_at(key, || settled.saturating_add_ms(delay));
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), text::pointer(false));
@@ -1854,6 +3126,77 @@ async fn delivery_overlap_failed_rename_or_new_receipt_during_file_write() {
             assert!(!path.exists());
         }
     }
+}
+
+/// The tests above settle a Chief's Done by hand (`record_report`, then `turn_ended_as_known`).
+/// Here its Done is reported as its harness reports it, and the host's own record reader
+/// settles it, in real time, for a mock harness with no record in the test's private home:
+/// waited for on the board's wake signal, within a bound. A settlement left from an earlier
+/// Done, overtaken by a newer Working, releases nothing.
+#[tokio::test]
+async fn a_chiefs_reported_done_holds_delivery_until_its_record_reader_settles() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let key = PaneKey::own(chief.id);
+    let ledger = rt.board.ledger();
+    ledger.run_grant_issue("rg-chief", chief.id, None, 1, 10_000).unwrap();
+    let path = tmp.path().join("line");
+    let mut live = dummy_live_pane("pane", "rg-chief", Telling::new(Way::File, 0, 0));
+    live.door = DeliveryDoor::File { path: path.clone() };
+    rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+    let report = |state| rt.reported(key, "pane", Some((state, None)));
+    let read = || rt.handle(Some("rg-chief"), Some("p"), None, None, BoardCall::Inbox).unwrap();
+    let held = || rt.slots()[&key].live.as_ref().unwrap().refusal_check;
+    let telling = || rt.slots()[&key].live.as_ref().unwrap().telling.clone();
+    report(ProgramState::Idle);
+    unread_in(&rt, &p, key);
+    let a = rt.next_unread(key).unwrap();
+    assert!(matches!(read(), BoardReply::Inbox { again: false, messages, .. }
+        if messages[0].id == cf_proto::board::message_label(a)));
+    unread_in(&rt, &p, key);
+    let b = rt.next_unread(key).unwrap();
+    report(ProgramState::Working);
+    assert_eq!(ledger.turn_under_way(chief.id).unwrap(), Some((10_000, Some(a), 0)));
+
+    // A's Done, whose settlement comes late: a newer Working overtakes it.
+    let stale = rt.record_report(key, "pane", Some((ProgramState::Done, None))).expect("A's turn ended");
+    assert!(held());
+    report(ProgramState::Working);
+    assert!(!held());
+    assert_eq!(ledger.turn_under_way(chief.id).unwrap(), Some((10_000, None, 0)));
+    // That turn's Done, as reported: the host's reader is spawned for it alone.
+    let reported_at = Instant::now();
+    report(ProgramState::Done);
+    assert!(held());
+    assert_eq!(ledger.turn_under_way(chief.id).unwrap(), None);
+    rt.turn_ended_as_known(stale, None, None, None);
+    assert!(held(), "a stale settlement released a newer check");
+    let before = telling();
+    rt.step(key);
+    assert!(!path.exists(), "B written before its Done was settled");
+    assert_eq!(telling(), before, "an attempt was spent while held");
+
+    // The reader looks after `REFUSAL_LOOK`, and may wait `RECORD_FLUSH_WAIT` once.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while held() {
+            rt.wake.notified().await;
+        }
+    })
+    .await
+    .expect("its record reader settled the Done");
+    assert!(reported_at.elapsed() >= REFUSAL_LOOK, "settled before its reader looked");
+    assert!(!path.exists(), "settling writes nothing itself");
+    assert_eq!(rt.next_unread(key), Some(b));
+    rt.step(key);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text::pointer(false));
+    std::fs::remove_file(&path).unwrap();
+    rt.step(key);
+    assert!(!path.exists(), "B written twice within its pickup grace");
+    report(ProgramState::Working);
+    assert!(matches!(read(), BoardReply::Inbox { again: false, messages, .. }
+        if messages[0].id == cf_proto::board::message_label(b)));
 }
 
 #[tokio::test]
@@ -2123,7 +3466,7 @@ mod lost_link {
             ("a command running", |l| l.command_running = true, |l| l.command_running = false),
             ("a refusal looked for", |l| l.refusal_check = true, |l| l.refusal_check = false),
             ("an error looked at", |l| l.error_check = true, |l| l.error_check = false),
-            ("a quota rest", |l| l.quota_error_until_ms = Some(NOW_EPOCH), |l| l.quota_error_until_ms = None),
+            ("a Try again", |l| l.quota_recover_now = true, |l| l.quota_recover_now = false),
             ("quota, once unread", |l| l.quota_recover_on_unread = true, |l| l.quota_recover_on_unread = false),
             ("an unread submission", |l| l.submitted_after = Some(1), |l| l.submitted_after = None),
             (
@@ -2201,7 +3544,7 @@ mod lost_link {
             ),
             (
                 "a handoff staged",
-                Box::new(|| ledger.pending_handoff_set(task, e.seat, e.owner, "quota", NOW).unwrap()),
+                Box::new(|| ledger.pending_handoff_seed_legacy(task, e.seat, e.owner, "quota", NOW).unwrap()),
                 Box::new(|| ledger.pending_handoff_clear(task).unwrap()),
             ),
             (
@@ -2489,7 +3832,10 @@ mod lost_link {
                 "a handoff staged",
                 |rt, key, _| {
                     let to = rt.board.ledger().member_by_name(1, "owner").unwrap().unwrap().id;
-                    rt.board.ledger().pending_handoff_set(key.task.unwrap(), key.member, to, "quota", NOW).unwrap();
+                    rt.board
+                        .ledger()
+                        .pending_handoff_seed_legacy(key.task.unwrap(), key.member, to, "quota", NOW)
+                        .unwrap();
                 },
                 |rt, key, _| rt.board.ledger().pending_handoff_clear(key.task.unwrap()).unwrap(),
             ),
@@ -2632,8 +3978,8 @@ mod lost_link {
         let taken = rt.take_lost_link(key, &pane.id, pane.run_gen, at).unwrap();
         let spent = incident(&e).unwrap();
         assert!(spent.noticed && spent.relaunched);
-        assert!(matches!(e.call(seat_switch("plain", false, fresh)), Ok(BoardReply::MemberSwitched { member })
-            if member.switching_to.is_some()));
+        assert!(matches!(e.call(seat_switch("plain", false, fresh)), Ok(BoardReply::MemberSwitched { member, moves })
+            if member.switching_to.is_some() && moves.is_empty()));
         if close_first {
             // The real stop succeeds. Report its result and the Close sweep as unconfirmed.
             inject_unconfirmed(rt, &pane.id, pane.run_gen);
@@ -3140,23 +4486,106 @@ mod lost_link {
         }
     }
 
+    /// Launches of the worker's task terminal (a Resume starts the Chief as well).
+    fn worker_launches(e: &Ends) -> usize {
+        e.launches().iter().filter(|launch| launch.task.is_some()).count()
+    }
+
+    /// Injected results not yet used up, of this run's.
+    fn injections_left(e: &Ends, pane: &ControlledPane) -> usize {
+        let waiting = e.rt.unconfirmed_ends.lock().unwrap();
+        waiting.iter().filter(|(id, run_gen)| *id == pane.id && *run_gen == pane.run_gen).count()
+    }
+
+    /// Ends nobody's but this run's own do not release it: an older generation, another pane,
+    /// the same pane under a sibling key, or another pane seen to be gone.
+    fn others_release_nothing(e: &Ends, pane: &ControlledPane, sibling: PaneKey) {
+        let before = Snapshot::of(&e.rt, e.key).stop_guard;
+        assert!(before.is_some());
+        e.rt.stop_guard_end(e.key, &pane.id, pane.run_gen - 1, true);
+        e.rt.stop_guard_end(e.key, "another", pane.run_gen, true);
+        e.rt.stop_guard_end(sibling, &pane.id, pane.run_gen, true);
+        e.rt.seen_ended("another");
+        assert_eq!(Snapshot::of(&e.rt, e.key).stop_guard, before);
+        assert!(e.rt.start_blocked(e.key).is_some());
+        assert!(e.rt.start_blocked(sibling).is_none());
+    }
+
+    /// A lost link's run taken, and the project closed before its end is confirmed. Close's
+    /// sweep of the worker's task is the one that ends it, and its one result is reported as
+    /// unconfirmed. The own terminal's sweep after it leaves another key's guarded run alone,
+    /// so it neither uses a second result nor releases anything. The original waiter's own
+    /// confirmed result then releases just that run's guard; nothing starts until the
+    /// person's Start.
     #[tokio::test]
     async fn project_close_before_confirmation_injected() {
         let (e, pane, at) = due(MemberRole::Worker);
+        let sibling = PaneKey::own(e.seat);
         let taken = e.rt.take_lost_link(e.key, &pane.id, pane.run_gen, at).unwrap();
         let open = incident(&e).unwrap();
-        // The Close itself can observe the real end. Report each sweep as unconfirmed.
+        inject_unconfirmed(&e.rt, &pane.id, pane.run_gen);
+        assert!(!close_project(&e));
+        pane.assert_ended();
+        assert_eq!(injections_left(&e, &pane), 0, "Close's own sweep used its result");
+        // Still the original run's, still awaited: neither sweep released it.
+        assert_eq!(Snapshot::of(&e.rt, e.key).stop_guard, Some((pane.id.clone(), pane.run_gen, false)));
+        assert!(e.rt.pane_program(&pane.id).is_some(), "kept until its own end is confirmed");
+        others_release_nothing(&e, &pane, sibling);
+        resume_held(&e, open);
+        assert!(e.rt.start_blocked(e.key).is_some(), "blocked through Resume");
+        e.rt.end_lost_link(&taken);
+        assert_eq!(Snapshot::of(&e.rt, e.key).stop_guard, None);
+        assert!(e.rt.start_blocked(e.key).is_none());
+        assert!(e.rt.pane_program(&pane.id).is_none());
+        assert!(!e.slot(e.key, |slot| slot.link_start_owed));
+        resume_held(&e, open);
+        assert_eq!(worker_launches(&e), 0, "{:?}", e.launches());
+        assert_eq!(e.start().unwrap(), None);
+        assert_eq!(worker_launches(&e), 1, "{:?}", e.launches());
+        e.started(e.key).assert_runs();
+    }
+
+    /// The same, with the original waiter's own result reported as unconfirmed too. Its guard
+    /// stays, now unconfirmed, through later passes, the person's Start and Resume, and no end
+    /// but that run's own releases it. Only a later confirmed end of that run, seen on its
+    /// pinned handle, lets it start, and then by the person's Start alone.
+    #[tokio::test]
+    async fn project_close_and_its_own_wait_unconfirmed_injected() {
+        let (e, pane, at) = due(MemberRole::Worker);
+        let sibling = PaneKey::own(e.seat);
+        let taken = e.rt.take_lost_link(e.key, &pane.id, pane.run_gen, at).unwrap();
+        let open = incident(&e).unwrap();
         inject_unconfirmed(&e.rt, &pane.id, pane.run_gen);
         inject_unconfirmed(&e.rt, &pane.id, pane.run_gen);
         assert!(!close_project(&e));
         pane.assert_ended();
-        assert!(e.rt.start_blocked(e.key).is_some());
+        assert_eq!(injections_left(&e, &pane), 1, "one Close sweep alone looked at the run");
+        assert_eq!(Snapshot::of(&e.rt, e.key).stop_guard, Some((pane.id.clone(), pane.run_gen, false)));
         resume_held(&e, open);
         e.rt.end_lost_link(&taken);
+        assert_eq!(injections_left(&e, &pane), 0, "the original waiter used the second");
+        let held = Some((pane.id.clone(), pane.run_gen, true));
+        assert_eq!(Snapshot::of(&e.rt, e.key).stop_guard, held);
+        assert!(e.rt.pane_program(&pane.id).is_some(), "kept until its own end is confirmed");
+        others_release_nothing(&e, &pane, sibling);
+        e.passes();
+        let start = e.start();
+        assert!(matches!(&start, Err(BoardError::Refused(why)) if why.contains("could not be confirmed stopped")));
+        resume_held(&e, open);
+        e.passes();
+        assert_eq!(Snapshot::of(&e.rt, e.key).stop_guard, held);
+        assert_eq!(incident(&e), Some(open));
+        assert_eq!(worker_launches(&e), 0, "{:?}", e.launches());
+        // That run's own end, confirmed later on the handle pinned when it was taken.
+        assert!(e.rt.end_leftovers(&pane.handle));
+        assert_eq!(Snapshot::of(&e.rt, e.key).stop_guard, None);
         assert!(e.rt.start_blocked(e.key).is_none());
+        assert!(e.rt.pane_program(&pane.id).is_none());
         assert!(!e.slot(e.key, |slot| slot.link_start_owed));
         resume_held(&e, open);
+        assert_eq!(worker_launches(&e), 0, "{:?}", e.launches());
         assert_eq!(e.start().unwrap(), None);
+        assert_eq!(worker_launches(&e), 1, "{:?}", e.launches());
         e.started(e.key).assert_runs();
     }
 
@@ -3774,7 +5203,7 @@ mod lost_link {
         ledger.member_cooldown_set(e.seat, until, "by hand").unwrap();
         assert!(ledger.tasks(e.project.id).unwrap().iter().all(|task| task.state != cf_proto::TaskState::Lined));
         assert_eq!(e.rt.board.next_cooldown_expiry().unwrap(), None);
-        assert_eq!(e.live(e.key, |live| live.quota_error_until_ms), None);
+        assert!(!e.live(e.key, |live| live.quota_recover_now));
         pane
     }
 
@@ -4573,10 +6002,11 @@ mod lost_link {
         e.call(BoardCall::MemberStop { name: spare.name.clone() }).unwrap();
         assert!(matches!(e.call(BoardCall::MemberStart { name: spare.name.clone() }), Err(BoardError::Refused(_))));
         let chief = Caller::Member(ledger.chief(e.project.id).unwrap().unwrap());
-        let refused = |caller: &Caller| match rt.member_to_backup_call(caller, &e.project, "seat", true) {
-            Err(BoardError::Refused(why)) => why,
-            other => panic!("{other:?}"),
-        };
+        let refused =
+            |caller: &Caller| match rt.member_to_backup_call(caller, &e.project, "seat", true, &mut None, &mut None) {
+                Err(BoardError::Refused(why)) => why,
+                other => panic!("{other:?}"),
+            };
         let before = [e.key, key].map(|key| Snapshot::of(rt, key));
         let (person, agent) = (refused(&Caller::Person), refused(&chief));
         assert_eq!(before, [e.key, key].map(|key| Snapshot::of(rt, key)));
@@ -4692,5 +6122,533 @@ mod lost_link {
         assert!(e.launches().is_empty() && e.member().stopped);
         assert_eq!(e.start().unwrap(), None);
         assert_eq!(e.launches(), [same_again(&e, key)]);
+    }
+}
+
+/// QM-05 (`.specs/quota-management`): a Chief's or a lead's change within its harness ends its
+/// terminal through T-700's stop guard, and starts it again on its own conversation only after
+/// that run's own end is confirmed, once. Every terminal here is a child of the test's own,
+/// ended for real ([`teardown`]).
+#[cfg(unix)]
+mod change_stop {
+    use super::super::teardown::{self, assert_kept, inject_unconfirmed, ControlledPane, Ends, Launched, Snapshot};
+    use super::*;
+
+    const UNCONFIRMED: &str = "its terminal did not confirm its stop";
+
+    fn queued(e: &Ends) -> Vec<i64> {
+        e.rt.board.ledger().unread_for_member(e.seat).unwrap().iter().map(|m| m.id).collect()
+    }
+
+    /// The person changes the arguments the seat runs with: its terminal is to be started
+    /// again on its own conversation once it is at rest.
+    fn change(e: &Ends, args: &[&str]) {
+        let call = BoardCall::MemberChange {
+            name: "seat".into(),
+            new_name: None,
+            harness: "stand".into(),
+            model: None,
+            effort: None,
+            read: None,
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        };
+        assert!(matches!(e.call(call).unwrap(), BoardReply::MemberChanged { .. }));
+        assert!(e.slot(e.key, |s| s.change_at_rest));
+    }
+
+    /// A Lead at its prompt, two messages waiting for it, changed.
+    fn changed(e: &Ends) -> (ControlledPane, Vec<i64>) {
+        let pane = e.pane(e.key);
+        let ids = vec![e.queue(e.key, "one"), e.queue(e.key, "two")];
+        change(e, &["--fast"]);
+        (pane, ids)
+    }
+
+    fn same_conversation(e: &Ends) -> Launched {
+        Launched { task: None, takes_up: Some(e.conversation(e.key)) }
+    }
+
+    /// The run whose end was protected, and whether its end is proven.
+    fn protected(e: &Ends) -> Option<(String, i64, bool)> {
+        let stop = e.rt.board.ledger().latest_stop(e.seat, None).unwrap()?;
+        Some((stop.run.pane_id, stop.run.run_gen, stop.proven_at_ms.is_some()))
+    }
+
+    /// Holds the published result of the board's own stop of `pane` (its child ended for
+    /// real) while `inspect` runs.
+    fn during_change(e: &Ends, pane: &ControlledPane, inspect: impl FnOnce()) {
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || teardown::with_delayed_result(ready, resume, || e.rt.change_at_rest(e.seat)));
+            waiting.recv_timeout(teardown::PATIENCE).unwrap();
+            // Off the board's turn, with its grant revoked and its protection written first.
+            assert!(e.rt.turn.try_lock().is_ok());
+            let ledger = e.rt.board.ledger();
+            assert!(ledger.run_grant_lookup(&pane.pass).unwrap().unwrap().revoked_at_ms.is_some());
+            assert_eq!(protected(e), Some((pane.id.clone(), pane.run_gen, false)));
+            assert!(e.slot(e.key, |s| s.live.is_none() && s.link_stop_since.is_none() && !s.link_start_owed));
+            assert!(matches!(e.start(), Err(BoardError::Refused(_))));
+            // Another pass meanwhile neither ends nor starts anything.
+            e.passes();
+            assert!(e.launches().is_empty());
+            inspect();
+            release.send(()).unwrap();
+        });
+        pane.assert_ended();
+    }
+
+    /// Observed: the board's own stop ends the test's child, that run's proof is recorded
+    /// before its guard goes, and one start follows, on the same conversation and with a new
+    /// grant. Later passes, and a late end of the old run, start and end nothing more.
+    #[tokio::test]
+    async fn change_restarts_once_after_its_own_end_observed() {
+        let e = Ends::new(MemberRole::Lead);
+        let (pane, ids) = changed(&e);
+        let (rt, key) = (&e.rt, e.key);
+        let ledger = rt.board.ledger();
+        let before = Snapshot::of(rt, key);
+        e.passes();
+        pane.assert_ended();
+        assert_eq!(protected(&e), Some((pane.id.clone(), pane.run_gen, true)));
+        assert!(ledger.run_grant_lookup(&pane.pass).unwrap().unwrap().revoked_at_ms.is_some());
+        assert_eq!(e.launches(), [same_conversation(&e)]);
+        let started = e.started(key);
+        started.assert_runs();
+        assert!(started.run_gen > pane.run_gen && started.pass != pane.pass);
+        assert!(ledger.run_grant_lookup(&started.pass).unwrap().unwrap().revoked_at_ms.is_none());
+        assert_eq!(e.member().args, ["--fast"]);
+        // Said once more, late, and passes after it: nothing more starts or ends.
+        rt.stop_guard_end(key, &pane.id, pane.run_gen, true);
+        rt.seen_ended(&pane.id);
+        e.passes();
+        assert_eq!(e.launches().len(), 1);
+        started.assert_runs();
+        assert_eq!(queued(&e), ids);
+        assert!(e.slot(key, |s| !s.change_at_rest && s.start_error.is_none()));
+        let after = Snapshot::of(rt, key);
+        assert_eq!((after.starts, after.stop_guard), (before.starts + 1, None));
+        assert_eq!(after.unread, before.unread);
+    }
+
+    /// Injected: the test's child ended for real, and that one result alone reported as not
+    /// confirmed. The change waits, said on the member, and nothing starts: no pass, message,
+    /// Start or Resume, nor another run's end. That run's own later proof lets it start once.
+    #[tokio::test]
+    async fn change_waits_for_its_own_end_injected() {
+        let e = Ends::new(MemberRole::Lead);
+        let (pane, mut ids) = changed(&e);
+        let (rt, key) = (&e.rt, e.key);
+        let before = Snapshot::of(rt, key);
+        inject_unconfirmed(rt, &pane.id, pane.run_gen);
+        e.passes();
+        pane.assert_ended();
+        let held = |ids: &[i64]| {
+            assert!(e.launches().is_empty());
+            assert_eq!(protected(&e), Some((pane.id.clone(), pane.run_gen, false)));
+            assert!(rt.start_blocked(key).is_some());
+            assert_eq!(Snapshot::of(rt, key).stop_guard, Some((pane.id.clone(), pane.run_gen, true)));
+            assert_eq!(e.slot(key, |s| s.start_error.clone()).as_deref(), Some(UNCONFIRMED));
+            assert_eq!(queued(&e), ids);
+        };
+        held(&ids);
+        ids.push(e.queue(key, "three"));
+        e.passes();
+        rt.start_for(key);
+        let start = e.start();
+        assert!(matches!(&start, Err(BoardError::Refused(why)) if why.contains("could not be confirmed stopped")));
+        assert!(e.call(BoardCall::ProjectResume).is_ok());
+        // Another run's end, or an end of another pane, is not its own.
+        rt.stop_guard_end(key, &pane.id, pane.run_gen - 1, true);
+        rt.stop_guard_end(key, "another", pane.run_gen, true);
+        e.passes();
+        held(&ids);
+        // Its own end, seen later by what watched its terminal.
+        assert!(rt.end_leftovers(&pane.handle));
+        assert_eq!(protected(&e), Some((pane.id.clone(), pane.run_gen, true)));
+        e.passes();
+        assert_eq!(e.launches(), [same_conversation(&e)]);
+        let started = e.started(key);
+        e.passes();
+        rt.stop_guard_end(key, &pane.id, pane.run_gen, true);
+        e.passes();
+        assert_eq!(e.launches().len(), 1);
+        started.assert_runs();
+        assert_eq!(queued(&e), ids);
+        assert!(e.slot(key, |s| s.start_error.is_none() && !s.change_at_rest));
+        assert_kept(&Snapshot { unread: ids.clone(), ..before.clone() }, &Snapshot::of(rt, key));
+    }
+
+    /// Observed: a pause, the person's Stop or the host's close while its end is awaited. The
+    /// end is recorded, and the change starts nothing then or on later passes; only the
+    /// person's own Resume or Start starts it, once.
+    #[tokio::test]
+    async fn change_interrupted_during_its_stop_observed() {
+        for reason in ["pause", "stop", "close"] {
+            let e = Ends::new(MemberRole::Lead);
+            let (pane, ids) = changed(&e);
+            let (rt, key) = (&e.rt, e.key);
+            during_change(&e, &pane, || match reason {
+                "pause" => rt.set_paused(e.project.id, true),
+                "stop" => {
+                    e.stop();
+                }
+                _ => rt.closing(),
+            });
+            assert_eq!(protected(&e), Some((pane.id.clone(), pane.run_gen, true)), "{reason}");
+            assert!(rt.start_blocked(key).is_none(), "{reason}");
+            e.passes();
+            assert!(e.launches().is_empty(), "{reason}");
+            assert_eq!(queued(&e), ids, "{reason}");
+            match reason {
+                "pause" => assert!(e.call(BoardCall::ProjectResume).is_ok()),
+                "stop" => assert_eq!(e.start().unwrap(), None),
+                _ => {
+                    rt.closed();
+                    assert!(e.launches().is_empty());
+                    continue;
+                }
+            }
+            e.passes();
+            assert_eq!(e.launches(), [same_conversation(&e)], "{reason}");
+            e.started(key).assert_runs();
+            assert_eq!(queued(&e), ids, "{reason}");
+        }
+    }
+
+    /// Observed: its end confirmed, the start that follows fails. The launch's own reason is
+    /// said, not the stop's, and the change tries nothing more.
+    #[tokio::test]
+    async fn change_start_failure_after_proof_observed() {
+        let e = Ends::new(MemberRole::Lead);
+        let pane = e.pane(e.key);
+        change(&e, &["--fast"]);
+        e.not_installed(true);
+        e.passes();
+        pane.assert_ended();
+        assert_eq!(protected(&e), Some((pane.id.clone(), pane.run_gen, true)));
+        assert_eq!(e.launches().len(), 1);
+        let why = e.slot(e.key, |s| s.start_error.clone()).expect("the launch's reason");
+        assert!(!why.contains("confirm"), "{why}");
+        assert!(e.slot(e.key, |s| s.live.is_none() && !s.change_at_rest));
+        e.passes();
+        assert_eq!(e.launches().len(), 1);
+    }
+
+    /// Persist just the test board across runtime instances. Every process remains an Ends
+    /// child with the fixture's own input, tree and cleanup.
+    fn file_lead(tmp: &Path) -> Ends {
+        let mut e = Ends::new(MemberRole::Lead);
+        e.rt = file_runtime(tmp).0;
+        Arc::get_mut(&mut e.rt).unwrap().harnesses.insert("stand", e.stand.clone());
+        e.project = project_of(&e.rt, tmp, "p");
+        e.owner = member_on(&e.rt, &e.project, "chief", MemberRole::Chief, "stand", None, None).id;
+        let live = dummy_live_pane("chief", "chief", Telling::new(Way::Typed { enter_after_ms: 250 }, 0, 0));
+        e.rt.slots().entry(PaneKey::own(e.owner)).or_default().live = Some(live);
+        e.seat = member_on(&e.rt, &e.project, "seat", MemberRole::Lead, "stand", None, None).id;
+        e.key = PaneKey::own(e.seat);
+        e
+    }
+
+    /// Injected: the host closed while the change's end was not confirmed. The store keeps
+    /// that run's protection, and after a reopen no Start, Resume or pass starts the seat.
+    #[tokio::test]
+    async fn change_reopened_with_protection_injected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let e = file_lead(tmp.path());
+        let (pane, ids) = changed(&e);
+        inject_unconfirmed(&e.rt, &pane.id, pane.run_gen);
+        e.passes();
+        pane.assert_ended();
+        e.rt.closing();
+        e.rt.closed();
+        assert!(e.launches().is_empty());
+        assert_eq!(protected(&e), Some((pane.id.clone(), pane.run_gen, false)));
+        let (seat, project) = (e.seat, e.project.id);
+        drop(e);
+        let (rt, _) = file_runtime(tmp.path());
+        rt.set_paused(project, false);
+        let key = PaneKey::own(seat);
+        assert!(rt.start_blocked(key).is_some());
+        let start = rt.handle(None, Some("p"), None, None, BoardCall::MemberStart { name: "seat".into() });
+        assert!(matches!(&start, Err(BoardError::Refused(why)) if why.contains("could not be confirmed stopped")));
+        assert!(rt.handle(None, Some("p"), None, None, BoardCall::ProjectResume).is_ok());
+        for _ in 0..4 {
+            rt.deliver();
+        }
+        assert!(rt.slots().get(&key).is_none_or(|s| s.live.is_none()));
+        let unread: Vec<i64> = rt.board.ledger().unread_for_member(seat).unwrap().iter().map(|m| m.id).collect();
+        assert_eq!(unread, ids);
+        assert!(rt.board.ledger().stop_unproven(seat, None).unwrap());
+    }
+
+    type Marker = Option<(u64, Option<i64>, i64)>;
+
+    /// The Lead's real Inbox read before Working, its grace over with neither Working nor Done
+    /// reported: read, and its turn not begun. The door's own grace is none here, so that it is
+    /// over at once. Gives the message, the board's receipt of the read and the live link.
+    fn read_early(e: &Ends, pane: &ControlledPane) -> (i64, Marker, LinkConn) {
+        e.live(e.key, |live| {
+            live.telling = Telling::new(Way::Command { enter_after_ms: 250, taken_within_ms: 0 }, 0, 0);
+            live.telling.session("ready");
+            live.telling.status(0, Some(ProgramState::Idle));
+        });
+        let first = e.queue(e.key, "first");
+        let (scope, conn) = e.connect(pane);
+        let read = e.rt.handle_member(&scope, Some(&pane.pass), None, None, Some("early"), BoardCall::Inbox).unwrap();
+        assert!(
+            matches!(&read, BoardReply::Inbox { again: false, messages, .. }
+            if messages[0].id == cf_proto::board::message_label(first)),
+            "{read:?}"
+        );
+        let ledger = e.rt.board.ledger();
+        assert!(ledger.message(first).unwrap().unwrap().read_at_ms.is_some());
+        let marker = ledger.turn_under_way(e.seat).unwrap();
+        assert!(matches!(marker, Some((_, Some(read), by)) if read == first && by == text::CutBy::Host.code()));
+        let early = e.live(e.key, |live| live.early_read.map(|early| (early.began.as_u64(), early.message_id)));
+        assert_eq!(early, marker.map(|(began, _, _)| (began, first)));
+        assert!(e.live(e.key, |live| live.is_at_rest(e.rt.uptime_ms())), "its grace is over");
+        (first, marker, conn)
+    }
+
+    /// A read's answer: whether it was given again, the messages, and how many times the cut
+    /// read of the message it was made for is named with it.
+    type Read = (bool, Vec<String>, usize);
+
+    /// The started terminal's real reads: its first; the same asked again in that turn, given
+    /// again whole in case the first answer was lost; and, that turn done, the first read of
+    /// its next turn, made for a message queued then. Gives that message too.
+    fn reads_after(e: &Ends, started: &ControlledPane, first: i64) -> ([Read; 3], i64) {
+        e.live(e.key, |live| live.telling.status(0, Some(ProgramState::Idle)));
+        let (scope, _conn) = e.connect(started);
+        let named = format!("before finishing its turn on {}", cf_proto::board::message_label(first));
+        let read = |op| match e.rt.handle_member(&scope, Some(&started.pass), None, None, Some(op), BoardCall::Inbox) {
+            Ok(BoardReply::Inbox { messages, standing, again, .. }) => {
+                (again, messages.into_iter().map(|m| m.id).collect(), standing.map_or(0, |s| s.matches(&named).count()))
+            }
+            reply => panic!("{reply:?}"),
+        };
+        let (one, asked_again) = (read("first"), read("again"));
+        assert!(e.rt.record_report(e.key, &started.id, Some((ProgramState::Done, None))).is_none());
+        let next = e.queue(e.key, "next");
+        ([one, asked_again, read("next")], next)
+    }
+
+    /// What [`reads_after`] is to give: `brought` in that turn, named `named` times there, then
+    /// `next` alone with nothing named.
+    fn reads(brought: i64, named: usize, next: i64) -> [Read; 3] {
+        let label = cf_proto::board::message_label;
+        [(false, vec![label(brought)], named), (true, vec![label(brought)], named), (false, vec![label(next)], 0)]
+    }
+
+    /// A Lead's real read came before Working, and neither Working nor Done by the end of its
+    /// grace: then changed at rest. The change ends no turn of its own. The board's receipt of
+    /// that read, with its time and message, stays through the protected wait. The one start
+    /// after the run's proven end recovers it once, as a host's cut is: given again when nothing
+    /// else waits, else named once with the first read while the later message keeps its place.
+    /// A turn already done leaves nothing to recover.
+    #[tokio::test]
+    async fn change_keeps_an_unfinished_early_read_for_its_start_observed() {
+        for case in ["alone", "with later", "done"] {
+            let e = Ends::new(MemberRole::Lead);
+            let (rt, key) = (&e.rt, e.key);
+            let ledger = rt.board.ledger();
+            let pane = e.pane(key);
+            let (first, mut marker, _conn) = read_early(&e, &pane);
+            let later = (case != "alone").then(|| e.queue(key, "later"));
+            if case == "done" {
+                // Done with no Working completes that read at once: nothing is settled later.
+                assert!(rt.record_report(key, &pane.id, Some((ProgramState::Done, None))).is_none(), "{case}");
+                assert_eq!(e.live(key, |live| live.early_read), None, "{case}");
+                marker = None;
+            }
+            assert_eq!(ledger.turn_under_way(e.seat).unwrap(), marker, "{case}");
+            let before = queued(&e);
+            assert_eq!(before, Vec::from_iter(later), "{case}");
+            change(&e, &["--fast"]);
+            during_change(&e, &pane, || {
+                assert_eq!(ledger.turn_under_way(e.seat).unwrap(), marker, "kept while its end waits, {case}");
+                assert!(ledger.message(first).unwrap().unwrap().read_at_ms.is_some(), "{case}");
+                assert_eq!(queued(&e), before, "{case}");
+            });
+            // Its proven end starts it at once, and that start alone uses the receipt.
+            assert_eq!(protected(&e), Some((pane.id.clone(), pane.run_gen, true)), "{case}");
+            assert_eq!(e.launches(), [same_conversation(&e)], "{case}");
+            assert_eq!(ledger.turn_under_way(e.seat).unwrap(), None, "used once, {case}");
+            let notice = e.live(key, |live| live.cut_turn_at_start.clone());
+            // What the first read is made for, and how many times the cut read is named there.
+            let (brought, named) = match case {
+                "alone" => {
+                    assert_eq!(notice, None);
+                    assert_eq!(queued(&e), [first], "given again");
+                    (first, 0)
+                }
+                "with later" => {
+                    let label = cf_proto::board::message_label(first);
+                    assert!(notice.is_some_and(|notice| notice.contains(&label)));
+                    assert_eq!(queued(&e), before, "nothing pushed ahead of the later one");
+                    (later.unwrap(), 1)
+                }
+                _ => {
+                    assert_eq!(notice, None, "a done turn is not recovered");
+                    assert_eq!(queued(&e), before);
+                    (later.unwrap(), 0)
+                }
+            };
+            e.passes();
+            assert_eq!(e.launches().len(), 1, "{case}");
+            let started = e.started(key);
+            started.assert_runs();
+            let (answers, next) = reads_after(&e, &started, first);
+            assert_eq!(answers, reads(brought, named, next), "{case}");
+            assert!(ledger.message(first).unwrap().unwrap().read_at_ms.is_some(), "{case}");
+            assert!(queued(&e).is_empty(), "{case}");
+            e.passes();
+            assert_eq!(e.launches().len(), 1, "{case}");
+        }
+    }
+
+    /// The same read, through a stop not confirmed. Nothing starts while that run's end is
+    /// awaited, whoever asks, and its receipt stays. That run's own later proof lets it start
+    /// once, and the read is given again once.
+    #[tokio::test]
+    async fn change_keeps_an_unfinished_early_read_through_an_unconfirmed_stop_injected() {
+        let e = Ends::new(MemberRole::Lead);
+        let (rt, key) = (&e.rt, e.key);
+        let ledger = rt.board.ledger();
+        let pane = e.pane(key);
+        let (first, marker, _conn) = read_early(&e, &pane);
+        change(&e, &["--fast"]);
+        inject_unconfirmed(rt, &pane.id, pane.run_gen);
+        e.passes();
+        pane.assert_ended();
+        let held = || {
+            assert!(e.launches().is_empty());
+            assert_eq!(protected(&e), Some((pane.id.clone(), pane.run_gen, false)));
+            assert_eq!(Snapshot::of(rt, key).stop_guard, Some((pane.id.clone(), pane.run_gen, true)));
+            assert_eq!(ledger.turn_under_way(e.seat).unwrap(), marker, "kept while its end waits");
+            assert!(queued(&e).is_empty());
+        };
+        held();
+        let start = e.start();
+        assert!(matches!(&start, Err(BoardError::Refused(why)) if why.contains("could not be confirmed stopped")));
+        assert!(e.call(BoardCall::ProjectResume).is_ok());
+        rt.stop_guard_end(key, &pane.id, pane.run_gen - 1, true);
+        rt.stop_guard_end(key, "another", pane.run_gen, true);
+        e.passes();
+        held();
+        // Its own end, seen later by what watched its terminal.
+        assert!(rt.end_leftovers(&pane.handle));
+        assert_eq!(ledger.turn_under_way(e.seat).unwrap(), marker);
+        e.passes();
+        assert_eq!(e.launches(), [same_conversation(&e)]);
+        assert_eq!(ledger.turn_under_way(e.seat).unwrap(), None, "used once");
+        assert_eq!(queued(&e), [first], "given again");
+        rt.stop_guard_end(key, &pane.id, pane.run_gen, true);
+        e.passes();
+        assert_eq!(e.launches().len(), 1);
+        let started = e.started(key);
+        started.assert_runs();
+        let (answers, next) = reads_after(&e, &started, first);
+        assert_eq!(answers, reads(first, 0, next));
+        assert!(queued(&e).is_empty());
+    }
+
+    /// The Lead's real early read of `first`, on a door that is a file of its harness's own.
+    /// Once that read's grace is over the board hands in the pointer for `later`. Its harness
+    /// takes it, and it is told once more, but no turn and no read follow. The telling is then
+    /// over and at rest, the receipt of `first` still outstanding, and only then is the seat
+    /// changed. The change keeps that receipt as written. Its one start names `first` once with
+    /// the first read, `later` first and in its place, and never again in a later turn. A Done
+    /// before the change retires that receipt as it always does, and nothing is named.
+    #[tokio::test]
+    async fn change_keeps_an_early_read_past_an_unanswered_pointer_observed() {
+        use cf_engine::telling::DOOR_GRACE_MS;
+        let label = cf_proto::board::message_label;
+        for case in ["unanswered", "done"] {
+            let e = Ends::new(MemberRole::Lead);
+            let (rt, key) = (&e.rt, e.key);
+            let ledger = rt.board.ledger();
+            let pane = e.pane(key);
+            let path = rt.cfg.launches_root.with_file_name("door").join("line");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            e.live(key, |live| {
+                live.door = DeliveryDoor::File { path: path.clone() };
+                live.telling = Telling::new(Way::File, 0, 0);
+                live.telling.status(0, Some(ProgramState::Idle));
+            });
+            let first = e.queue(key, "first");
+            let (scope, _conn) = e.connect(&pane);
+            let read = rt.handle_member(&scope, Some(&pane.pass), None, None, Some("early"), BoardCall::Inbox).unwrap();
+            assert!(
+                matches!(&read, BoardReply::Inbox { again: false, messages, .. } if messages[0].id == label(first)),
+                "{read:?}"
+            );
+            let receipt = ledger.turn_under_way(e.seat).unwrap();
+            assert!(matches!(receipt, Some((_, Some(read), by)) if read == first && by == text::CutBy::Host.code()));
+            let at = e.live(key, |live| live.early_read.map(|early| early.deliver_at)).unwrap();
+            let later = e.queue(key, "later");
+            // That read's grace over, the board's step hands in the pointer for `later`.
+            rt.step_at(key, || at);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text::pointer(true), "{case}");
+            let early = || e.live(key, |live| (live.early_read.is_some(), live.submitted_after));
+            assert_eq!(early(), (false, Some(first)), "{case}");
+            assert_eq!(ledger.turn_under_way(e.seat).unwrap(), receipt, "{case}");
+            assert!(ledger.message(later).unwrap().unwrap().read_at_ms.is_none(), "{case}");
+            let marker = if case == "done" {
+                // Done, with no Working: that turn is over, and so is its receipt.
+                assert!(rt.record_report(key, &pane.id, Some((ProgramState::Done, None))).is_none());
+                assert_eq!(early(), (false, None));
+                assert_eq!(ledger.turn_under_way(e.seat).unwrap(), None, "retired as ever");
+                None
+            } else {
+                receipt
+            };
+            // Its harness takes the pointer, and nothing answers it. Told again once.
+            std::fs::remove_file(&path).unwrap();
+            let again = at.saturating_add_ms(DOOR_GRACE_MS);
+            rt.step_at(key, || again);
+            assert!(path.exists(), "told again, {case}");
+            std::fs::remove_file(&path).unwrap();
+            rt.step_at(key, || again.saturating_add_ms(DOOR_GRACE_MS));
+            assert!(!path.exists(), "{case}");
+            // A later pass finds it at rest: telling over, unread, and no turn.
+            e.passes();
+            assert!(!path.exists(), "{case}");
+            assert!(e.live(key, |live| live.is_at_rest(rt.uptime_ms())), "{case}");
+            assert_eq!(early(), (false, marker.map(|_| first)), "{case}");
+            assert_eq!(ledger.turn_under_way(e.seat).unwrap(), marker, "{case}");
+            assert_eq!(queued(&e), [later], "{case}");
+            assert!(e.launches().is_empty(), "{case}");
+            change(&e, &["--fast"]);
+            during_change(&e, &pane, || {
+                assert_eq!(ledger.turn_under_way(e.seat).unwrap(), marker, "kept while its end waits, {case}");
+                assert_eq!(queued(&e), [later], "{case}");
+            });
+            // Its proven end starts it at once, and that start alone uses the receipt.
+            assert_eq!(protected(&e), Some((pane.id.clone(), pane.run_gen, true)), "{case}");
+            assert_eq!(e.launches(), [same_conversation(&e)], "{case}");
+            assert_eq!(ledger.turn_under_way(e.seat).unwrap(), None, "used once, {case}");
+            assert_eq!(queued(&e), [later], "nothing pushed ahead of it, {case}");
+            let notice = e.live(key, |live| live.cut_turn_at_start.clone());
+            let named = match case {
+                "unanswered" => {
+                    assert!(notice.is_some_and(|notice| notice.contains(&label(first))));
+                    1
+                }
+                _ => {
+                    assert_eq!(notice, None, "a done turn is not recovered");
+                    0
+                }
+            };
+            e.passes();
+            assert_eq!(e.launches().len(), 1, "{case}");
+            let started = e.started(key);
+            started.assert_runs();
+            let (answers, next) = reads_after(&e, &started, first);
+            assert_eq!(answers, reads(later, named, next), "{case}");
+            assert!(ledger.message(first).unwrap().unwrap().read_at_ms.is_some(), "{case}");
+            assert!(queued(&e).is_empty(), "{case}");
+        }
     }
 }

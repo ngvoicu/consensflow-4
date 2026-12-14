@@ -36,6 +36,11 @@ pub(super) fn at(place: &RecordPlace<'_>, name: &str) -> Result<RecordAt, String
     Ok(RecordAt::Under { dir: sessions, depth: PI_DEPTH, path_ends_with: format!("_{name}.jsonl") })
 }
 
+/// A context edit omits its target if the replacement is null or absent.
+fn omits_step(edit: &Value) -> bool {
+    edit.get("replacement").is_none_or(Value::is_null)
+}
+
 /// What a session file says, following the active `parentId` branch from the last entry (`ARCH-16`)
 /// so abandoned `/tree` branches are excluded from history and last-reply reads.
 pub(super) fn entries(text: &str) -> Vec<Entry> {
@@ -65,7 +70,7 @@ pub(super) fn entries(text: &str) -> Vec<Entry> {
                 let summary = text_of(Some(line), "summary").unwrap_or_default().to_owned();
                 drafts.push(Draft { who: Some(Who::Summary), text: summary, at_ms });
             }
-            Some("context_edit") if matches!(line.get("replacement"), None | Some(Value::Null)) => {
+            Some("context_edit") if omits_step(line) => {
                 if let Some(target) = text_of(Some(line), "targetId") {
                     omitted.insert(target.to_owned());
                 }
@@ -227,34 +232,73 @@ fn answered_on(line: &Value) -> Option<LastUsed> {
 /// `stopReason` is `error`, with its `errorMessage`, on the active branch. None where a later
 /// step of the agent's answered.
 pub(super) fn refusal(text: &str) -> Option<crate::record::Refusal> {
-    failure(text).refusal
+    attempt(text).failure.refusal
 }
 
 /// The error the record's last turn ended in, whatever it was, as [`refusal`] reads it: the
 /// `errorMessage` of its last assistant message, where its `stopReason` is `error`.
 pub(super) fn turn_error(text: &str) -> Option<crate::record::TurnError> {
-    failure(text).error
+    attempt(text).failure.error
 }
 
-/// The refusal and the error the record's last turn ended in, in one walk: each assistant
-/// message on the active branch says anew how the turn stands.
-fn failure(text: &str) -> crate::record::TurnFailure {
-    let mut last = crate::record::TurnFailure::default();
-    for line in on_active_branch(text) {
-        let message = field(Some(&line), "message").filter(|message| !message.is_null());
-        if text_of(Some(&line), "type") != Some("message") || text_of(message, "role") != Some("assistant") {
+#[derive(Default)]
+struct Attempt {
+    failure: crate::record::TurnFailure,
+    superseded: bool,
+    at_ms: Option<u64>,
+    last_error: Option<String>,
+}
+
+/// A discarded error or a later answer overrides the error status. Older records
+/// leave the status usable unless it repeats the discarded or stale error itself.
+pub(super) fn supersedes_error(text: &str, said: Option<&str>, since_ms: Option<u64>) -> bool {
+    let last = attempt(text);
+    let stale = last.at_ms.zip(since_ms).is_some_and(|(at, since)| at < since);
+    if last.superseded && !stale {
+        return true;
+    }
+    (stale || last.failure.error.is_none())
+        && last.last_error.is_some_and(|old| said.is_some_and(|words| crate::record::one_line(words) == old))
+}
+
+/// Only an edit targeting the active error omits it. It says nothing about
+/// whether the next attempt succeeds, fails, or even starts.
+fn attempt(text: &str) -> Attempt {
+    let mut last = Attempt::default();
+    let mut error_id = None;
+    let branch = on_active_branch(text);
+    for line in &branch {
+        let kind = text_of(Some(line), "type");
+        if kind == Some("context_edit")
+            && error_id.is_some()
+            && text_of(Some(line), "targetId") == error_id
+            && omits_step(line)
+        {
+            last.failure = Default::default();
+            last.superseded = true;
+            error_id = None;
+        }
+        let message = line.get("message");
+        if kind != Some("message") {
             continue;
         }
-        last = crate::record::TurnFailure::default();
-        if text_of(message, "stopReason") == Some("error") {
+        let role = text_of(message, "role");
+        if !matches!(role, Some("assistant" | "user")) {
+            continue;
+        }
+        error_id = None;
+        last.failure = Default::default();
+        last.at_ms = written_ms(line, message);
+        let stop = text_of(message, "stopReason");
+        last.superseded = role == Some("assistant") && matches!(stop, Some("stop" | "length" | "aborted"));
+        if role == Some("assistant") && stop == Some("error") {
+            error_id = text_of(Some(line), "id");
             let words = text_of(message, "errorMessage").unwrap_or_default();
-            let at_ms = written_ms(&line, message);
-            last.erred(words, at_ms);
-            last.refusal = crate::record::refused_for(None, None, words).map(|refused| crate::record::Refusal {
-                refused,
-                said: crate::record::one_line(words),
-                at_ms,
-                resets_at_ms: None,
+            let at_ms = last.at_ms;
+            last.last_error = Some(crate::record::one_line(words));
+            last.failure.erred(words, at_ms);
+            last.failure.refusal = crate::record::refused_for(None, None, words).map(|refused| {
+                crate::record::Refusal { refused, said: crate::record::one_line(words), at_ms, resets_at_ms: None }
             });
         }
     }
@@ -428,6 +472,8 @@ mod tests {
         // nothing, though its model's change names a model.
         let refused = include_str!("../../tests/fixtures/records/pi-refused.jsonl");
         assert!(refused.contains("\"stopReason\":\"error\""));
+        assert!(refused.contains("ECONNREFUSED"));
+        assert_eq!(refusal(refused), None);
         assert_eq!(last_used(refused), None);
     }
 
@@ -578,7 +624,7 @@ mod tests {
         assert_eq!(last_used(&all).map(|used| used.model), Some("openai/gpt-5".to_owned()));
         // On the refused branch still, it is that branch's refusal.
         let on_it = text(&lines[..5]);
-        assert_eq!(refusal(&on_it).map(|r| r.refused), Some(Refused::Quota));
+        assert_eq!(refusal(&on_it).map(|r| r.refused), Some(Refused::Rate));
         // A branch left that ran on another model: the active one's model is said.
         let lines = [
             session,
@@ -601,12 +647,12 @@ mod tests {
     /// The format ConsensFlow 3's reader takes (`pi/record.rs`); no refusal of Pi's for quota
     /// has been recorded by ConsensFlow 4.
     #[test]
-    fn a_turn_pi_ended_on_a_providers_refusal_for_quota_or_credit_is_that_refusal() {
+    fn a_turn_pi_ended_on_a_providers_refusal_for_rate_or_credit_is_that_refusal() {
         use crate::record::Refused;
         let at = "2026-12-03T10:00:05.000Z";
         let limit = errored("429 {\"error\":{\"message\":\"Rate limit reached for requests\"}}", at);
         let read = refusal(&text(&[asked("go on"), limit.clone()])).unwrap();
-        assert_eq!((read.refused, read.at_ms), (Refused::Quota, iso_ms(at)));
+        assert_eq!((read.refused, read.at_ms), (Refused::Rate, iso_ms(at)));
         let credit = errored("402 This request requires more credits, or fewer max_tokens.", at);
         assert_eq!(refusal(&text(&[credit])).map(|r| r.refused), Some(Refused::Credits));
         // Answered after it: none.
@@ -633,7 +679,7 @@ mod tests {
         let limit = errored("429 Rate limit reached for requests", at);
         assert_eq!(
             crate::Pi.record_refusal(&text(std::slice::from_ref(&limit))).map(|r| r.refused),
-            Some(crate::record::Refused::Quota)
+            Some(crate::record::Refused::Rate)
         );
         assert_eq!(
             crate::Pi.record_turn_error(&text(&[limit])).map(|e| e.said),
@@ -676,5 +722,59 @@ mod tests {
             told(&entries(&text(&[message]))),
             [(Reasoning, "The script must loop."), (Agent, "Looping."), (Tool, "bash command: make"), (Agent, "Made.")]
         );
+    }
+
+    const QUOTA: &str = include_str!("../../tests/fixtures/records/quota/pi.jsonl");
+
+    #[test]
+    fn qm_pi_omitted_attempt_is_not_a_final_error() {
+        use crate::{record::Refused, Harness as _, Pi};
+        let prefix = QUOTA.lines().take(3).collect::<Vec<_>>().join("\n");
+        let first = Pi.record_refusal(&prefix).unwrap();
+        assert_eq!((first.refused, first.at_ms, first.resets_at_ms), (Refused::Rate, Some(1_796_140_800_000), None));
+        let final_error = Pi.record_refusal(QUOTA).unwrap();
+        assert_eq!(
+            (final_error.refused, final_error.at_ms, final_error.resets_at_ms),
+            (Refused::Usage, Some(1_796_140_802_008), None)
+        );
+        assert_eq!(final_error.said, "429 You've reached your monthly Google AI Ultra allowance in third-party apps");
+        assert_eq!(Pi.status_refusal(&final_error.said, 1_796_140_802_008), Some(final_error));
+        let pending = QUOTA.lines().take(4).collect::<Vec<_>>().join("\n");
+        let absent = pending.replace(r#","replacement":null"#, "");
+        assert_ne!(absent, pending);
+        for pending in [&pending, &absent] {
+            for words in ["429 Usage limit reached", "402 Out of credits", "429 Rate limit reached for requests"] {
+                let retry = pending.replace("429 Rate limit reached for requests", words);
+                assert_eq!(
+                    (refusal(&retry), turn_error(&retry), Pi.supersedes_error(&retry, Some(words), None)),
+                    (None, None, true)
+                );
+            }
+            let later = format!("{pending}\n{}", QUOTA.lines().last().unwrap());
+            assert_eq!(Pi.record_refusal(&later), Pi.record_refusal(QUOTA));
+        }
+        let unrelated = pending.replace(r#""targetId":"aaa00002""#, r#""targetId":"aaa00001""#);
+        assert_eq!(refusal(&unrelated), Some(first.clone()));
+        // The edit is on an abandoned branch. The current branch still contains the error.
+        let sibling = json!({"type":"model_change","id":"aaa00005","parentId":"aaa00002","modelId":"fake-model"});
+        let branched = format!("{absent}\n{sibling}");
+        assert_eq!(refusal(&branched), Some(first.clone()));
+        assert!(!Pi.supersedes_error(&branched, Some(&first.said), None));
+        assert_eq!(refusal(&pending.replace(r#""replacement":null"#, r#""replacement":{}"#)), Some(first));
+        let mut answer: Value = serde_json::from_str(QUOTA.lines().last().unwrap()).unwrap();
+        assert_eq!(answer["parentId"], "aaa00003");
+        answer["message"]["stopReason"] = json!("stop");
+        answer["message"].as_object_mut().unwrap().remove("errorMessage");
+        answer["message"]["content"] = json!([{"type":"text","text":"429 Usage limit reached"}]);
+        for pending in [&pending, &absent] {
+            let answered = format!("{pending}\n{answer}");
+            assert_eq!(Pi.record_refusal(&answered), None);
+            assert_eq!(Pi.record_turn_error(&answered), None);
+            assert!(Pi.supersedes_error(&answered, Some("429 Usage limit reached"), None));
+        }
+        for role in ["user", "toolResult"] {
+            answer["message"]["role"] = json!(role);
+            assert_eq!(Pi.record_refusal(&answer.to_string()), None);
+        }
     }
 }

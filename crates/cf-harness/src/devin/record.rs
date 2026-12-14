@@ -133,33 +133,35 @@ fn failure(text: &str) -> TurnFailure {
             last = TurnFailure::default();
             continue;
         }
+        if !matches!(source, Some("system" | "error" | "agent")) {
+            continue;
+        }
         let at_ms = step.get("timestamp").and_then(Value::as_str).and_then(iso_ms);
-        let error = step.get("error").filter(|error| !error.is_null());
-        let error_str =
-            error.and_then(|e| e.as_str().or_else(|| e.get("message").and_then(Value::as_str))).or_else(|| {
-                (source == Some("system") || source == Some("error"))
-                    .then(|| step.get("message").and_then(Value::as_str))
-                    .flatten()
-            });
-        if let Some(words) = error_str.filter(|w| !w.trim().is_empty()) {
-            let status = step
-                .get("status_code")
-                .or_else(|| error.and_then(|e| e.get("status")))
-                .and_then(Value::as_u64)
-                .and_then(|s| u16::try_from(s).ok());
+        let message = step.get("message").and_then(Value::as_str);
+        let error = step.get("error").filter(|error| error.is_object() || error.is_string());
+        let status = step
+            .get("status_code")
+            .and_then(Value::as_u64)
+            .or_else(|| error.and_then(|e| e.get("status")).and_then(Value::as_u64))
+            .and_then(|s| u16::try_from(s).ok());
+        // A system message needs an error status. An agent's reply is never
+        // provider prose, even when a structured error accompanies it.
+        let error_step =
+            source == Some("error") || (source == Some("system") && status.is_some_and(|s| (400..600).contains(&s)));
+        if error_step || error.is_some() {
             let code = error.and_then(|e| e.get("code")).and_then(Value::as_str);
-            let refused = refused_for(status, code, words);
-            // Devin's own text in a `system` step (its prompt, its reminders) is no error.
-            if error.is_some() || source == Some("error") || status.is_some() || refused.is_some() {
-                last.erred(words, at_ms);
-            }
-            if let Some(refused) = refused {
+            let words = error
+                .and_then(|e| e.as_str().or_else(|| e.get("message").and_then(Value::as_str)))
+                .filter(|s| !s.trim().is_empty())
+                .or(message.filter(|_| error_step))
+                .unwrap_or_default();
+            last.erred(words, at_ms);
+            if let Some(refused) = refused_for(status, code, words) {
                 last.refusal = Some(Refusal { refused, said: one_line(words), at_ms, resets_at_ms: None });
                 continue;
             }
         }
-        if source == Some("agent") && step.get("message").and_then(Value::as_str).is_some_and(|m| !m.trim().is_empty())
-        {
+        if source == Some("agent") && message.is_some_and(|m| !m.trim().is_empty()) {
             last = TurnFailure::default();
         }
     }
@@ -173,8 +175,8 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn refusal_reads_quota_and_credits_from_atif_export_and_clears_after_agent_reply() {
-        let quota_export = json!({
+    fn refusal_reads_rate_and_credits_from_atif_export_and_clears_after_agent_reply() {
+        let rate_export = json!({
             "session_id": "s-1",
             "steps": [
                 {"source": "user", "message": "hello", "timestamp": "2026-12-03T10:00:00Z"},
@@ -182,8 +184,8 @@ mod tests {
             ]
         })
         .to_string();
-        let r = refusal(&quota_export).expect("quota refusal detected");
-        assert_eq!(r.refused, Refused::Quota);
+        let r = refusal(&rate_export).expect("rate refusal detected");
+        assert_eq!(r.refused, Refused::Rate);
         assert!(r.said.contains("Rate limit"));
         assert!(r.at_ms.is_some());
 
@@ -239,11 +241,70 @@ mod tests {
         assert!(crate::Devin.record_turn_error(&export(json!([user, errored]))).is_some());
         // A refusal is still that refusal, and the turn's error.
         let quota = json!({"source": "system", "status_code": 429, "message": "Rate limit exceeded", "timestamp": "2026-12-03T10:00:05Z"});
-        assert_eq!(crate::Devin.record_refusal(&export(json!([user, quota]))).map(|r| r.refused), Some(Refused::Quota));
+        assert_eq!(crate::Devin.record_refusal(&export(json!([user, quota]))).map(|r| r.refused), Some(Refused::Rate));
         assert!(crate::Devin.record_turn_error(&export(json!([user, quota]))).is_some());
         // Cleared by the agent's reply, and by the person's next message.
         let replied = json!({"source": "agent", "message": "All done.", "timestamp": "2026-12-03T10:00:10Z"});
         assert_eq!(crate::Devin.record_turn_error(&export(json!([user, empty, replied]))), None);
         assert_eq!(crate::Devin.record_turn_error(&export(json!([empty, user]))), None);
+    }
+
+    #[test]
+    fn qm_devin_refusal() {
+        use crate::Harness as _;
+        let log = include_str!("../../tests/fixtures/records/quota/devin.json");
+        let read = crate::Devin.record_refusal(log).unwrap();
+        assert_eq!(read.refused, crate::record::Refused::Rate);
+        assert_eq!((read.at_ms, read.resets_at_ms), (Some(1_796_140_800_000), None));
+        let usage = refusal(&log.replace("Rate limit exceeded", "Usage limit reached")).unwrap();
+        assert_eq!((usage.refused, usage.resets_at_ms), (Refused::Usage, None));
+        let bare = refusal(&log.replace("Rate limit exceeded", "429 Too Many Requests")).unwrap();
+        assert_eq!(bare.refused, Refused::Rate);
+        for source in ["agent", "system", "tool"] {
+            let prose = log.replace(r#""source": "error""#, &format!(r#""source": "{source}""#));
+            assert_eq!(refusal(&prose), None, "{source}");
+        }
+        let mut user: Value = serde_json::from_str(log).unwrap();
+        user["steps"].as_array_mut().unwrap().pop();
+        assert_eq!(refusal(&user.to_string()), None);
+    }
+
+    #[test]
+    fn qm_devin_structured_errors_need_no_prose() {
+        let export = |step: Value| json!({"session_id":"s","steps":[step]}).to_string();
+        let cases = [
+            json!({"source":"system","status_code":429,"message":""}),
+            json!({"source":"system","status_code":429}),
+            json!({"source":"error","error":{"code":"rate_limit_error"}}),
+            json!({"source":"agent","error":{"code":"RESOURCE_EXHAUSTED","message":"  "}}),
+            json!({"source":"agent","error":{"status":429}}),
+        ];
+        assert_eq!(
+            cases.each_ref().map(|step| refusal(&export(step.clone())).map(|r| r.refused)),
+            [Some(Refused::Rate); 5]
+        );
+        for step in cases {
+            let log = export(step.clone());
+            assert_eq!(turn_error(&log), None);
+            let read = refusal(&log).unwrap();
+            assert_eq!((read.said.as_str(), read.resets_at_ms), ("", None));
+            let answered = json!({"session_id":"s","steps":[step,{"source":"agent","message":"OK"}]});
+            assert_eq!(refusal(&answered.to_string()), None);
+        }
+        for (code, expected) in [("billing_error", Refused::Credits), ("usage_limit_exceeded", Refused::Usage)] {
+            let log = export(json!({"source":"error","status_code":429,"error":{"code":code}}));
+            let read = refusal(&log).unwrap();
+            assert_eq!((read.refused, read.resets_at_ms), (expected, None));
+        }
+        let named =
+            export(json!({"source":"error","status_code":429,"error":{"message":""},"message":"Usage limit reached"}));
+        assert_eq!(refusal(&named).unwrap().refused, Refused::Usage);
+        for source in ["user", "agent", "tool"] {
+            let log = export(json!({"source":source,"status_code":429,"message":"Quota exhausted"}));
+            assert_eq!(refusal(&log), None);
+            assert_eq!(turn_error(&log), None);
+        }
+        let plain = export(json!({"source":"system","message":"Quota exhausted"}));
+        assert_eq!(refusal(&plain), None);
     }
 }

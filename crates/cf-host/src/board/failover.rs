@@ -3,33 +3,36 @@
 //! coordinator's attention note.
 
 use super::*;
+use cf_harness::record::{Refusal as Observation, Refused as Kind};
+use cf_ledger::{HandoffOutcome, HandoffRequest, HandoffRun, HeldWhy, Refusal, RefusalCoverage, RefusalKind, StopRun};
+use cf_proto::{MoveOutcome, MoveView};
 
-/// A fixed heading emitted by `Refused::of` for model or account limits.
-fn scoped_heading(reason: &str) -> Option<&str> {
-    reason.split_once(ROUTING_PAUSE).map(|(heading, _)| heading)
-}
+/// Why a move did not happen, where the host knows it for sure (`QM-07`).
+const STOP_NOT_CONFIRMED: &str = "its terminal could not be confirmed stopped";
 
-/// Legacy rows have no scope. A member's own rest never belongs to its siblings.
-fn member_only(reason: &str) -> bool {
-    reason.starts_with("switched to backup by ") || matches!(reason, REPEATED_ERRORS | "model unavailable or moved")
+impl FailoverOutcome {
+    /// What one task's move came to, as a reply reports it (`QM-07`), and why it did not move
+    /// where that is known. Nothing moved unless it was committed: a stale trigger is not eligible.
+    pub(super) fn as_move(self) -> (MoveOutcome, Option<&'static str>) {
+        match self {
+            FailoverOutcome::Moved => (MoveOutcome::Moved, None),
+            FailoverOutcome::Blocked => (MoveOutcome::Blocked, Some(STOP_NOT_CONFIRMED)),
+            FailoverOutcome::NotEligible | FailoverOutcome::Stale => (MoveOutcome::NotEligible, None),
+        }
+    }
 }
 
 impl BoardRuntime {
-    /// Two-phase stop-confirmed backup failover (`ARCH-03`) for callers NOT holding `self.turn`:
-    ///
-    /// - Phase A (short `self.turn`): verify failover eligibility, persist `pending_handoffs`,
-    ///   and revoke outgoing `run_grants`.
-    /// - Phase B (no `self.turn`): call `end_pane(key)` and inspect its confirmation `bool`.
-    /// - Phase C (short `self.turn`): re-verify the pending handoff wasn't superseded by `accept`,
-    ///   `MemberStop`, or `ProjectClose`. If exit was NOT confirmed, keep `pending_handoffs` and
-    ///   emit a durable `failover_blocked_notice` to the person & owner. Only when exit IS
-    ///   confirmed, commit `moved_to_backup` + clear `pending_handoffs` atomically.
+    /// Stop-confirmed backup failover (`ARCH-03`) for callers NOT holding `self.turn`: a
+    /// running terminal is taken under T-700's guard and the move made only on that run's proven
+    /// end ([`Self::move_task_to_backup`], [`Self::exchange_lead_with_backup`]); an end not
+    /// confirmed blocks it, with a durable `failover_blocked_notice` to the person and owner.
     pub(super) fn moved_to_backup(self: &Arc<Self>, key: PaneKey, why: &str) -> FailoverOutcome {
         self.moved_to_backup_for(key, why, None, None)
     }
 
-    /// Automatic failover for a live pane trigger, verifying `expected_pane_id` and applying any
-    /// refusal `cooldown` atomically under `self.turn` ([`Self::record_refusal_cooldown`]).
+    /// Automatic failover for a live pane trigger, verifying `expected_pane_id` and applying an
+    /// unavailable model's `cooldown` to its member alone under `self.turn` ([`Self::rest_member`]).
     pub(super) fn moved_to_backup_for(
         self: &Arc<Self>,
         key: PaneKey,
@@ -46,22 +49,6 @@ impl BoardRuntime {
     /// (`start_pane` when `try_start` failed `START_TRIES` times).
     pub(super) fn moved_to_backup_under_turn(self: &Arc<Self>, key: PaneKey, why: &str) -> FailoverOutcome {
         let outcome = self.move_to_backup_core(key, why, true, None, None);
-        self.finish_failover_slot(key, outcome);
-        outcome
-    }
-
-    /// Manual worker backup move (`cf4 team use-backup`), supporting both routed and named
-    /// (`--to`) tasks and permitting (while clearing) a resting backup (rule B5). The task's
-    /// owner is not told of the move where it is `skip_notify` (the coordinator that moved it at
-    /// once, already told by its own reply).
-    pub(super) fn move_worker_to_backup_manual(
-        self: &Arc<Self>,
-        key: PaneKey,
-        why: &str,
-        holds_turn: bool,
-        skip_notify: Option<Party>,
-    ) -> FailoverOutcome {
-        let outcome = self.move_task_to_backup(key, why, holds_turn, true, skip_notify, None, None);
         self.finish_failover_slot(key, outcome);
         outcome
     }
@@ -97,118 +84,22 @@ impl BoardRuntime {
         }
     }
 
-    /// Rests `member_id` until `cooldown.until_ms`, never shortening a longer rest it is on.
-    /// On a shared rest the members of its project running the same harness on the same limit
-    /// ([`cf_harness::Harness::quota_bucket`], by the model each runs on) rest with it, each
-    /// to the later of the two: they would be refused the same. Of those, only the members a
-    /// rest holds work back from: a lead, a member that takes tasks, and a backup of either;
-    /// the Chief and Counsel are given nothing by a rest (`slot_runner`, `backup_to_use`).
-    /// Without a known bucket only an explicit account refusal is shared.
-    pub(super) fn record_refusal_cooldown(&self, member_id: i64, cooldown: Cooldown<'_>) {
-        let ledger = self.board.ledger();
-        let Ok(Some(source)) = ledger.member(member_id) else {
+    /// Rests `member_id` alone until `cooldown.until_ms`, never shortening a longer operative
+    /// hold it is on: for a model that is unavailable, or its harness's errors in a row. A
+    /// provider's usage or credit refusal rests no one, its siblings and its account included:
+    /// each member's own attempt decides (`QM-11`).
+    pub(super) fn rest_member(&self, member_id: i64, cooldown: Cooldown<'_>) {
+        let Ok(Some(member)) = self.board.ledger().member(member_id) else {
             return;
         };
-        let mut rested = self.rest_at_least(&source, cooldown);
-        let bucket = match cooldown.scope {
-            QuotaScope::Bucket => self.quota_bucket_of(&source),
-            QuotaScope::Model(name) => Some(name),
-            QuotaScope::Account => Some("account"),
-            QuotaScope::Member => None,
-        };
-        if let Some(bucket) = bucket {
-            let siblings = ledger.members(source.project_id).unwrap_or_default();
-            for sibling in siblings
-                .iter()
-                .filter(|m| !m.left && m.id != source.id && m.harness == source.harness && m.role.holds_work())
-            {
-                let shared = cooldown.scope == QuotaScope::Account || self.quota_bucket_of(sibling) == Some(bucket);
-                if shared && self.rest_at_least(sibling, cooldown) {
-                    tracing::info!(
-                        member_id = sibling.id,
-                        from_member = source.id,
-                        harness = %source.harness,
-                        bucket,
-                        until_ms = cooldown.until_ms.as_u64(),
-                        "quota bucket cooldown shared"
-                    );
-                    rested = true;
-                }
-            }
-        }
-        if rested {
+        if self.rest_at_least(&member, cooldown) {
             // Shown on the board at once, and the delivery loop wakes for when the rest ends.
-            self.announce(source.id);
+            self.announce(member.id);
         }
     }
 
-    /// The person's "Try again now" (`MemberStart`): `member_id`'s rest ends, and where it runs
-    /// on a quota bucket, so does that of each member of its project that rests on the same
-    /// harness and bucket ([`Self::record_refusal_cooldown`] rests them together): topping up
-    /// credit, or a limit that reset early, frees them all. Each cleared is given what waits for
-    /// it in line (`Board::clear_cooldown`). A harness with no bucket (`None`) clears the
-    /// member alone. Says whose rests it cleared: the member's first.
-    pub(super) fn clear_bucket_cooldown(&self, member_id: i64) -> Vec<i64> {
-        let rest = self.board.active_cooldown(member_id).ok().flatten();
-        warn_err("clear_cooldown", self.board.clear_cooldown(member_id));
-        let mut cleared = vec![member_id];
-        let ledger = self.board.ledger();
-        let Ok(Some(source)) = ledger.member(member_id) else {
-            return cleared;
-        };
-        // The ledger stores one reason per member. Match only our own scoped headings:
-        // a credit top-up clears credit rests, never a separate model or manual hold.
-        let reason = rest.as_ref().map_or("", |c| c.reason.as_str());
-        if member_only(reason) {
-            return cleared;
-        }
-        let heading = scoped_heading(reason);
-        let bucket = self.quota_bucket_of(&source);
-        if heading.is_none() && bucket.is_none() {
-            return cleared;
-        }
-        let siblings = ledger.members(source.project_id).unwrap_or_default();
-        // Any role: a Chief or Counsel a refusal of its own rested on the same bucket is freed
-        // with it too; one that rests not is left alone.
-        for sibling in siblings.iter().filter(|m| !m.left && m.id != source.id && m.harness == source.harness) {
-            let Ok(Some(other)) = self.board.active_cooldown(sibling.id) else {
-                continue;
-            };
-            let shared = match (heading, scoped_heading(&other.reason)) {
-                (Some(a), Some(b)) => {
-                    a == b
-                        && (a.ends_with(" limit reached")
-                            || matches!(a, "account out of credit" | "account quota reached"))
-                }
-                (None, None) => {
-                    !member_only(&other.reason)
-                        && (reason == "account out of credit") == (other.reason == "account out of credit")
-                        && self.quota_bucket_of(sibling) == bucket
-                }
-                _ => false,
-            };
-            if shared {
-                let done = self.board.clear_cooldown(sibling.id);
-                if done.is_ok() {
-                    tracing::info!(
-                        member_id = sibling.id,
-                        from_member = source.id,
-                        harness = %source.harness,
-                        bucket,
-                        "quota bucket cooldown cleared"
-                    );
-                    cleared.push(sibling.id);
-                }
-                warn_err("clear_bucket_cooldown", done);
-            }
-        }
-        if cleared.len() > 1 {
-            self.announce(source.id);
-        }
-        cleared
-    }
-
-    /// Rests `member` until `cooldown.until_ms` unless it already rests longer. Whether it did.
+    /// Rests `member` until `cooldown.until_ms` unless its operative hold is longer. Whether it
+    /// did. A history row ([`cf_ledger::Ledger::member_cooldown_active`]) is never carried over.
     fn rest_at_least(&self, member: &Member, cooldown: Cooldown<'_>) -> bool {
         let existing = self.board.active_cooldown(member.id).ok().flatten().map_or(0, |c| c.until_ms);
         if cooldown.until_ms <= EpochMs::from_raw(existing) {
@@ -220,29 +111,16 @@ impl BoardRuntime {
         ok
     }
 
-    /// The quota bucket `member` runs on: its harness's, by the model it runs on.
-    fn quota_bucket_of(&self, member: &Member) -> Option<&'static str> {
-        self.harnesses.get(member.harness.as_str())?.quota_bucket(self.runs_on(member).model.as_deref())
-    }
-
-    /// Executes a deferred manual worker backup move once its terminal is at rest.
-    pub(super) fn move_worker_to_backup_at_rest(self: &Arc<Self>, key: PaneKey) {
-        let now = self.uptime_ms();
-        let why = {
-            let mut slots = self.slots();
-            let Some(slot) = slots.get_mut(&key) else {
-                return;
-            };
-            let busy = slot.live.as_ref().is_some_and(|live| !live.is_at_rest(now));
-            if busy {
-                return;
-            }
-            slot.move_to_backup_at_rest.take()
-        };
-        if let Some(why) = why {
-            // Moved after its caller's turn: its owner is told, whoever asked.
-            self.move_worker_to_backup_manual(key, &why, false, None);
-        }
+    /// One task's move as a reply reports it (`QM-07`), whichever path moved it or left it: the
+    /// host's own `outcome` and why, the backup `to` it was asked to go to, and its assignee read
+    /// back from the ledger now, never taken from `to` or from the member that changed.
+    pub(super) fn move_reply(
+        &self,
+        task: i64,
+        to: i64,
+        (outcome, why): (MoveOutcome, Option<&str>),
+    ) -> Result<MoveView, BoardError> {
+        self.board.move_view(task, to, outcome, why.map(str::to_owned))
     }
 
     pub(super) fn finish_failover_slot(&self, key: PaneKey, outcome: FailoverOutcome) {
@@ -266,7 +144,7 @@ impl BoardRuntime {
     ) -> FailoverOutcome {
         match key.task {
             None => self.exchange_lead_with_backup(key, why, holds_turn, expected_pane_id, cooldown),
-            Some(_) => self.move_task_to_backup(key, why, holds_turn, false, None, expected_pane_id, cooldown),
+            Some(_) => self.move_task_to_backup(key, why, holds_turn, expected_pane_id, cooldown),
         }
     }
 
@@ -298,18 +176,18 @@ impl BoardRuntime {
         let Ok(Some(member)) = ledger.member(key.member) else {
             return FailoverOutcome::NotEligible;
         };
-        // The seat rests for what refused it, before its backup is looked at: where the refusal
-        // is the account's, a backup running on the same quota bucket rests with it, and is not
-        // exchanged onto the spent limit. An exchange made clears the seat's rest and puts its
-        // backup row, which then holds the failed runs, on it (`Board::member_switch`).
+        if self.start_blocked(key).is_some() {
+            return FailoverOutcome::Blocked;
+        }
+        // Only ordinary failures (including unavailable models) take this path.
         if let Some(cooldown) = cooldown.filter(|_| member.standing()) {
-            self.record_refusal_cooldown(member.id, cooldown);
+            self.rest_member(member.id, cooldown);
         }
         if !member.standing() || member.role != MemberRole::Lead || member.stopped || self.is_paused(member.project_id)
         {
             return FailoverOutcome::NotEligible;
         }
-        if ledger.switch_of(member.id).ok().flatten().is_some() {
+        if !self.automatic_swap_allowed(member.id) || !matches!(ledger.switch_of(member.id), Ok(None)) {
             return FailoverOutcome::NotEligible;
         }
         let Ok(Some(backup)) = self.board.backup_to_use(&member) else {
@@ -317,54 +195,48 @@ impl BoardRuntime {
         };
         let now = self.wall_now();
         let failed_until = cooldown.map_or_else(|| now.saturating_add_ms(DEFAULT_QUOTA_COOLDOWN_MS), |c| c.until_ms);
-        let switch = cf_ledger::Switch {
-            harness: backup.harness.clone(),
-            model: backup.model.clone(),
-            effort: backup.effort.clone(),
-            model_name: backup.model_name.clone(),
-            asked_at_ms: now.as_u64(),
-            swap: true,
-            why: Some(why.to_owned()),
-            skip_history: false,
-        };
+        let switch = self.exchange_request(&backup, Some(why.to_owned()));
+        let existing = self.board.active_cooldown(member.id).ok().flatten().map_or(0, |c| c.until_ms);
+        let until = Some(failed_until.max(EpochMs::from_raw(existing)));
+        let live = self.slots().get(&key).and_then(|s| s.live.as_ref()).map(|l| l.pane_id.clone());
+        if let Some(pane) = live {
+            // The under-turn caller handles a start which never had a pane.
+            if holds_turn || expected_pane_id.is_none() {
+                return FailoverOutcome::Stale;
+            }
+            let gate = self.input_owner.gate(&pane);
+            let Ok(held) = gate.try_lock() else { return FailoverOutcome::Stale };
+            let Ok(run) = self.take_exchange(&member, backup, switch, &pane, None, until) else {
+                return FailoverOutcome::Stale;
+            };
+            drop(held);
+            drop(_turn);
+            return self.wait_exchange(&run);
+        }
         if ledger.switch_set(member.id, &switch).is_err() {
             return FailoverOutcome::NotEligible;
         }
-        // The backup row takes the failed runs, and the rest they are on: never shorter than a
-        // longer one the seat already rests (a weekly limit's, say), which the exchange clears.
-        let existing = self.board.active_cooldown(member.id).ok().flatten().map_or(0, |c| c.until_ms);
-        match self.switch_member_with(
-            member.id,
-            Some(failed_until.max(EpochMs::from_raw(existing))),
-            &lifecycle::ConvCheck::Unchecked,
-        ) {
-            Ok(()) => {
-                tracing::info!(
-                    member_id = member.id,
-                    backup_id = backup.id,
-                    "lead automatic backup exchange committed"
-                );
-                FailoverOutcome::Moved
-            }
-            Err(err) => {
-                tracing::warn!(member_id = member.id, error = %err, "lead backup exchange failed");
-                warn_err("lead_swap_clear", ledger.switch_clear(member.id));
-                FailoverOutcome::NotEligible
-            }
+        match self.switch_member_with(member.id, until, &lifecycle::ConvCheck::Unchecked) {
+            Ok(()) => FailoverOutcome::Moved,
+            Err(_) => FailoverOutcome::Blocked,
         }
     }
 
-    /// Two-phase stop-confirmed move of a worker's task to its backup (`ARCH-03`). `allow_named`
-    /// is the manual move (`cf4 team use-backup`): named tasks move too, and a stopped or paused
-    /// primary does not hold the move back. `skip_notify`: see [`Board::moved_to_backup_with`].
-    #[allow(clippy::too_many_arguments, reason = "stop-confirmed move parameters plus who is not told")]
+    /// Stop-confirmed automatic move of a worker's task to its backup (`ARCH-03`): for an
+    /// unavailable model, a sign-in, errors in a row, a terminal given up on or one that would not
+    /// start, never a quota refusal ([`Self::on_refusal`]). A terminal that runs is taken as a
+    /// refused task's is, through T-700's guard ([`Self::detach_protected`]): under its input gate
+    /// and the turn, its run, the board's stage and that stage's stop protection are one change;
+    /// that run alone is waited for off the turn; and the stage is finished on that run's own end
+    /// ([`Self::finish_stage`]). Where nothing runs, what its earlier terminals left is ended
+    /// under the same turn, no terminal taken, and the move is made at once on that end; an end
+    /// not confirmed holds the task ([`Self::automatic_not_running`]). The manual move
+    /// (`cf4 team use-backup`) has its own path (`manual.rs`, `QM-05`).
     fn move_task_to_backup(
         self: &Arc<Self>,
         key: PaneKey,
         why: &str,
         holds_turn: bool,
-        allow_named: bool,
-        skip_notify: Option<Party>,
         expected_pane_id: Option<&str>,
         cooldown: Option<Cooldown<'_>>,
     ) -> FailoverOutcome {
@@ -372,228 +244,655 @@ impl BoardRuntime {
             return FailoverOutcome::NotEligible;
         };
         let ledger = self.board.ledger();
-        // Phase A: validate eligibility, persist pending_handoffs, and revoke outgoing grant.
-        let prepared: Option<Member> = {
-            let _turn = (!holds_turn).then(|| self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-            if let Some(expected) = expected_pane_id {
-                if !self.pane_is(key, expected) {
-                    return FailoverOutcome::Stale;
-                }
+        let turn = (!holds_turn).then(|| self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        if let Some(expected) = expected_pane_id {
+            if !self.pane_is(key, expected) {
+                return FailoverOutcome::Stale;
             }
-            if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
-                return FailoverOutcome::NotEligible;
-            }
-            // Before the backup is looked at: one running on the same spent quota bucket rests
-            // too, and the task is not moved onto the same limit.
-            if let Some(cooldown) = cooldown {
-                self.record_refusal_cooldown(key.member, cooldown);
-            }
-            let Ok(Some(member)) = ledger.member(key.member) else {
-                return FailoverOutcome::NotEligible;
-            };
-            if !allow_named && (member.stopped || self.is_paused(member.project_id)) {
-                return FailoverOutcome::NotEligible;
-            }
-            // Manual moves (`allow_named`) go on off a stopped primary; one rule for both (`T-123 F7`).
-            let candidate = self.board.failover_candidate(key.member, task, allow_named).ok().flatten();
-            let Some(backup) = candidate else {
-                return FailoverOutcome::NotEligible;
-            };
-            let now = self.board.now();
-            let staged = ledger.atomic(|| -> Result<(), cf_ledger::LedgerError> {
-                ledger.pending_handoff_set(task, key.member, backup.id, why, now)?;
-                ledger.run_grant_revoke_for(key.member, Some(task), now)
-            });
-            if staged.is_err() {
-                return FailoverOutcome::NotEligible;
-            }
-            Some(backup)
-        };
-        let Some(backup) = prepared else {
-            return FailoverOutcome::NotEligible;
-        };
-
-        // Phase B: stop the outgoing terminal and verify its process tree exited (`self.turn` free
-        // unless caller already held it).
-        let stopped = self.end_pane(key);
-
-        // Phase C: commit assignment ONLY if stop was confirmed and state was not superseded.
-        let _turn = (!holds_turn).then(|| self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-        if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
-            warn_err("pending_handoff_clear_closing", ledger.pending_handoff_clear(task));
+        }
+        if self.closing.load(std::sync::atomic::Ordering::SeqCst)
+            || self.start_blocked(key).is_some()
+            || self.task_awaits_recovery(key)
+        {
             return FailoverOutcome::NotEligible;
         }
-        let Ok(Some(pending)) = ledger.pending_handoff_get(task) else {
-            // Superseded while stopping (e.g. task accepted or cancelled).
-            return FailoverOutcome::NotEligible;
-        };
-        if pending.from_member != key.member || pending.to_member != backup.id {
-            return FailoverOutcome::NotEligible;
+        // An unavailable model rests its member alone, before the backup is looked at.
+        if let Some(cooldown) = cooldown {
+            self.rest_member(key.member, cooldown);
         }
         let Ok(Some(member)) = ledger.member(key.member) else {
-            warn_err("pending_handoff_clear_missing_member", ledger.pending_handoff_clear(task));
             return FailoverOutcome::NotEligible;
         };
-        if !allow_named && (member.stopped || self.is_paused(member.project_id)) {
-            warn_err("pending_handoff_clear_paused", ledger.pending_handoff_clear(task));
+        if member.stopped || self.is_paused(member.project_id) {
+            return FailoverOutcome::NotEligible;
+        }
+        let Ok(Some(backup)) = self.board.failover_candidate(key.member, task, false) else {
+            return FailoverOutcome::NotEligible;
+        };
+        let live = self.slots().get(&key).and_then(|s| s.live.as_ref()).map(|l| l.pane_id.clone());
+        let Some(pane) = live else {
+            // Nothing runs there: what its earlier terminals left is ended under this turn, no
+            // terminal taken, so that nothing starts there before the move is decided.
+            let stopped = self.end_removed_pane(key, None);
+            return self.automatic_not_running(key, &backup, stopped, why, cooldown);
+        };
+        // The under-turn caller handles a start that never had a pane: its turn is not let go.
+        if holds_turn {
+            return FailoverOutcome::Stale;
+        }
+        let gate = self.input_owner.gate(&pane);
+        let Ok(held) = gate.try_lock() else { return FailoverOutcome::NotEligible };
+        let now = self.board.now();
+        let taken = self.detach_protected(key, &pane, |run| {
+            let request = HandoffRequest {
+                task_id: task,
+                from_member: key.member,
+                to_member: backup.id,
+                why,
+                asked_by: Party::Board,
+                run: HandoffRun::Begin(run),
+                reservation: None,
+            };
+            Ok(ledger.pending_handoff_stage(request, None, None, now)?)
+        });
+        let Ok((run, stage)) = taken else { return FailoverOutcome::NotEligible };
+        self.slots().entry(key).or_default().automatic_move = Some(stage);
+        self.announce(key.member);
+        drop(held);
+        drop(turn);
+        let gone = self.end_protected_run(&run);
+        let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.stop_guard_end(key, &pane, run.run_gen, gone);
+        let mut copy = None;
+        let finished = self.automatic_end(key, &run, stage, backup.project_id, gone).and_then(|(spent, proven)| {
+            let commit = || -> Result<bool, BoardError> {
+                if spent {
+                    return Ok(false);
+                }
+                ledger.pending_handoff_finish(task, stage, HandoffOutcome::Moved, None, now)?;
+                copy = self.active_copy(key);
+                self.commit_automatic(key, &backup, why, cooldown)
+            };
+            let held = || {
+                if !spent {
+                    self.automatic_held(key, &backup.name, why);
+                }
+                Ok(())
+            };
+            Ok((self.finish_stage(task, stage, proven, commit, held)?, proven))
+        });
+        match finished {
+            Ok((true, _)) => self.automatic_moved(key, backup.id, copy),
+            Ok((false, false)) => FailoverOutcome::Blocked,
+            Ok((false, true)) => FailoverOutcome::NotEligible,
+            Err(err) => {
+                tracing::warn!(member_id = key.member, task_id = task, error = %err, "automatic move not settled");
+                FailoverOutcome::NotEligible
+            }
+        }
+    }
+
+    /// With the turn, a task whose terminal no longer runs (given up on, or never started), once
+    /// what its earlier terminals left was ended (`stopped`): moved at once, where nothing started
+    /// there meanwhile and nothing else came first. An end not confirmed holds it, told once,
+    /// until the person's Start sees all of it gone ([`Self::task_awaits_recovery`]).
+    fn automatic_not_running(
+        self: &Arc<Self>,
+        key: PaneKey,
+        backup: &Member,
+        stopped: bool,
+        why: &str,
+        cooldown: Option<Cooldown<'_>>,
+    ) -> FailoverOutcome {
+        let ledger = self.board.ledger();
+        let started = self.slots().get(&key).is_some_and(|s| s.live.is_some() || s.launching_dir.is_some());
+        let member = ledger.member(key.member).ok().flatten();
+        if started
+            || self.closing.load(std::sync::atomic::Ordering::SeqCst)
+            || member.is_none_or(|m| m.stopped || self.is_paused(m.project_id))
+        {
             return FailoverOutcome::NotEligible;
         }
         if !stopped {
-            tracing::warn!(
-                member_id = key.member,
-                task_id = task,
-                backup_id = backup.id,
-                "failover blocked: outgoing terminal process tree not confirmed stopped"
-            );
-            warn_err(
-                "failover_blocked_notice",
-                self.board.failover_blocked_notice(key.member, task, &backup.name, why),
-            );
-            if let Some(slot) = self.slots().get_mut(&key) {
-                slot.moving = false;
-                slot.told_unread = true;
-                slot.start_error = Some(format!(
-                    "failover to {} held: previous terminal processes could not be confirmed stopped",
-                    backup.name
-                ));
-                slot.ended_unread = false;
-            }
-            self.announce(key.member);
+            // Nothing else runs the task until that end is confirmed: no pass, move or start.
+            self.slots().entry(key).or_default().ends_unconfirmed = true;
+            self.automatic_held(key, &backup.name, why);
             return FailoverOutcome::Blocked;
         }
-        // Capture active worker task conversation before archiving so we copy its record off-turn (`A2-16`).
-        let ended_conv = self.active_copy(key);
+        // Its active conversation, read before it is archived, is copied off the turn (`A2-16`).
+        let copy = self.active_copy(key);
+        match ledger.atomic(|| self.commit_automatic(key, backup, why, cooldown)) {
+            Ok(true) => self.automatic_moved(key, backup.id, copy),
+            _ => FailoverOutcome::NotEligible,
+        }
+    }
+
+    /// In the caller's change: the task moved to `backup`, and its failed primary rested (rule
+    /// B2) at least until the unavailable model's or an ordinary error's `cooldown`, over its
+    /// operative hold only. Whether it moved there; an error writes nothing.
+    fn commit_automatic(
+        &self,
+        key: PaneKey,
+        backup: &Member,
+        why: &str,
+        cooldown: Option<Cooldown<'_>>,
+    ) -> Result<bool, BoardError> {
+        let Some(task) = key.task else { return Ok(false) };
+        let ledger = self.board.ledger();
+        if self.board.moved_to_backup_with(key.member, task, why, false, None)?.is_none_or(|b| b.id != backup.id) {
+            return Err(cf_ledger::LedgerError::StaleHandoff.into());
+        }
         let now = self.wall_now();
-        let committed = ledger.atomic(|| -> Result<Option<Member>, BoardError> {
-            let moved = self.board.moved_to_backup_with(key.member, task, why, allow_named, skip_notify)?;
-            if moved.is_some() && !allow_named {
-                // Rule B2: every automatic move rests the failed primary runs at least `target_until`.
-                let (target_until, reason) = cooldown
-                    .map_or((now.saturating_add_ms(DEFAULT_QUOTA_COOLDOWN_MS), why), |c| (c.until_ms, c.reason));
-                let existing = ledger.member_cooldown_active(key.member, now.as_u64())?.map_or(0, |c| c.until_ms);
-                if target_until > EpochMs::from_raw(existing) {
-                    ledger.member_cooldown_set(key.member, target_until.as_u64(), reason)?;
-                }
-            }
-            ledger.pending_handoff_clear(task)?;
-            Ok(moved)
-        });
-        let Ok(Some(backup)) = committed else {
-            warn_err("pending_handoff_clear_uncommitted", ledger.pending_handoff_clear(task));
-            return FailoverOutcome::NotEligible;
-        };
-        if let Some(copy) = ended_conv {
+        let (until, reason) =
+            cooldown.map_or((now.saturating_add_ms(DEFAULT_QUOTA_COOLDOWN_MS), why), |c| (c.until_ms, c.reason));
+        let existing = ledger.member_cooldown_active(key.member, now.as_u64())?.map_or(0, |c| c.until_ms);
+        if until > EpochMs::from_raw(existing) {
+            ledger.member_cooldown_set(key.member, until.as_u64(), reason)?;
+        }
+        Ok(true)
+    }
+
+    /// An automatic move held for an end that is not confirmed: the person and the task's
+    /// owner are told why, and its terminal says so.
+    fn automatic_held(&self, key: PaneKey, backup: &str, why: &str) {
+        let Some(task) = key.task else { return };
+        tracing::warn!(member_id = key.member, task_id = task, backup, "failover blocked: stop not confirmed");
+        warn_err("failover_blocked_notice", self.board.failover_blocked_notice(key.member, task, backup, why));
+        if let Some(slot) = self.slots().get_mut(&key) {
+            slot.moving = false;
+            slot.told_unread = true;
+            slot.start_error =
+                Some(format!("failover to {backup} held: previous terminal processes could not be confirmed stopped"));
+            slot.ended_unread = false;
+        }
+        self.announce(key.member);
+    }
+
+    /// What follows an automatic move's commit.
+    fn automatic_moved(self: &Arc<Self>, key: PaneKey, to: i64, copy: Option<Arc<said::Pending>>) -> FailoverOutcome {
+        if let Some(copy) = copy {
             self.copy_scheduled(vec![copy], None);
         }
         self.forget_slot(key);
         tracing::info!(
             from_member = key.member,
-            to_member = backup.id,
-            task_id = task,
-            manual = allow_named,
+            to_member = to,
+            task_id = key.task,
             "failover committed after confirmed stop"
         );
         self.announce(key.member);
-        self.announce(backup.id);
+        self.announce(to);
         self.wake.notify_one();
         FailoverOutcome::Moved
     }
 
     /// `cf4 team use-backup` (`MemberToBackup`): a Lead exchanges runs with its backup in place;
-    /// a worker's tasks under way move to its backup, now or once its terminal is at rest.
+    /// a worker's tasks under way move to its configured backup, now or once its terminal's turn
+    /// has ended (`manual.rs`). A worker's terminal taken for the move is ended by the caller off
+    /// the turn ([`Self::end_manual_runs`]), which then finishes the call with the reply
+    /// ([`Self::finish_manual_moves`]); `manual` holds what it takes.
     pub(super) fn member_to_backup_call(
         self: &Arc<Self>,
         caller: &Caller,
         project: &Project,
         name: &str,
         now: bool,
+        exchange: &mut Option<StopRun>,
+        manual: &mut Option<super::manual::ManualMoves>,
     ) -> Result<BoardReply, BoardError> {
         let board = &self.board;
         let (member, backup) = board.member_to_backup_with_hold(caller, project, name, |id| self.start_hold(id))?;
-        // Its work goes to its backup: what its harness's errors in a row were is over.
-        self.error_streaks.clear(member.id);
-        let now_ms = self.wall_now();
-        if member.standing() {
-            // Lead: atomic run+args exchange via `switch_member` (immediately when `now`,
-            // paused, or unstarted; otherwise at the end of the current turn).
-            board.ledger().switch_set(
-                member.id,
-                &cf_ledger::Switch {
-                    harness: backup.harness.clone(),
-                    model: backup.model.clone(),
-                    effort: backup.effort.clone(),
-                    model_name: backup.model_name.clone(),
-                    asked_at_ms: now_ms.as_u64(),
-                    swap: true,
-                    why: None,
-                    skip_history: false,
-                },
-            )?;
-            let has_terminal = {
-                let mut slots = self.slots();
-                let slot = slots.entry(PaneKey::own(member.id)).or_default();
-                slot.change_at_rest = false;
-                slot.swap_by = Some(match caller {
-                    Caller::Person => Party::Person,
-                    Caller::Member(m) => Party::Member(m.id),
-                });
-                slot.live.is_some()
-            };
-            if now || !has_terminal || self.is_paused(project.id) {
-                self.switch_member(member.id, &lifecycle::ConvCheck::Unchecked)?;
-            } else {
-                self.wake.notify_one();
+        if !member.standing() {
+            // Each task says whether it moved, and why not (`manual.rs`).
+            let moves = self.take_worker_moves(caller, project, &member, &backup, now)?;
+            if !moves.takes_terminals() {
+                return self.manual_moves_reply(caller, moves);
             }
+            *manual = Some(moves);
+            // The caller replies once the terminals it took are ended.
+            return Ok(BoardReply::MemberSwitched {
+                member: self.member_view(&member, Viewer::of(caller, &member))?,
+                moves: Vec::new(),
+            });
+        }
+        let key = PaneKey::own(member.id);
+        if let Some(why) = self.start_blocked(key) {
+            return Err(refused(format!("{}: {why}", member.name)));
+        }
+        if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(refused("host is closing"));
+        }
+        if self.slots().get(&key).is_some_and(|slot| slot.exchange.is_some()) {
+            return Err(refused("a backup exchange is already pending"));
+        }
+        let request = self.exchange_request(&backup, None);
+        let by = caller.party();
+        let live = self.slots().get(&key).and_then(|s| s.live.as_ref()).map(|l| l.pane_id.clone());
+        let immediate = now || live.is_none() || self.is_paused(project.id);
+        if let Some(pane) = live.filter(|_| immediate) {
+            let gate = self.input_owner.gate(&pane);
+            let _held = gate.try_lock().map_err(|_| refused("the terminal is receiving input"))?;
+            *exchange = Some(self.take_exchange(&member, backup, request, &pane, None, None)?);
         } else {
-            // Taking worker: rest primary for `MANUAL_COOLDOWN_MS`, clear backup rest
-            // (rule B5), and move active routed AND named tasks (now or at turn end).
-            let by_text = match caller {
-                Caller::Person => "switched to backup by you".to_owned(),
-                Caller::Member(c) => format!("switched to backup by @{}", c.name),
-            };
-            self.record_refusal_cooldown(
-                member.id,
-                Cooldown {
-                    until_ms: now_ms.saturating_add_ms(MANUAL_COOLDOWN_MS),
-                    reason: &by_text,
-                    scope: QuotaScope::Member,
-                },
-            );
-            warn_err("clear_backup_cooldown", board.clear_cooldown(backup.id));
-            // A coordinator moving a task at once is told so by this reply: no note of the move
-            // to itself. One moved later (at rest) or by the person is told of all the same.
-            let skip_notify = match caller {
-                Caller::Person => None,
-                Caller::Member(c) => Some(Party::Member(c.id)),
-            };
-            let open = board.ledger().open_tasks_of(member.id)?;
-            for task in open {
-                let under_way = matches!(
-                    task.state,
-                    cf_proto::TaskState::Queued | cf_proto::TaskState::Working | cf_proto::TaskState::Waiting
-                );
-                if !under_way {
-                    continue;
-                }
-                let key = PaneKey { member: member.id, task: Some(task.id) };
-                let busy = self
-                    .slots()
-                    .get(&key)
-                    .and_then(|s| s.live.as_ref())
-                    .is_some_and(|live| !live.is_at_rest(self.uptime_ms()));
-                if now || !busy || self.is_paused(project.id) {
-                    self.move_worker_to_backup_manual(key, &by_text, true, skip_notify);
-                } else {
-                    self.slots().entry(key).or_default().move_to_backup_at_rest = Some(by_text.clone());
-                    self.wake.notify_one();
-                }
-            }
-            self.announce(backup.id);
+            board.ledger().switch_set(member.id, &request)?;
+        }
+        {
+            let mut slots = self.slots();
+            let slot = slots.entry(key).or_default();
+            slot.change_at_rest = false;
+            slot.swap_by = Some(by);
+        }
+        if immediate && exchange.is_none() {
+            self.switch_member(member.id, &lifecycle::ConvCheck::Unchecked)?;
+        } else if !immediate {
+            self.wake.notify_one();
         }
         let refreshed = board
             .ledger()
             .member(member.id)?
             .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
-        Ok(BoardReply::MemberSwitched { member: self.member_view(&refreshed, Viewer::of(caller, &refreshed))? })
+        // A Lead's swap moves no task: its reply has none.
+        Ok(BoardReply::MemberSwitched {
+            member: self.member_view(&refreshed, Viewer::of(caller, &refreshed))?,
+            moves: Vec::new(),
+        })
+    }
+}
+
+struct TakenWorker {
+    run: StopRun,
+    task: i64,
+    movement: Option<(i64, Member)>,
+}
+
+impl BoardRuntime {
+    /// One decision for a settled observation. TI-11's explicit safety-stop
+    /// decision belongs here, before ordinary provider failure handling.
+    /// True consumes the event, including stale observations. False leaves the
+    /// existing error-turn bookkeeping and ordinary notice to the caller.
+    pub(super) fn on_refusal(
+        self: &Arc<Self>,
+        key: PaneKey,
+        pane_id: &str,
+        observed: &Observation,
+        current: impl FnOnce(&LivePane) -> bool,
+    ) -> bool {
+        let gate = self.input_owner.gate(pane_id);
+        let held = gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ledger = self.board.ledger();
+        {
+            let mut slots = self.slots();
+            let Some(slot) = slots.get_mut(&key) else { return true };
+            let Some(live) = slot.live.as_ref().filter(|l| l.pane_id == pane_id) else { return true };
+            if !current(live)
+                || slot.dismissed.as_ref().is_some_and(|d| d.matches(live))
+                || slot.move_to_backup_at_rest.is_some()
+                || slot.moving
+            {
+                return true;
+            }
+            // Even if it exits before we can bind its handle, a provider
+            // refusal must never turn into a second, generic startup failure.
+            if observed.refused != Kind::ModelUnavailable {
+                slot.dismissed = Some(Dismissed::of(live));
+            }
+        }
+        let Some(member) = ledger.member(key.member).ok().flatten() else { return true };
+        if self.closing.load(std::sync::atomic::Ordering::SeqCst)
+            || member.left
+            || member.stopped
+            || self.is_paused(member.project_id)
+            || self.start_blocked(key).is_some()
+            || self.task_awaits_recovery(key)
+            || (key.task.is_some() && !self.board.work_under_way(key.member, key.task).unwrap_or(false))
+        {
+            return true;
+        }
+        let now = self.wall_now();
+        let refusal = self.refused(key.member, observed, now);
+        let kind = match observed.refused {
+            Kind::Rate => {
+                // Retried only by Try again, or by a message written after it: never by what
+                // waits already, a timer or a later pass (`QM-06`).
+                let newest = self.newest_for_retry(key).map_or(i64::MAX, |newest| newest.unwrap_or(0));
+                let mut slots = self.slots();
+                let slot = slots.entry(key).or_default();
+                slot.rate_limited = true;
+                slot.refused_through = Some(newest);
+                drop(slots);
+                if key.task.is_some() {
+                    warn_err(
+                        "tell_of_rate",
+                        self.board.tell_of(
+                            key.member,
+                            key.task,
+                            &Trouble::Refused { why: &refusal.reason, said: &refusal.said },
+                        ),
+                    );
+                }
+                return false;
+            }
+            Kind::Usage => RefusalKind::Usage,
+            Kind::Credits => RefusalKind::Credit,
+            Kind::ModelUnavailable => {
+                drop(turn);
+                drop(held);
+                return self.moved_to_backup_for(key, &refusal.why(), Some(pane_id), refusal.cooldown())
+                    != FailoverOutcome::NotEligible;
+            }
+        };
+        let heading = Refused::heading(observed.refused, refusal.scope);
+        let fact = Refusal {
+            member_id: key.member,
+            task_id: key.task,
+            kind,
+            heading,
+            at_ms: now.as_u64(),
+            provider_reset_ms: observed.resets_at_ms,
+            coverage: RefusalCoverage::Moving,
+            told: false,
+            stage_id: None,
+            to_member_id: None,
+        };
+        let Some(task) = key.task else {
+            let taken = self.refuse_seat(&member, pane_id, fact);
+            drop(turn);
+            drop(held);
+            match taken {
+                Ok(Some(run)) => {
+                    self.wait_exchange(&run);
+                }
+                Ok(None) => {}
+                Err(err) => tracing::warn!(error = %err, "could not settle standing refusal"),
+            }
+            self.announce(key.member);
+            self.wake.notify_one();
+            return true;
+        };
+        let taken = self.take_refused_worker(key, &member, task, pane_id, fact);
+        let taken = match taken {
+            Ok(taken) => taken,
+            Err(err) => {
+                tracing::warn!(error = %err, "could not protect refused attempt");
+                return true;
+            }
+        };
+        // No rest: not on the member, its backup, its siblings or its account (`QM-11`).
+        self.announce(key.member);
+        self.wake.notify_one();
+        drop(turn);
+        drop(held);
+        let gone = self.end_protected_run(&taken.run);
+        let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.stop_guard_end(key, pane_id, taken.run.run_gen, gone);
+        warn_err("finish_refusal", self.finish_refused_worker(key, taken, gone));
+        true
+    }
+
+    /// Keep the first notice across retries and host opens. An incident on
+    /// the swapped-in runs must still name the row with the refused runs.
+    pub(super) fn tell_seat_hold(&self, fact: &Refusal, why: HeldWhy) -> Result<(), BoardError> {
+        use cf_ledger::BackupHold;
+        let detail = match why {
+            HeldWhy::BackupHeld(BackupHold::Model) => "backup model unavailable",
+            HeldWhy::BackupHeld(BackupHold::Errors) => "backup on hold after repeated harness errors",
+            HeldWhy::BackupHeld(BackupHold::Other) => "backup on hold",
+            HeldWhy::BackupStopped => "backup stopped",
+            HeldWhy::BackupBusy(_) => "backup busy",
+            HeldWhy::BackupLeft => "backup left the team",
+            _ => "",
+        };
+        let reason = if detail.is_empty() { fact.heading.clone() } else { format!("{}, {detail}", fact.heading) };
+        self.board.tell_coordinator_attention(fact.member_id, &reason, None)?;
+        Ok(())
+    }
+
+    fn hold_seat(&self, mut fact: Refusal, why: HeldWhy) -> Result<(), BoardError> {
+        let ledger = self.board.ledger();
+        let id = fact.member_id;
+        ledger.atomic(|| -> Result<(), BoardError> {
+            if let Some(previous) = ledger.refusal(id, None)? {
+                if matches!(previous.coverage, RefusalCoverage::Held(_)) && previous.told {
+                    return Ok(());
+                }
+                if previous.coverage == RefusalCoverage::Swapped {
+                    fact.to_member_id = previous.to_member_id;
+                }
+                ledger.refusal_end(id, None)?;
+            }
+            fact.coverage = RefusalCoverage::Held(why);
+            ledger.refusal_record(&fact)?;
+            if ledger.refusal_mark_told(id)? {
+                self.tell_seat_hold(&fact, why)?;
+            }
+            Ok(())
+        })?;
+        self.slots().entry(PaneKey::own(id)).or_default().tried_swapped = false;
+        self.mark_standing_refusal(id)
+    }
+
+    /// Caller holds this pane's input gate and the turn. No timer or
+    /// bucket state belongs to this decision.
+    fn refuse_seat(&self, member: &Member, pane: &str, mut fact: Refusal) -> Result<Option<StopRun>, BoardError> {
+        let ledger = self.board.ledger();
+        let id = member.id;
+        let key = PaneKey::own(id);
+        if !member.standing()
+            || ledger.switch_of(id)?.is_some()
+            || self.slots().get(&key).is_some_and(|s| s.change_at_rest || s.start_as_new)
+        {
+            return Ok(None);
+        }
+        // Even a seat with no backup needs a current grant. After EOF only
+        // the pinned grant revoked by the watcher still owns this decision.
+        let (token, generation, exited, pin) = {
+            let slots = self.slots();
+            let Some(slot) = slots.get(&key) else { return Ok(None) };
+            let Some(live) = slot.live.as_ref().filter(|l| l.pane_id == pane) else { return Ok(None) };
+            (live.grant.clone(), live.run_gen(), slot.pending_exit.as_deref() == Some(pane), slot.reported_run.clone())
+        };
+        let Some(grant) = ledger.run_grant_lookup(&token)? else { return Ok(None) };
+        if grant.member_id != id
+            || grant.task_id.is_some()
+            || generation.is_some_and(|g| g != grant.run_gen)
+            || grant.revoked_at_ms.is_some() != exited
+            || exited && pin.is_none()
+            || pin.is_some_and(|p| p.grant != grant || p.pane.pane_id() != pane)
+        {
+            return Ok(None);
+        }
+        let choice = if member.role != MemberRole::Lead {
+            Err(HeldWhy::NoBackup)
+        } else if !self.automatic_swap_allowed(id) {
+            Err(HeldWhy::AlreadySwapped)
+        } else {
+            self.board.refusal_reserve(member)?
+        };
+        match choice {
+            Ok(backup) => {
+                let mut request = self.exchange_request(&backup, Some(fact.heading.clone()));
+                // Keep the durable request paired with this refusal even when
+                // the waiter has gone and only a proven stop remains.
+                request.asked_at_ms = fact.at_ms;
+                fact.coverage = RefusalCoverage::Blocked;
+                fact.to_member_id = Some(backup.id);
+                self.take_exchange(member, backup, request, pane, Some(fact), None).map(Some)
+            }
+            Err(why) => {
+                self.hold_seat(fact, why)?;
+                let submitted = {
+                    let mut slots = self.slots();
+                    let Some(live) = slots.get_mut(&key).and_then(|s| s.live.as_mut()) else { return Ok(None) };
+                    if live.telling.state() != Some(ProgramState::Error) {
+                        return Ok(None);
+                    }
+                    live.telling.error_stood(false);
+                    live.early_read = None;
+                    live.read_this_turn = None;
+                    live.submitted_after.take()
+                };
+                self.finish_reported_turn(key, submitted)?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// The input gate and turn cover validation through detach. No tree wait,
+    /// slot lock or external I/O is needed inside the transaction.
+    fn take_refused_worker(
+        &self,
+        key: PaneKey,
+        member: &Member,
+        task: i64,
+        pane_id: &str,
+        mut fact: Refusal,
+    ) -> Result<TakenWorker, BoardError> {
+        let ledger = self.board.ledger();
+        let (run, movement) = self.detach_protected(key, pane_id, |run| {
+            let now = self.board.now();
+            let movement = match self.board.refusal_backup(member, task)? {
+                Ok(backup) => {
+                    let stage = ledger.pending_handoff_stage(
+                        HandoffRequest {
+                            task_id: task,
+                            from_member: key.member,
+                            to_member: backup.id,
+                            why: &fact.heading,
+                            asked_by: Party::Board,
+                            run: HandoffRun::Begin(run),
+                            reservation: None,
+                        },
+                        None,
+                        None,
+                        now,
+                    )?;
+                    fact.stage_id = Some(stage);
+                    fact.to_member_id = Some(backup.id);
+                    Some((stage, backup))
+                }
+                Err(why) => {
+                    ledger.protect_stop(run)?;
+                    fact.coverage = RefusalCoverage::Held(why);
+                    None
+                }
+            };
+            ledger.refusal_record(&fact)?;
+            if movement.is_none() {
+                self.board.tell_of(
+                    key.member,
+                    key.task,
+                    &Trouble::Refused { why: &fact.heading, said: &fact.heading },
+                )?;
+            }
+            Ok(movement)
+        })?;
+        if let Some((stage, _)) = &movement {
+            self.slots().entry(key).or_default().automatic_move = Some(*stage);
+        }
+        Ok(TakenWorker { run, task, movement })
+    }
+
+    /// A late wait may prove a run, but only its original operation can finish. Replacements,
+    /// even to the same backup, keep their own stage: the ledger finishes only this stage, and
+    /// [`cf_engine::Board::move_refused_task`] commits only this stage's move, on its own fact,
+    /// in the same change.
+    fn finish_refused_worker(self: &Arc<Self>, key: PaneKey, taken: TakenWorker, gone: bool) -> Result<(), BoardError> {
+        let Some((stage, target)) = taken.movement else { return Ok(()) };
+        let ledger = self.board.ledger();
+        let task = taken.task;
+        let mut copy = None;
+        let moved = ledger.atomic(|| -> Result<bool, BoardError> {
+            let (spent, proven) = self.automatic_end(key, &taken.run, stage, target.project_id, gone)?;
+            let commit = || -> Result<bool, BoardError> {
+                if spent {
+                    return Ok(false);
+                }
+                copy = self.active_copy(key);
+                // A disqualified backup has already produced a specific hold.
+                Ok(self.board.move_refused_task(task, stage)?.is_some())
+            };
+            // A late confirmation releases the execution guard. It cannot turn an unconfirmed
+            // wait into an automatic move.
+            let held = || -> Result<(), BoardError> {
+                if !spent && ledger.task(task)?.is_some_and(|t| !t.told) {
+                    self.board.failover_blocked_notice(key.member, task, &target.name, "provider refusal")?;
+                    ledger.task_set_told(task, true)?;
+                }
+                Ok(())
+            };
+            self.finish_stage(task, stage, proven, commit, held)
+        })?;
+        if moved {
+            if let Some(copy) = copy {
+                self.copy_scheduled(vec![copy], None);
+            }
+            self.forget_slot(key);
+            self.announce(target.id);
+        }
+        self.announce(key.member);
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    /// Under the turn, once the run an automatic move took (`run`, for its `stage`, in
+    /// `project`) was waited for, its own wait's word `gone`: whether the move is spent (a
+    /// pause, the person's Stop, a removal or the host's close came since it was taken), and
+    /// whether that run's end is proven for its stage: its own protection proven, nothing of its
+    /// terminal unproven, and its own wait confirmed, or the move spent.
+    fn automatic_end(
+        &self,
+        key: PaneKey,
+        run: &StopRun,
+        stage: i64,
+        project: i64,
+        gone: bool,
+    ) -> Result<(bool, bool), BoardError> {
+        let ledger = self.board.ledger();
+        let kept = self.slots().get_mut(&key).is_some_and(|s| {
+            let kept = s.live.is_none() && !s.op_spent && s.automatic_move == Some(stage);
+            s.automatic_move = None;
+            kept
+        });
+        let spent = !kept
+            || self.closing.load(std::sync::atomic::Ordering::SeqCst)
+            || self.is_paused(project)
+            || !ledger.member(key.member)?.is_some_and(|m| !m.stopped && !m.left);
+        let proven = ledger.stop_protection(run)?.is_some_and(|p| p.proven_at_ms.is_some())
+            && !ledger.stop_unproven(key.member, key.task)?;
+        Ok((spent, proven && (gone || spent)))
+    }
+
+    /// How a stage whose run a move took ends, with the turn, once that run's end was waited for:
+    /// the one rule for a manual and an automatic move (`QM-05`). Not `proven`, it is frozen,
+    /// blocked, and `held` says so once. Proven, `commit` makes the move in the same change as
+    /// the stage's end; where it may not (`false`, having written only its own hold, or an
+    /// error, having written nothing), the stage ends not committed, where it is left. Whether the
+    /// move was made.
+    pub(super) fn finish_stage(
+        &self,
+        task: i64,
+        stage: i64,
+        proven: bool,
+        commit: impl FnOnce() -> Result<bool, BoardError>,
+        held: impl FnOnce() -> Result<(), BoardError>,
+    ) -> Result<bool, BoardError> {
+        let ledger = self.board.ledger();
+        let now = self.board.now();
+        ledger.atomic(|| {
+            if !proven {
+                ledger.pending_handoff_finish(task, stage, HandoffOutcome::Blocked, None, now)?;
+                held()?;
+                return Ok(false);
+            }
+            let moved = ledger.atomic(commit).unwrap_or_else(|err| {
+                tracing::info!(task_id = task, error = %err, "move not made");
+                false
+            });
+            if !moved && ledger.pending_handoff_get(task)?.is_some_and(|h| h.stage_id == stage) {
+                ledger.pending_handoff_finish(task, stage, HandoffOutcome::MoveNotCommitted, None, now)?;
+            }
+            Ok(moved)
+        })
     }
 }

@@ -1,0 +1,22 @@
+{
+  "schema_version": "ATIF-v1.7",
+  "session_id": "fixture-quota",
+  "agent": {
+    "name": "devin",
+    "version": "3000.16.11"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "timestamp": "2026-12-01T15:59:59.000Z",
+      "source": "user",
+      "message": "Quote 'Usage limit reached'."
+    },
+    {
+      "step_id": 2,
+      "timestamp": "2026-12-01T16:00:00.000Z",
+      "source": "error",
+      "message": "Rate limit exceeded"
+    }
+  ]
+}

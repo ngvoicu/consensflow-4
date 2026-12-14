@@ -7,6 +7,8 @@ import {
   builtInByKey,
   bytesWords,
   noRules,
+  RECOMMENDED_RULES,
+  recommendedDrafts,
   RULE_ENTRIES,
   RULE_GROUPS,
   type RuleKey,
@@ -45,8 +47,14 @@ export interface RulesModel {
   /** Why the last save was refused. */
   refusal: string | null;
   saved: Saved | null;
+  /** The blocks "Use recommended rules" would fill now: empty on the host and untouched here. */
+  fillable: RuleKey[];
+  /** How many blocks the last press of it filled, until the drafts next change. */
+  filled: number | null;
   edit: (key: RuleKey, text: string) => void;
   revert: (key: RuleKey) => void;
+  /** Stages the recommended text in the fillable blocks, as drafts like any typed. Asks the host nothing. */
+  recommend: () => void;
   save: () => Promise<void>;
   reload: () => void;
 }
@@ -62,6 +70,7 @@ export function useGlobalRules(bridge: Bridge, supported: boolean): RulesModel {
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
   const [saved, setSaved] = useState<Saved | null>(null);
+  const [filled, setFilled] = useState<number | null>(null);
   const [asked, setAsked] = useState(0);
   const here = useRef(true);
   useEffect(() => {
@@ -107,11 +116,14 @@ export function useGlobalRules(bridge: Bridge, supported: boolean): RulesModel {
   }, [kept, drafts, maxBytes]);
   const dirty = useMemo(() => RULE_ENTRIES.filter(({ key }) => states[key].dirty).map(({ key }) => key), [states]);
   const over = useMemo(() => RULE_ENTRIES.filter(({ key }) => states[key].over).map(({ key }) => key), [states]);
+  const offered = useMemo(() => recommendedDrafts(kept, drafts), [kept, drafts]);
+  const fillable = useMemo(() => RULE_ENTRIES.filter(({ key }) => key in offered).map(({ key }) => key), [offered]);
 
   const edit = useCallback((key: RuleKey, text: string) => {
     setDrafts((was) => ({ ...was, [key]: text }));
     setSaved(null);
     setRefusal(null);
+    setFilled(null);
   }, []);
   const revert = useCallback((key: RuleKey) => {
     setDrafts((was) => {
@@ -123,7 +135,19 @@ export function useGlobalRules(bridge: Bridge, supported: boolean): RulesModel {
       return next;
     });
     setRefusal(null);
+    setFilled(null);
   }, []);
+  const recommend = () => {
+    if (phase !== "ready" || busy || fillable.length === 0) {
+      return;
+    }
+    // Drafts and no more: the host hears of them at Save, as of any typed. A draft already
+    // there goes over what is offered, so nothing the person typed or cleared is replaced.
+    setDrafts((was) => ({ ...offered, ...was }));
+    setFilled(fillable.length);
+    setSaved(null);
+    setRefusal(null);
+  };
 
   const save = async () => {
     const call = rulesSetCall(kept, drafts);
@@ -152,6 +176,7 @@ export function useGlobalRules(bridge: Bridge, supported: boolean): RulesModel {
     setMaxBytes(answer.reply.settings.blockMaxBytes);
     setBuiltIn(builtInByKey(answer.reply.settings.builtIn));
     setDrafts({});
+    setFilled(null);
     setSaved({ blocks, notified: answer.reply.notified ?? [] });
   };
 
@@ -166,8 +191,11 @@ export function useGlobalRules(bridge: Bridge, supported: boolean): RulesModel {
     busy,
     refusal,
     saved,
+    fillable,
+    filled,
     edit,
     revert,
+    recommend,
     save,
     reload: () => setAsked((n) => n + 1),
   };
@@ -175,6 +203,26 @@ export function useGlobalRules(bridge: Bridge, supported: boolean): RulesModel {
 
 const labelOf = (key: RuleKey) => RULE_ENTRIES.find((entry) => entry.key === key)?.label ?? key;
 const count = new Intl.NumberFormat("en-US");
+
+/** How many blocks "Use recommended rules" has a text for. */
+const RECOMMENDED_COUNT = RULE_ENTRIES.filter(({ key }) => RECOMMENDED_RULES[key] !== undefined).length;
+
+/** What a press of "Use recommended rules" would do now, to `fillable` blocks of those it has a text for. */
+function fillWords(fillable: number): string {
+  const rest = RECOMMENDED_COUNT - fillable;
+  if (fillable === 0) {
+    return `Nothing to fill: the ${RECOMMENDED_COUNT} fields with a recommendation all have text or edits of yours.`;
+  }
+  const kept = rest === 0 ? "" : ` ${rest} with text or edits of yours ${rest === 1 ? "stays as it is" : "stay as they are"}.`;
+  return `Fills ${fillable} empty ${fillable === 1 ? "field" : "fields"}.${kept}`;
+}
+
+/** What the last press of it did, to the `filled` blocks it staged a draft in. */
+function filledWords(filled: number): string {
+  const rest = RECOMMENDED_COUNT - filled;
+  const kept = rest === 0 ? "" : ` ${rest} with text or edits of yours ${rest === 1 ? "was left as it is" : "were left as they are"}.`;
+  return `Filled ${filled} empty ${filled === 1 ? "field as a draft" : "fields as drafts"}, not saved yet.${kept}`;
+}
 
 /**
  * The built-in text as the host gave it, character for character. A heading and a bracketed
@@ -199,6 +247,11 @@ function BuiltInLines({ text }: { text: string }) {
  * that changed. Drafts live in the model, so picking another block loses none of them. Above
  * the editor, folded until asked for, ConsensFlow's own instructions for the block picked:
  * read there, and no part of what is typed, counted or saved.
+ *
+ * Above the blocks, for the whole page, Software Engineering Best Practices: one button that
+ * stages the recommended text as drafts in the blocks that are empty and untouched. Nothing
+ * is filled unasked, and what it stages is shown in the list and saved, or not, by the one
+ * Save. Its heading, its help and its label are read here and are no part of any block.
  */
 export function GlobalRulesSection({
   model,
@@ -271,6 +324,28 @@ export function GlobalRulesSection({
         }
       }}
     >
+      <section className="rules-recommend" aria-labelledby="rules-recommend-title">
+        <h3 id="rules-recommend-title">Software Engineering Best Practices</h3>
+        <p className="dialog-help" id="rules-recommend-help">
+          Fill empty fields with recommended engineering principles and role-specific guidelines. You can edit or remove them at any time.
+        </p>
+        <div className="rules-recommend-state" id="rules-recommend-state">
+          {/* There before a press, to be heard when one fills it. */}
+          <p className="dialog-note" role="status" data-tone="pending">
+            {model.filled === null ? null : filledWords(model.filled)}
+          </p>
+          {ready && model.filled === null ? <p className="dialog-note">{fillWords(model.fillable.length)}</p> : null}
+        </div>
+        <button
+          type="button"
+          className="quiet-button"
+          aria-describedby="rules-recommend-help rules-recommend-state"
+          disabled={!ready || model.busy || model.fillable.length === 0}
+          onClick={model.recommend}
+        >
+          Use recommended rules
+        </button>
+      </section>
       <div className="rules-body">
         <nav className="rules-rail" aria-label="Rule blocks" ref={rail} onKeyDown={railKey}>
           {RULE_GROUPS.map((group) => (

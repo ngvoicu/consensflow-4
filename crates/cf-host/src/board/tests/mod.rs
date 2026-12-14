@@ -20,8 +20,12 @@ mod delivery;
 mod error_streaks;
 mod failover;
 mod global_rules;
+mod held_assignment;
 mod history;
+mod move_receipts;
 mod projects;
+#[cfg(unix)]
+mod quota_records;
 mod recovery;
 mod sessions;
 #[cfg(unix)]
@@ -170,17 +174,18 @@ pub(super) fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> L
         blocked_state: None,
         auto_answer_log: None,
         auto_answer_suppress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        quota_error_until_ms: None,
+        quota_recover_now: false,
         quota_recover_on_unread: false,
         link: None,
         first: FirstAttempt::Unused,
     }
 }
 
-/// A harness whose members share one quota bucket, or none (a BYOK harness's many providers).
-struct BucketHarness(&'static str, Option<&'static str>);
+/// A harness under its own name, launching as [`MockHarness`] does. No member shares a hold
+/// with another through it: each member's own attempt decides (`QM-11`).
+struct NamedHarness(&'static str);
 
-impl Harness for BucketHarness {
+impl Harness for NamedHarness {
     fn id(&self) -> &'static str {
         self.0
     }
@@ -192,24 +197,22 @@ impl Harness for BucketHarness {
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
         MockHarness(self.0).launch(member)
     }
-
-    fn quota_bucket(&self, _model: Option<&str>) -> Option<&'static str> {
-        self.1
-    }
 }
 
 const NOW: u64 = 1_000_000;
 /// [`NOW`] as a time of day of the board's.
 const NOW_EPOCH: EpochMs = EpochMs::from_raw(NOW);
+/// An hour of the board's clock.
+const HOUR_MS: u64 = 60 * 60 * 1000;
 
-fn bucket_runtime(tmp: &Path) -> Arc<BoardRuntime> {
+fn named_runtime(tmp: &Path) -> Arc<BoardRuntime> {
     make_runtime_with(
         tmp,
         Arc::new(ManualClock::at(NOW)),
         vec![
-            Arc::new(BucketHarness("shared", Some("default"))),
-            Arc::new(BucketHarness("other", Some("default"))),
-            Arc::new(BucketHarness("byok", None)),
+            Arc::new(NamedHarness("shared")),
+            Arc::new(NamedHarness("other")),
+            Arc::new(NamedHarness("byok")),
             Arc::new(cf_harness::Agy),
         ],
     )

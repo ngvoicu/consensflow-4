@@ -22,6 +22,15 @@ impl TurnEnd {
     }
 }
 
+type Failure = (Option<cf_harness::record::Refusal>, Option<cf_harness::record::TurnError>);
+
+/// Settled usage and credit refusals use the same protected decision before or
+/// after EOF. An ordinary exit still belongs to the startup/exit path.
+fn settles_refusal(refusal: Option<&cf_harness::record::Refusal>) -> bool {
+    use cf_harness::record::Refused;
+    refusal.is_some_and(|r| matches!(r.refused, Refused::Usage | Refused::Credits))
+}
+
 /// A terminal's conversation as its harness's record says it, read once: its harness, the
 /// record's text (its end), and whose terminal it is.
 struct TerminalRecord {
@@ -374,7 +383,11 @@ impl BoardRuntime {
 
     /// A Done without Working can arrive after the next line was sent.
     /// Only retire the marker that was still outstanding at that submission.
-    fn finish_reported_turn(&self, key: PaneKey, submitted_after: Option<i64>) -> Result<(), cf_ledger::LedgerError> {
+    pub(super) fn finish_reported_turn(
+        &self,
+        key: PaneKey,
+        submitted_after: Option<i64>,
+    ) -> Result<(), cf_ledger::LedgerError> {
         if let Some(id) = submitted_after {
             let ledger = self.board.ledger();
             return ledger.atomic(|| {
@@ -416,9 +429,6 @@ impl BoardRuntime {
             None => (None, None),
         };
         let mut completed = None;
-        // A coordinator's turn that ended cleanly: check its record asynchronously for a provider
-        // quota/credit refusal so the person receives a durable attention alert (`ARCH-21`).
-        let mut coordinator_refusal = None;
         // Its harness just entered an error spell of its own, named by its sequence number.
         let mut errored = None;
         // A turn of a harness that names its conversation in its record ended: whose
@@ -447,8 +457,11 @@ impl BoardRuntime {
         }
         {
             let mut slots = self.slots();
-            let live =
-                slots.get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| live.pane_id == pane_id)?;
+            let slot = slots.get_mut(&key)?;
+            if slot.pending_exit.as_deref() == Some(pane_id) {
+                return None;
+            }
+            let live = slot.live.as_mut().filter(|live| live.pane_id == pane_id)?;
             // A harness that asks the person something in the middle of a turn reports that
             // it waits, and that it works again once it is answered: the turn that asked
             // goes on (the telling knows; see `Telling::in_turn`). Taken for a new turn, what
@@ -485,6 +498,10 @@ impl BoardRuntime {
                     live.read_this_turn = None;
                 }
                 live.session_used = true;
+                slot.dismissed = None;
+                if std::mem::take(&mut slot.rate_limited) {
+                    slot.refused_through = None;
+                }
                 live.refusal_seq = live.refusal_seq.wrapping_add(1);
                 live.refusal_check = false;
                 // Its harness has taken a line in the conversation its log names now.
@@ -516,14 +533,22 @@ impl BoardRuntime {
                 submitted_after = live.submitted_after.take();
                 turn_ended_row = true;
             }
-            // A harness that reports anything but an error is over its spent quota's error, or
-            // the person had a hand in it: no recovery waits for it.
+            // A harness that reports anything but an error is over its error, or the person had a
+            // hand in it: no Try again waits for it, nor its rate error's retry.
             if state.is_some_and(|state| state != ProgramState::Error) {
-                live.quota_error_until_ms = None;
+                if std::mem::take(&mut slot.rate_limited) {
+                    slot.refused_through = None;
+                }
+                live.quota_recover_now = false;
                 live.quota_recover_on_unread = false;
             }
             if state == Some(ProgramState::Error) {
                 if before_state != Some(ProgramState::Error) {
+                    // A late Done reader no longer owns this observation.
+                    if live.refusal_check {
+                        live.refusal_check = false;
+                        live.refusal_seq = live.refusal_seq.wrapping_add(1);
+                    }
                     live.error_seq = live.error_seq.wrapping_add(1);
                     live.error_check = true;
                     errored = Some(live.error_seq);
@@ -535,13 +560,9 @@ impl BoardRuntime {
                 }
             }
             if turn_ended {
-                if key.task.is_some() {
-                    // Hold delivery until work_under_way has been checked outside slots.
-                    live.refusal_seq = live.refusal_seq.wrapping_add(1);
-                    live.refusal_check = true;
-                } else {
-                    coordinator_refusal = Some((live.turn_began_ms, live.refusal_seq));
-                }
+                // Hold delivery and pin this run for both kinds of seat.
+                live.refusal_seq = live.refusal_seq.wrapping_add(1);
+                live.refusal_check = true;
                 completed = Some(TurnEnd {
                     key,
                     pane_id: pane_id.to_owned(),
@@ -551,7 +572,7 @@ impl BoardRuntime {
                     prev_reply: live.last_seen_reply,
                     line: line.clone(),
                     failed,
-                    refusal_first: key.task.is_some(),
+                    refusal_first: true,
                 });
             }
             // A turn that ended well (idle or done), once it had read: two such, and a fresh
@@ -565,8 +586,17 @@ impl BoardRuntime {
                 fresh_proven = key.task.is_none() && live.healthy_turns >= FRESH_PROVEN_AFTER_TURNS;
                 went_well = true;
             }
+            if !live.error_check && !live.refusal_check {
+                slot.reported_run = None;
+            }
             if fresh_proven {
                 fresh_proven = slots.get_mut(&key).is_some_and(|slot| slot.fresh_proven());
+            }
+        }
+        if errored.is_some() || completed.is_some() {
+            let pin = self.reporting_run(key, pane_id);
+            if let Some(slot) = self.slots().get_mut(&key) {
+                slot.reported_run = pin;
             }
         }
         if let Some(began_ms) = turn_began_ms {
@@ -613,17 +643,15 @@ impl BoardRuntime {
             self.error_streaks.clear(member_id);
         }
         if let Some(end) = completed.as_mut().filter(|end| end.refusal_first) {
-            if !self.board.work_under_way(member_id, key.task).unwrap_or(false) {
+            if key.task.is_some() && !self.board.work_under_way(member_id, key.task).unwrap_or(false) {
                 if let Some(live) =
                     self.slots().get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| end.current(live))
                 {
                     live.refusal_check = false;
                 }
+                self.finish_pending_exit(key, pane_id);
                 end.refusal_first = false;
             }
-        }
-        if let Some((began, seq)) = coordinator_refusal {
-            self.rt.spawn(Arc::clone(self).check_coordinator_refusal(key, pane_id.to_owned(), began, seq));
         }
         if let Some((of_task, harness, launched_at_ms, runs)) = discover {
             self.discover_session_soon(key, of_task, harness, launched_at_ms, runs);
@@ -706,17 +734,30 @@ impl BoardRuntime {
         // the turn ended in is said.
         let me = Arc::clone(&self);
         let words = said.clone();
-        let failure = tokio::task::spawn_blocking(move || me.settled_failure_of(key, began, words.as_deref()))
+        let Some(failure) = tokio::task::spawn_blocking(move || me.settled_failure_of(key, began, words.as_deref()))
             .await
-            .unwrap_or_default();
+            .unwrap_or(None)
+        else {
+            // The record discarded this attempt or already answered it. Do not
+            // turn it into an ordinary standing error (which can also move work).
+            if let Some(slot) = self.slots().get_mut(&key) {
+                if let Some(live) = slot.live.as_mut().filter(|l| l.pane_id == pane_id && l.error_seq == error_seq) {
+                    live.error_check = false;
+                    slot.dismissed = Some(Dismissed::of(live));
+                }
+            }
+            let _ = tokio::task::spawn_blocking(move || self.finish_pending_exit(key, &pane_id)).await;
+            return;
+        };
         let me = Arc::clone(&self);
         let _ = tokio::task::spawn_blocking(move || me.error_stood(key, &pane_id, error_seq, said, failure)).await;
     }
 
     /// What follows a harness's error that stood in the terminal of `key` (still the pane
     /// `pane_id`, in the error spell `error_seq`): `said`, what its harness said of it, and what
-    /// its record says the turn ended in ([`Self::settled_failure_of`]). Its task goes to the
-    /// member's backup; else whoever owns it is told once for the round, and the turn the error
+    /// its record says the turn ended in ([`Self::settled_failure_of`]). A temporary rate
+    /// limit stays on the terminal. Otherwise its task may go to the member's backup.
+    /// Where it stays, whoever owns it is told once for the round, and the turn the error
     /// ended is closed. The second such error in a row of a member's that takes tasks, no
     /// refusal and no backup taking it, rests the member ([`ErrorStreaks`]).
     pub(super) fn error_stood(
@@ -725,17 +766,39 @@ impl BoardRuntime {
         pane_id: &str,
         error_seq: u64,
         said: Option<String>,
-        (refusal, turn_error): (Option<cf_harness::record::Refusal>, Option<cf_harness::record::TurnError>),
+        (refusal, turn_error): Failure,
     ) {
-        let still = self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| {
-            live.pane_id == pane_id && live.error_seq == error_seq && live.telling.state() == Some(ProgramState::Error)
-        });
-        if !still {
+        let exited = {
+            let mut slots = self.slots();
+            let Some(slot) = slots.get_mut(&key) else { return };
+            let Some(live) = slot.live.as_mut().filter(|live| {
+                live.pane_id == pane_id
+                    && live.error_seq == error_seq
+                    && live.telling.state() == Some(ProgramState::Error)
+            }) else {
+                return;
+            };
+            if slot.dismissed.as_ref().is_some_and(|d| d.matches(live)) {
+                return;
+            }
+            if slot.pending_exit.as_deref() == Some(pane_id) && !settles_refusal(refusal.as_ref()) {
+                if refusal.is_some() {
+                    slot.dismissed = Some(Dismissed::of(live));
+                }
+                live.error_check = false;
+                true
+            } else {
+                false
+            }
+        };
+        if exited {
+            self.finish_pending_exit(key, pane_id);
             return;
         }
         let now_ms = self.wall_now();
         let refused = refusal.as_ref().map(|refusal| self.refused(key.member, refusal, now_ms));
-        let cooldown = refused.as_ref().map(Refused::cooldown);
+        let cooldown = refused.as_ref().and_then(Refused::cooldown);
+        let rate = refusal.as_ref().is_some_and(|r| r.refused == cf_harness::record::Refused::Rate);
         // What its harness said of it (its terminal's status line), else what its record says the
         // turn ended in.
         let mut said = said.or_else(|| turn_error.filter(|_| refused.is_none()).map(|error| error.said));
@@ -744,13 +807,27 @@ impl BoardRuntime {
             (None, Some(said)) => format!("harness reported an error: {said}"),
             (None, None) => "harness reported an error".to_owned(),
         };
-        if self.moved_to_backup_for(key, &why, Some(pane_id), cooldown) != FailoverOutcome::NotEligible {
+        if let Some(observed) = refusal.as_ref() {
+            if self.on_refusal(key, pane_id, observed, |live| {
+                live.error_seq == error_seq && live.telling.state() == Some(ProgramState::Error)
+            }) {
+                if let Some(live) = self
+                    .slots()
+                    .get_mut(&key)
+                    .and_then(|slot| slot.live.as_mut())
+                    .filter(|live| live.pane_id == pane_id && live.error_seq == error_seq)
+                {
+                    live.error_check = false;
+                }
+                self.finish_pending_exit(key, pane_id);
+                return;
+            }
+        } else if self.moved_to_backup_for(key, &why, Some(pane_id), None) != FailoverOutcome::NotEligible {
             return;
         }
         // An error in a task's terminal after its task was reported done is no error of work
         // under way: it does not count toward a rest.
-        if cooldown.is_none()
-            && (key.task.is_none() || self.board.work_under_way(key.member, key.task).unwrap_or(false))
+        if refused.is_none() && (key.task.is_none() || self.board.work_under_way(key.member, key.task).unwrap_or(false))
         {
             if let Some(rested) = self.rested_for_errors_in_a_row(key.member, now_ms) {
                 said = Some(match said {
@@ -761,14 +838,20 @@ impl BoardRuntime {
         }
         if key.task.is_none() {
             let attention_said = refused.as_ref().map(|r| r.said.as_str()).or(said.as_deref());
-            let until = cooldown.map_or_else(|| now_ms.saturating_add_ms(DEFAULT_QUOTA_COOLDOWN_MS), |c| c.until_ms);
+            let until = match cooldown {
+                Some(rest) => rest.until_ms,
+                None if rate => now_ms,
+                None => now_ms.saturating_add_ms(DEFAULT_QUOTA_COOLDOWN_MS),
+            };
             self.notify_coordinator_attention("tell_coordinator_attention_error", key, &why, attention_said, until);
         }
         let trouble = match &refused {
             Some(refused) => Trouble::Refused { why: &refused.reason, said: &refused.said },
             None => Trouble::HarnessError { said: said.as_deref() },
         };
-        warn_err("tell_of_error_stood", self.board.tell_of(key.member, key.task, &trouble));
+        if !rate {
+            warn_err("tell_of_error_stood", self.board.tell_of(key.member, key.task, &trouble));
+        }
         let turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
             return;
@@ -785,11 +868,11 @@ impl BoardRuntime {
                     && live.telling.state() == Some(ProgramState::Error)
             }) {
                 live.error_check = false;
-                // Its work stays here (no backup took it): on a spent quota, it is started
-                // again on its conversation once that quota resets, to read what waits for it.
-                live.quota_error_until_ms = quota_recovery_at(refusal.as_ref(), cooldown, now_ms);
+                // Its work stays here (no backup took it), and no timer starts it again: the
+                // person's Try again, or a fresh message for a retry of its own, does (`QM-11`).
+                live.quota_recover_now = false;
                 live.quota_recover_on_unread = false;
-                ended_turn = live.telling.error_stood(refused.is_none())
+                ended_turn = live.telling.error_stood(cooldown.is_none())
                     || live.early_read.is_some()
                     || live.submitted_after.is_some();
                 if ended_turn {
@@ -816,6 +899,7 @@ impl BoardRuntime {
             warn_err("board_turn_ended_on_error", self.board.turn_ended(key.member, None));
         }
         drop(turn);
+        self.finish_pending_exit(key, pane_id);
         self.announce(key.member);
         // Whoever was written to (and this member, if a new message waits) is told in turn.
         self.wake.notify_one();
@@ -823,22 +907,17 @@ impl BoardRuntime {
 
     /// One more harness error in a row of `member_id`'s that no backup took, and no provider's
     /// refusal: where it takes tasks and that makes [`CONSECUTIVE_ERROR_COOLDOWN_AFTER`], it
-    /// rests for [`DEFAULT_QUOTA_COOLDOWN_MS`] alone (its errors are its own, not its quota
-    /// bucket's), and what to tell its task's owner of that is said. Its terminal is not started
-    /// again when the rest ends ([`quota_recovery_at`]): an error that is no refusal is not one
-    /// time mends.
+    /// rests for [`DEFAULT_QUOTA_COOLDOWN_MS`] alone (its errors are its own), and what to tell
+    /// its task's owner of that is said. Its terminal is not started again when the rest ends:
+    /// an error that is no refusal is not one time mends.
     fn rested_for_errors_in_a_row(&self, member_id: i64, now_ms: EpochMs) -> Option<String> {
         let member = self.board.ledger().member(member_id).ok().flatten().filter(|m| m.role.takes_tasks())?;
         if !self.error_streaks.record(member.id, CONSECUTIVE_ERROR_COOLDOWN_AFTER) {
             return None;
         }
-        self.record_refusal_cooldown(
+        self.rest_member(
             member.id,
-            Cooldown {
-                until_ms: now_ms.saturating_add_ms(DEFAULT_QUOTA_COOLDOWN_MS),
-                reason: REPEATED_ERRORS,
-                scope: QuotaScope::Member,
-            },
+            Cooldown { until_ms: now_ms.saturating_add_ms(DEFAULT_QUOTA_COOLDOWN_MS), reason: REPEATED_ERRORS },
         );
         tracing::info!(member_id = member.id, "harness errors in a row: member rests");
         Some(format!(
@@ -848,12 +927,9 @@ impl BoardRuntime {
         ))
     }
 
-    /// The end of a worker's turn in the middle of its task, with nothing to read and nothing
-    /// said of it. Where its harness's record says its provider refused the turn for quota or
-    /// credit, the task goes to the member's backup, or, with none, whoever decides on it is
-    /// told once; the member is not reminded, as a reminder would be refused too. Otherwise the
-    /// board's rule, as at any turn's end. Not once the pane is no longer the member's, or a new
-    /// turn of it began.
+    /// Read a completed turn once for both standing seats and managed work.
+    /// A refusal takes precedence over ordinary turn-end reminders. The
+    /// observation still has to belong to this pane and this turn.
     async fn turn_ended_unless_refused(self: Arc<Self>, end: TurnEnd) {
         let (key, began, prev_reply) = (end.key, end.began, end.prev_reply);
         // Its harness writes the refusal into its record as the turn ends.
@@ -864,6 +940,10 @@ impl BoardRuntime {
         // moment later (Pi retries) has got over it, and its turn goes on. Read again then.
         if refusal.is_some() {
             tokio::time::sleep(ERROR_STANDS.saturating_sub(REFUSAL_LOOK)).await;
+            if !self.slots().get(&key).and_then(|s| s.live.as_ref()).is_some_and(|l| end.current(l) && l.refusal_check)
+            {
+                return;
+            }
             let me = Arc::clone(&self);
             refusal = tokio::task::spawn_blocking(move || me.settled_refusal_of(key, began)).await.ok().flatten();
         }
@@ -924,6 +1004,18 @@ impl BoardRuntime {
             let Some(live) = slot.live.as_mut().filter(|live| end.current(live) && !live.telling.in_turn()) else {
                 return;
             };
+            if (slot.pending_exit.as_deref() == Some(pane_id) && !settles_refusal(refusal.as_ref()))
+                || slot.dismissed.as_ref().is_some_and(|d| d.matches(live))
+            {
+                if refusal.is_some() {
+                    slot.dismissed = Some(Dismissed::of(live));
+                }
+                live.refusal_check = false;
+                drop(slots);
+                drop(turn);
+                self.finish_pending_exit(key, pane_id);
+                return;
+            }
             if cursor.is_some() {
                 live.last_seen_reply = cursor;
             }
@@ -932,24 +1024,34 @@ impl BoardRuntime {
             }
         }
         if refusal.is_none() && !end.failed {
+            if key.task.is_none() {
+                warn_err("standing_success", self.standing_success(key.member));
+            }
             self.turn_ended_saying_what_is_known(key, pane_id, from_record, end.line.as_deref());
         }
         drop(turn);
         if let Some(refusal) = refusal {
             let now_ms = self.wall_now();
             let refused = self.refused(key.member, &refusal, now_ms);
-            let cooldown = refused.cooldown();
-            if self.moved_to_backup_for(key, &refused.why(), Some(pane_id), Some(cooldown))
-                == FailoverOutcome::NotEligible
-            {
-                warn_err(
-                    "tell_of_refused",
-                    self.board.tell_of(
-                        key.member,
-                        key.task,
-                        &Trouble::Refused { why: &refused.reason, said: &refused.said },
-                    ),
-                );
+            if !self.on_refusal(key, pane_id, &refusal, |live| end.current(live) && !live.telling.in_turn()) {
+                if key.task.is_none() {
+                    self.notify_coordinator_attention(
+                        "tell_coordinator_attention_refusal",
+                        key,
+                        &refused.why(),
+                        Some(&refused.said),
+                        refused.cooldown().map_or(now_ms, |rest| rest.until_ms),
+                    );
+                } else if refusal.refused != cf_harness::record::Refused::Rate {
+                    warn_err(
+                        "tell_of_refused",
+                        self.board.tell_of(
+                            key.member,
+                            key.task,
+                            &Trouble::Refused { why: &refused.reason, said: &refused.said },
+                        ),
+                    );
+                }
             }
         }
         if end.refusal_first {
@@ -959,6 +1061,7 @@ impl BoardRuntime {
                 live.refusal_check = false;
             }
         }
+        self.finish_pending_exit(key, pane_id);
         self.wake.notify_one();
         self.announce(key.member);
     }
@@ -1072,54 +1175,6 @@ impl BoardRuntime {
         (Some(trimmed.to_owned()), cursor)
     }
 
-    /// Non-blocking check after a coordinator's turn ends for a quota/credit refusal recorded in
-    /// its transcript, alerting the person if one stands (`ARCH-21`).
-    pub(super) async fn check_coordinator_refusal(
-        self: Arc<Self>,
-        key: PaneKey,
-        pane_id: String,
-        began: Option<EpochMs>,
-        refusal_seq: u64,
-    ) {
-        tokio::time::sleep(REFUSAL_LOOK).await;
-        let me = Arc::clone(&self);
-        let mut refusal = tokio::task::spawn_blocking(move || me.refusal_of(key, began)).await.ok().flatten();
-        if refusal.is_some() {
-            tokio::time::sleep(ERROR_STANDS.saturating_sub(REFUSAL_LOOK)).await;
-            let me = Arc::clone(&self);
-            refusal = tokio::task::spawn_blocking(move || me.settled_refusal_of(key, began)).await.ok().flatten();
-        }
-        let Some(refusal) = refusal else {
-            return;
-        };
-        let me = Arc::clone(&self);
-        let _ = tokio::task::spawn_blocking(move || {
-            let still = me.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| {
-                live.pane_id == pane_id && live.refusal_seq == refusal_seq && !live.telling.in_turn()
-            });
-            if !still {
-                return;
-            }
-            let now_ms = me.wall_now();
-            let refused = me.refused(key.member, &refusal, now_ms);
-            let cooldown = refused.cooldown();
-            let until = cooldown.until_ms;
-            if me.moved_to_backup_for(key, &refused.why(), Some(&pane_id), Some(cooldown))
-                != FailoverOutcome::NotEligible
-            {
-                return;
-            }
-            me.notify_coordinator_attention(
-                "tell_coordinator_attention_refusal",
-                key,
-                &refused.why(),
-                Some(&refused.said),
-                until,
-            );
-        })
-        .await;
-    }
-
     /// Off-lock turn-end reply reader for non-refusal-checked turns (`ARCH-14`).
     async fn turn_ended_from_record(self: Arc<Self>, end: TurnEnd) {
         let (key, began, prev_reply) = (end.key, end.began, end.prev_reply);
@@ -1160,8 +1215,8 @@ impl BoardRuntime {
         self.refusal_read(key, since_ms, false)
     }
 
-    /// As [`Self::refusal_of`], for the refusal that stands: a quota refusal whose record said
-    /// no reset is asked of its harness's own command, where its adapter knows one
+    /// For a settled usage refusal only, a reset missing from the record
+    /// is asked of the harness's own command, where its adapter knows one
     /// ([`cf_harness::Harness::quota_reset_probe`]); off the turn, within [`QUOTA_PROBE_BOUND`].
     /// Where that says nothing, the board's default cooldown stands.
     pub(super) fn settled_refusal_of(
@@ -1172,7 +1227,8 @@ impl BoardRuntime {
         self.refusal_read(key, since_ms, true)
     }
 
-    /// As [`Self::settled_refusal_of`], with the error the turn ended in where it was no
+    /// None if the current record supersedes the error status; otherwise
+    /// as [`Self::settled_refusal_of`], with the error the turn ended in where it was no
     /// refusal ([`cf_harness::Harness::record_turn_error`]): what is said of a harness's error
     /// that stood where its harness says nothing of it. Both from one read of the record, and
     /// each only where it was written since `since_ms`, where that is known. Where the record
@@ -1184,8 +1240,12 @@ impl BoardRuntime {
         key: PaneKey,
         since_ms: Option<EpochMs>,
         said: Option<&str>,
-    ) -> (Option<cf_harness::record::Refusal>, Option<cf_harness::record::TurnError>) {
+    ) -> Option<Failure> {
         let record = self.terminal_record(key);
+        let earliest = since_ms.map(|since| since.as_u64().saturating_sub(REFUSAL_CLOCK_SLACK_MS));
+        if record.as_ref().is_some_and(|r| r.harness.supersedes_error(&r.text, said, earliest)) {
+            return None;
+        }
         let refusal = record
             .as_ref()
             .and_then(|record| self.refusal_in(record, since_ms, true))
@@ -1196,7 +1256,7 @@ impl BoardRuntime {
             }
             _ => None,
         };
-        (refusal, error)
+        Some((refusal, error))
     }
 
     /// The refusal `said` tells, as `key`'s harness said its error in its terminal, written now
@@ -1219,7 +1279,7 @@ impl BoardRuntime {
             }
         };
         let mut refusal = harness.status_refusal(said, self.board.now())?;
-        if refusal.refused == cf_harness::record::Refused::Quota && refusal.resets_at_ms.is_none() {
+        if refusal.refused == cf_harness::record::Refused::Usage && refusal.resets_at_ms.is_none() {
             refusal.resets_at_ms = self.quota_reset_asked(harness.as_ref(), text, member);
         }
         Some(refusal)
@@ -1249,7 +1309,7 @@ impl BoardRuntime {
         if !of_this_turn(since_ms, refusal.at_ms) {
             return None;
         }
-        if ask_reset && refusal.refused == cf_harness::record::Refused::Quota && refusal.resets_at_ms.is_none() {
+        if ask_reset && refusal.refused == cf_harness::record::Refused::Usage && refusal.resets_at_ms.is_none() {
             refusal.resets_at_ms = self.quota_reset_asked(harness.as_ref(), Some(text), member);
         }
         Some(refusal)
@@ -1322,6 +1382,29 @@ impl BoardRuntime {
         self.board.ledger().conversation_of(key.member, of_task).ok().flatten()
     }
 
+    /// Hand an exit back to normal lifecycle handling once its observation
+    /// has settled. A replacement pane or a newer review is never consumed.
+    fn finish_pending_exit(self: &Arc<Self>, key: PaneKey, pane_id: &str) {
+        let pending = self.slots().get_mut(&key).is_some_and(|slot| {
+            if !slot.live.as_ref().is_some_and(|l| l.pane_id == pane_id && !l.error_check && !l.refusal_check) {
+                return false;
+            }
+            slot.reported_run = None;
+            slot.pending_exit.as_deref() == Some(pane_id)
+        });
+        if pending {
+            self.pane_ended(key, pane_id);
+            // Held for its review, this exit's leftovers may have been ended by its own watcher
+            // before a waiting manual move pinned its run just now: that watcher waits no more.
+            // The pinned handle keeps the answer of the run's original whole-tree end; it is
+            // looked at here, off the turn, and said once ([`Self::end_leftovers`]).
+            if let Some(pane) = self.exit_pinned_handle(key, pane_id) {
+                self.end_leftovers(&pane);
+            }
+            self.wake.notify_one();
+        }
+    }
+
     pub(super) fn pane_ended(self: &Arc<Self>, key: PaneKey, pane_id: &str) {
         let member_id = key.member;
         // Given up on: the board starts it no more.
@@ -1330,11 +1413,55 @@ impl BoardRuntime {
         let revoked_grant: String;
         let turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut restart_as_new = None;
+        let suppressed;
         {
             let mut slots = self.slots();
             let Some(slot) = slots.get_mut(&key) else {
                 return;
             };
+            let Some(current) = slot.live.as_ref().filter(|l| l.pane_id == pane_id) else { return };
+            let failed_restart = slot
+                .link_incident
+                .is_some_and(|incident| incident.relaunched && (current.link.is_some() || !current.has_read));
+            if (current.error_check || current.refusal_check)
+                && !failed_restart
+                && !self.closing.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                if slot.pending_exit.as_deref() == Some(pane_id) {
+                    return;
+                }
+                let token = current.grant.clone();
+                let mut pin = slot.reported_run.take();
+                slot.pending_exit = Some(pane_id.to_owned());
+                drop(slots);
+                // Recheck before revoking. A pass revoked elsewhere between
+                // report and EOF must never acquire settlement authority.
+                let ledger = self.board.ledger();
+                let now = self.board.now();
+                let revoked = ledger.atomic(|| -> Result<(), cf_ledger::LedgerError> {
+                    if let Some(run) = pin.as_mut() {
+                        if run.grant.token == token
+                            && ledger.run_grant_lookup(&token).ok().flatten().as_ref() == Some(&run.grant)
+                        {
+                            run.grant.revoked_at_ms = Some(now);
+                        } else {
+                            pin = None;
+                        }
+                    }
+                    ledger.run_grant_revoke_token(&token, now)
+                });
+                if revoked.is_ok() {
+                    if let Some(slot) = self.slots().get_mut(&key) {
+                        slot.reported_run = pin;
+                    }
+                }
+                warn_err("revoke_grant_during_review", revoked);
+                return;
+            }
+            suppressed = !failed_restart && slot.dismissed.as_ref().is_some_and(|d| d.matches(current));
+            slot.pending_exit = None;
+            slot.reported_run = None;
+            slot.dismissed = None;
             // A pane the board itself ended (its task was accepted) is no longer the member's.
             let Some(live) = slot.live.take_if(|live| live.pane_id == pane_id) else {
                 return;
@@ -1345,9 +1472,10 @@ impl BoardRuntime {
                 self.left_alone_unsaid(member_id, &live.left_alone_newly);
             }
             revoked_grant = live.grant;
-            if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
-                // The host stopped this pane. Revoke its grant below, but leave its
-                // conversation and any interrupted turn for the next host to resume.
+            slot.rate_limited = false;
+            if suppressed || self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+                // A dismissed observation has already been handled. As on
+                // shutdown, revoke its grant without charging a startup failure.
                 gave_up = None;
                 replaced_ended = slot.ended_pane.replace(live.pane_id);
             } else if let Some(incident) = slot
@@ -1411,6 +1539,9 @@ impl BoardRuntime {
                 replaced_ended = slot.ended_pane.replace(live.pane_id);
             }
         }
+        // A run a waiting manual move is bound to is that move's stop (`QM-05`): pinned before
+        // its grant is revoked and its handle let go, and ended by `end_leftovers`.
+        self.pin_bound_run(key, pane_id);
         // Ledger mutations run strictly after `slots` is dropped (canonical `ledger -> slots()` order).
         if !self.closing.load(std::sync::atomic::Ordering::SeqCst) {
             warn_err("turn_ended_on_pane_end", self.update_turn(key, |ledger| ledger.turn_ended(member_id)));
@@ -1444,6 +1575,10 @@ impl BoardRuntime {
         tracing::info!(member_id, task_id = key.task, pane_id, "member terminal ended");
         self.input_owner.forget(pane_id);
         self.drop_ended_pane(replaced_ended);
+        if suppressed {
+            self.announce(member_id);
+            return;
+        }
         // Its member cannot run its task: the task goes to the member's backup, if it has one.
         if let Some(why) = gave_up {
             if matches!(self.moved_to_backup(key, &why), FailoverOutcome::Moved | FailoverOutcome::Blocked) {

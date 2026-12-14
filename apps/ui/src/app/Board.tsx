@@ -7,7 +7,7 @@ import type { TaskView } from "../bindings/TaskView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import type { Link, LinkState } from "../host/link";
-import { Cooldowns } from "./Cooldowns";
+import { Cooldowns, LimitLines, TryAgain, Words } from "./Cooldowns";
 import { useCooldownNow, useStopStart } from "./hooks";
 import { type Cells, type ChiefLane, cellOf, type GroupRole, groupMarks, type Lane, laneGroupsOf, lanesOf, waitingForYou } from "./lanes";
 import { keep, kept } from "./layout";
@@ -16,8 +16,9 @@ import { MemberNote } from "./MemberNote";
 import { Dialog, Icon, ICONS, IconButton, Lamp, Problem } from "./parts";
 import { outlivesTasks } from "./roles";
 import {
-  asTerminal, boardLinkLabels, cardNeeds, columnOf, COLUMNS, cooldownWords, heldBesideLink, heldOnResume, inHand, linkNeedsAttention, memberLine,
-  memberNow, restartPending, restingCardWords, runsNow, stateWords, taskTerminals, taskTerminalSlots, type TerminalSlot, terminalTitle, unsaid,
+  asTerminal, boardLinkLabels, cardNeeds, columnOf, COLUMNS, heldBesideLink, heldOnResume, inHand, limitPlain, limitWords, linkNeedsAttention,
+  memberLine, memberNow, movingWords, restartPending, restingCardWords, runsNow, stateWords, taskRefusalWords, taskTerminals, taskTerminalSlots,
+  type TerminalSlot, terminalTitle, unsaid,
 } from "./words";
 import { roleName } from "./projectForms";
 
@@ -456,6 +457,37 @@ function BoardLinks({ links }: { links: ReturnType<typeof boardLinkLabels> | und
   ));
 }
 
+/**
+ * A folded band's count of limits: on hold in amber, the rest neutral. A screen reader reads the
+ * count and each member's words after it, once; a pointer finds the same words in the count's tip.
+ */
+function LimitMarks({ limits }: { limits: Array<{ name: string; words: NonNullable<ReturnType<typeof limitWords>> }> }) {
+  const mark = (list: typeof limits, kind: "hold" | "limit", text: string) => {
+    if (!list.length) return null;
+    const names = list.map(({ name, words }) => `@${name}: ${limitPlain(words)}`).join("; ");
+    return (
+      <li key={kind} className="group-mark-item">
+        {/* The tip is on the count as shown, which a screen reader is not given: on the item it
+            would be read as its name or its description, after the same words in its text. */}
+        <span className="group-mark" data-mark={kind} aria-hidden="true" title={names}>
+          {text}
+        </span>
+        <span className="visually-hidden">
+          {text}: {names}
+        </span>
+      </li>
+    );
+  };
+  const holds = limits.filter(({ words }) => words.onHold);
+  const others = limits.filter(({ words }) => !words.onHold);
+  return (
+    <>
+      {mark(holds, "hold", `${holds.length} on hold`)}
+      {mark(others, "limit", `${others.length} ${others.length === 1 ? "limit" : "limits"}`)}
+    </>
+  );
+}
+
 /** The rail is the existing Expand Board button. Keep the full wording available if clipped. */
 export function BoardRailLinks({ members }: { members: readonly MemberView[] }) {
   const links = members.flatMap((member) => boardLinkLabels(member, true).map((link) => ({ ...link, member })));
@@ -506,8 +538,8 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
   // each role band folds independently and shows live state marks when folded (CF3 style).
   const [folded, setFolded] = useState<Set<GroupRole>>(() => readFoldedGroups(board.project.slug, roleKeys));
   const [confirmClear, setConfirmClear] = useState(false);
-  // Countdowns move on their own: redrawn every 30 seconds while a cooldown has time left, and as it ends.
-  const nowMs = useCooldownNow(board.members, 30_000, board.tasks);
+  // Clock times, so nothing counts down: drawn again once, as a board pause of a member or a slot ends.
+  const nowMs = useCooldownNow(board.members, board.tasks);
   const cards = { byId, members: board.members, nowMs };
   const { finished, deletable, kept: keptTasks } = partitionFinishedTasks(board.tasks);
   const toggleGroup = (role: GroupRole) => {
@@ -524,7 +556,7 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
   };
   return (
     <>
-      <Cooldowns board={board} nowMs={nowMs} />
+      <Cooldowns board={board} nowMs={nowMs} announce />
       <table className="kanban">
         <thead>
           <tr>
@@ -555,6 +587,11 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
       {groups.map((group) => {
         const isFolded = folded.has(group.role);
         const marks = isFolded ? groupMarks(board, group.lanes) : [];
+        // A folded band keeps a count of its members' limits. Their words are in the list above the table.
+        const limits = isFolded ? group.lanes.flatMap(({ member }) => {
+          const words = limitWords(member, nowMs);
+          return words ? [{ name: member.name, words }] : [];
+        }) : [];
         const count = group.lanes.length;
         return (
           <tbody key={group.role} className="role-group" data-group={group.role} data-open={String(!isFolded)}>
@@ -568,13 +605,14 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
                       {count} {count === 1 ? "member" : "members"}
                     </span>
                   </button>
-                  {marks.length > 0 ? (
+                  {marks.length > 0 || limits.length > 0 ? (
                     <ul className="group-marks" aria-label={`In ${group.label}`}>
                       {marks.map((one) => (
                         <li key={one.mark} className="group-mark" data-mark={one.mark}>
                           {one.text}
                         </li>
                       ))}
+                      <LimitMarks limits={limits} />
                     </ul>
                   ) : null}
                   {isFolded ? group.lanes.map(({ member }) => (
@@ -717,6 +755,7 @@ function DeleteFinishedDialog({
 /** Permanent top Chief lane when a Chief is staffed (or unassigned/departed tasks when no Chief exists). */
 function ChiefRow({ lane, cards, actions }: { lane: ChiefLane; cards: CardData; actions: BoardActions }) {
   const now = lane.member && memberNow(lane.member, cards.nowMs);
+  const limit = lane.member && limitWords(lane.member, cards.nowMs);
   return (
     <tr className="chief-lane" data-role="chief">
       <th className="row-head" scope="row">
@@ -726,6 +765,7 @@ function ChiefRow({ lane, cards, actions }: { lane: ChiefLane; cards: CardData; 
         </div>
         <span className="row-meta">Unassigned tasks</span>
         <BoardLinks links={now?.links} />
+        {limit ? <LimitLines words={limit} className="row-limit" /> : null}
         {lane.member && now?.links ? <MemberHeld member={lane.member} /> : null}
         {lane.member ? <MemberNote member={lane.member} /> : null}
       </th>
@@ -762,7 +802,9 @@ function WorkerRow({
     terminals.some((one) => one.paneId !== null);
   const summaryLinks = now.links?.filter((link) => !terminals.some((one) => one.task === link.task));
   const heldBelow = terminals.some((one) => one.paneId === member.paneId && one.held === member.held);
-  const cooldown = cooldownWords(member, cards.nowMs);
+  const limit = limitWords(member, cards.nowMs);
+  // A move its terminal waits to make, where no list of terminals below says it.
+  const moving = terminals.length === 0 ? member.terminals.flatMap((one) => movingWords(one) ?? []) : [];
   const { problem, busy, stopOrStart } = useStopStart(bridge, board.project.slug, member.name, actions.onChanged);
   const isShown = actions.shown.includes(member.name);
   const isBackup = member.backupOf !== null;
@@ -775,6 +817,9 @@ function WorkerRow({
     !member.running &&
     !isLeadBackup &&
     (member.stopped || member.off === "ended" || (standing && member.off === "ready") || heldBesideLink(member) !== null);
+  // From the host's facts: a held task, a refused seat, a live rate error, or the board's own
+  // pause. After the person's Stop, Start is the one button.
+  const retry = canRequestStart && !member.stopped && !isLeadBackup ? (limit?.retry ?? null) : null;
   const label = roleName(member.role);
   return (
     <tr
@@ -803,7 +848,12 @@ function WorkerRow({
           </span>
         )}
         <BoardLinks links={summaryLinks} />
-        {cooldown ? <span className="row-held">{cooldown}</span> : null}
+        {limit ? <LimitLines words={limit} className="row-limit" /> : null}
+        {moving.map((words) => (
+          <span key={words} className="row-status" data-moving="true">
+            {words}
+          </span>
+        ))}
         {heldBelow ? null : <MemberHeld member={member} />}
         <MemberNote member={member} />
         <MemberTerminals member={member} terminals={terminals} onShow={(task) => actions.onShowTerminal(member.name, task)} />
@@ -814,13 +864,11 @@ function WorkerRow({
           ) : (
             <IconButton paths={ICONS.show} tip="Show terminal" label={`Show @${member.name}'s terminal`} onClick={() => actions.onShowTerminal(member.name)} />
           )}
-          {startable ? (
+          {retry ? (
+            <TryAgain member={member.name} name={retry} disabled={busy} onClick={() => void stopOrStart("memberStart")} />
+          ) : startable ? (
             <button type="button" className="quiet-button" disabled={busy} onClick={() => void stopOrStart("memberStart")}>
               Start
-            </button>
-          ) : cooldown && canRequestStart ? (
-            <button type="button" className="quiet-button" title="End the cooldown and try this member now" disabled={busy} onClick={() => void stopOrStart("memberStart")}>
-              Try again
             </button>
           ) : null}
         </div>
@@ -855,6 +903,7 @@ export function MemberTerminals({ member, terminals = rowTerminals(member), onSh
         const task = terminal.task ?? "";
         const shown = asTerminal(member, terminal);
         const now = memberNow(shown);
+        const moving = movingWords(terminal);
         return (
           <li key={task}>
             <button type="button" className="row-terminal" title={`Show ${task}'s terminal${shown.paneId ? "" : " status"}`} onClick={() => onShow(task)}>
@@ -863,6 +912,11 @@ export function MemberTerminals({ member, terminals = rowTerminals(member), onSh
               <span className="row-terminal-now">{now.text}</span>
             </button>
             <BoardLinks links={now.links} />
+            {moving ? (
+              <span className="row-status" data-moving="true">
+                {moving}
+              </span>
+            ) : null}
             <MemberHeld member={shown} whole={member} />
           </li>
         );
@@ -893,6 +947,7 @@ function CellsOf({ cells, cards, who, holder, actions }: { cells: Cells; cards: 
                       byId={cards.byId}
                       holder={holder}
                       resting={restingCardWords(task, cards.members, cards.nowMs)}
+                      nowMs={cards.nowMs}
                       onOpen={() => actions.onOpenTask(task)}
                     />
                     {holder && hasTerminal(holder, task) ? (
@@ -921,13 +976,17 @@ export function hasTerminal(holder: MemberView, task: TaskView): boolean {
  * A lead's feature says whose its state is: finished by its lead, checked by the Chief, or
  * sent back (`holder`: the member whose row it is in).
  */
-export function TaskCard({ task, byId, holder, resting, onOpen }: { task: TaskView; byId?: TasksById; holder?: MemberView | null | undefined; resting?: string | null; onOpen: () => void }) {
+export function TaskCard({ task, byId, holder, resting, nowMs, onOpen }: {
+  task: TaskView; byId?: TasksById; holder?: MemberView | null | undefined; resting?: string | null; nowMs?: number | undefined; onOpen: () => void;
+}) {
   const route = task.assignee || task.routed ? null : "unassigned";
+  // The refused attempt it carries: where a moved task came from, or what holds one in place.
+  const refusal = taskRefusalWords(task, nowMs ?? Date.now());
   const needs = byId && cardNeeds(task, byId);
   const showMark = task.state === "waiting" || task.state === "checked" || task.state === "reopened" || task.state === "lined" ||
     task.state === "cancelled" || (task.state === "finished" && holder?.role === "lead");
   return (
-    <button type="button" className="card" data-state={task.state} onClick={onOpen}>
+    <button type="button" className="card" data-state={task.state} data-hold={refusal?.onHold ? "true" : undefined} onClick={onOpen}>
       <span className="card-number">{task.id}</span>
       <span className="card-title">{task.title}</span>
       {route ? <span className="card-route">{route}</span> : null}
@@ -935,6 +994,11 @@ export function TaskCard({ task, byId, holder, resting, onOpen }: { task: TaskVi
         <span className="card-mark">
           {stateWords(task, holder, needs?.shown)}
           {resting ? <span className="card-resting">{resting}</span> : null}
+        </span>
+      ) : null}
+      {refusal ? (
+        <span className="card-refusal" data-tone={refusal.onHold ? "hold" : "neutral"}>
+          <Words parts={refusal.card} />
         </span>
       ) : null}
       {task.state === "done" ? <span className="card-result">{task.result ?? "Done"}</span> : null}

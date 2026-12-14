@@ -312,6 +312,7 @@ mod tests {
             cooldown_reason: None,
             cooldown_until_ms: None,
             board_links: None,
+            limit: None,
         }
     }
 
@@ -340,6 +341,7 @@ mod tests {
                 continue_from: None,
                 slot_wait: None,
                 answer_queued: false,
+                refusal: None,
                 result: Some("hello.txt holds hi".to_owned()),
                 changed_at_ms,
                 checked: None,
@@ -427,6 +429,7 @@ mod tests {
                 continue_from: None,
                 slot_wait: None,
                 answer_queued: false,
+                refusal: None,
                 result: None,
                 changed_at_ms: 0,
                 checked: checked.then(|| CheckView { by: "chief".to_owned(), what: format!("read {id}") }),

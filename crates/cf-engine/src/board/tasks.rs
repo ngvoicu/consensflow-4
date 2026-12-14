@@ -1,9 +1,22 @@
-use cf_ledger::{Member, Message, NewMessage, Party, Project, Route, Task};
+use cf_ledger::{Member, Message, NewMessage, Party, Project, Refusal, RefusalCoverage, Route, Task};
 use cf_proto::board::task_label;
 use cf_proto::{MemberRole, MessageKind, TaskState, Tier};
 
 use super::{refused, state_word, Board, BoardError, Caller};
 use crate::text;
+
+/// What a `task assign` gives, as [`Board::may_assign_inner`] checks it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Giving {
+    /// A backlog task, or one waiting in line ([`Board::may_assign`]).
+    Ordinary,
+    /// As `Ordinary`, for a continuation (`--after`) of a task a taking member ran: its backup
+    /// may be named too, as the archived session is the backup's.
+    Continuation,
+    /// A task given out and held on its current assignee for a usage or credit limit
+    /// ([`Board::may_assign_held`], QM-05).
+    Held,
+}
 
 /// Where a task its giver asked for again stands, `holder` holding it: what the refusal of the
 /// second asking says.
@@ -287,7 +300,8 @@ impl Board {
                 self.ledger.task_set_continue_from(task.id, continue_from)?;
             }
             self.step("a task written, not yet given");
-            let (task, member) = self.may_assign_inner(caller, project, task.id, member, continue_from.is_some())?;
+            let giving = if continue_from.is_some() { Giving::Continuation } else { Giving::Ordinary };
+            let (task, member, _) = self.may_assign_inner(caller, project, task.id, member, giving)?;
             let _ = role;
             let blocked = !self.ledger.task_dependencies_unfinished(task.id)?.is_empty();
             if blocked {
@@ -678,31 +692,140 @@ impl Board {
         task_id: i64,
         member: &str,
     ) -> Result<(Task, Member), BoardError> {
-        self.may_assign_inner(caller, project, task_id, member, false)
+        let (task, member, _) = self.may_assign_inner(caller, project, task_id, member, Giving::Ordinary)?;
+        Ok((task, member))
     }
 
-    /// [`Board::may_assign`]; `allow_taking_backup`: a taking member's backup may be named too,
-    /// for a continuation (`--after`) of a task it ran, whose archived session is the backup's.
+    /// Whether a task held for a usage or credit limit may be given to another member (QM-05,
+    /// QM-A32): a queued, working or waiting task whose current assignee's own fact on it is
+    /// `held` or `blocked` (never another member's, nor one on other work or on no task; a rate
+    /// or model pause is none), given by the person or the coordinator that owns it, to a
+    /// worker that is neither that assignee, a backup nor a lead. A busy worker may be named:
+    /// the task waits at the end of its line. Returns the task as recorded (its
+    /// `assignee` is the member it is held on), the member named, and the held member's fact
+    /// (a blocked one names its stage).
+    ///
+    /// Nothing is changed, and no stop is begun, joined or awaited. It stays eligible while the
+    /// hold's own stop is still ending, while a stage for it is pending, and once it was
+    /// blocked: under the board's turn the host checks the stop, and gives the task on only
+    /// through the staged handoff, after the hold's stop is confirmed ([`Board::move_held_task`],
+    /// which checks all of this again; [`Board::block_held_move`] when it is not). Never through
+    /// [`Board::assigned`], which refuses it; [`Board::may_assign`] still refuses any task given
+    /// out.
+    pub fn may_assign_held(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        task_id: i64,
+        member: &str,
+    ) -> Result<(Task, Member, Refusal), BoardError> {
+        match self.may_assign_inner(caller, project, task_id, member, Giving::Held)? {
+            (task, member, Some(fact)) => Ok((task, member, fact)),
+            // `Giving::Held` finds the fact or refuses.
+            (task, _, None) => refused(format!("{} is not on hold", task_label(task.id))),
+        }
+    }
+
+    /// The current assignee's own usage or credit fact on `task`, while the task is given out
+    /// (queued, working or waiting) and the fact is `held` or `blocked` (QM-05). Never another
+    /// member's fact, nor one on other work or on no task; a rate or model pause is none.
+    fn held_fact(&self, task: &Task) -> Result<Option<Refusal>, BoardError> {
+        let Some(holder) = task.assignee else {
+            return Ok(None);
+        };
+        if !matches!(task.state, TaskState::Queued | TaskState::Working | TaskState::Waiting) {
+            return Ok(None);
+        }
+        Ok(self
+            .ledger
+            .refusal(holder, Some(task.id))?
+            .filter(|fact| matches!(fact.coverage, RefusalCoverage::Held(_) | RefusalCoverage::Blocked)))
+    }
+
+    /// [`Board::may_assign_inner`]'s arm for a task given out: the held member's fact, for
+    /// whoever owns the task. What it refuses says where the task stands instead.
+    fn held_to_give(&self, caller: &Caller, task: &Task) -> Result<Refusal, BoardError> {
+        let label = task_label(task.id);
+        let holder = match task.assignee {
+            Some(holder) if matches!(task.state, TaskState::Queued | TaskState::Working | TaskState::Waiting) => holder,
+            _ => return refused(format!("{label} is not on hold: it is {}", state_word(task.state))),
+        };
+        // Whoever gave it decides, as for a task in line.
+        self.owns(caller, task, "give out")?;
+        if let Some(fact) = self.held_fact(task)? {
+            return Ok(fact);
+        }
+        let name = |id| self.party_name(Party::Member(id));
+        let holder_name = name(holder)?;
+        if let Some(Refusal { coverage: RefusalCoverage::Moving, to_member_id: Some(to), .. }) =
+            self.ledger.refusal(holder, Some(task.id))?
+        {
+            return refused(format!("{label} is being moved from {holder_name} to {}", name(to)?));
+        }
+        let state = match task.state {
+            TaskState::Waiting => format!("{holder_name} waits for an answer"),
+            state => held_words(state, &holder_name),
+        };
+        // Moved to its holder already: the `moved` fact is the member's it was moved from.
+        let moved_from = self
+            .ledger
+            .task_refusal(task.id)?
+            .filter(|fact| fact.member_id != holder && matches!(fact.coverage, RefusalCoverage::Moved(_)));
+        if let Some(origin) = moved_from {
+            return refused(format!(
+                "{label} was moved from {} to {holder_name} already, and is not on hold: {state}",
+                name(origin.member_id)?
+            ));
+        }
+        refused(format!("{label} is already given out, and not on hold for a usage or credit limit: {state}"))
+    }
+
+    /// [`Board::may_assign`], [`Board::may_assign_held`], or for a continuation, as `giving`
+    /// says. With a held task, also the held member's fact.
     fn may_assign_inner(
         &self,
         caller: &Caller,
         project: &Project,
         task_id: i64,
         member: &str,
-        allow_taking_backup: bool,
-    ) -> Result<(Task, Member), BoardError> {
+        giving: Giving,
+    ) -> Result<(Task, Member, Option<Refusal>), BoardError> {
         self.lead(caller, project, "give out a task")?;
         let task = self.task_in(project, task_id)?;
-        match task.state {
-            TaskState::Backlog => {}
+        let held = match (giving, task.state) {
+            (Giving::Held, _) => Some(self.held_to_give(caller, &task)?),
+            (_, TaskState::Backlog) => None,
             // One waiting in line is given again, to another worker, by whoever gave it.
-            TaskState::Lined => self.owns(caller, &task, "give out")?,
+            (_, TaskState::Lined) => {
+                self.owns(caller, &task, "give out")?;
+                None
+            }
             _ => return refused(format!("{} is already given out", task_label(task.id))),
-        }
+        };
         let member = self
             .ledger
             .member_by_name(project.id, member)?
             .ok_or_else(|| BoardError::NotFound(format!("no team member is named {member}")))?;
+        if let Some(fact) = &held {
+            let label = task_label(task.id);
+            let holder = self.party_name(Party::Member(fact.member_id))?;
+            // Its own member resumes it with a fresh launch; its backup takes it by the board's move.
+            if member.id == fact.member_id {
+                return refused(format!("Use Try again to resume {label} on @{holder}"));
+            }
+            if member.backup_of == Some(fact.member_id) {
+                return refused(format!(
+                    "@{} is @{holder}'s backup: use Move to backup to move {label} to it",
+                    member.name
+                ));
+            }
+            if member.role == MemberRole::Lead {
+                return refused(format!(
+                    "{label} is a worker's task on hold: it is given to another worker, not to a lead"
+                ));
+            }
+        }
+        let allow_taking_backup = giving == Giving::Continuation;
         if let Some(of) = member.backup_of.filter(|_| !(allow_taking_backup && member.role.takes_tasks())) {
             let of = self.party_name(Party::Member(of))?;
             return refused(format!(
@@ -736,7 +859,7 @@ impl Board {
                 member.name
             ));
         }
-        Ok((task, member))
+        Ok((task, member, held))
     }
 
     /// Records that a task was given to a member by name, and writes the task into the
@@ -744,10 +867,26 @@ impl Board {
     /// none now. While a task it needs is unfinished, it waits in the member's line, given to
     /// nobody (`ARCH-21`). While the member rests it goes to the member's free backup, or waits
     /// in the member's line; a continuation always waits for its member. Once under way it is
-    /// never moved to a backup by the board.
+    /// never moved to a backup by the board. A task held for a usage or credit limit is
+    /// refused, before any change: it is given on only through the staged handoff (QM-05). One
+    /// moved to its line by such a handoff, given on from there, ends that move's fact.
     pub fn assigned(&self, caller: &Caller, task: &Task, member: &Member) -> Result<Task, BoardError> {
         // One change: kept whole, or not at all.
         self.ledger.atomic(|| {
+            if let Some(fact) = self.held_fact(&self.reread(task.id)?)? {
+                return refused(format!(
+                    "{} is on hold on {}: it is given to another member only once its stop is confirmed",
+                    task_label(task.id),
+                    self.party_name(Party::Member(fact.member_id))?
+                ));
+            }
+            // Given on again from the line it was moved to, a task leaves that move behind: the
+            // fact of the member it was moved from ends (QM-05 step 5). Its brief still comes from
+            // its history ([`Board::given_body`]).
+            if self.ledger.task_refusal(task.id)?.is_some_and(|fact| matches!(fact.coverage, RefusalCoverage::Moved(_)))
+            {
+                self.ledger.task_refusals_end(task.id)?;
+            }
             if task.route.is_some() {
                 self.ledger.task_set_route(task.id, None)?;
             }
@@ -812,11 +951,24 @@ impl Board {
     /// held it before, the latest note that sent it back: the defect it still carries
     /// (`T-125 F-06`).
     pub(super) fn given_body(&self, task: &Task) -> Result<String, BoardError> {
+        let instructions = self.ledger.task_instructions(task.id)?;
+        // Given on from a member it was held on, by whoever asked, and given nobody since but the
+        // member it is given now (in line, or given on from the line): the move's own re-brief,
+        // the same as one given at once is given (QM-05). It says what was told and decided
+        // before. A task never given before has no such move to look for.
+        if !instructions.is_empty() {
+            if let Some(moved) = self.held_move_of(task)? {
+                let since = moved.given_since.as_slice();
+                if since.is_empty() || (since.len() == 1 && Some(since[0]) == task.assignee) {
+                    return self.held_moved_brief(task, &moved.from, moved.record);
+                }
+            }
+        }
         let mut body = text::task_body(&task_label(task.id), &task.title, &task.brief);
         // Each member's first instruction is the task as given to it; any later one sent it back.
         let mut given_to = std::collections::HashSet::new();
         let mut latest = None;
-        for told in self.ledger.task_instructions(task.id)? {
+        for told in instructions {
             if let Party::Member(to) = told.to {
                 if !given_to.insert(to) {
                     latest = Some(told.body);
@@ -1067,8 +1219,19 @@ impl Board {
         self.ledger.atomic(|| self.accepted_as_one(task_id))
     }
 
+    /// Ending the work also ends its operation and any reserved reply. Its
+    /// execution protection belongs to the run, even after the task is gone.
+    fn end_task_attempt(&self, task_id: i64) -> Result<(), BoardError> {
+        if let Some(stage) = self.ledger.pending_handoff_get(task_id)? {
+            self.ledger.pending_handoff_discard(task_id, stage.stage_id)?;
+        }
+        self.ledger.task_refusals_end(task_id)?;
+        Ok(())
+    }
+
     fn accepted_as_one(&self, task_id: i64) -> Result<Task, BoardError> {
         let now = self.now();
+        self.end_task_attempt(task_id)?;
         self.ledger.task_set_state(task_id, TaskState::Finished, now)?;
         // Nobody is brought a question about it any more: its asker is done with it (`T-378`).
         self.ledger.mark_task_questions_read_by_members(task_id, now)?;
@@ -1306,6 +1469,7 @@ impl Board {
         let newly: Vec<&Task> = (!before).then_some(&task).into_iter().chain(&cascaded).collect();
         // Nothing of them waits to be read by a team member, before the notes below are written.
         for one in &newly {
+            self.end_task_attempt(one.id)?;
             self.ledger.conversation_archive_for_task(one.id, now, true)?;
             self.ledger.mark_task_messages_read_by_members(one.id, now)?;
         }

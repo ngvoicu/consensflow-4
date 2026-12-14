@@ -160,7 +160,7 @@ impl Team {
         assert!(!live.has_read && !live.session_used && !live.briefed);
         assert!(live.submitted_after.is_none() && live.to_keep.is_none() && live.brief_revision == 0);
         assert!(live.read_this_turn.is_none() && live.early_read.is_none() && live.took_up.is_none());
-        assert!(live.turn_began_ms.is_none() && live.quota_error_until_ms.is_none());
+        assert!(live.turn_began_ms.is_none() && !live.quota_recover_now);
         assert!(!live.quota_recover_on_unread && live.healthy_turns == 0);
         // These runs never reserve a first delivery. Only Ready (even before a later EOF)
         // retires that permission. It must never count as a submission or read.

@@ -3,6 +3,7 @@ import type { CheckView } from "./CheckView";
 import type { MemberRole } from "./MemberRole";
 import type { RouteView } from "./RouteView";
 import type { SlotWait } from "./SlotWait";
+import type { TaskRefusalView } from "./TaskRefusalView";
 import type { TaskState } from "./TaskState";
 
 export type TaskView = { 
@@ -51,4 +52,9 @@ slotWait?: SlotWait,
  * True while the task is `Waiting` and an unread, non-withheld answer about it is already
  * queued for its assignee: read-only, the task turns `Working` once that answer is read.
  */
-answerQueued?: boolean, };
+answerQueued?: boolean, 
+/**
+ * The refused attempt this task carries (`QM-07`): its current assignee's own, or else the
+ * one it was moved away from onto that assignee. An older host never sends it.
+ */
+refusal?: TaskRefusalView, };

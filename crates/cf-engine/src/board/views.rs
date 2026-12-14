@@ -1,11 +1,96 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
+use cf_ledger::{BackupHold as KeptHold, HeldWhy as KeptWhy, Refusal, RefusalCoverage, RefusalKind};
 use cf_ledger::{Check, Member, Message, Party, Project, Task};
-use cf_proto::board::{message_label, task_label, BOARD, PERSON};
+use cf_proto::board::{message_label, task_label, BackupHold, HeldWhy, BOARD, PERSON};
 use cf_proto::{CheckView, MessageKind, MessageView, ProjectView, RouteView, SlotWait, TaskState, TaskView};
+use cf_proto::{Coverage, LimitKind, LimitView, MoveOutcome, MoveView, NextTry, TaskRefusalView};
 
 use super::{Board, BoardError, Caller};
+
+/// What a refused attempt is headed by, from what the host stored of it (`QM-07`): one set of
+/// fixed words for each kind and scope. A model family's name, which only an adapter gives, is
+/// kept; nothing else that was stored is passed on.
+fn refusal_heading(kind: RefusalKind, stored: &str) -> String {
+    let family = |name: &str| {
+        (1..=24).contains(&name.len())
+            && name.starts_with(|c: char| c.is_ascii_uppercase())
+            && name.chars().all(|c| c.is_ascii_alphanumeric())
+    };
+    match kind {
+        RefusalKind::Credit => "Out of credit".to_owned(),
+        RefusalKind::Usage => match stored {
+            "account quota reached" | "Account usage limit reached" => "Account usage limit reached".to_owned(),
+            _ if stored.strip_suffix(" limit reached").is_some_and(family) => stored.to_owned(),
+            _ => "Usage limit reached".to_owned(),
+        },
+    }
+}
+
+/// What an operative hold is, and its heading (`QM-07`), by the board's exact words for it. Its
+/// stored reason is never shown: one the board does not recognise is only `legacy`.
+fn hold_shown(reason: &str) -> (LimitKind, &'static str) {
+    match reason {
+        "model unavailable or moved" | "its model is unavailable or has been moved" => {
+            (LimitKind::Model, "Model unavailable")
+        }
+        "repeated harness errors" => (LimitKind::Errors, "Paused after errors"),
+        _ => (LimitKind::Legacy, "On hold"),
+    }
+}
+
+/// What the host recorded doing with `fact`'s attempt (`QM-07`), its members by `name`. A move's
+/// member is empty where it was removed and the ledger let go of it.
+fn coverage_shown(fact: &Refusal, name: impl Fn(Party) -> Result<String, BoardError>) -> Result<Coverage, BoardError> {
+    let to = match fact.to_member_id {
+        Some(id) => name(Party::Member(id))?,
+        None => String::new(),
+    };
+    Ok(match fact.coverage {
+        RefusalCoverage::Held(why) => Coverage::Held {
+            why: match why {
+                KeptWhy::NoBackup => HeldWhy::NoBackup,
+                KeptWhy::BackupLeft => HeldWhy::BackupLeft,
+                KeptWhy::BackupStopped => HeldWhy::BackupStopped,
+                KeptWhy::BackupBusy(task) => HeldWhy::BackupBusy { task: task_label(task) },
+                KeptWhy::BackupHeld(hold) => HeldWhy::BackupHeld {
+                    hold: match hold {
+                        KeptHold::Model => BackupHold::Model,
+                        KeptHold::Errors => BackupHold::Errors,
+                        KeptHold::Other => BackupHold::Other,
+                    },
+                },
+                KeptWhy::AlreadyMoved => HeldWhy::AlreadyMoved,
+                KeptWhy::AlreadySwapped => HeldWhy::AlreadySwapped,
+                KeptWhy::MoveNotCommitted => HeldWhy::MoveNotCommitted { to },
+            },
+        },
+        RefusalCoverage::Moving => Coverage::Moving { to },
+        RefusalCoverage::Blocked => Coverage::Blocked { to },
+        RefusalCoverage::Moved(by) => Coverage::Moved {
+            to,
+            by: match by {
+                Party::Board => None,
+                by => Some(name(by)?),
+            },
+        },
+        RefusalCoverage::Swapped => Coverage::Swapped { runs_on: to },
+    })
+}
+
+/// The refused attempt a task carries, as its card shows it (`QM-07`).
+fn task_refusal_shown(
+    fact: &Refusal,
+    name: impl Fn(Party) -> Result<String, BoardError>,
+) -> Result<TaskRefusalView, BoardError> {
+    Ok(TaskRefusalView {
+        member: name(Party::Member(fact.member_id))?,
+        heading: refusal_heading(fact.kind, &fact.heading),
+        at_ms: fact.at_ms,
+        coverage: coverage_shown(fact, name)?,
+    })
+}
 
 fn party_name_from_map(party: Party, members: &HashMap<i64, Member>) -> String {
     match party {
@@ -43,12 +128,15 @@ fn is_in_hand_task(state: TaskState) -> bool {
 /// each cooldown ends; a task does not go to a resting holder (it goes to its free backup, or
 /// waits; a continuation waits), so a resting holder is no free one (`A11-06`). A `Resting`
 /// wait carries the earliest end among the rests that hold the slot back: whichever of those
-/// members wakes first frees it.
+/// members wakes first frees it. `moved_by_hand`: the task is a held one moved to its member by
+/// hand ([`Board::held_move_waits_for_its_member`], QM-05), which, like a continuation, waits
+/// for that member alone, its backup free or not.
 fn slot_wait_from(
     task: &Task,
     active_members: &[&Member],
     all_tasks: &[Task],
     resting: &HashMap<i64, u64>,
+    moved_by_hand: bool,
 ) -> Option<SlotWait> {
     if task.state != TaskState::Lined {
         return None;
@@ -101,9 +189,10 @@ fn slot_wait_from(
             continue;
         }
         // A task skips a resting holder: its unstopped, non-resting backup runs it, or nobody does.
-        // A continuation waits for its own member's session, backup or not.
+        // A continuation waits for its own member's session, and a held task moved by hand for
+        // the member its move named, backup or not (`Board::named_runner`).
         let rests = resting.get(&holder.id).copied();
-        let may_go_to_backup = task.continue_from_task_id.is_none() && holder.role.takes_tasks();
+        let may_go_to_backup = task.continue_from_task_id.is_none() && !moved_by_hand && holder.role.takes_tasks();
         let backup = backup.filter(|b| may_go_to_backup && !b.stopped);
         let backup_free = backup.is_some_and(|b| !resting.contains_key(&b.id));
         if let (Some(until), false) = (rests, backup_free) {
@@ -168,6 +257,93 @@ impl Board {
         })
     }
 
+    /// `member`'s own limit as the board shows it (`QM-07`), the first there is of:
+    /// - an attempt of its own that its provider refused, as the host recorded it, that keeps
+    ///   its task with it (held, blocked or moving), the newest first; then a Lead's swapped seat;
+    /// - `rate_task`, the task whose terminal shows a live rate-limit error now, as the host alone
+    ///   knows it (never kept in the ledger, and never with coverage);
+    /// - its operative hold: a model, repeated-errors or unrecognised one. An old usage or credit
+    ///   hold is history, and gives nothing;
+    /// - an attempt of its own moved to another member, the newest first. It stays until that task
+    ///   ends, while the member goes on with new work (`QM-A32`), so it is history behind what
+    ///   that work has now.
+    ///
+    /// Its `next` is [`Self::next_try`]'s, or [`NextTry::NotRunning`] while its project is
+    /// `paused`.
+    pub fn member_limit(
+        &self,
+        member: &Member,
+        rate_task: Option<i64>,
+        paused: bool,
+    ) -> Result<Option<LimitView>, BoardError> {
+        let next = || if paused { Ok(NextTry::NotRunning) } else { self.next_try(member) };
+        let facts = self.ledger.member_refusals(member.id)?;
+        let refused = |fact: &Refusal| -> Result<Option<LimitView>, BoardError> {
+            Ok(Some(LimitView {
+                kind: match fact.kind {
+                    RefusalKind::Usage => LimitKind::Usage,
+                    RefusalKind::Credit => LimitKind::Credit,
+                },
+                heading: refusal_heading(fact.kind, &fact.heading),
+                at_ms: Some(fact.at_ms),
+                task: fact.task_id.map(task_label),
+                provider_reset_ms: fact.provider_reset_ms,
+                pause_until_ms: None,
+                coverage: Some(coverage_shown(fact, |party| self.party_name(party))?),
+                next: next()?,
+            }))
+        };
+        let keeps = |fact: &&Refusal| {
+            matches!(fact.coverage, RefusalCoverage::Held(_) | RefusalCoverage::Blocked | RefusalCoverage::Moving)
+        };
+        let swapped = |fact: &&Refusal| matches!(fact.coverage, RefusalCoverage::Swapped);
+        if let Some(fact) = facts.iter().find(keeps).or_else(|| facts.iter().find(swapped)) {
+            return refused(fact);
+        }
+        if let Some(task) = rate_task {
+            return Ok(Some(LimitView {
+                kind: LimitKind::Rate,
+                heading: "Rate limited by provider".to_owned(),
+                at_ms: None,
+                task: Some(task_label(task)),
+                provider_reset_ms: None,
+                pause_until_ms: None,
+                coverage: None,
+                next: next()?,
+            }));
+        }
+        let Some(hold) = self.ledger.member_cooldown_active(member.id, self.now())? else {
+            return facts.first().map_or(Ok(None), refused);
+        };
+        let (kind, heading) = hold_shown(&hold.reason);
+        Ok(Some(LimitView {
+            kind,
+            heading: heading.to_owned(),
+            at_ms: None,
+            task: None,
+            provider_reset_ms: None,
+            pause_until_ms: Some(hold.until_ms),
+            coverage: None,
+            next: next()?,
+        }))
+    }
+
+    /// One task's move as a reply says it (`QM-07`): `to` is the member it was asked to go to;
+    /// its assignee is read from the ledger now, after the call, and never taken from `to`.
+    pub fn move_view(
+        &self,
+        task: i64,
+        to: i64,
+        outcome: MoveOutcome,
+        why: Option<String>,
+    ) -> Result<MoveView, BoardError> {
+        let assignee = match self.ledger.task(task)?.and_then(|task| task.assignee) {
+            Some(id) => self.party_name(Party::Member(id))?,
+            None => String::new(),
+        };
+        Ok(MoveView { task: task_label(task), to: self.party_name(Party::Member(to))?, assignee, outcome, why })
+    }
+
     /// Who wrote a line, as a task's brief or hand-over says it: `the user`, or `@<name>`.
     pub(super) fn writer_name(&self, party: Party) -> Result<String, BoardError> {
         Ok(match party {
@@ -221,13 +397,18 @@ impl Board {
                 let active = self.ledger.members(task.project_id)?;
                 let active_refs: Vec<&Member> = active.iter().collect();
                 let resting = self.resting(&active_refs)?;
-                slot_wait_from(task, &active_refs, &all_tasks, &resting)
+                let moved_by_hand = task.assignee.is_some() && self.held_move_waits_for_its_member(task)?;
+                slot_wait_from(task, &active_refs, &all_tasks, &resting, moved_by_hand)
             }
         } else {
             None
         };
         let needs = (!needs_ids.is_empty()).then(|| needs_ids.into_iter().map(task_label).collect());
         let answer_queued = self.answers_queued(std::slice::from_ref(task))?.contains(&task.id);
+        let refusal = match self.ledger.task_refusal(task.id)? {
+            Some(fact) => Some(task_refusal_shown(&fact, |party| self.party_name(party))?),
+            None => None,
+        };
         Ok(TaskView {
             id: task_label(task.id),
             title: task.title.clone(),
@@ -247,6 +428,7 @@ impl Board {
             continue_from: task.continue_from_task_id.map(task_label),
             slot_wait,
             answer_queued,
+            refusal,
         })
     }
 
@@ -267,6 +449,13 @@ impl Board {
         active_sorted.sort_by_key(|m| m.id);
         let resting = self.resting(&active_sorted)?;
         let answers_queued = self.answers_queued(tasks)?;
+        // The tasks any refused attempt names, read once per member; which attempt a task shows
+        // is then the ledger's one rule ([`cf_ledger::Ledger::task_refusal`]).
+        let mut refused: HashSet<i64> = HashSet::new();
+        for member in members.values() {
+            refused.extend(self.ledger.member_refusals(member.id)?.into_iter().filter_map(|fact| fact.task_id));
+        }
+        let name = |party: Party| -> Result<String, BoardError> { Ok(party_name_from_map(party, &members)) };
         let mut out = Vec::with_capacity(tasks.len());
         for task in tasks {
             let (assignee, assignee_role) = match task.assignee {
@@ -281,7 +470,20 @@ impl Board {
                 task_states.get(need_id).is_some_and(|st| !matches!(st, TaskState::Finished | TaskState::Checked))
             });
             let needs = (!need_ids.is_empty()).then(|| need_ids.into_iter().map(task_label).collect());
-            let slot_wait = if unmet_needs { None } else { slot_wait_from(task, &active_sorted, tasks, &resting) };
+            let slot_wait = if unmet_needs || task.state != TaskState::Lined {
+                None
+            } else {
+                // Only a task a refused attempt names can have been moved by hand: no other is read.
+                let moved_by_hand = task.assignee.is_some()
+                    && refused.contains(&task.id)
+                    && self.held_move_waits_for_its_member(task)?;
+                slot_wait_from(task, &active_sorted, tasks, &resting, moved_by_hand)
+            };
+            let refusal = if refused.contains(&task.id) {
+                self.ledger.task_refusal(task.id)?.map(|fact| task_refusal_shown(&fact, name)).transpose()?
+            } else {
+                None
+            };
             out.push(TaskView {
                 id: task_label(task.id),
                 title: task.title.clone(),
@@ -301,6 +503,7 @@ impl Board {
                 continue_from: task.continue_from_task_id.map(task_label),
                 slot_wait,
                 answer_queued: answers_queued.contains(&task.id),
+                refusal,
             });
         }
         Ok(out)
@@ -357,5 +560,495 @@ impl Board {
             });
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use cf_base::time::ManualClock;
+    use cf_ledger::{HandoffOutcome, HandoffRequest, HandoffRun, Ledger, NewMember, StopRun};
+    use cf_proto::{MemberRole, Tier};
+
+    use super::*;
+
+    const NOW: u64 = 1_765_500_000_000;
+    const RESET: u64 = NOW + 12_000_000;
+
+    struct Team {
+        board: Board,
+        project: Project,
+    }
+
+    impl Team {
+        fn new() -> Self {
+            let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(NOW)));
+            let project = board.ledger().project_add("p", "p", "/work/p", 1).unwrap();
+            Self { board, project }
+        }
+
+        fn ledger(&self) -> &Ledger {
+            self.board.ledger()
+        }
+
+        fn member(&self, name: &str, role: MemberRole, backup_of: Option<&Member>) -> Member {
+            let pass = format!("pass-{name}");
+            let new = NewMember {
+                project_id: self.project.id,
+                name,
+                role,
+                harness: "pi",
+                model: None,
+                effort: None,
+                model_name: None,
+                args: &[],
+                pass: &pass,
+                tier: role.has_tier().then_some(Tier::Standard),
+                roles: &[],
+                backup_of: backup_of.map(|of| of.id),
+                own_hands: false,
+            };
+            self.ledger().member_add(&new, 1).unwrap()
+        }
+
+        /// A worker and its backup.
+        fn pair(&self, name: &str) -> (Member, Member) {
+            let primary = self.member(name, MemberRole::Worker, None);
+            let backup = self.member(&format!("{name}-b"), MemberRole::Worker, Some(&primary));
+            (primary, backup)
+        }
+
+        /// A task under way on `on`.
+        fn task(&self, on: &Member) -> i64 {
+            let task = self.ledger().task_add(self.project.id, "Build", "Build it.", 2).unwrap();
+            self.ledger().task_set_assignee(task.id, Some(on.id), 3).unwrap();
+            self.ledger().task_set_state(task.id, TaskState::Working, 3).unwrap();
+            task.id
+        }
+
+        fn refused(&self, member: &Member, task: Option<i64>, coverage: RefusalCoverage, to: Option<&Member>) {
+            self.fact(member, task, coverage, to, None);
+        }
+
+        fn fact(
+            &self,
+            member: &Member,
+            task: Option<i64>,
+            coverage: RefusalCoverage,
+            to: Option<&Member>,
+            stage: Option<i64>,
+        ) {
+            let fact = Refusal {
+                member_id: member.id,
+                task_id: task,
+                kind: RefusalKind::Usage,
+                heading: "Fable limit reached".to_owned(),
+                at_ms: NOW,
+                provider_reset_ms: Some(RESET),
+                coverage,
+                to_member_id: to.map(|to| to.id),
+                told: false,
+                stage_id: stage,
+            };
+            self.ledger().refusal_record(&fact).unwrap();
+        }
+
+        /// `task` staged to move from `from` to `to` by the board, its refusal `moving`; its run.
+        fn staged(&self, from: &Member, to: &Member, task: i64) -> (i64, StopRun) {
+            let run = StopRun {
+                member_id: from.id,
+                task_id: Some(task),
+                pane_id: format!("pane-{task}"),
+                run_gen: 1,
+                host_open: self.ledger().host_open(),
+            };
+            let request = HandoffRequest {
+                task_id: task,
+                from_member: from.id,
+                to_member: to.id,
+                why: "limit",
+                asked_by: Party::Board,
+                run: HandoffRun::Begin(&run),
+                reservation: None,
+            };
+            let stage = self.ledger().pending_handoff_stage(request, None, None, NOW).unwrap();
+            self.fact(from, Some(task), RefusalCoverage::Moving, Some(to), Some(stage));
+            (stage, run)
+        }
+
+        /// Its stop proven, the move committed, and the task with `to`.
+        fn moved(&self, from: &Member, to: &Member, task: i64) {
+            let (stage, run) = self.staged(from, to, task);
+            assert!(self.ledger().record_stop_proof(&run, NOW).unwrap());
+            self.ledger().pending_handoff_finish(task, stage, HandoffOutcome::Moved, None, NOW).unwrap();
+            self.ledger().task_set_assignee(task, Some(to.id), NOW).unwrap();
+        }
+
+        fn limit(&self, member: &Member) -> Option<LimitView> {
+            let member = self.ledger().member(member.id).unwrap().unwrap();
+            self.board.member_limit(&member, None, false).unwrap()
+        }
+
+        fn next(&self, member: &Member) -> NextTry {
+            self.board.next_try(&self.ledger().member(member.id).unwrap().unwrap()).unwrap()
+        }
+
+        /// The task's refusal, the same alone and in the board's batch.
+        fn shown(&self, task: i64) -> Option<TaskRefusalView> {
+            let alone = self.board.task_view(&self.ledger().task(task).unwrap().unwrap()).unwrap();
+            let tasks = self.ledger().tasks(self.project.id).unwrap();
+            let batched = self.board.task_views(self.project.id, &tasks).unwrap();
+            assert_eq!(batched.iter().find(|view| view.id == alone.id), Some(&alone));
+            alone.refusal
+        }
+    }
+
+    fn usage(task: i64, coverage: Coverage, next: NextTry) -> LimitView {
+        LimitView {
+            kind: LimitKind::Usage,
+            heading: "Fable limit reached".to_owned(),
+            at_ms: Some(NOW),
+            task: Some(task_label(task)),
+            provider_reset_ms: Some(RESET),
+            pause_until_ms: None,
+            coverage: Some(coverage),
+            next,
+        }
+    }
+
+    fn on_task(member: &str, coverage: Coverage) -> Option<TaskRefusalView> {
+        Some(TaskRefusalView {
+            member: member.to_owned(),
+            heading: "Fable limit reached".to_owned(),
+            at_ms: NOW,
+            coverage,
+        })
+    }
+
+    fn to(name: &str) -> String {
+        name.to_owned()
+    }
+
+    /// `QM-07`, `QM-A34`: an automatic move shows on the member whose attempt was refused while it
+    /// is staged and once it is done, and on the task as where it came from; never on the backup
+    /// that took it over. Once the attempt ends nothing is shown, and the next task tries the
+    /// primary.
+    #[test]
+    fn an_automatic_move_shows_on_its_origin_and_its_task_and_never_on_the_backup() {
+        let team = Team::new();
+        let (w0, w0b) = team.pair("w0");
+        let staged = team.task(&w0);
+        assert_eq!((team.limit(&w0), team.shown(staged)), (None, None));
+        let next = NextTry::AfterTask { task: task_label(staged), on: to("w0") };
+        assert_eq!(team.next(&w0), next);
+        team.staged(&w0, &w0b, staged);
+        let moving = Coverage::Moving { to: to("w0-b") };
+        assert_eq!(team.limit(&w0), Some(usage(staged, moving.clone(), next)));
+        assert_eq!(team.shown(staged), on_task("w0", moving));
+        assert_eq!(team.limit(&w0b), None);
+
+        let (w1, b) = team.pair("w1");
+        let t = team.task(&w1);
+        team.moved(&w1, &b, t);
+        let moved = Coverage::Moved { to: to("w1-b"), by: None };
+        let next = NextTry::AfterTask { task: task_label(t), on: to("w1-b") };
+        assert_eq!(team.limit(&w1), Some(usage(t, moved.clone(), next.clone())));
+        assert_eq!(team.shown(t), on_task("w1", moved));
+        assert_eq!(team.limit(&b), None);
+        assert_eq!(team.next(&b), next);
+
+        // Accepted: the attempt ends with it, and the slot's next task tries the primary.
+        team.ledger().task_set_state(t, TaskState::Finished, NOW).unwrap();
+        team.ledger().task_refusals_end(t).unwrap();
+        assert_eq!((team.limit(&w1), team.limit(&b), team.shown(t)), (None, None, None));
+        assert_eq!((team.next(&w1), team.next(&b)), (NextTry::TriesFirst, NextTry::NotRunning));
+    }
+
+    /// `QM-07`, `QM-A34`: a held or blocked task keeps its slot waiting for it, which the member
+    /// view alone would not show; a backup refused too holds the task it took, and the task shows
+    /// the backup's own attempt. Each held reason is said by its kind, with tasks and members by
+    /// name.
+    #[test]
+    fn held_and_blocked_tasks_keep_their_slot_waiting_and_say_why() {
+        let team = Team::new();
+        let (w1, w1b) = team.pair("w1");
+        let t1 = team.task(&w1);
+        let held = |why| Coverage::Held { why };
+        let waits = |task| NextTry::AfterHeld { task: task_label(task) };
+        let other = team.task(&team.member("w9", MemberRole::Worker, None));
+        for (kept, shown) in [
+            (KeptWhy::NoBackup, HeldWhy::NoBackup),
+            (KeptWhy::BackupLeft, HeldWhy::BackupLeft),
+            (KeptWhy::BackupStopped, HeldWhy::BackupStopped),
+            (KeptWhy::BackupBusy(other), HeldWhy::BackupBusy { task: task_label(other) }),
+            (KeptWhy::BackupHeld(KeptHold::Model), HeldWhy::BackupHeld { hold: BackupHold::Model }),
+            (KeptWhy::BackupHeld(KeptHold::Errors), HeldWhy::BackupHeld { hold: BackupHold::Errors }),
+            (KeptWhy::BackupHeld(KeptHold::Other), HeldWhy::BackupHeld { hold: BackupHold::Other }),
+            (KeptWhy::AlreadyMoved, HeldWhy::AlreadyMoved),
+            (KeptWhy::AlreadySwapped, HeldWhy::AlreadySwapped),
+            (KeptWhy::MoveNotCommitted, HeldWhy::MoveNotCommitted { to: to("w1-b") }),
+        ] {
+            let target = matches!(kept, KeptWhy::MoveNotCommitted).then_some(&w1b);
+            team.refused(&w1, Some(t1), RefusalCoverage::Held(kept), target);
+            assert_eq!(team.limit(&w1), Some(usage(t1, held(shown.clone()), waits(t1))), "{kept:?}");
+            assert_eq!(team.shown(t1), on_task("w1", held(shown)));
+            assert_eq!((team.limit(&w1b), team.next(&w1b)), (None, waits(t1)));
+            team.ledger().refusal_end(w1.id, Some(t1)).unwrap();
+        }
+        // An interrupted move whose target the ledger no longer names is said without one: the
+        // view stays, and no other member, the backup included, is named for it.
+        team.refused(&w1, Some(t1), RefusalCoverage::Held(KeptWhy::MoveNotCommitted), None);
+        let untargeted = held(HeldWhy::MoveNotCommitted { to: String::new() });
+        assert_eq!(team.limit(&w1), Some(usage(t1, untargeted.clone(), waits(t1))));
+        assert_eq!(team.shown(t1), on_task("w1", untargeted));
+        team.ledger().refusal_end(w1.id, Some(t1)).unwrap();
+
+        let (w2, w2b) = team.pair("w2");
+        let t2 = team.task(&w2);
+        let (stage, _) = team.staged(&w2, &w2b, t2);
+        team.ledger().pending_handoff_finish(t2, stage, HandoffOutcome::Blocked, None, NOW).unwrap();
+        let blocked = Coverage::Blocked { to: to("w2-b") };
+        assert_eq!(team.limit(&w2), Some(usage(t2, blocked.clone(), waits(t2))));
+        assert_eq!(team.shown(t2), on_task("w2", blocked));
+
+        let (w3, w3b) = team.pair("w3");
+        let t3 = team.task(&w3);
+        team.moved(&w3, &w3b, t3);
+        team.refused(&w3b, Some(t3), RefusalCoverage::Held(KeptWhy::AlreadyMoved), None);
+        let moved = Coverage::Moved { to: to("w3-b"), by: None };
+        assert_eq!(team.limit(&w3), Some(usage(t3, moved, waits(t3))));
+        let again = held(HeldWhy::AlreadyMoved);
+        assert_eq!(team.limit(&w3b), Some(usage(t3, again.clone(), waits(t3))));
+        assert_eq!(team.shown(t3), on_task("w3-b", again));
+    }
+
+    /// `QM-07`, `QM-A07`, `QM-A31`: a Lead's swapped seat names where its refused runs are; a live
+    /// rate limit is its task alone, with no coverage or time; a model, errors or unrecognised hold
+    /// is its pause, never its stored words; old usage and credit holds give nothing; a paused
+    /// project, a stopped member and a Chief take nothing next.
+    #[test]
+    fn a_seat_a_rate_limit_and_a_pause_each_say_only_their_own() {
+        let team = Team::new();
+        let lead = team.member("lead1", MemberRole::Lead, None);
+        let lead_b = team.member("lead1-b", MemberRole::Lead, Some(&lead));
+        team.refused(&lead, None, RefusalCoverage::Swapped, Some(&lead_b));
+        let swapped = team.limit(&lead).unwrap();
+        assert_eq!(swapped.coverage, Some(Coverage::Swapped { runs_on: to("lead1-b") }));
+        assert_eq!((swapped.task, swapped.next), (None, NextTry::TriesFirst));
+        assert_eq!((team.limit(&lead_b), team.next(&lead_b)), (None, NextTry::NotRunning));
+        // An exchange interrupted after its proven stop, its target not kept: no backup is named.
+        team.ledger().refusal_end(lead.id, None).unwrap();
+        team.refused(&lead, None, RefusalCoverage::Held(KeptWhy::MoveNotCommitted), None);
+        let interrupted = team.limit(&lead).unwrap();
+        let untargeted = Coverage::Held { why: HeldWhy::MoveNotCommitted { to: String::new() } };
+        assert_eq!((interrupted.coverage, interrupted.task), (Some(untargeted), None));
+
+        let w4 = team.member("w4", MemberRole::Worker, None);
+        let t4 = team.task(&w4);
+        let rate = |paused| team.board.member_limit(&w4, Some(t4), paused).unwrap();
+        let next = NextTry::AfterTask { task: task_label(t4), on: to("w4") };
+        assert_eq!(
+            rate(false),
+            Some(LimitView {
+                kind: LimitKind::Rate,
+                heading: "Rate limited by provider".to_owned(),
+                at_ms: None,
+                task: Some(task_label(t4)),
+                provider_reset_ms: None,
+                pause_until_ms: None,
+                coverage: None,
+                next,
+            })
+        );
+        assert_eq!(rate(true).map(|limit| limit.next), Some(NextTry::NotRunning));
+        assert_eq!(team.limit(&w4), None, "nothing kept of a rate limit");
+
+        let w5 = team.member("w5", MemberRole::Worker, None);
+        let until = NOW + 3_600_000;
+        for (reason, shown) in [
+            ("model unavailable or moved", Some((LimitKind::Model, "Model unavailable"))),
+            ("its model is unavailable or has been moved", Some((LimitKind::Model, "Model unavailable"))),
+            ("repeated harness errors", Some((LimitKind::Errors, "Paused after errors"))),
+            ("quota exceeded for key sk-SECRET", Some((LimitKind::Legacy, "On hold"))),
+            ("Fable limit reached · routing pause 60 min", Some((LimitKind::Legacy, "On hold"))),
+            ("quota reached; resets in about 2 h 0 min", None),
+            ("Fable limit reached · routing pause 15 min", None),
+            ("account out of credit: provider words", None),
+        ] {
+            team.ledger().member_cooldown_set(w5.id, until, reason).unwrap();
+            let expected = shown.map(|(kind, heading)| LimitView {
+                kind,
+                heading: heading.to_owned(),
+                at_ms: None,
+                task: None,
+                provider_reset_ms: None,
+                pause_until_ms: Some(until),
+                coverage: None,
+                next: NextTry::NotRunning,
+            });
+            assert_eq!(team.limit(&w5), expected, "{reason}");
+        }
+        team.ledger().member_cooldown_clear(w5.id).unwrap();
+        assert_eq!((team.limit(&w5), team.next(&w5)), (None, NextTry::TriesFirst));
+        team.ledger().member_set_stopped(w5.id, true).unwrap();
+        assert_eq!(team.next(&w5), NextTry::NotRunning);
+        assert_eq!(team.next(&team.member("chief", MemberRole::Chief, None)), NextTry::NotRunning);
+    }
+
+    /// `QM-07`, `QM-A07`, `QM-A32`: the person's move of a held task onto another primary stays
+    /// with its origin, as history, until that task ends. What the origin has now on its new work
+    /// comes first: a live rate limit on that task, then a pause in force. An attempt of its own
+    /// that keeps its task comes before both. Once the indication clears the move shows again; the
+    /// moved task's own projection never changes, and its new holder and the new work are never
+    /// marked by it.
+    #[test]
+    fn a_current_indication_on_new_work_comes_before_an_older_move() {
+        let team = Team::new();
+        let w3 = team.member("w3", MemberRole::Worker, None);
+        let w4 = team.member("w4", MemberRole::Worker, None);
+        let t9 = team.task(&w3);
+        team.refused(&w3, Some(t9), RefusalCoverage::Held(KeptWhy::NoBackup), None);
+        let run = StopRun {
+            member_id: w3.id,
+            task_id: Some(t9),
+            pane_id: format!("pane-{t9}"),
+            run_gen: 1,
+            host_open: team.ledger().host_open(),
+        };
+        let request = HandoffRequest {
+            task_id: t9,
+            from_member: w3.id,
+            to_member: w4.id,
+            why: "reassigned",
+            asked_by: Party::Person,
+            run: HandoffRun::Begin(&run),
+            reservation: None,
+        };
+        let stage = team.ledger().pending_handoff_stage(request, None, None, NOW).unwrap();
+        assert!(team.ledger().record_stop_proof(&run, NOW).unwrap());
+        team.ledger().pending_handoff_finish(t9, stage, HandoffOutcome::Moved, None, NOW).unwrap();
+        team.ledger().task_set_assignee(t9, Some(w4.id), NOW).unwrap();
+        let t10 = team.task(&w3);
+
+        let limit =
+            |rate| team.board.member_limit(&team.ledger().member(w3.id).unwrap().unwrap(), rate, false).unwrap();
+        let on_t10 = NextTry::AfterTask { task: task_label(t10), on: to("w3") };
+        let moved = Coverage::Moved { to: to("w4"), by: Some(to("you")) };
+        let history = Some(usage(t9, moved.clone(), on_t10.clone()));
+        let projections = || {
+            assert_eq!(team.shown(t9), on_task("w3", moved.clone()), "the moved task keeps its origin");
+            assert_eq!(team.limit(&w4), None, "its new holder is not marked");
+        };
+        assert_eq!(limit(None), history);
+        assert_eq!(team.shown(t10), None);
+        projections();
+
+        let rate = Some(LimitView {
+            kind: LimitKind::Rate,
+            heading: "Rate limited by provider".to_owned(),
+            at_ms: None,
+            task: Some(task_label(t10)),
+            provider_reset_ms: None,
+            pause_until_ms: None,
+            coverage: None,
+            next: on_t10.clone(),
+        });
+        assert_eq!(limit(Some(t10)), rate, "the new work's live rate limit, not the moved task");
+        assert_eq!(team.shown(t10), None);
+        projections();
+        assert_eq!(limit(None), history, "the move again once the rate limit clears");
+
+        let until = NOW + 3_600_000;
+        for (reason, kind, heading) in [
+            ("repeated harness errors", LimitKind::Errors, "Paused after errors"),
+            ("model unavailable or moved", LimitKind::Model, "Model unavailable"),
+            ("quota exceeded for key sk-SECRET", LimitKind::Legacy, "On hold"),
+        ] {
+            team.ledger().member_cooldown_set(w3.id, until, reason).unwrap();
+            let paused = LimitView {
+                kind,
+                heading: heading.to_owned(),
+                at_ms: None,
+                task: None,
+                provider_reset_ms: None,
+                pause_until_ms: Some(until),
+                coverage: None,
+                next: on_t10.clone(),
+            };
+            assert_eq!(limit(None), Some(paused), "{reason}");
+            assert_eq!(limit(Some(t10)), rate, "{reason}: a live rate limit first");
+            projections();
+        }
+        // An old usage hold is history: the move stays in front of it.
+        team.ledger().member_cooldown_set(w3.id, until, "quota reached; resets in about 2 h 0 min").unwrap();
+        assert_eq!(limit(None), history);
+        team.ledger().member_cooldown_clear(w3.id).unwrap();
+        assert_eq!(limit(None), history, "the move again once the pause clears");
+
+        // An attempt of its own that keeps the new work comes before a rate limit and a pause.
+        team.ledger().member_cooldown_set(w3.id, until, "repeated harness errors").unwrap();
+        team.refused(&w3, Some(t10), RefusalCoverage::Held(KeptWhy::NoBackup), None);
+        let held = Coverage::Held { why: HeldWhy::NoBackup };
+        let waits = NextTry::AfterHeld { task: task_label(t10) };
+        let kept = Some(usage(t10, held.clone(), waits.clone()));
+        assert_eq!((limit(None), limit(Some(t10))), (kept.clone(), kept));
+        assert_eq!(team.shown(t10), on_task("w3", held));
+        projections();
+        team.ledger().refusal_end(w3.id, Some(t10)).unwrap();
+        team.ledger().member_cooldown_clear(w3.id).unwrap();
+        let (stage, _) = team.staged(&w3, &w4, t10);
+        let moving = Coverage::Moving { to: to("w4") };
+        assert_eq!(limit(Some(t10)), Some(usage(t10, moving.clone(), on_t10)));
+        assert_eq!(team.shown(t10), on_task("w3", moving));
+        team.ledger().pending_handoff_finish(t10, stage, HandoffOutcome::Blocked, None, NOW).unwrap();
+        let blocked = Coverage::Blocked { to: to("w4") };
+        assert_eq!(limit(Some(t10)), Some(usage(t10, blocked.clone(), waits)));
+        assert_eq!(team.shown(t10), on_task("w3", blocked));
+        projections();
+    }
+
+    /// `QM-07`: the heading is the host's fixed words for the kind and scope it stored; a model
+    /// family's name is kept, and anything else stored is not passed on.
+    #[test]
+    fn a_refusals_heading_is_one_of_the_hosts_fixed_words() {
+        for (kind, stored, shown) in [
+            (RefusalKind::Usage, "Fable limit reached", "Fable limit reached"),
+            (RefusalKind::Usage, "Opus limit reached", "Opus limit reached"),
+            (RefusalKind::Usage, "account quota reached", "Account usage limit reached"),
+            (RefusalKind::Usage, "Account usage limit reached", "Account usage limit reached"),
+            (RefusalKind::Usage, "quota reached", "Usage limit reached"),
+            (RefusalKind::Usage, "Usage limit reached", "Usage limit reached"),
+            (RefusalKind::Usage, "quota reached: You've hit your limit", "Usage limit reached"),
+            (RefusalKind::Usage, "Your org's key limit reached", "Usage limit reached"),
+            (RefusalKind::Usage, "fable limit reached", "Usage limit reached"),
+            (RefusalKind::Credit, "account out of credit", "Out of credit"),
+            (RefusalKind::Credit, "Fable limit reached", "Out of credit"),
+        ] {
+            assert_eq!(refusal_heading(kind, stored), shown, "{stored}");
+        }
+    }
+
+    /// `QM-07`: a move's reply names the member it was asked to go to, and its assignee as the
+    /// ledger holds it when the reply is made, not as asked.
+    #[test]
+    fn a_moves_assignee_is_read_from_the_ledger_and_never_from_its_target() {
+        let team = Team::new();
+        let (w1, b) = team.pair("w1");
+        let t = team.task(&w1);
+        let waits = team.board.move_view(t, b.id, MoveOutcome::AfterTurn, None).unwrap();
+        assert_eq!((waits.to.as_str(), waits.assignee.as_str()), ("w1-b", "w1"));
+        team.ledger().task_set_assignee(t, Some(b.id), NOW).unwrap();
+        let moved = team.board.move_view(t, b.id, MoveOutcome::Moved, None).unwrap();
+        assert_eq!(
+            moved,
+            MoveView {
+                task: task_label(t),
+                to: to("w1-b"),
+                assignee: to("w1-b"),
+                outcome: MoveOutcome::Moved,
+                why: None
+            }
+        );
     }
 }

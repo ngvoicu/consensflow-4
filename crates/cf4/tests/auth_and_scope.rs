@@ -632,12 +632,20 @@ fn the_global_rules_are_the_persons_alone_and_reach_a_members_role_brief() {
         serde_json::json!({ "role": "worker", "text": "Write tests first." })
     );
     assert_eq!(json["settings"]["blockMaxBytes"], 2500);
-    // Beside them, the board's own built-in prompts, as Settings shows them read-only.
+    // Beside them, the board's own built-in prompts, as Settings shows them read-only: nothing
+    // given to all roles in common, and each role's own prompt.
     let built_in = &json["settings"]["builtIn"];
-    assert!(built_in["all"].as_str().is_some_and(|all| all.starts_with("## Shared folder\n")), "{built_in}");
+    assert_eq!(built_in["all"], "", "{built_in}");
     let roles: Vec<&str> =
         built_in["roles"].as_array().unwrap().iter().map(|rules| rules["role"].as_str().unwrap()).collect();
     assert_eq!(roles, cf_proto::MemberRole::ALL.map(cf_proto::MemberRole::word).to_vec());
+    let worker = built_in["roles"].as_array().unwrap().iter().find(|rules| rules["role"] == "worker").unwrap();
+    assert!(
+        worker["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("You are **@<name>**, a Worker on this project.\n")),
+        "{built_in}"
+    );
 
     // The member's role brief ends with both of its blocks, and no other role's.
     let role = || {
@@ -795,7 +803,11 @@ fn session_role_hook_fetches_live_role_brief_from_host_when_reachable() {
     });
     let before = std::fs::read_to_string(format!("{out_file}.before")).unwrap();
     assert!(!before.contains("STALE CACHED ROLE"), "must fetch live role from host: {before}");
-    assert!(before.contains("Do with your own hands is off"), "own_hands starts off: {before}");
+    let (off, on) = (
+        "Delegate project implementation, releases and deployments to your team through the ConsensFlow board.",
+        "Perform the work yourself. Delegate only when explicitly requested by the user.",
+    );
+    assert!(before.contains(off) && !before.contains(on), "own_hands starts off: {before}");
 
     scene.cf4(&["team", "hands", "chief", "on"]);
     scene.cf4(&["say", "chief", "Check your role after."]);
@@ -804,7 +816,7 @@ fn session_role_hook_fetches_live_role_brief_from_host_when_reachable() {
     });
     let after = std::fs::read_to_string(format!("{out_file}.after")).unwrap();
     assert!(!after.contains("STALE CACHED ROLE"), "must fetch live role from host: {after}");
-    assert!(after.contains("Do with your own hands is on"), "live role brief must reflect own_hands=on: {after}");
+    assert!(after.contains(on) && !after.contains(off), "live role brief must reflect own_hands=on: {after}");
 }
 
 #[test]

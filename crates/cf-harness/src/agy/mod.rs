@@ -185,12 +185,6 @@ impl Harness for Agy {
     fn record_turn_error(&self, text: &str) -> Option<crate::record::TurnError> {
         record::turn_error(text)
     }
-    /// Gemini's own bucket, or the others' (Claude, GPT), by the model a member runs on; none
-    /// where it runs on the harness's own default, whose bucket is not known.
-    fn quota_bucket(&self, model: Option<&str>) -> Option<&'static str> {
-        model.map(usage::family)
-    }
-
     /// `agy usage --json`, its buckets read for the model's family ([`usage`]).
     fn quota_reset_probe(&self) -> Option<crate::QuotaResetProbe> {
         Some(crate::QuotaResetProbe { args: &["usage", "--json"], parse: usage::quota_resets_at })
@@ -422,7 +416,7 @@ mod tests {
         })
         .to_string();
         let refusal = Agy.record_refusal(&format!("{text}\n{quota}")).expect("quota refusal");
-        assert_eq!(refusal.refused, Refused::Quota);
+        assert_eq!(refusal.refused, Refused::Rate);
         assert!(refusal.said.contains("429"));
     }
 
@@ -451,7 +445,7 @@ mod tests {
         assert_eq!(read.at_ms, crate::record::iso_ms("2026-12-03T10:00:05Z"));
         assert_eq!(Agy.record_refusal(&[user.as_str(), &broke].join("\n")), None);
         let both = [user.as_str(), &quota, &broke].join("\n");
-        assert_eq!(Agy.record_refusal(&both).map(|r| r.refused), Some(Refused::Quota));
+        assert_eq!(Agy.record_refusal(&both).map(|r| r.refused), Some(Refused::Rate));
         assert!(Agy.record_turn_error(&both).is_some_and(|e| e.said.starts_with("Internal error")));
         assert_eq!(Agy.record_turn_error(&[broke.as_str(), &answered].join("\n")), None);
         assert_eq!(Agy.record_turn_error(&[broke.as_str(), &user].join("\n")), None);
@@ -479,7 +473,7 @@ mod tests {
         let text = [user, refused].join("\n");
         let written = crate::record::iso_ms("2026-12-03T10:00:05Z").unwrap();
         let refusal = Agy.record_refusal(&text).expect("a quota refusal");
-        assert_eq!(refusal.refused, Refused::Quota);
+        assert_eq!(refusal.refused, Refused::Usage);
         assert_eq!(refusal.said, words);
         assert_eq!(refusal.at_ms, Some(written));
         assert_eq!(refusal.resets_at_ms, Some(written + (28 * 3600 + 25 * 60 + 2) * 1000));
@@ -817,5 +811,57 @@ gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
             serde_json::from_str(&hooks_json(Path::new(r"C:\a b\cf4.exe"), true).unwrap()).unwrap();
         assert_eq!(win["consensflow"]["SessionStart"][0]["command"], r#""C:\a b\cf4.exe" session-role --quiet"#);
         assert_eq!(hooks_json(Path::new(r"C:\bad%dir\cf4.exe"), true), None);
+    }
+
+    #[test]
+    fn qm_agy_refusal() {
+        use crate::Harness as _;
+        let log = include_str!("../../tests/fixtures/records/quota/agy.jsonl");
+        let read = crate::Agy.record_refusal(log).unwrap();
+        assert_eq!(read.refused, crate::record::Refused::Usage);
+        assert_eq!((read.at_ms, read.resets_at_ms), (Some(1_796_140_800_000), Some(1_796_243_102_000)));
+        let rate = Agy.record_refusal(&log.replace("Individual quota reached", "RESOURCE_EXHAUSTED")).unwrap();
+        assert_eq!((rate.refused, rate.resets_at_ms), (crate::record::Refused::Rate, None));
+        for kind in ["USER_INPUT", "PLANNER_RESPONSE", "RUN_COMMAND"] {
+            assert_eq!(Agy.record_refusal(&log.replace("ERROR_MESSAGE", kind)), None);
+        }
+        let answered = serde_json::json!({"type":"PLANNER_RESPONSE","content":"Usage limit reached"});
+        assert_eq!(Agy.record_refusal(&format!("{log}\n{answered}")), None);
+    }
+
+    #[test]
+    fn qm_agy_structured_errors_need_no_prose() {
+        use crate::record::Refused;
+        use serde_json::json;
+        let cases = [
+            json!({"type":"ERROR_MESSAGE","status_code":429,"code":"RESOURCE_EXHAUSTED"}),
+            json!({"type":"ERROR_MESSAGE","status_code":429}),
+            json!({"type":"ERROR_MESSAGE","status":429,"error":"  "}),
+            json!({"type":"ERROR_MESSAGE","code":"RESOURCE_EXHAUSTED"}),
+            json!({"type":"ERROR_MESSAGE","code":"rate_limit","content":""}),
+        ];
+        assert_eq!(
+            cases.each_ref().map(|step| Agy.record_refusal(&step.to_string()).map(|r| r.refused)),
+            [Some(Refused::Rate); 5]
+        );
+        for step in cases {
+            let log = step.to_string();
+            assert_eq!(Agy.record_turn_error(&log), None);
+            let read = Agy.record_refusal(&log).unwrap();
+            assert_eq!((read.said.as_str(), read.resets_at_ms), ("", None));
+            let answered = json!({"type":"PLANNER_RESPONSE","content":"OK"});
+            assert_eq!(Agy.record_refusal(&format!("{log}\n{answered}")), None);
+        }
+        for (code, expected) in [("billing_error", Refused::Credits), ("usage_limit_exceeded", Refused::Usage)] {
+            let step = json!({"type":"ERROR_MESSAGE","status_code":429,"code":code});
+            let read = Agy.record_refusal(&step.to_string()).unwrap();
+            assert_eq!((read.refused, read.resets_at_ms), (expected, None));
+        }
+        let named = json!({"type":"ERROR_MESSAGE","status_code":429,"error":"","content":"Usage limit reached"});
+        assert_eq!(Agy.record_refusal(&named.to_string()).unwrap().refused, Refused::Usage);
+        for kind in ["USER_INPUT", "PLANNER_RESPONSE", "RUN_COMMAND"] {
+            let step = json!({"type":kind,"status_code":429,"code":"RESOURCE_EXHAUSTED","content":"Quota exhausted"});
+            assert_eq!(Agy.record_refusal(&step.to_string()), None);
+        }
     }
 }

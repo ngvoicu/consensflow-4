@@ -195,11 +195,6 @@ impl Harness for Devin {
     fn record_turn_error(&self, text: &str) -> Option<crate::record::TurnError> {
         record::turn_error(text)
     }
-    /// One account's quota and credit, whatever model a member runs on.
-    fn quota_bucket(&self, _model: Option<&str>) -> Option<&'static str> {
-        Some("default")
-    }
-
     fn session_log(&self, launch_dir: &Path) -> Option<PathBuf> {
         Some(launch_dir.join(record::WIRE_LOG))
     }

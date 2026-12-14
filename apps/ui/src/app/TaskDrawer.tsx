@@ -1,10 +1,11 @@
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { BoardView } from "../bindings/BoardView";
 import type { MessageView } from "../bindings/MessageView";
 import type { TaskView } from "../bindings/TaskView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { finishedTaskKeepReason } from "./Board";
+import { Words } from "./Cooldowns";
 import { DELIVERY_LABELS, deliveryStatusOf, formatLocalTime, formatUtcTime, KIND_LABELS, UNKNOWN_TIME, useBoardLog } from "./boardMessages";
 import { HistoryDialog } from "./dialogs/HistoryDialog";
 import { deliveryStatusTitle, LoadOlderMessages } from "./dialogs/TeamInboxDialog";
@@ -14,7 +15,7 @@ import { SafeMarkdown } from "./markdown";
 import { Icon, Problem } from "./parts";
 import { roleName } from "./projectForms";
 import { takesTasks } from "./roles";
-import { acceptedAs, columnOf, harnessName, restingSlotWords, satisfiesNeed, stateWords, taskTerminals } from "./words";
+import { acceptedAs, columnOf, coverageWords, harnessName, restingSlotWords, satisfiesNeed, stateWords, taskRefusalWords, taskTerminals } from "./words";
 
 /** Where the drawer's wide-or-not choice is kept between tasks and runs of the window. */
 const WIDE_KEY = "drawer.wide";
@@ -30,9 +31,19 @@ export function isLongMessage(body: string): boolean {
 
 /** Also covers tasks opened from a stack, where the board shows only the count. */
 function RestingSlot({ task, board }: { task: TaskView; board: BoardView }) {
-  const nowMs = useCooldownNow(board.members, 30_000, [task]);
+  // A clock time, so nothing counts down: drawn again once, as the slot's pause ends.
+  const nowMs = useCooldownNow(board.members, [task]);
   const wait = restingSlotWords(task, board.members, nowMs);
-  return wait ? <span className="card-resting">{wait}</span> : null;
+  return wait ? (
+    <span className="card-resting">
+      {wait.map((line, index) => (
+        <span key={index}>
+          {index ? "\n" : null}
+          <Words parts={line} />
+        </span>
+      ))}
+    </span>
+  ) : null;
 }
 
 /** The title and actions stay in view while the task scrolls from the brief through to the result. */
@@ -78,6 +89,13 @@ export function TaskDrawer({
   const member = workers.some((w) => w.name === pickedMember) ? pickedMember : (workers[0]?.name ?? "");
   const holder = board.members.find((one) => one.name === task.assignee);
   const isTerminal = columnOf(task.state) === "finished";
+  // The refused attempt it carries, as the host recorded it. Only a task the host marks held
+  // (or whose move was blocked) can be given to another member; never one stopped by a rate limit.
+  const refusal = taskRefusalWords(task, Date.now());
+  const canGive = refusal?.canGive === true && !isTerminal && task.assignee !== null;
+  const others = workers.filter((one) => one.name !== task.assignee && one.name !== task.refusal?.member);
+  const [pickedOther, setOther] = useState("");
+  const other = others.some((one) => one.name === pickedOther) ? pickedOther : (others[0]?.name ?? "");
   const keepReason = isTerminal ? finishedTaskKeepReason(task, board.tasks) : null;
   // A feature's subtasks still open are cancelled with it; one a lead holds is a feature of its
   // own and stays, as the board has it. A feature cancelled earlier may have left some open:
@@ -117,6 +135,20 @@ export function TaskDrawer({
     run({ call: "taskAccept", task_id: task.id }, (reply) => {
       if (reply.reply === "accept") {
         setSaid(acceptedAs(task.id));
+      }
+    });
+  // A held task's move is told as the board answered it: moved, in line, or what still keeps it.
+  const give = (to: string) =>
+    run({ call: "taskAssign", task_id: task.id, member: to }, (reply) => {
+      if (reply.reply !== "task") {
+        return;
+      }
+      const now = reply.task;
+      if (now.assignee === to) {
+        setSaid([now.state === "lined" ? `${now.id} waits in @${to}'s line.` : `${now.id} moved to @${to}.`]);
+      } else {
+        const kept = now.refusal?.coverage;
+        setProblem(kept ? `${coverageWords(kept, now.id)}.` : `${now.id} was not moved to @${to}${now.assignee ? ` and is with @${now.assignee}` : ""}.`);
       }
     });
   // What was cancelled is told as the board answered it, not as it was counted here.
@@ -250,6 +282,19 @@ export function TaskDrawer({
             {stands} · {holder ? `assigned to @${holder.name} (${harnessName(holder.harness)})` : task.assignee ? `assigned to @${task.assignee}` : "unassigned"}
             {task.state === "lined" && task.slotWait?.reason === "resting" ? <RestingSlot task={task} board={board} /> : null}
           </p>
+          {refusal ? (
+            <p className="drawer-refusal" data-tone={refusal.onHold ? "hold" : "neutral"}>
+              {refusal.detail.map((line, index) => (
+                <Fragment key={index}>
+                  {/* A space between the lines: each is a line of its own on screen, and separate words when read or copied. */}
+                  {index ? " " : null}
+                  <span>
+                    <Words parts={line} />
+                  </span>
+                </Fragment>
+              ))}
+            </p>
+          ) : null}
 
           {holder ? (
             <div className="drawer-actions" data-actions="views">
@@ -284,6 +329,30 @@ export function TaskDrawer({
               <button type="button" className="primary-button" disabled={busy || !member} onClick={() => void run({ call: "taskAssign", task_id: task.id, member })}>
                 Give it to this worker
               </button>
+            </div>
+          ) : null}
+
+          {canGive ? (
+            <div className="drawer-actions" data-give="held">
+              {others.length > 0 ? (
+                <>
+                  <select aria-label={`Give ${task.id} to`} value={other} onChange={(event) => setOther(event.target.value)}>
+                    {others.map((worker) => (
+                      <option key={worker.name} value={worker.name}>
+                        @{worker.name} · {harnessName(worker.harness)}
+                      </option>
+                    ))}
+                  </select>
+                  <button type="button" className="primary-button" disabled={busy || !other} onClick={() => void give(other)}>
+                    Give {task.id} to @{other}
+                  </button>
+                  <span className="drawer-hint">
+                    {task.id} keeps its number, coordinator, history and answers. It moves only once @{task.assignee}'s terminal is confirmed stopped.
+                  </span>
+                </>
+              ) : (
+                <span className="drawer-hint">No other member can take {task.id}. Hire one in Project settings, or try @{task.assignee} again.</span>
+              )}
             </div>
           ) : null}
 

@@ -1,0 +1,1 @@
+{"type":"assistant","uuid":"00000000-0000-4000-8000-000000000021","isSidechain":false,"isApiErrorMessage":true,"apiErrorStatus":429,"error":"rate_limit","timestamp":"2026-12-01T16:00:00.000Z","message":{"id":"msg_fixture","role":"assistant","content":[{"type":"text","text":"You've hit your Fable limit · resets 4:20pm (UTC)"}]}}

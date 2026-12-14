@@ -275,32 +275,96 @@ impl Ledger {
         )
     }
 
+    /// The member's operative hold now: an active row whose whole reason [`quota_history`] does
+    /// not recognise. An old usage or credit row is history: it holds nothing back, is not shown
+    /// as a pause and is not read as a refusal, though it stays stored (`QM-03`, `QM-11`).
     pub fn member_cooldown_active(&self, member_id: i64, now_ms: u64) -> Result<Option<MemberCooldown>, LedgerError> {
-        self.one(
+        let hold = self.one(
             "SELECT member_id, until_ms, reason FROM member_cooldowns WHERE member_id = ?1 AND until_ms > ?2",
             params![member_id, ms(now_ms)],
             |row| {
                 Ok(Ok(MemberCooldown { member_id: row.get(0)?, until_ms: from_ms(row.get(1)?), reason: row.get(2)? }))
             },
-        )
+        )?;
+        Ok(hold.filter(|hold| !quota_history(&hold.reason)))
     }
 
-    /// When the earliest active cooldown ends on a member of a project that has work waiting
-    /// in line: the moment that work may go to it. `None` when no such rest holds anything back.
+    /// When the earliest operative hold ends on a member of a project that has work waiting
+    /// in line: the moment that work may go to it. `None` when no such hold holds anything back.
+    /// A history row ([`quota_history`]) schedules no wake-up.
     pub fn cooldown_holding_work_until(&self, now_ms: u64) -> Result<Option<u64>, LedgerError> {
-        let until: Option<i64> = self
-            .one(
-                "SELECT MIN(c.until_ms) FROM member_cooldowns AS c JOIN members AS m ON m.id = c.member_id
+        let conn = self.conn();
+        let mut query = conn.prepare_cached(
+            "SELECT c.until_ms, c.reason FROM member_cooldowns AS c JOIN members AS m ON m.id = c.member_id
              WHERE c.until_ms > ?1
-               AND EXISTS (SELECT 1 FROM tasks AS t WHERE t.project_id = m.project_id AND t.state = 'lined')",
-                [ms(now_ms)],
-                |row| Ok(Ok(row.get(0)?)),
-            )?
-            .flatten();
-        Ok(until.map(from_ms))
+               AND EXISTS (SELECT 1 FROM tasks AS t WHERE t.project_id = m.project_id AND t.state = 'lined')
+             ORDER BY c.until_ms",
+        )?;
+        let mut rows = query.query([ms(now_ms)])?;
+        while let Some(row) = rows.next()? {
+            if !quota_history(&row.get::<_, String>(1)?) {
+                return Ok(Some(from_ms(row.get(0)?)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The stored row whatever its reason or time: for tests and the migration only, never for
+    /// a decision (that is [`Self::member_cooldown_active`]).
+    pub fn member_cooldown_raw(&self, member_id: i64) -> Result<Option<MemberCooldown>, LedgerError> {
+        self.one("SELECT member_id, until_ms, reason FROM member_cooldowns WHERE member_id = ?1", [member_id], |row| {
+            Ok(Ok(MemberCooldown { member_id: row.get(0)?, until_ms: from_ms(row.get(1)?), reason: row.get(2)? }))
+        })
     }
 
     pub fn member_cooldown_clear(&self, member_id: i64) -> Result<(), LedgerError> {
         self.exec("DELETE FROM member_cooldowns WHERE member_id = ?1", [member_id])
+    }
+}
+
+/// Complete legacy spellings only. The Lead swap could extend a hold without changing its words.
+fn quota_history(reason: &str) -> bool {
+    // Canonical duration, returning the routing pause capped at one hour. No multiplication
+    // or conversion of the hour count is necessary, even for long provider windows.
+    fn pause(duration: &str) -> Option<u8> {
+        let (hours, minutes) = duration.strip_suffix(" min")?.split_once(" h ")?;
+        if hours.is_empty() || !hours.bytes().all(|b| b.is_ascii_digit()) || (hours.starts_with('0') && hours != "0") {
+            return None;
+        }
+        let m = minutes.parse::<u8>().ok()?;
+        if m > 59 || m.to_string() != minutes || (hours == "0" && m == 0) {
+            return None;
+        }
+        Some(if hours == "0" { m } else { 60 })
+    }
+
+    if matches!(reason, "its quota ran out" | "its account is out of credit")
+        || reason.strip_prefix("its quota ran out, and resets in about ").and_then(pause).is_some()
+    {
+        return true;
+    }
+    // Only the three unscoped alpha.10 forms could carry arbitrary Lead provider text.
+    let head = reason.split_once(": ").map_or(reason, |(head, _)| head);
+    if matches!(head, "quota reached" | "account out of credit")
+        || head.strip_prefix("quota reached; resets in about ").and_then(pause).is_some()
+    {
+        return true;
+    }
+    let Some((heading, rest)) = reason.split_once(" · routing pause ") else { return false };
+    match heading {
+        "account out of credit" => rest == "60 min",
+        "quota reached"
+        | "account quota reached"
+        | "Fable limit reached"
+        | "Opus limit reached"
+        | "Sonnet limit reached"
+        | "Haiku limit reached" => {
+            if rest == "15 min" {
+                return true;
+            }
+            let Some((n, reset)) = rest.split_once(" min · provider reset about ") else { return false };
+            reset.strip_suffix(" after refusal").and_then(pause).is_some_and(|expected| n == expected.to_string())
+        }
+        _ => false,
     }
 }
