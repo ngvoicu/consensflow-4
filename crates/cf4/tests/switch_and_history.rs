@@ -215,8 +215,11 @@ fn a_switch_waiting_for_a_cut_turn_is_done_by_a_host_started_again(crash: bool) 
     scene.cf4(&["project", "resume"]);
     wait(30, "the hand-over to be read", || !scene.out("handover.txt").is_empty());
     let handover = scene.out("handover.txt");
-    // The first thing read after Resume is the hand-over.
-    assert!(handover.lines().next().is_some_and(|line| line.contains(" · hand-over from ")), "{handover}");
+    // The first message read after Resume is the hand-over, after the team as it stands, told the
+    // new conversation once (`BCC-05`).
+    assert!(handover.starts_with("Your team as it stands:\n"), "{handover}");
+    let first = handover.lines().find(|line| line.starts_with("m-"));
+    assert!(first.is_some_and(|line| line.contains(" · hand-over from ")), "{handover}");
     // It is told which turn was cut, and which brief still needs it; and is brought that again.
     for words in [
         "from scripted (m-1 · low) to you, other (m-2)",

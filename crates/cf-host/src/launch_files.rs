@@ -207,6 +207,7 @@ mod tests {
             conversation: Some(cf_harness::Conversation::New { name: "0b9e6c1e-7d2f-4a8b-9c3d-5e6f7a8b9c0d" }),
             via_batch_shim: false,
             specmint: None,
+            pre_turn: false,
         }
     }
 

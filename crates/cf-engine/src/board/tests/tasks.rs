@@ -518,6 +518,121 @@ fn task_delete_removes_single_terminal_task_and_preserves_history() {
     assert_eq!(preserved.task_id, None);
     let archived = demo.board.ledger().earlier_conversations(w1).unwrap();
     assert!(archived.iter().any(|c| c.name.as_deref() == Some("sess-del-1") && c.task_id.is_none()), "{archived:?}");
+    // Their history still reads them as about the task.
+    assert_eq!(demo.board.ledger().history_message(asked.id).unwrap().unwrap().task_id, Some(t1.id));
+    let archived = demo.board.ledger().history_earlier_conversations(w1).unwrap();
+    assert!(
+        archived.iter().any(|c| c.name.as_deref() == Some("sess-del-1") && c.task_id == Some(t1.id)),
+        "{archived:?}"
+    );
+}
+
+/// `m-3480`: a task deleted, alone or with every finished one, keeps its log as it was: the task
+/// given, the worker's question, the Chief's approval (its text names no task) with the question
+/// it answers, and the result, each still about the task, in the whole log and in the log by the
+/// task, read whole or a message at a time. What was about it is over: nothing is brought again,
+/// its question is closed, and a Counsel's draft about it still waits for the person, about no
+/// task on the board. Another project's log by its id, and a sibling Counsel's message, stay out.
+#[test]
+fn a_deleted_task_keeps_its_log_alone_or_with_every_finished_one() {
+    for with_every_finished in [false, true] {
+        let demo = demo();
+        let you = Caller::Person;
+        let ledger = demo.board.ledger();
+        let other = demo.board.project_add(&you, "/work/other", None).unwrap();
+        demo.board.member_add(&you, &demo.project, "c1", MemberRole::Counsel, "pi", None, &[], "p-c1").unwrap();
+        let sibling = demo.board.member_add(&you, &demo.project, "c2", MemberRole::Counsel, "pi", None, &[], "p-c2");
+        let sibling = sibling.unwrap();
+        let counsel = demo.board.caller(Some("p-c1")).unwrap();
+        let task = given(&demo);
+        demo.board.inbox(&demo.worker, &demo.project).unwrap();
+        let question = demo.board.ask(&demo.worker, Some(task.id), "May I proceed?").unwrap();
+        let approval =
+            demo.board.answer(&demo.chief, &demo.project, question.id, "Approved. Proceed with the change.").unwrap();
+        assert!(!approval.body.contains(&task_label(task.id)));
+        assert_eq!(demo.board.inbox(&demo.worker, &demo.project).unwrap()[0].id, approval.id);
+        let draft = match demo.board.say_or_tell(&counsel, &demo.project, "chief", "A second look?", Some(task.id)) {
+            Ok(Said::Message(draft)) => draft,
+            other => panic!("{other:?}"),
+        };
+        demo.board.task_finish(&demo.worker, Some(task.id), "Review complete").unwrap();
+        demo.board.accepted(demo.board.may_accept(&demo.chief, &demo.project, task.id).unwrap().id).unwrap();
+        let private = NewMessage {
+            project_id: demo.project.id,
+            to: Party::Member(sibling.id),
+            from: Party::Person,
+            task_id: Some(task.id),
+            kind: MessageKind::Note,
+            body: "Sibling only",
+            reply_to: None,
+        };
+        let private = ledger.message_add(&private, 1_001).unwrap();
+
+        // The log as its reader is shown it: all but when each was read.
+        let log = |caller: &Caller, project: &Project, by_task: bool, before: Option<i64>, limit: Option<u32>| {
+            let (page, more) =
+                demo.board.log_page(caller, project, by_task.then_some(task.id), before, limit, None).unwrap();
+            let views = demo.board.message_views(project.id, &page).unwrap();
+            let shown: Vec<_> = views
+                .into_iter()
+                .map(|v| (v.id, v.from, v.to, v.kind, v.body, v.reply_to, v.task_id, v.withheld, v.revision))
+                .collect();
+            (shown, more)
+        };
+        // Read back a message at a time, the newest first.
+        let one_at_a_time = |caller: &Caller| {
+            let (mut read, mut before) = (Vec::new(), None);
+            loop {
+                let (page, more) = log(caller, &demo.project, true, before, Some(1));
+                before = page.first().and_then(|m| cf_proto::board::parse_label('m', &m.0));
+                read.extend(page);
+                if !more {
+                    return read;
+                }
+            }
+        };
+        let by_task = |caller: &Caller| log(caller, &demo.project, true, None, Some(100)).0;
+        let whole = |caller: &Caller| log(caller, &demo.project, false, None, Some(100)).0;
+        let label = Some(task_label(task.id));
+        let was = (by_task(&counsel), whole(&counsel), whole(&you), one_at_a_time(&counsel));
+        let approval_shown = was.0.iter().find(|m| m.0 == message_label(approval.id)).unwrap();
+        assert_eq!(
+            (approval_shown.3, &approval_shown.5, &approval_shown.6),
+            (MessageKind::Answer, &Some(message_label(question.id)), &label)
+        );
+        assert!(was.0.iter().any(|m| m.3 == MessageKind::Result && m.4.contains("Review complete")));
+        assert!(was.0.iter().all(|m| m.0 != message_label(private.id)), "a sibling Counsel's message");
+        assert!(was.2.iter().any(|m| m.0 == message_label(private.id)), "the person reads it");
+        assert_eq!(was.3.len(), was.0.len());
+
+        if with_every_finished {
+            assert_eq!(demo.board.tasks_delete_finished(&you, &demo.project).unwrap(), (vec![task.id], Vec::new()));
+        } else {
+            assert_eq!(demo.board.task_delete(&you, &demo.project, task.id).unwrap(), task_label(task.id));
+        }
+
+        assert!(ledger.tasks(demo.project.id).unwrap().is_empty());
+        let now = (by_task(&counsel), whole(&counsel), whole(&you), one_at_a_time(&counsel));
+        assert_eq!(now, was, "with every finished: {with_every_finished}");
+        assert!(log(&you, &other, true, None, None).0.is_empty(), "another project's log by the same id");
+        assert!(matches!(
+            demo.board.log_page(&counsel, &other, Some(task.id), None, None, None),
+            Err(BoardError::NotAllowed(_))
+        ));
+        assert!(matches!(
+            demo.board.log_page(&demo.worker, &demo.project, Some(task.id), None, None, None),
+            Err(BoardError::NotAllowed(_))
+        ));
+
+        // What was about it is over, and about no task on the board.
+        assert!(ledger.question_closed(question.id).unwrap());
+        assert!(demo.board.answer(&demo.chief, &demo.project, question.id, "Late reply").is_err());
+        assert!(demo.board.inbox(&demo.worker, &demo.project).unwrap().is_empty());
+        assert!(demo.board.inbox(&demo.chief, &demo.project).unwrap().is_empty());
+        let waiting = ledger.pending_approvals(demo.project.id).unwrap();
+        assert_eq!(waiting.iter().map(|m| (m.id, m.task_id)).collect::<Vec<_>>(), [(draft.id, None)]);
+        assert!(ledger.messages_of(demo.project.id).unwrap().iter().all(|m| m.task_id.is_none()));
+    }
 }
 
 #[test]
@@ -2005,4 +2120,842 @@ fn qm05_a_moved_task_given_on_from_the_line_ends_its_move_and_is_given_its_re_br
         assert!(ledger.unread_for_member(id(member)).unwrap().iter().all(|m| m.task_id != Some(task.id)));
     }
     assert!(!board.question_waits(&ledger.message(open.id).unwrap().unwrap()).unwrap());
+}
+
+/// The task briefs `to` was given about `task`: each delivery of it.
+fn deliveries(board: &Board, project: &Project, to: &Caller, task: &Task) -> Vec<String> {
+    board
+        .ledger()
+        .messages_of(project.id)
+        .unwrap()
+        .into_iter()
+        .filter(|m| {
+            m.to == Party::Member(member_of(to).id) && m.kind == MessageKind::Task && m.task_id == Some(task.id)
+        })
+        .map(|m| m.body)
+        .collect()
+}
+
+/// `BCC-A3`: T-2 waits in w2's line on T-1, which is cancelled. Its owner replaces T-1 with a
+/// valid T-3, and corrects its brief, in one edit: its needs are [T-3], the unread warning about
+/// T-1 is retired, and w2 is given nothing while T-3 is unfinished, or done and not accepted.
+/// Once T-3 is accepted, T-2 is given to w2 exactly once, with its corrected brief.
+#[test]
+fn a_cancelled_need_replaced_holds_its_dependent_until_the_new_need_is_accepted_then_gives_it_once() {
+    let l = leads(true);
+    let (board, project, chief) = (&l.board, &l.project, l.chief());
+    let t1 = board.task_new_given(chief, project, "Needed", "First.", "w1").unwrap();
+    let t2 = board.task_new_given_as(chief, project, "Depends", "Old brief.", "w2", None, &[t1.id], None).unwrap();
+    assert_eq!(t2.state, TaskState::Lined);
+    board.task_cancel(chief, project, t1.id, None).unwrap();
+    let warning = board.next_unread(member_of(chief).id, None).unwrap().unwrap();
+    assert!(Board::is_cancel_note(&board.ledger().message(warning).unwrap().unwrap()));
+    let t3 = board.task_new_given(chief, project, "Replacement", "Do it instead.", "w1").unwrap();
+
+    let edited = board.task_edit(chief, project, t2.id, Some("  New brief.  "), Some(&[t3.id, t3.id])).unwrap();
+    assert_eq!((edited.state, edited.assignee, edited.brief.as_str()), (TaskState::Lined, t2.assignee, "New brief."));
+    assert_eq!(board.ledger().task_dependencies_of(t2.id).unwrap(), [t3.id]);
+    assert!(board.ledger().message(warning).unwrap().unwrap().read_at_ms.is_some(), "nobody waits on T-1 now");
+    assert!(deliveries(board, project, &l.w2, &t2).is_empty());
+
+    // Unfinished, then done and not accepted yet: T-2 still waits, with nothing given.
+    assert_eq!(board.inbox(&l.w1, project).unwrap().len(), 1);
+    board.task_finish(&l.w1, Some(t3.id), "done").unwrap();
+    assert_eq!(board.reread(t3.id).unwrap().state, TaskState::Done);
+    assert_eq!(board.reread(t2.id).unwrap().state, TaskState::Lined);
+    assert!(deliveries(board, project, &l.w2, &t2).is_empty());
+
+    let accepted = board.may_accept(chief, project, t3.id).unwrap();
+    board.accepted(accepted.id).unwrap();
+    assert_eq!(board.reread(t2.id).unwrap().state, TaskState::Queued);
+    let given = deliveries(board, project, &l.w2, &t2);
+    assert_eq!(given.len(), 1, "{given:?}");
+    assert!(given[0].contains("New brief.") && !given[0].contains("Old brief."), "{}", given[0]);
+}
+
+/// `BCC-A3`: a need that is already checked (or finished) is met, so an edit naming it gives the
+/// task in line at once, exactly once.
+#[test]
+fn an_edit_to_a_checked_need_gives_the_task_in_line_at_once() {
+    let l = leads(true);
+    let (board, project, chief) = (&l.board, &l.project, l.chief());
+    let t1 = board.task_new(chief, project, "Never done", "").unwrap();
+    let t2 = board.task_new_given_as(chief, project, "Depends", "", "w2", None, &[t1.id], None).unwrap();
+    let checked = board.task_new(chief, project, "Verified", "").unwrap();
+    board.ledger().task_set_state(checked.id, TaskState::Checked, 1_000).unwrap();
+    board.task_edit(chief, project, t2.id, None, Some(&[checked.id])).unwrap();
+    assert_eq!(board.reread(t2.id).unwrap().state, TaskState::Queued);
+    assert_eq!(deliveries(board, project, &l.w2, &t2).len(), 1);
+}
+
+/// `BCC-A3`: clearing every need of a task in line lets it go in its place in the line, once: a
+/// task lined up after it for the same busy member waits behind it. The unread warning about its
+/// cancelled need is retired.
+#[test]
+fn clearing_needs_lets_a_task_go_once_in_its_place_in_the_line() {
+    let l = leads(true);
+    let (board, project, chief) = (&l.board, &l.project, l.chief());
+    let busy = board.task_new_given(chief, project, "Busy", "", "w2").unwrap();
+    let t1 = board.task_new(chief, project, "Needed", "").unwrap();
+    let first = board.task_new_given_as(chief, project, "First", "", "w2", None, &[t1.id], None).unwrap();
+    let second = board.task_new_given(chief, project, "Second", "", "w2").unwrap();
+    assert_eq!([first.state, second.state], [TaskState::Lined, TaskState::Lined]);
+    board.task_cancel(chief, project, t1.id, None).unwrap();
+    let warning = board.next_unread(member_of(chief).id, None).unwrap().unwrap();
+
+    board.task_edit(chief, project, first.id, None, Some(&[])).unwrap();
+    assert!(board.ledger().task_dependencies_of(first.id).unwrap().is_empty());
+    assert!(board.ledger().message(warning).unwrap().unwrap().read_at_ms.is_some());
+    // w2 is busy: both wait, and nothing more is given.
+    assert_eq!(board.reread(first.id).unwrap().state, TaskState::Lined);
+    assert!(deliveries(board, project, &l.w2, &first).is_empty());
+
+    assert_eq!(board.inbox(&l.w2, project).unwrap().len(), 1);
+    board.task_finish(&l.w2, Some(busy.id), "done").unwrap();
+    let done = board.may_accept(chief, project, busy.id).unwrap();
+    board.accepted(done.id).unwrap();
+    assert_eq!(board.reread(first.id).unwrap().state, TaskState::Queued);
+    assert_eq!(board.reread(second.id).unwrap().state, TaskState::Lined);
+    assert_eq!(deliveries(board, project, &l.w2, &first).len(), 1);
+    assert!(deliveries(board, project, &l.w2, &second).is_empty());
+}
+
+/// `BCC-A3`: a brief alone is corrected, its needs left as they are; both are corrected in one
+/// edit. Only the person or the coordinator that owns the task edits it.
+#[test]
+fn an_edit_corrects_a_brief_alone_or_with_its_needs() {
+    let l = leads(true);
+    let (board, project, chief) = (&l.board, &l.project, l.chief());
+    let need = board.task_new(chief, project, "Need", "").unwrap();
+    let other = board.task_new(chief, project, "Other", "").unwrap();
+    let task = board.task_new_with_needs(chief, project, "Task", "Old.", &[need.id], None).unwrap();
+
+    let edited = board.task_edit(chief, project, task.id, Some("Brief only."), None).unwrap();
+    assert_eq!((edited.brief.as_str(), edited.state), ("Brief only.", TaskState::Backlog));
+    assert_eq!(board.ledger().task_dependencies_of(task.id).unwrap(), [need.id]);
+
+    let edited = board.task_edit(&Caller::Person, project, task.id, Some("Both."), Some(&[other.id, need.id])).unwrap();
+    assert_eq!(edited.brief, "Both.");
+    assert_eq!(board.ledger().task_dependencies_of(task.id).unwrap(), [need.id, other.id]);
+    // A lead edits what it gave: a task it wrote for its feature.
+    let feature = give_feature(board, chief, project, &l.lead, "Feature", "");
+    let its_own = board.task_new(&l.lead, project, "Its own", "Old.").unwrap();
+    assert_eq!(its_own.parent_feature_id, Some(feature.id));
+    assert_eq!(board.task_edit(&l.lead, project, its_own.id, Some("New."), None).unwrap().brief, "New.");
+}
+
+/// `BCC-A3`: each refusal changes nothing (the task, its needs, every message): a caller that
+/// does not own the task, a need on another project, a cancelled need, a cycle of one, two or
+/// three tasks, a task given out already or over, and an edit of nothing or of an empty brief.
+/// Everything is checked before anything is written: a valid brief with an invalid need is kept
+/// back whole.
+#[test]
+fn an_edit_refused_changes_nothing() {
+    let (board, project, [lead1, lead2, w1, _w2, w3]) = two_leads_three_workers();
+    let chief = board.caller(Some("p-chief")).unwrap();
+    board.member_add(&Caller::Person, &project, "counsel1", MemberRole::Counsel, "pi", None, &[], "p-counsel").unwrap();
+    let counsel = board.caller(Some("p-counsel")).unwrap();
+    let other_project = board.project_add(&Caller::Person, "/work/elsewhere", None).unwrap();
+    let elsewhere = board.task_new(&Caller::Person, &other_project, "Elsewhere", "").unwrap();
+    // lead1's chain: a ← b ← c (c needs b, b needs a); `gone` cancelled.
+    let a = board.task_new(&lead1, &project, "A", "Keep.").unwrap();
+    let b = board.task_new_with_needs(&lead1, &project, "B", "", &[a.id], None).unwrap();
+    let c = board.task_new_with_needs(&lead1, &project, "C", "", &[b.id], None).unwrap();
+    let gone = board.task_new(&lead1, &project, "Gone", "").unwrap();
+    board.task_cancel(&lead1, &project, gone.id, None).unwrap();
+
+    let state = |id: i64| {
+        (
+            board.reread(id).unwrap(),
+            board.ledger().task_dependencies_of(id).unwrap(),
+            board.ledger().messages_of(project.id).unwrap(),
+        )
+    };
+    let refused_unchanged = |caller: &Caller, id: i64, brief: Option<&str>, needs: Option<&[i64]>, says: &str| {
+        let before = state(id);
+        let error = board.task_edit(caller, &project, id, brief, needs).unwrap_err();
+        assert!(error.to_string().contains(says), "{says:?} not in {error}");
+        assert_eq!(state(id), before, "refused, yet changed: {error}");
+    };
+    let label = |task: &Task| task_label(task.id);
+
+    // Not its owner: the other lead, the Chief (lead1 owns it), a worker, Counsel.
+    let lead1s = format!("{} is lead1's to edit", label(&a));
+    refused_unchanged(&lead2, a.id, Some("Mine."), None, &lead1s);
+    refused_unchanged(&chief, a.id, Some("Mine."), None, &lead1s);
+    for caller in [&w1, &counsel] {
+        refused_unchanged(caller, a.id, Some("Mine."), None, "only the Chief, a lead or the person may edit a task");
+    }
+    // Needs: on another project, cancelled, itself, two- and three-task cycles. A valid brief
+    // and a valid first need with them are kept back too.
+    refused_unchanged(&lead1, c.id, Some("New."), Some(&[a.id, elsewhere.id]), "is not on this board");
+    refused_unchanged(&lead1, c.id, Some("New."), Some(&[a.id, gone.id]), "is cancelled and cannot be a prerequisite");
+    refused_unchanged(&lead1, a.id, Some("New."), Some(&[a.id]), "cannot depend on itself");
+    refused_unchanged(&lead1, a.id, Some("New."), Some(&[b.id]), "dependency cycle");
+    refused_unchanged(&lead1, a.id, Some("New."), Some(&[c.id]), "dependency cycle");
+    // Nothing to edit; an empty brief.
+    refused_unchanged(&lead1, a.id, None, None, "say what to edit");
+    refused_unchanged(&lead1, a.id, Some("  "), None, "is empty");
+
+    // Given out already, or over: queued, working, done, finished, cancelled.
+    let out = board.task_new_given(&lead1, &project, "Out", "", &member_of(&w3).name).unwrap();
+    let given_out = |state: TaskState| format!("{} is {}", label(&out), super::state_word(state));
+    refused_unchanged(&lead1, out.id, Some("New."), None, &given_out(TaskState::Queued));
+    board.inbox(&w3, &project).unwrap();
+    refused_unchanged(&lead1, out.id, Some("New."), None, &given_out(TaskState::Working));
+    board.task_finish(&w3, Some(out.id), "done").unwrap();
+    refused_unchanged(&lead1, out.id, None, Some(&[]), &given_out(TaskState::Done));
+    let accepted = board.may_accept(&lead1, &project, out.id).unwrap();
+    board.accepted(accepted.id).unwrap();
+    refused_unchanged(&lead1, out.id, None, Some(&[]), &given_out(TaskState::Finished));
+    refused_unchanged(&lead1, gone.id, Some("New."), None, &format!("{} is cancelled", label(&gone)));
+    // After all that, a valid edit of `a` still goes through: replacing edges makes no false cycle.
+    board.task_edit(&lead1, &project, c.id, None, Some(&[a.id])).unwrap();
+    assert_eq!(board.ledger().task_dependencies_of(c.id).unwrap(), [a.id]);
+}
+
+/// `BCC-A3`: a continuation (`--after`) keeps the task it continues. Its needs may change around
+/// it; dropping it is refused while it is unfinished, and allowed once it is accepted, the
+/// continuation kept. Once it was cancelled, dropping it ends the continuation, and the task in
+/// line goes to its member at once.
+#[test]
+fn an_edit_keeps_the_continuation_until_the_task_it_continues_is_cancelled() {
+    let l = leads(true);
+    let (board, project, chief) = (&l.board, &l.project, l.chief());
+    let prev = board.task_new_given(chief, project, "Prev", "", "w1").unwrap();
+    let extra = board.task_new(chief, project, "Extra", "").unwrap();
+    let after = board.task_new_after(chief, project, "After", "", prev.id, None, &[], None).unwrap();
+    assert_eq!((after.state, after.continue_from_task_id), (TaskState::Lined, Some(prev.id)));
+
+    let edited = board.task_edit(chief, project, after.id, None, Some(&[prev.id, extra.id])).unwrap();
+    assert_eq!(edited.continue_from_task_id, Some(prev.id));
+    assert_eq!(board.ledger().task_dependencies_of(after.id).unwrap(), [prev.id, extra.id]);
+    let before = board.reread(after.id).unwrap();
+    let error = board.task_edit(chief, project, after.id, None, Some(&[extra.id])).unwrap_err();
+    let (p, a) = (task_label(prev.id), task_label(after.id));
+    assert_eq!(
+        error.to_string(),
+        format!("{a} continues {p} (--after {p}) and must keep {p} in its needs while it is unfinished")
+    );
+    assert_eq!(board.reread(after.id).unwrap(), before);
+    assert_eq!(board.ledger().task_dependencies_of(after.id).unwrap(), [prev.id, extra.id]);
+
+    // Accepted: it may be dropped, and the continuation stays.
+    board.inbox(&l.w1, project).unwrap();
+    board.task_finish(&l.w1, Some(prev.id), "done").unwrap();
+    let done = board.may_accept(chief, project, prev.id).unwrap();
+    board.accepted(done.id).unwrap();
+    let edited = board.task_edit(chief, project, after.id, None, Some(&[extra.id])).unwrap();
+    assert_eq!((edited.state, edited.continue_from_task_id), (TaskState::Lined, Some(prev.id)));
+    assert_eq!(board.ledger().task_dependencies_of(after.id).unwrap(), [extra.id]);
+
+    // Cancelled: dropping it ends the continuation, and the task goes to w2 at once.
+    let prev2 = board.task_new_given(chief, project, "Prev 2", "", "w2").unwrap();
+    let after2 = board.task_new_after(chief, project, "After 2", "", prev2.id, None, &[], None).unwrap();
+    board.task_cancel(chief, project, prev2.id, None).unwrap();
+    let warnings: Vec<Message> =
+        board.ledger().messages_of(project.id).unwrap().into_iter().filter(Board::is_cancel_note).collect();
+    assert_eq!(warnings.iter().map(|m| m.task_id).collect::<Vec<_>>(), [Some(prev2.id)]);
+    let warning = warnings[0].id;
+    let edited = board.task_edit(chief, project, after2.id, None, Some(&[])).unwrap();
+    assert_eq!((edited.state, edited.continue_from_task_id), (TaskState::Queued, None));
+    assert_eq!(deliveries(board, project, &l.w2, &after2).len(), 1);
+    assert!(board.ledger().message(warning).unwrap().unwrap().read_at_ms.is_some());
+}
+
+/// `BCC-03`: a continuation of a routed task nobody held yet waits in line, nobody's, with no
+/// route of its own. Its task cancelled, an edit dropping it ends the continuation; the board then
+/// gives it to nobody by itself (it has no member and no route), and its owner gives it with
+/// `task assign`, once.
+#[test]
+fn a_nobodys_continuation_freed_by_an_edit_is_given_by_its_owner() {
+    let l = leads(true);
+    let (board, project, chief) = (&l.board, &l.project, l.chief());
+    board.task_new_given(chief, project, "Busy", "", "w1").unwrap();
+    let prev = board.task_new_routed(chief, project, "Prev", "", MemberRole::Worker, Tier::Standard).unwrap();
+    assert_eq!((prev.state, prev.assignee), (TaskState::Lined, None));
+    let after = board.task_new_after(chief, project, "After", "", prev.id, None, &[], None).unwrap();
+    assert_eq!((after.state, after.assignee, after.route), (TaskState::Lined, None, None));
+    board.task_cancel(chief, project, prev.id, None).unwrap();
+
+    let edited = board.task_edit(chief, project, after.id, None, Some(&[])).unwrap();
+    assert_eq!((edited.state, edited.assignee, edited.continue_from_task_id), (TaskState::Lined, None, None));
+    board.dispatch_all_free_slots(project.id).unwrap();
+    assert_eq!(board.reread(after.id).unwrap().state, TaskState::Lined);
+    assert!(deliveries(board, project, &l.w2, &after).is_empty());
+
+    let (task, w2) = board.may_assign(chief, project, after.id, "w2").unwrap();
+    board.assigned(chief, &task, &w2).unwrap();
+    assert_eq!(board.reread(after.id).unwrap().state, TaskState::Queued);
+    assert_eq!(deliveries(board, project, &l.w2, &after).len(), 1);
+}
+
+/// `BCC-01` / `BCC-A1` adapted `T-786` control scenario:
+/// - Ordinary `Queued`, `Working`, `Waiting`, `Done`, reworked `Queued` (`result.is_some()` or
+///   previously read/sent by `w1`), `GaveUp::Stopped`, `GaveUp::NotStarted`, stopped member,
+///   quota/credit held (`QM-05`), unproven stop, active pending handoff, non-owner, same holder,
+///   backups, and Lead/Chief/Counsel targets are all refused with nothing changed.
+/// - `Board::may_assign` and `Board::assigned` still refuse `Queued` (both ordinary and exhausted).
+/// - Once `Telling` exhausts (`Stuck` / `NotRead`) and the board marks `task.told && said_unreached`,
+///   `may_assign_exhausted` + `move_exhausted_task` moves `T-1` to `w2`, delivered once, preserving
+///   task ID, coordinator, ownership, `first_given_to`, `needs`, `continue_from_task_id`, unread
+///   follow-up notes, and history, retiring `w1`'s unread task message with `Withheld::Replaced`
+///   (NOT `read_at_ms`, never triggering `is_move_record` / `held_moved_brief`), and dispatching
+///   `w1`'s next FIFO lined task.
+#[test]
+fn bcc01_exhausted_unread_reassignment_control_and_refusals() {
+    use crate::delivery::GaveUp;
+    use crate::telling::{Telling, Way, ENTER_AGAIN, TYPED_GRACE_MS};
+    use crate::{ExhaustedDispatch, ExhaustedStage};
+    use cf_ledger::{HandoffRequest, HandoffRun, StopRun};
+    use cf_proto::Withheld;
+
+    let (board, project, [l1, l2, w1, w2, _w3]) = two_leads_three_workers();
+    let you = Caller::Person;
+    let chief = board.caller(Some("p-chief")).unwrap();
+    let w1_backup = board.member_backup(&you, &project, "w1", None, &runs_on("codex"), "p-w1b").unwrap();
+    let w2_backup = board.member_backup(&you, &project, "w2", None, &runs_on("codex"), "p-w2b").unwrap();
+    board.member_add(&you, &project, "counsel", MemberRole::Counsel, "pi", None, &[], "p-counsel").unwrap();
+
+    // T-1 given to w1 (with an accepted prerequisite + continuation so we verify preservation).
+    let prereq = board.task_new_given(&l1, &project, "Prereq", "Base.", "w2").unwrap();
+    board.inbox(&w2, &project).unwrap();
+    board.task_finish(&w2, Some(prereq.id), "ok").unwrap();
+    let accepted = board.may_accept(&l1, &project, prereq.id).unwrap();
+    board.accepted(accepted.id).unwrap();
+
+    let t1 = board.task_new_given(&l1, &project, "Feature work", "Initial brief.", "w1").unwrap();
+    board.ledger().task_dependencies_add(t1.id, &[prereq.id]).unwrap();
+    board.ledger().task_set_continue_from(t1.id, Some(prereq.id)).unwrap();
+    // Queue a second task in w1's line so freeing w1's slot dispatches it FIFO.
+    let lined_on_w1 = board.task_new_given(&l1, &project, "Next on w1", "FIFO next.", "w1").unwrap();
+    assert_eq!(lined_on_w1.state, TaskState::Lined);
+
+    let sole_id = board.ledger().task_instructions(t1.id).unwrap()[0].id;
+
+    // 1. Ordinary Queued (not exhausted): refused on both ordinary and exhausted paths!
+    assert!(matches!(board.may_assign(&l1, &project, t1.id, "w2"), Err(BoardError::Refused(_))));
+    assert!(matches!(board.assigned(&l1, &t1, member_of(&w2)), Err(BoardError::Refused(_))));
+    assert!(matches!(
+        board.may_assign_exhausted(&l1, &project, t1.id, "w2", ExhaustedDispatch::Telling(GaveUp::Stuck)),
+        Err(BoardError::Refused(_))
+    ));
+    assert!(matches!(
+        board.may_assign_exhausted(&l1, &project, t1.id, "w2", ExhaustedDispatch::StartFailed),
+        Err(BoardError::Refused(_))
+    ));
+
+    // Advance Telling to NotStarted (GaveUp::Stuck), matching T-786's simulated 17,300 ms exhaustion,
+    // and record the board's NotReached notice (`task.told = true`, `sole.said_unreached = true`).
+    let mut telling = Telling::new(Way::Typed { enter_after_ms: 250 }, 500, 0);
+    telling.status(0, Some(cf_proto::ProgramState::Idle));
+    let mut now = 1_000;
+    assert_eq!(telling.next(now, Some(sole_id), false), crate::Step::TypeLine { upto: sole_id });
+    telling.line_typed(now, sole_id);
+    now += 250;
+    assert_eq!(telling.next(now, Some(sole_id), false), crate::Step::PressEnter);
+    telling.enter_pressed(now);
+    for _ in 0..ENTER_AGAIN {
+        now += TYPED_GRACE_MS;
+        assert_eq!(telling.next(now, Some(sole_id), false), crate::Step::PressEnter);
+        telling.enter_pressed(now);
+    }
+    now += TYPED_GRACE_MS;
+    assert_eq!(telling.next(now, Some(sole_id), false), crate::Step::Nothing);
+    let gave_up = telling.exhausted_unread(now, Some(sole_id)).expect("proven stuck");
+    assert_eq!(gave_up, GaveUp::Stuck);
+    assert!(board
+        .tell_of(member_of(&w1).id, Some(t1.id), &Trouble::NotReached { why: "notified, but no turn started", gave_up })
+        .unwrap());
+
+    // Even when exhausted, ordinary `may_assign` and `assigned` STILL refuse `Queued`!
+    assert!(matches!(board.may_assign(&l1, &project, t1.id, "w2"), Err(BoardError::Refused(_))));
+    assert!(matches!(board.assigned(&l1, &board.reread(t1.id).unwrap(), member_of(&w2)), Err(BoardError::Refused(_))));
+
+    // Refused proofs: Telling(Stopped) and Telling(NotStarted).
+    for bad in [ExhaustedDispatch::Telling(GaveUp::Stopped), ExhaustedDispatch::Telling(GaveUp::NotStarted)] {
+        assert!(matches!(board.may_assign_exhausted(&l1, &project, t1.id, "w2", bad), Err(BoardError::Refused(_))));
+    }
+
+    // Refused callers and targets: worker, non-owner (lead2, chief), same holder, backups, lead, chief, counsel.
+    let proof = ExhaustedDispatch::Telling(GaveUp::Stuck);
+    assert!(matches!(board.may_assign_exhausted(&w1, &project, t1.id, "w2", proof), Err(BoardError::NotAllowed(_))));
+    for non_owner in [&l2, &chief] {
+        assert!(matches!(
+            board.may_assign_exhausted(non_owner, &project, t1.id, "w2", proof),
+            Err(BoardError::Refused(_))
+        ));
+    }
+    for bad_target in ["w1", w1_backup.name.as_str(), w2_backup.name.as_str(), "lead1", "lead2", "chief", "counsel"] {
+        assert!(
+            matches!(board.may_assign_exhausted(&l1, &project, t1.id, bad_target, proof), Err(BoardError::Refused(_))),
+            "target {bad_target} should be refused"
+        );
+    }
+
+    // Refused when holder is stopped (`GaveUp::Stopped` trap).
+    board.ledger().member_set_stopped(member_of(&w1).id, true).unwrap();
+    assert!(matches!(board.may_assign_exhausted(&l1, &project, t1.id, "w2", proof), Err(BoardError::Refused(_))));
+    board.ledger().member_set_stopped(member_of(&w1).id, false).unwrap();
+
+    // Refused when QM-05 quota/credit refusal is present on (w1, t1).
+    let fact = hold(&board, &t1);
+    assert!(matches!(board.may_assign_exhausted(&l1, &project, t1.id, "w2", proof), Err(BoardError::Refused(_))));
+    board.ledger().refusal_end(fact.member_id, fact.task_id).unwrap();
+
+    // Refused when an active in-flight pending handoff or unproven stop exists.
+    let fake_run = StopRun {
+        member_id: member_of(&w1).id,
+        task_id: Some(t1.id),
+        pane_id: "p-old".into(),
+        run_gen: 1,
+        host_open: board.ledger().host_open(),
+    };
+    let tmp_stage = board
+        .ledger()
+        .pending_handoff_stage(
+            HandoffRequest {
+                task_id: t1.id,
+                from_member: member_of(&w1).id,
+                to_member: member_of(&w2).id,
+                why: "test",
+                asked_by: l1.party(),
+                run: HandoffRun::Begin(&fake_run),
+                reservation: None,
+            },
+            None,
+            None,
+            1_000,
+        )
+        .unwrap();
+    assert!(matches!(board.may_assign_exhausted(&l1, &project, t1.id, "w2", proof), Err(BoardError::Refused(_))));
+    assert!(board.ledger().record_stop_proof(&fake_run, 1_000).unwrap());
+    board.ledger().pending_handoff_discard(t1.id, tmp_stage).unwrap();
+
+    // Add an unread follow-up Note directly on (w1, t1) to verify it folds via `brief_told` and
+    // is retired with `Withheld::Replaced` (NOT `read_at_ms`).
+    let note = board
+        .ledger()
+        .message_add(
+            &NewMessage {
+                project_id: project.id,
+                to: Party::Member(member_of(&w1).id),
+                from: l1.party(),
+                task_id: Some(t1.id),
+                kind: MessageKind::Note,
+                body: "Also check edge cases.",
+                reply_to: None,
+            },
+            1_000,
+        )
+        .unwrap();
+
+    // Now person reassigns T-1 to free w2!
+    let (checked, holder, target, sole) = board.may_assign_exhausted(&you, &project, t1.id, "w2", proof).unwrap();
+    assert_eq!((checked.id, holder.id, target.id, sole.id), (t1.id, member_of(&w1).id, member_of(&w2).id, sole_id));
+
+    let moved = board.move_exhausted_task(&you, &project, t1.id, "w2", proof, ExhaustedStage::None).unwrap();
+    assert_eq!(moved.id, t1.id);
+    assert_eq!(moved.state, TaskState::Queued);
+    assert_eq!(moved.assignee, Some(member_of(&w2).id));
+    assert_eq!(moved.given_by, Some(member_of(&l1).id));
+    assert_eq!(board.owner_of(&moved).unwrap(), Party::Member(member_of(&l1).id));
+    assert_eq!(moved.first_given_to, Some(member_of(&w1).id));
+    assert_eq!(moved.continue_from_task_id, Some(prereq.id));
+    assert_eq!(board.ledger().task_dependencies_of(t1.id).unwrap(), vec![prereq.id]);
+    assert!(
+        moved.brief.contains("Initial brief.") && moved.brief.contains("Also check edge cases."),
+        "{}",
+        moved.brief
+    );
+
+    // Old unread Task message and follow-up Note were retired with Withheld::Replaced (NOT read_at_ms!).
+    let old_sole = board.ledger().message(sole_id).unwrap().unwrap();
+    assert_eq!(old_sole.withheld, Some(Withheld::Replaced));
+    assert_eq!(old_sole.read_at_ms, None);
+    assert!(!old_sole.said_unreached);
+    let old_note = board.ledger().message(note.id).unwrap().unwrap();
+    assert_eq!(old_note.withheld, Some(Withheld::Replaced));
+    assert_eq!(old_note.read_at_ms, None);
+
+    // Delivered ONCE to w2, with clean initial task body (NOT QM-05's `held_moved_brief`!).
+    let w2_deliveries = deliveries(&board, &project, &w2, &moved);
+    assert_eq!(w2_deliveries.len(), 1);
+    assert!(!w2_deliveries[0].contains("began this task"), "{}", w2_deliveries[0]);
+    assert!(!w2_deliveries[0].contains("Moved to you from"), "{}", w2_deliveries[0]);
+    assert!(w2_deliveries[0].contains("Also check edge cases."), "{}", w2_deliveries[0]);
+    // `held_move_of` must remain `None` (audit note did NOT trigger `is_move_record`).
+    assert!(board.held_move_of(&moved).unwrap().is_none());
+
+    // Read Board audit note exists on history for w1; owning lead (l1) notified because person moved it;
+    // person was NOT notified.
+    let history = board.task_history(&moved).unwrap();
+    assert!(history.iter().any(|m| {
+        m.from == Party::Board
+            && m.to == Party::Member(member_of(&w1).id)
+            && m.reply_to == Some(sole_id)
+            && m.read_at_ms.is_some()
+    }));
+    assert!(history.iter().any(|m| m.from == Party::Board
+        && m.to == Party::Member(member_of(&l1).id)
+        && m.body.contains("reassigned from @w1 to @w2")));
+    assert!(!history.iter().any(|m| m.from == Party::Board && m.to == Party::Person && m.body.contains("reassigned")));
+
+    // w1's freed slot automatically dispatched its next FIFO lined task!
+    let next_on_w1 = board.reread(lined_on_w1.id).unwrap();
+    assert_eq!(next_on_w1.state, TaskState::Queued);
+    assert_eq!(next_on_w1.assignee, Some(member_of(&w1).id));
+    assert_eq!(deliveries(&board, &project, &w1, &next_on_w1).len(), 1);
+
+    // T-786 control assertions on unmoved task (`next_on_w1`) & reworked task:
+    // Working, Waiting, Done, and reworked Queued (`result.is_some()`) are ALL refused!
+    board.inbox(&w1, &project).unwrap();
+    assert_eq!(board.reread(next_on_w1.id).unwrap().state, TaskState::Working);
+    assert!(matches!(
+        board.may_assign_exhausted(&l1, &project, next_on_w1.id, "w3", proof),
+        Err(BoardError::Refused(_))
+    ));
+
+    board.ask(&w1, Some(next_on_w1.id), "Need input?").unwrap();
+    assert_eq!(board.reread(next_on_w1.id).unwrap().state, TaskState::Waiting);
+    assert!(matches!(
+        board.may_assign_exhausted(&l1, &project, next_on_w1.id, "w3", proof),
+        Err(BoardError::Refused(_))
+    ));
+    let q_id = board.ledger().unanswered_questions_on_task(next_on_w1.id).unwrap()[0].id;
+    board.answer(&l1, &project, q_id, "Proceed.").unwrap();
+    board.inbox(&w1, &project).unwrap();
+    board.task_finish(&w1, Some(next_on_w1.id), "First try.").unwrap();
+    assert_eq!(board.reread(next_on_w1.id).unwrap().state, TaskState::Done);
+    assert!(matches!(
+        board.may_assign_exhausted(&l1, &project, next_on_w1.id, "w3", proof),
+        Err(BoardError::Refused(_))
+    ));
+
+    // Rework puts task back into `Queued` with a new unread `MessageKind::Task`, but `result.is_some()`
+    // and earlier messages were read/sent by w1 -> MUST be refused even if delivery later exhausts!
+    board.rework(&l1, &project, next_on_w1.id, "Fix bug.").unwrap();
+    assert_eq!(board.reread(next_on_w1.id).unwrap().state, TaskState::Queued);
+    assert!(board
+        .tell_of(member_of(&w1).id, Some(next_on_w1.id), &Trouble::NotReached { why: "stuck", gave_up: GaveUp::Stuck })
+        .unwrap());
+    assert!(matches!(
+        board.may_assign_exhausted(&l1, &project, next_on_w1.id, "w3", ExhaustedDispatch::Telling(GaveUp::Stuck)),
+        Err(BoardError::Refused(_))
+    ));
+    assert!(matches!(
+        board.may_assign_exhausted(&l1, &project, next_on_w1.id, "w3", ExhaustedDispatch::BoardLink),
+        Err(BoardError::Refused(_))
+    ));
+}
+
+/// `BCC-01` / `BCC-A1`: reassigning to a busy worker parks `Lined` with 0 messages and delivers
+/// cleanly once the busy worker's slot frees; `BoardLink` does not require `task.told`/`said_unreached`,
+/// and `StartFailed` + `NotRead` both work; owning coordinator moving its own task receives no echo.
+#[test]
+fn bcc01_busy_target_lines_without_moved_brief_and_all_proof_variants_work() {
+    use crate::delivery::GaveUp;
+    use crate::{ExhaustedDispatch, ExhaustedStage};
+
+    let (board, project, [l1, _l2, w1, w2, w3]) = two_leads_three_workers();
+    // Make w2 busy with its own task.
+    let busy = board.task_new_given(&l1, &project, "Busy", "Hold w2.", "w2").unwrap();
+    board.inbox(&w2, &project).unwrap();
+
+    // T-2 on w1: BoardLink proof (note: `tell_of_board_link` does NOT set `task.told`/`said_unreached`).
+    let t2 = board.task_new_given(&l1, &project, "Link task", "Link brief.", "w1").unwrap();
+    assert!(!t2.told);
+    let moved = board
+        .move_exhausted_task(&l1, &project, t2.id, "w2", ExhaustedDispatch::BoardLink, ExhaustedStage::None)
+        .unwrap();
+    assert_eq!((moved.state, moved.assignee), (TaskState::Lined, Some(member_of(&w2).id)));
+    assert_eq!(deliveries(&board, &project, &w2, &moved).len(), 0);
+    // Lead1 moved its own task -> zero echo note to Lead1!
+    assert!(!board
+        .task_history(&moved)
+        .unwrap()
+        .iter()
+        .any(|m| m.from == Party::Board && m.to == Party::Member(member_of(&l1).id) && m.body.contains("reassigned")));
+
+    // Accept w2's busy task -> T-2 dispatches once from the line with clean initial body (no QM-05 re-brief!).
+    board.task_finish(&w2, Some(busy.id), "done").unwrap();
+    board.accepted(busy.id).unwrap();
+    assert_eq!(board.reread(t2.id).unwrap().state, TaskState::Queued);
+    let w2_msgs = deliveries(&board, &project, &w2, &moved);
+    assert_eq!(w2_msgs.len(), 1);
+    assert!(!w2_msgs[0].contains("began this task"), "{}", w2_msgs[0]);
+    assert!(w2_msgs[0].contains("Link brief."), "{}", w2_msgs[0]);
+
+    // T-3 on w1: StartFailed proof -> moves to free w3 once.
+    let t3 = board.task_new_given(&l1, &project, "Start fail", "Brief 3.", "w1").unwrap();
+    board
+        .tell_of(
+            member_of(&w1).id,
+            Some(t3.id),
+            &Trouble::NotReached { why: "not installed", gave_up: GaveUp::NotStarted },
+        )
+        .unwrap();
+    let moved3 = board
+        .move_exhausted_task(&l1, &project, t3.id, "w3", ExhaustedDispatch::StartFailed, ExhaustedStage::None)
+        .unwrap();
+    assert_eq!((moved3.state, moved3.assignee), (TaskState::Queued, Some(member_of(&w3).id)));
+    assert_eq!(deliveries(&board, &project, &w3, &moved3).len(), 1);
+
+    // T-3 on w3: Telling(NotRead) -> moves back to free w1 once (chained reassignment).
+    board
+        .tell_of(
+            member_of(&w3).id,
+            Some(t3.id),
+            &Trouble::NotReached { why: "notified twice without reading its inbox", gave_up: GaveUp::NotRead },
+        )
+        .unwrap();
+    let moved3_again = board
+        .move_exhausted_task(
+            &l1,
+            &project,
+            t3.id,
+            "w1",
+            ExhaustedDispatch::Telling(GaveUp::NotRead),
+            ExhaustedStage::None,
+        )
+        .unwrap();
+    assert_eq!((moved3_again.state, moved3_again.assignee), (TaskState::Queued, Some(member_of(&w1).id)));
+    assert_eq!(moved3_again.first_given_to, Some(member_of(&w1).id));
+    assert_eq!(deliveries(&board, &project, &w1, &moved3_again).len(), 2); // 1 replaced + 1 live
+    assert_eq!(board.ledger().task_instructions(t3.id).unwrap().len(), 1);
+
+    // Nit 2: T-3 gets stuck AGAIN on w1 (`w1 -> w3 -> w1 -> w2`). The prior read `Party::Board`
+    // audit note addressed to w1 on T-3 must NOT block reassigning off w1 a second time.
+    // Free w2's slot from T-2 first so T-3 dispatches immediately to w2.
+    board.inbox(&w2, &project).unwrap();
+    board.task_finish(&w2, Some(t2.id), "done 2").unwrap();
+    board.accepted(t2.id).unwrap();
+    board
+        .tell_of(
+            member_of(&w1).id,
+            Some(t3.id),
+            &Trouble::NotReached { why: "notified, but no turn started", gave_up: GaveUp::Stuck },
+        )
+        .unwrap();
+    let moved3_third = board
+        .move_exhausted_task(
+            &l1,
+            &project,
+            t3.id,
+            "w2",
+            ExhaustedDispatch::Telling(GaveUp::Stuck),
+            ExhaustedStage::None,
+        )
+        .unwrap();
+    assert_eq!((moved3_third.state, moved3_third.assignee), (TaskState::Queued, Some(member_of(&w2).id)));
+    assert_eq!(deliveries(&board, &project, &w2, &moved3_third).len(), 1);
+    assert_eq!(board.ledger().task_instructions(t3.id).unwrap().len(), 1);
+}
+
+/// `BCC-01`: `move_exhausted_task` with a staged `StopGuard` handoff refuses while the stop is
+/// unproven or stale, and commits + finishes the stage atomically once proven.
+#[test]
+fn bcc01_move_exhausted_task_requires_proven_staged_stop_when_staged() {
+    use crate::delivery::GaveUp;
+    use crate::{ExhaustedDispatch, ExhaustedStage};
+    use cf_ledger::{HandoffRequest, HandoffRun, StopRun};
+
+    let (board, project, [l1, _l2, w1, w2, _w3]) = two_leads_three_workers();
+    let t1 = board.task_new_given(&l1, &project, "Staged", "Brief.", "w1").unwrap();
+    board
+        .tell_of(member_of(&w1).id, Some(t1.id), &Trouble::NotReached { why: "stuck", gave_up: GaveUp::Stuck })
+        .unwrap();
+    let proof = ExhaustedDispatch::Telling(GaveUp::Stuck);
+    let run = StopRun {
+        member_id: member_of(&w1).id,
+        task_id: Some(t1.id),
+        pane_id: "pane-1".into(),
+        run_gen: 1,
+        host_open: board.ledger().host_open(),
+    };
+    let stage = board
+        .ledger()
+        .pending_handoff_stage(
+            HandoffRequest {
+                task_id: t1.id,
+                from_member: member_of(&w1).id,
+                to_member: member_of(&w2).id,
+                why: proof.handoff_why(),
+                asked_by: l1.party(),
+                run: HandoffRun::Begin(&run),
+                reservation: None,
+            },
+            None,
+            None,
+            1_000,
+        )
+        .unwrap();
+    // Unproven stop -> refused, nothing changed.
+    assert!(matches!(
+        board.move_exhausted_task(
+            &l1,
+            &project,
+            t1.id,
+            "w2",
+            proof,
+            ExhaustedStage::Live { stage_id: stage, run: &run },
+        ),
+        Err(BoardError::Refused(_))
+    ));
+    assert_eq!(board.reread(t1.id).unwrap().assignee, Some(member_of(&w1).id));
+    assert!(deliveries(&board, &project, &w2, &t1).is_empty());
+
+    // Record stop proof -> wrong stage id still refused; matching stage commits and clears stage.
+    assert!(board.ledger().record_stop_proof(&run, 1_000).unwrap());
+    assert!(matches!(
+        board.move_exhausted_task(
+            &l1,
+            &project,
+            t1.id,
+            "w2",
+            proof,
+            ExhaustedStage::Live { stage_id: stage + 99, run: &run },
+        ),
+        Err(BoardError::Refused(_))
+    ));
+    let moved = board
+        .move_exhausted_task(&l1, &project, t1.id, "w2", proof, ExhaustedStage::Live { stage_id: stage, run: &run })
+        .unwrap();
+    assert_eq!((moved.state, moved.assignee), (TaskState::Queued, Some(member_of(&w2).id)));
+    assert_eq!(deliveries(&board, &project, &w2, &moved).len(), 1);
+    assert!(board.ledger().pending_handoff_get(t1.id).unwrap().is_none());
+}
+
+/// `BCC-01`: every eligible [`ExhaustedDispatch`] variant round-trips cleanly through its
+/// shared handoff `why` string, while unrelated handoff reasons never match.
+#[test]
+fn bcc01_exhausted_dispatch_why_round_trip() {
+    use crate::delivery::GaveUp;
+    use crate::ExhaustedDispatch;
+
+    for proof in [
+        ExhaustedDispatch::Telling(GaveUp::Stuck),
+        ExhaustedDispatch::Telling(GaveUp::NotRead),
+        ExhaustedDispatch::StartFailed,
+        ExhaustedDispatch::BoardLink,
+    ] {
+        let why = proof.handoff_why();
+        assert_eq!(ExhaustedDispatch::from_handoff_why(why), Some(proof), "why = {why}");
+    }
+    for non_bcc in ["", "quota reached", "switched to backup by the user", "exhausted delivery (unknown)"] {
+        assert_eq!(ExhaustedDispatch::from_handoff_why(non_bcc), None, "non_bcc = {non_bcc}");
+    }
+}
+
+/// `BCC-01`: a proven blocked BCC stage permits retrying reassignment even while the holder is
+/// stopped (after `team stop`), dispatching 0 tasks to the stopped holder; without a proven
+/// blocked BCC stage, a stopped holder stays refused. Also verifies `reassignment_blocked_notice`
+/// never calls the target worker a "backup".
+#[test]
+fn bcc01_proven_blocked_retry_allows_stopped_holder_and_notice_never_says_backup() {
+    use crate::delivery::GaveUp;
+    use crate::{ExhaustedDispatch, ExhaustedStage};
+    use cf_ledger::{HandoffOutcome, HandoffRequest, HandoffRun, StopRun};
+
+    let (board, project, [l1, _l2, w1, w2, _w3]) = two_leads_three_workers();
+    let w1_id = member_of(&w1).id;
+    let w2_id = member_of(&w2).id;
+    let t1 = board.task_new_given(&l1, &project, "Stuck", "Brief 1.", "w1").unwrap();
+    let lined_on_w1 = board.task_new_given(&l1, &project, "Queued behind", "Brief 2.", "w1").unwrap();
+    assert_eq!(lined_on_w1.state, TaskState::Lined);
+
+    let proof = ExhaustedDispatch::Telling(GaveUp::Stuck);
+    board.tell_of(w1_id, Some(t1.id), &Trouble::NotReached { why: "stuck", gave_up: GaveUp::Stuck }).unwrap();
+
+    // Ordinary stopped holder (no blocked BCC stage) is refused by `exhausted_holder` and `may_assign_exhausted`.
+    board.ledger().member_set_stopped(w1_id, true).unwrap();
+    assert!(matches!(board.exhausted_holder(&l1, &project, t1.id), Err(BoardError::Refused(_))));
+    assert!(matches!(board.may_assign_exhausted(&l1, &project, t1.id, "w2", proof), Err(BoardError::Refused(_))));
+    board.ledger().member_set_stopped(w1_id, false).unwrap();
+
+    // Stage and block a BCC-01 handoff, and verify `reassignment_blocked_notice` wording.
+    let run = StopRun {
+        member_id: w1_id,
+        task_id: Some(t1.id),
+        pane_id: "pane-blocked".into(),
+        run_gen: 1,
+        host_open: board.ledger().host_open(),
+    };
+    let old_stage = board
+        .ledger()
+        .pending_handoff_stage(
+            HandoffRequest {
+                task_id: t1.id,
+                from_member: w1_id,
+                to_member: w2_id,
+                why: proof.handoff_why(),
+                asked_by: l1.party(),
+                run: HandoffRun::Begin(&run),
+                reservation: None,
+            },
+            None,
+            None,
+            1_000,
+        )
+        .unwrap();
+    board.ledger().pending_handoff_finish(t1.id, old_stage, HandoffOutcome::Blocked, None, 1_100).unwrap();
+    board.reassignment_blocked_notice(w1_id, t1.id, "w2", proof.handoff_why()).unwrap();
+    let notices: Vec<_> = board
+        .ledger()
+        .messages_of(project.id)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.from == Party::Board && m.task_id == Some(t1.id) && m.body.contains("NOT reassigned"))
+        .collect();
+    assert_eq!(notices.len(), 2); // person + l1
+    for notice in &notices {
+        assert!(notice.body.contains("was NOT reassigned to @w2 (exhausted delivery (stuck))"), "{}", notice.body);
+        assert!(!notice.body.contains("backup"), "must never mention backup: {}", notice.body);
+    }
+
+    // Operator stops w1 and proves the stop.
+    board.ledger().member_set_stopped(w1_id, true).unwrap();
+    assert!(matches!(board.exhausted_holder(&l1, &project, t1.id), Err(BoardError::Refused(_))));
+    assert!(board.ledger().record_stop_proof(&run, 1_200).unwrap());
+
+    // Now `exhausted_holder` and `may_assign_exhausted` allow the stopped holder via the proven blocked stage!
+    let (_, _, proven) = board.exhausted_holder(&l1, &project, t1.id).unwrap();
+    assert_eq!(proven, Some((proof, old_stage, run.clone())));
+    board.may_assign_exhausted(&l1, &project, t1.id, "w2", proof).unwrap();
+
+    // Joining the proven stop and committing with `ExhaustedStage::ProvenRetry` succeeds while w1 stays stopped!
+    let new_stage = board
+        .ledger()
+        .pending_handoff_stage(
+            HandoffRequest {
+                task_id: t1.id,
+                from_member: w1_id,
+                to_member: w2_id,
+                why: proof.handoff_why(),
+                asked_by: l1.party(),
+                run: HandoffRun::Join(&run),
+                reservation: None,
+            },
+            Some(old_stage),
+            None,
+            1_300,
+        )
+        .unwrap();
+    let moved = board
+        .move_exhausted_task(
+            &l1,
+            &project,
+            t1.id,
+            "w2",
+            proof,
+            ExhaustedStage::ProvenRetry { stage_id: new_stage, run: &run },
+        )
+        .unwrap();
+    assert_eq!((moved.state, moved.assignee), (TaskState::Queued, Some(w2_id)));
+    assert_eq!(deliveries(&board, &project, &w2, &moved).len(), 1);
+    assert!(board.ledger().pending_handoff_get(t1.id).unwrap().is_none());
+    // Stopped w1's lined task stays Lined with 0 deliveries!
+    let still_lined = board.reread(lined_on_w1.id).unwrap();
+    assert_eq!((still_lined.state, still_lined.assignee), (TaskState::Lined, Some(w1_id)));
+    assert!(deliveries(&board, &project, &w1, &still_lined).is_empty());
 }

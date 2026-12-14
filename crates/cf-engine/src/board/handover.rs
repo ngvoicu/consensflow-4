@@ -5,7 +5,7 @@ use cf_ledger::{
 use cf_proto::board::{message_label, task_label, PERSON};
 use cf_proto::{MemberRole, MessageKind, TaskState};
 
-use super::{refused, state_word, Board, BoardError, Caller, SwitchCause, Switching, Trouble};
+use super::{refused, state_word, Attention, Board, BoardError, Caller, SwitchCause, Switching, Trouble};
 use crate::delivery::GaveUp;
 use crate::text;
 
@@ -674,6 +674,40 @@ impl Board {
         backup_name: &str,
         why: &str,
     ) -> Result<(), BoardError> {
+        self.send_blocked_notice(member_id, task_id, |label, holder_name| {
+            format!(
+                "{label} was NOT moved to backup @{backup_name} ({why}) because @{holder_name}'s previous terminal \
+                 could not be confirmed stopped. Stop its remaining processes before handing {label} over so two \
+                 agents do not write in the project folder at once."
+            )
+        })
+    }
+
+    /// Durable notice when reassigning an exhausted unread dispatch (`BCC-01`) was held because
+    /// the previous terminal's process tree could not be confirmed stopped, preventing concurrent
+    /// writers in the shared project folder.
+    pub fn reassignment_blocked_notice(
+        &self,
+        member_id: i64,
+        task_id: i64,
+        target_name: &str,
+        why: &str,
+    ) -> Result<(), BoardError> {
+        self.send_blocked_notice(member_id, task_id, |label, holder_name| {
+            format!(
+                "{label} was NOT reassigned to @{target_name} ({why}) because @{holder_name}'s previous terminal \
+                 could not be confirmed stopped. Stop its remaining processes before handing {label} over so two \
+                 agents do not write in the project folder at once."
+            )
+        })
+    }
+
+    fn send_blocked_notice(
+        &self,
+        member_id: i64,
+        task_id: i64,
+        make_body: impl FnOnce(&str, &str) -> String,
+    ) -> Result<(), BoardError> {
         self.ledger.atomic(|| {
             let Some(task) = self.ledger.task(task_id)? else {
                 return Ok(());
@@ -683,12 +717,7 @@ impl Board {
             };
             let label = task_label(task.id);
             let now = self.now();
-            let body = format!(
-                "{label} was NOT moved to backup @{backup_name} ({why}) because @{}'s previous terminal could not be \
-                 confirmed stopped. Stop its remaining processes before handing {label} over so two agents do not \
-                 write in the project folder at once.",
-                member.name
-            );
+            let body = make_body(&label, &member.name);
             let owner = self.owner_of(&task)?;
             self.send(
                 &NewMessage {
@@ -999,10 +1028,8 @@ impl Board {
     }
 
     /// Every message about a task, to anyone, oldest first: its history.
-    fn task_history(&self, task: &Task) -> Result<Vec<Message>, BoardError> {
-        let mut history = self.ledger.messages_page(task.project_id, Some(task.id), None, usize::MAX)?;
-        history.reverse();
-        Ok(history)
+    pub(super) fn task_history(&self, task: &Task) -> Result<Vec<Message>, BoardError> {
+        Ok(self.ledger.task_messages(task.id)?)
     }
 
     /// The re-brief of a held task given on by whoever asked ([`Board::move_held_task`]), from
@@ -1743,21 +1770,33 @@ impl Board {
         Ok(self.held_task(&member)?.filter(|task| task.state == TaskState::Working))
     }
 
-    /// Sends a durable "coordinator needs attention" note when a standing seat hits a standing
-    /// harness error or quota/credit refusal (`ARCH-21`): to the Chief for a Lead (falling back to
-    /// the person only in a legacy Chief-less store), and to the person for the Chief or Counsel.
+    /// Sends a durable "coordinator needs attention" note that a standing seat cannot continue,
+    /// and why ([`Attention::Blocked`]). Whether it was sent: see [`Board::alert_coordinator`].
     pub fn tell_coordinator_attention(
         &self,
         member_id: i64,
         why: &str,
         said: Option<&str>,
     ) -> Result<bool, BoardError> {
+        Ok(self.alert_coordinator(member_id, Attention::Blocked(why), said)?.is_some())
+    }
+
+    /// Sends a durable "coordinator needs attention" note about a standing seat (`ARCH-21`): to
+    /// the Chief for a Lead (falling back to the person only in a legacy Chief-less store), and to
+    /// the person for the Chief or Counsel. The note's id, or none where `member_id` is no
+    /// standing member.
+    pub fn alert_coordinator(
+        &self,
+        member_id: i64,
+        attention: Attention<'_>,
+        said: Option<&str>,
+    ) -> Result<Option<i64>, BoardError> {
         self.ledger.atomic(|| {
             let Some(member) = self.ledger.member(member_id)? else {
-                return Ok(false);
+                return Ok(None);
             };
             if !member.standing() {
-                return Ok(false);
+                return Ok(None);
             }
             let to = if member.role == MemberRole::Lead {
                 self.ledger.chief(member.project_id)?.map_or(Party::Person, |c| Party::Member(c.id))
@@ -1770,18 +1809,44 @@ impl Board {
                     .refusal(member.id, None)?
                     .is_some_and(|f| matches!(f.coverage, RefusalCoverage::Held(_)))
                 && self.ledger.backup_of(member.id)?.is_some_and(|b| !b.left && !b.stopped);
-            self.send(
+            let body = match attention {
+                Attention::Blocked(why) => {
+                    text::coordinator_attention_body(member.role, &member.name, why, said, has_backup)
+                }
+                Attention::TurnFailed => {
+                    text::coordinator_turn_failed_body(member.role, &member.name, said, has_backup)
+                }
+            };
+            let sent = self.send(
                 &NewMessage {
                     project_id: member.project_id,
                     to,
                     from: Party::Board,
                     task_id: None,
                     kind: MessageKind::Note,
-                    body: &text::coordinator_attention_body(member.role, &member.name, why, said, has_backup),
+                    body: &body,
                     reply_to: None,
                 },
                 self.now(),
             )?;
+            Ok(Some(sent.id))
+        })
+    }
+
+    /// Adds to the attention note `message_id` about `member_id` that it later completed a turn
+    /// ([`text::coordinator_later_turn_line`]), in place: the same note, to the same reader, read
+    /// or not as it was, all it said kept. Nobody is told anything new. Whether it was added: not
+    /// where it was added already, or the member or the note is gone.
+    pub fn note_coordinator_later_turn(&self, member_id: i64, message_id: i64) -> Result<bool, BoardError> {
+        self.ledger.atomic(|| {
+            let (Some(member), Some(note)) = (self.ledger.member(member_id)?, self.ledger.message(message_id)?) else {
+                return Ok(false);
+            };
+            let line = text::coordinator_later_turn_line(member.role, &member.name);
+            if note.body.ends_with(&line) {
+                return Ok(false);
+            }
+            self.ledger.message_set_body(message_id, &format!("{}\n{line}", note.body))?;
             Ok(true)
         })
     }

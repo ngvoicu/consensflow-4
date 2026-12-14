@@ -21,6 +21,7 @@ export function ChiefColumn({
   lit,
   collapsed,
   autoRailed,
+  foldsTo,
   reveal,
   onToggle,
   onFocusColumn,
@@ -39,6 +40,8 @@ export function ChiefColumn({
   lit: boolean;
   collapsed: boolean;
   autoRailed: boolean;
+  /** The side its rail sits on, by the columns open beside it (`foldsTo` of the layout). */
+  foldsTo: "left" | "right";
   reveal: { member: string; task: string | null; n: number } | null;
   onToggle: () => void;
   onFocusColumn: () => void;
@@ -68,7 +71,7 @@ export function ChiefColumn({
     >
       <div className="panel-head col-head">
         <h2 className="col-title">Chief</h2>
-        <FoldButton pressed={!collapsed} what="Chief" to="left" onClick={onToggle} />
+        <FoldButton pressed={!collapsed} what="Chief" to={foldsTo} onClick={onToggle} />
       </div>
       {collapsed ? (
         <button type="button" className="col-rail-label" onClick={onToggle} title="Expand Chief">

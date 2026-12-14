@@ -67,7 +67,12 @@ pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
         out.push(Command {
             op: "task_assign",
             cli: "cf4 task assign <T-n> <name>",
-            what: "Assign a backlog or waiting task manually.",
+            what: "Assign a backlog or lined task, or reassign a held or exhausted unread queued task to another eligible worker.",
+        });
+        out.push(Command {
+            op: "task_edit",
+            cli: "cf4 task edit <T-n> [--brief \"<text>\"] [--needs <T-12,T-19|none>]",
+            what: "Correct the brief, the needs, or both of a task you own before it is given out (backlog or in line); needs are replaced whole.",
         });
     }
     out.push(match role {
@@ -129,7 +134,7 @@ pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
         out.push(Command {
             op: "task_cancel",
             cli: "cf4 task cancel <T-n> [\"<reason>\"]",
-            what: "Cancel an unfinished task and free its slot.",
+            what: "Cancel an unfinished task and free its slot. A feature's unfinished tasks go with it; any other task that needs it waits until its needs are edited or it is cancelled.",
         });
         out.push(Command {
             op: "team_use_backup",

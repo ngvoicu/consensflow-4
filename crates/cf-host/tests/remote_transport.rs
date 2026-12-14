@@ -157,6 +157,7 @@ async fn rm15_mandatory_hello_gate_protocol_negotiation_and_persisted_host_id() 
         "global-rules",
         "question-dismiss",
         "message-revise",
+        "project-add-new",
     ] {
         assert!(info1.capabilities.iter().any(|c| c == capability), "missing {capability} in {:?}", info1.capabilities);
     }
@@ -322,7 +323,11 @@ async fn rm15_durable_op_id_deduplicates_across_abrupt_transport_disconnect() {
     let add_req = HostRequest::Board {
         member: None,
         project: None,
-        call: BoardCall::ProjectAdd { dir: proj_dir.to_string_lossy().into_owned(), name: Some("Remote Demo".into()) },
+        call: BoardCall::ProjectAdd {
+            dir: proj_dir.to_string_lossy().into_owned(),
+            name: Some("Remote Demo".into()),
+            new_project: false,
+        },
         session: None,
         op_id: Some("op-rm15-dedup-1".into()),
     };

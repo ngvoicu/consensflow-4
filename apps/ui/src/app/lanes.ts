@@ -1,6 +1,7 @@
 // Board lanes and groups: permanent top Chief lane (unassigned/backlog tasks), followed by
-// collapsible role groups (Leads first, then active taking roles). Counsel lives strictly in the
-// left-hand CounselColumn and is omitted from the 6-column task table (`CCB-22`).
+// collapsible role groups (Leads first, then active taking roles), each with the lines that
+// several of its members share. Counsel lives strictly in the left-hand CounselColumn and is
+// omitted from the 6-column task table (`CCB-22`).
 
 import type { BoardView } from "../bindings/BoardView";
 import type { MemberRole } from "../bindings/MemberRole";
@@ -8,9 +9,10 @@ import type { MemberView } from "../bindings/MemberView";
 import type { MessageView } from "../bindings/MessageView";
 import type { TaskState } from "../bindings/TaskState";
 import type { TaskView } from "../bindings/TaskView";
+import type { Tier } from "../bindings/Tier";
 import { roleName, TAKING_ROLES, TIERS } from "./projectForms";
 import { hasTier } from "./roles";
-import { asTerminal, columnOf, heldBesideLink, inHand, linkNeedsAttention, taskTerminals } from "./words";
+import { asTerminal, columnOf, gaveUpWhy, heldBesideLink, inHand, linkNeedsAttention, taskTerminals } from "./words";
 
 /** A row's tasks keyed by Kanban column state. */
 export type Cells = Record<TaskState, TaskView[]>;
@@ -27,17 +29,33 @@ export interface ChiefLane {
   cells: Cells;
 }
 
+export type GroupRole = Exclude<MemberRole, "chief" | "counsel">;
+
+/**
+ * The line of a role and tier that several members hold: its routed tasks are no member's yet,
+ * and each goes to the first of them to be free. No member's row, so the board's order of those
+ * members does not move its cards.
+ */
+export interface SharedQueue {
+  role: GroupRole;
+  tier: Tier | null;
+  /** The primary members that share it, in the board's order. */
+  holders: string[];
+  cells: Cells;
+}
+
 export interface Lanes {
   chief: ChiefLane | null;
   workers: Lane[];
+  queues: SharedQueue[];
 }
-
-export type GroupRole = Exclude<MemberRole, "chief" | "counsel">;
 
 /** One collapsible role section on the board (Leads first, then active taking roles). */
 export interface LaneGroup {
   role: GroupRole;
   label: string;
+  /** Its shared lines, the most critical tier first: shown above its members. */
+  queues: SharedQueue[];
   lanes: Lane[];
 }
 
@@ -52,12 +70,18 @@ export function groupLabel(role: GroupRole): string {
   return `${base[0]?.toUpperCase() ?? ""}${base.slice(1)}s`;
 }
 
+/** A shared line's name: "Leads queue", "Complex workers queue". */
+export function queueLabel({ role, tier }: SharedQueue): string {
+  const members = groupLabel(role);
+  return tier === null ? `${members} queue` : `${tier[0]?.toUpperCase() ?? ""}${tier.slice(1)} ${members.toLowerCase()} queue`;
+}
+
 /**
  * Groups non-Chief, non-Counsel board lanes by role in canonical order (Leads first, then
  * `TAKING_ROLES`), sorts primaries by tier (`critical` → `light`) with each backup immediately
- * under its primary sharing its shade (`CCB-22`).
+ * under its primary sharing its shade (`CCB-22`). Each group takes its role's shared lines.
  */
-export function laneGroupsOf(lanes: Lane[]): LaneGroup[] {
+export function laneGroupsOf(lanes: Lane[], queues: SharedQueue[] = []): LaneGroup[] {
   const byRole = new Map<GroupRole, Lane[]>();
   for (const lane of lanes) {
     if (lane.member.role === "chief" || lane.member.role === "counsel") {
@@ -119,7 +143,8 @@ export function laneGroupsOf(lanes: Lane[]): LaneGroup[] {
       pairIndex += 1;
       ordered.push({ ...orphan, shade });
     }
-    groups.push({ role, label: groupLabel(role), lanes: ordered });
+    const shared = queues.filter((queue) => queue.role === role).sort((a, b) => tierRank(a.tier) - tierRank(b.tier));
+    groups.push({ role, label: groupLabel(role), queues: shared, lanes: ordered });
   }
   return groups;
 }
@@ -142,31 +167,37 @@ export function lanesOf(board: BoardView): Lanes {
     .filter((member) => member.role !== "chief" && member.role !== "counsel")
     .map((member, at) => ({ member, cells: empty(), shade: at % 2 === 0 ? "odd" : "even" }));
   const byName = new Map(workers.map((lane) => [lane.member.name, lane]));
-  const slotHolder = (role: MemberView["role"], tier: MemberView["tier"]) =>
-    workers.find(
-      (lane) =>
-        lane.member.backupOf === null &&
-        lane.member.role === role &&
-        (!hasTier(role) || lane.member.tier === tier),
+  const queues = new Map<string, SharedQueue>();
+  // Where a task with no member yet waits, as the host lines it up: on the row of the one primary
+  // that holds its role and tier, stopped or not, or in the line that several of them share.
+  const routedTo = ({ role, tier }: NonNullable<TaskView["routed"]>): Cells | undefined => {
+    if (role === "chief" || role === "counsel") {
+      return undefined;
+    }
+    const holders = workers.filter(
+      ({ member }) => member.backupOf === null && member.role === role && (!hasTier(role) || member.tier === tier),
     );
+    if (holders.length < 2) {
+      return holders[0]?.cells;
+    }
+    const key = `${role} ${tier}`;
+    const queue = queues.get(key) ?? { role, tier, holders: holders.map(({ member }) => member.name), cells: empty() };
+    queues.set(key, queue);
+    return queue.cells;
+  };
   const others = empty();
   let any = false;
   for (const task of board.tasks) {
-    const lane =
-      task.assignee !== null
-        ? byName.get(task.assignee)
-        : task.routed !== null
-          ? slotHolder(task.routed.role, task.routed.tier)
-          : undefined;
-    if (lane) {
-      lane.cells[columnOf(task.state)].push(task);
+    const cells = task.assignee !== null ? byName.get(task.assignee)?.cells : task.routed !== null ? routedTo(task.routed) : undefined;
+    if (cells) {
+      cells[columnOf(task.state)].push(task);
     } else {
       others[columnOf(task.state)].push(task);
       any = true;
     }
   }
   const chief = board.members.find((member) => member.role === "chief") ?? null;
-  return { chief: chief !== null || any ? { member: chief, cells: others } : null, workers };
+  return { chief: chief !== null || any ? { member: chief, cells: others } : null, workers, queues: [...queues.values()] };
 }
 
 /** Max individual cards rendered in a cell before collapsing into a stack tile. */
@@ -190,6 +221,20 @@ export function holdsTask(board: BoardView, member: MemberView): boolean {
 
 export type Mark = "working" | "waiting" | "attention" | "done";
 
+/** How many members need the person, as a folded band and the collapsed Board's rail say it. */
+export const attentionWords = (count: number) => `${count} need${count === 1 ? "s" : ""} attention`;
+
+/**
+ * The members of the role bands whose unread messages the board gave up delivering, each with
+ * why: what the collapsed Board's rail counts, having no other words for them.
+ */
+export function gaveUpOn(members: readonly MemberView[]): Array<{ name: string; why: string }> {
+  return members.flatMap((member) => {
+    const why = member.role === "chief" || member.role === "counsel" ? null : gaveUpWhy(member);
+    return why ? [{ name: member.name, why }] : [];
+  });
+}
+
 /** Summary status pills shown beside a collapsed role band header. */
 export function groupMarks(board: BoardView, lanes: Lane[]): Array<{ mark: Mark; text: string }> {
   let working = 0;
@@ -204,11 +249,14 @@ export function groupMarks(board: BoardView, lanes: Lane[]): Array<{ mark: Mark;
       waiting += 1;
     }
     // The band counts members. A sibling's link must survive a working first pane,
-    // but two bad links or a simultaneous harness error still count only once.
+    // but two bad links or a simultaneous harness error still count only once. So does a
+    // delivery the board gave up on: its terminal runs on, idle or at other work, and no
+    // other hold on a live terminal is counted, since each of those ends by itself.
     const withoutPane = !member.paneId && member.boardLinks?.length;
     if (
       member.boardLinks?.some(linkNeedsAttention) ||
       state === "error" ||
+      gaveUpWhy(member) !== null ||
       (!member.running && ((!withoutPane && member.off === "ended") ||
         (!member.off && !member.stopped && heldBesideLink(member) !== null && holdsTask(board, member))))
     ) {
@@ -224,7 +272,7 @@ export function groupMarks(board: BoardView, lanes: Lane[]): Array<{ mark: Mark;
     marks.push({ mark: "waiting", text: `${waiting} waiting` });
   }
   if (attention > 0) {
-    marks.push({ mark: "attention", text: `${attention} need${attention === 1 ? "s" : ""} attention` });
+    marks.push({ mark: "attention", text: attentionWords(attention) });
   }
   if (done > 0) {
     marks.push({ mark: "done", text: `${done} done` });

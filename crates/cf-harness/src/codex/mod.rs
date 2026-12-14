@@ -65,9 +65,11 @@ const FLAGS: &[Flag] = &[
     Flag {
         flag: "-c developer_instructions=<role brief>",
         why: "injects the team member's named role brief directly into Codex's developer prompt \
-              for this launch (replaces any user developer_instructions for a team run; omitted \
-              under Windows .cmd/.bat shims, and where it would take the command line past \
-              ARGV_SAFE_BOUND, the brief then being delivered on first inbox read)",
+              for this launch, followed by the person's own developer_instructions (the team \
+              member's own -c, else their config.toml's), which a launch's take the place of. \
+              Omitted, and the person's own left as they are, under Windows .cmd/.bat shims, \
+              where their config.toml cannot be read, and where it would take the command line \
+              past ARGV_SAFE_BOUND: the brief is then delivered on first inbox read",
     },
     Flag {
         flag: "-c shell_environment_policy.set.<NAME>=<value>",
@@ -86,7 +88,11 @@ const FLAGS: &[Flag] = &[
         flag: "-c notify=[<cf4>,\"session-role\",\"--notify\"]",
         why: "captures Codex's thread id on turn completion even when the person only talks in the \
               terminal before any board tool is called; added only when keeping the conversation \
-              and when the person's config.toml and own arguments define no notify command",
+              and when the person's config.toml and own arguments define no notify command. No \
+              hook is added that runs before a turn: Codex runs one only with its hook trust \
+              bypassed or its config replaced, so a Chief's, a lead's or a Counsel's team is told \
+              with its first inbox read, and what changed of it with each read after, not before a \
+              turn the person starts by typing",
     },
     Flag {
         flag: "-c shell_environment_policy.set.CF4_SESSION_FROM=\"CODEX_THREAD_ID\"",
@@ -282,56 +288,40 @@ impl crate::models::Exchange for ModelsAsked {
     }
 }
 
+/// The person's own `config.toml` as its table: an empty one where they have none. None where it
+/// cannot be read, or is no TOML.
+fn own_config(own: crate::OwnSettings<'_>) -> Option<toml::Table> {
+    match own {
+        crate::OwnSettings::None => Some(toml::Table::new()),
+        crate::OwnSettings::Read(text) => text.parse().ok(),
+        crate::OwnSettings::Unread => None,
+    }
+}
+
 /// Whether the user already defined a top-level `notify` command in `~/.codex/config.toml`
 /// (or it could not be read safely) or passed `notify=...` in their own arguments. Read-only:
-/// never writes to Codex's config and never copies config content onto command-line arguments.
+/// never writes to Codex's config.
 pub(crate) fn has_user_notify(own: crate::OwnSettings<'_>, args: &[String]) -> bool {
-    let from_args = {
-        let mut iter = args.iter();
-        let mut found = false;
-        while let Some(arg) = iter.next() {
-            if arg == "--" {
-                break;
-            }
-            let setting = if arg == "-c" || arg == "--config" {
-                iter.next().map(String::as_str)
-            } else {
-                arg.strip_prefix("--config=").or_else(|| arg.strip_prefix("-c="))
-            };
-            if let Some(setting) = setting {
-                let key = setting.split('=').next().map(str::trim).unwrap_or("");
-                if key == "notify" {
-                    found = true;
-                    break;
-                }
-            }
-        }
-        found
-    };
-    if from_args {
-        return true;
+    let notify = crate::pick::Options { settings: &["notify"], ..Default::default() };
+    let (named, _) = crate::pick::take_out(&Codex.pick_flags(), &notify, args);
+    !named.is_empty() || own_config(own).is_none_or(|config| config.contains_key("notify"))
+}
+
+/// The person's own developer instructions, which a launch's take the place of (`m-3430`): the
+/// member's own last `-c developer_instructions` (as Codex reads a `-c` value: TOML, else the
+/// text as it is), else their config.toml's. Empty where they have none; None where theirs
+/// cannot be read, and a launch then sets none of its own.
+fn instructions_after(own: crate::OwnSettings<'_>, theirs: &[crate::pick::Taken]) -> Option<String> {
+    if let Some(value) = theirs.iter().rev().find_map(|taken| taken.value.as_deref()) {
+        return Some(match value.trim().parse::<toml::Value>() {
+            Ok(toml::Value::String(text)) => text,
+            _ => value.to_owned(),
+        });
     }
-    match own {
-        crate::OwnSettings::None => false,
-        crate::OwnSettings::Unread => true,
-        crate::OwnSettings::Read(text) => {
-            for raw in text.lines() {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() || trimmed.starts_with('#') {
-                    continue;
-                }
-                if trimmed.starts_with('[') {
-                    break;
-                }
-                if let Some((key, _)) = trimmed.split_once('=') {
-                    let key = key.trim().trim_matches('"').trim_matches('\'');
-                    if key == "notify" {
-                        return true;
-                    }
-                }
-            }
-            false
-        }
+    match own_config(own)?.remove("developer_instructions") {
+        None => Some(String::new()),
+        Some(toml::Value::String(text)) => Some(text),
+        Some(_) => None,
     }
 }
 
@@ -385,11 +375,16 @@ impl Harness for Codex {
             setting: &["-c", "--config"],
             model_setting: Some("model"),
             effort_setting: Some("model_reasoning_effort"),
-            fixed: &["-a", "--ask-for-approval", "-s", "--sandbox"],
-            // `--approve-for-me` routes approvals through a review in the workspace-write sandbox;
-            // `--full-auto` is an older Codex's.
-            fixed_flags: &["--full-auto", "--approve-for-me", "--dangerously-bypass-approvals-and-sandbox"],
-            fixed_settings: &["approval_policy", "sandbox_mode", "projects", "developer_instructions"],
+            fixed: crate::pick::Options {
+                valued: &["-a", "--ask-for-approval", "-s", "--sandbox"],
+                // `--approve-for-me` routes approvals through a review in the workspace-write
+                // sandbox; `--full-auto` is an older Codex's.
+                flags: &["--full-auto", "--approve-for-me", "--dangerously-bypass-approvals-and-sandbox"],
+                settings: &["approval_policy", "sandbox_mode", "projects"],
+                ..Default::default()
+            },
+            // The role brief's setting: theirs follows the brief in it (`instructions_after`).
+            merged: crate::pick::Options { settings: &["developer_instructions"], ..Default::default() },
             ..Default::default()
         }
     }
@@ -416,7 +411,7 @@ impl Harness for Codex {
         })
     }
 
-    fn own_settings(&self, env: &crate::HostEnv<'_>) -> Option<std::path::PathBuf> {
+    fn own_settings(&self, env: &crate::HostEnv<'_>, _own_args: &[String]) -> Option<std::path::PathBuf> {
         Some(env.path("CODEX_HOME").unwrap_or_else(|| env.home.join(".codex")).join("config.toml"))
     }
 
@@ -470,6 +465,9 @@ impl Harness for Codex {
 
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
         let mut args = vec!["--no-daemon".to_owned()];
+        // The member's own developer instructions, put after the role brief (`instructions_after`).
+        let flags = self.pick_flags();
+        let (their_instructions, own_args) = crate::pick::take_out(&flags, &flags.merged, member.args);
         // Without asking first and with no sandbox, always: a member's own approval or sandbox
         // choice is dropped before the launch (`pick_flags`).
         args.push("--dangerously-bypass-approvals-and-sandbox".to_owned());
@@ -521,11 +519,11 @@ impl Harness for Codex {
             );
         }
         // Inject the named ConsensFlow role brief directly via Codex's native
-        // `developer_instructions` config key (`A2-05`). Owned via `fixed_settings` so user flags
-        // cannot clobber it; omitted under Windows `.cmd`/`.bat` shims (`via_batch_shim`) so
-        // `cmd.exe` never breaks on 7 KB briefs containing `<` or `|` (board delivers on first
-        // inbox read instead). It stands here, and is put in once the rest of the command line is
-        // known: one it would take past `ARGV_SAFE_BOUND` is left without it (`GR-06`).
+        // `developer_instructions` config key (`A2-05`), the person's own following it (`m-3430`);
+        // omitted under Windows `.cmd`/`.bat` shims (`via_batch_shim`) so `cmd.exe` never breaks
+        // on 7 KB briefs containing `<` or `|` (board delivers on first inbox read instead). It
+        // stands here, and is put in once the rest of the command line is known: one it would
+        // take past `ARGV_SAFE_BOUND` is left without it (`GR-06`), and the person's own stay.
         let brief_at = args.len();
         // What must reach the agent's commands. PATH is left to the pane's own environment:
         // Codex passes that one on, and adds to it itself. The member's pass is never written on
@@ -556,12 +554,12 @@ impl Harness for Codex {
         }
         // The last -c wins, including over a tools table set by the member. It must follow
         // all their options but precede a bare --, after which even -c is prompt text.
-        let end = member.args.iter().position(|arg| arg == "--").unwrap_or(member.args.len());
-        args.extend(member.args[..end].iter().cloned());
+        let end = own_args.iter().position(|arg| arg == "--").unwrap_or(own_args.len());
+        args.extend(own_args[..end].iter().cloned());
         if member.board_only_ask {
             set(&mut args, "tools.experimental_request_user_input.enabled".to_owned(), "false".to_owned());
         }
-        args.extend(member.args[end..].iter().cloned());
+        args.extend(own_args[end..].iter().cloned());
         // The conversation: Codex names its own session (its thread), and the board hears
         // that name with the agent's first call. A new one is given no name. One is taken
         // up with Codex's own `resume <thread>`, which is a command: it stands after every
@@ -576,16 +574,34 @@ impl Harness for Codex {
         };
         // The brief's setting, where it stands, when the whole command line with it stays within
         // `ARGV_SAFE_BOUND`: TOML's escaping can make a brief of quotes and backslashes near twice
-        // its size. Past it, the brief comes with the first inbox read, as under a batch shim.
+        // its size. Past it, the brief comes with the first inbox read, as under a batch shim,
+        // and the member's own setting of it stands there in its place.
+        let instructions = (!member.via_batch_shim && !member.role_brief.is_empty())
+            .then(|| instructions_after(member.own_settings, &their_instructions))
+            .flatten()
+            .map(|theirs| {
+                if theirs.is_empty() {
+                    member.role_brief.to_owned()
+                } else {
+                    format!("{}\n\n{theirs}", member.role_brief)
+                }
+            });
+        let mut put: Vec<String> = their_instructions
+            .iter()
+            .flat_map(|taken| {
+                ["-c".to_owned(), format!("{}={}", taken.name, taken.value.as_deref().unwrap_or_default())]
+            })
+            .collect();
         let mut briefed = false;
-        if !member.via_batch_shim && !member.role_brief.is_empty() {
-            let setting = format!("developer_instructions={}", toml_string(member.role_brief));
+        if let Some(instructions) = instructions {
+            let setting = format!("developer_instructions={}", toml_string(&instructions));
             let with_it = crate::argv_bytes("codex", &args) + "-c".len() + 1 + setting.len() + 1;
             if with_it <= crate::ARGV_SAFE_BOUND {
-                args.splice(brief_at..brief_at, ["-c".to_owned(), setting]);
+                put = vec!["-c".to_owned(), setting];
                 briefed = true;
             }
         }
+        args.splice(brief_at..brief_at, put);
 
         LaunchSpec {
             conversation: named,
@@ -654,6 +670,7 @@ mod tests {
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
+            pre_turn: false,
         })
     }
 
@@ -721,11 +738,12 @@ mod tests {
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
+            pre_turn: false,
         });
         let at = taken_up.args.iter().position(|arg| arg == bypass).unwrap();
         assert!(at < taken_up.args.len() - 2, "an option of Codex's, before its resume: {:?}", taken_up.args);
-        // A member's own word on approvals or the sandbox is dropped before the launch: it
-        // never asks, and runs outside Codex's sandbox.
+        // A member's own word on approvals or the sandbox is kept as it was given (`m-3434`), and
+        // dropped from its launch: it never asks, and runs outside Codex's sandbox.
         for own in [
             &["-a", "never"][..],
             &["--ask-for-approval=on-request"],
@@ -740,8 +758,74 @@ mod tests {
         ] {
             let mut own: Vec<String> = own.iter().map(|arg| (*arg).to_owned()).collect();
             own.push("--verbose".to_owned());
-            assert_eq!(Codex.own_pick(&own).rest, ["--verbose"], "{own:?}");
+            assert_eq!(Codex.own_pick(&own).rest, own);
+            assert_eq!(Codex.drop_fixed(&own), ["--verbose"], "{own:?}");
         }
+    }
+
+    /// `m-3430` L4: the launch's developer instructions are the role brief followed by the
+    /// person's own, which they take the place of: the member's own last
+    /// `-c developer_instructions` (TOML, else the text as it is), else their config.toml's.
+    /// Where the brief is left off (a batch shim, past `ARGV_SAFE_BOUND`, or their config.toml
+    /// unread), the launch sets none, and the member's own stays as it was given.
+    #[test]
+    fn the_persons_own_developer_instructions_follow_the_role_brief() {
+        let launched_in = |own: &[&str], file, shim, conversation| {
+            let own: Vec<String> = own.iter().map(|arg| (*arg).to_owned()).collect();
+            let mut member = crate::tests::member_launch(&own, false);
+            member.role_brief = "You are a worker.";
+            member.own_settings = file;
+            member.via_batch_shim = shim;
+            member.conversation = conversation;
+            let spec = Codex.launch(&member);
+            let set: Vec<&String> = spec.args.iter().filter(|arg| arg.starts_with("developer_instructions=")).collect();
+            assert!(set.len() <= 1, "{:?}", spec.args);
+            (spec.briefed, set.first().map(|setting| setting["developer_instructions=".len()..].to_owned()), spec.args)
+        };
+        let launched = |own: &[&str], file, shim| launched_in(own, file, shim, None);
+        let both = |theirs: &str| Some(toml_string(&format!("You are a worker.\n\n{theirs}")));
+        let config = "model = \"gpt-6\"\ndeveloper_instructions = \"\"\"\nUse tabs.\n\"\"\"\n[tools]\nx = 1\n";
+        // Theirs, from their config.toml, or their own setting (which Codex reads in its place).
+        assert_eq!(launched(&[], crate::OwnSettings::Read(config), false).1, both("Use tabs.\n"));
+        for (own, theirs) in [
+            (&["-c", "developer_instructions=\"Be brief.\""][..], "Be brief."),
+            (&["--config=developer_instructions='Be brief.'"], "Be brief."),
+            (&["-c", "developer_instructions=Be brief, always."], "Be brief, always."),
+            (&["-c", "developer_instructions=\"first\"", "-c", "developer_instructions=\"Be brief.\""], "Be brief."),
+        ] {
+            let mut own = own.to_vec();
+            own.push("--search");
+            // Fresh, and taken up (`resume <thread>` after every option).
+            for conversation in [None, Some(Conversation::TakeUp { name: "thread-1" })] {
+                let (briefed, set, args) = launched_in(&own, crate::OwnSettings::Read(config), false, conversation);
+                assert!(briefed);
+                assert_eq!(set, both(theirs), "{own:?}");
+                let tail = if conversation.is_some() { "thread-1" } else { "--search" };
+                assert_eq!(args.last().map(String::as_str), Some(tail));
+            }
+        }
+        // None of theirs: the brief alone, as before.
+        assert_eq!(launched(&[], crate::OwnSettings::None, false).1, Some(toml_string("You are a worker.")));
+        // Theirs where they cannot be read: none of the launch's, theirs as they are.
+        for file in [
+            crate::OwnSettings::Unread,
+            crate::OwnSettings::Read("not = [toml"),
+            crate::OwnSettings::Read("developer_instructions = 1"),
+        ] {
+            let (briefed, set, _) = launched(&[], file, false);
+            assert_eq!((briefed, set), (false, None), "{file:?}");
+        }
+        // Left off under a batch shim: the member's own setting is passed on as it was.
+        let (briefed, set, args) =
+            launched(&["-c", "developer_instructions=\"Be brief.\""], crate::OwnSettings::None, true);
+        assert_eq!((briefed, set.as_deref()), (false, Some("\"Be brief.\"")));
+        assert!(args.windows(2).any(|pair| pair == ["-c", "developer_instructions=\"Be brief.\""]), "{args:?}");
+        // Past the command line's bound with theirs: left off, theirs as they are.
+        let huge = format!("developer_instructions=\"{}\"", "a".repeat(crate::ARGV_SAFE_BOUND));
+        let (briefed, set, _) = launched(&["-c", &huge], crate::OwnSettings::None, false);
+        assert_eq!((briefed, set.as_deref()), (false, Some(&huge["developer_instructions=".len()..])));
+        // Read their config's own setting where none of the member's is set, and its notify.
+        assert!(!has_user_notify(crate::OwnSettings::Read(config), &[]));
     }
 
     fn launch_in(cwd: &str, own: &[String]) -> LaunchSpec {
@@ -760,6 +844,7 @@ mod tests {
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
+            pre_turn: false,
         })
     }
 
@@ -838,8 +923,9 @@ mod tests {
         assert!(spec.args.windows(2).any(|w| w == ["-c", "developer_instructions=\"You are a worker.\""]));
         // Even without MCP, Codex receives `developer_instructions`.
         assert!(launch(None, &[], None).briefed);
-        // `developer_instructions` is owned by CF4 via `fixed_settings` so user args cannot override it.
-        assert!(Codex.pick_flags().fixed_settings.contains(&"developer_instructions"));
+        // A member's own `developer_instructions` follow the brief in the launch's
+        // (`instructions_after`): they never take its place.
+        assert!(Codex.pick_flags().merged.settings.contains(&"developer_instructions"));
         // Windows `.cmd`/`.bat` batch shims omit CLI brief and fall back to first-inbox delivery (`#14`).
         let shim = Codex.launch(&MemberLaunch {
             conversation: None,
@@ -856,6 +942,7 @@ mod tests {
             own_settings: crate::OwnSettings::None,
             via_batch_shim: true,
             specmint: None,
+            pre_turn: false,
         });
         assert!(!shim.briefed);
         assert_eq!(config(&shim, "developer_instructions"), None);
@@ -877,6 +964,7 @@ mod tests {
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
+            pre_turn: false,
         })
     }
 
@@ -970,6 +1058,7 @@ mod tests {
                     own_settings: crate::OwnSettings::None,
                     via_batch_shim: false,
                     specmint: None,
+                    pre_turn: false,
                 });
                 assert!(!spec.args.iter().any(|arg| arg.contains(secret)), "{:?}", spec.args);
                 assert!(!spec.args.iter().any(|arg| arg.contains("include_only")), "{:?}", spec.args);
@@ -1038,6 +1127,7 @@ mod tests {
                 own_settings: own,
                 via_batch_shim: false,
                 specmint: None,
+                pre_turn: false,
             })
         };
         let added = with_conv(crate::OwnSettings::None, &[]);
@@ -1067,12 +1157,12 @@ mod tests {
         assert_eq!(config(&launch(None, &[], None), "notify"), None);
         // own_settings resolves CODEX_HOME/config.toml else ~/.codex/config.toml.
         assert_eq!(
-            Codex.own_settings(&crate::HostEnv::empty(Path::new("/home/me"))),
+            Codex.own_settings(&crate::HostEnv::empty(Path::new("/home/me")), &[]),
             Some(Path::new("/home/me/.codex/config.toml").to_path_buf())
         );
         let lookup = |k: &str| (k == "CODEX_HOME").then(|| Path::new("/custom/codex").to_path_buf());
         assert_eq!(
-            Codex.own_settings(&crate::HostEnv::new(Path::new("/home/me"), &lookup)),
+            Codex.own_settings(&crate::HostEnv::new(Path::new("/home/me"), &lookup), &[]),
             Some(Path::new("/custom/codex/config.toml").to_path_buf())
         );
     }

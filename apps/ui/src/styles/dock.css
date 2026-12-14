@@ -110,7 +110,9 @@
    and `width`, which under border-box take in the padding, and so would the rows: the last
    row would go under the card's edge, the live prompt with it. */
 .terminal-wrap { position: relative; display: grid; grid-template-rows: minmax(0, 1fr); min-height: 0; min-width: 0; overflow: hidden; }
-.terminal-host { position: relative; min-height: 0; min-width: 0; padding: 4px 2px 2px 6px; box-sizing: content-box; overflow: hidden; }
+/* xterm stacks its scrollbar and helpers by number: kept to the terminal, they stay under what
+   floats over it (the task drawer, a peeked Board). */
+.terminal-host { position: relative; isolation: isolate; min-height: 0; min-width: 0; padding: 4px 2px 2px 6px; box-sizing: content-box; overflow: hidden; }
 .terminal-host[data-drop="over"]::after {
   content: "";
   position: absolute;

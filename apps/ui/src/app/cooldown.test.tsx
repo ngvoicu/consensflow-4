@@ -1158,7 +1158,9 @@ describe("why a task is in line", () => {
       member("fe1", { role: "frontend", model: "unrelated" }), pausedFable(),
       older("fe3", { role: "frontend", model: "small", cooldownReason: "repeated harness errors" }),
     ], false, [waiting]), { ...actions(), onOpenTask: open });
-    const short = row(page, "fe1").querySelector<HTMLButtonElement>(".card")!;
+    // Three primaries hold the slot: the card is in the line they share, on no member's row (BUC-02).
+    expect(page.querySelector("tr[data-member] .card")).toBeNull();
+    const short = page.querySelector<HTMLButtonElement>("tr.shared-queue .card")!;
     expect(short.textContent).toContain("Queued for standard frontend (after T-20)");
     expect(short.textContent).toContain("needs T-22");
     expect(short.querySelector(".card-resting")?.textContent).toBe("@fe2 · Model unavailable\n@fe3 · Paused after errors");

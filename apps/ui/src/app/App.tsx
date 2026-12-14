@@ -1,5 +1,6 @@
 import { type CSSProperties, Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { MemberView } from "../bindings/MemberView";
+import type { ProjectView } from "../bindings/ProjectView";
 import type { TaskView } from "../bindings/TaskView";
 import { ask } from "../host/board";
 import type { Link } from "../host/link";
@@ -14,7 +15,7 @@ import {
   type UpdatesApi,
 } from "../host/updates";
 import { InboxRead, type InboxShown } from "../state/inboxRead";
-import { BoardPage, BoardRailLinks, useApprovalReviews } from "./Board";
+import { BoardPage, BoardRailAttention, BoardRailLinks, useApprovalReviews } from "./Board";
 import { ChiefColumn } from "./ChiefColumn";
 import { BoardRailReports } from "./Cooldowns";
 import { InboxDialog, StackDialog } from "./Dialogs";
@@ -24,15 +25,17 @@ import { UpdatesDialog } from "./dialogs/UpdatesDialog";
 import { useBoard, useLatchedConnection, useLinkState, useProjects } from "./hooks";
 import { activeInboxItems, InboxBanner } from "./InboxBanner";
 import { waitingForYou } from "./lanes";
+import { foldsTo, peekPlacement } from "./layout";
 import { CounselColumn } from "./CounselColumn";
 import { MachineSwitcher } from "./MachineSwitcher";
 import { FoldButton, Icon, ICONS, Problem } from "./parts";
 import { AppSettingsDialog, DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RemoveProjectDialog, RenameDialog, type SettingsSection, SpecsDialog, TeamInboxDialog } from "./ProjectDialogs";
-import { isMenuKey, projectToShow, takesTasks } from "./projectForms";
+import { isMenuKey, projectsInFolder, projectsNamed, projectToShow, takesTasks } from "./projectForms";
 import { type Back, type ProjectAction, ProjectMenu } from "./ProjectMenu";
 import { TaskDrawer } from "./TaskDrawer";
 import { cardAsked, cardsOf } from "./TerminalCard";
 import { TerminalsColumn } from "./TerminalsColumn";
+import { inUse, useRailPeek } from "./useRailPeek";
 import { useWorkspaceLayout } from "./useWorkspaceLayout";
 import { showsUpdatesBanners, UpdatesBanner } from "./UpdatesBanner";
 
@@ -119,6 +122,11 @@ export function App({
   const [shownIn, setShownIn] = useState<Record<string, string[]>>({});
   const [reveal, setReveal] = useState<{ member: string; task: string | null; n: number } | null>(null);
   const [lit, setLit] = useState<string | null>(null);
+  // What is lit and what was gone to are one project's: its members' names are another's too.
+  useEffect(() => {
+    setLit(null);
+    setReveal(null);
+  }, [project]);
   const [openTask, setOpenTask] = useState<string | null>(null);
   const [dialog, setDialog] = useState<WindowDialog | null>(null);
   const [menu, setMenu] = useState<{ slug: string; x: number; y: number } | null>(null);
@@ -349,38 +357,31 @@ export function App({
   const { main, folds, present, resolved, gridTemplateColumns, resizing, setFocusedColumn, foldPanel, toggleWorkspaceColumn, unfoldColumn, dividerHandlers } =
     useWorkspaceLayout({ hasBoard: board !== null, hasCounsel: counsels.length > 0, hasShownTerminals });
 
-  // The rail and its floating list share one pointer boundary. ProjectMenu lives outside
-  // that boundary and keeps the list visible until it closes. Only a press changes the fold.
-  const [overProjects, setOverProjects] = useState(false);
-  const wasOnRail = useRef(false);
-  const dismissProjectsPeek = useCallback(() => {
-    setOverProjects(false);
-    if (document.activeElement?.closest(".projects")) {
-      document.querySelector<HTMLElement>(".sidebar .fold-icon")?.focus();
-    }
-  }, []);
-  const toggleProjects = () => {
-    wasOnRail.current = false;
-    setOverProjects(false);
-    foldPanel("projects");
-  };
+  const boardCol = resolved.find((c) => c.id === "board");
+  const terminalsCol = resolved.find((c) => c.id === "terminals");
+
+  // A folded panel is peeked at from its rail (`useRailPeek`), by a pointer that stays there: one
+  // that crosses the window's edge, or a rail between open columns, opens nothing. ProjectMenu
+  // lives outside the Projects rail and keeps the list up until it closes.
+  const projectsPeek = useRailPeek({ folded: folds.projects, panel: ".projects" });
+  // The Board floats under the task drawer, and stays up while it is typed in or asked about.
+  const boardPeek = useRailPeek({ folded: boardCol?.collapsed ?? false, panel: ".col-body", holds: inUse, under: ".drawer" });
+  const boardPeekAt = boardPeek.open ? peekPlacement(resolved, "board") : null;
+  // A task opened from the floating Board has its drawer in the Board's place.
+  const dismissBoardPeek = boardPeek.dismiss;
   useEffect(() => {
-    if (!overProjects) return;
-    const escape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented || document.querySelector('dialog[open], [role="menu"]')) return;
-      // Hover leaves focus where it was. Don't also send Escape to a terminal or drawer.
-      event.preventDefault();
-      event.stopPropagation();
-      dismissProjectsPeek();
-    };
-    document.addEventListener("keydown", escape, true);
-    return () => document.removeEventListener("keydown", escape, true);
-  }, [overProjects, dismissProjectsPeek]);
+    if (openTask !== null) dismissBoardPeek();
+  }, [openTask, dismissBoardPeek]);
 
   const current = projects?.find((one) => one.slug === project);
+  // Projects in one folder may go by one name: where a folder is shared, the slug is said too.
+  const folderPeers = (one: ProjectView) => projectsInFolder(projects ?? [], one.dir, one.slug);
+  const sharesFolder = (one: ProjectView) => folderPeers(one).length > 0;
+  const saidOf = (one: ProjectView) => (sharesFolder(one) ? `${one.name} (${one.slug})` : one.name);
+  const currentPeers = current ? folderPeers(current) : [];
   const focusProject = (slug: string) =>
     document.querySelector<HTMLElement>(
-      folds.projects && !overProjects ? ".sidebar .fold-icon" : `.project[data-slug="${CSS.escape(slug)}"] .project-select`,
+      folds.projects && !projectsPeek.open ? ".sidebar .fold-icon" : `.project[data-slug="${CSS.escape(slug)}"] .project-select`,
     )?.focus();
   const closeMenu = (back: Back) => {
     const slug = menu?.slug;
@@ -415,6 +416,7 @@ export function App({
     }
   };
   const ofDialog = dialog && "slug" in dialog ? projects?.find((one) => one.slug === dialog.slug) : undefined;
+  const ofMenu = menu ? projects?.find((one) => one.slug === menu.slug) : undefined;
   const task: TaskView | undefined = board?.tasks.find((one) => one.id === openTask);
   const waiting = board ? waitingForYou(board).inboxCount : 0;
 
@@ -487,9 +489,6 @@ export function App({
           .filter((one): one is TaskView => one !== undefined)
       : [];
 
-  const boardCol = resolved.find((c) => c.id === "board");
-  const terminalsCol = resolved.find((c) => c.id === "terminals");
-
   return (
     <div className="shell" data-projects={folds.projects ? "hidden" : "shown"}>
       <header className="command-bar">
@@ -537,6 +536,11 @@ export function App({
         ) : null}
         <div className="session-id">
           <h1>{current ? current.name : "No project"}</h1>
+          {current && currentPeers.length > 0 ? (
+            <span className="project-shared" title={`Shares this folder with ${projectsNamed(currentPeers)}: files and Git are shared, each board is its own`}>
+              {current.slug} · shared folder
+            </span>
+          ) : null}
           <span className="project-directory">{current?.dir}</span>
         </div>
         {note ? <span className="bar-note">{note}</span> : null}
@@ -628,36 +632,22 @@ export function App({
         </div>
       ) : null}
 
-      <nav
-        className="sidebar"
-        aria-label="Projects"
-        onPointerMove={(event) => {
-          if (!folds.projects || event.pointerType === "touch") return;
-          // Folding can fire pointerover under a stationary pointer. Require real movement,
-          // and after Escape on the rail wait for the pointer to leave it before peeking again.
-          if (!overProjects && !wasOnRail.current) setOverProjects(true);
-          wasOnRail.current = !(event.target as Element).closest(".projects");
-        }}
-        onPointerLeave={() => {
-          wasOnRail.current = false;
-          setOverProjects(false);
-        }}
-      >
+      <nav className="sidebar" aria-label="Projects" {...projectsPeek.rail}>
         <div className="panel-head">
           <h2 className="sidebar-title">Projects</h2>
-          <FoldButton pressed={!folds.projects} what="Projects" to="left" onClick={toggleProjects} />
+          <FoldButton pressed={!folds.projects} what="Projects" to="left" onClick={() => foldPanel("projects")} />
         </div>
         {folds.projects ? (
           <button
             type="button"
             className="col-rail-label"
-            onClick={toggleProjects}
+            onClick={() => foldPanel("projects")}
             title="Expand Projects"
           >
             Projects
           </button>
         ) : null}
-        <ul className="projects" hidden={folds.projects && !overProjects && !menu}>
+        <ul className="projects" hidden={folds.projects && !projectsPeek.open && !menu}>
           {projects?.map((one) => (
             <li
               key={one.slug}
@@ -672,11 +662,11 @@ export function App({
               <button
                 type="button"
                 className="project-select"
-                title={one.dir}
+                title={sharesFolder(one) ? `${one.slug} · ${one.dir}` : one.dir}
                 aria-current={one.slug === project ? "true" : undefined}
                 aria-haspopup="menu"
                 onClick={() => {
-                  if (folds.projects) dismissProjectsPeek();
+                  if (folds.projects) projectsPeek.dismiss();
                   setProject(one.slug);
                   setOpenTask(null);
                   setDialog(null);
@@ -691,6 +681,7 @@ export function App({
               >
                 <span className="project-name">{one.name}</span>
                 {one.description ? <span className="project-description">{one.description}</span> : null}
+                {sharesFolder(one) ? <span className="project-shared">{one.slug} · shared folder</span> : null}
               </button>
               <div className="project-tools">
                 {one.paused ? (
@@ -698,7 +689,7 @@ export function App({
                     <button
                       type="button"
                       className="quiet-button"
-                      aria-label={`Delete ${one.name}`}
+                      aria-label={`Delete ${saidOf(one)}`}
                       disabled={sidebarBusy === one.slug}
                       onClick={() => setDialog({ kind: "remove", slug: one.slug, fromMenu: false })}
                     >
@@ -707,7 +698,7 @@ export function App({
                     <button
                       type="button"
                       className="quiet-button"
-                      aria-label={`Resume ${one.name}`}
+                      aria-label={`Resume ${saidOf(one)}`}
                       // Known only for the project loaded here: others are refused by the host, in words.
                       disabled={sidebarBusy === one.slug || (board?.project.slug === one.slug && chief === null)}
                       title={board?.project.slug === one.slug && chief === null ? "Add a Chief in Project settings before resuming" : undefined}
@@ -720,7 +711,7 @@ export function App({
                   <button
                     type="button"
                     className="quiet-button"
-                    aria-label={`Close ${one.name}`}
+                    aria-label={`Close ${saidOf(one)}`}
                     title="End this project's terminals and pause it. Resume brings its team back."
                     disabled={sidebarBusy === one.slug}
                     onClick={() => void closeProjectFor(one.slug)}
@@ -804,6 +795,7 @@ export function App({
                   lit={chief !== null && lit === chief.name}
                   collapsed={col.collapsed}
                   autoRailed={col.autoRailed}
+                  foldsTo={foldsTo(resolved, "chief")}
                   reveal={reveal}
                   onToggle={() => toggleWorkspaceColumn(col)}
                   onFocusColumn={() => setFocusedColumn("chief")}
@@ -818,19 +810,27 @@ export function App({
                   data-column="board"
                   data-collapsed={boardCol?.collapsed ? "true" : undefined}
                   data-autorailed={boardCol?.autoRailed ? "true" : undefined}
+                  data-peek={boardPeekAt?.side}
+                  style={boardPeekAt ? ({ "--peek-width": `${boardPeekAt.width}px` } as CSSProperties) : undefined}
                   aria-label="Board"
-                  onFocusCapture={() => setFocusedColumn("board")}
+                  // The keyboard in a peeked Board, or back on its rail as the peek ends, chooses
+                  // no column: the others stay as wide as they are.
+                  onFocusCapture={() => {
+                    if (!boardPeek.open) setFocusedColumn("board");
+                  }}
+                  {...boardPeek.rail}
                 >
                   <div className="panel-head col-head">
                     <h2 className="col-title">Board</h2>
                     {present.length > 1 && boardCol ? (
-                      <FoldButton pressed={!boardCol.collapsed} what="Board" to="left" onClick={() => toggleWorkspaceColumn(boardCol)} />
+                      <FoldButton pressed={!boardCol.collapsed} what="Board" to={foldsTo(resolved, "board")} onClick={() => toggleWorkspaceColumn(boardCol)} />
                     ) : null}
                   </div>
                   {boardCol?.collapsed ? (
                     <button type="button" className="col-rail-label" onClick={() => toggleWorkspaceColumn(boardCol)} title="Expand Board">
                       Board
                       {board && !boardProblem ? <BoardRailLinks members={board.members} /> : null}
+                      {board && !boardProblem ? <BoardRailAttention members={board.members} /> : null}
                       {board && !boardProblem ? <BoardRailReports members={board.members} /> : null}
                     </button>
                   ) : null}
@@ -911,13 +911,14 @@ export function App({
         ) : null}
       </main>
 
-      {menu ? <ProjectMenu name={projects?.find((one) => one.slug === menu.slug)?.name ?? menu.slug} at={menu} onChoose={chosen} onClose={closeMenu} /> : null}
+      {menu ? <ProjectMenu name={ofMenu ? saidOf(ofMenu) : menu.slug} at={menu} onChoose={chosen} onClose={closeMenu} /> : null}
       {dialog?.kind === "rename" && ofDialog ? <RenameDialog bridge={link} project={ofDialog} onSaid={setSaid} onClose={closeDialog} /> : null}
       {dialog?.kind === "describe" && ofDialog ? <DescribeDialog bridge={link} project={ofDialog} onSaid={setSaid} onClose={closeDialog} /> : null}
       {dialog?.kind === "settings" && board && board.project.slug === dialog.slug ? (
         <ProjectSettingsDialog
           bridge={link}
           board={board}
+          projects={projects ?? []}
           onChanged={refresh}
           onRemove={() => setDialog({ kind: "remove", slug: board.project.slug, fromMenu: false })}
           onOpenSpecsDefaults={() => setDialog({ kind: "appSettings", section: "specs" })}
@@ -936,6 +937,7 @@ export function App({
         <RemoveProjectDialog
           bridge={link}
           project={ofDialog}
+          projects={projects ?? []}
           onRemoved={(words) => {
             const removedSlug = ofDialog.slug;
             setShownIn((was) => {
@@ -957,6 +959,7 @@ export function App({
       {dialog?.kind === "newProject" ? (
         <NewProjectDialog
           bridge={link}
+          existingProjects={projects ?? []}
           chooseFolder={isRemote ? undefined : chooseFolder}
           host={connectedHost}
           isRemote={isRemote}

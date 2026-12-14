@@ -5,10 +5,66 @@
 // streaming. It also adds the board's MCP server for this session, beside the person's own,
 // and, where the board keeps the conversation (CF4_BIN), tells the host the session each
 // `session_start` is in: Pi 1.9.0 reloads its extensions on `/new`, `/resume` and `/fork`
-// and starts the session again, with no event of its own for a switch.
+// and starts the session again, with no event of its own for a switch. For a Chief, a lead or a
+// Counsel (CF4_TURN), it hands each turn, as it starts, what changed of the team since the
+// session was last told (`cf4 session-role --turn`).
 // Nothing is saved, and none of the person's Pi settings are read or changed.
 import { spawn } from 'node:child_process'
 import { existsSync, readFileSync, renameSync, unlinkSync } from 'node:fs'
+
+// How long a turn waits for its team news: longer than cf4 gives itself (2 s) for asking the
+// board, writing the news and saying it was handed on, so that news cf4 says it handed on is
+// never dropped here for lateness.
+const TURN_NEWS_MS = 3000
+
+// The team news for the turn that starts (`cf4 session-role --turn`), as the text its answer
+// holds; nothing where there is none, or where cf4 is missing, fails, is slow or says what is no
+// answer. Never throws, and never keeps Pi waiting past TURN_NEWS_MS.
+const turnNews = (ctx) =>
+  new Promise((resolve) => {
+    const cf4 = process.env.CF4_BIN
+    if (!cf4 || !process.env.CF4_MEMBER) return resolve(undefined)
+    let settled = false
+    let child = null
+    const done = (content) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(typeof content === 'string' && content.length > 0 ? content : undefined)
+    }
+    const timer = setTimeout(() => {
+      try {
+        child?.kill()
+      } catch {}
+      done(undefined)
+    }, TURN_NEWS_MS)
+    try {
+      // The session, where it is kept, so that the board hears one begun anew first.
+      let event = {}
+      if (ctx?.sessionManager?.isPersisted?.() !== false) {
+        const id = ctx?.sessionManager?.getSessionId?.()
+        if (typeof id === 'string' && id.length > 0) event = { session_id: id }
+      }
+      child = spawn(cf4, ['session-role', '--turn'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true })
+      let out = ''
+      child.stdout?.setEncoding?.('utf8')
+      child.stdout?.on('data', (chunk) => {
+        out += chunk
+      })
+      child.on('error', () => done(undefined))
+      child.on('close', () => {
+        try {
+          done(JSON.parse(out)?.hookSpecificOutput?.additionalContext)
+        } catch {
+          done(undefined)
+        }
+      })
+      child.stdin?.on('error', () => {})
+      child.stdin?.end(JSON.stringify(event))
+    } catch {
+      done(undefined)
+    }
+  })
 
 // Tells the host the session `ctx` is in (`cf4 session-role --quiet`), and waits for nothing:
 // whatever comes of it, Pi goes on.
@@ -77,6 +133,15 @@ export default function consensflowDoor(pi) {
     if (!timer) timer = setInterval(handIn, 200)
     tellTheSession(ctx)
   })
+  if (process.env.CF4_TURN === '1') {
+    // Pi 1.9.1's `before_agent_start` (its docs/extensions.md): a returned message is added to
+    // the run and sent to the model; `display: false` leaves it off the screen.
+    pi.on('before_agent_start', async (_event, ctx) => {
+      const content = await turnNews(ctx ?? context)
+      if (!content) return undefined
+      return { message: { customType: 'consensflow-team', content, display: false } }
+    })
+  }
   pi.on('session_shutdown', () => {
     if (timer) clearInterval(timer)
     timer = null

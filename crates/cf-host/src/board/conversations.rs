@@ -402,6 +402,10 @@ impl BoardRuntime {
             self.on_session_switched(key, &name);
             self.announce(member.id);
             self.wake.notify_one();
+        } else {
+            // Written down after its pane was told the team: a start on it again has seen that
+            // team (`BCC-05`).
+            self.team_told_kept(key);
         }
         drop(turn);
         if let Some(copy) = old.filter(|_| archived) {
@@ -456,9 +460,10 @@ impl BoardRuntime {
     /// name: Codex paused mid-turn before `-c notify` fires, or the person kept their own
     /// `notify`; Muse Code on Windows, where no `SessionStart` hook is added. Whose a session is
     /// is the adapter's to say ([`cf_harness::scan::SessionOwner`]): by the folder it runs in,
-    /// unsure while another unnamed terminal of the harness runs in the same project; or by the
-    /// harness's process, exact anywhere on the host. A name heard from the agent, or from its
-    /// hook, always wins. Says whether there is nothing more to look for.
+    /// unsure while another unnamed terminal of the harness runs in the same folder (across all
+    /// projects sharing that folder); or by the harness's process, exact anywhere on the host. A
+    /// name heard from the agent, or from its hook, always wins. Says whether there is nothing
+    /// more to look for.
     pub(super) fn discover_session(
         &self,
         key: PaneKey,
@@ -478,9 +483,19 @@ impl BoardRuntime {
             return true;
         }
         let Ok(Some(project)) = ledger.project(member.project_id) else { return true };
-        // Who else may own a session found: the project's members, or anyone's on the host.
+        let cwd = cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
+        // Who else may own a session found: the members of every project in this very folder
+        // (several boards may share one), or anyone's on the host.
         let in_reach: Option<HashSet<i64>> = match scan.owner {
-            SessionOwner::Cwd => Some(ledger.members(project.id).unwrap_or_default().iter().map(|m| m.id).collect()),
+            SessionOwner::Cwd => {
+                let Ok(boards) = self.boards_in_folder(&project.dir) else { return false };
+                let mut members = HashSet::new();
+                for other in &boards {
+                    let Ok(of) = ledger.members(other.id) else { return false };
+                    members.extend(of.into_iter().map(|m| m.id));
+                }
+                Some(members)
+            }
             SessionOwner::Pid => None,
         };
         // Its pane and the other live terminals of the harness within reach, under `slots()`,
@@ -508,7 +523,6 @@ impl BoardRuntime {
         let others_unnamed = others
             .iter()
             .any(|(other, task_id)| ledger.conversation_of(other.member, *task_id).ok().flatten().is_none());
-        let cwd = cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
         let owner = match scan.owner {
             SessionOwner::Cwd => crate::history::Owner::Cwd(&cwd),
             SessionOwner::Pid => crate::history::Owner::Pid(
@@ -542,10 +556,22 @@ impl BoardRuntime {
             Ok(true)
         });
         if matches!(saved, Ok(true)) {
-            if let Some(live) =
-                self.slots().get_mut(&key).and_then(|s| s.live.as_mut()).filter(|l| l.launched_at_ms == launched_at_ms)
+            let still_running = match self
+                .slots()
+                .get_mut(&key)
+                .and_then(|s| s.live.as_mut())
+                .filter(|l| l.launched_at_ms == launched_at_ms)
             {
-                live.telling.session(&session_id);
+                Some(live) => {
+                    live.telling.session(&session_id);
+                    true
+                }
+                None => false,
+            };
+            // Found after its pane was told the team: a start on it again has seen that team
+            // (`BCC-05`).
+            if still_running {
+                self.team_told_kept(key);
             }
             return true;
         }

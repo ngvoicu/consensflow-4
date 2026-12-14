@@ -25,7 +25,11 @@ const FLAGS: &[Flag] = &[
         flag: "-c mcpServers.cf-board={\"command\",\"args\",\"env\":{\"<NAME>\":\"${<NAME>}\"}}",
         why: "the board's MCP server for this run, beside the person's own: this run's alone, \
               and the way Muse Code hands the board its session's id. The team member's pass is \
-              handed to it by name, as a whole `${VAR}` value, not written out",
+              handed to it by name, as a whole `${VAR}` value, not written out. On Windows, where \
+              Muse Code runs a hook's command through cmd.exe with no word quoted, the run has no \
+              hooks: the agent reads its role with its first inbox read, and a Chief's, a lead's or \
+              a Counsel's team is told with that read, and what changed of it with each read after, \
+              not before a turn the person starts by typing",
     },
     Flag {
         flag: "--yolo",
@@ -48,8 +52,24 @@ const FLAGS: &[Flag] = &[
               Muse Code takes hooks for a run in place of the person's, and numbers the blocks of \
               the hooks that printed, so the board's keeps the first. Not on Windows, nor where \
               the person's hooks cannot be read, nor for a role past what a hook may print: the \
-              agent then reads its role with its first inbox. The team member's own -c hooks is \
-              dropped",
+              agent then reads its role with its first inbox. The team member's own -c hooks (or \
+              -c hooks.<event>) for the run stand in for those of their settings.json, as Muse \
+              Code reads them, with the board's put first; where the board adds none, they are \
+              passed on as they are",
+    },
+    #[cfg(not(windows))]
+    Flag {
+        flag: "-c hooks={\"UserPromptSubmit\":[<the board's>, <the person's own>…], …}",
+        why: "for a Chief, a lead or a Counsel: a hook put before the person's own that runs `cf4 \
+              session-role --turn` as each turn starts, and hands the turn what changed of the team \
+              since its conversation was last told (the whole team, the first time), whether the \
+              person typed or the board did. It asks the board nothing between turns, so an idle \
+              member stays idle. Muse Code 1.4.28 hands the hook's `additionalContext` to its \
+              model with the turn: seen in what it sends its model's service, caught on this \
+              machine, at each turn, in its terminal and after `muse resume`; not yet in a run on \
+              a live account. Not on Windows, nor where the person's hooks cannot be read; news \
+              past what a hook may print (16,000 bytes, under Muse Code's 16,384) is not printed: \
+              the team is then told with the next inbox read",
     },
     Flag { flag: "--model <model>", why: "only when the team member names a model" },
     Flag {
@@ -380,9 +400,14 @@ impl Harness for Muse {
             effort: &["--reasoning-effort", "--effort"],
             setting: &["-c", "--config"],
             effort_setting: Some("reasoning_effort"),
-            fixed: &["--approval-mode", "--permission-profile"],
-            fixed_flags: &["--yolo", "--disable-approval", "--trust-workspace"],
-            fixed_settings: &["hooks"],
+            fixed: crate::pick::Options {
+                valued: &["--approval-mode", "--permission-profile"],
+                flags: &["--yolo", "--disable-approval", "--trust-workspace"],
+                ..Default::default()
+            },
+            // Muse Code refuses a `hooks` set twice, or with one of its events: theirs are merged
+            // with the board's (`run_hooks`).
+            merged: crate::pick::Options { settings: &["hooks"], ..Default::default() },
             ..Default::default()
         }
     }
@@ -425,7 +450,7 @@ impl Harness for Muse {
     }
     /// `muse/settings.json` in the person's config folder: its hooks are read at each launch and
     /// carried in the run's. Not on Windows, where no hook is added.
-    fn own_settings(&self, env: &crate::HostEnv<'_>) -> Option<std::path::PathBuf> {
+    fn own_settings(&self, env: &crate::HostEnv<'_>, _own_args: &[String]) -> Option<std::path::PathBuf> {
         (!cfg!(windows)).then(|| env.config_home().join("muse").join("settings.json"))
     }
 
@@ -461,23 +486,30 @@ impl Harness for Muse {
         // The member's role (and startup session-id capture), by the run's hooks. When the role
         // brief exceeds Muse's 16 KB hook ceiling, fall back to a quiet capture-only hook so the
         // session ID is still recorded on `SessionStart` while the brief arrives on first inbox.
+        // A member's own `-c hooks` are among the run's, and go from its own arguments: Muse
+        // Code refuses `hooks` set twice, or with one of its events.
         let role_file = member.launch_dir.join("role.md");
         let mut files = Vec::new();
         let mut briefed = false;
-        if let Some(hooks) = role_hooks(member, &role_file) {
+        let flags = self.pick_flags();
+        let (own_hooks, without_hooks) = crate::pick::take_out(&flags, &flags.merged, member.args);
+        let mut own_args = member.args;
+        if let Some(hooks) = role_hooks(member, &role_file, &own_hooks) {
             args.extend(["-c".to_owned(), format!("hooks={hooks}")]);
             files.push(crate::LaunchFile { path: role_file, contents: member.role_brief.to_owned() });
             briefed = true;
-        } else if kept {
-            if let Some(hooks) = quiet_capture_hooks(member) {
+            own_args = &without_hooks;
+        } else if kept || member.pre_turn {
+            if let Some(hooks) = quiet_capture_hooks(member, &own_hooks) {
                 args.extend(["-c".to_owned(), format!("hooks={hooks}")]);
+                own_args = &without_hooks;
             }
         }
         // Without asking first (and so with the folder trusted), always: a member's own mode
         // is dropped before the launch (`pick_flags`).
         args.push("--yolo".to_owned());
         let disable = "--disable-request-user-input";
-        if member.board_only_ask && !member.args.iter().take_while(|arg| *arg != "--").any(|arg| arg == disable) {
+        if member.board_only_ask && !own_args.iter().take_while(|arg| *arg != "--").any(|arg| arg == disable) {
             args.push(disable.to_owned());
         }
         if let Some(model) = member.model {
@@ -497,9 +529,9 @@ impl Harness for Muse {
             Some(crate::Conversation::TakeUp { name }) => {
                 args.push("resume".to_owned());
                 args.push(name.to_owned());
-                args.extend(options_only(member.args));
+                args.extend(options_only(own_args));
             }
-            _ => args.extend(member.args.iter().cloned()),
+            _ => args.extend(own_args.iter().cloned()),
         }
 
         LaunchSpec {
@@ -516,15 +548,61 @@ impl Harness for Muse {
 }
 
 /// The run's hooks: the board's, which prints the member's role as a session of the terminal
-/// starts, first, and the person's own after it. None on Windows, where Muse Code runs a hook's
-/// command through cmd.exe with no word quoted (ConsensFlow 3); for a role past what a hook may
-/// print; or where the person's hooks cannot be carried as they are.
-fn role_hooks(member: &MemberLaunch<'_>, role_file: &std::path::Path) -> Option<serde_json::Value> {
+/// starts, first, and the person's own after it; and for a Chief, a lead or a Counsel, the
+/// board's that hands each turn what changed of its team as it starts ([`turn_hook`]). None on
+/// Windows, where Muse Code runs a hook's command through cmd.exe with no word quoted
+/// (ConsensFlow 3); for a role past what a hook may print; or where the person's hooks cannot be
+/// carried as they are ([`run_hooks`]).
+fn role_hooks(
+    member: &MemberLaunch<'_>,
+    role_file: &std::path::Path,
+    own_hooks: &[crate::pick::Taken],
+) -> Option<serde_json::Value> {
     if cfg!(windows) || crate::session_role::answer(member.role_brief).len() > crate::session_role::ANSWER_MOST {
         return None;
     }
-    let group = crate::session_role::group(member.cf4, role_file);
-    crate::session_role::hooks_only_with(member.own_settings, group, true, false)
+    let mut groups = vec![("SessionStart", crate::session_role::group(member.cf4, role_file))];
+    groups.extend(turn_hook(member));
+    run_hooks(member, own_hooks, groups)
+}
+
+/// The board's `groups`, each put first among the person's hooks of its event: those of their
+/// settings.json, or the member's own for the run (`-c hooks=…` in place of them all,
+/// `-c hooks.<event>=…` in place of that event's), as Muse Code 1.4.28 reads them. None where
+/// theirs cannot be read so (their settings.json unread, or a hook of the member's own that is
+/// no JSON): the member's own are then passed on as they are.
+fn run_hooks(
+    member: &MemberLaunch<'_>,
+    own_hooks: &[crate::pick::Taken],
+    groups: Vec<(&str, serde_json::Value)>,
+) -> Option<serde_json::Value> {
+    let mut hooks = crate::session_role::own_object(member.own_settings, false)?.remove("hooks");
+    for own in own_hooks {
+        let value: serde_json::Value = serde_json::from_str(own.value.as_deref()?).ok()?;
+        match own.name.strip_prefix("hooks.") {
+            None => hooks = Some(value),
+            Some(event) => {
+                let mut events = match hooks.take() {
+                    None | Some(serde_json::Value::Null) => serde_json::Map::new(),
+                    Some(serde_json::Value::Object(events)) => events,
+                    Some(_) => return None,
+                };
+                events.insert(event.to_owned(), value);
+                hooks = Some(events.into());
+            }
+        }
+    }
+    crate::session_role::with_groups(hooks, groups, true).map(serde_json::Value::Object)
+}
+
+/// The `UserPromptSubmit` hook (`cf4 session-role --turn`) of a launch that asks for one
+/// (`MemberLaunch::pre_turn`, `BCC-05`): Muse Code 1.4.28 hands a hook's
+/// `hookSpecificOutput.additionalContext` to its model with the turn (seen on the wire).
+fn turn_hook(member: &MemberLaunch<'_>) -> Option<(&'static str, serde_json::Value)> {
+    if !member.pre_turn {
+        return None;
+    }
+    Some(("UserPromptSubmit", crate::session_role::turn_group(member.cf4, false)?))
 }
 
 /// Maximum bytes read from `.muse-version` beside the Muse launcher (a version line is ~15 bytes).
@@ -601,13 +679,15 @@ pub fn pinned_binary(launcher: &std::path::Path, windows: bool) -> Option<std::p
 }
 
 /// Quiet SessionStart hook used when the role brief is past Muse's hook output ceiling so
-/// `session_id` is still captured at startup without touching the user's settings file.
-fn quiet_capture_hooks(member: &MemberLaunch<'_>) -> Option<serde_json::Value> {
+/// `session_id` is still captured at startup without touching the user's settings file; with the
+/// turn's hook where the launch asks for one ([`turn_hook`]).
+fn quiet_capture_hooks(member: &MemberLaunch<'_>, own_hooks: &[crate::pick::Taken]) -> Option<serde_json::Value> {
     if cfg!(windows) {
         return None;
     }
-    let group = crate::session_role::quiet_group(member.cf4, false)?;
-    crate::session_role::hooks_only_with(member.own_settings, group, true, false)
+    let mut groups = vec![("SessionStart", crate::session_role::quiet_group(member.cf4, false)?)];
+    groups.extend(turn_hook(member));
+    run_hooks(member, own_hooks, groups)
 }
 
 #[cfg(test)]
@@ -637,6 +717,7 @@ mod tests {
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
+            pre_turn: false,
         })
     }
 
@@ -723,6 +804,7 @@ mod tests {
                 own_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
                 specmint: None,
+                pre_turn: false,
             })
             .args;
         but_hooks(&args)
@@ -779,8 +861,8 @@ mod tests {
         let plain = launch(None, &[]);
         assert_eq!(plain.program, "muse");
         assert_eq!(but_hooks(&plain.args), ["--yolo"]);
-        // A member's own word on how it asks, or on the folder's trust, is dropped before the
-        // launch: it never asks.
+        // A member's own word on how it asks, or on the folder's trust, is kept as it was given
+        // (`m-3434`), and dropped from its launch: it never asks.
         for own in [
             vec!["--approval-mode", "never", "--verbose"],
             vec!["--approval-mode=on-request", "--verbose"],
@@ -788,7 +870,8 @@ mod tests {
             vec!["--yolo", "--disable-approval", "--trust-workspace", "--verbose"],
         ] {
             let own: Vec<String> = own.into_iter().map(str::to_owned).collect();
-            assert_eq!(Muse.own_pick(&own).rest, ["--verbose"], "{own:?}");
+            assert_eq!(Muse.own_pick(&own).rest, own);
+            assert_eq!(Muse.drop_fixed(&own), ["--verbose"], "{own:?}");
         }
         let with_its_own = launch(Some("muse-spark-1.3"), &["--verbose".to_owned()]);
         assert_eq!(but_hooks(&with_its_own.args), ["--yolo", "--model", "muse-spark-1.3", "--verbose"]);
@@ -822,6 +905,7 @@ mod tests {
                 own_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
                 specmint: None,
+                pre_turn: false,
             })
         };
         let from = ("CF4_SESSION_FROM".to_owned(), "MUSE_SESSION_ID".to_owned());
@@ -865,6 +949,7 @@ mod tests {
             own_settings,
             via_batch_shim: false,
             specmint: None,
+            pre_turn: false,
         })
     }
 
@@ -884,7 +969,7 @@ mod tests {
         // goes first, so that its block is the same one each time, written over when the
         // conversation is taken up again (ConsensFlow 3 found it so on 1.4.13).
         assert_eq!(
-            Muse.own_settings(&crate::HostEnv::empty(Path::new("/home/me"))),
+            Muse.own_settings(&crate::HostEnv::empty(Path::new("/home/me")), &[]),
             Some(std::path::PathBuf::from("/home/me/.config/muse/settings.json"))
         );
         let his = r#"{"schema_version":1,"hooks":{"SessionStart":[{"matcher":"","hooks":[{"type":"command","command":"his"}]}],"Stop":[{"hooks":[{"type":"command","command":"his stop"}]}]}}"#;
@@ -911,9 +996,72 @@ mod tests {
         // None of the person's: the board's alone.
         let alone = launch_own(crate::OwnSettings::None, "You are a worker.");
         assert_eq!(hooks_of(&alone).unwrap()["SessionStart"].as_array().unwrap().len(), 1);
-        // A member's own hooks for the run would take the place of these: dropped.
+        // A member's own hooks for the run are kept with its arguments, for the launch to merge.
         let own: Vec<String> = ["-c", "hooks={}", "--verbose"].map(str::to_owned).to_vec();
-        assert_eq!(Muse.own_pick(&own).rest, ["--verbose"]);
+        assert_eq!(Muse.drop_fixed(&own), own);
+    }
+
+    /// `m-3430` L5, `m-3461`: a member's own hooks for the run (`-c hooks=` in place of all of
+    /// their settings.json's, `-c hooks.<event>=` in place of that event's, as Muse Code reads
+    /// them) are the run's, with the board's role, capture and turn (`BCC-05`) hooks put first,
+    /// fresh or taken up: one `-c hooks` in all. Where the board adds none, or theirs are no
+    /// JSON, theirs are passed on as they were given.
+    #[cfg(unix)]
+    #[test]
+    fn a_members_own_hooks_for_the_run_are_the_runs_with_the_boards_put_first() {
+        let hook = |command: &str| serde_json::json!({ "hooks": [{ "type": "command", "command": command }] });
+        let settings =
+            serde_json::json!({ "hooks": { "SessionStart": [hook("his start")], "Stop": [hook("his stop")] } })
+                .to_string();
+        let launched = |own: &[String], role_brief: &str, conversation, pre_turn| {
+            Muse.launch(&MemberLaunch {
+                own_settings: crate::OwnSettings::Read(&settings),
+                role_brief,
+                conversation,
+                pre_turn,
+                cf4: Path::new("/bin/cf4"),
+                launch_dir: Path::new("/launch/w1"),
+                ..crate::tests::member_launch(own, false)
+            })
+        };
+        let words = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect::<Vec<String>>();
+        let mine = hook("my prompt").to_string();
+        let one_event = words(&["-c", &format!("hooks.UserPromptSubmit=[{mine}]"), "--verbose"]);
+        let all = words(&["--config", &format!("hooks={{\"Stop\":[{}]}}", hook("my stop")), "--verbose"]);
+        let ours = |hooks: &serde_json::Value, event: &str| {
+            hooks[event][0]["hooks"][0]["command"].as_str().unwrap_or_default().to_owned()
+        };
+        for conversation in [None, Some(crate::Conversation::TakeUp { name: "s-1" })] {
+            for role_brief in ["You are the Chief.", &"x".repeat(crate::session_role::ANSWER_MOST)] {
+                let spec = launched(&one_event, role_brief, conversation, true);
+                let hooks = hooks_of(&spec).unwrap();
+                assert_eq!(spec.args.iter().filter(|arg| arg.starts_with("hooks")).count(), 1, "{:?}", spec.args);
+                assert!(ours(&hooks, "SessionStart").starts_with("'/bin/cf4' session-role"), "{hooks}");
+                assert_eq!(hooks["SessionStart"][1], hook("his start"));
+                assert_eq!(
+                    hooks["UserPromptSubmit"],
+                    serde_json::json!([hooks["UserPromptSubmit"][0].clone(), hook("my prompt")])
+                );
+                assert_eq!(ours(&hooks, "UserPromptSubmit"), "'/bin/cf4' session-role --turn");
+                assert_eq!(hooks["Stop"], serde_json::json!([hook("his stop")]));
+                assert_eq!(spec.args.last().map(String::as_str), Some("--verbose"));
+            }
+            let spec = launched(&all, "You are a worker.", conversation, false);
+            let hooks = hooks_of(&spec).unwrap();
+            assert_eq!(spec.args.iter().filter(|arg| arg.starts_with("hooks")).count(), 1, "{:?}", spec.args);
+            assert_eq!(hooks["SessionStart"].as_array().map(Vec::len), Some(1), "{hooks}");
+            assert_eq!(hooks["Stop"], serde_json::json!([hook("my stop")]));
+        }
+        // The board adds none (a role past a hook's answer, nothing kept, no turn's hook), or
+        // theirs are no JSON: theirs as they were given.
+        let long = "x".repeat(crate::session_role::ANSWER_MOST);
+        let spec = launched(&one_event, &long, None, false);
+        assert_eq!(hooks_of(&spec), None);
+        assert_eq!(spec.args[spec.args.len() - 3..], one_event);
+        let odd = words(&["-c", "hooks.Stop=not json", "--verbose"]);
+        let spec = launched(&odd, "You are a worker.", None, false);
+        assert!(!spec.briefed);
+        assert_eq!(spec.args[spec.args.len() - 3..], odd);
     }
 
     #[test]
@@ -949,6 +1097,7 @@ mod tests {
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
+            pre_turn: false,
         });
         assert!(!kept_long.briefed);
         assert!(kept_long.files.is_empty());
@@ -962,6 +1111,51 @@ mod tests {
                 }))
             );
         }
+    }
+
+    /// `BCC-05`: a Chief's, a lead's or a Counsel's own terminal (`pre_turn`) gets a
+    /// UserPromptSubmit hook, `cf4 session-role --turn`, put before the person's own, beside the
+    /// role's SessionStart hook; and beside the quiet capture where the role is past a hook's
+    /// answer, kept conversation or not.
+    #[cfg(unix)]
+    #[test]
+    fn a_standing_seats_run_hands_each_turn_its_team_news_before_the_persons_own_hooks() {
+        let turn = serde_json::json!({ "matcher": "", "hooks": [{ "type": "command", "command": "'/bin/cf4' session-role --turn", "timeout": 5 }] });
+        let his_prompt = serde_json::json!({ "hooks": [{ "type": "command", "command": "his prompt" }] });
+        let his = r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"his prompt"}]}]}}"#;
+        let standing = |own, role_brief: &str, conversation| {
+            Muse.launch(&MemberLaunch {
+                own_settings: own,
+                role_brief,
+                conversation,
+                pre_turn: true,
+                cf4: Path::new("/bin/cf4"),
+                launch_dir: Path::new("/launch/w1"),
+                ..crate::tests::member_launch(&[], false)
+            })
+        };
+        let briefed = standing(crate::OwnSettings::Read(his), "You are the Chief.", None);
+        let hooks = hooks_of(&briefed).unwrap();
+        assert_eq!(hooks["UserPromptSubmit"], serde_json::json!([turn.clone(), his_prompt]));
+        assert_eq!(hooks["SessionStart"][0]["hooks"][0]["command"], "'/bin/cf4' session-role '/launch/w1/role.md'");
+        assert!(briefed.briefed);
+        let long = "x".repeat(crate::session_role::ANSWER_MOST);
+        for conversation in [None, Some(crate::Conversation::New { name: "ignored" })] {
+            let spec = standing(crate::OwnSettings::None, &long, conversation);
+            assert!(!spec.briefed);
+            assert_eq!(
+                hooks_of(&spec),
+                Some(serde_json::json!({
+                    "SessionStart": [
+                        { "matcher": "", "hooks": [{ "type": "command", "command": "'/bin/cf4' session-role --quiet", "timeout": 5 }] },
+                    ],
+                    "UserPromptSubmit": [turn.clone()],
+                })),
+                "{conversation:?}"
+            );
+        }
+        // What cannot be carried is not replaced: the team is told with the next read.
+        assert_eq!(hooks_of(&standing(crate::OwnSettings::Unread, "You are the Chief.", None)), None);
     }
 
     #[test]

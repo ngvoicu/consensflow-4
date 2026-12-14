@@ -14,7 +14,10 @@ use cf_proto::{BoardCall, BoardReply, MemberRole, ProgramState, Tier};
 
 use super::*;
 
+mod attention;
 mod auto_answer;
+#[cfg(unix)]
+mod bcc;
 mod counsel;
 mod delivery;
 mod error_streaks;
@@ -23,11 +26,13 @@ mod global_rules;
 mod held_assignment;
 mod history;
 mod move_receipts;
+mod own_args;
 mod projects;
 #[cfg(unix)]
 mod quota_records;
 mod recovery;
 mod sessions;
+mod team_news;
 #[cfg(unix)]
 mod teardown;
 mod terminals;
@@ -144,7 +149,8 @@ pub(super) fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> L
         role_in_harness: true,
         brief_revision: 0,
         launch_revision: 0,
-        roster_snapshot: BTreeMap::new(),
+        team_told: None,
+        team_offered: None,
         has_read: false,
         healthy_turns: 0,
         had_person_input: false,

@@ -903,3 +903,33 @@ fn a_counsel_draft_about_a_task_waits_through_its_cancel_or_delete_and_is_brough
         assert!(ledger.pending_approvals(demo.project.id).unwrap().is_empty(), "{ends:?}");
     }
 }
+
+/// `BCC-04`: an unfinished task names its cancelled needs, and no other, alone and in a batch
+/// alike, a batch without the need itself included; one cancelled names none. Who owns it is
+/// `task show`'s to say, never a view's.
+#[test]
+fn an_unfinished_tasks_cancelled_needs_are_shown_alone_and_batched_alike() {
+    let demo = demo();
+    let (board, project, chief) = (&demo.board, &demo.project, &demo.chief);
+    let need = given(&demo);
+    let kept = board.task_new(chief, project, "Kept", "").unwrap();
+    let backlog = board.task_new_with_needs(chief, project, "Backlog", "", &[need.id, kept.id], None).unwrap();
+    let lined = board.task_new_given_as(chief, project, "Lined", "", "w1", None, &[need.id], None).unwrap();
+    assert_eq!(lined.state, TaskState::Lined);
+    board.task_cancel(chief, project, need.id, None).unwrap();
+    let shown = |task: &Task| {
+        let now = board.reread(task.id).unwrap();
+        let alone = board.task_view(&now).unwrap();
+        let tasks = board.ledger().tasks(project.id).unwrap();
+        let batched = board.task_views(project.id, &tasks).unwrap();
+        assert_eq!(batched.iter().find(|view| view.id == alone.id), Some(&alone));
+        assert_eq!(board.task_views(project.id, std::slice::from_ref(&now)).unwrap(), std::slice::from_ref(&alone));
+        assert_eq!((alone.owner.as_deref(), alone.caller_owns), (None, false));
+        alone.cancelled_needs
+    };
+    assert_eq!(shown(&backlog), [task_label(need.id)]);
+    assert_eq!(shown(&lined), [task_label(need.id)]);
+    assert!(shown(&kept).is_empty());
+    board.task_cancel(chief, project, backlog.id, None).unwrap();
+    assert!(shown(&backlog).is_empty());
+}

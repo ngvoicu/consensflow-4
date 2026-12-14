@@ -517,8 +517,13 @@ mod tests {
                     "coordinator_attention_body lead",
                     coordinator_attention_body(MemberRole::Lead, "lead1", "error", said, has_backup),
                 );
+                add(
+                    "coordinator_turn_failed_body lead",
+                    coordinator_turn_failed_body(MemberRole::Lead, "lead1", said, has_backup),
+                );
             }
         }
+        add("coordinator_later_turn_line lead", coordinator_later_turn_line(MemberRole::Lead, "lead1"));
         add("moved_question_answer", moved_question_answer("m-1", "w1", "T-1", "which?", "this"));
         add("rework_body", rework_body("T-1", "change it"));
         add("read_after_all_body", read_after_all_body("w1", MemberRole::Worker, Some("T-1")));
@@ -529,6 +534,8 @@ mod tests {
         add("own_hands_note off", own_hands_note(false, Some(".specs")));
         let lines = ["+ @w2: worker (standard) on pi".to_owned(), "- @r1: reviewer (light) on codex".to_owned()];
         add("team_changed_body", team_changed_body(&lines, Some(&[MemberRole::Chief, MemberRole::Worker])));
+        let team = ["@chief: chief on claude".to_owned(), "@w2: worker (standard) on pi".to_owned()];
+        add("team_now_body", team_now_body(&team, Some(&[MemberRole::Chief, MemberRole::Worker])));
         for on in [false, true] {
             let effective =
                 cf_proto::EffectiveSpecs { on, folder: ".specs".to_owned(), variant: cf_proto::SpecVariant::Core };
@@ -790,6 +797,44 @@ mod tests {
             assert!(chief.contains("cf4 screen chief"), "{chief}");
             assert!(!chief.contains("Switch @chief to its backup"), "{chief}");
         }
+    }
+
+    /// A failed turn is said as one: what the harness said, word for word, that its work may be
+    /// stalled, and how to have it continue; no claim that it cannot continue, nor that it will by
+    /// itself. A block still says it cannot continue. A later turn is told as no more than that.
+    #[test]
+    fn a_failed_turn_keeps_the_harness_error_and_says_how_to_have_it_continue() {
+        let said = "API Error: 404 {\"type\":\"error\",\"error\":{\"type\":\"not_found_error\"}}";
+        for role in [MemberRole::Chief, MemberRole::Counsel, MemberRole::Lead] {
+            for has_backup in [true, false] {
+                let failed = coordinator_turn_failed_body(role, "c1", Some(said), has_backup);
+                assert!(failed.contains(&format!("What its harness said:\n> {said}\n")), "{failed}");
+                assert!(failed.contains(" hit a harness error, and its work may be stalled.\n"), "{failed}");
+                assert!(failed.contains(" continue or retry") && failed.contains("If the error persists, "));
+                assert!(!failed.contains("cannot continue") && !failed.contains("may go through"), "{failed}");
+                let blocked = coordinator_attention_body(role, "c1", "quota reached", Some("429"), has_backup);
+                assert!(blocked.contains("cannot continue (quota reached)."), "{blocked}");
+                assert!(!blocked.contains("If the error persists"), "{blocked}");
+            }
+        }
+        let lead = coordinator_turn_failed_body(MemberRole::Lead, "lead1", None, true);
+        assert_eq!(
+            lead,
+            "Coordinator needs attention: Lead lead1 hit a harness error, and its work may be stalled. Write to \
+             @lead1 on the board to have it continue or retry, or ask the user to inspect its terminal. If the \
+             error persists, switch @lead1 to its backup, or ask the user to switch its harness or model."
+        );
+        let chief = coordinator_turn_failed_body(MemberRole::Chief, "chief", None, false);
+        assert_eq!(
+            chief,
+            "Coordinator needs attention: The Chief (chief) hit a harness error, and its work may be stalled. \
+             Open its terminal (cf4 screen chief) and tell it to continue or retry. If the error persists, switch \
+             its harness/model with: cf4 team switch chief --harness <harness> --model <model>."
+        );
+        assert_eq!(
+            coordinator_later_turn_line(MemberRole::Chief, "chief"),
+            "Update: The Chief (chief) later completed a turn."
+        );
     }
 
     /// The person's notes on a terminal that waits on a prompt say whose, on which task, what it
@@ -1146,6 +1191,52 @@ mod tests {
                     brief.starts_with(&format!("{opening}{}\n\n## Workflow\n", file(role.word()).trim_end())),
                     "{brief}"
                 );
+            }
+        }
+    }
+
+    /// The Chief's and Lead's task-brief bullet, as tightened for Alpha.31 (m-3512).
+    const BRIEF_BULLET: &str = "\n- Keep task briefs concise and self-contained. State the goal, essential context, \
+        constraints and what success looks like. Distinguish facts from assumptions. Leave room for better solutions. \
+        Prescribe implementation details only when necessary.\n";
+    /// The Lead's feature report bullet (m-3512).
+    const LEAD_REPORT_BULLET: &str = "\n- When a feature is complete, report to the Chief. Start with the outcome and \
+        any decision needed. Summarize significant findings, what you verified and remaining risks. Include enough \
+        evidence to act on the result. Add detail only when it helps the recipient.\n";
+    /// Every task-taking role's finish bullet, its scratch-file sentence kept (m-3512).
+    const FINISH_BULLET: &str = "\n- For your finish result, start with the outcome and any decision needed. \
+        Summarize significant findings, what you verified and remaining risks. Include enough evidence to act on the \
+        result. Add detail only when it helps the recipient. Put long logs, tables or listings in a scratch file \
+        outside the project's files and return its path.\n";
+
+    /// The Chief and Lead brief concisely, the Lead reports its feature outcome first and every
+    /// task-taking role finishes outcome first: in either channel and in the Settings preview.
+    #[test]
+    fn approved_briefs_are_concise_and_reports_lead_with_the_outcome() {
+        let held = [MemberRole::Chief, MemberRole::Lead, MemberRole::Worker];
+        let previews = built_in_role_prompts().roles;
+        for role in MemberRole::ALL {
+            let mut prompts = vec![previews.iter().find(|rules| rules.role == role).unwrap().text.clone()];
+            for channel in [Channel::Cli, Channel::Mcp] {
+                for own_hands in [false, true] {
+                    prompts.push(role_brief("m1", role, own_hands, &held, channel));
+                }
+            }
+            let coordinates = matches!(role, MemberRole::Chief | MemberRole::Lead);
+            for prompt in prompts {
+                assert_eq!(prompt.matches(BRIEF_BULLET).count(), usize::from(coordinates), "{role:?}:\n{prompt}");
+                let lead_reports = usize::from(role == MemberRole::Lead);
+                assert_eq!(prompt.matches(LEAD_REPORT_BULLET).count(), lead_reports, "{role:?}:\n{prompt}");
+                let finishes = usize::from(role.takes_tasks());
+                assert_eq!(prompt.matches(FINISH_BULLET).count(), finishes, "{role:?}:\n{prompt}");
+                for gone in [
+                    "Make each task brief self-contained",
+                    "report what changed, what you verified and any remaining issues to the Chief",
+                    "Begin your finish result",
+                    "followed by details and evidence",
+                ] {
+                    assert!(!prompt.contains(gone), "{role:?} holds {gone:?}:\n{prompt}");
+                }
             }
         }
     }

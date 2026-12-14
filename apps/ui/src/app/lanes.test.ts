@@ -4,7 +4,8 @@ import type { BoardView } from "../bindings/BoardView";
 import type { MemberView } from "../bindings/MemberView";
 import type { TaskState } from "../bindings/TaskState";
 import type { TaskView } from "../bindings/TaskView";
-import { CELL_HOLDS, cellOf, groupMarks, holdsTask, laneGroupsOf, lanesOf, waitingForYou } from "./lanes";
+import type { TerminalView } from "../bindings/TerminalView";
+import { CELL_HOLDS, cellOf, gaveUpOn, groupMarks, holdsTask, laneGroupsOf, lanesOf, queueLabel, waitingForYou } from "./lanes";
 
 const member = (name: string, role: MemberView["role"]): MemberView => ({
   name,
@@ -269,6 +270,140 @@ describe("what a folded group says beside its name", () => {
     expect(groupMarks(view, lanesOf(view).workers)).toEqual([]);
     expect(holdsTask(view, stopped)).toBe(true);
     expect(holdsTask(view, free)).toBe(false);
+  });
+});
+
+// The host's own words (`cf_engine::delivery::Hold::reason`), as `cf-host`'s `terminal_shown` says
+// them to the person of a live terminal: the three it gave up on (`Hold::gave_up`) and `Silent`
+// and `ScreenOpen` end with where to look.
+describe("a delivery the board gave up on (BUC-A1)", () => {
+  const GAVE_UP = ["notified twice without reading its inbox", "notified, but no turn started", "harness has not picked up the queued message"];
+  const QUIET = [
+    "working",
+    "waiting for harness to become ready",
+    "just became idle; waiting to settle",
+    "you are typing in the terminal",
+    "you have unsent text in the terminal; send it, or clear it and press Enter",
+    "harness stopped reporting status; see: cf4 screen w1 T-1",
+    "a harness menu or command may still be open in the terminal; press Esc; see: cf4 screen w1 T-1",
+  ];
+  const once = [{ mark: "attention", text: "1 needs attention" }];
+  const marks = (view: BoardView) => groupMarks(view, lanesOf(view).workers);
+  const pane = (task: string | null, held: string | null, state = "idle"): TerminalView =>
+    ({ task, paneId: `p-${task ?? "own"}`, running: true, status: { state } as TerminalView["status"], held });
+  /** A member as the host shows it: `paneId`, `running`, `status` and `held` are its first terminal's. */
+  const live = (name: string, role: MemberView["role"], terminals: TerminalView[], over: Partial<MemberView> = {}): MemberView => {
+    const [first] = terminals;
+    return { ...member(name, role), unread: 2, paneId: first!.paneId, running: true, status: first!.status, held: first!.held, terminals, ...over };
+  };
+
+  it.each(GAVE_UP.flatMap((why) => ["idle", "done"].map((state) => [why, state] as const)))(
+    "counts a member with an active task, a live %s pane that reports %s and unread messages once",
+    (why, state) => {
+      const stuck = live("w1", "worker", [pane("T-1", `${why}; see: cf4 screen w1 T-1`, state)]);
+      const view = board([stuck], [task(1, "working", "w1")]);
+      expect(marks(view)).toEqual(once);
+      expect(gaveUpOn(view.members)).toEqual([{ name: "w1", why }]);
+      // The person is not asked a question in a terminal: nothing is added to "For you".
+      expect(waitingForYou(view).count).toBe(0);
+    },
+  );
+
+  it("counts a lead that does not read its inbox, and a task's terminal that is not the member's first", () => {
+    const lead = live("lead1", "lead", [pane(null, `${GAVE_UP[0]}; see: cf4 screen lead1`)]);
+    const second = live("w1", "worker", [pane("T-1", null, "working"), pane("T-2", `${GAVE_UP[1]}; see: cf4 screen w1 T-2`)]);
+    const view = board([lead, second], [task(1, "working", "w1"), task(2, "working", "w1")]);
+    expect(groupMarks(view, lanesOf(view).workers.filter((lane) => lane.member.role === "lead"))).toEqual(once);
+    expect(groupMarks(view, lanesOf(view).workers.filter((lane) => lane.member.role === "worker"))).toEqual([{ mark: "working", text: "1 working" }, ...once]);
+    expect(gaveUpOn(view.members)).toEqual([{ name: "lead1", why: GAVE_UP[0] }, { name: "w1", why: GAVE_UP[1] }]);
+  });
+
+  it("counts it behind a board link that itself needs nobody, and once with one that does or with an error", () => {
+    const link = (state: BoardLinkView["state"], action: BoardLinkView["action"]): BoardLinkView => ({ task: "T-1", state, action, sinceMs: 1 });
+    const own = `${GAVE_UP[0]}; see: cf4 screen w1 T-1`;
+    const unread = live("w1", "worker", [pane("T-1", `board link connected; its first message is not read yet; ${own}`)], { boardLinks: [link("awaitingReceipt", "none")] });
+    const lost = live("w1", "worker", [pane("T-1", `board link lost; see: cf4 screen w1 T-1; ${own}`)], { boardLinks: [link("lost", "personInspect")] });
+    const errored = live("w1", "worker", [pane("T-1", null, "error"), pane("T-2", `${GAVE_UP[2]}; see: cf4 screen w1 T-2`)]);
+    for (const one of [unread, lost, errored]) {
+      expect(marks(board([one], [task(1, "working", "w1"), task(2, "working", "w1")]))).toEqual(once);
+    }
+  });
+
+  it.each(QUIET)("stays quiet over a live pane held for \"%s\"", (held) => {
+    const state = held === "working" ? "working" : "idle";
+    const quiet = live("w1", "worker", [pane("T-1", held, state)]);
+    const view = board([quiet], [task(1, "working", "w1")]);
+    expect(marks(view)).toEqual(state === "working" ? [{ mark: "working", text: "1 working" }] : []);
+    expect(gaveUpOn(view.members)).toEqual([]);
+  });
+
+  it("leaves a question in its terminal to the waiting mark, and the Chief and Counsel to their own columns", () => {
+    const asks = live("w1", "worker", [pane("T-1", "waiting for input in its terminal", "blocked")]);
+    expect(marks(board([asks], [task(1, "working", "w1")]))).toEqual([{ mark: "waiting", text: "1 waiting" }]);
+    const own = (name: string, role: MemberView["role"]) => live(name, role, [pane(null, `${GAVE_UP[0]}; see: cf4 screen ${name}`)]);
+    expect(gaveUpOn([own("chief", "chief"), own("counsel1", "counsel")])).toEqual([]);
+  });
+});
+
+describe("a line that several members share (BUC-A2)", () => {
+  const routed = (n: number, role: MemberView["role"], tier: MemberView["tier"], state: TaskState = "lined"): TaskView =>
+    ({ ...task(n, state, null), routed: { role, tier, asked: null } });
+  const tiered = (name: string, tier: MemberView["tier"], over: Partial<MemberView> = {}): MemberView => ({ ...member(name, "worker"), tier, ...over });
+  const ids = (tasks: TaskView[] | undefined) => tasks?.map((one) => one.id);
+  /** Where each task is: a member's name, a shared line's name, or the Chief's row. */
+  const placed = (view: BoardView) => {
+    const rows = lanesOf(view);
+    const at = new Map<string, string>();
+    const put = (where: string, cells: Record<TaskState, TaskView[]>) => Object.values(cells).flat().forEach((one) => at.set(one.id, where));
+    rows.workers.forEach((lane) => put(`@${lane.member.name}`, lane.cells));
+    rows.queues.forEach((queue) => put(queueLabel(queue), queue.cells));
+    if (rows.chief) put("Chief", rows.chief.cells);
+    return Object.fromEntries([...at].sort());
+  };
+
+  it("keeps a feature for the Leads in their line whichever lead is first, and a named one on its lead", () => {
+    const leads = [member("lead1", "lead"), member("lead2", "lead")];
+    const tasks = [task(1, "working", "lead1"), routed(2, "lead", null), task(3, "lined", "lead2")];
+    const where = { "T-1": "@lead1", "T-2": "Leads queue", "T-3": "@lead2" };
+    expect(placed(board([member("chief", "chief"), ...leads], tasks))).toEqual(where);
+    expect(placed(board([member("chief", "chief"), ...leads].reverse(), tasks))).toEqual(where);
+    const [queue] = lanesOf(board(leads, tasks)).queues;
+    expect(queue).toMatchObject({ role: "lead", tier: null, holders: ["lead1", "lead2"] });
+    expect(ids(queue?.cells.queued)).toEqual(["T-2"]);
+  });
+
+  it("keeps a tier's task in that tier's line whichever of its workers is first, and a lone holder's on its row", () => {
+    const members = [tiered("w1", "complex"), tiered("w2", "standard"), tiered("w3", "standard"), member("t1", "tester")];
+    const tasks = [routed(1, "worker", "standard"), routed(2, "worker", "complex"), routed(3, "tester", "standard"), task(4, "lined", "w3"), routed(5, "worker", "light")];
+    const where = { "T-1": "Standard workers queue", "T-2": "@w1", "T-3": "@t1", "T-4": "@w3", "T-5": "Chief" };
+    expect(placed(board(members, tasks))).toEqual(where);
+    expect(placed(board([...members].reverse(), tasks))).toEqual(where);
+  });
+
+  it("counts a stopped primary among a line's members, and a backup with its primary as one", () => {
+    const tasks = [routed(1, "worker", "standard")];
+    const backup = tiered("w1-b", "standard", { backupOf: "w1" });
+    expect(placed(board([tiered("w1", "standard"), backup], tasks))).toEqual({ "T-1": "@w1" });
+    const stopped = tiered("w2", "standard", { stopped: true, off: "stopped" });
+    expect(placed(board([tiered("w1", "standard"), backup, stopped], tasks))).toEqual({ "T-1": "Standard workers queue" });
+    expect(lanesOf(board([tiered("w1", "standard"), backup, stopped], tasks)).queues[0]?.holders).toEqual(["w1", "w2"]);
+  });
+
+  it("gives each role's group its lines, the most critical tier first, and leaves the folded band's counts as they were", () => {
+    const members = [member("lead1", "lead"), member("lead2", "lead"), tiered("w1", "light"), tiered("w2", "light"), tiered("w3", "complex"), tiered("w4", "complex")];
+    const tasks = [routed(1, "worker", "light"), routed(2, "worker", "complex"), routed(3, "lead", null), routed(4, "worker", "complex", "cancelled"), task(5, "done", "w1")];
+    const view = board(members, tasks);
+    const rows = lanesOf(view);
+    const groups = laneGroupsOf(rows.workers, rows.queues);
+    expect(groups.map((group) => [group.label, group.queues.map(queueLabel), group.lanes.map((lane) => lane.member.name)])).toEqual([
+      ["Leads", ["Leads queue"], ["lead1", "lead2"]],
+      ["Workers", ["Complex workers queue", "Light workers queue"], ["w3", "w4", "w1", "w2"]],
+    ]);
+    const complex = groups[1]?.queues[0];
+    expect([ids(complex?.cells.queued), ids(complex?.cells.finished)]).toEqual([["T-2"], ["T-4"]]);
+    // A line is no member: a band still counts its members, and what they did.
+    expect(groups.map((group) => groupMarks(view, group.lanes))).toEqual([[], [{ mark: "done", text: "1 done" }]]);
+    expect(laneGroupsOf(rows.workers).every((group) => group.queues.length === 0)).toBe(true);
   });
 });
 

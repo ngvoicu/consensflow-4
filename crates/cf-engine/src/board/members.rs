@@ -395,17 +395,17 @@ impl Board {
         Ok(self.ledger.member_add(&new, self.now())?)
     }
 
-    /// Takes a member off the team (a taking member with its backup, a backup alone, or an idle
-    /// coordinator when another active coordinator remains). For removing a coordinator with open
-    /// work or pending messages, use [`Board::member_remove_with`]. The person's alone.
+    /// Takes a member off the team: one that takes tasks or a free Lead, its backup with it; a
+    /// backup alone; or a Counsel. Never the Chief. The person's alone.
     pub fn member_remove(&self, caller: &Caller, project: &Project, name: &str) -> Result<Member, BoardError> {
         Ok(self.member_remove_with(caller, project, name, None)?.member)
     }
 
-    /// Takes a member off the team, with explicit atomic handover (`handover_to`) when removing
-    /// a Chief or a lead that holds open/reopened features, owns open tasks, or has unread
-    /// messages or unanswered questions (`LEAD-15`). Refused if it would leave the project with
-    /// zero active coordinators or strand open work/messages. The person's alone.
+    /// As [`Board::member_remove`]. Nothing is handed over on a fire (`LFG-02`): `handover_to`,
+    /// from an old app or `--handover`, is refused for every role, and a member that holds work
+    /// is not taken off while it holds it. One that takes tasks goes once what it holds is
+    /// accepted; a Lead, or its backup, once neither holds active or queued work, owns an open
+    /// task it gave, or has a question waiting on it. The person's alone.
     pub fn member_remove_with(
         &self,
         caller: &Caller,
@@ -414,6 +414,12 @@ impl Board {
         handover_to: Option<&str>,
     ) -> Result<MemberRemoval, BoardError> {
         Self::person_only(caller, "take a team member off the team")?;
+        if handover_to.is_some() {
+            return refused(
+                "handover on removal (--handover) is no longer supported: use Switch to change a Lead's model or \
+                 harness, or Vacation to drain a Lead before firing it",
+            );
+        }
         self.ledger.atomic(|| {
             let member = self
                 .ledger
@@ -422,16 +428,13 @@ impl Board {
             if member.role == MemberRole::Chief && member.backup_of.is_none() {
                 return refused("a project keeps its Chief: change what it runs on with cf4 team switch");
             }
-            if member.standing() && member.role == MemberRole::Lead {
-                return self.remove_lead_as_one(project, member, handover_to);
-            }
-            if handover_to.is_some() {
-                return refused("handover (--handover) applies only when removing a lead");
-            }
             let backup = match member.backup_of {
                 Some(_) => None,
                 None => self.ledger.backup_of(member.id)?,
             };
+            if member.role == MemberRole::Lead {
+                return self.remove_free_lead(project, member, backup);
+            }
             let holding = |who: &Member| -> Result<Vec<i64>, BoardError> {
                 Ok(self
                     .ledger
@@ -469,223 +472,135 @@ impl Board {
         })
     }
 
-    fn remove_lead_as_one(
+    /// Fires a Lead, its backup with it, or a Lead's backup alone, once neither holds active or
+    /// queued work, owns an open task it gave, or has a question waiting on it (`LFG-02`); else
+    /// refused, naming the first thing that blocks, with nothing changed. What it leaves is not
+    /// work in hand: a task it wrote that waits in the backlog, and each message still unread
+    /// that waits, are the Chief's (the person's, with no Chief), who is told so in one note. A
+    /// message that waits for nobody is read where it is (`T-378`).
+    fn remove_free_lead(
         &self,
         project: &Project,
         member: Member,
-        handover_to: Option<&str>,
+        backup: Option<Member>,
     ) -> Result<MemberRemoval, BoardError> {
-        let mut features = self.ledger.open_tasks_of(member.id)?;
-        features.extend(self.ledger.reopened_of(member.id)?);
-        features.extend(self.ledger.lined_for(member.id)?);
-        features.sort_by_key(|task| task.id);
-        features.dedup_by_key(|task| task.id);
-
-        let all_tasks = self.ledger.tasks(project.id)?;
-        let delegated: Vec<Task> = all_tasks
-            .into_iter()
-            .filter(|task| {
-                task.given_by == Some(member.id)
-                    && task.assignee != Some(member.id)
-                    && !matches!(task.state, TaskState::Finished | TaskState::Checked | TaskState::Cancelled)
-            })
+        let leaving: Vec<&Member> = std::iter::once(&member).chain(backup.as_ref()).collect();
+        let tasks = self.ledger.tasks(project.id)?;
+        for who in &leaving {
+            self.refuse_while_busy(who, &tasks)?;
+        }
+        let backlog: Vec<&Task> = tasks
+            .iter()
+            .filter(|task| task.state == TaskState::Backlog && leaving.iter().any(|who| task.given_by == Some(who.id)))
             .collect();
-
-        // Collect all unread inbox messages PLUS any unanswered questions addressed to this lead
-        // (even if already read) so no inbox item or worker question is ever stranded. A
-        // feature's own instructions are not moved: they travel with the feature, which is given
-        // afresh, with its brief and the latest note that sent it back.
-        let feature_ids: std::collections::HashSet<i64> = features.iter().map(|task| task.id).collect();
-        let is_feature_instruction = |m: &cf_ledger::Message| {
-            m.kind == MessageKind::Task && m.task_id.is_some_and(|id| feature_ids.contains(&id))
-        };
-        // A question about a task finished, checked, cancelled or deleted waits for nobody, read
-        // or not: it is not handed over, nor brought back unread; one still unread is read here,
-        // with the instructions (`T-378`).
         let mut read_here = Vec::new();
-        let mut pending_msgs = Vec::new();
-        for message in self.ledger.unread_for_member(member.id)? {
-            if is_feature_instruction(&message)
-                || !self.board_note_waits(&message)?
-                || (message.kind == MessageKind::Question && !self.question_waits(&message)?)
-            {
-                read_here.push(message.id);
-            } else {
-                pending_msgs.push(message);
+        let mut waiting = Vec::new();
+        for who in &leaving {
+            for message in self.ledger.unread_for_member(who.id)? {
+                if !self.board_note_waits(&message)?
+                    || (message.kind == MessageKind::Question && !self.question_waits(&message)?)
+                {
+                    read_here.push(message.id);
+                } else {
+                    waiting.push(message);
+                }
             }
         }
-        let mut seen_msg_ids: std::collections::HashSet<i64> = pending_msgs.iter().map(|m| m.id).collect();
-        for question in self.ledger.unanswered_questions_to(member.id)? {
-            if self.question_waits(&question)? && seen_msg_ids.insert(question.id) {
-                pending_msgs.push(question);
-            }
-        }
-        pending_msgs.sort_by_key(|m| m.id);
-
-        let target_lead = match handover_to.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(target_name) => {
-                let to = self
-                    .ledger
-                    .member_by_name(project.id, target_name)?
-                    .ok_or_else(|| BoardError::NotFound(format!("no team member is named {target_name}")))?;
-                if to.id == member.id {
-                    return refused(format!("cannot hand {}'s work over to itself", member.name));
-                }
-                if to.role == MemberRole::Chief && to.backup_of.is_none() {
-                    return refused("the Chief holds no feature. Leave --handover out and the Chief inherits the rest");
-                }
-                if !to.standing() || to.role != MemberRole::Lead {
-                    return refused(format!("{} is not a lead: leave --handover out or name another lead", to.name));
-                }
-                Some(to)
-            }
-            None => None,
-        };
+        waiting.sort_by_key(|message| message.id);
 
         let now = self.now();
         self.ledger.mark_read(&read_here, now)?;
-        let has_work = !features.is_empty() || !delegated.is_empty() || !pending_msgs.is_empty();
-        let removal = if !has_work {
-            MemberRemoval { member, handed_over_to: None, handed_over_tasks: 0, handed_over_messages: 0 }
-        } else {
-            let (heir, feature_lines) = match target_lead {
-                Some(to) => {
-                    let lines = self.features_handed_to(&features, &to)?;
-                    (Some(to), lines)
-                }
-                None => {
-                    let lines = self.features_put_back(project, &member, &features)?;
-                    (self.ledger.chief(project.id)?, lines)
-                }
-            };
-            self.hand_over_to(project, member, heir, &feature_lines, &delegated, &pending_msgs)?
-        };
-
-        self.ledger.switch_clear(removal.member.id)?;
-        self.ledger.member_leave(removal.member.id, now)?;
-        self.dispatch_all_free_slots(project.id)?;
-        Ok(removal)
-    }
-
-    /// A removed lead's features, each given to lead `to` (`--handover`): one under way waits in
-    /// `to`'s line while `to` holds a feature, and is given from there; any other is given to
-    /// `to` now, with its brief and the latest note that sent it back (`T-125 F-06`).
-    fn features_handed_to(&self, features: &[Task], to: &Member) -> Result<Vec<String>, BoardError> {
-        let now = self.now();
-        let mut lines = Vec::with_capacity(features.len());
-        for task in features {
-            let is_active = matches!(task.state, TaskState::Queued | TaskState::Working | TaskState::Waiting);
-            let to_busy = self.ledger.open_task_of(to.id)?.is_some();
-            self.ledger.task_set_assignee(task.id, Some(to.id), now)?;
-            if is_active && to_busy {
-                self.ledger.task_line_up(task.id, now)?;
-                lines.push(format!("{} (queued for @{}): {}", task_label(task.id), to.name, task.title));
-                continue;
-            }
-            if task.state != TaskState::Lined {
-                // Reset a waiting feature to `Queued` so the incoming lead's inbox read transitions
-                // it into `Working` instead of leaving it stranded in `Waiting` (`T-134 F-05`).
-                if task.state == TaskState::Waiting {
-                    self.ledger.task_set_state(task.id, TaskState::Queued, now)?;
-                }
-                self.send(
-                    &NewMessage {
-                        project_id: task.project_id,
-                        to: Party::Member(to.id),
-                        from: task.given_by.map_or(Party::Person, Party::Member),
-                        task_id: Some(task.id),
-                        kind: MessageKind::Task,
-                        body: &self.given_body(task)?,
-                        reply_to: None,
-                    },
-                    now,
-                )?;
-            }
-            lines.push(format!("{} ({}): {}", task_label(task.id), state_word(task.state), task.title));
+        if !backlog.is_empty() || !waiting.is_empty() {
+            self.leave_to_heir(project, &member, &backlog, &waiting)?;
         }
-        Ok(lines)
+        for who in &leaving {
+            self.ledger.switch_clear(who.id)?;
+        }
+        self.ledger.member_leave(member.id, now)?;
+        self.dispatch_all_free_slots(project.id)?;
+        Ok(MemberRemoval { member, handed_over_to: None, handed_over_tasks: 0, handed_over_messages: 0 })
     }
 
-    /// A removed lead's features, with no lead named to take them: back at the head of the lead
-    /// line, oldest first, while another lead stands; else back in the backlog. Whoever is given
-    /// one next is given its brief and the latest note that sent it back (`T-125 F-06`).
-    fn features_put_back(
+    /// Refuses a Lead's fire while `who`, the Lead or its backup, holds a task that is not
+    /// finished, owns an open task it gave, or has a question waiting on it: the first of them.
+    fn refuse_while_busy(&self, who: &Member, tasks: &[Task]) -> Result<(), BoardError> {
+        let holds = tasks.iter().find(|task| {
+            task.assignee == Some(who.id)
+                && matches!(
+                    task.state,
+                    TaskState::Queued
+                        | TaskState::Working
+                        | TaskState::Waiting
+                        | TaskState::Lined
+                        | TaskState::Reopened
+                        | TaskState::Done
+                )
+        });
+        if let Some(task) = holds {
+            return refused(format!(
+                "{} holds {} still: a Lead is fired once it holds no active or queued work",
+                who.name,
+                task_label(task.id)
+            ));
+        }
+        let owns = tasks.iter().find(|task| {
+            task.given_by == Some(who.id)
+                && !matches!(
+                    task.state,
+                    TaskState::Finished | TaskState::Checked | TaskState::Cancelled | TaskState::Backlog
+                )
+        });
+        if let Some(task) = owns {
+            return refused(format!(
+                "{} owns {} still: a Lead is fired once its delegated tasks are finished or cancelled",
+                who.name,
+                task_label(task.id)
+            ));
+        }
+        for question in self.ledger.unanswered_questions_to(who.id)? {
+            if self.question_waits(&question)? {
+                return refused(format!(
+                    "{} has unanswered question {}: answer it before firing",
+                    who.name,
+                    message_label(question.id)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives what a fired Lead leaves, its backlog tasks and waiting messages, to its heir: the
+    /// Chief, else (a project with no Chief) the person; and tells the heir so in one note.
+    fn leave_to_heir(
         &self,
         project: &Project,
         member: &Member,
-        features: &[Task],
-    ) -> Result<Vec<String>, BoardError> {
-        let now = self.now();
-        let has_other_lead = self
-            .ledger
-            .members(project.id)?
-            .into_iter()
-            .any(|m| m.standing() && m.role == MemberRole::Lead && m.id != member.id);
-        // Re-insert in reverse order so the oldest feature sits at the head of the Lead line.
-        for task in features.iter().rev() {
-            self.ledger.task_set_assignee(task.id, None, now)?;
-            self.ledger.task_set_check(task.id, None, now)?;
-            // Put back to be given again, a feature of its own: part of no other lead's, as one
-            // given to a lead is.
-            if task.parent_feature_id.is_some() {
-                self.ledger.task_set_parent_feature(task.id, None)?;
-            }
-            if has_other_lead {
-                self.ledger.task_set_route(
-                    task.id,
-                    Some(cf_ledger::Route { role: MemberRole::Lead, tier: None, asked: None }),
-                )?;
-                self.ledger.task_line_up_head(task.id, now)?;
-            } else {
-                self.ledger.task_set_route(task.id, None)?;
-                self.ledger.task_set_state(task.id, TaskState::Backlog, now)?;
-            }
+        backlog: &[&Task],
+        waiting: &[cf_ledger::Message],
+    ) -> Result<(), BoardError> {
+        let heir = self.ledger.chief(project.id)?.map(|chief| chief.id);
+        let mut task_lines = Vec::with_capacity(backlog.len());
+        for task in backlog {
+            self.ledger.task_set_given_by(task.id, heir)?;
+            task_lines.push(format!("{} ({}): {}", task_label(task.id), state_word(task.state), task.title));
         }
-        let dest = if has_other_lead { "returned to head of lead queue" } else { "moved to backlog" };
-        Ok(features.iter().map(|task| format!("{} ({dest}): {}", task_label(task.id), task.title)).collect())
-    }
-
-    /// Hands a removed lead's delegated tasks, pending messages and unanswered questions to its
-    /// heir: a lead (`--handover`), else the Chief, else (a project with no Chief) the person,
-    /// and tells the heir what it now holds in one hand-over.
-    fn hand_over_to(
-        &self,
-        project: &Project,
-        member: Member,
-        heir: Option<Member>,
-        feature_lines: &[String],
-        delegated: &[Task],
-        pending_msgs: &[cf_ledger::Message],
-    ) -> Result<MemberRemoval, BoardError> {
-        let heir_id = heir.as_ref().map(|heir| heir.id);
-        let mut delegated_lines = Vec::with_capacity(delegated.len());
-        for task in delegated {
-            self.ledger.task_set_given_by(task.id, heir_id)?;
-            let holder = match task.assignee {
-                Some(id) => format!("@{}", self.party_name(Party::Member(id))?),
-                None => "unassigned".to_owned(),
-            };
-            delegated_lines.push(format!(
-                "{} ({}, {holder}): {}",
-                task_label(task.id),
-                state_word(task.state),
-                task.title
+        let ids: Vec<i64> = waiting.iter().map(|message| message.id).collect();
+        self.ledger.messages_transfer_to(&ids, heir)?;
+        let mut message_lines = Vec::with_capacity(waiting.len());
+        for message in waiting {
+            let from = self.party_name(message.from)?;
+            let first = message.body.lines().next().unwrap_or("").trim();
+            message_lines.push(format!(
+                "{} ({} from {from}): {first}",
+                message_label(message.id),
+                kind_word(message.kind)
             ));
         }
-        let pending_ids: Vec<i64> = pending_msgs.iter().map(|m| m.id).collect();
-        self.ledger.messages_transfer_to(&pending_ids, heir_id)?;
-        let mut msg_lines = Vec::with_capacity(pending_msgs.len());
-        for msg in pending_msgs {
-            let from = self.party_name(msg.from)?;
-            let first = msg.body.lines().next().unwrap_or("").trim();
-            msg_lines.push(format!("{} ({} from {from}): {first}", message_label(msg.id), kind_word(msg.kind)));
-        }
-        let body =
-            text::coordinator_removal_handover(member.role, &member.name, feature_lines, &delegated_lines, &msg_lines);
+        let body = text::coordinator_removal_handover(member.role, &member.name, &[], &task_lines, &message_lines);
         self.send(
             &NewMessage {
                 project_id: project.id,
-                to: heir_id.map_or(Party::Person, Party::Member),
+                to: heir.map_or(Party::Person, Party::Member),
                 from: Party::Board,
                 task_id: None,
                 kind: MessageKind::Handover,
@@ -694,12 +609,7 @@ impl Board {
             },
             self.now(),
         )?;
-        Ok(MemberRemoval {
-            member,
-            handed_over_to: heir,
-            handed_over_tasks: feature_lines.len() + delegated.len(),
-            handed_over_messages: pending_msgs.len(),
-        })
+        Ok(())
     }
 
     /// Turns a Chief's or a lead's "do with your own hands" on or off. When it changes, the
@@ -716,7 +626,7 @@ impl Board {
                 return refused(match member.role {
                     MemberRole::Lead => "a lead plans and gives tasks out: own hands is the Chief's".to_owned(),
                     MemberRole::Counsel => {
-                        format!("{name} is Counsel (read-only advisor): own hands is only for the Chief")
+                        format!("{name} is Counsel (private advisor; the project stays read-only): own hands is only for the Chief")
                     }
                     _ => format!("{name} is a worker: own hands is only for the Chief"),
                 });

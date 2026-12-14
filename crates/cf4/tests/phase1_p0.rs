@@ -105,7 +105,7 @@ async fn op_id_replays_after_reconnect_and_refuses_digest_mismatch() {
         None,
         None,
         Some("op-proj-1"),
-        BoardCall::ProjectAdd { dir: dir.clone(), name: Some("Demo".to_owned()) },
+        BoardCall::ProjectAdd { dir: dir.clone(), name: Some("Demo".to_owned()), new_project: false },
     )
     .await;
     let slug = match added {
@@ -217,16 +217,21 @@ async fn task_scoped_grant_blocks_sibling_mutation_and_rejects_after_revocation(
     let dir = host.project_dir.to_string_lossy().into_owned();
     let (client, _) = HostClient::connect(&host.socket, "person").await.unwrap();
 
-    let slug =
-        match board_call(&client, None, None, None, BoardCall::ProjectAdd { dir, name: Some("Grants".to_owned()) })
-            .await
-        {
-            HostResponse::Board { reply } => match *reply {
-                BoardReply::Project { project } => project.slug,
-                other => panic!("unexpected reply: {other:?}"),
-            },
-            other => panic!("unexpected response: {other:?}"),
-        };
+    let slug = match board_call(
+        &client,
+        None,
+        None,
+        None,
+        BoardCall::ProjectAdd { dir, name: Some("Grants".to_owned()), new_project: false },
+    )
+    .await
+    {
+        HostResponse::Board { reply } => match *reply {
+            BoardReply::Project { project } => project.slug,
+            other => panic!("unexpected reply: {other:?}"),
+        },
+        other => panic!("unexpected response: {other:?}"),
+    };
 
     // Add a worker on pi (kept paused/stopped so no real harness binary spawns).
     let added = board_call(
@@ -288,7 +293,7 @@ async fn task_scoped_grant_blocks_sibling_mutation_and_rejects_after_revocation(
     assert!(matches!(t2, HostResponse::Board { .. }), "{t2:?}");
 
     // Issue a revocable grant bound specifically to w1 + T-1 in the ledger.
-    let ledger = Ledger::open(&host.ledger_path).unwrap();
+    let ledger = Ledger::open_beside_its_host(&host.ledger_path).unwrap();
     let proj = ledger.project_by_slug(&slug).unwrap().unwrap();
     let w1 = ledger.member_by_name(proj.id, "w1").unwrap().unwrap();
     ledger.run_grant_issue("rg-test-t1", w1.id, Some(1), 1, 1000).unwrap();
@@ -328,16 +333,21 @@ async fn cf4_doctor_is_content_free_and_works_with_host_up_or_down() {
     let (client, _) = HostClient::connect(&host.socket, "person").await.unwrap();
     let secret_title = "TOP_SECRET_PROJECT_ALPHA_TITLE_999";
     let secret_brief = "SUPER_SECRET_BRIEF_TOKEN_XYZ123";
-    let slug =
-        match board_call(&client, None, None, None, BoardCall::ProjectAdd { dir, name: Some("DoctorDemo".to_owned()) })
-            .await
-        {
-            HostResponse::Board { reply } => match *reply {
-                BoardReply::Project { project } => project.slug,
-                other => panic!("unexpected: {other:?}"),
-            },
+    let slug = match board_call(
+        &client,
+        None,
+        None,
+        None,
+        BoardCall::ProjectAdd { dir, name: Some("DoctorDemo".to_owned()), new_project: false },
+    )
+    .await
+    {
+        HostResponse::Board { reply } => match *reply {
+            BoardReply::Project { project } => project.slug,
             other => panic!("unexpected: {other:?}"),
-        };
+        },
+        other => panic!("unexpected: {other:?}"),
+    };
     let _ = board_call(
         &client,
         None,

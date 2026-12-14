@@ -273,8 +273,8 @@ impl Harness for Scripted {
         "sh"
     }
 
-    /// As Devin's and Muse Code's: a file in the person's config folder, carried along.
-    fn own_settings(&self, env: &cf_harness::HostEnv<'_>) -> Option<PathBuf> {
+    /// As Muse Code's: a file in the person's config folder, carried along.
+    fn own_settings(&self, env: &cf_harness::HostEnv<'_>, _own_args: &[String]) -> Option<PathBuf> {
         Some(env.config_home().join("scripted").join("settings.json"))
     }
 

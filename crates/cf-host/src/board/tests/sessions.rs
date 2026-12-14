@@ -42,7 +42,11 @@ async fn a2_04_a_switch_onto_the_same_runs_is_a_new_session_that_preserves_histo
         None,
         None,
         None,
-        BoardCall::ProjectAdd { dir: project_dir.to_string_lossy().into_owned(), name: Some("p".into()) },
+        BoardCall::ProjectAdd {
+            dir: project_dir.to_string_lossy().into_owned(),
+            name: Some("p".into()),
+            new_project: false,
+        },
     )
     .unwrap();
     rt.handle(
@@ -278,7 +282,11 @@ async fn a2_04_after_task_launch_takes_up_archived_conversation_and_persists_it_
         None,
         None,
         None,
-        BoardCall::ProjectAdd { dir: project_dir.to_string_lossy().into_owned(), name: Some("p".into()) },
+        BoardCall::ProjectAdd {
+            dir: project_dir.to_string_lossy().into_owned(),
+            name: Some("p".into()),
+            new_project: false,
+        },
     )
     .unwrap();
     rt.handle(
@@ -434,7 +442,11 @@ async fn a_session_heard_again_under_the_same_name_is_not_written_again() {
         None,
         None,
         None,
-        BoardCall::ProjectAdd { dir: project_dir.to_string_lossy().into_owned(), name: Some("p".into()) },
+        BoardCall::ProjectAdd {
+            dir: project_dir.to_string_lossy().into_owned(),
+            name: Some("p".into()),
+            new_project: false,
+        },
     )
     .unwrap();
     rt.handle(
@@ -1123,7 +1135,11 @@ fn chief_that_names_its_session(
         None,
         None,
         None,
-        BoardCall::ProjectAdd { dir: project_dir.to_string_lossy().into_owned(), name: Some("p".into()) },
+        BoardCall::ProjectAdd {
+            dir: project_dir.to_string_lossy().into_owned(),
+            name: Some("p".into()),
+            new_project: false,
+        },
     )
     .unwrap();
     rt.handle(
@@ -1456,7 +1472,8 @@ async fn a_session_left_unused_and_gone_on_disk_is_not_kept_and_any_other_is() {
             How::Hooked => hook_heard(&rt, "sess-b"),
             How::Given(checked) => {
                 let runs = RunsOn { model: None, model_name: None, effort: None, args: Vec::new() };
-                rt.keep_the_agents_session(&chief, key, (None, harness.to_owned()), &runs, "sess-b", (false, &checked));
+                let heard = SessionToKeep { named: (None, harness.to_owned()), runs, used: false, replaced_new: false };
+                rt.keep_the_agents_session(&chief, key, heard, "sess-b", &checked);
             }
         }
 

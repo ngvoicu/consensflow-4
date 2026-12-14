@@ -626,6 +626,44 @@ fn layout_of(conn: &Connection) -> Vec<String> {
                 .map(Result::unwrap)
                 .collect();
             said.push(format!("table {name} {}", columns.join(" ")));
+            // What its keys point at and what it holds unique, which its columns do not say.
+            let mut keys: Vec<String> = conn
+                .prepare(&format!("PRAGMA foreign_key_list({name})"))
+                .unwrap()
+                .query_map([], |row| {
+                    Ok(format!(
+                        "key {}:{}({:?}):{}:{}",
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?
+                    ))
+                })
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            keys.sort();
+            let mut constraints: Vec<String> = conn
+                .prepare(&format!("PRAGMA index_list({name})"))
+                .unwrap()
+                .query_map([], |row| Ok((row.get::<_, String>(1)?, row.get::<_, String>(3)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .filter(|(_, origin)| origin != "c")
+                .map(|(index, origin)| {
+                    let columns: Vec<String> = conn
+                        .prepare(&format!("PRAGMA index_info({index})"))
+                        .unwrap()
+                        .query_map([], |row| row.get::<_, String>(2))
+                        .unwrap()
+                        .map(Result::unwrap)
+                        .collect();
+                    format!("{origin}({})", columns.join(","))
+                })
+                .collect();
+            constraints.sort();
+            said.push(format!("table {name} {} {}", keys.join(" "), constraints.join(" ")));
         } else {
             let sql: Option<String> =
                 conn.query_row("SELECT sql FROM sqlite_master WHERE name = ?1", [&name], |row| row.get(0)).unwrap();
@@ -765,6 +803,369 @@ fn every_kept_layout_brought_up_is_the_layout_a_new_store_has() {
     a_store_of_layout_file(&path, 26, "26-e930be0");
     let store = Ledger::open(&path).unwrap();
     assert_eq!(layout_of(&store.conn()), want, "layout 26 of e930be0 brought up");
+}
+
+/// Every row of every table, the store's counters (`sqlite_sequence`) with them, in rowid order:
+/// all but `host_generation`, which each open moves on.
+fn rows_of(conn: &Connection) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)> {
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name != 'host_generation' ORDER BY name")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    tables
+        .into_iter()
+        .map(|table| {
+            let mut rows = conn.prepare(&format!("SELECT * FROM {table} ORDER BY rowid")).unwrap();
+            let width = rows.column_count();
+            let rows = rows
+                .query_map([], |row| (0..width).map(|at| row.get(at)).collect())
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            (table, rows)
+        })
+        .collect()
+}
+
+/// A store of layout 39 (alpha.30) with rows in every table, brought up to 40: each row is there
+/// as it was, ids, keys and counters with it; every child still points at `projects`; and the
+/// folder of a project may hold another, while a short name stays its project's own (`MPSF-01`).
+#[test]
+fn a_populated_store_of_layout_39_brought_up_keeps_every_row_and_lets_projects_share_a_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(concat!(include_str!("../layouts/39.sql"), "PRAGMA user_version = 39;")).unwrap();
+    // Written with foreign keys on, so that every row points at one there. What an open of the
+    // store sets right (guarded hand-overs, pending receipts) is left out: it is not the upgrade's.
+    conn.execute_batch(
+        r#"PRAGMA foreign_keys = ON;
+        BEGIN;
+        INSERT INTO projects (id, slug, name, dir, created_at_ms, description, specs_on, specs_folder, specs_variant) VALUES
+          (1, 'alpha', 'Alpha', '/work/shared', 10, 'The first board', 1, 'design', 'tdd'),
+          (4, 'beta', 'Beta', '/work/beta', 11, NULL, NULL, NULL, NULL);
+        INSERT INTO members (id, project_id, name, role, harness, model, args, pass, created_at_ms, stopped, own_hands,
+                             tier, effort, model_name, roles, backup_of, left_at_ms) VALUES
+          (1, 1, 'chief', 'chief', 'claude', 'opus', '[]', 'p-chief', 20, 0, 1, NULL, 'high', 'Opus', '["chief"]', NULL, NULL),
+          (2, 1, 'w1', 'worker', 'pi', NULL, '["--x"]', 'p-w1', 21, 0, 0, 'standard', NULL, NULL, '["worker"]', NULL, NULL),
+          (3, 1, 'w1-backup', 'worker', 'codex', NULL, '[]', 'p-w1-backup', 22, 0, 0, 'standard', NULL, NULL, '[]', 2, NULL),
+          (4, 1, 'lead1', 'lead', 'pi', NULL, '[]', 'p-lead1', 23, 1, 0, NULL, NULL, NULL, '["lead"]', NULL, 30),
+          (5, 1, 'counsel', 'counsel', 'pi', NULL, '[]', 'p-counsel', 24, 0, 0, NULL, NULL, NULL, '["counsel"]', NULL, NULL),
+          (6, 4, 'chief', 'chief', 'pi', NULL, '[]', 'p-beta-chief', 25, 0, 0, NULL, NULL, NULL, '["chief"]', NULL, NULL);
+        INSERT INTO tasks (id, project_id, title, brief, state, assignee, result, nudged, created_at_ms, updated_at_ms, told,
+                           said, given_by, checked, checked_by, lined_seq, first_given_to, route_role, route_tier,
+                           route_asked, parent_feature_id, continue_from_task_id) VALUES
+          (1, 1, 'Feature', 'Build it', 'working', 4, NULL, 0, 40, 41, 0, NULL, 1, NULL, 0, 0, 4, 'lead', NULL, NULL, NULL, NULL),
+          (2, 1, 'Part one', 'Do one', 'finished', 2, 'done', 1, 42, 43, 1, 'said so', 4, 'verified', 1, 0, 2, 'worker',
+           'standard', 'complex', 1, NULL),
+          (3, 1, 'Part two', 'Do two', 'lined', 2, NULL, 0, 44, 44, 0, NULL, 4, NULL, 0, 7, 2, 'worker', 'standard', NULL, 1, 2),
+          (5, 4, 'Beta task', 'Elsewhere', 'working', 6, NULL, 0, 45, 45, 0, NULL, 0, NULL, 0, 0, 6, NULL, NULL, NULL, NULL, NULL);
+        INSERT INTO task_dependencies (task_id, needs_task_id) VALUES (3, 2);
+        INSERT INTO messages (id, project_id, to_member, from_member, from_board, task_id, kind, body, reply_to, created_at_ms,
+                              read_at_ms, said_unreached, withheld, revision) VALUES
+          (1, 1, 1, NULL, 0, NULL, 'note', 'From the person.', NULL, 50, 51, 0, 0, 0),
+          (2, 1, 2, 4, 0, 2, 'task', 'T-2: Part one', NULL, 52, 53, 0, 0, 0),
+          (3, 1, 4, 2, 0, 2, 'question', 'How?', 2, 54, NULL, 1, 0, 0),
+          (4, 1, 1, 5, 0, NULL, 'note', 'A draft for the Chief.', NULL, 55, NULL, 0, 3, 1),
+          (5, 1, 1, 2, 0, NULL, 'result', 'T-9: Deleted under alpha.30', NULL, 57, 58, 0, 0, 0),
+          (7, 4, 6, NULL, 1, 5, 'task', 'T-5: Beta task', NULL, 56, NULL, 0, 0, 0);
+        INSERT INTO conversations (member_id, task_id, harness, name, began_at_ms, launched_model, launched_effort,
+                                   launched_at_ms) VALUES
+          (1, 0, 'claude', 'conv-chief', 60, 'opus', 'high', 61),
+          (2, 2, 'pi', 'conv-w1-t2', 62, NULL, NULL, NULL),
+          (6, 0, 'pi', 'conv-beta-chief', 63, NULL, NULL, NULL);
+        INSERT INTO earlier_conversations (id, member_id, harness, name, model, effort, began_at_ms, ended_at_ms, cut,
+                                           task_id) VALUES
+          (1, 1, 'codex', 'old-chief', 'gpt', 'medium', 10, 59, 1, NULL),
+          (2, 4, 'pi', 'old-lead', NULL, NULL, 11, 58, 0, 1);
+        INSERT INTO turns_under_way (member_id, began_at_ms, read_message, cut_by) VALUES (1, 70, 1, 0);
+        INSERT INTO switches (member_id, harness, model, effort, model_name, asked_at_ms, swap, why, skip_history) VALUES
+          (4, 'claude', 'sonnet', 'low', 'Sonnet', 71, 1, 'quota', 0);
+        INSERT INTO member_processes (member_id, boot, pid, unique_id, version, closed, terminal) VALUES
+          (1, 'boot-1', 4242, 99, 1, 0, 7);
+        INSERT INTO said (id, member_id, harness, conversation, place, who, text, at_ms, copied_at_ms) VALUES
+          (1, 1, 'claude', 'conv-chief', 0, 'person', 'Build it.', 72, 73),
+          (2, 1, 'claude', 'conv-chief', NULL, 'agent', 'On it.', NULL, 74);
+        INSERT INTO said_copies (member_id, harness, conversation, copied_at_ms, missing) VALUES
+          (1, 'claude', 'conv-chief', 74, NULL);
+        INSERT INTO stop_protections (id, member_id, task_id, pane_id, run_gen, host_open, stage_id, proven_at_ms) VALUES
+          (1, 2, 3, 'pane-1', 3, 0, 1, 80);
+        INSERT INTO pending_handoffs (stage_id, task_id, from_member, to_member, why, created_at_ms, after_turn, asked_by,
+                                      protection_id, guarded, blocked) VALUES
+          (1, 3, 2, 3, 'quota', 81, 1, NULL, 1, 0, 0);
+        INSERT INTO operation_receipts (caller_scope, op_id, request_digest, reply_json, interrupted_json, created_at_ms,
+                                        state, stage_id) VALUES
+          ('person', 'op-1', 'digest', '{"ok":true}', NULL, 82, 'final', NULL);
+        INSERT INTO refusals (member_id, task_id, kind, heading, at_ms, provider_reset_ms, coverage, held_why, why_task_id,
+                              to_member_id, moved_by, told, stage_id) VALUES
+          (2, 3, 'usage', 'Limit reached', 83, 90, 'held', 'no_backup', NULL, NULL, NULL, 0, NULL),
+          (2, NULL, 'credit', 'Out of credit', 84, NULL, 'swapped', NULL, NULL, 3, 0, 1, NULL);
+        INSERT INTO member_cooldowns (member_id, until_ms, reason) VALUES (3, 999, 'quota reached: provider');
+        INSERT INTO run_grants (token, member_id, task_id, run_gen, created_at_ms, revoked_at_ms) VALUES
+          ('grant-w1', 2, 2, 3, 85, NULL),
+          ('grant-beta', 6, 5, 1, 86, 87);
+        INSERT INTO app_settings (key, value) VALUES
+          ('specs', '{"on":true,"folder":null,"variant":null}'),
+          ('global_rules', '{"v":1,"all":"Be brief."}');
+        COMMIT;"#,
+    )
+    .unwrap();
+    let before = rows_of(&conn);
+    let empty: Vec<&str> = before.iter().filter(|(_, rows)| rows.is_empty()).map(|(table, _)| table.as_str()).collect();
+    assert!(empty.is_empty(), "every table holds a row before: {empty:?}");
+    drop(conn);
+
+    let store = Ledger::open(&path).unwrap();
+    {
+        let conn = store.conn();
+        let pragma = |name: &str| conn.query_row(&format!("PRAGMA {name}"), [], |row| row.get::<_, i64>(0)).unwrap();
+        assert_eq!((pragma("user_version"), pragma("foreign_keys")), (SCHEMA_VERSION, 1));
+        assert_eq!(SCHEMA_VERSION, 40);
+        assert_eq!(conn.prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
+        let integrity: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0)).unwrap();
+        assert_eq!(integrity, "ok");
+        // Each with the task it was about once deleted (`archived_task_id`) last: none, as no
+        // task of these was deleted since layout 40 began. One deleted before (m-5, `T-9:`
+        // in its text) is not guessed.
+        let mut kept = before.clone();
+        for (table, rows) in &mut kept {
+            if table == "messages" || table == "earlier_conversations" {
+                rows.iter_mut().for_each(|row| row.push(rusqlite::types::Value::Null));
+            }
+        }
+        assert_eq!(rows_of(&conn), kept, "every row, its id and its every value kept");
+        assert_eq!(layout_of(&conn), layout_of(&Ledger::in_memory().unwrap().conn()));
+        // Every child points at `projects`, and nothing in the store names the table it was
+        // made again as.
+        for child in ["members", "tasks", "messages"] {
+            let parents: Vec<(String, String)> = conn
+                .prepare(&format!("PRAGMA foreign_key_list({child})"))
+                .unwrap()
+                .query_map([], |row| Ok((row.get(2)?, row.get(3)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert!(parents.contains(&("projects".to_owned(), "project_id".to_owned())), "{child}: {parents:?}");
+        }
+        let named: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE sql LIKE '%projects_new%'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(named, 0);
+        // The table is the one a new store makes, constraints and all.
+        let made = |conn: &Connection| -> String {
+            let sql: String =
+                conn.query_row("SELECT sql FROM sqlite_master WHERE name = 'projects'", [], |row| row.get(0)).unwrap();
+            sql.replace('"', "").split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(made(&conn), made(&Ledger::in_memory().unwrap().conn()));
+        assert!(conn.execute("UPDATE projects SET specs_variant = 'bogus' WHERE id = 4", []).is_err());
+    }
+    assert_eq!(store.host_open(), 1);
+    let health = inspect_readonly(&path).unwrap();
+    assert_eq!((health.schema_version, health.integrity_ok, health.projects_count), (40, true, 2));
+
+    // A board of one project reads as it did: its team without the member that left.
+    let alpha = store.project_by_slug("alpha").unwrap().unwrap();
+    assert_eq!(
+        (alpha.id, alpha.dir.as_str(), alpha.description.as_deref()),
+        (1, "/work/shared", Some("The first board"))
+    );
+    assert_eq!((alpha.specs_on, alpha.specs_folder.as_deref()), (Some(true), Some("design")));
+    assert_eq!(
+        store.members(1).unwrap().iter().map(|m| (m.id, m.name.as_str())).collect::<Vec<_>>(),
+        [(1, "chief"), (2, "w1"), (3, "w1-backup"), (5, "counsel")]
+    );
+    assert_eq!(store.member_by_pass("p-w1-backup").unwrap().unwrap().backup_of, Some(2));
+    assert_eq!(store.tasks(1).unwrap().iter().map(|t| t.id).collect::<Vec<_>>(), [1, 2, 3]);
+    let part_two = store.task(3).unwrap().unwrap();
+    assert_eq!((part_two.parent_feature_id, part_two.continue_from_task_id), (Some(1), Some(2)));
+    assert_eq!(store.task_dependencies_of(3).unwrap(), [2]);
+    let question = store.messages_of(1).unwrap().into_iter().find(|m| m.id == 3).unwrap();
+    assert_eq!(question.reply_to, Some(2));
+    assert_eq!(store.history_message(5).unwrap().unwrap().task_id, None, "no task guessed from its text");
+    assert_eq!(store.earlier_conversations(4).unwrap().len(), 1);
+    assert_eq!(store.app_specs().unwrap(), cf_proto::AppSpecs { on: true, folder: None, variant: None });
+    assert_eq!(store.global_rules().unwrap().all, "Be brief.");
+
+    // A task deleted now keeps what was about it for its history (`archived_task_id`): T-2's
+    // messages, and the lead's earlier conversation of T-1; read raw, they are of no task.
+    store.task_delete(2, 200).unwrap();
+    store.task_delete(1, 200).unwrap();
+    for id in [2, 3] {
+        assert_eq!(store.history_message(id).unwrap().unwrap().task_id, Some(2), "m-{id}");
+        assert_eq!(store.message(id).unwrap().unwrap().task_id, None, "m-{id}");
+    }
+    assert_eq!(store.history_page(1, Some(2), None, 10).unwrap().iter().map(|m| m.id).collect::<Vec<_>>(), [3, 2]);
+    assert_eq!(store.history_message(5).unwrap().unwrap().task_id, None, "still none guessed");
+    assert_eq!(store.history_earlier_conversations(4).unwrap()[0].task_id, Some(1));
+    assert_eq!(store.earlier_conversations(4).unwrap()[0].task_id, None);
+    {
+        let conn = store.conn();
+        assert_eq!(conn.prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
+    }
+
+    // The folder of a project now holds another, with its own short name and a Chief of the
+    // same name; a short name is still its project's alone.
+    let twin = store.project_add("alpha-2", "Alpha again", "/work/shared", 100).unwrap();
+    assert_eq!((twin.id, twin.dir.as_str()), (5, "/work/shared"));
+    assert!(store.project_add("alpha", "Not again", "/work/elsewhere", 101).is_err());
+    let twin_chief = store.member_add(&member(twin.id, "chief", MemberRole::Chief, "p-twin-chief"), 102).unwrap();
+    let twin_task = store.task_add(twin.id, "Twin task", "Beside the first", 103).unwrap();
+    let twin_note = NewMessage {
+        project_id: twin.id,
+        to: Party::Member(twin_chief.id),
+        from: Party::Person,
+        task_id: Some(twin_task.id),
+        kind: MessageKind::Note,
+        body: "For the twin's Chief.",
+        reply_to: None,
+    };
+    let twin_note = store.message_add(&twin_note, 104).unwrap();
+    // Taking one board away leaves the other in its folder, and the third, as they were.
+    store.project_remove(1).unwrap();
+    assert_eq!(store.projects().unwrap().iter().map(|p| p.id).collect::<Vec<_>>(), [4, 5]);
+    assert_eq!(store.members(twin.id).unwrap(), std::slice::from_ref(&twin_chief));
+    assert_eq!(
+        store.tasks(twin.id).unwrap().iter().map(|t| (t.id, t.title.as_str())).collect::<Vec<_>>(),
+        [(twin_task.id, "Twin task")]
+    );
+    assert_eq!(store.messages_of(twin.id).unwrap(), std::slice::from_ref(&twin_note));
+    assert_eq!(store.unread_for_member(twin_chief.id).unwrap(), [twin_note]);
+    assert_eq!(store.members(4).unwrap().iter().map(|m| m.pass.as_str()).collect::<Vec<_>>(), ["p-beta-chief"]);
+    assert_eq!(store.tasks(4).unwrap().iter().map(|t| t.id).collect::<Vec<_>>(), [5]);
+    assert_eq!(store.messages_of(4).unwrap().iter().map(|m| m.id).collect::<Vec<_>>(), [7]);
+    let conn = store.conn();
+    let column = |sql: &str| -> Vec<String> {
+        conn.prepare(sql).unwrap().query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    for table in ["members", "tasks", "messages"] {
+        assert!(column(&format!("SELECT id FROM {table} WHERE project_id = 1")).is_empty(), "{table}");
+    }
+    // What hung off its members and tasks went with them.
+    assert_eq!(column("SELECT token FROM run_grants"), ["grant-beta"]);
+    assert_eq!(column("SELECT name FROM conversations"), ["conv-beta-chief"]);
+    assert_eq!(conn.prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
+}
+
+/// A deleted task is named by its history alone (`archived_task_id`): its messages and its
+/// earlier conversation read as about it there, as before it was deleted, and a page by its id
+/// finds them, a page at a time, in its own project only. What is still to deliver, read or
+/// answer names no task, and finds none of them by its id.
+#[test]
+fn a_deleted_task_is_named_by_its_history_alone() {
+    let ledger = Ledger::in_memory().unwrap();
+    let project = ledger.project_add("p", "P", "/work/p", 1).unwrap();
+    let other = ledger.project_add("q", "Q", "/work/q", 1).unwrap();
+    let chief = ledger.member_add(&member(project.id, "chief", MemberRole::Chief, "p-chief"), 2).unwrap();
+    let worker = ledger.member_add(&member(project.id, "w1", MemberRole::Worker, "p-w1"), 2).unwrap();
+    let task = ledger.task_add(project.id, "Review", "Ask first", 3).unwrap();
+    let kept = ledger.task_add(project.id, "Kept", "Stays", 3).unwrap();
+    let (chief_, worker_) = (Party::Member(chief.id), Party::Member(worker.id));
+    let say = |to, from, task_id, kind, body: &str, reply_to| {
+        let new = NewMessage { project_id: project.id, to, from, task_id, kind, body, reply_to };
+        ledger.message_add(&new, 4).unwrap()
+    };
+    let given = say(worker_, chief_, Some(task.id), MessageKind::Task, "Review", None);
+    let question = say(chief_, worker_, Some(task.id), MessageKind::Question, "May I proceed?", None);
+    // The approval: its text names no task.
+    let answer = say(worker_, chief_, Some(task.id), MessageKind::Answer, "Approved.", Some(question.id));
+    let result = say(chief_, worker_, Some(task.id), MessageKind::Result, "Review complete", None);
+    let elsewhere = say(Party::Person, chief_, Some(kept.id), MessageKind::Note, "About the kept task", None);
+    let ids: Vec<i64> = [&given, &question, &answer, &result, &elsewhere].iter().map(|m| m.id).collect();
+    ledger.mark_read(&ids, 5).unwrap();
+    let conversation = EarlierConversation {
+        harness: "pi".to_owned(),
+        name: Some("conv-review".to_owned()),
+        model: None,
+        effort: None,
+        began_at_ms: Some(4),
+        ended_at_ms: 6,
+        cut: false,
+        task_id: Some(task.id),
+    };
+    ledger.earlier_conversation_add(worker.id, &conversation).unwrap();
+    let history = ledger.history_of(project.id).unwrap();
+    assert_eq!(history, ledger.messages_of(project.id).unwrap(), "the same while the task is on the board");
+
+    ledger.task_delete(task.id, 7).unwrap();
+    assert_eq!(ledger.history_of(project.id).unwrap(), history, "read as before the task was deleted");
+    let page = |project: i64, before, limit| -> Vec<i64> {
+        ledger.history_page(project, Some(task.id), before, limit).unwrap().iter().map(|m| m.id).collect()
+    };
+    assert_eq!(page(project.id, None, 10), [result.id, answer.id, question.id, given.id]);
+    assert_eq!(page(project.id, None, 2), [result.id, answer.id]);
+    assert_eq!(page(project.id, Some(answer.id), 2), [question.id, given.id]);
+    assert!(page(other.id, None, 10).is_empty(), "another project's history by the same id");
+    let approval = ledger.history_message(answer.id).unwrap().unwrap();
+    assert_eq!((approval.task_id, approval.reply_to), (Some(task.id), Some(question.id)));
+    assert_eq!(ledger.history_earlier_conversations(worker.id).unwrap(), std::slice::from_ref(&conversation));
+    // Unfiltered, both tasks' messages, each about its own.
+    let unfiltered = ledger.history_page(project.id, None, None, 10).unwrap();
+    assert_eq!(unfiltered.iter().map(|m| m.task_id).collect::<Vec<_>>()[..2], [Some(kept.id), Some(task.id)]);
+
+    // What is still to deliver, read or answer: about no task, and nothing found by its id.
+    assert_eq!(ledger.message(answer.id).unwrap().unwrap().task_id, None);
+    let live: Vec<Option<i64>> = ledger.messages_of(project.id).unwrap().iter().map(|m| m.task_id).collect();
+    assert_eq!(live, [None, None, None, None, Some(kept.id)]);
+    assert!(ledger.task_messages(task.id).unwrap().is_empty());
+    assert!(ledger.unanswered_questions_on_task(task.id).unwrap().is_empty());
+    assert!(ledger.question_closed(question.id).unwrap());
+    assert_eq!(
+        ledger.earlier_conversations(worker.id).unwrap(),
+        [EarlierConversation { task_id: None, ..conversation }]
+    );
+    assert_eq!(ledger.earlier_conversation_for_task(worker.id, task.id, "pi").unwrap(), None);
+    let conn = ledger.conn();
+    assert_eq!(conn.prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
+    // A page by task is read by its index.
+    let plan: String = conn
+        .query_row(
+            "EXPLAIN QUERY PLAN SELECT id FROM messages \
+             WHERE project_id = ?1 AND coalesce(task_id, archived_task_id) = ?2 ORDER BY id DESC LIMIT 2",
+            [project.id, task.id],
+            |row| row.get(3),
+        )
+        .unwrap();
+    assert!(plan.contains("messages_of_project_task"), "{plan}");
+}
+
+/// A store whose row points at none is not brought up: the open is refused, naming the row, and
+/// the store stays of its layout as it was. Once the row is put right, it is brought up.
+#[test]
+fn a_store_whose_row_points_at_none_is_not_brought_up_and_stays_as_it_was() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    a_store_of_layout(&path, 39);
+    let conn = Connection::open(&path).unwrap();
+    // Written past the keys, as no build of the board writes it.
+    conn.execute_batch(
+        "PRAGMA foreign_keys = OFF;
+         INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms)
+           VALUES (9, 99, 'lost', 'worker', 'pi', '[]', 'p-lost', 1);",
+    )
+    .unwrap();
+    drop(conn);
+    match Ledger::open(&path).err() {
+        Some(LedgerError::Unknown(why)) => assert!(why.contains("members row 9 → projects"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 39);
+    let made_again: i64 = conn
+        .query_row("SELECT COUNT(*) FROM sqlite_master WHERE sql LIKE '%projects_new%'", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(made_again, 0);
+    // Its folder is still one project's alone, as layout 39 has it.
+    assert!(conn
+        .execute("INSERT INTO projects (slug, name, dir, created_at_ms) VALUES ('twin', 'Twin', '/work/kept', 2)", [])
+        .is_err());
+    conn.execute("DELETE FROM members WHERE id = 9", []).unwrap();
+    drop(conn);
+    let store = Ledger::open(&path).unwrap();
+    assert_eq!(store.project_add("twin", "Twin", "/work/kept", 2).unwrap().dir, "/work/kept");
 }
 
 /// A store of either build of layout 26, with messages of every kind it could hold: none
@@ -1141,6 +1542,14 @@ fn layout_31_tables_and_pragmas_work() {
     assert_eq!(store.task_dependencies_of(3).unwrap(), [1, 2]);
     assert_eq!(store.task_dependents_of(1).unwrap(), [3]);
     assert_eq!(store.task_dependencies_unfinished(3).unwrap(), [1, 2]);
+    // Replaced whole (`BCC-03`): the old edges go, the new ones come, and none clears them.
+    store.task_dependencies_replace(3, &[2]).unwrap();
+    assert_eq!(store.task_dependencies_of(3).unwrap(), [2]);
+    assert!(store.task_dependents_of(1).unwrap().is_empty());
+    store.task_dependencies_replace(3, &[]).unwrap();
+    assert!(store.task_dependencies_of(3).unwrap().is_empty());
+    store.task_dependencies_replace(3, &[1, 2]).unwrap();
+    assert_eq!(store.task_dependencies_of(3).unwrap(), [1, 2]);
 
     // Read-only health inspection
     let health = inspect_readonly(&path).unwrap();
@@ -1326,7 +1735,8 @@ fn operation_receipts_prune_deletes_only_what_is_older_than_the_cutoff() {
 fn the_pagination_and_receipt_indexes_are_on_a_new_store_and_on_one_brought_up_from_34() {
     let want = [
         "index messages_of_project CREATE INDEX messages_of_project ON messages (project_id, id)",
-        "index messages_of_project_task CREATE INDEX messages_of_project_task ON messages (project_id, task_id, id)",
+        "index messages_of_project_task CREATE INDEX messages_of_project_task ON messages \
+         (project_id, coalesce(task_id, archived_task_id), id)",
         "index operation_receipts_created_at CREATE INDEX operation_receipts_created_at ON operation_receipts (created_at_ms)",
     ];
     let fresh = Ledger::in_memory().unwrap();
@@ -1716,12 +2126,12 @@ fn role_rules(role: MemberRole, text: &str) -> cf_proto::RoleRules {
 }
 
 /// Global rules live in the `app_settings` row `'global_rules'`: no migration of their own (they
-/// came at schema 37; 38 adds only `messages.revision`, `T-606`), empty until written, kept
-/// across the store being opened again, empty blocks left out of the row, and read back in
-/// canonical form.
+/// came at schema 37; 38 adds only `messages.revision`, `T-606`; 40 only lets projects share a
+/// folder, `MPSF-01`), empty until written, kept across the store being opened again, empty
+/// blocks left out of the row, and read back in canonical form.
 #[test]
 fn global_rules_read_empty_until_written_and_back_in_role_order() {
-    assert_eq!(crate::schema::SCHEMA_VERSION, 39);
+    assert_eq!(crate::schema::SCHEMA_VERSION, 40);
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
     {

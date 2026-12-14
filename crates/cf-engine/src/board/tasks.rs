@@ -1,9 +1,68 @@
-use cf_ledger::{Member, Message, NewMessage, Party, Project, Refusal, RefusalCoverage, Route, Task};
+use cf_ledger::{
+    HandoffOutcome, Member, Message, NewMessage, Party, Project, Refusal, RefusalCoverage, Route, StopRun, Task,
+};
 use cf_proto::board::task_label;
-use cf_proto::{MemberRole, MessageKind, TaskState, Tier};
+use cf_proto::{MemberRole, MessageKind, TaskState, Tier, Withheld};
 
 use super::{refused, state_word, Board, BoardError, Caller};
+use crate::delivery::GaveUp;
 use crate::text;
+
+const EXHAUSTED_WHY_STUCK: &str = "exhausted delivery (stuck)";
+const EXHAUSTED_WHY_NOT_READ: &str = "exhausted delivery (not read)";
+const EXHAUSTED_WHY_START_FAILED: &str = "exhausted delivery (start failed)";
+const EXHAUSTED_WHY_BOARD_LINK: &str = "exhausted delivery (board link)";
+
+/// Host-verified proof that automatic delivery of an unread `Queued` task is exhausted (`BCC-01`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExhaustedDispatch {
+    /// Live pane at rest exhausted telling retries (`GaveUp::Stuck` or `GaveUp::NotRead` only).
+    Telling(GaveUp),
+    /// Terminal could not be started after exhausting start retries (`failed_starts >= START_TRIES`).
+    StartFailed,
+    /// Opted-in board-link run (`T-700`) whose incident was noticed and automatic recovery is
+    /// spent or unavailable (`Unverified`, settled `Lost` with no automatic relaunch left, or
+    /// dead pane after a failed relaunch).
+    BoardLink,
+}
+
+impl ExhaustedDispatch {
+    /// Canonical `pending_handoffs.why` string recorded for a staged `BCC-01` stop.
+    pub fn handoff_why(self) -> &'static str {
+        match self {
+            Self::Telling(GaveUp::NotRead) => EXHAUSTED_WHY_NOT_READ,
+            Self::Telling(_) => EXHAUSTED_WHY_STUCK,
+            Self::StartFailed => EXHAUSTED_WHY_START_FAILED,
+            Self::BoardLink => EXHAUSTED_WHY_BOARD_LINK,
+        }
+    }
+
+    /// Parses a `pending_handoffs.why` string written by [`Self::handoff_why`].
+    pub fn from_handoff_why(why: &str) -> Option<Self> {
+        match why {
+            EXHAUSTED_WHY_STUCK => Some(Self::Telling(GaveUp::Stuck)),
+            EXHAUSTED_WHY_NOT_READ => Some(Self::Telling(GaveUp::NotRead)),
+            EXHAUSTED_WHY_START_FAILED => Some(Self::StartFailed),
+            EXHAUSTED_WHY_BOARD_LINK => Some(Self::BoardLink),
+            _ => None,
+        }
+    }
+}
+
+/// Previously blocked `BCC-01` handoff stage whose `StopRun` is now proven: `(proof, stage_id, run)`.
+pub type ProvenBlockedExhausted = (ExhaustedDispatch, i64, StopRun);
+
+/// Stop-protection stage passed to [`Board::move_exhausted_task`].
+#[derive(Debug, Clone, Copy)]
+pub enum ExhaustedStage<'a> {
+    /// Dead pane with no pending handoff (`StartFailed` or dead `BoardLink` after failed relaunch).
+    None,
+    /// Live pane detached behind `StopGuard` for this call (`holder` must not be stopped).
+    Live { stage_id: i64, run: &'a StopRun },
+    /// Retry replacing an earlier blocked `BCC-01` stage whose stop is now proven (`holder.stopped`
+    /// is allowed so `team stop` -> retry succeeds without restarting the stopped worker).
+    ProvenRetry { stage_id: i64, run: &'a StopRun },
+}
 
 /// What a `task assign` gives, as [`Board::may_assign_inner`] checks it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,8 +204,18 @@ impl Board {
     }
 
     /// Validates prerequisite IDs (same project, not cancelled, no cycle) and persists them.
-    /// Returns `true` when at least one prerequisite is not yet Finished/Checked.
-    fn attach_dependencies(&self, project: &Project, task_id: i64, needs: &[i64]) -> Result<bool, BoardError> {
+    fn attach_dependencies(&self, project: &Project, task_id: i64, needs: &[i64]) -> Result<(), BoardError> {
+        let unique = self.validate_dependencies(project, task_id, needs)?;
+        if !unique.is_empty() {
+            self.ledger.task_dependencies_add(task_id, &unique)?;
+        }
+        Ok(())
+    }
+
+    /// `needs` as prerequisites of `task_id` may be: each on this board, not cancelled, not
+    /// `task_id` itself and not depending on it (no cycle). Each once, in the order given.
+    /// Nothing is written.
+    fn validate_dependencies(&self, project: &Project, task_id: i64, needs: &[i64]) -> Result<Vec<i64>, BoardError> {
         let mut unique = Vec::with_capacity(needs.len());
         for &need_id in needs {
             if unique.contains(&need_id) {
@@ -171,6 +240,8 @@ impl Board {
                     task_label(task_id)
                 ));
             }
+            // Stops at `task_id` before following its own needs: the edges an edit replaces
+            // never make a cycle of their own.
             if self.depends_on(need_id, task_id)? {
                 return refused(format!(
                     "dependency cycle: {} already depends on {}",
@@ -180,10 +251,85 @@ impl Board {
             }
             unique.push(need_id);
         }
-        if !unique.is_empty() {
-            self.ledger.task_dependencies_add(task_id, &unique)?;
-        }
-        Ok(!self.ledger.task_dependencies_unfinished(task_id)?.is_empty())
+        Ok(unique)
+    }
+
+    /// Corrects a task's brief, its needs, or both, in one change, before it is given out
+    /// (`BCC-03`): a task in the backlog or in line, by the person or the coordinator that owns
+    /// it ([`Board::owns`]). Everything is checked before anything changes. `needs` replaces every
+    /// prerequisite, checked as [`Board::validate_dependencies`] checks them; empty clears them.
+    /// A continuation (`--after`) keeps the task it continues in its needs while that is
+    /// unfinished; once that was cancelled, dropping it ends the continuation too. An unread
+    /// warning about a cancelled need dropped is written again or retired, and a task in line
+    /// goes once its needs allow, in its place in the line. `say T-n` adds to a brief instead.
+    pub fn task_edit(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        task_id: i64,
+        brief: Option<&str>,
+        needs: Option<&[i64]>,
+    ) -> Result<Task, BoardError> {
+        self.ledger.atomic(|| {
+            self.lead(caller, project, "edit a task")?;
+            let task = self.task_in(project, task_id)?;
+            self.owns(caller, &task, "edit")?;
+            let label = task_label(task.id);
+            if !matches!(task.state, TaskState::Backlog | TaskState::Lined) {
+                return refused(format!(
+                    "{label} is {}: a task is edited only before it is given out, in the backlog or in line",
+                    state_word(task.state)
+                ));
+            }
+            let brief = brief.map(str::trim);
+            match (brief, needs) {
+                (None, None) => return refused(format!("say what to edit of {label}: its brief, its needs, or both")),
+                (Some(""), _) => {
+                    return refused(format!("the new brief of {label} is empty; to keep its brief, leave it out"))
+                }
+                _ => {}
+            }
+            let needs = needs.map(|needs| self.validate_dependencies(project, task.id, needs)).transpose()?;
+            // Its needs dropping the task it continues: refused while that is unfinished; once it
+            // was cancelled, the continuation ends with it.
+            let ends_continuation = match (&needs, task.continue_from_task_id) {
+                (Some(needs), Some(prev_id)) if !needs.contains(&prev_id) => {
+                    let prev = self.reread(prev_id)?;
+                    match prev.state {
+                        TaskState::Cancelled => true,
+                        TaskState::Finished | TaskState::Checked => false,
+                        _ => {
+                            let prev_label = task_label(prev_id);
+                            return refused(format!(
+                                "{label} continues {prev_label} (--after {prev_label}) and must keep {prev_label} in \
+                                 its needs while it is unfinished"
+                            ));
+                        }
+                    }
+                }
+                _ => false,
+            };
+            if let Some(brief) = brief {
+                self.ledger.task_set_brief(task.id, brief)?;
+            }
+            if let Some(needs) = &needs {
+                let before = self.ledger.task_dependencies_of(task.id)?;
+                self.ledger.task_dependencies_replace(task.id, needs)?;
+                if ends_continuation {
+                    self.ledger.task_set_continue_from(task.id, None)?;
+                }
+                let now = self.now();
+                for dropped in before.into_iter().filter(|id| !needs.contains(id)) {
+                    if self.ledger.task(dropped)?.is_some_and(|t| t.state == TaskState::Cancelled) {
+                        self.refresh_cancel_notes_about(dropped, now)?;
+                    }
+                }
+                if task.state == TaskState::Lined {
+                    self.dispatch_all_free_slots(project.id)?;
+                }
+            }
+            self.reread(task.id)
+        })
     }
 
     /// DFS reachability check: whether `start` transitively depends on `target`.
@@ -862,6 +1008,378 @@ impl Board {
         Ok((task, member, held))
     }
 
+    /// Pure-ledger pre-validation shared by the host (`assign_exhausted`) and
+    /// [`Board::may_assign_exhausted`]: checks caller role, task existence/ownership, `Queued`
+    /// state with no prior result, active taking holder, absence of QM-05 provider refusals,
+    /// absence of unproven stops, and whether a previously blocked `BCC-01` stage on
+    /// `(holder, task)` now has a proven stop.
+    ///
+    /// `holder.stopped == true` is refused unless a proven blocked `BCC-01` stage exists for
+    /// `(holder, task)` (allowing `team stop` -> retry `task assign` recovery without restarting).
+    pub fn exhausted_holder(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        task_id: i64,
+    ) -> Result<(Task, Member, Option<ProvenBlockedExhausted>), BoardError> {
+        self.exhausted_holder_inner(caller, project, task_id, false)
+    }
+
+    fn proven_blocked_exhausted_stage(
+        &self,
+        task_id: i64,
+        holder_id: i64,
+    ) -> Result<Option<ProvenBlockedExhausted>, BoardError> {
+        let Some(staged) = self.ledger.pending_handoff_get(task_id)? else {
+            return Ok(None);
+        };
+        if !staged.blocked || staged.from_member != holder_id {
+            return Ok(None);
+        }
+        let Some(proof) = ExhaustedDispatch::from_handoff_why(&staged.why) else {
+            return Ok(None);
+        };
+        let Some(stop) = self
+            .ledger
+            .latest_stop(holder_id, Some(task_id))?
+            .filter(|stop| Some(stop.id) == staged.protection_id && stop.proven_at_ms.is_some())
+        else {
+            return Ok(None);
+        };
+        Ok(Some((proof, staged.stage_id, stop.run)))
+    }
+
+    fn exhausted_holder_inner(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        task_id: i64,
+        allow_stopped_active_retry: bool,
+    ) -> Result<(Task, Member, Option<ProvenBlockedExhausted>), BoardError> {
+        self.lead(caller, project, "give out a task")?;
+        let task = self.task_in(project, task_id)?;
+        let label = task_label(task.id);
+        self.owns(caller, &task, "give out")?;
+        if task.state != TaskState::Queued {
+            return refused(format!(
+                "{label} is {} and cannot be reassigned as an exhausted delivery",
+                state_word(task.state)
+            ));
+        }
+        if task.result.is_some() {
+            return refused(format!("{label} already has earlier work reported and cannot be reassigned as unread"));
+        }
+        let Some(holder_id) = task.assignee else {
+            return refused(format!("{label} has no assignee"));
+        };
+        let Some(holder) = self.ledger.member(holder_id)? else {
+            return refused(format!("{label}'s assignee is no longer on this board"));
+        };
+        if holder.left {
+            return refused(format!("@{} has left the team", holder.name));
+        }
+        if !holder.role.takes_tasks() {
+            return refused(format!("{label} is @{}'s feature, not a worker's task", holder.name));
+        }
+        // QM-05 boundary: quota and credit holds stay on their held-task reassignment rules.
+        if let Some(fact) = self.ledger.refusal(holder.id, Some(task.id))? {
+            return refused(format!(
+                "{label} is held by a provider refusal on @{} ({}) and stays on the held-task move rules",
+                holder.name, fact.heading
+            ));
+        }
+        if self.ledger.stop_unproven(holder.id, Some(task.id))? {
+            return refused(format!(
+                "{label} cannot be reassigned: @{}'s previous terminal stop is not confirmed",
+                holder.name
+            ));
+        }
+        let proven_blocked = self.proven_blocked_exhausted_stage(task.id, holder.id)?;
+        if holder.stopped && !allow_stopped_active_retry && proven_blocked.is_none() {
+            return refused(format!(
+                "@{} is stopped; start @{} instead of reassigning {label}",
+                holder.name, holder.name
+            ));
+        }
+        Ok((task, holder, proven_blocked))
+    }
+
+    /// Whether a proven-exhausted, unread, non-quota `Queued` task may be reassigned to another
+    /// eligible worker (`BCC-01`). Nothing is changed; the host retires any live terminal behind
+    /// `StopGuard` before committing via [`Board::move_exhausted_task`].
+    pub fn may_assign_exhausted(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        task_id: i64,
+        member: &str,
+        proof: ExhaustedDispatch,
+    ) -> Result<(Task, Member, Member, Message), BoardError> {
+        self.may_assign_exhausted_inner(caller, project, task_id, member, proof, None, false)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal validation shared by may_assign_exhausted and move_exhausted_task"
+    )]
+    fn may_assign_exhausted_inner(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        task_id: i64,
+        member: &str,
+        proof: ExhaustedDispatch,
+        active_stage: Option<i64>,
+        allow_stopped_active_retry: bool,
+    ) -> Result<(Task, Member, Member, Message), BoardError> {
+        let (task, holder, proven_blocked) =
+            self.exhausted_holder_inner(caller, project, task_id, allow_stopped_active_retry)?;
+        let label = task_label(task.id);
+        if active_stage.is_none() {
+            if let Some(staged) = self.ledger.pending_handoff_get(task.id)? {
+                if !staged.blocked {
+                    return refused(format!("{label} already has a handoff in progress"));
+                }
+                if proven_blocked.is_none() {
+                    return refused(format!("{label} awaits recovery for a blocked handoff"));
+                }
+            }
+        }
+        let require_told = match proof {
+            ExhaustedDispatch::Telling(GaveUp::Stuck | GaveUp::NotRead) | ExhaustedDispatch::StartFailed => true,
+            ExhaustedDispatch::BoardLink => false,
+            ExhaustedDispatch::Telling(GaveUp::Stopped | GaveUp::NotStarted) => {
+                return refused(format!("{label} does not have a live telling exhaustion proof"));
+            }
+        };
+        let instructions = self.ledger.task_instructions(task.id)?;
+        let sole = match instructions.as_slice() {
+            [sole] if sole.to == Party::Member(holder.id) && sole.read_at_ms.is_none() => sole.clone(),
+            _ => return refused(format!("{label} is no longer a single unread dispatch to @{}", holder.name)),
+        };
+        if require_told && !(task.told && sole.said_unreached) {
+            return refused(format!("{label}'s automatic delivery to @{} is not exhausted yet", holder.name));
+        }
+        let holder_party = Party::Member(holder.id);
+        let history = self.task_history(&task)?;
+        // Exclude `Party::Board` audit notes (written read on prior BCC-01 reassignments) so a
+        // task reassigned `w1 -> w2 -> w1` that gets stuck again on `w1` is not falsely blocked.
+        if history.iter().any(|msg| {
+            msg.from == holder_party || (msg.to == holder_party && msg.from != Party::Board && msg.read_at_ms.is_some())
+        }) {
+            return refused(format!(
+                "{label} already has read messages or activity from @{} and cannot be reassigned as unread",
+                holder.name
+            ));
+        }
+        let to = self
+            .ledger
+            .member_by_name(project.id, member)?
+            .filter(|m| !m.left)
+            .ok_or_else(|| BoardError::NotFound(format!("no team member is named {member}")))?;
+        if to.id == holder.id {
+            return refused(format!("{label} is already assigned to @{}", holder.name));
+        }
+        if to.backup_of == Some(holder.id) {
+            return refused(format!(
+                "@{} is @{}'s backup: use Move to backup to move {label} to it",
+                to.name, holder.name
+            ));
+        }
+        if let Some(of) = to.backup_of {
+            let of = self.party_name(Party::Member(of))?;
+            return refused(format!(
+                "{} is a backup: it takes {of}'s tasks only when the board moves one to it, as {of} cannot run it. Give it to {of}",
+                to.name
+            ));
+        }
+        match to.role {
+            MemberRole::Lead => {
+                return refused(format!("{label} is a worker's task: it is given to another worker, not to a lead"));
+            }
+            MemberRole::Chief => {
+                return refused("a task is given to a worker or to a lead; the Chief gives tasks out");
+            }
+            MemberRole::Counsel => {
+                return refused("a task cannot be given to Counsel: Counsel is the person's read-only advisor");
+            }
+            role if !role.takes_tasks() => {
+                return refused(format!("a task cannot be given to a {}", role.name()));
+            }
+            _ => {}
+        }
+        Ok((task, holder, to, sole))
+    }
+
+    /// Commits reassignment of a proven-exhausted, unread `Queued` task to another eligible worker
+    /// (`BCC-01`), in one atomic transaction.
+    ///
+    /// Verifies `staged` ([`ExhaustedStage`]): when a live terminal was detached or a previously
+    /// blocked stop was joined, requires that `stage_id` is the current non-blocked pending
+    /// handoff bound to `run` with `run`'s stop proven and no unproven stop on `(holder, task)`,
+    /// and finishes the stage as [`HandoffOutcome::Moved`] in the same transaction. When
+    /// [`ExhaustedStage::None`], requires no pending handoff and no unproven stop.
+    pub fn move_exhausted_task(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        task_id: i64,
+        member: &str,
+        proof: ExhaustedDispatch,
+        staged: ExhaustedStage<'_>,
+    ) -> Result<Task, BoardError> {
+        self.ledger.atomic(|| {
+            let (active_stage, allow_stopped_retry) = match staged {
+                ExhaustedStage::None => (None, false),
+                ExhaustedStage::Live { stage_id, .. } => (Some(stage_id), false),
+                ExhaustedStage::ProvenRetry { stage_id, .. } => (Some(stage_id), true),
+            };
+            let (task, holder, to, sole) = self.may_assign_exhausted_inner(
+                caller,
+                project,
+                task_id,
+                member,
+                proof,
+                active_stage,
+                allow_stopped_retry,
+            )?;
+            let label = task_label(task.id);
+            match staged {
+                ExhaustedStage::Live { stage_id, run } | ExhaustedStage::ProvenRetry { stage_id, run } => {
+                    let stale = || refused(format!("{label}'s move is no longer the one asked for: nothing was done"));
+                    if run.member_id != holder.id || run.task_id != Some(task.id) {
+                        return stale();
+                    }
+                    let Some(handoff) = self.ledger.pending_handoff_get(task.id)? else {
+                        return stale();
+                    };
+                    if handoff.stage_id != stage_id
+                        || handoff.from_member != holder.id
+                        || handoff.to_member != to.id
+                        || handoff.asked_by != caller.party()
+                        || handoff.after_turn
+                        || handoff.blocked
+                        || (allow_stopped_retry && ExhaustedDispatch::from_handoff_why(&handoff.why) != Some(proof))
+                    {
+                        return stale();
+                    }
+                    let Some(stop) = self
+                        .ledger
+                        .latest_stop(holder.id, Some(task.id))?
+                        .filter(|stop| stop.run == *run && handoff.protection_id == Some(stop.id))
+                    else {
+                        return stale();
+                    };
+                    if stop.proven_at_ms.is_none() {
+                        return refused(format!(
+                            "{label} was not moved: @{}'s terminal did not confirm its stop",
+                            holder.name
+                        ));
+                    }
+                }
+                ExhaustedStage::None => {
+                    if self.ledger.pending_handoff_get(task.id)?.is_some() {
+                        return refused(format!("{label} already has a handoff pending"));
+                    }
+                }
+            }
+            let now = self.now();
+            let owner = self.owner_of(&task)?;
+            // Fold any unread non-Board follow-up notes addressed to `holder` on this task into
+            // `task.brief` (`unread_for_member` already excludes withheld messages).
+            let unread_for_task: Vec<Message> = self
+                .ledger
+                .unread_for_member(holder.id)?
+                .into_iter()
+                .filter(|msg| msg.task_id == Some(task.id))
+                .collect();
+            let mut brief = task.brief.clone();
+            for msg in &unread_for_task {
+                if msg.kind == MessageKind::Note && msg.from != Party::Board {
+                    let who = self.writer_name(msg.from)?;
+                    brief = text::brief_told(&brief, &who, &msg.body);
+                }
+            }
+            if brief != task.brief {
+                self.ledger.task_set_brief(task.id, &brief)?;
+            }
+            // Retire `sole` and those unread follow-up messages with `Withheld::Replaced` and
+            // `said_unreached = false` — NOT `mark_read` — so `read_at_ms` stays `None` truthfully
+            // and `is_move_record` (`handover.rs`) never misclassifies this as a mid-work move.
+            self.ledger.message_set_withheld(sole.id, Some(Withheld::Replaced))?;
+            self.ledger.message_set_said_unreached(sole.id, false)?;
+            for msg in &unread_for_task {
+                if msg.id != sole.id {
+                    self.ledger.message_set_withheld(msg.id, Some(Withheld::Replaced))?;
+                    self.ledger.message_set_said_unreached(msg.id, false)?;
+                }
+            }
+            self.ledger.conversation_archive_one(holder.id, task.id, now, false)?;
+            if task.route.is_some() {
+                self.ledger.task_set_route(task.id, None)?;
+            }
+            self.new_round(task.id)?;
+            // Put `task` into `Lined` first so `assigned_as_one`'s `slot_is_free(&to)` does not
+            // count `task` itself as holding `to`'s slot after `task_set_assignee`.
+            self.ledger.task_line_up(task.id, now)?;
+            let task = self.reread(task.id)?;
+            let moved = self.assigned_as_one(caller, &task, &to)?;
+            let there = if moved.state == TaskState::Queued {
+                let runner = moved
+                    .assignee
+                    .map(|id| self.party_name(Party::Member(id)))
+                    .transpose()?
+                    .unwrap_or_else(|| to.name.clone());
+                format!("It is given to @{runner}.")
+            } else {
+                format!("It waits in @{}'s line.", to.name)
+            };
+            let line = format!(
+                "{label} is reassigned from @{} to @{}, as {} asked: automatic delivery to @{} was exhausted before it was read. {there}",
+                holder.name,
+                to.name,
+                self.writer_name(caller.party())?,
+                holder.name,
+            );
+            // Read Board audit note on task history: `sole.withheld == Some(Withheld::Replaced)`
+            // keeps `is_move_record` false so `given_body` never treats this as a QM-05 move.
+            let record = self.send(
+                &NewMessage {
+                    project_id: task.project_id,
+                    to: Party::Member(holder.id),
+                    from: Party::Board,
+                    task_id: Some(task.id),
+                    kind: MessageKind::Note,
+                    body: &line,
+                    reply_to: Some(sole.id),
+                },
+                now,
+            )?;
+            self.ledger.mark_read(&[record.id], now)?;
+            // Notify member coordinator ONLY if `owner != caller.party()` (never person; no echo).
+            if matches!(owner, Party::Member(_)) && owner != caller.party() {
+                self.send(
+                    &NewMessage {
+                        project_id: task.project_id,
+                        to: owner,
+                        from: Party::Board,
+                        task_id: Some(task.id),
+                        kind: MessageKind::Note,
+                        body: &line,
+                        reply_to: None,
+                    },
+                    now,
+                )?;
+            }
+            // Free `holder`'s slot and dispatch the next FIFO lined task if any.
+            self.dispatch_next_for_slot_but(holder.id, Some(task.id))?;
+            if let Some(stage_id) = active_stage {
+                self.ledger.pending_handoff_finish(task.id, stage_id, HandoffOutcome::Moved, None, now)?;
+            }
+            self.reread(task.id)
+        })
+    }
+
     /// Records that a task was given to a member by name, and writes the task into the
     /// member's inbox. Given by name, it is that member's: whatever slot it waited for, it has
     /// none now. While a task it needs is unfinished, it waits in the member's line, given to
@@ -873,12 +1391,16 @@ impl Board {
     pub fn assigned(&self, caller: &Caller, task: &Task, member: &Member) -> Result<Task, BoardError> {
         // One change: kept whole, or not at all.
         self.ledger.atomic(|| {
-            if let Some(fact) = self.held_fact(&self.reread(task.id)?)? {
+            let current = self.reread(task.id)?;
+            if let Some(fact) = self.held_fact(&current)? {
                 return refused(format!(
                     "{} is on hold on {}: it is given to another member only once its stop is confirmed",
                     task_label(task.id),
                     self.party_name(Party::Member(fact.member_id))?
                 ));
+            }
+            if !matches!(current.state, TaskState::Backlog | TaskState::Lined) {
+                return refused(format!("{} is already given out", task_label(task.id)));
             }
             // Given on again from the line it was moved to, a task leaves that move behind: the
             // fact of the member it was moved from ends (QM-05 step 5). Its brief still comes from
@@ -1413,10 +1935,17 @@ impl Board {
                 if !seen.insert(id) || !self.ledger.task(id)?.is_some_and(|t| t.state == TaskState::Cancelled) {
                     continue;
                 }
-                for mut msg in self.ledger.messages_page(one.project_id, Some(id), None, usize::MAX)? {
-                    self.refresh_cancel_note(&mut msg, now)?;
-                }
+                self.refresh_cancel_notes_about(id, now)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Each unread warning that cancelled `cancelled_id` is still needed, written again for what
+    /// waits on it now, or retired once nothing does.
+    fn refresh_cancel_notes_about(&self, cancelled_id: i64, now: u64) -> Result<(), BoardError> {
+        for mut msg in self.ledger.task_messages(cancelled_id)? {
+            self.refresh_cancel_note(&mut msg, now)?;
         }
         Ok(())
     }

@@ -313,6 +313,19 @@ button:disabled { opacity: .45; cursor: default; }
    as it takes, a word too long for the list broken where it must be rather than widening it. */
 .project-description { overflow-wrap: anywhere; font-size: 11px; color: var(--muted); }
 .project-name + .project-description { margin-top: -3px; }
+/* A project that shares its folder: its slug, quieter than its name, in the list and over the board. */
+.project-shared {
+  font: 11px var(--mono);
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-name + .project-shared { margin-top: -3px; }
+/* Over the board it sits between the name and the folder: lit, to be read apart from the folder,
+   and where the bar is narrow the folder is cut short before it. */
+.session-id .project-shared { color: var(--text); }
+.session-id .project-shared + .project-directory { flex-shrink: 999; }
 /* CF3-style card action footer: Close on active projects, Delete + Resume on paused ones. */
 .project-tools {
   display: flex;
@@ -385,7 +398,7 @@ button:disabled { opacity: .45; cursor: default; }
   border-left: 1px solid var(--line-soft);
 }
 .workspace-col[data-collapsed="true"] .col-title,
-.workspace-col[data-collapsed="true"] .col-body {
+.workspace-col[data-collapsed="true"]:not([data-peek]) .col-body {
   display: none;
 }
 .workspace-col[data-collapsed="true"] .col-head {
@@ -394,6 +407,34 @@ button:disabled { opacity: .45; cursor: default; }
   border-bottom: 0;
 }
 .workspace-col[data-collapsed="true"] .col-head .fold-icon svg { transform: rotate(180deg); }
+/* A folded Board peeked at from its rail (`useRailPeek`): its body floats flush against the
+   rail, over the columns on the side with the room, above their terminals and under the task
+   drawer. It takes no room in the grid, so no column or terminal moves. The rail lets it out
+   sideways and still clips its own label (where a browser knows no `clip`, it only lets it out). */
+.board-col[data-peek] { position: relative; overflow: visible; overflow-y: clip; }
+.board-col[data-peek] .col-rail-label { color: var(--text); }
+.board-col[data-peek] .col-body {
+  position: absolute;
+  inset-block: 0;
+  z-index: 4;
+  width: var(--peek-width);
+  background: var(--ink);
+  animation: board-peek-in .14s ease-out;
+}
+.board-col[data-peek="left"] .col-body {
+  --peek-from: 6px;
+  right: 100%;
+  border-left: 1px solid var(--line);
+  box-shadow: -8px 0 24px var(--shadow);
+}
+.board-col[data-peek="right"] .col-body {
+  --peek-from: -6px;
+  left: 100%;
+  border-right: 1px solid var(--line);
+  box-shadow: 8px 0 24px var(--shadow);
+}
+@keyframes board-peek-in { from { opacity: 0; transform: translateX(var(--peek-from)); } }
+@media (prefers-reduced-motion: reduce) { .board-col[data-peek] .col-body { animation: none; } }
 .col-head {
   padding: 6px 10px;
   border-bottom: 1px solid var(--line-soft);

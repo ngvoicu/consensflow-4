@@ -60,8 +60,18 @@ For the Chief, a lead, and for you
                                       in line (lined), or give it to another worker while it is
                                       under way (queued, working or waiting) and a quota or
                                       credit refusal holds it (held) or its stop was not
-                                      confirmed (blocked). A question asked or a rate limit
-                                      alone never makes a task assignable
+                                      confirmed (blocked). You may also reassign an unread queued
+                                      task to another eligible worker once automatic delivery is
+                                      exhausted (quota or credit holds stay on their held-move
+                                      rules, and stopped, in-progress, waiting, or
+                                      protected-input tasks are refused). A question asked or a
+                                      rate limit alone never makes a task assignable
+  cf4 task edit <T-n> [--brief \"<text>\"|- | --file <path>] [--needs <T-12,T-19|none>]
+                                      correct a task's brief, its needs, or both, in one change,
+                                      while it is in the backlog or in line: its owner or the
+                                      user only. --needs replaces every need (none clears them);
+                                      a task continuing another (--after) keeps it while it is
+                                      unfinished. To add to a brief, use cf4 say <T-n>
   cf4 task show [T-n]
   cf4 task accept <T-n>               accept a done task's result: it is finished. The work is
                                       in the project's folder already
@@ -70,7 +80,11 @@ For the Chief, a lead, and for you
                                       to its lead, beside what it holds now
   cf4 task cancel <T-n> [\"<reason>\"|-|--file <path>]
                                       cancel an unfinished task or feature, revoking its
-                                      terminal grant and freeing any blocked slot
+                                      terminal grant and freeing any blocked slot. A feature's
+                                      unfinished tasks are cancelled with it. Any other task
+                                      that needs it (--needs) stays blocked, and reassigning
+                                      that task does not release it, until its needs are
+                                      edited (cf4 task edit) or it is cancelled
   cf4 team use-backup <name> [--now]  move a taking worker's current tasks, or switch a lead's
                                       seat, to its configured backup only, after the current
                                       turn or at once with --now. Only the Chief or the user
@@ -87,8 +101,17 @@ You only, from a terminal of your own
                                       takes tasks has one for each task it holds
   cf4 host stop                       end the host and every terminal it runs
   cf4 doctor                          content-free diagnostic report of host, store, logs & harnesses
-  cf4 project add [<folder>] [--name <name>]
-  cf4 project list                    each project's short name, its name, its folder
+  cf4 --version | -V                  this cf4's version, and the running host's when one answers
+                                      here at once; never starts a host or reaches a remote machine
+  cf4 project add [<folder>] [--name <name>] [--new]
+                                      add the folder (default: the one you are in) as a
+                                      project. Added again without --new, the project
+                                      already there is given back. With --new, another
+                                      project in that same folder: a board and team of its
+                                      own, the folder's files and git shared
+  cf4 project list                    each project's short name, its name, its folder;
+                                      projects that share a folder are told apart by
+                                      their short names: --project <short name>
   cf4 project resume                  bring a paused project's team back, each in its own
                                       conversation; a team member you stopped stays stopped
   cf4 project close                   end the project's terminals and pause it
@@ -145,8 +168,9 @@ You only, from a terminal of your own
                                       a backup for a lead or tiered worker, on any harness
                                       (named <name>-backup unless --name says); changed with
                                       team change, removed with team remove
-  cf4 team remove <name>              take a member that takes tasks off the team, its backup
-                                      with it, or a backup alone, once what it holds is accepted
+  cf4 team remove <name>              take a free lead or a member that takes tasks off the team,
+                                      its backup with it, a backup alone, or a Counsel, once it
+                                      holds no active or queued work (nothing is handed over)
   cf4 team change <name> --harness <harness> [--model <model>] [--effort <effort>]
                [-- <your own arguments>]
                                       what it runs on from its next start, said whole; a Chief's
@@ -176,7 +200,9 @@ You only, from a terminal of your own
 
 Anywhere
   --project <short name|folder>       which project (default: the folder you are in); a
-                                      folder is written as a path: ./sub, /work/project
+                                      folder is written as a path: ./sub, /work/project.
+                                      Where projects share a folder, its short name says
+                                      which one; the folder alone is refused
   --machine <name>                    run against a saved remote machine over SSH (reuses
                                       the app's or `cf4 remote start`'s persistent session)
   --socket <path>                     which host
@@ -188,6 +214,20 @@ Anywhere
                                       CF4_MEMBER and its role CF4_ROLE; never the person
 ";
 
+/// What `cf4 session-role` is run for ([`Command::SessionRole`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionRoleMode {
+    /// As a session starts: print the member's role.
+    Role,
+    /// `--quiet`: tell the host the session the hook names, and print nothing.
+    Quiet,
+    /// `--notify <payload>`: as `--quiet`, its event given as an argument (Codex's `notify`).
+    Notify,
+    /// `--turn`: as a turn starts, tell the host the session and print what changed of the team
+    /// since the terminal was last told (`BCC-05`).
+    Turn,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Help,
@@ -197,12 +237,12 @@ pub enum Command {
     /// (`CF4_SOCKET`, `CF4_MEMBER`, `CF4_ROLE`): never the person, a default socket, a project or
     /// a remote machine.
     McpMember,
-    /// Run by a harness's own hook as a session starts, and by nobody else: it prints the
+    /// Run by a harness's own hook, and by nobody else: as a session starts it prints the
     /// member's live role (falling back to this file if offline) for a session of the terminal's
-    /// own. Never an error.
+    /// own; or does what `mode` says. Never an error.
     SessionRole {
         role: Option<PathBuf>,
-        quiet: bool,
+        mode: SessionRoleMode,
         payload: Option<String>,
     },
     Board {
@@ -223,6 +263,8 @@ pub enum Command {
     HostStop,
     /// Content-free diagnostic report of host, SQLite store, logs, and harnesses (`ARCH-10`).
     Doctor,
+    /// `cf4 --version`, `cf4 -V`: this program's version, and the local host's when it answers.
+    Version,
     /// Run on the host's computer by ssh: this program's input and output joined to the host.
     Relay,
     /// Serves a saved remote machine from `machines.json` over one persistent multiplexed SSH
@@ -344,15 +386,16 @@ struct Shape {
 
 fn shape_of(verb: &[&str]) -> Shape {
     match verb {
+        [] => Shape { switches: &["--version"], ..Shape::default() },
         ["board" | "status", ..] => Shape { switches: &["--watch"], ..Shape::default() },
-        ["session-role", ..] => Shape { switches: &["--quiet", "--notify"], ..Shape::default() },
+        ["session-role", ..] => Shape { switches: &["--quiet", "--notify", "--turn"], ..Shape::default() },
         ["messages", ..] => Shape {
             values: &["--task", "--before", "--limit", "--find"],
             switches: &["--all", "--full"],
             ..Shape::default()
         },
         ["models", ..] => Shape { switches: &["--refresh"], ..Shape::default() },
-        ["project", "add"] => Shape { values: &["--name"], ..Shape::default() },
+        ["project", "add"] => Shape { values: &["--name"], switches: &["--new"], ..Shape::default() },
         ["team", "add"] => Shape {
             values: &["--role", "--tier", "--harness", "--model", "--effort"],
             switches: &["--own-hands"],
@@ -373,6 +416,7 @@ fn shape_of(verb: &[&str]) -> Shape {
             text_from: Some(2),
             ..Shape::default()
         },
+        ["task", "edit"] => Shape { values: &["--brief", "--file", "--needs"], ..Shape::default() },
         ["ask", ..] => Shape { values: &["--file"], text_from: Some(1), ..Shape::default() },
         ["say", ..] => Shape { values: &["--task", "--file"], text_from: Some(2), ..Shape::default() },
         ["answer", ..] | ["task", "finish"] => Shape { values: &["--file"], text_from: Some(2), ..Shape::default() },
@@ -689,11 +733,24 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
     let after = line.after.clone();
     let verb: Vec<&str> = all.iter().take(2).map(String::as_str).collect();
     let command = match verb.as_slice() {
+        [] if line.switch("--version") => Command::Version,
+        ["-V", ..] => {
+            no_more(&all, 1, "-V")?;
+            Command::Version
+        }
         [] | ["help" | "--help" | "-h", ..] => Command::Help,
         // A harness's hook is never an error, whatever it is handed.
         ["session-role", ..] => {
-            let notify = line.switch("--notify");
-            let quiet = notify || line.switch("--quiet");
+            let mode = if line.switch("--notify") {
+                SessionRoleMode::Notify
+            } else if line.switch("--turn") {
+                SessionRoleMode::Turn
+            } else if line.switch("--quiet") {
+                SessionRoleMode::Quiet
+            } else {
+                SessionRoleMode::Role
+            };
+            let notify = mode == SessionRoleMode::Notify;
             let first = words.get(1).cloned().or_else(|| after.first().cloned());
             return Ok(Invocation {
                 socket,
@@ -702,7 +759,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 json,
                 command: Command::SessionRole {
                     role: (!notify).then(|| first.as_ref().map(PathBuf::from)).flatten(),
-                    quiet,
+                    mode,
                     payload: notify.then_some(first).flatten(),
                 },
                 text_source: None,
@@ -995,6 +1052,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         }
         ["project", "add"] => {
             let name = line.option("--name");
+            let new_project = line.switch("--new");
             // One folder, before `--` or after it, as a script writes a path that may
             // begin with a dash.
             if all.len() > 3 {
@@ -1019,7 +1077,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 Some(dir) if machine.is_some() || from_home(dir) => dir.clone(),
                 Some(dir) => cwd.join(dir).to_string_lossy().into_owned(),
             };
-            Command::Call(BoardCall::ProjectAdd { dir, name })
+            Command::Call(BoardCall::ProjectAdd { dir, name, new_project })
         }
         ["team", "add"] => {
             let role = role_of(line.option("--role"))?;
@@ -1198,6 +1256,26 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 member: one(&all, 3, "which team member")?.to_owned(),
             })
         }
+        // A brief given (inline, `-` or `--file`) replaces it; `--needs` replaces every need, and
+        // `none` (or nothing) clears them. Left out, each stays as it is.
+        ["task", "edit"] => {
+            no_more(&all, 3, &written)?;
+            let task_id = one(&all, 2, "which task (T-<n>)")?.to_owned();
+            let (inline, file) = (line.option("--brief"), line.option("--file"));
+            let edits_brief = inline.is_some() || file.is_some();
+            let (brief, src) = parse_brief_or_source(inline, file)?;
+            text_source = src;
+            let needs = match line.option("--needs") {
+                Some(raw) if raw.trim().is_empty() || raw.trim().eq_ignore_ascii_case("none") => Some(Vec::new()),
+                raw => parse_needs(raw)?,
+            };
+            if !edits_brief && needs.is_none() {
+                return Err("say what to edit: --brief \"<text>\" (or - or --file <path>), --needs <T-12,T-19|none>, \
+                            or both"
+                    .to_owned());
+            }
+            Command::Call(BoardCall::TaskEdit { task_id, brief: edits_brief.then_some(brief), needs })
+        }
         // With no task named, a member's own.
         ["task", "show"] => {
             no_more(&all, 3, &written)?;
@@ -1303,7 +1381,7 @@ mod tests {
         // A folder written after `--`, as a script writes a path, is the folder: left
         // unread, the folder the person was in was added in its place.
         let added = |line: &[&str]| match call(line) {
-            BoardCall::ProjectAdd { dir, name } => (dir, name),
+            BoardCall::ProjectAdd { dir, name, .. } => (dir, name),
             other => panic!("{other:?}"),
         };
         assert_eq!(added(&["project", "add"]), ("/work/demo".to_owned(), None));
@@ -1367,6 +1445,14 @@ mod tests {
         );
         // A harness's hook is never an error.
         assert!(matches!(parsed(&["session-role", "/x", "--", "y"]).unwrap().command, Command::SessionRole { .. }));
+        let hook = |args: &[&str]| match parsed(args).unwrap().command {
+            Command::SessionRole { role, mode, payload } => (role, mode, payload),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(hook(&["session-role", "/r.md"]), (Some(PathBuf::from("/r.md")), SessionRoleMode::Role, None));
+        assert_eq!(hook(&["session-role", "--quiet"]), (None, SessionRoleMode::Quiet, None));
+        assert_eq!(hook(&["session-role", "--turn"]), (None, SessionRoleMode::Turn, None));
+        assert_eq!(hook(&["session-role", "--notify", "{}"]), (None, SessionRoleMode::Notify, Some("{}".to_owned())));
     }
 
     #[test]
@@ -1642,14 +1728,24 @@ mod tests {
 
     #[test]
     fn setting_up_reads_folders_roles_and_the_persons_own_arguments() {
-        assert_eq!(call(&["project", "add"]), BoardCall::ProjectAdd { dir: "/work/demo".to_owned(), name: None });
+        let add = |dir: &str, name: Option<&str>, new_project| BoardCall::ProjectAdd {
+            dir: dir.to_owned(),
+            name: name.map(str::to_owned),
+            new_project,
+        };
+        assert_eq!(call(&["project", "add"]), add("/work/demo", None, false));
         assert_eq!(
             call(&["project", "add", "sub", "--name", "Sub Project"]),
-            BoardCall::ProjectAdd {
-                dir: Path::new("/work/demo").join("sub").to_string_lossy().into_owned(),
-                name: Some("Sub Project".to_owned()),
-            }
+            add(&Path::new("/work/demo").join("sub").to_string_lossy(), Some("Sub Project"), false)
         );
+        // `--new`: another project in the folder, wherever the switch is written.
+        assert_eq!(call(&["project", "add", "--new"]), add("/work/demo", None, true));
+        assert_eq!(
+            call(&["project", "add", "/work/demo", "--new", "--name", "Second"]),
+            add("/work/demo", Some("Second"), true)
+        );
+        assert_eq!(call(&["project", "add", "--new", "--", "/work/demo"]), add("/work/demo", None, true));
+        assert_eq!(parsed(&["project", "add", "--new", "--new"]).unwrap_err(), "--new is given twice");
         assert_eq!(
             call(&[
                 "team",
@@ -1832,10 +1928,13 @@ mod tests {
             call(&["team", "remove", "w1"]),
             BoardCall::MemberRemove { name: "w1".to_owned(), handover_to: None }
         );
-        assert_eq!(
-            call(&["team", "remove", "lead1", "--handover", "chief"]),
-            BoardCall::MemberRemove { name: "lead1".to_owned(), handover_to: Some("chief".to_owned()) }
-        );
+        // `--handover` is still parsed, so that the host's refusal of it is what the CLI prints.
+        for heir in ["lead2", "chief"] {
+            assert_eq!(
+                call(&["team", "remove", "lead1", "--handover", heir]),
+                BoardCall::MemberRemove { name: "lead1".to_owned(), handover_to: Some(heir.to_owned()) }
+            );
+        }
         assert!(parsed(&["team", "tier", "w1", "hard"]).is_err());
         assert_eq!(
             call(&["task", "new", "Look", "--tier", "light", "--role", "reviewer"]),

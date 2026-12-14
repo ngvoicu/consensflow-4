@@ -327,6 +327,14 @@ impl Ledger {
         })
     }
 
+    /// Replaces every prerequisite of `task_id` with `needs`, in one change; none clears them.
+    pub fn task_dependencies_replace(&self, task_id: i64, needs: &[i64]) -> Result<(), LedgerError> {
+        self.atomic(|| {
+            self.exec("DELETE FROM task_dependencies WHERE task_id = ?1", [task_id])?;
+            self.task_dependencies_add(task_id, needs)
+        })
+    }
+
     pub fn task_dependencies_of(&self, task_id: i64) -> Result<Vec<i64>, LedgerError> {
         self.many(
             "SELECT needs_task_id FROM task_dependencies WHERE task_id = ?1 ORDER BY needs_task_id",
@@ -680,9 +688,10 @@ impl Ledger {
     }
 
     /// Removes one task row in an FK-safe order while preserving board message history and
-    /// archived conversation transcripts (`task_id` detached to `NULL`). Cascades delete
-    /// `task_dependencies`, `pending_handoffs`, and `run_grants`. Caller must enforce terminal
-    /// state and dependency safety inside `atomic()`.
+    /// archived conversation transcripts: each is about no task on the board any more
+    /// (`task_id` none) and keeps the one it was about for its history (`archived_task_id`).
+    /// Cascades delete `task_dependencies`, `pending_handoffs`, and `run_grants`. Caller must
+    /// enforce terminal state and dependency safety inside `atomic()`.
     /// Deletes a task. What waited unread on it is read as of `now_ms` first: a message the
     /// task no longer tags never comes back as one of nobody's task (`A11-07`). A Counsel's draft
     /// about it still waiting for the person's approval is not: it waits on, about no task, for
@@ -703,9 +712,12 @@ impl Ledger {
             .execute([task_id])?;
         conn.prepare_cached("UPDATE tasks SET continue_from_task_id = NULL WHERE continue_from_task_id = ?1")?
             .execute([task_id])?;
-        conn.prepare_cached("UPDATE messages SET task_id = NULL WHERE task_id = ?1")?.execute([task_id])?;
-        conn.prepare_cached("UPDATE earlier_conversations SET task_id = NULL WHERE task_id = ?1")?
+        conn.prepare_cached("UPDATE messages SET archived_task_id = task_id, task_id = NULL WHERE task_id = ?1")?
             .execute([task_id])?;
+        conn.prepare_cached(
+            "UPDATE earlier_conversations SET archived_task_id = task_id, task_id = NULL WHERE task_id = ?1",
+        )?
+        .execute([task_id])?;
         if task_id > 0 {
             conn.prepare_cached("DELETE FROM conversations WHERE task_id = ?1")?.execute([task_id])?;
         }

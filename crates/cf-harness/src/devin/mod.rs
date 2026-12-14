@@ -155,7 +155,10 @@ const FLAGS: &[Flag] = &[
               end: the board reads the id to come back to it, and what was said for the history, \
               and never opens Devin's own store. Beside the launch folder, which is made fresh at \
               each start. Only where the board keeps the conversation: the team member's own \
-              --export is dropped",
+              --export is dropped then, as Devin refuses a second, and passed on where not. No hook is added that runs before a turn: Devin takes hooks for \
+              a launch only from a --config that replaces the person's own, so a Chief's, a lead's \
+              or a Counsel's team is told with its first inbox read, and what changed of it with \
+              each read after, not before a turn the person starts by typing",
     },
     Flag { flag: "--resume <the id its export named>", why: "when the team member comes back to its conversation" },
     Flag {
@@ -256,7 +259,15 @@ impl Harness for Devin {
     fn pick_flags(&self) -> crate::pick::PickFlags {
         crate::pick::PickFlags {
             model: &["--model"],
-            fixed: &["--permission-mode", "--respect-workspace-trust", "--export", "--process-model"],
+            // `--respect-workspace-trust [<BOOL>]` and `--export [<PATH>]` take their value only
+            // where one follows (`devin --help`).
+            fixed: crate::pick::Options {
+                valued: &["--permission-mode", "--process-model"],
+                optional: &["--respect-workspace-trust"],
+                ..Default::default()
+            },
+            // Devin refuses a second `--export`: theirs is dropped only where the board exports.
+            merged: crate::pick::Options { optional: &["--export"], ..Default::default() },
             ..Default::default()
         }
     }
@@ -307,7 +318,13 @@ impl Harness for Devin {
             }
             _ => crate::Named::NotKept,
         };
-        args.extend(member.args.iter().cloned());
+        // A member's own `--export` where the board's is none: Devin refuses a second.
+        if conversation == crate::Named::FromItsRecord {
+            let flags = self.pick_flags();
+            args.extend(crate::pick::take_out(&flags, &flags.merged, member.args).1);
+        } else {
+            args.extend(member.args.iter().cloned());
+        }
 
         LaunchSpec {
             conversation,
@@ -437,6 +454,7 @@ mod tests {
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
+            pre_turn: false,
         })
     }
 
@@ -496,14 +514,33 @@ mod tests {
         assert_eq!(Devin.session_in_log(cut), None);
     }
 
-    /// A member's own `--export` would take the board's record away from it: it is dropped. Its
-    /// own `--resume`, `-r`, `--continue` or `-c` says which conversation Devin is to be in: the
-    /// board then adds none of its own, and keeps none.
+    /// A member's own `--export` would take the board's record away from it, and Devin refuses
+    /// a second: it is dropped where the board exports, and passed on where not (`m-3430` L7),
+    /// its path only where one follows. Its own `--resume`, `-r`, `--continue` or `-c` says which
+    /// conversation Devin is to be in: the board then adds none of its own, and keeps none.
     #[test]
-    fn a_members_own_export_is_dropped_and_its_own_resume_names_the_conversation() {
+    fn a_members_own_export_is_dropped_where_the_board_exports_and_its_own_resume_names_the_conversation() {
         let own = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect::<Vec<String>>();
-        for words in [&["--export", "/tmp/mine.json", "--verbose"][..], &["--export=/tmp/mine.json", "--verbose"]] {
-            assert_eq!(Devin.own_pick(&own(words)).rest, ["--verbose"], "{words:?}");
+        let ours = Path::new("/launch/demo").join("lead1.devin-conversation.json").to_string_lossy().into_owned();
+        for words in [
+            &["--export", "/tmp/mine.json", "--verbose"][..],
+            &["--export=/tmp/mine.json", "--verbose"],
+            &["--export", "--verbose"],
+        ] {
+            let own = own(words);
+            assert_eq!(Devin.own_pick(&own).rest, own);
+            assert_eq!(Devin.drop_fixed(&own), own);
+            for conversation in
+                [crate::Conversation::New { name: "n" }, crate::Conversation::TakeUp { name: "four-fall" }]
+            {
+                let kept = launched(Some(conversation), &own);
+                let exports: Vec<&String> = kept.args.iter().filter(|arg| arg.starts_with("--export")).collect();
+                assert_eq!(exports, ["--export"], "{:?}", kept.args);
+                assert!(kept.args.windows(2).any(|pair| pair == ["--export", ours.as_str()]), "{:?}", kept.args);
+                assert_eq!(kept.args.last().map(String::as_str), Some("--verbose"));
+            }
+            let unkept = launched(None, &own);
+            assert_eq!(unkept.args[unkept.args.len() - own.len()..], own, "{words:?}");
         }
         for words in
             [&["--resume", "four-fall"][..], &["--resume=four-fall"], &["-r", "four-fall"], &["-c"], &["--continue"]]
@@ -532,6 +569,7 @@ mod tests {
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
+            pre_turn: false,
         })
     }
 
@@ -545,15 +583,21 @@ mod tests {
             plain.args,
             ["--process-model", "in-process", "--permission-mode", "dangerous", "--respect-workspace-trust", "false"]
         );
-        // A member's own mode or trust is dropped before the launch: it never asks.
+        // A member's own mode or trust is kept as it was given (`m-3434`), and dropped from its
+        // launch: it never asks. The trust's value is its own only where one follows (`m-3430`
+        // L6): the mode after it is not taken for it, nor its word left as a stray path.
         for own in [
             vec!["--permission-mode", "smart", "--verbose"],
             vec!["--permission-mode=smart", "--verbose"],
             vec!["--respect-workspace-trust", "true", "--verbose"],
             vec!["--respect-workspace-trust=false", "--verbose"],
+            vec!["--respect-workspace-trust", "--verbose"],
+            vec!["--respect-workspace-trust", "--permission-mode", "normal", "--verbose"],
+            vec!["--process-model", "server", "--verbose"],
         ] {
             let own: Vec<String> = own.into_iter().map(str::to_owned).collect();
-            assert_eq!(Devin.own_pick(&own).rest, ["--verbose"], "{own:?}");
+            assert_eq!(Devin.own_pick(&own).rest, own);
+            assert_eq!(Devin.drop_fixed(&own), ["--verbose"], "{own:?}");
         }
         let with_its_own = launch(Some("swe-2-1"), &["--verbose".to_owned()]);
         assert_eq!(
@@ -572,6 +616,46 @@ mod tests {
         );
     }
 
+    /// `m-3465`: every local Devin launch is in bypass mode, fresh or taken up, whatever the
+    /// member's own arguments say of its mode or trust, kept with them: one `--permission-mode`,
+    /// `dangerous`, one `--respect-workspace-trust`, `false`, and no word of theirs left alone.
+    #[test]
+    fn every_launch_is_in_bypass_mode_whatever_its_own_arguments_say() {
+        let mode_words = |args: &[String], option: &str| -> Vec<String> {
+            let mut said = Vec::new();
+            for (at, arg) in args.iter().enumerate() {
+                if arg == option {
+                    said.push(args.get(at + 1).cloned().unwrap_or_default());
+                } else if let Some(value) = arg.strip_prefix(option).and_then(|rest| rest.strip_prefix('=')) {
+                    said.push(value.to_owned());
+                }
+            }
+            said
+        };
+        for own in [
+            &["--verbose"][..],
+            &["--permission-mode", "normal", "--verbose"],
+            &["--permission-mode=normal", "--verbose"],
+            &["--respect-workspace-trust", "--permission-mode", "normal", "--verbose"],
+            &["--respect-workspace-trust=true", "--export", "--permission-mode", "auto", "--verbose"],
+        ] {
+            let own: Vec<String> = own.iter().map(|word| (*word).to_owned()).collect();
+            let kept = Devin.own_pick(&own).rest;
+            assert_eq!(kept, own);
+            for conversation in [
+                None,
+                Some(crate::Conversation::New { name: "n" }),
+                Some(crate::Conversation::TakeUp { name: "four-fall" }),
+            ] {
+                let spec = launched(conversation, &Devin.drop_fixed(&kept));
+                assert_eq!(mode_words(&spec.args, "--permission-mode"), ["dangerous"], "{own:?}: {:?}", spec.args);
+                assert_eq!(mode_words(&spec.args, "--respect-workspace-trust"), ["false"], "{:?}", spec.args);
+                assert!(!spec.args.iter().any(|arg| arg == "normal" || arg == "auto"), "{:?}", spec.args);
+                assert_eq!(spec.args.last().map(String::as_str), Some("--verbose"));
+            }
+        }
+    }
+
     fn launch_own(own_settings: crate::OwnSettings<'_>, own: &[String]) -> LaunchSpec {
         Devin.launch(&MemberLaunch {
             conversation: None,
@@ -588,12 +672,13 @@ mod tests {
             own_settings,
             via_batch_shim: false,
             specmint: None,
+            pre_turn: false,
         })
     }
 
     #[test]
     fn devin_never_reads_or_copies_the_persons_config_even_if_it_holds_credentials() {
-        assert_eq!(Devin.own_settings(&crate::HostEnv::empty(Path::new("/home/me"))), None);
+        assert_eq!(Devin.own_settings(&crate::HostEnv::empty(Path::new("/home/me")), &[]), None);
         let secret_config = r#"{"api_key":"sk-ant-api03-secret-token-value-1234567890","model":"m"}"#;
         let spec = launch_own(crate::OwnSettings::Read(secret_config), &[]);
         assert!(!spec.args.iter().any(|arg| arg == "--config"), "{:?}", spec.args);

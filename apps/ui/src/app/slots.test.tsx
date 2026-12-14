@@ -121,9 +121,8 @@ const bridge: Bridge = {
           reply: "memberRemoved",
           name: call.name,
           backup: null,
-          ...(call.handover_to ? { handed_over_to: call.handover_to } : {}),
-          handed_over_tasks: call.handover_to ? 2 : 0,
-          handed_over_messages: call.handover_to ? 1 : 0,
+          handed_over_tasks: 0,
+          handed_over_messages: 0,
         },
       };
     }
@@ -287,7 +286,7 @@ describe("Project settings: Leadership & team slots", () => {
     expect(page.querySelector(".slot-give")).toBeNull();
   });
 
-  it("keeps two Leads in one section outside the tier table: one count, statuses, backups, and inline Hire, backup and handover", async () => {
+  it("keeps two Leads in one section outside the tier table: one count, statuses, backups, and inline Hire, backup and Fire", async () => {
     const twoLeads = [
       member("chief", { role: "chief", tier: null }),
       member("lead1", { role: "lead", tier: null, running: true }),
@@ -355,11 +354,18 @@ describe("Project settings: Leadership & team slots", () => {
     await press(backupForm, "Hire");
     expect(calls.filter((call) => call.call === "memberBackup")).toMatchObject([{ of: "lead2", name: "lead2-backup", harness: "pi" }]);
 
-    // Firing a Lead opens its handover there as well; firing its backup asks on the card.
+    // Firing a Lead, or its backup, asks on its own card, as a worker's does: no handover opens.
+    const asked = (card: Element) => words(card.querySelector(".slot-fire-confirm span"));
     await press(leads, "Fire lead2");
-    expect(leads.querySelector(":scope > .slot-open-row [aria-label='Hand over work from lead2 to']")).not.toBeNull();
+    expect(asked(leadCards[1]!)).toBe("Fire @lead2?");
     await press(leads, "Fire the backup of lead1");
-    expect(words(leadCards[0]!)).toContain("Fire @lead1-backup?");
+    expect(asked(leadCards[0]!)).toBe("Fire @lead1-backup?");
+    await press(leads, "Fire lead1");
+    expect(asked(leadCards[0]!)).toBe("Fire @lead1? Its backup @lead1-backup leaves with it.");
+    // One question at a time, and nothing of the old handover anywhere.
+    expect(page.querySelectorAll(".slot-fire-confirm")).toHaveLength(1);
+    expect(page.querySelector(".staff-add-lead-fire, [aria-label^='Hand over work from']")).toBeNull();
+    expect(leads.querySelector("select")).toBeNull();
     expect(calls.filter((call) => call.call === "memberRemove")).toEqual([]);
   });
 
@@ -1027,22 +1033,190 @@ describe("Project settings: Leadership & team slots", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("fires a lead with optional handover to another standing lead (never Chief)", async () => {
-    const multi = [
-      member("chief", { role: "chief", tier: null }),
-      member("lead1", { role: "lead", tier: null }),
-      member("lead2", { role: "lead", tier: null }),
-    ];
-    const page = await drawn(<ProjectSettingsDialog bridge={bridge} board={board(multi)} onChanged={() => undefined} onClose={() => undefined} />);
-    await press(page, "Fire lead1");
-    const select = field(page, "Hand over work from lead1 to") as HTMLSelectElement;
-    // Default "" returns features to queue / Chief; only other standing Leads appear as explicit targets.
-    expect([...select.options].map((o) => o.value)).toEqual(["", "lead2"]);
-    set(select, "lead2");
-    await press(page, "Confirm firing lead1");
-    expect(calls.filter((call) => call.call === "memberRemove")).toEqual([{ call: "memberRemove", name: "lead1", handover_to: "lead2" }]);
-    const slotsFieldset = [...page.querySelectorAll("fieldset.project-section")][1]!;
-    expect(words(slotsFieldset.querySelector("[role=status]"))).toContain("@lead1");
+  // `LFG-A5`, `LFG-A6`: a Lead is fired as a worker is. While it or its backup holds work its Fire
+  // is disabled, with the task that holds it named; free, it asks on its own card. The host decides:
+  // what the board view cannot show is refused on the click, in the host's words.
+  describe("lead-fire-guard", () => {
+    const lead = (name: string, over: Partial<MemberView> = {}) => member(name, { role: "lead", tier: null, ...over });
+    // A second standing Lead is always there: the old handover picker was offered only beside one.
+    const leads = [chief(), lead("lead1"), lead("lead1-backup", { backupOf: "lead1" }), lead("lead2"), member("w1")];
+    /** A task given under a Lead's feature. */
+    const under = (feature: string, id: string, assignee: string | null, state: TaskView["state"]): TaskView => ({
+      ...task(id, assignee, state),
+      parentFeatureId: feature,
+    });
+    const show = (members: MemberView[], tasks: TaskView[]) => act(async () => root?.render(settings(members, tasks)));
+    const fire = (page: HTMLElement, name: string) => button(slot(page, name), `Fire ${name}`);
+    const fireBackup = (page: HTMLElement, name: string) => button(slot(page, name), `Fire the backup of ${name}`);
+    const removes = () => calls.filter((call) => call.call === "memberRemove");
+    const teamSlots = (page: HTMLElement) => [...page.querySelectorAll<HTMLElement>("fieldset.project-section")][1]!;
+    /** Nothing of the old handover: no panel, no picker, and no form or select in Team slots at all. */
+    const expectNoHandover = (page: HTMLElement) => {
+      expect(page.querySelector(".staff-add-lead-fire, [aria-label^='Hand over work from']")).toBeNull();
+      expect(teamSlots(page).querySelector("form, select, .slot-open-row")).toBeNull();
+    };
+    afterEach(() => {
+      delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    });
+    const HOLDS = "a Lead is fired once it holds no active or queued work";
+    const OWNS = "a Lead is fired once its delegated tasks are finished or cancelled";
+
+    it("disables Fire on a Lead in every state its feature holds it, names the task, and opens nothing", async () => {
+      const page = await drawn(settings(leads));
+      for (const state of ["queued", "working", "waiting", "lined", "reopened", "done"] as const) {
+        await show(leads, [task("T-4", "lead1", state)]);
+        expect([state, fire(page, "lead1").disabled, fire(page, "lead1").title]).toEqual([state, true, `lead1 holds T-4 still: ${HOLDS}`]);
+        await press(slot(page, "lead1"), "Fire lead1");
+        expect(page.querySelector(".slot-fire-confirm")).toBeNull();
+        expectNoHandover(page);
+        // Its idle backup is still fired alone, and another Lead is not held by it.
+        expect([fireBackup(page, "lead1").disabled, fire(page, "lead2").disabled]).toEqual([false, false]);
+      }
+      // A feature not started, settled or cancelled holds no one.
+      for (const state of ["backlog", "finished", "checked", "cancelled"] as const) {
+        await show(leads, [task("T-4", "lead1", state)]);
+        expect([state, fire(page, "lead1").disabled, fire(page, "lead1").title]).toEqual([state, false, "Fire @lead1"]);
+      }
+      expect(removes()).toEqual([]);
+    });
+
+    it("disables Fire on a Lead whose settled feature still has a delegated task open, until that task is settled", async () => {
+      const page = await drawn(settings(leads));
+      const shown = () => [fire(page, "lead1").disabled, fire(page, "lead1").title];
+      for (const state of ["queued", "working", "waiting", "lined", "done", "reopened"] as const) {
+        await show(leads, [task("T-1", "lead1", "finished"), under("T-1", "T-2", "w1", state)]);
+        expect([state, ...shown()]).toEqual([state, true, `lead1 owns T-2 still: ${OWNS}`]);
+        expect(fire(page, "lead2").disabled).toBe(false);
+      }
+      // However its own feature ended, the task given under it still holds its Lead.
+      for (const ended of ["checked", "cancelled"] as const) {
+        await show(leads, [task("T-1", "lead1", ended), under("T-1", "T-2", "w1", "working")]);
+        expect([ended, ...shown()]).toEqual([ended, true, `lead1 owns T-2 still: ${OWNS}`]);
+      }
+      // Its own open feature is named before what was given under it.
+      await show(leads, [under("T-1", "T-2", "w1", "working"), task("T-1", "lead1", "working")]);
+      expect(shown()).toEqual([true, `lead1 holds T-1 still: ${HOLDS}`]);
+      await press(slot(page, "lead1"), "Fire lead1");
+      expect(page.querySelector(".slot-fire-confirm")).toBeNull();
+      expectNoHandover(page);
+      for (const state of ["finished", "checked", "cancelled", "backlog"] as const) {
+        await show(leads, [task("T-1", "lead1", "finished"), under("T-1", "T-2", state === "backlog" ? null : "w1", state)]);
+        expect([state, ...shown()]).toEqual([state, false, "Fire @lead1"]);
+      }
+      expect(removes()).toEqual([]);
+    });
+
+    it("disables Fire and Fire backup while a Lead's backup holds work, and fires the idle backup of a busy Lead alone", async () => {
+      const page = await drawn(settings(leads, [task("T-5", "lead1-backup", "working")]));
+      const card = slot(page, "lead1");
+      const both = () => [fire(page, "lead1"), fireBackup(page, "lead1")].map((one) => [one.disabled, one.title]);
+      const held = `lead1-backup holds T-5 still: ${HOLDS}`;
+      expect(both()).toEqual([[true, held], [true, held]]);
+      await press(card, "Fire lead1");
+      await press(card, "Fire the backup of lead1");
+      expect(page.querySelector(".slot-fire-confirm")).toBeNull();
+      expectNoHandover(page);
+      // A task the backup gave, still open under its settled feature.
+      const owned = `lead1-backup owns T-6 still: ${OWNS}`;
+      await show(leads, [task("T-5", "lead1-backup", "finished"), under("T-5", "T-6", "w1", "done")]);
+      expect(both()).toEqual([[true, owned], [true, owned]]);
+      // The Lead is busy and its backup is not: the backup alone is fired, with its own question.
+      await show(leads, [task("T-4", "lead1", "working")]);
+      expect(both()).toEqual([[true, `lead1 holds T-4 still: ${HOLDS}`], [false, "Fire @lead1-backup"]]);
+      expect(removes()).toEqual([]);
+      await press(card, "Fire the backup of lead1");
+      expect(words(card.querySelector(".slot-fire-confirm span"))).toBe("Fire @lead1-backup?");
+      await press(card, "Confirm fire the backup of lead1");
+      expect(removes()).toStrictEqual([{ call: "memberRemove", name: "lead1-backup" }]);
+      expect(told(page)).toEqual({ done: [[null, "Removed backup @lead1-backup."]], failed: [] });
+    });
+
+    it("sends the fire of a Lead held by what the board view cannot show, and shows the host's refusal in Team slots", async () => {
+      // @w1's task was given by lead1 while it held no feature: nothing here links it to its Lead.
+      const refused = `lead1 owns T-7 still: ${OWNS}`;
+      answers.memberRemove = () => ({ kind: "error", code: "refused", message: refused });
+      // jsdom scrolls nothing: what the dialog brings into view is recorded here.
+      const broughtIntoView: [Element, unknown][] = [];
+      HTMLElement.prototype.scrollIntoView = function (this: HTMLElement, how?: unknown) {
+        broughtIntoView.push([this, how]);
+      };
+      const page = await drawn(settings(leads, [task("T-7", "w1", "working")]));
+      const card = slot(page, "lead1");
+      expect([fire(page, "lead1").disabled, fire(page, "lead1").title]).toEqual([false, "Fire @lead1"]);
+      await press(card, "Fire lead1");
+      expect(removes()).toEqual([]);
+      await press(card, "Confirm fire lead1");
+      expect(removes()).toStrictEqual([{ call: "memberRemove", name: "lead1" }]);
+      expect(removes()[0]).not.toHaveProperty("handover_to");
+      // The host's words, once, in Team slots: nothing is told as done, and the card is as it was.
+      expect(told(page)).toEqual({ done: [], failed: [refused] });
+      const alert = teamSlots(page).querySelector(":scope > .dialog-refusal[role=alert]")!;
+      expect(words(alert)).toBe(refused);
+      // It lands below the whole grid, far from a Lead's card: it is brought into view, once.
+      expect(broughtIntoView).toEqual([[alert, { block: "center" }]]);
+      expect(card.querySelector(".slot-fire-confirm")).toBeNull();
+      expect(fire(page, "lead1").disabled).toBe(false);
+      expectNoHandover(page);
+    });
+
+    it("asks on the card before firing a free Lead, says its backup leaves with it, and sends one fire with no handover", async () => {
+      const page = await drawn(settings(leads));
+      const card = slot(page, "lead1");
+      expect([fire(page, "lead1").disabled, fire(page, "lead1").title]).toEqual([false, "Fire @lead1"]);
+      await press(card, "Fire lead1");
+      const asking = card.querySelector(".slot-fire-confirm")!;
+      expect([asking.getAttribute("role"), asking.getAttribute("aria-label"), words(asking.querySelector("span"))]).toEqual([
+        "group", "Confirm firing lead1", "Fire @lead1? Its backup @lead1-backup leaves with it.",
+      ]);
+      expect([...asking.querySelectorAll("button")].map((one) => [one.getAttribute("aria-label"), words(one)])).toEqual([
+        ["Confirm fire lead1", "Yes, fire"], [null, "Cancel"],
+      ]);
+      expect(page.querySelectorAll(".slot-fire-confirm")).toHaveLength(1);
+      expectNoHandover(page);
+      expect(removes()).toEqual([]);
+      await press(card, "Confirm fire lead1");
+      expect(removes()).toStrictEqual([{ call: "memberRemove", name: "lead1" }]);
+      expect(removes()[0]).not.toHaveProperty("handover_to");
+      expect(told(page)).toEqual({ done: [[null, "Removed @lead1."]], failed: [] });
+      expect(page.querySelector(".slot-fire-confirm")).toBeNull();
+      expectNoHandover(page);
+    });
+
+    it("asks a free Lead without a backup the worker's own question, and fires it only on Yes", async () => {
+      const page = await drawn(settings(leads));
+      const card = slot(page, "lead2");
+      await press(card, "Fire lead2");
+      expect(words(card.querySelector(".slot-fire-confirm span"))).toBe("Fire @lead2?");
+      expectNoHandover(page);
+      await press(card, "Cancel");
+      expect(card.querySelector(".slot-fire-confirm")).toBeNull();
+      expect(removes()).toEqual([]);
+      await press(card, "Fire lead2");
+      await press(card, "Confirm fire lead2");
+      expect(removes()).toStrictEqual([{ call: "memberRemove", name: "lead2" }]);
+      expect(removes()[0]).not.toHaveProperty("handover_to");
+      expect(told(page)).toEqual({ done: [[null, "Removed @lead2."]], failed: [] });
+    });
+
+    it("holds a worker's backup to the worker's rule on Fire backup, and says a worker's backup leaves with it", async () => {
+      const workers = [chief(), member("w1"), member("w1-backup", { backupOf: "w1" })];
+      const page = await drawn(settings(workers, [task("T-16", "w1-backup", "working")]));
+      const card = slot(page, "w1");
+      const both = () => [fire(page, "w1"), fireBackup(page, "w1")].map((one) => [one.disabled, one.title]);
+      const held = "w1-backup still holds T-16: accept or cancel it before firing";
+      expect(both()).toEqual([[true, held], [true, held]]);
+      await press(card, "Fire the backup of w1");
+      expect(card.querySelector(".slot-fire-confirm")).toBeNull();
+      // The worker is busy and its backup is not: the backup alone can be fired.
+      await show(workers, [task("T-4", "w1", "working")]);
+      expect(both()).toEqual([[true, "w1 still holds T-4: accept or cancel it before firing"], [false, "Fire @w1-backup"]]);
+      // Free, it asks as a Lead does.
+      await show(workers, []);
+      await press(card, "Fire w1");
+      expect(words(card.querySelector(".slot-fire-confirm span"))).toBe("Fire @w1? Its backup @w1-backup leaves with it.");
+      await press(card, "Confirm fire w1");
+      expect(removes()).toStrictEqual([{ call: "memberRemove", name: "w1" }]);
+    });
   });
 
   it("shows refusal inline inside the open Edit form and refreshes after partial save", async () => {

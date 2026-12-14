@@ -6,7 +6,7 @@ use rusqlite::Row;
 use crate::{Check, LedgerError, Member, Message, Party, Project, Route, Task};
 
 /// The store's layout as this code reads and writes it, made whole when the store is new.
-pub const SCHEMA_VERSION: i64 = 39;
+pub const SCHEMA_VERSION: i64 = 40;
 
 /// The first layout a store is brought up from (the owner, 2026-12-01: "preserve the previous
 /// board layout before asking me to put a real project on it"). A store of it or of a later
@@ -35,22 +35,25 @@ pub(crate) const UPGRADES: &[&str] = &[
     include_str!("../upgrades/37.sql"),
     include_str!("../upgrades/38.sql"),
     include_str!("../upgrades/39.sql"),
+    include_str!("../upgrades/40.sql"),
 ];
 
 pub(crate) const SCHEMA: &str = "
 -- A project: a folder the person added. Its short name names it to cf4 and never changes;
--- its name and description are the person's own, to show it by.
+-- its name and description are the person's own, to show it by. Projects may share a folder:
+-- each is a board of its own, found there by its short name.
 CREATE TABLE projects (
     id            INTEGER PRIMARY KEY,
     slug          TEXT NOT NULL UNIQUE,
     name          TEXT NOT NULL,
-    dir           TEXT NOT NULL UNIQUE,
+    dir           TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL,
     description   TEXT,
     specs_on      INTEGER CHECK (specs_on IS NULL OR specs_on IN (0, 1)),
     specs_folder  TEXT,
     specs_variant TEXT CHECK (specs_variant IS NULL OR specs_variant IN ('core', 'core-html', 'tdd', 'tdd-html'))
 );
+CREATE INDEX projects_dir ON projects (dir);
 -- A team member: its role, the harness it runs on, and the pass its terminal is handed.
 -- One the person stopped stays stopped when the host is started again. own_hands: a Chief's
 -- or a lead's 'do with your own hands', set by the person. tier: the work tier of a member that
@@ -125,6 +128,9 @@ CREATE TABLE tasks (
 -- before). 4: a question about a task deleted since, closed with it: never brought nor answered
 -- again. 3: a Counsel's draft to the Chief, waiting for the person's approval. revision: how many
 -- times its Counsel wrote such a draft again, in place; the person approves the revision reviewed.
+-- archived_task_id: the task it was about, once that task is deleted (its task_id is then none):
+-- read by its history alone, never by what is still to deliver, read or answer. Not a key: the
+-- task is gone. None for every message of a task deleted before layout 40: never guessed.
 CREATE TABLE messages (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id     INTEGER NOT NULL REFERENCES projects(id),
@@ -139,7 +145,8 @@ CREATE TABLE messages (
     read_at_ms     INTEGER,
     said_unreached INTEGER NOT NULL DEFAULT 0,
     withheld       INTEGER NOT NULL DEFAULT 0,
-    revision       INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0)
+    revision       INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+    archived_task_id INTEGER
 );
 -- What a harness calls the conversation a member is in, so that it comes back to it after
 -- its terminal, or the host, is gone: a member that outlives its tasks (the Chief) has one
@@ -162,7 +169,7 @@ CREATE TABLE conversations (
 -- A Chief's or a lead's earlier conversations, each ended by a Switch: on which harness, by
 -- the harness's own name for it (none where the harness had not named it), what it ran on, when
 -- it began and ended, and whether a turn of it was cut off. Read by cf4 history, from the
--- harness's own record.
+-- harness's own record. archived_task_id: as a message's, the task it was of, once deleted.
 CREATE TABLE earlier_conversations (
     id          INTEGER PRIMARY KEY,
     member_id   INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
@@ -173,7 +180,8 @@ CREATE TABLE earlier_conversations (
     began_at_ms INTEGER,
     ended_at_ms INTEGER NOT NULL,
     cut         INTEGER NOT NULL DEFAULT 0,
-    task_id     INTEGER REFERENCES tasks(id)
+    task_id     INTEGER REFERENCES tasks(id),
+    archived_task_id INTEGER
 );
 -- A member's turn under way, as its terminal last reported it: when it began, and the message
 -- it read in it. A host started again knows by it that its turn was cut off as the host ended.
@@ -256,7 +264,7 @@ CREATE INDEX messages_of_project_to ON messages (project_id, to_member, id);
 CREATE INDEX messages_from_kind ON messages (from_member, kind, id);
 CREATE INDEX messages_by_reply_to ON messages (reply_to);
 CREATE INDEX messages_of_project ON messages (project_id, id);
-CREATE INDEX messages_of_project_task ON messages (project_id, task_id, id);
+CREATE INDEX messages_of_project_task ON messages (project_id, coalesce(task_id, archived_task_id), id);
 CREATE INDEX messages_by_task ON messages (task_id);
 CREATE INDEX members_by_backup_of ON members (backup_of);
 CREATE INDEX earlier_conversations_of_member ON earlier_conversations (member_id, id);
@@ -397,9 +405,21 @@ pub(crate) const TASK_COLS: &str =
     "id, project_id, title, brief, state, assignee, result, nudged, told, said, given_by, updated_at_ms, \
      checked, checked_by, first_given_to, route_role, route_tier, route_asked, parent_feature_id, lined_seq, \
      continue_from_task_id";
-pub(crate) const MESSAGE_COLS: &str = "id, project_id, to_member, from_member, from_board, task_id, kind, body, \
-                                       reply_to, created_at_ms, read_at_ms, said_unreached, withheld, \
-                                       revision";
+/// A message's columns as [`message_row`] reads them, with `$task` for the task it is about.
+macro_rules! message_cols {
+    ($task:literal) => {
+        concat!(
+            "id, project_id, to_member, from_member, from_board, ",
+            $task,
+            ", kind, body, reply_to, created_at_ms, read_at_ms, said_unreached, withheld, revision"
+        )
+    };
+}
+/// A message as what is still to deliver, read or answer reads it: about its task while the
+/// task is on the board, and about none once it is deleted.
+pub(crate) const MESSAGE_COLS: &str = message_cols!("task_id");
+/// A message as its history reads it: about its task, deleted since or not.
+pub(crate) const HISTORY_MESSAGE_COLS: &str = message_cols!("coalesce(task_id, archived_task_id)");
 
 /// `messages.withheld` of a question about a task deleted since (`T-378`): closed with the task,
 /// kept for its history, and never brought nor answered again. It was brought to whom it was

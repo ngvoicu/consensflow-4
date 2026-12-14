@@ -86,6 +86,16 @@ fn layout_26_whole(conn: &Connection) -> Result<String, LedgerError> {
     Ok(sql)
 }
 
+/// Each row whose foreign key points at no row, as `table row <rowid> → parent`.
+fn keys_leading_nowhere(conn: &Connection) -> Result<Vec<String>, LedgerError> {
+    let mut check = conn.prepare("PRAGMA foreign_key_check")?;
+    let rows = check.query_map([], |row| {
+        let (table, rowid, parent): (String, Option<i64>, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
+        Ok(format!("{table} row {} → {parent}", rowid.map_or_else(|| "?".to_owned(), |id| id.to_string())))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 impl Ledger {
     /// Opens the store at `path`, making it when it is not there.
     pub fn open(path: &Path) -> Result<Self, LedgerError> {
@@ -107,6 +117,10 @@ impl Ledger {
     /// the running host's generation as it is, and that host's protected stops, staged moves
     /// and pending receipts stay its own. The store must already be of this layout: one of
     /// another layout, or none, is refused and not brought up or made.
+    ///
+    /// For tests that inspect a live host's store only: production code, and a host's startup
+    /// above all, must never call it.
+    #[doc(hidden)]
     pub fn open_beside_its_host(path: &Path) -> Result<Self, LedgerError> {
         let mut flags = rusqlite::OpenFlags::default();
         flags.remove(rusqlite::OpenFlags::SQLITE_OPEN_CREATE);
@@ -146,10 +160,23 @@ impl Ledger {
                 let whole = if kept == 26 { layout_26_whole(&conn)? } else { String::new() };
                 let steps: Vec<&str> =
                     UPGRADES.iter().skip(usize::try_from(kept - KEPT_FROM).unwrap_or(usize::MAX)).copied().collect();
-                conn.execute_batch(&format!(
-                    "BEGIN; {whole} {} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;",
-                    steps.join("\n")
-                ))?;
+                // A table made again (`upgrades/40.sql`) drops the one its children point at,
+                // which foreign keys refuse; SQLite turns them off only outside a transaction.
+                // Every key is checked whole before the change is kept, and they are on again
+                // after it. A failed step drops the change, and the connection with it.
+                conn.pragma_update(None, "foreign_keys", "OFF")?;
+                let tx = conn.unchecked_transaction()?;
+                tx.execute_batch(&format!("{whole} {}", steps.join("\n")))?;
+                let broken = keys_leading_nowhere(&tx)?;
+                if !broken.is_empty() {
+                    return Err(LedgerError::Unknown(format!(
+                        "brought up from layout {kept}, rows would point at none: {}",
+                        broken.join(", ")
+                    )));
+                }
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                tx.commit()?;
+                conn.pragma_update(None, "foreign_keys", "ON")?;
             }
             newer if newer > SCHEMA_VERSION => return Err(LedgerError::Newer { found: newer, known: SCHEMA_VERSION }),
             older => return Err(LedgerError::Older { found: older, known: SCHEMA_VERSION }),

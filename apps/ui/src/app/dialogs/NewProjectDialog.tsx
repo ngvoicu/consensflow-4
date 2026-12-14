@@ -19,6 +19,8 @@ import {
   nameFromFolder,
   nextCounselName,
   nextName,
+  projectsInFolder,
+  projectsNamed,
   SLOT_INSTANCES_MOST,
   slotCap,
   type SlotRole,
@@ -71,9 +73,13 @@ const withBackup = (backups: Array<MemberDraft | null>, at: number, backup: Memb
 /**
  * New project dialog: folder, name, Leadership (mandatory Chief + 0..2 Counsels), and Team slots
  * (`1×–5×` tier-less Leads with backups first, then task-taking roles).
+ *
+ * A folder another project works in is not refused: the new project is a board of its own there,
+ * and the form says whose folder it shares.
  */
 export function NewProjectDialog({
   bridge,
+  existingProjects = [],
   chooseFolder,
   host,
   isRemote,
@@ -82,6 +88,8 @@ export function NewProjectDialog({
   onClose,
 }: {
   bridge: Bridge;
+  /** Every project listed: those in the folder typed are named, and this one starts beside them. */
+  existingProjects?: readonly ProjectView[] | undefined;
   chooseFolder?: (() => Promise<string | null>) | undefined;
   host?: HostIdentityInfo | undefined;
   isRemote?: boolean | undefined;
@@ -107,7 +115,9 @@ export function NewProjectDialog({
   };
   const [dir, setDir] = useState("");
   const [name, setName] = useState("");
+  const sameFolderPeers = projectsInFolder(existingProjects, dir);
   const [specsOverride, setSpecsOverride] = useState<SpecsOverride | undefined>(undefined);
+  const [specsShared, setSpecsShared] = useState(false);
   const [chief, setChief] = useState<MemberDraft>(emptyDraft("chief"));
   const [counsels, setCounsels] = useState<KeyedCounsel[]>([]);
   const [slots, setSlots] = useState<KeyedSlot[]>([]);
@@ -454,6 +464,15 @@ export function NewProjectDialog({
             <input name="name" value={name} onChange={(event) => setName(event.target.value)} maxLength={NAME_MOST} placeholder={nameFromFolder(dir.trim()) || "defaults to folder name"} autoComplete="off" spellCheck={false} />
           </label>
         </div>
+        {sameFolderPeers.length > 0 ? (
+          <p className="dialog-note shared-folder-note" role="status" data-tone="pending">
+            <strong>Shared folder.</strong> {projectsNamed(sameFolderPeers)} already{" "}
+            {sameFolderPeers.length === 1 ? "works" : "work"} in this folder. Starting another project here gives it a
+            board, slug, team, tasks and history of its own. Files and Git in the folder stay shared on disk by
+            design: ConsensFlow makes no copies, clones, merges or worktrees.
+            {specsShared ? " The specs folder would be shared as well: see Specs below." : null}
+          </p>
+        ) : null}
         <fieldset className="project-section">
           <legend>Leadership</legend>
           <p className="dialog-help">
@@ -600,7 +619,13 @@ export function NewProjectDialog({
             }}
           />
         </fieldset>
-        <SpecsSection bridge={bridge} onDraftChange={setSpecsOverride} />
+        <SpecsSection
+          bridge={bridge}
+          sameFolderPeers={sameFolderPeers}
+          suggestedFolderHint={name.trim() || nameFromFolder(dir.trim())}
+          onDraftChange={setSpecsOverride}
+          onSharedChange={setSpecsShared}
+        />
         {harnessProblem ? (
           <p className="dialog-refusal" role="alert">
             {harnessProblem}

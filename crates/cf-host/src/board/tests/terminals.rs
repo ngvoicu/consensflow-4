@@ -64,7 +64,11 @@ async fn claude_folder_trust_osc_notifies_person_once_without_screen_scraping() 
         None,
         None,
         None,
-        BoardCall::ProjectAdd { dir: project_dir.to_string_lossy().into_owned(), name: Some("cp".to_owned()) },
+        BoardCall::ProjectAdd {
+            dir: project_dir.to_string_lossy().into_owned(),
+            name: Some("cp".to_owned()),
+            new_project: false,
+        },
     )
     .unwrap();
     rt.handle(
@@ -135,7 +139,11 @@ async fn a2_03_post_creation_coordinator_own_hands_auto_start() {
         None,
         None,
         None,
-        BoardCall::ProjectAdd { dir: project_dir.to_string_lossy().into_owned(), name: Some("p".into()) },
+        BoardCall::ProjectAdd {
+            dir: project_dir.to_string_lossy().into_owned(),
+            name: Some("p".into()),
+            new_project: false,
+        },
     )
     .unwrap();
 
@@ -192,7 +200,7 @@ async fn a_team_change_is_told_with_a_coordinators_next_read_and_writes_no_messa
     let mut live = dummy_live_pane("p-chief", "rg-chief", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
     live.has_read = true;
     live.brief_revision = fnv1a_64(brief.as_bytes());
-    live.roster_snapshot = rt.roster_of(p.id, &chief);
+    live.team_told = Some(rt.roster_of(p.id, &chief));
     rt.slots().insert(PaneKey::own(chief.id), TerminalSlot { live: Some(live), ..Default::default() });
     let messages = || rt.board.ledger().messages_of(p.id).unwrap().len();
     let read = || match rt.handle(Some("rg-chief"), Some("p"), None, None, BoardCall::Inbox).unwrap() {
@@ -275,7 +283,7 @@ fn read_once(rt: &BoardRuntime, p: &cf_ledger::Project, member: &cf_ledger::Memb
     let mut live = dummy_live_pane(grant, grant, Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
     live.has_read = true;
     live.brief_revision = fnv1a_64(brief.as_bytes());
-    live.roster_snapshot = rt.roster_of(p.id, member);
+    live.team_told = Some(rt.roster_of(p.id, member));
     rt.slots().insert(PaneKey::own(member.id), TerminalSlot { live: Some(live), ..Default::default() });
 }
 
@@ -355,8 +363,9 @@ async fn a_counsel_is_told_nothing_of_a_sibling_counsel_when_the_team_changes() 
 }
 
 /// A terminal handed its role brief at launch, whose team changed before its first read, is
-/// given its brief as it is now with that read, and no line of what changed, then or with its
-/// next read; with nothing changed, its first read gives no brief again (`BFR-08`).
+/// given its brief as it is now with that read, and what changed of the team its conversation was
+/// told beside it, once: not with its next read (`BFR-08`, `BCC-05`). With nothing changed, its
+/// first read gives neither.
 #[tokio::test]
 async fn a_launch_brief_gone_stale_before_the_first_read_is_given_anew_with_it() {
     let tmp = tempfile::tempdir().unwrap();
@@ -373,7 +382,7 @@ async fn a_launch_brief_gone_stale_before_the_first_read_is_given_anew_with_it()
         let mut live = dummy_live_pane("p-chief", "rg-chief", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
         assert!(live.briefed && !live.has_read);
         live.brief_revision = fnv1a_64(brief.as_bytes());
-        live.roster_snapshot = rt.roster_of(p.id, &chief);
+        live.team_told = Some(rt.roster_of(p.id, &chief));
         rt.slots().insert(PaneKey::own(chief.id), TerminalSlot { live: Some(live), ..Default::default() });
         brief
     };
@@ -389,7 +398,7 @@ async fn a_launch_brief_gone_stale_before_the_first_read_is_given_anew_with_it()
     let brief = brief.expect("the brief as it is now");
     assert_ne!(brief, launched);
     assert_eq!(brief, brief_now());
-    assert_eq!(standing, None);
+    assert_eq!(standing.as_deref(), Some("The team changed since you last saw it:\n+ @t1: tester (standard) on mock"));
     assert_eq!(read(), (None, None), "nothing of the tester told again");
 }
 
@@ -469,7 +478,11 @@ async fn designer_validation_precedes_model_validation() {
             None,
             None,
             None,
-            BoardCall::ProjectAdd { dir: project_dir.to_string_lossy().into_owned(), name: Some("Demo".into()) },
+            BoardCall::ProjectAdd {
+                dir: project_dir.to_string_lossy().into_owned(),
+                name: Some("Demo".into()),
+                new_project: false,
+            },
         )
         .unwrap()
     {
@@ -3193,5 +3206,198 @@ async fn a_use_backup_whose_stop_is_not_confirmed_replies_blocked_with_the_worke
         assert!(ledger.open_tasks_of(reserve).unwrap().is_empty(), "after passes: {passed}");
         assert!(ledger.unread_for_member(e.seat).unwrap().iter().any(|m| m.id == unread), "after passes: {passed}");
         assert!(e.launches().is_empty(), "after passes: {passed}");
+    }
+}
+
+// Firing a Lead over the host (`LFG-02`): refused while it, or its backup, holds work, with its
+// grants and terminals untouched; by the person alone; no handover for anyone; and once free, it
+// and its backup leave, their grants revoked and their terminals ended.
+
+/// What an old app's `handover_to`, or `--handover`, is told, for every role.
+const NO_HANDOVER: &str = "handover on removal (--handover) is no longer supported: use Switch to change a Lead's \
+                           model or harness, or Vacation to drain a Lead before firing it";
+
+/// A Chief, `lead1` with its backup `lead1-backup`, `lead2`, a worker `w1` (stopped, so that
+/// nothing given to it starts a terminal) and a Counsel: each at work in a terminal of its own,
+/// with its run grant `rg-<name>`.
+fn lead_fire_scene(tmp: &Path) -> (Arc<BoardRuntime>, cf_ledger::Project, Vec<cf_ledger::Member>) {
+    let rt = make_runtime(tmp, Arc::new(ManualClock::at(NOW)));
+    let p = project_of(&rt, tmp, "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let lead1 = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None);
+    let backup = member_on(&rt, &p, "lead1-backup", MemberRole::Lead, "mock", None, Some(lead1.id));
+    let lead2 = member_on(&rt, &p, "lead2", MemberRole::Lead, "mock", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let counsel = member_on(&rt, &p, "counsel", MemberRole::Counsel, "mock", None, None);
+    rt.board.ledger().member_set_stopped(w1.id, true).unwrap();
+    let team = vec![chief, lead1, backup, lead2, w1, counsel];
+    for member in &team {
+        read_once(&rt, &p, member, &format!("rg-{}", member.name));
+    }
+    (rt, p, team)
+}
+
+/// Whether `member`'s terminal runs, its grant good: the two always go together here.
+fn at_work(rt: &BoardRuntime, member: &cf_ledger::Member) -> bool {
+    let running = rt.slots().get(&PaneKey::own(member.id)).is_some_and(|slot| slot.live.is_some());
+    let grant = rt.board.ledger().run_grant_lookup(&format!("rg-{}", member.name)).unwrap().unwrap();
+    assert_eq!(running, grant.revoked_at_ms.is_none(), "{}: its terminal and its grant go together", member.name);
+    running
+}
+
+/// The project's tasks, members and messages: what a refused fire leaves as it was.
+fn lead_fire_state(
+    rt: &BoardRuntime,
+    p: &cf_ledger::Project,
+) -> (Vec<cf_ledger::Task>, Vec<cf_ledger::Member>, Vec<cf_ledger::Message>) {
+    let ledger = rt.board.ledger();
+    (ledger.tasks(p.id).unwrap(), ledger.all_members_in_project(p.id).unwrap(), ledger.messages_of(p.id).unwrap())
+}
+
+fn fire_call(name: &str, handover_to: Option<&str>) -> BoardCall {
+    BoardCall::MemberRemove { name: name.to_owned(), handover_to: handover_to.map(str::to_owned) }
+}
+
+/// `pass` (the person with none) fires `name` and is refused: the refusal, with nothing on the
+/// board changed and every terminal and grant of the team as it was.
+fn fire_refused_over_host(
+    rt: &Arc<BoardRuntime>,
+    p: &cf_ledger::Project,
+    team: &[cf_ledger::Member],
+    pass: Option<&str>,
+    call: BoardCall,
+) -> BoardError {
+    let before = lead_fire_state(rt, p);
+    let refusal = rt.handle(pass, Some("p"), None, None, call.clone()).unwrap_err();
+    assert_eq!(lead_fire_state(rt, p), before, "{call:?} from {pass:?} changes nothing");
+    for member in team {
+        assert!(at_work(rt, member), "{} after {call:?} from {pass:?}", member.name);
+    }
+    refusal
+}
+
+#[tokio::test]
+async fn a_busy_lead_or_its_busy_backup_is_refused_over_the_host_with_every_grant_and_terminal_kept() {
+    use cf_proto::board::task_label;
+    let tmp = tempfile::tempdir().unwrap();
+    let (rt, p, team) = lead_fire_scene(tmp.path());
+    let (chief, lead1, backup) = (Caller::Member(team[0].clone()), Caller::Member(team[1].clone()), &team[2]);
+    let refused = |name: &str| match fire_refused_over_host(&rt, &p, &team, None, fire_call(name, None)) {
+        BoardError::Refused(why) => why,
+        other => panic!("{name}: {other}"),
+    };
+    let holds = |name: &str, task: i64| {
+        format!("{name} holds {} still: a Lead is fired once it holds no active or queued work", task_label(task))
+    };
+
+    // Its feature given, not read yet; then read, at work.
+    let feature = rt.board.task_new_given(&chief, &p, "A", "Build A.", "lead1").unwrap();
+    assert_eq!(feature.state, cf_proto::TaskState::Queued);
+    assert_eq!(refused("lead1"), holds("lead1", feature.id));
+    rt.board.inbox(&lead1, &p).unwrap();
+    assert_eq!(rt.board.ledger().task(feature.id).unwrap().unwrap().state, cf_proto::TaskState::Working);
+    assert_eq!(refused("lead1"), holds("lead1", feature.id));
+
+    // Its backup took the feature over, and a task given under it: firing the lead, or the
+    // backup alone, is refused, naming the backup.
+    let task = rt.board.task_new_given(&lead1, &p, "A: the file", "Write it.", "w1").unwrap();
+    let ledger = rt.board.ledger();
+    ledger.task_set_assignee(feature.id, Some(backup.id), NOW).unwrap();
+    ledger.task_set_given_by(task.id, Some(backup.id)).unwrap();
+    for name in ["lead1", "lead1-backup"] {
+        assert_eq!(refused(name), holds("lead1-backup", feature.id));
+    }
+    ledger.task_set_state(feature.id, cf_proto::TaskState::Finished, NOW).unwrap();
+    let owns = format!(
+        "lead1-backup owns {} still: a Lead is fired once its delegated tasks are finished or cancelled",
+        task_label(task.id)
+    );
+    for name in ["lead1", "lead1-backup"] {
+        assert_eq!(refused(name), owns);
+    }
+}
+
+#[tokio::test]
+async fn a_free_lead_is_fired_over_the_host_with_its_backup_their_grants_revoked_and_terminals_ended() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (rt, _, team) = lead_fire_scene(tmp.path());
+    let (lead1, backup) = (&team[1], &team[2]);
+    let reply = rt.handle(None, Some("p"), None, None, fire_call("lead1", None)).unwrap();
+    assert_eq!(
+        reply,
+        BoardReply::MemberRemoved {
+            name: "lead1".to_owned(),
+            backup: Some("lead1-backup".to_owned()),
+            handed_over_to: None,
+            handed_over_tasks: 0,
+            handed_over_messages: 0,
+        }
+    );
+    for gone in [lead1, backup] {
+        assert!(rt.board.ledger().member(gone.id).unwrap().unwrap().left, "{}", gone.name);
+        assert!(!at_work(&rt, gone), "{}", gone.name);
+        assert!(!rt.slots().contains_key(&PaneKey::own(gone.id)), "{}", gone.name);
+    }
+    for stays in team.iter().filter(|member| ![lead1.id, backup.id].contains(&member.id)) {
+        assert!(at_work(&rt, stays), "{}", stays.name);
+    }
+}
+
+#[tokio::test]
+async fn a_leads_own_task_racing_its_fire_over_the_host_either_blocks_the_fire_or_is_refused_as_revoked() {
+    use cf_proto::board::task_label;
+    let tmp = tempfile::tempdir().unwrap();
+    let (rt, p, team) = lead_fire_scene(tmp.path());
+    let new_task = || BoardCall::TaskNew {
+        title: "Loose".to_owned(),
+        brief: "Do.".to_owned(),
+        assignee: Some("w1".to_owned()),
+        tier: None,
+        role: None,
+        needs: None,
+        after: None,
+        for_feature: None,
+    };
+    // lead2's task lands first: its fire is refused, naming it.
+    let reply = rt.handle(Some("rg-lead2"), Some("p"), None, None, new_task()).unwrap();
+    let BoardReply::Task { task } = reply else { panic!("expected Task, got {reply:?}") };
+    let BoardError::Refused(why) = fire_refused_over_host(&rt, &p, &team, None, fire_call("lead2", None)) else {
+        panic!("lead2 is refused, not otherwise")
+    };
+    assert_eq!(
+        why,
+        format!("lead2 owns {} still: a Lead is fired once its delegated tasks are finished or cancelled", task.id)
+    );
+    assert_eq!(task.id, task_label(rt.board.ledger().tasks(p.id).unwrap().last().unwrap().id));
+
+    // lead1's fire lands first: its call after is refused as from a terminal whose pass was
+    // revoked, and nothing is written for it.
+    rt.handle(None, Some("p"), None, None, fire_call("lead1", None)).unwrap();
+    let tasks = rt.board.ledger().tasks(p.id).unwrap();
+    let refused = rt.handle(Some("rg-lead1"), Some("p"), None, None, new_task()).unwrap_err();
+    assert!(matches!(refused, BoardError::NotAllowed(_)), "{refused}");
+    assert_eq!(rt.board.ledger().tasks(p.id).unwrap(), tasks);
+}
+
+#[tokio::test]
+async fn only_the_person_fires_over_the_host_and_a_handover_is_refused_alike_for_every_role() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (rt, p, team) = lead_fire_scene(tmp.path());
+    // No member fires one, a lead itself or its peer, with a handover or without.
+    for caller in &team {
+        for handover in [None, Some("lead2")] {
+            let grant = format!("rg-{}", caller.name);
+            let refusal = fire_refused_over_host(&rt, &p, &team, Some(&grant), fire_call("lead1", handover));
+            let BoardError::NotAllowed(why) = refusal else { panic!("{}: {refusal}", caller.name) };
+            assert_eq!(why, "only the person may take a team member off the team", "{}", caller.name);
+        }
+    }
+    // The person naming a handover is refused alike, whoever is fired, with the same words.
+    for name in ["lead1", "lead1-backup", "lead2", "w1", "counsel", "chief"] {
+        for heir in ["lead2", "chief"] {
+            let refusal = fire_refused_over_host(&rt, &p, &team, None, fire_call(name, Some(heir)));
+            let BoardError::Refused(why) = refusal else { panic!("{name} → {heir}: {refusal}") };
+            assert_eq!(why, NO_HANDOVER, "{name} → {heir}");
+        }
     }
 }

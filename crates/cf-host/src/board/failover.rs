@@ -54,30 +54,35 @@ impl BoardRuntime {
     }
 
     /// Sends a coordinator attention note at most once per rest window (`until_ms`, rule B3),
-    /// announcing and waking delivery so idle recipients receive it immediately.
+    /// announcing and waking delivery so idle recipients receive it immediately. The note is
+    /// kept as the seat's open one, for a turn its terminal completes later to be added to.
     pub(super) fn notify_coordinator_attention(
         &self,
         op: &'static str,
         key: PaneKey,
-        why: &str,
+        attention: Attention<'_>,
         said: Option<&str>,
         until_ms: EpochMs,
     ) {
         let now = self.wall_now();
-        {
+        let runs = {
             let mut slots = self.slots();
             let slot = slots.entry(key).or_default();
             if slot.attention_until_ms.is_some_and(|prev| prev > now) {
                 return;
             }
             slot.attention_until_ms = Some(until_ms);
-        }
-        match self.board.tell_coordinator_attention(key.member, why, said) {
-            Ok(true) => {
+            slot.live.as_ref().map(OpenAttention::runs_of)
+        };
+        match self.board.alert_coordinator(key.member, attention, said) {
+            Ok(Some(message_id)) => {
+                if let (Some(runs), Some(slot)) = (runs, self.slots().get_mut(&key)) {
+                    slot.open_attention = Some(OpenAttention { message_id, runs });
+                }
                 self.announce(key.member);
                 self.wake.notify_one();
             }
-            Ok(false) => {}
+            Ok(None) => {}
             Err(err) => {
                 tracing::warn!(op, error = %err, "board side-effect failed");
             }

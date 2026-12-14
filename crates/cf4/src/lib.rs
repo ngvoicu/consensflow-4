@@ -22,7 +22,7 @@ pub mod mcp;
 mod member_mcp;
 pub mod render;
 
-use args::{Command, Invocation, RulesBlock, TextSource};
+use args::{Command, Invocation, RulesBlock, SessionRoleMode, TextSource};
 
 /// Maximum text size read via `--file <path>` or `-` stdin (2 MiB, `ARCH-19`).
 const TEXT_INPUT_MAX: u64 = 2 * 1024 * 1024;
@@ -69,6 +69,8 @@ fn apply_text_source(invocation: &mut Invocation, cwd: &Path, input: &mut dyn Bu
     if let Command::Call(call) = &mut invocation.command {
         match call {
             BoardCall::TaskNew { brief, .. } => *brief = trimmed,
+            // An empty brief is the board's to refuse, as one given inline is.
+            BoardCall::TaskEdit { brief, .. } => *brief = Some(trimmed),
             BoardCall::TaskFinish { result, .. } => *result = require_non_empty("the result")?,
             BoardCall::TaskRework { note, .. } => *note = require_non_empty("what to change")?,
             BoardCall::TaskCheck { what, .. } => *what = require_non_empty("what you verified yourself")?,
@@ -259,12 +261,40 @@ fn capabilities_of(hello: &HostResponse) -> Vec<String> {
     }
 }
 
-/// What a call needs a host to advertise beyond its protocol (`T-606`): a Counsel's draft revised,
-/// or approved as of the revision reviewed, goes only to a host with `message-revise`. One of
-/// before would drop `reviewed`, and could send what the person did not review.
-fn needs_of(call: &BoardCall) -> Option<&'static str> {
+/// A capability a call needs a host to advertise beyond its protocol, and what the person is
+/// told where the host on the line does not.
+struct Need {
+    capability: &'static str,
+    /// Before the call is sent: nothing was.
+    refused: &'static str,
+    /// When the host reached again, after a reply was lost, no longer advertises it: said after
+    /// what became of the first try.
+    refused_again: &'static str,
+}
+
+/// What a call needs a host to advertise beyond its protocol. A Counsel's draft revised, or
+/// approved as of the revision reviewed, goes only to a host with `message-revise` (`T-606`): one
+/// of before would drop `reviewed`, and could send what the person did not review. A new project
+/// in a folder already in use (`project add --new`) goes only to a host with `project-add-new`:
+/// one of before would read a plain add, and answer with the project already there.
+fn needs_of(call: &BoardCall) -> Option<Need> {
     match call {
-        BoardCall::MessageRevise { .. } | BoardCall::MessageApprove { reviewed: Some(_), .. } => Some("message-revise"),
+        BoardCall::MessageRevise { .. } | BoardCall::MessageApprove { reviewed: Some(_), .. } => Some(Need {
+            capability: "message-revise",
+            refused:
+                "this host does not take revised drafts (it is of a ConsensFlow from before them): nothing was sent",
+            refused_again: "it was reached again, but no longer takes revised drafts: nothing was sent again, and \
+                            whether the first try was done is not known (see cf4 board)",
+        }),
+        BoardCall::ProjectAdd { new_project: true, .. } => Some(Need {
+            capability: "project-add-new",
+            refused: "this host does not make a new project in a folder already in use (it is of a ConsensFlow \
+                      from before project add --new): nothing was sent. Update ConsensFlow and restart its host, \
+                      then add it again",
+            refused_again: "it was reached again, but no longer makes a new project in a folder already in use: \
+                            nothing was sent again, and whether the first try was done is not known (see cf4 \
+                            project list). Update ConsensFlow and restart its host before adding it again",
+        }),
         _ => None,
     }
 }
@@ -433,11 +463,8 @@ impl Line {
             HostRequest::Board { call, .. } => needs_of(call),
             _ => None,
         };
-        if needs.is_some_and(|capability| !self.can(capability)) {
-            return Err(CallError::transport(
-                TransportKind::Unsupported,
-                "this host does not take revised drafts (it is of a ConsensFlow from before them): nothing was sent",
-            ));
+        if let Some(need) = needs.as_ref().filter(|need| !self.can(need.capability)) {
+            return Err(CallError::transport(TransportKind::Unsupported, need.refused));
         }
         // A durable call's first try may have been done with its reply lost: what the try after it
         // meets says nothing of that, so it is said to be not known.
@@ -483,14 +510,10 @@ impl Line {
                     *kept = Rc::clone(&fresh);
                 }
                 // Reached again on a host that no longer takes it: not sent to it again.
-                if needs.is_some_and(|capability| !self.can(capability)) {
+                if let Some(need) = needs.as_ref().filter(|need| !self.can(need.capability)) {
                     return Err(CallError::transport(
                         TransportKind::Unsupported,
-                        format!(
-                            "the host did not answer: {}; it was reached again, but no longer takes revised drafts: \
-                             nothing was sent again, and whether the first try was done is not known (see cf4 board)",
-                            cf_host::ClientError::Closed
-                        ),
+                        format!("the host did not answer: {}; {}", cf_host::ClientError::Closed, need.refused_again),
                     ));
                 }
                 match fresh.request(request).await {
@@ -611,10 +634,10 @@ fn session_from_env(env: &Env) -> Option<String> {
 /// file if offline, `ARCH-16`) for a session of the terminal's own (`cf_harness::session_role`).
 /// Never fails or writes to stderr so a hook never blocks its harness.
 fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocation: &Invocation, cwd: &Path) {
-    let Command::SessionRole { role, quiet, payload } = &invocation.command else {
+    let Command::SessionRole { role, mode, payload } = &invocation.command else {
         return;
     };
-    let (role, quiet, payload) = (role.as_deref(), *quiet, payload.as_deref());
+    let (role, mode, payload) = (role.as_deref(), *mode, payload.as_deref());
     let event = match payload {
         Some(raw) => {
             if raw.len() as u64 > cf_harness::session_role::EVENT_MOST {
@@ -632,19 +655,31 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
             buf
         }
     };
-    // agy's later model calls of a turn name the session its first did: nothing is asked.
-    if quiet && cf_harness::session_role::is_repeat_invocation(&event) {
+    // agy's later model calls of a turn name the session its first did, and were handed the
+    // turn's team news with it: nothing is asked.
+    if mode != SessionRoleMode::Role && cf_harness::session_role::is_repeat_invocation(&event) {
         return;
     }
     if cf_harness::session_role::is_helper_event(&event) {
         return;
     }
     let session = cf_harness::session_role::session_id_of(&event).or_else(|| session_from_env(env));
-    if quiet {
-        if session.is_some() {
-            let _ = live_role_brief(env, invocation, cwd, session, true);
+    match mode {
+        // What a turn of a Chief's, a lead's or a Counsel's terminal is handed as it starts
+        // (`BCC-05`). Nothing is printed where there is no news, no host is reached, or the news
+        // would not fit a hook's answer; news printed and not said to have been handed on is
+        // given again, by the next turn's hook or with the next read.
+        SessionRoleMode::Turn => {
+            on_the_hooks_line(env, invocation, cwd, session, async |line| turn_news_handed(line, &event, out).await);
+            return;
         }
-        return;
+        SessionRoleMode::Quiet | SessionRoleMode::Notify => {
+            if session.is_some() {
+                let _ = live_role_brief(env, invocation, cwd, session, true);
+            }
+            return;
+        }
+        SessionRoleMode::Role => {}
     }
     let live = live_role_brief(env, invocation, cwd, session, false);
     let text = match live {
@@ -674,11 +709,39 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
     }
 }
 
-/// Fetches the calling member's live role brief from the host over `CF4_SOCKET` + `CF4_MEMBER`
-/// with a short bounded timeout (`ARCH-16`), carrying any hook-reported `session` so the host
-/// persists `conversations` immediately before the agent makes its first board call. A `quiet`
-/// hook only tells the session ([`hook_asks`]). Returns `None` if offline, unauthenticated, slow,
-/// or quiet.
+/// How long a hook gives itself on the host, all it asks there and hands on included: under
+/// each harness's own wait for it (Claude Code's and Muse Code's 5 s as the launch sets them,
+/// agy's 10 s, Pi's door's 3 s), so that what a hook says it handed on is never dropped by its
+/// harness for lateness.
+const HOOK_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Runs `work` on a line to the host over `CF4_SOCKET` + `CF4_MEMBER`, carrying the hook's
+/// `session` so the host persists `conversations` before the agent makes its first board call,
+/// all within [`HOOK_WITHIN`] (`ARCH-16`). `None` if offline, unauthenticated, slow, or `work`
+/// gave nothing.
+fn on_the_hooks_line<T>(
+    env: &Env,
+    invocation: &Invocation,
+    cwd: &Path,
+    session: Option<String>,
+    work: impl AsyncFnOnce(&Line) -> Option<T>,
+) -> Option<T> {
+    let member = env.text("CF4_MEMBER")?.to_owned();
+    let socket = socket_of(invocation, env).ok()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+    let project = project_named(invocation.project.as_deref(), cwd, env.user_home().as_deref());
+    runtime.block_on(async move {
+        let on_the_line = async {
+            let (client, _hello) = HostClient::connect(&socket, "cf4-session-role").await.ok()?;
+            let line = Line { member: Some(member), session, project: Some(project), ..Line::new(client, None) };
+            work(&line).await
+        };
+        tokio::time::timeout(HOOK_WITHIN, on_the_line).await.ok().flatten()
+    })
+}
+
+/// The calling member's live role brief from the host; a `quiet` hook only tells the session
+/// ([`hook_asks`]) and gets none.
 fn live_role_brief(
     env: &Env,
     invocation: &Invocation,
@@ -686,18 +749,22 @@ fn live_role_brief(
     session: Option<String>,
     quiet: bool,
 ) -> Option<String> {
-    let member = env.text("CF4_MEMBER")?.to_owned();
-    let socket = socket_of(invocation, env).ok()?;
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
-    let project = project_named(invocation.project.as_deref(), cwd, env.user_home().as_deref());
-    runtime.block_on(async move {
-        let work = async {
-            let (client, _hello) = HostClient::connect(&socket, "cf4-session-role").await.ok()?;
-            let line = Line { member: Some(member), session, project: Some(project), ..Line::new(client, None) };
-            hook_asks(&line, quiet).await
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(2), work).await.ok().flatten()
-    })
+    on_the_hooks_line(env, invocation, cwd, session, async |line| hook_asks(line, quiet).await)
+}
+
+/// Asks `line`'s host for the team news of the turn that starts, writes it to `out` as the
+/// harness that handed `event` reads it, and says it was handed on (`BCC-05`). None where any
+/// of it was not done.
+async fn turn_news_handed(line: &Line, event: &[u8], out: &mut dyn Write) -> Option<()> {
+    let BoardReply::TeamNews { news: Some(news), revision: Some(revision) } =
+        line.call(BoardCall::TeamNews { told: None }).await.ok()?
+    else {
+        return None;
+    };
+    let said = cf_harness::session_role::turn_answer(event, &news)?;
+    out.write_all(said.as_bytes()).ok()?;
+    out.flush().ok()?;
+    line.call(BoardCall::TeamNews { told: Some(revision) }).await.ok().map(drop)
 }
 
 /// What a hook asks the host on `line`, which carries its session. A quiet one (`--quiet`,
@@ -847,6 +914,45 @@ impl RemoteMachine {
     }
 }
 
+/// How long `cf4 --version` waits for the local host's greeting: a host that is there greets at once.
+const VERSION_PROBE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// What `cf4 --version` says: this program's version, and the version of the host on the local
+/// socket when it greets within [`VERSION_PROBE`] (or that it is of another protocol). It never
+/// starts a host nor reaches a remote machine, and needs neither a project nor a host.
+fn versions(invocation: &Invocation, env: &Env) -> String {
+    let cli = env!("CARGO_PKG_VERSION");
+    let host = socket_of(invocation, env).ok().and_then(|socket| local_host_version(&socket));
+    if invocation.json {
+        // Named as `cf4 doctor --json` names them.
+        let mut said = serde_json::json!({ "cf4_version": cli, "host_version": null });
+        match host {
+            Some(Ok(version)) => said["host_version"] = version.into(),
+            Some(Err(other)) => said["host_other_protocol"] = other.into(),
+            None => {}
+        }
+        return format!("{said}\n");
+    }
+    match host {
+        Some(Ok(version)) => format!("cf4 {cli}\nhost {version}\n"),
+        Some(Err(other)) => format!("cf4 {cli}\nhost of another ConsensFlow 4: {other}\n"),
+        None => format!("cf4 {cli}\n"),
+    }
+}
+
+/// The version the host on `socket` greets with; why it is of another protocol, when it is; and
+/// none when no host greets there in time.
+fn local_host_version(socket: &Path) -> Option<Result<String, String>> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+    runtime.block_on(async {
+        match tokio::time::timeout(VERSION_PROBE, HostClient::connect(socket, "cf4 --version")).await {
+            Ok(Ok((_, HostResponse::Hello { host_version, .. }))) => Some(Ok(host_version)),
+            Ok(Err(cf_host::ClientError::Protocol(why))) => Some(Err(why)),
+            _ => None,
+        }
+    })
+}
+
 fn socket_of(invocation: &Invocation, env: &Env) -> Result<PathBuf, String> {
     invocation
         .socket
@@ -895,6 +1001,10 @@ pub fn run(
     }
     if invocation.command == Command::Help {
         let _ = write!(out, "{}", args::USAGE);
+        return 0;
+    }
+    if invocation.command == Command::Version {
+        let _ = write!(out, "{}", versions(&invocation, env));
         return 0;
     }
     if let Err(why) = apply_text_source(&mut invocation, cwd, input) {
@@ -1033,6 +1143,7 @@ pub fn run(
     match invocation.command {
         // Each was done above, with no line of cf4's own to the host.
         Command::Help
+        | Command::Version
         | Command::SessionRole { .. }
         | Command::Relay
         | Command::RemoteStart { .. }
@@ -1414,7 +1525,14 @@ mod tests {
         },
         /// Answers with something that is not the board's reply.
         Pongs,
+        /// Answers an ask for team news with this news, under the revision `r-1`; any other call
+        /// with no news.
+        News {
+            news: &'static str,
+        },
         /// Answers with a page of the log whose one message has this id, older ones remaining.
+        /// Only the socket tests use it, and they run on Unix alone.
+        #[cfg(unix)]
         Pages {
             id: &'static str,
         },
@@ -1493,6 +1611,7 @@ mod tests {
             }))
             .unwrap(),
             req @ HostRequest::Board { .. } => {
+                let asks_news = matches!(&req, HostRequest::Board { call: BoardCall::TeamNews { told: None }, .. });
                 let _ = heard.send(req);
                 match does {
                     Does::Drops => return None,
@@ -1504,6 +1623,13 @@ mod tests {
                         HostResponse::Error { code: code.to_owned(), message: message.to_owned() }
                     }
                     Does::Pongs => HostResponse::Pong,
+                    Does::News { news } => HostResponse::Board {
+                        reply: Box::new(BoardReply::TeamNews {
+                            news: asks_news.then(|| news.to_owned()),
+                            revision: asks_news.then(|| "r-1".to_owned()),
+                        }),
+                    },
+                    #[cfg(unix)]
                     Does::Pages { id } => HostResponse::Board {
                         reply: Box::new(BoardReply::LogPage {
                             messages: vec![cf_proto::MessageView { id: id.to_owned(), ..message(1) }],
@@ -1662,6 +1788,98 @@ mod tests {
         assert!(all(&mut heard).is_empty());
     }
 
+    /// The draft refusals keep their words, word for word, beside the other capabilities'.
+    #[tokio::test]
+    async fn a_host_from_before_revised_drafts_is_told_of_in_the_same_words() {
+        let (mut line, _, _) = line_advertising((Does::Answers, &[]), (Does::Answers, &[])).await;
+        line.member = None;
+        assert_eq!(
+            within(&line, approve(Some(1))).await.unwrap_err(),
+            "this host does not take revised drafts (it is of a ConsensFlow from before them): nothing was sent"
+        );
+        let (mut line, _, _) =
+            line_between((Does::Drops, "h1", "b1", &["message-revise"]), (Does::Answers, "h1", "b2", &[])).await;
+        line.member = None;
+        assert_eq!(
+            within(&line, approve(Some(1))).await.unwrap_err(),
+            format!(
+                "the host did not answer: {}; it was reached again, but no longer takes revised drafts: nothing was \
+                 sent again, and whether the first try was done is not known (see cf4 board)",
+                cf_host::ClientError::Closed
+            )
+        );
+    }
+
+    fn add(new_project: bool) -> BoardCall {
+        BoardCall::ProjectAdd { dir: "/work/demo".to_owned(), name: None, new_project }
+    }
+
+    /// `m-3505`: a new project in a folder already in use (`project add --new`) goes only to a
+    /// host that advertises `project-add-new`. One from before (`alpha.30`) would read a plain add
+    /// and answer with the project already there, so nothing is sent to it, and the person is told
+    /// to update and restart it. A plain add goes to any host.
+    #[tokio::test]
+    async fn a_new_project_in_a_used_folder_goes_only_to_a_host_that_makes_one() {
+        let (mut line, _, mut heard) =
+            line_advertising((Does::Answers, &["message-revise"]), (Does::Answers, &[])).await;
+        line.member = None;
+        let refused = within(&line, add(true)).await.unwrap_err();
+        assert!(
+            refused.contains("does not make a new project in a folder already in use")
+                && refused.contains("nothing was sent")
+                && refused.contains("Update ConsensFlow and restart its host"),
+            "{refused}"
+        );
+        assert!(all(&mut heard).is_empty());
+        assert_eq!(within(&line, add(false)).await, Ok(BoardReply::Heard));
+        assert!(
+            matches!(&all(&mut heard)[..], [HostRequest::Board { call, op_id: Some(_), .. }] if *call == add(false))
+        );
+
+        let (mut line, _, mut heard) =
+            line_advertising((Does::Answers, &["project-add-new"]), (Does::Answers, &[])).await;
+        line.member = None;
+        assert_eq!(within(&line, add(true)).await, Ok(BoardReply::Heard));
+        assert!(
+            matches!(&all(&mut heard)[..], [HostRequest::Board { call, op_id: Some(_), .. }] if *call == add(true))
+        );
+    }
+
+    /// Closed under, a new project is sent once more, as it was, only to a host that still makes
+    /// one: rebooted with it, it goes; reached again on a host from before, it does not, and
+    /// whether the first try was done is said to be not known. A plain add still goes there.
+    #[tokio::test]
+    async fn a_new_project_after_a_lost_reply_goes_again_only_to_a_host_that_makes_one() {
+        let (mut line, made, mut heard) = line_between(
+            (Does::Drops, "h1", "b1", &["project-add-new"]),
+            (Does::Answers, "h1", "b2", &["project-add-new"]),
+        )
+        .await;
+        line.member = None;
+        assert_eq!(within(&line, add(true)).await, Ok(BoardReply::Heard));
+        assert_eq!(made.get(), 1);
+        let asked = all(&mut heard);
+        assert!(matches!(&asked[..], [HostRequest::Board { op_id: Some(_), .. }, _]), "{asked:?}");
+        assert_eq!(asked[0], asked[1]);
+
+        let (mut line, made, mut heard) =
+            line_between((Does::Drops, "h1", "b1", &["project-add-new"]), (Does::Answers, "h1", "b2", &[])).await;
+        line.member = None;
+        let failed = within(&line, add(true)).await.unwrap_err();
+        assert!(
+            failed.contains("no longer makes a new project")
+                && failed.contains("is not known (see cf4 project list)")
+                && failed.contains("Update ConsensFlow and restart its host"),
+            "{failed}"
+        );
+        assert_eq!(made.get(), 1);
+        assert_eq!(all(&mut heard).len(), 1);
+        assert!(within(&line, add(true)).await.unwrap_err().contains("nothing was sent"));
+        assert!(all(&mut heard).is_empty());
+        assert_eq!(within(&line, add(false)).await, Ok(BoardReply::Heard));
+        assert!(matches!(&all(&mut heard)[..], [HostRequest::Board { call, .. }] if *call == add(false)));
+    }
+
     /// One call on `line`, failing the test rather than hanging it; a failure as its words.
     async fn within(line: &Line, call: BoardCall) -> Result<BoardReply, String> {
         within_typed(line, call).await.map_err(|why| why.message().to_owned())
@@ -1795,6 +2013,113 @@ mod tests {
         }
     }
 
+    const TEAM_NEWS: &str = "The team changed since you last saw it:\n+ @lead2: lead on claude";
+
+    /// `BCC-05`: a turn's hook asks for its team news with its session, prints it as its harness
+    /// reads it, and only then says it was handed on, by the revision it was given.
+    #[tokio::test]
+    async fn a_turns_hook_prints_its_team_news_and_then_says_it_was_handed_on() {
+        let (tell, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        let client = made_up_host(Does::News { news: TEAM_NEWS }, tell).await.unwrap();
+        let line = Line {
+            member: Some("rg-chief".to_owned()),
+            project: Some("demo".to_owned()),
+            session: Some("s-1".to_owned()),
+            ..Line::new(client, None)
+        };
+        let event = br#"{"hook_event_name":"UserPromptSubmit","session_id":"s-1","prompt":"hi"}"#;
+        let mut out = Vec::new();
+        let handed = tokio::time::timeout(std::time::Duration::from_secs(5), turn_news_handed(&line, event, &mut out));
+        assert_eq!(handed.await.unwrap(), Some(()));
+        assert_eq!(String::from_utf8(out).unwrap(), cf_harness::session_role::turn_answer(event, TEAM_NEWS).unwrap());
+        let asked: Vec<(BoardCall, Option<String>)> = all(&mut heard)
+            .into_iter()
+            .map(|request| match request {
+                HostRequest::Board { call, session, op_id: None, .. } => (call, session),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let session = Some("s-1".to_owned());
+        assert_eq!(
+            asked,
+            [
+                (BoardCall::TeamNews { told: None }, session.clone()),
+                (BoardCall::TeamNews { told: Some("r-1".to_owned()) }, session)
+            ]
+        );
+        // No news: nothing printed, and nothing said back.
+        let (tell, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        let client = made_up_host(Does::Answers, tell).await.unwrap();
+        let line = Line { member: Some("rg-chief".to_owned()), ..Line::new(client, None) };
+        let mut out = Vec::new();
+        assert_eq!(turn_news_handed(&line, event, &mut out).await, None);
+        assert!(out.is_empty());
+        assert_eq!(all(&mut heard).len(), 1);
+    }
+
+    /// `BCC-05`, as each harness runs it: `cf4 session-role --turn` prints Claude Code's (and
+    /// Muse Code's, and Pi's door's) `UserPromptSubmit` answer, and agy's `PreInvocation` one for
+    /// the first model call of a turn; a later model call of an agy turn, a helper agent's event,
+    /// no news and no host each print nothing, the first two asking nothing at all. Never an
+    /// error, nothing on stderr.
+    #[cfg(unix)]
+    #[test]
+    fn session_role_turn_prints_each_harnesses_answer_and_nothing_where_there_is_none() {
+        let turn = |does: Does, event: &str| {
+            let (tell, mut heard) = tokio::sync::mpsc::unbounded_channel();
+            let host = socket_host_telling(does, 1, tell);
+            let ran = cf4_on(&host, Some("rg-chief"), &["session-role", "--turn"], event);
+            let calls: Vec<BoardCall> = all(&mut heard)
+                .into_iter()
+                .map(|request| match request {
+                    HostRequest::Board { call, .. } => call,
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            (ran, calls)
+        };
+        let news = Does::News { news: TEAM_NEWS };
+        let asked_and_told = [BoardCall::TeamNews { told: None }, BoardCall::TeamNews { told: Some("r-1".to_owned()) }];
+        let claude = r#"{"hook_event_name":"UserPromptSubmit","session_id":"s-1","prompt":"hi"}"#;
+        let ((code, out, err), calls) = turn(news, claude);
+        assert_eq!((code, err.as_str()), (0, ""));
+        let said: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(said["hookSpecificOutput"]["additionalContext"], TEAM_NEWS);
+        assert_eq!(said["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit");
+        assert_eq!(calls, asked_and_told);
+        let agy = |number: u32| {
+            format!(r#"{{"hookEventName":"PreInvocation","conversationId":"c-1","invocationNum":{number}}}"#)
+        };
+        let ((code, out, err), calls) = turn(news, &agy(0));
+        assert_eq!((code, err.as_str()), (0, ""));
+        let said: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(said, serde_json::json!({ "injectSteps": [{ "systemMessage": { "systemMessage": TEAM_NEWS } }] }));
+        assert_eq!(calls, asked_and_told);
+        // Asked nothing at all.
+        let helper = r#"{"hook_event_name":"UserPromptSubmit","session_id":"s-2","agent_id":"a-1"}"#;
+        for event in [agy(2).as_str(), helper] {
+            assert_eq!(turn(news, event), ((0, String::new(), String::new()), Vec::new()), "{event}");
+        }
+        // No news: asked, nothing printed, nothing said back.
+        assert_eq!(
+            turn(Does::Answers, claude),
+            ((0, String::new(), String::new()), vec![BoardCall::TeamNews { told: None }])
+        );
+        // No host there: nothing, at once.
+        let home = tempfile::tempdir().unwrap();
+        let env = Env::from_pairs([
+            ("CF4_SOCKET", home.path().join("none.sock").to_string_lossy().into_owned()),
+            ("HOME", home.path().to_string_lossy().into_owned()),
+            ("CF4_MEMBER", "rg-chief".to_owned()),
+        ]);
+        let args = ["session-role".to_owned(), "--turn".to_owned()];
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let started = std::time::Instant::now();
+        assert_eq!(run(&args, &env, home.path(), &mut claude.as_bytes(), &mut out, &mut err), 0);
+        assert!(out.is_empty() && err.is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
     #[test]
     fn the_boards_json_leaves_out_briefs_and_results_and_still_reads_as_a_reply() {
         let task = TaskView {
@@ -1811,6 +2136,9 @@ mod tests {
             slot_wait: None,
             answer_queued: false,
             refusal: None,
+            cancelled_needs: Vec::new(),
+            owner: None,
+            caller_owns: false,
             result: Some("A LONG RESULT".to_owned()),
             changed_at_ms: 0,
             checked: None,
@@ -2001,12 +2329,21 @@ mod tests {
 
     #[cfg(unix)]
     fn socket_host(does: Does, connections: usize) -> SocketHost {
+        socket_host_telling(does, connections, tokio::sync::mpsc::unbounded_channel().0)
+    }
+
+    /// As [`socket_host`], handing each board call it reads to `heard`.
+    #[cfg(unix)]
+    fn socket_host_telling(
+        does: Does,
+        connections: usize,
+        heard: tokio::sync::mpsc::UnboundedSender<HostRequest>,
+    ) -> SocketHost {
         use std::io::Write as _;
         let folder = tempfile::tempdir().unwrap();
         let socket = folder.path().join("h.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let serving = std::thread::spawn(move || {
-            let (heard, _) = tokio::sync::mpsc::unbounded_channel();
             for _ in 0..connections {
                 let Ok((stream, _)) = listener.accept() else { return };
                 let mut write = stream.try_clone().unwrap();

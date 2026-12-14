@@ -22,9 +22,10 @@ function readFoldedPanes(project: string): Set<string> {
 }
 
 /**
- * Optional far-left stacked Counsel column (1..2 independent read-only advisors with a vertical
- * resize divider and per-pane collapse). Collapsing hides `.col-body` via CSS `display: none` so
- * mounted Counsel PTY panes never unmount or replay (`#17`, `#30`, `CCB-20`).
+ * Optional far-left stacked Counsel column (1..2
+ * independent private advisors; project stays read-only) with a vertical resize divider and
+ * per-pane collapse. Collapsing hides `.col-body` via CSS `display: none` so mounted Counsel PTY
+ * panes never unmount or replay (`#17`, `#30`, `CCB-20`).
  */
 export function CounselColumn({
   bridge,

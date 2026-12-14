@@ -177,9 +177,10 @@ pub struct McpServer {
     pub env: Vec<(String, String)>,
 }
 
-/// The person's own settings for a harness whose only way to add a hook for one run replaces
-/// them for that run (Devin's `--config`, Muse Code's `-c hooks`): the launch carries them
-/// along. Read by the host at each launch, never written.
+/// The person's own settings for a harness whose only way to add a hook or an instruction for
+/// one run replaces them for that run (Codex's `developer_instructions`, Muse Code's `-c hooks`),
+/// or the file a member's own `--settings` names (Claude Code, agy): the launch carries them
+/// along. Read by the host at each launch ([`Harness::own_settings`]), never written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OwnSettings<'a> {
     /// The harness keeps none, or the person has none.
@@ -191,6 +192,43 @@ pub enum OwnSettings<'a> {
     Unread,
 }
 
+/// A member's own `--settings` of a launch, for a harness that reads one, the last (Claude Code,
+/// agy): the settings themselves, as JSON, or the path of their file. The last is taken out of
+/// `own_args`, all of them going (`PickFlags::merged`); the rest stay in their order.
+pub(crate) fn own_settings_arg(flags: &pick::PickFlags, own_args: &[String]) -> (Option<String>, Vec<String>) {
+    let (taken, rest) = pick::take_out(flags, &flags.merged, own_args);
+    (taken.into_iter().filter_map(|option| option.value).next_back(), rest)
+}
+
+/// The file a member's own `--settings` names ([`own_settings_arg`]), for the host to read
+/// ([`Harness::own_settings`]); none where they are given as JSON.
+pub(crate) fn own_settings_file(flags: &pick::PickFlags, own_args: &[String]) -> Option<PathBuf> {
+    own_settings_arg(flags, own_args).0.filter(|value| !is_json_object(value)).map(PathBuf::from)
+}
+
+fn is_json_object(value: &str) -> bool {
+    value.trim_start().starts_with('{')
+}
+
+/// A member's own `--settings` ([`own_settings_arg`]) as the object they are: the value itself,
+/// or its file as the host read it. None where they cannot be read as one: the launch's own
+/// then stand alone, and theirs are not passed on, as a harness would read them in place of
+/// the launch's.
+pub(crate) fn own_settings_object(
+    value: &str,
+    file: OwnSettings<'_>,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let text = match file {
+        _ if is_json_object(value) => value,
+        OwnSettings::Read(text) => text,
+        OwnSettings::None | OwnSettings::Unread => return None,
+    };
+    match serde_json::from_str(text).ok()? {
+        serde_json::Value::Object(settings) => Some(settings),
+        _ => None,
+    }
+}
+
 /// What the host asks an adapter to launch.
 #[derive(Debug, Clone)]
 pub struct MemberLaunch<'a> {
@@ -200,8 +238,10 @@ pub struct MemberLaunch<'a> {
     /// The effort its model was picked at, in the harness's own words; the harness's own when
     /// none. Each adapter passes it as its harness takes one for a single run.
     pub effort: Option<&'a str>,
-    /// The person's own arguments for this member, passed on as they are. Codex's board-only
-    /// question setting follows the member's options so their own setting cannot override it.
+    /// The person's own arguments for this member, passed on as they are, but for what the
+    /// adapter sets itself ([`Harness::drop_fixed`]); what it merges with its own
+    /// ([`pick::PickFlags::merged`]) it takes up. Codex's board-only question setting follows the
+    /// member's options so their own setting cannot override it.
     pub args: &'a [String],
     /// Where the pane runs, with no symbolic link in it: a harness that is told which folder
     /// to trust compares the folder as it resolves it.
@@ -235,6 +275,11 @@ pub struct MemberLaunch<'a> {
     pub via_batch_shim: bool,
     /// Resolved Specmint skill for this launch (present only for a coordinator when specs are on).
     pub specmint: Option<&'a specmint::PlacedSpecmint>,
+    /// A Chief's, a lead's or a Counsel's own terminal: where its harness has a hook that runs as
+    /// each turn starts, the launch adds one that hands the turn what changed of the team since
+    /// it was last told (`cf4 session-role --turn`, `BCC-05`). Asks nothing of the board between
+    /// turns, so an idle seat stays idle.
+    pub pre_turn: bool,
 }
 
 /// The most bytes a launch's command line may take with a role brief on it. Windows'
@@ -485,16 +530,25 @@ pub trait Harness: Send + Sync {
     fn board_link(&self) -> bool {
         false
     }
+    /// The person's own settings file that a launch carries along: in the person's config
+    /// folder, for a harness that takes a hook or an instruction for one run only in place of
+    /// theirs; or the one a member's own arguments name, for a harness that reads one settings
+    /// file of a launch only (`--settings`), which is then merged with the adapter's own
+    /// (`m-3430`). `own_args` are those the launch passes on ([`Harness::drop_fixed`]); a path in
+    /// them is the harness's, from the project's folder. The host reads it at each launch
+    /// ([`MemberLaunch::own_settings`]).
+    fn own_settings(&self, _env: &HostEnv<'_>, _own_args: &[String]) -> Option<PathBuf> {
+        None
+    }
     /// Whether the person's own arguments for a member already say which conversation the
     /// harness is to be in (a session to resume, to continue, or not to keep). The host
     /// then adds none of its own.
-    /// The person's own settings file that a launch carries along, in the person's config
-    /// folder (`XDG_CONFIG_HOME`, else `<home>/.config`): for a harness that takes a hook for one
-    /// run only in place of them. The host reads it at each launch ([`MemberLaunch::own_settings`]).
-    fn own_settings(&self, _env: &HostEnv<'_>) -> Option<PathBuf> {
-        None
-    }
     fn names_a_conversation(&self, _own_args: &[String]) -> bool {
+        false
+    }
+    /// Whether the line its status gives while it works (OSC 7501 `msg`) is the conversation's
+    /// title, and not what it is doing: the board then shows none.
+    fn working_line_is_title(&self) -> bool {
         false
     }
     /// How the harness's models are read, with no model turn. None where the adapter reads
@@ -510,6 +564,17 @@ pub trait Harness: Send + Sync {
     /// What a member's own arguments say of its model and its effort, and the rest of them.
     fn own_pick(&self, own_args: &[String]) -> pick::OwnPick {
         pick::own_pick(&self.pick_flags(), own_args)
+    }
+    /// A member's own arguments as its launch passes them on (the rest of [`Harness::own_pick`]):
+    /// what the adapter sets itself is dropped ([`pick::PickFlags::fixed`]).
+    fn drop_fixed(&self, own_args: &[String]) -> Vec<String> {
+        pick::drop_fixed(&self.pick_flags(), own_args)
+    }
+    /// A member's own arguments as they go along to another harness (a Switch): neither what
+    /// the adapter sets itself nor what it merges with its own ([`pick::PickFlags::merged`]).
+    fn args_elsewhere(&self, own_args: &[String]) -> Vec<String> {
+        let flags = self.pick_flags();
+        pick::take_out(&flags, &flags.merged, &pick::drop_fixed(&flags, own_args)).1
     }
     /// Where the harness keeps its record of the conversation it calls `name`; why not where
     /// this adapter reads none.
@@ -611,6 +676,7 @@ mod tests {
             own_settings: OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
+            pre_turn: false,
         }
     }
 
@@ -682,6 +748,7 @@ mod tests {
                 own_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
                 specmint: None,
+                pre_turn: false,
             })
         };
         let with = |spec: &LaunchSpec, option: &str| {
@@ -784,8 +851,9 @@ mod tests {
         let ids: Vec<&str> = harnesses.iter().map(|harness| harness.id()).collect();
         assert_eq!(ids, ["claude", "codex", "pi", "devin", "muse", "agy"]);
         for harness in &harnesses {
-            // The fullest launch: in a copy, with a model and the board's server, and none
-            // of the person's own arguments; once on a new conversation, once taking one up.
+            // The fullest launch: in a copy, with a model and the board's server, a standing
+            // seat's turn hook, and none of the person's own arguments; once on a new
+            // conversation, once taking one up.
             let mut additions = Vec::new();
             for conversation in [
                 Conversation::New { name: "0d6f4f3e-1111-4222-8333-444455556666" },
@@ -806,6 +874,7 @@ mod tests {
                     own_settings: crate::OwnSettings::None,
                     via_batch_shim: false,
                     specmint: None,
+                    pre_turn: true,
                 });
                 // Only Codex's first turn may take minutes to begin (`T-417`).
                 let first_turn = if harness.id() == "codex" { 180_000 } else { 0 };
@@ -927,6 +996,7 @@ mod tests {
                 own_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
                 specmint: None,
+                pre_turn: false,
             });
             let once = |option: &str| spec.args.iter().filter(|arg| arg.as_str() == option).count() <= 1;
             assert!(once("--model") && once("--effort") && once("--thinking"), "{}: {:?}", harness.id(), spec.args);
@@ -935,6 +1005,48 @@ mod tests {
                 "{:?}",
                 spec.args
             );
+        }
+    }
+
+    /// `m-3430`: what an adapter merges with its own is passed once, whoever gave it and however
+    /// many times; what it sets itself is passed once, as its own.
+    #[test]
+    fn what_an_adapter_merges_with_its_own_is_passed_once() {
+        let words = |line: &str| line.split(' ').map(str::to_owned).collect::<Vec<String>>();
+        // Each option counted, as one word or with its value after `=`, and how many in all.
+        for (id, own, counted, once) in [
+            (
+                "claude",
+                "--settings {} --settings={} --permission-mode plan",
+                &["--settings", "--permission-mode"][..],
+                2,
+            ),
+            ("agy", "--settings {} --settings={} --mode plan", &["--settings", "--mode"], 1),
+            ("codex", "-c developer_instructions=a --config=developer_instructions=b", &["developer_instructions="], 1),
+            // On Windows Muse Code is given no hooks of the board's: theirs are passed on.
+            ("muse", "-c hooks={} -c hooks.Stop=[]", &["hooks"], if cfg!(windows) { 2 } else { 1 }),
+            ("devin", "--export --export=x --permission-mode normal", &["--export", "--permission-mode"], 2),
+            ("pi", "-na --no-approve --approve", &["--no-approve", "-na", "--approve", "-a"], 1),
+        ] {
+            let harness = by_id(id).unwrap();
+            let kept = harness.own_pick(&words(own)).rest;
+            assert_eq!(kept, words(own), "{id}");
+            let args = harness.drop_fixed(&kept);
+            let mut member = tests::member_launch(&args, false);
+            member.role_brief = "You are a worker.";
+            member.conversation = Some(Conversation::New { name: "0d6f4f3e-1111-4222-8333-444455556666" });
+            member.pre_turn = true;
+            let spec = harness.launch(&member);
+            let passed = spec.args.iter().filter(|arg| counted.iter().any(|option| arg.starts_with(option))).count();
+            assert_eq!(passed, once, "{id}: {:?}", spec.args);
+        }
+    }
+
+    /// `BUC-04`: agy alone says its conversation's title as its line while it works.
+    #[test]
+    fn only_agys_working_line_is_its_title() {
+        for harness in all() {
+            assert_eq!(harness.working_line_is_title(), harness.id() == "agy", "{}", harness.id());
         }
     }
 

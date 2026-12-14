@@ -124,6 +124,25 @@ fn is_in_hand_task(state: TaskState) -> bool {
     matches!(state, TaskState::Queued | TaskState::Working | TaskState::Waiting | TaskState::Done)
 }
 
+/// Of an unfinished `task`'s `needs`, those cancelled, as `T-<n>` (`BCC-04`); `state_of` says how
+/// a need stands, `None` where it is gone.
+fn cancelled_needs(
+    task: &Task,
+    needs: &[i64],
+    mut state_of: impl FnMut(i64) -> Result<Option<TaskState>, BoardError>,
+) -> Result<Vec<String>, BoardError> {
+    if matches!(task.state, TaskState::Finished | TaskState::Checked | TaskState::Cancelled) {
+        return Ok(Vec::new());
+    }
+    let mut cancelled = Vec::new();
+    for &need in needs {
+        if state_of(need)? == Some(TaskState::Cancelled) {
+            cancelled.push(task_label(need));
+        }
+    }
+    Ok(cancelled)
+}
+
 /// Why a `Lined` task has not started. `resting`: the members on an active cooldown, with when
 /// each cooldown ends; a task does not go to a resting holder (it goes to its free backup, or
 /// waits; a continuation waits), so a resting holder is no free one (`A11-06`). A `Resting`
@@ -403,6 +422,7 @@ impl Board {
         } else {
             None
         };
+        let cancelled_needs = cancelled_needs(task, &needs_ids, |id| Ok(self.ledger.task(id)?.map(|need| need.state)))?;
         let needs = (!needs_ids.is_empty()).then(|| needs_ids.into_iter().map(task_label).collect());
         let answer_queued = self.answers_queued(std::slice::from_ref(task))?.contains(&task.id);
         let refusal = match self.ledger.task_refusal(task.id)? {
@@ -429,6 +449,9 @@ impl Board {
             slot_wait,
             answer_queued,
             refusal,
+            cancelled_needs,
+            owner: None,
+            caller_owns: false,
         })
     }
 
@@ -469,6 +492,11 @@ impl Board {
             let unmet_needs = need_ids.iter().any(|need_id| {
                 task_states.get(need_id).is_some_and(|st| !matches!(st, TaskState::Finished | TaskState::Checked))
             });
+            // A need not among `tasks` is read from the ledger, as `task_view` reads it.
+            let cancelled_needs = cancelled_needs(task, &need_ids, |id| match task_states.get(&id) {
+                Some(state) => Ok(Some(*state)),
+                None => Ok(self.ledger.task(id)?.map(|need| need.state)),
+            })?;
             let needs = (!need_ids.is_empty()).then(|| need_ids.into_iter().map(task_label).collect());
             let slot_wait = if unmet_needs || task.state != TaskState::Lined {
                 None
@@ -504,6 +532,9 @@ impl Board {
                 slot_wait,
                 answer_queued: answers_queued.contains(&task.id),
                 refusal,
+                cancelled_needs,
+                owner: None,
+                caller_owns: false,
             });
         }
         Ok(out)

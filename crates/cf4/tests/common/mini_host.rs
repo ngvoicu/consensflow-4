@@ -210,6 +210,22 @@ impl MiniHost {
         Env::from_pairs(borrowed)
     }
 
+    /// The grant of `member`'s terminal in the project `slug` (of its terminal for task `task_id`,
+    /// where it takes tasks), as [`IdleHarness`] writes it beside its launch, once it is up.
+    pub async fn live_grant(&self, slug: &str, member: &str, task_id: Option<i64>) -> String {
+        let launch = task_id.map_or_else(|| member.to_owned(), |id| format!("{member}.T-{id}"));
+        let file = self.home.join("launches").join(slug).join(launch).join("grant.txt");
+        let until = tokio::time::Instant::now() + UP_WITHIN;
+        loop {
+            let grant = std::fs::read_to_string(&file).map(|grant| grant.trim().to_owned()).unwrap_or_default();
+            if !grant.is_empty() {
+                return grant;
+            }
+            assert!(tokio::time::Instant::now() < until, "no live grant at {}", file.display());
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }
+
     pub async fn run_cf4(&self, args: &[&str], extra_env: &[(&str, &str)], stdin_text: &str) -> (u8, String, String) {
         let env = self.base_env(extra_env);
         let cwd = self.project_dir.clone();

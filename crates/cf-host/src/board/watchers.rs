@@ -281,7 +281,13 @@ impl BoardRuntime {
                     if me.moved_to_backup_for(key, why, Some(&pane_id), None) == FailoverOutcome::NotEligible
                         && key.task.is_none()
                     {
-                        me.notify_coordinator_attention("tell_coordinator_attention_signin", key, why, None, until);
+                        me.notify_coordinator_attention(
+                            "tell_coordinator_attention_signin",
+                            key,
+                            Attention::Blocked(why),
+                            None,
+                            until,
+                        );
                     }
                 }
             })
@@ -837,13 +843,23 @@ impl BoardRuntime {
             }
         }
         if key.task.is_none() {
-            let attention_said = refused.as_ref().map(|r| r.said.as_str()).or(said.as_deref());
+            // A provider's refusal blocks the seat; any other error failed this turn alone.
+            let (attention, attention_said) = match &refused {
+                Some(refused) => (Attention::Blocked(&why), Some(refused.said.as_str())),
+                None => (Attention::TurnFailed, said.as_deref()),
+            };
             let until = match cooldown {
                 Some(rest) => rest.until_ms,
                 None if rate => now_ms,
                 None => now_ms.saturating_add_ms(DEFAULT_QUOTA_COOLDOWN_MS),
             };
-            self.notify_coordinator_attention("tell_coordinator_attention_error", key, &why, attention_said, until);
+            self.notify_coordinator_attention(
+                "tell_coordinator_attention_error",
+                key,
+                attention,
+                attention_said,
+                until,
+            );
         }
         let trouble = match &refused {
             Some(refused) => Trouble::Refused { why: &refused.reason, said: &refused.said },
@@ -1038,7 +1054,7 @@ impl BoardRuntime {
                     self.notify_coordinator_attention(
                         "tell_coordinator_attention_refusal",
                         key,
-                        &refused.why(),
+                        Attention::Blocked(&refused.why()),
                         Some(&refused.said),
                         refused.cooldown().map_or(now_ms, |rest| rest.until_ms),
                     );

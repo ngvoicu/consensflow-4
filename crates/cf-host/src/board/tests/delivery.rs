@@ -57,7 +57,11 @@ async fn a2_no_abba_deadlock_between_task_new_and_pane_status_reports() {
         None,
         None,
         None,
-        BoardCall::ProjectAdd { dir: project_dir.to_string_lossy().into_owned(), name: Some("p".into()) },
+        BoardCall::ProjectAdd {
+            dir: project_dir.to_string_lossy().into_owned(),
+            name: Some("p".into()),
+            new_project: false,
+        },
     )
     .unwrap();
     rt.handle(

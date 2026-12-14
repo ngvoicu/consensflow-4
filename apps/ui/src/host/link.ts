@@ -85,6 +85,7 @@ const DURABLE_BOARD_MUTATIONS = new Set([
   "memberHands",
   "taskNew",
   "taskAssign",
+  "taskEdit",
   "taskAccept",
   "taskRework",
   "taskCheck",

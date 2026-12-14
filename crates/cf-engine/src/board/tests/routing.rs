@@ -1001,11 +1001,132 @@ fn cancelling_one_dependent_keeps_only_the_other_in_the_same_warning() {
     assert_eq!(
         notes[0].body,
         format!(
-            "{} was cancelled, but {} still needs it and will wait until cancelled or reassigned.",
+            "{} was cancelled, but {} still needs it and will wait until cancelled or its dependencies are edited.",
             task_label(need.id),
             task_label(second.id)
         )
     );
+}
+
+/// The notes the board wrote that a cancelled prerequisite is still needed, oldest first.
+fn still_needed_notes(board: &Board, project: &Project) -> Vec<Message> {
+    board.ledger().messages_of(project.id).unwrap().into_iter().filter(Board::is_cancel_note).collect()
+}
+
+/// `BCC-A2`: the two kinds of dependent of a cancelled task, each told truthfully. A feature's
+/// unfinished tasks are cancelled with it, and none is named as still waiting; an unrelated
+/// `--needs` dependent stays blocked, the notice says what releases it, and reassigning it to
+/// another free member does not.
+#[test]
+fn a_cancelled_features_tasks_go_with_it_and_an_unrelated_dependent_is_told_truthfully() {
+    let l = leads(true);
+    let (board, project, chief) = (&l.board, &l.project, l.chief());
+    let feature = give_feature(board, chief, project, &l.lead, "Feature", "Build it.");
+    let child = board.task_new(&l.lead, project, "Child", "First part.").unwrap();
+    let grandchild = board.task_new_with_needs(&l.lead, project, "After child", "", &[child.id], None).unwrap();
+    assert_eq!((child.parent_feature_id, grandchild.parent_feature_id), (Some(feature.id), Some(feature.id)));
+    // Not of the feature: the Chief's, given to w1 and blocked in its line on the child.
+    let unrelated =
+        board.task_new_given_as(chief, project, "Unrelated", "Later.", "w1", None, &[child.id], None).unwrap();
+    assert_eq!(unrelated.state, TaskState::Lined);
+
+    let (_, cascaded) = board.task_cancel(chief, project, feature.id, None).unwrap();
+    assert_eq!(cascaded.iter().map(|task| task.id).collect::<Vec<_>>(), [child.id, grandchild.id]);
+    // The lead is told the feature's tasks went with it.
+    let told: Vec<String> =
+        l.unread_for(&l.lead).into_iter().filter(|m| m.task_id == Some(feature.id)).map(|m| m.body).collect();
+    assert_eq!(
+        told,
+        [format!(
+            "{} was cancelled, and with it its unfinished tasks {} and {}.",
+            task_label(feature.id),
+            task_label(child.id),
+            task_label(grandchild.id)
+        )]
+    );
+    // One notice, about the unrelated dependent alone: the cancelled grandchild waits for nothing.
+    let notes = still_needed_notes(board, project);
+    let bodies: Vec<&str> = notes.iter().map(|m| m.body.as_str()).collect();
+    let expected = format!(
+        "{} was cancelled, but {} still needs it and will wait until cancelled or its dependencies are edited.",
+        task_label(child.id),
+        task_label(unrelated.id)
+    );
+    assert_eq!(bodies, [expected.as_str()]);
+    assert!(!expected.contains("reassigned"));
+    assert_eq!(notes[0].to, Party::Member(member_of(&l.lead).id), "told to the cancelled task's owner, its lead");
+
+    // Reassigning the blocked dependent to free w2 moves its holder only: still in line, still
+    // needing the cancelled task, and nothing given to w2.
+    let (lined, w2) = board.may_assign(chief, project, unrelated.id, "w2").unwrap();
+    board.assigned(chief, &lined, &w2).unwrap();
+    board.dispatch_all_free_slots(project.id).unwrap();
+    let moved = board.reread(unrelated.id).unwrap();
+    assert_eq!((moved.state, moved.assignee), (TaskState::Lined, Some(w2.id)));
+    assert_eq!(board.ledger().task_dependencies_of(unrelated.id).unwrap(), [child.id]);
+    assert!(l.unread_for(&l.w2).is_empty());
+    assert_eq!(still_needed_notes(board, project).len(), 1);
+}
+
+/// `BCC-A2`: a notice an older board left unread in the old words ("…or reassigned.") is still
+/// recognised; it is written again in the new words as it is read, or as its dependents change,
+/// and retired once none waits. One already read keeps its words, byte for byte.
+#[test]
+fn an_unread_old_worded_cancel_notice_is_refreshed_or_retired_and_a_read_one_is_kept() {
+    let legacy = |cancelled: &Task, waiting: &[&Task]| {
+        let names: Vec<String> = waiting.iter().map(|task| task_label(task.id)).collect();
+        format!(
+            "{} was cancelled, but {} still needs it and will wait until cancelled or reassigned.",
+            task_label(cancelled.id),
+            text::and_list(&names)
+        )
+    };
+    let setup = || {
+        let demo = demo();
+        let need = given(&demo);
+        let first = demo.board.task_new_with_needs(&demo.chief, &demo.project, "First", "", &[need.id], None).unwrap();
+        let second =
+            demo.board.task_new_with_needs(&demo.chief, &demo.project, "Second", "", &[need.id], None).unwrap();
+        demo.board.task_cancel(&demo.chief, &demo.project, need.id, None).unwrap();
+        let notes = still_needed_notes(&demo.board, &demo.project);
+        assert_eq!(notes.len(), 1);
+        let warning = notes[0].id;
+        // As a board from before `BCC-02` wrote it.
+        demo.board.ledger().message_set_body(warning, &legacy(&need, &[&first, &second])).unwrap();
+        (demo, need, first, second, warning)
+    };
+
+    // Read: written in the new words as it is delivered.
+    let (demo, need, first, second, warning) = setup();
+    let stored = |demo: &Demo| demo.board.ledger().message(warning).unwrap().unwrap();
+    assert!(Board::is_cancel_note(&stored(&demo)));
+    let delivered = demo.board.inbox(&demo.chief, &demo.project).unwrap();
+    let new_words =
+        text::cancelled_still_needed_body(&task_label(need.id), &[task_label(first.id), task_label(second.id)]);
+    assert_eq!(delivered.iter().map(|m| (m.id, m.body.as_str())).collect::<Vec<_>>(), [(warning, new_words.as_str())]);
+    assert_eq!(stored(&demo).body, new_words);
+    assert!(stored(&demo).read_at_ms.is_some());
+
+    // A dependent changes: unread, it names the one still waiting, in the new words; then, the
+    // last one cancelled, it is retired unread by nobody.
+    let (demo, need, first, second, warning) = setup();
+    demo.board.task_cancel(&demo.chief, &demo.project, first.id, None).unwrap();
+    assert_eq!(stored(&demo).body, text::cancelled_still_needed_body(&task_label(need.id), &[task_label(second.id)]));
+    assert!(stored(&demo).read_at_ms.is_none());
+    demo.board.task_cancel(&demo.chief, &demo.project, second.id, None).unwrap();
+    assert!(stored(&demo).read_at_ms.is_some());
+    assert!(demo.board.inbox(&demo.chief, &demo.project).unwrap().iter().all(|m| m.id != warning));
+
+    // Read before: its old words stay, byte for byte, whatever its dependents do.
+    let (demo, need, first, second, warning) = setup();
+    demo.board.inbox(&demo.chief, &demo.project).unwrap();
+    let old = legacy(&need, &[&first, &second]);
+    demo.board.ledger().message_set_body(warning, &old).unwrap();
+    let read_at = stored(&demo).read_at_ms;
+    assert!(read_at.is_some());
+    demo.board.task_cancel(&demo.chief, &demo.project, first.id, None).unwrap();
+    demo.board.task_cancel(&demo.chief, &demo.project, second.id, None).unwrap();
+    assert_eq!((stored(&demo).body, stored(&demo).read_at_ms), (old, read_at));
 }
 
 #[test]

@@ -282,7 +282,7 @@ pub enum TaskState {
 #[serde(rename_all = "lowercase")]
 #[ts(export)]
 pub enum Withheld {
-    /// A Switch's hand-over that a later Switch replaced before it was read.
+    /// A Switch's hand-over replaced before it was read, or an exhausted unread dispatch retired on reassignment.
     Replaced,
     /// Declined by the person (either legacy approval gate or a declined Counsel draft).
     Declined,
@@ -710,6 +710,20 @@ pub struct TaskView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub refusal: Option<TaskRefusalView>,
+    /// Of an unfinished task's `needs`, those cancelled (`T-<n>`): it cannot start while it
+    /// needs them, until its needs are edited or it is cancelled (`BCC-04`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<String>>", optional)]
+    pub cancelled_needs: Vec<String>,
+    /// Who decides on the task (its owner: a coordinator's name, or the person's), for `task
+    /// show` alone, so its reader is told the next step it may take (`BCC-04`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub owner: Option<String>,
+    /// Whether whoever asked for it with `task show` owns it (`BCC-04`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub caller_owns: bool,
 }
 
 /// What a member's limit is (`QM-07`): `usage` and `credit` from an attempt of its own that its
@@ -1013,6 +1027,11 @@ pub enum BoardCall {
     ProjectAdd {
         dir: String,
         name: Option<String>,
+        /// When true (`cf4 project add --new`), always create a new independent project in `dir`
+        /// even if one or more projects already live there.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        new_project: bool,
     },
     ProjectList,
     /// A project with its staff, all of it or nothing: the folder is added as a project and
@@ -1246,6 +1265,18 @@ pub enum BoardCall {
         task_id: String,
         member: String,
     },
+    /// Corrects a task's brief, its needs, or both, in one change, before it is given out: in
+    /// the backlog or in line, by its owner or the person (`BCC-03`). `needs` replaces every
+    /// prerequisite (`T-<n>`); empty clears them, and absent leaves them as they are.
+    TaskEdit {
+        task_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        brief: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        needs: Option<Vec<String>>,
+    },
     /// One task. With none named, the task the calling member holds.
     TaskShow {
         task_id: Option<String>,
@@ -1286,6 +1317,16 @@ pub enum BoardCall {
     /// board hears the session before the agent calls it at all (Muse Code starts its servers
     /// as it starts). Nothing else is done. Only looks.
     Started,
+    /// A Chief's, a lead's or a Counsel's harness asks, by its own hook as a turn starts, what of
+    /// the team it may see its terminal has not been told (`BCC-05`). Without `told`, the news is
+    /// given with its revision and is told nobody yet; with `told`, that revision is said to have
+    /// been handed to the turn, and the terminal has seen it from then on. Marks nothing read and
+    /// changes nothing on the board: only looks.
+    TeamNews {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        told: Option<String>,
+    },
     /// One page of project messages, oldest first within the page, reading backwards from
     /// `before_id` (exclusive) and optionally restricted to `task_id` and to messages whose
     /// body contains `find` (case-insensitive substring). Marks nothing read.
@@ -1444,6 +1485,7 @@ impl BoardCall {
             | Self::MemberRemove { .. }
             | Self::TaskNew { .. }
             | Self::TaskAssign { .. }
+            | Self::TaskEdit { .. }
             | Self::TaskAccept { .. }
             | Self::TaskRework { .. }
             | Self::TaskCheck { .. }
@@ -1473,6 +1515,7 @@ impl BoardCall {
             | Self::TaskShow { .. }
             | Self::ForYou
             | Self::Started
+            | Self::TeamNews { .. }
             | Self::LogPage { .. }
             | Self::RoleBrief
             | Self::SpecsGet
@@ -1496,6 +1539,7 @@ impl BoardCall {
             | Self::TaskShow { .. }
             | Self::ForYou
             | Self::Started
+            | Self::TeamNews { .. }
             | Self::LogPage { .. }
             | Self::History { .. }
             | Self::RoleBrief
@@ -1526,6 +1570,7 @@ impl BoardCall {
             | Self::MemberStart { .. }
             | Self::TaskNew { .. }
             | Self::TaskAssign { .. }
+            | Self::TaskEdit { .. }
             | Self::TaskAccept { .. }
             | Self::TaskRework { .. }
             | Self::TaskCheck { .. }
@@ -1690,6 +1735,17 @@ pub enum BoardReply {
     },
     /// What [`BoardCall::Started`] says: the board heard the session. Nothing else is done.
     Heard,
+    /// What [`BoardCall::TeamNews`] gives: the news of the team the terminal has not been told,
+    /// with the revision that says it was handed on (`BCC-05`); neither where there is none, and
+    /// for a revision said to have been handed on.
+    TeamNews {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        news: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        revision: Option<String>,
+    },
     /// What [`BoardCall::LogPage`] lists: messages in chronological (oldest-first) order, and
     /// whether older matching messages exist before the first item returned.
     LogPage {
@@ -1857,7 +1913,7 @@ mod tests {
     fn one_call_of_each_kind() -> Vec<BoardCall> {
         let s = || "x".to_owned();
         vec![
-            BoardCall::ProjectAdd { dir: s(), name: None },
+            BoardCall::ProjectAdd { dir: s(), name: None, new_project: false },
             BoardCall::ProjectList,
             BoardCall::ProjectResume,
             BoardCall::ProjectClose,
@@ -1933,6 +1989,7 @@ mod tests {
                 for_feature: None,
             },
             BoardCall::TaskAssign { task_id: s(), member: s() },
+            BoardCall::TaskEdit { task_id: s(), brief: None, needs: None },
             BoardCall::TaskShow { task_id: None },
             BoardCall::TaskAccept { task_id: s() },
             BoardCall::TaskRework { task_id: s(), note: s() },
@@ -1942,6 +1999,7 @@ mod tests {
             BoardCall::Inbox,
             BoardCall::ForYou,
             BoardCall::Started,
+            BoardCall::TeamNews { told: None },
             BoardCall::LogPage { task_id: None, before_id: None, limit: None, find: None },
             BoardCall::Ask { question: s(), task_id: None },
             BoardCall::Answer { message_id: s(), body: s() },
@@ -1971,6 +2029,70 @@ mod tests {
         assert_eq!(serde_json::to_value(&call).unwrap(), wire);
         assert_eq!(serde_json::from_value::<BoardCall>(wire).unwrap(), call);
         assert!(call.is_durable_mutation() && !call.is_read_only());
+    }
+
+    /// `BCC-05`: a hook asks for its team news with no revision, and says it handed one on with
+    /// it; its revision is a word, so that no reader loses a digit of it. Only looks, either way.
+    #[test]
+    fn team_news_is_asked_and_told_by_its_revision_and_only_looks() {
+        let asked = BoardCall::TeamNews { told: None };
+        assert_eq!(serde_json::to_value(&asked).unwrap(), serde_json::json!({"call": "teamNews"}));
+        let told = BoardCall::TeamNews { told: Some("00ab".to_owned()) };
+        let wire = serde_json::json!({"call": "teamNews", "told": "00ab"});
+        assert_eq!(serde_json::to_value(&told).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<BoardCall>(wire).unwrap(), told);
+        for call in [asked, told] {
+            assert!(call.is_read_only() && !call.is_durable_mutation(), "{call:?}");
+        }
+        let news = BoardReply::TeamNews { news: Some("Your team".to_owned()), revision: Some("00ab".to_owned()) };
+        let wire = serde_json::json!({"reply": "teamNews", "news": "Your team", "revision": "00ab"});
+        assert_eq!(serde_json::to_value(&news).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<BoardReply>(wire).unwrap(), news);
+        let none = BoardReply::TeamNews { news: None, revision: None };
+        assert_eq!(serde_json::to_value(&none).unwrap(), serde_json::json!({"reply": "teamNews"}));
+    }
+
+    /// `BCC-03`: an edit's `needs` absent leaves them as they are, and empty clears them: the two
+    /// stay apart on the wire. Its brief absent is left out too.
+    #[test]
+    fn task_edit_keeps_needs_absent_apart_from_needs_cleared() {
+        let edit = |brief: Option<&str>, needs: Option<Vec<&str>>| BoardCall::TaskEdit {
+            task_id: "T-2".to_owned(),
+            brief: brief.map(str::to_owned),
+            needs: needs.map(|needs| needs.into_iter().map(str::to_owned).collect()),
+        };
+        for (call, wire) in [
+            (edit(Some("New"), None), serde_json::json!({"call": "taskEdit", "task_id": "T-2", "brief": "New"})),
+            (edit(None, Some(vec![])), serde_json::json!({"call": "taskEdit", "task_id": "T-2", "needs": []})),
+            (
+                edit(None, Some(vec!["T-3"])),
+                serde_json::json!({"call": "taskEdit", "task_id": "T-2", "needs": ["T-3"]}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&call).unwrap(), wire);
+            assert_eq!(serde_json::from_value::<BoardCall>(wire).unwrap(), call);
+            assert!(call.is_durable_mutation() && !call.is_read_only());
+        }
+    }
+
+    /// `MPSF-02`: `new_project` is additive. Left out on the wire when false, so an alpha.30 host
+    /// reads a plain add as before, and an add written without it reads as false.
+    #[test]
+    fn project_add_new_project_is_additive_and_omitted_when_false() {
+        let add = |new_project| BoardCall::ProjectAdd {
+            dir: "/work/demo".to_owned(),
+            name: Some("Second".to_owned()),
+            new_project,
+        };
+        let plain = serde_json::json!({"call": "projectAdd", "dir": "/work/demo", "name": "Second"});
+        let new = serde_json::json!({"call": "projectAdd", "dir": "/work/demo", "name": "Second", "new_project": true});
+        assert_eq!(serde_json::to_value(add(false)).unwrap(), plain);
+        assert_eq!(serde_json::to_value(add(true)).unwrap(), new);
+        assert_eq!(serde_json::from_value::<BoardCall>(plain).unwrap(), add(false));
+        assert_eq!(serde_json::from_value::<BoardCall>(new).unwrap(), add(true));
+        let old = serde_json::json!({"call": "projectAdd", "dir": "/work/demo", "name": null});
+        assert!(matches!(serde_json::from_value(old).unwrap(), BoardCall::ProjectAdd { new_project: false, .. }));
+        assert!(add(true).is_durable_mutation() && !add(true).is_read_only());
     }
 
     #[test]
@@ -2034,7 +2156,7 @@ mod tests {
         let neither: Vec<String> =
             calls.iter().filter(|call| !call.is_read_only() && !call.is_durable_mutation()).map(wire_tag).collect();
         assert_eq!(neither, ["memberStop", "memberStart", "teamNotify"]);
-        assert_eq!(calls.iter().filter(|call| call.is_read_only()).count(), 15);
+        assert_eq!(calls.iter().filter(|call| call.is_read_only()).count(), 16);
     }
 
     #[test]

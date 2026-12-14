@@ -37,7 +37,11 @@ async fn unavailable_model_refusal_records_cooldown_shown_in_member_view_and_cle
         None,
         None,
         None,
-        BoardCall::ProjectAdd { dir: project_dir.to_string_lossy().into_owned(), name: Some("p".to_owned()) },
+        BoardCall::ProjectAdd {
+            dir: project_dir.to_string_lossy().into_owned(),
+            name: Some("p".to_owned()),
+            new_project: false,
+        },
     )
     .unwrap();
     rt.handle(
@@ -93,7 +97,9 @@ fn rest_of(rt: &BoardRuntime, member: &cf_ledger::Member) -> Option<(u64, String
     rt.board.active_cooldown(member.id).unwrap().map(|c| (c.until_ms, c.reason))
 }
 
-/// A spent quota with its record's reset `resets_at_ms`, refused at `now`.
+/// A spent quota with its record's reset `resets_at_ms`, refused at `now`. Only the Unix-only
+/// suites below use it.
+#[cfg(unix)]
 fn quota_at(now: u64, resets_at_ms: Option<u64>) -> cf_harness::record::Refusal {
     cf_harness::record::Refusal { at_ms: Some(now), resets_at_ms, ..refusal(cf_harness::record::Refused::Usage) }
 }
@@ -2866,9 +2872,10 @@ mod qm05 {
         assert!(e.launches().is_empty());
     }
 
-    /// `QM-05`: a lead's request waits; the lead is removed, its tasks given to another. At
-    /// rest the request is not made: its terminal is not stopped, nothing of it holds a start
-    /// back, and nobody is told of a move. Observed.
+    /// `QM-05`: a lead's request waits. Its fire is refused while it owns the task (`LFG-02`);
+    /// it leaves all the same, as a store of before left it. At rest the request is not made: its
+    /// terminal is not stopped, nothing of it holds a start back, and nobody is told of a move.
+    /// Observed.
     #[tokio::test]
     async fn a_waiting_move_whose_lead_was_removed_is_not_made_observed() {
         let e = Ends::new(MemberRole::Worker);
@@ -2881,7 +2888,9 @@ mod qm05 {
         let reply = e.rt.member_to_backup_call(&lead, &e.project, "seat", false, &mut None, &mut None);
         assert_eq!(outcomes(reply), [("seat".to_owned(), AfterTurn, None)]);
         bound(&e, &pane);
-        e.call(BoardCall::MemberRemove { name: "owner".to_owned(), handover_to: None }).unwrap();
+        let fired = e.call(BoardCall::MemberRemove { name: "owner".to_owned(), handover_to: None });
+        assert!(matches!(fired, Err(BoardError::Refused(_))), "{fired:?}");
+        ledger.member_leave(e.owner, NOW).unwrap();
         busy(&e, &pane, false);
         e.passes();
         pane.assert_runs();
@@ -2892,10 +2901,11 @@ mod qm05 {
         assert_eq!(moved_notes(&e), 0);
     }
 
-    /// `QM-05`: a lead's request is taken at rest, and the lead is removed while its run's end is
-    /// awaited off the turn. Looked at again with the turn, the move is not made: the run's end
-    /// is proven, the stage is over, and the task stays with its worker. Observed: a real stop
-    /// whose real positive result is held back, never changed.
+    /// `QM-05`: a lead's request is taken at rest, and the lead leaves while its run's end is
+    /// awaited off the turn: its fire is refused while it owns the task (`LFG-02`), and it leaves
+    /// all the same, as a store of before left it. Looked at again with the turn, the move is not
+    /// made: the run's end is proven, the stage is over, and the task stays with its worker.
+    /// Observed: a real stop whose real positive result is held back, never changed.
     #[tokio::test]
     async fn a_lead_removed_while_its_moves_stop_is_awaited_moves_nothing_observed() {
         let e = Ends::new(MemberRole::Worker);
@@ -2917,7 +2927,9 @@ mod qm05 {
             waiting.recv_timeout(PATIENCE).unwrap();
             let staged = ledger.pending_handoff_get(task).unwrap().unwrap();
             assert!(!staged.after_turn && !staged.blocked && staged.protection_id == Some(protection.id));
-            e.call(BoardCall::MemberRemove { name: "owner".to_owned(), handover_to: None }).unwrap();
+            let fired = e.call(BoardCall::MemberRemove { name: "owner".to_owned(), handover_to: None });
+            assert!(matches!(fired, Err(BoardError::Refused(_))), "{fired:?}");
+            ledger.member_leave(e.owner, NOW).unwrap();
             release.send(()).unwrap();
         });
         pane.assert_ended();

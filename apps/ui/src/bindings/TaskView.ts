@@ -57,4 +57,18 @@ answerQueued?: boolean,
  * The refused attempt this task carries (`QM-07`): its current assignee's own, or else the
  * one it was moved away from onto that assignee. An older host never sends it.
  */
-refusal?: TaskRefusalView, };
+refusal?: TaskRefusalView, 
+/**
+ * Of an unfinished task's `needs`, those cancelled (`T-<n>`): it cannot start while it
+ * needs them, until its needs are edited or it is cancelled (`BCC-04`).
+ */
+cancelledNeeds?: Array<string>, 
+/**
+ * Who decides on the task (its owner: a coordinator's name, or the person's), for `task
+ * show` alone, so its reader is told the next step it may take (`BCC-04`).
+ */
+owner?: string, 
+/**
+ * Whether whoever asked for it with `task show` owns it (`BCC-04`).
+ */
+callerOwns?: boolean, };

@@ -9,7 +9,10 @@ import type { Bridge } from "../host/bridge";
 import type { Link, LinkState } from "../host/link";
 import { Cooldowns, LimitLines, TryAgain, Words } from "./Cooldowns";
 import { useCooldownNow, useStopStart } from "./hooks";
-import { type Cells, type ChiefLane, cellOf, type GroupRole, groupMarks, type Lane, laneGroupsOf, lanesOf, waitingForYou } from "./lanes";
+import {
+  attentionWords, type Cells, type ChiefLane, cellOf, gaveUpOn, type GroupRole, groupMarks, type Lane, laneGroupsOf, lanesOf, queueLabel,
+  type SharedQueue, waitingForYou,
+} from "./lanes";
 import { keep, kept } from "./layout";
 import { LinkifiedText } from "./markdown";
 import { MemberNote } from "./MemberNote";
@@ -506,6 +509,24 @@ export function BoardRailLinks({ members }: { members: readonly MemberView[] }) 
   );
 }
 
+/**
+ * The rail's count of members whose unread messages the board gave up delivering: a folded band
+ * counts each as needing attention, and the rail has no other words for them. Each member and
+ * why are in the count's tip and, for a screen reader, after it.
+ */
+export function BoardRailAttention({ members }: { members: readonly MemberView[] }) {
+  const gaveUp = gaveUpOn(members);
+  if (!gaveUp.length) return null;
+  const names = gaveUp.map(({ name, why }) => `@${name}: ${why}`).join("; ");
+  return (
+    <span className="board-rail-report" data-tone="attention" title={names}>
+      {" · "}
+      {attentionWords(gaveUp.length)}
+      <span className="visually-hidden">: {names}</span>
+    </span>
+  );
+}
+
 /** Reads per-role folded groups for a project (`"folded"` legacy sentinel folds all groups). */
 function readFoldedGroups(project: string, roles: readonly GroupRole[]): Set<GroupRole> {
   const raw = kept(groupKey(project));
@@ -532,7 +553,7 @@ type CardData = { byId: TasksById; members: readonly MemberView[]; nowMs: number
 function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; actions: BoardActions }) {
   const byId = useMemo(() => new Map(board.tasks.map((task) => [task.id, task])), [board.tasks]);
   const lanes = lanesOf(board);
-  const groups = laneGroupsOf(lanes.workers);
+  const groups = laneGroupsOf(lanes.workers, lanes.queues);
   const roleKeys = groups.map((group) => group.role);
   // Folded role groups kept per project in this browser. Open at first so work stays in view;
   // each role band folds independently and shows live state marks when folded (CF3 style).
@@ -621,11 +642,16 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
                 </div>
               </th>
             </tr>
-            {isFolded
-              ? null
-              : group.lanes.map((lane) => (
+            {isFolded ? null : (
+              <>
+                {group.queues.map((queue) => (
+                  <QueueRow key={queue.tier ?? "all"} queue={queue} cards={cards} actions={actions} />
+                ))}
+                {group.lanes.map((lane) => (
                   <WorkerRow key={lane.member.name} bridge={bridge} board={board} cards={cards} lane={lane} actions={actions} />
                 ))}
+              </>
+            )}
           </tbody>
         );
       })}
@@ -770,6 +796,26 @@ function ChiefRow({ lane, cards, actions }: { lane: ChiefLane; cards: CardData; 
         {lane.member ? <MemberNote member={lane.member} /> : null}
       </th>
       <CellsOf cells={lane.cells} cards={cards} who={lane.member ? "Chief of Staff" : "unassigned"} actions={actions} />
+    </tr>
+  );
+}
+
+/**
+ * A role and tier's shared line, above the members that share it: its tasks are no member's yet,
+ * so it has no lamp, no terminal and nothing to start.
+ */
+function QueueRow({ queue, cards, actions }: { queue: SharedQueue; cards: CardData; actions: BoardActions }) {
+  const label = queueLabel(queue);
+  return (
+    <tr className="shared-queue" data-queue={queue.tier ?? queue.role}>
+      <th className="row-head" scope="row">
+        <div className="row-title">
+          <Icon paths={ICONS.stack} />
+          <span className="row-name">{label}</span>
+        </div>
+        <span className="row-meta">First free of {queue.holders.map((name) => `@${name}`).join(", ")}</span>
+      </th>
+      <CellsOf cells={queue.cells} cards={cards} who={label} actions={actions} />
     </tr>
   );
 }

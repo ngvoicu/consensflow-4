@@ -8,7 +8,9 @@ use super::{refused, slug_of, Board, BoardError, Caller, Runs, DESCRIPTION_MOST,
 
 impl Board {
     /// The project a call is about: a member's own; for the person, the one named by its short
-    /// name or by a folder that is the project's or lies inside it.
+    /// name or by a folder that is the project's or lies inside it. Of the projects that hold the
+    /// folder, the innermost is meant; where several share that one folder, none is guessed: the
+    /// call is refused before anything is done, naming each, to be named by its short name.
     ///
     /// When `named` is an absolute path, the host canonicalizes it and passes `resolved_dir`
     /// (`Some(path)` iff it resolves to an existing directory) so `cf-engine` stays pure with
@@ -47,12 +49,21 @@ impl Board {
                  with: cf4 project list) or by a folder that is there."
             )));
         };
-        self.ledger
-            .projects()?
-            .into_iter()
-            .filter(|project| leads_to.starts_with(&project.dir))
-            .max_by_key(|project| project.dir.len())
-            .ok_or_else(|| BoardError::NotFound(format!("no project is at {named}; add one with: cf4 project add")))
+        let holding: Vec<Project> =
+            self.ledger.projects()?.into_iter().filter(|project| leads_to.starts_with(&project.dir)).collect();
+        let Some(innermost_len) = holding.iter().map(|project| project.dir.len()).max() else {
+            return Err(BoardError::NotFound(format!("no project is at {named}; add one with: cf4 project add")));
+        };
+        let mut innermost: Vec<Project> =
+            holding.into_iter().filter(|project| project.dir.len() == innermost_len).collect();
+        if innermost.len() == 1 {
+            return Ok(innermost.remove(0));
+        }
+        refused(format!(
+            "multiple projects share {}: {} — name one with --project <slug>",
+            innermost[0].dir,
+            slugs_of(&innermost)
+        ))
     }
 
     /// Resuming and closing a project are the person's alone.
@@ -62,15 +73,42 @@ impl Board {
 
     // Setting a project up
 
-    /// Adds a project. `dir` is the project's folder as the host resolved it.
+    /// Adds a project, or gives back the one already in its folder: [`Board::project_add_with`]
+    /// without `new_project`.
     pub fn project_add(&self, caller: &Caller, dir: &str, name: Option<&str>) -> Result<Project, BoardError> {
+        self.project_add_with(caller, dir, name, false)
+    }
+
+    /// Adds a project. `dir` is the project's folder as the host resolved it. Without
+    /// `new_project`, a folder that is one project's already gives that project back, and one
+    /// that several share is refused: which is meant is not said. With it, another project is
+    /// added in the folder whatever is there: a board of its own, under a short name of its own.
+    pub fn project_add_with(
+        &self,
+        caller: &Caller,
+        dir: &str,
+        name: Option<&str>,
+        new_project: bool,
+    ) -> Result<Project, BoardError> {
         Self::person_only(caller, "add a project")?;
         let folder = Path::new(dir).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         let name = name.map_or(folder, str::to_owned);
         let base = slug_of(&name);
         self.ledger.atomic(|| {
-            if let Some(existing) = self.ledger.projects()?.into_iter().find(|project| project.dir == dir) {
-                return Ok(existing);
+            if !new_project {
+                let mut there: Vec<Project> =
+                    self.ledger.projects()?.into_iter().filter(|project| project.dir == dir).collect();
+                match there.len() {
+                    0 => {}
+                    1 => return Ok(there.remove(0)),
+                    _ => {
+                        return refused(format!(
+                            "multiple projects already share {dir}: {} — pass --new to create another project \
+                             here, or use --project <slug>",
+                            slugs_of(&there)
+                        ))
+                    }
+                }
             }
             let mut slug = base.clone();
             let mut n = 2;
@@ -84,6 +122,7 @@ impl Board {
 
     /// Adds a project with its staff, all of it or nothing. `dir` is the project's folder as
     /// the host resolved it; `passes` are the fresh passes the host made, one for each member.
+    /// A folder that holds a project already gets another beside it, never more staff for it.
     pub fn project_start(
         &self,
         caller: &Caller,
@@ -118,13 +157,7 @@ impl Board {
             return refused("a project has one Chief");
         }
         self.ledger.atomic(|| {
-            if let Some(there) = self.ledger.projects()?.into_iter().find(|project| project.dir == dir) {
-                return refused(format!(
-                    "{dir} is a project already: {}; its staff is changed in its settings",
-                    there.name
-                ));
-            }
-            let project = self.project_add(caller, dir, name)?;
+            let project = self.project_add_with(caller, dir, name, true)?;
             let mut added = Vec::with_capacity(members.len());
             for ((member, pass), model_name) in members.iter().zip(passes).zip(model_names) {
                 let runs = Runs {
@@ -308,4 +341,11 @@ impl Board {
     fn project_again(&self, project: &Project) -> Result<Project, BoardError> {
         self.ledger.project(project.id)?.ok_or_else(|| BoardError::NotFound("the project is gone".to_owned()))
     }
+}
+
+/// The projects' short names, sorted, as a refusal lists them.
+fn slugs_of(projects: &[Project]) -> String {
+    let mut slugs: Vec<&str> = projects.iter().map(|project| project.slug.as_str()).collect();
+    slugs.sort_unstable();
+    slugs.join(", ")
 }

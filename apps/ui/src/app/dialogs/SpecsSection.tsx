@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
 import type { BundledSpecVariant } from "../../bindings/BundledSpecVariant";
+import type { ProjectView } from "../../bindings/ProjectView";
 import type { SpecVariant } from "../../bindings/SpecVariant";
 import type { SpecsOverride } from "../../bindings/SpecsOverride";
 import type { SpecsSettingsView } from "../../bindings/SpecsSettingsView";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
+import { DEFAULT_SPECS_FOLDER, distinctSpecsFolder, normalizeSpecsFolder, peersSharingSpecsFolder, projectsNamed } from "../projectForms";
 
 /** Static fallback descriptions shown before `specsGet` resolves (or in minimal test harnesses). */
 export const FALLBACK_VARIANTS: readonly BundledSpecVariant[] = [
@@ -118,13 +120,19 @@ export function normalizeOverride(mode: Mode, folderRaw: string, variantRaw: str
 /**
  * Per-project Specmint section shared by `ProjectSettingsDialog` (saves directly via `projectSpecsSet`)
  * and `NewProjectDialog` (draft values submitted with `projectStart`).
+ *
+ * Projects in one folder may keep their specs in one specs folder: it is said, with who shares
+ * it, and never refused. The person shares it on purpose or takes another folder.
  */
 export function SpecsSection({
   bridge,
   initial,
   projectSlug,
+  sameFolderPeers = [],
+  suggestedFolderHint = "",
   hasRunningCoordinator = false,
   onDraftChange,
+  onSharedChange,
   onSaved,
   onOpenAppDefaults,
 }: {
@@ -132,15 +140,21 @@ export function SpecsSection({
   initial?: SpecsOverride | null | undefined;
   /** When set, renders a `Save specs` button that calls `projectSpecsSet` for this project. */
   projectSlug?: string | undefined;
+  /** The other projects in this project's folder: those whose specs folder this one's is are named. */
+  sameFolderPeers?: readonly ProjectView[] | undefined;
+  /** What a specs folder of this project's own is named after (`.specs-<hint>`): its slug, or its name. */
+  suggestedFolderHint?: string | undefined;
   hasRunningCoordinator?: boolean | undefined;
   onDraftChange?: ((next: SpecsOverride | undefined) => void) | undefined;
+  /** Told whether a peer shares this project's specs folder as the form stands: the dialog says so where it names the folder. */
+  onSharedChange?: ((shared: boolean) => void) | undefined;
   onSaved?: (() => void) | undefined;
   onOpenAppDefaults?: (() => void) | undefined;
 }) {
   const { settings } = useAppSpecs(bridge);
   const variants = settings?.specmint.variants ?? FALLBACK_VARIANTS;
   const appOn = settings?.app.on ?? false;
-  const appFolder = settings?.applied.folder ?? ".specs";
+  const appFolder = settings?.applied.folder ?? DEFAULT_SPECS_FOLDER;
   const appVariant: SpecVariant = settings?.applied.variant ?? "core";
 
   const [mode, setMode] = useState<Mode>(() => modeOf(initial?.on));
@@ -166,6 +180,13 @@ export function SpecsSection({
   };
 
   const disabledFields = mode === "off";
+  const effectiveFolder = normalizeSpecsFolder(folder, appFolder);
+  const sharedSpecsPeers = peersSharingSpecsFolder(sameFolderPeers, onOf(mode) ?? appOn, effectiveFolder, appOn, appFolder);
+  const ownFolder = distinctSpecsFolder(suggestedFolderHint, sameFolderPeers, appFolder);
+  const shared = sharedSpecsPeers.length > 0;
+  useEffect(() => {
+    onSharedChange?.(shared);
+  }, [onSharedChange, shared]);
   const effectiveVariantName: SpecVariant = variant === "" ? appVariant : (variant as SpecVariant);
   const effectiveVariant = variants.find((v) => v.name === effectiveVariantName) ?? variants[0];
   const bundleTag = effectiveVariant?.version
@@ -292,6 +313,29 @@ export function SpecsSection({
           </span>
           <span className="specs-variant-desc">{effectiveVariant.details}</span>
           {bundleTag ? <span className="specs-version">{bundleTag}</span> : null}
+        </div>
+      ) : null}
+      {shared ? (
+        <div className="dialog-note specs-shared-warning">
+          <p className="dialog-note" role="status" data-tone="pending">
+            <strong>Shared specs folder.</strong> {projectsNamed(sharedSpecsPeers)} also{" "}
+            {sharedSpecsPeers.length === 1 ? "keeps its" : "keep their"} specs in <code>{effectiveFolder}</code> in
+            this project folder, so these boards read and write the same specs, <code>registry.md</code> included.
+            Keep sharing it on purpose, choose another Specs folder, or turn Specs off for this project: no file
+            already on disk is moved, changed or deleted.
+          </p>
+          {/* Beside what is announced, not in it: its folder follows the project's name as it is typed. */}
+          <button
+            type="button"
+            className="link-button"
+            disabled={busy}
+            onClick={() => {
+              setFolder(ownFolder);
+              emitDraft(mode, ownFolder, variant);
+            }}
+          >
+            Use {ownFolder} instead
+          </button>
         </div>
       ) : null}
       {projectSlug ? (

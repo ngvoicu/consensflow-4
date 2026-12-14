@@ -11,6 +11,11 @@
 //! Both read the answer Claude Code's hooks give (`hookSpecificOutput.additionalContext`): a
 //! word only such a hook held was answered by Devin 3000.16.11, and Muse Code 1.4.25 kept
 //! the text alone as a developer block of the session (2026-12-03).
+//!
+//! A Chief's, a lead's or a Counsel's terminal has one more hook, `cf4 session-role --turn`, that
+//! runs as each turn starts and hands it what changed of its team since it was last told
+//! (`BCC-05`): Claude Code's and Muse Code's `UserPromptSubmit`, agy's `PreInvocation`, and Pi's
+//! door's `before_agent_start`. It asks nothing between turns.
 
 use std::path::Path;
 
@@ -104,11 +109,42 @@ pub fn is_repeat_invocation(event: &[u8]) -> bool {
     if event.len() as u64 > EVENT_MOST {
         return false;
     }
-    let Ok(parsed) = serde_json::from_slice::<Value>(event) else {
-        return false;
-    };
-    let number = parsed.get("invocationNum").or_else(|| parsed.get("invocation_num")).and_then(Value::as_u64);
+    serde_json::from_slice::<Value>(event).is_ok_and(|parsed| invocation_after_first(&parsed))
+}
+
+/// Whether agy's event is for a model call after the first of its turn ([`is_repeat_invocation`]).
+fn invocation_after_first(event: &Value) -> bool {
+    let number = event.get("invocationNum").or_else(|| event.get("invocation_num")).and_then(Value::as_u64);
     number.unwrap_or(0) > 0
+}
+
+/// What `cf4 session-role --turn` prints to hand `news` to the turn that starts (`BCC-05`). agy's
+/// `PreInvocation` (agy 1.5.30, its own hooks guide) takes injected steps alone, read strictly: an
+/// unknown key would lose them all. Claude Code's and Muse Code's `UserPromptSubmit`, and Pi's
+/// door, read Claude Code's answer. Nothing for empty news, a helper agent's event, a later model
+/// call of an agy turn, an event that is no JSON, or an answer past [`ANSWER_MOST`]: the news is
+/// then told with the next read.
+pub fn turn_answer(event: &[u8], news: &str) -> Option<String> {
+    if news.trim().is_empty() || event.len() as u64 > EVENT_MOST {
+        return None;
+    }
+    let event: Value = serde_json::from_slice(event).ok()?;
+    if object_is_helper(&event) || event.get("payload").is_some_and(object_is_helper) || invocation_after_first(&event)
+    {
+        return None;
+    }
+    let pre_invocation = ["hookEventName", "hook_event_name"]
+        .iter()
+        .any(|key| event.get(*key).and_then(Value::as_str) == Some("PreInvocation"));
+    let said = if pre_invocation {
+        serde_json::json!({ "injectSteps": [{ "systemMessage": { "systemMessage": news } }] })
+    } else {
+        serde_json::json!({
+            "hookSpecificOutput": { "hookEventName": "UserPromptSubmit", "additionalContext": news }
+        })
+    }
+    .to_string();
+    (said.len() <= ANSWER_MOST).then_some(said)
 }
 
 /// Extracts the terminal's own root session/conversation/thread ID from a harness hook JSON
@@ -165,123 +201,123 @@ pub fn command(cf4: &Path, role_file: &Path) -> String {
     )
 }
 
-/// Quiet session-ID capture command (`cf4 session-role --quiet`), single-quoted for POSIX shells
-/// or double-quoted for Windows `cmd /s /c` (refusing `"` or `%`, which `cmd.exe` interprets even
-/// inside double quotes).
+/// Quiet session-ID capture command (`cf4 session-role --quiet`), quoted as [`hook_command`]
+/// quotes it.
 pub fn capture_command(cf4: &Path, windows: bool) -> Option<String> {
+    hook_command(cf4, windows, "--quiet")
+}
+
+/// The command that hands a turn what changed of its team as it starts (`cf4 session-role
+/// --turn`, `BCC-05`), quoted as [`hook_command`] quotes it.
+pub fn turn_command(cf4: &Path, windows: bool) -> Option<String> {
+    hook_command(cf4, windows, "--turn")
+}
+
+/// `cf4 session-role <switch>` as a hook's shell reads it: single-quoted for POSIX shells or
+/// double-quoted for Windows `cmd /s /c` (refusing `"` or `%`, which `cmd.exe` interprets even
+/// inside double quotes).
+fn hook_command(cf4: &Path, windows: bool, switch: &str) -> Option<String> {
     let raw = cf4.to_string_lossy();
     if windows {
         if raw.contains(['"', '%']) {
             return None;
         }
-        Some(format!("\"{raw}\" session-role --quiet"))
+        Some(format!("\"{raw}\" session-role {switch}"))
     } else {
-        Some(format!("{} session-role --quiet", crate::sh_quoted(&raw)))
+        Some(format!("{} session-role {switch}", crate::sh_quoted(&raw)))
     }
 }
 
 /// The hook's group, as both harnesses read a SessionStart hook.
 pub fn group(cf4: &Path, role_file: &Path) -> Value {
-    serde_json::json!({
-        "matcher": "",
-        "hooks": [{ "type": "command", "command": command(cf4, role_file), "timeout": HOOK_SECONDS }],
-    })
+    shell_group(command(cf4, role_file))
 }
 
 /// Quiet SessionStart hook group (captures the session ID without printing a role brief), its
 /// command quoted as [`capture_command`] quotes it; none where `cf4`'s path cannot be quoted
 /// for Windows `cmd.exe`.
 pub fn quiet_group(cf4: &Path, windows: bool) -> Option<Value> {
-    let command = capture_command(cf4, windows)?;
-    Some(serde_json::json!({
+    capture_command(cf4, windows).map(shell_group)
+}
+
+/// The turn's hook group (`UserPromptSubmit`), its command quoted as [`turn_command`] quotes it;
+/// none where `cf4`'s path cannot be quoted for Windows `cmd.exe`.
+pub fn turn_group(cf4: &Path, windows: bool) -> Option<Value> {
+    turn_command(cf4, windows).map(shell_group)
+}
+
+/// A hook group that runs `command` through the harness's shell.
+fn shell_group(command: String) -> Value {
+    serde_json::json!({
         "matcher": "",
         "hooks": [{ "type": "command", "command": command, "timeout": HOOK_SECONDS }],
-    }))
+    })
 }
 
 /// Quiet SessionStart hook group in Claude Code's exec form: `cf4` is run as it is, with its
 /// words as arguments, and no shell reads either (PowerShell or Git Bash on Windows alike), so
 /// that a path with a space, `"` or `%` in it needs no quoting.
 pub fn exec_quiet_group(cf4: &Path) -> Value {
+    exec_group(cf4, "--quiet")
+}
+
+/// The turn's hook group in Claude Code's exec form, as [`exec_quiet_group`] is.
+pub fn exec_turn_group(cf4: &Path) -> Value {
+    exec_group(cf4, "--turn")
+}
+
+fn exec_group(cf4: &Path, switch: &str) -> Value {
     serde_json::json!({
         "matcher": "",
         "hooks": [{
             "type": "command",
             "command": cf4.to_string_lossy(),
-            "args": ["session-role", "--quiet"],
+            "args": ["session-role", switch],
             "timeout": HOOK_SECONDS,
         }],
     })
 }
 
-/// Extracts ONLY the `hooks` object from the person's settings, and inserts `group` into
-/// `SessionStart` first or last; the person's own hooks are carried as they are (`BFR-09`).
-/// Returns `None` if settings cannot be parsed safely.
-pub fn hooks_only_with(own: OwnSettings<'_>, group: Value, first: bool, commented: bool) -> Option<Value> {
-    let mut settings = match own {
-        OwnSettings::None => Map::new(),
-        OwnSettings::Unread => return None,
+/// The person's settings, as the object they are: an empty one where they have none. `None`
+/// where they cannot be read, or are no object. `commented`: the text may hold comments and
+/// commas before a closer.
+pub fn own_object(own: OwnSettings<'_>, commented: bool) -> Option<Map<String, Value>> {
+    match own {
+        OwnSettings::None => Some(Map::new()),
+        OwnSettings::Unread => None,
         OwnSettings::Read(text) => {
             let text = if commented { uncommented(text) } else { text.to_owned() };
             match serde_json::from_str(&text).ok()? {
-                Value::Object(settings) => settings,
-                _ => return None,
+                Value::Object(settings) => Some(settings),
+                _ => None,
             }
         }
-    };
-    let mut hooks = match settings.remove("hooks") {
-        None | Some(Value::Null) => Map::new(),
-        Some(Value::Object(hooks)) => hooks,
-        Some(_) => return None,
-    };
-    let mut starts = match hooks.remove("SessionStart") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(starts)) => starts,
-        Some(_) => return None,
-    };
-    if first {
-        starts.insert(0, group);
-    } else {
-        starts.push(group);
     }
-    hooks.insert("SessionStart".to_owned(), Value::Array(starts));
-    Some(Value::Object(hooks))
 }
 
-/// The person's settings with `group` added to their SessionStart hooks, first or last; none
-/// where they cannot be read as they are meant (a file that could not be read, text that is
-/// no object, hooks that are no object, SessionStart hooks that are no list). `commented`:
-/// the text may hold comments and commas before a closer, as Devin's config may.
-pub fn with_hook(own: OwnSettings<'_>, group: Value, first: bool, commented: bool) -> Option<Map<String, Value>> {
-    let mut settings = match own {
-        OwnSettings::None => Map::new(),
-        OwnSettings::Unread => return None,
-        OwnSettings::Read(text) => {
-            let text = if commented { uncommented(text) } else { text.to_owned() };
-            match serde_json::from_str(&text).ok()? {
-                Value::Object(settings) => settings,
-                _ => return None,
-            }
-        }
-    };
-    let mut hooks = match settings.remove("hooks") {
+/// A settings file's `hooks` (none where it has none) with each of `groups` inserted into the
+/// hooks of its event, first or last; the person's own are carried as they are (`BFR-09`).
+/// `None` where they are not as a harness reads hooks: an object of an array each.
+pub fn with_groups(hooks: Option<Value>, groups: Vec<(&str, Value)>, first: bool) -> Option<Map<String, Value>> {
+    let mut hooks = match hooks {
         None | Some(Value::Null) => Map::new(),
         Some(Value::Object(hooks)) => hooks,
         Some(_) => return None,
     };
-    let mut starts = match hooks.remove("SessionStart") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(starts)) => starts,
-        Some(_) => return None,
-    };
-    if first {
-        starts.insert(0, group);
-    } else {
-        starts.push(group);
+    for (event, group) in groups {
+        let mut groups = match hooks.remove(event) {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(groups)) => groups,
+            Some(_) => return None,
+        };
+        if first {
+            groups.insert(0, group);
+        } else {
+            groups.push(group);
+        }
+        hooks.insert(event.to_owned(), Value::Array(groups));
     }
-    hooks.insert("SessionStart".to_owned(), Value::Array(starts));
-    settings.insert("hooks".to_owned(), Value::Object(hooks));
-    Some(settings)
+    Some(hooks)
 }
 
 /// JSON with comments (`//` to the line's end, `/* … */`) and a comma before a closer, as plain
@@ -443,27 +479,47 @@ mod tests {
         );
     }
 
+    /// Only the hooks of the person's settings, with the board's `groups` in them, as a launch
+    /// carries them (Muse Code's `run_hooks`).
+    fn hooks_only_with(
+        own: OwnSettings<'_>,
+        groups: Vec<(&str, Value)>,
+        first: bool,
+        commented: bool,
+    ) -> Option<Value> {
+        with_groups(own_object(own, commented)?.remove("hooks"), groups, first).map(Value::Object)
+    }
+
     #[test]
     fn the_persons_own_hooks_are_kept_with_the_boards_put_first_or_last() {
         let ours = json!({ "matcher": "", "hooks": [{ "type": "command", "command": "ours" }] });
+        let turn = json!({ "matcher": "", "hooks": [{ "type": "command", "command": "our turn" }] });
         let his = json!({ "matcher": "", "hooks": [{ "type": "command", "command": "his" }] });
+        let his_prompt = json!({ "hooks": [{ "type": "command", "command": "his prompt" }] });
         let own = json!({
             "schema_version": 1,
             "model": "m",
-            "hooks": { "SessionStart": [his.clone()], "Stop": [{ "hooks": [{ "type": "command", "command": "his stop" }] }] },
+            "hooks": {
+                "SessionStart": [his.clone()],
+                "UserPromptSubmit": [his_prompt.clone()],
+                "Stop": [{ "hooks": [{ "type": "command", "command": "his stop" }] }],
+            },
         })
         .to_string();
-        let first = with_hook(OwnSettings::Read(&own), ours.clone(), true, false).unwrap();
-        assert_eq!(first["model"], "m");
-        assert_eq!(first["schema_version"], 1);
-        assert_eq!(first["hooks"]["SessionStart"], json!([ours.clone(), his.clone()]));
-        assert_eq!(first["hooks"]["Stop"][0]["hooks"][0]["command"], "his stop");
-        let last = with_hook(OwnSettings::Read(&own), ours.clone(), false, false).unwrap();
-        assert_eq!(last["hooks"]["SessionStart"], json!([his, ours.clone()]));
+        let both = || vec![("SessionStart", ours.clone()), ("UserPromptSubmit", turn.clone())];
+        // Only the hooks are carried: the person's other settings stay theirs.
+        let first = hooks_only_with(OwnSettings::Read(&own), both(), true, false).unwrap();
+        assert_eq!(first.get("model"), None);
+        assert_eq!(first["SessionStart"], json!([ours.clone(), his.clone()]));
+        assert_eq!(first["UserPromptSubmit"], json!([turn.clone(), his_prompt.clone()]));
+        assert_eq!(first["Stop"][0]["hooks"][0]["command"], "his stop");
+        let last = hooks_only_with(OwnSettings::Read(&own), both(), false, false).unwrap();
+        assert_eq!(last["SessionStart"], json!([his, ours.clone()]));
+        assert_eq!(last["UserPromptSubmit"], json!([his_prompt, turn.clone()]));
         // None of the person's, or hooks of none: the board's alone.
         for own in [OwnSettings::None, OwnSettings::Read("{}"), OwnSettings::Read(r#"{"hooks":null}"#)] {
-            let made = with_hook(own, ours.clone(), true, false).unwrap();
-            assert_eq!(made["hooks"], json!({ "SessionStart": [ours.clone()] }), "{own:?}");
+            let made = hooks_only_with(own, vec![("SessionStart", ours.clone())], true, false).unwrap();
+            assert_eq!(made, json!({ "SessionStart": [ours.clone()] }), "{own:?}");
         }
         // What cannot be read as it is meant is not replaced.
         for own in [
@@ -472,9 +528,10 @@ mod tests {
             OwnSettings::Read("[1]"),
             OwnSettings::Read(r#"{"hooks":[]}"#),
             OwnSettings::Read(r#"{"hooks":{"SessionStart":{}}}"#),
+            OwnSettings::Read(r#"{"hooks":{"UserPromptSubmit":"his"}}"#),
             OwnSettings::Read("{} // a comment, where none is read"),
         ] {
-            assert_eq!(with_hook(own, ours.clone(), true, false), None, "{own:?}");
+            assert_eq!(hooks_only_with(own, both(), true, false), None, "{own:?}");
         }
     }
 
@@ -484,9 +541,73 @@ mod tests {
         let read: Value = serde_json::from_str(&uncommented(text)).unwrap();
         assert_eq!(read, json!({ "model": "a//b /* c */", "list": [1, 2], "quote": "say \"x,}\"" }));
         let ours = json!({ "matcher": "" });
-        let made = with_hook(OwnSettings::Read(text), ours.clone(), false, true).unwrap();
-        assert_eq!(made["model"], "a//b /* c */");
-        assert_eq!(made["hooks"]["SessionStart"], json!([ours]));
+        let made = hooks_only_with(OwnSettings::Read(text), vec![("SessionStart", ours.clone())], false, true).unwrap();
+        assert_eq!(made, json!({ "SessionStart": [ours] }));
+    }
+
+    /// `BCC-05`: the turn's answer is what each harness reads as its turn starts. agy's
+    /// `PreInvocation` takes a system message step and no other key (agy 1.5.30's hooks guide:
+    /// an unknown top-level key, `additionalContext` among them, loses the whole answer); the
+    /// first model call of its turn alone. Claude Code's, Muse Code's and Pi's door read Claude
+    /// Code's `UserPromptSubmit` answer.
+    #[test]
+    fn the_turns_answer_is_what_its_harness_reads_as_a_turn_starts() {
+        const NEWS: &str = "The team changed since you last saw it:\n+ @lead2: lead on \"claude\"";
+        let agy = |number: u64| {
+            json!({ "hookEventName": "PreInvocation", "conversationId": "c1", "invocationNum": number }).to_string()
+        };
+        let said: Value = serde_json::from_str(&turn_answer(agy(0).as_bytes(), NEWS).unwrap()).unwrap();
+        assert_eq!(said, json!({ "injectSteps": [{ "systemMessage": { "systemMessage": NEWS } }] }));
+        assert_eq!(turn_answer(agy(2).as_bytes(), NEWS), None);
+        let snake = json!({ "hook_event_name": "PreInvocation", "conversation_id": "c1" }).to_string();
+        assert!(turn_answer(snake.as_bytes(), NEWS).unwrap().starts_with(r#"{"injectSteps""#));
+        let expected =
+            json!({ "hookSpecificOutput": { "hookEventName": "UserPromptSubmit", "additionalContext": NEWS } });
+        for event in [
+            json!({ "hook_event_name": "UserPromptSubmit", "session_id": "s-1", "prompt": "hi" }).to_string(),
+            json!({ "session_id": "pi-1" }).to_string(),
+            "{}".to_owned(),
+        ] {
+            let said: Value = serde_json::from_str(&turn_answer(event.as_bytes(), NEWS).unwrap()).unwrap();
+            assert_eq!(said, expected, "{event}");
+        }
+        // A helper agent's turn, no JSON, empty news: nothing.
+        for event in [
+            json!({ "hook_event_name": "UserPromptSubmit", "session_id": "s-2", "agent_id": "a-1" }).to_string(),
+            json!({ "hookEventName": "PreInvocation", "conversationId": "child", "rootConversationId": "root" })
+                .to_string(),
+            "not json".to_owned(),
+            String::new(),
+        ] {
+            assert_eq!(turn_answer(event.as_bytes(), NEWS), None, "{event}");
+        }
+        assert_eq!(turn_answer(b"{}", " \n"), None);
+        // Past what a hook may print: nothing, for the next read to tell.
+        let room = ANSWER_MOST - turn_answer(b"{}", "x").unwrap().len() + 1;
+        assert_eq!(turn_answer(b"{}", &"x".repeat(room)).map(|said| said.len()), Some(ANSWER_MOST));
+        assert_eq!(turn_answer(b"{}", &"x".repeat(room + 1)), None);
+    }
+
+    #[test]
+    fn the_turns_hook_runs_cf4_session_role_turn_in_each_form() {
+        let posix = turn_group(Path::new("/Applications/ConsensFlow 4.app/it's/cf4"), false).unwrap();
+        assert_eq!(
+            posix,
+            json!({ "matcher": "", "hooks": [{
+                "type": "command",
+                "command": r"'/Applications/ConsensFlow 4.app/it'\''s/cf4' session-role --turn",
+                "timeout": HOOK_SECONDS,
+            }] })
+        );
+        assert_eq!(
+            turn_command(Path::new(r"C:\Program Files\ConsensFlow 4\cf4.exe"), true).as_deref(),
+            Some(r#""C:\Program Files\ConsensFlow 4\cf4.exe" session-role --turn"#)
+        );
+        assert_eq!(turn_group(Path::new(r"C:\bad%PATH%\cf4.exe"), true), None);
+        assert_eq!(
+            exec_turn_group(Path::new(r"C:\odd%PATH%\cf4.exe"))["hooks"][0]["args"],
+            json!(["session-role", "--turn"])
+        );
     }
 
     #[test]

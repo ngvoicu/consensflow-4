@@ -6,6 +6,7 @@ mod messages;
 mod projects;
 mod routing;
 mod tasks;
+pub use tasks::{ExhaustedDispatch, ExhaustedStage};
 mod views;
 
 #[cfg(test)]
@@ -157,6 +158,17 @@ pub enum Trouble<'a> {
     /// and when it resets where that is known; the account is out of credit), and what its
     /// harness wrote of it.
     Refused { why: &'a str, said: &'a str },
+}
+
+/// What a standing seat's attention alert says of it (`ARCH-21`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attention<'a> {
+    /// It cannot go on by itself, and why: its provider refused it, its harness waits to be
+    /// signed in, or a hold no backup took.
+    Blocked(&'a str),
+    /// A turn of its ended in a harness error that is no refusal: its work may be stalled until
+    /// somebody has it continue.
+    TurnFailed,
 }
 
 /// The most characters in a project's name, and in what the person writes of it.

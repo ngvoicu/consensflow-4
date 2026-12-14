@@ -142,9 +142,10 @@ describe("the board", () => {
     expect(texts(page, ".chief-lane .card-needs")).toEqual(["needs T-7"]);
     expect(texts(page, "tr[data-member='w2'] .card-needs")).toEqual(["needs T-1, T-2"]);
     expect(texts(page, "tr[data-member='w2'] .card-mark")).toEqual(["Queued for @w2"]);
-    // A slot's row is known before an assignee is picked. Both needs are satisfied.
-    expect(texts(page, "tr[data-member='w1'] .card[data-state='lined'] .card-mark")).toEqual(["Queued for standard worker (after T-3)"]);
-    expect(page.querySelector("tr[data-member='w1'] .card-needs")).toBeNull();
+    // Two members hold the slot: its line is known before an assignee is picked, and is neither's row. Both needs are satisfied.
+    expect(texts(page, "tr.shared-queue .card[data-state='lined'] .card-mark")).toEqual(["Queued for standard worker (after T-3)"]);
+    expect(page.querySelector("tr[data-member='w1'] .card[data-state='lined']")).toBeNull();
+    expect(page.querySelector("tr.shared-queue .card-needs")).toBeNull();
   });
 
   it("keeps a cancelled prerequisite visible on a crowded card and omits needs on all terminal cards", () => {

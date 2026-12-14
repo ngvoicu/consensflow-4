@@ -2265,7 +2265,11 @@ async fn early_read_survives_delivery_and_late_working_until_this_turn_ends() {
             panic!("{end}: lost the first read");
         };
         assert_eq!(messages[0].id, cf_proto::board::message_label(a));
-        assert_eq!(standing.as_deref(), Some("previous interruption"));
+        // What the empty first read carried, given again with this turn's first message.
+        assert_eq!(
+            standing.as_deref(),
+            Some("previous interruption\n\nYour team as it stands:\n@chief: chief on mock")
+        );
         assert!(brief.is_some());
         assert_eq!(rt.next_unread(key), Some(b));
         assert_eq!(ledger.turn_under_way(chief.id).unwrap(), Some((10_000, Some(a), 0)));

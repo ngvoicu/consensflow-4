@@ -326,11 +326,12 @@ impl BoardRuntime {
         // What it is to be brought next: the telling is of that one.
         let newest = self.next_unread(key);
         let has_place = self.has_place_for(member, key);
-        let (named, start_error, ended_unread, stopping, spent, held_on_close) = {
+        let (named, started_on, start_error, ended_unread, stopping, spent, held_on_close) = {
             let slots = self.slots();
             let slot = slots.get(&key);
             (
                 slot.and_then(|s| s.live.as_ref().map(|live| live.pane_id.clone()).or_else(|| s.ended_pane.clone())),
+                slot.and_then(|s| s.live.as_ref().map(|live| live.started_on.0.clone())),
                 slot.and_then(|s| s.start_error.clone()),
                 slot.is_some_and(|s| s.ended_unread),
                 slot.is_some_and(says_its_stop),
@@ -363,7 +364,16 @@ impl BoardRuntime {
             start_error.map(|why| if why == ENDED_AS_IT_STARTED { look(&why, "last screen") } else { why });
         let live = pane.filter(|snapshot| snapshot.alive);
         let running = live.is_some();
-        let status = live.and_then(|snapshot| snapshot.root_status);
+        let status = live.and_then(|snapshot| snapshot.root_status).map(|mut status| {
+            // A harness whose line while it works is its conversation's title (agy, `BUC-04`):
+            // what it is doing is not said, and the title is no news of it.
+            let title =
+                started_on.as_deref().and_then(|id| self.harnesses.get(id)).is_some_and(|h| h.working_line_is_title());
+            if status.state == ProgramState::Working && title {
+                status.msg = None;
+            }
+            status
+        });
         // In a paused project no terminal is started by the board: said of each terminal that
         // would start on Resume (not stopped members, unstarted on-demand leads, backups, or
         // idle workers).

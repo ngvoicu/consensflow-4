@@ -9,13 +9,19 @@ import {
   dragAdjacentShares,
   dragCounselSplit,
   type Folds,
+  foldsTo,
+  PEEK_GUTTER,
+  PEEK_WIDTH,
+  peekPlacement,
   presentColumns,
   purgeLegacyLayoutKeys,
   RAIL_WIDTH,
   resolveColumns,
+  type ResolvedColumn,
   shareStorageKey,
   TERMINAL_LEAST,
   toggled,
+  type WorkspaceColumn,
 } from "./layout";
 
 const open: Folds = { projects: false, counsel: false, chief: false, board: false, terminals: false };
@@ -191,5 +197,145 @@ describe("stacked Counsel vertical splits and legacy key purge", () => {
       "cf4.layout.shares.chief+board",
       "cf4.other",
     ]);
+  });
+});
+
+describe("the side a column folds to (BUC-A3)", () => {
+  const SETS = [false, true].flatMap((hasCounsel) => [false, true].map((hasShownTerminals) => presentColumns({ hasCounsel, hasShownTerminals })));
+  const railed = (present: readonly WorkspaceColumn[], folded: readonly WorkspaceColumn[]): ResolvedColumn[] =>
+    present.map((id) => ({ id, userCollapsed: folded.includes(id), autoRailed: false, collapsed: folded.includes(id), widthPx: 0, minPx: 0 }));
+  /** Every way a set's columns can be open or railed, with one open at the least. */
+  const states = (present: readonly WorkspaceColumn[]) =>
+    Array.from({ length: 2 ** present.length - 1 }, (_, bits) => railed(present, present.filter((_, at) => bits & (1 << at))));
+  const sides = (resolved: readonly ResolvedColumn[]) => Object.fromEntries(resolved.map((col) => [col.id, foldsTo(resolved, col.id)]));
+
+  it("is away from the open columns, wherever they are all on one side: for an open column and for a rail", () => {
+    let decided = 0;
+    for (const resolved of SETS.flatMap(states)) {
+      resolved.forEach((col, at) => {
+        const openLeft = resolved.slice(0, at).some((one) => !one.collapsed);
+        const openRight = resolved.slice(at + 1).some((one) => !one.collapsed);
+        if (openLeft === openRight) return;
+        decided += 1;
+        expect(foldsTo(resolved, col.id), `${col.id} in ${JSON.stringify(resolved.map((one) => [one.id, one.collapsed]))}`).toBe(openLeft ? "right" : "left");
+      });
+    }
+    expect(decided).toBeGreaterThan(0);
+  });
+
+  it("is the side its rail goes to when the only open column is hidden, by the column the layout opens in its place", () => {
+    for (const present of SETS) {
+      for (const only of present) {
+        const folds: Folds = { ...open, ...Object.fromEntries(present.filter((id) => id !== only).map((id) => [id, true])) };
+        const before = resolveColumns(present, folds, {}, 2400);
+        expect(before.filter((col) => !col.collapsed).map((col) => col.id)).toEqual([only]);
+        const after = resolveColumns(present, toggled(folds, only, present), {}, 2400);
+        const opened = after.findIndex((col) => !col.collapsed);
+        expect(after[present.indexOf(only)]?.collapsed).toBe(true);
+        expect(foldsTo(before, only), `${only} of ${present.join("+")}`).toBe(opened < present.indexOf(only) ? "right" : "left");
+        // The rail it leaves has the same side: its arrow, turned, points to where it opens.
+        expect(foldsTo(after, only)).toBe(foldsTo(before, only));
+      }
+    }
+  });
+
+  it("keeps Counsel and Chief to the left and the Board and Terminals to the right between open columns", () => {
+    expect(sides(railed(["counsel", "chief", "board", "terminals"], []))).toEqual({ counsel: "left", chief: "left", board: "right", terminals: "right" });
+    expect(sides(railed(["counsel", "chief", "board"], ["chief"]))).toEqual({ counsel: "left", chief: "left", board: "right" });
+    expect(sides(railed(["chief", "board", "terminals"], ["board"]))).toEqual({ chief: "left", board: "right", terminals: "right" });
+  });
+
+  it("is always left for Counsel and always right for Terminals, as their columns draw it", () => {
+    for (const resolved of SETS.flatMap(states)) {
+      const all = sides(resolved);
+      if ("counsel" in all) expect(all.counsel).toBe("left");
+      if ("terminals" in all) expect(all.terminals).toBe("right");
+    }
+  });
+
+  it("turns the Chief and the Board to the right edge they are at: the cases a fixed left arrow got wrong", () => {
+    // The Board is last without Terminals: open beside the Chief, railed, and the only one open.
+    expect(sides(railed(["chief", "board"], []))).toEqual({ chief: "left", board: "right" });
+    expect(sides(railed(["chief", "board"], ["board"]))).toEqual({ chief: "left", board: "right" });
+    expect(sides(railed(["chief", "board"], ["chief"]))).toEqual({ chief: "left", board: "right" });
+    // The Chief with the Board railed at its right and Counsel open at its left.
+    expect(sides(railed(["counsel", "chief", "board"], ["board"]))).toEqual({ counsel: "left", chief: "right", board: "right" });
+    expect(sides(railed(["counsel", "chief", "board"], ["chief", "board"]))).toEqual({ counsel: "left", chief: "right", board: "right" });
+    // The Board goes left once everything open is at its right.
+    expect(sides(railed(["chief", "board", "terminals"], ["chief"]))).toEqual({ chief: "left", board: "left", terminals: "right" });
+  });
+
+  it("follows a narrow window's own rails as it does the person's", () => {
+    const narrow = (present: WorkspaceColumn[], room: number, focused: WorkspaceColumn) => {
+      const resolved = resolveColumns(present, open, {}, room, focused);
+      return [resolved.filter((col) => col.autoRailed).map((col) => col.id), sides(resolved)];
+    };
+    expect(narrow(["counsel", "chief", "board"], 700, "board")).toEqual([["counsel"], { counsel: "left", chief: "left", board: "right" }]);
+    expect(narrow(["counsel", "chief", "board"], 700, "counsel")).toEqual([["chief"], { counsel: "left", chief: "left", board: "right" }]);
+    expect(narrow(["counsel", "chief", "board"], 420, "chief")).toEqual([["counsel", "board"], { counsel: "left", chief: "left", board: "right" }]);
+    expect(narrow(["counsel", "chief", "board", "terminals"], 1040, "terminals")).toEqual([["counsel"], { counsel: "left", chief: "left", board: "right", terminals: "right" }]);
+    // The Chief railed for the Terminals in focus: the Board, with all that is open at its right, goes left.
+    expect(narrow(["chief", "board", "terminals"], 700, "terminals")).toEqual([["chief"], { chief: "left", board: "left", terminals: "right" }]);
+  });
+});
+
+describe("where a folded Board floats while it is peeked at (T-1071)", () => {
+  const SETS = [false, true].flatMap((hasCounsel) => [false, true].map((hasShownTerminals) => presentColumns({ hasCounsel, hasShownTerminals })));
+  const folded = (...ids: WorkspaceColumn[]): Folds => ({ ...open, ...Object.fromEntries(ids.map((id) => [id, true])) });
+  /** The room on each side of a column's rail: the columns there, and the splitters between. */
+  const rooms = (resolved: readonly ResolvedColumn[], id: WorkspaceColumn) => {
+    const at = resolved.findIndex((col) => col.id === id);
+    const of = (cols: readonly ResolvedColumn[]) => cols.reduce((sum, col) => sum + col.widthPx + DIVIDER, 0);
+    return { left: of(resolved.slice(0, at)), right: of(resolved.slice(at + 1)) };
+  };
+
+  it("floats over the open columns beside it, on the side its folded arrow points to, as wide as the kanban needs", () => {
+    // At the right edge, the Chief open to its left: over the Chief.
+    expect(peekPlacement(resolveColumns(["chief", "board"], folded("board"), {}, 1216), "board")).toEqual({ side: "left", width: PEEK_WIDTH });
+    // Everything to its left folded: over Terminals.
+    expect(peekPlacement(resolveColumns(["chief", "board", "terminals"], folded("chief", "board"), {}, 1216), "board")).toEqual({ side: "right", width: PEEK_WIDTH });
+    expect(peekPlacement(resolveColumns(["counsel", "chief", "board", "terminals"], folded("counsel", "chief", "board"), {}, 1600), "board").side).toBe("right");
+    expect(peekPlacement(resolveColumns(["counsel", "chief", "board", "terminals"], folded("board", "terminals"), {}, 1600), "board").side).toBe("left");
+  });
+
+  it("stays short of the far edge of what it floats over, where that is narrower than the kanban", () => {
+    const resolved = resolveColumns(["chief", "board", "terminals"], folded("board"), {}, 1216);
+    const chief = resolved[0]?.widthPx ?? 0;
+    expect(chief).toBeLessThan(PEEK_WIDTH);
+    expect(peekPlacement(resolved, "board")).toEqual({ side: "left", width: chief + DIVIDER - PEEK_GUTTER });
+  });
+
+  it("floats over the other side between two open columns when only that one has the room", () => {
+    // A narrow Chief and wide Terminals: the arrow points left, and the room is to the right.
+    const narrowChief = resolveColumns(["chief", "board", "terminals"], folded("board"), { chief: 0.2, terminals: 0.8 }, 1600);
+    expect(foldsTo(narrowChief, "board")).toBe("right");
+    const { left, right } = rooms(narrowChief, "board");
+    expect(left).toBeLessThan(right);
+    expect(peekPlacement(narrowChief, "board")).toEqual({ side: "right", width: PEEK_WIDTH });
+    // Room enough on the side the arrow points to: it floats there, though the other side is wider.
+    const wide = resolveColumns(["chief", "board", "terminals"], folded("board"), { chief: 0.45, terminals: 0.55 }, 2400);
+    expect(rooms(wide, "board").left).toBeLessThan(rooms(wide, "board").right);
+    expect(peekPlacement(wide, "board")).toEqual({ side: "left", width: PEEK_WIDTH });
+  });
+
+  it("stays inside the workspace and is never narrower than the Board may be, however the columns stand", () => {
+    let seen = 0;
+    for (const present of SETS) {
+      for (const roomWidth of [960, 1216, 1700, 2400]) {
+        for (let bits = 0; bits < 2 ** present.length; bits += 1) {
+          const folds = folded(...present.filter((_, at) => bits & (1 << at)));
+          for (const focused of present) {
+            const resolved = resolveColumns(present, folds, {}, roomWidth, focused);
+            if (!resolved.find((col) => col.id === "board")?.collapsed) continue;
+            seen += 1;
+            const { side, width } = peekPlacement(resolved, "board");
+            expect(width, `${JSON.stringify(resolved.map((col) => [col.id, col.widthPx]))}`).toBeGreaterThanOrEqual(BOARD_LEAST);
+            expect(width).toBeLessThanOrEqual(PEEK_WIDTH);
+            expect(width + PEEK_GUTTER).toBeLessThanOrEqual(rooms(resolved, "board")[side]);
+          }
+        }
+      }
+    }
+    expect(seen).toBeGreaterThan(0);
   });
 });

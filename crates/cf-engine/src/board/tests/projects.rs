@@ -318,10 +318,27 @@ fn a_project_is_started_with_its_staff_or_not_at_all() {
     assert_eq!(board.ledger().members(project.id).unwrap(), members);
     assert_eq!(board.caller(Some("pass-1")).unwrap(), Caller::Member(members[1].clone()));
 
-    // A folder that is a project already is not started again, and nothing is added to it.
+    // A team without a Chief starts nothing, and nothing is added to the project in that folder.
     let more = [member("w3", MemberRole::Worker)];
     assert!(matches!(board.project_start(&you, "/work/demo", None, &more, &passes(1)), Err(BoardError::Refused(_))));
     assert_eq!(board.ledger().members(project.id).unwrap().len(), 3);
+    assert_eq!(board.ledger().projects().unwrap().len(), 1);
+
+    // A whole team started in that folder again is a project of its own beside the first: its
+    // own short name, and its own members named as the first's are. The first stays as it was.
+    let other_passes = (0..3).map(|at| format!("other-pass-{at}")).collect::<Vec<_>>();
+    let (second, second_members) =
+        board.project_start(&you, "/work/demo", Some("The demo"), &staff, &other_passes).unwrap();
+    assert_eq!((second.slug.as_str(), second.dir.as_str()), ("the-demo-2", "/work/demo"));
+    assert_ne!(second.id, project.id);
+    assert_eq!(
+        second_members.iter().map(|member| (member.name.as_str(), member.project_id)).collect::<Vec<_>>(),
+        [("chief", second.id), ("w1", second.id), ("w2", second.id)]
+    );
+    assert_eq!(board.ledger().members(project.id).unwrap(), members);
+    assert_eq!(board.ledger().project(project.id).unwrap().unwrap(), project);
+    assert_eq!(board.caller(Some("other-pass-1")).unwrap(), Caller::Member(second_members[1].clone()));
+    assert_eq!(board.caller(Some("pass-1")).unwrap(), Caller::Member(members[1].clone()));
 
     // The person's alone.
     assert!(matches!(
@@ -402,6 +419,95 @@ fn the_person_names_a_project_by_its_short_name_or_a_folder_inside_it() {
     }
     // A member's project is its own, whatever is named.
     assert_eq!(board.project_for(&worker, Some("inner-tool"), None).unwrap(), demo);
+}
+
+#[test]
+fn a_folder_is_added_again_as_its_project_unless_another_is_asked_for() {
+    let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
+    let you = Caller::Person;
+    let demo = board.project_add(&you, "/work/demo", None).unwrap();
+    assert_eq!(demo.slug, "demo");
+    // One project in the folder: added again, under any name, it is that project.
+    assert_eq!(board.project_add(&you, "/work/demo", None).unwrap(), demo);
+    assert_eq!(board.project_add_with(&you, "/work/demo", Some("Other name"), false).unwrap(), demo);
+    // Asked for, another beside it, and a third under a name of its own.
+    let second = board.project_add_with(&you, "/work/demo", None, true).unwrap();
+    assert_eq!((second.slug.as_str(), second.dir.as_str()), ("demo-2", "/work/demo"));
+    let custom = board.project_add_with(&you, "/work/demo", Some("Custom"), true).unwrap();
+    assert_eq!((custom.slug.as_str(), custom.dir.as_str()), ("custom", "/work/demo"));
+    // Added again without asking, a folder several share names none of them.
+    let added_again =
+        [board.project_add(&you, "/work/demo", None), board.project_add_with(&you, "/work/demo", None, false)];
+    for again in added_again {
+        match again {
+            Err(BoardError::Refused(why)) => assert_eq!(
+                why,
+                "multiple projects already share /work/demo: custom, demo, demo-2 — pass --new to create another \
+                 project here, or use --project <slug>"
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(board.ledger().projects().unwrap(), [demo.clone(), second, custom]);
+    // The person's alone, asked for or not.
+    let w1 = board.member_add(&you, &demo, "w1", MemberRole::Worker, "pi", None, &[], "pass-w1").unwrap();
+    assert!(matches!(
+        board.project_add_with(&Caller::Member(w1), "/work/demo", None, true),
+        Err(BoardError::NotAllowed(_))
+    ));
+}
+
+#[test]
+fn a_folder_several_projects_share_is_named_by_short_name_and_a_deeper_project_still_wins() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = cf_base::paths::canonical(tmp.path()).unwrap();
+    for folder in ["work/demo/src", "work/demo/tools/inner/src", "work/solo/src"] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    let at = |folder: &str| root.join(folder).to_string_lossy().into_owned();
+    let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
+    let you = Caller::Person;
+    let named = |text: &str| {
+        let resolved = Path::new(text)
+            .is_absolute()
+            .then(|| cf_base::paths::canonical(text).ok().filter(|p| p.is_dir()))
+            .flatten();
+        board.project_for(&you, Some(text), resolved.as_deref()).map(|p| p.slug)
+    };
+    // One project in a folder is found from it and from below it, as before.
+    board.project_add(&you, &at("work/solo"), None).unwrap();
+    assert_eq!(named(&at("work/solo")).unwrap(), "solo");
+    assert_eq!(named(&at("work/solo/src")).unwrap(), "solo");
+
+    // Two projects in one folder, a third deeper inside it, each with a w1 of its own.
+    let demo = board.project_add(&you, &at("work/demo"), None).unwrap();
+    let twin = board.project_add_with(&you, &at("work/demo"), Some("Demo twin"), true).unwrap();
+    let inner = board.project_add(&you, &at("work/demo/tools/inner"), Some("Inner Tool")).unwrap();
+    for (project, pass) in [(&demo, "pass-demo-w1"), (&twin, "pass-twin-w1"), (&inner, "pass-inner-w1")] {
+        board.member_add(&you, project, "w1", MemberRole::Worker, "pi", None, &[], pass).unwrap();
+    }
+    // A short name names its own project, whoever shares its folder.
+    assert_eq!(named("demo").unwrap(), "demo");
+    assert_eq!(named("demo-twin").unwrap(), "demo-twin");
+    // The deeper project is meant in its folder and below it.
+    assert_eq!(named(&at("work/demo/tools/inner")).unwrap(), "inner-tool");
+    assert_eq!(named(&at("work/demo/tools/inner/src")).unwrap(), "inner-tool");
+    // In the shared folder, and below it where no deeper project is, none is guessed.
+    let tie = format!("multiple projects share {}: demo, demo-twin — name one with --project <slug>", at("work/demo"));
+    for folder in ["work/demo", "work/demo/src", "work/demo/tools"] {
+        match named(&at(folder)) {
+            Err(BoardError::Refused(why)) => assert_eq!(why, tie, "{folder}"),
+            other => panic!("{folder}: {other:?}"),
+        }
+    }
+    // A member's project is its own, whatever folder or short name is named.
+    for (pass, own) in [("pass-demo-w1", &demo), ("pass-twin-w1", &twin), ("pass-inner-w1", &inner)] {
+        let member = board.caller(Some(pass)).unwrap();
+        let shared = at("work/demo");
+        assert_eq!(board.project_for(&member, None, None).unwrap(), *own, "{pass}");
+        assert_eq!(board.project_for(&member, Some("demo-twin"), None).unwrap(), *own, "{pass}");
+        assert_eq!(board.project_for(&member, Some(&shared), Some(Path::new(&shared))).unwrap(), *own, "{pass}");
+    }
 }
 
 #[test]

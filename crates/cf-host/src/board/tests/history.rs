@@ -13,7 +13,11 @@ async fn a2_16_worker_history_reads_archived_and_active_tasks_with_cursor_pagina
         None,
         None,
         None,
-        BoardCall::ProjectAdd { dir: project_dir.to_string_lossy().into_owned(), name: Some("p".into()) },
+        BoardCall::ProjectAdd {
+            dir: project_dir.to_string_lossy().into_owned(),
+            name: Some("p".into()),
+            new_project: false,
+        },
     )
     .unwrap();
     rt.handle(
@@ -156,7 +160,11 @@ async fn a2_worker_history_continued_tasks_via_after_never_duplicate_replies() {
         None,
         None,
         None,
-        BoardCall::ProjectAdd { dir: project_dir.to_string_lossy().into_owned(), name: Some("p".into()) },
+        BoardCall::ProjectAdd {
+            dir: project_dir.to_string_lossy().into_owned(),
+            name: Some("p".into()),
+            new_project: false,
+        },
     )
     .unwrap();
     rt.handle(
@@ -452,26 +460,52 @@ async fn history_recovers_a_whole_question_even_after_task_deletion() {
     let body = format!("T-{} {}\nlast line", task.id, "λ".repeat(650));
     let msg = rt.board.ask(&worker, Some(task.id), &body).unwrap();
     rt.board.inbox(&chief, &p).unwrap();
+    let id = format!("T-{}", task.id);
+    // Read by its id, it is about its task, deleted since or not (`m-3480`).
     let check = |pass, of| {
         let reply = rt.handle(pass, Some("p"), None, None, by_message(msg.id, of)).unwrap();
         let BoardReply::History { text, items, page: 1, pages: 1, earlier: None } = reply else {
             panic!("expected one message");
         };
         assert!(text.contains(&format!("m-{} from @w1", msg.id)), "{text}");
+        assert!(text.contains(&format!(" on {id}: ")), "{text}");
         assert!(text.ends_with(&body));
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, format!("m-{}", msg.id));
         assert_eq!(items[0].text, body);
+        assert_eq!(items[0].meta.as_ref().and_then(|meta| meta.task_id.clone()), Some(id.clone()));
     };
     check(Some("rg-chief"), None);
+    // The worker's conversation of the task, ended with it, is of the task in its history.
+    let worker_id = rt.board.ledger().member_by_name(p.id, "w1").unwrap().unwrap().id;
+    rt.board.ledger().conversation_set(worker_id, Some(task.id), "mock", "sess-w1-first", NOW).unwrap();
     rt.board.task_cancel(&chief, &p, task.id, None).unwrap();
     rt.board.task_delete(&Caller::Person, &p, task.id).unwrap();
     check(Some("rg-chief"), None);
     check(None, Some("chief"));
     check(None, None);
-    let id = format!("T-{}", task.id);
-    let error = rt.handle(None, Some("p"), None, None, BoardCall::TaskShow { task_id: Some(id.clone()) }).unwrap_err();
+    let worker_history = BoardCall::History {
+        message_id: None,
+        of: Some("w1".to_owned()),
+        page: None,
+        find: None,
+        tools: false,
+        before: None,
+        limit: None,
+    };
+    let BoardReply::History { text, .. } = rt.handle(None, Some("p"), None, None, worker_history).unwrap() else {
+        panic!("expected w1's history");
+    };
+    assert!(text.contains(&format!("── w1 ({id}) on mock, ")), "{text}");
+    // Not on the board: the person, who reads the log, is pointed at it by the task's id.
+    let show = || BoardCall::TaskShow { task_id: Some(id.clone()) };
+    let error = rt.handle(None, Some("p"), None, None, show()).unwrap_err();
     assert!(matches!(error, BoardError::NotFound(_)));
+    assert_eq!(
+        error.to_string(),
+        format!("{id} is not on this board (if deleted, its messages are still in the project's message log: read it by task {id})")
+    );
+    let error = rt.handle(Some("rg-chief"), Some("p"), None, None, show()).unwrap_err();
     assert_eq!(
         error.to_string(),
         format!("{id} is not on this board (if deleted, search history for \"{id}\" and read by message_id)")

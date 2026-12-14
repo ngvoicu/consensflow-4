@@ -721,7 +721,7 @@ impl Scene {
         let host = MiniHost::start_with_lines(tmp, harnesses.to_vec()).await;
         let (person, _) = HostClient::connect(&host.socket, "person").await.unwrap();
         let changed = person.subscribe();
-        let ledger = Ledger::open(&host.ledger_path).unwrap();
+        let ledger = Ledger::open_beside_its_host(&host.ledger_path).unwrap();
         let mut scene = Self { host, scratch, person, changed, ledger, project: 0, launches, aliases: 0 };
         scene.person(&["project", "add", ".", "--name", "demo"]).await;
         scene.project = scene.ledger.project_by_slug("demo").unwrap().unwrap().id;

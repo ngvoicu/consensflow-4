@@ -17,7 +17,7 @@ fn seat(rt: &BoardRuntime, p: &cf_ledger::Project, member: &cf_ledger::Member, g
     live.has_read = has_read;
     live.brief_revision = fnv1a_64(brief.as_bytes());
     live.launch_revision = live.brief_revision;
-    live.roster_snapshot = rt.roster_of(p.id, member);
+    live.team_told = Some(rt.roster_of(p.id, member));
     rt.slots().insert(PaneKey::own(member.id), TerminalSlot { live: Some(live), ..Default::default() });
 }
 

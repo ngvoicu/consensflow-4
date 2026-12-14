@@ -1897,7 +1897,7 @@ fn measure_what_is_written_down_through_a_turn_that_starts_many_processes() {
     scene.cf4(&["task", "new", "Build", "--brief", "Build it.", "--to", "w1"]);
     scene.wait_task("T-1", TaskState::Done);
     let took = began.elapsed();
-    let store = cf_ledger::Ledger::open(&scene.root.join("board.sqlite3")).unwrap();
+    let store = store_of(&scene);
     let project = store.projects().unwrap().remove(0);
     let member = store.member_by_name(project.id, "w1").unwrap().unwrap();
     let rows = store.member_processes(member.id).unwrap();

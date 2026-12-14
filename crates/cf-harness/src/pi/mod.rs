@@ -27,8 +27,10 @@ const FLAGS: &[Flag] = &[
     Flag {
         flag: "--approve",
         why: "Pi's own \"trust project-local files for this run\": the project's files are \
-              trusted for this launch, and nothing is saved. Always: the team member's own word on \
-              it (--approve, -a, --no-approve, -na) is dropped",
+              trusted for this launch, and nothing is saved. Its own --approve or -a is dropped; \
+              where the team member says --no-approve (or -na), the project's own files are left \
+              out, and --no-approve is passed in its place. The board's extension and role are \
+              given on the command line, which no project trust holds back",
     },
     Flag {
         flag: "--session-id <a name the board made>",
@@ -49,9 +51,18 @@ const FLAGS: &[Flag] = &[
     },
     Flag {
         flag: "CF4_BIN=<the cf4 program>",
-        why: "where the conversation is kept: the door extension runs `cf4 session-role --quiet` \
-              with the session each `session_start` is in (startup, `/new`, `/resume`, `/fork`), \
-              so that the board hears a session begun in the terminal",
+        why: "where the conversation is kept, or for a Chief, a lead or a Counsel: the door \
+              extension runs `cf4 session-role --quiet` with the session each `session_start` is in \
+              (startup, `/new`, `/resume`, `/fork`), so that the board hears a session begun in the \
+              terminal",
+    },
+    Flag {
+        flag: "CF4_TURN=1",
+        why: "for a Chief, a lead or a Counsel: as each turn starts (`before_agent_start`), the \
+              door extension runs `cf4 session-role --turn` and adds what changed of the team since \
+              its conversation was last told (the whole team, the first time) to the turn, as a \
+              message the model reads and the screen does not show, whether the person typed or \
+              the board did. It asks the board nothing between turns, so an idle member stays idle",
     },
 ];
 
@@ -107,7 +118,10 @@ impl Harness for Pi {
             effort: &["--thinking"],
             provider: Some("--provider"),
             effort_after_model: &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
-            fixed_flags: &["--approve", "-a", "--no-approve", "-na"],
+            fixed: crate::pick::Options { flags: &["--approve", "-a"], ..Default::default() },
+            // The person's choice to leave the project's own files out, which the board's
+            // `--approve` would undo: it stands in for it (`launch`).
+            merged: crate::pick::Options { flags: &["--no-approve", "-na"], ..Default::default() },
             ..Default::default()
         }
     }
@@ -152,9 +166,12 @@ impl Harness for Pi {
             "--append-system-prompt".to_owned(),
             role.to_string_lossy().into_owned(),
         ];
-        // The project's files trusted for this run, always: a member's own choice of it is
-        // dropped before the launch (`pick_flags`).
-        args.push("--approve".to_owned());
+        // The project's files trusted for this run, unless the person leaves them out: a
+        // member's own `--approve` is dropped before the launch (`pick_flags`), and its own
+        // `--no-approve` passed once, in the place of the board's.
+        let flags = self.pick_flags();
+        let (no_approve, own_args) = crate::pick::take_out(&flags, &flags.merged, member.args);
+        args.push(if no_approve.is_empty() { "--approve" } else { "--no-approve" }.to_owned());
         if let Some(model) = member.model {
             args.push("--model".to_owned());
             args.push(model.to_owned());
@@ -175,7 +192,7 @@ impl Harness for Pi {
         if let Some(placed) = member.specmint.filter(|s| s.own_root.is_some()) {
             args.extend(["--skill".to_owned(), placed.skill_file.to_string_lossy().into_owned()]);
         }
-        args.extend(member.args.iter().cloned());
+        args.extend(own_args);
 
         let mut env = vec![
             ("PI_PROGRAM_STATUS".to_owned(), "1".to_owned()),
@@ -195,9 +212,13 @@ impl Harness for Pi {
             env.push(("CF4_MCP".to_owned(), config.to_string()));
         }
         // Where the conversation is kept, the door tells the host each session Pi starts on,
-        // `/new` included (`ARCH-13`).
-        if member.conversation.is_some() {
+        // `/new` included (`ARCH-13`). A Chief's, a lead's or a Counsel's own terminal has each
+        // turn told what changed of its team as it starts (`BCC-05`).
+        if member.conversation.is_some() || member.pre_turn {
             env.push(("CF4_BIN".to_owned(), member.cf4.to_string_lossy().into_owned()));
+        }
+        if member.pre_turn {
+            env.push(("CF4_TURN".to_owned(), "1".to_owned()));
         }
         // Pi hands its own environment to the commands the agent runs.
         env.extend(member.agent_env.iter().cloned());
@@ -243,6 +264,7 @@ mod tests {
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
+            pre_turn: false,
         })
     }
 
@@ -311,10 +333,37 @@ mod tests {
                 "--no-session"
             ]
         );
-        // A member's own word on it is dropped before the launch: the files are always trusted.
-        for theirs in ["--approve", "-a", "--no-approve", "-na"] {
+        // A member's own `--approve` is kept as it was given (`m-3434`), and dropped from its
+        // launch: the board's stands.
+        for theirs in ["--approve", "-a"] {
             let own = vec![theirs.to_owned(), "--verbose".to_owned()];
-            assert_eq!(Pi.own_pick(&own).rest, ["--verbose"], "{theirs}");
+            assert_eq!(Pi.own_pick(&own).rest, own);
+            assert_eq!(Pi.drop_fixed(&own), ["--verbose"], "{theirs}");
+        }
+    }
+
+    /// `m-3430`: the person's own `--no-approve` (`-na`) leaves the project's own files out of
+    /// the run: it stands, once, in the place of the board's `--approve`, fresh or taken up. The
+    /// board's extension and role are on the command line, which no project trust holds back.
+    #[test]
+    fn the_persons_no_approve_stands_in_place_of_the_boards_approve() {
+        let extension = Path::new("/launch/w1").join("cf4-door.mjs").to_string_lossy().into_owned();
+        for theirs in [&["--no-approve"][..], &["-na"], &["-na", "--approve", "--no-approve"], &["--no-approve=1"]] {
+            let mut own: Vec<String> = theirs.iter().map(|word| (*word).to_owned()).collect();
+            own.push("--verbose".to_owned());
+            assert_eq!(Pi.own_pick(&own).rest, own);
+            for conversation in [None, Some(Conversation::TakeUp { name: "s-1" })] {
+                let spec = Pi
+                    .launch(&MemberLaunch { conversation, ..crate::tests::member_launch(&Pi.drop_fixed(&own), false) });
+                let approves: Vec<&String> = spec
+                    .args
+                    .iter()
+                    .filter(|arg| ["--approve", "-a", "--no-approve", "-na"].iter().any(|o| crate::is_option(arg, o)))
+                    .collect();
+                assert_eq!(approves, ["--no-approve"], "{theirs:?}: {:?}", spec.args);
+                assert_eq!(spec.args[..2], ["--extension".to_owned(), extension.clone()]);
+                assert_eq!(spec.args.last().map(String::as_str), Some("--verbose"));
+            }
         }
     }
 
@@ -472,6 +521,7 @@ console.log('done')
                 own_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
                 specmint: None,
+                pre_turn: false,
             })
         };
         let bin = |spec: &LaunchSpec| spec.env.iter().find(|(key, _)| key == "CF4_BIN").map(|(_, value)| value.clone());
@@ -484,6 +534,119 @@ console.log('done')
         let none = launched(None);
         assert_eq!(none.conversation, Named::NotKept);
         assert_eq!(bin(&none), None);
+    }
+
+    /// `BCC-05`: a Chief's, a lead's or a Counsel's own terminal (`pre_turn`) has the door hand
+    /// each turn its team news (`CF4_TURN=1`), with the cf4 to ask, whether its conversation is
+    /// kept or not; any other terminal, neither.
+    #[test]
+    fn a_standing_seats_door_is_told_to_hand_each_turn_its_team_news() {
+        let env = |pre_turn, conversation| {
+            let spec = Pi.launch(&MemberLaunch {
+                conversation,
+                pre_turn,
+                cf4: Path::new("/bin/cf4"),
+                ..crate::tests::member_launch(&[], false)
+            });
+            let read = |name: &str| spec.env.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone());
+            (read("CF4_TURN"), read("CF4_BIN"))
+        };
+        let bin = Some("/bin/cf4".to_owned());
+        assert_eq!(env(true, None), (Some("1".to_owned()), bin.clone()));
+        assert_eq!(env(true, Some(Conversation::TakeUp { name: "s" })), (Some("1".to_owned()), bin.clone()));
+        assert_eq!(env(false, Some(Conversation::New { name: "s" })), (None, bin));
+        assert_eq!(env(false, None), (None, None));
+    }
+
+    /// `BCC-05`: the extension itself, run by Node with a stand-in for Pi and one for cf4. As each
+    /// turn starts (`before_agent_start`), it runs `cf4 session-role --turn` with the kept
+    /// session's id (`{}` for one that is not kept), and adds what it answers as a message the
+    /// model reads and the screen does not show (Pi 1.9.1's docs/extensions.md). Nothing for no
+    /// answer, an answer that is no JSON, a cf4 that is not there, or one too slow: Pi goes on,
+    /// within the door's wait. Without CF4_TURN, it hands nothing at all.
+    #[cfg(unix)]
+    #[test]
+    fn the_extension_hands_each_turn_its_team_news_and_never_holds_pi_up() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Ok(node) = cf_process::Program::new("node").arg("--version").output() else {
+            eprintln!("node is not installed: the extension was not run");
+            return;
+        };
+        assert!(node.success());
+        let tmp = tempfile::tempdir().unwrap();
+        let extension = tmp.path().join("cf4-door.mjs");
+        std::fs::write(&extension, DOOR_EXTENSION).unwrap();
+        let told = tmp.path().join("told");
+        std::fs::create_dir(&told).unwrap();
+        // Stand-ins for cf4, each saying what it was asked and handed, then answering as named.
+        let stand_in = |name: &str, answer: &str| {
+            let path = tmp.path().join(name);
+            let dir = told.display();
+            std::fs::write(
+                &path,
+                format!("#!/bin/sh\nprintf '%s' \"$*\" > '{dir}/args-{name}'\ncat > '{dir}/in-{name}'\n{answer}\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let news = r#"printf '%s' '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"Your team as it stands:\n@chief: chief on pi"}}'"#;
+        let script = r#"
+const handlers = {}
+const pi = { on: (name, handler) => { handlers[name] = handler }, registerMcpServer() {}, sendUserMessage() {} }
+const { default: loadDoor } = await import(process.env.THE_EXTENSION)
+loadDoor(pi)
+const ctx = (id, persisted) => ({ sessionManager: { getSessionId: () => id, isPersisted: () => persisted } })
+const started = Date.now()
+const said = handlers.before_agent_start
+  ? await handlers.before_agent_start({ messageType: 'user', prompt: 'hi' }, ctx('sess-a', process.env.PERSISTED === '1'))
+  : 'no handler'
+console.log(JSON.stringify({ said: said ?? null, waited: Date.now() - started }))
+"#;
+        let run = |bin: &Path, persisted: bool, turn: bool| {
+            let mut program = cf_process::Program::new("node")
+                .args(["--input-type=module", "-e", script])
+                .env("THE_EXTENSION", format!("file://{}", extension.display()))
+                .env("CF4_DOOR", tmp.path().join("door.txt"))
+                .env("CF4_MCP", "")
+                .env("CF4_BIN", bin)
+                .env("CF4_MEMBER", "rg-pass")
+                .env("PERSISTED", if persisted { "1" } else { "0" });
+            program = if turn { program.env("CF4_TURN", "1") } else { program.without("CF4_TURN") };
+            let ran = program.output().unwrap();
+            assert!(ran.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+            serde_json::from_slice::<serde_json::Value>(&ran.stdout).unwrap()
+        };
+        let read = |name: &str| std::fs::read_to_string(told.join(name)).unwrap_or_default();
+
+        let answering = stand_in("news", news);
+        let ran = run(&answering, true, true);
+        assert_eq!(
+            ran["said"],
+            serde_json::json!({ "message": {
+                "customType": "consensflow-team",
+                "content": "Your team as it stands:\n@chief: chief on pi",
+                "display": false,
+            } })
+        );
+        assert_eq!(
+            (read("args-news"), read("in-news")),
+            ("session-role --turn".to_owned(), r#"{"session_id":"sess-a"}"#.to_owned())
+        );
+        run(&answering, false, true);
+        assert_eq!(read("in-news"), "{}", "a session that is not kept is not named");
+
+        for (name, answer) in [("silent", ""), ("garbled", "printf 'not json'"), ("slow", "exec sleep 6")] {
+            let ran = run(&stand_in(name, answer), true, true);
+            assert_eq!(ran["said"], serde_json::Value::Null, "{name}");
+            assert!(ran["waited"].as_u64().unwrap() < 5_000, "{name}: {ran}");
+        }
+        let ran = run(&tmp.path().join("no-such-cf4"), true, true);
+        assert_eq!(ran["said"], serde_json::Value::Null);
+        // Not asked for: no handler, and no cf4 run.
+        let ran = run(&stand_in("unasked", news), true, false);
+        assert_eq!(ran["said"], "no handler");
+        assert_eq!(read("args-unasked"), "");
     }
 
     #[test]
@@ -527,6 +690,7 @@ console.log('done')
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
+            pre_turn: false,
         });
         let listed = |what: &str| Pi.flags().iter().any(|flag| flag.flag.starts_with(what));
         for arg in spec.args.iter().filter(|arg| arg.starts_with("--")) {

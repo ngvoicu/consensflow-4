@@ -54,7 +54,8 @@ use crate::osc7501::Osc7501Record;
 // served by a host that advertises `"question-dismiss"`. So are a Counsel's
 // `BoardCall::MessageRevise`, `MessageView::revision` and `MessageApprove::reviewed`, served by a
 // host that advertises `"message-revise"`: a client that sends no `reviewed` approves only a
-// draft never revised.
+// draft never revised. And `ProjectAdd::new_project`, served by a host that advertises
+// `"project-add-new"`: one from before reads a plain add, and makes no new project.
 pub const PROTOCOL_VERSION: u32 = 21;
 pub const MIN_PROTOCOL_VERSION: u32 = 21;
 /// Only send `MemberMcpBind` and `MemberMcpReady` to a host advertising this capability.

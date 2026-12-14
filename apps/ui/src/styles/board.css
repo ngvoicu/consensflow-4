@@ -89,6 +89,8 @@
    It is short and stays whole: it does not shrink under a long report beside it. */
 .board-rail-report[data-tone] { flex: none; margin-inline-start: -8px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .board-rail-report[data-tone="neutral"] { color: var(--muted); }
+/* "· 1 needs attention": red, as a folded band's own mark of it is. */
+.board-rail-report[data-tone="attention"] { color: var(--danger); }
 /* On narrow screens the workspace stacks whole columns, giving the rail a full row. */
 @media (max-width: 760px) {
   .board-col .col-rail-label:has(.board-rail-report) {
@@ -293,6 +295,10 @@ tr[data-backup="true"] > th.row-head {
   box-shadow: inset 3px 0 0 color-mix(in srgb, var(--group-accent, var(--line)) 45%, transparent);
 }
 tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), transparent 45%); }
+/* A role and tier's shared line, above the members that share it: no member's row, so it has no
+   lamp and no zebra shade. A tint and an icon in its band's accent set it apart. */
+tr.shared-queue { background: color-mix(in srgb, var(--group-accent, var(--violet)) 6%, transparent); }
+tr.shared-queue .row-title .icon { width: 14px; height: 14px; margin-top: 1px; color: var(--group-accent, var(--muted)); }
 /* Under the name: tier and role (or backup of @name), then harness & model, all in one plain muted line. */
 .row-meta { display: block; margin-top: 5px; font: 11px/1.45 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
 /* A member changed while its terminal runs: what that terminal runs, over what it reports. */

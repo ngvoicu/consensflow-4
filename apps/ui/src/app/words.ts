@@ -677,6 +677,24 @@ function withoutLinkFallback({ name, paneId, terminals, boardLinks, held, off }:
   return held;
 }
 
+// Mirrors cf_engine::delivery::Hold::gave_up: the board told a live terminal as often as it does
+// and stopped trying. Every other hold on a live terminal ends by itself. The view has no typed
+// field for it, so the host's own reason is matched whole, between the "; " of its link and screen.
+const GAVE_UP: ReadonlySet<string> = new Set([
+  "notified twice without reading its inbox",
+  "notified, but no turn started",
+  "harness has not picked up the queued message",
+]);
+
+/** Why the board gave up getting a member's unread messages to one of its terminals, when it did. */
+export function gaveUpWhy(member: MemberView): string | null {
+  for (const held of [member.held, ...member.terminals.map((one) => one.held)]) {
+    const why = held?.split("; ").find((part) => GAVE_UP.has(part));
+    if (why) return why;
+  }
+  return null;
+}
+
 function stopStatus(member: MemberView): string {
   return restartPending(member) ? "Stop requested" : "Stopped";
 }

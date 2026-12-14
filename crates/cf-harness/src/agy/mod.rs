@@ -32,9 +32,19 @@ const FLAGS: &[Flag] = &[
         flag: "--add-dir <launch folder>/role",
         why: "the member's role text, as an always-on rule (`.agents/rules/consensflow-role.md`) \
               that first tells the agent the project's folder it works in, and, when keeping a \
-              conversation, a SessionStart capture hook (`.agents/hooks.json`), in a folder of the \
-              launch's own that agy reads as one more workspace folder: in agy's own instructions \
-              for this terminal, and nothing written in the project or in agy's own folder",
+              conversation or for a Chief, a lead or a Counsel, hooks (`.agents/hooks.json`), in a \
+              folder of the launch's own that agy reads as one more workspace folder: in agy's own \
+              instructions for this terminal, and nothing written in the project or in agy's own \
+              folder. The hooks tell the board agy's conversation as a session starts \
+              (`SessionStart`) and at each turn's first model call (`PreInvocation`). For a Chief, \
+              a lead or a Counsel, that `PreInvocation` hook runs `cf4 session-role --turn`, which \
+              hands the turn what changed of the team since its conversation was last told (the \
+              whole team, the first time), whether the person typed or the board did, as a step \
+              injected the way agy 1.5.30's own hooks guide says (read there, not yet seen in a \
+              run); it asks the board nothing between turns, so an idle member stays idle. News \
+              past what a hook may print (16,000 bytes) is not printed, and on Windows no hooks \
+              are written where the cf4 command's path holds `\"` or `%`: the team is then told \
+              with the next inbox read",
     },
     Flag {
         flag: "--dangerously-skip-permissions",
@@ -43,11 +53,14 @@ const FLAGS: &[Flag] = &[
               team member's own arguments is dropped",
     },
     Flag {
-        flag: "--settings {\"trustedWorkspaces\":[\"<the project's folder>\",\"<launch folder>/role\"]}",
+        flag: "--settings <launch folder>/settings.json",
         why: "trusts the project's folder and the role's for this launch, named as agy resolves them: agy asks \
               about a folder not in its trustedWorkspaces whatever its permission flag says. \
               Settings given here add to the person's own for the launch, and nothing is saved. \
-              agy takes one --settings: the team member's own is dropped",
+              agy takes one --settings, the last: the team member's own (inline, or the file it \
+              names, read at each launch and never written) is these settings, with the board's \
+              folders among their trustedWorkspaces. A file of the launch's own, so that what a \
+              settings file of theirs holds is not put on the command line",
     },
     Flag {
         flag: "AGY_CLI_OSC7501=on",
@@ -141,12 +154,29 @@ impl Harness for Agy {
     }
 
     /// `--model`, `--effort` (`agy --help`).
+    /// agy 1.5.28 and later give the conversation's title, which stays as it is, as the line of
+    /// their OSC 7501 `working` status (`BUC-04`): it says nothing of what agy is doing.
+    fn working_line_is_title(&self) -> bool {
+        true
+    }
+
+    /// The file a member's own `--settings` names, merged with the launch's (`settings_with`).
+    fn own_settings(&self, _env: &crate::HostEnv<'_>, own_args: &[String]) -> Option<std::path::PathBuf> {
+        crate::own_settings_file(&self.pick_flags(), own_args)
+    }
+
     fn pick_flags(&self) -> crate::pick::PickFlags {
         crate::pick::PickFlags {
             model: &["--model"],
             effort: &["--effort"],
-            fixed: &["--mode", "--settings"],
-            fixed_flags: &["--dangerously-skip-permissions"],
+            fixed: crate::pick::Options {
+                valued: &["--mode"],
+                flags: &["--dangerously-skip-permissions"],
+                ..Default::default()
+            },
+            // agy reads one `--settings` of a launch, the last: theirs is merged with the
+            // board's (`settings_with`).
+            merged: crate::pick::Options { valued: &["--settings"], ..Default::default() },
             ..Default::default()
         }
     }
@@ -231,15 +261,22 @@ impl Harness for Agy {
             trusted_dirs.push(root_str);
         }
         // Without asking first, in the project's folder trusted for this launch, always: a
-        // member's own mode or settings are dropped before the launch (`pick_flags`).
+        // member's own mode is dropped before the launch (`pick_flags`), and its own settings
+        // are merged with the launch's (`settings_with`), in a file of the launch's own: what a
+        // settings file of theirs holds is not put on the command line.
         args.push("--dangerously-skip-permissions".to_owned());
-        let trusted = serde_json::json!({ "trustedWorkspaces": trusted_dirs });
-        args.extend(["--settings".to_owned(), trusted.to_string()]);
-        args.extend(member.args.iter().cloned());
+        let (theirs, own_args) = crate::own_settings_arg(&self.pick_flags(), member.args);
+        let theirs = theirs.and_then(|value| crate::own_settings_object(&value, member.own_settings));
+        let settings = member.launch_dir.join("settings.json");
+        args.extend(["--settings".to_owned(), settings.to_string_lossy().into_owned()]);
+        args.extend(own_args);
 
-        let mut files = vec![crate::LaunchFile { path: rule, contents: rule_text(member.cwd, member.role_brief) }];
-        if member.conversation.is_some() {
-            if let Some(contents) = hooks_json(member.cf4, cfg!(windows)) {
+        let mut files = vec![
+            crate::LaunchFile { path: rule, contents: rule_text(member.cwd, member.role_brief) },
+            crate::LaunchFile { path: settings, contents: settings_with(theirs.unwrap_or_default(), trusted_dirs) },
+        ];
+        if member.conversation.is_some() || member.pre_turn {
+            if let Some(contents) = hooks_json(member.cf4, cfg!(windows), member.pre_turn) {
                 files.push(crate::LaunchFile { path: role.join(".agents").join("hooks.json"), contents });
             }
         }
@@ -261,6 +298,22 @@ impl Harness for Agy {
     }
 }
 
+/// The settings of a launch: a member's own (`theirs`; agy reads one `--settings` of a launch,
+/// the last, 1.5.30), with the launch's folders among their trusted workspaces.
+fn settings_with(theirs: serde_json::Map<String, serde_json::Value>, trusted_dirs: Vec<String>) -> String {
+    let mut settings = theirs;
+    let mut trusted: Vec<serde_json::Value> = trusted_dirs.into_iter().map(serde_json::Value::from).collect();
+    if let Some(serde_json::Value::Array(their_trusted)) = settings.remove("trustedWorkspaces") {
+        for dir in their_trusted {
+            if !trusted.contains(&dir) {
+                trusted.push(dir);
+            }
+        }
+    }
+    settings.insert("trustedWorkspaces".to_owned(), trusted.into());
+    serde_json::Value::Object(settings).to_string()
+}
+
 /// The role's rule: always on, as agy reads a rule's front matter. It says first where the agent
 /// works: agy may start a command in the role's own folder, which it lists before the project's.
 fn rule_text(cwd: &std::path::Path, role_brief: &str) -> String {
@@ -278,20 +331,21 @@ fn rule_text(cwd: &std::path::Path, role_brief: &str) -> String {
 const HOOK_SECONDS: u32 = 10;
 
 /// Per-launch `.agents/hooks.json` in `<launch>/role`: runs `cf4 session-role --quiet` on
-/// `SessionStart` so the board learns agy's `conversation_id` as soon as the window opens (and
-/// again on `/new`), before any board command is called. Never writes to `~/.gemini` or the
-/// project's own `.agents`.
-pub(crate) fn hooks_json(cf4: &std::path::Path, windows: bool) -> Option<String> {
-    let command = crate::session_role::capture_command(cf4, windows)?;
-    let handler = serde_json::json!([{
-        "type": "command",
-        "command": command,
-        "timeout": HOOK_SECONDS,
-    }]);
+/// `SessionStart` and on each turn's first `PreInvocation`, so the board learns agy's
+/// `conversation_id` as soon as the window opens (and again on `/new`), before any board command
+/// is called. With `turn` (`MemberLaunch::pre_turn`, `BCC-05`), `PreInvocation` runs `cf4
+/// session-role --turn` instead, which tells the session too and hands the turn what changed of
+/// the team as it starts. Never writes to `~/.gemini` or the project's own `.agents`.
+pub(crate) fn hooks_json(cf4: &std::path::Path, windows: bool, turn: bool) -> Option<String> {
+    // agy's own hooks guide: both events take their handlers in a flat list.
+    let handler =
+        |command: String| serde_json::json!([{ "type": "command", "command": command, "timeout": HOOK_SECONDS }]);
+    let quiet = handler(crate::session_role::capture_command(cf4, windows)?);
+    let pre_invocation = if turn { handler(crate::session_role::turn_command(cf4, windows)?) } else { quiet.clone() };
     let value = serde_json::json!({
         "consensflow": {
-            "SessionStart": handler,
-            "PreInvocation": handler,
+            "SessionStart": quiet,
+            "PreInvocation": pre_invocation,
         }
     });
     serde_json::to_string_pretty(&value).ok()
@@ -558,6 +612,7 @@ mod tests {
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
+            pre_turn: false,
         })
     }
 
@@ -565,9 +620,10 @@ mod tests {
     fn what_the_agent_said_is_taken_from_agys_own_report_and_nothing_is_added_for_it() {
         // No hook, no file, no flag: the reply is in the report that the turn ended.
         let spec = launch(None, &[]);
-        // Its one file is the role's rule.
+        // Its files are the role's rule and the launch's settings.
         assert!(
-            spec.files.iter().all(|file| file.path.ends_with(".agents/rules/consensflow-role.md")),
+            spec.files.iter().all(|file| file.path.ends_with(".agents/rules/consensflow-role.md")
+                || file.path == Path::new("/launch/w1/settings.json")),
             "{:?}",
             spec.files
         );
@@ -590,6 +646,7 @@ mod tests {
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
+            pre_turn: false,
         })
     }
 
@@ -607,18 +664,19 @@ mod tests {
         // live window, agy 1.5.26 and 1.5.28); why is not known, hence the rule's first line.
         let role = Path::new("/launch/w1").join("role");
         let role = role.to_string_lossy();
-        let trusted = |cwd: &str| serde_json::json!({ "trustedWorkspaces": [cwd, role.as_ref()] }).to_string();
+        let settings = Path::new("/launch/w1").join("settings.json");
+        let settings = settings.to_string_lossy();
+        let trusted = |cwd: &str| serde_json::json!({ "trustedWorkspaces": [cwd, role.as_ref()] });
         let plain = launch(None, &[]);
         assert_eq!(plain.program, "agy");
-        assert_eq!(
-            plain.args,
-            ["--add-dir", role.as_ref(), "--dangerously-skip-permissions", "--settings", &trusted("/copies/demo/T-1"),]
-        );
-        // A member's own mode or settings are dropped before the launch: it never asks.
-        let own: Vec<String> = ["--mode", "plan", "--settings", "{}", "--dangerously-skip-permissions", "--verbose"]
-            .map(str::to_owned)
-            .to_vec();
-        assert_eq!(Agy.own_pick(&own).rest, ["--verbose"]);
+        assert_eq!(plain.args, ["--add-dir", role.as_ref(), "--dangerously-skip-permissions", "--settings", &settings]);
+        assert_eq!(settings_of(&plain), trusted("/copies/demo/T-1"));
+        // A member's own mode is kept as it was given (`m-3434`), and dropped from its launch:
+        // it never asks.
+        let own: Vec<String> =
+            ["--mode", "plan", "--dangerously-skip-permissions", "--verbose"].map(str::to_owned).to_vec();
+        assert_eq!(Agy.own_pick(&own).rest, own);
+        assert_eq!(Agy.drop_fixed(&own), ["--verbose"]);
         let with_its_own = launch(Some("gemini-4-hydrogen-low"), &["--verbose".to_owned()]);
         assert_eq!(
             with_its_own.args,
@@ -629,15 +687,79 @@ mod tests {
                 role.as_ref(),
                 "--dangerously-skip-permissions",
                 "--settings",
-                &trusted("/copies/demo/T-1"),
+                &settings,
                 "--verbose"
             ]
         );
         // A folder on Windows, as JSON reads it.
-        assert_eq!(
-            launch_in(r"C:\Users\Me\demo", &[]).args,
-            ["--add-dir", role.as_ref(), "--dangerously-skip-permissions", "--settings", &trusted(r"C:\Users\Me\demo"),]
-        );
+        assert_eq!(settings_of(&launch_in(r"C:\Users\Me\demo", &[])), trusted(r"C:\Users\Me\demo"));
+    }
+
+    /// The launch's settings file, as written.
+    fn settings_of(spec: &LaunchSpec) -> serde_json::Value {
+        let file = spec.files.iter().find(|file| file.path == Path::new("/launch/w1/settings.json")).expect("settings");
+        serde_json::from_str(&file.contents).unwrap()
+    }
+
+    /// `m-3430` L3: agy reads one `--settings` of a launch, the last. A member's own (inline, or
+    /// the file it names, as the host read it) are the launch's, with the board's folders among
+    /// their trusted workspaces, fresh or taken up; they are never put on the command line. The
+    /// hooks of a kept conversation and of a standing seat (`BCC-05`, `m-3461`) are agy's
+    /// `hooks.json`, written beside them as without them.
+    #[test]
+    fn its_own_settings_are_the_launchs_with_the_projects_folder_trusted_in_them() {
+        let role = Path::new("/launch/w1").join("role").to_string_lossy().into_owned();
+        let theirs = serde_json::json!({
+            "model": "gemini-3",
+            "useTerminalCursor": true,
+            "trustedWorkspaces": ["/their/dir", "/demo"],
+        })
+        .to_string();
+        let words = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>();
+        let inline = words(&["--settings", "{\"model\":\"x\"}", "--settings", &theirs, "--verbose"]);
+        let in_file = words(&["--settings", "their.json", "--verbose"]);
+        let env = crate::HostEnv::empty(Path::new("/home/me"));
+        assert_eq!(Agy.own_settings(&env, &inline), None);
+        assert_eq!(Agy.own_settings(&env, &in_file), Some(Path::new("their.json").to_path_buf()));
+        let launched = |own: &[String], file, conversation| {
+            let mut member = crate::tests::member_launch(own, true);
+            member.cwd = Path::new("/demo");
+            member.own_settings = file;
+            member.conversation = conversation;
+            member.pre_turn = true;
+            Agy.launch(&member)
+        };
+        for conversation in
+            [Some(crate::Conversation::New { name: "n" }), Some(crate::Conversation::TakeUp { name: "c-1" })]
+        {
+            for (own, file) in [(&inline, crate::OwnSettings::None), (&in_file, crate::OwnSettings::Read(&theirs))] {
+                let spec = launched(own, file, conversation);
+                assert_eq!(spec.args.iter().filter(|arg| *arg == "--settings").count(), 1, "{:?}", spec.args);
+                assert_eq!(spec.args.last().map(String::as_str), Some("--verbose"));
+                assert!(!spec.args.iter().any(|arg| arg.contains("/their/dir") || arg.contains("their.json")));
+                assert_eq!(
+                    settings_of(&spec),
+                    serde_json::json!({
+                        "model": "gemini-3",
+                        "useTerminalCursor": true,
+                        "trustedWorkspaces": ["/demo", role, "/their/dir"],
+                    })
+                );
+                let hooks =
+                    spec.files.iter().find(|file| file.path.ends_with(".agents/hooks.json")).expect("hooks.json");
+                assert!(hooks.contents.contains("session-role --turn"), "{}", hooks.contents);
+            }
+        }
+        // Theirs where they cannot be read as settings: the board's alone, theirs not passed on.
+        for (own, file) in [
+            (&in_file, crate::OwnSettings::Unread),
+            (&in_file, crate::OwnSettings::None),
+            (&words(&["--settings", "{not json", "--verbose"]), crate::OwnSettings::None),
+        ] {
+            let spec = launched(own, file, None);
+            assert_eq!(settings_of(&spec), serde_json::json!({ "trustedWorkspaces": ["/demo", role] }), "{own:?}");
+            assert_eq!(spec.args.last().map(String::as_str), Some("--verbose"));
+        }
     }
 
     fn launched(conversation: Option<crate::Conversation<'_>>, own: &[String]) -> LaunchSpec {
@@ -657,6 +779,7 @@ mod tests {
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
+            pre_turn: false,
         })
     }
 
@@ -675,7 +798,7 @@ mod tests {
         assert_eq!(again.conversation, crate::Named::FromTheAgent);
         let role = Path::new("/launch/w1").join("role");
         let role = role.to_string_lossy();
-        let trusted = serde_json::json!({ "trustedWorkspaces": ["/demo", role.as_ref()] }).to_string();
+        let settings = Path::new("/launch/w1").join("settings.json");
         assert_eq!(
             again.args,
             [
@@ -685,10 +808,11 @@ mod tests {
                 role.as_ref(),
                 "--dangerously-skip-permissions",
                 "--settings",
-                &trusted,
+                settings.to_string_lossy().as_ref(),
                 "--verbose"
             ]
         );
+        assert_eq!(settings_of(&again), serde_json::json!({ "trustedWorkspaces": ["/demo", role.as_ref()] }));
         assert!(again.env.contains(&from));
         // Asked for none, none is kept and nothing is added.
         let none = launched(None, &[]);
@@ -755,7 +879,7 @@ gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
         assert_eq!(spec.door, DeliveryDoor::TypedLine { enter_after_ms: 300 });
         assert!(spec.briefed);
         assert_eq!(
-            spec.files,
+            spec.files[..1],
             [crate::LaunchFile {
                 path: Path::new("/launch/w1/role/.agents/rules/consensflow-role.md").to_path_buf(),
                 contents: "---\ntrigger: always_on\ndescription: \"This team member's role on the ConsensFlow board\"\n---\n\n\
@@ -805,12 +929,48 @@ gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
         assert!(!none.files.iter().any(|f| f.path.ends_with("hooks.json")), "{:?}", none.files);
 
         // Explicit Unix and Windows formatting (same binary logic on every OS).
-        let unix: serde_json::Value = serde_json::from_str(&hooks_json(Path::new("/a b/cf4"), false).unwrap()).unwrap();
+        let unix: serde_json::Value =
+            serde_json::from_str(&hooks_json(Path::new("/a b/cf4"), false, false).unwrap()).unwrap();
         assert_eq!(unix["consensflow"]["SessionStart"][0]["command"], "'/a b/cf4' session-role --quiet");
         let win: serde_json::Value =
-            serde_json::from_str(&hooks_json(Path::new(r"C:\a b\cf4.exe"), true).unwrap()).unwrap();
+            serde_json::from_str(&hooks_json(Path::new(r"C:\a b\cf4.exe"), true, false).unwrap()).unwrap();
         assert_eq!(win["consensflow"]["SessionStart"][0]["command"], r#""C:\a b\cf4.exe" session-role --quiet"#);
-        assert_eq!(hooks_json(Path::new(r"C:\bad%dir\cf4.exe"), true), None);
+        assert_eq!(hooks_json(Path::new(r"C:\bad%dir\cf4.exe"), true, false), None);
+    }
+
+    /// `BCC-05`: a Chief's, a lead's or a Counsel's own terminal (`pre_turn`) has hooks.json
+    /// written, kept conversation or not, its `PreInvocation` running `cf4 session-role --turn`
+    /// (which tells the session too) and its `SessionStart` still the quiet capture.
+    #[cfg(unix)]
+    #[test]
+    fn a_standing_seats_hooks_hand_each_turn_its_team_news_before_its_first_model_call() {
+        let standing = |conversation| {
+            let agent_env = vec![("CF4_MEMBER".to_owned(), "pass".to_owned())];
+            Agy.launch(&MemberLaunch {
+                conversation,
+                pre_turn: true,
+                agent_env: &agent_env,
+                cf4: Path::new("/a b/cf4"),
+                launch_dir: Path::new("/launch/w1"),
+                ..crate::tests::member_launch(&[], false)
+            })
+        };
+        for conversation in [None, Some(crate::Conversation::New { name: "ignored" })] {
+            let spec = standing(conversation);
+            let file = spec.files.iter().find(|f| f.path == Path::new("/launch/w1/role/.agents/hooks.json")).unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&file.contents).unwrap();
+            assert_eq!(
+                parsed,
+                serde_json::json!({ "consensflow": {
+                    "SessionStart": [{ "type": "command", "command": "'/a b/cf4' session-role --quiet", "timeout": 10 }],
+                    "PreInvocation": [{ "type": "command", "command": "'/a b/cf4' session-role --turn", "timeout": 10 }],
+                } }),
+                "{conversation:?}"
+            );
+        }
+        let win: serde_json::Value =
+            serde_json::from_str(&hooks_json(Path::new(r"C:\a b\cf4.exe"), true, true).unwrap()).unwrap();
+        assert_eq!(win["consensflow"]["PreInvocation"][0]["command"], r#""C:\a b\cf4.exe" session-role --turn"#);
     }
 
     #[test]

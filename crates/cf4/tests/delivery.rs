@@ -986,7 +986,11 @@ fn a_harness_error_on_an_open_task_tells_the_chief_once_and_an_approval_waits_fo
     assert!(told.contains("Worker w1's harness reported an error"), "{told}");
     assert!(told.contains("T-1 is still open"), "{told}");
     assert_eq!(told.matches("note from board").count(), 1, "{told}");
-    assert!(!told.contains("w2") && !told.contains("T-2"), "{told}");
+    // Its first read tells it the team as it stands, w2 among it (`BCC-05`); the note names w1
+    // and T-1 alone.
+    assert!(told.starts_with("Your team as it stands:\n"), "{told}");
+    let note = &told[told.find("note from board").unwrap()..];
+    assert!(!note.contains("w2") && !note.contains("T-2"), "{told}");
     // Told once, though it was reported twice; and nothing is said of the one that waits
     // for the person's approval, to the Chief or to the person.
     std::thread::sleep(Duration::from_millis(1500));

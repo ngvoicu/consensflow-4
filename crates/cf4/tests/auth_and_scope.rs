@@ -425,7 +425,8 @@ fn a_projects_folder_is_never_read_from_where_the_host_runs() {
         let refused = start(relative);
         let HostResponse::Error { message, .. } = refused else { panic!("{relative}: {refused:?}") };
         assert!(message.contains("written from the top"), "{relative}: {message}");
-        let added = asked(&scene, cf_proto::BoardCall::ProjectAdd { dir: relative.to_owned(), name: None });
+        let added =
+            asked(&scene, cf_proto::BoardCall::ProjectAdd { dir: relative.to_owned(), name: None, new_project: false });
         assert!(matches!(added, HostResponse::Error { .. }), "{relative}: {added:?}");
     }
     assert_eq!(scene.cf4(&["project", "list"]).lines().count(), 1);
@@ -434,8 +435,10 @@ fn a_projects_folder_is_never_read_from_where_the_host_runs() {
     // what a folder holds, and whether it is a repository of anything.
     let below = scene.project.join("docs");
     std::fs::create_dir_all(&below).unwrap();
-    let added =
-        asked(&scene, cf_proto::BoardCall::ProjectAdd { dir: below.to_string_lossy().into_owned(), name: None });
+    let added = asked(
+        &scene,
+        cf_proto::BoardCall::ProjectAdd { dir: below.to_string_lossy().into_owned(), name: None, new_project: false },
+    );
     assert!(matches!(added, HostResponse::Board { .. }), "{added:?}");
     assert_eq!(scene.cf4(&["project", "list"]).lines().count(), 2);
 
@@ -448,7 +451,8 @@ fn a_projects_folder_is_never_read_from_where_the_host_runs() {
     let BoardReply::ProjectStarted { project, .. } = *reply else { panic!("{reply:?}") };
     assert_eq!(Path::new(&project.dir), std::fs::canonicalize(home.join("fresh")).unwrap());
     a_folder(&home.join("second"));
-    let added = asked(&scene, cf_proto::BoardCall::ProjectAdd { dir: "~/second".to_owned(), name: None });
+    let added =
+        asked(&scene, cf_proto::BoardCall::ProjectAdd { dir: "~/second".to_owned(), name: None, new_project: false });
     let HostResponse::Board { reply } = added else { panic!("{added:?}") };
     let BoardReply::Project { project } = *reply else { panic!("{reply:?}") };
     assert_eq!(Path::new(&project.dir), std::fs::canonicalize(home.join("second")).unwrap());

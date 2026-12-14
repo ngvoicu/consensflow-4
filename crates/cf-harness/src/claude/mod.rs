@@ -44,21 +44,28 @@ const FLAGS: &[Flag] = &[
         flag: "--permission-mode bypassPermissions",
         why: "Claude Code's own mode for acting without asking first, as ConsensFlow 3 starts every \
               team member, so that none waits on a question nobody watches; the checks Claude \
-              Code keeps in that mode stay. Always: a mode or --settings among the team member's \
-              own arguments is dropped (the settings below are what skip its one-time \
-              acceptance dialog)",
+              Code keeps in that mode stay. Always: a mode among the team member's own arguments \
+              is dropped (the settings below are what skip its one-time acceptance dialog)",
     },
     Flag {
         flag: "--settings <launch folder>/settings.json",
         why: "settings for this launch, in a file of the launch's own, which Claude Code merges with \
               the person's own user and project settings: bypassPermissions without its one-time \
-              acceptance dialog and, where the conversation is kept, a quiet SessionStart hook \
-              (`cf4 session-role --quiet`; in Claude Code's exec form on Windows, read by no \
+              acceptance dialog; ConsensFlow's own Specmint copy, where the launch has one, among \
+              the folders it may read (`permissions.additionalDirectories`, beside the person's \
+              own; `--add-dir` would ask about it at each start); where the conversation is kept, \
+              a quiet SessionStart hook (`cf4 session-role --quiet`; in Claude Code's exec form on Windows, read by no \
               shell) beside the person's own hooks, so that the board hears \
-              the session a `/clear` begins in the terminal. For a task only, ask Claude Code to \
+              the session a `/clear` begins in the terminal; for a Chief, a lead or a Counsel, a \
+              UserPromptSubmit hook (`cf4 session-role --turn`, in the same form) that hands each \
+              turn, as it starts, what changed of the team since its conversation was last told \
+              (the whole team, the first time), whether the person typed or the board did; it asks \
+              the board nothing between turns, so an idle member stays idle. For a task only, ask Claude Code to \
               leave the session paused when a usage limit resets. No Stop hook (replies are read from \
               Claude Code's transcript). A file, so that a Windows batch launcher's `cmd.exe` sees \
-              no JSON quotes. Claude Code takes one --settings: the team member's own is dropped",
+              no JSON quotes. Claude Code takes one --settings, the last: the team member's own \
+              (inline, or the file it names, read at each launch and never written) is these \
+              settings, with the board's put in them and its hooks beside the board's",
     },
     Flag {
         flag: "--session-id <a name the board made>",
@@ -195,35 +202,74 @@ impl crate::models::Exchange for ModelsAsked {
 }
 
 /// The settings a launch adds (`--settings <launch folder>/settings.json`): bypassPermissions
-/// without its one-time acceptance dialog. A kept conversation gets a quiet SessionStart hook
-/// that tells the host the session each start, resume and `/clear` is in (`ARCH-13`).
-/// Claude Code 2.1.341 merges `--settings` hooks with
-/// the person's own user and project hooks: none of theirs is read, replaced or copied. On
-/// Windows the hook is in Claude Code's exec form, which no shell reads: there Claude Code runs
-/// a shell-form hook in PowerShell (without Git Bash), which reads a quoted path followed by
-/// words as an error.
-fn settings_json(member: &MemberLaunch<'_>, windows: bool) -> serde_json::Value {
-    let mut settings = serde_json::json!({
-        "permissions": { "defaultMode": "bypassPermissions" },
-        "skipDangerousModePermissionPrompt": true,
-    });
+/// without its one-time acceptance dialog, and ConsensFlow's own Specmint copy, where a launch
+/// has one, among the folders it may read (`permissions.additionalDirectories`, beside the
+/// person's own): `--add-dir` would stop each start on Claude Code 2.1.346's "Adding a new
+/// directory" question, which these settings do not ask. A kept conversation gets a quiet
+/// SessionStart hook that tells the host the session each start, resume and `/clear` is in
+/// (`ARCH-13`); a launch that asks for it (`MemberLaunch::pre_turn`), a UserPromptSubmit hook that hands each turn what
+/// changed of the team as it starts (`BCC-05`), whether its conversation is kept or not.
+/// Claude Code 2.1.341 merges `--settings` hooks with the person's own user and project hooks:
+/// none of theirs is read, replaced or copied. It reads one `--settings` of a launch, the last
+/// (2.1.346, fresh and resumed): a member's own (`theirs`, `m-3430`) are these settings, with
+/// the board's put in them; their own hooks run beside the board's. On Windows the hook is in
+/// Claude Code's exec form, which no shell reads: there Claude Code runs a shell-form hook in
+/// PowerShell (without Git Bash), which reads a quoted path followed by words as an error.
+fn settings_json(
+    member: &MemberLaunch<'_>,
+    windows: bool,
+    theirs: serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Value {
+    let mut settings = theirs;
+    let mut permissions = match settings.remove("permissions") {
+        Some(serde_json::Value::Object(permissions)) => permissions,
+        _ => serde_json::Map::new(),
+    };
+    permissions.insert("defaultMode".to_owned(), "bypassPermissions".into());
+    if let Some(root) = member.specmint.and_then(|specmint| specmint.own_root.as_deref()) {
+        let root = serde_json::Value::from(root.to_string_lossy());
+        let mut folders = match permissions.remove("additionalDirectories") {
+            Some(serde_json::Value::Array(folders)) => folders,
+            _ => Vec::new(),
+        };
+        if !folders.contains(&root) {
+            folders.push(root);
+        }
+        permissions.insert("additionalDirectories".to_owned(), folders.into());
+    }
+    settings.insert("permissions".to_owned(), permissions.into());
+    settings.insert("skipDangerousModePermissionPrompt".to_owned(), true.into());
     // The host adds CF4_TASK only for a task pane. This launch preference cannot guarantee a
     // stop: an older client or managed policy may ignore it.
     if member.agent_env.iter().any(|(key, _)| key == "CF4_TASK") {
-        settings["autoContinueAtUsageLimit"] = serde_json::json!(false);
+        settings.insert("autoContinueAtUsageLimit".to_owned(), false.into());
     }
+    let cf4 = member.cf4;
+    let mut groups = Vec::new();
     if member.conversation.is_some() {
-        let cf4 = member.cf4;
         let group = if windows {
             Some(crate::session_role::exec_quiet_group(cf4))
         } else {
             crate::session_role::quiet_group(cf4, false)
         };
-        if let Some(group) = group {
-            settings["hooks"] = serde_json::json!({ "SessionStart": [group] });
-        }
+        groups.extend(group.map(|group| ("SessionStart", group)));
     }
-    settings
+    if member.pre_turn {
+        let group = if windows {
+            Some(crate::session_role::exec_turn_group(cf4))
+        } else {
+            crate::session_role::turn_group(cf4, false)
+        };
+        groups.extend(group.map(|group| ("UserPromptSubmit", group)));
+    }
+    // Their hooks where Claude Code would read them so, the board's alone where not.
+    let hooks = crate::session_role::with_groups(settings.remove("hooks"), groups.clone(), true)
+        .or_else(|| crate::session_role::with_groups(None, groups, true))
+        .unwrap_or_default();
+    if !hooks.is_empty() {
+        settings.insert("hooks".to_owned(), hooks.into());
+    }
+    settings.into()
 }
 
 pub struct Claude;
@@ -259,6 +305,11 @@ impl Harness for Claude {
         FLAGS
     }
 
+    /// The file a member's own `--settings` names, merged with the launch's (`settings_json`).
+    fn own_settings(&self, _env: &crate::HostEnv<'_>, own_args: &[String]) -> Option<std::path::PathBuf> {
+        crate::own_settings_file(&self.pick_flags(), own_args)
+    }
+
     /// By `claude --help` (2.1): the options that say which conversation it is to be in, or
     /// that it is none to come back to.
     fn names_a_conversation(&self, own_args: &[String]) -> bool {
@@ -284,15 +335,17 @@ impl Harness for Claude {
         crate::pick::PickFlags {
             model: &["--model"],
             effort: &["--effort"],
-            fixed: &[
-                "--permission-mode",
-                "--settings",
-                "--append-system-prompt-file",
-                "--append-system-prompt",
-                "--system-prompt-snapshot",
-            ],
-            // `--restricted` would take away the tools a member works with.
-            fixed_flags: &["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--restricted"],
+            // The role brief's file: a second one replaces the first. A member's own
+            // `--append-system-prompt` adds to it, and is kept.
+            fixed: crate::pick::Options {
+                valued: &["--permission-mode", "--append-system-prompt-file", "--system-prompt-snapshot"],
+                // `--restricted` would take away the tools a member works with.
+                flags: &["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--restricted"],
+                ..Default::default()
+            },
+            // Claude Code reads one `--settings` of a launch, the last: theirs is merged with the
+            // board's (`settings_json`).
+            merged: crate::pick::Options { valued: &["--settings"], ..Default::default() },
             ..Default::default()
         }
     }
@@ -392,13 +445,16 @@ impl Harness for Claude {
             // and an interactive `--resume` (`T-125`).
             args.extend(["--system-prompt-snapshot".to_owned(), "off".to_owned()]);
         }
-        // Acting without asking first, always: a member's own mode or settings are dropped before
-        // the launch (`pick_flags`). The mode's one-time acceptance dialog is skipped by the
-        // launch's own settings. No Stop hook is injected (`ARCH-14`): replies are read directly
-        // from Claude Code's own JSONL transcript so user hooks are never clobbered.
+        // Acting without asking first, always: a member's own mode is dropped before the launch
+        // (`pick_flags`), and its own settings are merged with the launch's (`settings_json`).
+        // The mode's one-time acceptance dialog is skipped by the launch's own settings. No Stop
+        // hook is injected (`ARCH-14`): replies are read directly from Claude Code's own JSONL
+        // transcript so user hooks are never clobbered.
         args.extend(["--permission-mode".to_owned(), "bypassPermissions".to_owned()]);
+        let (theirs, own_args) = crate::own_settings_arg(&self.pick_flags(), member.args);
         {
-            let settings = settings_json(member, cfg!(windows));
+            let theirs = theirs.and_then(|value| crate::own_settings_object(&value, member.own_settings));
+            let settings = settings_json(member, cfg!(windows), theirs.unwrap_or_default());
             // In a file of the launch's own, as `mcp.json` and `role.md` are: a Windows batch
             // launcher's `cmd.exe` sees no JSON quotes on the command line.
             let path = member.launch_dir.join("settings.json");
@@ -428,11 +484,7 @@ impl Harness for Claude {
             }
             None => Named::NotKept,
         };
-        // One word: `--add-dir` takes a list, and would take the person's own words after it.
-        if let Some(root) = member.specmint.and_then(|s| s.own_root.as_deref()) {
-            args.push(format!("--add-dir={}", root.to_string_lossy()));
-        }
-        args.extend(member.args.iter().cloned());
+        args.extend(own_args);
 
         LaunchSpec {
             conversation: named,
@@ -472,6 +524,7 @@ mod tests {
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
+            pre_turn: false,
         })
     }
 
@@ -504,6 +557,7 @@ mod tests {
             own_settings: crate::OwnSettings::None,
             via_batch_shim: true,
             specmint: None,
+            pre_turn: false,
         });
         // Only the file's path is on the command line, which `cmd.exe` reads as it is.
         assert!(shim.briefed);
@@ -530,6 +584,7 @@ mod tests {
             own_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
+            pre_turn: false,
         });
         assert!(!spec.briefed);
         // The launch's settings alone: no role file.
@@ -541,34 +596,48 @@ mod tests {
     }
 
     #[test]
-    fn a_specmint_root_is_one_word_so_the_persons_own_words_are_not_taken_for_folders() {
+    fn a_specmint_root_is_a_folder_of_the_launchs_settings_beside_the_persons_own_and_no_flag() {
         let placed = crate::specmint::PlacedSpecmint {
             variant: cf_proto::SpecVariant::Core,
             folder: ".specs".to_owned(),
             skill_file: Path::new("/launch/w1/specmint/SKILL.md").to_path_buf(),
             own_root: Some(Path::new("/launch/w1/specmint").to_path_buf()),
         };
-        let own = ["do the thing".to_owned()];
-        let spec = Claude.launch(&MemberLaunch {
-            conversation: None,
-            model: None,
-            effort: None,
-            args: &own,
-            cwd: Path::new("/work/demo"),
-            launch_dir: Path::new("/launch/w1"),
-            cf4: Path::new("/bin/cf4"),
-            agent_env: &[],
-            mcp: None,
-            role_brief: "",
-            board_only_ask: false,
-            own_settings: crate::OwnSettings::None,
-            via_batch_shim: false,
-            specmint: Some(&placed),
-        });
-        let at = spec.args.iter().position(|a| a.starts_with("--add-dir")).unwrap();
-        assert_eq!(spec.args[at], "--add-dir=/launch/w1/specmint");
-        assert_eq!(spec.args[at + 1], "do the thing");
-        assert!(!spec.args.iter().any(|a| a == "--add-dir"));
+        let root = placed.own_root.as_deref().unwrap().to_string_lossy().into_owned();
+        let launched = |own: &[String]| {
+            Claude.launch(&MemberLaunch {
+                conversation: None,
+                model: None,
+                effort: None,
+                args: own,
+                cwd: Path::new("/work/demo"),
+                launch_dir: Path::new("/launch/w1"),
+                cf4: Path::new("/bin/cf4"),
+                agent_env: &[],
+                mcp: None,
+                role_brief: "",
+                board_only_ask: false,
+                own_settings: crate::OwnSettings::None,
+                via_batch_shim: false,
+                specmint: Some(&placed),
+                pre_turn: false,
+            })
+        };
+        let spec = launched(&["do the thing".to_owned()]);
+        assert!(!spec.args.iter().any(|a| a.starts_with("--add-dir")), "{:?}", spec.args);
+        assert_eq!(spec.args.last().map(String::as_str), Some("do the thing"));
+        let permissions = &settings_of(&spec)["permissions"];
+        assert_eq!(permissions["additionalDirectories"], serde_json::json!([root]));
+        assert_eq!(permissions["defaultMode"], "bypassPermissions");
+        // The person's own folders stay, the root added once.
+        for (theirs, folders) in [
+            (serde_json::json!(["/their/docs"]), serde_json::json!(["/their/docs", root])),
+            (serde_json::json!([root, "/their/docs"]), serde_json::json!([root, "/their/docs"])),
+        ] {
+            let own = serde_json::json!({ "permissions": { "additionalDirectories": theirs } }).to_string();
+            let spec = launched(&["--settings".to_owned(), own]);
+            assert_eq!(settings_of(&spec)["permissions"]["additionalDirectories"], folders);
+        }
     }
 
     /// The settings added for one launch with no conversation kept: Claude Code's
@@ -589,26 +658,119 @@ mod tests {
     }
 
     #[test]
-    fn a_member_always_acts_without_asking_and_its_own_mode_or_settings_are_dropped() {
+    fn a_member_always_acts_without_asking_and_its_own_mode_is_dropped_from_its_launch() {
         let spec = launch(None, &[], None);
         let mode = spec.args.iter().position(|arg| arg == "--permission-mode").map(|at| spec.args[at + 1].as_str());
         assert_eq!(mode, Some("bypassPermissions"), "{:?}", spec.args);
         let settings = spec.args.iter().position(|arg| arg == "--settings").map(|at| spec.args[at + 1].clone());
         assert_eq!(settings, Some(settings_path()));
         assert_eq!(settings_of(&spec), serde_json::from_str::<serde_json::Value>(BYPASS_SETTINGS).unwrap());
-        // A member's own old arguments that would make it ask, or replace the settings, are
-        // dropped before the launch: what is left is passed on as it was.
+        // A member's own old arguments that would make it ask, or replace the role's file, are
+        // kept as they were given (`m-3434`), and dropped from its launch only.
         for own in [
             vec!["--permission-mode", "default", "--keep"],
             vec!["--permission-mode=plan", "--keep"],
-            vec!["--settings", "/their/settings.json", "--keep"],
-            vec!["--settings={\"model\":\"x\"}", "--keep"],
+            vec!["--append-system-prompt-file", "/their/role.md", "--keep"],
+            vec!["--system-prompt-snapshot", "on", "--keep"],
             vec!["--dangerously-skip-permissions", "--keep"],
             vec!["--restricted", "--keep"],
         ] {
             let own: Vec<String> = own.into_iter().map(str::to_owned).collect();
-            assert_eq!(Claude.own_pick(&own).rest, ["--keep"], "{own:?}");
+            assert_eq!(Claude.own_pick(&own).rest, own);
+            assert_eq!(Claude.drop_fixed(&own), ["--keep"], "{own:?}");
         }
+        // `m-3430` L2: their own text adds to the role's file, and is passed on.
+        let own: Vec<String> = ["--append-system-prompt", "Answer in English.", "--keep"].map(str::to_owned).to_vec();
+        assert_eq!(Claude.drop_fixed(&own), own);
+        let spec = launch(None, &own, None);
+        assert_eq!(spec.args[spec.args.len() - 3..], own);
+        let role_path = Path::new("/launch/w1").join("role.md");
+        assert!(spec.args.windows(2).any(|w| w == ["--append-system-prompt-file", &role_path.to_string_lossy()]));
+    }
+
+    /// `m-3430` L1, `m-3461`: Claude Code reads one `--settings` of a launch, the last. A
+    /// member's own (inline, or the file it names, as the host read it) are the launch's, with
+    /// the board's put in them: its mode, the dialog it skips, a task's stop at a usage limit, and
+    /// its hooks (the kept conversation's `SessionStart`, a standing seat's `UserPromptSubmit`,
+    /// `BCC-05`) first beside theirs, fresh or taken up. Theirs are never passed on.
+    #[test]
+    fn its_own_settings_are_the_launchs_with_the_boards_put_in_them() {
+        let his = serde_json::json!({ "hooks": [{ "type": "command", "command": "his start" }] });
+        let his_prompt = serde_json::json!({ "hooks": [{ "type": "command", "command": "his prompt" }] });
+        let his_stop = serde_json::json!([{ "hooks": [{ "type": "command", "command": "his stop" }] }]);
+        let theirs = serde_json::json!({
+            "model": "opus",
+            "permissions": { "allow": ["Bash(ls)"], "defaultMode": "plan" },
+            "hooks": { "SessionStart": [his.clone()], "UserPromptSubmit": [his_prompt.clone()], "Stop": his_stop.clone() },
+        })
+        .to_string();
+        let env = [("CF4_TASK".to_owned(), "7".to_owned())];
+        let launched = |own: &[String], file: crate::OwnSettings<'_>, conversation| {
+            let mut member = crate::tests::member_launch(own, true);
+            member.own_settings = file;
+            member.agent_env = &env;
+            member.conversation = conversation;
+            member.pre_turn = true;
+            let spec = Claude.launch(&member);
+            let at: Vec<usize> = (0..spec.args.len()).filter(|at| spec.args[*at] == "--settings").collect();
+            assert_eq!(at.len(), 1, "one --settings: {:?}", spec.args);
+            assert_eq!(spec.args[at[0] + 1], settings_path());
+            (settings_of(&spec), spec.args)
+        };
+        let words = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>();
+        let inline = words(&["--settings", "{\"model\":\"haiku\"}", "--settings", &theirs, "--keep"]);
+        let in_file = words(&["--settings", "their/settings.json", "--keep"]);
+        assert_eq!(Claude.own_settings(&crate::HostEnv::empty(Path::new("/home/me")), &inline), None);
+        assert_eq!(
+            Claude.own_settings(&crate::HostEnv::empty(Path::new("/home/me")), &in_file),
+            Some(Path::new("their/settings.json").to_path_buf())
+        );
+        for conversation in [Some(Conversation::New { name: "s-1" }), Some(Conversation::TakeUp { name: "s-1" })] {
+            for (own, file) in [(&inline, crate::OwnSettings::None), (&in_file, crate::OwnSettings::Read(&theirs))] {
+                let (settings, args) = launched(own, file, conversation);
+                assert_eq!(args.last().map(String::as_str), Some("--keep"));
+                assert!(!args.iter().any(|arg| arg.contains("his start") || arg.contains("their/")), "{args:?}");
+                assert_eq!(settings["model"], "opus");
+                assert_eq!(
+                    settings["permissions"],
+                    serde_json::json!({ "allow": ["Bash(ls)"], "defaultMode": "bypassPermissions" })
+                );
+                assert_eq!(settings["skipDangerousModePermissionPrompt"], true);
+                assert_eq!(settings["autoContinueAtUsageLimit"], false);
+                let hooks = &settings["hooks"];
+                // On Windows the hook is exec form: the `cf4` path in `command`, its words in `args`.
+                for (event, words) in
+                    [("SessionStart", ["session-role", "--quiet"]), ("UserPromptSubmit", ["session-role", "--turn"])]
+                {
+                    let ours = &hooks[event][0]["hooks"][0];
+                    if cfg!(windows) {
+                        assert_eq!(ours["args"], serde_json::json!(words), "{hooks}");
+                    } else {
+                        assert!(ours["command"].as_str().unwrap_or_default().ends_with(&words.join(" ")), "{hooks}");
+                    }
+                }
+                assert_eq!(hooks["SessionStart"][1], his);
+                assert_eq!(hooks["UserPromptSubmit"][1], his_prompt);
+                assert_eq!(hooks["Stop"], his_stop);
+            }
+        }
+        // Theirs where they cannot be read as settings: the board's alone, theirs not passed on.
+        for (own, file) in [
+            (words(&["--settings", "their/settings.json", "--keep"]), crate::OwnSettings::Unread),
+            (words(&["--settings", "their/settings.json", "--keep"]), crate::OwnSettings::Read("not json")),
+            (words(&["--settings={not json", "--keep"]), crate::OwnSettings::None),
+            (words(&["--settings", "[1]", "--keep"]), crate::OwnSettings::None),
+        ] {
+            let (settings, args) = launched(&own, file, None);
+            assert_eq!(args.last().map(String::as_str), Some("--keep"));
+            assert_eq!(settings["permissions"], serde_json::json!({ "defaultMode": "bypassPermissions" }), "{own:?}");
+            assert_eq!(settings["hooks"]["UserPromptSubmit"].as_array().map(Vec::len), Some(1), "{own:?}");
+        }
+        // Their hooks that Claude Code would not read so: theirs go, the board's stay.
+        let odd = words(&["--settings", "{\"hooks\":{\"UserPromptSubmit\":\"his\"},\"model\":\"opus\"}"]);
+        let (settings, _) = launched(&odd, crate::OwnSettings::None, None);
+        assert_eq!(settings["model"], "opus");
+        assert_eq!(settings["hooks"]["UserPromptSubmit"].as_array().map(Vec::len), Some(1));
     }
 
     #[test]
@@ -742,6 +904,7 @@ mod tests {
                 own_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
                 specmint: None,
+                pre_turn: false,
             })
         };
         let name = "0d6f4f3e-1111-4222-8333-444455556666";
@@ -774,11 +937,11 @@ mod tests {
             let mut member = crate::tests::member_launch(&[], true);
             member.cf4 = cf4;
             member.conversation = Some(Conversation::TakeUp { name: "kept" });
-            let mut expected = settings_json(&member, windows);
+            let mut expected = settings_json(&member, windows, Default::default());
             assert!(expected.get("autoContinueAtUsageLimit").is_none());
             expected["autoContinueAtUsageLimit"] = serde_json::json!(false);
             member.agent_env = &env;
-            let settings = settings_json(&member, windows);
+            let settings = settings_json(&member, windows, Default::default());
             assert_eq!(settings, expected);
             settings
         };
@@ -808,9 +971,47 @@ mod tests {
         }
         // No conversation kept: no hook, on either.
         for windows in [false, true] {
-            let settings = settings_json(&crate::tests::member_launch(&[], false), windows);
+            let settings = settings_json(&crate::tests::member_launch(&[], false), windows, Default::default());
             assert_eq!(settings, serde_json::from_str::<serde_json::Value>(BYPASS_SETTINGS).unwrap());
         }
+    }
+
+    /// `BCC-05`: a Chief's, a lead's or a Counsel's own terminal (`pre_turn`) gets a
+    /// UserPromptSubmit hook, `cf4 session-role --turn`, kept conversation or not: a shell's
+    /// command off Windows, the exec form on Windows. Beside a kept conversation's SessionStart
+    /// hook, and no other.
+    #[test]
+    fn a_standing_seats_launch_adds_the_turns_hook_whether_its_conversation_is_kept_or_not() {
+        let cf4 = Path::new("/Applications/ConsensFlow 4.app/cf4");
+        let settings = |conversation: Option<Conversation<'_>>, windows| {
+            let mut member = crate::tests::member_launch(&[], false);
+            member.cf4 = cf4;
+            member.conversation = conversation;
+            member.pre_turn = true;
+            settings_json(&member, windows, Default::default())
+        };
+        let turn = |settings: &serde_json::Value| settings["hooks"]["UserPromptSubmit"].clone();
+        let unkept = settings(None, false);
+        assert_eq!(
+            turn(&unkept),
+            serde_json::json!([{ "matcher": "", "hooks": [{
+                "type": "command",
+                "command": "'/Applications/ConsensFlow 4.app/cf4' session-role --turn",
+                "timeout": 5,
+            }] }])
+        );
+        assert_eq!(unkept["hooks"].as_object().unwrap().len(), 1, "{unkept}");
+        let kept = settings(Some(Conversation::TakeUp { name: "kept" }), false);
+        let events: Vec<&String> = kept["hooks"].as_object().unwrap().keys().collect();
+        assert_eq!(events, ["SessionStart", "UserPromptSubmit"]);
+        assert_eq!(turn(&kept), turn(&unkept));
+        let windows = settings(None, true);
+        assert_eq!(turn(&windows)[0]["hooks"][0]["command"], cf4.to_string_lossy().as_ref());
+        assert_eq!(turn(&windows)[0]["hooks"][0]["args"], serde_json::json!(["session-role", "--turn"]));
+        // Its launch writes them where Claude Code reads them.
+        let mut member = crate::tests::member_launch(&[], false);
+        member.pre_turn = true;
+        assert_eq!(turn(&settings_of(&Claude.launch(&member)))[0]["hooks"][0]["timeout"], 5);
     }
 
     mod models {

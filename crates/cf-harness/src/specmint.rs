@@ -159,7 +159,8 @@ pub struct PlacedSpecmint {
     /// Full path to `SKILL.md` (named directly inside the coordinator's role brief).
     pub skill_file: PathBuf,
     /// ConsensFlow's own workspace/skill root containing `.claude/skills/specmint-<variant>`,
-    /// passed via `--add-dir=` (Claude) or `--add-dir` (agy) when not reusing a user-installed global skill.
+    /// when not reusing a user-installed global skill: in `permissions.additionalDirectories` of
+    /// the launch's `settings.json` (Claude), or passed via `--add-dir` (agy).
     pub own_root: Option<PathBuf>,
 }
 
@@ -438,21 +439,30 @@ mod tests {
             conversation: None,
             via_batch_shim: false,
             specmint,
+            pre_turn: false,
         };
 
-        let claude_own = Claude.launch(&base(Some(&own)));
-        // One word for Claude Code, whose `--add-dir` takes a list.
-        assert!(claude_own.args.iter().any(|a| a == "--add-dir=/cf4/integrations/specmint/x"));
-        let claude_global = Claude.launch(&base(Some(&global)));
-        assert!(!claude_global.args.iter().any(|a| a.starts_with("--add-dir")));
+        // In Claude Code's launch settings, whose `--add-dir` asks about the folder at each start.
+        let claude_folders = |specmint| {
+            let spec = Claude.launch(&base(Some(specmint)));
+            assert!(!spec.args.iter().any(|a| a.starts_with("--add-dir")), "{:?}", spec.args);
+            let at = spec.args.iter().position(|a| a == "--settings").expect("claude --settings");
+            let file = spec.files.iter().find(|file| file.path == Path::new(&spec.args[at + 1])).expect("its file");
+            serde_json::from_str::<serde_json::Value>(&file.contents).unwrap()["permissions"]["additionalDirectories"]
+                .clone()
+        };
+        assert_eq!(claude_folders(&own), serde_json::json!(["/cf4/integrations/specmint/x"]));
+        assert_eq!(claude_folders(&global), serde_json::Value::Null);
 
         let agy_own = Agy.launch(&base(Some(&own)));
         assert!(agy_own.args.windows(2).any(|w| w == ["--add-dir", "/cf4/integrations/specmint/x"]));
-        let settings_val = agy_own
+        let settings_at = agy_own
             .args
             .windows(2)
             .find_map(|w| (w[0] == "--settings").then_some(w[1].as_str()))
             .expect("agy --settings");
+        let settings_val =
+            &agy_own.files.iter().find(|file| file.path == Path::new(settings_at)).expect("its file").contents;
         assert!(settings_val.contains("/cf4/integrations/specmint/x"), "{settings_val}");
 
         let pi_own = Pi.launch(&base(Some(&own)));

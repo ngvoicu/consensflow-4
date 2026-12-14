@@ -332,9 +332,25 @@ impl Ledger {
 
     /// A member's earlier conversations, the most recently ended first.
     pub fn earlier_conversations(&self, member_id: i64) -> Result<Vec<EarlierConversation>, LedgerError> {
+        self.earlier_conversations_with(member_id, "task_id")
+    }
+
+    /// A member's earlier conversations as its history reads them, the most recently ended
+    /// first: each of its task, deleted since or not (`archived_task_id`). For showing them.
+    pub fn history_earlier_conversations(&self, member_id: i64) -> Result<Vec<EarlierConversation>, LedgerError> {
+        self.earlier_conversations_with(member_id, "coalesce(task_id, archived_task_id)")
+    }
+
+    fn earlier_conversations_with(
+        &self,
+        member_id: i64,
+        task: &'static str,
+    ) -> Result<Vec<EarlierConversation>, LedgerError> {
         self.many(
-            "SELECT harness, name, model, effort, began_at_ms, ended_at_ms, cut, task_id FROM earlier_conversations
-             WHERE member_id = ?1 ORDER BY ended_at_ms DESC, id DESC",
+            &format!(
+                "SELECT harness, name, model, effort, began_at_ms, ended_at_ms, cut, {task} FROM earlier_conversations
+                 WHERE member_id = ?1 ORDER BY ended_at_ms DESC, id DESC"
+            ),
             [member_id],
             |row| {
                 Ok(Ok(EarlierConversation {

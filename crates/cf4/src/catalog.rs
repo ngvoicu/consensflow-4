@@ -253,6 +253,7 @@ pub const OPERATIONS: &[Operation] = &[
     Operation { mcp_name: "messages_log", cli_verb: &["messages", "--all"], visibility: Visibility::CounselOnly },
     Operation { mcp_name: "task_new", cli_verb: &["task", "new"], visibility: Visibility::Coordinators },
     Operation { mcp_name: "task_assign", cli_verb: &["task", "assign"], visibility: Visibility::Coordinators },
+    Operation { mcp_name: "task_edit", cli_verb: &["task", "edit"], visibility: Visibility::Coordinators },
     Operation { mcp_name: "task_show", cli_verb: &["task", "show"], visibility: Visibility::All },
     Operation { mcp_name: "task_finish", cli_verb: &["task", "finish"], visibility: Visibility::Holders },
     Operation { mcp_name: "task_accept", cli_verb: &["task", "accept"], visibility: Visibility::Coordinators },
@@ -397,7 +398,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
             json!({
                 "name": "task_assign",
                 "description": format!(
-                    "Give a task in the backlog to a team member. As the owner of {owned}, you may also reassign it while it is still in line (`lined`), or give it to another worker while it is under way (`queued`, `working` or `waiting`) and a quota or credit refusal holds it (`held`) or its stop was not confirmed (`blocked`). A question asked or a rate limit alone never makes a task assignable."
+                    "Give a task in the backlog to a team member. As the owner of {owned}, you may also reassign it while it is still in line (`lined`), or give it to another worker while it is under way (`queued`, `working` or `waiting`) and a quota or credit refusal holds it (`held`) or its stop was not confirmed (`blocked`). You may also reassign an unread `queued` task to another eligible worker once automatic delivery is exhausted (quota or credit holds stay on their held-move rules, and stopped, in-progress, waiting, or protected-input tasks are refused). A question asked or a rate limit alone never makes a task assignable."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -409,6 +410,23 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                 }
             })
         }
+        "task_edit" => json!({
+            "name": "task_edit",
+            "description": "Correct a task's brief, its needs, or both, in one change, while it is in the backlog or in line (`lined`): a task you own only. `needs` replaces every need, and `[]` clears them; leave out what stays as it is. A task continuing another (`after`) keeps it in its needs while it is unfinished. To add to a brief instead, `say` to the task.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": text_prop("The task (T-<n>)"),
+                    "brief": text_prop("The whole new brief, replacing the old"),
+                    "needs": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Every task (e.g. [\"T-3\"]) it needs from now on, replacing the old; [] clears them"
+                    }
+                },
+                "required": ["task_id"]
+            }
+        }),
         "task_show" => match role {
             MemberRole::Chief | MemberRole::Counsel => json!({
                 "name": "task_show",
@@ -496,7 +514,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         }),
         "task_cancel" => json!({
             "name": "task_cancel",
-            "description": "Cancel an unfinished task or feature, revoking its terminal grant and freeing any blocked slot.",
+            "description": "Cancel an unfinished task or feature, revoking its terminal grant and freeing any blocked slot. A feature's unfinished tasks are cancelled with it. Any other task that needs it (`needs`) stays blocked, and reassigning that task does not release it, until its needs are edited (`task_edit`) or it is cancelled.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -673,7 +691,9 @@ pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<Board
     };
     let may_page = |key: &str| may_positive(key, " (1 is the most recent)");
     let may_pos_u32 = |key: &str| may_positive(key, "");
-    let may_string_list = |key: &str| match arguments.get(key) {
+    // Kept as given: `[]` is a list of none, apart from a list left out (`task_edit` clears its
+    // needs with it).
+    let may_string_list_keep_empty = |key: &str| match arguments.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Array(items)) => {
             let mut out = Vec::with_capacity(items.len());
@@ -688,13 +708,14 @@ pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<Board
                     }
                 }
             }
-            Ok((!out.is_empty()).then_some(out))
+            Ok(Some(out))
         }
         Some(other) => Err(CatalogError::new(
             CatalogError::INVALID_ARGUMENT,
             format!("{name}'s {key} must be an array of task IDs like [\"T-1\"]; got {other}."),
         )),
     };
+    let may_string_list = |key: &str| may_string_list_keep_empty(key).map(|list| list.filter(|ids| !ids.is_empty()));
 
     Ok(match name {
         "inbox_read" => BoardCall::Inbox,
@@ -744,6 +765,16 @@ pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<Board
             for_feature: may("for_feature")?,
         },
         "task_assign" => BoardCall::TaskAssign { task_id: need("task_id")?, member: need("member")? },
+        "task_edit" => {
+            let (task_id, brief, needs) = (need("task_id")?, may("brief")?, may_string_list_keep_empty("needs")?);
+            if brief.is_none() && needs.is_none() {
+                return Err(CatalogError::new(
+                    CatalogError::MISSING_ARGUMENT,
+                    format!("{name} needs brief, needs, or both. Nothing was done."),
+                ));
+            }
+            BoardCall::TaskEdit { task_id, brief, needs }
+        }
         "task_show" => {
             let task_id = if matches!(role, MemberRole::Chief | MemberRole::Counsel) {
                 Some(need("task_id")?)
@@ -833,6 +864,32 @@ mod tests {
                 MemberRole::Chief,
                 vec!["task", "assign", "T-1", "w1"],
                 json!({ "task_id": "T-1", "member": "w1" }),
+            ),
+            (
+                "task_edit",
+                MemberRole::Chief,
+                vec!["task", "edit", "T-2", "--brief", "Fixed", "--needs", "T-3,T-4"],
+                json!({ "task_id": "T-2", "brief": "Fixed", "needs": ["T-3", "T-4"] }),
+            ),
+            // `none` and `[]` clear every need; a brief left out stays as it is.
+            (
+                "task_edit",
+                MemberRole::Lead,
+                vec!["task", "edit", "T-2", "--needs", "none"],
+                json!({ "task_id": "T-2", "needs": [] }),
+            ),
+            (
+                "task_edit",
+                MemberRole::Lead,
+                vec!["task", "edit", "T-2", "--needs", ""],
+                json!({ "task_id": "T-2", "needs": [] }),
+            ),
+            // Needs left out (or null) stay as they are.
+            (
+                "task_edit",
+                MemberRole::Chief,
+                vec!["task", "edit", "T-2", "--brief", "Only this"],
+                json!({ "task_id": "T-2", "brief": "Only this", "needs": null }),
             ),
             ("task_show", MemberRole::Chief, vec!["task", "show", "T-1"], json!({ "task_id": "T-1" })),
             ("task_show", MemberRole::Worker, vec!["task", "show"], json!({})),
@@ -960,6 +1017,64 @@ mod tests {
             call_for(MemberRole::Counsel, "task_show", &json!({ "task_id": "T-1" })).unwrap(),
             BoardCall::TaskShow { task_id: Some("T-1".to_owned()) }
         );
+    }
+
+    /// `BCC-03`: an edit of nothing is kept back on both channels, before the host is asked; a
+    /// need that is no task ID is refused on MCP as `--needs` refuses an empty one.
+    #[test]
+    fn task_edit_of_nothing_is_refused_on_cli_and_mcp() {
+        let cwd = Path::new("/work/demo");
+        let cli = |words: &[&str]| crate::args::parse(&words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>(), cwd);
+        let err = cli(&["task", "edit", "T-2"]).unwrap_err();
+        assert!(err.starts_with("say what to edit: --brief"), "{err}");
+        assert!(cli(&["task", "edit", "T-2", "--needs", "T-3,"]).is_err());
+        let err = call_for(MemberRole::Chief, "task_edit", &json!({ "task_id": "T-2" })).unwrap_err();
+        assert_eq!(err.code, CatalogError::MISSING_ARGUMENT, "{err:?}");
+        assert!(err.message.contains("brief, needs, or both"), "{err:?}");
+        let err = call_for(MemberRole::Chief, "task_edit", &json!({ "task_id": "T-2", "needs": [""] })).unwrap_err();
+        assert_eq!(err.code, CatalogError::INVALID_ARGUMENT, "{err:?}");
+        // The person's `--brief -` and `--file` are read as `task new`'s are.
+        let piped = cli(&["task", "edit", "T-2", "--brief", "-"]).unwrap();
+        assert_eq!(piped.text_source, Some(crate::args::TextSource::Stdin));
+        let filed = cli(&["task", "edit", "T-2", "--file", "brief.md", "--needs", "none"]).unwrap();
+        assert_eq!(filed.text_source, Some(crate::args::TextSource::File("brief.md".into())));
+        assert_eq!(
+            filed.command,
+            crate::args::Command::Call(BoardCall::TaskEdit {
+                task_id: "T-2".to_owned(),
+                brief: Some(String::new()),
+                needs: Some(Vec::new())
+            })
+        );
+        // Neither channel offers it to a role that does not coordinate.
+        for role in std::iter::once(MemberRole::Counsel).chain(MemberRole::TAKING.iter().copied()) {
+            assert!(!tool_names_for(role).contains(&"task_edit"), "{role:?}");
+        }
+    }
+
+    /// `BCC-02`: `task_cancel`'s help tells the two kinds of dependent apart, alike on the command
+    /// line and on MCP: a feature's unfinished tasks are cancelled with it; any other dependent
+    /// stays blocked, reassigning it does not release it, and editing its needs or cancelling it does.
+    #[test]
+    fn task_cancel_help_tells_a_features_tasks_from_unrelated_dependents_on_both_channels() {
+        let usage = crate::args::USAGE.split_whitespace().collect::<Vec<_>>().join(" ");
+        let cli = usage.split("cf4 task cancel").nth(1).unwrap().split("cf4 team use-backup").next().unwrap();
+        for role in [MemberRole::Chief, MemberRole::Lead] {
+            let tools = tools_for(role);
+            let cancel = tools.as_array().unwrap().iter().find(|t| t["name"] == "task_cancel").unwrap();
+            let mcp = cancel["description"].as_str().unwrap();
+            for (channel, text, edit) in [("cli", cli, "cf4 task edit"), ("mcp", mcp, "`task_edit`")] {
+                for says in [
+                    "A feature's unfinished tasks are cancelled with it.",
+                    "stays blocked, and reassigning that task does not release it, until its needs are edited",
+                    "or it is cancelled",
+                    edit,
+                ] {
+                    assert!(text.contains(says), "{role:?} {channel} lacks {says:?}: {text}");
+                }
+                assert!(!text.contains("until cancelled or reassigned"), "{channel}: {text}");
+            }
+        }
     }
 
     #[test]

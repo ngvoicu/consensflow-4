@@ -29,10 +29,10 @@ export interface SlotCard {
    * control names them, and an idle member gets none. Left out for a Lead, which swaps its seat.
    */
   moves?: string[];
-  /** Exact board refusal reason disabling Fire while the member (or its backup) holds an active task. */
+  /** Why Fire is disabled: the member, or its backup, which leaves with it, still holds work. */
   fireDisabledReason?: string | null;
-  /** Whether clicking Fire uses the caller's custom handover panel (Leads) instead of inline confirm. */
-  customFire?: boolean;
+  /** Why Fire backup is disabled: the backup itself still holds work. */
+  backupFireDisabledReason?: string | null;
 }
 
 /**
@@ -130,7 +130,7 @@ export function SlotGrid({
 
   const renderCard = (card: SlotCard, role: SlotRole, tier: Tier | null) => {
     const cardKey = `${role}:${tier ?? "one"}:${card.name}`;
-    const isConfirming = confirmFire && !card.customFire && confirming === cardKey;
+    const isConfirming = confirmFire && confirming === cardKey;
     const isConfirmingBackup = confirmFire && confirming === `${cardKey}:backup`;
     const isSwitchingBackup = switchingBackup === cardKey;
     const backup = card.backup;
@@ -157,7 +157,7 @@ export function SlotGrid({
             disabled={Boolean(card.fireDisabledReason)}
             title={card.fireDisabledReason ?? `${fireWord} @${card.name}`}
             onClick={() => {
-              if (confirmFire && !card.customFire) {
+              if (confirmFire) {
                 setSwitchingBackup(null);
                 setConfirming((was) => (was === cardKey ? null : cardKey));
               } else {
@@ -175,7 +175,9 @@ export function SlotGrid({
         {card.backupLimit ? <LimitLines words={card.backupLimit} className="member-cooldown" /> : null}
         {isConfirming ? (
           <div className="slot-fire-confirm" role="group" aria-label={`Confirm firing ${card.name}`}>
-            <span>Fire @{card.name}?</span>
+            <span>
+              Fire @{card.name}?{card.backup ? ` Its backup @${card.backup} leaves with it.` : ""}
+            </span>
             <button
               type="button"
               className="danger-button"
@@ -279,6 +281,8 @@ export function SlotGrid({
                   type="button"
                   className="quiet-button"
                   aria-label={`${fireWord} the backup of ${card.name}`}
+                  disabled={Boolean(card.backupFireDisabledReason)}
+                  title={card.backupFireDisabledReason ?? `${fireWord} @${card.backup}`}
                   onClick={() => {
                     if (confirmFire) {
                       setSwitchingBackup(null);

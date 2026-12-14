@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use cf_host::HostClient;
 use cf_ledger::Ledger;
-use cf_proto::{BoardCall, BoardReply, HostResponse, MemberRole, TaskState, Tier};
+use cf_proto::{BoardCall, BoardReply, HostResponse, MemberRole, MessageKind, TaskState, Tier};
 use serde_json::{json, Value};
 
 #[path = "common/mini_host.rs"]
@@ -68,7 +68,14 @@ async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
 
     // Create project and add Chief (`mcp-idle`), Lead (`cli-idle`), multi-role Worker+Reviewer w1
     // (`mcp-idle`), and backup w1-backup (`cli-idle`).
-    let slug = match board_call(&client, None, None, BoardCall::ProjectAdd { dir, name: Some("P3".to_owned()) }).await {
+    let slug = match board_call(
+        &client,
+        None,
+        None,
+        BoardCall::ProjectAdd { dir, name: Some("P3".to_owned()), new_project: false },
+    )
+    .await
+    {
         HostResponse::Board { reply } => match *reply {
             BoardReply::Project { project } => project.slug,
             other => panic!("unexpected: {other:?}"),
@@ -321,7 +328,7 @@ async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
     // 6. Quota cooldown routes a new standard worker task straight to w1-backup when the slot is free;
     //    once w1-backup's task clears, manual `team start w1` clears cooldown so tasks return to w1!
     {
-        let ledger = Ledger::open(&host.ledger_path).unwrap();
+        let ledger = Ledger::open_beside_its_host(&host.ledger_path).unwrap();
         let proj = ledger.project_by_slug(&slug).unwrap().unwrap();
         let w1 = ledger.member_by_name(proj.id, "w1").unwrap().unwrap();
         ledger.member_cooldown_set(w1.id, u64::MAX / 2, "quota exhausted").unwrap();
@@ -469,23 +476,39 @@ fn dag_cycle_detection_and_coordinator_attention_work() {
     );
 }
 
-/// End-to-end host + CLI verification of `LEAD-15` (coordinator removal with explicit atomic
-/// handover) and `LEAD-11` (host restart preserving stopped Chief and pending offline feature
-/// results delivered exactly once on resume).
+/// The host's refusal of `call` from the person, word for word.
+async fn refusal_of(client: &HostClient, slug: &str, call: BoardCall) -> String {
+    match board_call(client, None, Some(slug), call).await {
+        HostResponse::Error { message, .. } => message,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// End-to-end host + CLI verification of the Lead fire guard (`LFG-02`, which supersedes
+/// `LEAD-15`'s handover on removal) and `LEAD-11` (host restart preserving stopped Chief and
+/// pending offline feature results delivered exactly once on resume). No member fires a Lead; the
+/// person is refused while it is busy, and `--handover` is refused, each with the host's own
+/// words; once free, the Lead is fired and its grant revoked.
 #[tokio::test]
-async fn coordinator_removal_handover_and_offline_chief_recovery_over_real_host() {
+async fn coordinator_removal_guard_and_offline_chief_recovery_over_real_host() {
     let mut host = MiniHost::start().await;
     let dir = host.project_dir.to_string_lossy().into_owned();
     let (client, _) = HostClient::connect(&host.socket, "person").await.unwrap();
 
-    let slug =
-        match board_call(&client, None, None, BoardCall::ProjectAdd { dir, name: Some("Leads15".to_owned()) }).await {
-            HostResponse::Board { reply } => match *reply {
-                BoardReply::Project { project } => project.slug,
-                other => panic!("unexpected: {other:?}"),
-            },
+    let slug = match board_call(
+        &client,
+        None,
+        None,
+        BoardCall::ProjectAdd { dir, name: Some("Leads15".to_owned()), new_project: false },
+    )
+    .await
+    {
+        HostResponse::Board { reply } => match *reply {
+            BoardReply::Project { project } => project.slug,
             other => panic!("unexpected: {other:?}"),
-        };
+        },
+        other => panic!("unexpected: {other:?}"),
+    };
     for (name, role, tier) in [
         ("chief", MemberRole::Chief, None),
         ("lead1", MemberRole::Lead, None),
@@ -530,6 +553,34 @@ async fn coordinator_removal_handover_and_offline_chief_recovery_over_real_host(
         )
         .await;
     assert_eq!(code, 0, "assign feature T-1 failed: {err}");
+    // No member fires a Lead, with a handover or without: not the Chief, the Lead itself, or its
+    // peer (a worker is refused below, once it runs).
+    let only_the_person = "only the person may take a team member off the team";
+    for (who, grant) in [("chief", &chief_grant), ("lead1", &lead1_grant), ("lead2", &lead2_grant)] {
+        for handover in [&[][..], &["--handover", "lead2"][..]] {
+            let args = [&["team", "remove", "lead1"][..], handover].concat();
+            let (code, _, err) = host.run_cf4(&args, &[("CF4_MEMBER", grant)], "").await;
+            assert_ne!(code, 0, "{who} fired lead1 ({args:?})");
+            assert!(err.contains(only_the_person), "{who} ({args:?}): {err}");
+        }
+    }
+    // lead1 holds T-1, given and not read yet: the person is refused, and the CLI prints the host's
+    // refusal word for word, as an old app's call is told it. Nothing of lead1's changes.
+    let remove = |handover_to: Option<&str>| BoardCall::MemberRemove {
+        name: "lead1".to_owned(),
+        handover_to: handover_to.map(str::to_owned),
+    };
+    let t1_state = || {
+        let ledger = Ledger::open_beside_its_host(&host.ledger_path).unwrap();
+        ledger.task(1).unwrap().unwrap().state
+    };
+    assert_eq!(t1_state(), TaskState::Queued);
+    let busy_words = "lead1 holds T-1 still: a Lead is fired once it holds no active or queued work";
+    assert_eq!(refusal_of(&client, &slug, remove(None)).await, busy_words);
+    let (code, _, err) = host.run_cf4(&["team", "remove", "lead1"], &[], "").await;
+    assert_ne!(code, 0, "busy lead1 was fired");
+    assert_eq!(err, format!("cf4: {busy_words}\n"));
+    assert_eq!(t1_state(), TaskState::Queued);
     let (code, _, err) = host.run_cf4(&["team", "stop", "chief"], &[], "").await;
     assert_eq!(code, 0, "stop chief failed: {err}");
     let _ = std::fs::remove_file(host.home.join("launches").join(&slug).join("chief").join("grant.txt"));
@@ -546,38 +597,40 @@ async fn coordinator_removal_handover_and_offline_chief_recovery_over_real_host(
     let w1_grant = wait_live_grant(&host.home, &slug, "w1", Some(2)).await;
     let (code, _, err) = host.run_cf4(&["ask", "HS256 or EdDSA?"], &[("CF4_MEMBER", &w1_grant)], "").await;
     assert_eq!(code, 0, "worker ask failed: {err}");
+    let (code, _, err) = host.run_cf4(&["team", "remove", "lead1"], &[("CF4_MEMBER", &w1_grant)], "").await;
+    assert_ne!(code, 0, "w1 fired lead1");
+    assert!(err.contains(only_the_person), "w1: {err}");
 
-    // Removing lead1 WITH --handover chief is refused; --handover lead2 succeeds.
-    let (code, _, err) = host.run_cf4(&["team", "remove", "lead1", "--handover", "chief"], &[], "").await;
-    assert_ne!(code, 0, "expected refusal handing lead feature to chief");
-    assert!(err.contains("Chief holds no feature"), "{err}");
+    // lead1 holds T-1, now at work: the person is refused, with the same words.
+    let busy = refusal_of(&client, &slug, remove(None)).await;
+    assert_eq!(busy, busy_words);
+    let (code, _, err) = host.run_cf4(&["team", "remove", "lead1"], &[], "").await;
+    assert_ne!(code, 0, "busy lead1 was fired");
+    assert_eq!(err, format!("cf4: {busy}\n"));
+    // `--handover`, to a Lead or to the Chief, is refused alike, naming Switch and Vacation.
+    for heir in ["lead2", "chief"] {
+        let no_handover = refusal_of(&client, &slug, remove(Some(heir))).await;
+        assert!(no_handover.contains("Switch") && no_handover.contains("Vacation"), "{no_handover}");
+        let (code, _, err) = host.run_cf4(&["team", "remove", "lead1", "--handover", heir], &[], "").await;
+        assert_ne!(code, 0, "--handover {heir} was taken");
+        assert_eq!(err, format!("cf4: {no_handover}\n"), "--handover {heir}");
+    }
 
-    // Removing lead1 WITH --handover lead2 succeeds, revokes lead1's grant, and hands over to lead2.
-    let (code, out, err) = host.run_cf4(&["team", "remove", "lead1", "--handover", "lead2"], &[], "").await;
-    assert_eq!(code, 0, "remove with handover failed: {err}");
-    assert!(out.contains("handed over to @lead2"), "{out}");
-
-    // lead1's revoked grant is now refused on mutations.
-    let (code, _, _) = host.run_cf4(&["say", "person", "still alive?"], &[("CF4_MEMBER", &lead1_grant)], "").await;
-    assert_ne!(code, 0, "departed coordinator's grant must be rejected");
-
-    // lead2 reads its inbox: receives the Handover first, then w1's question, answers it, accepts T-2, and finishes T-1.
-    let (code, inbox1, err) = host.run_cf4(&["inbox"], &[("CF4_MEMBER", &lead2_grant)], "").await;
-    assert_eq!(code, 0, "lead2 inbox 1 failed: {err}");
-    assert!(inbox1.contains("lead1") && inbox1.contains("T-1"), "{inbox1}");
-
-    // Answer the transferred worker question from lead2 (find its m-<id> in the ledger).
-    let q_id = {
-        let ledger = Ledger::open(&host.ledger_path).unwrap();
-        let lead2 = ledger.member_by_name(1, "lead2").unwrap().unwrap();
-        let qs = ledger.unanswered_questions_to(lead2.id).unwrap();
-        assert_eq!(qs.len(), 1);
-        qs[0].id
+    // Refused, lead1 keeps its grant: it reads w1's question, answers it, accepts T-2 and finishes T-1.
+    let (code, _, err) = host.run_cf4(&["inbox"], &[("CF4_MEMBER", &lead1_grant)], "").await;
+    assert_eq!(code, 0, "lead1 inbox after the refusals failed: {err}");
+    let lead1_unread = || {
+        let ledger = Ledger::open_beside_its_host(&host.ledger_path).unwrap();
+        let lead1 = ledger.member_by_name(1, "lead1").unwrap().unwrap();
+        (ledger.unanswered_questions_to(lead1.id).unwrap(), ledger.unread_for_member(lead1.id).unwrap())
     };
-    let (code, _, err) =
-        host.run_cf4(&["answer", &format!("m-{q_id}"), "Use EdDSA"], &[("CF4_MEMBER", &lead2_grant)], "").await;
-    assert_eq!(code, 0, "lead2 answer failed: {err}");
-    // Mid-turn finish refusal unlocks same-turn inbox read so w1 can read lead2's answer.
+    let (questions, _) = lead1_unread();
+    assert_eq!(questions.len(), 1);
+    let (code, _, err) = host
+        .run_cf4(&["answer", &format!("m-{}", questions[0].id), "Use EdDSA"], &[("CF4_MEMBER", &lead1_grant)], "")
+        .await;
+    assert_eq!(code, 0, "lead1 answer failed: {err}");
+    // Mid-turn finish refusal unlocks same-turn inbox read so w1 can read lead1's answer.
     for attempt in 0..4 {
         let (code, _, err) =
             host.run_cf4(&["task", "finish", "Implemented EdDSA helper"], &[("CF4_MEMBER", &w1_grant)], "").await;
@@ -588,11 +641,28 @@ async fn coordinator_removal_handover_and_offline_chief_recovery_over_real_host(
         let (code, _, err) = host.run_cf4(&["inbox"], &[("CF4_MEMBER", &w1_grant)], "").await;
         assert_eq!(code, 0, "w1 inbox failed: {err}");
     }
-    let (code, _, err) = host.run_cf4(&["task", "accept", "T-2"], &[("CF4_MEMBER", &lead2_grant)], "").await;
-    assert_eq!(code, 0, "lead2 accept failed: {err}");
+    let (code, _, err) = host.run_cf4(&["task", "accept", "T-2"], &[("CF4_MEMBER", &lead1_grant)], "").await;
+    assert_eq!(code, 0, "lead1 accept failed: {err}");
     let (code, _, err) =
-        host.run_cf4(&["task", "finish", "T-1", "Auth complete"], &[("CF4_MEMBER", &lead2_grant)], "").await;
-    assert_eq!(code, 0, "lead2 finish T-1 failed: {err}");
+        host.run_cf4(&["task", "finish", "T-1", "Auth complete"], &[("CF4_MEMBER", &lead1_grant)], "").await;
+    assert_eq!(code, 0, "lead1 finish T-1 failed: {err}");
+    // w1's result of T-2, accepted, is all that is unread on lead1. Its stand-in never ends a turn,
+    // so it is read here, as lead1's next turn would read it: nothing of lead1's then goes to the
+    // Chief ahead of T-1's result.
+    {
+        let (_, unread) = lead1_unread();
+        assert_eq!(unread.iter().map(|m| (m.kind, m.task_id)).collect::<Vec<_>>(), [(MessageKind::Result, Some(2))]);
+        let ids: Vec<i64> = unread.iter().map(|m| m.id).collect();
+        Ledger::open_beside_its_host(&host.ledger_path).unwrap().mark_read(&ids, 1).unwrap();
+        assert!(lead1_unread().1.is_empty());
+    }
+
+    // Free now: lead1 is fired, nothing handed over, and its revoked grant is refused.
+    let (code, out, err) = host.run_cf4(&["team", "remove", "lead1"], &[], "").await;
+    assert_eq!(code, 0, "remove free lead1 failed: {err}");
+    assert_eq!(out, "lead1 is taken off the team.\n");
+    let (code, _, _) = host.run_cf4(&["say", "person", "still alive?"], &[("CF4_MEMBER", &lead1_grant)], "").await;
+    assert_ne!(code, 0, "departed coordinator's grant must be rejected");
 
     // Restart the host completely while chief is still stopped with T-1's feature result pending (`LEAD-11`).
     drop(client);

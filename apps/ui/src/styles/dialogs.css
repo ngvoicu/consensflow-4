@@ -553,6 +553,21 @@ dialog.dialog-wide > .dialog-form > .dialog-actions {
 /* What the board refused, said under what the person typed. */
 .dialog-refusal { margin: 0; font-size: 12px; color: var(--danger); overflow-wrap: anywhere; }
 .dialog-note { margin: 0; font-size: 12px; color: var(--muted); }
+/* Projects in one folder: said where the folder is named, and in amber where a specs folder is shared. */
+.dialog-note.shared-folder-note,
+.specs-shared-warning {
+  max-width: 96ch;
+  padding: 8px 12px;
+  border: 1px solid var(--line-soft);
+  border-left: 2px solid var(--violet);
+  border-radius: 8px;
+  background: var(--ink);
+  line-height: 1.5;
+}
+/* What is shared, then the way out of it on a line of its own. */
+.specs-shared-warning { display: grid; gap: 4px; justify-items: start; border-left-color: var(--amber); }
+.specs-shared-warning strong { color: var(--amber); }
+:is(.shared-folder-note, .specs-shared-warning) code { font: 11.5px var(--mono); }
 
 .icon-button { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; padding: 0; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: var(--muted); cursor: pointer; }
 .icon-button:hover:not(:disabled) { color: var(--text); border-color: var(--muted); }

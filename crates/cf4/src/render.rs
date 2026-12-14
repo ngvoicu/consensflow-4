@@ -4,8 +4,8 @@ use std::fmt::Write as _;
 
 use cf_base::time::{Clock as _, SystemClock};
 use cf_engine::text::{
-    board_link_action, board_link_reason, board_link_state, from_the_person, global_rules_changed_body, guidance_for,
-    older_board_link_reason, reread_role_brief, start_waits_for_an_end, Channel,
+    and_list, board_link_action, board_link_reason, board_link_state, from_the_person, global_rules_changed_body,
+    guidance_for, older_board_link_reason, reread_role_brief, start_waits_for_an_end, Channel,
 };
 use cf_proto::board::{BackupHold, HeldWhy, BOARD, PERSON};
 use cf_proto::{
@@ -24,15 +24,17 @@ struct Reader {
     person: bool,
     /// Whether this reader may be shown how to read a screen.
     screen: bool,
+    /// The team member's role; none for the person.
+    role: Option<MemberRole>,
 }
 
 impl Reader {
-    const PERSON: Self = Self { person: true, screen: true };
+    const PERSON: Self = Self { person: true, screen: true, role: None };
 
     fn of(caller_role: Option<MemberRole>, _channel: Channel) -> Self {
         match caller_role {
             None => Self::PERSON,
-            Some(_) => Self { person: false, screen: false },
+            Some(role) => Self { person: false, screen: false, role: Some(role) },
         }
     }
 
@@ -720,6 +722,61 @@ fn route_line(task: &TaskView, now_ms: u64) -> Option<String> {
     })
 }
 
+/// Why a task before dispatch that needs a cancelled task cannot start, with what else it needs,
+/// in place of the route line that would say it waits on that task (`BCC-04`); then, where `task
+/// show` said who owns it,
+/// the next step `reader` may take in `channel`: the person or its owner edits its needs or
+/// cancels it, a Chief that does not own it may cancel it, and anyone else is told whose it is.
+fn cancelled_needs_lines(task: &TaskView, channel: Channel, reader: Reader) -> String {
+    let id = &task.id;
+    let cancelled = &task.cancelled_needs;
+    let (were, them) = if cancelled.len() == 1 { ("was", "it") } else { ("were", "them") };
+    let mut out =
+        format!("{} {were} cancelled, and {id} cannot start while it still needs {them}.", and_list(cancelled));
+    // Its other needs, whether met or not: a view does not say how each stands.
+    let others: Vec<String> = task.needs.iter().flatten().filter(|need| !cancelled.contains(need)).cloned().collect();
+    if !others.is_empty() {
+        let _ = write!(out, " It also needs {}.", and_list(&others));
+    }
+    out.push('\n');
+    let Some(owner) = &task.owner else {
+        return out;
+    };
+    let cancel = match channel {
+        Channel::Cli => format!("cf4 task cancel {id}"),
+        Channel::Mcp => format!("call `task_cancel` with `task_id: \"{id}\"`"),
+    };
+    if reader.person || task.caller_owns {
+        let edit = match channel {
+            Channel::Cli => {
+                let kept = if others.is_empty() { "none".to_owned() } else { others.join(",") };
+                format!("cf4 task edit {id} --needs {kept} (name a replacement in --needs too, if one is needed)")
+            }
+            Channel::Mcp => {
+                let kept: Vec<String> = others.iter().map(|need| format!("\"{need}\"")).collect();
+                format!(
+                    "call `task_edit` with `task_id: \"{id}\"` and `needs: [{}]` (name a replacement in `needs` too, \
+                     if one is needed)",
+                    kept.join(", ")
+                )
+            }
+        };
+        let _ = writeln!(out, "To go on without {them}: {edit}. Or cancel {id}: {cancel}.");
+        return out;
+    }
+    // Who decides on it, as an agent says it: the person is the user. Any Chief may cancel a task.
+    let who = match owner.as_str() {
+        PERSON => "Its owner, the user,".to_owned(),
+        owner => format!("Its owner, {owner}, or the user"),
+    };
+    if reader.role == Some(MemberRole::Chief) {
+        let _ = writeln!(out, "{who} may edit its needs. You may cancel {id}: {cancel}.");
+    } else {
+        let _ = writeln!(out, "{who} may edit its needs or cancel it.");
+    }
+    out
+}
+
 /// The board as the person reads it on the command line.
 pub fn board(view: &BoardView) -> String {
     board_for(view, None, Channel::Cli)
@@ -1145,6 +1202,7 @@ fn changes_a_task(call: &BoardCall) -> bool {
         call,
         BoardCall::TaskNew { .. }
             | BoardCall::TaskAssign { .. }
+            | BoardCall::TaskEdit { .. }
             | BoardCall::TaskFinish { .. }
             | BoardCall::TaskAccept { .. }
             | BoardCall::TaskRework { .. }
@@ -1295,6 +1353,7 @@ fn log_text(messages: &[MessageView]) -> String {
 fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardReply, now_ms: u64) -> String {
     match reply {
         BoardReply::Heard => String::new(),
+        BoardReply::TeamNews { news, .. } => news.clone().unwrap_or_default(),
         BoardReply::ForYou { messages } if messages.is_empty() => "Nothing was written to you here.\n".to_owned(),
         BoardReply::ForYou { messages } => {
             messages.iter().map(|m| message_for(channel, m)).collect::<Vec<_>>().join("\n---\n")
@@ -1316,15 +1375,23 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
         BoardReply::Projects { projects } if projects.is_empty() => {
             "No projects yet. Add the folder you are in with: cf4 project add\n".to_owned()
         }
-        // The short name first: it is what `--project` takes.
-        BoardReply::Projects { projects } => projects.iter().fold(String::new(), |mut out, p| {
-            let _ = write!(out, "{}  {}  {}", p.slug, p.name, p.dir);
-            if let Some(description) = &p.description {
-                let _ = write!(out, "  {description}");
+        // The short name first: it is what `--project` takes. Where projects share a folder, the
+        // folder names none of them, and the list says so once.
+        BoardReply::Projects { projects } => {
+            let mut out = projects.iter().fold(String::new(), |mut out, p| {
+                let _ = write!(out, "{}  {}  {}", p.slug, p.name, p.dir);
+                if let Some(description) = &p.description {
+                    let _ = write!(out, "  {description}");
+                }
+                out.push('\n');
+                out
+            });
+            let mut dirs = std::collections::HashSet::new();
+            if !projects.iter().all(|p| dirs.insert(p.dir.as_str())) {
+                out.push_str("Projects that share a folder are told apart by short name: pass --project <slug>.\n");
             }
-            out.push('\n');
             out
-        }),
+        }
         BoardReply::Project { project } => {
             format!("Project {} ({}) is at {}.\n", project.name, project.slug, project.dir)
         }
@@ -1502,7 +1569,10 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
                     let _ = writeln!(out, "Needs: {}", needs.join(", "));
                 }
             }
-            if let Some(route) = route_line(task, now_ms) {
+            let before_dispatch = matches!(task.state, TaskState::Backlog | TaskState::Lined);
+            if before_dispatch && !task.cancelled_needs.is_empty() {
+                out.push_str(&cancelled_needs_lines(task, channel, reader));
+            } else if let Some(route) = route_line(task, now_ms) {
                 let _ = writeln!(out, "{route}");
             }
             // A task held or blocked after a refusal may be given to another member (`QM-10`).
@@ -1711,6 +1781,37 @@ mod tests {
             unreached: false,
             revision: None,
         }
+    }
+
+    /// `MPSF-04`: the list is as before where each project has a folder of its own; where two
+    /// share one, it says once that the short name tells them apart.
+    #[test]
+    fn a_project_list_says_how_projects_that_share_a_folder_are_told_apart() {
+        let project = |slug: &str, dir: &str, description: Option<&str>| ProjectView {
+            slug: slug.to_owned(),
+            name: slug.to_uppercase(),
+            dir: dir.to_owned(),
+            description: description.map(str::to_owned),
+            paused: false,
+            specs: None,
+            inbox_for_you: None,
+        };
+        let apart = reply(&BoardReply::Projects {
+            projects: vec![project("alpha", "/work/a", Some("first")), project("beta", "/work/b", None)],
+        });
+        assert_eq!(apart, "alpha  ALPHA  /work/a  first\nbeta  BETA  /work/b\n");
+        let shared = reply(&BoardReply::Projects {
+            projects: vec![
+                project("alpha", "/work/a", None),
+                project("beta", "/work/a", None),
+                project("gamma", "/work/a/sub", None),
+            ],
+        });
+        assert_eq!(
+            shared,
+            "alpha  ALPHA  /work/a\nbeta  BETA  /work/a\ngamma  GAMMA  /work/a/sub\n\
+             Projects that share a folder are told apart by short name: pass --project <slug>.\n"
+        );
     }
 
     /// `T-606`: a Counsel's draft, first written or written again, says its id, that it still
@@ -2086,6 +2187,9 @@ mod tests {
                 slot_wait: None,
                 answer_queued: false,
                 refusal: None,
+                cancelled_needs: Vec::new(),
+                owner: None,
+                caller_owns: false,
                 result: None,
                 changed_at_ms: 0,
                 checked: None,
@@ -2150,6 +2254,9 @@ mod tests {
             slot_wait: None,
             answer_queued: false,
             refusal: None,
+            cancelled_needs: Vec::new(),
+            owner: None,
+            caller_owns: false,
             result: None,
             changed_at_ms: 0,
             checked: None,
@@ -2209,6 +2316,9 @@ mod tests {
             slot_wait: None,
             answer_queued: false,
             refusal: None,
+            cancelled_needs: Vec::new(),
+            owner: None,
+            caller_owns: false,
             result: None,
             changed_at_ms: 0,
             checked: None,
@@ -2282,6 +2392,9 @@ mod tests {
             slot_wait: Some(cf_proto::SlotWait::Resting { member: "r1".to_owned(), until_ms: None }),
             answer_queued: false,
             refusal: None,
+            cancelled_needs: Vec::new(),
+            owner: None,
+            caller_owns: false,
             result: None,
             changed_at_ms: 0,
             checked: None,
@@ -2413,6 +2526,9 @@ mod tests {
             slot_wait: None,
             answer_queued: false,
             refusal: None,
+            cancelled_needs: Vec::new(),
+            owner: None,
+            caller_owns: false,
             result: Some("THE WHOLE RESULT".to_owned()),
             changed_at_ms: 0,
             checked: None,
@@ -2487,6 +2603,7 @@ mod tests {
                 for_feature: None,
             },
             BoardCall::TaskAssign { task_id: "T-1".to_owned(), member: "w1".to_owned() },
+            BoardCall::TaskEdit { task_id: "T-1".to_owned(), brief: Some("b".to_owned()), needs: None },
             BoardCall::TaskFinish { task_id: None, result: "r".to_owned() },
             BoardCall::TaskAccept { task_id: "T-1".to_owned() },
             BoardCall::TaskRework { task_id: "T-1".to_owned(), note: "n".to_owned() },
@@ -2501,6 +2618,143 @@ mod tests {
                     !compact.contains("THE WHOLE BRIEF") && !compact.contains("THE WHOLE RESULT"),
                     "{call:?}: {compact}"
                 );
+            }
+        }
+    }
+
+    /// T-2, in w1's line, needing T-1 (cancelled) and T-3, as `task show` gives it to a caller
+    /// that does or does not own it, `lead1` owning it.
+    fn blocked_on_a_cancelled_need(caller_owns: bool) -> TaskView {
+        TaskView {
+            id: "T-2".to_owned(),
+            title: "Depends".to_owned(),
+            brief: "The brief.".to_owned(),
+            state: TaskState::Lined,
+            result: None,
+            parent_feature_id: None,
+            needs: Some(vec!["T-1".to_owned(), "T-3".to_owned()]),
+            cancelled_needs: vec!["T-1".to_owned()],
+            owner: Some("lead1".to_owned()),
+            caller_owns,
+            ..a_task()
+        }
+    }
+
+    fn shown_as(role: Option<MemberRole>, channel: Channel, task: &TaskView) -> String {
+        let call = BoardCall::TaskShow { task_id: Some(task.id.clone()) };
+        reply_for_call(channel, role, &call, &BoardReply::Task { task: task.clone() })
+    }
+
+    /// `BCC-A4`: task detail says a cancelled need is why a task before dispatch cannot start,
+    /// never that it waits on it, and the next step its reader may take: the person and its owner
+    /// edit its needs (keeping the others) or cancel it, in their channel's words; a Chief that does
+    /// not own it may cancel it; any other reader is told whose it is, with no command to change it.
+    #[test]
+    fn task_detail_explains_a_cancelled_need_and_the_next_step_its_reader_may_take() {
+        let head = "T-2  in line  w1  Depends  (needs T-1, T-3)\nNeeds: T-1, T-3\n\
+                    T-1 was cancelled, and T-2 cannot start while it still needs it. It also needs T-3.\n";
+        let cli_edit =
+            "To go on without it: cf4 task edit T-2 --needs T-3 (name a replacement in --needs too, if one is \
+                        needed). Or cancel T-2: cf4 task cancel T-2.\n";
+        let mcp_edit = "To go on without it: call `task_edit` with `task_id: \"T-2\"` and `needs: [\"T-3\"]` (name a \
+                        replacement in `needs` too, if one is needed). Or cancel T-2: call `task_cancel` with \
+                        `task_id: \"T-2\"`.\n";
+        let whole = |steps: &str| format!("{head}{steps}The brief.\n");
+
+        // The person, whoever owns it; and a Chief or a lead that owns it.
+        let not_owned = blocked_on_a_cancelled_need(false);
+        let owned = blocked_on_a_cancelled_need(true);
+        assert_eq!(shown_as(None, Channel::Cli, &not_owned), whole(cli_edit));
+        for role in [MemberRole::Chief, MemberRole::Lead] {
+            assert_eq!(shown_as(Some(role), Channel::Cli, &owned), whole(cli_edit), "{role:?}");
+            assert_eq!(shown_as(Some(role), Channel::Mcp, &owned), whole(mcp_edit), "{role:?}");
+        }
+        // A Chief that does not own it may cancel it, not edit it.
+        assert_eq!(
+            shown_as(Some(MemberRole::Chief), Channel::Cli, &not_owned),
+            whole("Its owner, lead1, or the user may edit its needs. You may cancel T-2: cf4 task cancel T-2.\n")
+        );
+        assert_eq!(
+            shown_as(Some(MemberRole::Chief), Channel::Mcp, &not_owned),
+            whole("Its owner, lead1, or the user may edit its needs. You may cancel T-2: call `task_cancel` with `task_id: \"T-2\"`.\n")
+        );
+        // Another lead, a worker, Counsel: whose it is, and nothing to run.
+        for role in [MemberRole::Lead, MemberRole::Worker, MemberRole::Counsel] {
+            for channel in [Channel::Cli, Channel::Mcp] {
+                let shown = shown_as(Some(role), channel, &not_owned);
+                assert_eq!(
+                    shown,
+                    whole("Its owner, lead1, or the user may edit its needs or cancel it.\n"),
+                    "{role:?}"
+                );
+            }
+        }
+        // Owned by the person, as an agent reads it.
+        let the_users = TaskView { owner: Some(PERSON.to_owned()), ..not_owned.clone() };
+        assert!(shown_as(Some(MemberRole::Worker), Channel::Cli, &the_users)
+            .contains("\nIts owner, the user, may edit its needs or cancel it.\n"));
+        assert!(shown_as(Some(MemberRole::Chief), Channel::Cli, &the_users)
+            .contains("\nIts owner, the user, may edit its needs. You may cancel T-2: cf4 task cancel T-2.\n"));
+        // Never "It waits on T-1", for anyone.
+        for role in [None, Some(MemberRole::Chief), Some(MemberRole::Lead), Some(MemberRole::Worker)] {
+            assert!(!shown_as(role, Channel::Cli, &owned).contains("It waits on"), "{role:?}");
+        }
+    }
+
+    /// `BCC-A4`: a backlog task, which has no route line, is explained alike; with every need
+    /// cancelled it is cleared with `none` (`[]`), and two are said as two. Where nothing said who
+    /// owns it (a reply other than `task show`), the reason alone is given; a task given out already
+    /// is not explained, as it is not held by its needs; and the board itself reads as before.
+    #[test]
+    fn a_backlog_task_and_several_cancelled_needs_are_explained_and_the_board_is_unchanged() {
+        let backlog = TaskView {
+            state: TaskState::Backlog,
+            assignee: None,
+            needs: Some(vec!["T-1".to_owned(), "T-4".to_owned()]),
+            cancelled_needs: vec!["T-1".to_owned(), "T-4".to_owned()],
+            ..blocked_on_a_cancelled_need(true)
+        };
+        let shown = shown_as(None, Channel::Cli, &backlog);
+        assert_eq!(
+            shown,
+            "T-2  backlog  nobody  Depends\nNeeds: T-1, T-4\nT-1 and T-4 were cancelled, and T-2 cannot start while it \
+             still needs them.\nTo go on without them: cf4 task edit T-2 --needs none (name a replacement in --needs \
+             too, if one is needed). Or cancel T-2: cf4 task cancel T-2.\nThe brief.\n"
+        );
+        assert!(
+            shown_as(Some(MemberRole::Lead), Channel::Mcp, &backlog).contains("and `needs: []` (name a replacement")
+        );
+
+        // Not from `task show` (an assign moving it, a reply read whole): no owner said, so the
+        // reason alone.
+        let unowned = TaskView { owner: None, ..blocked_on_a_cancelled_need(false) };
+        let moved = BoardCall::TaskAssign { task_id: "T-2".to_owned(), member: "w1".to_owned() };
+        let reply = BoardReply::Task { task: unowned.clone() };
+        for shown in
+            [reply_for_call(Channel::Cli, Some(MemberRole::Chief), &moved, &reply), reply_for(Channel::Mcp, &reply)]
+        {
+            let reason = "\nT-1 was cancelled, and T-2 cannot start while it still needs it. It also needs T-3.\n";
+            assert!(shown.contains(reason), "{shown}");
+            assert!(!shown.contains("task edit") && !shown.contains("task_edit") && !shown.contains("It waits on"));
+        }
+        // Given out already: as before, with no word of it.
+        let working = TaskView { state: TaskState::Working, ..blocked_on_a_cancelled_need(true) };
+        let plain = TaskView { cancelled_needs: Vec::new(), owner: None, caller_owns: false, ..working.clone() };
+        assert_eq!(shown_as(None, Channel::Cli, &working), shown_as(None, Channel::Cli, &plain));
+
+        // The board reads byte for byte as it did, for the person and for each agent.
+        let board_with = |task: TaskView| BoardView { tasks: vec![task], ..a_board() };
+        let before = TaskView { cancelled_needs: Vec::new(), owner: None, caller_owns: false, ..backlog.clone() };
+        let lined = blocked_on_a_cancelled_need(true);
+        let lined_before = TaskView { cancelled_needs: Vec::new(), owner: None, caller_owns: false, ..lined.clone() };
+        for role in [None, Some(MemberRole::Chief), Some(MemberRole::Lead), Some(MemberRole::Counsel)] {
+            for channel in [Channel::Cli, Channel::Mcp] {
+                let reader = Reader::of(role, channel);
+                for (now, was) in [(&backlog, &before), (&lined, &lined_before)] {
+                    let shown = board_as(&board_with(now.clone()), reader, 0);
+                    assert_eq!(shown, board_as(&board_with(was.clone()), reader, 0), "{role:?} {channel:?}");
+                    assert!(!shown.contains("was cancelled") && !shown.contains("were cancelled"), "{shown}");
+                }
             }
         }
     }
@@ -2818,6 +3072,9 @@ mod tests {
             slot_wait: None,
             answer_queued: false,
             refusal: None,
+            cancelled_needs: Vec::new(),
+            owner: None,
+            caller_owns: false,
             result: None,
             changed_at_ms: 0,
             checked: None,

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use cf_base::env::Env;
 use cf_base::time::SystemClock;
-use cf_engine::{text, Board, BoardError, Caller, GaveUp, Hold, Step, Telling, Trouble, Way};
+use cf_engine::{text, Attention, Board, BoardError, Caller, GaveUp, Hold, Step, Telling, Trouble, Way};
 use cf_harness::{Conversation, DeliveryDoor, Harness, McpServer, MemberLaunch, Named, QuotaScope};
 use cf_ledger::{Ledger, Member, Party, Project};
 use cf_panes::{PaneConfig, PaneHandle, PaneLifecycleEvent};
@@ -32,6 +32,7 @@ mod delivery_loop;
 mod dispatch;
 mod error_streak;
 mod exchange;
+mod exhausted_assignment;
 mod failover;
 mod held_assignment;
 mod held_recovery;
@@ -40,6 +41,7 @@ mod lifecycle;
 mod manual;
 mod member_link;
 mod recovery;
+mod shared_folder;
 mod views;
 use views::{hidden_from, Viewer};
 mod watchers;
@@ -214,6 +216,25 @@ struct EarlyRead {
     next_line: bool,
 }
 
+/// What a standing seat has not been told of its team, as it would be told it now
+/// ([`BoardRuntime::team_news`], `BCC-05`).
+struct TeamNews {
+    /// What it is told.
+    text: String,
+    /// The team it has seen once told it.
+    roster: BTreeMap<String, String>,
+    /// The revision of its role brief as it stands, of which the news says it changed where it did.
+    brief_revision: u64,
+}
+
+/// Team news given to a pane's hook ([`BoardCall::TeamNews`]), told once said to be handed on.
+struct TeamOffer {
+    /// What the hook says back once it handed the news on.
+    revision: String,
+    roster: BTreeMap<String, String>,
+    brief_revision: u64,
+}
+
 struct LivePane {
     pane_id: String,
     /// Opaque revocable per-run grant passed to this terminal as `CF4_MEMBER` (`ARCH-02`).
@@ -249,9 +270,16 @@ struct LivePane {
     /// its role (`role_in_harness`) brings into each session it begins here, current only while
     /// it is `brief_revision` still ([`BoardRuntime::on_session_switched`]).
     launch_revision: u64,
-    /// The team as this pane last saw it, by name: what each member is, compactly
-    /// ([`BoardRuntime::roster_of`]). What changed since is told with its next read (`BFR-08`).
-    roster_snapshot: BTreeMap<String, String>,
+    /// The team as the conversation this pane is in was last told it, by name: what each member
+    /// is, compactly ([`BoardRuntime::roster_of`]). None where it has not been told it yet: a
+    /// launch on a new conversation, a host started anew, a session begun anew in it. What it was
+    /// not told is given before its next turn or with its next read
+    /// ([`BoardRuntime::team_news`], `BFR-08`, `BCC-05`).
+    team_told: Option<BTreeMap<String, String>>,
+    /// What its harness's hook was given to hand to a turn as it starts, not yet said to have been
+    /// handed on (`BCC-05`): told once it is, by this pane's grant. Old once a read tells the team,
+    /// or the next turn's hook or a read finds nothing to tell (the team back to what it was told).
+    team_offered: Option<TeamOffer>,
     /// Whether the agent has read its inbox in this pane. With its first read it is told
     /// the task its member holds, as it stands; and a pane that ends with nothing read did not
     /// do what it was started for.
@@ -914,6 +942,10 @@ struct TerminalSlot {
     changing: Option<lifecycle::ChangeStop>,
     /// The member's last pane, kept so its last screen can still be read.
     ended_pane: Option<String>,
+    /// The conversation a pane here was last in, by name, and the team as it was told it there
+    /// (`BCC-05`): a pane started again by this host on the same conversation has seen that team,
+    /// and is told only what changed since. Forgotten with a session begun anew in it.
+    last_team_told: Option<(String, BTreeMap<String, String>)>,
     failed_starts: u32,
     start_error: Option<String>,
     /// `start_error` says its harness got as far as its prompt and ended, time after time,
@@ -970,10 +1002,27 @@ struct TerminalSlot {
     /// Earliest wall-clock timestamp (ms) when another coordinator attention note may be sent
     /// for this slot (rule B3: at most once per rest window).
     attention_until_ms: Option<EpochMs>,
+    /// The newest coordinator attention note about this standing seat that no completed turn has
+    /// answered yet ([`BoardRuntime::standing_success`]).
+    open_attention: Option<OpenAttention>,
     /// The launch folder a start of this terminal is making and writing, from just before it
     /// is made until the pane is in `live` (which then holds it), or the start failed: no cleanup
     /// deletes it meanwhile ([`BoardRuntime::remove_launch_dir_if_unused`]).
     launching_dir: Option<PathBuf>,
+}
+
+/// A coordinator attention note, and the harness and model of the terminal it was about: a turn
+/// completed on other ones says nothing of those.
+struct OpenAttention {
+    message_id: i64,
+    runs: (String, Option<String>),
+}
+
+impl OpenAttention {
+    /// The harness and model `live` was started on.
+    fn runs_of(live: &LivePane) -> (String, Option<String>) {
+        (live.started_on.0.clone(), live.started_on.1.model.clone())
+    }
 }
 
 /// What a restart of this host would cut now ([`BoardRuntime::update_readiness`], `UPD-17`).
@@ -1041,8 +1090,8 @@ pub struct BoardRuntime {
     /// by itself, and nobody is told of it.
     closing: std::sync::atomic::AtomicBool,
     /// The ends the tests have reported as not confirmed, once each, after they were
-    /// (`tests/teardown.rs`).
-    #[cfg(test)]
+    /// (`tests/teardown.rs`, Unix alone).
+    #[cfg(all(test, unix))]
     unconfirmed_ends: Mutex<Vec<(String, i64)>>,
     /// Each change of a board: which, its number, and whether the list of projects changed
     /// with it.
@@ -1079,9 +1128,10 @@ type CheckedRuns = (Option<String>, Option<String>, Option<String>);
 /// names it, its effort, and the rest of the member's own arguments. Where those arguments
 /// name the model or the effort (given before models were picked from lists), theirs is what
 /// the harness runs on, as they come last: they are read out ([`Harness::own_pick`]), shown
-/// as the member's model and effort, and passed once. Those that would make the harness ask
-/// before it acts, or undo the folder's trust, are dropped: every team member acts without
-/// asking.
+/// as the member's model and effort, and passed once. The rest are kept as they were given,
+/// shown and saved so (`m-3434`): those that would make the harness ask before it acts, or undo
+/// the folder's trust, are dropped from its launch only ([`Harness::drop_fixed`]), as every team
+/// member acts without asking.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RunsOn {
     model: Option<String>,
@@ -1143,6 +1193,18 @@ impl TerminalSlot {
             self.note = None;
         }
         said
+    }
+
+    /// Its pane was told the team as `roster` (`BCC-05`): what it has seen from now, kept with the
+    /// conversation it is in for a start on the same conversation. That is the new one it was
+    /// started on, not written down yet, else `written`, the one written down for it (read before
+    /// `slots()`). Team news its hook was given and has not handed on is now old.
+    fn team_told(&mut self, roster: BTreeMap<String, String>, written: Option<String>) {
+        let Some(live) = self.live.as_mut() else { return };
+        let conversation = live.to_keep.as_ref().map(|(_, _, name)| name.clone()).or(written);
+        self.last_team_told = conversation.map(|name| (name, roster.clone()));
+        live.team_told = Some(roster);
+        live.team_offered = None;
     }
 }
 
@@ -1228,7 +1290,7 @@ impl BoardRuntime {
             error_streaks: ErrorStreaks::default(),
             last_inbox_for_you: Mutex::new(HashMap::new()),
             closing: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             unconfirmed_ends: Mutex::new(Vec::new()),
             changed,
             changes: std::sync::atomic::AtomicU64::new(0),
@@ -1620,27 +1682,64 @@ impl BoardRuntime {
             .collect()
     }
 
-    /// What changed of the team since a standing seat's pane last saw it, told beside what it
-    /// reads (`BFR-08`): a line a member, and the roles staffed now when its role brief changed
-    /// with them. Once told, it is what the pane has seen. The ledger is read before `slots()`.
-    fn team_changed(&self, project: &Project, member: &Member, read: &mut dispatch::InboxRead) -> Option<String> {
+    /// What a standing seat's pane `key` has not been told of the team it may see
+    /// ([`Self::roster_of`]), as it would be told it now, before its next turn or with its next
+    /// read (`BFR-08`, `BCC-05`): the team as it stands where the conversation it is in was told
+    /// none yet, else what changed since, a line a member; and the roles staffed now where its
+    /// role brief changed with them since `brief_revision`, the one it was given (none where it
+    /// was given none yet: its first read brings it). None where nothing is to be told, for a
+    /// member that is no standing seat, or with no pane. Changes nothing: it is what the pane has
+    /// seen once it is told. The ledger is read before `slots()`.
+    fn team_news(
+        &self,
+        project: &Project,
+        member: &Member,
+        key: PaneKey,
+        brief_revision: Option<u64>,
+    ) -> Option<TeamNews> {
+        if !member.standing() {
+            return None;
+        }
         let roster = self.roster_of(project.id, member);
-        let (lines, supports_mcp) = {
+        let (lines, changed, supports_mcp) = {
             let slots = self.slots();
-            let live = slots.get(&read.key)?.live.as_ref()?;
-            (roster_diff(&live.roster_snapshot, &roster), live.supports_mcp)
+            let live = slots.get(&key)?.live.as_ref()?;
+            match &live.team_told {
+                Some(was) => (roster_diff(was, &roster), true, live.supports_mcp),
+                None => {
+                    (roster.iter().map(|(name, line)| format!("@{name}: {line}")).collect(), false, live.supports_mcp)
+                }
+            }
         };
         if lines.is_empty() {
             return None;
         }
         let held = self.roles_held(project.id);
-        let role = self.role_in(member, Some(read.key));
+        let role = self.role_in(member, Some(key));
         let (brief, _) = self.role_brief_for(project, member, role, &held, channel_of(supports_mcp), false);
-        let brief_revision = fnv1a_64(brief.as_bytes());
-        let roles = (read.brief_revision != brief_revision).then_some(held.as_slice());
-        read.roster = Some(roster);
-        read.brief_revision = brief_revision;
-        Some(text::team_changed_body(&lines, roles))
+        let now = fnv1a_64(brief.as_bytes());
+        let roles = brief_revision.is_some_and(|given| given != now).then_some(held.as_slice());
+        let text = if changed { text::team_changed_body(&lines, roles) } else { text::team_now_body(&lines, roles) };
+        Some(TeamNews { text, roster, brief_revision: now })
+    }
+
+    /// The conversation written down for `key`'s terminal, by name ([`TerminalSlot::team_told`]).
+    /// Never with `slots()` held.
+    fn written_conversation(&self, key: PaneKey) -> Option<String> {
+        self.board.ledger().conversation_of(key.member, key.task).ok().flatten().map(|(_, name)| name)
+    }
+
+    /// The conversation of `key`'s terminal was written down after its pane was told the team
+    /// (its harness's record names it as a turn ends, its agent's call or hook names it, or it is
+    /// found on disk): the team it was told is kept with it ([`TerminalSlot::team_told`],
+    /// `BCC-05`). Never with `slots()` held.
+    fn team_told_kept(&self, key: PaneKey) {
+        let written = self.written_conversation(key);
+        let mut slots = self.slots();
+        let Some(slot) = slots.get_mut(&key) else { return };
+        if let Some(roster) = slot.live.as_ref().and_then(|live| live.team_told.clone()) {
+            slot.team_told(roster, written);
+        }
     }
 
     /// Root folder under which ConsensFlow writes shared `integrations/specmint/<harness>/...`
@@ -2308,9 +2407,13 @@ impl BoardRuntime {
     /// use. Never with the ledger in use.
     fn on_session_switched(&self, key: PaneKey, session: &str) {
         let mut slots = self.slots();
-        let Some(live) = slots.get_mut(&key).and_then(|slot| slot.live.as_mut()) else {
-            return;
-        };
+        let Some(slot) = slots.get_mut(&key) else { return };
+        let Some(live) = slot.live.as_mut() else { return };
+        // The new session has been told nothing of the team: it is told the team as it stands
+        // before its next turn, or with its next read (`BCC-05`).
+        live.team_told = None;
+        live.team_offered = None;
+        slot.last_team_told = None;
         live.cancel_first_line();
         live.telling.session_switched(session);
         // The role its harness brings into the new session is the one it was launched with:

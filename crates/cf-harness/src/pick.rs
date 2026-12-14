@@ -9,6 +9,26 @@
 //! order: the host then shows what the harness runs on, and passes the model and the effort
 //! once, as the adapter passes a picked one. A harness given one option twice may refuse to
 //! start (Muse Code refuses a clashing `-c` key), and none is.
+//!
+//! What the adapter sets itself stays in the arguments the member keeps, shown and saved as
+//! the person gave them (`m-3434`): it is dropped from a launch only ([`take_out`] of
+//! [`PickFlags::fixed`]). What the adapter merges with its own ([`PickFlags::merged`]) reaches
+//! the adapter, which takes it up in its launch (`m-3430`).
+
+/// Options of a harness's, by how each takes its value.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Options {
+    /// Options that take a value: `--x v` or `--x=v`.
+    pub valued: &'static [&'static str],
+    /// Options whose value may be left out (Devin's `--export [PATH]`): the next word is the
+    /// option's only where it is no option itself.
+    pub optional: &'static [&'static str],
+    /// Options that take none.
+    pub flags: &'static [&'static str],
+    /// Settings of the harness's [`PickFlags::setting`] (`-c key=value`): the key itself, or one
+    /// inside it (`projects` is also `projects."/p".trust_level`).
+    pub settings: &'static [&'static str],
+}
 
 /// How a harness is told its model and its effort on its command line.
 #[derive(Debug, Clone, Copy, Default)]
@@ -30,14 +50,22 @@ pub struct PickFlags {
     /// name has another colon in it keeps it (`llama3:8b`).
     pub effort_after_model: &'static [&'static str],
     /// What the adapter always sets itself, so that no team member asks before it acts and
-    /// each trusts the project's folder: a member's own option of these is dropped, with its
-    /// value (`fixed`), or alone (`fixed_flags`), as `--x v` or `--x=v`. ConsensFlow 4 has no
-    /// "ask before acting" (the owner, 2026-12-02).
-    pub fixed: &'static [&'static str],
-    pub fixed_flags: &'static [&'static str],
-    /// The settings (`-c key=value`) of the same, dropped likewise: the key itself, or one
-    /// inside it (`projects` drops `projects."/p".trust_level`).
-    pub fixed_settings: &'static [&'static str],
+    /// each trusts the project's folder: a member's own of these is dropped from each launch,
+    /// with its value. ConsensFlow 4 has no "ask before acting" (the owner, 2026-12-02).
+    pub fixed: Options,
+    /// What the adapter merges with its own at a launch (the person's own settings, hooks or
+    /// instructions): the adapter takes it up. Where a member's arguments go along to another
+    /// harness (a Switch), it is dropped with [`PickFlags::fixed`], as the other harness
+    /// reads it otherwise, or not at all.
+    pub merged: Options,
+}
+
+/// One option of a member's own, taken out of its arguments ([`take_out`]): the option, or a
+/// setting's key, and its value, as it was given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Taken {
+    pub name: String,
+    pub value: Option<String>,
 }
 
 /// What a member's own arguments say of its model and effort, and the rest of them.
@@ -63,6 +91,61 @@ fn value_at<'a>(args: &'a [String], at: usize, options: &[&str]) -> Option<(&'a 
     })
 }
 
+/// The option of `options` at `args[at]`, and how many words it took.
+fn option_at(flags: &PickFlags, options: &Options, args: &[String], at: usize) -> Option<(Taken, usize)> {
+    let arg = args[at].as_str();
+    let taken = |name: &str, value: Option<&str>| Taken { name: name.to_owned(), value: value.map(str::to_owned) };
+    for option in options.valued {
+        if let Some((value, took)) = value_at(args, at, &[option]) {
+            return Some((taken(option, Some(value)), took));
+        }
+    }
+    for option in options.optional {
+        if arg == *option {
+            let value = args.get(at + 1).map(String::as_str).filter(|next| !next.starts_with('-'));
+            return Some((taken(option, value), 1 + usize::from(value.is_some())));
+        }
+        if let Some(value) = arg.strip_prefix(option).and_then(|rest| rest.strip_prefix('=')) {
+            return Some((taken(option, Some(value)), 1));
+        }
+    }
+    if let Some(flag) = options.flags.iter().find(|flag| crate::is_option(arg, flag)) {
+        return Some((taken(flag, None), 1));
+    }
+    let (setting, took) = value_at(args, at, flags.setting)?;
+    let (key, value) = setting.split_once('=').unwrap_or((setting, ""));
+    let key = key.trim();
+    let named = |name: &&str| key == *name || key.strip_prefix(name).is_some_and(|inner| inner.starts_with('.'));
+    options.settings.iter().any(named).then(|| (taken(key, Some(value)), took))
+}
+
+/// Takes the options of `options` out of a member's own arguments, each with its value, in
+/// their order, and leaves the rest as they are. What follows a bare `--` is no option, and
+/// stays.
+pub fn take_out(flags: &PickFlags, options: &Options, args: &[String]) -> (Vec<Taken>, Vec<String>) {
+    let end = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
+    let mut taken = Vec::new();
+    let mut rest = Vec::new();
+    let mut at = 0;
+    while at < end {
+        if let Some((option, took)) = option_at(flags, options, &args[..end], at) {
+            taken.push(option);
+            at += took;
+        } else {
+            rest.push(args[at].clone());
+            at += 1;
+        }
+    }
+    rest.extend(args[end..].iter().cloned());
+    (taken, rest)
+}
+
+/// A member's own arguments as a launch passes them on: what the adapter sets itself
+/// ([`PickFlags::fixed`]) is dropped.
+pub fn drop_fixed(flags: &PickFlags, args: &[String]) -> Vec<String> {
+    take_out(flags, &flags.fixed, args).1
+}
+
 /// A setting's value as TOML writes a string, or as it is.
 fn unquoted(value: &str) -> &str {
     for quote in ['"', '\''] {
@@ -74,7 +157,9 @@ fn unquoted(value: &str) -> &str {
 }
 
 /// Reads a member's own arguments for its model and its effort. Where one is named twice,
-/// the last is what the harness takes. What follows a bare `--` is no option, and stays.
+/// the last is what the harness takes. What follows a bare `--` is no option, and stays. An
+/// option the adapter sets itself or merges with its own stays too, with its value, which is
+/// never read as a model or an effort.
 pub fn own_pick(flags: &PickFlags, args: &[String]) -> OwnPick {
     let end = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
     let mut model = None;
@@ -96,10 +181,11 @@ pub fn own_pick(flags: &PickFlags, args: &[String]) -> OwnPick {
             provider_at.push(rest.len());
             rest.extend(args[at..at + took].iter().cloned());
             at += took;
-        } else if let Some((_, took)) = value_at(&args[..end], at, flags.fixed) {
+        } else if let Some((_, took)) = option_at(flags, &flags.fixed, &args[..end], at)
+            .or_else(|| option_at(flags, &flags.merged, &args[..end], at))
+        {
+            rest.extend(args[at..at + took].iter().cloned());
             at += took;
-        } else if flags.fixed_flags.iter().any(|flag| crate::is_option(&args[at], flag)) {
-            at += 1;
         } else if let Some((setting, took)) = value_at(&args[..end], at, flags.setting) {
             let (key, value) = setting.split_once('=').unwrap_or((setting, ""));
             let key = key.trim();
@@ -107,12 +193,6 @@ pub fn own_pick(flags: &PickFlags, args: &[String]) -> OwnPick {
                 model = Some(unquoted(value.trim()).to_owned());
             } else if flags.effort_setting == Some(key) {
                 effort = Some(unquoted(value.trim()).to_owned());
-            } else if flags
-                .fixed_settings
-                .iter()
-                .any(|fixed| key == *fixed || key.strip_prefix(fixed).is_some_and(|inner| inner.starts_with('.')))
-            {
-                // Dropped: the adapter sets it itself.
             } else {
                 rest.extend(args[at..at + took].iter().cloned());
             }
@@ -162,15 +242,54 @@ mod tests {
         model_setting: Some("model"),
         effort_setting: Some("model_reasoning_effort"),
         effort_after_model: &["low", "high"],
-        fixed: &["--mode"],
-        fixed_flags: &["--yolo"],
-        fixed_settings: &["approval_policy"],
+        fixed: Options {
+            valued: &["--mode"],
+            optional: &["--trust"],
+            flags: &["--yolo"],
+            settings: &["approval_policy"],
+        },
+        merged: Options { valued: &["--settings"], optional: &["--export"], flags: &["-na"], settings: &["hooks"] },
     };
 
     #[test]
-    fn what_the_adapter_sets_itself_is_dropped_with_its_value_and_the_rest_stays() {
-        let read = own_pick(&FLAGS, &words("--keep --mode ask --yolo -c approval_policy=never --mode=plan -c x=1 --yolo=1 -c approval_policy.inner=1 -c approval_policy_x=1 -- --mode ask"));
-        assert_eq!(read.rest, words("--keep -c x=1 -c approval_policy_x=1 -- --mode ask"));
+    fn what_the_adapter_sets_itself_is_kept_and_dropped_from_a_launch_only_with_its_value() {
+        let own = words("--keep --mode ask --yolo -c approval_policy=never --mode=plan -c x=1 --yolo=1 -c approval_policy.inner=1 -c approval_policy_x=1 -- --mode ask");
+        // Kept as the person gave it (`m-3434`).
+        assert_eq!(own_pick(&FLAGS, &own).rest, own);
+        assert_eq!(drop_fixed(&FLAGS, &own), words("--keep -c x=1 -c approval_policy_x=1 -- --mode ask"));
+    }
+
+    #[test]
+    fn an_option_whose_value_may_be_left_out_takes_the_next_word_only_where_it_is_no_option() {
+        // `m-3430` L6: `--trust` took `--mode`, and `plan` was left as a stray word.
+        assert_eq!(drop_fixed(&FLAGS, &words("--trust --mode plan --keep")), words("--keep"));
+        assert_eq!(drop_fixed(&FLAGS, &words("--trust false --keep --trust=true --trust")), words("--keep"));
+        let read = own_pick(&FLAGS, &words("--export --model m --export out.json"));
+        assert_eq!(read.model.as_deref(), Some("m"));
+        assert_eq!(read.rest, words("--export --export out.json"));
+    }
+
+    #[test]
+    fn what_the_adapter_merges_is_taken_out_with_its_value_in_its_order() {
+        let own = words(
+            "--settings a.json --keep -na --export -c hooks.Stop=[] --settings={} -c x=1 --export out -- --settings b",
+        );
+        let (taken, rest) = take_out(&FLAGS, &FLAGS.merged, &own);
+        let named = |name: &str, value: Option<&str>| Taken { name: name.to_owned(), value: value.map(str::to_owned) };
+        assert_eq!(
+            taken,
+            [
+                named("--settings", Some("a.json")),
+                named("-na", None),
+                named("--export", None),
+                named("hooks.Stop", Some("[]")),
+                named("--settings", Some("{}")),
+                named("--export", Some("out")),
+            ]
+        );
+        assert_eq!(rest, words("--keep -c x=1 -- --settings b"));
+        // Kept by the launch, which leaves it to the adapter.
+        assert_eq!(drop_fixed(&FLAGS, &own), own);
     }
 
     #[test]
@@ -203,7 +322,6 @@ mod tests {
         assert_eq!((read.model.as_deref(), read.effort.as_deref()), (Some("o3"), Some("low")));
         assert_eq!(read.rest, ["-c", "sandbox=x"]);
     }
-
     #[test]
     fn nothing_after_a_bare_double_dash_is_read() {
         let read = own_pick(&FLAGS, &words("--verbose -- --model m"));

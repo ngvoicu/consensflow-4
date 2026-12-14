@@ -192,6 +192,7 @@ describe("CF3-style History viewer (A2-17)", () => {
             lit={false}
             collapsed={false}
             autoRailed={false}
+            foldsTo="left"
             reveal={null}
             onToggle={() => undefined}
             onFocusColumn={() => undefined}

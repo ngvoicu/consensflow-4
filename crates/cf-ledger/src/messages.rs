@@ -2,7 +2,7 @@
 
 use rusqlite::{params, OptionalExtension};
 
-use crate::schema::{kind_text, message_row, ms, CLOSED_WITH_ITS_TASK, MESSAGE_COLS};
+use crate::schema::{kind_text, message_row, ms, CLOSED_WITH_ITS_TASK, HISTORY_MESSAGE_COLS, MESSAGE_COLS};
 use crate::{Ledger, LedgerError, Message, NewMessage, Party};
 
 impl Ledger {
@@ -53,6 +53,12 @@ impl Ledger {
 
     pub fn message(&self, id: i64) -> Result<Option<Message>, LedgerError> {
         self.one(&format!("SELECT {MESSAGE_COLS} FROM messages WHERE id = ?1"), [id], message_row)
+    }
+
+    /// One message as its history reads it: about its task even once the task is deleted
+    /// (`archived_task_id`). For showing it, never for delivering, reading or answering it.
+    pub fn history_message(&self, id: i64) -> Result<Option<Message>, LedgerError> {
+        self.one(&format!("SELECT {HISTORY_MESSAGE_COLS} FROM messages WHERE id = ?1"), [id], message_row)
     }
 
     /// Writes down that somebody was told a message did not get to its member, or that it
@@ -198,10 +204,30 @@ impl Ledger {
         )
     }
 
-    /// One page of a project's messages, newest first, optionally restricted to `task_id`
-    /// and to messages older than `before_id` (exclusive). The caller reverses the visible
-    /// page to oldest-first.
-    pub fn messages_page(
+    /// Every message about a task on the board, to anyone, oldest first.
+    pub fn task_messages(&self, task_id: i64) -> Result<Vec<Message>, LedgerError> {
+        self.many(
+            &format!("SELECT {MESSAGE_COLS} FROM messages WHERE task_id = ?1 ORDER BY id"),
+            [task_id],
+            message_row,
+        )
+    }
+
+    /// Every message of a project, to anyone, oldest first, as its history reads them (see
+    /// [`Ledger::history_message`]).
+    pub fn history_of(&self, project_id: i64) -> Result<Vec<Message>, LedgerError> {
+        self.many(
+            &format!("SELECT {HISTORY_MESSAGE_COLS} FROM messages WHERE project_id = ?1 ORDER BY id"),
+            [project_id],
+            message_row,
+        )
+    }
+
+    /// One page of a project's messages as its history reads them (see
+    /// [`Ledger::history_message`]), newest first: optionally only those about `task_id`,
+    /// deleted since or not, and only those older than `before_id` (exclusive). The caller
+    /// reverses the visible page to oldest-first.
+    pub fn history_page(
         &self,
         project_id: i64,
         task_id: Option<i64>,
@@ -209,23 +235,25 @@ impl Ledger {
         limit: usize,
     ) -> Result<Vec<Message>, LedgerError> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        // A query of its own for each, so that each is read by its index: a page by task by
+        // `messages_of_project_task`, written as that index has it.
         match (task_id, before_id) {
             (None, None) => self.many(
-                &format!("SELECT {MESSAGE_COLS} FROM messages WHERE project_id = ?1 ORDER BY id DESC LIMIT ?2"),
+                &format!("SELECT {HISTORY_MESSAGE_COLS} FROM messages WHERE project_id = ?1 ORDER BY id DESC LIMIT ?2"),
                 params![project_id, limit],
                 message_row,
             ),
             (Some(task_id), None) => self.many(
                 &format!(
-                    "SELECT {MESSAGE_COLS} FROM messages WHERE project_id = ?1 AND task_id = ?2 \
-                     ORDER BY id DESC LIMIT ?3"
+                    "SELECT {HISTORY_MESSAGE_COLS} FROM messages \
+                     WHERE project_id = ?1 AND coalesce(task_id, archived_task_id) = ?2 ORDER BY id DESC LIMIT ?3"
                 ),
                 params![project_id, task_id, limit],
                 message_row,
             ),
             (None, Some(before_id)) => self.many(
                 &format!(
-                    "SELECT {MESSAGE_COLS} FROM messages WHERE project_id = ?1 AND id < ?2 \
+                    "SELECT {HISTORY_MESSAGE_COLS} FROM messages WHERE project_id = ?1 AND id < ?2 \
                      ORDER BY id DESC LIMIT ?3"
                 ),
                 params![project_id, before_id, limit],
@@ -233,7 +261,8 @@ impl Ledger {
             ),
             (Some(task_id), Some(before_id)) => self.many(
                 &format!(
-                    "SELECT {MESSAGE_COLS} FROM messages WHERE project_id = ?1 AND task_id = ?2 AND id < ?3 \
+                    "SELECT {HISTORY_MESSAGE_COLS} FROM messages \
+                     WHERE project_id = ?1 AND coalesce(task_id, archived_task_id) = ?2 AND id < ?3 \
                      ORDER BY id DESC LIMIT ?4"
                 ),
                 params![project_id, task_id, before_id, limit],

@@ -243,31 +243,52 @@ fn a_project_is_started_with_its_staff_and_its_chief_at_once_or_not_at_all() {
     let BoardReply::ProjectStarted { project, chief_failed, .. } = *reply else { panic!("{reply:?}") };
     assert_eq!((project.slug.as_str(), project.name.as_str()), ("fresh-start", "Fresh start"));
     assert_eq!(chief_failed, None);
-    let board = || {
+    // `cf4 <args>` as the person, from `cwd`.
+    let cf4_in = |cwd: &Path, args: &[&str]| {
         let done = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")))
-            .args(["--project", "fresh-start", "--json", "board"])
-            .cwd(&scene.root)
+            .args(args.iter().copied())
+            .cwd(cwd)
             .env("CF4_SOCKET", &scene.host.socket)
             .output()
             .unwrap();
-        match serde_json::from_slice::<BoardReply>(&done.stdout).unwrap() {
+        (done.success(), done.stdout, String::from_utf8_lossy(&done.stderr).into_owned())
+    };
+    let board = |project: &str| {
+        let (_, out, _) = cf4_in(&scene.root, &["--project", project, "--json", "board"]);
+        match serde_json::from_slice::<BoardReply>(&out).unwrap() {
             BoardReply::Board { board } => board,
             other => panic!("{other:?}"),
         }
     };
-    let members = board().members;
-    assert_eq!(members.iter().map(|member| member.name.as_str()).collect::<Vec<_>>(), ["chief", "w1"]);
+    let names = |project: &str| board(project).members.into_iter().map(|member| member.name).collect::<Vec<_>>();
+    assert_eq!(names("fresh-start"), ["chief", "w1"]);
     wait(10, "the Chief's terminal to be up", || {
-        board().members.iter().any(|member| member.name == "chief" && member.running)
+        board("fresh-start").members.iter().any(|member| member.name == "chief" && member.running)
     });
     // A worker with no task has nowhere to work yet.
-    assert!(!board().members.iter().any(|member| member.name == "w1" && member.running));
+    assert!(!board("fresh-start").members.iter().any(|member| member.name == "w1" && member.running));
 
-    // The same folder is not started a second time.
-    let again = start(vec![member("chief9", cf_proto::MemberRole::Chief, "scripted")], &folder);
-    let HostResponse::Error { message, .. } = again else { panic!("{again:?}") };
-    assert!(message.contains("is a project already: Fresh start"), "{message}");
-    assert_eq!(board().members.len(), 2);
+    // `MPSF-02`: the same folder started again is another project beside the first, under a
+    // short name of its own, with a Chief of the same name; the first keeps its staff.
+    let again = start(vec![member("chief", Chief, "scripted")], &folder);
+    let HostResponse::Board { reply } = again else { panic!("{again:?}") };
+    let BoardReply::ProjectStarted { project: second, .. } = *reply else { panic!("{reply:?}") };
+    assert_eq!((second.slug.as_str(), second.dir.as_str()), ("fresh-start-2", project.dir.as_str()));
+    assert_eq!(names("fresh-start"), ["chief", "w1"]);
+    assert_eq!(names("fresh-start-2"), ["chief"]);
+    // The folder names neither: from inside it, or written as a path, the call is refused
+    // before anything is done, naming both. Each short name still names its own.
+    let tie =
+        format!("multiple projects share {}: fresh-start, fresh-start-2 — name one with --project <slug>", project.dir);
+    for (cwd, args) in [
+        (&folder, &["board"][..]),
+        (&scene.root, &["--project", "./fresh", "board"][..]),
+        (&scene.root, &["--project", project.dir.as_str(), "task", "new", "Not here"][..]),
+    ] {
+        let (ok, _, why) = cf4_in(cwd, args);
+        assert!(!ok && why.contains(&tie), "{args:?}: {why}");
+    }
+    assert!(board("fresh-start").tasks.is_empty() && board("fresh-start-2").tasks.is_empty());
 }
 
 #[test]

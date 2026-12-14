@@ -139,14 +139,22 @@ pub fn finished_yet_body(features: &[String], to: &str) -> String {
 }
 
 const CANCELLED_BUT: &str = " was cancelled, but ";
-const STILL_NEEDED: &str = " still needs it and will wait until cancelled or reassigned.";
+/// Reassigning a dependent never releases it (`BCC-02`): only editing its needs, or cancelling it.
+const STILL_NEEDED: &str = " still needs it and will wait until cancelled or its dependencies are edited.";
+/// The words boards wrote before `BCC-02`: an unread notice of theirs is still recognised,
+/// refreshed in the words above, and retired.
+const LEGACY_STILL_NEEDED: &str = " still needs it and will wait until cancelled or reassigned.";
 
 pub fn cancelled_still_needed_body(cancelled_label: &str, waiting_deps: &[String]) -> String {
     format!("{cancelled_label}{CANCELLED_BUT}{}{STILL_NEEDED}", and_list(waiting_deps))
 }
 
 pub fn is_cancelled_still_needed_body(body: &str) -> bool {
-    let Some((label, list)) = body.strip_suffix(STILL_NEEDED).and_then(|s| s.split_once(CANCELLED_BUT)) else {
+    let Some((label, list)) = body
+        .strip_suffix(STILL_NEEDED)
+        .or_else(|| body.strip_suffix(LEGACY_STILL_NEEDED))
+        .and_then(|s| s.split_once(CANCELLED_BUT))
+    else {
         return false;
     };
     let task =
@@ -183,7 +191,8 @@ pub fn lead_silent_escalation_body(lead: &str, features: &[String]) -> String {
     )
 }
 
-/// Durable attention alert when a standing seat hits a harness error, auth prompt, or quota refusal (`ARCH-21`).
+/// Durable attention alert when a standing seat is blocked and cannot go on by itself: an auth
+/// prompt, a provider's quota, credit or rate refusal, or a hold no backup took (`ARCH-21`).
 ///
 /// About a lead it goes to the Chief (agent-facing, channel-neutral); about the Chief or Counsel
 /// it goes to the user alone, who reads the `cf4` commands it names.
@@ -211,6 +220,47 @@ pub fn coordinator_attention_body(
              cf4 team switch {name} --harness <harness> --model <model>."
         )
     };
+    attention_body(&head, said, &tail)
+}
+
+/// Durable attention alert when a standing seat's harness error stood that is no provider's
+/// refusal (`ARCH-21`), most often one that failed its turn: what its harness said, word for
+/// word, and how to get it going again. Nothing says it cannot continue, nor that it will by
+/// itself: its work may stay stalled until somebody has it continue.
+///
+/// Sent to whoever [`coordinator_attention_body`] is sent to, in the same voice.
+pub fn coordinator_turn_failed_body(role: MemberRole, name: &str, said: Option<&str>, has_backup: bool) -> String {
+    let who = role_subject(role, name);
+    let head = format!("Coordinator needs attention: {who} hit a harness error, and its work may be stalled.");
+    let tail = if role == MemberRole::Lead {
+        let persists = if has_backup {
+            format!("switch @{name} to its backup, or ask the user to switch its harness or model")
+        } else {
+            "ask the user to switch its harness or model".to_owned()
+        };
+        format!(
+            "Write to @{name} on the board to have it continue or retry, or ask the user to inspect its \
+             terminal. If the error persists, {persists}."
+        )
+    } else {
+        format!(
+            "Open its terminal (cf4 screen {name}) and tell it to continue or retry. If the error persists, \
+             switch its harness/model with: cf4 team switch {name} --harness <harness> --model <model>."
+        )
+    };
+    attention_body(&head, said, &tail)
+}
+
+/// The line added to a coordinator's attention alert once the same terminal, on the same harness
+/// and model, completed a turn after it. It says that alone: not that what it was doing when the
+/// error came was done, nor that it got going again by itself.
+pub fn coordinator_later_turn_line(role: MemberRole, name: &str) -> String {
+    format!("Update: {} later completed a turn.", role_subject(role, name))
+}
+
+/// An attention alert: its first line, what the harness said (quoted, where it said anything),
+/// then what to do.
+fn attention_body(head: &str, said: Option<&str>, tail: &str) -> String {
     match said.map(str::trim).filter(|s| !s.is_empty()) {
         Some(said) => format!("{head}\nWhat its harness said:\n{}\n{tail}", quoted(said)),
         None => format!("{head} {tail}"),
@@ -693,9 +743,21 @@ pub fn ended_at_start_body(ended: &str) -> String {
 /// a line a member (`+` joined, `~` changed, `-` left), and the roles staffed now when its role
 /// brief changed with them.
 pub fn team_changed_body(lines: &[String], roles: Option<&[MemberRole]>) -> String {
+    team_body("The team changed since you last saw it:", lines, roles)
+}
+
+/// Told a standing seat that has not seen its team in the conversation it is in (`BCC-05`): the
+/// team as it may see it now, a line a member (`@name: what it is`), and the roles staffed now
+/// when its role brief changed with them.
+pub fn team_now_body(lines: &[String], roles: Option<&[MemberRole]>) -> String {
+    team_body("Your team as it stands:", lines, roles)
+}
+
+/// `heading` with its lines under it, where there are any, and the roles staffed now, where given.
+fn team_body(heading: &str, lines: &[String], roles: Option<&[MemberRole]>) -> String {
     let mut parts = Vec::new();
     if !lines.is_empty() {
-        parts.push(format!("The team changed since you last saw it:\n{}", lines.join("\n")));
+        parts.push(format!("{heading}\n{}", lines.join("\n")));
     }
     if let Some(roles) = roles {
         let words: Vec<&str> = roles.iter().map(|role| role.word()).collect();

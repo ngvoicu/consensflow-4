@@ -9,7 +9,12 @@ import type { Tier } from "./Tier";
 /**
  * One call on the board. Who may make it is the board's rule, not the caller's claim.
  */
-export type BoardCall = { "call": "projectAdd", dir: string, name: string | null, } | { "call": "projectList" } | { "call": "projectResume" } | { "call": "projectClose" } | { "call": "projectStart", dir: string, name: string | null, members: Array<MemberSpec>, specs?: SpecsOverride, } | { "call": "projectRename", name: string, } | { "call": "projectDescribe", description: string, } | { "call": "projectRemove" } | { "call": "harnesses" } | { "call": "models", harness: string, refresh: boolean, } | { "call": "memberAdd", name: string, role: MemberRole, 
+export type BoardCall = { "call": "projectAdd", dir: string, name: string | null, 
+/**
+ * When true (`cf4 project add --new`), always create a new independent project in `dir`
+ * even if one or more projects already live there.
+ */
+new_project?: boolean, } | { "call": "projectList" } | { "call": "projectResume" } | { "call": "projectClose" } | { "call": "projectStart", dir: string, name: string | null, members: Array<MemberSpec>, specs?: SpecsOverride, } | { "call": "projectRename", name: string, } | { "call": "projectDescribe", description: string, } | { "call": "projectRemove" } | { "call": "harnesses" } | { "call": "models", harness: string, refresh: boolean, } | { "call": "memberAdd", name: string, role: MemberRole, 
 /**
  * For a member that takes tasks: its work tier; standard when none is named.
  */
@@ -104,7 +109,7 @@ after?: string,
  * The lead's feature (`T-<n>`) this task is for: named only by a lead that holds two or
  * more features at once (one sent back beside the one in hand); with one, it is that one.
  */
-for_feature?: string, } | { "call": "taskAssign", task_id: string, member: string, } | { "call": "taskShow", task_id: string | null, } | { "call": "taskAccept", task_id: string, } | { "call": "taskRework", task_id: string, note: string, } | { "call": "taskCheck", task_id: string, what: string, } | { "call": "taskFinish", task_id: string | null, result: string, } | { "call": "taskCancel", task_id: string, reason?: string, } | { "call": "inbox" } | { "call": "forYou" } | { "call": "started" } | { "call": "logPage", task_id?: string, before_id?: string, limit?: number, find?: string, } | { "call": "ask", question: string, task_id: string | null, } | { "call": "answer", message_id: string, body: string, } | { "call": "roleBrief" } | { "call": "taskDelete", task_id: string, } | { "call": "tasksDeleteFinished" } | { "call": "teamNotify" } | { "call": "specsGet" } | { "call": "specsSet", on: boolean, folder: string | null, variant: SpecVariant | null, } | { "call": "projectSpecsSet", on: boolean | null, folder: string | null, variant: SpecVariant | null, } | { "call": "specsTree" } | { "call": "specsFile", path: string, } | { "call": "globalRulesGet" } | { "call": "globalRulesSet", 
+for_feature?: string, } | { "call": "taskAssign", task_id: string, member: string, } | { "call": "taskEdit", task_id: string, brief?: string, needs?: Array<string>, } | { "call": "taskShow", task_id: string | null, } | { "call": "taskAccept", task_id: string, } | { "call": "taskRework", task_id: string, note: string, } | { "call": "taskCheck", task_id: string, what: string, } | { "call": "taskFinish", task_id: string | null, result: string, } | { "call": "taskCancel", task_id: string, reason?: string, } | { "call": "inbox" } | { "call": "forYou" } | { "call": "started" } | { "call": "teamNews", told?: string, } | { "call": "logPage", task_id?: string, before_id?: string, limit?: number, find?: string, } | { "call": "ask", question: string, task_id: string | null, } | { "call": "answer", message_id: string, body: string, } | { "call": "roleBrief" } | { "call": "taskDelete", task_id: string, } | { "call": "tasksDeleteFinished" } | { "call": "teamNotify" } | { "call": "specsGet" } | { "call": "specsSet", on: boolean, folder: string | null, variant: SpecVariant | null, } | { "call": "projectSpecsSet", on: boolean | null, folder: string | null, variant: SpecVariant | null, } | { "call": "specsTree" } | { "call": "specsFile", path: string, } | { "call": "globalRulesGet" } | { "call": "globalRulesSet", 
 /**
  * The block for all roles: left out, it stays as it is; empty, it is cleared.
  */

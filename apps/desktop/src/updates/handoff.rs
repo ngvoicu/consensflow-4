@@ -707,7 +707,11 @@ mod tests {
         let added = person(
             session,
             None,
-            BoardCall::ProjectAdd { dir: dir.to_string_lossy().into_owned(), name: Some(name.into()) },
+            BoardCall::ProjectAdd {
+                dir: dir.to_string_lossy().into_owned(),
+                name: Some(name.into()),
+                new_project: false,
+            },
         )
         .await;
         let BoardReply::Project { project, .. } = added else {

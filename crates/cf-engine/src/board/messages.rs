@@ -1099,7 +1099,7 @@ impl Board {
         let mut visible: Vec<Message> = Vec::new();
         let mut cursor = before_id;
         loop {
-            let raw = self.ledger.messages_page(project.id, task_id, cursor, batch_size)?;
+            let raw = self.ledger.history_page(project.id, task_id, cursor, batch_size)?;
             let raw_len = raw.len();
             let Some(oldest_raw_id) = raw.last().map(|message| message.id) else {
                 break;

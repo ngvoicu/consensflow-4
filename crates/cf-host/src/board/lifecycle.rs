@@ -2049,14 +2049,7 @@ impl BoardRuntime {
                 // Under the board's turn: nothing on disk is looked at for a session it leaves,
                 // which is kept (fail-closed).
                 if let Some((heard, session)) = session_before {
-                    self.keep_the_agents_session(
-                        member,
-                        key,
-                        heard.named,
-                        &heard.runs,
-                        &session,
-                        (heard.used, &ConvCheck::Unchecked),
-                    );
+                    self.keep_the_agents_session(member, key, heard, &session, &ConvCheck::Unchecked);
                 }
                 if wake_requeued {
                     self.wake.notify_one();
@@ -2349,6 +2342,8 @@ impl BoardRuntime {
             .harnesses
             .get(member.harness.as_str())
             .ok_or_else(|| format!("this host has no harness named {}", member.harness))?;
+        // Also where the arguments were set before another board came to the folder.
+        self.check_latest_in_shared_folder(&project.dir, Some(project.id), &member.harness, &member.args)?;
 
         let socket = self.socket_path.to_string_lossy().into_owned();
         let cf4_dir = self.cfg.cf4.parent().unwrap_or(Path::new("/"));
@@ -2400,7 +2395,6 @@ impl BoardRuntime {
         let (brief, placed_specs) =
             self.role_brief_for(&project, member, role_in, &held, channel_of(supports_mcp), true);
         let brief_revision = fnv1a_64(brief.as_bytes());
-        let roster_snapshot = self.roster_of(project.id, member);
         // As the harness itself will resolve it: a folder trusted for the launch is named so.
         let cwd = cf_base::paths::canonical(&place).unwrap_or_else(|_| place.clone());
         // The conversation it comes back to: its own for a member that outlives its tasks (the
@@ -2427,11 +2421,14 @@ impl BoardRuntime {
             })
         };
         let runs = self.runs_on(member);
+        // Its own arguments as they are kept, but for what the adapter sets itself (`m-3434`).
+        let own_args = harness.drop_fixed(&runs.args);
         // The person's own settings, for a harness whose launch carries them along: read now,
-        // never written.
+        // never written. A file the member's own arguments name is the harness's, from `cwd`.
         let own = crate::launch_files::OwnRead::of(
             crate::history::Folders::of(&self.cfg.env)
-                .and_then(|folders| harness.own_settings(&folders.host_env()))
+                .and_then(|folders| harness.own_settings(&folders.host_env(), &own_args))
+                .map(|path| cwd.join(path))
                 .as_deref(),
         );
         // Resolve the harness executable BEFORE calling `harness.launch` so launcher wrappers
@@ -2448,7 +2445,7 @@ impl BoardRuntime {
             conversation,
             model: runs.model.as_deref(),
             effort: runs.effort.as_deref(),
-            args: &runs.args,
+            args: &own_args,
             cwd: &cwd,
             launch_dir: &launch_dir,
             cf4: &self.cfg.cf4,
@@ -2459,6 +2456,9 @@ impl BoardRuntime {
             own_settings: own.as_own(),
             via_batch_shim,
             specmint: placed_specs.as_ref(),
+            // A Chief's, a lead's or a Counsel's own terminal is told what changed of its team
+            // before each turn, where its harness has a hook for it (`BCC-05`).
+            pre_turn: member.standing() && key.task.is_none(),
         });
         let resolved = if spec.program == meta_program {
             pre_resolved.or_else(|| find_program(&self.cfg.env, &spec.program).map(|p| harness.resolve_executable(p)))
@@ -2581,6 +2581,13 @@ impl BoardRuntime {
         };
         let named = conversation.is_some();
         let took_up = kept.filter(|_| spec.conversation != Named::NotKept);
+        // The team this host last told the conversation it takes up, where it does (`BCC-05`): a
+        // new conversation, or one no pane here was told the team in, is told it whole.
+        let team_told = took_up.as_ref().and_then(|took| {
+            let slots = self.slots();
+            let (name, roster) = slots.get(&key)?.last_team_told.as_ref()?;
+            (*name == took.name).then(|| roster.clone())
+        });
         // A conversation taken up: what this terminal is started on is written down with it, to
         // tell the person's own /model in it from the board's at the next reopen.
         if took_up.is_some() {
@@ -2618,7 +2625,8 @@ impl BoardRuntime {
                 role_in_harness: spec.briefed,
                 brief_revision,
                 launch_revision: brief_revision,
-                roster_snapshot,
+                team_told,
+                team_offered: None,
                 has_read: false,
                 healthy_turns: 0,
                 had_person_input: false,

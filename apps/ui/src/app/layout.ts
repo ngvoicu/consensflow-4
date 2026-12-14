@@ -236,6 +236,43 @@ export function resolveColumns(
 }
 
 /**
+ * The side a column folds to: where its rail sits, and where the arrow on its fold points while
+ * it is open (folded, the arrow is turned to where it opens). Away from the columns that stay
+ * open: left with them all to its right, right with them all to its left. Between open columns,
+ * or the only one open (hiding it opens the Board, or for the Board a column to its left),
+ * Counsel and Chief fold left, the Board and Terminals right.
+ */
+export function foldsTo(resolved: readonly ResolvedColumn[], id: WorkspaceColumn): "left" | "right" {
+  const at = resolved.findIndex((col) => col.id === id);
+  const openLeft = resolved.slice(0, at).some((col) => !col.collapsed);
+  const openRight = resolved.slice(at + 1).some((col) => !col.collapsed);
+  if (openLeft !== openRight) {
+    return openLeft ? "right" : "left";
+  }
+  return id === "board" || id === "terminals" ? "right" : "left";
+}
+
+/** As wide as a column floats while peeked at from its rail: the Board's kanban whole, with no sideways scroll. */
+export const PEEK_WIDTH = 920;
+/** What a peeked column leaves in view of the columns it floats over, at their far edge: it is seen to float. */
+export const PEEK_GUTTER = 40;
+
+/**
+ * Where a folded column floats while it is peeked at from its rail (`useRailPeek`), and how wide:
+ * flush against the rail, over the side its folded arrow points to (the one it does not fold
+ * to), or over the other side when only that one has the room. It stays inside the workspace,
+ * short of the far edge of the columns it floats over.
+ */
+export function peekPlacement(resolved: readonly ResolvedColumn[], id: WorkspaceColumn): { side: "left" | "right"; width: number } {
+  const at = resolved.findIndex((col) => col.id === id);
+  const roomOf = (cols: readonly ResolvedColumn[]) => cols.reduce((sum, col) => sum + col.widthPx + DIVIDER, 0);
+  const room = { left: roomOf(resolved.slice(0, at)), right: roomOf(resolved.slice(at + 1)) };
+  const [opens, other] = foldsTo(resolved, id) === "left" ? (["right", "left"] as const) : (["left", "right"] as const);
+  const side = room[opens] >= Math.min(PEEK_WIDTH + PEEK_GUTTER, room[other]) ? opens : other;
+  return { side, width: Math.min(PEEK_WIDTH, room[side] - PEEK_GUTTER) };
+}
+
+/**
  * Updates horizontal shares when the user drags the divider between `leftId` and `rightId`
  * by `deltaPx`, preserving saved shares of any currently collapsed columns (`CCB-20`).
  */

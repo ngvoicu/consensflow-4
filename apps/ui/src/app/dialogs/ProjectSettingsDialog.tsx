@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import type { BoardView } from "../../bindings/BoardView";
 import type { MemberRole } from "../../bindings/MemberRole";
 import type { MemberView } from "../../bindings/MemberView";
+import type { ProjectView } from "../../bindings/ProjectView";
+import type { TaskView } from "../../bindings/TaskView";
 import type { Tier } from "../../bindings/Tier";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
@@ -23,6 +25,8 @@ import {
   nextCounselName,
   nextName,
   outlivesTasks,
+  projectsInFolder,
+  projectsNamed,
   roleName,
   SLOT_INSTANCES_MOST,
   SLOT_ROLES,
@@ -66,6 +70,34 @@ function takingFireRefusal(board: BoardView, member: MemberView, backup: MemberV
   return null;
 }
 
+/** A task that still holds its Lead: given, under way, in line, reported or reopened. */
+const holdsItsLead = (task: TaskView) =>
+  task.state !== "backlog" && task.state !== "finished" && task.state !== "checked" && task.state !== "cancelled";
+
+/**
+ * Why a Lead cannot be fired, as far as the board view shows: the first of `checked` that is
+ * assigned a task that holds it, or that has one open under any feature of its own, however that
+ * feature ended. The host decides: what is not shown here (a task given while the Lead held no
+ * feature, a question waiting on it) is refused on the click, in the host's words.
+ */
+function leadFireRefusal(board: BoardView, checked: readonly MemberView[]): string | null {
+  for (const who of checked) {
+    const own = board.tasks.filter((t) => t.assignee === who.name);
+    const held = own.find(holdsItsLead);
+    if (held) {
+      return `${who.name} holds ${held.id} still: a Lead is fired once it holds no active or queued work`;
+    }
+    const features = new Set(own.map((t) => t.id));
+    const delegated = board.tasks.find(
+      (t) => t.parentFeatureId !== undefined && features.has(t.parentFeatureId) && holdsItsLead(t),
+    );
+    if (delegated) {
+      return `${who.name} owns ${delegated.id} still: a Lead is fired once its delegated tasks are finished or cancelled`;
+    }
+  }
+  return null;
+}
+
 /**
  * Project settings dialog: Leadership (mandatory Chief + 0..2 Counsels) and Team slots
  * (`1×–5×` tier-less Leads with backups first, then task-taking roles).
@@ -73,6 +105,7 @@ function takingFireRefusal(board: BoardView, member: MemberView, backup: MemberV
 export function ProjectSettingsDialog({
   bridge,
   board,
+  projects = [],
   onChanged,
   onRemove,
   onOpenSpecsDefaults,
@@ -81,6 +114,8 @@ export function ProjectSettingsDialog({
 }: {
   bridge: Bridge;
   board: BoardView;
+  /** Every project listed: those in this one's folder are named, and their specs folders compared. */
+  projects?: readonly ProjectView[] | undefined;
   onChanged: () => void;
   onRemove?: (() => void) | undefined;
   onOpenSpecsDefaults?: (() => void) | undefined;
@@ -90,6 +125,8 @@ export function ProjectSettingsDialog({
   const { harnesses, problem: harnessProblem } = useHarnesses(bridge);
   const models = useModels(bridge, harnesses);
   const project = board.project;
+  const sameFolderPeers = projectsInFolder(projects, project.dir, project.slug);
+  const [specsShared, setSpecsShared] = useState(false);
   // Clock times, so nothing counts down: drawn again once, as a board pause of a member or a slot ends.
   const nowMs = useCooldownNow(board.members, board.tasks);
   // Try again from the host's facts, while the member can be started at all: not in a paused
@@ -105,7 +142,6 @@ export function ProjectSettingsDialog({
   const members = [...board.members].sort((a, b) => order(a) - order(b));
   const chief = members.find((member) => member.role === "chief" && member.backupOf === null) ?? null;
   const counsels = members.filter((member) => member.role === "counsel" && member.backupOf === null);
-  const standingLeads = members.filter((member) => member.role === "lead" && member.backupOf === null);
   const [confirmFireCounsel, setConfirmFireCounsel] = useState<string | null>(null);
   const backupOf = (name: string) => board.members.find((member) => member.backupOf === name) ?? null;
 
@@ -114,7 +150,9 @@ export function ProjectSettingsDialog({
     .map((member) => {
       const role = member.role as SlotRole;
       const backup = backupOf(member.name);
-      const fireDisabledReason = role === "lead" ? null : takingFireRefusal(board, member, backup);
+      // A member leaves with its backup, so either's work holds it; a backup fired alone, only its own.
+      const fireRefusal = (who: MemberView, itsBackup: MemberView | null) =>
+        role === "lead" ? leadFireRefusal(board, itsBackup ? [who, itsBackup] : [who]) : takingFireRefusal(board, who, itsBackup);
       const limit = limitWords(member, nowMs);
       const activeTask = board.tasks.find(
         (t) =>
@@ -159,8 +197,8 @@ export function ProjectSettingsDialog({
         // A lead's backup row is its seat's other runs: it is never started by itself.
         backupRetry: role === "lead" ? null : retryOf(backup),
         ...(role === "lead" ? {} : { moves }),
-        fireDisabledReason,
-        customFire: role === "lead",
+        fireDisabledReason: fireRefusal(member, backup),
+        backupFireDisabledReason: backup && fireRefusal(backup, null),
       };
     });
 
@@ -177,6 +215,12 @@ export function ProjectSettingsDialog({
   } | null>(null);
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
+  // A refusal in Team slots lands below the whole grid, far from the card that was pressed, and
+  // nothing else changes: it is brought into view. (A plain test page has nothing to scroll.)
+  const slotsRefusal = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    slotsRefusal.current?.scrollIntoView?.({ block: "center" });
+  }, [refusal]);
   // What was done, in one line; or, for a move or a retry, a line for each outcome as the host gave it.
   const [said, setSaid] = useState<{ where: "leadership" | "slots"; text: string; lines?: MoveWords[] } | null>(null);
   const teamMutated = useRef(false);
@@ -197,10 +241,8 @@ export function ProjectSettingsDialog({
 
   const [switching, setSwitching] = useState<string | null>(null);
   const switchingMember = board.members.find((member) => member.name === switching);
-  const [firingLead, setFiringLead] = useState<{ name: string; handoverTo: string } | null>(null);
 
   const openForm = (next: typeof open) => {
-    setFiringLead(null);
     setRefusal(null);
     setSaid(null);
     setOpen(
@@ -272,37 +314,6 @@ export function ProjectSettingsDialog({
     isHiringMultiSlot && hireCount > 1
       ? expandInstanceNames(open.draft.name, hireCount, board.members.map((member) => member.name))
       : [];
-
-  const confirmFireLead = async () => {
-    if (!firingLead) {
-      return;
-    }
-    setBusy(true);
-    setRefusal(null);
-    setSaid(null);
-    const call: Parameters<typeof ask>[2] = firingLead.handoverTo
-      ? { call: "memberRemove", name: firingLead.name, handover_to: firingLead.handoverTo }
-      : { call: "memberRemove", name: firingLead.name };
-    const answer = await ask(bridge, project.slug, call);
-    setBusy(false);
-    if (!answer.ok) {
-      setRefusal(answer.why);
-      return;
-    }
-    if (answer.reply.reply === "memberRemoved" && answer.reply.handed_over_to) {
-      const tasks = answer.reply.handed_over_tasks;
-      const msgs = answer.reply.handed_over_messages;
-      setSaid({
-        where: "slots",
-        text: `Removed @${firingLead.name}; open work moved to @${answer.reply.handed_over_to} (${tasks} task${tasks === 1 ? "" : "s"}, ${msgs} message${msgs === 1 ? "" : "s"}).`,
-      });
-    } else {
-      setSaid({ where: "slots", text: `Removed @${firingLead.name}.` });
-    }
-    teamMutated.current = true;
-    setFiringLead(null);
-    onChanged();
-  };
 
   const save = async () => {
     if (!open || waits) {
@@ -508,12 +519,6 @@ export function ProjectSettingsDialog({
   };
 
   const fireFromSlot = (card: SlotCard) => {
-    if (card.role === "lead") {
-      setOpen(null);
-      setRefusal(null);
-      setFiringLead({ name: card.name, handoverTo: "" });
-      return;
-    }
     void actOn({ call: "memberRemove", name: card.name }, `Removed @${card.name}.`, "slots");
   };
 
@@ -771,82 +776,10 @@ export function ProjectSettingsDialog({
         {said.text}
       </p>
     );
-  const otherLeads = firingLead ? standingLeads.filter((lead) => lead.name !== firingLead.name) : [];
-  const firingBackup = firingLead ? backupOf(firingLead.name) : null;
-  const leadFirePanel = firingLead ? (
-    <form
-      className="staff-add staff-add-lead-fire"
-      onSubmit={(event) => {
-        event.preventDefault();
-        void confirmFireLead();
-      }}
-    >
-      <div className="staff-add-head">
-        <span className="staff-add-title">Fire @{firingLead.name}</span>
-        <button
-          type="button"
-          className="slot-panel-close"
-          aria-label={`Close fire panel for ${firingLead.name}`}
-          title="Close"
-          onClick={() => {
-            setRefusal(null);
-            setFiringLead(null);
-          }}
-        >
-          ×
-        </button>
-      </div>
-      <p className="dialog-help">
-        {otherLeads.length > 0
-          ? "By default, open features go back to the shared Lead queue (or the backlog), and pending worker tasks and messages go to the Chief. Or hand its open work to another Lead:"
-          : "Its open features go back to the shared Lead queue (or the backlog), and pending worker tasks and messages go to the Chief."}
-        {firingBackup ? ` Its backup @${firingBackup.name} leaves with it.` : ""}
-      </p>
-      {otherLeads.length > 0 ? (
-        <label>
-          Hand over open work to (optional)
-          <select
-            aria-label={`Hand over work from ${firingLead.name} to`}
-            value={firingLead.handoverTo}
-            onChange={(event) => setFiringLead({ ...firingLead, handoverTo: event.target.value })}
-          >
-            <option value="">Return to queue / Chief (default)</option>
-            {otherLeads.map((l) => (
-              <option key={l.name} value={l.name}>
-                @{l.name} (lead)
-              </option>
-            ))}
-          </select>
-        </label>
-      ) : null}
-      {refusal ? (
-        <p className="dialog-refusal" role="alert">
-          {refusal}
-        </p>
-      ) : null}
-      <div className="staff-add-actions">
-        <button type="submit" className="danger-button" disabled={busy} aria-label={`Confirm firing ${firingLead.name}`}>
-          Confirm fire
-        </button>
-        <button
-          type="button"
-          className="quiet-button"
-          onClick={() => {
-            setRefusal(null);
-            setFiringLead(null);
-          }}
-        >
-          Cancel
-        </button>
-      </div>
-    </form>
-  ) : null;
 
   const slotForms: Partial<Record<SlotRole, { content: React.ReactNode; tier?: Tier | null }>> = {};
   if (open?.slotRole) {
     slotForms[open.slotRole] = { content: form, tier: open.slotTier ?? null };
-  } else if (leadFirePanel) {
-    slotForms.lead = { content: leadFirePanel, tier: null };
   }
 
   return (
@@ -857,6 +790,13 @@ export function ProjectSettingsDialog({
           <p className="dialog-help">
             {project.name} · {project.dir} (right-click the project in the sidebar to rename or describe).
           </p>
+          {sameFolderPeers.length > 0 ? (
+            <p className="dialog-help shared-folder-note" role="note">
+              <strong>Shared folder.</strong> {projectsNamed(sameFolderPeers)} {sameFolderPeers.length === 1 ? "works" : "work"}{" "}
+              in this folder too: files and Git are shared by design, and each project keeps its own board, team and
+              history.{specsShared ? " The specs folder is shared as well: see Specs below." : null}
+            </p>
+          ) : null}
         </div>
         <Cooldowns board={board} nowMs={nowMs} />
         <fieldset className="project-section">
@@ -1026,8 +966,8 @@ export function ProjectSettingsDialog({
             onTryAgain={(name) => void tryAgain(name, "slots")}
           />
           {saidAt("slots")}
-          {refusal && !open && !firingLead ? (
-            <p className="dialog-refusal" role="alert">
+          {refusal && !open ? (
+            <p ref={slotsRefusal} className="dialog-refusal" role="alert">
               {refusal}
             </p>
           ) : null}
@@ -1041,6 +981,9 @@ export function ProjectSettingsDialog({
           bridge={bridge}
           initial={project.specs}
           projectSlug={project.slug}
+          sameFolderPeers={sameFolderPeers}
+          suggestedFolderHint={project.slug}
+          onSharedChange={setSpecsShared}
           hasRunningCoordinator={board.members.some((m) => (m.role === "chief" || m.role === "lead") && m.running)}
           onSaved={onChanged}
           onOpenAppDefaults={onOpenSpecsDefaults}

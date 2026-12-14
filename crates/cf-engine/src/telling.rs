@@ -9,7 +9,7 @@
 
 use cf_proto::ProgramState;
 
-use crate::delivery::{may_point, turn_ended, Hold, PaneFacts};
+use crate::delivery::{may_point, turn_ended, GaveUp, Hold, PaneFacts};
 use crate::unsent::UnsentInput;
 
 /// How long a pane that was handed its line by a file has to start a turn.
@@ -734,6 +734,34 @@ impl Telling {
             }
         }
         self.may_write(now_ms).err()
+    }
+
+    /// Whether this pane is quiet and unprotected enough for `BCC-01` reassignment: no active
+    /// turn, no held prompt or board line awaiting Enter, idle and settled (never `Blocked` or
+    /// `Error`), no pending draft, no recent human typing, and no open harness screen.
+    /// Returns `Err(reason)` explaining why reassignment is held back right now.
+    pub fn calm_for_reassignment(&self, now_ms: u64) -> Result<(), &'static str> {
+        if self.in_turn {
+            return Err("it has an active turn under way");
+        }
+        if self.prompt_held || self.line_waits_for_enter() {
+            return Err("its terminal prompt has held or unsubmitted input");
+        }
+        if let Err(hold) = self.may_write_with(now_ms, false) {
+            return Err(hold.reason_for_a_member());
+        }
+        Ok(())
+    }
+
+    /// Whether this pane has proven-exhausted automatic delivery for an unread message (`BCC-01`):
+    /// passes [`Self::calm_for_reassignment`] with delivery stuck or told twice without a read.
+    pub fn exhausted_unread(&self, now_ms: u64, newest: Option<i64>) -> Option<GaveUp> {
+        self.calm_for_reassignment(now_ms).ok()?;
+        match self.held(now_ms, newest)? {
+            Hold::ToldNotStarted | Hold::DoorNotTaken => Some(GaveUp::Stuck),
+            Hold::ToldNotRead => Some(GaveUp::NotRead),
+            _ => None,
+        }
     }
 
     /// Earliest future monotonic timestamp (`> now_ms`) at which a time-based transition could
@@ -2254,6 +2282,149 @@ mod tests {
                 assert_eq!(t.held(later, Some(1)), None, "{way:?} {command}");
                 assert_eq!(t.next(later, Some(1), false), tells(way), "{way:?} {command}");
             }
+        }
+    }
+
+    /// Drives a typed `Telling` all the way to `DeliveryPhase::NotStarted` (`Hold::ToldNotStarted`).
+    fn stuck_typed(msg: i64) -> (Telling, u64) {
+        let mut t = idle(Way::Typed { enter_after_ms: 250 });
+        let mut now = 5_000;
+        assert_eq!(t.next(now, Some(msg), false), Step::TypeLine { upto: msg });
+        t.line_typed(now, msg);
+        now += 250;
+        assert_eq!(t.next(now, Some(msg), false), Step::PressEnter);
+        t.enter_pressed(now);
+        for _ in 0..ENTER_AGAIN {
+            now += TYPED_GRACE_MS;
+            assert_eq!(t.next(now, Some(msg), false), Step::PressEnter);
+            t.enter_pressed(now);
+        }
+        now += TYPED_GRACE_MS;
+        assert_eq!(t.next(now, Some(msg), false), Step::Nothing);
+        assert_eq!(t.held(now, Some(msg)), Some(Hold::ToldNotStarted));
+        (t, now)
+    }
+
+    /// Drives a typed `Telling` through `TOLD_AGAIN + 1` completed turns without an inbox read
+    /// (`Hold::ToldNotRead`), leaving it settled and idle at the returned timestamp.
+    fn not_read_typed(msg: i64) -> (Telling, u64) {
+        let mut t = idle(Way::Typed { enter_after_ms: 250 });
+        let mut now = 5_000;
+        for _ in 0..=TOLD_AGAIN {
+            assert_eq!(t.next(now, Some(msg), false), Step::TypeLine { upto: msg });
+            t.line_typed(now, msg);
+            now += 250;
+            assert_eq!(t.next(now, Some(msg), false), Step::PressEnter);
+            t.enter_pressed(now);
+            now += 100;
+            t.status(now, Some(Working));
+            now += 100;
+            t.status(now, Some(Done));
+            now += SETTLE;
+        }
+        assert_eq!(t.held(now, Some(msg)), Some(Hold::ToldNotRead));
+        (t, now)
+    }
+
+    #[test]
+    fn exhausted_unread_only_reports_stuck_or_not_read_when_idle_settled_and_unprotected() {
+        // Before exhaustion: fresh idle pane, in-flight line/enter, first telling without retry.
+        let mut fresh = idle(Way::Typed { enter_after_ms: 250 });
+        assert_eq!(fresh.exhausted_unread(5_000, Some(1)), None);
+        fresh.line_typed(5_000, 1);
+        assert_eq!(fresh.exhausted_unread(5_000, Some(1)), None);
+        fresh.enter_pressed(5_250);
+        assert_eq!(fresh.exhausted_unread(5_300, Some(1)), None);
+        fresh.status(5_400, Some(Working));
+        fresh.status(5_500, Some(Done));
+        assert_eq!(fresh.exhausted_unread(5_500 + SETTLE, Some(1)), None);
+
+        // Stuck via typed Enter retries: reports Stuck when clean at rest, None with no unread.
+        let (stuck, now) = stuck_typed(1);
+        assert_eq!(stuck.exhausted_unread(now, Some(1)), Some(GaveUp::Stuck));
+        assert_eq!(stuck.exhausted_unread(now, None), None);
+
+        // Stuck via File door not picked up past DOOR_GRACE_MS.
+        let mut file = idle(Way::File);
+        assert_eq!(file.next(5_000, Some(1), false), Step::HandIn { upto: 1 });
+        file.handed_in(5_000, 1);
+        assert_eq!(file.exhausted_unread(5_000 + DOOR_GRACE_MS - 1, Some(1)), None);
+        assert_eq!(file.next(5_000 + DOOR_GRACE_MS, Some(1), true), Step::Nothing);
+        assert_eq!(file.held(5_000 + DOOR_GRACE_MS, Some(1)), Some(Hold::DoorNotTaken));
+        assert_eq!(file.exhausted_unread(5_000 + DOOR_GRACE_MS, Some(1)), Some(GaveUp::Stuck));
+
+        // NotRead after TOLD_AGAIN + 1 turns without read: reports NotRead only when settled & clean.
+        let (not_read, nr_now) = not_read_typed(1);
+        assert_eq!(not_read.exhausted_unread(nr_now, Some(1)), Some(GaveUp::NotRead));
+        // A newer message arrived -> owed(Some(2)) is Some, so not exhausted for msg 2.
+        assert_eq!(not_read.exhausted_unread(nr_now, Some(2)), None);
+    }
+
+    #[test]
+    fn exhausted_unread_refuses_active_turns_protected_input_errors_and_recovery() {
+        // 1. Active turn while NotRead (an independent turn started by the user/harness):
+        // `held()` still returns `Hold::ToldNotRead` because `!turn_took_telling`, but
+        // `exhausted_unread` MUST return `None` while `in_turn == true`!
+        let (mut nr, now) = not_read_typed(1);
+        nr.status(now + 100, Some(Working));
+        assert!(nr.in_turn());
+        assert_eq!(nr.held(now + 100, Some(1)), Some(Hold::ToldNotRead));
+        assert_eq!(nr.exhausted_unread(now + 100, Some(1)), None);
+        // Settling right after Done: still None until settle_ms elapses.
+        nr.status(now + 200, Some(Done));
+        assert_eq!(nr.exhausted_unread(now + 200, Some(1)), None);
+        assert_eq!(nr.exhausted_unread(now + 200 + SETTLE, Some(1)), Some(GaveUp::NotRead));
+
+        // 2. Prompt held on a stuck pane: held() returns ToldNotStarted, exhausted_unread returns None.
+        let (mut held, now) = stuck_typed(1);
+        held.hold_prompt();
+        assert_eq!(held.held(now, Some(1)), Some(Hold::ToldNotStarted));
+        assert_eq!(held.exhausted_unread(now, Some(1)), None);
+
+        // 3. Pending draft / recent human typing on a stuck pane resets NotStarted -> Idle,
+        // and on a NotRead pane blocks via draft.pending() / keys_at_ms.
+        let (mut typed_on_stuck, now) = stuck_typed(1);
+        typed_on_stuck.keys(now + 100, b"hi");
+        assert_eq!(typed_on_stuck.exhausted_unread(now + 100, Some(1)), None);
+        assert_eq!(typed_on_stuck.exhausted_unread(now + 100 + PERSON_QUIET_MS, Some(1)), None);
+
+        let (mut draft_nr, now) = not_read_typed(1);
+        draft_nr.keys(now + 100, b"draft");
+        assert_eq!(draft_nr.exhausted_unread(now + 100, Some(1)), None);
+        assert_eq!(draft_nr.exhausted_unread(now + 100 + PERSON_QUIET_MS, Some(1)), None);
+        // Even after Enter clears the draft, recent typing holds for PERSON_QUIET_MS.
+        draft_nr.keys(now + 200, b"\r");
+        assert_eq!(draft_nr.exhausted_unread(now + 200 + PERSON_QUIET_MS - 1, Some(1)), None);
+        assert_eq!(draft_nr.exhausted_unread(now + 200 + PERSON_QUIET_MS, Some(1)), Some(GaveUp::NotRead));
+
+        // 4. Open harness slash-command screen on NotRead: None until Esc + quiet window.
+        let (mut screen_nr, now) = not_read_typed(1);
+        screen_nr.keys(now + 100, b"/model");
+        screen_nr.keys(now + 100, b"\r");
+        assert_eq!(screen_nr.exhausted_unread(now + 100 + PERSON_QUIET_MS, Some(1)), None);
+        screen_nr.keys(now + 20_000, b"\x1b");
+        assert_eq!(screen_nr.exhausted_unread(now + 20_000 + PERSON_QUIET_MS, Some(1)), Some(GaveUp::NotRead));
+
+        // 5. Blocked and Error (even stood error!) on stuck File door and NotStarted:
+        // held() returns DoorNotTaken/ToldNotStarted first, but exhausted_unread MUST return None!
+        for state in [Blocked, ProgramState::Error] {
+            let (mut s, now) = stuck_typed(1);
+            s.status(now + 100, Some(state));
+            if state == ProgramState::Error {
+                s.error_stood(true);
+            }
+            assert_eq!(s.held(now + 100 + SETTLE, Some(1)), Some(Hold::ToldNotStarted));
+            assert_eq!(s.exhausted_unread(now + 100 + SETTLE, Some(1)), None);
+
+            let mut file = idle(Way::File);
+            file.handed_in(5_000, 1);
+            file.next(5_000 + DOOR_GRACE_MS, Some(1), true);
+            file.status(5_000 + DOOR_GRACE_MS + 100, Some(state));
+            if state == ProgramState::Error {
+                file.error_stood(true);
+            }
+            assert_eq!(file.held(5_000 + DOOR_GRACE_MS + 100 + SETTLE, Some(1)), Some(Hold::DoorNotTaken));
+            assert_eq!(file.exhausted_unread(5_000 + DOOR_GRACE_MS + 100 + SETTLE, Some(1)), None);
         }
     }
 }

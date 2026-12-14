@@ -5,6 +5,7 @@ import type { HarnessView } from "../bindings/HarnessView";
 import type { MemberRole } from "../bindings/MemberRole";
 import type { MemberSpec } from "../bindings/MemberSpec";
 import type { MemberView } from "../bindings/MemberView";
+import type { ProjectView } from "../bindings/ProjectView";
 import type { Tier } from "../bindings/Tier";
 
 /** The roles that take tasks from the Chief or a lead, in canonical display order. */
@@ -98,6 +99,80 @@ export const DESCRIPTION_MOST = 200;
 export function nameFromFolder(dir: string): string {
   const parts = dir.replace(/[\\/]+$/, "").split(/[\\/]/);
   return parts.at(-1) ?? "";
+}
+
+/** A folder as it is compared: `/` for `\`, and no slash at its end but a root's own (`/`, `C:/`). */
+function comparedDir(dir: string): string {
+  const bare = dir.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  return bare === "" || /^[A-Za-z]:$/.test(bare) ? `${bare}/` : bare;
+}
+
+/**
+ * Whether two project folders are written as the same place. By their letters only: the host
+ * resolves links and the disk's own spelling, which a window cannot.
+ */
+export function sameProjectDir(a: string, b: string): boolean {
+  return a.trim() !== "" && b.trim() !== "" && comparedDir(a) === comparedDir(b);
+}
+
+/** The projects whose folder is `dir`, but for the one named `except`. */
+export function projectsInFolder(projects: readonly ProjectView[], dir: string, except?: string): ProjectView[] {
+  return projects.filter((one) => one.slug !== except && sameProjectDir(one.dir, dir));
+}
+
+/** "Alpha (alpha)", "Alpha (alpha) and Beta (beta)": projects by name, told apart by their slugs. */
+export function projectsNamed(projects: readonly ProjectView[]): string {
+  const said = projects.map((one) => `${one.name} (${one.slug})`);
+  return said.length <= 2 ? said.join(" and ") : `${said.slice(0, -1).join(", ")} and ${said.at(-1)}`;
+}
+
+/** The specs folder a project has when it names none and the app names none. */
+export const DEFAULT_SPECS_FOLDER = ".specs";
+
+/** A specs folder as it is compared: `raw`, else `fallback`, with `./.specs/` and `.specs` one folder. */
+export function normalizeSpecsFolder(raw: string | null | undefined, fallback: string): string {
+  const written = raw?.trim() || fallback.trim() || DEFAULT_SPECS_FOLDER;
+  const cleaned = written
+    .replace(/\\/g, "/")
+    .replace(/\/{2,}/g, "/")
+    .replace(/^(\.\/)+/, "")
+    .replace(/\/+$/, "");
+  return cleaned || DEFAULT_SPECS_FOLDER;
+}
+
+/** The specs folder `project` has, whether or not its specs are on. */
+const specsFolderOf = (project: ProjectView, appFolder: string) => normalizeSpecsFolder(project.specs?.folder, appFolder);
+
+/**
+ * Those of `sameFolderPeers` whose specs are on in the very folder this project's are: their
+ * boards and this one read and write the same specs. None while this project's specs are off.
+ */
+export function peersSharingSpecsFolder(
+  sameFolderPeers: readonly ProjectView[],
+  effectiveOn: boolean,
+  effectiveFolder: string,
+  appOn: boolean,
+  appFolder: string,
+): ProjectView[] {
+  if (!effectiveOn) {
+    return [];
+  }
+  const folder = normalizeSpecsFolder(effectiveFolder, appFolder);
+  return sameFolderPeers.filter((peer) => (peer.specs?.on ?? appOn) && specsFolderOf(peer, appFolder) === folder);
+}
+
+/**
+ * A specs folder of this project's own, `.specs-<hint>`, that none of `sameFolderPeers` has, on
+ * or off: taking it ends one sharing without starting another.
+ */
+export function distinctSpecsFolder(hint: string, sameFolderPeers: readonly ProjectView[], appFolder: string): string {
+  const taken = new Set(sameFolderPeers.map((peer) => specsFolderOf(peer, appFolder)));
+  const stem = `${DEFAULT_SPECS_FOLDER}-${sanitizeMemberHandle(hint) || "project"}`;
+  let folder = stem;
+  for (let n = 2; taken.has(folder); n += 1) {
+    folder = `${stem}-${n}`;
+  }
+  return folder;
 }
 
 /** The room a menu keeps between itself and the window's edge. */
