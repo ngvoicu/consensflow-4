@@ -8,7 +8,7 @@ import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import type { Link, LinkState } from "../host/link";
 import { Cooldowns, LimitLines, TryAgain, Words } from "./Cooldowns";
-import { useCooldownNow, useStopStart } from "./hooks";
+import { useCardsNow, useStopStart } from "./hooks";
 import {
   attentionWords, type Cells, type ChiefLane, cellOf, gaveUpOn, type GroupRole, groupMarks, type Lane, laneGroupsOf, lanesOf, queueLabel,
   type SharedQueue, waitingForYou,
@@ -20,8 +20,8 @@ import { Dialog, Icon, ICONS, IconButton, Lamp, Problem } from "./parts";
 import { outlivesTasks } from "./roles";
 import {
   asTerminal, boardLinkLabels, cardNeeds, columnOf, COLUMNS, heldBesideLink, heldOnResume, inHand, limitPlain, limitWords, linkNeedsAttention,
-  memberLine, memberNow, movingWords, restartPending, restingCardWords, runsNow, stateWords, taskRefusalWords, taskTerminals, taskTerminalSlots,
-  type TerminalSlot, terminalTitle, unsaid,
+  memberLine, memberNow, movingWords, restartPending, restingCardWords, runsNow, stateWords, taskAge, taskRefusalWords, taskTerminals,
+  taskTerminalSlots, type TerminalSlot, terminalTitle, unsaid,
 } from "./words";
 import { roleName } from "./projectForms";
 
@@ -559,8 +559,8 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
   // each role band folds independently and shows live state marks when folded (CF3 style).
   const [folded, setFolded] = useState<Set<GroupRole>>(() => readFoldedGroups(board.project.slug, roleKeys));
   const [confirmClear, setConfirmClear] = useState(false);
-  // Clock times, so nothing counts down: drawn again once, as a board pause of a member or a slot ends.
-  const nowMs = useCooldownNow(board.members, board.tasks);
+  // Drawn again as a board pause of a member or a slot ends, and as a card's age next reads differently.
+  const nowMs = useCardsNow(board.members, board.tasks);
   const cards = { byId, members: board.members, nowMs };
   const { finished, deletable, kept: keptTasks } = partitionFinishedTasks(board.tasks);
   const toggleGroup = (role: GroupRole) => {
@@ -1018,22 +1018,30 @@ export function hasTerminal(holder: MemberView, task: TaskView): boolean {
 }
 
 /**
- * A task on the board: its number in the colour of its state, and its result when it has one.
- * A lead's feature says whose its state is: finished by its lead, checked by the Chief, or
- * sent back (`holder`: the member whose row it is in).
+ * A task on the board: its number in the colour of its state, how long an unfinished one has been
+ * in that state, and its result when it has one. A lead's feature says whose its state is: finished
+ * by its lead, checked by the Chief, or sent back (`holder`: the member whose row it is in).
  */
 export function TaskCard({ task, byId, holder, resting, nowMs, onOpen }: {
-  task: TaskView; byId?: TasksById; holder?: MemberView | null | undefined; resting?: string | null; nowMs?: number | undefined; onOpen: () => void;
+  task: TaskView; byId?: TasksById; holder?: MemberView | null | undefined; resting?: string | null; nowMs: number; onOpen: () => void;
 }) {
   const route = task.assignee || task.routed ? null : "unassigned";
+  const age = taskAge(task, nowMs);
   // The refused attempt it carries: where a moved task came from, or what holds one in place.
-  const refusal = taskRefusalWords(task, nowMs ?? Date.now());
+  const refusal = taskRefusalWords(task, nowMs);
   const needs = byId && cardNeeds(task, byId);
   const showMark = task.state === "waiting" || task.state === "checked" || task.state === "reopened" || task.state === "lined" ||
     task.state === "cancelled" || (task.state === "finished" && holder?.role === "lead");
   return (
     <button type="button" className="card" data-state={task.state} data-hold={refusal?.onHold ? "true" : undefined} onClick={onOpen}>
-      <span className="card-number">{task.id}</span>
+      <span className="card-head">
+        <span className="card-number">{task.id}</span>
+        {age ? (
+          <span className="card-age" title={age.title}>
+            {age.text}
+          </span>
+        ) : null}
+      </span>
       <span className="card-title">{task.title}</span>
       {route ? <span className="card-route">{route}</span> : null}
       {showMark ? (

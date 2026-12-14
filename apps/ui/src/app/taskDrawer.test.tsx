@@ -65,7 +65,8 @@ const task = (id: string, state: TaskView["state"] = "working", over: Partial<Ta
   state,
   assignee: "w1",
   result: null,
-  changedAtMs: 1,
+  // No time of its own: a card here tells no age (`taskAge.test.tsx` has those).
+  changedAtMs: 0,
   checked: null,
   routed: null,
   ...over,

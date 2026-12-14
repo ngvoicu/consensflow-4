@@ -8,7 +8,7 @@ import type { Bridge } from "../host/bridge";
 import type { Link, LinkState } from "../host/link";
 import { BoardWatch } from "../state/boardWatch";
 import { ProjectsWatch } from "../state/projectsWatch";
-import { pauseEndsMs, stoppedOrStartedBut } from "./words";
+import { pauseEndsMs, stoppedOrStartedBut, taskAge } from "./words";
 
 /** The connection as it stands, followed as it changes. */
 export function useLinkState(link: Link): LinkState {
@@ -122,15 +122,22 @@ export function useBoard(link: Link, project: string | null, since: number | nul
 /** The longest wait a timer takes: a longer one overflows 32 bits and fires at once. */
 const LONGEST_WAIT_MS = 2_147_483_647;
 
-/**
- * The time now, drawn again once as the board's own pause of a member or a slot ends: a model,
- * repeated-errors or unrecognised hold, or an older host's `cooldownUntilMs`. Times are shown
- * as clock times, so nothing counts down, and a usage, credit or rate limit sets no timer at
- * all. No timer while the board pauses none of them, and no view is drawn sooner than that end.
- */
-export function useCooldownNow(members: readonly MemberView[], tasks: readonly TaskView[] = []): number {
-  const nowMs = Date.now();
+/** Draws its view again once, at `atMs`: one timer, and none while that is never (`Infinity`). */
+function useRedrawAt(atMs: number): void {
   const [tick, redraw] = useState(0);
+  useEffect(() => {
+    if (!Number.isFinite(atMs)) {
+      return;
+    }
+    // At least 1 ms: a timer that fires a moment early waits out the rest, and does not spin.
+    const wait = Math.max(1, Math.min(atMs - Date.now(), LONGEST_WAIT_MS));
+    const waiting = setTimeout(() => redraw((n) => n + 1), wait);
+    return () => clearTimeout(waiting);
+  }, [atMs, tick]);
+}
+
+/** When the board's own pause of a member or a slot next ends: never, while it pauses none. */
+function nextPauseEndMs(members: readonly MemberView[], tasks: readonly TaskView[], nowMs: number): number {
   let earliest = Infinity;
   for (const member of members) {
     const ends = pauseEndsMs(member);
@@ -142,15 +149,52 @@ export function useCooldownNow(members: readonly MemberView[], tasks: readonly T
       earliest = Math.min(earliest, wait.until_ms);
     }
   }
-  useEffect(() => {
-    if (!Number.isFinite(earliest)) {
-      return;
+  return earliest;
+}
+
+/**
+ * The time now, drawn again once as the board's own pause of a member or a slot ends: a model,
+ * repeated-errors or unrecognised hold, or an older host's `cooldownUntilMs`. A limit's times are
+ * shown as clock times, so none counts down, and a usage, credit or rate limit sets no timer at
+ * all. No timer while the board pauses none of them, and no view is drawn sooner than that end.
+ */
+export function useCooldownNow(members: readonly MemberView[], tasks: readonly TaskView[] = []): number {
+  const nowMs = Date.now();
+  useRedrawAt(nextPauseEndMs(members, tasks, nowMs));
+  return nowMs;
+}
+
+const onVisibilityChange = (changed: () => void) => {
+  document.addEventListener("visibilitychange", changed);
+  return () => document.removeEventListener("visibilitychange", changed);
+};
+
+/** Whether the page is hidden (its window minimised or covered, another tab shown), followed as it changes. */
+function usePageHidden(): boolean {
+  return useSyncExternalStore(
+    onVisibilityChange,
+    () => document.visibilityState === "hidden",
+    // Drawn to a string, there is no page to hide.
+    () => false,
+  );
+}
+
+/**
+ * The time now where task cards are drawn. As {@link useCooldownNow}, and drawn again as the age
+ * on any of the cards next reads differently: a minute on for a task under a day in its state, an
+ * hour on for an older one. One timer for all of them, and nothing counted each second. An age is
+ * for the eye: none is timed while the page is hidden, and all are drawn again as it is shown.
+ */
+export function useCardsNow(members: readonly MemberView[], tasks: readonly TaskView[]): number {
+  const nowMs = Date.now();
+  const hidden = usePageHidden();
+  let next = nextPauseEndMs(members, tasks, nowMs);
+  if (!hidden) {
+    for (const task of tasks) {
+      next = Math.min(next, taskAge(task, nowMs)?.changesAtMs ?? Infinity);
     }
-    // At least 1 ms: a timer that fires a moment early waits out the rest, and does not spin.
-    const wait = Math.max(1, Math.min(earliest - Date.now(), LONGEST_WAIT_MS));
-    const waiting = setTimeout(() => redraw((n) => n + 1), wait);
-    return () => clearTimeout(waiting);
-  }, [earliest, tick]);
+  }
+  useRedrawAt(next);
   return nowMs;
 }
 

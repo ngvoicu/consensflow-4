@@ -6,7 +6,7 @@ import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import type { InboxShown } from "../state/inboxRead";
 import { type ApprovalReviews, PendingApprovalStrip, TaskCard } from "./Board";
-import { useCooldownNow } from "./hooks";
+import { useCardsNow } from "./hooks";
 import { LinkifiedText } from "./markdown";
 import { Dialog } from "./parts";
 import { restingCardWords } from "./words";
@@ -249,7 +249,7 @@ export function StackDialog({ title, tasks, members = [], onOpen, onClose }: {
   onOpen: (task: TaskView) => void;
   onClose: () => void;
 }) {
-  const nowMs = useCooldownNow(members, tasks);
+  const nowMs = useCardsNow(members, tasks);
   return (
     <Dialog labelledBy="stack-title" onClose={onClose}>
       <div className="dialog-form">
@@ -263,6 +263,7 @@ export function StackDialog({ title, tasks, members = [], onOpen, onClose }: {
                 task={task}
                 holder={task.state === "waiting" ? members.find((one) => one.name === task.assignee) : undefined}
                 resting={restingCardWords(task, members, nowMs)}
+                nowMs={nowMs}
                 onOpen={() => onOpen(task)}
               />
             </li>

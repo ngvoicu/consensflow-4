@@ -129,6 +129,50 @@ export function plain(parts: readonly Part[]): string {
   return parts.map((part) => (typeof part === "string" ? part : part.text)).join("");
 }
 
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
+const DAY_MS = 24 * HOUR_MS;
+
+/** "<1m", "14m", "1h", "1h 5m", "1d", "2d 3h": two units at most, and none that is zero. */
+function ageText(ageMs: number): string {
+  const minutes = Math.floor(ageMs / MINUTE_MS);
+  const hours = Math.floor(minutes / 60);
+  const days = Math.floor(hours / 24);
+  const two = (whole: string, rest: number, unit: string) => (rest > 0 ? `${whole} ${rest}${unit}` : whole);
+  if (days >= 1) return two(`${days}d`, hours % 24, "h");
+  if (hours >= 1) return two(`${hours}h`, minutes % 60, "m");
+  return minutes >= 1 ? `${minutes}m` : "<1m";
+}
+
+/** How long a task has been as it is, as its card says it. */
+export interface TaskAge {
+  text: string;
+  /** Its state and the clock time it began, for a tip. */
+  title: string;
+  /** When `text` next reads differently. */
+  changesAtMs: number;
+}
+
+/**
+ * The age of an unfinished task's state, counted from `changedAtMs`, which the host sets anew
+ * each time the task's state or its member changes. Minutes are told for a day and hours after
+ * it, so the words change once a minute, then once an hour. None for a finished, checked or
+ * cancelled task, nor for one whose time the host has not set.
+ */
+export function taskAge(task: TaskView, nowMs: number): TaskAge | null {
+  if (task.changedAtMs <= 0 || columnOf(task.state) === "finished") return null;
+  // Another machine's clock may run a little ahead of this one: no age is below zero.
+  const age = Math.max(0, nowMs - task.changedAtMs);
+  const step = age < DAY_MS ? MINUTE_MS : HOUR_MS;
+  const steps = Math.floor(age / step);
+  const state = task.state === "reopened" ? "Reopened" : (COLUMNS.find((column) => column.state === columnOf(task.state))?.title ?? task.state);
+  return {
+    text: ageText(steps * step),
+    title: `${state} since ${clockTime(task.changedAtMs, nowMs).text}`,
+    changesAtMs: task.changedAtMs + (steps + 1) * step,
+  };
+}
+
 /** The person, as the host names them on the wire (`cf_proto::board::PERSON`). */
 const PERSON = "you";
 

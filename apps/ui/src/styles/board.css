@@ -430,17 +430,22 @@ button[data-retry] { max-width: 100%; white-space: normal; overflow-wrap: anywhe
   overflow: hidden;
 }
 .card:hover { background: var(--strip-hover); border-color: var(--line); }
-.card-number {
+/* The head of a card: its number and, under it, how long an unfinished task has been in its
+   state. It asks no height of the rows it spans (`min-height: 0`), so a card is as tall as its
+   words, and taller only where its head would not fit. */
+.card-head {
   grid-area: number;
   display: flex;
+  flex-direction: column;
   align-items: center;
-  padding: 0 8px;
+  justify-content: center;
+  min-height: 0;
+  padding: 2px 8px;
   background: var(--state);
   color: var(--state-ink);
-  font: 700 11px var(--mono);
-  letter-spacing: .03em;
-  white-space: nowrap;
 }
+.card-number { font: 700 11px var(--mono); letter-spacing: .03em; white-space: nowrap; }
+.card-age { font: 500 10px/1.2 var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; opacity: .8; }
 .card-title {
   grid-area: title;
   padding-top: 6px;
@@ -451,6 +456,8 @@ button[data-retry] { max-width: 100%; white-space: normal; overflow-wrap: anywhe
   -webkit-line-clamp: 3;
   overflow: hidden;
 }
+/* A title alone has as much under it as over it. */
+.card-title:last-child { padding-bottom: 2px; }
 .card-route { grid-area: route; padding-bottom: 6px; font: 11px var(--mono); color: var(--muted); overflow-wrap: anywhere; }
 .card:has(.card-result, .card-mark, .card-needs) .card-route { padding-bottom: 0; }
 /* Whose a lead's feature's state is: finished by its lead, checked by the Chief, sent back. */
@@ -519,10 +526,12 @@ button[data-retry] { max-width: 100%; white-space: normal; overflow-wrap: anywhe
   .card:has(.card-needs) { grid-template-areas: "number" "title" "route" "result" "needs"; }
   .card:has(.card-refusal) { grid-template-areas: "number" "title" "route" "result" "refusal"; }
   .card:has(.card-refusal):has(.card-needs) { grid-template-areas: "number" "title" "route" "result" "refusal" "needs"; }
-  .card-number { padding: 3px 6px; }
+  /* The age ends the number's line, and goes under it where the two do not fit. */
+  .card-head { flex-flow: row wrap; align-items: baseline; justify-content: space-between; column-gap: 6px; padding: 3px 6px; }
   .card-title, .card-route, .card-mark, .card-result, .card-refusal, .card-needs { padding-left: 6px; padding-right: 6px; }
   .card-title { padding-top: 4px; -webkit-line-clamp: 4; }
-  .cards > li:has(.card-terminal) .card[data-state="waiting"] .card-number { margin-right: 32px; min-height: 24px; }
+  .card-title:last-child { padding-bottom: 0; }
+  .cards > li:has(.card-terminal) .card[data-state="waiting"] .card-head { margin-right: 32px; min-height: 24px; }
 }
 /* Reserve space for the terminal button only on the top line, above the answer label. */
 @container (max-width: 210px) {
@@ -535,7 +544,7 @@ button[data-retry] { max-width: 100%; white-space: normal; overflow-wrap: anywhe
     column-gap: 6px;
     padding-right: 0;
   }
-  .card:is([data-state="waiting"], :has(.card-resting)) .card-number { padding: 3px 6px; }
+  .card:is([data-state="waiting"], :has(.card-resting)) .card-head { padding: 3px 6px; }
   .card:is([data-state="waiting"], :has(.card-resting)) .card-title { padding: 4px 6px 3px 0; }
   .cards > li:has(.card-terminal) .card[data-state="waiting"] .card-title { padding-right: 32px; }
   .card:is([data-state="waiting"], :has(.card-resting)) :is(.card-route, .card-mark, .card-needs) { padding-inline: 6px; }
@@ -545,7 +554,7 @@ button[data-retry] { max-width: 100%; white-space: normal; overflow-wrap: anywhe
     column-gap: 6px;
     padding-right: 0;
   }
-  .card:has(.card-refusal) .card-number { padding: 3px 6px; }
+  .card:has(.card-refusal) .card-head { padding: 3px 6px; }
   .card:has(.card-refusal) .card-title { padding: 4px 6px 3px 0; }
   .card:has(.card-refusal) :is(.card-route, .card-mark, .card-refusal, .card-needs) { padding-inline: 6px; }
 }

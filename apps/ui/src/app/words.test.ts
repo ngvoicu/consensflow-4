@@ -8,7 +8,7 @@ import type { TaskView } from "../bindings/TaskView";
 import {
   acceptedAs, asTerminal, boardLinkWords, clockTime, COLUMNS, coverageWords, heldBesideLink, limitPlain, limitWords, memberLine, memberNow,
   moveWords, movesWords, movingWords, notRunningWords, pauseEndsMs, plain, restingCardWords, restingSlotWords, runsNow, seatSwitchWords,
-  stateWords, stoppedOrStartedBut, taskRefusalWords, triedAgainWords, tryAgainWords, unsaid,
+  stateWords, stoppedOrStartedBut, taskAge, taskRefusalWords, triedAgainWords, tryAgainWords, unsaid,
 } from "./words";
 
 const member = (over: Partial<MemberView>): MemberView => ({
@@ -805,5 +805,68 @@ describe("a task waiting for an answer", () => {
     expect(stateWords({ ...queued, assignee: null }, holder)).toBe("Answer queued");
     expect(stateWords(queued, { ...holder, stopped: true })).toBe("Answer queued");
     expect(stateWords(queued, { ...holder, off: "stopped" })).toBe("Answer queued");
+  });
+});
+
+describe("how long a task has been in its state", () => {
+  // Wednesday 13 January 2027, 15:00, on this computer's clock.
+  const clockAt = (hour: number, minute: number, days = 0) => new Date(2027, 0, 13 + days, hour, minute).getTime();
+  const NOW = clockAt(15, 0);
+  const SEC = 1_000;
+  const MIN = 60 * SEC;
+  const HOUR = 60 * MIN;
+  const DAY = 24 * HOUR;
+  const task = (over: Partial<TaskView>): TaskView => ({ id: "T-4", title: "t", brief: "", state: "working", assignee: "w1", result: null, changedAtMs: NOW, checked: null, routed: null, ...over });
+  /** The age said of a task that came to its state `ms` ago. */
+  const aged = (ms: number) => taskAge(task({ changedAtMs: NOW - ms }), NOW)!;
+
+  it("says under a minute, then minutes, then hours and minutes, then days and hours", () => {
+    const said = (ms: number) => aged(ms).text;
+    expect([said(0), said(20 * SEC), said(MIN - 1)]).toEqual(["<1m", "<1m", "<1m"]);
+    expect([said(MIN), said(14 * MIN + 59 * SEC), said(HOUR - 1)]).toEqual(["1m", "14m", "59m"]);
+    // A unit that is zero is not said: "1h", never "1h 0m".
+    expect([said(HOUR), said(HOUR + MIN - 1), said(HOUR + 5 * MIN), said(DAY - 1)]).toEqual(["1h", "1h", "1h 5m", "23h 59m"]);
+    // From a day on the minutes are left out.
+    expect([said(DAY), said(DAY + HOUR - 1), said(DAY + HOUR), said(2 * DAY + 3 * HOUR + 59 * MIN), said(142 * DAY + 23 * HOUR)]).toEqual([
+      "1d", "1d", "1d 1h", "2d 3h", "142d 23h",
+    ]);
+  });
+
+  it("names the instant its words next change: the next whole minute for a day, then the next whole hour", () => {
+    const next = (ms: number) => aged(ms).changesAtMs - NOW;
+    expect([next(0), next(20 * SEC), next(MIN), next(14 * MIN + 59 * SEC), next(HOUR - 1)]).toEqual([MIN, 40 * SEC, MIN, SEC, 1]);
+    expect([next(DAY - 1), next(DAY), next(DAY + 10 * MIN), next(142 * DAY + 23 * HOUR + 59 * MIN)]).toEqual([1, HOUR, 50 * MIN, MIN]);
+    // Whatever the age, the words hold until that instant and are others at it.
+    for (const ms of [0, 59 * SEC, MIN, 59 * MIN + 30 * SEC, HOUR, 23 * HOUR + 59 * MIN, DAY, DAY + 59 * MIN, 9 * DAY + 23 * HOUR + 1]) {
+      const { text, changesAtMs } = aged(ms);
+      const at = (nowMs: number) => taskAge(task({ changedAtMs: NOW - ms }), nowMs)!.text;
+      expect([ms, at(changesAtMs - 1)]).toEqual([ms, text]);
+      expect([ms, at(changesAtMs)]).not.toEqual([ms, text]);
+    }
+  });
+
+  it("says under a minute of a task another machine's clock dates a little ahead, until a minute after that", () => {
+    const ahead = taskAge(task({ changedAtMs: NOW + 90 * SEC }), NOW)!;
+    expect([ahead.text, ahead.changesAtMs - NOW]).toEqual(["<1m", 150 * SEC]);
+  });
+
+  it("tells its state and the clock time it began, for a tip", () => {
+    const tip = (over: Partial<TaskView>) => taskAge(task(over), NOW)!.title;
+    expect(tip({ changedAtMs: clockAt(14, 46) })).toBe("Working since 14:46");
+    expect(tip({ state: "lined", changedAtMs: clockAt(13, 5, -1) })).toBe("Queued since Tue 13:05");
+    expect(tip({ state: "reopened", changedAtMs: clockAt(9, 30, -20) })).toBe("Reopened since 24 Dec 2026 09:30");
+    expect((["backlog", "queued", "waiting", "done"] as const).map((state) => tip({ state, changedAtMs: clockAt(14, 46) }))).toEqual([
+      "Backlog since 14:46", "Queued since 14:46", "Waiting since 14:46", "Done since 14:46",
+    ]);
+  });
+
+  it("says none of a finished, checked or cancelled task, nor of one whose time the host has not set", () => {
+    for (const state of ["finished", "checked", "cancelled"] as const) {
+      expect([state, taskAge(task({ state, changedAtMs: NOW - HOUR }), NOW)]).toEqual([state, null]);
+    }
+    expect(taskAge(task({ changedAtMs: 0 }), NOW)).toBeNull();
+    for (const state of ["backlog", "lined", "queued", "working", "waiting", "done", "reopened"] as const) {
+      expect([state, taskAge(task({ state, changedAtMs: NOW - HOUR }), NOW)?.text]).toEqual([state, "1h"]);
+    }
   });
 });

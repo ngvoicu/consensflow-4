@@ -59,8 +59,10 @@ const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
   off: "ready",
   ...over,
 });
+// No time of its own (`changedAtMs: 0`): its card tells no age, so every timer counted here is a pause's.
+// A card's age and its one timer: `taskAge.test.tsx`.
 const task = (id: string, over: Partial<TaskView> = {}): TaskView => ({
-  id, title: "Check the menu", brief: "", state: "working", assignee: null, result: null, checked: null, changedAtMs: NOW, routed: null, ...over,
+  id, title: "Check the menu", brief: "", state: "working", assignee: null, result: null, checked: null, changedAtMs: 0, routed: null, ...over,
 });
 
 // The host's facts, as `QM-07` sends them. No provider text or transcript enters a fixture.
