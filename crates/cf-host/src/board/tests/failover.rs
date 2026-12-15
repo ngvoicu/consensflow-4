@@ -446,7 +446,12 @@ mod qm04 {
         assert_eq!(queued(&e), ids);
         ids.push(e.queue(e.key, "again"));
         e.passes();
-        e.until(|e| e.slot(e.key, |s| s.live.is_none() && s.stop_guard.is_none()) || !e.launches().is_empty()).await;
+        // Off this thread, its launch is asked for before its terminal is in its slot.
+        e.until(|e| {
+            e.slot(e.key, |s| s.start_error.is_some() || s.live.as_ref().is_some_and(|live| live.pane_id != pane.id))
+        })
+        .await;
+        assert_eq!(e.slot(e.key, |s| s.start_error.clone()), None);
         e.passes();
         pane.assert_ended();
         assert_eq!(e.launches().len(), 1);
