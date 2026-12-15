@@ -220,6 +220,6 @@ jobs:
           ')"
           echo "Staging pinned ConPTY into $panes_dir"
           cargo run -p cf-conpty -- --cache .cache/conpty --into "$panes_dir"
-          cargo test --workspace --lib
+          cargo test --workspace --lib --no-fail-fast
           (cd apps/desktop && cargo test --features pages-inside)
           (cd apps/desktop && cargo test --features pages-inside,test-door -- test_door test_override)

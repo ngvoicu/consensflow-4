@@ -158,6 +158,8 @@ async fn a_lead_exchanged_onto_its_backup_passes_on_a_longer_operative_hold_and_
 
 /// A real `/bin/cat` in `key`'s terminal, under a grant issued for that run, in a turn or at
 /// rest: a run a manual move binds to, and ends for real. Ended by the board, or by the test.
+/// Only the Unix-only test below uses it.
+#[cfg(unix)]
 fn cat_in(rt: &BoardRuntime, project: &cf_ledger::Project, key: PaneKey, busy: bool) -> (String, i64, Arc<PaneHandle>) {
     let mut config = PaneConfig::new("/bin/cat", project.dir.clone()).with_env(rt.env());
     config.inherit = Some(Vec::new());
@@ -179,6 +181,7 @@ fn cat_in(rt: &BoardRuntime, project: &cf_ledger::Project, key: PaneKey, busy: b
 /// its reply: the move's note is not echoed back to its inbox. The owner is told all the same of
 /// a task another coordinator owns, of the person's `use-backup`, of a move made once at rest,
 /// and of an automatic failover.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_coordinators_immediate_use_backup_is_not_echoed_back_to_it() {
     let tmp = tempfile::tempdir().unwrap();
