@@ -287,6 +287,18 @@ impl BoardRuntime {
         session: &str,
         checked: &lifecycle::ConvCheck,
     ) {
+        self.keep_the_agents_session_with_proof(member, key, heard, session, checked, None);
+    }
+
+    fn keep_the_agents_session_with_proof(
+        self: &Arc<Self>,
+        member: &Member,
+        key: PaneKey,
+        heard: SessionToKeep,
+        session: &str,
+        checked: &lifecycle::ConvCheck,
+        proved: Option<(String, u64, Option<u64>)>,
+    ) {
         let SessionToKeep { named: (of_task, harness), runs, used: session_used, replaced_new } = heard;
         let ledger = self.board.ledger();
         // Written down already under the same name (each call of an agent's carries it, and
@@ -341,7 +353,11 @@ impl BoardRuntime {
             self.copy_scheduled(vec![copy], None);
         }
         if left.is_some() || replaced_new {
-            self.on_session_switched(key, session);
+            self.on_session_switched_keeping(
+                key,
+                session,
+                proved.as_ref().map(|(pane_id, sel, conn)| (pane_id.as_str(), *sel, *conn)),
+            );
             self.announce(member.id);
             // What waits for it may be told to its new session now.
             self.wake.notify_one();
@@ -374,6 +390,26 @@ impl BoardRuntime {
             }
             _ => lifecycle::ConvCheck::Unchecked,
         }
+    }
+
+    /// Whether `session` has a Codex rollout on disk whose first line parses as a root
+    /// `session_meta` matching `session` (`CID-06`, `record::session_meta`). Called off-turn and
+    /// off-slots.
+    fn is_codex_root_rollout(&self, session: &str) -> bool {
+        let Some(folders) = crate::history::Folders::of(&self.cfg.env) else {
+            return false;
+        };
+        let place = folders.place(Path::new(""), None);
+        let Some(path) = crate::history::record_path(&cf_harness::codex::Codex, &place, session) else {
+            return false;
+        };
+        if path.extension().and_then(std::ffi::OsStr::to_str) == Some("zst") {
+            return false;
+        }
+        let Some(first_line) = crate::history::read_first_line(&path) else {
+            return false;
+        };
+        cf_harness::codex::record::session_meta(&first_line).is_some_and(|(id, _, _)| id == session)
     }
 
     pub fn handle(
@@ -505,6 +541,20 @@ impl BoardRuntime {
             (Caller::Member(member), Some(session)) => self.checked_before_leaving(member, session),
             _ => lifecycle::ConvCheck::Unchecked,
         };
+        // Whether `session` names a Codex root rollout on disk (`CID-06`), checked off-turn and
+        // off-slots only when a live command-door pane could accept proof from this call.
+        let root_rollout = match (&caller, session) {
+            (Caller::Member(member), Some(session)) if bound.is_some() || matches!(call, BoardCall::Started) => {
+                let key = self.key_of_caller(member);
+                let is_command_door = self
+                    .slots()
+                    .get(&key)
+                    .and_then(|slot| slot.live.as_ref())
+                    .is_some_and(|live| matches!(live.door, DeliveryDoor::Command { .. }));
+                is_command_door && self.is_codex_root_rollout(session)
+            }
+            _ => false,
+        };
         // A look can probe a harness or read history. Keep that work off the turn,
         // then validate its result before returning it or adopting its session.
         let mut _turn = (!looks).then(lock_turn);
@@ -570,7 +620,9 @@ impl BoardRuntime {
             }
         }
         // A rolled-back Inbox or Ask must leave no trace of the caller's session.
-        let hear_session = || {
+        let is_started = matches!(call, BoardCall::Started);
+        let mut woke_proof = false;
+        let mut hear_session = || {
             let (Caller::Member(member), Some(session)) = (&caller, session) else { return };
             // The agent's own call says what its harness calls its session. Where that is
             // the name its conversation is taken up by (Codex), it is written down as it is
@@ -580,22 +632,44 @@ impl BoardRuntime {
             // server as it starts, before its pane is in its slot; Claude Code's and Pi's hooks
             // run as it starts) is kept for that pane, which is told it as it is put in its
             // slot. With no terminal running or being started, nothing is kept.
-            let to_keep = match self.slots().get_mut(&key) {
-                Some(TerminalSlot { live: Some(live), .. }) => live.session_heard(session),
+            let (proved_info, to_keep) = match self.slots().get_mut(&key) {
+                Some(TerminalSlot { live: Some(live), .. }) => {
+                    let is_command_door = matches!(live.door, DeliveryDoor::Command { .. });
+                    let (proved, conn_id, to_keep) = if root_rollout && is_command_door {
+                        if let Some(conn_id) = bound.and_then(|scope| scope.proved_conn(live, pass)) {
+                            let (proved, to_keep) = live.thread_proved(session, cf_engine::Proof::Call, Some(conn_id));
+                            (proved, Some(conn_id), to_keep)
+                        } else if bound.is_none() && is_started && pass == Some(live.grant.as_str()) {
+                            let (proved, to_keep) = live.thread_proved(session, cf_engine::Proof::TurnEnd, None);
+                            (proved, None, to_keep)
+                        } else {
+                            (false, None, live.session_heard(session))
+                        }
+                    } else {
+                        (false, None, live.session_heard(session))
+                    };
+                    let info = proved.then(|| (live.pane_id.clone(), live.telling.selection(), conn_id));
+                    (info, to_keep)
+                }
                 Some(slot) if slot.launching_dir.is_some() => {
                     slot.session_before = Some(session.to_owned());
-                    None
+                    (None, None)
                 }
-                _ => None,
+                _ => (None, None),
             };
+            let proved_now = proved_info.is_some();
             if let Some(heard) = to_keep {
                 let replaced_new = heard.replaced_new;
-                self.keep_the_agents_session(member, key, heard, session, &checked_before);
+                self.keep_the_agents_session_with_proof(member, key, heard, session, &checked_before, proved_info);
                 // Begun anew before its first idle: what waits for it may be told to it now,
                 // whether or not its name could be written down.
                 if replaced_new {
-                    self.wake.notify_one();
+                    woke_proof = true;
                 }
+            }
+            if proved_now {
+                self.announce(member.id);
+                woke_proof = true;
             }
         };
         let defer_session = bound.is_some() && looks || guarded;
@@ -975,9 +1049,14 @@ impl BoardRuntime {
             }
             let reply = result?;
             if let (Caller::Member(member), BoardReply::RoleBrief { revision, .. }) = (&caller, &reply) {
+                // Given to its own terminal, by the grant it runs with: the session it is in has the
+                // brief now, and its next read does not bring it again.
                 let key = self.key_of_caller(member);
-                if let Some(live) = self.slots().get_mut(&key).and_then(|s| s.live.as_mut()) {
+                let mut slots = self.slots();
+                let live = slots.get_mut(&key).and_then(|slot| slot.live.as_mut());
+                if let Some(live) = live.filter(|live| Some(live.grant.as_str()) == pass) {
                     live.brief_revision = *revision;
+                    live.briefed = true;
                 }
             }
             if let Some((scope, id, digest)) = &receipt_key {
@@ -1032,8 +1111,9 @@ impl BoardRuntime {
         drop(claim);
         // Release `self.turn` BEFORE notifying the delivery loop so any `try_lock()` in `deliver()`
         // that raced with this mutation is guaranteed a fresh pass after `_turn` is free.
-        if _turn.is_some() {
-            drop(_turn);
+        let wake = _turn.is_some() || woke_proof;
+        drop(_turn);
+        if wake {
             self.wake.notify_one();
         }
         Ok(reply)
@@ -1799,16 +1879,21 @@ impl BoardRuntime {
                 let own =
                     |slot: &TerminalSlot| slot.live.as_ref().is_some_and(|live| Some(live.grant.as_str()) == pass);
                 let Some(revision) = told else {
-                    // The brief it was given, if any: one not briefed yet is brought it with its
-                    // first read, and is told nothing of its change here.
-                    let given = self
+                    // The brief its session was given, if any. One not given it as it is now is told
+                    // to read it before it acts on the turn, at each turn until it has it, with
+                    // news of its team or with none.
+                    let state = self
                         .slots()
                         .get(&key)
                         .filter(|slot| own(slot))
                         .and_then(|slot| slot.live.as_ref())
-                        .map(|live| live.briefed.then_some(live.brief_revision));
-                    let Some(given) = given else { return Ok(nothing) };
+                        .map(|live| (live.briefed.then_some(live.brief_revision), live.supports_mcp));
+                    let Some((given, supports_mcp)) = state else { return Ok(nothing) };
+                    let read_first = given.is_none().then(|| text::read_role_brief_first(channel_of(supports_mcp)));
                     let news = self.team_news(project, member, key, given);
+                    let parts = read_first.into_iter().chain(news.as_ref().map(|news| news.text.as_str()));
+                    let said = parts.collect::<Vec<_>>().join("\n\n");
+                    let revision = format!("{:016x}", fnv1a_64(said.as_bytes()));
                     let mut slots = self.slots();
                     let Some(live) = slots.get_mut(&key).filter(|slot| own(slot)).and_then(|slot| slot.live.as_mut())
                     else {
@@ -1816,13 +1901,15 @@ impl BoardRuntime {
                     };
                     // What it is offered now, alone: news offered before and not handed on is old,
                     // even with nothing to tell now (the team back to what it was told).
-                    let Some(TeamNews { text, roster, brief_revision }) = news else {
-                        live.team_offered = None;
+                    live.team_offered = news.map(|TeamNews { roster, brief_revision, .. }| TeamOffer {
+                        revision: revision.clone(),
+                        roster,
+                        brief_revision,
+                    });
+                    if said.is_empty() {
                         return Ok(nothing);
-                    };
-                    let revision = format!("{:016x}", fnv1a_64(text.as_bytes()));
-                    live.team_offered = Some(TeamOffer { revision: revision.clone(), roster, brief_revision });
-                    return Ok(BoardReply::TeamNews { news: Some(text), revision: Some(revision) });
+                    }
+                    return Ok(BoardReply::TeamNews { news: Some(said), revision: Some(revision) });
                 };
                 let written = self.written_conversation(key);
                 let mut slots = self.slots();
@@ -1954,12 +2041,14 @@ impl BoardRuntime {
                 })?;
                 shown(found)
             }
-            BoardCall::TaskAccept { task_id } => self.accept(caller, project, Self::task_id(&task_id)?),
+            BoardCall::TaskAccept { task_id, outcome } => {
+                self.accept_with_outcome(caller, project, Self::task_id(&task_id)?, outcome)
+            }
             BoardCall::TaskRework { task_id, note } => {
                 task(board.rework(caller, project, Self::task_id(&task_id)?, &note)?)
             }
-            BoardCall::TaskCheck { task_id, what } => {
-                task(board.task_check(caller, project, Self::task_id(&task_id)?, &what)?)
+            BoardCall::TaskCheck { task_id, what, outcome } => {
+                task(board.task_check_with_outcome(caller, project, Self::task_id(&task_id)?, &what, outcome)?)
             }
             BoardCall::TaskCancel { task_id, reason } => {
                 let id = Self::task_id(&task_id)?;
@@ -2017,22 +2106,9 @@ impl BoardRuntime {
                 let deleted = deleted_ids.into_iter().map(cf_proto::board::task_label).collect();
                 Ok(BoardReply::TasksDeleted { deleted, kept })
             }
-            BoardCall::TaskFinish { task_id, result } => {
+            BoardCall::TaskFinish { task_id, result, outcome } => {
                 let id = task_id.as_deref().map(Self::task_id).transpose()?;
-                // An image designer's result: a line for each image file it names, as it is in
-                // the project's folder (ConsensFlow 3's).
-                let result = match caller {
-                    Caller::Member(member) if member.role == MemberRole::Designer => {
-                        let lines = crate::images::described(Path::new(&project.dir), &result);
-                        if lines.is_empty() {
-                            result
-                        } else {
-                            format!("{result}\n{}", lines.join("\n"))
-                        }
-                    }
-                    _ => result,
-                };
-                match board.task_finish(caller, id, &result) {
+                match board.task_finish_with_outcome(caller, id, &result, outcome) {
                     Ok(done) => {
                         // A result: its member got over any harness errors in a row.
                         if let Caller::Member(member) = caller {
@@ -2130,11 +2206,7 @@ impl BoardRuntime {
                         (live.supports_mcp, live.briefed, first, began, live.telling.turn_start_grace_ms())
                     };
                     if !briefed || first.is_some() {
-                        let role = self.role_in(member, Some(key));
-                        let held = self.roles_held(member.project_id);
-                        let (body, _) =
-                            self.role_brief_for(project, member, role, &held, channel_of(supports_mcp), true);
-                        let revision = fnv1a_64(body.as_bytes());
+                        let (body, revision) = self.brief_given(project, member, key);
                         if !briefed || receipt.brief_revision != revision {
                             receipt.brief_revision = revision;
                             brief = Some(body);
@@ -2198,6 +2270,11 @@ impl BoardRuntime {
                             return Err(refused("another task of this member has a read in progress"));
                         }
                     }
+                    // A fresh inbox read resolves any standing command-door reminder in the same
+                    // atomic transaction as `mark_read` and the bound-line validation (`CID-08`).
+                    if !again {
+                        board.ledger().reminder_clear(key.member, key.task)?;
+                    }
                 }
                 // What an earlier read of this turn carried beside its message is given
                 // again with it, beside what this one carries; and this read is kept, for a
@@ -2240,18 +2317,7 @@ impl BoardRuntime {
             }
             BoardCall::RoleBrief => match caller {
                 Caller::Member(member) => {
-                    let key = self.key_of_caller(member);
-                    let role = self.role_in(member, Some(key));
-                    let held = self.roles_held(member.project_id);
-                    // Its running terminal's channel; a terminal not up reads as its harness would.
-                    let supports_mcp = self
-                        .slots()
-                        .get(&key)
-                        .and_then(|slot| slot.live.as_ref())
-                        .map(|live| live.supports_mcp)
-                        .unwrap_or_else(|| self.harness_supports_mcp(&member.harness));
-                    let (brief, _) = self.role_brief_for(project, member, role, &held, channel_of(supports_mcp), true);
-                    let revision = fnv1a_64(brief.as_bytes());
+                    let (brief, revision) = self.brief_given(project, member, self.key_of_caller(member));
                     Ok(BoardReply::RoleBrief { brief, revision })
                 }
                 Caller::Person => Err(refused("role brief is for a team member")),
@@ -2411,11 +2477,22 @@ impl BoardRuntime {
     /// did it, in the project's folder: nothing there is changed, and nothing is merged.
     /// The terminal that was started for this task is ended with it; its member's other
     /// tasks' terminals go on.
+    #[cfg(test)]
     pub(super) fn accept(
         self: &Arc<Self>,
         caller: &Caller,
         project: &Project,
         task_id: i64,
+    ) -> Result<BoardReply, BoardError> {
+        self.accept_with_outcome(caller, project, task_id, None)
+    }
+
+    pub(super) fn accept_with_outcome(
+        self: &Arc<Self>,
+        caller: &Caller,
+        project: &Project,
+        task_id: i64,
+        outcome: Option<cf_proto::TaskOutcome>,
     ) -> Result<BoardReply, BoardError> {
         let task = self.board.may_accept(caller, project, task_id)?;
         let label = cf_proto::board::task_label(task.id);
@@ -2429,7 +2506,7 @@ impl BoardRuntime {
         }
         // Capture the active worker task conversation before `accepted()` archives it (`A2-16`, `#9`).
         let pre_conv = key.filter(|k| k.task.is_some()).and_then(|k| self.active_copy(k));
-        let finished = self.board.accepted(task.id)?;
+        let finished = self.board.accepted_with_outcome(task.id, outcome)?;
         // A task's terminal was started for it and ends with it. A lead's is its own across
         // its features, as the Chief's is, and goes on.
         if let Some(key) = key.filter(|key| key.task.is_some()) {

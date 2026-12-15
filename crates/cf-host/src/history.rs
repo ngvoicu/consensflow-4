@@ -453,6 +453,17 @@ fn read_head(path: &Path, most: u64) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Reads the first line of `path`, bounded to [`SESSION_HEAD_MOST`] bytes. Returns `None` if the
+/// file is missing, empty, invalid UTF-8, or unreadable.
+pub(crate) fn read_first_line(path: &Path) -> Option<String> {
+    use std::io::BufRead as _;
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = std::io::BufReader::new(file).take(SESSION_HEAD_MOST);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).ok()?;
+    (n > 0).then_some(line)
+}
+
 /// The immediate child folders of `folder` named by exactly `digits` ASCII digits, with the
 /// number each names, in ascending order (`YYYY`, `MM`, `DD`).
 fn dated_dirs(folder: &Path, digits: usize) -> Vec<(i64, PathBuf)> {

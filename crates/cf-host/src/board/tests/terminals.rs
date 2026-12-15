@@ -364,8 +364,8 @@ async fn a_counsel_is_told_nothing_of_a_sibling_counsel_when_the_team_changes() 
 
 /// A terminal handed its role brief at launch, whose team changed before its first read, is
 /// given its brief as it is now with that read, and what changed of the team its conversation was
-/// told beside it, once: not with its next read (`BFR-08`, `BCC-05`). With nothing changed, its
-/// first read gives neither.
+/// told beside it, once: not with its next read (`BFR-08`, `BCC-05`). The brief is said to replace
+/// the launch's, which its harness still carries. With nothing changed, its first read gives neither.
 #[tokio::test]
 async fn a_launch_brief_gone_stale_before_the_first_read_is_given_anew_with_it() {
     let tmp = tempfile::tempdir().unwrap();
@@ -382,6 +382,7 @@ async fn a_launch_brief_gone_stale_before_the_first_read_is_given_anew_with_it()
         let mut live = dummy_live_pane("p-chief", "rg-chief", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
         assert!(live.briefed && !live.has_read);
         live.brief_revision = fnv1a_64(brief.as_bytes());
+        live.launch_revision = live.brief_revision;
         live.team_told = Some(rt.roster_of(p.id, &chief));
         rt.slots().insert(PaneKey::own(chief.id), TerminalSlot { live: Some(live), ..Default::default() });
         brief
@@ -397,7 +398,7 @@ async fn a_launch_brief_gone_stale_before_the_first_read_is_given_anew_with_it()
     let (brief, standing) = read();
     let brief = brief.expect("the brief as it is now");
     assert_ne!(brief, launched);
-    assert_eq!(brief, brief_now());
+    assert_eq!(brief, format!("{}\n\n{}", text::BRIEF_REPLACES_EARLIER, brief_now()));
     assert_eq!(standing.as_deref(), Some("The team changed since you last saw it:\n+ @t1: tester (standard) on mock"));
     assert_eq!(read(), (None, None), "nothing of the tester told again");
 }
@@ -3087,7 +3088,7 @@ async fn a_use_backup_reply_keeps_each_target_apart_from_the_assignee_read_back(
     let (w1, _) = pair("w1");
     let waits = routed_task_on(&rt, &p, &w1);
     let mut busy = dummy_live_pane("pane-w1", "grant-w1", Telling::new(Way::Typed { enter_after_ms: 250 }, 0, 0));
-    busy.command_running = true;
+    busy.set_command_running(true);
     rt.slots().entry(waits).or_default().live = Some(busy);
     // The run it waits for, under the grant issued for it: the request is bound to that run.
     rt.board.ledger().run_grant_issue("grant-w1", w1.id, waits.task, 1, 1).unwrap();

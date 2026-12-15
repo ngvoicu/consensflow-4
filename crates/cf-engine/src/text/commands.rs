@@ -96,22 +96,22 @@ pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
         out.push(if role == MemberRole::Lead {
             Command {
                 op: "task_finish",
-                cli: "cf4 task finish [T-n] \"<result>\"",
-                what: "Finish your feature and send its single result to the Chief (name T-n when finishing a reworked feature).",
+                cli: "cf4 task finish [T-n] [--outcome success|partial|blocked] \"<result>\"",
+                what: "Finish your feature and send its single result to the Chief (name T-n when finishing a reworked feature; optional outcome: success, partial, or blocked).",
             }
         } else {
             Command {
                 op: "task_finish",
-                cli: "cf4 task finish \"<result>\"",
-                what: "Report your finished result to your delegator.",
+                cli: "cf4 task finish [--outcome success|partial|blocked] \"<result>\"",
+                what: "Report your finished result to your delegator (optional outcome: success, partial, or blocked).",
             }
         });
     }
     if role.coordinates() {
         out.push(Command {
             op: "task_accept",
-            cli: "cf4 task accept <T-n>",
-            what: "Accept a done worker task (files are already in this folder).",
+            cli: "cf4 task accept <T-n> [--outcome success|partial|blocked]",
+            what: "Accept a done worker task (files are already in this folder; optional outcome override: success, partial, or blocked).",
         });
         out.push(Command {
             op: "task_rework",
@@ -126,8 +126,8 @@ pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
     if role == MemberRole::Chief && has_leads {
         out.push(Command {
             op: "task_check",
-            cli: "cf4 task check <T-n> \"<what you verified>\"",
-            what: "Record what you verified of a lead's finished feature.",
+            cli: "cf4 task check <T-n> [--outcome success|partial|blocked] \"<what you verified>\"",
+            what: "Record what you verified of a lead's finished feature (optional outcome override: success, partial, or blocked).",
         });
     }
     if role.coordinates() {
@@ -230,6 +230,28 @@ pub fn reread_role_brief(channel: Channel) -> &'static str {
         Channel::Mcp => "Re-read your role brief by calling `role_read`.",
     }
 }
+
+/// What a turn's hook tells a terminal whose session was not given its role brief as it is now (one
+/// begun anew after the brief changed, a seat that has not read yet), in its own `channel`: where to
+/// read it, before anything else. What the brief replaces is said with the brief itself
+/// ([`BRIEF_REPLACES_EARLIER`]).
+pub fn read_role_brief_first(channel: Channel) -> &'static str {
+    match channel {
+        Channel::Cli => {
+            "This session has not been given your role brief as it is now. Read it now, before anything else, with: \
+             cf4 role."
+        }
+        Channel::Mcp => {
+            "This session has not been given your role brief as it is now. Read it now, before anything else, by \
+             calling `role_read`."
+        }
+    }
+}
+
+/// The first line of a role brief given to a session that may still hold an older one: its
+/// harness's, from the launch, or its conversation's, taken up.
+pub const BRIEF_REPLACES_EARLIER: &str = "This role brief replaces the role text and rules this terminal started \
+    with. Any section no longer here, such as removed global rules, no longer applies.";
 
 /// What a session-start hook gives, in the member's own `channel`, in place of a live role brief
 /// too long for its harness to take from a hook (`GR-06`): where to read it, before anything else.

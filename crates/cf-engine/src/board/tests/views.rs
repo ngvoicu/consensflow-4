@@ -933,3 +933,79 @@ fn an_unfinished_tasks_cancelled_needs_are_shown_alone_and_batched_alike() {
     board.task_cancel(chief, project, backlog.id, None).unwrap();
     assert!(shown(&backlog).is_empty());
 }
+
+/// `TO-02`: `TaskView.outcome` is populated on `Done`, `Finished`, and `Checked` (defaulting
+/// legacy `NULL` to `Success`) and `None` on other states; `TaskView.outcome_needs` lists
+/// `Finished`/`Checked` prerequisites with `Partial`/`Blocked` outcomes for unfinished tasks,
+/// suppresses `slot_wait`, and matches identically between `task_view` and `task_views`.
+#[test]
+fn to02_task_view_and_task_views_populate_outcome_and_outcome_needs_identically() {
+    use cf_proto::{OutcomeNeed, TaskOutcome};
+
+    let demo = demo();
+    let (board, project, chief, w1) = (&demo.board, &demo.project, &demo.chief, &demo.worker);
+
+    let same_view = |task_id: i64| {
+        let now = board.reread(task_id).unwrap();
+        let alone = board.task_view(&now).unwrap();
+        let all = board.ledger().tasks(project.id).unwrap();
+        let batched = board.task_views(project.id, &all).unwrap();
+        assert_eq!(batched.iter().find(|v| v.id == alone.id), Some(&alone));
+        assert_eq!(board.task_views(project.id, std::slice::from_ref(&now)).unwrap(), std::slice::from_ref(&alone));
+        alone
+    };
+
+    // Backlog, Queued, Working -> outcome is None.
+    let p_partial = board.task_new_given(chief, project, "Partial", "", "w1").unwrap();
+    assert_eq!(same_view(p_partial.id).outcome, None);
+    board.inbox(w1, project).unwrap();
+    assert_eq!(same_view(p_partial.id).outcome, None);
+
+    // Done with `Partial` -> outcome is Some(Partial); Finished -> Some(Partial).
+    board.task_finish_with_outcome(w1, Some(p_partial.id), "half", Some(TaskOutcome::Partial)).unwrap();
+    assert_eq!(same_view(p_partial.id).outcome, Some(TaskOutcome::Partial));
+    board.accepted_with_outcome(p_partial.id, None).unwrap();
+    assert_eq!(same_view(p_partial.id).outcome, Some(TaskOutcome::Partial));
+
+    // Legacy Finished row with NULL outcome in SQLite -> effective_outcome() = Some(Success).
+    let legacy_ok = board.task_new(chief, project, "Legacy ok", "").unwrap();
+    board.ledger().task_set_state(legacy_ok.id, TaskState::Finished, 1_000).unwrap();
+    assert_eq!(board.reread(legacy_ok.id).unwrap().outcome, None);
+    assert_eq!(same_view(legacy_ok.id).outcome, Some(TaskOutcome::Success));
+
+    // Second prerequisite finished `Blocked`.
+    let p_blocked = board.task_new_given(chief, project, "Blocked", "", "w1").unwrap();
+    board.inbox(w1, project).unwrap();
+    board.task_finish_with_outcome(w1, Some(p_blocked.id), "nope", Some(TaskOutcome::Blocked)).unwrap();
+    board.accepted_with_outcome(p_blocked.id, None).unwrap();
+
+    // Unfinished Backlog and Lined tasks needing p_partial, p_blocked, and legacy_ok.
+    let backlog = board
+        .task_new_with_needs(chief, project, "Backlog dep", "", &[p_partial.id, p_blocked.id, legacy_ok.id], None)
+        .unwrap();
+    let lined = board
+        .task_new_given_as(chief, project, "Lined dep", "", "w1", None, &[p_partial.id, legacy_ok.id], None)
+        .unwrap();
+    assert_eq!(lined.state, TaskState::Lined);
+
+    let backlog_view = same_view(backlog.id);
+    assert_eq!(backlog_view.outcome, None);
+    assert_eq!(
+        backlog_view.outcome_needs,
+        vec![
+            OutcomeNeed { id: task_label(p_partial.id), outcome: TaskOutcome::Partial },
+            OutcomeNeed { id: task_label(p_blocked.id), outcome: TaskOutcome::Blocked },
+        ]
+    );
+    let lined_view = same_view(lined.id);
+    assert_eq!(lined_view.slot_wait, None, "held by unmet non-success need, not by slot");
+    assert_eq!(
+        lined_view.outcome_needs,
+        vec![OutcomeNeed { id: task_label(p_partial.id), outcome: TaskOutcome::Partial }]
+    );
+
+    // Cancelled task clears outcome_needs and has outcome = None.
+    board.task_cancel(chief, project, backlog.id, None).unwrap();
+    let cancelled_view = same_view(backlog.id);
+    assert_eq!((cancelled_view.outcome, cancelled_view.outcome_needs.is_empty()), (None, true));
+}

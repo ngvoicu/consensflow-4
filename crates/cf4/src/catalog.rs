@@ -4,7 +4,7 @@
 //! CLI verb, role visibility, JSON schema, argument validation, and structured error code. Both
 //! `cf4 mcp` and parity tests read from this single table so CLI and MCP can never drift apart.
 
-use cf_proto::{BoardCall, MemberRole, Tier};
+use cf_proto::{BoardCall, MemberRole, TaskOutcome, Tier};
 use serde_json::{json, Value};
 
 /// Structured error returned when validating or dispatching a catalog operation.
@@ -286,6 +286,14 @@ fn text_prop(description: &str) -> Value {
     json!({ "type": "string", "description": description })
 }
 
+fn outcome_prop(description: &str) -> Value {
+    json!({
+        "type": "string",
+        "enum": ["success", "partial", "blocked"],
+        "description": description
+    })
+}
+
 /// `inbox_read` as every role is offered it, the same for each: it takes nothing and says
 /// nothing of a role. A member's own server whose launch names no usable role lists it alone, so
 /// that a client that lists before it calls reaches why nothing is served.
@@ -364,14 +372,14 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
             );
             let mut schema = json!({
                 "name": "task_new",
-                "description": "Create and route a task: by `tier` and `role` (defaults to `worker`, up to 5 instances per slot with automatic fan-out and FIFO queue), as a tier-less feature to leads (`role: \"lead\"`, Chief only) or image designer (`role: \"designer\"`), or directly to one member with `to`. Use `needs` for prerequisite tasks and `after` to continue a worker's archived session. Members work in the project's folder.",
+                "description": "Create and route a task: by `tier` and `role` (defaults to `worker`), as a tier-less feature to leads (`role: \"lead\"`, Chief only) or image designer (`role: \"designer\"`), or directly to one member with `to`. Use `needs` for prerequisite tasks and `after` to continue a worker's archived session. Members work in the project's folder.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "title": text_prop("A short title"),
                         "brief": text_prop("What to do, complete enough to be done alone"),
                         "tier": { "type": "string", "enum": ["critical", "complex", "standard", "light"], "description": "The work tier it needs. Cannot be combined with `to` or `after`." },
-                        "role": { "type": "string", "enum": if role == MemberRole::Chief { json!(["lead", "worker", "frontend", "architect", "researcher", "advisor", "reviewer", "tester", "integrator", "designer"]) } else { json!(["worker", "frontend", "architect", "researcher", "advisor", "reviewer", "tester", "integrator", "designer"]) }, "description": "Who does it: lead owns a feature end-to-end (Chief only, no tier); worker changes files; frontend builds UI; architect designs before building; researcher investigates; advisor answers questions; reviewer reviews and reports; tester tests; integrator combines accepted work in the shared folder and runs checks (no merges); designer generates images (no tier). Defaults to worker." },
+                        "role": { "type": "string", "enum": if role == MemberRole::Chief { json!(["lead", "worker", "frontend", "architect", "advisor", "reviewer", "tester", "designer"]) } else { json!(["worker", "frontend", "architect", "advisor", "reviewer", "tester", "designer"]) }, "description": "Who does it: lead owns a feature end-to-end (Chief only, no tier); worker changes files; frontend builds UI; architect designs before building; advisor researches and advises; reviewer reviews and reports; tester tests; designer generates images (no tier). Defaults to worker." },
                         "to": text_prop("A member's name, to give it to that member instead. Cannot be combined with `tier` or `after`."),
                         "needs": { "type": "array", "items": { "type": "string" }, "description": "Optional prerequisite tasks (e.g. [\"T-12\", \"T-19\"]) that must finish before this task starts: IDs returned by the board, which are not consecutive; create prerequisite tasks in an earlier call" },
                         "after": text_prop(&after)
@@ -457,23 +465,25 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         "task_finish" => match role {
             MemberRole::Lead => json!({
                 "name": "task_finish",
-                "description": "Finish a feature of yours: summarize what was asked, what changed, what you verified and how, and any remaining gap. Its single result goes to the Chief, freeing you for the next feature.",
+                "description": "Finish a feature of yours: summarize what was asked, what changed, what you verified and how, and any remaining gap. Its single result goes to the Chief, freeing you for the next feature. Optional `outcome` records whether the work is `success` (default), `partial`, or `blocked`; non-success outcomes hold dependent tasks until resolved.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "task_id": text_prop("The feature (T-<n>): needed when one was sent back to you; omit for the one you hold"),
-                        "result": text_prop("Complete summary of what changed, what you verified, and any gap")
+                        "result": text_prop("Complete summary of what changed, what you verified, and any gap"),
+                        "outcome": outcome_prop("How the work came out: success (default), partial, or blocked. Partial and blocked hold dependent tasks until resolved.")
                     },
                     "required": ["result"]
                 }
             }),
             _ => json!({
                 "name": "task_finish",
-                "description": "Report the result of the task you hold: summarize what you changed or found, how you verified it, and any remaining gap.",
+                "description": "Report the result of the task you hold: summarize what you changed or found, how you verified it, and any remaining gap. Optional `outcome` records whether the work is `success` (default), `partial`, or `blocked`.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "result": text_prop("Your complete task result (concise summary, verification, or findings)")
+                        "result": text_prop("Your complete task result (concise summary, verification, or findings)"),
+                        "outcome": outcome_prop("How the work came out: success (default), partial, or blocked.")
                     },
                     "required": ["result"]
                 }
@@ -481,10 +491,13 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         },
         "task_accept" => json!({
             "name": "task_accept",
-            "description": "Accept a done task's result: the task is finished. The work is in the project's folder already, and accepting changes nothing there.",
+            "description": "Accept a done task's result: the task is finished. The work is in the project's folder already, and accepting changes nothing there. Optional `outcome` confirms or overrides what the worker reported (`success`, `partial`, or `blocked`); omit to preserve it. Partial and blocked hold dependent tasks until resolved.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "task_id": text_prop("The task (T-<n>)") },
+                "properties": {
+                    "task_id": text_prop("The task (T-<n>)"),
+                    "outcome": outcome_prop("Optional outcome override: success, partial, or blocked. Omit to preserve what the worker reported.")
+                },
                 "required": ["task_id"]
             }
         }),
@@ -502,12 +515,13 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         }),
         "task_check" => json!({
             "name": "task_check",
-            "description": "Record what you verified yourself of a lead's finished feature: it is shown checked.",
+            "description": "Record what you verified yourself of a lead's finished feature: it is shown checked. Optional `outcome` confirms or overrides the feature's outcome (`success`, `partial`, or `blocked`); omit to preserve what the lead reported. Setting `success` releases waiting dependents; `partial` or `blocked` holds them.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "task_id": text_prop("The feature (T-<n>)"),
-                    "what": text_prop("What you verified yourself, and how")
+                    "what": text_prop("What you verified yourself, and how"),
+                    "outcome": outcome_prop("Optional outcome override: success, partial, or blocked. Omit to preserve what the lead reported.")
                 },
                 "required": ["task_id", "what"]
             }
@@ -716,6 +730,18 @@ pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<Board
         )),
     };
     let may_string_list = |key: &str| may_string_list_keep_empty(key).map(|list| list.filter(|ids| !ids.is_empty()));
+    let may_outcome = || {
+        may("outcome")?
+            .map(|word| {
+                TaskOutcome::from_word(&word).ok_or_else(|| {
+                    CatalogError::new(
+                        CatalogError::INVALID_ARGUMENT,
+                        format!("a task outcome is success, partial or blocked, not {word}"),
+                    )
+                })
+            })
+            .transpose()
+    };
 
     Ok(match name {
         "inbox_read" => BoardCall::Inbox,
@@ -783,10 +809,14 @@ pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<Board
             };
             BoardCall::TaskShow { task_id }
         }
-        "task_finish" => BoardCall::TaskFinish { task_id: may("task_id")?, result: need("result")? },
-        "task_accept" => BoardCall::TaskAccept { task_id: need("task_id")? },
+        "task_finish" => {
+            BoardCall::TaskFinish { task_id: may("task_id")?, result: need("result")?, outcome: may_outcome()? }
+        }
+        "task_accept" => BoardCall::TaskAccept { task_id: need("task_id")?, outcome: may_outcome()? },
         "task_rework" => BoardCall::TaskRework { task_id: need("task_id")?, note: need("note")? },
-        "task_check" => BoardCall::TaskCheck { task_id: need("task_id")?, what: need("what")? },
+        "task_check" => {
+            BoardCall::TaskCheck { task_id: need("task_id")?, what: need("what")?, outcome: may_outcome()? }
+        }
         "task_cancel" => BoardCall::TaskCancel { task_id: need("task_id")?, reason: may("reason")? },
         "team_use_backup" => BoardCall::MemberToBackup { name: need("name")?, now: may_bool("now")? },
         "answer" => BoardCall::Answer { message_id: need("message_id")?, body: need("body")? },
@@ -899,7 +929,25 @@ mod tests {
                 vec!["task", "finish", "All tests pass"],
                 json!({ "result": "All tests pass" }),
             ),
+            (
+                "task_finish",
+                MemberRole::Worker,
+                vec!["task", "finish", "--outcome", "blocked", "Blocked on registry"],
+                json!({ "result": "Blocked on registry", "outcome": "blocked" }),
+            ),
+            (
+                "task_finish",
+                MemberRole::Lead,
+                vec!["task", "finish", "T-2", "--outcome", "partial", "Core done"],
+                json!({ "task_id": "T-2", "result": "Core done", "outcome": "partial" }),
+            ),
             ("task_accept", MemberRole::Chief, vec!["task", "accept", "T-1"], json!({ "task_id": "T-1" })),
+            (
+                "task_accept",
+                MemberRole::Chief,
+                vec!["task", "accept", "T-1", "--outcome", "partial"],
+                json!({ "task_id": "T-1", "outcome": "partial" }),
+            ),
             (
                 "task_rework",
                 MemberRole::Chief,
@@ -911,6 +959,12 @@ mod tests {
                 MemberRole::Chief,
                 vec!["task", "check", "T-1", "Ran cargo test"],
                 json!({ "task_id": "T-1", "what": "Ran cargo test" }),
+            ),
+            (
+                "task_check",
+                MemberRole::Chief,
+                vec!["task", "check", "T-1", "--outcome", "success", "Verified all"],
+                json!({ "task_id": "T-1", "what": "Verified all", "outcome": "success" }),
             ),
             (
                 "task_cancel",
@@ -1126,11 +1180,6 @@ mod tests {
                     tool["name"]
                 );
                 assert!(!whole.contains("the person"), "{role:?} {} says 'the person': {whole}", tool["name"]);
-                assert!(
-                    !whole.contains("merges work"),
-                    "{role:?} {} says the integrator merges: {whole}",
-                    tool["name"]
-                );
             }
             // A lead cannot write to the user: its `say` never offers "person" (`T-118` #6).
             if role == MemberRole::Lead {
@@ -1268,5 +1317,32 @@ mod tests {
         }
         assert_eq!(UNKNOWN_HOST_CODE.code, CatalogError::BOARD_FAILED);
         assert!(UNKNOWN_HOST_CODE.says.is_some());
+    }
+
+    /// `TO-03`: MCP tool schemas for `task_finish`, `task_accept`, and `task_check` expose the
+    /// structured `outcome` enum and reject invalid values with `INVALID_ARGUMENT`.
+    #[test]
+    fn mcp_outcome_schema_and_validation_match_cli() {
+        let expected_enum = json!(["success", "partial", "blocked"]);
+        for (role, tool) in [
+            (MemberRole::Worker, "task_finish"),
+            (MemberRole::Lead, "task_finish"),
+            (MemberRole::Chief, "task_accept"),
+            (MemberRole::Lead, "task_accept"),
+            (MemberRole::Chief, "task_check"),
+        ] {
+            let schema = tool_schema(role, tool);
+            let outcome = &schema["inputSchema"]["properties"]["outcome"];
+            assert_eq!(outcome["enum"], expected_enum, "{role:?} {tool}: {schema}");
+        }
+        for (role, tool, args) in [
+            (MemberRole::Worker, "task_finish", json!({ "result": "x", "outcome": "failed" })),
+            (MemberRole::Chief, "task_accept", json!({ "task_id": "T-1", "outcome": "nope" })),
+            (MemberRole::Chief, "task_check", json!({ "task_id": "T-1", "what": "ok", "outcome": "bad" })),
+        ] {
+            let err = call_for(role, tool, &args).unwrap_err();
+            assert_eq!(err.code, CatalogError::INVALID_ARGUMENT, "{tool}: {err:?}");
+            assert!(err.message.contains("success, partial or blocked"), "{tool}: {err:?}");
+        }
     }
 }

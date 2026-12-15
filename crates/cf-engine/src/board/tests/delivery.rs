@@ -40,6 +40,7 @@ fn what_would_get_an_unreached_worker_going_is_said_as_it_is() {
     for (gave_up, to_chief, not_to_chief) in [
         (GaveUp::NotRead, "write to @w1 on the board", "until the user"),
         (GaveUp::Stuck, "until the user interacts with its terminal", "write to @w1"),
+        (GaveUp::Unconfirmed, "Only the user can stop and start it", "write to @w1"),
         (GaveUp::NotStarted, "Only the user can start it", "write to @w1"),
         (GaveUp::Stopped, "Only the user can start it", "write to @w1"),
     ] {
@@ -426,6 +427,11 @@ fn a_chief_that_does_not_read_is_told_of_to_the_person() {
     for (gave_up, says, not) in [
         (GaveUp::NotRead, "cf4 say chief ", "cf4 team start"),
         (GaveUp::Stuck, "until you interact with its terminal", "cf4 say chief "),
+        (
+            GaveUp::Unconfirmed,
+            "Stop and start it to notify it again: cf4 team stop chief, then cf4 team start chief.",
+            "cf4 say chief ",
+        ),
         (GaveUp::NotStarted, "Start it with: cf4 team start chief", "cf4 say chief "),
     ] {
         assert!(demo.board.tell_of_member(chief, None, "what the board saw", gave_up).unwrap());

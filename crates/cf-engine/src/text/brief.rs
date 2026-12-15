@@ -51,28 +51,29 @@ struct Parts {
 /// One role's brief: its role file filled in, the shared workflow for a task-taking role, then
 /// the sub-agent rule under its own heading, after the commands it names.
 fn assemble(name: &str, role: MemberRole, parts: &Parts) -> String {
-    let body = role_template(role)
+    let mut brief = fill(role_template(role), name, parts).trim_end().to_owned();
+    if role.takes_tasks() {
+        brief.push_str("\n\n");
+        brief.push_str(fill(SHARED_TAKING, name, parts).trim_end());
+    }
+    brief.push_str("\n\n## Sub-agents\n");
+    brief.push_str(parts.guard);
+    brief.push('\n');
+    brief
+}
+
+/// `template` with its placeholders filled. Its line ends are made LF first: a Windows checkout
+/// may embed the role files with CRLF, which [`LEADS_LINE`] would not match.
+fn fill(template: &str, name: &str, parts: &Parts) -> String {
+    template
+        .replace("\r\n", "\n")
         .replace(LEADS_LINE, &parts.leads)
         .replace("{name}", name)
         .replace("{own_hands}", &parts.own_hands)
         .replace("{ask}", parts.ask)
         .replace("{available_roles}", &parts.available_roles)
         .replace("{commands}", &parts.commands)
-        .replace("{specmint}", "");
-    let mut brief = match legacy_role(role) {
-        Some(who) => format!("You are **@{name}**, {who} on this project.\n\n"),
-        None => String::new(),
-    };
-    brief.push_str(body.trim_end());
-    if role.takes_tasks() {
-        let shared = SHARED_TAKING.replace("{ask}", parts.ask).replace("{commands}", &parts.commands);
-        brief.push_str("\n\n");
-        brief.push_str(shared.trim_end());
-    }
-    brief.push_str("\n\n## Sub-agents\n");
-    brief.push_str(parts.guard);
-    brief.push('\n');
-    brief
+        .replace("{specmint}", "")
 }
 
 /// The workflow and commands every task-taking role is given after its own role file.
@@ -97,22 +98,10 @@ fn role_template(role: MemberRole) -> &'static str {
         MemberRole::Worker => include_str!("../../roles/worker.md"),
         MemberRole::Frontend => include_str!("../../roles/frontend.md"),
         MemberRole::Architect => include_str!("../../roles/architect.md"),
-        MemberRole::Researcher => include_str!("../../roles/researcher.md"),
         MemberRole::Advisor => include_str!("../../roles/advisor.md"),
         MemberRole::Reviewer => include_str!("../../roles/reviewer.md"),
         MemberRole::Tester => include_str!("../../roles/tester.md"),
-        MemberRole::Integrator => include_str!("../../roles/integrator.md"),
         MemberRole::Designer => include_str!("../../roles/designer.md"),
-    }
-}
-
-/// The Researcher and Integrator roles, kept until their removal: their role files carry no
-/// opening line of their own, so it is given here.
-fn legacy_role(role: MemberRole) -> Option<&'static str> {
-    match role {
-        MemberRole::Researcher => Some("a Researcher"),
-        MemberRole::Integrator => Some("an Integrator"),
-        _ => None,
     }
 }
 
@@ -137,9 +126,6 @@ fn role_description(role: MemberRole) -> &'static str {
         MemberRole::Architect => {
             "Architect — Software architecture, system design, technical specifications, interfaces and design reviews."
         }
-        MemberRole::Researcher => {
-            "Researcher — Read-only investigation across code, documentation and the web, returning sourced findings."
-        }
         MemberRole::Advisor => {
             "Advisor — Research and investigation across codebases, documentation and external sources. Independent \
              opinions, critical analysis, evaluation of alternatives and recommendations."
@@ -149,10 +135,6 @@ fn role_description(role: MemberRole) -> &'static str {
         }
         MemberRole::Tester => {
             "Tester — Test design, implementation, execution, regression testing and bug reproduction."
-        }
-        MemberRole::Integrator => {
-            "Integrator — Combining accepted work, resolving conflicts and running the project's checks without \
-             changing product behavior."
         }
         MemberRole::Designer => {
             "Image Designer — Image generation from detailed instructions, reference images or creative briefs."
@@ -274,5 +256,30 @@ pub fn own_hands_note(on: bool, specs: Option<&str>) -> String {
             .map(|folder| format!(" Manage specifications in `{folder}` directly, regardless of this setting."))
             .unwrap_or_default();
         format!("The user turned \"do with your own hands\" off: {OWN_HANDS_OFF}{specs}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn role_files_checked_out_with_crlf_fill_as_they_do_with_lf() {
+        let parts = Parts {
+            own_hands: OWN_HANDS_OFF.to_owned(),
+            leads: String::new(),
+            ask: "ask",
+            available_roles: "- Worker".to_owned(),
+            commands: "- `ask`".to_owned(),
+            guard: "",
+        };
+        for template in MemberRole::ALL.into_iter().map(role_template).chain([SHARED_TAKING]) {
+            let lf = template.replace("\r\n", "\n");
+            let crlf = lf.replace('\n', "\r\n");
+            assert_ne!(crlf, lf);
+            let filled = fill(&crlf, "w1", &parts);
+            assert_eq!(filled, fill(&lf, "w1", &parts));
+            assert!(!filled.contains('\r') && !filled.contains(LEADS_LINE), "{filled}");
+        }
     }
 }

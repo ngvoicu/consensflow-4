@@ -9,18 +9,16 @@ import type { ProjectView } from "../bindings/ProjectView";
 import type { Tier } from "../bindings/Tier";
 
 /** The roles that take tasks from the Chief or a lead, in canonical display order. */
-export type TakingRole = "worker" | "frontend" | "architect" | "researcher" | "advisor" | "reviewer" | "tester" | "integrator" | "designer";
+export type TakingRole = "worker" | "frontend" | "architect" | "advisor" | "reviewer" | "tester" | "designer";
 /** Every role configured inside `SlotGrid` (tier-less Leads first, then taking roles). */
 export type SlotRole = "lead" | TakingRole;
 export const TAKING_ROLES: Array<{ role: TakingRole; name: string; does: string }> = [
-  { role: "worker", name: "worker", does: "edits project files and runs checks" },
+  { role: "worker", name: "worker", does: "edits project files, integrates work, and runs checks" },
   { role: "frontend", name: "frontend designer", does: "designs and builds UI layout, styles, and motion" },
   { role: "architect", name: "architect", does: "designs architecture, APIs, and contracts before build" },
-  { role: "researcher", name: "researcher", does: "investigates code, docs, and web with sourced findings" },
-  { role: "advisor", name: "advisor", does: "weighs trade-offs and recommends options" },
+  { role: "advisor", name: "advisor", does: "researches code, docs, and web; weighs trade-offs and recommends options" },
   { role: "reviewer", name: "reviewer", does: "reviews finished work and reports numbered findings" },
   { role: "tester", name: "tester", does: "runs checks and writes requested tests" },
-  { role: "integrator", name: "integrator", does: "combines accepted work and runs checks" },
   { role: "designer", name: "image designer", does: "generates images with Codex or Antigravity (no tier; max 1)" },
 ];
 export const SLOT_ROLES: Array<{ role: SlotRole; name: string; does: string }> = [
@@ -247,11 +245,9 @@ export const NAME_PREFIX: Record<SlotRole, string> = {
   worker: "w",
   frontend: "fe",
   architect: "ar",
-  researcher: "rs",
   advisor: "ad",
   reviewer: "r",
   tester: "t",
-  integrator: "i",
   designer: "d",
 };
 

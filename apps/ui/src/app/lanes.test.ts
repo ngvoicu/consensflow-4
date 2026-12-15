@@ -274,10 +274,20 @@ describe("what a folded group says beside its name", () => {
 });
 
 // The host's own words (`cf_engine::delivery::Hold::reason`), as `cf-host`'s `terminal_shown` says
-// them to the person of a live terminal: the three it gave up on (`Hold::gave_up`) and `Silent`
-// and `ScreenOpen` end with where to look.
+// them to the person of a live terminal: the five it gave up on (`Hold::gave_up`), `Silent`,
+// `ScreenOpen`, `DraftUnsure` and `ThreadUnconfirmed` end with where to look.
 describe("a delivery the board gave up on (BUC-A1)", () => {
-  const GAVE_UP = ["notified twice without reading its inbox", "notified, but no turn started", "harness has not picked up the queued message"];
+  // The two of `GaveUp::Unconfirmed` (CID-03); the first has a "; " of its own.
+  const REMINDER_UNRESOLVED = "notified once, and that notice is not confirmed; nothing more is sent until it reads its inbox, or after a stop and start";
+  const DOOR_FAILED = "its harness's own delivery command could not be started";
+  const GAVE_UP = [
+    "notified twice without reading its inbox",
+    "notified, but no turn started",
+    "harness has not picked up the queued message",
+    REMINDER_UNRESOLVED,
+    DOOR_FAILED,
+  ];
+  const SCREEN = "see: cf4 screen w1 T-1";
   const QUIET = [
     "working",
     "waiting for harness to become ready",
@@ -286,6 +296,8 @@ describe("a delivery the board gave up on (BUC-A1)", () => {
     "you have unsent text in the terminal; send it, or clear it and press Enter",
     "harness stopped reporting status; see: cf4 screen w1 T-1",
     "a harness menu or command may still be open in the terminal; press Esc; see: cf4 screen w1 T-1",
+    `the terminal's input may still hold text or an attachment; press Enter there to send it, or to confirm it is empty; ${SCREEN}`,
+    `the conversation in this terminal is not confirmed; it is told after its next turn there, or after a stop and start; ${SCREEN}`,
   ];
   const once = [{ mark: "attention", text: "1 needs attention" }];
   const marks = (view: BoardView) => groupMarks(view, lanesOf(view).workers);
@@ -326,6 +338,29 @@ describe("a delivery the board gave up on (BUC-A1)", () => {
     const errored = live("w1", "worker", [pane("T-1", null, "error"), pane("T-2", `${GAVE_UP[2]}; see: cf4 screen w1 T-2`)]);
     for (const one of [unread, lost, errored]) {
       expect(marks(board([one], [task(1, "working", "w1"), task(2, "working", "w1")]))).toEqual(once);
+    }
+  });
+
+  it.each(GAVE_UP)("finds \"%s\" alone, before its screen and behind its board link", (why) => {
+    const links = ["board link connected; its first message is not read yet", `board link lost; ${SCREEN}`];
+    const said = [why, `${why}; ${SCREEN}`, ...links.flatMap((link) => [`${link}; ${why}`, `${link}; ${why}; ${SCREEN}`])];
+    for (const held of said) {
+      expect(gaveUpOn([live("w1", "worker", [pane("T-1", held)])]), held).toEqual([{ name: "w1", why }]);
+    }
+  });
+
+  it("takes no part of a reason, and no longer text, for the reason", () => {
+    const partly = [
+      ...REMINDER_UNRESOLVED.split("; "),
+      ...REMINDER_UNRESOLVED.split("; ").map((half) => `board link lost; ${SCREEN}; ${half}; ${SCREEN}`),
+      `${DOOR_FAILED} yet; ${SCREEN}`,
+      `board link lost; ${SCREEN}; because ${DOOR_FAILED}`,
+      `${GAVE_UP[0]}, once more`,
+    ];
+    for (const held of partly) {
+      const quiet = live("w1", "worker", [pane("T-1", held)]);
+      expect(gaveUpOn([quiet]), held).toEqual([]);
+      expect(marks(board([quiet], [task(1, "working", "w1")])), held).toEqual([]);
     }
   });
 

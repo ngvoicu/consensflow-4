@@ -12,10 +12,13 @@ import { deliveryStatusTitle, LoadOlderMessages } from "./dialogs/TeamInboxDialo
 import { useCooldownNow } from "./hooks";
 import { keep, kept } from "./layout";
 import { SafeMarkdown } from "./markdown";
-import { Icon, Problem } from "./parts";
+import { Icon, OutcomeBadge, Problem } from "./parts";
 import { roleName } from "./projectForms";
 import { takesTasks } from "./roles";
-import { acceptedAs, columnOf, coverageWords, harnessName, restingSlotWords, satisfiesNeed, stateWords, taskRefusalWords, taskTerminals } from "./words";
+import {
+  acceptedAs, columnOf, coverageWords, harnessName, heldNeeds, restingSlotWords, satisfiesNeed, shortfall, stateWords, taskRefusalWords,
+  taskTerminals,
+} from "./words";
 
 /** Where the drawer's wide-or-not choice is kept between tasks and runs of the window. */
 const WIDE_KEY = "drawer.wide";
@@ -219,6 +222,9 @@ export function TaskDrawer({
   }, []);
 
   const stands = stateWords(task, holder);
+  const outcome = shortfall(task);
+  // Before dispatch alone: the needs the host says no waiting will meet.
+  const held = task.state === "backlog" || task.state === "lined" ? heldNeeds(task) : [];
   // It takes the keyboard as it opens: Esc closes it, and Tab goes to its buttons.
   const drawer = useRef<HTMLElement>(null);
   useEffect(() => {
@@ -279,9 +285,16 @@ export function TaskDrawer({
             </button>
           </div>
           <p className="drawer-meta">
-            {stands} · {holder ? `assigned to @${holder.name} (${harnessName(holder.harness)})` : task.assignee ? `assigned to @${task.assignee}` : "unassigned"}
+            {stands}
+            {outcome ? " " : null}
+            <OutcomeBadge outcome={outcome} /> · {holder ? `assigned to @${holder.name} (${harnessName(holder.harness)})` : task.assignee ? `assigned to @${task.assignee}` : "unassigned"}
             {task.state === "lined" && task.slotWait?.reason === "resting" ? <RestingSlot task={task} board={board} /> : null}
           </p>
+          {held.length > 0 ? (
+            <p className="drawer-held">
+              Cannot start while it needs {held.join(", ")}: edit its needs with <code>cf4 task edit {task.id} --needs</code>, or cancel it.
+            </p>
+          ) : null}
           {refusal ? (
             <p className="drawer-refusal" data-tone={refusal.onHold ? "hold" : "neutral"}>
               {refusal.detail.map((line, index) => (
@@ -555,7 +568,8 @@ function TaskRelations({ task, tasks, onOpenTask }: {
           <dt>{label}</dt>
           {ids.map((id) => {
             const linked = byId.get(id);
-            const state = linked?.state === "lined" ? "queued" : linked?.state ?? "not on board";
+            const short = shortfall(linked);
+            const state = `${linked?.state === "lined" ? "queued" : linked?.state ?? "not on board"}${short ? ` · ${short}` : ""}`;
             const met = satisfiesNeed(linked);
             return (
               <dd key={id}>
@@ -567,7 +581,7 @@ function TaskRelations({ task, tasks, onOpenTask }: {
                   <span className="board-message-task" data-gone={!linked || undefined}>{id}</span>
                 )}
                 <span className="relation-title">{linked?.title}</span>
-                <span className="relation-state" data-met={prerequisite ? met : undefined} data-state={linked?.state}>
+                <span className="relation-state" data-met={prerequisite ? met : undefined} data-state={linked?.state} data-outcome={short ?? undefined}>
                   {state}{prerequisite ? (met ? " · satisfied" : " · unmet") : null}
                 </span>
               </dd>

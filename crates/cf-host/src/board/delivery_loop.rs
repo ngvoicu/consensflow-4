@@ -91,7 +91,7 @@ impl LivePane {
         };
         self.link.as_ref().is_some_and(|link| matches!(link.state, LinkState::Lost(_)))
             && matches!(self.first, FirstAttempt::Unused | FirstAttempt::NotNeeded | FirstAttempt::Done)
-            && !self.command_running
+            && !self.command_running()
             && !self.refusal_check
             && !self.error_check
             && self.early_read.is_none()
@@ -482,7 +482,7 @@ impl BoardRuntime {
                 Some((key, slot.live.as_ref()?))
             });
             let Some((key, live)) = found else { return Ok(None) };
-            if live.telling.in_turn() || live.command_running || live.refusal_check || live.error_check {
+            if live.telling.in_turn() || live.command_running() || live.refusal_check || live.error_check {
                 return Err(refused("the terminal is busy"));
             }
             (key, live.pane_id.clone())
@@ -597,7 +597,20 @@ impl BoardRuntime {
         let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let failed = match self.finish_seat_retry(member, run, gone) {
             Err(why) => Some(why.to_string()),
-            Ok(()) => self.start_retried(member, key, pre_conv),
+            Ok(()) => {
+                // Explicit quota retry on a fresh message after a confirmed stop (`SPEC.md`
+                // Decisions #2): clear any standing reminder row so the restarted Codex terminal
+                // can be told cleanly.
+                let cleared = self.board.ledger().reminder_clear(key.member, key.task);
+                let cleared_ok = cleared.is_ok();
+                warn_err("reminder_clear_retry_taken_seat", cleared);
+                if cleared_ok {
+                    if let Some(live) = self.slots().get_mut(&key).and_then(|slot| slot.live.as_mut()) {
+                        live.telling.reminder_unresolved(false);
+                    }
+                }
+                self.start_retried(member, key, pre_conv)
+            }
         };
         if let Some(why) = failed {
             // The message keeps its receipt and its place; its terminal shows why.
@@ -715,7 +728,7 @@ impl BoardRuntime {
         let run = {
             let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let still = self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| {
-                live.pane_id == pane_id && !live.command_running && live.telling.state() == Some(ProgramState::Error)
+                live.pane_id == pane_id && !live.command_running() && live.telling.state() == Some(ProgramState::Error)
             });
             let Ok(Some(member)) = ledger.member(key.member) else {
                 return false;
@@ -1195,15 +1208,52 @@ impl BoardRuntime {
             /// To the door's file: whole or not at all, the extension never reads half a line.
             File(PathBuf, &'static str),
         }
-        #[cfg(test)]
-        let recorded;
+        /// Verified `Step::Run` ready to write its durable reminder row outside `slots()` (`CID-07`).
+        struct PendingRun {
+            session: String,
+            upto: i64,
+            selection: u64,
+            program: String,
+            args: Vec<String>,
+            pointer: &'static str,
+            first: bool,
+            early_before: Option<EarlyRead>,
+            run_gen: Option<i64>,
+        }
+        struct PendingWrite {
+            before: Telling,
+            read_before: Option<Brought>,
+            early_before: Option<EarlyRead>,
+            after: Telling,
+            write: Write,
+            #[cfg(test)]
+            recorded: Option<bool>,
+        }
+        enum Planned {
+            Write(Box<PendingWrite>),
+            Run(PendingRun),
+        }
+        /// Whether `live`'s board link permits dispatching `Step::Run` (`CID-07`, `CID-A4`).
+        /// On a linked pane, an ordinary dispatch or any `Proof::Call` strictly requires the link
+        /// `ready()` with `conn.id == proof_conn`; a `FirstOnly` dispatch before MCP connects is
+        /// allowed only when `link.state == Pending` and `proof_conn.is_none()` (`Proof::TurnEnd`).
+        fn run_link_ok(live: &LivePane, first: bool) -> bool {
+            match &live.link {
+                None => true,
+                Some(link) => {
+                    (first && link.state == LinkState::Pending && live.proof_conn.is_none())
+                        || (link.ready()
+                            && live.proof_conn.is_none_or(|id| link.conn.as_ref().is_some_and(|c| c.id == id)))
+                }
+            }
+        }
         let (pane_id, file, run, first_candidate) = {
             let slots = self.slots();
             let Some(live) = slots.get(&key).and_then(|slot| slot.live.as_ref()) else {
                 return;
             };
             if slots.get(&key).is_some_and(|s| s.refused_through.is_some())
-                || live.command_running
+                || live.command_running()
                 || live.refusal_check
                 || live.error_check
             {
@@ -1251,8 +1301,15 @@ impl BoardRuntime {
             .map(|(generation, role, grant)| self.first_launch(key, &pane_id, grant, *generation, *role));
         let sibling = self.sibling_owns_turn(key).unwrap_or(true);
         let newest = if sibling { None } else { self.next_unread(key) };
+        let reminder_standing = match self.board.ledger().reminder_of(key.member, key.task) {
+            Ok(row) => row.is_some(),
+            Err(err) => {
+                warn_err("reminder_of", Err::<(), _>(err));
+                return;
+            }
+        };
         let now = now();
-        let (before, read_before, early_before, after, write) = {
+        let planned = {
             let mut slots = self.slots();
             let Some(slot) = slots.get_mut(&key) else { return };
             let Some(live) = slot.live.as_mut().filter(|live| live.pane_id == pane_id) else { return };
@@ -1261,11 +1318,14 @@ impl BoardRuntime {
                 || run.as_ref().is_some_and(|(_, role, grant)| {
                     live.grant != *grant || live.link.as_ref().is_none_or(|link| link.role != *role)
                 })
-                || live.command_running
+                || live.command_running()
                 || live.refusal_check
                 || live.error_check
             {
                 return;
+            }
+            if matches!(live.door, DeliveryDoor::Command { .. }) && reminder_standing && !live.telling.reminder() {
+                live.telling.reminder_unresolved(true);
             }
             if matches!(live.first, FirstAttempt::LineAwaitingEnter { line }
                 if launch == Some(Launch::Invalid) || !live.owns_first_line(line))
@@ -1319,116 +1379,264 @@ impl BoardRuntime {
             // Expiry alone never retires the receipt.
             let newest = newest.filter(|_| early_before.is_none_or(|early| now >= early.deliver_at));
             let step = live.telling.next(now.as_u64(), newest, door_full);
-            if first {
-                let allowed = first_step_fits(live.first, &step)
-                    && match (live.first, &step) {
-                        (FirstAttempt::LineAwaitingEnter { line }, Step::PressEnter) => {
-                            live.first_event(FirstEvent::ReserveEnter { line, at: now })
-                        }
-                        (_, Step::Run { .. }) => {
-                            matches!(live.door, DeliveryDoor::Command { .. })
-                                && live.first_event(FirstEvent::ReserveRun { at: now })
-                        }
-                        (_, Step::TypeLine { .. }) => true,
-                        _ => false,
-                    };
-                if !allowed {
+            if matches!(step, Step::TypeLine { .. })
+                && matches!(live.door, DeliveryDoor::Command { .. })
+                && (live.had_person_input || reminder_standing)
+            {
+                live.telling = before;
+                return;
+            }
+            if let Step::Run { session, upto, selection } = step {
+                let DeliveryDoor::Command { program, args, .. } = &live.door else {
+                    live.telling = before;
+                    return;
+                };
+                if live.telling.selection() != selection
+                    || !live.telling.thread_fresh()
+                    || live.telling.reminder()
+                    || reminder_standing
+                    || !run_link_ok(live, first)
+                    || (first && !first_step_fits(live.first, &Step::Run { session: session.clone(), upto, selection }))
+                {
                     live.telling = before;
                     return;
                 }
-            }
-            #[cfg(test)]
-            {
-                recorded = live.link.as_mut().and_then(|link| link.writes.as_mut()).map(|writes| {
+                Planned::Run(PendingRun {
+                    session,
+                    upto,
+                    selection,
+                    program: program.clone(),
+                    args: args.clone(),
+                    pointer,
+                    first,
+                    early_before,
+                    run_gen: live.run_gen(),
+                })
+            } else {
+                if first {
+                    let allowed = first_step_fits(live.first, &step)
+                        && match (live.first, &step) {
+                            (FirstAttempt::LineAwaitingEnter { line }, Step::PressEnter) => {
+                                live.first_event(FirstEvent::ReserveEnter { line, at: now })
+                            }
+                            (_, Step::TypeLine { .. }) => true,
+                            _ => false,
+                        };
+                    if !allowed {
+                        live.telling = before;
+                        return;
+                    }
+                }
+                #[cfg(test)]
+                let recorded = live.link.as_mut().and_then(|link| link.writes.as_mut()).map(|writes| {
                     if step != Step::Nothing {
                         writes.actions.push((step.clone(), pointer));
                     }
                     !writes.fail
                 });
-            }
-            let write = match step {
-                Step::Nothing => return,
-                Step::TypeLine { upto } => {
-                    live.telling.line_typed(now.as_u64(), upto);
-                    if first && !live.first_event(FirstEvent::ReserveLine { line: live.telling.prompt_revision() }) {
-                        live.telling = before;
-                        return;
-                    }
-                    if early_before.is_none() {
-                        live.read_this_turn = None;
-                    }
-                    Write::Line(self.panes.get(&live.pane_id), pointer.as_bytes())
-                }
-                Step::PressEnter => {
-                    live.telling.enter_pressed(now.as_u64());
-                    Write::Enter(self.panes.get(&live.pane_id))
-                }
-                Step::HandIn { upto } => {
-                    let DeliveryDoor::File { path } = &live.door else {
-                        return;
-                    };
-                    let path = path.clone();
-                    live.telling.file_write_started(now.as_u64(), upto);
-                    if early_before.is_none() {
-                        live.read_this_turn = None;
-                    }
-                    Write::File(path, pointer)
-                }
-                Step::Run { session, upto } => {
-                    let DeliveryDoor::Command { program, args, .. } = &live.door else {
-                        return;
-                    };
-                    #[cfg(test)]
-                    if recorded.is_some() {
-                        live.command_running = true;
-                        live.telling.command_started(upto);
-                        return;
-                    }
-                    let filled: Vec<String> =
-                        args.iter().map(|arg| arg.replace("{session}", &session).replace("{line}", pointer)).collect();
-                    let program = program.clone();
-                    let pane_id = live.pane_id.clone();
-                    // Run on a thread of its own, with a limit: a command that hangs holds up
-                    // this member alone, and not for long.
-                    let me = Arc::clone(self);
-                    let started = std::thread::Builder::new().name("cf-door-command".to_owned()).spawn(move || {
-                        let program = find_program(&me.cfg.env, &program)
-                            .and_then(|p| cf_harness::resolve_executable(&program, p).ok());
-                        let path = crate::found::programs_path(&me.cfg.env);
-                        // `None`: it did not end in time, and whether it handed the line in
-                        // is not known.
-                        let ended_well = match program {
-                            None => Some(false),
-                            Some(program) => {
-                                let command = cf_process::Program::new(program).args(filled).env("PATH", path);
-                                match command.ended_within(COMMAND_LIMIT) {
-                                    Ok(Some(code)) => Some(code == 0),
-                                    Ok(None) => None,
-                                    Err(_) => Some(false),
-                                }
-                            }
-                        };
-                        me.command_ended(key, &pane_id, ended_well, early_before);
-                    });
-                    match started {
-                        Ok(_) => {
-                            live.command_running = true;
-                            live.telling.command_started(upto);
-                            if early_before.is_none() {
-                                live.read_this_turn = None;
-                            }
+                let write = match step {
+                    Step::Nothing | Step::Run { .. } => return,
+                    Step::TypeLine { upto } => {
+                        live.telling.line_typed(now.as_u64(), upto);
+                        if first && !live.first_event(FirstEvent::ReserveLine { line: live.telling.prompt_revision() })
+                        {
+                            live.telling = before;
+                            return;
                         }
-                        Err(_) => live.telling.failed(),
+                        if early_before.is_none() {
+                            live.read_this_turn = None;
+                        }
+                        Write::Line(self.panes.get(&live.pane_id), pointer.as_bytes())
                     }
-                    drop(slots);
+                    Step::PressEnter => {
+                        live.telling.enter_pressed(now.as_u64());
+                        Write::Enter(self.panes.get(&live.pane_id))
+                    }
+                    Step::HandIn { upto } => {
+                        let DeliveryDoor::File { path } = &live.door else {
+                            return;
+                        };
+                        let path = path.clone();
+                        live.telling.file_write_started(now.as_u64(), upto);
+                        if early_before.is_none() {
+                            live.read_this_turn = None;
+                        }
+                        Write::File(path, pointer)
+                    }
+                };
+                Planned::Write(Box::new(PendingWrite {
+                    before,
+                    read_before,
+                    early_before,
+                    after: live.telling.clone(),
+                    write,
+                    #[cfg(test)]
+                    recorded,
+                }))
+            }
+        };
+        if let Planned::Run(pending) = planned {
+            // Step 2 (outside `slots()`, under `_held` + `turn`): write the durable reminder row
+            // before spawning anything (`CID-07`, `CID-I5`).
+            let reminder = cf_ledger::Reminder {
+                member_id: key.member,
+                task_id: key.task,
+                head: pending.upto,
+                run_gen: pending.run_gen.unwrap_or(0),
+                thread: pending.session.clone(),
+                sent_at_ms: self.board.now(),
+            };
+            match self.board.ledger().reminder_set(&reminder) {
+                Ok(cf_ledger::ReminderSet::Written) => {}
+                Ok(cf_ledger::ReminderSet::Standing(_)) => {
+                    if let Some(live) =
+                        self.slots().get_mut(&key).and_then(|s| s.live.as_mut()).filter(|l| l.pane_id == pane_id)
+                    {
+                        live.telling.reminder_unresolved(true);
+                    }
                     drop(_held);
                     drop(turn);
                     self.announce(key.member);
                     return;
                 }
+                Err(err) => {
+                    warn_err("reminder_set", Err::<(), _>(err));
+                    return;
+                }
+            }
+            // Step 3: re-acquire `slots()` and re-verify every condition before committing
+            // `Dispatch` (OSC status or `member_closed` can race without `turn`).
+            let expected_step =
+                Step::Run { session: pending.session.clone(), upto: pending.upto, selection: pending.selection };
+            let newest_after = newest.filter(|_| pending.early_before.is_none_or(|early| now >= early.deliver_at));
+            let committed = {
+                let mut slots = self.slots();
+                let valid = slots.get_mut(&key).and_then(|slot| {
+                    if slot.refused_through.is_some() {
+                        return None;
+                    }
+                    let live = slot.live.as_mut().filter(|live| live.pane_id == pane_id)?;
+                    if live.run_gen() != pending.run_gen
+                        || run.as_ref().is_some_and(|(_, role, grant)| {
+                            live.grant != *grant || live.link.as_ref().is_none_or(|link| link.role != *role)
+                        })
+                        || live.command_running()
+                        || live.refusal_check
+                        || live.error_check
+                        || !matches!(live.door, DeliveryDoor::Command { .. })
+                        || live.telling.selection() != pending.selection
+                        || !live.telling.thread_fresh()
+                        || live.telling.reminder()
+                        || !run_link_ok(live, pending.first)
+                    {
+                        return None;
+                    }
+                    let step_gate = may_step(live);
+                    if pending.first {
+                        if step_gate != MayStep::FirstOnly
+                            || self.closing.load(std::sync::atomic::Ordering::SeqCst)
+                            || slot.stop_guard.is_some()
+                            || slot.moving
+                            || slot.move_to_backup_at_rest.is_some()
+                            || slot.start_as_new
+                            || slot.change_at_rest
+                            || !live.first_eligible(now, pending.upto)
+                            || !first_step_fits(live.first, &expected_step)
+                        {
+                            return None;
+                        }
+                    } else if step_gate != MayStep::Ordinary {
+                        return None;
+                    }
+                    if live.telling.clone().next(now.as_u64(), newest_after, door_full) != expected_step {
+                        return None;
+                    }
+                    if pending.first && !live.first_event(FirstEvent::ReserveRun { at: now }) {
+                        return None;
+                    }
+                    #[cfg(test)]
+                    let recorded = live.link.as_mut().and_then(|link| link.writes.as_mut()).map(|writes| {
+                        writes.actions.push((expected_step.clone(), pending.pointer));
+                        !writes.fail
+                    });
+                    let token = live.telling.command_started(pending.upto);
+                    live.telling.reminder_unresolved(true);
+                    live.dispatch = Some(Dispatch {
+                        token,
+                        pane_id: pane_id.clone(),
+                        run_gen: pending.run_gen,
+                        selection: pending.selection,
+                    });
+                    if pending.early_before.is_none() {
+                        live.read_this_turn = None;
+                    }
+                    #[cfg(test)]
+                    let out = (token, recorded.is_some());
+                    #[cfg(not(test))]
+                    let out = (token, false);
+                    Some(out)
+                });
+                valid
             };
-            (before, read_before, early_before, live.telling.clone(), write)
-        };
+            let Some((token, is_recorded)) = committed else {
+                // Nothing was spawned: remove the row written just above.
+                warn_err("reminder_clear_aborted_run", self.board.ledger().reminder_clear(key.member, key.task));
+                return;
+            };
+            drop(_held);
+            drop(turn);
+            if is_recorded {
+                self.announce(key.member);
+                return;
+            }
+            // Step 4: start the harness command on its own thread with `outcome_within`.
+            let filled: Vec<String> = pending
+                .args
+                .iter()
+                .map(|arg| arg.replace("{session}", &pending.session).replace("{line}", pending.pointer))
+                .collect();
+            let program = pending.program;
+            let run_gen = pending.run_gen;
+            let early_before = pending.early_before;
+            let pane_for_thread = pane_id.clone();
+            let me = Arc::clone(self);
+            let started = std::thread::Builder::new().name("cf-door-command".to_owned()).spawn(move || {
+                let outcome = match find_program(&me.cfg.env, &program)
+                    .and_then(|p| cf_harness::resolve_executable(&program, p).ok())
+                {
+                    None => cf_engine::Outcome::NotStarted,
+                    Some(program) => {
+                        let path = crate::found::programs_path(&me.cfg.env);
+                        let command = cf_process::Program::new(program).args(filled).env("PATH", path);
+                        match command.outcome_within(COMMAND_LIMIT) {
+                            cf_process::CommandOutcome::NotStarted(_) => cf_engine::Outcome::NotStarted,
+                            cf_process::CommandOutcome::Exited(Some(0)) => cf_engine::Outcome::Exit(true),
+                            cf_process::CommandOutcome::Exited(_) | cf_process::CommandOutcome::WaitFailed(_) => {
+                                cf_engine::Outcome::Exit(false)
+                            }
+                            cf_process::CommandOutcome::TimedOut => cf_engine::Outcome::TimedOut,
+                        }
+                    }
+                };
+                me.command_ended(key, &pane_for_thread, run_gen, token, outcome, early_before);
+            });
+            if started.is_err() {
+                self.command_ended(key, &pane_id, run_gen, token, cf_engine::Outcome::NotStarted, early_before);
+                return;
+            }
+            self.announce(key.member);
+            return;
+        }
+        let Planned::Write(pending_write) = planned else { unreachable!() };
+        let PendingWrite {
+            before,
+            read_before,
+            early_before,
+            after,
+            write,
+            #[cfg(test)]
+            recorded,
+        } = *pending_write;
         drop(turn);
         let typing_line = matches!(write, Write::Line(..));
         let file_write = matches!(write, Write::File(..));
@@ -1480,28 +1688,59 @@ impl BoardRuntime {
         self.announce(key.member);
     }
 
-    /// The harness's own command for handing a line in is over. `ended_well` is `None` when
-    /// it was stopped at its limit: it may have handed the line in before that, so the line
-    /// is not typed on top; a turn that does not follow is what says it was not.
+    /// The harness's own command for handing a line in is over (`CID-07`). Acts only when `key`
+    /// still holds the exact `Dispatch` with `(pane_id, run_gen, token)`. `Outcome::NotStarted`
+    /// removes the durable reminder row and marks `DoorFailed`; `Exit(_)` and `TimedOut` keep the
+    /// row and wait `taken_within_ms` before holding as `ReminderUnresolved`.
     pub(super) fn command_ended(
         &self,
         key: PaneKey,
         pane_id: &str,
-        ended_well: Option<bool>,
+        run_gen: Option<i64>,
+        token: u64,
+        outcome: cf_engine::Outcome,
         prior: Option<EarlyRead>,
     ) {
         {
             let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut slots = self.slots();
-            let Some(live) =
-                slots.get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| live.pane_id == pane_id)
-            else {
-                return;
+            let matches_dispatch = |live: &LivePane| {
+                live.pane_id == pane_id
+                    && live
+                        .dispatch
+                        .as_ref()
+                        .is_some_and(|d| d.token == token && d.pane_id == pane_id && d.run_gen == run_gen)
             };
-            live.command_running = false;
-            if live.telling.command_ended(self.uptime_ms().as_u64(), ended_well) {
-                if let Some(early) = prior {
-                    live.submitted_after_read(early);
+            if outcome == cf_engine::Outcome::NotStarted {
+                let matched = self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(matches_dispatch);
+                if !matched {
+                    return;
+                }
+                let cleared = self.board.ledger().reminder_clear(key.member, key.task);
+                let cleared_ok = cleared.is_ok();
+                warn_err("reminder_clear_not_started", cleared);
+                let mut slots = self.slots();
+                let Some(live) =
+                    slots.get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| matches_dispatch(live))
+                else {
+                    return;
+                };
+                live.dispatch = None;
+                if cleared_ok {
+                    live.telling.reminder_unresolved(false);
+                }
+                live.telling.command_ended(self.uptime_ms().as_u64(), token, outcome);
+            } else {
+                let mut slots = self.slots();
+                let Some(live) =
+                    slots.get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| matches_dispatch(live))
+                else {
+                    return;
+                };
+                live.dispatch = None;
+                if live.telling.command_ended(self.uptime_ms().as_u64(), token, outcome) {
+                    if let Some(early) = prior {
+                        live.submitted_after_read(early);
+                    }
                 }
             }
         }

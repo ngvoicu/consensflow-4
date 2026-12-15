@@ -162,6 +162,73 @@ describe("the board", () => {
     expect(text(page.querySelector("td[data-state='queued'] .card-mark"))).toBe("Queued for @w1 (after T-7)");
   });
 
+  it("badges a partial or blocked outcome beside the card's state or result, and says nothing of a success (TO-03)", () => {
+    const tasks = [
+      task(1, "finished", "w1", { outcome: "partial" }),
+      task(2, "checked", "w1", { outcome: "blocked" }),
+      task(3, "done", "w1", { outcome: "blocked", result: "push refused" }),
+      task(4, "finished", "w2", { outcome: "success" }),
+      task(5, "finished", "w2"),
+      task(6, "checked", "w2", { outcome: "success" }),
+      task(7, "done", "w2", { result: "3 tests added" }),
+      task(8, "finished", "lead1", { outcome: "partial" }),
+      task(9, "done", "lead1", { outcome: "partial" }),
+    ];
+    const team = [member("lead1", { role: "lead" }), member("w1"), member("w2")];
+    const page = drawn(<BoardPage bridge={bridge} board={board(team, tasks)} actions={actions()} />);
+    const card = (id: string) => [...page.querySelectorAll(".card")].find((one) => text(one.querySelector(".card-number")) === id)!;
+    const badge = (id: string) => card(id).querySelector(".outcome-badge");
+
+    expect(tasks.map((one) => badge(one.id)?.getAttribute("data-outcome") ?? null)).toEqual([
+      "partial", "blocked", "blocked", null, null, null, null, "partial", "partial",
+    ]);
+    // A worker's finished task has no mark of its own: the badge alone stands there.
+    expect(text(card("T-1").querySelector(".card-mark"))).toBe("Outcome: Partial");
+    expect(text(card("T-2").querySelector(".card-mark"))).toBe("Checked by Chief Outcome: Blocked");
+    expect(text(card("T-8").querySelector(".card-mark"))).toBe("Finished by lead Outcome: Partial");
+    // Done, it heads the result it was said of, and no mark is added.
+    expect(text(card("T-3").querySelector(".card-result"))).toBe("Outcome: Blocked push refused");
+    expect(text(card("T-9").querySelector(".card-result"))).toBe("Outcome: Partial Done");
+    expect(card("T-3").querySelector(".card-mark")).toBeNull();
+    // A success, said or not, is drawn as it always was.
+    expect(page.querySelector("tr[data-member='w2'] .outcome-badge")).toBeNull();
+    expect(card("T-4").querySelector(".card-mark")).toBeNull();
+    expect(card("T-5").querySelector(".card-mark")).toBeNull();
+    expect(text(card("T-6").querySelector(".card-mark"))).toBe("Checked by Chief");
+    expect(text(card("T-7").querySelector(".card-result"))).toBe("3 tests added");
+  });
+
+  it("shows a partial or blocked prerequisite as an unmet need on its dependent's card, with how it came out (TO-03)", () => {
+    const tasks = [
+      task(1, "finished", "w1", { outcome: "partial" }),
+      task(2, "checked", "w1", { outcome: "blocked" }),
+      task(3, "finished", "w1", { outcome: "success" }),
+      task(4, "lined", "w2", { needs: ["T-1", "T-2", "T-3"] }),
+      // Shortened, what holds it stays in view ahead of what it only waits for.
+      task(5, "lined", "w2", { needs: ["T-6", "T-7", "T-8", "T-2"] }),
+    ];
+    const page = drawn(<BoardPage bridge={bridge} board={board([member("w1"), member("w2")], tasks)} actions={actions()} />);
+    expect(texts(page, "tr[data-member='w2'] .card-needs")).toEqual(["needs T-1 (partial), T-2 (blocked)", "needs T-2 (blocked), T-6 +2"]);
+    expect([...page.querySelectorAll(".card-needs [data-held]")].map((need) => need.getAttribute("data-held"))).toEqual(["partial", "blocked", "blocked"]);
+  });
+
+  it("counts a stack's partial and blocked tasks on its tile, and nothing where all came out well (TO-03)", () => {
+    const tasks = [
+      task(1, "finished", "w1", { outcome: "blocked" }),
+      task(2, "finished", "w1", { outcome: "partial" }),
+      task(3, "checked", "w1", { outcome: "blocked" }),
+      task(4, "finished", "w1", { outcome: "success" }),
+      ...[5, 6, 7, 8].map((n) => task(n, "finished", "w2")),
+    ];
+    const page = drawn(<BoardPage bridge={bridge} board={board([member("w1"), member("w2")], tasks)} actions={actions()} />);
+    expect(text(page.querySelector("tr[data-member='w1'] .stack"))).toBe("4tasks: open the list, 2 blocked, 1 partial");
+    expect(texts(page, "tr[data-member='w1'] .stack .outcome-badge")).toEqual([", 2 blocked", ", 1 partial"]);
+    expect(page.querySelector("tr[data-member='w2'] .stack .outcome-badge")).toBeNull();
+    // Opened, each of its cards has its own badge.
+    const list = drawn(<StackDialog title="Finished · @w1" tasks={tasks.slice(0, 4)} onOpen={nothing} onClose={nothing} />);
+    expect(texts(list, ".stack-cards .outcome-badge")).toEqual(["Outcome: Blocked", "Outcome: Partial", "Outcome: Blocked"]);
+  });
+
   it("makes one stack of a crowded cell, with how many", () => {
     const tasks = [1, 2, 3, 4, 5].map((n) => task(n, "finished", "w1"));
     const page = drawn(<BoardPage bridge={bridge} board={board([member("w1")], tasks)} actions={actions()} />);
@@ -671,14 +738,12 @@ describe("a project's menu and its dialogs", () => {
   it("asks each worker for its role and its tier, the tier unchosen until the person chooses it", () => {
     const page = drawn(<RoleAndTier draft={{ name: "w1", harness: "pi", model: "", effort: "", read: null, args: [], ownHands: false, role: "worker", tier: "" }} onChange={nothing} about="worker 1" />);
     expect(texts(page, "select[aria-label='Role of worker 1'] option")).toEqual([
-      "worker: edits project files and runs checks",
+      "worker: edits project files, integrates work, and runs checks",
       "frontend designer: designs and builds UI layout, styles, and motion",
       "architect: designs architecture, APIs, and contracts before build",
-      "researcher: investigates code, docs, and web with sourced findings",
-      "advisor: weighs trade-offs and recommends options",
+      "advisor: researches code, docs, and web; weighs trade-offs and recommends options",
       "reviewer: reviews finished work and reports numbered findings",
       "tester: runs checks and writes requested tests",
-      "integrator: combines accepted work and runs checks",
       "image designer: generates images with Codex or Antigravity (no tier; max 1)",
     ]);
     const tier = page.querySelector<HTMLSelectElement>("select[aria-label='Tier of worker 1']");

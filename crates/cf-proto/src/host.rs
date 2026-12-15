@@ -55,7 +55,11 @@ use crate::osc7501::Osc7501Record;
 // `BoardCall::MessageRevise`, `MessageView::revision` and `MessageApprove::reviewed`, served by a
 // host that advertises `"message-revise"`: a client that sends no `reviewed` approves only a
 // draft never revised. And `ProjectAdd::new_project`, served by a host that advertises
-// `"project-add-new"`: one from before reads a plain add, and makes no new project.
+// `"project-add-new"`: one from before reads a plain add, and makes no new project. And a task's
+// execution outcome: `TaskFinish::outcome`, `TaskAccept::outcome`, `TaskCheck::outcome`,
+// `TaskView::outcome` and `TaskView::outcome_needs`, each left out of the wire when there is none,
+// served by a host that advertises `"task-outcomes"`: one from before drops a call's, and its
+// finished task reads as a success.
 pub const PROTOCOL_VERSION: u32 = 21;
 pub const MIN_PROTOCOL_VERSION: u32 = 21;
 /// Only send `MemberMcpBind` and `MemberMcpReady` to a host advertising this capability.

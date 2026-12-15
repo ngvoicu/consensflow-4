@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use cf_base::env::Env;
 use cf_host::{HelloOptions, HostClient, HostSession, LocalCliProxy, MachineRegistry, SshConfig};
-use cf_proto::{BoardCall, BoardReply, HostEvent, HostRequest, HostResponse};
+use cf_proto::{BoardCall, BoardReply, HostEvent, HostRequest, HostResponse, TaskOutcome};
 
 pub mod args;
 pub mod catalog;
@@ -276,7 +276,9 @@ struct Need {
 /// approved as of the revision reviewed, goes only to a host with `message-revise` (`T-606`): one
 /// of before would drop `reviewed`, and could send what the person did not review. A new project
 /// in a folder already in use (`project add --new`) goes only to a host with `project-add-new`:
-/// one of before would read a plain add, and answer with the project already there.
+/// one of before would read a plain add, and answer with the project already there. A partial or
+/// blocked task outcome goes only to a host with `task-outcomes`: one of before would drop
+/// `outcome` and record a success.
 fn needs_of(call: &BoardCall) -> Option<Need> {
     match call {
         BoardCall::MessageRevise { .. } | BoardCall::MessageApprove { reviewed: Some(_), .. } => Some(Need {
@@ -294,6 +296,17 @@ fn needs_of(call: &BoardCall) -> Option<Need> {
             refused_again: "it was reached again, but no longer makes a new project in a folder already in use: \
                             nothing was sent again, and whether the first try was done is not known (see cf4 \
                             project list). Update ConsensFlow and restart its host before adding it again",
+        }),
+        BoardCall::TaskFinish { outcome: Some(TaskOutcome::Partial | TaskOutcome::Blocked), .. }
+        | BoardCall::TaskAccept { outcome: Some(TaskOutcome::Partial | TaskOutcome::Blocked), .. }
+        | BoardCall::TaskCheck { outcome: Some(TaskOutcome::Partial | TaskOutcome::Blocked), .. } => Some(Need {
+            capability: "task-outcomes",
+            refused: "this host does not record partial or blocked task outcomes (it is of a ConsensFlow from \
+                      before task outcomes): nothing was sent. Update ConsensFlow and restart its host, then \
+                      try again",
+            refused_again: "it was reached again, but no longer records partial or blocked task outcomes: nothing \
+                            was sent again, and whether the first try was done is not known (see cf4 board). \
+                            Update ConsensFlow and restart its host before trying again",
         }),
         _ => None,
     }
@@ -621,11 +634,31 @@ fn project_named(named: Option<&str>, cwd: &Path, home: Option<&Path>) -> String
 /// Reads the harness-assigned session/conversation/thread ID from the environment variable named
 /// by `CF4_SESSION_FROM` when present and non-empty.
 fn session_from_env(env: &Env) -> Option<String> {
-    env.text("CF4_SESSION_FROM")
-        .and_then(|name| env.text(name))
-        .map(str::trim)
-        .filter(|session| !session.is_empty())
-        .map(str::to_owned)
+    session_named_by(env, "CF4_SESSION_FROM").map(str::to_owned)
+}
+
+/// The session in the harness's own variable that the launch's variable `from` names.
+fn session_named_by<'a>(env: &'a Env, from: &str) -> Option<&'a str> {
+    env.text(from).and_then(|name| env.text(name)).map(str::trim).filter(|session| !session.is_empty())
+}
+
+/// Whether a sub-agent of a team member runs this command, not the team member itself, by the two
+/// sessions its harness names in the variables `CF4_SESSION_FROM` and `CF4_ROOT_SESSION_FROM` name.
+fn run_by_a_sub_agent(env: &Env) -> bool {
+    env.os("CF4_MEMBER").is_some()
+        && is_a_sub_agents(session_named_by(env, "CF4_SESSION_FROM"), session_named_by(env, "CF4_ROOT_SESSION_FROM"))
+}
+
+/// Whether what is done in the session `own` is a sub-agent's: the terminal's own agent is in
+/// another, `root`. Not where its harness names only one of them: whose it is cannot be told, and
+/// a wrong refusal would keep the team member itself off the board.
+fn is_a_sub_agents(own: Option<&str>, root: Option<&str>) -> bool {
+    own.zip(root).is_some_and(|(own, root)| own != root)
+}
+
+/// What a sub-agent's call is answered with, here: the host is asked nothing.
+fn sub_agent_refused() -> catalog::CatalogError {
+    catalog::CatalogError::new(catalog::CatalogError::BOARD_REFUSED, cf_harness::session_role::SUB_AGENT_REFUSED)
 }
 
 /// What a harness's own hook is handed as a session starts (or completes a turn via Codex
@@ -655,12 +688,19 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
             buf
         }
     };
+    match mode {
+        SessionRoleMode::Guard => {
+            return print_answer(out, cf_harness::session_role::pre_tool_use_answer(&event).as_deref());
+        }
+        SessionRoleMode::Stop => return print_answer(out, cf_harness::agy::stop_answer(&event)),
+        _ => {}
+    }
     // agy's later model calls of a turn name the session its first did, and were handed the
     // turn's team news with it: nothing is asked.
     if mode != SessionRoleMode::Role && cf_harness::session_role::is_repeat_invocation(&event) {
         return;
     }
-    if cf_harness::session_role::is_helper_event(&event) {
+    if cf_harness::session_role::is_helper_event(&event) || run_by_a_sub_agent(env) {
         return;
     }
     let session = cf_harness::session_role::session_id_of(&event).or_else(|| session_from_env(env));
@@ -679,7 +719,7 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
             }
             return;
         }
-        SessionRoleMode::Role => {}
+        SessionRoleMode::Role | SessionRoleMode::Guard | SessionRoleMode::Stop => {}
     }
     let live = live_role_brief(env, invocation, cwd, session, false);
     let text = match live {
@@ -703,7 +743,12 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
         cf_engine::text::Channel::Mcp
     };
     let instead = cf_engine::text::role_brief_too_long_for_a_hook(channel);
-    if let Some(said) = cf_harness::session_role::answer_to(&event, &text, instead) {
+    print_answer(out, cf_harness::session_role::answer_to(&event, &text, instead).as_deref());
+}
+
+/// Prints a hook's answer, where it has one.
+fn print_answer(out: &mut dyn Write, said: Option<&str>) {
+    if let Some(said) = said {
         let _ = out.write_all(said.as_bytes());
         let _ = out.flush();
     }
@@ -979,9 +1024,17 @@ pub fn run(
             return 2;
         }
     };
+    // The board is the team member's alone: a sub-agent's command is refused here, and the host
+    // hears nothing of it, its session least of all.
+    let asks_the_board = !matches!(invocation.command, Command::SessionRole { .. } | Command::Help | Command::Version);
+    if asks_the_board && run_by_a_sub_agent(env) {
+        let _ = write!(err, "{}", render::call_failed(&sub_agent_refused(), true, invocation.json));
+        return 1;
+    }
     // A team member's own server, before anything that could make it another's: no default
     // socket, remote machine, project or person, no empty-pass exit before it serves, and no
-    // session told at its start (`BC-04`). It serves, whatever its launch lacks.
+    // session told at its start (`BC-04`). It serves, whatever its launch lacks. A sub-agent that
+    // shares it is refused by the call (`mcp::SessionKeys`).
     if invocation.command == Command::McpMember {
         return member_mcp::serve(env, input, out);
     }
@@ -1152,7 +1205,7 @@ pub fn run(
         Command::Mcp => {
             let role =
                 env.text("CF4_ROLE").and_then(cf_proto::MemberRole::from_word).unwrap_or(cf_proto::MemberRole::Worker);
-            let served = mcp::Served { role, session_key: env.text("CF4_SESSION_META") };
+            let served = mcp::Served { role, session_keys: mcp::SessionKeys::of(env) };
             // A harness that names its session in a variable started this server in it, maybe
             // before any turn: the board hears it now, so that a first turn its provider
             // refuses before the agent calls the board is still read.
@@ -1880,6 +1933,114 @@ mod tests {
         assert!(matches!(&all(&mut heard)[..], [HostRequest::Board { call, .. }] if *call == add(false)));
     }
 
+    fn finish(outcome: Option<TaskOutcome>) -> BoardCall {
+        BoardCall::TaskFinish { task_id: Some("T-1".to_owned()), result: "Summary.".to_owned(), outcome }
+    }
+
+    fn accept(outcome: Option<TaskOutcome>) -> BoardCall {
+        BoardCall::TaskAccept { task_id: "T-1".to_owned(), outcome }
+    }
+
+    fn check(outcome: Option<TaskOutcome>) -> BoardCall {
+        BoardCall::TaskCheck { task_id: "T-1".to_owned(), what: "Verified.".to_owned(), outcome }
+    }
+
+    /// `T-1155`: partial/blocked outcomes on `TaskFinish`, `TaskAccept`, and `TaskCheck` go only
+    /// to a host advertising `task-outcomes`: an `alpha.31` host would silently drop `outcome` and
+    /// record a success. Plain (omitted) and explicit `success` outcomes stay compatible with
+    /// older hosts.
+    #[tokio::test]
+    async fn a_non_success_task_outcome_goes_only_to_a_host_that_records_them() {
+        let (line, _, mut heard) =
+            line_advertising((Does::Answers, &["message-revise", "project-add-new"]), (Does::Answers, &[])).await;
+        for call in [
+            finish(Some(TaskOutcome::Partial)),
+            finish(Some(TaskOutcome::Blocked)),
+            accept(Some(TaskOutcome::Partial)),
+            accept(Some(TaskOutcome::Blocked)),
+            check(Some(TaskOutcome::Partial)),
+            check(Some(TaskOutcome::Blocked)),
+        ] {
+            let failed = within_typed(&line, call.clone()).await.unwrap_err();
+            assert_eq!(failed.code(), "HOST_UNSUPPORTED", "{call:?}");
+            let msg = failed.message();
+            assert!(
+                msg.contains("does not record partial or blocked task outcomes")
+                    && msg.contains("nothing was sent")
+                    && msg.contains("Update ConsensFlow and restart its host"),
+                "{call:?}: {msg}"
+            );
+        }
+        assert!(all(&mut heard).is_empty(), "old host must receive no frame for partial/blocked outcomes");
+
+        // Plain (omitted) and explicit `success` still go through to an older host.
+        for call in [
+            finish(None),
+            finish(Some(TaskOutcome::Success)),
+            accept(None),
+            accept(Some(TaskOutcome::Success)),
+            check(None),
+            check(Some(TaskOutcome::Success)),
+        ] {
+            assert_eq!(within(&line, call.clone()).await, Ok(BoardReply::Heard), "{call:?}");
+            assert!(
+                matches!(&all(&mut heard)[..], [HostRequest::Board { call: sent, op_id: Some(_), .. }] if *sent == call)
+            );
+        }
+
+        // Supporting host accepts all non-success outcome calls.
+        let (line, _, mut heard) = line_advertising((Does::Answers, &["task-outcomes"]), (Does::Answers, &[])).await;
+        for call in
+            [finish(Some(TaskOutcome::Blocked)), accept(Some(TaskOutcome::Partial)), check(Some(TaskOutcome::Blocked))]
+        {
+            assert_eq!(within(&line, call.clone()).await, Ok(BoardReply::Heard), "{call:?}");
+            assert!(
+                matches!(&all(&mut heard)[..], [HostRequest::Board { call: sent, op_id: Some(_), .. }] if *sent == call)
+            );
+        }
+    }
+
+    /// Closed under, a partial/blocked outcome call is sent once more, keeping its `op_id`, only
+    /// when the reconnected host still advertises `task-outcomes`: if it no longer does, nothing
+    /// is sent again and the caller is told the first try's outcome is not known, while plain and
+    /// `success` calls still go through.
+    #[tokio::test]
+    async fn a_non_success_task_outcome_after_a_lost_reply_goes_again_only_to_a_host_that_records_them() {
+        let (line, made, mut heard) = line_between(
+            (Does::Drops, "h1", "b1", &["task-outcomes"]),
+            (Does::Answers, "h1", "b2", &["task-outcomes"]),
+        )
+        .await;
+        assert_eq!(within(&line, finish(Some(TaskOutcome::Blocked))).await, Ok(BoardReply::Heard));
+        assert_eq!(made.get(), 1);
+        let asked = all(&mut heard);
+        assert!(matches!(&asked[..], [HostRequest::Board { op_id: Some(_), .. }, _]), "{asked:?}");
+        assert_eq!(asked[0], asked[1]);
+
+        let (line, made, mut heard) =
+            line_between((Does::Drops, "h1", "b1", &["task-outcomes"]), (Does::Answers, "h1", "b2", &[])).await;
+        let failed = within_typed(&line, check(Some(TaskOutcome::Partial))).await.unwrap_err();
+        assert_eq!(failed.code(), "HOST_UNSUPPORTED");
+        let msg = failed.message();
+        assert!(
+            msg.contains("no longer records partial or blocked task outcomes")
+                && msg.contains("is not known (see cf4 board)")
+                && msg.contains("Update ConsensFlow and restart its host"),
+            "{msg}"
+        );
+        assert_eq!(made.get(), 1);
+        assert_eq!(all(&mut heard).len(), 1);
+        // Subsequent non-success call on that downgraded line is refused locally; plain/success still goes.
+        assert!(within(&line, accept(Some(TaskOutcome::Blocked))).await.unwrap_err().contains("nothing was sent"));
+        assert!(all(&mut heard).is_empty());
+        assert_eq!(within(&line, finish(None)).await, Ok(BoardReply::Heard));
+        assert!(matches!(&all(&mut heard)[..], [HostRequest::Board { call, .. }] if *call == finish(None)));
+        assert_eq!(within(&line, finish(Some(TaskOutcome::Success))).await, Ok(BoardReply::Heard));
+        assert!(
+            matches!(&all(&mut heard)[..], [HostRequest::Board { call, .. }] if *call == finish(Some(TaskOutcome::Success)))
+        );
+    }
+
     /// One call on `line`, failing the test rather than hanging it; a failure as its words.
     async fn within(line: &Line, call: BoardCall) -> Result<BoardReply, String> {
         within_typed(line, call).await.map_err(|why| why.message().to_owned())
@@ -2139,6 +2300,8 @@ mod tests {
             cancelled_needs: Vec::new(),
             owner: None,
             caller_owns: false,
+            outcome: None,
+            outcome_needs: Vec::new(),
             result: Some("A LONG RESULT".to_owned()),
             changed_at_ms: 0,
             checked: None,
@@ -2363,20 +2526,177 @@ mod tests {
     /// its exit code, stdout and stderr.
     #[cfg(unix)]
     fn cf4_on(host: &SocketHost, member: Option<&str>, args: &[&str], stdin: &str) -> (u8, String, String) {
-        let home = host._folder.path();
-        let mut pairs = vec![
-            ("CF4_SOCKET", host.socket.to_string_lossy().into_owned()),
-            ("HOME", home.to_string_lossy().into_owned()),
-        ];
+        let mut pairs = Vec::new();
         if let Some(member) = member {
-            pairs.push(("CF4_MEMBER", member.to_owned()));
-            pairs.push(("CF4_ROLE", "worker".to_owned()));
+            pairs.extend([("CF4_MEMBER", member), ("CF4_ROLE", "worker")]);
         }
-        let env = Env::from_pairs(pairs);
+        cf4_with(&host.socket, &pairs, args, stdin)
+    }
+
+    /// `cf4 <args>` with `socket` for its host and `pairs` in its environment: its exit code,
+    /// stdout and stderr.
+    fn cf4_with(socket: &Path, pairs: &[(&str, &str)], args: &[&str], stdin: &str) -> (u8, String, String) {
+        let home = socket.parent().unwrap();
+        let mut env =
+            vec![("CF4_SOCKET", socket.to_string_lossy().into_owned()), ("HOME", home.to_string_lossy().into_owned())];
+        env.extend(pairs.iter().map(|(name, value)| (*name, (*value).to_owned())));
+        let env = Env::from_pairs(env);
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = run(&args, &env, home, &mut stdin.as_bytes(), &mut out, &mut err);
         (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+
+    /// The two variables each harness names sessions in, as its launch tells `cf4` of them
+    /// (`CF4_SESSION_FROM`, then `CF4_ROOT_SESSION_FROM`). Muse Code's first is the terminal's own
+    /// in a sub-agent's shell too, and its second the sub-agent's.
+    const AGY: [&str; 2] = ["ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_ROOT_CONVERSATION_ID"];
+    const CODEX: [&str; 2] = ["CODEX_THREAD_ID", "CODEX_SESSION_ID"];
+    const MUSE: [&str; 2] = ["MUSE_SESSION_ID", "MUSE_THREAD_ID"];
+
+    /// The shell of a command in a team member's terminal, its harness's two variables holding
+    /// `sessions`.
+    fn member_shell(named: [&'static str; 2], sessions: [&'static str; 2]) -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("CF4_MEMBER", "rg-w1"),
+            ("CF4_ROLE", "worker"),
+            ("CF4_SESSION_FROM", named[0]),
+            ("CF4_ROOT_SESSION_FROM", named[1]),
+            (named[0], sessions[0]),
+            (named[1], sessions[1]),
+        ]
+    }
+
+    /// A sub-agent's `cf4` (`T-1102`): each board command and the board's MCP servers are refused
+    /// before any host is looked for (none is there), and a hook's `session-role` says nothing, not
+    /// even the role kept for a host that is gone.
+    #[test]
+    fn a_sub_agents_command_is_refused_before_the_host_is_reached() {
+        let folder = tempfile::tempdir().unwrap();
+        let socket = folder.path().join("none.sock");
+        let role = folder.path().join("role.md");
+        std::fs::write(&role, "You are a worker.").unwrap();
+        let refused = format!("cf4: [BOARD_REFUSED] {}\n", cf_harness::session_role::SUB_AGENT_REFUSED);
+        for child in [
+            member_shell(AGY, ["child", "root"]),
+            member_shell(CODEX, ["child", "root"]),
+            member_shell(MUSE, ["root", "child"]),
+        ] {
+            for args in [&["inbox"][..], &["task", "finish", "done"], &["board"], &["mcp"], &["mcp", "member"]] {
+                assert_eq!(cf4_with(&socket, &child, args, ""), (1, String::new(), refused.clone()), "{args:?}");
+            }
+        }
+        let child = member_shell(AGY, ["child", "root"]);
+        let (code, out, err) = cf4_with(&socket, &child, &["--json", "inbox"], "");
+        assert_eq!((code, out.as_str()), (1, ""));
+        let said: serde_json::Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(said["error"]["code"], "BOARD_REFUSED");
+        let start = r#"{"hook_event_name":"SessionStart"}"#;
+        let role = role.to_string_lossy();
+        for args in [&["session-role", &*role][..], &["session-role", "--quiet"], &["session-role", "--turn"]] {
+            assert_eq!(cf4_with(&socket, &child, args, start), (0, String::new(), String::new()), "{args:?}");
+        }
+        // The guide and the version are no part of the board.
+        assert_eq!(cf4_with(&socket, &child, &["help"], "").0, 0);
+        // The team member itself, with the same host gone, is told of that.
+        assert_eq!(cf4_with(&socket, &member_shell(AGY, ["root", "root"]), &["inbox"], "").0, 2);
+    }
+
+    /// The terminal's own agent goes through, its session with its call: where the two names are
+    /// the same, and where its harness names only one (an older one, without the other variable) or
+    /// an empty one. The person's command, with no pass, is no team member's.
+    #[cfg(unix)]
+    #[test]
+    fn the_terminals_own_agent_and_the_person_are_not_taken_for_a_sub_agent() {
+        let without = |mut shell: Vec<(&'static str, &'static str)>, gone: &str| {
+            shell.retain(|(name, _)| *name != gone);
+            shell
+        };
+        for (shell, session) in [
+            (member_shell(AGY, ["root", "root"]), "root"),
+            (member_shell(CODEX, ["root", "root"]), "root"),
+            (member_shell(MUSE, ["root", "root"]), "root"),
+            (member_shell(AGY, ["root", " root "]), "root"),
+            (member_shell(AGY, ["root", ""]), "root"),
+            (without(member_shell(AGY, ["root", "root"]), AGY[1]), "root"),
+            (without(member_shell(MUSE, ["root", "root"]), MUSE[1]), "root"),
+            (without(member_shell(AGY, ["child", "root"]), "CF4_MEMBER"), "child"),
+        ] {
+            let (tell, mut heard) = tokio::sync::mpsc::unbounded_channel();
+            let host = socket_host_telling(Does::Answers, 1, tell);
+            let (code, _, err) = cf4_with(&host.socket, &shell, &["inbox"], "");
+            assert_eq!((code, err.as_str()), (0, ""), "{shell:?}");
+            match &all(&mut heard)[..] {
+                [HostRequest::Board { call: BoardCall::Inbox, session: Some(told), .. }] => assert_eq!(told, session),
+                other => panic!("{shell:?}: {other:?}"),
+            }
+        }
+    }
+
+    /// `cf4 session-role --guard`, as Claude Code and Muse Code run it before a call of one of
+    /// the board's tools: a deny for a sub-agent's, nothing for the terminal's own agent's and for
+    /// what cannot be read, never an error. No host is needed: none is there.
+    #[test]
+    fn the_guard_hook_denies_a_sub_agents_board_call_with_no_host() {
+        let folder = tempfile::tempdir().unwrap();
+        let none = folder.path().join("none.sock");
+        let guard = |event: &str| {
+            cf4_with(&none, &[("CF4_MEMBER", "rg-w1"), ("CF4_ROLE", "worker")], &["session-role", "--guard"], event)
+        };
+        for tool in ["mcp__cf-board__inbox_read", "mcp__cf_board__inbox_read"] {
+            let parent = format!(r#"{{"hook_event_name":"PreToolUse","session_id":"s-1","tool_name":"{tool}"}}"#);
+            assert_eq!(guard(&parent), (0, String::new(), String::new()), "{parent}");
+            let child = parent.replace('}', r#","agent_id":"a-1"}"#);
+            let (code, out, err) = guard(&child);
+            assert_eq!((code, err.as_str()), (0, ""), "{child}");
+            let said: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(said["hookSpecificOutput"]["permissionDecision"], "deny");
+        }
+        for event in ["", "not json"] {
+            assert_eq!(guard(event), (0, String::new(), String::new()), "{event:?}");
+        }
+    }
+
+    /// `ITR-04`: `cf4 session-role --stop`, as agy runs it as a turn ends: the turn goes on, once,
+    /// where the model service's 404 ended the terminal's own agent's. Nothing for any other end
+    /// and for what cannot be read, never an error. The host is asked nothing, and hears nothing
+    /// of the session.
+    #[cfg(unix)]
+    #[test]
+    fn the_stop_hook_has_agy_go_on_after_a_404_and_asks_the_host_nothing() {
+        let (tell, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        let host = socket_host_telling(Does::Answers, 1, tell);
+        let stop = |event: &str| {
+            // As agy runs its hooks: its conversation in the environment, and not the root's.
+            let shell = [
+                ("CF4_MEMBER", "rg-w1"),
+                ("CF4_SESSION_FROM", "ANTIGRAVITY_CONVERSATION_ID"),
+                ("CF4_ROOT_SESSION_FROM", "ANTIGRAVITY_ROOT_CONVERSATION_ID"),
+                ("ANTIGRAVITY_CONVERSATION_ID", "c-1"),
+            ];
+            cf4_with(&host.socket, &shell, &["session-role", "--stop"], event)
+        };
+        let nothing = (0, String::new(), String::new());
+        let ended = r#"{"hookEventName":"Stop","conversationId":"c-1","rootConversationId":"c-1","terminationReason":"ERROR","continuationActive":false,"fullyIdle":true,"error":"generating and executing: NOT_FOUND (code 404): Requested entity was not found."}"#;
+        assert_eq!(stop(ended), (0, r#"{"decision":"continue"}"#.to_owned(), String::new()));
+        for (was, is) in [
+            (r#""continuationActive":false"#, r#""continuationActive":true"#),
+            (r#""fullyIdle":true"#, r#""fullyIdle":false"#),
+            (r#""conversationId":"c-1""#, r#""conversationId":"child""#),
+            (r#""rootConversationId":"c-1","#, ""),
+            ("ERROR", "USER_CANCELED"),
+            ("NOT_FOUND (code 404)", "UNAUTHENTICATED (code 401)"),
+            ("NOT_FOUND (code 404)", "RESOURCE_EXHAUSTED (code 429)"),
+            ("NOT_FOUND (code 404)", "INTERNAL (code 500)"),
+        ] {
+            let event = ended.replacen(was, is, 1);
+            assert_ne!(event, ended);
+            assert_eq!(stop(&event), nothing, "{event}");
+        }
+        for event in ["", "not json", "{}"] {
+            assert_eq!(stop(event), nothing, "{event:?}");
+        }
+        assert!(all(&mut heard).is_empty());
     }
 
     /// `BC-01`: on the command line a call that fails keeps its exit code (1). The person reads

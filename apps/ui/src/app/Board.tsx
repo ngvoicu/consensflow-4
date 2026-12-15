@@ -16,12 +16,12 @@ import {
 import { keep, kept } from "./layout";
 import { LinkifiedText } from "./markdown";
 import { MemberNote } from "./MemberNote";
-import { Dialog, Icon, ICONS, IconButton, Lamp, Problem } from "./parts";
+import { Dialog, Icon, ICONS, IconButton, Lamp, OutcomeBadge, Problem } from "./parts";
 import { outlivesTasks } from "./roles";
 import {
   asTerminal, boardLinkLabels, cardNeeds, columnOf, COLUMNS, heldBesideLink, heldOnResume, inHand, limitPlain, limitWords, linkNeedsAttention,
-  memberLine, memberNow, movingWords, restartPending, restingCardWords, runsNow, stateWords, taskAge, taskRefusalWords, taskTerminals,
-  taskTerminalSlots, type TerminalSlot, terminalTitle, unsaid,
+  memberLine, memberNow, movingWords, restartPending, restingCardWords, runsNow, satisfiesNeed, shortfall, stateWords, taskAge, taskRefusalWords,
+  taskTerminals, taskTerminalSlots, type TerminalSlot, terminalTitle, unsaid,
 } from "./words";
 import { roleName } from "./projectForms";
 
@@ -50,7 +50,8 @@ export function finishedTaskKeepReason(task: TaskView, allTasks: readonly TaskVi
   if (columnOf(task.state) !== "finished") {
     return null;
   }
-  if (task.state === "cancelled") {
+  // Cancelled, or finished short of a success: deleting it would drop the need that holds its dependents.
+  if (!satisfiesNeed(task)) {
     const waiting = [...new Set(allTasks.filter((other) => columnOf(other.state) !== "finished" && other.needs?.includes(task.id)).map((other) => other.id))].sort(
       (a, b) => taskNumber(a) - taskNumber(b),
     );
@@ -983,6 +984,7 @@ function CellsOf({ cells, cards, who, holder, actions }: { cells: Cells; cards: 
                 <Icon paths={ICONS.stack} />
                 <span className="stack-count">{cell.tasks.length}</span>
                 <span className="visually-hidden">tasks: open the list</span>
+                <StackOutcomes tasks={cell.tasks} />
               </button>
             ) : cell.tasks.length > 0 ? (
               <ul className="cards">
@@ -1012,6 +1014,19 @@ function CellsOf({ cells, cards, who, holder, actions }: { cells: Cells; cards: 
   );
 }
 
+/** A stack hides its cards' badges: how many of its tasks came out short of a success, of each kind. */
+function StackOutcomes({ tasks }: { tasks: readonly TaskView[] }) {
+  return (["blocked", "partial"] as const).map((outcome) => {
+    const count = tasks.filter((task) => shortfall(task) === outcome).length;
+    return count > 0 ? (
+      <span key={outcome} className="outcome-badge" data-outcome={outcome}>
+        <span className="visually-hidden">, </span>
+        {count} {outcome}
+      </span>
+    ) : null;
+  });
+}
+
 /** Whether a task has a terminal of its own: one of its holder's, a member that takes tasks. */
 export function hasTerminal(holder: MemberView, task: TaskView): boolean {
   return taskTerminals(holder).some((terminal) => terminal.task === task.id);
@@ -1020,7 +1035,8 @@ export function hasTerminal(holder: MemberView, task: TaskView): boolean {
 /**
  * A task on the board: its number in the colour of its state, how long an unfinished one has been
  * in that state, and its result when it has one. A lead's feature says whose its state is: finished
- * by its lead, checked by the Chief, or sent back (`holder`: the member whose row it is in).
+ * by its lead, checked by the Chief, or sent back (`holder`: the member whose row it is in). An
+ * outcome short of a success is badged beside its result or its state; a success says nothing.
  */
 export function TaskCard({ task, byId, holder, resting, nowMs, onOpen }: {
   task: TaskView; byId?: TasksById; holder?: MemberView | null | undefined; resting?: string | null; nowMs: number; onOpen: () => void;
@@ -1032,6 +1048,9 @@ export function TaskCard({ task, byId, holder, resting, nowMs, onOpen }: {
   const needs = byId && cardNeeds(task, byId);
   const showMark = task.state === "waiting" || task.state === "checked" || task.state === "reopened" || task.state === "lined" ||
     task.state === "cancelled" || (task.state === "finished" && holder?.role === "lead");
+  // A done task's outcome heads its result; any other's ends its mark, or stands in its place.
+  const outcome = shortfall(task);
+  const marked = task.state === "done" ? null : outcome;
   return (
     <button type="button" className="card" data-state={task.state} data-hold={refusal?.onHold ? "true" : undefined} onClick={onOpen}>
       <span className="card-head">
@@ -1044,9 +1063,11 @@ export function TaskCard({ task, byId, holder, resting, nowMs, onOpen }: {
       </span>
       <span className="card-title">{task.title}</span>
       {route ? <span className="card-route">{route}</span> : null}
-      {showMark ? (
+      {showMark || marked ? (
         <span className="card-mark">
-          {stateWords(task, holder, needs?.shown)}
+          {showMark ? stateWords(task, holder, needs?.shown) : null}
+          {showMark && marked ? " " : null}
+          <OutcomeBadge outcome={marked} />
           {resting ? <span className="card-resting">{resting}</span> : null}
         </span>
       ) : null}
@@ -1055,14 +1076,20 @@ export function TaskCard({ task, byId, holder, resting, nowMs, onOpen }: {
           <Words parts={refusal.card} />
         </span>
       ) : null}
-      {task.state === "done" ? <span className="card-result">{task.result ?? "Done"}</span> : null}
+      {task.state === "done" ? (
+        <span className="card-result">
+          <OutcomeBadge outcome={outcome} />
+          {outcome ? " " : null}
+          {task.result ?? "Done"}
+        </span>
+      ) : null}
       {needs ? (
         <span className="card-needs">
           needs{" "}
           {needs.shown.map((id, index) => (
-            <span key={id} data-cancelled={needs.cancelled.has(id) || undefined}>
+            <span key={id} data-held={needs.held.get(id)}>
               <span className="card-need-id">{id}</span>
-              {needs.cancelled.has(id) ? " (cancelled)" : null}
+              {needs.held.has(id) ? ` (${needs.held.get(id)})` : null}
               {index < needs.shown.length - 1 ? ", " : null}
             </span>
           ))}

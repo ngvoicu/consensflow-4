@@ -171,14 +171,14 @@ mod tests {
             env: vec![
                 pair("CF4_SOCKET", socket),
                 pair("CF4_MEMBER", pass),
-                pair("CF4_ROLE", "integrator"),
+                pair("CF4_ROLE", "architect"),
                 pair("CF4_CHANNEL", "mcp"),
             ],
         };
         let env = vec![
             pair("CF4_SOCKET", socket),
             pair("CF4_MEMBER", pass),
-            pair("CF4_ROLE", "integrator"),
+            pair("CF4_ROLE", "architect"),
             pair("CF4_CHANNEL", "mcp"),
             pair("CF4_TASK", "12345"),
             pair("PATH", "/Applications/ConsensFlow4.app/Contents/MacOS:/opt/homebrew/bin:/usr/bin:/bin"),
@@ -197,7 +197,7 @@ mod tests {
             effort: Some("high"),
             args: &[],
             cwd: Path::new("/Users/example-user/Projects/a-project-with-a-rather-long-name"),
-            launch_dir: Path::new("/Users/example-user/.consensflow4/launches/a-project/integrator-T-12345"),
+            launch_dir: Path::new("/Users/example-user/.consensflow4/launches/a-project/architect-T-12345"),
             cf4: Path::new("/Applications/ConsensFlow4.app/Contents/MacOS/cf4"),
             agent_env: env,
             mcp: Some(server),

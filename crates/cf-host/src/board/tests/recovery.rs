@@ -1356,25 +1356,7 @@ mod held_restart {
             let tmp = tempfile::tempdir().unwrap();
             let db = tmp.path().join("board.sqlite3");
             let stand = Arc::new(Stand::default());
-            let cfg = BoardConfig {
-                ledger_path: db.clone(),
-                launches_root: tmp.path().join("launches"),
-                cf4: PathBuf::from("/usr/bin/true"),
-                env: Env::from_pairs([("HOME", tmp.path().as_os_str().to_os_string())]),
-                harnesses: vec![stand.clone()],
-                leftovers: Leftovers::End,
-                #[cfg(feature = "fault-inject")]
-                crash_at: None,
-            };
-            let mut rt = BoardRuntime::open_with(
-                Ledger::open(&db).unwrap(),
-                Arc::new(ManualClock::at(NOW)),
-                cfg,
-                &tmp.path().join("host.sock"),
-                Arc::new(PaneRegistry::new()),
-                tokio::runtime::Handle::current(),
-            )
-            .unwrap();
+            let mut rt = disk_runtime_with(tmp.path(), NOW, stand.clone());
             Arc::get_mut(&mut rt).unwrap().began = Instant::now() - Duration::from_secs(300);
             let project = project_of(&rt, tmp.path(), "p");
             let [_, owner] = [("chief", MemberRole::Chief), ("owner", MemberRole::Lead)].map(|(name, role)| {
@@ -2370,20 +2352,25 @@ async fn early_worker_read_is_scoped_and_survives_late_reports_on_shutdown() {
 }
 
 fn disk_runtime(dir: &Path) -> Arc<BoardRuntime> {
+    disk_runtime_with(dir, 10_000, Arc::new(MockHarness("mock")))
+}
+
+/// A host on the board store of `dir`, made where there is none yet.
+fn disk_runtime_with(dir: &Path, now_ms: u64, harness: Arc<dyn Harness>) -> Arc<BoardRuntime> {
     let path = dir.join("board.sqlite3");
     let cfg = BoardConfig {
         ledger_path: path.clone(),
         launches_root: dir.join("launches"),
         cf4: PathBuf::from("/usr/bin/true"),
         env: Env::from_pairs([("HOME", dir.as_os_str().to_os_string())]),
-        harnesses: vec![Arc::new(MockHarness("mock"))],
+        harnesses: vec![harness],
         leftovers: Leftovers::End,
         #[cfg(feature = "fault-inject")]
         crash_at: None,
     };
     BoardRuntime::open_with(
         Ledger::open(&path).unwrap(),
-        Arc::new(ManualClock::at(10_000)),
+        Arc::new(ManualClock::at(now_ms)),
         cfg,
         &dir.join("host.sock"),
         Arc::new(PaneRegistry::new()),
@@ -2535,8 +2522,12 @@ fn early_with_next(rt: &Arc<BoardRuntime>, pane: &str, door: DeliveryDoor) -> (P
     let key = PaneKey::own(chief.id);
     rt.board.ledger().run_grant_issue("rg-chief", chief.id, None, 1, 10_000).unwrap();
     let mut live = dummy_live_pane(pane, "rg-chief", Telling::new(way_of(&door), 0, 0));
+    if matches!(door, DeliveryDoor::Command { .. }) {
+        assert!(live.telling.thread_proved("ready", cf_engine::Proof::Call));
+    } else {
+        live.telling.session("ready");
+    }
     live.door = door;
-    live.telling.session("ready");
     rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
     rt.reported(key, pane, Some((ProgramState::Idle, None)));
     unread_in(rt, &p, key);
@@ -2679,7 +2670,7 @@ async fn failed_command(newer: bool) {
     };
     let (key, a, b, at) = early_with_next(&rt, "pane", door);
     rt.step_at(key, || at);
-    assert!(rt.slots()[&key].live.as_ref().unwrap().command_running);
+    assert!(rt.slots()[&key].live.as_ref().unwrap().command_running());
     rt.reported(key, "pane", Some((ProgramState::Working, None)));
     if newer {
         rt.reported(key, "pane", Some((ProgramState::Idle, None)));
@@ -2688,7 +2679,7 @@ async fn failed_command(newer: bool) {
     rt.wake.notified().await;
     assert_eq!(std::fs::read_to_string(pipe).unwrap(), "failed\n");
     rt.wake.notified().await;
-    assert!(!rt.slots()[&key].live.as_ref().unwrap().command_running);
+    assert!(!rt.slots()[&key].live.as_ref().unwrap().command_running());
     if newer {
         assert_eq!(rt.slots()[&key].live.as_ref().unwrap().early_read.unwrap().message_id, b);
         assert_eq!(rt.board.ledger().turn_under_way(key.member).unwrap(), Some((10_000, Some(b), 0)));
@@ -2854,7 +2845,7 @@ fn worker_read_before_enter(person: bool) {
     let b = send();
     rt.step_at(key, || at);
     assert!(owed());
-    let finish = BoardCall::TaskFinish { task_id: None, result: "done".into() };
+    let finish = BoardCall::TaskFinish { task_id: None, result: "done".into(), outcome: None };
     assert!(matches!(call("finish", finish), Err(BoardError::UnreadBeforeFinish(reason))
         if reason.contains(&message_label(b))));
     assert!(matches!(call("B", BoardCall::Inbox).unwrap(), BoardReply::Inbox { again: false, messages, .. }
@@ -2922,14 +2913,14 @@ async fn delivery_overlap_done_before_successful_command() {
     };
     let (key, _, b, at) = early_with_next(&rt, "pane", door);
     rt.step_at(key, || at);
-    assert!(rt.slots()[&key].live.as_ref().unwrap().command_running);
+    assert!(rt.slots()[&key].live.as_ref().unwrap().command_running());
     rt.reported(key, "pane", Some((ProgramState::Done, None)));
     assert_eq!(rt.board.ledger().turn_under_way(key.member).unwrap(), None);
     assert!(!queued.exists());
     assert_eq!(drain_fifo(pipe), "ready\n");
     let finished = || async {
         tokio::time::timeout(Duration::from_secs(6), async {
-            while rt.slots()[&key].live.as_ref().unwrap().command_running {
+            while rt.slots()[&key].live.as_ref().unwrap().command_running() {
                 rt.wake.notified().await;
             }
         })
@@ -3242,11 +3233,11 @@ async fn delivery_overlap_sibling_refusal_invalidates_a_pending_command() {
     let ledger = rt.board.ledger();
     ledger.run_grant_issue("rg-b", w.id, b.task, 1, 10_000).unwrap();
     let mut telling = Telling::new(Way::Command { enter_after_ms: 300, taken_within_ms: 30_000 }, 0, 0);
-    telling.session("one");
+    assert!(telling.thread_proved("one", cf_engine::Proof::Call));
     telling.status(0, Some(ProgramState::Idle));
-    telling.command_started(id);
+    let token = telling.command_started(id);
     let mut live = dummy_live_pane("pane", "rg-b", telling);
-    live.command_running = true;
+    live.set_command_running(true);
     rt.slots().insert(b, TerminalSlot { live: Some(live), ..Default::default() });
     ledger.turn_cut(w.id, 10_000, rt.next_unread(a), text::CutBy::Host.code()).unwrap();
     assert!(matches!(rt.handle(Some("rg-b"), Some("p"), None, None, BoardCall::Inbox),
@@ -3254,8 +3245,11 @@ async fn delivery_overlap_sibling_refusal_invalidates_a_pending_command() {
     ledger.turn_ended(w.id).unwrap();
     assert_eq!(rt.next_unread(b), Some(id));
     let mut telling = rt.slots()[&b].live.as_ref().unwrap().telling.clone();
-    assert!(!telling.command_ended(1_000, Some(true)));
-    assert_eq!(telling.next(1_001, Some(id), false), Step::Run { session: "one".into(), upto: id });
+    assert!(!telling.command_ended(1_000, token, cf_engine::Outcome::Exit(true)));
+    assert_eq!(
+        telling.next(1_001, Some(id), false),
+        Step::Run { session: "one".into(), upto: id, selection: telling.selection() }
+    );
 }
 
 /// BC-11 (`.specs/board-connection`): a terminal whose board link is lost is ended and started
@@ -3467,7 +3461,7 @@ mod lost_link {
         // The rest of what is known of the run, and of its slot.
         type On = fn(&mut LivePane);
         let runs: [(&str, On, On); 11] = [
-            ("a command running", |l| l.command_running = true, |l| l.command_running = false),
+            ("a command running", |l| l.set_command_running(true), |l| l.set_command_running(false)),
             ("a refusal looked for", |l| l.refusal_check = true, |l| l.refusal_check = false),
             ("an error looked at", |l| l.error_check = true, |l| l.error_check = false),
             ("a Try again", |l| l.quota_recover_now = true, |l| l.quota_recover_now = false),
@@ -5459,6 +5453,8 @@ mod lost_link {
                         version: its.version,
                         closed: Closed::No,
                         terminal,
+                        task_id: None,
+                        left_alone_said: false,
                     };
                     rt.board.ledger().member_process_seen(member, &row).unwrap();
                 }
@@ -6341,16 +6337,17 @@ mod change_stop {
 
     /// Persist just the test board across runtime instances. Every process remains an Ends
     /// child with the fixture's own input, tree and cleanup.
-    fn file_lead(tmp: &Path) -> Ends {
-        let mut e = Ends::new(MemberRole::Lead);
+    pub(super) fn file_ends(role: MemberRole, tmp: &Path) -> Ends {
+        let mut e = Ends::new(role);
         e.rt = file_runtime(tmp).0;
         Arc::get_mut(&mut e.rt).unwrap().harnesses.insert("stand", e.stand.clone());
         e.project = project_of(&e.rt, tmp, "p");
         e.owner = member_on(&e.rt, &e.project, "chief", MemberRole::Chief, "stand", None, None).id;
         let live = dummy_live_pane("chief", "chief", Telling::new(Way::Typed { enter_after_ms: 250 }, 0, 0));
         e.rt.slots().entry(PaneKey::own(e.owner)).or_default().live = Some(live);
-        e.seat = member_on(&e.rt, &e.project, "seat", MemberRole::Lead, "stand", None, None).id;
-        e.key = PaneKey::own(e.seat);
+        let seat = member_on(&e.rt, &e.project, "seat", role, "stand", None, None);
+        e.seat = seat.id;
+        e.key = if seat.standing() { PaneKey::own(seat.id) } else { e.task() };
         e
     }
 
@@ -6359,7 +6356,7 @@ mod change_stop {
     #[tokio::test]
     async fn change_reopened_with_protection_injected() {
         let tmp = tempfile::tempdir().unwrap();
-        let e = file_lead(tmp.path());
+        let e = file_ends(MemberRole::Lead, tmp.path());
         let (pane, ids) = changed(&e);
         inject_unconfirmed(&e.rt, &pane.id, pane.run_gen);
         e.passes();
@@ -6394,11 +6391,13 @@ mod change_stop {
     fn read_early(e: &Ends, pane: &ControlledPane) -> (i64, Marker, LinkConn) {
         e.live(e.key, |live| {
             live.telling = Telling::new(Way::Command { enter_after_ms: 250, taken_within_ms: 0 }, 0, 0);
-            live.telling.session("ready");
             live.telling.status(0, Some(ProgramState::Idle));
         });
         let first = e.queue(e.key, "first");
         let (scope, conn) = e.connect(pane);
+        e.live(e.key, |live| {
+            assert!(live.telling.thread_proved("ready", cf_engine::Proof::Call));
+        });
         let read = e.rt.handle_member(&scope, Some(&pane.pass), None, None, Some("early"), BoardCall::Inbox).unwrap();
         assert!(
             matches!(&read, BoardReply::Inbox { again: false, messages, .. }
@@ -6653,6 +6652,690 @@ mod change_stop {
             assert_eq!(answers, reads(later, named, next), "{case}");
             assert!(ledger.message(first).unwrap().unwrap().read_at_ms.is_some(), "{case}");
             assert!(queued(&e).is_empty(), "{case}");
+        }
+    }
+}
+
+/// CID-08: the durable `reminders` row's four removals and six non-removals (plus refused Start
+/// behind T-700's stop guard).
+mod cid08_reminder_lifecycle {
+    use super::*;
+    use cf_engine::Hold;
+
+    fn seed_reminder(ledger: &cf_ledger::Ledger, member_id: i64, task_id: Option<i64>) {
+        assert_eq!(
+            ledger
+                .reminder_set(&cf_ledger::Reminder {
+                    member_id,
+                    task_id,
+                    head: 1,
+                    run_gen: 1,
+                    thread: "thread-1".into(),
+                    sent_at_ms: 100,
+                })
+                .unwrap(),
+            cf_ledger::ReminderSet::Written
+        );
+    }
+
+    #[tokio::test]
+    async fn cid08_task_leaving_member_and_explicit_member_start_clear_reminder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = disk_runtime(tmp.path());
+        let p = project_of(&rt, tmp.path(), "p");
+        let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+        let ledger = rt.board.ledger();
+
+        // 1. TaskAccept clears reminder for accepted task and leaves sibling task's reminder alone.
+        let t_accept = routed_task_on(&rt, &p, &w1);
+        let t_other = routed_task_on(&rt, &p, &w1);
+        seed_reminder(ledger, w1.id, t_accept.task);
+        seed_reminder(ledger, w1.id, t_other.task);
+        let tid = t_accept.task.unwrap();
+        rt.board.task_finish(&Caller::Member(w1.clone()), Some(tid), "done").unwrap();
+        rt.board.accepted(tid).unwrap();
+        assert_eq!(ledger.reminder_of(w1.id, t_accept.task).unwrap(), None);
+        assert!(ledger.reminder_of(w1.id, t_other.task).unwrap().is_some());
+
+        // 2. TaskCancel clears reminder for cancelled task.
+        rt.board.task_cancel(&Caller::Person, &p, t_other.task.unwrap(), None).unwrap();
+        assert_eq!(ledger.reminder_of(w1.id, t_other.task).unwrap(), None);
+
+        // 3. TaskDelete clears reminder for deleted task.
+        let t_del = routed_task_on(&rt, &p, &w1);
+        seed_reminder(ledger, w1.id, t_del.task);
+        ledger.task_delete(t_del.task.unwrap(), 200).unwrap();
+        assert_eq!(ledger.reminder_of(w1.id, t_del.task).unwrap(), None);
+
+        // 4. Moving a task from w1 to its backup clears w1's reminder.
+        let _backup = ledger
+            .member_add(
+                &cf_ledger::NewMember {
+                    project_id: p.id,
+                    name: "w1-backup",
+                    role: MemberRole::Worker,
+                    roles: &[MemberRole::Worker],
+                    tier: Some(Tier::Standard),
+                    harness: "mock",
+                    model: None,
+                    model_name: None,
+                    effort: None,
+                    args: &[],
+                    pass: "p-w1-backup",
+                    backup_of: Some(w1.id),
+                    own_hands: false,
+                },
+                1,
+            )
+            .unwrap();
+        let t_move = routed_task_on(&rt, &p, &w1);
+        seed_reminder(ledger, w1.id, t_move.task);
+        assert!(rt.board.moved_to_backup(w1.id, t_move.task.unwrap(), "limit reached").unwrap().is_some());
+        assert_eq!(ledger.reminder_of(w1.id, t_move.task).unwrap(), None);
+
+        // 5. Explicit MemberStart (via start_by_the_person after guards pass) clears reminder
+        //    and updates live.telling.reminder_unresolved(false).
+        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+        let ckey = PaneKey::own(chief.id);
+        seed_reminder(ledger, chief.id, None);
+        let mut telling = Telling::new(Way::Command { enter_after_ms: 300, taken_within_ms: 30_000 }, 0, 0);
+        telling.status(0, Some(ProgramState::Idle));
+        telling.reminder_unresolved(true);
+        let mut live = dummy_live_pane("p-chief", "rg-chief", telling);
+        live.door = DeliveryDoor::Command {
+            program: "synthetic".into(),
+            args: vec!["{session}".into(), "{line}".into()],
+            enter_after_ms: 300,
+            taken_within_ms: 30_000,
+        };
+        rt.slots().insert(ckey, TerminalSlot { live: Some(live), ..Default::default() });
+        rt.handle(None, Some("p"), None, None, BoardCall::MemberStart { name: "chief".into() }).unwrap();
+        assert_eq!(ledger.reminder_of(chief.id, None).unwrap(), None);
+        assert!(!rt.slots()[&ckey].live.as_ref().unwrap().telling.reminder());
+    }
+
+    #[tokio::test]
+    async fn cid08_six_non_removals_and_refused_start_keep_reminder_standing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = disk_runtime(tmp.path());
+        let p = project_of(&rt, tmp.path(), "p");
+        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+        let key = PaneKey::own(chief.id);
+        let cmd_door = || DeliveryDoor::Command {
+            program: "synthetic".into(),
+            args: vec!["{session}".into(), "{line}".into()],
+            enter_after_ms: 300,
+            taken_within_ms: 30_000,
+        };
+        let install_live = |rt: &BoardRuntime, pane: &str, grant: &str| {
+            let reminder = rt.board.ledger().reminder_of(chief.id, None).unwrap().is_some();
+            let mut telling = Telling::new(way_of(&cmd_door()), 0, 0);
+            telling.status(0, Some(ProgramState::Idle));
+            telling.reminder_unresolved(reminder);
+            let mut live = dummy_live_pane(pane, grant, telling);
+            live.door = cmd_door();
+            rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+        };
+
+        seed_reminder(rt.board.ledger(), chief.id, None);
+        unread_in(&rt, &p, key);
+        install_live(&rt, "p1", "rg-1");
+
+        // Non-removal #1: Timers / advancing time + deliver() never removes it.
+        rt.step_at(key, || UptimeMs(86_400_000));
+        rt.deliver();
+        assert!(rt.board.ledger().reminder_of(chief.id, None).unwrap().is_some());
+        assert_eq!(
+            rt.slots()[&key].live.as_ref().unwrap().telling.held(86_400_000, Some(1)),
+            Some(Hold::ReminderUnresolved)
+        );
+
+        // Non-removal #2: ProjectResume never removes it.
+        rt.set_paused(p.id, true);
+        rt.handle(None, Some("p"), None, None, BoardCall::ProjectResume).unwrap();
+        assert!(rt.board.ledger().reminder_of(chief.id, None).unwrap().is_some());
+
+        // Non-removal #3: Model change at rest (MemberChange) never removes it.
+        rt.handle(
+            None,
+            Some("p"),
+            None,
+            None,
+            BoardCall::MemberChange {
+                name: "chief".into(),
+                new_name: None,
+                harness: "mock".into(),
+                model: Some("fast".into()),
+                effort: None,
+                read: None,
+                args: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert!(rt.board.ledger().reminder_of(chief.id, None).unwrap().is_some());
+
+        // Non-removal #4: MemberSwitch never removes it.
+        rt.handle(
+            None,
+            Some("p"),
+            None,
+            None,
+            BoardCall::MemberSwitch {
+                name: "chief".into(),
+                harness: "mock".into(),
+                model: Some("fast".into()),
+                effort: None,
+                read: None,
+                now: true,
+                skip_history: true,
+            },
+        )
+        .unwrap();
+        assert!(rt.board.ledger().reminder_of(chief.id, None).unwrap().is_some());
+
+        // Non-removal #5: Refused MemberStart behind T-700 stop guard removes NOTHING.
+        let stop_run = cf_ledger::StopRun {
+            member_id: chief.id,
+            task_id: None,
+            pane_id: "p-old".into(),
+            run_gen: 1,
+            host_open: rt.board.ledger().host_open(),
+        };
+        rt.board.ledger().protect_stop(&stop_run).unwrap();
+        let refused_start = rt.handle(None, Some("p"), None, None, BoardCall::MemberStart { name: "chief".into() });
+        assert!(refused_start.is_err(), "stop guard must refuse MemberStart");
+        assert!(
+            rt.board.ledger().reminder_of(chief.id, None).unwrap().is_some(),
+            "refused MemberStart must never remove reminder"
+        );
+        // Confirming the stop allows MemberStart later, and by itself never removes the reminder.
+        assert!(rt.board.ledger().record_stop_proof(&stop_run, 200).unwrap());
+        assert!(rt.board.ledger().reminder_of(chief.id, None).unwrap().is_some());
+
+        // Non-removal #6: Host reopen on the same SQLite ledger keeps the row, and ProjectResume
+        // keeps the row too; only an accepted explicit MemberStart clears it (CID-M15).
+        let rt2 = reopen_after_cut(rt);
+        assert!(rt2.board.ledger().reminder_of(chief.id, None).unwrap().is_some());
+        rt2.handle(None, Some("p"), None, None, BoardCall::ProjectResume).unwrap();
+        assert!(rt2.board.ledger().reminder_of(chief.id, None).unwrap().is_some());
+        rt2.handle(None, Some("p"), None, None, BoardCall::MemberStart { name: "chief".into() }).unwrap();
+        assert_eq!(rt2.board.ledger().reminder_of(chief.id, None).unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cid08_verified_inbox_clears_while_replay_and_unverified_and_lost_link_relaunch_keep_it() {
+        use crate::board::member_link::fixture;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let team = fixture::Team::new(tmp.path());
+        let pane = team.spawn("chief", MemberRole::Chief);
+        let door = DeliveryDoor::Command {
+            program: "synthetic".into(),
+            args: vec!["{session}".into(), "{line}".into()],
+            enter_after_ms: 300,
+            taken_within_ms: 30_000,
+        };
+        let (scope, _conn) = team.ready(&pane);
+        seed_reminder(team.rt.board.ledger(), pane.key.member, pane.key.task);
+        {
+            let mut slots = team.rt.slots();
+            let live = slots.get_mut(&pane.key).unwrap().live.as_mut().unwrap();
+            live.door = door.clone();
+            live.telling = Telling::new(way_of(&door), 0, 0);
+            live.telling.status(0, Some(ProgramState::Idle));
+            live.telling.reminder_unresolved(true);
+            live.link.as_mut().unwrap().writes = Some(Default::default());
+        }
+
+        // Unbound (unverified) Inbox on an opted-in linked pane is refused and leaves row intact.
+        assert!(team.rt.handle(Some(&pane.pass), None, None, Some("u1"), BoardCall::Inbox).is_err());
+        assert!(team.rt.board.ledger().reminder_of(pane.key.member, pane.key.task).unwrap().is_some());
+
+        // Fresh verified Inbox read commits and clears both the ledger row and live flag.
+        let first = team.rt.handle_member(&scope, Some(&pane.pass), None, None, Some("v1"), BoardCall::Inbox).unwrap();
+        assert!(matches!(first, BoardReply::Inbox { again: false, .. }));
+        assert_eq!(team.rt.board.ledger().reminder_of(pane.key.member, pane.key.task).unwrap(), None);
+        assert!(!team.rt.slots()[&pane.key].live.as_ref().unwrap().telling.reminder());
+
+        // Re-seed reminder during the same turn and invoke a replay read (`again == true`):
+        // replay must NOT clear the standing reminder row (`CID-I7`).
+        seed_reminder(team.rt.board.ledger(), pane.key.member, pane.key.task);
+        team.rt.slots().get_mut(&pane.key).unwrap().live.as_mut().unwrap().telling.reminder_unresolved(true);
+        let replay = team.rt.handle_member(&scope, Some(&pane.pass), None, None, Some("v2"), BoardCall::Inbox).unwrap();
+        assert!(matches!(replay, BoardReply::Inbox { again: true, .. }));
+        assert!(
+            team.rt.board.ledger().reminder_of(pane.key.member, pane.key.task).unwrap().is_some(),
+            "replay Inbox must never clear a standing reminder"
+        );
+
+        // Non-removal (T-700 lost-link relaunch, CID-M14): relaunching a fresh pane while the
+        // row stands keeps the row, types no first line, and holds as ReminderUnresolved.
+        let restarted = team.restart(&pane);
+        {
+            let mut slots = team.rt.slots();
+            let live = slots.get_mut(&restarted.key).unwrap().live.as_mut().unwrap();
+            let standing =
+                team.rt.board.ledger().reminder_of(restarted.key.member, restarted.key.task).unwrap().is_some();
+            live.door = door.clone();
+            live.telling = Telling::new(way_of(&door), 0, 0);
+            live.telling.status(0, Some(ProgramState::Idle));
+            live.telling.reminder_unresolved(standing);
+            live.link.as_mut().unwrap().writes = Some(Default::default());
+        }
+        assert!(team.rt.board.ledger().reminder_of(restarted.key.member, restarted.key.task).unwrap().is_some());
+        team.rt.step_at(restarted.key, || UptimeMs(1_000));
+        let actions: Vec<_> = team.rt.slots()[&restarted.key]
+            .live
+            .as_ref()
+            .unwrap()
+            .link
+            .as_ref()
+            .unwrap()
+            .writes
+            .as_ref()
+            .unwrap()
+            .actions
+            .clone();
+        assert!(actions.is_empty(), "lost-link relaunch with standing row must type no first line");
+        assert_eq!(
+            team.rt.slots()[&restarted.key].live.as_ref().unwrap().telling.held(1_000, Some(1)),
+            Some(Hold::ReminderUnresolved)
+        );
+    }
+
+    /// What a run the board or the person starts again does with a reminder the last one left:
+    /// real starts and ends, of children of the test's own.
+    #[cfg(unix)]
+    mod started_again {
+        use super::super::super::teardown::{record_steps, steps_in, Ends, Stand};
+        use super::*;
+
+        const LATER: u64 = 1_000_000;
+        const DAY: u64 = 86_400_000;
+
+        /// Nothing is typed or run in `key`'s terminal, however long it waits: its reminder
+        /// stands.
+        #[track_caller]
+        fn told_nothing(rt: &Arc<BoardRuntime>, key: PaneKey) {
+            for at in [LATER, LATER + DAY] {
+                rt.step_at(key, || UptimeMs(at));
+                assert!(steps_in(rt, key).is_empty());
+                let held = rt.slots()[&key].live.as_ref().unwrap().telling.held(at, rt.next_unread(key));
+                assert_eq!(held, Some(Hold::ReminderUnresolved));
+            }
+            assert!(rt.board.ledger().reminder_of(key.member, key.task).unwrap().is_some());
+        }
+
+        /// CID-M14, by the host's own passes: its terminal is ended for its lost link and started
+        /// again with the last run's reminder standing. The read ends that, and the next head is told
+        /// of by the harness's command.
+        #[tokio::test]
+        async fn cid_m14_a_run_started_again_for_its_link_is_told_nothing_until_it_reads() {
+            let e = Ends::new(MemberRole::Worker);
+            let (rt, key) = (&e.rt, e.key);
+            e.stand.hands_in_by_command();
+            let (first, second) = (e.queue(key, "First."), e.queue(key, "Second."));
+            let (lost, _) = e.lost(key);
+            seed_reminder(rt.board.ledger(), key.member, key.task);
+            e.live(key, |live| live.link.as_mut().unwrap().lost_at = Some(UptimeMs::from_raw(1)));
+            rt.deliver();
+            e.until(|e| e.slot(key, |slot| slot.link_start_owed)).await;
+            lost.assert_ended();
+            e.passes();
+            let again = e.started(key);
+            record_steps(rt, key);
+            told_nothing(rt, key);
+
+            let (scope, _conn) = e.connect(&again);
+            told_nothing(rt, key);
+            e.live(key, |live| live.telling.status(LATER + DAY, Some(ProgramState::Working)));
+            let read = rt.handle_member(&scope, Some(&again.pass), None, None, Some("read"), BoardCall::Inbox).unwrap();
+            let BoardReply::Inbox { messages, again: false, .. } = read else { panic!("{read:?}") };
+            assert_eq!(messages[0].id, cf_proto::board::message_label(first));
+            assert_eq!(rt.board.ledger().reminder_of(key.member, key.task).unwrap(), None);
+            let selection = e.live(key, |live| {
+                live.telling.status(LATER + DAY, Some(ProgramState::Done));
+                assert!(live.telling.thread_proved("again", cf_engine::Proof::TurnEnd));
+                live.telling.selection()
+            });
+            rt.step_at(key, || UptimeMs(LATER + 2 * DAY));
+            assert_eq!(steps_in(rt, key), [Step::Run { session: "again".into(), upto: second, selection }]);
+        }
+
+        /// CID-M15: a reminder outlives its host. Resuming the project starts the terminal and tells
+        /// it nothing; only the person's Stop and Start do away with it, and the run that begins then
+        /// has its first line typed, once.
+        #[tokio::test]
+        async fn cid_m15_a_reopened_host_tells_nothing_until_the_persons_stop_and_start() {
+            let tmp = tempfile::tempdir().unwrap();
+            let stand = Arc::new(Stand::default());
+            stand.hands_in_by_command();
+            let open = || disk_runtime_with(tmp.path(), 10_000, stand.clone());
+            let call = |rt: &Arc<BoardRuntime>, call| rt.handle(None, Some("p"), None, None, call).unwrap();
+            let start = |rt: &Arc<BoardRuntime>| call(rt, BoardCall::MemberStart { name: "seat".into() });
+            let end_all = |rt: &BoardRuntime| {
+                for pane in rt.panes.list() {
+                    assert_eq!(rt.panes.kill_and_wait(&pane.pane_id), Some(true));
+                }
+            };
+
+            let rt = open();
+            let p = project_of(&rt, tmp.path(), "p");
+            let key = PaneKey::own(member_on(&rt, &p, "seat", MemberRole::Chief, "stand", None, None).id);
+            unread_in(&rt, &p, key);
+            let head = rt.next_unread(key).unwrap();
+            start(&rt);
+            seed_reminder(rt.board.ledger(), key.member, key.task);
+            end_all(&rt);
+            drop(rt);
+
+            let rt = open();
+            call(&rt, BoardCall::ProjectResume);
+            record_steps(&rt, key);
+            told_nothing(&rt, key);
+
+            call(&rt, BoardCall::MemberStop { name: "seat".into() });
+            start(&rt);
+            assert_eq!(rt.board.ledger().reminder_of(key.member, key.task).unwrap(), None);
+            record_steps(&rt, key);
+            for at in [LATER, LATER + 300] {
+                rt.step_at(key, || UptimeMs(at));
+            }
+            let first_line = [Step::TypeLine { upto: head }, Step::PressEnter];
+            assert_eq!(steps_in(&rt, key), first_line);
+            rt.slots()
+                .get_mut(&key)
+                .unwrap()
+                .live
+                .as_mut()
+                .unwrap()
+                .telling
+                .status(LATER + 301, Some(ProgramState::Working));
+            rt.step_at(key, || UptimeMs(LATER + DAY));
+            assert_eq!(steps_in(&rt, key), first_line);
+            end_all(&rt);
+        }
+    }
+
+    #[tokio::test]
+    async fn cid08_relaunch_held_clears_reminder_in_end_hold_transaction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = disk_runtime(tmp.path());
+        let p = project_of(&rt, tmp.path(), "p");
+        let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+        let key = routed_task_on(&rt, &p, &w1);
+        let task_id = key.task.unwrap();
+        let ledger = rt.board.ledger();
+        // Put the task under a T-619 held refusal (with its old run confirmed stopped and no live
+        // pane) and a standing command-door reminder.
+        let stop_run = cf_ledger::StopRun {
+            member_id: w1.id,
+            task_id: Some(task_id),
+            pane_id: "p-old".into(),
+            run_gen: 1,
+            host_open: ledger.host_open(),
+        };
+        ledger.protect_stop(&stop_run).unwrap();
+        assert!(ledger.record_stop_proof(&stop_run, 150).unwrap());
+        rt.slots().remove(&key);
+        let refusal = cf_ledger::Refusal {
+            member_id: w1.id,
+            task_id: Some(task_id),
+            kind: cf_ledger::RefusalKind::Usage,
+            heading: "limit".into(),
+            at_ms: 100,
+            provider_reset_ms: None,
+            coverage: cf_ledger::RefusalCoverage::Held(cf_ledger::HeldWhy::NoBackup),
+            to_member_id: None,
+            told: false,
+            stage_id: None,
+        };
+        ledger.refusal_record(&refusal).unwrap();
+        seed_reminder(ledger, w1.id, Some(task_id));
+        let hold = rt.held_restart(key, crate::board::held_recovery::Relaunch::Start).expect("expected held restart");
+        let err = rt.relaunch_held(&w1, key, lifecycle::ConvCheck::Unchecked, &hold).unwrap();
+        assert_eq!(err, None, "relaunch_held should succeed");
+        assert_eq!(
+            ledger.reminder_of(w1.id, Some(task_id)).unwrap(),
+            None,
+            "end_hold transaction must clear the standing reminder"
+        );
+        assert!(
+            !rt.slots()[&key].live.as_ref().unwrap().telling.reminder(),
+            "live pane must have reminder_unresolved(false) after end_hold"
+        );
+    }
+
+    /// `start_by_the_person` keeps the durable `reminders` row intact when the live pane currently
+    /// has a command-door dispatch running (`live.command_running()`), and clears it once idle.
+    #[tokio::test]
+    async fn cid08_member_start_while_command_running_keeps_reminder_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = disk_runtime(tmp.path());
+        let p = project_of(&rt, tmp.path(), "p");
+        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+        let key = PaneKey::own(chief.id);
+        let ledger = rt.board.ledger();
+        seed_reminder(ledger, chief.id, None);
+        let mut telling = Telling::new(Way::Command { enter_after_ms: 300, taken_within_ms: 30_000 }, 0, 0);
+        telling.status(0, Some(ProgramState::Idle));
+        let token = telling.command_started(1);
+        telling.reminder_unresolved(true);
+        let mut live = dummy_live_pane("p-running", "rg-running", telling);
+        live.door = DeliveryDoor::Command {
+            program: "synthetic".into(),
+            args: vec!["{session}".into(), "{line}".into()],
+            enter_after_ms: 300,
+            taken_within_ms: 30_000,
+        };
+        live.dispatch = Some(Dispatch { token, pane_id: "p-running".into(), run_gen: None, selection: 0 });
+        assert!(live.command_running());
+        rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+
+        rt.handle(None, Some("p"), None, None, BoardCall::MemberStart { name: "chief".into() }).unwrap();
+        assert!(
+            ledger.reminder_of(chief.id, None).unwrap().is_some(),
+            "MemberStart must not clear reminder while command is running"
+        );
+        assert!(rt.slots()[&key].live.as_ref().unwrap().telling.reminder());
+
+        // Once the command completes (no longer running), explicit MemberStart clears the row.
+        rt.slots().get_mut(&key).unwrap().live.as_mut().unwrap().dispatch = None;
+        rt.handle(None, Some("p"), None, None, BoardCall::MemberStart { name: "chief".into() }).unwrap();
+        assert_eq!(ledger.reminder_of(chief.id, None).unwrap(), None);
+        assert!(!rt.slots()[&key].live.as_ref().unwrap().telling.reminder());
+    }
+}
+
+/// What outlives its terminal and is left alone, on the lines of real terminals the board starts
+/// and ends: said once while it runs, with the task it is left of, whatever task or host comes
+/// next. None of it is ever signalled.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod left_alone {
+    use super::super::teardown::Ends;
+    use super::change_stop::file_ends;
+    use super::*;
+    use cf_ledger::{Closed, SeenProcess};
+    use cf_process::identity::{self, Identity};
+    use cf_proto::board::task_label;
+
+    /// A real process apart from every terminal, ended with the test.
+    struct Survivor(Identity);
+
+    impl Survivor {
+        /// A script that waits for input that never comes, or for its starter to go.
+        fn running(script: &Path) -> (Self, std::process::Child) {
+            std::fs::write(script, "read -r line\n").unwrap();
+            let child = cf_process::Program::new("/bin/sh").arg(script).spawn_piped().unwrap();
+            (Self(identity::of(child.id()).unwrap()), child)
+        }
+
+        fn runs(&self) -> bool {
+            identity::of(self.0.pid).is_some_and(|now| now.unique == self.0.unique)
+        }
+
+        fn said(&self) -> String {
+            cf_process::tree::program_label_of(self.0.pid).unwrap()
+        }
+    }
+
+    impl Drop for Survivor {
+        fn drop(&mut self) {
+            identity::end_now(&self.0);
+        }
+    }
+
+    /// Starts `key`'s terminal and gives its line.
+    fn line_of(e: &Ends, key: PaneKey) -> Option<String> {
+        e.queue(key, "Go on.");
+        e.rt.start_for(key);
+        e.live(key, |live| live.left.clone())
+    }
+
+    /// The unique id of the program of `key`'s terminal, written down with the terminal's task.
+    fn terminal_of(e: &Ends, key: PaneKey) -> u64 {
+        let pane = e.live(key, |live| live.pane_id.clone());
+        let terminal = e.rt.programs().known.iter().find(|p| p.pane_id == pane).unwrap().identity.unwrap().unique;
+        let rows = e.rt.board.ledger().member_processes(e.seat).unwrap();
+        assert_eq!(rows.iter().find(|row| row.unique == terminal).unwrap().task_id, key.task);
+        terminal
+    }
+
+    fn written_down(e: &Ends, its: &Identity, terminal: u64, task_id: Option<i64>) {
+        let row = SeenProcess {
+            boot: e.rt.identities.as_ref().unwrap().boot.clone(),
+            pid: its.pid,
+            unique: its.unique,
+            version: its.version,
+            closed: Closed::No,
+            terminal,
+            task_id,
+            left_alone_said: false,
+        };
+        e.rt.board.ledger().member_process_seen(e.seat, &row).unwrap();
+    }
+
+    /// `key`'s terminal ends by itself before it got as far as idle.
+    fn ends_early(e: &Ends, key: PaneKey) {
+        let pane = e.live(key, |live| {
+            assert!(!live.telling.idle_seen());
+            live.pane_id.clone()
+        });
+        e.rt.panes.kill(&pane);
+        e.rt.pane_ended(key, &pane);
+        assert!(e.slot(key, |slot| slot.live.is_none()));
+    }
+
+    /// The host ends as the person ends it, and another opens the same store.
+    fn another_host(e: &mut Ends, store: &Path) {
+        e.rt.closing();
+        e.rt.closed();
+        e.rt = file_runtime(store).0;
+        Arc::get_mut(&mut e.rt).unwrap().harnesses.insert("stand", e.stand.clone());
+        e.rt.set_paused(e.project.id, false);
+    }
+
+    #[tokio::test]
+    async fn one_is_said_once_with_its_task_across_tasks_and_a_host_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut e = file_ends(MemberRole::Worker, tmp.path());
+        let [first, second, third, fourth] = [e.key, e.task(), e.task(), e.task()];
+        let (watcher, _watching) = Survivor::running(&tmp.path().join("watch.sh"));
+        let (server, _serving) = Survivor::running(&tmp.path().join("serve.sh"));
+        assert!(watcher.said().starts_with("watch.sh ("), "{}", watcher.said());
+
+        // T-1's terminal leaves the watcher as the host ends that terminal.
+        assert_eq!(line_of(&e, first), None);
+        written_down(&e, &watcher.0, terminal_of(&e, first), first.task);
+        assert!(e.rt.end_pane(first));
+        // Said on the next task's line, as left of T-1, and on no line after that.
+        let of_first = format!("{} from {}", watcher.said(), task_label(first.task.unwrap()));
+        assert_eq!(line_of(&e, second), Some(format!("leftover left alone, still running: {of_first}")));
+        assert!(e.rt.end_pane(second));
+        assert_eq!(line_of(&e, third), None);
+
+        // Another that T-3's terminal leaves is said by the host that comes next, alone.
+        written_down(&e, &server.0, terminal_of(&e, third), third.task);
+        assert!(e.rt.end_pane(third));
+        another_host(&mut e, tmp.path());
+        let of_third = format!("{} from {}", server.said(), task_label(third.task.unwrap()));
+        assert_eq!(line_of(&e, fourth), Some(format!("leftover left alone, still running: {of_third}")));
+        assert!(e.rt.end_pane(fourth));
+        another_host(&mut e, tmp.path());
+        assert_eq!(line_of(&e, first), None);
+        assert!(watcher.runs() && server.runs(), "what is left alone was ended");
+    }
+
+    /// What its line said is said again, by this host and by one that comes after it.
+    #[tokio::test]
+    async fn one_said_by_a_terminal_that_ended_before_idle_is_said_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut e = file_ends(MemberRole::Worker, tmp.path());
+        let [first, second] = [e.key, e.task()];
+        let (watcher, _watching) = Survivor::running(&tmp.path().join("watch.sh"));
+        assert_eq!(line_of(&e, first), None);
+        written_down(&e, &watcher.0, terminal_of(&e, first), first.task);
+        assert!(e.rt.end_pane(first));
+
+        let of_first = format!("{} from {}", watcher.said(), task_label(first.task.unwrap()));
+        let said = Some(format!("leftover left alone, still running: {of_first}"));
+        for _ in 0..2 {
+            assert_eq!(line_of(&e, second), said);
+            ends_early(&e, second);
+        }
+        another_host(&mut e, tmp.path());
+        assert_eq!(line_of(&e, second), said);
+        assert!(watcher.runs(), "what is left alone was ended");
+    }
+
+    /// Where the system keeps who started a process after that one is gone.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn one_not_seen_while_its_terminal_lived_is_said_once_as_a_possible_leftover() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut e = file_ends(MemberRole::Worker, tmp.path());
+        let [first, second, third] = [e.key, e.task(), e.task()];
+        let started = cf_process::Program::new("/bin/sh")
+            .args(["-c", "sleep 90 </dev/null >/dev/null 2>&1 & sleep 0.3; echo $!"])
+            .output()
+            .unwrap();
+        let pid = String::from_utf8_lossy(&started.stdout).trim().parse().unwrap();
+        let job = Survivor(identity::of(pid).unwrap());
+        // Only whoever started it was written down, for T-1's terminal, which the host ended.
+        assert_eq!(line_of(&e, first), None);
+        let starter = Identity { unique: job.0.starter, version: job.0.forker_version, ..job.0 };
+        written_down(&e, &starter, terminal_of(&e, first), first.task);
+        assert!(e.rt.end_pane(first));
+
+        let of_first = format!("sleep (pid {pid}) from {}", task_label(first.task.unwrap()));
+        // As a possible one again after a terminal that ended too early: whose it is is not
+        // known by its having been said.
+        let said = Some(format!("possible leftover left alone, still running: {of_first}"));
+        assert_eq!(line_of(&e, second), said);
+        ends_early(&e, second);
+        assert_eq!(line_of(&e, second), said);
+        // Not again, beside a terminal that runs, nor by another host, with one or with none.
+        assert_eq!(line_of(&e, third), None);
+        assert!(e.rt.end_pane(second) && e.rt.end_pane(third));
+        another_host(&mut e, tmp.path());
+        assert_eq!(line_of(&e, second), None);
+        assert_eq!(line_of(&e, third), None);
+        assert!(job.runs(), "what is left alone was ended");
+    }
+
+    #[tokio::test]
+    async fn what_a_terminal_starts_is_written_down_with_its_task() {
+        for role in [MemberRole::Worker, MemberRole::Lead] {
+            let e = Ends::new(role);
+            let (pane, child) = e.tree(e.key).await;
+            let leader = identity::of(pane.handle.program().unwrap().pid).unwrap();
+            e.rt.programs().known.iter_mut().find(|p| p.pane_id == pane.id).unwrap().identity = Some(leader);
+            written_down(&e, &leader, leader.unique, e.key.task);
+            e.rt.write_down_processes(&[e.seat]);
+            let rows = e.rt.board.ledger().member_processes(e.seat).unwrap();
+            let row = rows.iter().find(|row| row.pid == child.pid).expect("the child is written down");
+            assert_eq!((row.terminal, row.task_id), (leader.unique, e.key.task), "{role:?}");
         }
     }
 }

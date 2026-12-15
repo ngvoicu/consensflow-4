@@ -4,6 +4,7 @@ import type { MemberSpec } from "./MemberSpec";
 import type { RoleRules } from "./RoleRules";
 import type { SpecVariant } from "./SpecVariant";
 import type { SpecsOverride } from "./SpecsOverride";
+import type { TaskOutcome } from "./TaskOutcome";
 import type { Tier } from "./Tier";
 
 /**
@@ -109,7 +110,19 @@ after?: string,
  * The lead's feature (`T-<n>`) this task is for: named only by a lead that holds two or
  * more features at once (one sent back beside the one in hand); with one, it is that one.
  */
-for_feature?: string, } | { "call": "taskAssign", task_id: string, member: string, } | { "call": "taskEdit", task_id: string, brief?: string, needs?: Array<string>, } | { "call": "taskShow", task_id: string | null, } | { "call": "taskAccept", task_id: string, } | { "call": "taskRework", task_id: string, note: string, } | { "call": "taskCheck", task_id: string, what: string, } | { "call": "taskFinish", task_id: string | null, result: string, } | { "call": "taskCancel", task_id: string, reason?: string, } | { "call": "inbox" } | { "call": "forYou" } | { "call": "started" } | { "call": "teamNews", told?: string, } | { "call": "logPage", task_id?: string, before_id?: string, limit?: number, find?: string, } | { "call": "ask", question: string, task_id: string | null, } | { "call": "answer", message_id: string, body: string, } | { "call": "roleBrief" } | { "call": "taskDelete", task_id: string, } | { "call": "tasksDeleteFinished" } | { "call": "teamNotify" } | { "call": "specsGet" } | { "call": "specsSet", on: boolean, folder: string | null, variant: SpecVariant | null, } | { "call": "projectSpecsSet", on: boolean | null, folder: string | null, variant: SpecVariant | null, } | { "call": "specsTree" } | { "call": "specsFile", path: string, } | { "call": "globalRulesGet" } | { "call": "globalRulesSet", 
+for_feature?: string, } | { "call": "taskAssign", task_id: string, member: string, } | { "call": "taskEdit", task_id: string, brief?: string, needs?: Array<string>, } | { "call": "taskShow", task_id: string | null, } | { "call": "taskAccept", task_id: string, 
+/**
+ * Confirms or corrects how its work came out (`TO-01`); absent leaves it as it was said.
+ */
+outcome?: TaskOutcome, } | { "call": "taskRework", task_id: string, note: string, } | { "call": "taskCheck", task_id: string, what: string, 
+/**
+ * Confirms or corrects how the feature came out (`TO-01`); absent leaves it as it was said.
+ */
+outcome?: TaskOutcome, } | { "call": "taskFinish", task_id: string | null, result: string, 
+/**
+ * How the work came out (`TO-01`); absent, a success.
+ */
+outcome?: TaskOutcome, } | { "call": "taskCancel", task_id: string, reason?: string, } | { "call": "inbox" } | { "call": "forYou" } | { "call": "started" } | { "call": "teamNews", told?: string, } | { "call": "logPage", task_id?: string, before_id?: string, limit?: number, find?: string, } | { "call": "ask", question: string, task_id: string | null, } | { "call": "answer", message_id: string, body: string, } | { "call": "roleBrief" } | { "call": "taskDelete", task_id: string, } | { "call": "tasksDeleteFinished" } | { "call": "teamNotify" } | { "call": "specsGet" } | { "call": "specsSet", on: boolean, folder: string | null, variant: SpecVariant | null, } | { "call": "projectSpecsSet", on: boolean | null, folder: string | null, variant: SpecVariant | null, } | { "call": "specsTree" } | { "call": "specsFile", path: string, } | { "call": "globalRulesGet" } | { "call": "globalRulesSet", 
 /**
  * The block for all roles: left out, it stays as it is; empty, it is cleared.
  */

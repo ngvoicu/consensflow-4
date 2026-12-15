@@ -4,7 +4,10 @@ use std::collections::{HashMap, HashSet};
 use cf_ledger::{BackupHold as KeptHold, HeldWhy as KeptWhy, Refusal, RefusalCoverage, RefusalKind};
 use cf_ledger::{Check, Member, Message, Party, Project, Task};
 use cf_proto::board::{message_label, task_label, BackupHold, HeldWhy, BOARD, PERSON};
-use cf_proto::{CheckView, MessageKind, MessageView, ProjectView, RouteView, SlotWait, TaskState, TaskView};
+use cf_proto::{
+    CheckView, MessageKind, MessageView, OutcomeNeed, ProjectView, RouteView, SlotWait, TaskOutcome, TaskState,
+    TaskView,
+};
 use cf_proto::{Coverage, LimitKind, LimitView, MoveOutcome, MoveView, NextTry, TaskRefusalView};
 
 use super::{Board, BoardError, Caller};
@@ -124,23 +127,34 @@ fn is_in_hand_task(state: TaskState) -> bool {
     matches!(state, TaskState::Queued | TaskState::Working | TaskState::Waiting | TaskState::Done)
 }
 
-/// Of an unfinished `task`'s `needs`, those cancelled, as `T-<n>` (`BCC-04`); `state_of` says how
-/// a need stands, `None` where it is gone.
-fn cancelled_needs(
+/// Structured execution outcome shown on a task view (`TO-01`): present once reported/finished/checked.
+fn task_outcome_shown(task: &Task) -> Option<TaskOutcome> {
+    matches!(task.state, TaskState::Done | TaskState::Finished | TaskState::Checked).then(|| task.effective_outcome())
+}
+
+/// Of a pre-dispatch (`Backlog` or `Lined`) `task`'s `needs`, those cancelled (`BCC-04`) and those
+/// finished/checked with a non-success outcome (`TO-01`); `info_of` gives each need's
+/// `(state, effective_outcome)`, or `None` where it is gone.
+fn held_needs(
     task: &Task,
     needs: &[i64],
-    mut state_of: impl FnMut(i64) -> Result<Option<TaskState>, BoardError>,
-) -> Result<Vec<String>, BoardError> {
-    if matches!(task.state, TaskState::Finished | TaskState::Checked | TaskState::Cancelled) {
-        return Ok(Vec::new());
+    mut info_of: impl FnMut(i64) -> Result<Option<(TaskState, TaskOutcome)>, BoardError>,
+) -> Result<(Vec<String>, Vec<OutcomeNeed>), BoardError> {
+    if !matches!(task.state, TaskState::Backlog | TaskState::Lined) {
+        return Ok((Vec::new(), Vec::new()));
     }
     let mut cancelled = Vec::new();
+    let mut outcomes = Vec::new();
     for &need in needs {
-        if state_of(need)? == Some(TaskState::Cancelled) {
-            cancelled.push(task_label(need));
+        match info_of(need)? {
+            Some((TaskState::Cancelled, _)) => cancelled.push(task_label(need)),
+            Some((TaskState::Finished | TaskState::Checked, outcome)) if outcome != TaskOutcome::Success => {
+                outcomes.push(OutcomeNeed { id: task_label(need), outcome });
+            }
+            _ => {}
         }
     }
-    Ok(cancelled)
+    Ok((cancelled, outcomes))
 }
 
 /// Why a `Lined` task has not started. `resting`: the members on an active cooldown, with when
@@ -402,14 +416,11 @@ impl Board {
             None => (None, None),
         };
         let needs_ids = self.ledger.task_dependencies_of(task.id)?;
-        let slot_wait = if task.state == TaskState::Lined {
-            let all_tasks = self.ledger.tasks(task.project_id)?;
-            let unmet_needs = needs_ids.iter().any(|need_id| {
-                all_tasks
-                    .iter()
-                    .find(|t| t.id == *need_id)
-                    .is_some_and(|t| !matches!(t.state, TaskState::Finished | TaskState::Checked))
-            });
+        let all_tasks = (task.state == TaskState::Lined).then(|| self.ledger.tasks(task.project_id)).transpose()?;
+        let slot_wait = if let Some(all_tasks) = &all_tasks {
+            let unmet_needs = needs_ids
+                .iter()
+                .any(|need_id| all_tasks.iter().find(|t| t.id == *need_id).is_some_and(|t| !t.satisfies_need()));
             if unmet_needs {
                 None
             } else {
@@ -417,12 +428,19 @@ impl Board {
                 let active_refs: Vec<&Member> = active.iter().collect();
                 let resting = self.resting(&active_refs)?;
                 let moved_by_hand = task.assignee.is_some() && self.held_move_waits_for_its_member(task)?;
-                slot_wait_from(task, &active_refs, &all_tasks, &resting, moved_by_hand)
+                slot_wait_from(task, &active_refs, all_tasks, &resting, moved_by_hand)
             }
         } else {
             None
         };
-        let cancelled_needs = cancelled_needs(task, &needs_ids, |id| Ok(self.ledger.task(id)?.map(|need| need.state)))?;
+        let (cancelled_needs, outcome_needs) = held_needs(task, &needs_ids, |id| {
+            if let Some(all_tasks) = &all_tasks {
+                if let Some(found) = all_tasks.iter().find(|t| t.id == id) {
+                    return Ok(Some((found.state, found.effective_outcome())));
+                }
+            }
+            Ok(self.ledger.task(id)?.map(|need| (need.state, need.effective_outcome())))
+        })?;
         let needs = (!needs_ids.is_empty()).then(|| needs_ids.into_iter().map(task_label).collect());
         let answer_queued = self.answers_queued(std::slice::from_ref(task))?.contains(&task.id);
         let refusal = match self.ledger.task_refusal(task.id)? {
@@ -452,6 +470,8 @@ impl Board {
             cancelled_needs,
             owner: None,
             caller_owns: false,
+            outcome: task_outcome_shown(task),
+            outcome_needs,
         })
     }
 
@@ -467,7 +487,7 @@ impl Board {
         for (task_id, needs_id) in self.ledger.task_dependencies_in_project(project_id)? {
             deps_by_task.entry(task_id).or_default().push(needs_id);
         }
-        let task_states: HashMap<i64, TaskState> = tasks.iter().map(|t| (t.id, t.state)).collect();
+        let task_map: HashMap<i64, &Task> = tasks.iter().map(|t| (t.id, t)).collect();
         let mut active_sorted: Vec<&Member> = members.values().filter(|m| !m.left).collect();
         active_sorted.sort_by_key(|m| m.id);
         let resting = self.resting(&active_sorted)?;
@@ -489,13 +509,21 @@ impl Board {
                 None => (None, None),
             };
             let need_ids = deps_by_task.remove(&task.id).unwrap_or_default();
-            let unmet_needs = need_ids.iter().any(|need_id| {
-                task_states.get(need_id).is_some_and(|st| !matches!(st, TaskState::Finished | TaskState::Checked))
-            });
+            let mut unmet_needs = false;
+            for &need_id in &need_ids {
+                let satisfies = match task_map.get(&need_id) {
+                    Some(need) => need.satisfies_need(),
+                    None => self.ledger.task(need_id)?.is_none_or(|need| need.satisfies_need()),
+                };
+                if !satisfies {
+                    unmet_needs = true;
+                    break;
+                }
+            }
             // A need not among `tasks` is read from the ledger, as `task_view` reads it.
-            let cancelled_needs = cancelled_needs(task, &need_ids, |id| match task_states.get(&id) {
-                Some(state) => Ok(Some(*state)),
-                None => Ok(self.ledger.task(id)?.map(|need| need.state)),
+            let (cancelled_needs, outcome_needs) = held_needs(task, &need_ids, |id| match task_map.get(&id) {
+                Some(need) => Ok(Some((need.state, need.effective_outcome()))),
+                None => Ok(self.ledger.task(id)?.map(|need| (need.state, need.effective_outcome()))),
             })?;
             let needs = (!need_ids.is_empty()).then(|| need_ids.into_iter().map(task_label).collect());
             let slot_wait = if unmet_needs || task.state != TaskState::Lined {
@@ -535,6 +563,8 @@ impl Board {
                 cancelled_needs,
                 owner: None,
                 caller_owns: false,
+                outcome: task_outcome_shown(task),
+                outcome_needs,
             });
         }
         Ok(out)

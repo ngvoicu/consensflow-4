@@ -239,6 +239,109 @@ describe("waiting for an answer", () => {
   });
 });
 
+describe("a task's outcome in the drawer (TO-03)", () => {
+  const meta = (one: TaskView, tasks: TaskView[] = [one]) => {
+    const page = mount(<TaskDrawer bridge={makeHost([]).bridge} board={makeBoard(tasks)} task={one} onClose={() => undefined} onChanged={() => undefined} />);
+    return page.querySelector(".drawer-meta")!;
+  };
+
+  it.each([
+    ["finished", "partial", "Finished Outcome: Partial · assigned to @w1 (Codex)"],
+    ["checked", "blocked", "Checked by Chief Outcome: Blocked · assigned to @w1 (Codex)"],
+    ["done", "blocked", "Done Outcome: Blocked · assigned to @w1 (Codex)"],
+  ] as const)("badges a %s task that came out %s beside its state", (state, outcome, words) => {
+    const line = meta(task("T-1", state, { outcome }));
+    expect(line.textContent).toBe(words);
+    expect(line.querySelector(".outcome-badge")?.getAttribute("data-outcome")).toBe(outcome);
+  });
+
+  it.each([
+    ["finished", "success", "Finished · assigned to @w1 (Codex)"],
+    ["finished", undefined, "Finished · assigned to @w1 (Codex)"],
+    ["checked", "success", "Checked by Chief · assigned to @w1 (Codex)"],
+    ["done", undefined, "Done · assigned to @w1 (Codex)"],
+  ] as const)("says nothing more of a %s task whose outcome is %s", (state, outcome, words) => {
+    const line = meta(task("T-1", state, outcome ? { outcome } : {}));
+    expect(line.textContent).toBe(words);
+    expect(line.querySelector(".outcome-badge")).toBeNull();
+  });
+
+  it("says which needs hold a task before dispatch, as the host named them, and nothing once it is over", () => {
+    const prerequisites = [task("T-1", "finished", { outcome: "partial" }), task("T-2", "checked", { outcome: "blocked" }), task("T-3", "cancelled")];
+    const lined = task("T-4", "lined", {
+      needs: ["T-1", "T-2", "T-3"],
+      outcomeNeeds: [{ id: "T-1", outcome: "partial" }, { id: "T-2", outcome: "blocked" }],
+      cancelledNeeds: ["T-3"],
+    });
+    const page = mount(<TaskDrawer bridge={makeHost([]).bridge} board={makeBoard([...prerequisites, lined])} task={lined} onClose={() => undefined} onChanged={() => undefined} />);
+    expect(page.querySelector(".drawer-held")?.textContent).toBe(
+      "Cannot start while it needs T-3 (cancelled), T-1 (partial), T-2 (blocked): edit its needs with cf4 task edit T-4 --needs, or cancel it.",
+    );
+    act(() => root?.unmount());
+
+    const plain = task("T-4", "lined", { needs: ["T-5"] });
+    expect(mount(<TaskDrawer bridge={makeHost([]).bridge} board={makeBoard([plain])} task={plain} onClose={() => undefined} onChanged={() => undefined} />).querySelector(".drawer-held")).toBeNull();
+    act(() => root?.unmount());
+
+    const over: TaskView = { ...lined, state: "cancelled" };
+    expect(mount(<TaskDrawer bridge={makeHost([]).bridge} board={makeBoard([over])} task={over} onClose={() => undefined} onChanged={() => undefined} />).querySelector(".drawer-held")).toBeNull();
+  });
+
+  it.each(["partial", "blocked"] as const)(
+    "omits the pre-dispatch hold line once a dependent is already working after its lead feature is lowered to %s",
+    (outcome) => {
+      const feature = task("T-1", "checked", { assignee: "lead1", outcome });
+      const team = [member("chief", { role: "chief" }), member("lead1", { role: "lead" }), member("w1")];
+      for (const state of ["queued", "working", "waiting", "done", "reopened"] as const) {
+        const dependent = task("T-2", state, {
+          needs: ["T-1"],
+          // Even if outcomeNeeds/cancelledNeeds were populated on a post-dispatch task, the drawer stays quiet.
+          outcomeNeeds: [{ id: "T-1", outcome }],
+          cancelledNeeds: ["T-9"],
+        });
+        const page = mount(
+          <TaskDrawer bridge={makeHost([]).bridge} board={makeBoard([feature, dependent], team)} task={dependent} onClose={() => undefined} onChanged={() => undefined} />,
+        );
+        expect(page.querySelector(".drawer-held"), state).toBeNull();
+        expect(page.textContent, state).not.toContain("Cannot start while it needs");
+        act(() => root?.unmount());
+      }
+      // The lowered prerequisite itself still cannot be deleted while the working dependent is unfinished.
+      const working = task("T-2", "working", { needs: ["T-1"] });
+      const prereqPage = mount(
+        <TaskDrawer bridge={makeHost([]).bridge} board={makeBoard([feature, working], team)} task={feature} onClose={() => undefined} onChanged={() => undefined} />,
+      );
+      expect(prereqPage.querySelector<HTMLButtonElement>('[data-delete="ready"] .danger-button')?.disabled).toBe(true);
+      expect(prereqPage.querySelector('[data-delete="ready"] .drawer-hint')?.textContent).toBe("Cannot delete yet: needed by unfinished T-2.");
+    },
+  );
+
+  it("reads a partial or blocked prerequisite as unmet, and lists what it holds under Blocks", () => {
+    const partial = task("T-1", "finished", { outcome: "partial" });
+    const blocked = task("T-2", "checked", { outcome: "blocked" });
+    const well = task("T-3", "finished", { outcome: "success" });
+    const dependent = task("T-4", "lined", { needs: ["T-1", "T-2", "T-3"] });
+    const board = makeBoard([partial, blocked, well, dependent]);
+    const relations = (one: TaskView) => {
+      const page = mount(<TaskDrawer bridge={makeHost([]).bridge} board={board} task={one} onClose={() => undefined} onChanged={() => undefined} />);
+      const links = drawerBody(page).querySelector("[data-section='relations']")!;
+      const read = {
+        labels: [...links.querySelectorAll("dt")].map((label) => label.textContent),
+        states: [...links.querySelectorAll(".relation-state")].map((state) => [state.textContent, state.getAttribute("data-outcome")]),
+      };
+      act(() => root?.unmount());
+      return read;
+    };
+    expect(relations(dependent)).toEqual({
+      labels: ["Needs"],
+      states: [["finished · partial · unmet", "partial"], ["checked · blocked · unmet", "blocked"], ["finished · satisfied", null]],
+    });
+    expect(relations(partial).labels).toEqual(["Blocks"]);
+    expect(relations(blocked).labels).toEqual(["Blocks"]);
+    expect(relations(well).labels).toEqual(["Needed by"]);
+  });
+});
+
 describe("linked tasks in the drawer", () => {
   it("shows each prerequisite's state, open dependents, continuation and parent, and opens known tasks by ID", async () => {
     const one = task("T-8", "lined", { needs: ["T-1", "T-2", "T-3", "T-4", "T-5", "T-99"], continueFrom: "T-6", parentFeatureId: "T-7" });

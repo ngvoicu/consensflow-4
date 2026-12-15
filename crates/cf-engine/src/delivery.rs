@@ -35,11 +35,22 @@ pub enum Hold {
     Errored,
     Settling,
     UnsentInput,
+    /// A deletion reached pasted text (or history was recalled), so the tracker can no longer
+    /// tell whether text or an attachment still sits in the input (`CID-03`).
+    DraftUnsure,
     /// The person typed in the pane a moment ago.
     PersonAtIt,
     /// The person ran a command of the harness's own there, and nothing has said since that
     /// the screen it may have opened is closed.
     ScreenOpen,
+    /// This run has not proven its current root conversation (after a key of the person's, a
+    /// sent command, a session change, or a new link connection) (`CID-03`).
+    ThreadUnconfirmed,
+    /// A reminder was sent for this member and task and has not been confirmed by a read or
+    /// proven never started (`CID-03`).
+    ReminderUnresolved,
+    /// The harness's own delivery command could not be started (`CID-03`).
+    DoorFailed,
     /// The message was handed to the harness's own extension, which has not taken it.
     DoorNotTaken,
     /// Its line was typed and Enter pressed as often as the board does; no turn started.
@@ -54,8 +65,11 @@ impl Hold {
     pub fn reason_for_a_member(self) -> &'static str {
         match self {
             Hold::UnsentInput => "the user has unsent text in the terminal",
+            Hold::DraftUnsure => "the user's terminal input may still hold unsent text",
             Hold::PersonAtIt => "the user is typing in the terminal",
             Hold::ScreenOpen => "the user opened a harness menu or command in the terminal",
+            Hold::ThreadUnconfirmed => "the conversation in its terminal is not confirmed yet",
+            Hold::ReminderUnresolved => "notified once; waiting for it to read its inbox",
             other => other.reason(),
         }
     }
@@ -71,8 +85,18 @@ impl Hold {
             Hold::Errored => "harness reported an error",
             Hold::Settling => "just became idle; waiting to settle",
             Hold::UnsentInput => "you have unsent text in the terminal; send it, or clear it and press Enter",
+            Hold::DraftUnsure => {
+                "the terminal's input may still hold text or an attachment; press Enter there to send it, or to confirm it is empty"
+            }
             Hold::PersonAtIt => "you are typing in the terminal",
             Hold::ScreenOpen => "a harness menu or command may still be open in the terminal; press Esc",
+            Hold::ThreadUnconfirmed => {
+                "the conversation in this terminal is not confirmed; it is told after its next turn there, or after a stop and start"
+            }
+            Hold::ReminderUnresolved => {
+                "notified once, and that notice is not confirmed; nothing more is sent until it reads its inbox, or after a stop and start"
+            }
+            Hold::DoorFailed => "its harness's own delivery command could not be started",
             Hold::DoorNotTaken => "harness has not picked up the queued message",
             Hold::ToldNotStarted => "notified, but no turn started",
             Hold::ToldNotRead => "notified twice without reading its inbox",
@@ -89,6 +113,9 @@ pub enum GaveUp {
     /// Told, and no turn began; or handed to its harness and not taken. Nothing more is
     /// told until the person has had a hand in its terminal.
     Stuck,
+    /// A reminder was sent and not confirmed, or its delivery command could not be started;
+    /// nothing more is sent by the board (`CID-03`).
+    Unconfirmed,
     /// Its terminal could not be started. The person starts it.
     NotStarted,
     /// The person stopped its member, and the board starts no member the person stopped.
@@ -103,6 +130,7 @@ impl Hold {
         match self {
             Hold::ToldNotRead => Some(GaveUp::NotRead),
             Hold::ToldNotStarted | Hold::DoorNotTaken => Some(GaveUp::Stuck),
+            Hold::ReminderUnresolved | Hold::DoorFailed => Some(GaveUp::Unconfirmed),
             _ => None,
         }
     }
@@ -164,6 +192,9 @@ mod tests {
         for hold in [Hold::ToldNotStarted, Hold::DoorNotTaken] {
             assert_eq!(hold.gave_up(), Some(GaveUp::Stuck), "{hold:?}");
         }
+        for hold in [Hold::ReminderUnresolved, Hold::DoorFailed] {
+            assert_eq!(hold.gave_up(), Some(GaveUp::Unconfirmed), "{hold:?}");
+        }
         for hold in [
             Hold::NoPane,
             Hold::Starting,
@@ -173,8 +204,10 @@ mod tests {
             Hold::Errored,
             Hold::Settling,
             Hold::UnsentInput,
+            Hold::DraftUnsure,
             Hold::PersonAtIt,
             Hold::ScreenOpen,
+            Hold::ThreadUnconfirmed,
         ] {
             assert_eq!(hold.gave_up(), None, "{hold:?}");
         }
@@ -220,6 +253,31 @@ mod tests {
             assert!(!hold.reason().is_empty());
             // What a member's agent reads never calls the reader "you".
             assert!(!hold.reason_for_a_member().contains("you"), "{hold:?}");
+        }
+        // Every hold, including those produced by `Telling`, has both wordings and never says
+        // "you" to a member's agent (`CID-03`).
+        for hold in [
+            Hold::NoPane,
+            Hold::Starting,
+            Hold::Silent,
+            Hold::Working,
+            Hold::Blocked,
+            Hold::Errored,
+            Hold::Settling,
+            Hold::UnsentInput,
+            Hold::DraftUnsure,
+            Hold::PersonAtIt,
+            Hold::ScreenOpen,
+            Hold::ThreadUnconfirmed,
+            Hold::ReminderUnresolved,
+            Hold::DoorFailed,
+            Hold::DoorNotTaken,
+            Hold::ToldNotStarted,
+            Hold::ToldNotRead,
+        ] {
+            assert!(!hold.reason().is_empty(), "{hold:?}");
+            assert!(!hold.reason_for_a_member().is_empty(), "{hold:?}");
+            assert!(!hold.reason_for_a_member().contains("you"), "{hold:?}: {}", hold.reason_for_a_member());
         }
     }
 }

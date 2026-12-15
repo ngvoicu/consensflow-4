@@ -32,11 +32,9 @@ pub enum MemberRole {
     /// Designs the software before it is built: design documents, contracts and the code's
     /// frame. Nothing it writes runs.
     Architect,
-    /// Finds what is asked in the code, the project's documents and the web, and says where.
-    /// Changes nothing in the project's folder.
-    Researcher,
-    /// Takes questions: looks into them and answers with what it found and what it advises.
-    /// Changes nothing in the project's folder.
+    /// Researches and advises: looks into what is asked in the code, the project's documents and
+    /// the web, and answers with what it found and what it advises. Changes nothing in the
+    /// project's folder.
     Advisor,
     /// Takes tasks to review work: reads it, tries it, and reports what it found, with the
     /// evidence. Changes nothing in the project's folder.
@@ -44,9 +42,6 @@ pub enum MemberRole {
     /// Takes tasks to test: runs the work and reports what passed and what failed. Changes
     /// nothing in the project's folder but the tests it is asked to write.
     Tester,
-    /// Brings accepted work together in the project's folder and runs its checks; changes no
-    /// behaviour. No git: ConsensFlow does none, and tells no agent to.
-    Integrator,
     /// The image designer: draws exactly the image a drawing order asks, with the harness's
     /// built-in image generation. On Codex or Antigravity only, with no model, effort or tier;
     /// one a project.
@@ -54,34 +49,23 @@ pub enum MemberRole {
 }
 
 impl MemberRole {
-    /// All twelve member roles, in canonical display order.
-    pub const ALL: [MemberRole; 12] = [
+    /// All ten member roles, in canonical display order.
+    pub const ALL: [MemberRole; 10] = [
         Self::Chief,
         Self::Lead,
         Self::Counsel,
         Self::Worker,
         Self::Frontend,
         Self::Architect,
-        Self::Researcher,
         Self::Advisor,
         Self::Reviewer,
         Self::Tester,
-        Self::Integrator,
         Self::Designer,
     ];
 
     /// The roles that take tasks from a coordinator, in the team's order.
-    pub const TAKING: [MemberRole; 9] = [
-        Self::Worker,
-        Self::Frontend,
-        Self::Architect,
-        Self::Researcher,
-        Self::Advisor,
-        Self::Reviewer,
-        Self::Tester,
-        Self::Integrator,
-        Self::Designer,
-    ];
+    pub const TAKING: [MemberRole; 7] =
+        [Self::Worker, Self::Frontend, Self::Architect, Self::Advisor, Self::Reviewer, Self::Tester, Self::Designer];
 
     /// Whether it coordinates: the Chief and a lead give tasks out, own them and decide on
     /// what comes of them.
@@ -111,7 +95,7 @@ impl MemberRole {
     }
 
     /// The role as it is written: `chief`, `lead`, `counsel`, `worker`, `frontend`, `architect`,
-    /// `researcher`, `advisor`, `reviewer`, `tester`, `integrator`, `designer`.
+    /// `advisor`, `reviewer`, `tester`, `designer`.
     pub const fn word(self) -> &'static str {
         match self {
             Self::Chief => "chief",
@@ -120,11 +104,9 @@ impl MemberRole {
             Self::Worker => "worker",
             Self::Frontend => "frontend",
             Self::Architect => "architect",
-            Self::Researcher => "researcher",
             Self::Advisor => "advisor",
             Self::Reviewer => "reviewer",
             Self::Tester => "tester",
-            Self::Integrator => "integrator",
             Self::Designer => "designer",
         }
     }
@@ -149,11 +131,9 @@ impl MemberRole {
             | Self::Worker
             | Self::Frontend
             | Self::Architect
-            | Self::Researcher
             | Self::Advisor
             | Self::Reviewer
-            | Self::Tester
-            | Self::Integrator => 5,
+            | Self::Tester => 5,
         }
     }
 
@@ -178,7 +158,7 @@ impl MemberRole {
     }
 
     /// The words of the roles that take tasks, as a list a refusal says: "worker, frontend,
-    /// …, tester or integrator".
+    /// …, tester or designer".
     pub fn taking_words() -> String {
         let words: Vec<&str> = Self::TAKING.iter().map(|role| role.word()).collect();
         match words.split_last() {
@@ -275,6 +255,49 @@ pub enum TaskState {
     Reopened,
     /// Cancelled before completion by its owner, Chief, or the person (`ARCH-21`).
     Cancelled,
+}
+
+/// How a task's work came out, as whoever finished or decided on it said (`TO-01`): apart from
+/// its [`TaskState`], which says where it stands. Never read out of the result's words. A
+/// finished task of which nobody said is a success.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum TaskOutcome {
+    /// All that was asked is done.
+    #[default]
+    Success,
+    /// Part of it is done, and the result says what is not.
+    Partial,
+    /// Something kept it from being done.
+    Blocked,
+}
+
+impl TaskOutcome {
+    pub const ALL: [TaskOutcome; 3] = [Self::Success, Self::Partial, Self::Blocked];
+
+    pub fn word(&self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Partial => "partial",
+            Self::Blocked => "blocked",
+        }
+    }
+
+    pub fn from_word(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|outcome| outcome.word() == word)
+    }
+}
+
+/// A finished prerequisite that did not come out a success, and how it did (`TO-01`): what needs
+/// it does not start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OutcomeNeed {
+    /// `T-<n>`.
+    pub id: String,
+    pub outcome: TaskOutcome,
 }
 
 /// Why a message on the board was kept and never brought to its member.
@@ -724,6 +747,16 @@ pub struct TaskView {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub caller_owns: bool,
+    /// How its work came out, once whoever finished or decided on it said (`TO-01`). Absent of a
+    /// finished task: a success.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub outcome: Option<TaskOutcome>,
+    /// Of an unfinished task's `needs`, those finished that did not come out a success: it cannot
+    /// start while it needs them, until its needs are edited or it is cancelled (`TO-01`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<OutcomeNeed>>", optional)]
+    pub outcome_needs: Vec<OutcomeNeed>,
 }
 
 /// What a member's limit is (`QM-07`): `usage` and `credit` from an attempt of its own that its
@@ -1285,6 +1318,10 @@ pub enum BoardCall {
     /// the project's folder, where the work already is.
     TaskAccept {
         task_id: String,
+        /// Confirms or corrects how its work came out (`TO-01`); absent leaves it as it was said.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        outcome: Option<TaskOutcome>,
     },
     /// Sends a task back with what to change: a worker's reported task, or a lead's finished
     /// feature, which goes back to its lead beside whatever feature it holds now.
@@ -1297,10 +1334,18 @@ pub enum BoardCall {
     TaskCheck {
         task_id: String,
         what: String,
+        /// Confirms or corrects how the feature came out (`TO-01`); absent leaves it as it was said.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        outcome: Option<TaskOutcome>,
     },
     TaskFinish {
         task_id: Option<String>,
         result: String,
+        /// How the work came out (`TO-01`); absent, a success.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        outcome: Option<TaskOutcome>,
     },
     /// Cancels an unfinished task or feature, stopping its terminal and revoking its grant (`ARCH-21`).
     TaskCancel {
@@ -1735,9 +1780,10 @@ pub enum BoardReply {
     },
     /// What [`BoardCall::Started`] says: the board heard the session. Nothing else is done.
     Heard,
-    /// What [`BoardCall::TeamNews`] gives: the news of the team the terminal has not been told,
-    /// with the revision that says it was handed on (`BCC-05`); neither where there is none, and
-    /// for a revision said to have been handed on.
+    /// What [`BoardCall::TeamNews`] gives: a word to read its role brief first, where the terminal's
+    /// session was not given it as it is now, then the news of the team it has not been told, with
+    /// the revision that says it was handed on (`BCC-05`); neither where there is none, and for a
+    /// revision said to have been handed on.
     TeamNews {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -1906,7 +1952,7 @@ mod tests {
             assert_eq!(line, expected, "capability mismatch for role {} in {path}", role.word());
             seen += 1;
         }
-        assert_eq!(seen, 12);
+        assert_eq!(seen, 10);
     }
 
     /// One call of every kind [`BoardCall`] has; a test below fails when a kind is missing.
@@ -1991,10 +2037,10 @@ mod tests {
             BoardCall::TaskAssign { task_id: s(), member: s() },
             BoardCall::TaskEdit { task_id: s(), brief: None, needs: None },
             BoardCall::TaskShow { task_id: None },
-            BoardCall::TaskAccept { task_id: s() },
+            BoardCall::TaskAccept { task_id: s(), outcome: None },
             BoardCall::TaskRework { task_id: s(), note: s() },
-            BoardCall::TaskCheck { task_id: s(), what: s() },
-            BoardCall::TaskFinish { task_id: None, result: s() },
+            BoardCall::TaskCheck { task_id: s(), what: s(), outcome: None },
+            BoardCall::TaskFinish { task_id: None, result: s(), outcome: None },
             BoardCall::TaskCancel { task_id: s(), reason: None },
             BoardCall::Inbox,
             BoardCall::ForYou,
@@ -2244,6 +2290,59 @@ mod tests {
         let value = serde_json::to_value(&queued).unwrap();
         assert_eq!(value["answerQueued"], serde_json::json!(true));
         assert!(serde_json::from_value::<TaskView>(value).unwrap().answer_queued);
+    }
+
+    /// `TO-01`: an outcome, and the needs held back by one, are additive under protocol 21: left
+    /// off the wire when not said, so an older client's calls (and the digests of their receipts)
+    /// and an older host's tasks read as they did.
+    #[test]
+    fn task_outcomes_are_additive_and_omitted_when_not_said() {
+        for (outcome, word) in
+            [(TaskOutcome::Success, "success"), (TaskOutcome::Partial, "partial"), (TaskOutcome::Blocked, "blocked")]
+        {
+            assert_eq!((outcome.word(), TaskOutcome::from_word(word)), (word, Some(outcome)));
+            assert_eq!(serde_json::to_value(outcome).unwrap(), serde_json::json!(word));
+        }
+        assert_eq!((TaskOutcome::default(), TaskOutcome::from_word("done")), (TaskOutcome::Success, None));
+
+        let (task_id, result) = ("T-1".to_owned(), "Half of it.".to_owned());
+        let calls = |outcome: Option<TaskOutcome>| {
+            [
+                BoardCall::TaskFinish { task_id: Some(task_id.clone()), result: result.clone(), outcome },
+                BoardCall::TaskAccept { task_id: task_id.clone(), outcome },
+                BoardCall::TaskCheck { task_id: task_id.clone(), what: "ran it".to_owned(), outcome },
+            ]
+        };
+        let old = [
+            serde_json::json!({"call": "taskFinish", "task_id": "T-1", "result": "Half of it."}),
+            serde_json::json!({"call": "taskAccept", "task_id": "T-1"}),
+            serde_json::json!({"call": "taskCheck", "task_id": "T-1", "what": "ran it"}),
+        ];
+        for ((plain, said), old) in calls(None).into_iter().zip(calls(Some(TaskOutcome::Partial))).zip(old) {
+            assert_eq!(serde_json::to_value(&plain).unwrap(), old);
+            assert_eq!(serde_json::from_value::<BoardCall>(old.clone()).unwrap(), plain);
+            let mut wire = old;
+            wire["outcome"] = serde_json::json!("partial");
+            assert_eq!(serde_json::to_value(&said).unwrap(), wire);
+            assert_eq!(serde_json::from_value::<BoardCall>(wire).unwrap(), said);
+        }
+
+        let old = serde_json::json!({
+            "id": "T-2", "title": "Next", "brief": "", "state": "lined", "assignee": null, "result": null,
+            "changedAtMs": 0, "checked": null, "routed": null, "needs": ["T-1"]
+        });
+        let plain: TaskView = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!((plain.outcome, plain.outcome_needs.len()), (None, 0));
+        assert_eq!(serde_json::to_value(&plain).unwrap(), old);
+        let held = TaskView {
+            outcome: Some(TaskOutcome::Blocked),
+            outcome_needs: vec![OutcomeNeed { id: task_id, outcome: TaskOutcome::Partial }],
+            ..plain
+        };
+        let wire = serde_json::to_value(&held).unwrap();
+        assert_eq!(wire["outcome"], serde_json::json!("blocked"));
+        assert_eq!(wire["outcomeNeeds"], serde_json::json!([{"id": "T-1", "outcome": "partial"}]));
+        assert_eq!(serde_json::from_value::<TaskView>(wire).unwrap(), held);
     }
 
     /// Global rules calls and their reply on the wire: a block left out of a set is `None` and

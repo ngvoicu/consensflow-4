@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // Settings (the gear, GR-08/GR-09): reachable with no project open, keyed by machine and
-// connection, says which host it edits, and holds Global rules (thirteen blocks, one editor,
+// connection, says which host it edits, and holds Global rules (eleven blocks, one editor,
 // one Save of what changed) beside Specs defaults.
 
 import { act } from "react";
@@ -295,7 +295,7 @@ const VERIFY =
   "- Independently investigate and verify information using available tools, documentation, knowledge bases and web search when useful. Respect explicit task restrictions.";
 /** What the host keeps of one block at most, in UTF-8 bytes (`GLOBAL_RULES_BLOCK_MAX_BYTES` in `cf-proto`). */
 const HOST_BLOCK_MAX = 2500;
-/** The 11 blocks with an approved text, in the order the dialog lists them. Researcher and Integrator have none. */
+/** The 11 blocks, each with an approved text, in the order the dialog lists them. */
 const ELEVEN = ["all", "chief", "counsel", "lead", "worker", "frontend", "architect", "advisor", "reviewer", "tester", "designer"] as const;
 /** The roles among them, as a save names them. */
 const approvedRoles = (...roles: Array<Exclude<keyof typeof APPROVED, "all">>) => roles.map((role) => ({ role, text: APPROVED[role] }));
@@ -304,10 +304,10 @@ const TEN_ROLES = approvedRoles("chief", "counsel", "lead", "worker", "frontend"
 const FIELD_NAMES = [...RULE_ENTRIES.map((one) => one.label), "Image Designer"];
 
 describe("the recommended rules, as approved", () => {
-  it("are the 11 approved texts, character for character, with none for Researcher or Integrator", () => {
+  it("are the 11 approved texts, character for character, one for every block", () => {
     expect(RECOMMENDED_RULES).toEqual(APPROVED);
     expect(Object.keys(RECOMMENDED_RULES).sort()).toEqual([...ELEVEN].sort());
-    expect(RULE_ENTRIES.map((one) => one.key).filter((key) => RECOMMENDED_RULES[key] === undefined)).toEqual(["researcher", "integrator"]);
+    expect(RULE_ENTRIES.map((one) => one.key)).toEqual([...ELEVEN]);
     // What all roles share: eleven bullets, the last of them the one on verifying, and in no role's own text.
     const shared = APPROVED.all.split("\n");
     expect(shared.length).toBe(11);
@@ -342,11 +342,10 @@ describe("the recommended rules, as approved", () => {
       roles: [
         { role: "chief", text: "C" },
         { role: "worker", text: "W" },
-        { role: "researcher", text: "R" },
       ],
     });
     // Typed, cleared and not saved yet, typed in and emptied again, only spaces: each is the person's.
-    const drafts = { lead: "L, typed", worker: "", frontend: "", tester: "  \n", integrator: "I, typed" };
+    const drafts = { lead: "L, typed", worker: "", frontend: "", tester: "  \n" };
     const some = recommendedDrafts(saved, drafts);
     expect(some).toEqual({
       counsel: APPROVED.counsel,
@@ -357,9 +356,6 @@ describe("the recommended rules, as approved", () => {
     });
     // A second press, with the first one's drafts in place: nothing more, nothing twice.
     expect(recommendedDrafts(saved, { ...drafts, ...some })).toEqual({});
-    // A block with no recommendation is never filled, empty and untouched as it may be.
-    expect(recommendedDrafts(noRules(), {}).researcher).toBeUndefined();
-    expect(recommendedDrafts(noRules(), {}).integrator).toBeUndefined();
   });
 });
 
@@ -381,7 +377,7 @@ describe("AppSettingsDialog", () => {
     expect(page.querySelector(".settings-head")?.textContent).toContain("Do not store secrets or tokens here");
   });
 
-  it("lists the thirteen blocks in four groups, with filled flags and UTF-8 byte counts", async () => {
+  it("lists the eleven blocks in four groups, with filled flags and UTF-8 byte counts", async () => {
     const host = rulesHost({
       all: "héllo ✓",
       roles: [
@@ -398,11 +394,11 @@ describe("AppSettingsDialog", () => {
     expect(groups).toEqual([
       ["Shared", ["All roles"]],
       ["Leadership", ["Chief", "Counsel", "Lead"]],
-      ["Taking roles", ["Worker", "Frontend", "Architect", "Researcher", "Advisor", "Reviewer", "Tester", "Integrator"]],
+      ["Taking roles", ["Worker", "Frontend", "Architect", "Advisor", "Reviewer", "Tester"]],
       ["Media", ["Image designer"]],
     ]);
     const keys = [...page.querySelectorAll<HTMLElement>(".rules-entry")].map((one) => one.dataset.key);
-    expect(keys).toEqual(["all", "chief", "counsel", "lead", "worker", "frontend", "architect", "researcher", "advisor", "reviewer", "tester", "integrator", "designer"]);
+    expect(keys).toEqual(["all", "chief", "counsel", "lead", "worker", "frontend", "architect", "advisor", "reviewer", "tester", "designer"]);
     expect(keys).toEqual(RULE_ENTRIES.map((one) => one.key));
 
     const filled = [...page.querySelectorAll<HTMLElement>('.rules-entry[data-filled="true"]')].map((one) => one.dataset.key);
@@ -1282,14 +1278,6 @@ describe("Software Engineering Best Practices, above the blocks", () => {
       expect(button(page, "Revert to saved")).toBeTruthy();
       expect(button(page, "Clear block")?.disabled).toBe(false);
     }
-    // Researcher and Integrator have no recommendation: left as they were.
-    for (const key of ["researcher", "integrator"]) {
-      expect(await textIn(page, key)).toBe("");
-      expect(entry(page, key)?.dataset.dirty).toBeUndefined();
-      expect(entry(page, key)?.dataset.filled).toBeUndefined();
-      expect(sizeOf(page, key)).toBe("empty");
-      expect(button(page, "Revert to saved")).toBeUndefined();
-    }
     await press(entry(page, "chief"));
     await type(page, `${APPROVED.chief}\nAnd keep the board short.`);
     expect(editor(page)?.value).toBe(`${APPROVED.chief}\nAnd keep the board short.`);
@@ -1333,7 +1321,6 @@ describe("Software Engineering Best Practices, above the blocks", () => {
       roles: [
         { role: "chief", text: "C, saved" },
         { role: "worker", text: "W, saved" },
-        { role: "researcher", text: "R, saved" },
       ],
     });
     const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
@@ -1348,24 +1335,19 @@ describe("Software Engineering Best Practices, above the blocks", () => {
     await type(page, "x");
     await type(page, "");
     expect(entry(page, "frontend")?.dataset.dirty).toBeUndefined();
-    // An edit in a block that has no recommendation.
-    await press(entry(page, "integrator"));
-    await type(page, "I, typed");
     expect(recommendSays(page)).toBe("Fills 7 empty fields. 4 with text or edits of yours stay as they are.");
 
     const asked = host.calls.length;
     await press(useRecommended(page));
     expect(host.calls.length).toBe(asked);
     expect(recommendSays(page)).toBe("Filled 7 empty fields as drafts, not saved yet. 4 with text or edits of yours were left as they are.");
-    expect(keysWith(page, "dirty")).toEqual(["all", "counsel", "lead", "worker", "architect", "advisor", "reviewer", "tester", "integrator", "designer"]);
+    expect(keysWith(page, "dirty")).toEqual(["all", "counsel", "lead", "worker", "architect", "advisor", "reviewer", "tester", "designer"]);
 
     expect(await textIn(page, "chief")).toBe("C, saved");
     expect(await textIn(page, "lead")).toBe("L, typed and not saved");
     expect(await textIn(page, "worker")).toBe("");
     expect(page.querySelector(".rules-editor-foot")?.textContent).toContain("saving clears this block");
     expect(await textIn(page, "frontend")).toBe("");
-    expect(await textIn(page, "researcher")).toBe("R, saved");
-    expect(await textIn(page, "integrator")).toBe("I, typed");
     for (const key of ["all", "counsel", "architect", "advisor", "reviewer", "tester", "designer"] as const) {
       expect(await textIn(page, key)).toBe(APPROVED[key]);
     }
@@ -1380,15 +1362,12 @@ describe("Software Engineering Best Practices, above the blocks", () => {
           ...approvedRoles("counsel"),
           { role: "lead", text: "L, typed and not saved" },
           { role: "worker", text: "" },
-          ...approvedRoles("architect", "advisor", "reviewer", "tester"),
-          { role: "integrator", text: "I, typed" },
-          ...approvedRoles("designer"),
+          ...approvedRoles("architect", "advisor", "reviewer", "tester", "designer"),
         ],
       },
     ]);
     const kept = new Map(host.rules().roles.map((one) => [one.role, one.text]));
     expect(kept.get("chief")).toBe("C, saved");
-    expect(kept.get("researcher")).toBe("R, saved");
     expect(kept.has("worker")).toBe(false);
     expect(kept.has("frontend")).toBe(false);
   });

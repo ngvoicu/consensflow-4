@@ -1,11 +1,21 @@
 // Small pieces the screens share.
 
 import { type ReactNode, useEffect, useRef } from "react";
-import type { Lamp as LampState } from "./words";
+import type { Lamp as LampState, Shortfall } from "./words";
 
 /** A member's lamp: decorative status dot paired with visible text. */
 export function Lamp({ state }: { state: LampState }) {
   return <span className="lamp" data-state={state} aria-hidden="true" />;
+}
+
+/** How a task came out, said only when that was short of a success: a success has no badge. */
+export function OutcomeBadge({ outcome }: { outcome: Shortfall | null }) {
+  return outcome ? (
+    <span className="outcome-badge" data-outcome={outcome}>
+      <span className="visually-hidden">Outcome: </span>
+      {outcome === "partial" ? "Partial" : "Blocked"}
+    </span>
+  ) : null;
 }
 
 /** Line icons, as path data on a 24-unit grid. */

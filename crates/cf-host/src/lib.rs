@@ -5,7 +5,6 @@ pub mod desktop_feed;
 pub mod found;
 pub mod fs;
 pub mod history;
-pub mod images;
 mod launch_files;
 pub mod lease;
 pub mod log;

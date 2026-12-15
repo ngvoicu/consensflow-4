@@ -62,6 +62,8 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::timeout;
 
+#[path = "common/codex.rs"]
+mod codex;
 #[path = "common/mini_host.rs"]
 mod mini_host;
 use mini_host::{board_call, sh_meta, MiniHost};
@@ -572,14 +574,31 @@ impl Pane {
         child
     }
 
-    /// Its harness names the session it is in, by a plain call of `cf4`'s own under this
-    /// terminal, as a harness's hook makes it. It changes nothing on the board.
+    /// Its harness's turn-end hook (`cf4 session-role --notify`), run as a turn of the root
+    /// conversation `session` ends: it proves the conversation (`CID-06`, `Proof::TurnEnd`), and
+    /// changes nothing on the board.
     async fn names_its_session(&mut self, scene: &mut Scene, session: &str) {
+        let payload = codex::turn_ended_in(&scene.host.home, &scene.host.project_dir, session);
+        self.runs(scene, &["session-role", "--notify", &payload]).await;
+    }
+
+    /// Runs this build's `cf4` in this terminal, under its own grant, to its end.
+    async fn runs(&mut self, scene: &mut Scene, args: &[&str]) {
+        // Wait for `start_pane` to install the live slot (launch-time calls before `slot.live`
+        // exists only hear the session and never prove it under CID-06). `start_pane_as` does not
+        // emit `BoardChanged` on success, so check `scene.board()` directly until `running`.
+        let terminal = self.launch.terminal.clone();
+        within("terminal live", async {
+            while !terminal_of(&scene.board().await, &terminal).is_some_and(|shown| shown.running) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
         let (number, alias) = scene.alias();
-        let given = [("CF4_SESSION_FROM", Given::Word("STANDIN_SESSION")), ("STANDIN_SESSION", Given::Word(session))];
         let said = self.launch.io.join(format!("said.{number}"));
         let streams = format!("</dev/null >{} 2>&1", quoted(&said.to_string_lossy()));
-        scripted(&self.launch, number, &streams, &alias, &given, &["role".to_owned()]);
+        let args: Vec<_> = args.iter().map(|arg| quoted(arg)).collect();
+        scripted(&self.launch, number, &streams, &alias, &[], &args);
         self.ctl.send(format!("child {number}")).unwrap();
         let code = self.event(&format!("ended {number} ")).await;
         assert_eq!(code, "0", "{}", std::fs::read_to_string(said).unwrap());
@@ -1632,10 +1651,11 @@ async fn on_demand_start_delivers_once() {
     scene.end([pane, between, unready, control.pane, more.pane]).await;
 }
 
-/// BC-A04: its session known before it is told anything, its harness's own command hands the line
-/// in. It is run once, and nothing is typed, whether it ends well, fails or hangs, though for a
-/// worker with no board link one that failed is followed by the line typed. Connected later, it
-/// is brought nothing until it has read.
+/// BC-A04 + CID-06/CID-07: its root conversation proven before it is told anything, its harness's
+/// own command hands the line in. It is run once and nothing is typed, whether it ends well, exits
+/// nonzero or hangs (CID-I6: no typed fallback even on an unlinked worker). Connected later, it is
+/// brought nothing until a fresh verified read commits (proving the session on the bound line and
+/// removing the standing reminder); afterwards every worker continues using its command natively.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn on_demand_known_session_one_run() {
     let mut scene = Scene::new().await;
@@ -1650,43 +1670,187 @@ async fn on_demand_known_session_one_run() {
         assert_eq!(scene.kept(), before);
         pane.idles(&mut scene).await;
         pane.handed_in(&session, code).await;
-        workers.push((member, pane, task, brief, session, code == Some("1")));
+        workers.push((member, pane, task, brief, session));
     }
-    // Its own command failed too, later than theirs, and its line is typed.
-    let (_, mut plain) = scene.worker_on("plain-queue", "p1", "T-4", "").await;
+    // An unlinked command-door worker whose command exits nonzero likewise never falls back to typing (CID-I6).
+    let (plain_id, mut plain) = scene.worker_on("plain-queue", "p1", "T-4", "").await;
     plain.names_its_session(&mut scene, "session-plain").await;
     plain.idles(&mut scene).await;
     plain.handed_in("session-plain", Some("1")).await;
-    plain.told().await;
+    plain.quiet(&scene).await;
+    assert_eq!(plain.pointers, 0);
+    assert!(scene.ledger.reminder_of(plain_id, Some(4)).unwrap().is_some());
     let shown: Vec<_> = ["w1 T-1", "w2 T-2", "w3 T-3"].map(|name| (name.to_owned(), BoardLinkState::Connecting)).into();
     assert_eq!(scene.links().await, shown);
 
     let mut children = Vec::new();
-    for (_, pane, task, ..) in &mut workers {
+    for (_, pane, task, _, session) in &mut workers {
         pane.quiet(&scene).await;
-        children.push(pane.ready_child(&mut scene, &[]).await);
+        let given =
+            [("CF4_SESSION_FROM", Given::Word("STANDIN_SESSION")), ("STANDIN_SESSION", Given::Word(session.as_str()))];
+        children.push(pane.ready_child(&mut scene, &given).await);
         scene.note(&task.replace("T-", "w"), task, "a second message").await;
     }
     let control = scene.control().await;
-    for ((member, pane, task, brief, session, failed), mut child) in workers.iter_mut().zip(children) {
+    for ((member, pane, task, brief, session), mut child) in workers.iter_mut().zip(children) {
         pane.quiet(&scene).await;
         scene.nobody_blamed(*member, task).await;
         pane.turn_of_its_own(&mut scene, *member).await;
         assert!(child.read().await.done().contains(brief.as_str()));
         pane.turn_ends(&mut scene, *member).await;
-        // Told as any other from then on: by the same command once more, unless that failed.
-        if *failed {
-            pane.told().await;
-        } else {
-            pane.handed_in(session, Some("0")).await;
-        }
+        // Fresh verified read proved the session on the bound line and cleared the standing
+        // reminder: every worker (including exit 1 and timeout) continues using the command door.
+        pane.handed_in(session, Some("0")).await;
         pane.turn_of_its_own(&mut scene, *member).await;
         assert!(child.read().await.done().contains("a second message"));
         pane.quiet(&scene).await;
-        assert_eq!((pane.pointers, scene.notices(task)), (usize::from(*failed), 0));
+        assert_eq!((pane.pointers, scene.notices(task)), (0, 0));
         pane.end(child).await;
     }
     scene.end(workers.into_iter().map(|(_, pane, ..)| pane).chain([plain, control.pane])).await;
+}
+
+/// The root conversation a terminal is in, and a board server started there.
+const ROOT: &str = "session-root";
+const IN_ROOT: [(&str, Given<'static>); 2] =
+    [("CF4_SESSION_FROM", Given::Word("STANDIN_SESSION")), ("STANDIN_SESSION", Given::Word(ROOT))];
+
+/// CID-M06: a fresh run, nothing proven of its conversation and no key of the person's in it, has
+/// its first line typed and entered, once. Its read proves the conversation, and what waits next
+/// is told of by its harness's own command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cid_m06_a_fresh_run_is_typed_its_first_line_and_then_told_by_command() {
+    let mut scene = Scene::new().await;
+    let (w1, mut pane) = scene.worker_on("linked-queue", "w1", "T-1", "the brief").await;
+    codex::turn_ended_in(&scene.host.home, &scene.host.project_dir, ROOT);
+    pane.idles(&mut scene).await;
+    pane.turn_begins(&mut scene, w1).await;
+    let mut child = pane.ready_child(&mut scene, &IN_ROOT).await;
+    assert!(child.read().await.done().contains("the brief"));
+    scene.note("w1", "T-1", "a second message").await;
+    pane.quiet(&scene).await;
+    pane.turn_ends(&mut scene, w1).await;
+    pane.handed_in(ROOT, Some("0")).await;
+    pane.turn_of_its_own(&mut scene, w1).await;
+    assert!(child.read().await.done().contains("a second message"));
+    pane.quiet(&scene).await;
+    assert_eq!(pane.pointers, 1);
+    scene.nobody_blamed(w1, "T-1").await;
+    pane.end(child).await;
+    scene.end([pane]).await;
+}
+
+/// A Chief whose harness's own command hands its messages in: its connection up, and its root
+/// conversation proven by a call on it, as a new connection leaves nothing proven before. It is
+/// not at its prompt yet, so it is told nothing until it is.
+async fn proven_chief(scene: &mut Scene) -> (i64, Pane, Child) {
+    let chief = scene.member("linked-queue", "boss", MemberRole::Chief, None).await;
+    let mut pane = scene.terminal("boss", "chief").await;
+    pane.names_its_session(scene, ROOT).await;
+    let mut child = pane.ready_child(scene, &IN_ROOT).await;
+    child.looks().await;
+    (chief, pane, child)
+}
+
+/// A worker on a task that the Chief in `boss` gives it, in a terminal of its own: what it writes
+/// goes to the Chief.
+async fn worker_for(scene: &mut Scene, boss: &mut Pane, name: &str, task: &str) -> Pane {
+    scene.member("plain", name, MemberRole::Worker, Some(Tier::Standard)).await;
+    boss.runs(scene, &["task", "new", "Paint it", "--brief", "Blue.", "--to", name]).await;
+    scene.launched(name, task).await
+}
+
+/// The Chief comes to its prompt with five unread and is told of `turns`, what each read is to
+/// bring: one reminder for each, by its harness's command alone, and only once the turn before it
+/// is over. Gives how many are unread after each read, and ends the scene with `others` in it.
+async fn told_turn_by_turn(
+    mut scene: Scene,
+    (chief, mut pane, mut child): (i64, Pane, Child),
+    others: Vec<Pane>,
+    turns: &[&[Message]],
+) -> Vec<usize> {
+    let mut waiting: Vec<_> = turns.iter().flat_map(|turn| turn.iter()).collect();
+    assert_eq!((waiting.len(), scene.unread(chief).len()), (5, 5));
+    let mut left = Vec::new();
+    pane.idles(&mut scene).await;
+    for &turn in turns {
+        pane.handed_in(ROOT, Some("0")).await;
+        let reminder = scene.ledger.reminder_of(chief, None).unwrap().unwrap();
+        assert_eq!((reminder.head, reminder.thread.as_str()), (turn[0].id, ROOT));
+        pane.turn_of_its_own(&mut scene, chief).await;
+
+        let brought = child.read().await.done();
+        waiting.drain(..turn.len());
+        for Message { id, body, .. } in turn {
+            assert!(brought.contains(&cf_proto::board::message_label(*id)) && brought.contains(body), "{brought}");
+            assert!(scene.ledger.message(*id).unwrap().unwrap().read_at_ms.is_some());
+        }
+        assert!(!waiting.iter().any(|later| brought.contains(&later.body)), "{brought}");
+        let mut unread: Vec<_> = scene.unread_ids(chief).into_iter().map(|(id, _)| id).collect();
+        let mut rest: Vec<_> = waiting.iter().map(|later| later.id).collect();
+        unread.sort_unstable();
+        rest.sort_unstable();
+        assert_eq!(unread, rest);
+        assert_eq!(scene.ledger.reminder_of(chief, None).unwrap(), None, "its read is the receipt");
+        left.push(unread.len());
+
+        pane.quiet(&scene).await;
+        pane.turn_ends(&mut scene, chief).await;
+    }
+    // All are read: what it would be told of next, past a terminal that came to its prompt later.
+    let control = scene.control().await;
+    pane.quiet(&scene).await;
+    assert_eq!((pane.pointers, child.reads), (0, turns.len()));
+    let said = scene.ledger.messages_of(scene.project).unwrap();
+    assert!(!said.iter().any(|said| said.from == Party::Board), "nobody is told of a reminder: {said:?}");
+    pane.end(child).await;
+    scene.end(others.into_iter().chain([pane, control.pane])).await;
+    left
+}
+
+/// CID-M07: five messages from five senders, the last of them the person's, which goes ahead.
+/// Each is told of by one reminder of its own, and read by the real board server in one turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cid_m07_five_senders_five_reminders_five_reads() {
+    let mut scene = Scene::new().await;
+    let (chief, mut pane, child) = proven_chief(&mut scene).await;
+    let mut senders = Vec::new();
+    for at in 1..=4 {
+        let mut sender = worker_for(&mut scene, &mut pane, &format!("w{at}"), &format!("T-{at}")).await;
+        sender.runs(&mut scene, &["say", "boss", &format!("words of worker {at}")]).await;
+        senders.push(sender);
+    }
+    scene.person(&["say", "boss", "words of the person"]).await;
+    let mut queue = scene.ledger.unread_for_member(chief).unwrap();
+    queue.rotate_right(1);
+    assert_eq!((queue[0].from, queue[0].body.as_str()), (Party::Person, "words of the person"));
+    let mut from: Vec<_> = queue.iter().map(|message| format!("{:?}", message.from)).collect();
+    from.sort();
+    from.dedup();
+    assert_eq!(from.len(), 5, "{from:?}");
+
+    let turns: Vec<_> = queue.chunks(1).collect();
+    assert_eq!(told_turn_by_turn(scene, (chief, pane, child), senders, &turns).await, [4, 3, 2, 1, 0]);
+}
+
+/// CID-M07, for a coordinator that is brought a worker's note and result together (`T-415`): one
+/// reminder and one turn for the two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cid_m07_a_note_and_its_result_take_one_reminder() {
+    let mut scene = Scene::new().await;
+    let (chief, mut pane, child) = proven_chief(&mut scene).await;
+    let mut senders = Vec::new();
+    for at in 1..=3 {
+        let mut sender = worker_for(&mut scene, &mut pane, &format!("w{at}"), &format!("T-{at}")).await;
+        sender.runs(&mut scene, &["say", "boss", &format!("note of worker {at}")]).await;
+        if at < 3 {
+            sender.runs(&mut scene, &["task", "finish", &format!("result of worker {at}")]).await;
+        }
+        senders.push(sender);
+    }
+    let queue = scene.ledger.unread_for_member(chief).unwrap();
+    let turns = [&queue[..2], &queue[2..4], &queue[4..]];
+    assert_eq!(told_turn_by_turn(scene, (chief, pane, child), senders, &turns).await, [3, 1, 0]);
 }
 
 /// BC-A07: the board's line is in the prompt, and its Enter due a moment later, when the

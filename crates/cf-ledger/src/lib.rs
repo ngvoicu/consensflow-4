@@ -3,11 +3,12 @@
 //! about what may happen are `cf-engine`'s.
 //!
 //! Organized into domain submodules (`schema`, `migrate`, `projects`, `members`, `tasks`,
-//! `messages`, `said`, `processes`, `receipts`) with `prepare_cached()` on hot queries (`ARCH-25`).
+//! `messages`, `reminders`, `said`, `processes`, `receipts`) with `prepare_cached()` on hot queries
+//! (`ARCH-25`).
 
 use std::cell::Cell;
 
-use cf_proto::{MemberRole, MessageKind, TaskState, Tier, Withheld};
+use cf_proto::{MemberRole, MessageKind, TaskOutcome, TaskState, Tier, Withheld};
 use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 use rusqlite::{Connection, OptionalExtension, Row};
 use thiserror::Error;
@@ -19,6 +20,7 @@ mod processes;
 mod projects;
 mod receipts;
 mod refusals;
+mod reminders;
 mod said;
 mod schema;
 mod tasks;
@@ -28,6 +30,7 @@ mod tests;
 pub use migrate::{inspect_readonly, LedgerHealth};
 pub use receipts::Reservation;
 pub use refusals::{BackupHold, HeldWhy, Refusal, RefusalCoverage, RefusalKind, StopProtection, StopRun};
+pub use reminders::{Reminder, ReminderSet};
 pub use schema::SCHEMA_VERSION;
 pub use tasks::{HandoffOutcome, HandoffRequest, HandoffRun};
 
@@ -48,6 +51,12 @@ pub struct SeenProcess {
     /// The terminal it was written down for, by the unique id of the terminal's own
     /// program; 0 where that was not written.
     pub terminal: u64,
+    /// The task that terminal was of, where known. It outlives the task: the number may be one
+    /// of a task deleted since.
+    pub task_id: Option<i64>,
+    /// Whether the member's line said already that it was left alone
+    /// ([`Ledger::member_processes_set_left_alone_said`]).
+    pub left_alone_said: bool,
 }
 
 /// What a host has done about a process that was written down for a member's terminal. What
@@ -263,6 +272,23 @@ pub struct Task {
     pub lined_seq: Option<i64>,
     /// Earlier task whose archived worker conversation this task continues (`--after`, `A2-04`).
     pub continue_from_task_id: Option<i64>,
+    /// How its work came out, as whoever finished or decided on it said; `None` when nobody
+    /// said, as of every task finished before layout 42 ([`Task::effective_outcome`]).
+    pub outcome: Option<TaskOutcome>,
+}
+
+impl Task {
+    /// How its work came out: a success unless it was said otherwise.
+    pub fn effective_outcome(&self) -> TaskOutcome {
+        self.outcome.unwrap_or_default()
+    }
+
+    /// Whether a task that needs this one may start: this one is finished or checked, and came
+    /// out a success. [`Ledger::task_dependencies_unfinished`] is the same rule in the store.
+    pub fn satisfies_need(&self) -> bool {
+        matches!(self.state, TaskState::Finished | TaskState::Checked)
+            && self.effective_outcome() == TaskOutcome::Success
+    }
 }
 
 /// An opaque, revocable board pass issued for one terminal launch.

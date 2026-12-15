@@ -1,12 +1,12 @@
 //! SQLite schema DDL, layout constants, row decoders, and column helpers (`ARCH-25`).
 
-use cf_proto::{MemberRole, MessageKind, TaskState, Tier, Withheld};
+use cf_proto::{MemberRole, MessageKind, TaskOutcome, TaskState, Tier, Withheld};
 use rusqlite::Row;
 
 use crate::{Check, LedgerError, Member, Message, Party, Project, Route, Task};
 
 /// The store's layout as this code reads and writes it, made whole when the store is new.
-pub const SCHEMA_VERSION: i64 = 40;
+pub const SCHEMA_VERSION: i64 = 42;
 
 /// The first layout a store is brought up from (the owner, 2026-12-01: "preserve the previous
 /// board layout before asking me to put a real project on it"). A store of it or of a later
@@ -36,6 +36,8 @@ pub(crate) const UPGRADES: &[&str] = &[
     include_str!("../upgrades/38.sql"),
     include_str!("../upgrades/39.sql"),
     include_str!("../upgrades/40.sql"),
+    include_str!("../upgrades/41.sql"),
+    include_str!("../upgrades/42.sql"),
 ];
 
 pub(crate) const SCHEMA: &str = "
@@ -95,7 +97,8 @@ CREATE TABLE members (
 -- line. first_given_to: the member it was first given to (0 for none), whoever has it now.
 -- route_role, route_tier: the role and tier it was given by, when the board picked its member;
 -- with no member yet it waits in that tier's line. route_asked: the tier asked, when it went to
--- the nearest one held.
+-- the nearest one held. outcome: how the work came out, as whoever finished or decided on it said
+-- (none: not said, which reads as success); apart from state, which is where the task stands.
 CREATE TABLE tasks (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id    INTEGER NOT NULL REFERENCES projects(id),
@@ -118,7 +121,8 @@ CREATE TABLE tasks (
     route_tier    TEXT,
     route_asked   TEXT,
     parent_feature_id INTEGER REFERENCES tasks(id),
-    continue_from_task_id INTEGER REFERENCES tasks(id)
+    continue_from_task_id INTEGER REFERENCES tasks(id),
+    outcome       TEXT CHECK (outcome IS NULL OR outcome IN ('success', 'partial', 'blocked'))
 );
 -- A message. To and from a member, or the person where none is named; from the board where
 -- from_board is set. read_at_ms is the receipt: the member's own read. said_unreached:
@@ -166,6 +170,20 @@ CREATE TABLE conversations (
     launched_at_ms  INTEGER,
     PRIMARY KEY (member_id, task_id)
 );
+-- A reminder sent to a member's terminal by its harness's own command (Codex's queue), whose fate
+-- is not known: one for a member and task at a time, under task 0 for the member's own, as in
+-- conversations. Written before the command starts; while it stands, nothing more is sent or typed
+-- for that member and task. head: the message at the head of its inbox then: a record, not a key.
+-- run_gen, thread: the run of the terminal it was sent from, and the conversation it named.
+CREATE TABLE reminders (
+    member_id  INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    task_id    INTEGER NOT NULL DEFAULT 0,
+    head       INTEGER NOT NULL,
+    run_gen    INTEGER NOT NULL,
+    thread     TEXT NOT NULL,
+    sent_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (member_id, task_id)
+);
 -- A Chief's or a lead's earlier conversations, each ended by a Switch: on which harness, by
 -- the harness's own name for it (none where the harness had not named it), what it ran on, when
 -- it began and ended, and whether a turn of it was cut off. Read by cf4 history, from the
@@ -211,7 +229,9 @@ CREATE TABLE switches (
 -- while the terminal lives. A host that comes after one that was killed knows by these what
 -- that terminal left running. boot names the run of the machine: unique ids and versions
 -- begin again with each. terminal: the unique id of that terminal's own program. closed:
--- a host itself ended that terminal while it lived (see Closed).
+-- a host itself ended that terminal while it lived (see Closed). task_id: the task the terminal
+-- was of, where known. Not a key: it outlives the task. left_alone_said: the member's line said
+-- already that this process was left alone, and does not say it again while it runs.
 CREATE TABLE member_processes (
     member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
     boot      TEXT NOT NULL,
@@ -220,6 +240,8 @@ CREATE TABLE member_processes (
     version   INTEGER NOT NULL,
     closed    INTEGER NOT NULL DEFAULT 0,
     terminal  INTEGER NOT NULL DEFAULT 0,
+    task_id   INTEGER,
+    left_alone_said INTEGER NOT NULL DEFAULT 0 CHECK (left_alone_said IN (0, 1)),
     PRIMARY KEY (member_id, boot, unique_id, version)
 );
 CREATE INDEX messages_unread ON messages (to_member, read_at_ms);
@@ -390,8 +412,8 @@ CREATE TABLE app_settings (
 );
 ";
 
-/// In `conversations.task_id`: the member's own conversation, not a task's. Tasks are numbered
-/// from 1.
+/// In `conversations.task_id` and `reminders.task_id`: the member's own, not a task's. Tasks are
+/// numbered from 1.
 pub(crate) const NO_TASK: i64 = 0;
 
 /// In `tasks.given_by`: the person, who is not a member. Members are numbered from 1.
@@ -404,7 +426,7 @@ pub(crate) const MEMBER_COLS: &str =
 pub(crate) const TASK_COLS: &str =
     "id, project_id, title, brief, state, assignee, result, nudged, told, said, given_by, updated_at_ms, \
      checked, checked_by, first_given_to, route_role, route_tier, route_asked, parent_feature_id, lined_seq, \
-     continue_from_task_id";
+     continue_from_task_id, outcome";
 /// A message's columns as [`message_row`] reads them, with `$task` for the task it is about.
 macro_rules! message_cols {
     ($task:literal) => {
@@ -481,6 +503,11 @@ pub(crate) fn state_from(text: &str) -> Result<TaskState, LedgerError> {
         "cancelled" => Ok(TaskState::Cancelled),
         other => Err(LedgerError::Unknown(format!("task state {other:?}"))),
     }
+}
+
+pub(crate) fn outcome_from(text: Option<String>) -> Result<Option<TaskOutcome>, LedgerError> {
+    text.map(|text| TaskOutcome::from_word(&text).ok_or_else(|| LedgerError::Unknown(format!("task outcome {text:?}"))))
+        .transpose()
 }
 
 pub(crate) fn kind_text(kind: MessageKind) -> &'static str {
@@ -592,6 +619,10 @@ pub(crate) fn task_row(row: &Row<'_>) -> Raw<Task> {
     let parent_feature_id: Option<i64> = row.get(18)?;
     let lined_seq: Option<i64> = row.get(19)?;
     let continue_from_task_id: Option<i64> = row.get(20)?;
+    let outcome = match outcome_from(row.get(21)?) {
+        Ok(outcome) => outcome,
+        Err(e) => return Ok(Err(e)),
+    };
     let parsed_role = match route_role.as_deref() {
         Some(role) => match role_from(role) {
             Ok(role) => Some(role),
@@ -629,6 +660,7 @@ pub(crate) fn task_row(row: &Row<'_>) -> Raw<Task> {
         parent_feature_id,
         lined_seq,
         continue_from_task_id,
+        outcome,
     }))
 }
 

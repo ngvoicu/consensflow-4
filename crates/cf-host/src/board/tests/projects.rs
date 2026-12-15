@@ -286,7 +286,7 @@ async fn update_readiness_lists_busy_live_terminals_and_open_or_live_projects() 
         let pane_id = if alive { alive_pane() } else { format!("gone-{}", member.name) };
         spawned.push(pane_id.clone());
         let mut live = dummy_live_pane(&pane_id, &format!("g-{}", member.name), telling);
-        live.command_running = command_running;
+        live.set_command_running(command_running);
         rt.slots().insert(PaneKey { member: member.id, task }, TerminalSlot { live: Some(live), ..Default::default() });
     };
     put(&members[0], Some(1), at_rest(), false, true);
@@ -484,7 +484,7 @@ async fn reassigning_a_lined_task_starts_it_once_when_its_needs_are_met() {
             check(TaskState::Lined, new.id);
             assert_eq!(ledger.messages_of(p.id).unwrap().len(), 2, "only A's assignment and result");
             assert!(starts.0.lock().unwrap().is_empty());
-            call(BoardCall::TaskAccept { task_id: "T-1".into() });
+            call(BoardCall::TaskAccept { task_id: "T-1".into(), outcome: None });
             assert!(ledger.open_task_of(old.id).unwrap().is_none());
         }
         // With no need, the move itself must give B out even while w1 holds A.
@@ -523,7 +523,7 @@ async fn an_accept_retried_with_its_op_id_while_the_first_holds_the_turn_gets_th
     };
     rt.handle(None, Some("p"), None, None, task_new).unwrap();
     rt.board.task_finish(&Caller::Member(w.clone()), Some(1), "done").unwrap();
-    let accept = BoardCall::TaskAccept { task_id: "T-1".into() };
+    let accept = BoardCall::TaskAccept { task_id: "T-1".into(), outcome: None };
 
     // The first try, under the board's turn: the task is finished, and its terminal is being ended.
     let turn = rt.turn.lock().unwrap();

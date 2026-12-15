@@ -1,14 +1,14 @@
 //! Tier 1 (`A2-23`): Zero-token, always-on Harness × Role × Own-Hands × Batch-Shim test matrix.
 //!
 //! 1. Verifies every `(harness, role, own_hands, via_batch_shim)` combination across all 6 built-in
-//!    harnesses and all 11 roles: exact member handle, top-of-prompt `own_hands` rule (zero
+//!    harnesses and all 9 roles: exact member handle, top-of-prompt `own_hands` rule (zero
 //!    self-contradiction), zero worktree mentions, expected delivery channel (`-c
 //!    developer_instructions`, `--append-system-prompt-file`, rule file, hook, or `briefed: false`),
 //!    the whole Windows command line (program, quoting and all) well under `CreateProcess`'s
 //!    32,767 characters, and role-appropriate MCP tools.
-//! 2. Exercises all 11 roles end-to-end on a live stand-in board (`chief` on/off, `lead` on/off +
-//!    live toggle, `worker`, `frontend`, `architect`, `researcher`, `advisor`, `reviewer`,
-//!    `tester`, `integrator`, `designer`) including 1-session-per-slot FIFO queuing, `--after`,
+//! 2. Exercises all 9 roles end-to-end on a live stand-in board (`chief` on/off, `lead` on/off +
+//!    live toggle, `worker`, `frontend`, `architect`, `advisor`, `reviewer`,
+//!    `tester`, `designer`) including 1-session-per-slot FIFO queuing, `--after`,
 //!    `ask`/`answer`, `rework`, `task_finish`, `task_check`, and worker `cf4 history`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -85,22 +85,20 @@ fn the_windows_command_line_is_counted_with_its_program_and_its_quotes() {
     assert_eq!(windows_command_line_units("x", &args(&["\u{1F600}"])), program + 1 + 2);
 }
 
-const ALL_ROLES: [MemberRole; 11] = [
+const ALL_ROLES: [MemberRole; 9] = [
     MemberRole::Chief,
     MemberRole::Lead,
     MemberRole::Worker,
     MemberRole::Frontend,
     MemberRole::Architect,
-    MemberRole::Researcher,
     MemberRole::Advisor,
     MemberRole::Reviewer,
     MemberRole::Tester,
-    MemberRole::Integrator,
     MemberRole::Designer,
 ];
 
 #[test]
-fn matrix_6_harnesses_x_11_roles_x_own_hands_x_batch_shim() {
+fn matrix_6_harnesses_x_9_roles_x_own_hands_x_batch_shim() {
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
@@ -284,11 +282,11 @@ fn matrix_6_harnesses_x_11_roles_x_own_hands_x_batch_shim() {
             }
         }
     }
-    assert_eq!(total_launches, 6 * 12 * 2, "expected 144 matrix cells (6 harnesses × 12 role/hands × 2 launch modes)");
+    assert_eq!(total_launches, 6 * 10 * 2, "expected 120 matrix cells (6 harnesses × 10 role/hands × 2 launch modes)");
 }
 
 #[test]
-fn standin_board_lifecycle_exercises_all_11_roles_own_hands_fifo_after_ask_rework_and_worker_history() {
+fn standin_board_lifecycle_exercises_all_9_roles_own_hands_fifo_after_ask_rework_and_worker_history() {
     let scene = Scene::new(Door::TypedLine);
 
     // 1. Chief (checks T-1 when lead finishes), Lead (opens T-1, finishes T-1), and all taking roles.
@@ -319,15 +317,8 @@ fn standin_board_lifecycle_exercises_all_11_roles_own_hands_fifo_after_ask_rewor
             "cf4 inbox && cf4 task finish 'After continuation done'",
         ],
     );
-    let other_roles = [
-        ("fe1", "frontend"),
-        ("arch1", "architect"),
-        ("res1", "researcher"),
-        ("adv1", "advisor"),
-        ("rev1", "reviewer"),
-        ("tst1", "tester"),
-        ("int1", "integrator"),
-    ];
+    let other_roles =
+        [("fe1", "frontend"), ("arch1", "architect"), ("adv1", "advisor"), ("rev1", "reviewer"), ("tst1", "tester")];
     for (handle, role) in &other_roles {
         let step = format!("cf4 inbox && cf4 task finish '{handle} verified'");
         scene.member(handle, role, &[&step]);
@@ -382,7 +373,7 @@ fn standin_board_lifecycle_exercises_all_11_roles_own_hands_fifo_after_ask_rewor
     scene.wait_task("T-4", TaskState::Done);
     scene.accept("T-4");
 
-    // 4. Exercise all 7 remaining specialist taking roles concurrently (distinct slots run in parallel!).
+    // 4. Exercise all 5 remaining specialist taking roles concurrently (distinct slots run in parallel!).
     let mut role_tasks = Vec::new();
     for (handle, role) in &other_roles {
         let out = scene.cf4(&[

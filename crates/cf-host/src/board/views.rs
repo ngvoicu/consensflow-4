@@ -445,7 +445,11 @@ impl BoardRuntime {
                     | Hold::ToldNotStarted
                     | Hold::ToldNotRead
                     | Hold::ScreenOpen
-                    | Hold::DoorNotTaken),
+                    | Hold::DoorNotTaken
+                    | Hold::DraftUnsure
+                    | Hold::ThreadUnconfirmed
+                    | Hold::ReminderUnresolved
+                    | Hold::DoorFailed),
                 )) => Some(look(reason(why), "see")),
                 Some(why) => why.map(|why| reason(why).to_owned()),
                 None => match start_error {

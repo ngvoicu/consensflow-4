@@ -156,9 +156,10 @@ const FLAGS: &[Flag] = &[
               and never opens Devin's own store. Beside the launch folder, which is made fresh at \
               each start. Only where the board keeps the conversation: the team member's own \
               --export is dropped then, as Devin refuses a second, and passed on where not. No hook is added that runs before a turn: Devin takes hooks for \
-              a launch only from a --config that replaces the person's own, so a Chief's, a lead's \
-              or a Counsel's team is told with its first inbox read, and what changed of it with \
-              each read after, not before a turn the person starts by typing",
+              a launch only from a --config that replaces the person's own, so each session is given \
+              the team member's role brief with its first inbox read, and a Chief's, a lead's or a \
+              Counsel's team with that read and what changed of it with each read after, not \
+              before a turn the person starts by typing",
     },
     Flag { flag: "--resume <the id its export named>", why: "when the team member comes back to its conversation" },
     Flag {
@@ -333,7 +334,8 @@ impl Harness for Devin {
             env,
             // Devin has no additive per-launch instruction or hook flag (its `--config` replaces
             // the whole `~/.config/devin/config.json`, which must never be copied because it may
-            // hold user credentials). Role text is therefore delivered cleanly with the first inbox.
+            // hold user credentials). Each session is therefore given the role brief with its first
+            // inbox read: a turn the person starts by typing before that runs without it.
             briefed: false,
             files: Vec::new(),
             door: DeliveryDoor::TypedLine { enter_after_ms: 300 },

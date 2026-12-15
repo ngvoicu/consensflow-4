@@ -1,6 +1,6 @@
 //! Task, dependency DAG, and pending-handoff rows in the board store (`ARCH-25`).
 
-use cf_proto::{TaskState, Tier};
+use cf_proto::{TaskOutcome, TaskState, Tier};
 use rusqlite::{params, OptionalExtension};
 
 use crate::schema::{from_ms, ms, role_text, state_text, task_row, CLOSED_WITH_ITS_TASK, TASK_COLS, THE_PERSON};
@@ -81,6 +81,7 @@ impl Ledger {
             parent_feature_id: None,
             lined_seq: None,
             continue_from_task_id: None,
+            outcome: None,
         })
     }
 
@@ -281,6 +282,14 @@ impl Ledger {
         self.exec("UPDATE tasks SET result = ?2, updated_at_ms = ?3 WHERE id = ?1", params![id, result, ms(now_ms)])
     }
 
+    /// Writes down how a task's work came out; `None` takes it away.
+    pub fn task_set_outcome(&self, task_id: i64, outcome: Option<TaskOutcome>, now: u64) -> Result<(), LedgerError> {
+        self.exec(
+            "UPDATE tasks SET outcome = ?2, updated_at_ms = ?3 WHERE id = ?1",
+            params![task_id, outcome.as_ref().map(TaskOutcome::word), ms(now)],
+        )
+    }
+
     /// Rewrites a task's brief: told more before its member reads it.
     pub fn task_set_brief(&self, id: i64, brief: &str) -> Result<(), LedgerError> {
         self.exec("UPDATE tasks SET brief = ?2 WHERE id = ?1", params![id, brief])
@@ -365,12 +374,15 @@ impl Ledger {
         )
     }
 
+    /// The prerequisites of `task_id` that still hold it back: each not finished, and each that
+    /// is and did not come out a success (the same rule as [`Task::satisfies_need`]).
     pub fn task_dependencies_unfinished(&self, task_id: i64) -> Result<Vec<i64>, LedgerError> {
         self.many(
             "SELECT d.needs_task_id
              FROM task_dependencies AS d
              JOIN tasks AS t ON t.id = d.needs_task_id
-             WHERE d.task_id = ?1 AND t.state NOT IN ('finished', 'checked')
+             WHERE d.task_id = ?1
+               AND (t.state NOT IN ('finished', 'checked') OR COALESCE(t.outcome, 'success') != 'success')
              ORDER BY d.needs_task_id",
             [task_id],
             |row| row.get(0).map(Ok),
@@ -720,6 +732,7 @@ impl Ledger {
         .execute([task_id])?;
         if task_id > 0 {
             conn.prepare_cached("DELETE FROM conversations WHERE task_id = ?1")?.execute([task_id])?;
+            conn.prepare_cached("DELETE FROM reminders WHERE task_id = ?1")?.execute([task_id])?;
         }
         conn.prepare_cached("DELETE FROM tasks WHERE id = ?1")?.execute([task_id])?;
         Ok(())

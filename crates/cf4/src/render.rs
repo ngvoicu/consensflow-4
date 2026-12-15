@@ -10,8 +10,8 @@ use cf_engine::text::{
 use cf_proto::board::{BackupHold, HeldWhy, BOARD, PERSON};
 use cf_proto::{
     BoardCall, BoardLinkState, BoardLinkView, BoardReply, BoardView, Coverage, GlobalRulesView, LimitKind, LimitView,
-    MemberRole, MemberView, MessageKind, MessageView, MoveOutcome, MoveView, NextTry, ProgramState, RouteView,
-    TaskRefusalView, TaskState, TaskView,
+    MemberRole, MemberView, MessageKind, MessageView, MoveOutcome, MoveView, NextTry, OutcomeNeed, ProgramState,
+    RouteView, TaskOutcome, TaskRefusalView, TaskState, TaskView,
 };
 
 use crate::args::RulesBlock;
@@ -534,13 +534,14 @@ fn board_link_state_words(link: &BoardLinkView) -> String {
 }
 
 /// A task's state as the board says it: a lead's feature is finished by its lead, and
-/// checked by whoever checked it.
+/// checked by whoever checked it. Non-success execution outcomes (`partial`/`blocked`) are shown
+/// discreetly; `success` stays quiet (`TO-03`).
 fn task_state(task: &TaskView, members: &[MemberView]) -> String {
     let by_a_lead = task.assignee_role == Some(MemberRole::Lead)
         || members
             .iter()
             .any(|member| Some(member.name.as_str()) == task.assignee.as_deref() && member.role == MemberRole::Lead);
-    match (task.state, &task.checked) {
+    let base = match (task.state, &task.checked) {
         (TaskState::Checked, Some(check)) => format!("checked by {}", check.by),
         (TaskState::Finished, _) if by_a_lead => {
             format!("finished by {}", task.assignee.as_deref().unwrap_or("its lead"))
@@ -548,6 +549,14 @@ fn task_state(task: &TaskView, members: &[MemberView]) -> String {
         // Its answer is there, unread: it turns working once its worker reads it (`AAD-05`).
         (TaskState::Waiting, _) if task.answer_queued => "waiting (answer queued)".to_owned(),
         (state, _) => state_word(state).to_owned(),
+    };
+    match (task.state, task.outcome) {
+        (TaskState::Done | TaskState::Finished | TaskState::Checked, Some(outcome))
+            if outcome != TaskOutcome::Success =>
+        {
+            format!("{base} ({})", outcome.word())
+        }
+        _ => base,
     }
 }
 
@@ -576,14 +585,13 @@ fn task_line(task: &TaskView, members: &[MemberView], tasks: &[TaskView], reader
     if task.state == TaskState::Lined {
         let mut waits = Vec::new();
         if let Some(needs) = &task.needs {
+            let satisfies_need = |t: &TaskView| {
+                matches!(t.state, TaskState::Finished | TaskState::Checked)
+                    && t.outcome.unwrap_or(TaskOutcome::Success) == TaskOutcome::Success
+            };
             let open_needs: Vec<&str> = needs
                 .iter()
-                .filter(|id| {
-                    tasks
-                        .iter()
-                        .find(|t| &t.id == *id)
-                        .is_none_or(|t| !matches!(t.state, TaskState::Finished | TaskState::Checked))
-                })
+                .filter(|id| tasks.iter().find(|t| &t.id == *id).is_none_or(|t| !satisfies_need(t)))
                 .map(String::as_str)
                 .collect();
             if !open_needs.is_empty() {
@@ -722,19 +730,56 @@ fn route_line(task: &TaskView, now_ms: u64) -> Option<String> {
     })
 }
 
-/// Why a task before dispatch that needs a cancelled task cannot start, with what else it needs,
-/// in place of the route line that would say it waits on that task (`BCC-04`); then, where `task
-/// show` said who owns it,
+fn outcome_needs_clause(outcomes: &[OutcomeNeed]) -> String {
+    match outcomes {
+        [] => String::new(),
+        [one] => format!("{} finished with outcome {}", one.id, one.outcome.word()),
+        many => {
+            let first = many[0].outcome;
+            if many.iter().all(|need| need.outcome == first) {
+                let ids: Vec<String> = many.iter().map(|need| need.id.clone()).collect();
+                format!("{} finished with outcome {}", and_list(&ids), first.word())
+            } else {
+                let labeled: Vec<String> =
+                    many.iter().map(|need| format!("{} ({})", need.id, need.outcome.word())).collect();
+                format!("{} did not finish as success", and_list(&labeled))
+            }
+        }
+    }
+}
+
+/// Why a task before dispatch that needs a cancelled or non-success (`partial`/`blocked`) task
+/// cannot start, with what else it needs, in place of the route line that would say it waits on
+/// that task (`BCC-04`, `TO-03`); then, where `task show` said who owns it,
 /// the next step `reader` may take in `channel`: the person or its owner edits its needs or
 /// cancels it, a Chief that does not own it may cancel it, and anyone else is told whose it is.
-fn cancelled_needs_lines(task: &TaskView, channel: Channel, reader: Reader) -> String {
+fn held_needs_lines(task: &TaskView, channel: Channel, reader: Reader) -> String {
     let id = &task.id;
     let cancelled = &task.cancelled_needs;
-    let (were, them) = if cancelled.len() == 1 { ("was", "it") } else { ("were", "them") };
-    let mut out =
-        format!("{} {were} cancelled, and {id} cannot start while it still needs {them}.", and_list(cancelled));
+    let outcomes = &task.outcome_needs;
+    let total_held = cancelled.len() + outcomes.len();
+    let them = if total_held == 1 { "it" } else { "them" };
+    let reason = match (cancelled.is_empty(), outcomes.is_empty()) {
+        (false, true) => {
+            let were = if cancelled.len() == 1 { "was" } else { "were" };
+            format!("{} {were} cancelled", and_list(cancelled))
+        }
+        (true, false) => outcome_needs_clause(outcomes),
+        (false, false) => {
+            let were = if cancelled.len() == 1 { "was" } else { "were" };
+            format!("{} {were} cancelled and {}", and_list(cancelled), outcome_needs_clause(outcomes))
+        }
+        (true, true) => return String::new(),
+    };
+    let mut out = format!("{reason}, and {id} cannot start while it still needs {them}.");
     // Its other needs, whether met or not: a view does not say how each stands.
-    let others: Vec<String> = task.needs.iter().flatten().filter(|need| !cancelled.contains(need)).cloned().collect();
+    let others: Vec<String> = task
+        .needs
+        .iter()
+        .flatten()
+        .filter(|need| !cancelled.contains(need) && !outcomes.iter().any(|held| &held.id == *need))
+        .cloned()
+        .collect();
     if !others.is_empty() {
         let _ = write!(out, " It also needs {}.", and_list(&others));
     }
@@ -1570,8 +1615,8 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
                 }
             }
             let before_dispatch = matches!(task.state, TaskState::Backlog | TaskState::Lined);
-            if before_dispatch && !task.cancelled_needs.is_empty() {
-                out.push_str(&cancelled_needs_lines(task, channel, reader));
+            if before_dispatch && (!task.cancelled_needs.is_empty() || !task.outcome_needs.is_empty()) {
+                out.push_str(&held_needs_lines(task, channel, reader));
             } else if let Some(route) = route_line(task, now_ms) {
                 let _ = writeln!(out, "{route}");
             }
@@ -1585,6 +1630,9 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             }
             if task_in_full && !task.brief.is_empty() {
                 let _ = writeln!(out, "{}", task.brief);
+            }
+            if let Some(outcome) = task.outcome.filter(|_| task_in_full) {
+                let _ = writeln!(out, "Outcome: {}", outcome.word());
             }
             if let Some(result) = task.result.as_ref().filter(|_| task_in_full) {
                 let _ = writeln!(out, "Result: {result}");
@@ -1671,10 +1719,17 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
         }
         // The work is in the project's folder, where its worker did it: accepting its
         // result changes nothing there, and that is said.
-        BoardReply::Accept { task } => format!(
-            "{} is accepted: it is finished. Nothing in the project's folder was changed by accepting it.\n",
-            task.id
-        ),
+        BoardReply::Accept { task } => match task.outcome {
+            Some(outcome) if outcome != TaskOutcome::Success => format!(
+                "{} is accepted: it is finished ({}). Nothing in the project's folder was changed by accepting it.\n",
+                task.id,
+                outcome.word()
+            ),
+            _ => format!(
+                "{} is accepted: it is finished. Nothing in the project's folder was changed by accepting it.\n",
+                task.id
+            ),
+        },
         BoardReply::RoleBrief { brief, .. } => format!("{}\n", brief.trim_end()),
         BoardReply::TeamNotified { notified } => {
             if notified.is_empty() {
@@ -2190,6 +2245,8 @@ mod tests {
                 cancelled_needs: Vec::new(),
                 owner: None,
                 caller_owns: false,
+                outcome: None,
+                outcome_needs: Vec::new(),
                 result: None,
                 changed_at_ms: 0,
                 checked: None,
@@ -2257,6 +2314,8 @@ mod tests {
             cancelled_needs: Vec::new(),
             owner: None,
             caller_owns: false,
+            outcome: None,
+            outcome_needs: Vec::new(),
             result: None,
             changed_at_ms: 0,
             checked: None,
@@ -2319,6 +2378,8 @@ mod tests {
             cancelled_needs: Vec::new(),
             owner: None,
             caller_owns: false,
+            outcome: None,
+            outcome_needs: Vec::new(),
             result: None,
             changed_at_ms: 0,
             checked: None,
@@ -2395,6 +2456,8 @@ mod tests {
             cancelled_needs: Vec::new(),
             owner: None,
             caller_owns: false,
+            outcome: None,
+            outcome_needs: Vec::new(),
             result: None,
             changed_at_ms: 0,
             checked: None,
@@ -2529,6 +2592,8 @@ mod tests {
             cancelled_needs: Vec::new(),
             owner: None,
             caller_owns: false,
+            outcome: None,
+            outcome_needs: Vec::new(),
             result: Some("THE WHOLE RESULT".to_owned()),
             changed_at_ms: 0,
             checked: None,
@@ -2604,10 +2669,10 @@ mod tests {
             },
             BoardCall::TaskAssign { task_id: "T-1".to_owned(), member: "w1".to_owned() },
             BoardCall::TaskEdit { task_id: "T-1".to_owned(), brief: Some("b".to_owned()), needs: None },
-            BoardCall::TaskFinish { task_id: None, result: "r".to_owned() },
-            BoardCall::TaskAccept { task_id: "T-1".to_owned() },
+            BoardCall::TaskFinish { task_id: None, result: "r".to_owned(), outcome: None },
+            BoardCall::TaskAccept { task_id: "T-1".to_owned(), outcome: None },
             BoardCall::TaskRework { task_id: "T-1".to_owned(), note: "n".to_owned() },
-            BoardCall::TaskCheck { task_id: "T-1".to_owned(), what: "w".to_owned() },
+            BoardCall::TaskCheck { task_id: "T-1".to_owned(), what: "w".to_owned(), outcome: None },
         ];
         for call in &changes {
             for channel in [Channel::Cli, Channel::Mcp] {
@@ -3075,6 +3140,8 @@ mod tests {
             cancelled_needs: Vec::new(),
             owner: None,
             caller_owns: false,
+            outcome: None,
+            outcome_needs: Vec::new(),
             result: None,
             changed_at_ms: 0,
             checked: None,
@@ -3162,7 +3229,7 @@ mod tests {
             checked: Some(cf_proto::CheckView { by: "chief".to_owned(), what: "ran it".to_owned() }),
             ..a_task()
         };
-        let call = BoardCall::TaskCheck { task_id: "T-1".to_owned(), what: "ran it".to_owned() };
+        let call = BoardCall::TaskCheck { task_id: "T-1".to_owned(), what: "ran it".to_owned(), outcome: None };
         let reply = BoardReply::Task { task: checked };
         // The Chief tells the user itself, in its own terminal: the board writes nothing to anyone.
         for channel in [Channel::Cli, Channel::Mcp] {
@@ -5446,5 +5513,152 @@ mod tests {
         assert_eq!(text, format!("lead1 could not be started: {why}\n"));
         assert!(!text.contains("T-") && !text.contains("is started") && !text.contains("try @"), "{text}");
         assert!(crate::not_done(&failed), "{failed:?}");
+    }
+
+    /// `TO-03`: `cf4 board` shows discreet non-success outcomes (`done (blocked)`,
+    /// `finished (partial)`, `finished by lead1 (blocked)`, `checked by chief (partial)`), stays
+    /// quiet on `success`, and still displays `(needs T-...)` for lined dependents of non-success
+    /// prerequisites; `cf4 task show` shows `Outcome: <word>` and explains `outcome_needs` (alone
+    /// and combined with `cancelled_needs`) with channel- and role-appropriate next steps.
+    #[test]
+    fn board_and_task_show_render_outcomes_and_outcome_needs_guidance() {
+        let done_blocked = TaskView {
+            id: "T-1".to_owned(),
+            title: "Push".to_owned(),
+            state: TaskState::Done,
+            outcome: Some(TaskOutcome::Blocked),
+            ..a_task()
+        };
+        let finished_partial = TaskView {
+            id: "T-2".to_owned(),
+            title: "Docs".to_owned(),
+            state: TaskState::Finished,
+            outcome: Some(TaskOutcome::Partial),
+            ..a_task()
+        };
+        let finished_success = TaskView {
+            id: "T-3".to_owned(),
+            title: "Tests".to_owned(),
+            state: TaskState::Finished,
+            outcome: Some(TaskOutcome::Success),
+            ..a_task()
+        };
+        let lead_checked = TaskView {
+            id: "T-4".to_owned(),
+            title: "Feature".to_owned(),
+            state: TaskState::Checked,
+            assignee: Some("lead1".to_owned()),
+            assignee_role: Some(MemberRole::Lead),
+            checked: Some(cf_proto::CheckView { by: "chief".to_owned(), what: "spot-checked".to_owned() }),
+            outcome: Some(TaskOutcome::Partial),
+            ..a_task()
+        };
+        let lined_dep = TaskView {
+            id: "T-5".to_owned(),
+            title: "Followup".to_owned(),
+            state: TaskState::Lined,
+            needs: Some(vec!["T-2".to_owned(), "T-3".to_owned()]),
+            outcome_needs: vec![OutcomeNeed { id: "T-2".to_owned(), outcome: TaskOutcome::Partial }],
+            outcome: None,
+            result: None,
+            parent_feature_id: None,
+            ..a_task()
+        };
+        let board_view = BoardView {
+            tasks: vec![
+                done_blocked.clone(),
+                finished_partial.clone(),
+                finished_success.clone(),
+                lead_checked.clone(),
+                lined_dep.clone(),
+            ],
+            ..a_board()
+        };
+        let rendered_board = board_as(&board_view, Reader::PERSON, NOW);
+        assert!(rendered_board.contains("T-1  done (blocked)  w1  Push\n"), "{rendered_board}");
+        assert!(rendered_board.contains("T-2  finished (partial)  w1  Docs\n"), "{rendered_board}");
+        assert!(rendered_board.contains("T-3  finished  w1  Tests\n"), "success stays quiet: {rendered_board}");
+        assert!(!rendered_board.contains("(success)"), "{rendered_board}");
+        assert!(rendered_board.contains("T-4  checked by chief (partial)  lead1  Feature\n"), "{rendered_board}");
+        assert!(
+            rendered_board.contains("T-5  in line  w1  Followup  (needs T-2)\n"),
+            "T-3 (success) is satisfied, T-2 (partial) still blocks T-5: {rendered_board}"
+        );
+
+        // `task show` renders `Outcome: <word>` whenever `outcome.is_some()`.
+        let shown_ok = shown_as(None, Channel::Cli, &finished_success);
+        assert!(shown_ok.contains("\nOutcome: success\nResult: THE WHOLE RESULT\n"), "{shown_ok}");
+        let shown_blocked = shown_as(None, Channel::Cli, &done_blocked);
+        assert!(
+            shown_blocked.contains("T-1  done (blocked)  w1  Push\n") && shown_blocked.contains("\nOutcome: blocked\n"),
+            "{shown_blocked}"
+        );
+
+        // `BoardReply::Accept` stays quiet on success and names non-success outcomes.
+        assert_eq!(
+            reply_for(Channel::Cli, &BoardReply::Accept { task: finished_success }),
+            "T-3 is accepted: it is finished. Nothing in the project's folder was changed by accepting it.\n"
+        );
+        assert_eq!(
+            reply_for(Channel::Cli, &BoardReply::Accept { task: finished_partial }),
+            "T-2 is accepted: it is finished (partial). Nothing in the project's folder was changed by accepting it.\n"
+        );
+
+        // `task show` on a Lined task held by `outcome_needs` (owner vs non-owner, CLI vs MCP).
+        let held = TaskView { owner: Some("lead1".to_owned()), caller_owns: true, ..lined_dep };
+        let cli_owner = shown_as(Some(MemberRole::Lead), Channel::Cli, &held);
+        assert!(
+            cli_owner.contains(
+                "T-2 finished with outcome partial, and T-5 cannot start while it still needs it. It also needs T-3.\n\
+                 To go on without it: cf4 task edit T-5 --needs T-3 (name a replacement in --needs too, if one is needed). \
+                 Or cancel T-5: cf4 task cancel T-5.\n"
+            ),
+            "{cli_owner}"
+        );
+        let mcp_owner = shown_as(Some(MemberRole::Lead), Channel::Mcp, &held);
+        assert!(
+            mcp_owner.contains("To go on without it: call `task_edit` with `task_id: \"T-5\"` and `needs: [\"T-3\"]`"),
+            "{mcp_owner}"
+        );
+        let not_owner = TaskView { caller_owns: false, ..held };
+        let chief_non_owner = shown_as(Some(MemberRole::Chief), Channel::Cli, &not_owner);
+        assert!(
+            chief_non_owner.contains(
+                "Its owner, lead1, or the user may edit its needs. You may cancel T-5: cf4 task cancel T-5.\n"
+            ),
+            "{chief_non_owner}"
+        );
+        let worker_view = shown_as(Some(MemberRole::Worker), Channel::Cli, &not_owner);
+        assert!(
+            worker_view.contains("Its owner, lead1, or the user may edit its needs or cancel it.\n"),
+            "{worker_view}"
+        );
+
+        // Combined `cancelled_needs` + mixed `outcome_needs` + remaining unmet need.
+        let combined = TaskView {
+            id: "T-9".to_owned(),
+            state: TaskState::Backlog,
+            assignee: None,
+            needs: Some(vec!["T-1".to_owned(), "T-2".to_owned(), "T-4".to_owned(), "T-8".to_owned()]),
+            cancelled_needs: vec!["T-1".to_owned()],
+            outcome_needs: vec![
+                OutcomeNeed { id: "T-2".to_owned(), outcome: TaskOutcome::Partial },
+                OutcomeNeed { id: "T-4".to_owned(), outcome: TaskOutcome::Blocked },
+            ],
+            owner: Some("chief".to_owned()),
+            caller_owns: true,
+            outcome: None,
+            result: None,
+            parent_feature_id: None,
+            ..a_task()
+        };
+        let shown_combined = shown_as(Some(MemberRole::Chief), Channel::Cli, &combined);
+        assert!(
+            shown_combined.contains(
+                "T-1 was cancelled and T-2 (partial) and T-4 (blocked) did not finish as success, and T-9 cannot start while it still needs them. It also needs T-8.\n\
+                 To go on without them: cf4 task edit T-9 --needs T-8"
+            ),
+            "{shown_combined}"
+        );
     }
 }

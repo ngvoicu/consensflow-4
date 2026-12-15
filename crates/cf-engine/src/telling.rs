@@ -29,6 +29,9 @@ pub const ENTER_AGAIN: u32 = 3;
 pub const PERSON_QUIET_MS: u64 = 10_000;
 /// How many times a pane is told again about messages it was told of and did not read.
 pub const TOLD_AGAIN: u32 = 1;
+/// How long after a turn that the board's line began ended in an error, with nothing read, the
+/// pane is told of the same message once more (`ITR-03`).
+pub const ERROR_RETRY_DELAY_MS: u64 = 60_000;
 
 /// How the board's line gets into this harness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,9 +40,30 @@ pub enum Way {
     Typed { enter_after_ms: u64 },
     /// A file the harness's own extension hands in.
     File,
-    /// A command of the harness's own, once its session is known; typed until then, and
-    /// after the command has failed.
+    /// A command of the harness's own, once this run has proven its root conversation; typed
+    /// only as the run's first line before any key of the person's (`CID-04`).
     Command { enter_after_ms: u64, taken_within_ms: u64 },
+}
+
+/// How this run proved its live root conversation (`CID-04`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Proof {
+    /// A board call on this run's bound member line while ready.
+    Call,
+    /// This run's own turn-end hook (`BoardCall::Started`), refused while a turn runs or after
+    /// any selection change since that turn began.
+    TurnEnd,
+}
+
+/// What became of one dispatched command-door invocation (`CID-04`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The program was never started: nothing was queued, so the durable reminder is cleared.
+    NotStarted,
+    /// The process started and exited (`true` for exit code 0, `false` otherwise or wait error).
+    Exit(bool),
+    /// The process was still running at its limit and was ended; its fate is unknown.
+    TimedOut,
 }
 
 /// What the host is to do now. After each, it says so with the matching call.
@@ -56,11 +80,12 @@ pub enum Step {
     HandIn {
         upto: i64,
     },
-    /// Run the harness's own command for this session. Report [`Telling::command_started`]
-    /// and [`Telling::command_ended`], or [`Telling::failed`] if it could not be started.
+    /// Run the harness's own command for this proven session and selection. Report
+    /// [`Telling::command_started`] and [`Telling::command_ended`].
     Run {
         session: String,
         upto: i64,
+        selection: u64,
     },
 }
 
@@ -83,9 +108,20 @@ enum DeliveryPhase {
     /// Reserved while the host writes the file. Only a successful rename spends an attempt.
     WritingFile { upto: i64, at_ms: u64 },
     /// Handed in via a file or command door; waiting `grace_ms` for a turn to start.
-    HandedIn { upto: i64, at_ms: u64, grace_ms: u64, unsure: bool, stuck: bool },
+    HandedIn { upto: i64, at_ms: u64, grace_ms: u64, stuck: bool },
     /// Exhausted Enter retries with no turn started; waiting for person intervention.
     NotStarted,
+}
+
+/// What becomes of the message whose turn ended in an error before it was read (`ITR-03`): the
+/// one the pane was last told of. While this stands, nothing else tells the pane of it again,
+/// whatever its harness reports meanwhile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorRetry {
+    /// Told once more at this time, by [`TOLD_AGAIN`].
+    At(u64),
+    /// The person had a hand in the pane, or something else came to the head: left to them.
+    CalledOff,
 }
 
 /// Whether these keys close a screen the person opened in a harness: Esc alone, as a key or
@@ -124,10 +160,27 @@ pub struct Telling {
     told_upto: Option<i64>,
     /// How often the pane was told again of messages it had been told of and did not read.
     told_again: u32,
-    /// The one running command still awaiting a receipt in this session.
+    /// The one running command still awaiting completion in this session: `(token, upto)`.
     /// A status report can belong to the previous turn and leaves this intact.
-    pending_command: Option<i64>,
-    command_failed: bool,
+    pending_command: Option<(u64, i64)>,
+    /// Any key of the person's has reached this terminal since it started (`CID-I1`). Once set,
+    /// a `Way::Command` pane never emits `TypeLine` or `PressEnter` for the rest of this run.
+    person_touched: bool,
+    /// Monotonic counter raised whenever the live conversation could have changed (another
+    /// session heard, `session_switched`, a sent harness command, or a new link connection).
+    selection: u64,
+    /// `selection` when the turn under way (or the last turn) began (`CID-04`).
+    turn_selection: u64,
+    /// `selection` at which `self.session` was last proven by this run (`CID-04`).
+    proved: Option<u64>,
+    /// A durable reminder stands for this member and task (`CID-I5`); blocks all delivery on
+    /// `Way::Command` until cleared by a fresh read or explicit start.
+    reminder: bool,
+    /// The last command-door dispatch never started (`Outcome::NotStarted`); held until the
+    /// next event (`more_arrived`, status change, `keys`, `thread_proved`), never by timer.
+    door_failed: bool,
+    /// Monotonic dispatch token generator for [`Self::command_started`].
+    dispatch: u64,
     /// The person ran a command of the harness's own, and nothing has said since that the
     /// screen it may have opened is closed.
     screen_open: bool,
@@ -137,6 +190,8 @@ pub struct Telling {
     /// `Some(false)` when its provider refused the turn for quota or credit, until whoever
     /// leads the member writes to it.
     error_stood: Option<bool>,
+    /// The turn the board's line began ended in an error that stood, with nothing read.
+    error_retry: Option<ErrorRetry>,
     /// How long after the board's first Enter a pane that has had no turn yet may take to
     /// begin one (`0`: no longer than later turns). See [`Telling::with_first_turn_within_ms`].
     first_turn_within_ms: u64,
@@ -163,9 +218,16 @@ impl Telling {
             told_upto: None,
             told_again: 0,
             pending_command: None,
-            command_failed: false,
+            person_touched: false,
+            selection: 0,
+            turn_selection: 0,
+            proved: None,
+            reminder: false,
+            door_failed: false,
+            dispatch: 0,
             screen_open: false,
             error_stood: None,
+            error_retry: None,
             first_turn_within_ms: 0,
             turn_seen: false,
         }
@@ -191,6 +253,14 @@ impl Telling {
             // The harness is doing something else now: no screen of the person's is up.
             self.screen_open = false;
             self.error_stood = None;
+            self.door_failed = false;
+            match state {
+                // The harness got over its error, or the person went on.
+                Some(ProgramState::Working) => self.error_retry = None,
+                // An error of its own, no turn of the board's: nothing is told after it by a clock.
+                Some(ProgramState::Error) => self.call_off_error_retry(),
+                _ => {}
+            }
         }
         // Something of the board's was entered or handed in, and no turn has taken it yet.
         let told_not_taken = self.phase != DeliveryPhase::Idle && !self.line_waits_for_enter();
@@ -220,6 +290,7 @@ impl Telling {
         };
         if self.in_turn && !was_in_turn {
             self.turn_took_telling = told_not_taken;
+            self.turn_selection = self.selection;
         }
         state.is_some_and(|now| turn_ended(was_in_turn, now))
     }
@@ -242,6 +313,41 @@ impl Telling {
         std::mem::take(&mut self.in_turn)
     }
 
+    /// The turn [`Self::error_stood`] just ended was no provider's refusal, and read nothing.
+    /// Where the board's line began it, the pane is told of the same message once more, after
+    /// [`ERROR_RETRY_DELAY_MS`] (`ITR-03`). Never on [`Way::Command`] (`CID-04` rule 3), nor
+    /// where the person has had a hand in the pane since the error.
+    pub fn retry_after_error(&mut self, now_ms: u64) {
+        if self.error_stood != Some(true)
+            || !self.turn_took_telling
+            || self.told_upto.is_none()
+            || !self.told_again_left()
+        {
+            return;
+        }
+        let person_since = self.keys_at_ms.is_some_and(|at| at >= self.changed_at_ms);
+        self.error_retry = Some(if person_since {
+            ErrorRetry::CalledOff
+        } else {
+            ErrorRetry::At(now_ms.saturating_add(ERROR_RETRY_DELAY_MS))
+        });
+    }
+
+    /// The turn [`Self::error_stood`] just ended must not be retried automatically (for example
+    /// after a provider refusal or an error-streak rest), even if the harness later returns from
+    /// `Error` to `Idle` or `Done` (`ITR-03`).
+    pub fn suppress_error_retry(&mut self) {
+        if self.told_upto.is_some() && !matches!(self.way, Way::Command { .. }) {
+            self.error_retry = Some(ErrorRetry::CalledOff);
+        }
+    }
+
+    fn call_off_error_retry(&mut self) {
+        if let Some(retry) = &mut self.error_retry {
+            *retry = ErrorRetry::CalledOff;
+        }
+    }
+
     /// Whether the pane may be ended and started again now with nothing cut: its harness has
     /// reported idle and stayed so for its settle time, no turn is under way, nothing of the
     /// board's is being told to it, the person has nothing in its prompt and has left it
@@ -257,7 +363,10 @@ impl Telling {
 
     /// Keys the person typed into the pane.
     pub fn keys(&mut self, now_ms: u64, bytes: &[u8]) {
+        self.person_touched = true;
+        self.door_failed = false;
         self.keys_at_ms = Some(now_ms);
+        self.call_off_error_retry();
         // While the harness reports a question of its own (may it run this, which of these,
         // sign in), the keys go to the question and not to the prompt: the key that answers
         // it is no draft, and an Enter there is not the Enter for a line in the prompt.
@@ -266,11 +375,12 @@ impl Telling {
         // CR in precisely those states, even after a completed CSI with parameters.
         // Query a copy so no Enter is recorded on the real draft.
         let blocked = self.state == Some(ProgramState::Blocked);
-        let cleared = self.prompt_held && !blocked && bytes == b"\x03" && {
+        let standalone_ctrl_c = !blocked && bytes == b"\x03" && {
             let mut probe = self.draft.clone();
             probe.feed(b"\r");
             probe.take_enter_sent()
         };
+        let cleared = self.prompt_held && standalone_ctrl_c;
         let enter_sent = if blocked {
             self.draft.feed_elsewhere(bytes);
             false
@@ -282,8 +392,18 @@ impl Telling {
         };
         if self.prompt_held && (enter_sent || cleared) {
             self.prompt_held = false;
-            if self.line_waits_for_enter() {
+            if let DeliveryPhase::LineInPrompt { upto, person_entered: false, .. } = self.phase {
                 self.phase = DeliveryPhase::Idle;
+                if matches!(self.way, Way::Command { .. }) && cleared && self.told_upto == Some(upto) {
+                    self.forget_told();
+                }
+            }
+        } else if !self.prompt_held && matches!(self.way, Way::Command { .. }) && standalone_ctrl_c {
+            if let DeliveryPhase::LineInPrompt { upto, person_entered: false, .. } = self.phase {
+                self.phase = DeliveryPhase::Idle;
+                if self.told_upto == Some(upto) {
+                    self.forget_told();
+                }
             }
         }
         if enter_sent {
@@ -294,6 +414,9 @@ impl Telling {
         }
         if self.draft.take_command_sent() {
             self.screen_open = true;
+            // Any sent harness command (`/new`, `/resume`, `/fork`, `/model`, ...) may have
+            // switched conversations without reporting anything; Esc never restores proof.
+            self.selection = self.selection.wrapping_add(1);
         } else if closes_a_screen(bytes) {
             self.screen_open = false;
         }
@@ -301,16 +424,22 @@ impl Telling {
             // The person has had a hand in the pane: whatever kept the line from starting a
             // turn, they have seen it. The pane is told afresh once they leave it alone.
             self.phase = DeliveryPhase::Idle;
-            self.told_upto = None;
-            self.told_again = 0;
+            self.forget_told();
         }
+    }
+
+    /// Whatever comes to the head next is told anew, and once more.
+    fn forget_told(&mut self) {
+        self.told_upto = None;
+        self.told_again = 0;
+        self.error_retry = None;
     }
 
     /// Reopen the missed-read budget without dropping any in-flight delivery or refusal.
     pub fn link_restored(&mut self) {
         self.told_again = 0;
         if self.phase == DeliveryPhase::Idle {
-            self.told_upto = None;
+            self.forget_told();
         }
     }
 
@@ -324,9 +453,9 @@ impl Telling {
     /// another try when somebody writes to it. A telling under way is left as it is, and
     /// so is one that waits on the person (no turn began; its harness did not take it).
     pub fn more_arrived(&mut self) {
+        self.door_failed = false;
         if self.phase == DeliveryPhase::Idle {
-            self.told_upto = None;
-            self.told_again = 0;
+            self.forget_told();
         }
         // Whoever leads the member wrote to it after a standing refusal: try once more.
         if self.error_stood == Some(false) {
@@ -334,23 +463,23 @@ impl Telling {
         }
     }
 
-    /// What the harness calls the agent's session, as the agent's own call said.
+    /// What the harness calls the agent's session, as heard (never proves the conversation on
+    /// `Way::Command`: see [`Self::thread_proved`]).
     pub fn session(&mut self, session: &str) {
         if self.session.as_deref() != Some(session) {
-            self.prompt_revision = self.prompt_revision.wrapping_add(1);
-            // Another session than the one known: the person's command that began it (`/clear`,
-            // `/new` typed in the pane, which reports no work and no idle again) opened no
-            // screen that stays.
+            // Another session than the one known: void any earlier proof, and the person's
+            // command that began it (`/clear`, `/new` typed in the pane, which reports no work
+            // and no idle again) opened no screen that stays.
             if self.session.is_some() {
+                self.selection = self.selection.wrapping_add(1);
                 self.screen_open = false;
                 if matches!(self.phase, DeliveryPhase::WritingFile { .. }) {
                     self.phase = DeliveryPhase::Idle;
                 }
             }
+            self.prompt_revision = self.prompt_revision.wrapping_add(1);
             self.session = Some(session.to_owned());
             self.pending_command = None;
-            // A new session of the same harness: its own command is worth one more try.
-            self.command_failed = false;
         }
     }
 
@@ -361,30 +490,86 @@ impl Telling {
     /// board's in the prompt still owed its Enter, and a turn under way, keep their telling; the
     /// person's last key still keeps the board's hands off it for its while.
     pub fn session_switched(&mut self, session: &str) {
+        if self.session.is_none() || self.session.as_deref() == Some(session) {
+            self.selection = self.selection.wrapping_add(1);
+        }
         if self.session.as_deref() == Some(session) {
             self.prompt_revision = self.prompt_revision.wrapping_add(1);
         }
         self.session(session);
         self.pending_command = None;
         self.screen_open = false;
-        self.told_upto = None;
-        self.told_again = 0;
+        self.forget_told();
         if matches!(self.phase, DeliveryPhase::WritingFile { .. }) || (!self.in_turn && !self.line_waits_for_enter()) {
             self.phase = DeliveryPhase::Idle;
         }
     }
 
+    /// As [`Self::session_switched`], carrying forward a fresh proof recorded at `proved_at` for
+    /// `session` when nothing has advanced `selection` in between (so archiving a left
+    /// conversation right after proving the new one does not immediately void that very proof).
+    pub fn session_switched_keeping_proof(&mut self, session: &str, proved_at: u64) {
+        let keep =
+            self.session.as_deref() == Some(session) && self.proved == Some(proved_at) && self.selection == proved_at;
+        self.session_switched(session);
+        if keep {
+            self.proved = Some(self.selection);
+        }
+    }
+
+    /// Current conversation-selection generation (`CID-04`).
+    pub fn selection(&self) -> u64 {
+        self.selection
+    }
+
+    /// Called by the host when a new board-link connection becomes ready: voids any earlier
+    /// conversation proof (`CID-04`, `CID-06`).
+    pub fn selection_changed(&mut self) {
+        self.selection = self.selection.wrapping_add(1);
+    }
+
+    /// Records a root conversation proven by this run itself (`Proof::Call` or `Proof::TurnEnd`).
+    /// A `TurnEnd` proof is refused — and only heard — while a turn is under way or if
+    /// `selection` has changed since that turn began (`CID-04`).
+    pub fn thread_proved(&mut self, session: &str, how: Proof) -> bool {
+        let refused = how == Proof::TurnEnd && (self.in_turn || self.selection != self.turn_selection);
+        self.session(session);
+        if refused {
+            return false;
+        }
+        self.proved = Some(self.selection);
+        self.door_failed = false;
+        true
+    }
+
+    /// Whether a session is known and its proof matches the current selection (`CID-04`).
+    pub fn thread_fresh(&self) -> bool {
+        self.session.is_some() && self.proved == Some(self.selection)
+    }
+
+    /// Sets whether a durable unresolved reminder stands for this member and task (`CID-04`).
+    pub fn reminder_unresolved(&mut self, unresolved: bool) {
+        let cleared = self.reminder && !unresolved;
+        self.reminder = unresolved;
+        if cleared && self.phase == DeliveryPhase::Idle {
+            self.told_upto = None;
+        }
+    }
+
+    /// Whether an unresolved reminder stands for this pane (`CID-04`).
+    pub fn reminder(&self) -> bool {
+        self.reminder
+    }
+
     /// How long to allow for a delayed Working after a receipt. Use the
-    /// door that delivered the line, including a command's typed fallback.
+    /// door that delivered the line, including a command's typed first line.
     pub fn turn_start_grace_ms(&self) -> u64 {
         match self.phase {
             DeliveryPhase::HandedIn { grace_ms, .. } => grace_ms,
             DeliveryPhase::Entered { .. } | DeliveryPhase::LineInPrompt { .. } => TYPED_GRACE_MS,
             _ => match self.way {
                 Way::File => DOOR_GRACE_MS,
-                Way::Command { taken_within_ms, .. } if self.session.is_some() && !self.command_failed => {
-                    taken_within_ms
-                }
+                Way::Command { taken_within_ms, .. } if self.thread_fresh() => taken_within_ms,
                 _ => TYPED_GRACE_MS,
             },
         }
@@ -393,15 +578,15 @@ impl Telling {
     /// The agent read its inbox: the receipt.
     pub fn read(&mut self) {
         self.pending_command = None;
+        self.reminder = false;
         // A line nobody pressed Enter on is in the prompt still, whoever read meanwhile: it
         // is owed its Enter, and is not forgotten for another line to be typed on top of it.
         if !self.line_waits_for_enter() {
             self.phase = DeliveryPhase::Idle;
         }
-        self.told_again = 0;
         // What it was told of, it has read: whatever comes to the head next is told anew,
         // one that was the head before something went ahead of it too.
-        self.told_upto = None;
+        self.forget_told();
     }
 
     /// Whether an automated reply to an interactive harness prompt may be written to the pane
@@ -471,7 +656,9 @@ impl Telling {
         if facts.state == Some(ProgramState::Error) && allow_stood_error {
             facts.state = Some(ProgramState::Done);
         }
-        may_point(&facts)?;
+        if let Err(hold) = may_point(&facts) {
+            return Err(if hold == Hold::UnsentInput && self.draft.unsure() { Hold::DraftUnsure } else { hold });
+        }
         if self.keys_at_ms.is_some_and(|at| now_ms.saturating_sub(at) < PERSON_QUIET_MS) {
             return Err(Hold::PersonAtIt);
         }
@@ -489,14 +676,36 @@ impl Telling {
         next.filter(|next| self.told_upto != Some(*next))
     }
 
+    /// Whether the board has yet to tell the pane once more of what it was told of. `TOLD_AGAIN`
+    /// never applies to `Way::Command` (`CID-04` rule 3).
+    fn told_again_left(&self) -> bool {
+        !matches!(self.way, Way::Command { .. }) && self.told_again < TOLD_AGAIN
+    }
+
+    /// Whether the pane may be told once more now of what it was told of and did not read. After
+    /// a turn that ended in an error, only once that turn's retry is due.
+    fn may_tell_again(&self, now_ms: u64) -> bool {
+        self.told_again_left()
+            && match self.error_retry {
+                Some(ErrorRetry::At(at)) => now_ms >= at,
+                Some(ErrorRetry::CalledOff) => false,
+                None => self.state != Some(ProgramState::Error),
+            }
+    }
+
     /// What to do now. `newest` is the message the member is brought next (the head of what
     /// waits for it; the name is from when a member read everything at once), `None` when it
     /// has read everything. `door_full` says the door's file is still there, not yet taken.
     pub fn next(&mut self, now_ms: u64, newest: Option<i64>, door_full: bool) -> Step {
+        if newest != self.told_upto {
+            // Read, given to another, or behind something newer: no retry is owed for it.
+            self.call_off_error_retry();
+        }
+        let command_touched = matches!(self.way, Way::Command { .. }) && self.person_touched;
         match self.phase {
             DeliveryPhase::Idle => {}
             DeliveryPhase::WritingFile { .. } | DeliveryPhase::NotStarted => return Step::Nothing,
-            DeliveryPhase::LineInPrompt { at_ms, person_entered, .. } => {
+            DeliveryPhase::LineInPrompt { upto, at_ms, person_entered } => {
                 let since = now_ms.saturating_sub(at_ms);
                 if person_entered {
                     // The person already pressed Enter on the board's line (`ARCH-26`): do NOT
@@ -507,6 +716,19 @@ impl Telling {
                         return Step::Nothing;
                     }
                     self.phase = DeliveryPhase::Idle;
+                    if command_touched && self.told_upto == Some(upto) {
+                        self.forget_told();
+                    }
+                } else if command_touched {
+                    // `CID-I1`: after the person's first key in a Codex terminal, never press
+                    // Enter again in this run.
+                    if self.prompt_held {
+                        return Step::Nothing;
+                    }
+                    self.phase = DeliveryPhase::Idle;
+                    if self.told_upto == Some(upto) {
+                        self.forget_told();
+                    }
                 } else {
                     let (Way::Typed { enter_after_ms } | Way::Command { enter_after_ms, .. }) = self.way else {
                         return Step::Nothing;
@@ -519,12 +741,18 @@ impl Telling {
                     return Step::Nothing;
                 }
             }
-            DeliveryPhase::Entered { at_ms, attempts, .. } => {
+            DeliveryPhase::Entered { upto, at_ms, attempts, .. } => {
                 let since = now_ms.saturating_sub(at_ms);
                 if since < TYPED_GRACE_MS {
                     return Step::Nothing;
                 }
-                if attempts > ENTER_AGAIN {
+                if command_touched {
+                    // `CID-I1`: never press Enter again once the person has touched the pane.
+                    self.phase = DeliveryPhase::Idle;
+                    if self.told_upto == Some(upto) {
+                        self.forget_told();
+                    }
+                } else if attempts > ENTER_AGAIN {
                     // A first turn that may still begin: the line is in the harness's hands,
                     // and nothing more is typed or pressed until its while is over.
                     if self.first_turn_until_ms().is_some_and(|until| now_ms < until) {
@@ -532,13 +760,13 @@ impl Telling {
                     }
                     self.phase = DeliveryPhase::NotStarted;
                     return Step::Nothing;
-                }
-                if self.may_write(now_ms).is_ok() {
+                } else if self.may_write(now_ms).is_ok() {
                     return Step::PressEnter;
+                } else {
+                    return Step::Nothing;
                 }
-                return Step::Nothing;
             }
-            DeliveryPhase::HandedIn { at_ms, grace_ms, unsure, .. } => {
+            DeliveryPhase::HandedIn { at_ms, grace_ms, .. } => {
                 let since = now_ms.saturating_sub(at_ms);
                 if door_full {
                     // Not taken: nothing more can be handed in. Past the time a harness
@@ -554,30 +782,22 @@ impl Telling {
                 if since < grace_ms {
                     return Step::Nothing;
                 }
-                // Handed in, and no turn started: this telling is over, unread. A command
-                // that was stopped at its limit and started no turn did not hand it in:
-                // it is not run again for this session.
-                if unsure {
-                    self.command_failed = true;
-                }
+                // Handed in, and no turn started: this wait is over. On `Way::Command`,
+                // `reminder` stays standing so nothing is retried or typed (`CID-I5`, `CID-I6`).
                 self.phase = DeliveryPhase::Idle;
             }
         }
 
-        // What there is to tell: something no pane was told of, or, once more, something
-        // this pane was told of and did not read. A message whose turn ended in an error is
-        // not told again on its own: whoever leads the member hears of the error, and writing
-        // to it tries again.
-        let owed = self.owed(newest);
-        let upto = match (owed, newest) {
+        // What there is to tell: something no pane was told of, or (on typed/file doors only)
+        // once more, something this pane was told of and did not read.
+        let upto = match (self.owed(newest), newest) {
             (Some(owed), _) => owed,
-            (None, Some(newest)) if self.told_again < TOLD_AGAIN && self.state != Some(ProgramState::Error) => newest,
+            (None, Some(newest)) if self.may_tell_again(now_ms) => newest,
             _ => return Step::Nothing,
         };
         if self.may_write(now_ms).is_err() {
             return Step::Nothing;
         }
-        let again = owed.is_none();
         match self.way {
             Way::Typed { .. } => Step::TypeLine { upto },
             Way::File => {
@@ -587,16 +807,28 @@ impl Telling {
                     Step::HandIn { upto }
                 }
             }
-            Way::Command { .. } => match &self.session {
-                // Told again, it is typed: the command may have gone to a session the
-                // person has since left.
-                Some(session) if !self.command_failed && !again => Step::Run { session: session.clone(), upto },
-                _ => Step::TypeLine { upto },
-            },
+            Way::Command { .. } => {
+                if self.reminder {
+                    Step::Nothing
+                } else if self.thread_fresh() {
+                    if self.door_failed {
+                        Step::Nothing
+                    } else if let Some(session) = &self.session {
+                        Step::Run { session: session.clone(), upto, selection: self.selection }
+                    } else {
+                        Step::Nothing
+                    }
+                } else if !self.person_touched {
+                    Step::TypeLine { upto }
+                } else {
+                    Step::Nothing
+                }
+            }
         }
     }
 
     fn record_told(&mut self, upto: i64) {
+        self.error_retry = None;
         if self.told_upto == Some(upto) {
             // Told of this one before, and not read.
             self.told_again += 1;
@@ -643,52 +875,48 @@ impl Telling {
         written
     }
 
-    /// The host runs at most one command for this pane at a time.
-    pub fn command_started(&mut self, upto: i64) {
-        self.pending_command = Some(upto);
+    /// The host runs at most one command for this pane at a time; returns its dispatch token.
+    pub fn command_started(&mut self, upto: i64) -> u64 {
+        self.dispatch = self.dispatch.wrapping_add(1);
+        let token = self.dispatch;
+        self.pending_command = Some((token, upto));
+        token
     }
 
-    /// Returns true if the line was or may have been submitted. An intervening
-    /// read, sibling rearm or session change makes this completion obsolete.
-    pub fn command_ended(&mut self, now_ms: u64, ended_well: Option<bool>) -> bool {
-        let Some(upto) = self.pending_command.take() else { return false };
-        match ended_well {
-            Some(true) => self.handed_in(now_ms, upto),
-            None => self.handed_in_unsure(now_ms, upto),
-            Some(false) => {
-                self.failed();
-                return false;
+    /// Completes the pending command matching `token`. A mismatched or stale token returns
+    /// `false` and changes nothing. `NotStarted` marks `door_failed` and returns `false`.
+    /// `Exit(_)` and `TimedOut` wait `taken_within_ms` as `handed_in` does and never fall back
+    /// to typing (`CID-04` rule 4).
+    pub fn command_ended(&mut self, now_ms: u64, token: u64, outcome: Outcome) -> bool {
+        let Some((pending, upto)) = self.pending_command else { return false };
+        if pending != token {
+            return false;
+        }
+        self.pending_command = None;
+        match outcome {
+            Outcome::NotStarted => {
+                self.door_failed = true;
+                self.phase = DeliveryPhase::Idle;
+                false
+            }
+            Outcome::Exit(_) | Outcome::TimedOut => {
+                self.handed_in(now_ms, upto);
+                true
             }
         }
-        true
     }
 
-    /// The door's file is written, or the harness's command ended well.
+    /// The door's file is written, or the harness's command was run.
     pub fn handed_in(&mut self, now_ms: u64, upto: i64) {
         let grace_ms = match self.way {
-            Way::Command { taken_within_ms, .. } => taken_within_ms,
+            Way::Command { taken_within_ms, .. } => {
+                self.reminder = true;
+                taken_within_ms
+            }
             Way::Typed { .. } | Way::File => DOOR_GRACE_MS,
         };
         self.record_told(upto);
-        self.phase = DeliveryPhase::HandedIn { upto, at_ms: now_ms, grace_ms, unsure: false, stuck: false };
-    }
-
-    /// The harness's own command was stopped at its limit. It may have handed the line in
-    /// before that, so the line is not typed on top; a turn that does not follow is what
-    /// says it did not, and from then on the line is typed.
-    pub fn handed_in_unsure(&mut self, now_ms: u64, upto: i64) {
-        let grace_ms = match self.way {
-            Way::Command { taken_within_ms, .. } => taken_within_ms,
-            Way::Typed { .. } | Way::File => DOOR_GRACE_MS,
-        };
-        self.record_told(upto);
-        self.phase = DeliveryPhase::HandedIn { upto, at_ms: now_ms, grace_ms, unsure: true, stuck: false };
-    }
-
-    /// The harness's own command did not end well: from now on the line is typed.
-    pub fn failed(&mut self) {
-        self.command_failed = true;
-        self.phase = DeliveryPhase::Idle;
+        self.phase = DeliveryPhase::HandedIn { upto, at_ms: now_ms, grace_ms, stuck: false };
     }
 
     /// Until when the board waits for the pane's first turn to begin, its Enters used up: set
@@ -708,32 +936,66 @@ impl Telling {
     /// Why the member's unread messages are not getting to it, when they are not.
     pub fn held(&self, now_ms: u64, newest: Option<i64>) -> Option<Hold> {
         newest?;
+        let command_touched = matches!(self.way, Way::Command { .. }) && self.person_touched;
         match self.phase {
             DeliveryPhase::NotStarted => return Some(Hold::ToldNotStarted),
             DeliveryPhase::HandedIn { stuck: true, .. } => return Some(Hold::DoorNotTaken),
             DeliveryPhase::WritingFile { .. } | DeliveryPhase::HandedIn { stuck: false, .. } => return None,
             // Its first turn may still begin: starting, not stuck (whatever else holds it, a
             // question or the person at it, is said first).
-            DeliveryPhase::Entered { .. } if self.first_turn_until_ms().is_some() => {
+            DeliveryPhase::Entered { .. } if !command_touched && self.first_turn_until_ms().is_some() => {
                 return self.may_write(now_ms).err().or(Some(Hold::Starting));
             }
+            DeliveryPhase::LineInPrompt { person_entered: false, .. } if command_touched && !self.prompt_held => {}
             DeliveryPhase::LineInPrompt { .. } | DeliveryPhase::Entered { .. } => {
                 return self.may_write(now_ms).err();
             }
             DeliveryPhase::Idle => {}
         }
         if self.owed(newest).is_none() {
-            if self.state == Some(ProgramState::Error) {
-                return Some(Hold::Errored);
+            // The error stays the reason while its retry waits or is called off, also where the
+            // harness has gone back to its prompt.
+            match self.state {
+                Some(ProgramState::Error) => return Some(Hold::Errored),
+                Some(ProgramState::Idle | ProgramState::Done) if self.error_retry.is_some() => {
+                    return Some(Hold::Errored);
+                }
+                _ => {}
             }
             // Told once more, it is not given up on while the turn that telling began is under
             // way: it may still read in it. That turn is shown as what it is. Any other turn,
-            // however soon it began after, hides nothing.
-            if self.told_again >= TOLD_AGAIN && !(self.in_turn && self.turn_took_telling) {
+            // however soon it began after, hides nothing. `TOLD_AGAIN` never applies to
+            // `Way::Command`.
+            if !matches!(self.way, Way::Command { .. })
+                && self.told_again >= TOLD_AGAIN
+                && !(self.in_turn && self.turn_took_telling)
+            {
                 return Some(Hold::ToldNotRead);
             }
         }
-        self.may_write(now_ms).err()
+        if let Err(hold) = self.may_write(now_ms) {
+            return Some(hold);
+        }
+        if matches!(self.way, Way::Command { .. }) {
+            if self.reminder {
+                // While its command still runs, what becomes of it is not known yet.
+                return self.pending_command.is_none().then_some(Hold::ReminderUnresolved);
+            }
+            if self.door_failed {
+                return Some(Hold::DoorFailed);
+            }
+            if self.phase == DeliveryPhase::Idle
+                && self.owed(newest).is_none()
+                && self.state != Some(ProgramState::Error)
+                && !(self.in_turn && self.turn_took_telling)
+            {
+                return Some(Hold::ReminderUnresolved);
+            }
+            if self.person_touched && !self.thread_fresh() {
+                return Some(Hold::ThreadUnconfirmed);
+            }
+        }
+        None
     }
 
     /// Whether this pane is quiet and unprotected enough for `BCC-01` reassignment: no active
@@ -774,20 +1036,24 @@ impl Telling {
                 earliest = Some(earliest.map_or(at, |cur| cur.min(at)));
             }
         };
+        let command_touched = matches!(self.way, Way::Command { .. }) && self.person_touched;
         match self.phase {
-            DeliveryPhase::LineInPrompt { at_ms, person_entered: false, .. } => {
+            DeliveryPhase::LineInPrompt { at_ms, person_entered: false, .. } if !command_touched => {
                 if let Way::Typed { enter_after_ms } | Way::Command { enter_after_ms, .. } = self.way {
                     consider(at_ms.saturating_add(enter_after_ms));
                 }
             }
+            DeliveryPhase::LineInPrompt { person_entered: false, .. } => {}
             DeliveryPhase::LineInPrompt { at_ms, person_entered: true, .. } => {
                 consider(at_ms.saturating_add(TYPED_GRACE_MS));
             }
             DeliveryPhase::Entered { at_ms, .. } => {
                 consider(at_ms.saturating_add(TYPED_GRACE_MS));
                 // Woken when a first turn's while is over, to take the pane to have not started.
-                if let Some(until) = self.first_turn_until_ms() {
-                    consider(until);
+                if !command_touched {
+                    if let Some(until) = self.first_turn_until_ms() {
+                        consider(until);
+                    }
                 }
             }
             DeliveryPhase::HandedIn { at_ms, grace_ms, .. } => {
@@ -802,6 +1068,9 @@ impl Telling {
         }
         if let Some(at) = self.keys_at_ms {
             consider(at.saturating_add(PERSON_QUIET_MS));
+        }
+        if let Some(ErrorRetry::At(at)) = self.error_retry {
+            consider(at);
         }
         earliest
     }
@@ -855,7 +1124,7 @@ mod tests {
             LineInPrompt { upto: 4, at_ms: 10, person_entered: true },
             Entered { upto: 4, at_ms: 500, first_at_ms: 10, attempts: 2 },
             WritingFile { upto: 4, at_ms: 10 },
-            HandedIn { upto: 4, at_ms: 10, grace_ms: 500, unsure: true, stuck: false },
+            HandedIn { upto: 4, at_ms: 10, grace_ms: 500, stuck: false },
             NotStarted,
         ] {
             for state in [ProgramState::Idle, Working] {
@@ -903,10 +1172,13 @@ mod tests {
         let mut command = idle(Way::Command { enter_after_ms: 0, taken_within_ms: 30_000 });
         assert_eq!(command.turn_start_grace_ms(), TYPED_GRACE_MS);
         command.session("session");
+        assert_eq!(command.turn_start_grace_ms(), TYPED_GRACE_MS, "heard only is not proven");
+        assert!(command.thread_proved("session", Proof::Call));
         assert_eq!(command.turn_start_grace_ms(), 30_000);
         command.handed_in(0, 1);
         assert_eq!(command.turn_start_grace_ms(), 30_000);
-        command.failed();
+        command.read();
+        command.selection_changed();
         assert_eq!(command.turn_start_grace_ms(), TYPED_GRACE_MS);
     }
 
@@ -1634,24 +1906,34 @@ mod tests {
 
     #[test]
     fn pending_command_survives_the_previous_turn_and_charges_one_attempt_at_completion() {
-        for result in [Some(true), None, Some(false)] {
+        for outcome in [Outcome::Exit(true), Outcome::Exit(false), Outcome::TimedOut, Outcome::NotStarted] {
             let mut t = idle(Way::Command { enter_after_ms: 300, taken_within_ms: 30_000 });
-            t.session("one");
-            t.command_started(2);
+            assert!(t.thread_proved("one", Proof::Call));
+            let token = t.command_started(2);
             t.status(1_100, Some(Working));
             t.status(1_200, Some(Done));
             t.session("one");
-            assert_eq!(t.command_ended(2_000, result), result != Some(false));
+            // Wrong token changes nothing.
+            let before_wrong = t.clone();
+            assert!(!t.command_ended(1_900, token + 1, outcome));
+            assert_eq!(t, before_wrong);
+            assert_eq!(t.command_ended(2_000, token, outcome), outcome != Outcome::NotStarted);
             let after = t.clone();
-            assert!(!t.command_ended(2_001, Some(true)));
+            assert!(!t.command_ended(2_001, token, Outcome::Exit(true)));
             assert_eq!(t, after);
-            if result == Some(false) {
-                assert_eq!(t.next(2_001, Some(2), false), Step::TypeLine { upto: 2 });
+            if outcome == Outcome::NotStarted {
+                assert_eq!(t.next(2_001, Some(2), false), Step::Nothing);
+                assert_eq!(t.held(2_001, Some(2)), Some(Hold::DoorFailed));
+                assert_eq!(t.next_deadline_ms(2_001), None);
                 continue;
             }
+            // Exit(true), Exit(false), TimedOut all wait taken_within_ms, then hold as
+            // ReminderUnresolved and never fall back to typing (CID-I5, CID-I6).
             assert_eq!(t.next(31_999, Some(2), false), Step::Nothing);
-            assert_eq!(t.next(32_000, Some(2), false), Step::TypeLine { upto: 2 });
-            assert_eq!(t.command_failed, result.is_none());
+            assert_eq!(t.held(31_999, Some(2)), None);
+            assert_eq!(t.next(32_000, Some(2), false), Step::Nothing);
+            assert_eq!(t.held(32_000, Some(2)), Some(Hold::ReminderUnresolved));
+            assert_eq!(t.next(32_001, Some(3), false), Step::Nothing);
         }
     }
 
@@ -1659,8 +1941,8 @@ mod tests {
     fn pending_command_is_obsolete_after_a_read_or_session_change() {
         for change in ["read", "session", "switch"] {
             let mut t = idle(Way::Command { enter_after_ms: 300, taken_within_ms: 30_000 });
-            t.session("one");
-            t.command_started(2);
+            assert!(t.thread_proved("one", Proof::Call));
+            let token = t.command_started(2);
             match change {
                 "read" => {
                     t.read();
@@ -1670,96 +1952,132 @@ mod tests {
                 _ => t.session_switched("one"),
             }
             let before = t.clone();
-            assert!(!t.command_ended(2_000, Some(true)));
+            assert!(!t.command_ended(2_000, token, Outcome::Exit(true)));
             assert_eq!(t, before, "{change}");
-            assert!(matches!(t.next(2_001, Some(3), false), Step::Run { upto: 3, .. }));
+            if change == "read" {
+                assert!(matches!(t.next(2_001, Some(3), false), Step::Run { upto: 3, .. }));
+            } else {
+                assert!(!t.thread_fresh(), "{change}");
+                t.keys(2_001, b"\x1b[B");
+                assert_eq!(t.next(2_001 + PERSON_QUIET_MS, Some(3), false), Step::Nothing);
+                assert_eq!(t.held(2_001 + PERSON_QUIET_MS, Some(3)), Some(Hold::ThreadUnconfirmed));
+            }
         }
     }
 
     #[test]
     fn pending_command_keeps_its_grace_when_a_message_goes_ahead() {
         let mut t = idle(Way::Command { enter_after_ms: 300, taken_within_ms: 30_000 });
-        t.session("one");
-        t.command_started(2);
+        assert!(t.thread_proved("one", Proof::Call));
+        let token = t.command_started(2);
         t.more_arrived();
-        assert!(t.command_ended(2_000, Some(true)));
+        assert!(t.command_ended(2_000, token, Outcome::Exit(true)));
         assert_eq!(t.next(31_999, Some(3), false), Step::Nothing);
-        assert_eq!(t.next(32_000, Some(3), false), Step::Run { session: "one".into(), upto: 3 });
+        assert_eq!(t.held(31_999, Some(3)), None);
+        // After grace runs out, the unconfirmed reminder still blocks even a newer head.
+        assert_eq!(t.next(32_000, Some(3), false), Step::Nothing);
+        assert_eq!(t.held(32_000, Some(3)), Some(Hold::ReminderUnresolved));
     }
 
     #[test]
-    fn a_command_door_is_typed_until_the_session_is_known_and_after_it_fails() {
+    fn a_command_door_types_only_before_any_key_then_uses_proven_run_and_never_falls_back() {
         let way = Way::Command { enter_after_ms: 300, taken_within_ms: 30_000 };
         let mut t = idle(way);
+        // First line before any person key and before proof: typed once.
         assert_eq!(t.next(1000, Some(1), false), Step::TypeLine { upto: 1 });
         t.line_typed(1000, 1);
-        t.next(1300, Some(1), false);
+        assert_eq!(t.next(1300, Some(1), false), Step::PressEnter);
         t.enter_pressed(1300);
         t.status(1400, Some(Working));
-        // The agent's first call names its session.
-        t.session("thread-1");
+        // The agent's bound call proves its root conversation.
+        assert!(t.thread_proved("thread-1", Proof::Call));
         t.read();
         t.status(5000, Some(Done));
 
         // From then on the harness's own command hands the line in.
-        let run = Step::Run { session: "thread-1".to_owned(), upto: 2 };
+        let sel = t.selection();
+        let run = Step::Run { session: "thread-1".to_owned(), upto: 2, selection: sel };
         assert_eq!(t.next(6000, Some(2), false), run);
-        t.handed_in(6000, 2);
+        let token = t.command_started(2);
+        assert!(t.command_ended(6000, token, Outcome::Exit(true)));
         // Codex takes several seconds to pick a queued message up: not told again meanwhile.
         assert_eq!(t.next(20_000, Some(2), false), Step::Nothing);
         t.status(21_000, Some(Working));
         t.read();
         t.status(25_000, Some(Done));
 
-        // A command that fails is not tried over and over: the line is typed.
-        assert_eq!(t.next(26_000, Some(3), false), Step::Run { session: "thread-1".to_owned(), upto: 3 });
-        t.failed();
-        assert_eq!(t.next(26_100, Some(3), false), Step::TypeLine { upto: 3 });
-        assert_eq!(t.next(26_200, Some(3), false), Step::TypeLine { upto: 3 });
+        // A command that never starts marks DoorFailed and never falls back to typing.
+        assert_eq!(
+            t.next(26_000, Some(3), false),
+            Step::Run { session: "thread-1".to_owned(), upto: 3, selection: sel }
+        );
+        let token = t.command_started(3);
+        assert!(!t.command_ended(26_050, token, Outcome::NotStarted));
+        assert_eq!(t.next(26_100, Some(3), false), Step::Nothing);
+        assert_eq!(t.held(26_100, Some(3)), Some(Hold::DoorFailed));
+        assert_eq!(t.next_deadline_ms(26_100), None);
+        // A new arrival retries natively (still never typed).
+        t.more_arrived();
+        assert_eq!(
+            t.next(26_200, Some(3), false),
+            Step::Run { session: "thread-1".to_owned(), upto: 3, selection: sel }
+        );
+        // Nonzero exit waits once and then holds as ReminderUnresolved; never typed.
+        let token = t.command_started(3);
+        assert!(t.command_ended(26_300, token, Outcome::Exit(false)));
+        assert_eq!(t.next(56_299, Some(3), false), Step::Nothing);
+        assert_eq!(t.next(56_300, Some(3), false), Step::Nothing);
+        assert_eq!(t.held(56_300, Some(3)), Some(Hold::ReminderUnresolved));
+        assert_eq!(t.next(100_000, Some(4), false), Step::Nothing);
     }
 
     #[test]
-    fn a_command_that_hangs_is_waited_for_once_and_not_run_for_every_message() {
+    fn a_command_stopped_at_its_limit_waits_once_and_holds_until_read() {
         let way = Way::Command { enter_after_ms: 300, taken_within_ms: 30_000 };
         let mut t = idle(way);
-        t.session("thread-1");
+        assert!(t.thread_proved("thread-1", Proof::Call));
         assert!(matches!(t.next(1000, Some(1), false), Step::Run { .. }));
-        // Stopped at its limit: it may have handed the line in, so nothing is typed on top.
-        t.handed_in_unsure(6000, 1);
+        let token = t.command_started(1);
+        // Stopped at its limit: may have queued the line; wait taken_within_ms, then hold.
+        assert!(t.command_ended(6000, token, Outcome::TimedOut));
         assert_eq!(t.next(35_999, Some(1), false), Step::Nothing);
-        // No turn followed: it did not. The line is typed, and so is the next message's.
-        assert_eq!(t.next(36_000, Some(1), false), Step::TypeLine { upto: 1 });
-        t.line_typed(36_000, 1);
-        t.next(36_300, Some(1), false);
-        t.enter_pressed(36_300);
-        t.status(36_400, Some(Working));
-        t.read();
-        t.status(40_000, Some(Done));
-        assert_eq!(t.next(100_000, Some(2), false), Step::TypeLine { upto: 2 });
+        assert_eq!(t.held(35_999, Some(1)), None);
+        assert_eq!(t.next(36_000, Some(1), false), Step::Nothing);
+        assert_eq!(t.held(36_000, Some(1)), Some(Hold::ReminderUnresolved));
+        // A new message, an unrelated turn, or a day later changes nothing (CID-M09).
+        t.more_arrived();
+        assert_eq!(t.next(36_100, Some(2), false), Step::Nothing);
+        t.status(37_000, Some(Working));
+        t.status(38_000, Some(Done));
+        assert_eq!(t.next(38_000 + SETTLE, Some(2), false), Step::Nothing);
+        assert_eq!(t.held(38_000 + SETTLE, Some(2)), Some(Hold::ReminderUnresolved));
+        assert_eq!(t.next(38_000 + 86_400_000, Some(2), false), Step::Nothing);
 
-        // One that was stopped at its limit and did start a turn had handed it in: the
-        // command is used again.
+        // One that was stopped at its limit and did read clears the reminder and runs again.
         let mut t = idle(way);
-        t.session("thread-1");
+        assert!(t.thread_proved("thread-1", Proof::Call));
         assert!(matches!(t.next(1000, Some(1), false), Step::Run { .. }));
-        t.handed_in_unsure(6000, 1);
+        let token = t.command_started(1);
+        assert!(t.command_ended(6000, token, Outcome::TimedOut));
         t.status(7000, Some(Working));
         t.read();
         t.status(9000, Some(Done));
-        assert!(matches!(t.next(20_000, Some(2), false), Step::Run { .. }));
+        assert!(matches!(t.next(20_000, Some(2), false), Step::Run { upto: 2, .. }));
     }
 
     #[test]
-    fn a_queued_line_that_started_no_turn_is_typed_the_second_time() {
+    fn a_queued_line_that_started_no_turn_holds_as_unresolved_and_never_types() {
         let way = Way::Command { enter_after_ms: 300, taken_within_ms: 30_000 };
         let mut t = idle(way);
-        t.session("thread-1");
+        assert!(t.thread_proved("thread-1", Proof::Call));
         assert!(matches!(t.next(1000, Some(1), false), Step::Run { .. }));
-        t.handed_in(1000, 1);
-        // The person has started a new session in that pane since: the queue went to the
-        // old one, and nothing happens here.
+        let token = t.command_started(1);
+        assert!(t.command_ended(1000, token, Outcome::Exit(true)));
         assert_eq!(t.next(30_999, Some(1), false), Step::Nothing);
-        assert_eq!(t.next(31_000, Some(1), false), Step::TypeLine { upto: 1 });
+        assert_eq!(t.held(30_999, Some(1)), None);
+        assert_eq!(t.next(31_000, Some(1), false), Step::Nothing);
+        assert_eq!(t.held(31_000, Some(1)), Some(Hold::ReminderUnresolved));
+        assert_eq!(t.next(60_000, Some(2), false), Step::Nothing);
     }
 
     #[test]
@@ -1770,15 +2088,26 @@ mod tests {
         // as empty as it was.
         let codex = Way::Command { enter_after_ms: 300, taken_within_ms: 30_000 };
         for answer in [&b"y"[..], &b"1"[..], &b"no, use the other file"[..]] {
-            let mut t = idle(codex);
+            let mut t = idle(TYPED);
             t.status(1000, Some(Working));
             t.status(2000, Some(Blocked));
             t.keys(3000, answer);
             t.status(3100, Some(Working));
             t.status(9000, Some(Done));
             let later = 3000 + PERSON_QUIET_MS + 1;
-            assert_eq!(t.held(later, Some(1)), None, "answered with {answer:?}");
+            assert_eq!(t.held(later, Some(1)), None, "typed answered with {answer:?}");
             assert_eq!(t.next(later, Some(1), false), Step::TypeLine { upto: 1 });
+
+            // On a proven Codex terminal, the answer is likewise no draft and delivery uses Run.
+            let mut c = idle(codex);
+            assert!(c.thread_proved("thread-1", Proof::Call));
+            c.status(1000, Some(Working));
+            c.status(2000, Some(Blocked));
+            c.keys(3000, answer);
+            c.status(3100, Some(Working));
+            c.status(9000, Some(Done));
+            assert_eq!(c.held(later, Some(1)), None, "codex answered with {answer:?}");
+            assert!(matches!(c.next(later, Some(1), false), Step::Run { upto: 1, .. }));
         }
         // The person is still left alone for their ten seconds after such a key.
         let mut t = idle(TYPED);
@@ -1898,29 +2227,29 @@ mod tests {
 
     #[test]
     fn a_read_ends_the_doubt_about_a_command_stopped_at_its_limit() {
-        // `unsure` says a command was stopped before it was known to have handed the line
-        // in. The agent read: it was handed in. A watcher that saw only the end of that turn
-        // must not leave the doubt standing for the next hand-in to be judged by.
+        // A command stopped at its limit may have queued the line; a read confirms it and clears
+        // the reminder so the next message runs natively. If the next reminder starts no turn,
+        // it holds as ReminderUnresolved rather than falling back to typing, until a read clears it.
         let codex = Way::Command { enter_after_ms: 300, taken_within_ms: 30_000 };
         let mut t = idle(codex);
-        t.session("thread-1");
+        assert!(t.thread_proved("thread-1", Proof::Call));
         assert!(matches!(t.next(1000, Some(1), false), Step::Run { .. }));
-        t.handed_in_unsure(6000, 1);
+        let token = t.command_started(1);
+        assert!(t.command_ended(6000, token, Outcome::TimedOut));
         t.read();
         t.status(9000, Some(Done));
-        assert!(matches!(t.next(20_000, Some(2), false), Step::Run { .. }));
-        t.handed_in(20_100, 2);
-        // Codex is slow to pick this one up; the wait runs out and the line is typed.
-        assert_eq!(t.next(50_100, Some(2), false), Step::TypeLine { upto: 2 });
-        t.line_typed(50_100, 2);
-        t.enter_pressed(50_400);
+        assert!(matches!(t.next(20_000, Some(2), false), Step::Run { upto: 2, .. }));
+        let token = t.command_started(2);
+        assert!(t.command_ended(20_100, token, Outcome::Exit(true)));
+        // Codex does not pick this one up within taken_within_ms: holds as ReminderUnresolved.
+        assert_eq!(t.next(50_100, Some(2), false), Step::Nothing);
+        assert_eq!(t.held(50_100, Some(2)), Some(Hold::ReminderUnresolved));
         t.status(50_500, Some(Working));
         t.read();
         t.status(55_000, Some(Done));
-        // The command ended well every time it was run: it is still used.
         assert!(
-            matches!(t.next(100_000, Some(3), false), Step::Run { .. }),
-            "switched off by a doubt a read had ended"
+            matches!(t.next(100_000, Some(3), false), Step::Run { upto: 3, .. }),
+            "read clears the unresolved reminder so the native door runs again"
         );
     }
 
@@ -1943,8 +2272,7 @@ mod tests {
     fn a_new_message_reaches_a_pane_whose_earlier_turn_ended_in_a_standing_error() {
         // Devin stays in `error` at its prompt after an empty response until the next message is
         // sent. Once the error has stood, the turn it was in is over and a new message (such as a
-        // reopened feature) is typed and sent; a message whose own turn errored without being read
-        // is not retried on its own.
+        // reopened feature) is typed and sent.
         use ProgramState::Error;
         let mut t = idle(TYPED);
         assert_eq!(t.next(1000, Some(4), false), Step::TypeLine { upto: 4 });
@@ -1976,8 +2304,8 @@ mod tests {
         assert!(t.status(12_000, Some(Done)));
         assert!(!t.in_turn());
 
-        // Same message whose turn errored BEFORE reading: not retried on its own, held as errored,
-        // until whoever leads the member writes to it.
+        // Same message whose turn errored BEFORE reading, with no retry of it owed: held as
+        // errored, until whoever leads the member writes to it.
         let mut t = idle(TYPED);
         assert_eq!(t.next(1000, Some(1), false), Step::TypeLine { upto: 1 });
         t.line_typed(1000, 1);
@@ -2004,6 +2332,269 @@ mod tests {
         assert_eq!(t.held(5000, Some(2)), Some(Hold::Errored));
         t.more_arrived();
         assert_eq!(t.next(5100, Some(2), false), Step::TypeLine { upto: 2 });
+    }
+
+    /// The turn the board's line for `upto` begins at `at` ends in an error, unread; the error
+    /// has stood at the time returned, and is no provider's refusal.
+    fn fails_unread(t: &mut Telling, at: u64, upto: i64) -> u64 {
+        match t.next(at, Some(upto), false) {
+            Step::TypeLine { .. } => {
+                t.line_typed(at, upto);
+                t.enter_pressed(at + 300);
+            }
+            Step::HandIn { .. } => t.handed_in(at, upto),
+            other => panic!("{other:?}"),
+        }
+        t.status(at + 400, Some(Working));
+        t.status(at + 1_000, Some(ProgramState::Error));
+        assert!(t.error_stood(true));
+        t.retry_after_error(at + 3_000);
+        at + 3_000
+    }
+
+    /// The steps a pane takes until `until_ms`, woken at `from_ms` and then only by its own
+    /// deadlines, with no turn begun by any of them.
+    fn told_until(t: &Telling, from_ms: u64, until_ms: u64, newest: i64) -> Vec<(u64, i64)> {
+        let (mut t, mut now, mut told) = (t.clone(), from_ms, Vec::new());
+        loop {
+            if let Step::TypeLine { upto } | Step::HandIn { upto } = t.next(now, Some(newest), false) {
+                told.push((now, upto));
+                t.handed_in(now, upto);
+            }
+            match t.next_deadline_ms(now) {
+                Some(at) if at < until_ms => now = at,
+                _ => return told,
+            }
+        }
+    }
+
+    /// `ITR-03`: a turn of the board's that failed before its message was read is tried once more
+    /// after a minute, to the millisecond, by the pane's own deadline, whether its harness stays
+    /// in its error or goes back to its prompt; and never a third time.
+    #[test]
+    fn a_turn_that_failed_unread_is_told_once_more_after_a_minute_and_never_again() {
+        for way in [TYPED, Way::File] {
+            for back_to in [None, Some(Idle), Some(Done)] {
+                let mut t = idle(way);
+                let stood = fails_unread(&mut t, 1_000, 1);
+                let due = stood + ERROR_RETRY_DELAY_MS;
+                if back_to.is_some() {
+                    t.status(stood + 5_000, back_to);
+                }
+                assert_eq!(t.next_deadline_ms(stood + 5_000 + SETTLE), Some(due), "{way:?} {back_to:?}");
+                for now in [stood + 5_000, stood + 5_000 + SETTLE, due - 1] {
+                    assert_eq!(t.next(now, Some(1), false), Step::Nothing, "{way:?} {back_to:?} at {now}");
+                    assert_eq!(t.held(now, Some(1)), Some(Hold::Errored), "{way:?} {back_to:?} at {now}");
+                    assert_eq!(t.exhausted_unread(now, Some(1)), None);
+                }
+                assert_eq!(told_until(&t, stood, due + 600_000, 1), [(due, 1)], "{way:?} {back_to:?}");
+
+                // The retry reads: what comes next is told anew, and has a retry of its own.
+                let mut reads = t.clone();
+                assert_ne!(reads.next(due, Some(1), false), Step::Nothing);
+                reads.handed_in(due, 1);
+                reads.status(due + 400, Some(Working));
+                reads.read();
+                reads.status(due + 2_000, Some(Done));
+                let stood = fails_unread(&mut reads, due + 5_000, 2);
+                assert_eq!(told_until(&reads, stood, stood + 600_000, 2), [(stood + ERROR_RETRY_DELAY_MS, 2)]);
+
+                // The retry fails too: that was all, and once its harness is at its prompt the
+                // member is given up on.
+                let stood = fails_unread(&mut t, due, 1);
+                assert_eq!(t.told(), (Some(1), TOLD_AGAIN));
+                assert_eq!(told_until(&t, stood, stood + 600_000, 1), []);
+                assert_eq!(t.held(stood + 600_000, Some(1)), Some(Hold::Errored));
+                t.status(stood + 600_000, Some(Idle));
+                assert_eq!(told_until(&t, stood + 600_000, stood + 1_200_000, 1), []);
+                assert_eq!(t.exhausted_unread(stood + 600_000 + SETTLE, Some(1)), Some(GaveUp::NotRead));
+            }
+        }
+    }
+
+    /// `ITR-03`: whatever says the pane or its message is in other hands calls the retry off for
+    /// good, also where the harness goes back to its prompt after it.
+    #[test]
+    fn a_retry_after_an_error_is_called_off_and_never_comes_late() {
+        use ProgramState::Error;
+        type Happens = fn(&mut Telling, u64);
+        let cases: [(&str, Happens); 8] = [
+            ("a key", |t, at| t.keys(at, b"\x1b[B")),
+            ("a draft", |t, at| t.keys(at, b"half a")),
+            ("a draft cleared", |t, at| {
+                t.keys(at, b"a");
+                t.keys(at, b"\x03");
+            }),
+            ("a screen opened", |t, at| t.keys(at, b"/model\r")),
+            ("something ahead of it, gone again", |t, at| {
+                // The person is asked something just then, so it is not told of either.
+                t.status(at, Some(Blocked));
+                assert_eq!(t.next(at, Some(9), false), Step::Nothing);
+                t.status(at, Some(Idle));
+            }),
+            ("not its to read any more", |t, at| assert_eq!(t.next(at, None, false), Step::Nothing)),
+            ("another error, of no turn", |t, at| {
+                t.status(at, Some(Idle));
+                t.status(at, Some(Error));
+                assert!(!t.error_stood(true));
+                t.status(at, Some(Idle));
+            }),
+            ("a turn of the harness's own that fails", |t, at| {
+                t.status(at, Some(Working));
+                t.status(at, Some(Error));
+                assert!(t.error_stood(true));
+                t.retry_after_error(at);
+            }),
+        ];
+        for way in [TYPED, Way::File] {
+            for (name, happens) in cases {
+                let mut t = idle(way);
+                let stood = fails_unread(&mut t, 1_000, 1);
+                happens(&mut t, stood + 30_000);
+                assert_eq!(told_until(&t, stood + 30_000, stood + 600_000, 1), [], "{way:?}: {name}");
+                assert!(t.held(stood + 600_000, Some(1)).is_some_and(|hold| hold.gave_up().is_none()), "{name}");
+                // Its prompt cleared, and written to by whoever leads it: told anew.
+                t.keys(stood + 600_000, b"\x03");
+                t.more_arrived();
+                assert_ne!(t.next(stood + 700_000, Some(1), false), Step::Nothing, "{way:?}: {name}");
+            }
+        }
+
+        // The person's key called it off; the harness back at its prompt later brings nothing.
+        let mut t = idle(TYPED);
+        let stood = fails_unread(&mut t, 1_000, 1);
+        t.keys(stood + 1_000, b"\x1b");
+        t.status(stood + 2_000, Some(Idle));
+        assert_eq!(told_until(&t, stood + 2_000, stood + 600_000, 1), []);
+        assert_eq!(t.held(stood + 600_000, Some(1)), Some(Hold::Errored));
+        // Their keys between the error and its having stood do as much.
+        let mut t = idle(TYPED);
+        tell(&mut t, 1_000, 1);
+        t.status(2_000, Some(Error));
+        t.keys(2_000, b"\x1b");
+        assert!(t.error_stood(true));
+        t.retry_after_error(4_000);
+        t.status(5_000, Some(Idle));
+        assert_eq!(told_until(&t, 5_000, 600_000, 1), []);
+
+        // Read, or told anew for a reason of its own: nothing more at the minute.
+        let mut t = idle(TYPED);
+        let stood = fails_unread(&mut t, 1_000, 1);
+        t.read();
+        assert_eq!(told_until(&t, stood, stood + 600_000, 2), [(stood, 2)]);
+        for (name, anew) in [
+            ("written to", (|t| t.more_arrived()) as fn(&mut Telling)),
+            ("another session", |t| t.session_switched("B")),
+            ("its board link back", |t| t.link_restored()),
+        ] {
+            let mut t = idle(TYPED);
+            let stood = fails_unread(&mut t, 1_000, 1);
+            anew(&mut t);
+            assert_eq!(t.next_deadline_ms(stood + SETTLE), None, "{name}");
+            tell(&mut t, stood + 1_000, 1);
+            t.read();
+            t.status(stood + 5_000, Some(Done));
+            assert_eq!(t.next_deadline_ms(stood + 6_000), None, "{name}");
+        }
+
+        // The harness recovers by itself, and that turn ends unread: told once more as after any
+        // turn, then given up on.
+        let mut t = idle(TYPED);
+        let stood = fails_unread(&mut t, 1_000, 1);
+        t.status(stood + 1_000, Some(Working));
+        t.status(stood + 9_000, Some(Done));
+        assert_eq!(told_until(&t, stood + 9_000, stood + 600_000, 1), [(stood + 9_000 + SETTLE, 1)]);
+    }
+
+    /// `ITR-03`: due while its harness asks something (a sign-in), it waits, and is told once the
+    /// prompt is free.
+    #[test]
+    fn a_retry_after_an_error_waits_for_a_free_prompt() {
+        let mut t = idle(TYPED);
+        let stood = fails_unread(&mut t, 1_000, 1);
+        let due = stood + ERROR_RETRY_DELAY_MS;
+        t.status(stood + 1_000, Some(Blocked));
+        assert_eq!(told_until(&t, stood + 1_000, due + 600_000, 1), []);
+        assert_eq!(t.held(due, Some(1)), Some(Hold::Blocked));
+        assert_eq!(t.next_deadline_ms(due), None, "nothing wakes it by a clock while it is asked");
+        t.status(due + 9_000, Some(Idle));
+        assert_eq!(told_until(&t, due + 9_000, due + 600_000, 1), [(due + 9_000 + SETTLE, 1)]);
+    }
+
+    /// `ITR-03`: only a turn that the board's line began, and that read nothing, is tried again;
+    /// not one its provider refused, nor one already told twice.
+    #[test]
+    fn no_retry_after_an_error_of_another_kind() {
+        use ProgramState::Error;
+        let fails = |t: &mut Telling, may_tell: bool| {
+            t.status(20_000, Some(Error));
+            assert!(t.error_stood(may_tell));
+            t.retry_after_error(22_000);
+            assert_eq!(t.next_deadline_ms(22_000), None);
+        };
+        // The person's own turn, with the message told before it and not read.
+        let mut t = idle(TYPED);
+        tell(&mut t, 1_000, 1);
+        t.keys(2_000, b"go on\r");
+        t.status(3_000, Some(Done));
+        t.status(3_000, Some(Working));
+        fails(&mut t, true);
+        assert_eq!(told_until(&t, 22_000, 600_000, 1), []);
+        // After the read: nothing of it is told again; what waits behind it is, as ever.
+        let mut t = idle(TYPED);
+        tell(&mut t, 1_000, 1);
+        t.read();
+        fails(&mut t, true);
+        assert_eq!(told_until(&t, 22_000, 600_000, 2), [(22_000, 2)]);
+        // A provider's refusal.
+        let mut t = idle(TYPED);
+        tell(&mut t, 1_000, 1);
+        fails(&mut t, false);
+        assert_eq!(told_until(&t, 22_000, 600_000, 1), []);
+        // Told once more already.
+        let mut t = told_once_more();
+        fails(&mut t, true);
+        assert_eq!(told_until(&t, 22_000, 600_000, 1), []);
+    }
+
+    /// `ITR-03`: a refused or rested turn whose retry was suppressed does not fall back to
+    /// ordinary `TOLD_AGAIN` retry if the harness later returns from `Error` to `Idle`/`Done`.
+    #[test]
+    fn suppress_error_retry_prevents_ordinary_retry_after_error_to_idle() {
+        for next_state in [Idle, Done] {
+            let mut t = idle(TYPED);
+            tell(&mut t, 1_000, 1);
+            t.status(20_000, Some(ProgramState::Error));
+            assert!(t.error_stood(true));
+            t.suppress_error_retry();
+            t.status(25_000, Some(next_state));
+            assert_eq!(t.next_deadline_ms(25_000 + SETTLE), None, "{next_state:?}");
+            assert_eq!(told_until(&t, 25_000, 600_000, 1), [], "{next_state:?}");
+            assert_eq!(t.held(25_000 + SETTLE, Some(1)), Some(Hold::Errored), "{next_state:?}");
+        }
+    }
+
+    /// `CID-04` rule 3: Codex's own door is never tried again by a clock, whether the failed turn
+    /// began with its first line, typed, or with its command.
+    #[test]
+    fn a_command_door_has_no_retry_after_an_error() {
+        let mut typed = idle(CODEX);
+        tell(&mut typed, 1_000, 1);
+        let mut ran = idle(CODEX);
+        assert!(ran.thread_proved("thread-1", Proof::Call));
+        let token = ran.command_started(1);
+        assert!(ran.command_ended(1_000, token, Outcome::Exit(true)));
+        ran.status(1_400, Some(Working));
+        for mut t in [typed, ran] {
+            t.status(2_000, Some(ProgramState::Error));
+            assert!(t.error_stood(true));
+            t.retry_after_error(4_000);
+            assert_eq!(t.next_deadline_ms(4_000), None);
+            assert_eq!(t.next(4_000 + ERROR_RETRY_DELAY_MS, Some(1), false), Step::Nothing);
+            t.status(100_000, Some(Idle));
+            assert_eq!(t.next(200_000, Some(1), false), Step::Nothing);
+            assert_eq!(t.held(200_000, Some(1)), Some(Hold::ReminderUnresolved));
+        }
     }
 
     #[test]
@@ -2159,15 +2750,24 @@ mod tests {
         assert_eq!(again, now);
     }
 
-    /// The three doors, the command door with its session not known.
+    /// The three doors; `idle_door` proves the command door so delivery uses `Step::Run`.
     const DOORS: [Way; 3] = [TYPED, Way::File, CODEX];
     const HOUR: u64 = 3_600_000;
 
-    /// What each door does for message 1 when nothing holds it.
-    fn tells(way: Way) -> Step {
+    fn idle_door(way: Way) -> Telling {
+        let mut t = idle(way);
+        if matches!(way, Way::Command { .. }) {
+            assert!(t.thread_proved("thread-1", Proof::Call));
+        }
+        t
+    }
+
+    /// What each door does for message 1 when nothing holds it (command door proven on `thread-1`).
+    fn tells(way: Way, t: &Telling) -> Step {
         match way {
             Way::File => Step::HandIn { upto: 1 },
-            Way::Typed { .. } | Way::Command { .. } => Step::TypeLine { upto: 1 },
+            Way::Typed { .. } => Step::TypeLine { upto: 1 },
+            Way::Command { .. } => Step::Run { session: "thread-1".to_owned(), upto: 1, selection: t.selection() },
         }
     }
 
@@ -2181,15 +2781,15 @@ mod tests {
 
     #[test]
     fn a_pasted_path_two_deletions_may_have_emptied_is_held_until_enter_alone_and_opens_no_screen() {
-        // T-624, Codex 0.177.1: the pasted path became an image, and two DEL emptied the
-        // input; the tracker keeps the rest of the path. Held for as long as the person is
-        // away. Their Enter alone ends it, and the path it sends is no command.
+        // T-624, CID-M01: the pasted path became an image, and two DEL emptied the input; the
+        // tracker marks its draft unsure (`DraftUnsure`). Held for as long as the person is away.
+        // Their Enter alone ends it, and the path it sends is no command.
         for way in DOORS {
-            let mut t = idle(way);
+            let mut t = idle_door(way);
             paste_a_path_less(&mut t, 5000, 2);
             assert!(t.draft.unsure(), "{way:?}");
             for later in [5300, 5200 + PERSON_QUIET_MS, HOUR, 8 * HOUR] {
-                assert_eq!(t.held(later, Some(1)), Some(Hold::UnsentInput), "{way:?} at {later}");
+                assert_eq!(t.held(later, Some(1)), Some(Hold::DraftUnsure), "{way:?} at {later}");
                 assert_eq!(t.next(later, Some(1), false), Step::Nothing, "{way:?} at {later}");
             }
             let enter = 8 * HOUR + 1000;
@@ -2199,19 +2799,20 @@ mod tests {
             for later in [enter + PERSON_QUIET_MS, enter + HOUR] {
                 assert_eq!(t.held(later, Some(1)), None, "{way:?} at {later}");
             }
-            assert_eq!(t.next(enter + HOUR, Some(1), false), tells(way), "{way:?}");
+            let expected = tells(way, &t);
+            assert_eq!(t.next(enter + HOUR, Some(1), false), expected, "{way:?}");
         }
     }
 
     #[test]
     fn a_pasted_path_one_deletion_left_an_image_of_is_held_until_enter_and_told_after_that_turn() {
-        // T-624: one DEL leaves a genuine image, which Enter sends.
+        // T-624, CID-M02: one DEL leaves a genuine image (`DraftUnsure`), which Enter sends.
         for way in DOORS {
-            let mut t = idle(way);
+            let mut t = idle_door(way);
             paste_a_path_less(&mut t, 5000, 1);
             assert!(t.draft.unsure(), "{way:?}");
             for later in [5200, 5100 + PERSON_QUIET_MS, HOUR, 8 * HOUR] {
-                assert_eq!(t.held(later, Some(1)), Some(Hold::UnsentInput), "{way:?} at {later}");
+                assert_eq!(t.held(later, Some(1)), Some(Hold::DraftUnsure), "{way:?} at {later}");
                 assert_eq!(t.next(later, Some(1), false), Step::Nothing, "{way:?} at {later}");
             }
             let enter = 8 * HOUR + 1000;
@@ -2224,14 +2825,15 @@ mod tests {
             t.status(done, Some(Done));
             assert_eq!(t.held(done, Some(1)), Some(Hold::Settling), "{way:?}");
             assert_eq!(t.held(done + SETTLE, Some(1)), None, "{way:?}");
-            assert_eq!(t.next(done + SETTLE, Some(1), false), tells(way), "{way:?}");
+            let expected = tells(way, &t);
+            assert_eq!(t.next(done + SETTLE, Some(1), false), expected, "{way:?}");
         }
     }
 
     #[test]
     fn a_draft_typed_key_by_key_is_held_unchanged_for_hours_and_told_after_its_turn() {
         for way in DOORS {
-            let mut t = idle(way);
+            let mut t = idle_door(way);
             for (n, ch) in "half a thought".chars().enumerate() {
                 t.keys(5000 + n as u64 * 100, ch.to_string().as_bytes());
             }
@@ -2248,7 +2850,8 @@ mod tests {
             assert_eq!(t.next(enter + 30_000, Some(1), false), Step::Nothing, "{way:?}");
             t.status(enter + 40_000, Some(Done));
             assert_eq!(t.held(enter + 40_000 + SETTLE, Some(1)), None, "{way:?}");
-            assert_eq!(t.next(enter + 40_000 + SETTLE, Some(1), false), tells(way), "{way:?}");
+            let expected = tells(way, &t);
+            assert_eq!(t.next(enter + 40_000 + SETTLE, Some(1), false), expected, "{way:?}");
         }
     }
 
@@ -2256,9 +2859,9 @@ mod tests {
     fn a_sent_path_opens_no_screen_and_a_sent_command_does_until_esc_on_every_door() {
         for way in DOORS {
             // A path, pasted whole or typed a key at a time with words after it, is a message.
-            let mut pasted = idle(way);
+            let mut pasted = idle_door(way);
             paste_a_path_less(&mut pasted, 5000, 0);
-            let mut typed = idle(way);
+            let mut typed = idle_door(way);
             for ch in "/Users/a/shot.png what is in it".chars() {
                 typed.keys(5000, ch.to_string().as_bytes());
             }
@@ -2266,11 +2869,14 @@ mod tests {
                 t.keys(5100, b"\r");
                 let later = 5100 + PERSON_QUIET_MS;
                 assert_eq!(t.held(later, Some(1)), None, "{way:?}");
-                assert_eq!(t.next(later, Some(1), false), tells(way), "{way:?}");
+                let expected = tells(way, &t);
+                assert_eq!(t.next(later, Some(1), false), expected, "{way:?}");
             }
             // A command of the harness's own may have opened a screen: held until Esc.
+            // On Way::Command (CID-M05), the command also voids conversation proof, so Esc leaves
+            // ThreadUnconfirmed and sends nothing.
             for command in ["/model", "/", "/prompts:name", "/model fast"] {
-                let mut t = idle(way);
+                let mut t = idle_door(way);
                 t.keys(5000, command.as_bytes());
                 t.keys(5000, b"\r");
                 for later in [5000 + PERSON_QUIET_MS, HOUR] {
@@ -2279,8 +2885,15 @@ mod tests {
                 }
                 t.keys(HOUR + 1000, b"\x1b");
                 let later = HOUR + 1000 + PERSON_QUIET_MS;
-                assert_eq!(t.held(later, Some(1)), None, "{way:?} {command}");
-                assert_eq!(t.next(later, Some(1), false), tells(way), "{way:?} {command}");
+                if matches!(way, Way::Command { .. }) {
+                    assert!(!t.thread_fresh(), "{command}");
+                    assert_eq!(t.held(later, Some(1)), Some(Hold::ThreadUnconfirmed), "{command}");
+                    assert_eq!(t.next(later, Some(1), false), Step::Nothing, "{command}");
+                } else {
+                    assert_eq!(t.held(later, Some(1)), None, "{way:?} {command}");
+                    let expected = tells(way, &t);
+                    assert_eq!(t.next(later, Some(1), false), expected, "{way:?} {command}");
+                }
             }
         }
     }
@@ -2426,5 +3039,330 @@ mod tests {
             assert_eq!(file.held(5_000 + DOOR_GRACE_MS + 100 + SETTLE, Some(1)), Some(Hold::DoorNotTaken));
             assert_eq!(file.exhausted_unread(5_000 + DOOR_GRACE_MS + 100 + SETTLE, Some(1)), None);
         }
+    }
+
+    #[test]
+    fn command_door_a_b_a_voids_proof_until_proved_again() {
+        let mut t = idle(CODEX);
+        assert!(t.thread_proved("A", Proof::Call));
+        let sel_a = t.selection();
+        assert!(t.thread_fresh());
+        assert_eq!(t.next(1_000, Some(1), false), Step::Run { session: "A".into(), upto: 1, selection: sel_a });
+
+        // Hearing B then A again leaves no fresh proof (CID-M08).
+        t.session("B");
+        assert!(!t.thread_fresh());
+        t.session("A");
+        assert!(!t.thread_fresh());
+        assert!(t.selection() > sel_a);
+        // Once the person has touched the pane, nothing is typed either.
+        t.keys(2_000, b"\x1b[B");
+        let after_quiet = 2_000 + PERSON_QUIET_MS;
+        assert_eq!(t.next(after_quiet, Some(1), false), Step::Nothing);
+        assert_eq!(t.held(after_quiet, Some(1)), Some(Hold::ThreadUnconfirmed));
+
+        // Proving A again gives Step::Run with the updated selection.
+        assert!(t.thread_proved("A", Proof::Call));
+        let sel_a2 = t.selection();
+        assert!(t.thread_fresh());
+        assert_eq!(t.next(after_quiet, Some(1), false), Step::Run { session: "A".into(), upto: 1, selection: sel_a2 });
+    }
+
+    #[test]
+    fn command_door_turn_end_proof_refused_during_turn_and_after_sent_command() {
+        // Refused while a turn is under way.
+        let mut t = idle(CODEX);
+        t.keys(1_000, b"hi");
+        t.keys(1_000, b"\r");
+        t.status(1_100, Some(Working));
+        assert!(!t.thread_proved("thread-1", Proof::TurnEnd));
+        assert!(!t.thread_fresh());
+        // Accepted once that turn ends with no command sent since it began.
+        t.status(5_000, Some(Done));
+        assert!(t.thread_proved("thread-1", Proof::TurnEnd));
+        assert!(t.thread_fresh());
+        assert_eq!(
+            t.next(1_000 + PERSON_QUIET_MS, Some(1), false),
+            Step::Run { session: "thread-1".into(), upto: 1, selection: t.selection() }
+        );
+
+        // Refused if a command was sent after the turn ended (before the stale hook arrived).
+        let mut t = idle(CODEX);
+        t.keys(1_000, b"hi");
+        t.keys(1_000, b"\r");
+        t.status(1_100, Some(Working));
+        t.status(5_000, Some(Done));
+        t.keys(5_100, b"/new");
+        t.keys(5_100, b"\r");
+        assert!(!t.thread_proved("thread-old", Proof::TurnEnd));
+        assert!(!t.thread_fresh());
+        t.keys(6_000, b"\x1b");
+        let later = 6_000 + PERSON_QUIET_MS;
+        assert_eq!(t.held(later, Some(1)), Some(Hold::ThreadUnconfirmed));
+        assert_eq!(t.next(later, Some(1), false), Step::Nothing);
+
+        // Refused if a command was sent during the turn.
+        let mut t = idle(CODEX);
+        t.keys(1_000, b"hi");
+        t.keys(1_000, b"\r");
+        t.status(1_100, Some(Working));
+        t.keys(2_000, b"/resume");
+        t.keys(2_000, b"\r");
+        t.status(5_000, Some(Done));
+        assert!(!t.thread_proved("thread-old", Proof::TurnEnd));
+        assert!(!t.thread_fresh());
+
+        // Accepted even if the first session name was heard mid-turn (not a switch to another name).
+        let mut t = idle(CODEX);
+        t.keys(1_000, b"hi");
+        t.keys(1_000, b"\r");
+        t.status(1_100, Some(Working));
+        t.session("thread-1");
+        assert!(!t.thread_fresh());
+        t.status(5_000, Some(Done));
+        assert!(t.thread_proved("thread-1", Proof::TurnEnd));
+        assert!(t.thread_fresh());
+
+        // session_switched_keeping_proof preserves a freshly recorded proof only at its exact selection.
+        let mut t = idle(CODEX);
+        assert!(t.thread_proved("thread-2", Proof::Call));
+        let proved_at = t.selection();
+        t.session_switched_keeping_proof("thread-2", proved_at);
+        assert!(t.thread_fresh());
+        let stale_at = t.selection();
+        t.keys(10_000, b"/new");
+        t.keys(10_000, b"\r");
+        t.session_switched_keeping_proof("thread-2", stale_at);
+        assert!(!t.thread_fresh());
+    }
+
+    #[test]
+    fn command_door_reminder_blocks_type_line_and_run_until_cleared() {
+        // Standing reminder blocks first-line TypeLine on a brand new untouched pane.
+        let mut fresh = idle(CODEX);
+        fresh.reminder_unresolved(true);
+        assert_eq!(fresh.next(1_000, Some(1), false), Step::Nothing);
+        assert_eq!(fresh.held(1_000, Some(1)), Some(Hold::ReminderUnresolved));
+        fresh.reminder_unresolved(false);
+        assert_eq!(fresh.next(1_000, Some(1), false), Step::TypeLine { upto: 1 });
+
+        // Standing reminder also blocks Run on a proven pane until read() clears it.
+        let mut proven = idle(CODEX);
+        assert!(proven.thread_proved("thread-1", Proof::Call));
+        proven.reminder_unresolved(true);
+        assert_eq!(proven.next(1_000, Some(1), false), Step::Nothing);
+        assert_eq!(proven.held(1_000, Some(1)), Some(Hold::ReminderUnresolved));
+        proven.read();
+        assert!(!proven.reminder());
+        assert_eq!(
+            proven.next(1_000, Some(2), false),
+            Step::Run { session: "thread-1".into(), upto: 2, selection: proven.selection() }
+        );
+    }
+
+    #[test]
+    fn command_door_door_failed_ends_only_on_events_never_by_timer() {
+        let mut t = idle(CODEX);
+        assert!(t.thread_proved("thread-1", Proof::Call));
+        let token = t.command_started(1);
+        assert!(!t.command_ended(1_000, token, Outcome::NotStarted));
+        assert_eq!(t.held(1_000, Some(1)), Some(Hold::DoorFailed));
+        assert_eq!(t.next(1_000, Some(1), false), Step::Nothing);
+        assert_eq!(t.next_deadline_ms(1_000), None);
+        // Still held a day later with no timer firing.
+        assert_eq!(t.next(86_400_000, Some(1), false), Step::Nothing);
+        assert_eq!(t.held(86_400_000, Some(1)), Some(Hold::DoorFailed));
+
+        // 1. Cleared by more_arrived().
+        let mut a = t.clone();
+        a.more_arrived();
+        assert!(matches!(a.next(2_000, Some(1), false), Step::Run { .. }));
+
+        // 2. Cleared by a status change.
+        let mut b = t.clone();
+        b.status(2_000, Some(Working));
+        b.status(3_000, Some(Done));
+        assert!(matches!(b.next(3_000 + SETTLE, Some(1), false), Step::Run { .. }));
+
+        // 3. Cleared by keys() (after PERSON_QUIET_MS).
+        let mut c = t.clone();
+        c.keys(2_000, b"\x1b[B");
+        assert!(matches!(c.next(2_000 + PERSON_QUIET_MS, Some(1), false), Step::Run { .. }));
+
+        // 4. Cleared by thread_proved().
+        let mut d = t.clone();
+        assert!(d.thread_proved("thread-1", Proof::Call));
+        assert!(matches!(d.next(2_000, Some(1), false), Step::Run { .. }));
+    }
+
+    #[test]
+    fn command_door_never_types_or_presses_enter_after_first_person_key() {
+        // 1. Key in Idle before proof: no TypeLine, ever.
+        let mut t = idle(CODEX);
+        t.keys(1_000, b"\x1b[B");
+        assert_eq!(t.next(1_000 + PERSON_QUIET_MS, Some(1), false), Step::Nothing);
+        assert_eq!(t.held(1_000 + PERSON_QUIET_MS, Some(1)), Some(Hold::ThreadUnconfirmed));
+
+        // 2. Key during LineInPrompt (before Enter): never presses Enter.
+        let mut t = idle(CODEX);
+        assert_eq!(t.next(1_000, Some(1), false), Step::TypeLine { upto: 1 });
+        t.line_typed(1_000, 1);
+        t.keys(1_100, b"\x1b[B");
+        assert_eq!(t.next(1_300, Some(1), false), Step::Nothing);
+        assert_eq!(t.next(1_100 + PERSON_QUIET_MS, Some(1), false), Step::Nothing);
+        assert_eq!(t.held(1_100 + PERSON_QUIET_MS, Some(1)), Some(Hold::ThreadUnconfirmed));
+
+        // 3. Key during Entered (even with first_turn_within_ms): never presses Enter again.
+        let mut t = idle(CODEX).with_first_turn_within_ms(FIRST_TURN);
+        assert_eq!(t.next(1_000, Some(1), false), Step::TypeLine { upto: 1 });
+        t.line_typed(1_000, 1);
+        assert_eq!(t.next(1_300, Some(1), false), Step::PressEnter);
+        t.enter_pressed(1_300);
+        t.keys(1_400, b"\x1b[B");
+        for now in [5_300, 10_000, 20_000, 200_000] {
+            assert_eq!(t.next(now, Some(1), false), Step::Nothing, "at {now}");
+        }
+        assert_eq!(t.held(20_000, Some(1)), Some(Hold::ThreadUnconfirmed));
+    }
+
+    #[test]
+    fn command_door_reminder_is_unresolved_only_once_its_command_is_over() {
+        for outcome in [Outcome::Exit(true), Outcome::Exit(false), Outcome::TimedOut] {
+            let mut t = idle(CODEX);
+            assert!(t.thread_proved("one", Proof::Call));
+            let token = t.command_started(1);
+            t.reminder_unresolved(true);
+            assert_eq!(t.held(1_000, Some(1)), None, "still running");
+            assert!(t.command_ended(2_000, token, outcome));
+            assert_eq!(t.held(2_000, Some(1)), None, "waited for");
+            assert_eq!(t.next(32_000, Some(1), false), Step::Nothing);
+            assert_eq!(t.held(32_000, Some(1)), Some(Hold::ReminderUnresolved));
+        }
+    }
+
+    #[test]
+    fn command_door_turn_during_wait_without_read_holds_unresolved_and_new_holds_are_never_exhausted() {
+        // CID-M12: turn starts during the 30s wait and ends without a read -> Working, then ReminderUnresolved.
+        let mut t = idle(CODEX);
+        assert!(t.thread_proved("thread-1", Proof::Call));
+        let token = t.command_started(1);
+        assert!(t.command_ended(1_000, token, Outcome::Exit(true)));
+        t.status(2_000, Some(Working));
+        assert_eq!(t.held(2_500, Some(1)), Some(Hold::Working));
+        t.status(5_000, Some(Done));
+        assert_eq!(t.held(5_000 + SETTLE, Some(1)), Some(Hold::ReminderUnresolved));
+        assert_eq!(t.next(5_000 + SETTLE, Some(1), false), Step::Nothing);
+        assert_eq!(t.exhausted_unread(5_000 + SETTLE, Some(1)), None);
+
+        // DoorFailed, ThreadUnconfirmed, and DraftUnsure are likewise never BCC-01 exhausted.
+        let mut door_failed = idle(CODEX);
+        assert!(door_failed.thread_proved("thread-1", Proof::Call));
+        let tok = door_failed.command_started(1);
+        assert!(!door_failed.command_ended(1_000, tok, Outcome::NotStarted));
+        assert_eq!(door_failed.held(1_000, Some(1)), Some(Hold::DoorFailed));
+        assert_eq!(door_failed.exhausted_unread(1_000, Some(1)), None);
+
+        let mut unconfirmed = idle(CODEX);
+        unconfirmed.keys(1_000, b"\x1b[B");
+        assert_eq!(unconfirmed.held(1_000 + PERSON_QUIET_MS, Some(1)), Some(Hold::ThreadUnconfirmed));
+        assert_eq!(unconfirmed.exhausted_unread(1_000 + PERSON_QUIET_MS, Some(1)), None);
+
+        let mut unsure = idle(TYPED);
+        paste_a_path_less(&mut unsure, 1_000, 2);
+        assert_eq!(unsure.held(1_000 + PERSON_QUIET_MS, Some(1)), Some(Hold::DraftUnsure));
+        assert_eq!(unsure.exhausted_unread(1_000 + PERSON_QUIET_MS, Some(1)), None);
+    }
+
+    /// Scenario A: typed first line on a Codex pane starts a turn that ends without reading (no
+    /// `reminders` row). Once settled, `held()` must report `Hold::ReminderUnresolved` (never
+    /// `None`) so the pane shows the Stop/Start exit and notifies the owner via `GaveUp::Unconfirmed`.
+    #[test]
+    fn command_door_typed_first_line_turn_unread_holds_reminder_unresolved() {
+        let mut t = idle(CODEX);
+        assert_eq!(t.next(1_000, Some(1), false), Step::TypeLine { upto: 1 });
+        t.line_typed(1_000, 1);
+        assert_eq!(t.next(1_300, Some(1), false), Step::PressEnter);
+        t.enter_pressed(1_300);
+        t.status(1_500, Some(Working));
+        assert!(!t.reminder());
+        assert_eq!(t.held(1_600, Some(1)), Some(Hold::Working));
+        assert!(t.status(5_000, Some(Done)));
+        assert_eq!(t.held(5_000, Some(1)), Some(Hold::Settling));
+        let settled = 5_000 + SETTLE;
+        assert_eq!(t.next(settled, Some(1), false), Step::Nothing);
+        assert_eq!(t.held(settled, Some(1)), Some(Hold::ReminderUnresolved));
+        assert_eq!(Hold::ReminderUnresolved.gave_up(), Some(GaveUp::Unconfirmed));
+        assert_eq!(t.exhausted_unread(settled, Some(1)), None);
+        // Proving the conversation or pressing a key does not re-deliver or hide the unresolved hold.
+        assert!(t.thread_proved("thread-1", Proof::TurnEnd));
+        assert_eq!(t.next(settled + 1_000, Some(1), false), Step::Nothing);
+        assert_eq!(t.held(settled + 1_000, Some(1)), Some(Hold::ReminderUnresolved));
+        // Reading clears it; a later unread message then delivers via native Step::Run.
+        t.read();
+        assert_eq!(
+            t.next(settled + 2_000, Some(2), false),
+            Step::Run { session: "thread-1".into(), upto: 2, selection: t.selection() }
+        );
+    }
+
+    /// Scenario B: when the person touches a Codex pane and retires an untaken typed first line
+    /// (`LineInPrompt`, `Entered`, or Ctrl+C clear), `told_upto` is forgotten so once the person's
+    /// own turn proves the conversation, the waiting message is delivered natively via `Step::Run`.
+    #[test]
+    fn command_door_retired_untaken_first_line_forgets_told_and_delivers_natively_once_proved() {
+        // 1. Key during LineInPrompt, retired by next(): forgets told_upto and delivers via Run.
+        let mut t = idle(CODEX);
+        assert_eq!(t.next(1_000, Some(1), false), Step::TypeLine { upto: 1 });
+        t.line_typed(1_000, 1);
+        t.keys(1_100, b"\x1b[B");
+        assert_eq!(t.next(1_300, Some(1), false), Step::Nothing);
+        assert_eq!(t.told(), (None, 0));
+        assert_eq!(t.held(1_100 + PERSON_QUIET_MS, Some(1)), Some(Hold::ThreadUnconfirmed));
+        let send = 1_100 + PERSON_QUIET_MS + 100;
+        t.keys(send, b"hello");
+        t.keys(send + 10, b"\r");
+        t.status(send + 100, Some(Working));
+        assert!(t.status(send + 1_000, Some(Done)));
+        assert!(t.thread_proved("thread-1", Proof::TurnEnd));
+        assert_eq!(
+            t.next(send + 10 + PERSON_QUIET_MS, Some(1), false),
+            Step::Run { session: "thread-1".into(), upto: 1, selection: t.selection() }
+        );
+
+        // 2. Ctrl+C clearing LineInPrompt followed directly by person's own turn (no intermediate next()).
+        let mut t = idle(CODEX);
+        assert_eq!(t.next(1_000, Some(1), false), Step::TypeLine { upto: 1 });
+        t.line_typed(1_000, 1);
+        t.keys(1_100, b"\x03");
+        t.keys(1_200, b"hello");
+        t.keys(1_210, b"\r");
+        t.status(1_300, Some(Working));
+        assert!(t.status(2_000, Some(Done)));
+        assert!(t.thread_proved("thread-1", Proof::TurnEnd));
+        assert_eq!(
+            t.next(1_210 + PERSON_QUIET_MS, Some(1), false),
+            Step::Run { session: "thread-1".into(), upto: 1, selection: t.selection() }
+        );
+
+        // 3. Key during Entered, retired after TYPED_GRACE_MS with no turn: forgets told_upto.
+        let mut t = idle(CODEX).with_first_turn_within_ms(FIRST_TURN);
+        assert_eq!(t.next(1_000, Some(1), false), Step::TypeLine { upto: 1 });
+        t.line_typed(1_000, 1);
+        assert_eq!(t.next(1_300, Some(1), false), Step::PressEnter);
+        t.enter_pressed(1_300);
+        t.keys(1_400, b"\x1b[B");
+        assert_eq!(t.next(1_300 + TYPED_GRACE_MS, Some(1), false), Step::Nothing);
+        assert_eq!(t.told(), (None, 0));
+        let send = 1_400 + PERSON_QUIET_MS;
+        assert_eq!(t.held(send, Some(1)), Some(Hold::ThreadUnconfirmed));
+        t.keys(send, b"hello");
+        t.keys(send + 10, b"\r");
+        t.status(send + 100, Some(Working));
+        assert!(t.status(send + 1_000, Some(Done)));
+        assert!(t.thread_proved("thread-1", Proof::TurnEnd));
+        assert_eq!(
+            t.next(send + 10 + PERSON_QUIET_MS, Some(1), false),
+            Step::Run { session: "thread-1".into(), upto: 1, selection: t.selection() }
+        );
     }
 }

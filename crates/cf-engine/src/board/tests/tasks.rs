@@ -2959,3 +2959,467 @@ fn bcc01_proven_blocked_retry_allows_stopped_holder_and_notice_never_says_backup
     assert_eq!((still_lined.state, still_lined.assignee), (TaskState::Lined, Some(w1_id)));
     assert!(deliveries(&board, &project, &w1, &still_lined).is_empty());
 }
+
+/// `TO-02`/`TO-04`: worker execution outcomes are recorded explicitly (never inferred from free
+/// text), preserved or overridden at `accepted_with_outcome`, cleared on rework/cancel, hold
+/// `--needs` dependents on `partial`/`blocked` while unrelated tasks dispatch, notify each
+/// dependent's owner with `BCC-02`/`BCC-03` refresh/retire semantics, and dispatch resolved
+/// dependents exactly once.
+#[test]
+fn to02_worker_outcomes_hold_dependents_notify_owners_and_allow_accept_override() {
+    use cf_proto::TaskOutcome;
+
+    let (board, project, [l1, _l2, w1, w2, w3]) = two_leads_three_workers();
+    let chief = board.caller(Some("p-chief")).unwrap();
+    let outcome_notes = || -> Vec<Message> {
+        board.ledger().messages_of(project.id).unwrap().into_iter().filter(Board::is_outcome_note).collect()
+    };
+
+    // Free-text "BLOCKED" with omitted outcome MUST record `Success` (never infer from text).
+    let text_only = board.task_new_given(&chief, &project, "Text only", "Do it.", "w1").unwrap();
+    board.inbox(&w1, &project).unwrap();
+    let done = board.task_finish_with_outcome(&w1, Some(text_only.id), "BLOCKED on push", None).unwrap();
+    assert_eq!((done.state, done.outcome), (TaskState::Done, Some(TaskOutcome::Success)));
+    let result_msg = board
+        .ledger()
+        .task_messages(text_only.id)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.kind == MessageKind::Result)
+        .unwrap();
+    assert_eq!(result_msg.body, format!("{} is done: BLOCKED on push", task_label(text_only.id)));
+    let accepted = board.accepted_with_outcome(text_only.id, None).unwrap();
+    assert_eq!((accepted.state, accepted.outcome), (TaskState::Finished, Some(TaskOutcome::Success)));
+
+    // Explicit `Blocked`, cleared on rework, then `Partial` holding dependents owned by Chief & l1.
+    let prereq = board.task_new_given(&chief, &project, "Prereq", "Build base.", "w1").unwrap();
+    board.inbox(&w1, &project).unwrap();
+    let done_blocked =
+        board.task_finish_with_outcome(&w1, Some(prereq.id), "Push denied", Some(TaskOutcome::Blocked)).unwrap();
+    assert_eq!((done_blocked.state, done_blocked.outcome), (TaskState::Done, Some(TaskOutcome::Blocked)));
+    let blocked_msg =
+        board.ledger().task_messages(prereq.id).unwrap().into_iter().rfind(|m| m.kind == MessageKind::Result).unwrap();
+    assert_eq!(blocked_msg.body, format!("{} is done (blocked): Push denied", task_label(prereq.id)));
+
+    // Rework clears outcome back to `None`.
+    let reworked = board.rework(&chief, &project, prereq.id, "Try another way").unwrap();
+    assert_eq!((reworked.state, reworked.outcome), (TaskState::Queued, None));
+    board.inbox(&w1, &project).unwrap();
+
+    // Two dependents owned by different coordinators (Chief and lead1), plus an unrelated lined task on w1.
+    let dep_chief = board
+        .task_new_given_as(&chief, &project, "Chief dep", "After prereq.", "w2", None, &[prereq.id], None)
+        .unwrap();
+    let dep_lead =
+        board.task_new_given_as(&l1, &project, "Lead dep", "After prereq.", "w3", None, &[prereq.id], None).unwrap();
+    let unrelated = board.task_new_given(&chief, &project, "Unrelated", "Go next.", "w1").unwrap();
+    assert_eq!(
+        (dep_chief.state, dep_lead.state, unrelated.state),
+        (TaskState::Lined, TaskState::Lined, TaskState::Lined)
+    );
+
+    let done_partial =
+        board.task_finish_with_outcome(&w1, Some(prereq.id), "Half done", Some(TaskOutcome::Partial)).unwrap();
+    assert_eq!((done_partial.state, done_partial.outcome), (TaskState::Done, Some(TaskOutcome::Partial)));
+
+    // Accept without override preserves `Partial`, holds both dependents, notifies each owner,
+    // and STILL dispatches unrelated `unrelated` onto freed w1!
+    let finished = board.accepted_with_outcome(prereq.id, None).unwrap();
+    assert_eq!((finished.state, finished.outcome), (TaskState::Finished, Some(TaskOutcome::Partial)));
+    assert_eq!(board.reread(unrelated.id).unwrap().state, TaskState::Queued);
+    assert_eq!(deliveries(&board, &project, &w1, &unrelated).len(), 1);
+    assert_eq!(board.reread(dep_chief.id).unwrap().state, TaskState::Lined);
+    assert_eq!(board.reread(dep_lead.id).unwrap().state, TaskState::Lined);
+    assert!(deliveries(&board, &project, &w2, &dep_chief).is_empty());
+    assert!(deliveries(&board, &project, &w3, &dep_lead).is_empty());
+
+    // Subsequent dispatches and reassigning dep_chief do NOT release held dependents.
+    board.dispatch_all_free_slots(project.id).unwrap();
+    assert_eq!(board.reread(dep_chief.id).unwrap().state, TaskState::Lined);
+    assert!(deliveries(&board, &project, &w2, &dep_chief).is_empty());
+
+    // Separate outcome-held notices went to Chief (for dep_chief) and l1 (for dep_lead).
+    let notes = outcome_notes();
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    let chief_note = notes.iter().find(|m| m.to == Party::Member(member_of(&chief).id)).unwrap();
+    let lead_note = notes.iter().find(|m| m.to == Party::Member(member_of(&l1).id)).unwrap();
+    assert_eq!(
+        chief_note.body,
+        text::outcome_still_needed_body(&task_label(prereq.id), TaskOutcome::Partial, &[task_label(dep_chief.id)])
+    );
+    assert_eq!(
+        lead_note.body,
+        text::outcome_still_needed_body(&task_label(prereq.id), TaskOutcome::Partial, &[task_label(dep_lead.id)])
+    );
+
+    // Editing dep_chief's needs away retires Chief's unread notice (leaving l1's unread!) and
+    // dispatches dep_chief exactly once.
+    let edited = board.task_edit(&chief, &project, dep_chief.id, None, Some(&[])).unwrap();
+    assert_eq!(edited.state, TaskState::Queued);
+    assert_eq!(deliveries(&board, &project, &w2, &dep_chief).len(), 1);
+    assert!(board.ledger().message(chief_note.id).unwrap().unwrap().read_at_ms.is_some());
+    assert!(board.ledger().message(lead_note.id).unwrap().unwrap().read_at_ms.is_none());
+
+    // Cancelling dep_lead retires l1's unread notice.
+    board.task_cancel(&l1, &project, dep_lead.id, None).unwrap();
+    assert!(board.ledger().message(lead_note.id).unwrap().unwrap().read_at_ms.is_some());
+
+    // Accept override: default Success overridden to Blocked holds dependent; Blocked overridden
+    // to Success releases dependent exactly once.
+    board.inbox(&w2, &project).unwrap();
+    board.task_finish(&w2, Some(dep_chief.id), "ok").unwrap();
+    board.accepted(dep_chief.id).unwrap();
+
+    let override_block = board.task_new_given(&chief, &project, "Override block", "Do.", "w2").unwrap();
+    let held_dep =
+        board.task_new_given_as(&chief, &project, "Held dep", "Wait.", "w3", None, &[override_block.id], None).unwrap();
+    board.inbox(&w2, &project).unwrap();
+    board.task_finish(&w2, Some(override_block.id), "Claimed done").unwrap();
+    let acc_blocked = board.accepted_with_outcome(override_block.id, Some(TaskOutcome::Blocked)).unwrap();
+    assert_eq!(acc_blocked.outcome, Some(TaskOutcome::Blocked));
+    assert_eq!(board.reread(held_dep.id).unwrap().state, TaskState::Lined);
+    assert!(deliveries(&board, &project, &w3, &held_dep).is_empty());
+
+    let override_ok = board.task_new_given(&chief, &project, "Override ok", "Do.", "w2").unwrap();
+    let released_dep =
+        board.task_new_given_as(&chief, &project, "Released dep", "Go.", "w3", None, &[override_ok.id], None).unwrap();
+    board.inbox(&w2, &project).unwrap();
+    board.task_finish_with_outcome(&w2, Some(override_ok.id), "Minor caveat", Some(TaskOutcome::Blocked)).unwrap();
+    let acc_ok = board.accepted_with_outcome(override_ok.id, Some(TaskOutcome::Success)).unwrap();
+    assert_eq!(acc_ok.outcome, Some(TaskOutcome::Success));
+    assert_eq!(board.reread(released_dep.id).unwrap().state, TaskState::Queued);
+    assert_eq!(deliveries(&board, &project, &w3, &released_dep).len(), 1);
+
+    // Cancelling a Done task clears its recorded outcome back to `None`.
+    let cancel_done = board.task_new_given(&chief, &project, "Cancel done", "Do.", "w2").unwrap();
+    board.inbox(&w2, &project).unwrap();
+    board.task_finish_with_outcome(&w2, Some(cancel_done.id), "Blocked", Some(TaskOutcome::Blocked)).unwrap();
+    assert_eq!(board.reread(cancel_done.id).unwrap().outcome, Some(TaskOutcome::Blocked));
+    let (cancelled, _) = board.task_cancel(&chief, &project, cancel_done.id, Some("dropped")).unwrap();
+    assert_eq!((cancelled.state, cancelled.outcome), (TaskState::Cancelled, None));
+}
+
+/// `TO-02`/`TO-04`: Lead features finished with `partial`/`blocked` hold dependents BEFORE
+/// `task check` runs, notify dependent owners, update unread notices on `task check` outcome
+/// change, release dependents once Chief overrides `--outcome success` on `task check`, and clear
+/// outcome + retire unread notices on `rework`.
+#[test]
+fn to02_lead_feature_outcomes_hold_before_check_and_release_on_check_override_or_rework() {
+    use cf_proto::TaskOutcome;
+
+    let (board, project, [l1, l2, w1, w2, w3]) = two_leads_three_workers();
+    let chief = board.caller(Some("p-chief")).unwrap();
+    let outcome_notes_for = |tid: i64| -> Vec<Message> {
+        board.ledger().task_messages(tid).unwrap().into_iter().filter(Board::is_outcome_note).collect()
+    };
+
+    // `two_leads_three_workers` already gave `lead1` an active feature (`T-1`).
+    let f1 = board.ledger().open_task_of(member_of(&l1).id).unwrap().unwrap();
+    let dep1 = board.task_new_given_as(&chief, &project, "Dep 1", "After F1.", "w1", None, &[f1.id], None).unwrap();
+    let dep2 = board.task_new_given_as(&l2, &project, "Dep 2", "After F1.", "w2", None, &[f1.id], None).unwrap();
+    let f_next = board.task_new_given(&chief, &project, "Feature next", "Next on lead1.", "lead1").unwrap();
+    assert_eq!((dep1.state, dep2.state, f_next.state), (TaskState::Lined, TaskState::Lined, TaskState::Lined));
+
+    // Lead finishes F1 as `partial` (enters `Finished` before `task check` runs).
+    let finished = board
+        .task_finish_with_outcome(&l1, Some(f1.id), "Core done; docs pending", Some(TaskOutcome::Partial))
+        .unwrap();
+    assert_eq!((finished.state, finished.outcome), (TaskState::Finished, Some(TaskOutcome::Partial)));
+    // Result message mentions `(partial)`, lead1 gets next feature f_next, dependents stay Lined!
+    let res = board.ledger().task_messages(f1.id).unwrap().into_iter().find(|m| m.kind == MessageKind::Result).unwrap();
+    assert!(
+        res.body.starts_with(&format!("{} is finished (partial) by its lead, lead1:", task_label(f1.id))),
+        "{}",
+        res.body
+    );
+    assert_eq!(board.reread(f_next.id).unwrap().state, TaskState::Queued);
+    assert_eq!(
+        (board.reread(dep1.id).unwrap().state, board.reread(dep2.id).unwrap().state),
+        (TaskState::Lined, TaskState::Lined)
+    );
+    assert!(deliveries(&board, &project, &w1, &dep1).is_empty());
+    assert!(deliveries(&board, &project, &w2, &dep2).is_empty());
+
+    let notes = outcome_notes_for(f1.id);
+    assert_eq!(notes.len(), 2);
+    assert!(notes.iter().all(|m| m.read_at_ms.is_none() && m.body.contains("outcome partial")));
+
+    // Chief checks F1 overriding to `blocked`: unread notices update in place (still 2, not 4!),
+    // dependents remain Lined.
+    let checked_blocked =
+        board.task_check_with_outcome(&chief, &project, f1.id, "Still blocked", Some(TaskOutcome::Blocked)).unwrap();
+    assert_eq!((checked_blocked.state, checked_blocked.outcome), (TaskState::Checked, Some(TaskOutcome::Blocked)));
+    let notes_after_block = outcome_notes_for(f1.id);
+    assert_eq!(notes_after_block.len(), 2, "must refresh in place without duplicates");
+    assert!(notes_after_block.iter().all(|m| m.read_at_ms.is_none() && m.body.contains("outcome blocked")));
+    assert_eq!(
+        (board.reread(dep1.id).unwrap().state, board.reread(dep2.id).unwrap().state),
+        (TaskState::Lined, TaskState::Lined)
+    );
+
+    // Chief re-checks F1 overriding to `success`: unread notices are retired and both dependents
+    // dispatch exactly once!
+    let checked_ok = board
+        .task_check_with_outcome(&chief, &project, f1.id, "Verified complete", Some(TaskOutcome::Success))
+        .unwrap();
+    assert_eq!((checked_ok.state, checked_ok.outcome), (TaskState::Checked, Some(TaskOutcome::Success)));
+    assert!(outcome_notes_for(f1.id).iter().all(|m| m.read_at_ms.is_some()));
+    assert_eq!(
+        (board.reread(dep1.id).unwrap().state, board.reread(dep2.id).unwrap().state),
+        (TaskState::Queued, TaskState::Queued)
+    );
+    assert_eq!(deliveries(&board, &project, &w1, &dep1).len(), 1);
+    assert_eq!(deliveries(&board, &project, &w2, &dep2).len(), 1);
+
+    // Second feature finished `blocked` -> rework clears outcome & retires unread notice;
+    // re-finishing as `success` releases dependent exactly once.
+    board.inbox(&l1, &project).unwrap();
+    let dep3 =
+        board.task_new_given_as(&chief, &project, "Dep 3", "After f_next.", "w3", None, &[f_next.id], None).unwrap();
+    board.task_finish_with_outcome(&l1, Some(f_next.id), "Blocked on spec", Some(TaskOutcome::Blocked)).unwrap();
+    assert_eq!(board.reread(dep3.id).unwrap().state, TaskState::Lined);
+    let f_next_notes = outcome_notes_for(f_next.id);
+    assert_eq!(f_next_notes.len(), 1);
+    assert!(f_next_notes[0].read_at_ms.is_none());
+
+    let reopened = board.rework(&chief, &project, f_next.id, "Spec clarified, finish it").unwrap();
+    assert_eq!((reopened.state, reopened.outcome), (TaskState::Reopened, None));
+    assert!(board.ledger().message(f_next_notes[0].id).unwrap().unwrap().read_at_ms.is_some());
+
+    let finished_ok = board.task_finish_with_outcome(&l1, Some(f_next.id), "Complete now", None).unwrap();
+    assert_eq!((finished_ok.state, finished_ok.outcome), (TaskState::Finished, Some(TaskOutcome::Success)));
+    assert_eq!(board.reread(dep3.id).unwrap().state, TaskState::Queued);
+    assert_eq!(deliveries(&board, &project, &w3, &dep3).len(), 1);
+}
+
+/// `TO-02`/`m-3576`: both single `task_delete` and batch `tasks_delete_finished` refuse deleting
+/// any `partial` or `blocked` task (`Finished` or `Checked`) while needed by an unfinished task,
+/// and allow deleting once the dependent edits away that need, cancels, or finishes.
+#[test]
+fn to02_delete_guard_blocks_partial_and_blocked_prerequisites_until_resolved() {
+    use cf_proto::TaskOutcome;
+
+    let (board, project, [l1, _l2, w1, _w2, _w3]) = two_leads_three_workers();
+    let you = Caller::Person;
+    let chief = board.caller(Some("p-chief")).unwrap();
+
+    // 1. Worker task accepted as `partial`
+    let p_partial = board.task_new_given(&chief, &project, "Partial", "Do.", "w1").unwrap();
+    board.inbox(&w1, &project).unwrap();
+    board.task_finish_with_outcome(&w1, Some(p_partial.id), "half", Some(TaskOutcome::Partial)).unwrap();
+    board.accepted_with_outcome(p_partial.id, None).unwrap();
+
+    // 2. Worker task accepted as `blocked`
+    let p_blocked = board.task_new_given(&chief, &project, "Blocked", "Do.", "w1").unwrap();
+    board.inbox(&w1, &project).unwrap();
+    board.task_finish_with_outcome(&w1, Some(p_blocked.id), "stuck", Some(TaskOutcome::Blocked)).unwrap();
+    board.accepted_with_outcome(p_blocked.id, None).unwrap();
+
+    // 3. Lead feature finished & checked as `partial` (`lead1` already holds `T-1` from fixture)
+    let p_lead = board.ledger().open_task_of(member_of(&l1).id).unwrap().unwrap();
+    board.task_finish_with_outcome(&l1, Some(p_lead.id), "partial feature", Some(TaskOutcome::Partial)).unwrap();
+    board.task_check_with_outcome(&chief, &project, p_lead.id, "checked partial", None).unwrap();
+
+    // 4. Worker task accepted as `success` (even with a Backlog dependent, success satisfies need!)
+    let p_success = board.task_new_given(&chief, &project, "Success", "Do.", "w1").unwrap();
+    board.inbox(&w1, &project).unwrap();
+    board.task_finish(&w1, Some(p_success.id), "all good").unwrap();
+    board.accepted(p_success.id).unwrap();
+
+    // Unfinished dependents: Lined for p_partial and p_blocked, Backlog for p_lead and p_success.
+    let dep_partial =
+        board.task_new_given_as(&chief, &project, "Dep partial", "Wait.", "w2", None, &[p_partial.id], None).unwrap();
+    let dep_blocked =
+        board.task_new_given_as(&chief, &project, "Dep blocked", "Wait.", "w3", None, &[p_blocked.id], None).unwrap();
+    let dep_lead = board.task_new_with_needs(&chief, &project, "Dep lead", "Wait.", &[p_lead.id], None).unwrap();
+    let _dep_success = board.task_new_with_needs(&chief, &project, "Dep ok", "Ok.", &[p_success.id], None).unwrap();
+
+    // Single `task_delete` MUST refuse all three non-success prerequisites with exact reason!
+    for (prereq, dep) in [(&p_partial, &dep_partial), (&p_blocked, &dep_blocked), (&p_lead, &dep_lead)] {
+        let err = board.task_delete(&you, &project, prereq.id).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("cannot delete {}: needed by unfinished {}", task_label(prereq.id), task_label(dep.id))
+        );
+    }
+
+    // Batch `tasks_delete_finished` MUST delete `p_success` and keep all three non-success prereqs!
+    let (deleted, kept) = board.tasks_delete_finished(&you, &project).unwrap();
+    assert_eq!(deleted, vec![p_success.id]);
+    assert_eq!(
+        kept,
+        vec![
+            cf_proto::KeptTask {
+                id: task_label(p_lead.id),
+                why: format!("needed by unfinished {}", task_label(dep_lead.id)),
+            },
+            cf_proto::KeptTask {
+                id: task_label(p_partial.id),
+                why: format!("needed by unfinished {}", task_label(dep_partial.id)),
+            },
+            cf_proto::KeptTask {
+                id: task_label(p_blocked.id),
+                why: format!("needed by unfinished {}", task_label(dep_blocked.id)),
+            },
+        ]
+    );
+
+    // 1. Edit dep_partial to drop p_partial -> single `task_delete` on p_partial now succeeds!
+    board.task_edit(&chief, &project, dep_partial.id, None, Some(&[])).unwrap();
+    assert_eq!(board.task_delete(&you, &project, p_partial.id).unwrap(), task_label(p_partial.id));
+
+    // 2. Cancel dep_blocked -> `tasks_delete_finished` deletes p_blocked (and cancelled dep_blocked)!
+    board.task_cancel(&chief, &project, dep_blocked.id, None).unwrap();
+    let (deleted, kept) = board.tasks_delete_finished(&you, &project).unwrap();
+    assert!(deleted.contains(&p_blocked.id) && deleted.contains(&dep_blocked.id), "{deleted:?}");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].id, task_label(p_lead.id));
+
+    // 3. Check p_lead with `--outcome success` -> p_lead now satisfies need, single delete succeeds!
+    board.task_check_with_outcome(&chief, &project, p_lead.id, "now ok", Some(TaskOutcome::Success)).unwrap();
+    assert_eq!(board.task_delete(&you, &project, p_lead.id).unwrap(), task_label(p_lead.id));
+}
+
+/// `T-1155`: lowering a Lead feature's outcome via `task check --outcome partial|blocked` AFTER a
+/// dependent is already `Working` emits zero false held-notices, leaves `outcome_needs` and
+/// `cancelled_needs` empty on the already-started dependent, while `finished_task_keep_reason`
+/// still refuses deleting the lowered prerequisite while the dependent is unfinished.
+#[test]
+fn to02_lowering_lead_feature_outcome_after_dependent_started_skips_held_notice_and_outcome_needs() {
+    use cf_proto::{OutcomeNeed, TaskOutcome};
+
+    let (board, project, [l1, _l2, w1, _w2, _w3]) = two_leads_three_workers();
+    let you = Caller::Person;
+    let chief = board.caller(Some("p-chief")).unwrap();
+    let outcome_notes_for = |tid: i64| -> Vec<Message> {
+        board.ledger().task_messages(tid).unwrap().into_iter().filter(Board::is_outcome_note).collect()
+    };
+    let same_view = |task_id: i64| {
+        let now = board.reread(task_id).unwrap();
+        let alone = board.task_view(&now).unwrap();
+        let all = board.ledger().tasks(project.id).unwrap();
+        let batched = board.task_views(project.id, &all).unwrap();
+        assert_eq!(batched.iter().find(|v| v.id == alone.id), Some(&alone));
+        alone
+    };
+
+    // Lead1 finishes feature F1 (`T-1`) as `success`, releasing dependent `dep_working` onto `w1`.
+    let f1 = board.ledger().open_task_of(member_of(&l1).id).unwrap().unwrap();
+    let dep_working =
+        board.task_new_given_as(&chief, &project, "Working dep", "After F1.", "w1", None, &[f1.id], None).unwrap();
+    assert_eq!(dep_working.state, TaskState::Lined);
+
+    let finished = board.task_finish(&l1, Some(f1.id), "Shipped").unwrap();
+    assert_eq!((finished.state, finished.outcome), (TaskState::Finished, Some(TaskOutcome::Success)));
+    assert_eq!(board.reread(dep_working.id).unwrap().state, TaskState::Queued);
+    board.inbox(&w1, &project).unwrap();
+    assert_eq!(board.reread(dep_working.id).unwrap().state, TaskState::Working);
+
+    // Lower F1's outcome to `partial`, then `blocked` via `task check`.
+    for outcome in [TaskOutcome::Partial, TaskOutcome::Blocked] {
+        let checked = board.task_check_with_outcome(&chief, &project, f1.id, "Found gap", Some(outcome)).unwrap();
+        assert_eq!((checked.state, checked.outcome), (TaskState::Checked, Some(outcome)));
+
+        // Zero false held-notice for the already-Working dependent.
+        assert!(outcome_notes_for(f1.id).is_empty(), "{outcome:?}: unexpected outcome-held notice");
+        // Empty `outcome_needs` and `cancelled_needs` on the already-Working dependent.
+        let view = same_view(dep_working.id);
+        assert!(view.outcome_needs.is_empty(), "{outcome:?}: {:?}", view.outcome_needs);
+        assert!(view.cancelled_needs.is_empty(), "{outcome:?}: {:?}", view.cancelled_needs);
+
+        // `finished_task_keep_reason` MUST still refuse deleting F1 while `dep_working` is unfinished (`m-3576`).
+        let expected_why = format!("needed by unfinished {}", task_label(dep_working.id));
+        let err = board.task_delete(&you, &project, f1.id).unwrap_err();
+        assert_eq!(err.to_string(), format!("cannot delete {}: {expected_why}", task_label(f1.id)));
+        let (deleted, kept) = board.tasks_delete_finished(&you, &project).unwrap();
+        assert!(deleted.is_empty(), "{outcome:?}: {deleted:?}");
+        assert_eq!(kept, vec![cf_proto::KeptTask { id: task_label(f1.id), why: expected_why }]);
+    }
+
+    // Adding a pre-dispatch `Lined` dependent alongside `dep_working` and re-checking as `partial`
+    // notifies ONLY about the pre-dispatch `Lined` dependent (never naming `dep_working`) and
+    // populates `outcome_needs` ONLY on the `Lined` dependent.
+    let dep_lined =
+        board.task_new_given_as(&chief, &project, "Lined dep", "Also after F1.", "w2", None, &[f1.id], None).unwrap();
+    assert_eq!(dep_lined.state, TaskState::Lined);
+    board.task_check_with_outcome(&chief, &project, f1.id, "Still partial", Some(TaskOutcome::Partial)).unwrap();
+
+    let notes = outcome_notes_for(f1.id);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(
+        notes[0].body,
+        text::outcome_still_needed_body(&task_label(f1.id), TaskOutcome::Partial, &[task_label(dep_lined.id)])
+    );
+    assert!(same_view(dep_working.id).outcome_needs.is_empty());
+    assert_eq!(
+        same_view(dep_lined.id).outcome_needs,
+        vec![OutcomeNeed { id: task_label(f1.id), outcome: TaskOutcome::Partial }]
+    );
+
+    // Cancelling `dep_lined` retires the unread outcome-held notice even while `dep_working` stays `Working`.
+    board.task_cancel(&chief, &project, dep_lined.id, None).unwrap();
+    assert!(board.ledger().message(notes[0].id).unwrap().unwrap().read_at_ms.is_some());
+    assert!(board.inbox(&chief, &project).unwrap().iter().all(|m| m.id != notes[0].id));
+}
+
+/// `T-1155`: `--after` on an already-finished `partial` or `blocked` task starts immediately (does
+/// not implicitly inject `prev.id` into `needs`), while an explicit `--needs <prev>` still holds it
+/// in `Lined` and `task_delete` still refuses deleting `prev` while the continuation is unfinished.
+#[test]
+fn to02_task_new_after_partial_or_blocked_starts_immediately_while_explicit_needs_holds_and_delete_guards() {
+    use cf_proto::{OutcomeNeed, TaskOutcome};
+
+    let (board, project, [_l1, _l2, w1, w2, _w3]) = two_leads_three_workers();
+    let you = Caller::Person;
+    let chief = board.caller(Some("p-chief")).unwrap();
+
+    for (outcome, worker_name, worker) in [(TaskOutcome::Partial, "w1", &w1), (TaskOutcome::Blocked, "w2", &w2)] {
+        let prev = board.task_new_given(&chief, &project, "First pass", "Try it.", worker_name).unwrap();
+        board.inbox(worker, &project).unwrap();
+        board.task_finish_with_outcome(worker, Some(prev.id), "Stopped short", Some(outcome)).unwrap();
+        let finished = board.accepted_with_outcome(prev.id, None).unwrap();
+        assert_eq!((finished.state, finished.outcome), (TaskState::Finished, Some(outcome)));
+
+        // Natural follow-up `--after <prev>` without explicit `--needs <prev>` starts immediately.
+        let cont = board
+            .task_new_after(&chief, &project, "Finish the rest", "Complete it.", prev.id, None, &[], None)
+            .unwrap();
+        assert_eq!(
+            (cont.state, cont.assignee, cont.continue_from_task_id),
+            (TaskState::Queued, Some(member_of(worker).id), Some(prev.id)),
+            "{outcome:?}: continuation should start immediately on {worker_name}"
+        );
+        assert!(board.ledger().task_dependencies_of(cont.id).unwrap().is_empty());
+        assert_eq!(deliveries(&board, &project, worker, &cont).len(), 1);
+
+        // `task_delete` MUST still refuse deleting `prev` while the continuation is unfinished.
+        let err = board.task_delete(&you, &project, prev.id).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("cannot delete {}: pending continuation by {}", task_label(prev.id), task_label(cont.id))
+        );
+
+        // Finish and accept `cont` so `worker_name` is free again.
+        board.inbox(worker, &project).unwrap();
+        board.task_finish(worker, Some(cont.id), "All done").unwrap();
+        board.accepted(cont.id).unwrap();
+
+        // Explicit `--needs <prev>` alongside `--after <prev>` still holds the task in `Lined`.
+        let held =
+            board.task_new_after(&chief, &project, "Needs prev", "Wait.", prev.id, None, &[prev.id], None).unwrap();
+        assert_eq!(
+            (held.state, held.assignee, held.continue_from_task_id),
+            (TaskState::Lined, Some(member_of(worker).id), Some(prev.id)),
+            "{outcome:?}: explicit --needs must still hold in Lined"
+        );
+        assert_eq!(board.ledger().task_dependencies_of(held.id).unwrap(), vec![prev.id]);
+        assert!(deliveries(&board, &project, worker, &held).is_empty());
+        assert_eq!(
+            board.task_view(&held).unwrap().outcome_needs,
+            vec![OutcomeNeed { id: task_label(prev.id), outcome }]
+        );
+
+        board.task_cancel(&chief, &project, held.id, None).unwrap();
+        assert_eq!(board.task_delete(&you, &project, prev.id).unwrap(), task_label(prev.id));
+    }
+}

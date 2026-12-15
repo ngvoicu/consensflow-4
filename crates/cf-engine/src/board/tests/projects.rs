@@ -71,7 +71,7 @@ fn own_hands_turned_off_names_the_spec_folder_only_while_specs_are_on() {
 
 #[test]
 fn a_coordinator_is_told_only_of_the_roles_its_team_holds_and_when_to_ask_for_each() {
-    let held = [MemberRole::Chief, MemberRole::Worker, MemberRole::Researcher, MemberRole::Integrator];
+    let held = [MemberRole::Chief, MemberRole::Worker, MemberRole::Advisor, MemberRole::Tester];
     let available = |brief: &str| -> Vec<String> {
         let at = brief.find("## Available roles\n").expect("an available roles section");
         let section = &brief[at + "## Available roles\n".len()..];
@@ -84,10 +84,9 @@ fn a_coordinator_is_told_only_of_the_roles_its_team_holds_and_when_to_ask_for_ea
             available(&brief),
             [
                 "- Worker — General implementation, bug fixes, integration, scripts and documentation.",
-                "- Researcher — Read-only investigation across code, documentation and the web, returning sourced \
-                 findings.",
-                "- Integrator — Combining accepted work, resolving conflicts and running the project's checks without \
-                 changing product behavior.",
+                "- Advisor — Research and investigation across codebases, documentation and external sources. \
+                 Independent opinions, critical analysis, evaluation of alternatives and recommendations.",
+                "- Tester — Test design, implementation, execution, regression testing and bug reproduction.",
             ],
             "{brief}"
         );

@@ -2,7 +2,7 @@ use cf_ledger::{
     HandoffOutcome, Member, Message, NewMessage, Party, Project, Refusal, RefusalCoverage, Route, StopRun, Task,
 };
 use cf_proto::board::task_label;
-use cf_proto::{MemberRole, MessageKind, TaskState, Tier, Withheld};
+use cf_proto::{MemberRole, MessageKind, TaskOutcome, TaskState, Tier, Withheld};
 
 use super::{refused, state_word, Board, BoardError, Caller};
 use crate::delivery::GaveUp;
@@ -320,8 +320,8 @@ impl Board {
                 }
                 let now = self.now();
                 for dropped in before.into_iter().filter(|id| !needs.contains(id)) {
-                    if self.ledger.task(dropped)?.is_some_and(|t| t.state == TaskState::Cancelled) {
-                        self.refresh_cancel_notes_about(dropped, now)?;
+                    if self.ledger.task(dropped)?.is_some_and(Self::is_held_prereq) {
+                        self.refresh_held_notes_about(dropped, now)?;
                     }
                 }
                 if task.state == TaskState::Lined {
@@ -464,8 +464,9 @@ impl Board {
     /// A task written to continue an earlier task's archived worker session (`--after <T-n>`, `A2-04`).
     /// Validates `after_task_id` is in this project, not cancelled, and held by an active taking
     /// member matching any requested `role`, or (itself, or the task it continues) still waiting in
-    /// line for a taking role's slot; auto-serializes via `needs` (adding `after_task_id` plus any
-    /// unfinished task already continuing from it) and dispatches through the unified slot scheduler.
+    /// line for a taking role's slot; auto-serializes via `needs` (adding `after_task_id` — unless
+    /// already finished/checked with a `partial` or `blocked` outcome — plus any unfinished task
+    /// already continuing from it) and dispatches through the unified slot scheduler.
     /// One after a task nobody holds yet waits, nobody's, until that task is accepted: it then
     /// follows whoever ran it ([`Board::accepted`]). `for_feature`: as [`Board::task_new_with_needs`].
     #[allow(clippy::too_many_arguments, reason = "follow-up task creation parameters")]
@@ -495,7 +496,9 @@ impl Board {
             // Nobody's yet, waiting after a routed task in line: the task its session comes from.
             let source = self.session_from(project, prev.clone())?;
             let mut all_needs: Vec<i64> = needs.to_vec();
-            if !all_needs.contains(&prev.id) {
+            let prev_finished_short =
+                matches!(prev.state, TaskState::Finished | TaskState::Checked) && !prev.satisfies_need();
+            if !prev_finished_short && !all_needs.contains(&prev.id) {
                 all_needs.push(prev.id);
             }
             let continuing = self.ledger.tasks_continuing_from(project.id, prev.id)?;
@@ -994,7 +997,7 @@ impl Board {
             MemberRole::Counsel => {
                 return refused("a task cannot be given to Counsel: Counsel is the person's read-only advisor")
             }
-            // A worker, frontend, architect, researcher, advisor, reviewer, tester, integrator, or designer.
+            // A role that takes tasks.
             _ => {}
         }
         // Moved to the line it is in already: it keeps its place.
@@ -1148,7 +1151,7 @@ impl Board {
         let require_told = match proof {
             ExhaustedDispatch::Telling(GaveUp::Stuck | GaveUp::NotRead) | ExhaustedDispatch::StartFailed => true,
             ExhaustedDispatch::BoardLink => false,
-            ExhaustedDispatch::Telling(GaveUp::Stopped | GaveUp::NotStarted) => {
+            ExhaustedDispatch::Telling(GaveUp::Stopped | GaveUp::NotStarted | GaveUp::Unconfirmed) => {
                 return refused(format!("{label} does not have a live telling exhaustion proof"));
             }
         };
@@ -1315,6 +1318,7 @@ impl Board {
                 }
             }
             self.ledger.conversation_archive_one(holder.id, task.id, now, false)?;
+            self.ledger.reminder_clear(holder.id, Some(task.id))?;
             if task.route.is_some() {
                 self.ledger.task_set_route(task.id, None)?;
             }
@@ -1408,6 +1412,9 @@ impl Board {
             if self.ledger.task_refusal(task.id)?.is_some_and(|fact| matches!(fact.coverage, RefusalCoverage::Moved(_)))
             {
                 self.ledger.task_refusals_end(task.id)?;
+            }
+            if let Some(prev) = current.assignee.filter(|&prev| prev != member.id) {
+                self.ledger.reminder_clear(prev, Some(task.id))?;
             }
             if task.route.is_some() {
                 self.ledger.task_set_route(task.id, None)?;
@@ -1530,11 +1537,29 @@ impl Board {
     /// A member reports its task's result. The result goes to the Chief, or to the person when
     /// the project has no Chief.
     pub fn task_finish(&self, caller: &Caller, task_id: Option<i64>, result: &str) -> Result<Task, BoardError> {
-        // One change: kept whole, or not at all.
-        self.ledger.atomic(|| self.task_finish_as_one(caller, task_id, result))
+        self.task_finish_with_outcome(caller, task_id, result, None)
     }
 
-    fn task_finish_as_one(&self, caller: &Caller, task_id: Option<i64>, result: &str) -> Result<Task, BoardError> {
+    /// [`Board::task_finish`], recording an explicit structured execution outcome (`TO-02`;
+    /// defaults to [`TaskOutcome::Success`] when `None`). Never infers outcome from `result`.
+    pub fn task_finish_with_outcome(
+        &self,
+        caller: &Caller,
+        task_id: Option<i64>,
+        result: &str,
+        outcome: Option<TaskOutcome>,
+    ) -> Result<Task, BoardError> {
+        // One change: kept whole, or not at all.
+        self.ledger.atomic(|| self.task_finish_as_one(caller, task_id, result, outcome))
+    }
+
+    fn task_finish_as_one(
+        &self,
+        caller: &Caller,
+        task_id: Option<i64>,
+        result: &str,
+        outcome: Option<TaskOutcome>,
+    ) -> Result<Task, BoardError> {
         let Caller::Member(member) = caller else {
             return refused("a task is finished by the team member that holds it");
         };
@@ -1597,13 +1622,15 @@ impl Board {
         // is never swallowed silently (`T-132 #1`).
         let nudge_ids: Vec<i64> = task_unread.iter().filter(|m| m.kind == MessageKind::Nudge).map(|m| m.id).collect();
         self.ledger.mark_read(&nudge_ids, now)?;
+        let recorded_outcome = outcome.unwrap_or(TaskOutcome::Success);
         self.ledger.task_set_result(task.id, result.trim(), now)?;
+        self.ledger.task_set_outcome(task.id, Some(recorded_outcome), now)?;
         // A coordinator's explicit finish is the feature's: it is finished, and the coordinator
         // is free for its next at once. A worker's is a report, for whoever gave it to accept.
         let reported = if is_feature { TaskState::Finished } else { TaskState::Done };
         self.ledger.task_set_state(task.id, reported, now)?;
         if is_feature {
-            self.refresh_cancel_notes(&[&task], now)?;
+            self.refresh_held_notes(&[&task], now)?;
             // Nobody is brought a question about it any more: its asker is done with it (`T-378`).
             self.ledger.mark_task_questions_read_by_members(task.id, now)?;
         }
@@ -1620,16 +1647,26 @@ impl Board {
                 task_id: Some(task.id),
                 kind: MessageKind::Result,
                 body: &if is_feature {
-                    text::feature_result_body(&task_label(task.id), &member.name, result.trim())
+                    text::feature_result_body_with_outcome(
+                        &task_label(task.id),
+                        &member.name,
+                        result.trim(),
+                        recorded_outcome,
+                    )
                 } else {
-                    text::result_body(&task_label(task.id), result.trim())
+                    text::result_body_with_outcome(&task_label(task.id), result.trim(), recorded_outcome)
                 },
                 reply_to: None,
             },
             now,
         )?;
         if is_feature {
-            self.release_unblocked_dependents(task.id)?;
+            if recorded_outcome == TaskOutcome::Success {
+                self.refresh_held_notes_about(task.id, now)?;
+                self.release_unblocked_dependents(task.id)?;
+            } else {
+                self.notify_outcome_held(&task, recorded_outcome, true, now)?;
+            }
             self.dispatch_all_free_slots(task.project_id)?;
         }
         self.reread(task.id)
@@ -1668,8 +1705,22 @@ impl Board {
     /// tells the user itself, in its own terminal. A check by whoever made the change is not
     /// independent: the lead's own feature is not its to check.
     pub fn task_check(&self, caller: &Caller, project: &Project, task_id: i64, what: &str) -> Result<Task, BoardError> {
+        self.task_check_with_outcome(caller, project, task_id, what, None)
+    }
+
+    /// [`Board::task_check`], optionally confirming or overriding the feature's execution outcome
+    /// (`TO-02`). Leaving `outcome` `None` preserves what the lead reported (defaulting legacy
+    /// `None` to [`TaskOutcome::Success`]).
+    pub fn task_check_with_outcome(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        task_id: i64,
+        what: &str,
+        outcome: Option<TaskOutcome>,
+    ) -> Result<Task, BoardError> {
         // One change: kept whole, or not at all.
-        self.ledger.atomic(|| self.task_check_as_one(caller, project, task_id, what))
+        self.ledger.atomic(|| self.task_check_as_one(caller, project, task_id, what, outcome))
     }
 
     fn task_check_as_one(
@@ -1678,6 +1729,7 @@ impl Board {
         project: &Project,
         task_id: i64,
         what: &str,
+        outcome: Option<TaskOutcome>,
     ) -> Result<Task, BoardError> {
         self.lead(caller, project, "check a feature")?;
         let task = self.task_in(project, task_id)?;
@@ -1697,11 +1749,20 @@ impl Board {
             return refused("say what you verified yourself, and how");
         }
         let now = self.now();
+        let prev_outcome = task.effective_outcome();
+        let final_outcome = outcome.unwrap_or(prev_outcome);
+        self.ledger.task_set_outcome(task.id, Some(final_outcome), now)?;
         self.ledger.task_set_check(task.id, Some((what, caller.party())), now)?;
         self.ledger.task_set_state(task.id, TaskState::Checked, now)?;
-        self.refresh_cancel_notes(&[&task], now)?;
+        self.refresh_held_notes(&[&task], now)?;
         self.ledger.mark_task_questions_read_by_members(task.id, now)?;
-        self.release_unblocked_dependents(task.id)?;
+        if final_outcome == TaskOutcome::Success {
+            self.refresh_held_notes_about(task.id, now)?;
+            self.release_unblocked_dependents(task.id)?;
+            self.dispatch_all_free_slots(task.project_id)?;
+        } else {
+            self.notify_outcome_held(&task, final_outcome, prev_outcome != final_outcome, now)?;
+        }
         self.reread(task.id)
     }
 
@@ -1737,8 +1798,15 @@ impl Board {
 
     /// Records that a task's result was accepted: the task is finished.
     pub fn accepted(&self, task_id: i64) -> Result<Task, BoardError> {
+        self.accepted_with_outcome(task_id, None)
+    }
+
+    /// [`Board::accepted`], optionally confirming or overriding the worker's reported outcome
+    /// (`TO-02`). Leaving `outcome` `None` preserves what the worker reported (defaulting legacy
+    /// `None` to [`TaskOutcome::Success`]).
+    pub fn accepted_with_outcome(&self, task_id: i64, outcome: Option<TaskOutcome>) -> Result<Task, BoardError> {
         // One change: kept whole, or not at all.
-        self.ledger.atomic(|| self.accepted_as_one(task_id))
+        self.ledger.atomic(|| self.accepted_as_one(task_id, outcome))
     }
 
     /// Ending the work also ends its operation and any reserved reply. Its
@@ -1751,20 +1819,24 @@ impl Board {
         Ok(())
     }
 
-    fn accepted_as_one(&self, task_id: i64) -> Result<Task, BoardError> {
+    fn accepted_as_one(&self, task_id: i64, outcome: Option<TaskOutcome>) -> Result<Task, BoardError> {
         let now = self.now();
         self.end_task_attempt(task_id)?;
+        let before = self.reread(task_id)?;
+        let final_outcome = outcome.unwrap_or_else(|| before.effective_outcome());
+        self.ledger.task_set_outcome(task_id, Some(final_outcome), now)?;
         self.ledger.task_set_state(task_id, TaskState::Finished, now)?;
         // Nobody is brought a question about it any more: its asker is done with it (`T-378`).
         self.ledger.mark_task_questions_read_by_members(task_id, now)?;
         // Archive the task's conversation in `earlier_conversations` for `--after` reuse and Worker History (`A2-04`).
         self.ledger.conversation_archive_for_task(task_id, now, false)?;
         let task = self.reread(task_id)?;
-        self.refresh_cancel_notes(&[&task], now)?;
+        self.refresh_held_notes(&[&task], now)?;
         // Clear any leftover unread messages scoped to this accepted task so they never linger in
         // `unread` counts or leak into a subsequent task's terminal (`A1`).
         if let Some(assignee) = task.assignee {
             self.ledger.mark_task_messages_read(assignee, task.id, now)?;
+            self.ledger.reminder_clear(assignee, Some(task.id))?;
             // What waits to continue it follows whoever ran it last, a backup it moved to included:
             // that member's archived session is the one continued (`A2-04`).
             if self.ledger.member(assignee)?.is_some_and(|runner| !runner.left) {
@@ -1775,8 +1847,14 @@ impl Board {
                 }
             }
         }
-        // Unblock any dependents first, then sweep free slots once in global FIFO order (`A2-01`).
-        self.release_unblocked_dependents(task_id)?;
+        // Release dependents only on Success; hold and notify owners on Partial/Blocked (`TO-02`).
+        // Always sweep free slots in FIFO order so unrelated lined tasks still dispatch.
+        if final_outcome == TaskOutcome::Success {
+            self.refresh_held_notes_about(task.id, now)?;
+            self.release_unblocked_dependents(task_id)?;
+        } else {
+            self.notify_outcome_held(&task, final_outcome, true, now)?;
+        }
         self.dispatch_all_free_slots(task.project_id)?;
         Ok(task)
     }
@@ -1815,6 +1893,7 @@ impl Board {
             return refused("say what to change");
         }
         let now = self.now();
+        self.ledger.task_set_outcome(task.id, None, now)?;
         let body = match &lead {
             Some(lead) => {
                 // Out of its hand: the feature the lead holds now stays as it is.
@@ -1828,6 +1907,7 @@ impl Board {
                 text::rework_body(&label, note.trim())
             }
         };
+        self.refresh_held_notes_about(task.id, now)?;
         self.new_round(task.id)?;
         self.send(
             &NewMessage {
@@ -1893,6 +1973,10 @@ impl Board {
         Ok(scope)
     }
 
+    fn is_held_prereq(task: Task) -> bool {
+        matches!(task.state, TaskState::Finished | TaskState::Checked | TaskState::Cancelled) && !task.satisfies_need()
+    }
+
     pub(super) fn waiting_dependents(&self, task_id: i64) -> Result<Vec<String>, BoardError> {
         let mut waiting = Vec::new();
         for id in self.ledger.task_dependents_of(task_id)? {
@@ -1905,47 +1989,152 @@ impl Board {
         Ok(waiting)
     }
 
-    /// Update an unread warning in place, including the copy being delivered. Return false
-    /// when nobody still waits and the warning is retired instead.
-    pub(super) fn refresh_cancel_note(&self, msg: &mut Message, now: u64) -> Result<bool, BoardError> {
-        if msg.read_at_ms.is_some() || !Self::is_cancel_note(msg) {
-            return Ok(true);
-        }
-        if let Some(id) = msg.task_id {
-            let waiting = self.waiting_dependents(id)?;
-            if !waiting.is_empty() {
-                let body = text::cancelled_still_needed_body(&task_label(id), &waiting);
-                if msg.body != body {
-                    self.ledger.message_set_body(msg.id, &body)?;
-                    msg.body = body;
-                }
-                return Ok(true);
+    /// Pre-dispatch (`Backlog` or `Lined`) dependents of `task_id` grouped by each dependent's
+    /// owner, in deterministic order.
+    fn waiting_dependents_by_owner(&self, task_id: i64) -> Result<Vec<(Party, Vec<String>)>, BoardError> {
+        let mut groups: Vec<(Party, Vec<String>)> = Vec::new();
+        for id in self.ledger.task_dependents_of(task_id)? {
+            let Some(dep) = self.ledger.task(id)? else { continue };
+            if !matches!(dep.state, TaskState::Backlog | TaskState::Lined) {
+                continue;
+            }
+            let owner = self.owner_of(&dep)?;
+            let label = task_label(dep.id);
+            if let Some((_, list)) = groups.iter_mut().find(|(who, _)| *who == owner) {
+                list.push(label);
+            } else {
+                groups.push((owner, vec![label]));
             }
         }
-        self.ledger.mark_read(&[msg.id], now)?;
-        Ok(false)
+        Ok(groups)
     }
 
-    /// The tasks in `newly` have just finished, been checked or been cancelled. Update
-    /// each cancelled prerequisite's warning once, even if handed over to another owner.
-    fn refresh_cancel_notes(&self, newly: &[&Task], now: u64) -> Result<(), BoardError> {
+    /// Pre-dispatch (`Backlog` or `Lined`) dependents of `task_id` owned by `owner`, ordered by
+    /// task id.
+    pub(super) fn waiting_dependents_for_owner(&self, task_id: i64, owner: Party) -> Result<Vec<String>, BoardError> {
+        let mut waiting = Vec::new();
+        for id in self.ledger.task_dependents_of(task_id)? {
+            let Some(dep) = self.ledger.task(id)? else { continue };
+            if !matches!(dep.state, TaskState::Backlog | TaskState::Lined) {
+                continue;
+            }
+            if self.owner_of(&dep)? == owner {
+                waiting.push(task_label(dep.id));
+            }
+        }
+        Ok(waiting)
+    }
+
+    /// Update an unread held-prerequisite warning (cancelled or non-success outcome) in place,
+    /// including the copy being delivered. Return false when nothing still waits or the
+    /// prerequisite no longer holds dependents, and the warning is retired instead.
+    pub(super) fn refresh_held_note(&self, msg: &mut Message, now: u64) -> Result<bool, BoardError> {
+        if msg.read_at_ms.is_some() {
+            return Ok(true);
+        }
+        if Self::is_cancel_note(msg) {
+            if let Some(id) = msg.task_id {
+                let waiting = self.waiting_dependents(id)?;
+                if !waiting.is_empty() {
+                    let body = text::cancelled_still_needed_body(&task_label(id), &waiting);
+                    if msg.body != body {
+                        self.ledger.message_set_body(msg.id, &body)?;
+                        msg.body = body;
+                    }
+                    return Ok(true);
+                }
+            }
+            self.ledger.mark_read(&[msg.id], now)?;
+            return Ok(false);
+        }
+        if Self::is_outcome_note(msg) {
+            if let Some(id) = msg.task_id {
+                if let Some(prereq) = self.ledger.task(id)? {
+                    let outcome = prereq.effective_outcome();
+                    if matches!(prereq.state, TaskState::Finished | TaskState::Checked)
+                        && outcome != TaskOutcome::Success
+                    {
+                        let waiting = self.waiting_dependents_for_owner(id, msg.to)?;
+                        if !waiting.is_empty() {
+                            let body = text::outcome_still_needed_body(&task_label(id), outcome, &waiting);
+                            if msg.body != body {
+                                self.ledger.message_set_body(msg.id, &body)?;
+                                msg.body = body;
+                            }
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+            self.ledger.mark_read(&[msg.id], now)?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// The tasks in `newly` have just finished, been checked or been cancelled. Update each
+    /// held prerequisite's warning (cancelled or non-success outcome) once.
+    fn refresh_held_notes(&self, newly: &[&Task], now: u64) -> Result<(), BoardError> {
         let mut seen: std::collections::HashSet<_> = newly.iter().map(|one| one.id).collect();
         for one in newly {
             for id in self.ledger.task_dependencies_of(one.id)? {
-                if !seen.insert(id) || !self.ledger.task(id)?.is_some_and(|t| t.state == TaskState::Cancelled) {
+                if !seen.insert(id) || !self.ledger.task(id)?.is_some_and(Self::is_held_prereq) {
                     continue;
                 }
-                self.refresh_cancel_notes_about(id, now)?;
+                self.refresh_held_notes_about(id, now)?;
             }
         }
         Ok(())
     }
 
-    /// Each unread warning that cancelled `cancelled_id` is still needed, written again for what
-    /// waits on it now, or retired once nothing does.
-    fn refresh_cancel_notes_about(&self, cancelled_id: i64, now: u64) -> Result<(), BoardError> {
-        for mut msg in self.ledger.task_messages(cancelled_id)? {
-            self.refresh_cancel_note(&mut msg, now)?;
+    /// Each unread held-prerequisite warning for `prereq_id`, written again for what waits on it
+    /// now, or retired once nothing does or the prerequisite is no longer holding dependents.
+    fn refresh_held_notes_about(&self, prereq_id: i64, now: u64) -> Result<(), BoardError> {
+        for mut msg in self.ledger.task_messages(prereq_id)? {
+            self.refresh_held_note(&mut msg, now)?;
+        }
+        Ok(())
+    }
+
+    /// Ensures the owner(s) of any pre-dispatch dependents waiting on `prereq` (finished/checked
+    /// with non-success `outcome`) hold an up-to-date durable notice (`TO-02`). Refreshes any
+    /// existing unread notice in place; sends a fresh one when none is unread (unless
+    /// `!always_notify` and the latest notice to that owner already carries the same body).
+    fn notify_outcome_held(
+        &self,
+        prereq: &Task,
+        outcome: TaskOutcome,
+        always_notify: bool,
+        now: u64,
+    ) -> Result<(), BoardError> {
+        self.refresh_held_notes_about(prereq.id, now)?;
+        let existing = self.ledger.task_messages(prereq.id)?;
+        let label = task_label(prereq.id);
+        for (owner, waiting) in self.waiting_dependents_by_owner(prereq.id)? {
+            let body = text::outcome_still_needed_body(&label, outcome, &waiting);
+            let has_unread =
+                existing.iter().any(|m| m.to == owner && m.read_at_ms.is_none() && Self::is_outcome_note(m));
+            if has_unread {
+                continue;
+            }
+            if !always_notify {
+                let latest = existing.iter().rev().find(|m| m.to == owner && Self::is_outcome_note(m));
+                if latest.is_some_and(|m| m.body == body) {
+                    continue;
+                }
+            }
+            self.send(
+                &NewMessage {
+                    project_id: prereq.project_id,
+                    to: owner,
+                    from: Party::Board,
+                    task_id: Some(prereq.id),
+                    kind: MessageKind::Note,
+                    body: &body,
+                    reply_to: None,
+                },
+                now,
+            )?;
         }
         Ok(())
     }
@@ -1998,11 +2187,14 @@ impl Board {
         let newly: Vec<&Task> = (!before).then_some(&task).into_iter().chain(&cascaded).collect();
         // Nothing of them waits to be read by a team member, before the notes below are written.
         for one in &newly {
+            self.ledger.task_set_outcome(one.id, None, now)?;
             self.end_task_attempt(one.id)?;
             self.ledger.conversation_archive_for_task(one.id, now, true)?;
             self.ledger.mark_task_messages_read_by_members(one.id, now)?;
+            self.refresh_held_notes_about(one.id, now)?;
+            self.ledger.reminder_clear_for_task(one.id)?;
         }
-        self.refresh_cancel_notes(&newly, now)?;
+        self.refresh_held_notes(&newly, now)?;
         // Tell the owner when a cancelled task still blocks `--needs` dependents (`A2-01`).
         for one in &newly {
             let waiting_deps = self.waiting_dependents(one.id)?;
@@ -2054,14 +2246,15 @@ impl Board {
     }
 
     /// Whether a terminal task (`finished`, `checked`, or `cancelled`) must stay on the board
-    /// because an unfinished task still references it.
+    /// because an unfinished task still references it (`m-3576`: cancelled, partial, or blocked
+    /// prerequisites cannot be deleted while needed by an unfinished task).
     fn finished_task_keep_reason(
         task: &Task,
         all_tasks: &[Task],
         deps_by_needed: &std::collections::HashMap<i64, Vec<i64>>,
     ) -> Option<String> {
         let is_terminal = |s: TaskState| matches!(s, TaskState::Finished | TaskState::Checked | TaskState::Cancelled);
-        if task.state == TaskState::Cancelled {
+        if !task.satisfies_need() {
             if let Some(dependents) = deps_by_needed.get(&task.id) {
                 let mut waiting_ids: Vec<i64> = dependents
                     .iter()

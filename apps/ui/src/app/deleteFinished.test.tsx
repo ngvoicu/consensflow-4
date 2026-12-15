@@ -119,6 +119,53 @@ describe("finishedTaskKeepReason", () => {
     const ancestor = task("T-1", "finished");
     expect(finishedTaskKeepReason(ancestor, [ancestor, task("T-2", state, { continueFrom: "T-1" })])).toBeNull();
   });
+
+  // TO-03: a finished or checked task that came out short of a success holds what needs it, as a
+  // cancelled one does. Deleting it would drop the need, and its dependent would start.
+  const SHORT = [
+    ["finished", "partial"],
+    ["finished", "blocked"],
+    ["checked", "partial"],
+    ["checked", "blocked"],
+  ] as const;
+
+  it.each(SHORT)("keeps a %s task that came out %s while unfinished tasks need it, named in their order", (state, outcome) => {
+    const held = task("T-1", state, { outcome });
+    const all = [held, task("T-10", "lined", { needs: ["T-1"] }), task("T-2", "backlog", { needs: ["T-1", "T-1"] }), task("T-3", "finished", { needs: ["T-1"] })];
+    expect(finishedTaskKeepReason(held, all)).toBe("needed by unfinished T-2, T-10");
+  });
+
+  it.each(["backlog", "lined", "queued", "working", "waiting", "done", "reopened"] as const)("keeps a blocked prerequisite while its dependent is %s", (state) => {
+    const held = task("T-1", "finished", { outcome: "blocked" });
+    expect(finishedTaskKeepReason(held, [held, task("T-2", state, { needs: ["T-1"] })])).toBe("needed by unfinished T-2");
+  });
+
+  it.each(SHORT)("lets a %s task that came out %s go once its dependent is over, or no longer needs it", (state, outcome) => {
+    const held = task("T-1", state, { outcome });
+    for (const over of ["finished", "checked", "cancelled"] as const) {
+      expect(finishedTaskKeepReason(held, [held, task("T-2", over, { needs: ["T-1"] })])).toBeNull();
+    }
+    // Its needs were edited: to another task, or to none.
+    expect(finishedTaskKeepReason(held, [held, task("T-2", "lined", { needs: ["T-5"] })])).toBeNull();
+    expect(finishedTaskKeepReason(held, [held, task("T-2", "lined")])).toBeNull();
+  });
+
+  it.each([
+    ["finished", "success"],
+    ["finished", undefined],
+    ["checked", "success"],
+    ["checked", undefined],
+  ] as const)("lets a %s prerequisite go while an unfinished task needs it, when its outcome is %s", (state, outcome) => {
+    const met = task("T-1", state, outcome ? { outcome } : {});
+    expect(finishedTaskKeepReason(met, [met, task("T-2", "lined", { needs: ["T-1"] })])).toBeNull();
+  });
+
+  it("says the need before the continuation where both keep a task, as the host does", () => {
+    const held = task("T-1", "checked", { outcome: "partial" });
+    expect(finishedTaskKeepReason(held, [held, task("T-2", "lined", { needs: ["T-1"], continueFrom: "T-1" })])).toBe("needed by unfinished T-2");
+    // Not needed, it is kept by its continuation alone, as any finished task is.
+    expect(finishedTaskKeepReason(held, [held, task("T-2", "lined", { continueFrom: "T-1" })])).toBe("pending continuation by T-2");
+  });
 });
 
 describe("deleting finished tasks from the board header", () => {
@@ -188,6 +235,60 @@ describe("deleting finished tasks from the board header", () => {
     expect(changed).toBe(1);
     expect(said).toBe("Deleted 2 finished tasks. Kept 2 still referenced by unfinished tasks.");
     expect(page.querySelector("dialog")).toBeNull();
+  });
+
+  it("previews partial and blocked prerequisites as kept, each with the host's reason, and deletes the rest (TO-03)", () => {
+    const { bridge } = makeHost();
+    const actions: BoardActions = {
+      shown: [],
+      onShowTerminal: () => undefined,
+      onHideTerminal: () => undefined,
+      onOpenTask: () => undefined,
+      onOpenStack: () => undefined,
+      onInbox: () => undefined,
+      onChanged: () => undefined,
+    };
+    const b = makeBoard([
+      task("T-1", "finished", { outcome: "partial" }),
+      task("T-2", "checked", { outcome: "blocked" }),
+      task("T-3", "finished", { outcome: "success" }),
+      task("T-4", "checked"),
+      // Blocked, and needed by nothing unfinished: deletable as any finished task.
+      task("T-5", "finished", { outcome: "blocked" }),
+      task("T-6", "lined", { needs: ["T-1", "T-3", "T-4"] }),
+      task("T-7", "working", { needs: ["T-1", "T-2"] }),
+      task("T-8", "finished", { needs: ["T-5"] }),
+    ]);
+    const page = mount(<BoardPage bridge={bridge} board={b} actions={actions} />);
+    act(() => page.querySelector<HTMLButtonElement>("button.delete-finished")?.click());
+    const dialog = page.querySelector("dialog");
+    expect(dialog?.textContent).toContain("Delete 4 finished tasks from the board?");
+    expect(dialog?.textContent).toContain("Kept on the board (2):");
+    expect([...(dialog?.querySelectorAll(".dialog-kept li") ?? [])].map((item) => item.textContent)).toEqual([
+      "T-1 — needed by unfinished T-6, T-7",
+      "T-2 — needed by unfinished T-7",
+    ]);
+    expect(dialog?.querySelector(".danger-button")?.textContent).toBe("Delete finished");
+  });
+
+  it.each(["partial", "blocked"] as const)("omits the delete button when the one finished task came out %s and is still needed", (outcome) => {
+    const { bridge } = makeHost();
+    const actions: BoardActions = {
+      shown: [],
+      onShowTerminal: () => undefined,
+      onHideTerminal: () => undefined,
+      onOpenTask: () => undefined,
+      onOpenStack: () => undefined,
+      onInbox: () => undefined,
+      onChanged: () => undefined,
+    };
+    const b = makeBoard([task("T-1", "finished", { outcome }), task("T-2", "backlog", { needs: ["T-1"] })]);
+    const page = mount(<BoardPage bridge={bridge} board={b} actions={actions} />);
+    act(() => page.querySelector<HTMLButtonElement>("button.delete-finished")?.click());
+    const dialog = page.querySelector("dialog");
+    expect(dialog?.textContent).toContain("None of the 1 finished task can be deleted yet");
+    expect(dialog?.querySelector(".dialog-kept li")?.textContent).toBe("T-1 — needed by unfinished T-2");
+    expect(dialog?.querySelector(".danger-button")).toBeNull();
   });
 
   it("omits the delete button when every finished task must be kept", () => {
@@ -261,5 +362,28 @@ describe("deleting a single finished task from TaskDrawer", () => {
     const deleteBtn = page.querySelector<HTMLButtonElement>('[data-delete="ready"] .danger-button');
     expect(deleteBtn?.disabled).toBe(true);
     expect(page.querySelector('[data-delete="ready"] .drawer-hint')?.textContent).toContain("pending continuation by T-10");
+  });
+
+  it.each([
+    ["finished", "partial"],
+    ["checked", "blocked"],
+  ] as const)("disables Delete task on a %s task that came out %s while an unfinished task needs it (TO-03)", (state, outcome) => {
+    const keptTask = task("T-9", state, { outcome });
+    const b = makeBoard([keptTask, task("T-10", "lined", { needs: ["T-9"] })]);
+    const page = mount(
+      <TaskDrawer bridge={makeHost().bridge} board={b} task={keptTask} onClose={() => undefined} onChanged={() => undefined} />,
+    );
+    expect(page.querySelector<HTMLButtonElement>('[data-delete="ready"] .danger-button')?.disabled).toBe(true);
+    expect(page.querySelector('[data-delete="ready"] .drawer-hint')?.textContent).toBe("Cannot delete yet: needed by unfinished T-10.");
+  });
+
+  it.each(["success", undefined] as const)("offers Delete task on a finished prerequisite still needed, when its outcome is %s", (outcome) => {
+    const free = task("T-9", "finished", outcome ? { outcome } : {});
+    const b = makeBoard([free, task("T-10", "lined", { needs: ["T-9"] })]);
+    const page = mount(
+      <TaskDrawer bridge={makeHost().bridge} board={b} task={free} onClose={() => undefined} onChanged={() => undefined} />,
+    );
+    expect(page.querySelector<HTMLButtonElement>('[data-delete="ready"] .danger-button')?.disabled).toBe(false);
+    expect(page.querySelector('[data-delete="ready"] .drawer-hint')).toBeNull();
   });
 });

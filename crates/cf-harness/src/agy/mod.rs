@@ -10,7 +10,10 @@
 //! does Codex's, and takes the conversation up with `--conversation`.
 
 mod record;
+mod stop;
 mod usage;
+
+pub use stop::stop_answer;
 
 use crate::{
     DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, InstallPaths, LaunchSpec, MemberLaunch, StatusSource,
@@ -31,20 +34,25 @@ const FLAGS: &[Flag] = &[
     Flag {
         flag: "--add-dir <launch folder>/role",
         why: "the member's role text, as an always-on rule (`.agents/rules/consensflow-role.md`) \
-              that first tells the agent the project's folder it works in, and, when keeping a \
-              conversation or for a Chief, a lead or a Counsel, hooks (`.agents/hooks.json`), in a \
-              folder of the launch's own that agy reads as one more workspace folder: in agy's own \
-              instructions for this terminal, and nothing written in the project or in agy's own \
-              folder. The hooks tell the board agy's conversation as a session starts \
-              (`SessionStart`) and at each turn's first model call (`PreInvocation`). For a Chief, \
-              a lead or a Counsel, that `PreInvocation` hook runs `cf4 session-role --turn`, which \
-              hands the turn what changed of the team since its conversation was last told (the \
-              whole team, the first time), whether the person typed or the board did, as a step \
-              injected the way agy 1.5.30's own hooks guide says (read there, not yet seen in a \
-              run); it asks the board nothing between turns, so an idle member stays idle. News \
-              past what a hook may print (16,000 bytes) is not printed, and on Windows no hooks \
-              are written where the cf4 command's path holds `\"` or `%`: the team is then told \
-              with the next inbox read",
+              that first tells the agent the project's folder it works in, and hooks \
+              (`.agents/hooks.json`), in a folder of the launch's own that agy reads as one more \
+              workspace folder: in agy's own instructions for this terminal, and nothing written \
+              in the project or in agy's own folder. As a turn ends (`Stop`), a hook runs `cf4 \
+              session-role --stop`, which has agy go on with it, once, where the model service \
+              answered the terminal's own agent with an HTTP 404 (agy tries none again by itself) \
+              and no sub-agent or command of the turn's is still at work: nothing is typed or run \
+              again, and any other error ends the turn as it did. When keeping a conversation or \
+              for a Chief, a lead or a Counsel, the hooks also tell the board agy's conversation \
+              as a session starts (`SessionStart`) and at each turn's first model call \
+              (`PreInvocation`). For a Chief, a lead or a Counsel, that `PreInvocation` hook runs \
+              `cf4 session-role --turn`, which hands the turn what changed of the team since its \
+              conversation was last told (the whole team, the first time), and a word to read its \
+              role brief first where its session was not given it as it is now, whether the person \
+              typed or the board did, as a step injected the way agy 1.5.30's own hooks guide says \
+              (read there, not yet seen in a run); it asks the board nothing between turns, so an \
+              idle member stays idle. News past what a hook may print (16,000 bytes) is not \
+              printed, and on Windows no hooks are written where the cf4 command's path holds `\"` \
+              or `%`: the team is then told with the next inbox read, and a 404 ends the turn",
     },
     Flag {
         flag: "--dangerously-skip-permissions",
@@ -75,13 +83,22 @@ const FLAGS: &[Flag] = &[
     Flag {
         flag: "CF4_SESSION_FROM=ANTIGRAVITY_CONVERSATION_ID",
         why: "in the pane's environment, which agy hands to the agent's commands: tells the \
-              cf4 command which variable names agy's conversation, so the board hears it; \
-              added only where the board keeps the conversation",
+              cf4 command which variable names agy's conversation, so the board hears it",
+    },
+    Flag {
+        flag: "CF4_ROOT_SESSION_FROM=ANTIGRAVITY_ROOT_CONVERSATION_ID",
+        why: "in the pane's environment, as above: tells the cf4 command which variable names the \
+              conversation of the terminal's own agent, so that it refuses a sub-agent's (the two \
+              differ in one) and the sub-agent does not use the board as the team member",
     },
 ];
 
 /// The variable `agy` names the agent's conversation in, for the commands the agent runs.
 const CONVERSATION_IN_ENV: &str = "ANTIGRAVITY_CONVERSATION_ID";
+
+/// The variable `agy` names the conversation of the terminal's own agent in, for the commands of
+/// that agent and of its sub-agents.
+const ROOT_CONVERSATION_IN_ENV: &str = "ANTIGRAVITY_ROOT_CONVERSATION_ID";
 
 /// How agy's models are read, as the person could run it.
 const MODELS_HOW: &str = "agy models";
@@ -234,6 +251,9 @@ impl Harness for Agy {
         // Its status from the start, each of its messages whole.
         env.push(("AGY_CLI_OSC7501".to_owned(), "on".to_owned()));
         env.push(("AGY_CLI_OSC7501_MESSAGES".to_owned(), String::new()));
+        // Whose command a `cf4` of this terminal is, whether its conversation is kept or not.
+        env.push(("CF4_SESSION_FROM".to_owned(), CONVERSATION_IN_ENV.to_owned()));
+        env.push(("CF4_ROOT_SESSION_FROM".to_owned(), ROOT_CONVERSATION_IN_ENV.to_owned()));
         // Kept where the board asks for it: a new one is named by agy, and heard from the
         // agent; one to come back to is taken up by the id it was heard by.
         let conversation = match member.conversation {
@@ -243,7 +263,6 @@ impl Harness for Agy {
                     args.push("--conversation".to_owned());
                     args.push(name.to_owned());
                 }
-                env.push(("CF4_SESSION_FROM".to_owned(), CONVERSATION_IN_ENV.to_owned()));
                 crate::Named::FromTheAgent
             }
         };
@@ -275,10 +294,9 @@ impl Harness for Agy {
             crate::LaunchFile { path: rule, contents: rule_text(member.cwd, member.role_brief) },
             crate::LaunchFile { path: settings, contents: settings_with(theirs.unwrap_or_default(), trusted_dirs) },
         ];
-        if member.conversation.is_some() || member.pre_turn {
-            if let Some(contents) = hooks_json(member.cf4, cfg!(windows), member.pre_turn) {
-                files.push(crate::LaunchFile { path: role.join(".agents").join("hooks.json"), contents });
-            }
+        let tells_session = member.conversation.is_some() || member.pre_turn;
+        if let Some(contents) = hooks_json(member.cf4, cfg!(windows), tells_session, member.pre_turn) {
+            files.push(crate::LaunchFile { path: role.join(".agents").join("hooks.json"), contents });
         }
 
         LaunchSpec {
@@ -327,28 +345,28 @@ fn rule_text(cwd: &std::path::Path, role_brief: &str) -> String {
     )
 }
 
-/// How long agy lets its SessionStart capture hook run, in seconds (matches ConsensFlow 3).
+/// How long agy lets each of the board's hooks run, in seconds (matches ConsensFlow 3).
 const HOOK_SECONDS: u32 = 10;
 
-/// Per-launch `.agents/hooks.json` in `<launch>/role`: runs `cf4 session-role --quiet` on
-/// `SessionStart` and on each turn's first `PreInvocation`, so the board learns agy's
+/// Per-launch `.agents/hooks.json` in `<launch>/role`. Every launch's runs `cf4 session-role
+/// --stop` on `Stop` ([`stop_answer`], `ITR-04`). With `tells_session`, it runs `cf4 session-role
+/// --quiet` on `SessionStart` and on each turn's first `PreInvocation`, so the board learns agy's
 /// `conversation_id` as soon as the window opens (and again on `/new`), before any board command
 /// is called. With `turn` (`MemberLaunch::pre_turn`, `BCC-05`), `PreInvocation` runs `cf4
 /// session-role --turn` instead, which tells the session too and hands the turn what changed of
 /// the team as it starts. Never writes to `~/.gemini` or the project's own `.agents`.
-pub(crate) fn hooks_json(cf4: &std::path::Path, windows: bool, turn: bool) -> Option<String> {
-    // agy's own hooks guide: both events take their handlers in a flat list.
+fn hooks_json(cf4: &std::path::Path, windows: bool, tells_session: bool, turn: bool) -> Option<String> {
+    // agy's own hooks guide: each of these events takes its handlers in a flat list.
     let handler =
         |command: String| serde_json::json!([{ "type": "command", "command": command, "timeout": HOOK_SECONDS }]);
-    let quiet = handler(crate::session_role::capture_command(cf4, windows)?);
-    let pre_invocation = if turn { handler(crate::session_role::turn_command(cf4, windows)?) } else { quiet.clone() };
-    let value = serde_json::json!({
-        "consensflow": {
-            "SessionStart": quiet,
-            "PreInvocation": pre_invocation,
-        }
-    });
-    serde_json::to_string_pretty(&value).ok()
+    let mut hooks = serde_json::json!({ "Stop": handler(crate::session_role::stop_command(cf4, windows)?) });
+    if tells_session {
+        let quiet = handler(crate::session_role::capture_command(cf4, windows)?);
+        hooks["PreInvocation"] =
+            if turn { handler(crate::session_role::turn_command(cf4, windows)?) } else { quiet.clone() };
+        hooks["SessionStart"] = quiet;
+    }
+    serde_json::to_string_pretty(&serde_json::json!({ "consensflow": hooks })).ok()
 }
 
 #[cfg(test)]
@@ -618,14 +636,14 @@ mod tests {
 
     #[test]
     fn what_the_agent_said_is_taken_from_agys_own_report_and_nothing_is_added_for_it() {
-        // No hook, no file, no flag: the reply is in the report that the turn ended.
+        // No file and no flag for it: the reply is in the report that the turn ended.
         let spec = launch(None, &[]);
-        // Its files are the role's rule and the launch's settings.
-        assert!(
-            spec.files.iter().all(|file| file.path.ends_with(".agents/rules/consensflow-role.md")
-                || file.path == Path::new("/launch/w1/settings.json")),
-            "{:?}",
-            spec.files
+        // Its files are the role's rule, the launch's settings and the hooks.
+        let files: Vec<&Path> = spec.files.iter().map(|file| file.path.as_path()).collect();
+        let role = Path::new("/launch/w1/role/.agents");
+        assert_eq!(
+            files,
+            [&role.join("rules/consensflow-role.md"), Path::new("/launch/w1/settings.json"), &role.join("hooks.json")]
         );
         assert!(!spec.args.iter().any(|arg| arg.contains("hook")), "{:?}", spec.args);
     }
@@ -788,10 +806,15 @@ mod tests {
         // `agy` hands the agent's commands its conversation's id in ANTIGRAVITY_CONVERSATION_ID
         // (found in its program; tried live with the live come-back test). The cf4 command is
         // told which variable that is, and a conversation is taken up by `--conversation`.
-        let from = ("CF4_SESSION_FROM".to_owned(), "ANTIGRAVITY_CONVERSATION_ID".to_owned());
+        // It is told the root conversation's too, so that it can tell a sub-agent's call.
+        let from = [
+            ("CF4_SESSION_FROM".to_owned(), "ANTIGRAVITY_CONVERSATION_ID".to_owned()),
+            ("CF4_ROOT_SESSION_FROM".to_owned(), "ANTIGRAVITY_ROOT_CONVERSATION_ID".to_owned()),
+        ];
+        let told = |spec: &LaunchSpec| from.iter().all(|set| spec.env.contains(set));
         let new = launched(Some(crate::Conversation::New { name: "made-by-the-host" }), &[]);
         assert_eq!(new.conversation, crate::Named::FromTheAgent);
-        assert!(new.env.contains(&from), "{:?}", new.env);
+        assert!(told(&new), "{:?}", new.env);
         assert!(!new.args.iter().any(|arg| arg == "made-by-the-host"), "{:?}", new.args);
         let own = vec!["--verbose".to_owned()];
         let again = launched(Some(crate::Conversation::TakeUp { name: "c-1" }), &own);
@@ -813,11 +836,11 @@ mod tests {
             ]
         );
         assert_eq!(settings_of(&again), serde_json::json!({ "trustedWorkspaces": ["/demo", role.as_ref()] }));
-        assert!(again.env.contains(&from));
-        // Asked for none, none is kept and nothing is added.
+        assert!(told(&again), "{:?}", again.env);
+        // Asked for none, none is kept; a sub-agent's call is told all the same.
         let none = launched(None, &[]);
         assert_eq!(none.conversation, crate::Named::NotKept);
-        assert!(!none.env.iter().any(|(name, _)| name == "CF4_SESSION_FROM"));
+        assert!(told(&none), "{:?}", none.env);
         // The person's own arguments that say which conversation: none is added.
         for own in [["--conversation", "x"], ["-r", "x"], ["--resume", "x"], ["--continue", "--mode"], ["-c", "--mode"]]
         {
@@ -897,6 +920,8 @@ gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
                 ("CF4_MEMBER".to_owned(), "pass".to_owned()),
                 ("AGY_CLI_OSC7501".to_owned(), "on".to_owned()),
                 ("AGY_CLI_OSC7501_MESSAGES".to_owned(), String::new()),
+                ("CF4_SESSION_FROM".to_owned(), "ANTIGRAVITY_CONVERSATION_ID".to_owned()),
+                ("CF4_ROOT_SESSION_FROM".to_owned(), "ANTIGRAVITY_ROOT_CONVERSATION_ID".to_owned()),
             ]
         );
     }
@@ -910,32 +935,76 @@ gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
         assert!(text.starts_with("---\ntrigger: always_on\n"), "{text}");
     }
 
+    /// The launch's hooks, as written in the role's folder.
+    fn hooks_of(spec: &LaunchSpec) -> serde_json::Value {
+        let path = Path::new("/launch/w1/role/.agents/hooks.json");
+        let file = spec.files.iter().find(|file| file.path == path).expect("hooks.json");
+        serde_json::from_str(&file.contents).unwrap()
+    }
+
     #[test]
     fn session_start_hook_is_written_in_role_folder_only_when_keeping_conversation() {
         let new = launched(Some(crate::Conversation::New { name: "ignored" }), &[]);
-        let hook_file = new
-            .files
-            .iter()
-            .find(|f| f.path == Path::new("/launch/w1/role/.agents/hooks.json"))
-            .expect("hooks.json must be written when conversation is kept");
-        let parsed: serde_json::Value = serde_json::from_str(&hook_file.contents).unwrap();
+        let parsed = hooks_of(&new);
         let entry = &parsed["consensflow"]["SessionStart"][0];
         assert_eq!(entry["type"], "command");
         assert_eq!(entry["timeout"], 10);
         assert!(entry["command"].as_str().unwrap().contains("session-role --quiet"), "{entry}");
         assert_eq!(parsed["consensflow"]["PreInvocation"][0], *entry);
 
-        let none = launched(None, &[]);
-        assert!(!none.files.iter().any(|f| f.path.ends_with("hooks.json")), "{:?}", none.files);
+        // Asked for none, the board is told no session.
+        let none = hooks_of(&launched(None, &[]));
+        assert_eq!(none["consensflow"].as_object().unwrap().keys().collect::<Vec<_>>(), ["Stop"]);
 
         // Explicit Unix and Windows formatting (same binary logic on every OS).
         let unix: serde_json::Value =
-            serde_json::from_str(&hooks_json(Path::new("/a b/cf4"), false, false).unwrap()).unwrap();
+            serde_json::from_str(&hooks_json(Path::new("/a b/cf4"), false, true, false).unwrap()).unwrap();
         assert_eq!(unix["consensflow"]["SessionStart"][0]["command"], "'/a b/cf4' session-role --quiet");
         let win: serde_json::Value =
-            serde_json::from_str(&hooks_json(Path::new(r"C:\a b\cf4.exe"), true, false).unwrap()).unwrap();
+            serde_json::from_str(&hooks_json(Path::new(r"C:\a b\cf4.exe"), true, true, false).unwrap()).unwrap();
         assert_eq!(win["consensflow"]["SessionStart"][0]["command"], r#""C:\a b\cf4.exe" session-role --quiet"#);
-        assert_eq!(hooks_json(Path::new(r"C:\bad%dir\cf4.exe"), true, false), None);
+        assert_eq!(hooks_json(Path::new(r"C:\bad%dir\cf4.exe"), true, true, false), None);
+    }
+
+    /// `ITR-04`: a 404 of the model service can end a turn in any agy terminal, so each launch
+    /// has the `Stop` hook: a conversation kept, taken up, or named by the member's own
+    /// arguments (none is kept then), a standing seat's or not.
+    #[test]
+    fn every_launch_has_the_hook_that_goes_on_after_a_404_in_the_flat_form_of_each_system() {
+        let stop = |command: &str| serde_json::json!([{ "type": "command", "command": command, "timeout": 10 }]);
+        let conversations =
+            [None, Some(crate::Conversation::New { name: "n" }), Some(crate::Conversation::TakeUp { name: "c-1" })];
+        for conversation in conversations {
+            for pre_turn in [false, true] {
+                let spec = Agy.launch(&MemberLaunch {
+                    conversation,
+                    pre_turn,
+                    launch_dir: Path::new("/launch/w1"),
+                    cf4: Path::new("/bin/cf4"),
+                    ..crate::tests::member_launch(&[], false)
+                });
+                let command = crate::session_role::stop_command(Path::new("/bin/cf4"), cfg!(windows)).unwrap();
+                assert_eq!(hooks_of(&spec)["consensflow"]["Stop"], stop(&command), "{conversation:?} {pre_turn}");
+            }
+        }
+        for tells_session in [false, true] {
+            let hooks = |cf4, windows| -> Option<serde_json::Value> {
+                hooks_json(Path::new(cf4), windows, tells_session, false)
+                    .map(|text| serde_json::from_str(&text).unwrap())
+            };
+            let unix = hooks("/Applications/ConsensFlow 4.app/it's/cf4", false).unwrap();
+            assert_eq!(
+                unix["consensflow"]["Stop"],
+                stop(r"'/Applications/ConsensFlow 4.app/it'\''s/cf4' session-role --stop")
+            );
+            let windows = hooks(r"C:\Program Files\ConsensFlow 4\cf4.exe", true).unwrap();
+            assert_eq!(
+                windows["consensflow"]["Stop"],
+                stop(r#""C:\Program Files\ConsensFlow 4\cf4.exe" session-role --stop"#)
+            );
+            // What `cmd.exe` would read otherwise than meant: no hooks at all.
+            assert_eq!(hooks(r"C:\bad%dir\cf4.exe", true), None);
+        }
     }
 
     /// `BCC-05`: a Chief's, a lead's or a Counsel's own terminal (`pre_turn`) has hooks.json
@@ -956,20 +1025,18 @@ gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
             })
         };
         for conversation in [None, Some(crate::Conversation::New { name: "ignored" })] {
-            let spec = standing(conversation);
-            let file = spec.files.iter().find(|f| f.path == Path::new("/launch/w1/role/.agents/hooks.json")).unwrap();
-            let parsed: serde_json::Value = serde_json::from_str(&file.contents).unwrap();
             assert_eq!(
-                parsed,
+                hooks_of(&standing(conversation)),
                 serde_json::json!({ "consensflow": {
                     "SessionStart": [{ "type": "command", "command": "'/a b/cf4' session-role --quiet", "timeout": 10 }],
                     "PreInvocation": [{ "type": "command", "command": "'/a b/cf4' session-role --turn", "timeout": 10 }],
+                    "Stop": [{ "type": "command", "command": "'/a b/cf4' session-role --stop", "timeout": 10 }],
                 } }),
                 "{conversation:?}"
             );
         }
         let win: serde_json::Value =
-            serde_json::from_str(&hooks_json(Path::new(r"C:\a b\cf4.exe"), true, true).unwrap()).unwrap();
+            serde_json::from_str(&hooks_json(Path::new(r"C:\a b\cf4.exe"), true, true, true).unwrap()).unwrap();
         assert_eq!(win["consensflow"]["PreInvocation"][0]["command"], r#""C:\a b\cf4.exe" session-role --turn"#);
     }
 

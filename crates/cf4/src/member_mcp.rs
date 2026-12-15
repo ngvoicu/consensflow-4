@@ -415,7 +415,8 @@ impl mcp::Board for Member<'_> {
 }
 
 /// Serves `cf4 mcp member` until its input ends; always 0. Nothing is written but the server's
-/// answers: no error goes to stderr, and the server is never left before it serves.
+/// answers: no error goes to stderr, and the server is never left before it serves. One run from a
+/// sub-agent's shell is refused before this ([`crate::run`]).
 pub(crate) fn serve(env: &Env, input: &mut dyn BufRead, out: &mut dyn Write) -> u8 {
     serve_within(env, input, out, Bounds::LAUNCH)
 }
@@ -427,11 +428,10 @@ pub(crate) fn serve_within(env: &Env, input: &mut dyn BufRead, out: &mut dyn Wri
     // diagnosis only: every call, that one too, is refused and not sent to the board. No default
     // role stands in.
     let role = context.role.ok();
-    let session_key = env.text("CF4_SESSION_META");
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().ok();
     let mut member =
         Member { env, context, bounds, runtime, line: None, bound: Rc::new(Cell::new(None)), stage: Stage::Waiting };
-    mcp::serve_board(input, out, role, session_key, &mut member)
+    mcp::serve_board(input, out, role, mcp::SessionKeys::of(env), &mut member)
 }
 
 // Unix sockets: a made-up host on one, as a terminal's launch names its host.
@@ -1399,6 +1399,35 @@ mod tests {
             ]);
             assert_eq!(frames(&host.heard()), expected, "{ready_by}");
         }
+    }
+
+    /// `T-1102`: Codex's sub-agents share their parent's server. A call of theirs, which names a
+    /// session other than the terminal's own, is refused in its answer and sends the host nothing;
+    /// the parent's next goes on the same connection, with its own session.
+    #[test]
+    fn a_sub_agents_call_sends_nothing_and_its_parents_next_goes_on_the_same_connection() {
+        let host = FakeHost::new(vec![healthy(7)]);
+        let mut env = launch_with_session(&host);
+        env.set("CF4_ROOT_SESSION_META", "sessionId");
+        let call = |id: i64, session: &str| {
+            tool_with_meta(id, "inbox_read", json!({}), json!({ SESSION_META_KEY: session, "sessionId": "root" }))
+        };
+        let lines =
+            [initialize(1), initialized(), call(2, "child"), call(3, "root"), call(4, "child"), call(5, "root")];
+        let (code, answers, err) = member_mcp(&env, &lines);
+        assert_eq!((code, err.as_str()), (0, ""));
+        for id in [2, 4] {
+            let (code, text) = failed(&answers, id);
+            assert_eq!(code, CatalogError::BOARD_REFUSED);
+            assert!(text.contains(cf_harness::session_role::SUB_AGENT_REFUSED), "{text}");
+        }
+        went(&answers, 3);
+        went(&answers, 5);
+        let parents = (0, board_as(BoardCall::Inbox, "root", true));
+        assert_eq!(
+            frames(&host.heard()),
+            [(0, Frame::Hello), (0, Frame::Bind { prior: None }), (0, Frame::Ready), parents.clone(), parents]
+        );
     }
 
     /// `BC-04`: a member line made anew, with its session known, sends the board nothing of it

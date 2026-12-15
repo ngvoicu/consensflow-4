@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use cf_proto::{BoardCall, MemberRole, Tier};
+use cf_proto::{BoardCall, MemberRole, TaskOutcome, Tier};
 
 pub const USAGE: &str = "\
 cf4: the ConsensFlow board from the command line
@@ -11,8 +11,9 @@ For an agent on the team
   cf4 inbox                           read what is new for you
   cf4 role                            read your live role brief and team capabilities
   cf4 task show [T-n]                 read the task you hold (or a named task) again
-  cf4 task finish [\"<result>\"|-|--file <path>]
-                                      report your task's result (summary, verification, gaps)
+  cf4 task finish [--outcome success|partial|blocked] [\"<result>\"|-|--file <path>]
+                                      report your task's result (summary, verification, gaps);
+                                      --outcome defaults to success (partial/blocked holds --needs dependents)
   cf4 ask [T-n] [\"<question>\"|-|--file <path>]
                                       ask whoever gave you your work (the Chief asks the
                                       person); a lead names the feature it is about when one
@@ -27,9 +28,10 @@ For an agent on the team
                                       goes to whoever gave you your task, whatever name you write
 
 For a lead
-  cf4 task finish [T-n] [\"<result>\"|-|--file <path>]
+  cf4 task finish [T-n] [--outcome success|partial|blocked] [\"<result>\"|-|--file <path>]
                                       finish it: its single result goes to the Chief,
-                                      freeing you for your next. Name it when one was sent back
+                                      freeing you for your next. Name it when one was sent back;
+                                      --outcome defaults to success (partial/blocked holds --needs dependents)
 
 For Counsel
   cf4 message revise <m-n> [\"<text>\"|-|--file <path>]
@@ -46,9 +48,9 @@ For the Chief, a lead, and for you
                                       (--role lead, Chief only, no tier), to the image designer
                                       (--role designer, no tier), or by tier (critical, complex,
                                       standard, light) and role (worker, frontend, architect,
-                                      researcher, advisor, reviewer, tester, integrator; defaults
-                                      to worker). Each slot holds up to 5 instances (1 for designer),
-                                      fanning out to free instances and queuing FIFO when busy.
+                                      advisor, reviewer, tester; defaults to worker). Each slot
+                                      holds up to 5 instances (1 for designer), fanning out to
+                                      free instances and queuing FIFO when busy.
                                       --needs holds the task until prerequisites finish (IDs
                                       returned by the board, which are not consecutive; create
                                       prerequisite tasks in an earlier call); --after
@@ -73,8 +75,11 @@ For the Chief, a lead, and for you
                                       a task continuing another (--after) keeps it while it is
                                       unfinished. To add to a brief, use cf4 say <T-n>
   cf4 task show [T-n]
-  cf4 task accept <T-n>               accept a done task's result: it is finished. The work is
-                                      in the project's folder already
+  cf4 task accept <T-n> [--outcome success|partial|blocked]
+                                      accept a done task's result: it is finished. The work is
+                                      in the project's folder already. Optional --outcome confirms
+                                      or overrides what the worker reported (partial/blocked holds
+                                      --needs dependents)
   cf4 task rework <T-n> [\"<note>\"|-|--file <path>]
                                       send a done task back, or a lead's finished feature
                                       to its lead, beside what it holds now
@@ -92,9 +97,11 @@ For the Chief, a lead, and for you
                                       while that worker holds a task the lead owns
 
 For the Chief, and for you
-  cf4 task check <T-n> [\"<what>\"|-|--file <path>]
+  cf4 task check <T-n> [--outcome success|partial|blocked] [\"<what>\"|-|--file <path>]
                                       record what you verified yourself of a lead's finished
-                                      feature: it is shown checked
+                                      feature: it is shown checked. Optional --outcome confirms or
+                                      overrides the feature's outcome (success releases held --needs
+                                      dependents; partial/blocked holds them)
 
 You only, from a terminal of your own
   cf4 screen <name> [<T-n>]           what a team member's terminal shows now: a member that
@@ -156,11 +163,10 @@ You only, from a terminal of your own
   cf4 team add <name> --harness <harness> [--role <role>] [--tier <tier>] [--model <model>]
                [--effort <effort>] [-- <your own arguments for the harness>]
                                       role: chief, lead, counsel (your read-only advisor), worker (the default), frontend,
-                                      architect, researcher, advisor, reviewer, tester,
-                                      integrator, designer (the image designer: on Codex
-                                      or Antigravity, with no model, effort or tier; one
-                                      a project); each other but
-                                      the Chief and a lead has a tier (standard unless named)
+                                      architect, advisor, reviewer, tester, designer (the image
+                                      designer: on Codex or Antigravity, with no model, effort
+                                      or tier; one a project); each other but the Chief and a
+                                      lead has a tier (standard unless named)
   cf4 team tier <name> <tier>         a member's work tier, from now; a tiered (role, tier) slot
                                       holds up to 5 parallel instances
   cf4 team backup <name> --harness <harness> [--model <model>] [--effort <effort>]
@@ -226,6 +232,12 @@ pub enum SessionRoleMode {
     /// `--turn`: as a turn starts, tell the host the session and print what changed of the team
     /// since the terminal was last told (`BCC-05`).
     Turn,
+    /// `--guard`: before a call of one of the board's tools, print that it is denied where a
+    /// sub-agent makes it, and nothing where the terminal's own agent does. Asks no host.
+    Guard,
+    /// `--stop`: as an agy turn ends, print that it goes on where the model service's 404 ended
+    /// it, and nothing otherwise (`ITR-04`). Asks no host.
+    Stop,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -382,13 +394,18 @@ struct Shape {
     values: &'static [&'static str],
     switches: &'static [&'static str],
     text_from: Option<usize>,
+    /// True when the word at `text_from` may be an optional task ID (`T-<n>`), so an option
+    /// directly after that task ID precedes the free text rather than standing inside it.
+    optional_task_before_text: bool,
 }
 
 fn shape_of(verb: &[&str]) -> Shape {
     match verb {
         [] => Shape { switches: &["--version"], ..Shape::default() },
         ["board" | "status", ..] => Shape { switches: &["--watch"], ..Shape::default() },
-        ["session-role", ..] => Shape { switches: &["--quiet", "--notify", "--turn"], ..Shape::default() },
+        ["session-role", ..] => {
+            Shape { switches: &["--quiet", "--notify", "--turn", "--guard", "--stop"], ..Shape::default() }
+        }
         ["messages", ..] => Shape {
             values: &["--task", "--before", "--limit", "--find"],
             switches: &["--all", "--full"],
@@ -419,11 +436,17 @@ fn shape_of(verb: &[&str]) -> Shape {
         ["task", "edit"] => Shape { values: &["--brief", "--file", "--needs"], ..Shape::default() },
         ["ask", ..] => Shape { values: &["--file"], text_from: Some(1), ..Shape::default() },
         ["say", ..] => Shape { values: &["--task", "--file"], text_from: Some(2), ..Shape::default() },
-        ["answer", ..] | ["task", "finish"] => Shape { values: &["--file"], text_from: Some(2), ..Shape::default() },
+        ["answer", ..] => Shape { values: &["--file"], text_from: Some(2), ..Shape::default() },
+        ["task", "finish"] => Shape {
+            values: &["--file", "--outcome"],
+            text_from: Some(2),
+            optional_task_before_text: true,
+            ..Shape::default()
+        },
+        ["task", "accept"] => Shape { values: &["--outcome"], ..Shape::default() },
         ["project", "rename" | "describe"] => Shape { text_from: Some(2), ..Shape::default() },
-        ["task", "rework" | "check" | "cancel"] => {
-            Shape { values: &["--file"], text_from: Some(3), ..Shape::default() }
-        }
+        ["task", "check"] => Shape { values: &["--file", "--outcome"], text_from: Some(3), ..Shape::default() },
+        ["task", "rework" | "cancel"] => Shape { values: &["--file"], text_from: Some(3), ..Shape::default() },
         ["message", "approve"] => Shape { values: &["--file", "--reviewed"], text_from: Some(3), ..Shape::default() },
         ["message", "decline" | "revise"] => Shape { values: &["--file"], text_from: Some(3), ..Shape::default() },
         ["rules", "set"] => Shape { values: &["--file"], text_from: Some(3), ..Shape::default() },
@@ -451,6 +474,15 @@ fn role_of(word: Option<String>) -> Result<MemberRole, String> {
 fn tier_of(word: Option<String>) -> Result<Option<Tier>, String> {
     word.map(|word| {
         Tier::from_word(&word).ok_or_else(|| format!("a work tier is critical, complex, standard or light, not {word}"))
+    })
+    .transpose()
+}
+
+/// A task execution outcome as it is written.
+fn outcome_of(word: Option<String>) -> Result<Option<TaskOutcome>, String> {
+    word.map(|word| {
+        TaskOutcome::from_word(&word)
+            .ok_or_else(|| format!("a task outcome is success, partial or blocked, not {word}"))
     })
     .transpose()
 }
@@ -521,7 +553,16 @@ impl Line {
             };
             let among = |names: &'static [&'static str]| names.iter().copied().find(|known| *known == name);
             let everywhere = among(EVERYWHERE_VALUES).or(among(EVERYWHERE_SWITCHES)).is_some() || name == "--help";
-            let text_began = shape.text_from.is_some_and(|from| line.words.len() > from);
+            let text_began = shape.text_from.is_some_and(|from| {
+                let effective_from = if shape.optional_task_before_text
+                    && line.words.get(from).is_some_and(|word| looks_like_a_task(word))
+                {
+                    from + 1
+                } else {
+                    from
+                };
+                line.words.len() > effective_from
+            });
             // After the text has begun, one of the options every command takes may be a
             // word of the text: an agent that reports on `--json` writes it there. Taken
             // for the option, the text would go out without it and nobody would know.
@@ -747,6 +788,10 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 SessionRoleMode::Turn
             } else if line.switch("--quiet") {
                 SessionRoleMode::Quiet
+            } else if line.switch("--guard") {
+                SessionRoleMode::Guard
+            } else if line.switch("--stop") {
+                SessionRoleMode::Stop
             } else {
                 SessionRoleMode::Role
             };
@@ -1282,8 +1327,9 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             Command::Call(BoardCall::TaskShow { task_id: all.get(2).cloned() })
         }
         ["task", "accept"] => {
+            let outcome = outcome_of(line.option("--outcome"))?;
             no_more(&all, 3, &written)?;
-            Command::Call(BoardCall::TaskAccept { task_id: one(&all, 2, "which task (T-<n>)")?.to_owned() })
+            Command::Call(BoardCall::TaskAccept { task_id: one(&all, 2, "which task (T-<n>)")?.to_owned(), outcome })
         }
         ["task", "rework"] => {
             let file = line.option("--file");
@@ -1299,6 +1345,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         }
         ["task", "check"] => {
             let file = line.option("--file");
+            let outcome = outcome_of(line.option("--outcome"))?;
             let task_id = one(&all, 2, "which feature (T-<n>)")?.to_owned();
             let (before_body, after_body): (&[String], &[String]) = if words.len() >= 3 {
                 (words.get(3..).unwrap_or(&[]), &after)
@@ -1308,7 +1355,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             let (what, src) =
                 parse_text_or_source(before_body, after_body, file, "what you verified yourself, and how", true)?;
             text_source = src;
-            Command::Call(BoardCall::TaskCheck { task_id, what })
+            Command::Call(BoardCall::TaskCheck { task_id, what, outcome })
         }
         ["task", "cancel"] => {
             let file = line.option("--file");
@@ -1334,6 +1381,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         }
         ["task", "finish"] => {
             let file = line.option("--file");
+            let outcome = outcome_of(line.option("--outcome"))?;
             // A task may be named first; without one it is the task the member holds. Named
             // before `--` only: after it every word is the result's, one that looks like a
             // task's name too.
@@ -1348,7 +1396,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             };
             let (result, src) = parse_text_or_source(before, &after, file, "the result", true)?;
             text_source = src;
-            Command::Call(BoardCall::TaskFinish { task_id, result })
+            Command::Call(BoardCall::TaskFinish { task_id, result, outcome })
         }
         other => return Err(format!("cf4 has no command {:?}", other.join(" "))),
     };
@@ -1429,19 +1477,23 @@ mod tests {
         );
         assert_eq!(
             call(&["task", "finish", "--", "Implemented", "--dry-run", "support"]),
-            BoardCall::TaskFinish { task_id: None, result: "Implemented --dry-run support".to_owned() }
+            BoardCall::TaskFinish { task_id: None, result: "Implemented --dry-run support".to_owned(), outcome: None }
         );
         assert_eq!(
             call(&["task", "finish", "--", "T-99", "now", "passes"]),
-            BoardCall::TaskFinish { task_id: None, result: "T-99 now passes".to_owned() }
+            BoardCall::TaskFinish { task_id: None, result: "T-99 now passes".to_owned(), outcome: None }
         );
         assert_eq!(
             call(&["task", "finish", "T-3", "--", "T-99", "now", "passes"]),
-            BoardCall::TaskFinish { task_id: Some("T-3".to_owned()), result: "T-99 now passes".to_owned() }
+            BoardCall::TaskFinish {
+                task_id: Some("T-3".to_owned()),
+                result: "T-99 now passes".to_owned(),
+                outcome: None
+            }
         );
         assert_eq!(
             call(&["task", "finish", "--", "--help"]),
-            BoardCall::TaskFinish { task_id: None, result: "--help".to_owned() }
+            BoardCall::TaskFinish { task_id: None, result: "--help".to_owned(), outcome: None }
         );
         // A harness's hook is never an error.
         assert!(matches!(parsed(&["session-role", "/x", "--", "y"]).unwrap().command, Command::SessionRole { .. }));
@@ -1452,6 +1504,8 @@ mod tests {
         assert_eq!(hook(&["session-role", "/r.md"]), (Some(PathBuf::from("/r.md")), SessionRoleMode::Role, None));
         assert_eq!(hook(&["session-role", "--quiet"]), (None, SessionRoleMode::Quiet, None));
         assert_eq!(hook(&["session-role", "--turn"]), (None, SessionRoleMode::Turn, None));
+        assert_eq!(hook(&["session-role", "--guard"]), (None, SessionRoleMode::Guard, None));
+        assert_eq!(hook(&["session-role", "--stop"]), (None, SessionRoleMode::Stop, None));
         assert_eq!(hook(&["session-role", "--notify", "{}"]), (None, SessionRoleMode::Notify, Some("{}".to_owned())));
     }
 
@@ -1622,7 +1676,11 @@ mod tests {
         }
         assert_eq!(
             call(&["task", "finish", "--", "--help=warnings now lists the new diagnostic"]),
-            BoardCall::TaskFinish { task_id: None, result: "--help=warnings now lists the new diagnostic".to_owned() }
+            BoardCall::TaskFinish {
+                task_id: None,
+                result: "--help=warnings now lists the new diagnostic".to_owned(),
+                outcome: None
+            }
         );
         // A word of the text that is `-h` is a word.
         assert_eq!(
@@ -1696,14 +1754,21 @@ mod tests {
         assert!(parsed(&["feature", "open", "Say", "hi"]).is_err());
         assert_eq!(
             call(&["task", "finish", "hello.txt", "says", "hi"]),
-            BoardCall::TaskFinish { task_id: None, result: "hello.txt says hi".to_owned() }
+            BoardCall::TaskFinish { task_id: None, result: "hello.txt says hi".to_owned(), outcome: None }
         );
         assert_eq!(
             call(&["task", "finish", "T-3", "done as asked"]),
-            BoardCall::TaskFinish { task_id: Some("T-3".to_owned()), result: "done as asked".to_owned() }
+            BoardCall::TaskFinish {
+                task_id: Some("T-3".to_owned()),
+                result: "done as asked".to_owned(),
+                outcome: None
+            }
         );
         // A result that is only a task's name is a result.
-        assert_eq!(call(&["task", "finish", "T-3"]), BoardCall::TaskFinish { task_id: None, result: "T-3".to_owned() });
+        assert_eq!(
+            call(&["task", "finish", "T-3"]),
+            BoardCall::TaskFinish { task_id: None, result: "T-3".to_owned(), outcome: None }
+        );
         assert_eq!(
             call(&["ask", "Which greeting?"]),
             BoardCall::Ask { question: "Which greeting?".to_owned(), task_id: None }
@@ -1897,7 +1962,11 @@ mod tests {
         assert!(parsed(&["task", "assign", "T-1"]).is_err());
         assert_eq!(
             call(&["task", "check", "T-1", "read", "hello.txt:", "2", "bytes"]),
-            BoardCall::TaskCheck { task_id: "T-1".to_owned(), what: "read hello.txt: 2 bytes".to_owned() }
+            BoardCall::TaskCheck {
+                task_id: "T-1".to_owned(),
+                what: "read hello.txt: 2 bytes".to_owned(),
+                outcome: None
+            }
         );
         assert!(parsed(&["task", "check", "T-1"]).is_err());
         assert_eq!(
@@ -2101,8 +2170,8 @@ mod tests {
             assert_eq!(RulesBlock::from_word(block.word()), Ok(block));
             assert_eq!(RulesBlock::set_by(&block.set("x".to_owned())), Some(block));
         }
-        let words = "all, chief, lead, counsel, worker, frontend, architect, researcher, advisor, reviewer, tester, \
-                     integrator, designer";
+        let words = "all, chief, lead, counsel, worker, frontend, architect, advisor, reviewer, tester, \
+                     designer";
         for (line, said) in [
             (
                 &["rules", "set", "workers", "x"][..],
@@ -2199,5 +2268,95 @@ mod tests {
         // Asking for help runs neither.
         assert_eq!(command(&["mcp", "member", "--help"]), Ok(Command::Help));
         assert!(USAGE.contains("\n  cf4 mcp member "), "the help names it");
+    }
+
+    /// `TO-03`: `--outcome success|partial|blocked` parses on `task finish` (with or without task
+    /// id, before or after text, with `-` or `--file`), `task accept`, and `task check`, while
+    /// invalid values and mid-text `--outcome` are refused.
+    #[test]
+    fn task_outcome_flags_parse_and_validate() {
+        assert_eq!(
+            call(&["task", "finish", "--outcome", "partial", "Half done"]),
+            BoardCall::TaskFinish {
+                task_id: None,
+                result: "Half done".to_owned(),
+                outcome: Some(TaskOutcome::Partial)
+            }
+        );
+        assert_eq!(
+            call(&["task", "finish", "T-3", "--outcome", "blocked", "Blocked on push"]),
+            BoardCall::TaskFinish {
+                task_id: Some("T-3".to_owned()),
+                result: "Blocked on push".to_owned(),
+                outcome: Some(TaskOutcome::Blocked)
+            }
+        );
+        assert_eq!(
+            call(&["task", "finish", "T-3", "All good", "--outcome=success"]),
+            BoardCall::TaskFinish {
+                task_id: Some("T-3".to_owned()),
+                result: "All good".to_owned(),
+                outcome: Some(TaskOutcome::Success)
+            }
+        );
+        let piped = parsed(&["task", "finish", "T-3", "--outcome", "blocked", "-"]).unwrap();
+        assert_eq!(piped.text_source, Some(TextSource::Stdin));
+        assert_eq!(
+            piped.command,
+            Command::Call(BoardCall::TaskFinish {
+                task_id: Some("T-3".to_owned()),
+                result: String::new(),
+                outcome: Some(TaskOutcome::Blocked),
+            })
+        );
+        let filed = parsed(&["task", "finish", "--outcome", "partial", "--file", "res.md"]).unwrap();
+        assert_eq!(filed.text_source, Some(TextSource::File(PathBuf::from("res.md"))));
+        assert_eq!(
+            filed.command,
+            Command::Call(BoardCall::TaskFinish {
+                task_id: None,
+                result: String::new(),
+                outcome: Some(TaskOutcome::Partial),
+            })
+        );
+        assert_eq!(
+            call(&["task", "accept", "T-2", "--outcome", "blocked"]),
+            BoardCall::TaskAccept { task_id: "T-2".to_owned(), outcome: Some(TaskOutcome::Blocked) }
+        );
+        assert_eq!(
+            call(&["task", "accept", "--outcome=partial", "T-2"]),
+            BoardCall::TaskAccept { task_id: "T-2".to_owned(), outcome: Some(TaskOutcome::Partial) }
+        );
+        assert_eq!(
+            call(&["task", "check", "T-4", "--outcome", "success", "Verified tests"]),
+            BoardCall::TaskCheck {
+                task_id: "T-4".to_owned(),
+                what: "Verified tests".to_owned(),
+                outcome: Some(TaskOutcome::Success),
+            }
+        );
+        assert_eq!(
+            call(&["task", "check", "--outcome", "partial", "T-4", "Docs pending"]),
+            BoardCall::TaskCheck {
+                task_id: "T-4".to_owned(),
+                what: "Docs pending".to_owned(),
+                outcome: Some(TaskOutcome::Partial),
+            }
+        );
+        // Invalid outcome word is refused across all three commands.
+        for bad in [
+            &["task", "finish", "--outcome", "failed", "oops"][..],
+            &["task", "accept", "T-1", "--outcome", "maybe"],
+            &["task", "check", "T-1", "--outcome", "done", "ok"],
+        ] {
+            let err = parsed(bad).unwrap_err();
+            assert!(err.contains("success, partial or blocked"), "{bad:?}: {err}");
+        }
+        // `--outcome` inside free text is refused.
+        let err = parsed(&["task", "finish", "Half", "--outcome", "partial", "done"]).unwrap_err();
+        assert!(err.contains("stands inside the text"), "{err}");
+        // `--outcome` is not accepted on unrelated commands like `task rework` or `answer`.
+        assert!(parsed(&["task", "rework", "T-1", "--outcome", "blocked", "fix"]).is_err());
+        assert!(parsed(&["answer", "m-1", "--outcome", "success", "yes"]).is_err());
     }
 }

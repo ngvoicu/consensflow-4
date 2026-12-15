@@ -197,6 +197,10 @@ impl BoardRuntime {
             self.take_back(key, &why);
             return Ok(Some(why));
         }
+        // `end_hold` removed any standing command-door reminder in its transaction (`CID-08`).
+        if let Some(live) = self.slots().get_mut(&key).and_then(|slot| slot.live.as_mut()) {
+            live.telling.reminder_unresolved(false);
+        }
         Ok(None)
     }
 
@@ -306,6 +310,7 @@ impl BoardRuntime {
             if ledger.refusal(key.member, Some(task))?.is_some() {
                 return Err(LedgerError::StaleHandoff.into());
             }
+            ledger.reminder_clear(key.member, Some(task))?;
             self.board.started_again(key.member, Some(task))?;
             Ok(())
         })

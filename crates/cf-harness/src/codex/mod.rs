@@ -4,9 +4,9 @@
 //! Codex's sandbox, as ConsensFlow 3 starts every one. The board reaches the agent as an MCP
 //! server too: its tools are approved for the launch, its settings (the member's pass among them)
 //! reach it by name from the pane's environment and never on the command line, and Codex's own
-//! instructions carry the member's role text. A
-//! message goes in by `codex queue` once the board knows the thread, which every tool call
-//! names; until then the board's one line is typed.
+//! instructions carry the member's role text. A message goes in by `codex queue` once this run has
+//! proven its live root conversation (via a bound MCP call or its turn-end hook); the board's one
+//! line is typed only as the run's first line before any key of the person's reaches the terminal.
 
 use crate::{
     Conversation, DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, InstallPaths, LaunchSpec,
@@ -63,13 +63,20 @@ const FLAGS: &[Flag] = &[
               the field of a tool call's `_meta` Codex names its thread in",
     },
     Flag {
+        flag: "CF4_ROOT_SESSION_META=sessionId",
+        why: "as above: the field it names the terminal's own thread in, so that the server refuses a \
+              sub-agent's call (the two differ in one) and goes on serving the team member's",
+    },
+    Flag {
         flag: "-c developer_instructions=<role brief>",
         why: "injects the team member's named role brief directly into Codex's developer prompt \
               for this launch, followed by the person's own developer_instructions (the team \
               member's own -c, else their config.toml's), which a launch's take the place of. \
               Omitted, and the person's own left as they are, under Windows .cmd/.bat shims, \
               where their config.toml cannot be read, and where it would take the command line \
-              past ARGV_SAFE_BOUND: the brief is then delivered on first inbox read",
+              past ARGV_SAFE_BOUND: the brief is then delivered on first inbox read. So is it in a \
+              thread taken up, which keeps the instructions it began with until it is compacted \
+              (0.177.4)",
     },
     Flag {
         flag: "-c shell_environment_policy.set.<NAME>=<value>",
@@ -87,12 +94,14 @@ const FLAGS: &[Flag] = &[
     Flag {
         flag: "-c notify=[<cf4>,\"session-role\",\"--notify\"]",
         why: "captures Codex's thread id on turn completion even when the person only talks in the \
-              terminal before any board tool is called; added only when keeping the conversation \
+              terminal before any board tool is called (not a sub-agent's, whose turn names no \
+              `client`); added only when keeping the conversation \
               and when the person's config.toml and own arguments define no notify command. No \
               hook is added that runs before a turn: Codex runs one only with its hook trust \
               bypassed or its config replaced, so a Chief's, a lead's or a Counsel's team is told \
               with its first inbox read, and what changed of it with each read after, not before a \
-              turn the person starts by typing",
+              turn the person starts by typing; nor is the role brief, where the thread does not \
+              hold it as it is now",
     },
     Flag {
         flag: "-c shell_environment_policy.set.CF4_SESSION_FROM=\"CODEX_THREAD_ID\"",
@@ -100,12 +109,22 @@ const FLAGS: &[Flag] = &[
               thread, so the board can hand later messages in with codex queue. The board's \
               MCP server is told the same in its own environment",
     },
+    Flag {
+        flag: "-c shell_environment_policy.set.CF4_ROOT_SESSION_FROM=\"CODEX_SESSION_ID\"",
+        why: "one of those settings: tells the cf4 command which variable names the terminal's own \
+              thread, so that it refuses a sub-agent's and the sub-agent does not use the board as \
+              the team member",
+    },
 ];
 
 /// How Codex names the thread with each MCP tool call, in the call's `_meta`.
 const THREAD_IN_META: &str = "threadId";
+/// How it names the terminal's own thread there, in a sub-agent's call too (0.177.4).
+const ROOT_THREAD_IN_META: &str = "sessionId";
 /// The variable that names the thread in the commands the agent runs.
 const THREAD_IN_ENV: &str = "CODEX_THREAD_ID";
+/// The variable that names the terminal's own thread there.
+const ROOT_THREAD_IN_ENV: &str = "CODEX_SESSION_ID";
 
 /// A string as TOML reads one.
 fn toml_string(text: &str) -> String {
@@ -367,6 +386,12 @@ impl Harness for Codex {
         own_args.iter().take_while(|arg| arg.as_str() != "--").any(|arg| arg == "resume" || arg == "fork")
     }
 
+    /// `resume <thread>` sends the developer instructions the thread began with; the launch's
+    /// reach it only once it is compacted, or with a `/new` (0.177.4, seen in its requests).
+    fn keeps_first_role_when_taken_up(&self) -> bool {
+        true
+    }
+
     /// `-m`/`--model`, and the settings `model` and `model_reasoning_effort` given with
     /// `-c`/`--config` (`codex --help`). A profile's model (`-p`) is not known here.
     fn pick_flags(&self) -> crate::pick::PickFlags {
@@ -489,6 +514,7 @@ impl Harness for Codex {
         if let Some(mcp) = member.mcp {
             let mut server_env = mcp.env.clone();
             server_env.push(("CF4_SESSION_META".to_owned(), THREAD_IN_META.to_owned()));
+            server_env.push(("CF4_ROOT_SESSION_META".to_owned(), ROOT_THREAD_IN_META.to_owned()));
             // Each by name, from the pane's environment (`env_vars`), only one that is set there:
             // Codex refuses to start a server whose listed variable is not set. One the pane has
             // with another value (none does) is written in the server's own `env`.
@@ -532,6 +558,7 @@ impl Harness for Codex {
         let mut for_commands: Vec<(String, String)> =
             member.agent_env.iter().filter(|(name, _)| name != "PATH" && name != "CF4_MEMBER").cloned().collect();
         for_commands.push(("CF4_SESSION_FROM".to_owned(), THREAD_IN_ENV.to_owned()));
+        for_commands.push(("CF4_ROOT_SESSION_FROM".to_owned(), ROOT_THREAD_IN_ENV.to_owned()));
         for (name, value) in &for_commands {
             set(&mut args, format!("shell_environment_policy.set.{name}"), toml_string(value));
         }
@@ -612,9 +639,11 @@ impl Harness for Codex {
             door: DeliveryDoor::Command {
                 program: "codex".to_owned(),
                 args: ["queue", "--thread", "{session}", "--message", "{line}"].map(str::to_owned).to_vec(),
-                // Codex takes keys that arrive in a burst for a paste; Enter waits it out.
+                // Used only for the run's first line before any person key; Codex takes keys
+                // arriving in a burst for a paste, so Enter waits it out.
                 enter_after_ms: 300,
-                // A queued message is picked up some seconds after it is queued.
+                // A queued message is picked up some seconds after it is queued; after this wait
+                // without a read, the reminder holds unresolved and nothing is retried or typed.
                 taken_within_ms: 30_000,
             },
             // Codex 0.177.x reports idle as soon as it draws, while its own `thread/start` is
@@ -897,7 +926,8 @@ mod tests {
             config(&spec, "mcp_servers.cf-board"),
             Some(
                 "{command=\"/app/cf4\",args=[\"mcp\",\"member\"],\
-                 env_vars=[\"CF4_SOCKET\",\"CF4_MEMBER\",\"CF4_ROLE\",\"CF4_CHANNEL\",\"CF4_SESSION_META\"],\
+                 env_vars=[\"CF4_SOCKET\",\"CF4_MEMBER\",\"CF4_ROLE\",\"CF4_CHANNEL\",\"CF4_SESSION_META\",\
+                 \"CF4_ROOT_SESSION_META\"],\
                  default_tools_approval_mode=\"approve\"}"
             )
         );
@@ -911,12 +941,14 @@ mod tests {
         assert_eq!(
             config(&spec, "mcp_servers.cf-board"),
             Some(
-                "{command=\"/app/cf4\",args=[\"mcp\"],env_vars=[\"CF4_MEMBER\",\"CF4_SESSION_META\"],\
+                "{command=\"/app/cf4\",args=[\"mcp\"],\
+                 env_vars=[\"CF4_MEMBER\",\"CF4_SESSION_META\",\"CF4_ROOT_SESSION_META\"],\
                  default_tools_approval_mode=\"approve\"}"
             )
         );
         assert!(spec.env.contains(&("CF4_MEMBER".to_owned(), "pass".to_owned())));
         assert!(spec.env.contains(&("CF4_SESSION_META".to_owned(), "threadId".to_owned())));
+        assert!(spec.env.contains(&("CF4_ROOT_SESSION_META".to_owned(), "sessionId".to_owned())));
         assert!(spec.briefed);
         // Role brief is injected directly via `-c developer_instructions=<toml_string(brief)>` (`A2-05`).
         assert_eq!(config(&spec, "developer_instructions"), Some("\"You are a worker.\""));
@@ -1010,6 +1042,7 @@ mod tests {
             Some("\"/copies/demo/T-1.gitconfig\"")
         );
         assert_eq!(config(&spec, "shell_environment_policy.set.CF4_SESSION_FROM"), Some("\"CODEX_THREAD_ID\""));
+        assert_eq!(config(&spec, "shell_environment_policy.set.CF4_ROOT_SESSION_FROM"), Some("\"CODEX_SESSION_ID\""));
         // PATH rides in the pane's own environment, which Codex passes on and adds to.
         assert_eq!(config(&spec, "shell_environment_policy.set.PATH"), None);
         assert!(spec.env.contains(&("PATH".to_owned(), "/app:/usr/bin".to_owned())));

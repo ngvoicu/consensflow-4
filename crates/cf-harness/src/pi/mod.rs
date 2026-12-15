@@ -44,7 +44,11 @@ const FLAGS: &[Flag] = &[
               this run",
     },
     Flag { flag: "PI_PROGRAM_STATUS=1", why: "Pi reports its status without waiting to be asked" },
-    Flag { flag: "CF4_DOOR=<launch folder>/door.txt", why: "tells the door extension which file to hand in" },
+    Flag {
+        flag: "CF4_DOOR=<launch folder>/door.txt",
+        why: "tells the door extension which file to hand in; it takes this and CF4_MCP out of Pi's \
+              environment as it reads them, so that no Pi started from this one has them",
+    },
     Flag {
         flag: "CF4_MCP=<the board's MCP server>",
         why: "tells the door extension how to start the board's MCP server",
@@ -60,7 +64,8 @@ const FLAGS: &[Flag] = &[
         flag: "CF4_TURN=1",
         why: "for a Chief, a lead or a Counsel: as each turn starts (`before_agent_start`), the \
               door extension runs `cf4 session-role --turn` and adds what changed of the team since \
-              its conversation was last told (the whole team, the first time) to the turn, as a \
+              its conversation was last told (the whole team, the first time), and a word to read \
+              its role brief first where its session was not given it as it is now, to the turn, as a \
               message the model reads and the screen does not show, whether the person typed or \
               the board did. It asks the board nothing between turns, so an idle member stays idle",
     },
@@ -393,9 +398,9 @@ const pi = {
     received.push(msg)
   },
 }
+const door = process.env.CF4_DOOR
 const { default: loadDoor } = await import(process.env.THE_EXTENSION)
 loadDoor(pi)
-const door = process.env.CF4_DOOR
 writeFileSync(door, 'first line\n')
 handlers.session_start({}, { isIdle: () => true, hasPendingMessages: () => false })
 await new Promise((r) => setTimeout(r, 300))
@@ -418,6 +423,70 @@ console.log(JSON.stringify({ received, leftover: existsSync(door), taking: exist
             String::from_utf8_lossy(&run.stdout).trim(),
             r#"{"received":["second line"],"leftover":false,"taking":false}"#
         );
+    }
+
+    /// A Pi started from a team member's Pi inherits neither its door nor the board's server
+    /// (`T-1102`). Pi 1.10.0 runs the extension again in the same process on `/new`, `/resume` and
+    /// `/fork`, and reads its module anew on `/reload`: each time the door is still there, and the
+    /// server is added again.
+    #[test]
+    fn the_extension_keeps_its_door_over_a_new_session_and_leaves_none_to_a_child() {
+        let Ok(node) = cf_process::Program::new("node").arg("--version").output() else {
+            eprintln!("node is not installed: the extension was not run");
+            return;
+        };
+        assert!(node.success());
+        let tmp = tempfile::tempdir().unwrap();
+        let extension = tmp.path().join("cf4-door.mjs");
+        std::fs::write(&extension, DOOR_EXTENSION).unwrap();
+        let door = tmp.path().join("door.txt");
+        let script = r#"
+import { execFileSync } from 'node:child_process'
+import { writeFileSync } from 'node:fs'
+const door = process.env.CF4_DOOR
+const seen = []
+const session = async (loadDoor, line) => {
+  const handlers = {}
+  let server, handed
+  loadDoor({
+    on: (name, handler) => { handlers[name] = handler },
+    registerMcpServer: (name, config) => { server = { name, ...config } },
+    sendUserMessage: (text) => { handed = text },
+  })
+  const names = "JSON.stringify(Object.keys(process.env).filter((name) => /^CF4_(DOOR|MCP|MEMBER)$/.test(name)))"
+  const child = JSON.parse(execFileSync(process.execPath, ['-p', names], { encoding: 'utf8' }))
+  writeFileSync(door, line)
+  handlers.session_start?.({}, { isIdle: () => true, hasPendingMessages: () => false })
+  await new Promise((r) => setTimeout(r, 300))
+  handlers.session_shutdown?.()
+  seen.push({ server, handed, child })
+}
+const { default: started } = await import(process.env.THE_EXTENSION)
+await session(started, 'at the start')
+await session(started, 'after /new')
+const { default: reloaded } = await import(`${process.env.THE_EXTENSION}?reload`)
+await session(reloaded, 'after /reload')
+console.log(JSON.stringify(seen))
+"#;
+        let run = cf_process::Program::new("node")
+            .args(["--input-type=module", "-e", script])
+            .env("THE_EXTENSION", format!("file://{}", extension.display()))
+            .env("CF4_DOOR", &door)
+            .env("CF4_MCP", r#"{"name":"cf-board","command":"/bin/cf4"}"#)
+            .env("CF4_MEMBER", "pass")
+            .without("CF4_BIN")
+            .output()
+            .unwrap();
+        assert!(run.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        let seen: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+        let session = |line: &str| {
+            serde_json::json!({
+                "server": { "name": "cf-board", "command": "/bin/cf4" },
+                "handed": line,
+                "child": ["CF4_MEMBER"],
+            })
+        };
+        assert_eq!(seen, serde_json::json!([session("at the start"), session("after /new"), session("after /reload")]));
     }
 
     /// The extension tells the host each session Pi starts on (`/new` reloads it and starts the

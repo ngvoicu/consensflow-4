@@ -509,8 +509,8 @@ impl Board {
         let mut messages = Vec::with_capacity(unread.len());
         let mut ids = Vec::new();
         for mut message in unread {
-            // Earlier stores may still name dependents that have since finished.
-            if !self.refresh_cancel_note(&mut message, now)? {
+            // Earlier stores may still name dependents that have since finished or outcomes since resolved.
+            if !self.refresh_held_note(&mut message, now)? {
                 continue;
             }
             // Keep a person's open question unread until answered or dismissed. Show a closed one

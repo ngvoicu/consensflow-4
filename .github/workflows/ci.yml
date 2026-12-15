@@ -71,6 +71,7 @@ jobs:
             scripts/check.sh \
             scripts/check-bindings.sh \
             scripts/build-msix-assets.sh \
+            scripts/dispatch-site-pin.sh \
             scripts/package-macos-release.sh \
             scripts/package-host.sh \
             scripts/publish-feed.sh \

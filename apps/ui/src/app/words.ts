@@ -11,6 +11,7 @@ import type { MemberView } from "../bindings/MemberView";
 import type { MoveView } from "../bindings/MoveView";
 import type { NextTry } from "../bindings/NextTry";
 import type { Off } from "../bindings/Off";
+import type { TaskOutcome } from "../bindings/TaskOutcome";
 import type { TaskState } from "../bindings/TaskState";
 import type { TaskView } from "../bindings/TaskView";
 import type { TerminalView } from "../bindings/TerminalView";
@@ -31,19 +32,48 @@ export function columnOf(state: TaskState): TaskState {
   return state === "checked" || state === "cancelled" ? "finished" : state === "reopened" ? "working" : state === "lined" ? "queued" : state;
 }
 
-/** Done still awaits acceptance. A cancelled task is terminal but never satisfies a need. */
-export function satisfiesNeed(task: TaskView | undefined): boolean {
-  return task?.state === "finished" || task?.state === "checked";
+/** How a task came out, when that was not a success (`TO-01`): what its badge says. */
+export type Shortfall = Exclude<TaskOutcome, "success">;
+export function shortfall(task: TaskView | undefined): Shortfall | null {
+  return task?.outcome === "partial" || task?.outcome === "blocked" ? task.outcome : null;
 }
 
-/** Keep a cancelled prerequisite visible even when the list is shortened on a card. */
+/** Done still awaits acceptance. Only a finished or checked success satisfies a need, as the host has it. */
+export function satisfiesNeed(task: TaskView | undefined): boolean {
+  return (task?.state === "finished" || task?.state === "checked") && !shortfall(task);
+}
+
+/**
+ * Why waiting on a task will never meet a need: it was cancelled, or it finished short of a
+ * success. Such a task holds what needs it until those needs are edited or it is cancelled.
+ */
+function needHold(task: TaskView | undefined): "cancelled" | Shortfall | null {
+  if (task?.state === "cancelled") return "cancelled";
+  return task?.state === "finished" || task?.state === "checked" ? shortfall(task) : null;
+}
+
+/** Keep a prerequisite that holds the task visible even when the list is shortened on a card. */
 export function cardNeeds(task: TaskView, byId: ReadonlyMap<string, TaskView>) {
   if (!task.needs?.length || columnOf(task.state) === "finished") return null;
   const pending = [...new Set(task.needs)].filter((id) => !satisfiesNeed(byId.get(id)));
   if (!pending.length) return null;
-  const cancelled = new Set(pending.filter((id) => byId.get(id)?.state === "cancelled"));
-  const shown = pending.length > 3 ? [...cancelled, ...pending.filter((id) => !cancelled.has(id))].slice(0, 2) : pending;
-  return { shown, cancelled, more: pending.length - shown.length };
+  const held = new Map(pending.flatMap((id) => {
+    const why = needHold(byId.get(id));
+    return why ? [[id, why] as const] : [];
+  }));
+  const shown = pending.length > 3 ? [...held.keys(), ...pending.filter((id) => !held.has(id))].slice(0, 2) : pending;
+  return { shown, held, more: pending.length - shown.length };
+}
+
+/**
+ * The needs that hold a task before dispatch, as the host named them (`BCC-04`, `TO-01`): those
+ * cancelled, then those that finished short of a success, each with why.
+ */
+export function heldNeeds(task: TaskView): string[] {
+  return [
+    ...(task.cancelledNeeds ?? []).map((id) => `${id} (cancelled)`),
+    ...(task.outcomeNeeds ?? []).map((need) => `${need.id} (${need.outcome})`),
+  ];
 }
 
 /** Whether a task is currently held in hand (not lined, finished, checked, reopened, or cancelled). */
@@ -721,19 +751,25 @@ function withoutLinkFallback({ name, paneId, terminals, boardLinks, held, off }:
   return held;
 }
 
-// Mirrors cf_engine::delivery::Hold::gave_up: the board told a live terminal as often as it does
-// and stopped trying. Every other hold on a live terminal ends by itself. The view has no typed
-// field for it, so the host's own reason is matched whole, between the "; " of its link and screen.
-const GAVE_UP: ReadonlySet<string> = new Set([
+// Mirrors cf_engine::delivery::Hold::gave_up: the board told a live terminal as often as it does,
+// or could not tell it, and stopped trying. Every other hold on a live terminal ends by itself.
+// The view has no typed field for it, so the host's own reason (Hold::reason) is matched whole.
+const GAVE_UP: readonly string[] = [
   "notified twice without reading its inbox",
   "notified, but no turn started",
   "harness has not picked up the queued message",
-]);
+  "notified once, and that notice is not confirmed; nothing more is sent until it reads its inbox, or after a stop and start",
+  "its harness's own delivery command could not be started",
+];
 
 /** Why the board gave up getting a member's unread messages to one of its terminals, when it did. */
 export function gaveUpWhy(member: MemberView): string | null {
   for (const held of [member.held, ...member.terminals.map((one) => one.held)]) {
-    const why = held?.split("; ").find((part) => GAVE_UP.has(part));
+    if (!held) continue;
+    // A reason may hold a "; " of its own, so `held` is not split: fenced like its parts are, a
+    // reason matches only whole, between the "; " of its board link before and its screen after.
+    const fenced = `; ${held}; `;
+    const why = GAVE_UP.find((reason) => fenced.includes(`; ${reason}; `));
     if (why) return why;
   }
   return null;

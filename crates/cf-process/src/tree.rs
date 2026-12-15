@@ -445,32 +445,157 @@ fn signal(name: &str, all: &[Listed], chosen: &[Listed], me: u32) {
     }
 }
 
-/// What a process was started as, for whoever is told of it: its command line, on one
-/// line. Shown and never gone by: nothing is anyone's, and nothing is ended, on a name.
+/// One thing the system says of a process, whole however long it is; `None` when it has ended.
 #[cfg(unix)]
-pub fn command_of(pid: u32) -> Option<String> {
-    let done = Program::new("ps").args(["-o", "command=", "-p", &pid.to_string()]).output().ok()?;
-    let line = String::from_utf8_lossy(&done.stdout).split_whitespace().collect::<Vec<_>>().join(" ");
-    (!line.is_empty()).then_some(line)
+fn said_of(pid: u32, what: &str) -> Option<String> {
+    let done = Program::new("ps").args(["-ww", "-o", what, "-p", &pid.to_string()]).output().ok()?;
+    let said = String::from_utf8_lossy(&done.stdout).trim().to_owned();
+    (!said.is_empty()).then_some(said)
 }
 
 #[cfg(not(unix))]
-pub fn command_of(_pid: u32) -> Option<String> {
+fn said_of(_pid: u32, _what: &str) -> Option<String> {
     None
+}
+
+/// What a process was started as, for whoever is told of it: its command line, on one
+/// line. Shown and never gone by: nothing is anyone's, and nothing is ended, on a name.
+pub fn command_of(pid: u32) -> Option<String> {
+    said_of(pid, "command=").map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 /// The name of the program a process runs: the last part of its executable's path, as the
 /// system gives that path whole (a path may hold spaces). Shown and never gone by.
-#[cfg(unix)]
 pub fn program_of(pid: u32) -> Option<String> {
-    let done = Program::new("ps").args(["-o", "comm=", "-p", &pid.to_string()]).output().ok()?;
-    let path = String::from_utf8_lossy(&done.stdout).trim().to_owned();
-    let name = path.rsplit('/').next().unwrap_or_default().to_owned();
-    (!name.is_empty()).then_some(name)
+    said_of(pid, "comm=").map(|path| last_part(&path).to_owned()).filter(|name| !name.is_empty())
 }
 
-#[cfg(not(unix))]
-pub fn program_of(_pid: u32) -> Option<String> {
+/// A process as it is said to a person: `sleep (pid 7)`, and where its program only runs
+/// another (a Java machine, a script's interpreter) what it runs first:
+/// `GradleDaemon (java, pid 7)`. Shown and never gone by.
+pub fn program_label_of(pid: u32) -> Option<String> {
+    let path = said_of(pid, "comm=")?;
+    let program = last_part(&path);
+    let runs = Runner::of(program).and_then(|runner| runner.runs(&path, &said_of(pid, "args=")?));
+    Some(match runs {
+        Some(runs) => format!("{runs} ({program}, pid {pid})"),
+        None => format!("{program} (pid {pid})"),
+    })
+}
+
+/// A program that only runs another, by how its arguments name what it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Runner {
+    Java,
+    Shell,
+    Python,
+    /// Node and Ruby.
+    Node,
+    /// Deno and Bun, which may be told to `run` a script.
+    Deno,
+}
+
+impl Runner {
+    /// By the program's name, whatever its version (`python3.13`) and its case (macOS's
+    /// `Python`).
+    fn of(program: &str) -> Option<Self> {
+        let name = program.to_ascii_lowercase();
+        match name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.') {
+            "java" => Some(Self::Java),
+            "sh" | "bash" | "zsh" => Some(Self::Shell),
+            "python" => Some(Self::Python),
+            "node" | "ruby" => Some(Self::Node),
+            "deno" | "bun" => Some(Self::Deno),
+            _ => None,
+        }
+    }
+
+    /// The name of what it runs, from its own path and its whole command line, where that is
+    /// plain to see.
+    /// Arguments may hold secrets, and the system writes them with nothing between them but
+    /// spaces, which a path or a value may hold too. So only the first argument that is not a
+    /// flag is looked at, it is taken only in the shape of a class, an archive or a script, and
+    /// nothing is taken after a flag that carries code or another file, nor where the line does
+    /// not begin with the program itself.
+    fn runs(self, path: &str, command: &str) -> Option<String> {
+        let args = match command.strip_prefix(path) {
+            // Its path may hold spaces (`/Applications/Android Studio.app/…/java`).
+            Some(args) if args.starts_with(' ') => args,
+            _ => {
+                let (first, args) = command.split_once(' ')?;
+                (Self::of(last_part(first)) == Some(self)).then_some(args)?
+            }
+        };
+        let mut args = args.split_whitespace().peekable();
+        let found = match self {
+            Self::Java => java_runs(args),
+            Self::Shell => script_in(args, "csoO"),
+            Self::Python => script_in(args, "cmWX"),
+            Self::Node => script_in(args, "epr"),
+            Self::Deno => {
+                args.next_if_eq(&"run");
+                script_in(args, "epr")
+            }
+        };
+        found.filter(|name| is_plain(name)).map(str::to_owned)
+    }
+}
+
+/// The last part of a path.
+fn last_part(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or_default()
+}
+
+/// Whether a name can be said as it is: short, and of a file's or a class's plain letters.
+fn is_plain(name: &str) -> bool {
+    (1..=64).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-$".contains(c))
+}
+
+/// The class a Java machine runs, by its own name without its package, or its archive.
+fn java_runs<'a>(mut args: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    while let Some(arg) = args.next() {
+        match arg {
+            "-jar" => return args.next().map(last_part).filter(|name| name.ends_with(".jar")),
+            "-cp" | "-classpath" | "--class-path" | "-p" | "--module-path" | "--add-opens" | "--add-exports"
+            | "--add-reads" | "--add-modules" => {
+                args.next();
+            }
+            _ if arg.starts_with('-') => {}
+            // In a package, and written as classes are: anything else may be a piece of a value.
+            _ => {
+                let (package, class) = arg.rsplit_once('.')?;
+                let of_a_package =
+                    package.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._".contains(c));
+                return (of_a_package && class.starts_with(|c: char| c.is_ascii_uppercase())).then_some(class);
+            }
+        }
+    }
+    None
+}
+
+/// The script an interpreter runs: a file with a script's ending, or one in a folder of
+/// programs (`node_modules/.bin/vite`). `stops` are the one-letter flags that carry code or take
+/// a value of their own: nothing after one is known to be the script.
+fn script_in<'a>(args: impl Iterator<Item = &'a str>, stops: &str) -> Option<&'a str> {
+    const LONG_STOPS: [&str; 9] =
+        ["eval", "print", "require", "import", "loader", "experimental-loader", "preload", "init-file", "rcfile"];
+    const ENDINGS: [&str; 13] = ["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "py", "rb", "sh", "bash", "zsh"];
+    for arg in args {
+        if let Some(long) = arg.strip_prefix("--") {
+            if LONG_STOPS.contains(&long.split('=').next().unwrap_or_default()) {
+                return None;
+            }
+        } else if let Some(letters) = arg.strip_prefix('-') {
+            // A bare `-` is a script read from the input.
+            if letters.is_empty() || letters.contains(|c| stops.contains(c)) {
+                return None;
+            }
+        } else {
+            let (folder, name) = arg.rsplit_once('/').unwrap_or(("", arg));
+            let ends_as_one = name.rsplit_once('.').is_some_and(|(_, ending)| ENDINGS.contains(&ending));
+            return (ends_as_one || matches!(last_part(folder), "bin" | ".bin")).then_some(name);
+        }
+    }
     None
 }
 
@@ -1044,5 +1169,99 @@ mod tests {
         // Linux kernel thread (kthreadd, sid == 0) must return None rather than panic.
         assert_eq!(parse_linux_stat_session("2 (kthreadd) S 0 0 0 0 -1"), None);
         assert_eq!(parse_linux_stat_session("malformed"), None);
+    }
+
+    /// What a command line is said to run, by the path of its program.
+    fn runs(path: &str, command: &str) -> Option<String> {
+        Runner::of(last_part(path)).and_then(|runner| runner.runs(path, command))
+    }
+
+    #[test]
+    fn a_java_machine_is_named_by_the_class_or_the_archive_it_runs() {
+        let gradle = "/opt/jdk/bin/java --add-opens java.base/java.util=ALL-UNNAMED -XX:MaxMetaspaceSize=384m \
+                      -Xmx512m -Dfile.encoding=UTF-8 -Dtoken=hunter2 -cp /Users/me/.gradle/lib/gradle-daemon-main.jar \
+                      org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.14";
+        assert_eq!(runs("java", gradle).as_deref(), Some("GradleDaemon"));
+        let studio = "/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin/java";
+        let daemon = format!("{studio} -Xmx2g org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.14");
+        assert_eq!(runs(studio, &daemon).as_deref(), Some("GradleDaemon"));
+        let jar = "java -Xmx1g -Dpassword=hunter2 -jar /Users/me/secret-project/server-1.2.jar --key hunter2";
+        assert_eq!(runs("java", jar).as_deref(), Some("server-1.2.jar"));
+        // A value with a space in it is cut in pieces: no piece of it is taken for a class.
+        for unsure in [
+            "java -Dpassword=correct horse com.example.Main",
+            "java -Dpassword=correct Horse.Battery com.example.Main",
+            "java -cp /Users/me/My Apps/lib.jar com.example.Main",
+            "java -jar /Users/me/My Apps/server.jar",
+            "java Main hunter2",
+            "java -version",
+            "java",
+        ] {
+            assert_eq!(runs("java", unsure), None, "{unsure}");
+        }
+    }
+
+    #[test]
+    fn an_interpreter_is_named_by_the_script_it_runs() {
+        for (program, command, script) in [
+            ("node", "node /Users/me/app/node_modules/.bin/vite --port 5173", "vite"),
+            ("node", "node --max-old-space-size=4096 --enable-source-maps ./server.mjs --key hunter2", "server.mjs"),
+            ("python3", "python3 -u server.py --token hunter2", "server.py"),
+            ("Python", "/opt/Python.app/Contents/MacOS/Python manage.py runserver", "manage.py"),
+            ("python3.13", "python3.13 /venv/bin/uvicorn app:main", "uvicorn"),
+            ("ruby", "ruby -w script/jobs.rb", "jobs.rb"),
+            ("deno", "deno run --allow-net main.ts", "main.ts"),
+            ("bun", "bun run dev.ts", "dev.ts"),
+            ("sh", "/bin/sh /Users/me/work/watch.sh hunter2", "watch.sh"),
+            ("bash", "bash -e deploy.sh", "deploy.sh"),
+            ("zsh", "zsh ./loop.zsh", "loop.zsh"),
+        ] {
+            assert_eq!(runs(program, command).as_deref(), Some(script), "{command}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_said_of_code_or_of_what_may_be_a_secret() {
+        for (program, command) in [
+            ("node", "node -e fetch('https://me:hunter2@host/a.js') b.js"),
+            ("node", "node -pe process.env.TOKEN a.js"),
+            ("node", "node --eval=run() a.js"),
+            ("node", "node --require /x/setup.js app.js"),
+            ("node", "node server --token /x/hunter2.js"),
+            ("node", "node /Users/me/My Project/server.js"),
+            ("node", "/Users/me/Application Support/runtime/bin/node /x/server.js"),
+            ("node", "npm run /x/hunter2.js"),
+            ("node", "node run hunter2.js"),
+            ("python3", "python3 -c import hunter2.py"),
+            ("python3", "python3 -Ic print(1) a.py"),
+            ("python3", "python3 -m http.server"),
+            ("python3", "python3 - hunter2.py"),
+            ("ruby", "ruby -ne puts a.rb"),
+            ("sh", "sh -c TOKEN=hunter2 ./run.sh"),
+            ("bash", "bash -lc ./run.sh hunter2"),
+            ("bash", "bash -s hunter2.sh"),
+            ("zsh", "-zsh"),
+            ("sh", "sh /Users/me/$(hunter2).sh"),
+            ("sleep", "sleep 600"),
+            ("perl", "perl work.pl"),
+        ] {
+            assert_eq!(runs(program, command), None, "{command}");
+        }
+        assert_eq!(runs("sh", &format!("sh {}.sh", "a".repeat(80))), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_running_process_is_said_by_its_program_and_by_the_script_it_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("watch.sh");
+        std::fs::write(&script, "read -r line\n").unwrap();
+        let mut child = Program::new("/bin/sh").arg(&script).arg("hunter2").spawn_piped().unwrap();
+        let said = program_label_of(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        let program = said.as_deref().and_then(|said| said.strip_prefix("watch.sh (")).unwrap_or_default();
+        assert!(program.ends_with(&format!("sh, pid {})", child.id())), "{said:?}");
+        assert_eq!(program_label_of(child.id()), None, "it has ended");
     }
 }

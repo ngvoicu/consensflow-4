@@ -123,7 +123,9 @@ jobs:
           ref: ${{ github.sha }}
           path: feed-publisher
           persist-credentials: false
-          sparse-checkout: scripts/publish-feed.sh
+          sparse-checkout: |
+            scripts/publish-feed.sh
+            scripts/dispatch-site-pin.sh
           sparse-checkout-cone-mode: false
       - name: Read and verify canary.json from the feeds branch (any built-in trusted key)
         run: |
@@ -233,6 +235,11 @@ jobs:
           bash "$GITHUB_WORKSPACE/feed-publisher/scripts/publish-feed.sh" --repo "$GH_REPO" --prove \
             --message "feeds: promote $VERSION to stable.json + alpha.json (run $GITHUB_RUN_ID)" \
             "stable.json=$WORK/stable.json" "alpha.json=$WORK/alpha.json"
+      - name: Ask the site to pin this release (real runs only)
+        if: inputs.dry_run == false
+        env:
+          SITE_DISPATCH_TOKEN: ${{ secrets.SITE_DISPATCH_TOKEN }}
+        run: bash "$GITHUB_WORKSPACE/feed-publisher/scripts/dispatch-site-pin.sh"
       - name: Dry run — show what a real run would do (signs nothing, pushes nothing)
         if: inputs.dry_run != false
         run: |

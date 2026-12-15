@@ -8,6 +8,9 @@
 // and starts the session again, with no event of its own for a switch. For a Chief, a lead or a
 // Counsel (CF4_TURN), it hands each turn, as it starts, what changed of the team since the
 // session was last told (`cf4 session-role --turn`).
+// CF4_DOOR and CF4_MCP are taken out of Pi's environment as they are read: another Pi started
+// from this one (a sub-agent of an extension's) gets neither this door's lines nor the board's MCP
+// server. It still inherits CF4_MEMBER, so a `cf4` it runs acts as this team member.
 // Nothing is saved, and none of the person's Pi settings are read or changed.
 import { spawn } from 'node:child_process'
 import { existsSync, readFileSync, renameSync, unlinkSync } from 'node:fs'
@@ -87,11 +90,22 @@ const tellTheSession = (ctx) => {
   }
 }
 
+// This launch's CF4_DOOR and CF4_MCP. They are kept on `globalThis`, not in this module: Pi runs
+// the door again in the same process on `/new`, `/resume`, `/fork` and `/reload`, the last from a
+// module read anew.
+const LAUNCH = Symbol.for('consensflow4.door')
+const takeLaunch = () => {
+  const { CF4_DOOR: door, CF4_MCP: mcp } = process.env
+  delete process.env.CF4_DOOR
+  delete process.env.CF4_MCP
+  if (door) globalThis[LAUNCH] = { door, mcp }
+  return globalThis[LAUNCH] ?? {}
+}
+
 export default function consensflowDoor(pi) {
-  const door = process.env.CF4_DOOR
+  const { door, mcp } = takeLaunch()
   if (!door) return
 
-  const mcp = process.env.CF4_MCP
   if (mcp) {
     try {
       const { name, ...config } = JSON.parse(mcp)

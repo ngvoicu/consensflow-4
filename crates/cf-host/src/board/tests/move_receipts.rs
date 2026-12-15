@@ -245,7 +245,7 @@ fn work(e: &Ends, key: PaneKey, pane: Option<&ControlledPane>, note: i64) -> Wor
     let ledger = e.rt.board.ledger();
     let task = key.task.unwrap();
     let (live, ending) = e.rt.slots().get(&key).map_or((None, None), |slot| {
-        let live = slot.live.as_ref().map(|l| (l.pane_id.clone(), l.grant.clone(), l.run_gen(), l.command_running));
+        let live = slot.live.as_ref().map(|l| (l.pane_id.clone(), l.grant.clone(), l.run_gen(), l.command_running()));
         let ending = (
             slot.stop_guard.is_some(),
             slot.pending_exit.is_some(),
@@ -273,7 +273,7 @@ fn work(e: &Ends, key: PaneKey, pane: Option<&ControlledPane>, note: i64) -> Wor
 /// a note of its owner's yet to read. What it is before any call, as [`work`] says it.
 #[track_caller]
 fn at_work(e: &Ends, pane: &ControlledPane) -> (i64, Work) {
-    e.live(pane.key, |live| live.command_running = true);
+    e.live(pane.key, |live| live.set_command_running(true));
     let note = e.queue(pane.key, "go on");
     let before = work(e, pane.key, Some(pane), note);
     let live = (pane.id.clone(), pane.pass.clone(), Some(pane.run_gen), true);
@@ -355,7 +355,7 @@ async fn a_failed_call_leaves_no_claim_and_after_turn_keeps_its_replay_observed(
         assert!(matches!(nobody(), Err(BoardError::NotFound(_))), "{:?}", nobody());
     }
     assert_eq!(ledger.operation_receipt_get(&lead_scope(&e), "E").unwrap(), None);
-    e.live(pane.key, |live| live.command_running = true);
+    e.live(pane.key, |live| live.set_command_running(true));
     let waiting = by_lead(&e, &pass, Some("A"), use_backup(false)).unwrap();
     assert_eq!(outcomes(&waiting), [("reserve".to_owned(), "seat".to_owned(), AfterTurn, None)]);
     let stage = ledger.pending_handoff_get(e.key.task.unwrap()).unwrap().unwrap();
@@ -582,7 +582,7 @@ async fn an_accept_retried_with_its_op_id_replays_its_reply_once_over_observed()
     let task = e.key.task.unwrap();
     let ledger = e.rt.board.ledger();
     e.rt.board.task_finish(&Caller::Member(e.member()), Some(task), "done").unwrap();
-    let accept = BoardCall::TaskAccept { task_id: cf_proto::board::task_label(task) };
+    let accept = BoardCall::TaskAccept { task_id: cf_proto::board::task_label(task), outcome: None };
     let by_person = |op: Option<&str>, call: BoardCall| e.rt.handle(None, Some("p"), None, op, call);
     let first = by_person(Some("X"), accept.clone()).unwrap();
     assert!(matches!(&first, BoardReply::Accept { .. }), "{first:?}");
@@ -731,7 +731,7 @@ async fn a_refusal_whose_backup_a_sibling_took_first_is_held_busy_at_its_commit_
     let b = backup(&e);
     let second = e.task();
     let [first, refusing] = [e.key, second].map(|key| e.pane(key));
-    e.live(second, |live| live.command_running = true);
+    e.live(second, |live| live.set_command_running(true));
     let e = &e;
     let mut in_wait = None;
     refused_held_back(e, &first, || {

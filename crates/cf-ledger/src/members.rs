@@ -98,7 +98,7 @@ impl Ledger {
     }
 
     /// The person removes a member from the team, and its backup with it. Its row stays, for
-    /// what it did on the board; its conversations are forgotten.
+    /// what it did on the board; its conversations and standing reminders are forgotten.
     pub fn member_leave(&self, id: i64, now_ms: u64) -> Result<(), LedgerError> {
         let conn = self.conn();
         conn.prepare_cached(
@@ -107,6 +107,10 @@ impl Ledger {
         .execute(params![id, ms(now_ms)])?;
         conn.prepare_cached(
             "DELETE FROM conversations WHERE member_id = ?1 OR member_id IN (SELECT id FROM members WHERE backup_of = ?1)",
+        )?
+        .execute([id])?;
+        conn.prepare_cached(
+            "DELETE FROM reminders WHERE member_id = ?1 OR member_id IN (SELECT id FROM members WHERE backup_of = ?1)",
         )?
         .execute([id])?;
         Ok(())

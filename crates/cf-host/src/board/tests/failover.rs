@@ -170,7 +170,7 @@ fn cat_in(rt: &BoardRuntime, project: &cf_ledger::Project, key: PaneKey, busy: b
     rt.board.ledger().run_grant_issue(&pass, key.member, key.task, run_gen, 1).unwrap();
     let mut live = dummy_live_pane(&id, &pass, Telling::new(Way::Typed { enter_after_ms: 250 }, 0, 0));
     live.telling.status(0, Some(ProgramState::Idle));
-    live.command_running = busy;
+    live.set_command_running(busy);
     rt.slots().entry(key).or_default().live = Some(live);
     (id, run_gen, handle)
 }
@@ -242,7 +242,7 @@ async fn a_coordinators_immediate_use_backup_is_not_echoed_back_to_it() {
     assert!(handle.snapshot().alive);
     assert_eq!(held_by(keys[3]), Some(keys[3].member));
     assert_eq!(moved_notes(&chief), [keys[2].task]);
-    rt.slots().get_mut(&keys[3]).unwrap().live.as_mut().unwrap().command_running = false;
+    rt.slots().get_mut(&keys[3]).unwrap().live.as_mut().unwrap().set_command_running(false);
     rt.after_turn_moves();
     assert!(!handle.snapshot().alive);
     let proof = rt.board.ledger().latest_stop(keys[3].member, keys[3].task).unwrap().unwrap();
@@ -2098,7 +2098,7 @@ mod qm04 {
             assert_eq!(e.launches().len(), 1, "{case}");
             e.started(PaneKey { member: b.id, task: Some(task) }).assert_runs();
             e.rt.board.task_finish(&Caller::Member(b.clone()), Some(task), "built").unwrap();
-            e.call(BoardCall::TaskAccept { task_id: cf_proto::board::task_label(task) }).unwrap();
+            e.call(BoardCall::TaskAccept { task_id: cf_proto::board::task_label(task), outcome: None }).unwrap();
             assert!(ledger.member_refusals(e.seat).unwrap().is_empty(), "{case}");
             assert!(ledger.member_refusals(b.id).unwrap().is_empty(), "{case}");
             for member in [e.seat, b.id] {
@@ -2256,7 +2256,7 @@ mod qm05 {
     }
 
     fn busy(e: &Ends, pane: &ControlledPane, busy: bool) {
-        e.live(pane.key, |live| live.command_running = busy);
+        e.live(pane.key, |live| live.set_command_running(busy));
     }
 
     fn assignee(e: &Ends) -> Option<i64> {
@@ -2999,7 +2999,7 @@ mod qm05 {
         e.passes();
         assert_eq!(ledger.task(task).unwrap().unwrap().state, Done);
         assert_eq!(next_is(), Some((Lined, Some(e.seat))));
-        e.call(BoardCall::TaskAccept { task_id: label(task) }).unwrap();
+        e.call(BoardCall::TaskAccept { task_id: label(task), outcome: None }).unwrap();
         assert_eq!(next_is(), Some((Queued, Some(e.seat))));
     }
 
@@ -4110,5 +4110,62 @@ mod qm06_live {
     #[tokio::test]
     async fn qm_a20_live_retry_failed_launch_injected() {
         each(Outcome::LaunchFailed).await;
+    }
+
+    /// `SPEC.md` Decisions #2: a Codex seat refused (`Rate`/`Usage`) with a standing `reminders`
+    /// row clears that row when restarted by a fresh message (`retry_taken_seat`) and is told
+    /// cleanly on the fresh run.
+    #[tokio::test]
+    async fn codex_seat_refused_with_standing_reminder_clears_row_and_is_told_on_fresh_message() {
+        for (role, kind) in SUBJECTS {
+            let case = format!("{role:?} {kind:?}");
+            let e = Ends::new(role);
+            e.stand.hands_in_by_command();
+            let ledger = e.rt.board.ledger();
+            let pane = e.pane(e.key);
+            let old = e.queue(e.key, "before refusal");
+            assert_eq!(
+                ledger
+                    .reminder_set(&cf_ledger::Reminder {
+                        member_id: e.seat,
+                        task_id: e.key.task,
+                        head: old,
+                        run_gen: pane.run_gen,
+                        thread: "thread-before".into(),
+                        sent_at_ms: NOW,
+                    })
+                    .unwrap(),
+                cf_ledger::ReminderSet::Written
+            );
+            e.live(e.key, |live| live.telling.reminder_unresolved(true));
+            refused(&e, &pane, kind);
+            assert!(ledger.reminder_of(e.seat, e.key.task).unwrap().is_some(), "{case}: kept while refused");
+
+            let pass = writer(&e);
+            say(&e, pass.as_deref());
+            e.passes();
+            e.until(|e| e.slot(e.key, |s| s.live.as_ref().is_some_and(|live| live.pane_id != pane.id))).await;
+
+            pane.assert_ended();
+            assert_eq!(
+                ledger.reminder_of(e.seat, e.key.task).unwrap(),
+                None,
+                "{case}: retry_taken_seat must clear standing reminder"
+            );
+            assert!(
+                !e.live(e.key, |live| live.telling.reminder()),
+                "{case}: restarted pane must not inherit ReminderUnresolved"
+            );
+            let head = e.rt.next_unread(e.key).expect("unread head");
+            teardown::record_steps(&e.rt, e.key);
+            for at in [1_000_000u64, 1_000_300] {
+                e.rt.step_at(e.key, || UptimeMs(at));
+            }
+            assert_eq!(
+                teardown::steps_in(&e.rt, e.key),
+                [Step::TypeLine { upto: head }, Step::PressEnter],
+                "{case}: restarted Codex seat must be told cleanly"
+            );
+        }
     }
 }

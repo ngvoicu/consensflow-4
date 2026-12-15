@@ -21,11 +21,9 @@ export const ROLE_CAPABILITIES: Record<MemberRole, RoleCapabilities> = {
   worker: { coordinates: false, outlivesTasks: false, takesTasks: true, hasTier: true, hasOwnHands: false, slotCap: 5, allowsBackup: true, holdsWork: true },
   frontend: { coordinates: false, outlivesTasks: false, takesTasks: true, hasTier: true, hasOwnHands: false, slotCap: 5, allowsBackup: true, holdsWork: true },
   architect: { coordinates: false, outlivesTasks: false, takesTasks: true, hasTier: true, hasOwnHands: false, slotCap: 5, allowsBackup: true, holdsWork: true },
-  researcher: { coordinates: false, outlivesTasks: false, takesTasks: true, hasTier: true, hasOwnHands: false, slotCap: 5, allowsBackup: true, holdsWork: true },
   advisor: { coordinates: false, outlivesTasks: false, takesTasks: true, hasTier: true, hasOwnHands: false, slotCap: 5, allowsBackup: true, holdsWork: true },
   reviewer: { coordinates: false, outlivesTasks: false, takesTasks: true, hasTier: true, hasOwnHands: false, slotCap: 5, allowsBackup: true, holdsWork: true },
   tester: { coordinates: false, outlivesTasks: false, takesTasks: true, hasTier: true, hasOwnHands: false, slotCap: 5, allowsBackup: true, holdsWork: true },
-  integrator: { coordinates: false, outlivesTasks: false, takesTasks: true, hasTier: true, hasOwnHands: false, slotCap: 5, allowsBackup: true, holdsWork: true },
   designer: { coordinates: false, outlivesTasks: false, takesTasks: true, hasTier: false, hasOwnHands: false, slotCap: 1, allowsBackup: false, holdsWork: true },
 };
 

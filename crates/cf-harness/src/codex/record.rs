@@ -12,8 +12,11 @@
 //!   latest time, unless Codex marked them its final answer (`phase: final_answer`), which no
 //!   later telling changes.
 //! - The summary of a compaction is a `compacted` line's `message`.
+//! - A tool call is what the agent asked: in Codex 0.177.4, where the models call tools from a
+//!   script, the script (`exec`). An image made is an entry beside it, told once: by the item
+//!   Codex completed (`image_gen.generation`), or by an older Codex's `image_generation_call`.
 //!
-//! Left out: reasoning, tool calls and their output, commands, edits; and the user's messages
+//! Left out: what tools gave back, the other calls a script made; and the user's messages
 //! that are no words of the person's for the model, as ConsensFlow 3 tells them: those Codex
 //! writes of its own (the thread's environment, the project's `AGENTS.md`, a subagent's
 //! notification), and its records of a shell command the person ran or of a turn they cut.
@@ -197,16 +200,11 @@ impl Rollout {
                 let query = field(field(payload, "action"), "query").cloned().unwrap_or(Value::Null);
                 call("web_search", Some(&serde_json::json!({ "query": query })))
             }
-            // An image the model made: what it was asked to draw, never the image itself (its
-            // `result`, the picture in base64).
-            Some("image_generation_call") => {
-                let prompt = field(payload, "revised_prompt").cloned().unwrap_or(Value::Null);
-                call("image_generation", Some(&serde_json::json!({ "prompt": prompt })))
-            }
+            Some("image_generation_call") => Some(image_call(field(payload, "revised_prompt"))),
             _ => return,
         };
         if let Some(tool) = tool {
-            self.drafts.push(Draft { who: Some(Who::Tool), text: tool, at_ms });
+            self.add(id, Some(Who::Tool), tool, at_ms);
             return;
         }
         let text = content_text(field(payload, "content"));
@@ -233,11 +231,15 @@ impl Rollout {
             }
             Some("item_completed") => {
                 let item = field(payload, "item");
+                let id = text_of(item, "id");
+                if text_of(item, "kind") == Some("image_gen.generation") {
+                    self.add(id, Some(Who::Tool), image_call(field(item, "revisedPrompt")), at_ms);
+                    return;
+                }
                 let text = content_text(field(item, "content"));
                 if text.trim().is_empty() {
                     return;
                 }
-                let id = text_of(item, "id");
                 match text_of(item, "type") {
                     Some("UserMessage") => {
                         let turn = self.turn(named);
@@ -294,6 +296,12 @@ impl Rollout {
         }
         entry
     }
+}
+
+/// An image the agent had made: what was asked to be drawn, never the image itself (the line's
+/// `result`, the picture in base64).
+fn image_call(prompt: Option<&Value>) -> String {
+    crate::record::tool_call("image_generation", Some(&serde_json::json!({ "prompt": prompt })))
 }
 
 /// A message's text: text, or the `text` of each part that has one, a line each.
@@ -887,6 +895,55 @@ mod tests {
                 (Tool, "image_generation prompt: A red fox in the snow"),
             ]
         );
+    }
+
+    /// An image made in Codex 0.177.4: the script, the completed item and what the script gave
+    /// back, as in a real rollout, cut short. The script names the tool past what an entry keeps
+    /// of a call, so the completed item is what says an image was made.
+    #[test]
+    fn an_image_codex_made_from_a_script_is_one_entry_beside_the_script() {
+        let script = format!(
+            "// @exec: {{\"yield_time_ms\": 120000}}\nconst prompt = \"{}\"\nconst result = await \
+             tools.image_gen__imagegen({{prompt,transparent_background:true}})\ngeneratedImage(result)\n",
+            "A friendly, smiling cartoon rocket on a deep blue night sky. ".repeat(6)
+        );
+        let asked = json!({"type": "response_item", "timestamp": "2026-12-15T12:23:55.667Z", "payload": {
+            "type": "custom_tool_call", "id": "ctc_1", "status": "completed", "call_id": "call_1", "name": "exec",
+            "input": script}});
+        let made = |id: &str, status: &str, prompt: Value| {
+            let item = json!({"type": "Extension", "kind": "image_gen.generation", "id": id, "status": status,
+                "revisedPrompt": prompt, "result": "iVBORw0KGgoAAAANSUhEUgAA", "transparentBackground": true,
+                "failure": null, "savedPath": "/h/.codex/generated_images/t-1/exec-1.png", "generationId": "g-1"});
+            completed("turn-1", item, "2026-12-15T12:24:27.901Z")
+        };
+        let gave_back = json!({"type": "response_item", "timestamp": "2026-12-15T12:24:28.023Z", "payload": {
+            "type": "custom_tool_call_output", "id": "ctco_1", "call_id": "call_1", "output": [
+                {"type": "input_text", "text": "Script completed"},
+                {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA"}]}});
+        let rocket = made("exec-1", "completed", json!("A rocket badge"));
+        let read = entries(&text(&[asked.clone(), rocket.clone(), gave_back]));
+        assert_eq!(read.len(), 2, "{read:?}");
+        assert!(read[0].text.starts_with("exec // @exec:") && !read[0].text.contains("image_gen"), "{read:?}");
+        assert_eq!((read[1].who, read[1].text.as_str()), (Who::Tool, "image_generation prompt: A rocket badge"));
+        assert_eq!(read[1].at_ms, iso_ms("2026-12-15T12:24:27.901Z"));
+
+        // Two images of one script are two entries. One with no prompt, not seen yet, is still one.
+        let images = |lines: &[Value]| {
+            let read = entries(&text(lines));
+            read.into_iter().map(|entry| entry.text).filter(|said| !said.starts_with("exec")).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            images(&[asked, rocket, made("exec-2", "failed", Value::Null)]),
+            ["image_generation prompt: A rocket badge", "image_generation"]
+        );
+        // An older Codex's own line for an image, and an item under the same id, are one entry.
+        let older = json!({"type": "response_item", "timestamp": "2026-12-03T10:00:00.000Z", "payload": {
+            "type": "image_generation_call", "id": "ig_1", "status": "completed", "revised_prompt": "A red fox",
+            "result": "iVBORw0KGgoAAAANSUhEUgAA"}});
+        let item = made("ig_1", "completed", json!("A red fox"));
+        for lines in [vec![older.clone()], vec![older.clone(), item.clone()], vec![item, older]] {
+            assert_eq!(images(&lines), ["image_generation prompt: A red fox"]);
+        }
     }
 
     #[test]

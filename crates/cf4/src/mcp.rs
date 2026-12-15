@@ -39,9 +39,25 @@ fn answer_error(out: &mut dyn Write, code: i64, message: &str) -> bool {
 pub struct Served<'a> {
     /// Whose tools are offered: the Chief's, a lead's or a worker's.
     pub role: MemberRole,
-    /// For a harness that names the agent's session with each tool call: the name it goes by
-    /// in the call's `_meta`. What is found there is handed to the board with the call.
-    pub session_key: Option<&'a str>,
+    /// What its harness names sessions by, with each tool call.
+    pub session_keys: SessionKeys<'a>,
+}
+
+/// For a harness that names sessions with each tool call: the names they go by in the call's
+/// `_meta`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SessionKeys<'a> {
+    /// The session the call is made in (`CF4_SESSION_META`): handed to the board with the call.
+    pub own: Option<&'a str>,
+    /// The session of the terminal's own agent (`CF4_ROOT_SESSION_META`). A call made in another is
+    /// a sub-agent's, and is refused here: the server serves them both on one connection.
+    pub root: Option<&'a str>,
+}
+
+impl<'a> SessionKeys<'a> {
+    pub(crate) fn of(env: &'a cf_base::env::Env) -> Self {
+        Self { own: env.text("CF4_SESSION_META"), root: env.text("CF4_ROOT_SESSION_META") }
+    }
 }
 
 /// Serves until stdin ends. `role` says whose tools are offered. `board` makes one call and
@@ -83,7 +99,7 @@ pub fn serve_typed(
             (self.0)(call, session)
         }
     }
-    serve_board(input, out, Some(served.role), served.session_key, &mut Plain(board))
+    serve_board(input, out, Some(served.role), served.session_keys, &mut Plain(board))
 }
 
 /// How far a client's MCP handshake has come, as a server tells its [`Board`] (`BC-04`): each
@@ -129,12 +145,12 @@ fn params_are_structured(message: &Value) -> bool {
 
 /// Serves until stdin ends, with `board`. `role` says whose tools are offered and read; with
 /// none, `inbox_read` alone is offered, and a call that `board` does not refuse is refused as
-/// from no known team member.
+/// from no known team member. A sub-agent's call is refused, and `board` hears nothing of it.
 pub fn serve_board(
     input: &mut dyn BufRead,
     out: &mut dyn Write,
     role: Option<MemberRole>,
-    session_key: Option<&str>,
+    session_keys: SessionKeys<'_>,
     board: &mut dyn Board,
 ) -> u8 {
     // How far the client's handshake has come: its `initialize` answered, then initialized.
@@ -234,18 +250,23 @@ pub fn serve_board(
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
-                let session = session_key
-                    .and_then(|key| params.get("_meta")?.get(key)?.as_str())
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_owned);
-                let outcome = match (board.refuses(), role) {
+                let named = |key: Option<&str>| {
+                    params.get("_meta")?.get(key?)?.as_str().map(str::trim).filter(|id| !id.is_empty())
+                };
+                let session = named(session_keys.own);
+                let refused = if crate::is_a_sub_agents(session, named(session_keys.root)) {
+                    Some(crate::sub_agent_refused())
+                } else {
+                    board.refuses()
+                };
+                let outcome = match (refused, role) {
                     (Some(refused), _) => Err(refused),
                     (None, None) => Err(CatalogError::new(
                         CatalogError::MEMBER_CONTEXT_MISSING,
                         "this server knows no team member role, so this call was not sent",
                     )),
                     (None, Some(role)) => match catalog::call_for(role, name, &arguments) {
-                        Ok(call) => board.call(call, session),
+                        Ok(call) => board.call(call, session.map(str::to_owned)),
                         Err(err) => Err(err),
                     },
                 };
@@ -354,7 +375,10 @@ mod tests {
         assert!(say.as_str().unwrap().contains(cf_engine::text::NOTES_GO), "{say}");
         assert_eq!(answers[2]["result"]["isError"], false);
         assert_eq!(answers[2]["result"]["content"][0]["text"], "T-1  done  w1  Say hi");
-        assert_eq!(seen, vec![BoardCall::TaskFinish { task_id: None, result: "hello.txt says hi".to_owned() }]);
+        assert_eq!(
+            seen,
+            vec![BoardCall::TaskFinish { task_id: None, result: "hello.txt says hi".to_owned(), outcome: None }]
+        );
     }
 
     #[test]
@@ -380,7 +404,8 @@ mod tests {
         let input = format!("{call}\n{plain}\n");
         let mut seen = Vec::new();
         let mut out = Vec::new();
-        let codex = Served { session_key: Some("threadId"), ..Served::default() };
+        let session_keys = SessionKeys { own: Some("threadId"), root: None };
+        let codex = Served { session_keys, ..Served::default() };
         serve_as(&mut input.as_bytes(), &mut out, &codex, &mut |_, session| {
             seen.push(session);
             Ok("Nothing new.".to_owned())
@@ -396,19 +421,66 @@ mod tests {
         assert_eq!(seen, vec![None, None]);
     }
 
+    /// Codex 0.177.4 names the thread a call is made in and the terminal's own with each call, and
+    /// its sub-agents share the parent's server: theirs are refused, each in its answer, and the
+    /// parent's before and after go on the same connection (`T-1102`).
+    #[test]
+    fn a_sub_agents_call_is_refused_and_its_parents_go_on_over_the_same_connection() {
+        let call = |id: u64, meta: Value| {
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"_meta":meta,"name":"inbox_read","arguments":{}}})
+        };
+        let input: String = [
+            call(1, json!({"threadId":"root","sessionId":"root"})),
+            call(2, json!({"threadId":"child","sessionId":"root"})),
+            call(3, json!({"threadId":"root","sessionId":" root "})),
+            // Begun anew in the same terminal (`/new`): both name the new one.
+            call(4, json!({"threadId":"new","sessionId":"new"})),
+            // A Codex that names one of the two alone cannot say whose call it is.
+            call(5, json!({"threadId":"older"})),
+            call(6, json!({"threadId":"older","sessionId":""})),
+            call(7, json!({"sessionId":"root"})),
+        ]
+        .iter()
+        .map(|line| format!("{line}\n"))
+        .collect();
+        let codex = Served {
+            session_keys: SessionKeys { own: Some("threadId"), root: Some("sessionId") },
+            ..Served::default()
+        };
+        let (mut seen, mut out) = (Vec::new(), Vec::new());
+        serve_as(&mut input.as_bytes(), &mut out, &codex, &mut |_, session| {
+            seen.push(session);
+            Ok("Nothing new.".to_owned())
+        });
+        let told = |session: &str| Some(session.to_owned());
+        assert_eq!(seen, [told("root"), told("root"), told("new"), told("older"), told("older"), None]);
+        let answers: Vec<Value> =
+            String::from_utf8(out).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(answers.len(), 7);
+        for answer in &answers {
+            let result = &answer["result"];
+            assert_eq!(result["isError"], answer["id"] == 2, "{answer}");
+            if answer["id"] == 2 {
+                assert_eq!(result["_meta"], json!({ "errorCode": CatalogError::BOARD_REFUSED }));
+                let text = result["content"][0]["text"].as_str().unwrap();
+                assert!(text.contains(cf_harness::session_role::SUB_AGENT_REFUSED), "{text}");
+            }
+        }
+    }
+
     #[test]
     fn a_coordinator_is_told_a_task_by_role_and_tier_goes_to_its_slots_member_or_waits_for_it() {
         let tools = catalog::tools_for(MemberRole::Chief);
         let task_new = tools.as_array().unwrap().iter().find(|tool| tool["name"] == "task_new").unwrap();
         let told = task_new["description"].as_str().unwrap();
-        for said in [told, crate::args::USAGE] {
-            assert!(!said.contains("fewest"), "the old rule: {said}");
-            assert!(
-                said.contains("up to 5") && said.contains("instances"),
-                "the multi-instance slot rule is not said: {said}"
-            );
+        assert!(told.contains("by `tier` and `role` (defaults to `worker`)"), "{told}");
+        for gone in ["fewest", "instances", "fan-out", "FIFO"] {
+            assert!(!told.contains(gone), "{gone:?} explains the slots: {told}");
         }
-        assert!(told.contains("FIFO queue"), "{told}");
+        let usage = crate::args::USAGE;
+        assert!(!usage.contains("fewest"), "the old rule: {usage}");
+        assert!(usage.contains("up to 5 instances"), "the multi-instance slot rule is not said: {usage}");
     }
 
     /// QM-10 (m-2306): `task assign` and `team use-backup` say, in the CLI help and in the tools
@@ -655,7 +727,7 @@ mod tests {
         // The Chief holds no task: it is not offered a way to finish one.
         assert_eq!(chief[1]["result"]["isError"], true);
         assert_eq!(chief[2]["result"]["isError"], false);
-        assert_eq!(seen, vec![BoardCall::TaskAccept { task_id: "T-1".to_owned() }]);
+        assert_eq!(seen, vec![BoardCall::TaskAccept { task_id: "T-1".to_owned(), outcome: None }]);
 
         // A worker is not offered the Chief's tools; the board would refuse them anyway.
         let mut asked = 0;
@@ -700,7 +772,7 @@ mod tests {
             ]
         );
         assert_eq!(lead[1]["result"]["isError"], true);
-        assert_eq!(called, vec![BoardCall::TaskFinish { task_id: None, result: "x".to_owned() }]);
+        assert_eq!(called, vec![BoardCall::TaskFinish { task_id: None, result: "x".to_owned(), outcome: None }]);
         // A lead's question names the feature it is about, and its finish names the feature.
         let mut called = Vec::new();
         let ask = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ask","arguments":{"question":"Line end?","task_id":"T-1"}}});
@@ -713,7 +785,7 @@ mod tests {
             called,
             vec![
                 BoardCall::Ask { question: "Line end?".to_owned(), task_id: Some("T-1".to_owned()) },
-                BoardCall::TaskFinish { task_id: Some("T-1".to_owned()), result: "fixed".to_owned() }
+                BoardCall::TaskFinish { task_id: Some("T-1".to_owned()), result: "fixed".to_owned(), outcome: None }
             ]
         );
     }
@@ -789,7 +861,13 @@ mod tests {
             let told = Rc::new(RefCell::new(Told { refuse: true, ..Told::default() }));
             let input: String = lines.iter().map(|line| format!("{line}\n")).collect();
             let mut out = Out(Rc::clone(&told), fails, Vec::new());
-            serve_board(&mut input.as_bytes(), &mut out, role, None, &mut Recording(Rc::clone(&told)));
+            serve_board(
+                &mut input.as_bytes(),
+                &mut out,
+                role,
+                SessionKeys::default(),
+                &mut Recording(Rc::clone(&told)),
+            );
             let written = std::mem::take(&mut out.2);
             drop(out);
             let answers: Vec<Value> =
@@ -935,7 +1013,7 @@ mod tests {
                 panic!("no call goes with no role")
             }
         }
-        serve_board(&mut input.as_bytes(), &mut out, None, None, &mut Open);
+        serve_board(&mut input.as_bytes(), &mut out, None, SessionKeys::default(), &mut Open);
         let answers: Vec<Value> =
             String::from_utf8(out).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
         assert_eq!(answers[0]["result"]["tools"], json!([catalog::inbox_read_tool()]));

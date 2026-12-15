@@ -815,6 +815,7 @@ impl Board {
                 .filter(|message| message.task_id == Some(task.id))
                 .collect();
             self.ledger.mark_read(&unread.iter().map(|message| message.id).collect::<Vec<_>>(), now)?;
+            self.ledger.reminder_clear(member.id, Some(task.id))?;
             self.ledger.conversation_archive_one(member.id, task.id, now, true)?;
             self.ledger.task_set_assignee(task.id, Some(backup.id), now)?;
             self.new_round(task.id)?;
@@ -1200,6 +1201,7 @@ impl Board {
                 .map(|message| message.id)
                 .collect();
             self.ledger.mark_read(&unread, now)?;
+            self.ledger.reminder_clear(from.id, Some(task.id))?;
             self.ledger.conversation_archive_one(from.id, task.id, now, true)?;
             // An origin it was moved from before, or any older fact on it, is over: this move
             // is the one it shows, and the only one left on it.

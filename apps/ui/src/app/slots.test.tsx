@@ -199,7 +199,7 @@ const cell = (page: HTMLElement, slot: string) => {
 };
 /** Whether `first` comes before `second` in the page. */
 const before = (first: Element, second: Element) => Boolean(first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING);
-const TIERED_ROWS = ["worker", "frontend", "architect", "researcher", "advisor", "reviewer", "tester", "integrator"];
+const TIERED_ROWS = ["worker", "frontend", "architect", "advisor", "reviewer", "tester"];
 /**
  * The owner's structure for Team slots, the same in both dialogs: Leads above the tier table
  * and image designer below it, each outside the table with no cell, column or tier heading of

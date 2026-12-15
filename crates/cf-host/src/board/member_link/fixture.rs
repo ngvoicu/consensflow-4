@@ -68,7 +68,7 @@ impl Team {
         let mut cfg = PaneConfig::new("/bin/sh", self.project.dir.clone()).with_env(self.rt.env());
         cfg.args = vec![
             "-c".into(),
-            r#"while read -r line && [ "$line" = child ]; do "$0" --exact server::tests::socket_peer & done; wait"#
+            r#"while read -r line; do if [ "$line" = child ]; then "$0" --exact server::tests::socket_peer & fi; done; wait"#
                 .into(),
             std::env::current_exe().unwrap().to_string_lossy().into_owned(),
         ];

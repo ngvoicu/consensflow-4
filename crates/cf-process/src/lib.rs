@@ -53,6 +53,40 @@ impl Finished {
     }
 }
 
+/// What became of a program waited for within a limit ([`Program::outcome_within`]). Only
+/// `NotStarted` says that it did nothing: after any other it may have done what it was run for.
+#[derive(Debug)]
+pub enum CommandOutcome {
+    /// It never ran: it is not there, or the system could not start it.
+    NotStarted(std::io::Error),
+    /// It ended by itself, with its exit code; `None` when a signal ended it.
+    Exited(Option<i32>),
+    /// It was still running at the limit, and was ended.
+    TimedOut,
+    /// It was started, and the system could not say what became of it.
+    WaitFailed(std::io::Error),
+}
+
+impl CommandOutcome {
+    /// Waits for `child`, which was started, and ends it at `limit`: never `NotStarted`.
+    fn of_started(child: &mut std::process::Child, limit: std::time::Duration) -> Self {
+        let give_up = std::time::Instant::now() + limit;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Self::Exited(status.code()),
+                Ok(None) => {}
+                Err(why) => return Self::WaitFailed(why),
+            }
+            if std::time::Instant::now() >= give_up {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Self::TimedOut;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
 impl Program {
     pub fn new(program: impl Into<OsString>) -> Self {
         Self { program: program.into(), args: Vec::new(), cwd: None, env: Vec::new(), without: Vec::new() }
@@ -187,8 +221,19 @@ impl Program {
 
     /// As [`Program::output`], for a program that must not be waited for longer than `limit`:
     /// one still running then is ended, and `None` is returned. What it wrote is not kept.
-    #[allow(clippy::disallowed_methods, reason = "the single place a process is started")]
     pub fn ended_within(&self, limit: std::time::Duration) -> std::io::Result<Option<i32>> {
+        match self.outcome_within(limit) {
+            // A program a signal ended has no code: it did not end well.
+            CommandOutcome::Exited(code) => Ok(Some(code.unwrap_or(-1))),
+            CommandOutcome::TimedOut => Ok(None),
+            CommandOutcome::NotStarted(why) | CommandOutcome::WaitFailed(why) => Err(why),
+        }
+    }
+
+    /// As [`Program::ended_within`], telling a program that never started from one that did,
+    /// whatever became of it then: what a caller must know before it runs the program again.
+    #[allow(clippy::disallowed_methods, reason = "the single place a process is started")]
+    pub fn outcome_within(&self, limit: std::time::Duration) -> CommandOutcome {
         let mut command = std::process::Command::new(&self.program);
         command.args(&self.args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         if let Some(dir) = &self.cwd {
@@ -200,19 +245,9 @@ impl Program {
         for (name, value) in &self.env {
             command.env(name, value);
         }
-        let mut child = while_starting(|| command.spawn())?;
-        let give_up = std::time::Instant::now() + limit;
-        loop {
-            if let Some(status) = child.try_wait()? {
-                // A program a signal ended has no code: it did not end well.
-                return Ok(Some(status.code().unwrap_or(-1)));
-            }
-            if std::time::Instant::now() >= give_up {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Ok(None);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+        match while_starting(|| command.spawn()) {
+            Ok(mut child) => CommandOutcome::of_started(&mut child, limit),
+            Err(why) => CommandOutcome::NotStarted(why),
         }
     }
 }
@@ -599,6 +634,48 @@ mod tests {
         let stuck = Program::new("/bin/sh").args(["-c", "sleep 30"]);
         assert_eq!(stuck.ended_within(Duration::from_millis(200)).unwrap(), None);
         assert!(began.elapsed() < Duration::from_secs(5), "it was waited for to its end");
+    }
+
+    #[test]
+    fn a_program_that_is_not_there_or_has_no_folder_to_run_in_is_said_never_to_have_started() {
+        let limit = std::time::Duration::from_secs(5);
+        let missing = Program::new("/nonexistent/cf-process-test-program");
+        assert!(matches!(missing.outcome_within(limit), CommandOutcome::NotStarted(_)));
+        assert!(missing.ended_within(limit).is_err());
+        // This test's own program is there; the folder it is to run in is not.
+        let nowhere = Program::new(std::env::current_exe().unwrap()).arg("--list").cwd("/nonexistent/cf-process-test");
+        assert!(matches!(nowhere.outcome_within(limit), CommandOutcome::NotStarted(_)));
+    }
+
+    #[test]
+    fn a_program_that_started_is_never_said_not_to_have_whatever_its_code() {
+        let limit = std::time::Duration::from_secs(30);
+        // This test's own program, on every system: it lists its tests, or refuses its option.
+        let this = || Program::new(std::env::current_exe().unwrap());
+        assert!(matches!(this().arg("--list").outcome_within(limit), CommandOutcome::Exited(Some(0))));
+        let refused = this().arg("--no-such-option").outcome_within(limit);
+        assert!(matches!(refused, CommandOutcome::Exited(Some(code)) if code != 0), "{refused:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_started_program_that_is_signalled_stopped_at_its_limit_or_lost_is_told_apart() {
+        use std::time::{Duration, Instant};
+        let limit = Duration::from_secs(5);
+        let signalled = Program::new("/bin/sh").args(["-c", "kill -9 $$"]);
+        assert!(matches!(signalled.outcome_within(limit), CommandOutcome::Exited(None)));
+        assert_eq!(signalled.ended_within(limit).unwrap(), Some(-1));
+
+        let began = Instant::now();
+        let stuck = Program::new("/bin/sh").args(["-c", "exec sleep 30"]);
+        assert!(matches!(stuck.outcome_within(Duration::from_millis(200)), CommandOutcome::TimedOut));
+        assert!(began.elapsed() < limit, "it was waited for to its end");
+
+        // Its end is taken by another wait before this one asks: it ran, and no more is known.
+        let mut child = Program::new("/bin/sh").args(["-c", "exit 0"]).spawn_piped().unwrap();
+        let pid = rustix::process::Pid::from_child(&child);
+        rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::empty()).unwrap();
+        assert!(matches!(CommandOutcome::of_started(&mut child, limit), CommandOutcome::WaitFailed(_)));
     }
 
     #[cfg(unix)]

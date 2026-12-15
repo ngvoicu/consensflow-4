@@ -9,8 +9,8 @@ pub mod specs;
 pub use board::{
     BoardCall, BoardLinkAction, BoardLinkState, BoardLinkView, BoardReply, BoardView, CheckView, Coverage,
     HarnessReadiness, HistoryItemKind, HistoryItemMeta, HistoryItemView, KeptTask, LimitKind, LimitView, MemberRole,
-    MemberView, MessageKind, MessageView, MoveOutcome, MoveView, NextTry, Off, ProjectView, RouteView, SlotWait,
-    TaskRefusalView, TaskState, TaskView, TerminalView, Tier, Withheld,
+    MemberView, MessageKind, MessageView, MoveOutcome, MoveView, NextTry, Off, OutcomeNeed, ProjectView, RouteView,
+    SlotWait, TaskOutcome, TaskRefusalView, TaskState, TaskView, TerminalView, Tier, Withheld,
 };
 pub use host::{
     negotiate_protocol, FsEntry, FsRoot, HostErrorCode, HostEvent, HostRequest, HostResponse, PaneSummary, SessionMode,

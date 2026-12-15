@@ -27,7 +27,7 @@
 #   EFFORT=<effort> the effort for both, one the model lists; else the model's own default
 #   LIMIT=<s>       how long each wait may take (default 600)
 #   BUILD=0         use what is already built
-#   ROLE=<role>     the second team member's role (worker by default; researcher, …)
+#   ROLE=<role>     the second team member's role (worker by default; advisor, …)
 #   SCENARIO=tasks  after the team, the two-task scenario instead (scripts/live/app-run-tasks.sh):
 #                   two tasks for one team member at once, a restart mid-work, each finished and
 #                   accepted apart

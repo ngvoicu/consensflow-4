@@ -117,6 +117,7 @@ impl HostIdentity {
             "question-dismiss".to_owned(),
             "message-revise".to_owned(),
             "project-add-new".to_owned(),
+            "task-outcomes".to_owned(),
             MEMBER_MCP_CAPABILITY.to_owned(),
         ];
         Self {

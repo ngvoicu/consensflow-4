@@ -2,8 +2,10 @@
 //! unchanged while there are none, the standing seats of every project told when theirs change,
 //! a task's terminal left as it runs and the next one launched with them, and no member that
 //! reads or changes them. A new session in a terminal briefed at launch is given the brief as it
-//! is now, and a save that fails leaves every terminal as it was (T-443 #1, #2).
+//! is now, said to replace the launch's, and before a turn that comes first is told to read it
+//! (`T-1136`); a save that fails leaves every terminal as it was (T-443 #1, #2).
 
+use super::team_news::{started_again, turn_starts, KeptHarness};
 use super::*;
 
 use cf_proto::{GlobalRules, MessageKind, RoleRules};
@@ -12,10 +14,10 @@ use cf_proto::{GlobalRules, MessageKind, RoleRules};
 /// harness carrying it into each session it begins), having read or not.
 fn seat(rt: &BoardRuntime, p: &cf_ledger::Project, member: &cf_ledger::Member, grant: &str, has_read: bool) {
     rt.board.ledger().run_grant_issue(grant, member.id, None, 1, 10_000).unwrap();
-    let (brief, _) = rt.role_brief_for(p, member, member.role, &rt.roles_held(p.id), text::Channel::Cli, false);
     let mut live = dummy_live_pane(grant, grant, Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
     live.has_read = has_read;
-    live.brief_revision = fnv1a_64(brief.as_bytes());
+    live.supports_mcp = rt.harness_supports_mcp(&member.harness);
+    live.brief_revision = fnv1a_64(brief_now(rt, p, member).as_bytes());
     live.launch_revision = live.brief_revision;
     live.team_told = Some(rt.roster_of(p.id, member));
     rt.slots().insert(PaneKey::own(member.id), TerminalSlot { live: Some(live), ..Default::default() });
@@ -61,8 +63,24 @@ fn notes_to(rt: &BoardRuntime, member: &cf_ledger::Member) -> Vec<String> {
         .collect()
 }
 
+/// `member`'s role brief as it is now, in its harness's channel.
 fn brief_now(rt: &BoardRuntime, p: &cf_ledger::Project, member: &cf_ledger::Member) -> String {
-    rt.role_brief_for(p, member, member.role, &rt.roles_held(p.id), text::Channel::Cli, false).0
+    let channel = channel_of(rt.harness_supports_mcp(&member.harness));
+    rt.role_brief_for(p, member, member.role, &rt.roles_held(p.id), channel, false).0
+}
+
+/// `brief` as a terminal that may hold an older one is given it.
+fn replacing(brief: &str) -> String {
+    format!("{}\n\n{brief}", text::BRIEF_REPLACES_EARLIER)
+}
+
+/// What `grant`'s terminal is answered as it asks for its role brief (`cf4 role`, `role_read`, Muse
+/// Code's start hook), in the `session` its call names.
+fn brief_asked(rt: &Arc<BoardRuntime>, grant: &str, session: Option<&str>) -> (String, u64) {
+    match rt.handle(Some(grant), None, session, None, BoardCall::RoleBrief).unwrap() {
+        BoardReply::RoleBrief { brief, revision } => (brief, revision),
+        other => panic!("expected RoleBrief, got {other:?}"),
+    }
 }
 
 /// With no global rules (none ever saved, or all cleared since), every role's brief on either
@@ -409,8 +427,8 @@ fn brief_with_read(rt: &Arc<BoardRuntime>, member: &cf_ledger::Member, grant: &s
 
 /// A terminal whose harness carries the role it was launched with into each session it begins
 /// is given the brief as it is now with a new session's first read, once that brief is no longer
-/// the launch's: the global rules or the specs changed since. With nothing changed, it is given
-/// none (T-443 #1).
+/// the launch's: the global rules or the specs changed since. It is said to replace the launch's,
+/// which its harness still brings. With nothing changed, it is given none (T-443 #1).
 #[tokio::test]
 async fn a_new_session_in_a_terminal_briefed_at_launch_is_given_the_brief_as_it_is_now() {
     let tmp = tempfile::tempdir().unwrap();
@@ -435,7 +453,10 @@ async fn a_new_session_in_a_terminal_briefed_at_launch_is_given_the_brief_as_it_
     rt.on_session_switched(PaneKey::own(chief.id), "chief-c");
     let brief = brief_with_read(&rt, &chief, "rg-chief").expect("the brief as it is now");
     assert!(brief.contains("<user_rules>\nGREEN\n</user_rules>") && !brief.contains("BLUE"), "{brief}");
-    assert_eq!(brief, brief_now(&rt, &p, &chief));
+    assert_eq!(brief, replacing(&brief_now(&rt, &p, &chief)));
+    assert_eq!(live(&rt, PaneKey::own(chief.id), |pane| pane.brief_revision), {
+        fnv1a_64(brief_now(&rt, &p, &chief).as_bytes())
+    });
     // And each session after it, its harness still bringing the launch's.
     rt.on_session_switched(PaneKey::own(chief.id), "chief-d");
     assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), Some(brief));
@@ -482,4 +503,228 @@ async fn a_rules_save_that_fails_changes_no_terminal_and_its_retry_tells_them() 
     assert_eq!(notified, ["p/@chief"]);
     assert_eq!(notes_to(&rt, &chief), [text::global_rules_changed_body()]);
     assert_eq!(live(&rt, key, |pane| pane.brief_revision), fnv1a_64(brief_now(&rt, &p, &chief).as_bytes()));
+}
+
+/// On each harness with a hook that runs before a turn: a message the person types first in a
+/// session begun anew after the rules changed (A to B, then B to none) is preceded by where to read
+/// the role brief, in the terminal's own channel, with news of the team or with none, at each turn
+/// until it has the brief; and the brief it then reads is said to replace the launch's, whichever
+/// way it reads it, and is not brought twice. With nothing changed, none of it is said (`T-1136`).
+#[tokio::test]
+async fn a_message_typed_first_in_a_new_session_is_preceded_by_the_brief_to_read_once_the_rules_changed() {
+    let hooked: [Arc<dyn Harness>; 4] =
+        [Arc::new(cf_harness::Agy), Arc::new(cf_harness::Claude), Arc::new(cf_harness::Pi), Arc::new(cf_harness::Muse)];
+    for harness in hooked {
+        let (id, supports_mcp) = (harness.id(), harness.meta().capabilities.supports_mcp);
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(10_000)), vec![harness]);
+        let p = project_of(&rt, tmp.path(), "p");
+        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, id, None, None);
+        let key = PaneKey::own(chief.id);
+        set_rules(&rt, None, Some("BLUE"), &[]);
+        seat(&rt, &p, &chief, "rg-chief", true);
+        let team = format!("Your team as it stands:\n@chief: {}", rt.roster_of(p.id, &chief)["chief"]);
+        let read_first = text::read_role_brief_first(channel_of(supports_mcp));
+        assert_eq!(read_first.contains("cf4 "), !supports_mcp, "{id}: {read_first}");
+
+        rt.on_session_switched(key, "s-2");
+        assert_eq!(turn_starts(&rt, "rg-chief"), Some(team.clone()), "{id}: nothing changed");
+
+        // A to B, its note read in the session it leaves.
+        set_rules(&rt, None, Some("GREEN"), &[]);
+        assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), None, "{id}");
+        assert_eq!(turn_starts(&rt, "rg-chief"), None, "{id}: the note told that session");
+        rt.on_session_switched(key, "s-3");
+        assert_eq!(turn_starts(&rt, "rg-chief"), Some(format!("{read_first}\n\n{team}")), "{id}");
+        assert_eq!(turn_starts(&rt, "rg-chief").as_deref(), Some(read_first), "{id}: again, the team told");
+        // Read as it was told to: the brief in full, and not again with its first inbox read.
+        let now = brief_now(&rt, &p, &chief);
+        assert!(now.contains("<user_rules>\nGREEN\n</user_rules>"), "{id}: {now}");
+        assert_eq!(brief_asked(&rt, "rg-chief", None), (replacing(&now), fnv1a_64(now.as_bytes())), "{id}");
+        assert_eq!(live(&rt, key, |pane| (pane.briefed, pane.brief_revision)), (true, fnv1a_64(now.as_bytes())));
+        assert_eq!(turn_starts(&rt, "rg-chief"), None, "{id}: it has its brief");
+        assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), None, "{id}");
+
+        // B to none: the launch's rules are said to stand no longer, by an inbox read as well.
+        set_rules(&rt, None, Some(""), &[]);
+        assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), None, "{id}");
+        rt.on_session_switched(key, "s-4");
+        assert_eq!(turn_starts(&rt, "rg-chief"), Some(format!("{read_first}\n\n{team}")), "{id}");
+        let now = brief_now(&rt, &p, &chief);
+        assert!(!now.contains("user_rules"), "{id}: {now}");
+        let given = brief_with_read(&rt, &chief, "rg-chief");
+        assert_eq!(given, Some(replacing(&now)), "{id}");
+        assert!(!supports_mcp || !given.unwrap().contains("cf4 "), "{id}: its board is its tools");
+        assert_eq!(turn_starts(&rt, "rg-chief"), None, "{id}");
+    }
+}
+
+/// A seat the rules changed for before it read or was typed to gets no note: a message typed
+/// first in it is preceded by where to read its brief.
+#[tokio::test]
+async fn a_message_typed_first_in_a_seat_that_has_not_read_is_preceded_by_the_brief_to_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "claude", None, None);
+    seat(&rt, &p, &chief, "rg-chief", false);
+    assert_eq!(turn_starts(&rt, "rg-chief"), None);
+    set_rules(&rt, None, Some("GREEN"), &[]);
+    assert!(notes_to(&rt, &chief).is_empty());
+    assert_eq!(turn_starts(&rt, "rg-chief").as_deref(), Some(text::read_role_brief_first(text::Channel::Mcp)));
+    assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), Some(replacing(&brief_now(&rt, &p, &chief))));
+}
+
+/// Muse Code's hook asks for the role brief as each session starts, before the turn's own: that
+/// session has it, so neither the turn nor its first inbox read brings it again. One asked for by
+/// another terminal of the member's, an old one, gives this one nothing (`T-1136`).
+#[tokio::test]
+async fn a_brief_given_as_a_session_starts_is_not_given_again_with_its_first_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(10_000)), vec![Arc::new(cf_harness::Muse)]);
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "muse", None, None);
+    let key = PaneKey::own(chief.id);
+    set_rules(&rt, None, Some("BLUE"), &[]);
+    seat(&rt, &p, &chief, "rg-chief", true);
+    live(&rt, key, |pane| pane.session_slot = Some((None, "muse".to_owned())));
+    // At its launch, the brief it was launched with: nothing to replace.
+    assert_eq!(brief_asked(&rt, "rg-chief", Some("m-1")).0, brief_now(&rt, &p, &chief));
+
+    set_rules(&rt, None, Some("GREEN"), &[]);
+    assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), None, "the note alone");
+    // `/new`: its hook names the new session as it asks.
+    assert_eq!(brief_asked(&rt, "rg-chief", Some("m-2")).0, replacing(&brief_now(&rt, &p, &chief)));
+    assert_eq!(rt.board.ledger().conversation_of(chief.id, None).unwrap().unwrap().1, "m-2");
+    let news = turn_starts(&rt, "rg-chief").unwrap();
+    assert!(news.starts_with("Your team as it stands:\n"), "the team alone: {news}");
+    assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), None);
+
+    live(&rt, key, |pane| pane.briefed = false);
+    rt.board.ledger().run_grant_issue("rg-chief-old", chief.id, None, 1, 10_000).unwrap();
+    brief_asked(&rt, "rg-chief-old", None);
+    assert!(!live(&rt, key, |pane| pane.briefed), "another terminal was given it");
+}
+
+/// Global rules that cannot be read leave a brief without them, and nothing then says that the
+/// rules the terminal started with stand no longer: not before its turn, nor with the brief, read
+/// either way. The same terminal, the rules read again and removed, is told so (`T-1136`).
+#[tokio::test]
+async fn rules_that_cannot_be_read_are_never_said_to_be_gone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (rt, db) = file_runtime(tmp.path());
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let key = PaneKey::own(chief.id);
+    set_rules(&rt, None, Some("BLUE"), &[]);
+    seat(&rt, &p, &chief, "rg-chief", true);
+    let sql = rusqlite::Connection::open(&db).unwrap();
+    let keep = |row: &str| {
+        let changed = sql.execute("UPDATE app_settings SET value = ?1 WHERE key = 'global_rules'", [row]).unwrap();
+        assert_eq!(changed, 1);
+    };
+    // Each way the brief is read by a session not given it yet, with what its turn is told first.
+    let read_both_ways = || {
+        [true, false].map(|by_inbox| {
+            live(&rt, key, |pane| pane.briefed = false);
+            let before_the_turn = turn_starts(&rt, "rg-chief").unwrap();
+            assert_eq!(before_the_turn, text::read_role_brief_first(text::Channel::Cli));
+            assert!(!before_the_turn.contains("no longer"), "{before_the_turn}");
+            if by_inbox {
+                brief_with_read(&rt, &chief, "rg-chief").unwrap()
+            } else {
+                brief_asked(&rt, "rg-chief", None).0
+            }
+        })
+    };
+
+    keep("{not json");
+    assert!(rt.board.ledger().global_rules().is_err());
+    let without_rules = brief_now(&rt, &p, &chief);
+    assert!(!without_rules.contains("user_rules"));
+    assert_eq!(read_both_ways(), [without_rules.clone(), without_rules.clone()]);
+
+    // The same brief, the rules known to be gone.
+    keep(r#"{"v":1}"#);
+    assert!(rt.board.ledger().global_rules().unwrap().is_empty());
+    assert_eq!(read_both_ways(), [replacing(&without_rules), replacing(&without_rules)]);
+}
+
+/// Started as [`KeptHarness`] is: whether its launch carries the role text, and whether a
+/// conversation it takes up keeps the one it began with.
+struct TakesUp {
+    kept: KeptHarness,
+    carries_role: bool,
+    keeps_first_role: bool,
+}
+
+impl Harness for TakesUp {
+    fn id(&self) -> &'static str {
+        self.kept.id()
+    }
+    fn flags(&self) -> &'static [Flag] {
+        &[]
+    }
+    fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
+        LaunchSpec { briefed: self.carries_role, ..self.kept.launch(member) }
+    }
+    fn session_scan(&self) -> Option<cf_harness::scan::SessionScan> {
+        self.kept.session_scan()
+    }
+    fn record_at(
+        &self,
+        place: &cf_harness::record::RecordPlace<'_>,
+        name: &str,
+    ) -> Result<cf_harness::record::RecordAt, String> {
+        self.kept.record_at(place, name)
+    }
+    fn keeps_first_role_when_taken_up(&self) -> bool {
+        self.keeps_first_role
+    }
+}
+
+/// A Codex thread taken up keeps the role text it began with, whatever the launch carries: its
+/// first read brings the brief as it is now, said to replace that one, once. A session begun anew
+/// in that terminal has the launch's: it is given none until the brief changes. On a harness whose
+/// launch carries no role (Devin), a conversation taken up may hold a brief it was given before: the
+/// one its first read brings replaces it too, and a session begun anew, which holds none, is given
+/// the brief alone. Where the launch reaches a conversation taken up, its first read brings none
+/// (`T-1136`).
+#[tokio::test]
+async fn a_conversation_taken_up_without_the_launchs_brief_is_given_it_with_its_first_read() {
+    let codex_keeps = cf_harness::Codex.keeps_first_role_when_taken_up();
+    for (like, carries_role, keeps_first_role) in
+        [("Claude Code", true, false), ("Codex", true, codex_keeps), ("Devin", false, false)]
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let harness = TakesUp { kept: KeptHarness(Arc::default()), carries_role, keeps_first_role };
+        let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(10_000)), vec![Arc::new(harness)]);
+        let p = project_of(&rt, tmp.path(), "p");
+        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "kept", None, None);
+        let key = PaneKey::own(chief.id);
+        set_rules(&rt, None, Some("BLUE"), &[]);
+        rt.board.ledger().conversation_set(chief.id, None, "kept", "thread-1", 100).unwrap();
+        std::fs::write(Path::new(&p.dir).join("thread-1"), "said").unwrap();
+        let grant = started_again(&rt, key, "chief");
+        let briefed = like == "Claude Code";
+        live(&rt, key, |pane| {
+            assert_eq!((pane.briefed, pane.role_in_harness), (briefed, carries_role), "{like}");
+            // Its program ends at once: the pane stands for one still running.
+            pane.pane_id = "p-stands-for-it".to_owned();
+        });
+
+        let now = brief_now(&rt, &p, &chief);
+        assert_eq!(brief_with_read(&rt, &chief, &grant), (!briefed).then(|| replacing(&now)), "{like}");
+        assert_eq!(brief_with_read(&rt, &chief, &grant), None, "{like}: once");
+        rt.on_session_switched(key, "thread-2");
+        assert_eq!(brief_with_read(&rt, &chief, &grant), (!carries_role).then_some(now), "{like}: begun anew");
+
+        set_rules(&rt, None, Some(""), &[]);
+        assert_eq!(brief_with_read(&rt, &chief, &grant), None, "{like}: the note alone");
+        rt.on_session_switched(key, "thread-3");
+        let now = brief_now(&rt, &p, &chief);
+        assert!(!now.contains("user_rules"), "{now}");
+        let given = if carries_role { replacing(&now) } else { now };
+        assert_eq!(brief_with_read(&rt, &chief, &grant), Some(given), "{like}");
+    }
 }

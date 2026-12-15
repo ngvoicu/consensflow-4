@@ -336,6 +336,25 @@ pub(crate) struct BoundMember {
     prior: Option<u64>,
 }
 
+impl BoundMember {
+    /// Connection id that proves `live`'s live root conversation (`CID-06`): requires the exact
+    /// pane, run generation, grant, role, active connection, and `LinkState::Ready`.
+    pub(super) fn proved_conn(&self, live: &LivePane, pass: Option<&str>) -> Option<u64> {
+        if live.pane_id != self.run.pane_id || pass != Some(self.grant.as_str()) || live.grant != self.grant {
+            return None;
+        }
+        let link = live.link.as_ref()?;
+        if link.run_gen != self.run.run_gen
+            || link.role != self.run.role
+            || !link.ready()
+            || link.conn.as_ref() != Some(&self.conn)
+        {
+            return None;
+        }
+        Some(self.conn.id)
+    }
+}
+
 enum LinkEvent {
     Bound,
     Ready,
@@ -396,6 +415,10 @@ impl BoardRuntime {
                 );
             }
             link.conn = Some(conn.clone());
+            if matches!(live.door, cf_harness::DeliveryDoor::Command { .. }) {
+                live.telling.selection_changed();
+                live.proof_conn = None;
+            }
         }
         if next == LinkState::Ready
             && matches!(link.state, LinkState::Lost(_))

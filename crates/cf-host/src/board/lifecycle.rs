@@ -661,7 +661,7 @@ impl BoardRuntime {
                 return Ok(held());
             }
         }
-        let (has_pane, retried) = {
+        let (has_pane, retried, command_running) = {
             let mut slots = self.slots();
             let slot = slots.entry(key).or_default();
             if let Some(why) = slot.start_blocked() {
@@ -687,11 +687,25 @@ impl BoardRuntime {
             if slot.live.is_none() && !slot.start_as_new {
                 slot.note = None;
             }
-            (slot.live.is_some(), slot.refused_through.is_some())
+            (
+                slot.live.is_some(),
+                slot.refused_through.is_some(),
+                slot.live.as_ref().is_some_and(LivePane::command_running),
+            )
         };
         if let Some(hold) = &relaunch {
             // Its new round comes with the start that ends its hold, and nothing with one that fails.
             return Ok(self.relaunch_held(member, key, pre_conv, hold)?.map(failure));
+        }
+        // Only an accepted explicit `MemberStart` clears a standing command-door reminder
+        // (`CID-08`, #4). `ProjectResume` and refused starts never clear it, and we keep the
+        // durable row while a command is still running on the live pane so a host crash mid-command
+        // cannot lose the record.
+        if matches!(request, StartRequest::MemberStart) && !command_running {
+            self.board.ledger().reminder_clear(member.id, key.task)?;
+            if let Some(live) = self.slots().get_mut(&key).and_then(|slot| slot.live.as_mut()) {
+                live.telling.reminder_unresolved(false);
+            }
         }
         if !has_pane && retried {
             // Ended for its own retry, or waiting for one (`QM-06`): likewise.
@@ -2566,6 +2580,8 @@ impl BoardRuntime {
                         closed: cf_ledger::Closed::No,
                         // The terminal's own program: its rows are known by it.
                         terminal: its.unique,
+                        task_id: key.task,
+                        left_alone_said: false,
                     },
                 ),
             );
@@ -2608,20 +2624,27 @@ impl BoardRuntime {
         // Started: its slot holds the folder until the pane is put in it, in the same lock
         // ([`Self::start_pane_with`]).
         launching.started();
+        let reminder_standing = ledger
+            .reminder_of(member.id, key.task)
+            .map_err(|e| format!("failed to check standing reminder: {e}"))?
+            .is_some();
+        let mut telling = Telling::new(way_of(&spec.door), spec.status.settle_ms, self.uptime_ms().as_u64())
+            .with_first_turn_within_ms(spec.status.first_turn_within_ms);
+        telling.reminder_unresolved(reminder_standing);
         let launched_at_ms = self.wall_now();
         Ok((
             LivePane {
                 pane_id,
                 grant,
-                telling: Telling::new(way_of(&spec.door), spec.status.settle_ms, self.uptime_ms().as_u64())
-                    .with_first_turn_within_ms(spec.status.first_turn_within_ms),
+                telling,
                 door: spec.door,
-                command_running: false,
+                dispatch: None,
+                proof_conn: None,
                 refusal_check: false,
                 refusal_seq: 0,
                 error_check: false,
                 error_seq: 0,
-                briefed: spec.briefed,
+                briefed: spec.briefed && !(took_up.is_some() && harness.keeps_first_role_when_taken_up()),
                 role_in_harness: spec.briefed,
                 brief_revision,
                 launch_revision: brief_revision,

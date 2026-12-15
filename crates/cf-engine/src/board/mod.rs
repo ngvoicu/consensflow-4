@@ -17,7 +17,7 @@ use std::sync::Arc;
 use cf_base::time::Clock;
 use cf_ledger::{Ledger, LedgerError, Member, Message, NewMessage, Party, Project, Task};
 use cf_proto::board::{task_label, BOARD, PERSON};
-use cf_proto::{MemberRole, MessageKind, TaskState, Tier};
+use cf_proto::{MemberRole, MessageKind, TaskOutcome, TaskState, Tier};
 use thiserror::Error;
 
 use crate::delivery::GaveUp;
@@ -464,15 +464,34 @@ impl Board {
         msg.from == Party::Board && msg.kind == MessageKind::Note && text::is_cancelled_still_needed_body(&msg.body)
     }
 
-    /// Older boards may have left a warning unread after the last dependent was cancelled.
+    fn is_outcome_note(msg: &Message) -> bool {
+        msg.from == Party::Board && msg.kind == MessageKind::Note && text::is_outcome_still_needed_body(&msg.body)
+    }
+
+    /// Older boards may have left a warning unread after the last dependent was cancelled or a
+    /// prerequisite's non-success outcome was resolved.
     fn board_note_waits(&self, msg: &Message) -> Result<bool, BoardError> {
-        if !Self::is_cancel_note(msg) {
-            return Ok(true);
+        if Self::is_cancel_note(msg) {
+            return match msg.task_id {
+                Some(id) => Ok(!self.waiting_dependents(id)?.is_empty()),
+                None => Ok(false),
+            };
         }
-        match msg.task_id {
-            Some(id) => Ok(!self.waiting_dependents(id)?.is_empty()),
-            None => Ok(false),
+        if Self::is_outcome_note(msg) {
+            let Some(id) = msg.task_id else {
+                return Ok(false);
+            };
+            let Some(prereq) = self.ledger.task(id)? else {
+                return Ok(false);
+            };
+            if !matches!(prereq.state, TaskState::Finished | TaskState::Checked)
+                || prereq.effective_outcome() == TaskOutcome::Success
+            {
+                return Ok(false);
+            }
+            return Ok(!self.waiting_dependents_for_owner(id, msg.to)?.is_empty());
         }
+        Ok(true)
     }
 
     /// What waits for a member in one terminal of its, as it came: everything, for the Chief

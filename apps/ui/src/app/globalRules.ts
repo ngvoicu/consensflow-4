@@ -1,4 +1,4 @@
-// The person's global rules as the Settings dialog holds them: thirteen blocks (one for all
+// The person's global rules as the Settings dialog holds them: eleven blocks (one for all
 // roles, one for each role), what the host keeps of each, and what the person has typed since.
 
 import type { BoardCall } from "../bindings/BoardCall";
@@ -34,11 +34,9 @@ export const RULE_GROUPS: ReadonlyArray<{ title: string; entries: readonly RuleE
       { key: "worker", label: "Worker" },
       { key: "frontend", label: "Frontend" },
       { key: "architect", label: "Architect" },
-      { key: "researcher", label: "Researcher" },
       { key: "advisor", label: "Advisor" },
       { key: "reviewer", label: "Reviewer" },
       { key: "tester", label: "Tester" },
-      { key: "integrator", label: "Integrator" },
     ],
   },
   { title: "Media", entries: [{ key: "designer", label: "Image designer" }] },
@@ -170,11 +168,10 @@ export function rulesSetCall(saved: RulesByKey, drafts: Partial<RulesByKey>): Ru
 /**
  * Software Engineering Best Practices: the text "Use recommended rules" offers for a block, in
  * the owner's approved wording, character for character. What all roles share stands once, in
- * the block for all roles; each other block adds only what applies to its role. A block not
- * named here (Researcher, Integrator) has none and is never filled. Once in a block the text
- * is the person's own, like any they typed: nothing here is read again for it.
+ * the block for all roles; each other block adds only what applies to its role. Once in a
+ * block the text is the person's own, like any they typed: nothing here is read again for it.
  */
-export const RECOMMENDED_RULES: Readonly<Partial<RulesByKey>> = {
+export const RECOMMENDED_RULES: Readonly<RulesByKey> = {
   all: [
     "- Favor simplicity, clarity and maintainability.",
     "- Design modular, reusable and cohesive components with clear responsibilities.",
@@ -215,9 +212,8 @@ export const RECOMMENDED_RULES: Readonly<Partial<RulesByKey>> = {
 export function recommendedDrafts(saved: RulesByKey, drafts: Partial<RulesByKey>): Partial<RulesByKey> {
   const out: Partial<RulesByKey> = {};
   for (const { key } of RULE_ENTRIES) {
-    const text = RECOMMENDED_RULES[key];
-    if (text !== undefined && saved[key] === "" && drafts[key] === undefined) {
-      out[key] = text;
+    if (saved[key] === "" && drafts[key] === undefined) {
+      out[key] = RECOMMENDED_RULES[key];
     }
   }
   return out;

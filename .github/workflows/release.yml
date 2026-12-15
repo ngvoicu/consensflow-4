@@ -1211,14 +1211,16 @@ jobs:
 
           gh release edit "$TAG" --draft=false
           echo "published $TAG"
-      - name: Fetch the feed publisher from this exact commit (tag pushes only)
+      - name: Fetch the feed publisher and site dispatcher from this exact commit (tag pushes only)
         if: github.event_name == 'push'
         uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           path: feed-publisher
           persist-credentials: false
-          sparse-checkout: scripts/publish-feed.sh
+          sparse-checkout: |
+            scripts/publish-feed.sh
+            scripts/dispatch-site-pin.sh
           sparse-checkout-cone-mode: false
       - name: Publish the signed feed to the feeds branch and prove the public copy (tag pushes only)
         if: github.event_name == 'push'
@@ -1230,3 +1232,9 @@ jobs:
           bash "$GITHUB_WORKSPACE/feed-publisher/scripts/publish-feed.sh" --repo "$GH_REPO" --prove \
             --message "feeds: $CHANNEL.json $VERSION (release $TAG, run $GITHUB_RUN_ID)" \
             "$CHANNEL.json=$RUNNER_TEMP/$CHANNEL.json"
+      # A stable tag publishes only canary.json, which the site never reads; feeds.yml syncs it on promotion.
+      - name: Ask the site to pin this release (alpha tag pushes only)
+        if: github.event_name == 'push' && steps.feedmeta.outputs.channel == 'alpha'
+        env:
+          SITE_DISPATCH_TOKEN: ${{ secrets.SITE_DISPATCH_TOKEN }}
+        run: bash "$GITHUB_WORKSPACE/feed-publisher/scripts/dispatch-site-pin.sh"

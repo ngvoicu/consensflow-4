@@ -885,9 +885,9 @@ fn two_tasks_given_to_one_worker_queue_and_run_one_at_a_time() {
 /// and the first of them started takes it and reads it. The board shows each member's tier and
 /// whose line a task waits in.
 #[test]
-fn work_is_given_by_each_of_consensflow_3s_roles_and_tiers() {
+fn work_is_given_by_role_and_tier_to_the_member_of_each_slot() {
     let scene = Scene::new(Door::TypedLine);
-    for (name, role) in [("fd1", "frontend"), ("ar1", "architect"), ("re1", "researcher"), ("in1", "integrator")] {
+    for (name, role) in [("fd1", "frontend"), ("ar1", "architect"), ("ad1", "advisor"), ("te1", "tester")] {
         scene.member_tiered(
             name,
             role,
@@ -899,38 +899,106 @@ fn work_is_given_by_each_of_consensflow_3s_roles_and_tiers() {
     for line in [
         "  fd1  standard frontend  scripted",
         "  ar1  standard architect  scripted",
-        "  re1  standard researcher  scripted",
-        "  in1  standard integrator  scripted",
+        "  ad1  standard advisor  scripted",
+        "  te1  standard tester  scripted",
     ] {
         assert!(board.contains(line), "{line:?} in {board}");
     }
     for (title, role, name) in [
         ("Look", "frontend", "fd1"),
         ("Frame", "architect", "ar1"),
-        ("Find", "researcher", "re1"),
-        ("Bring together", "integrator", "in1"),
+        ("Find", "advisor", "ad1"),
+        ("Try", "tester", "te1"),
     ] {
         scene.cf4(&["task", "new", title, "--brief", &format!("{title}."), "--tier", "standard", "--role", role]);
         wait(20, &format!("{name} to read its task"), || scene.out(&format!("{name}.txt")).contains(title));
     }
     let refused = scene.cf4_fails(&["task", "new", "X", "--brief", "x", "--tier", "standard", "--role", "painter"]);
-    assert!(
-        refused.contains("worker, frontend, architect, researcher, advisor, reviewer, tester, integrator or designer"),
-        "{refused}"
-    );
+    assert!(refused.contains("worker, frontend, architect, advisor, reviewer, tester or designer"), "{refused}");
+}
+
+/// What the image designer reports of its tasks, in order: a PNG that is there, WebPs that are
+/// (which the board once said were "not found", `T-1120`), an image that is not, and none.
+const DESIGNER_REPORTS: [&str; 4] = [
+    "Saved the logo:\n- images/logo.png\n\nFlat blue on white, 512 × 256.",
+    "Saved both badges, converted to WebP:\n- images/badge.webp\n- images/badge-dark.webp",
+    "Could not save images/missing.png.\nThe brief asks for a size I cannot draw.",
+    "Drew nothing: the brief names no subject.",
+];
+/// A PNG's first bytes, its size (512 by 256) in them.
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x02\0\0\0\x01\0";
+/// A whole lossless WebP, 2 by 2.
+const WEBP: &[u8] = b"RIFF\x1c\0\0\0WEBPVP8L\x0f\0\0\0\x2f\x01\x40\0\0\x07\x10\xd1\xfe\xfe\x07\x22\xa2\xff\x01\0";
+/// The images [`DESIGNER_REPORTS`] says are saved.
+const DESIGNER_IMAGES: [(&str, &[u8]); 3] =
+    [("images/logo.png", PNG), ("images/badge.webp", WEBP), ("images/badge-dark.webp", WEBP)];
+
+/// The steps of an image designer that keeps its role brief in `d1-role.txt`, then finishes its
+/// tasks with [`DESIGNER_REPORTS`], [`DESIGNER_IMAGES`] already in the project's folder.
+fn designer_steps(scene: &Scene) -> String {
+    std::fs::create_dir_all(scene.project.join("images")).unwrap();
+    for (path, bytes) in DESIGNER_IMAGES {
+        std::fs::write(scene.project.join(path), bytes).unwrap();
+    }
+    let mut steps = format!("cf4 role > '{}' && ", scene.o("d1-role.txt"));
+    for (n, report) in DESIGNER_REPORTS.iter().enumerate() {
+        let file = scene.out.join(format!("report-{n}.txt"));
+        std::fs::write(&file, report).unwrap();
+        steps += &format!("cf4 inbox > /dev/null && cf4 task finish --file '{}' > /dev/null\n", file.display());
+    }
+    let file = scene.root.join("d1.steps");
+    std::fs::write(&file, steps).unwrap();
+    file.to_string_lossy().into_owned()
+}
+
+/// T-1 given to the image designer already, and a task more for each report after its first: the
+/// board keeps each report and sends it on as the designer wrote it, nothing added, and leaves
+/// the images as they are.
+fn designer_reports_are_kept_as_written(scene: &Scene) {
+    for (n, report) in DESIGNER_REPORTS.into_iter().enumerate() {
+        let id = format!("T-{}", n + 1);
+        if n > 0 {
+            scene.cf4(&["task", "new", "Another", "--brief", "Draw it.", "--role", "designer"]);
+        }
+        scene.wait_task(&id, TaskState::Done);
+        let store = store_of(scene);
+        let task = n as i64 + 1;
+        assert_eq!(store.task(task).unwrap().unwrap().result.as_deref(), Some(report));
+        let sent: Vec<String> = store
+            .task_messages(task)
+            .unwrap()
+            .into_iter()
+            .filter(|message| message.kind == cf_proto::MessageKind::Result)
+            .map(|message| message.body)
+            .collect();
+        assert_eq!(sent, [cf_engine::text::result_body(&id, report)]);
+        let shown = scene.cf4(&["task", "show", &id]);
+        assert!(shown.contains(&format!("Result: {report}\n")), "{shown}");
+        assert!(!shown.contains("not found"), "{shown}");
+        for (path, bytes) in DESIGNER_IMAGES {
+            assert_eq!(std::fs::read(scene.project.join(path)).unwrap(), bytes, "{path}");
+        }
+        scene.accept(&id);
+    }
+}
+
+/// The brief d1 read in its own terminal requires its harness's own image generation and says
+/// what to do when that is unavailable or fails.
+fn designer_is_told_to_generate_natively_or_ask(scene: &Scene) {
+    let brief = scene.out("d1-role.txt");
+    for told in [
+        "Use Codex's built-in image generation tool on Codex and the built-in\n`image-generator` subagent on Antigravity.",
+        "If native generation is unavailable or fails, stop, report the reason and\nask your delegator how to proceed.",
+        "Do not silently substitute code, SVG,\ncanvas or browser rendering, and never report success on failure.",
+    ] {
+        assert!(brief.contains(told), "{told:?} in {brief}");
+    }
 }
 
 #[test]
-fn the_image_designer_runs_on_codex_alone_takes_its_task_with_no_tier_and_its_result_says_each_image() {
+fn the_image_designer_runs_on_codex_with_no_model_or_tier_and_its_reports_are_kept_as_written() {
     let scene = Scene::new(Door::TypedLine);
-    let file = scene.root.join("d1.steps");
-    // It saves a 512 by 256 PNG where the order says, and names it.
-    std::fs::write(
-        &file,
-        "cf4 inbox > /dev/null && mkdir -p images && printf '\\211PNG\\r\\n\\032\\n\\0\\0\\0\\rIHDR\\0\\0\\2\\0\\0\\0\\1\\0' > images/logo.png && cf4 task finish 'images/logo.png' > /dev/null\n",
-    )
-    .unwrap();
-    let file = file.to_string_lossy().into_owned();
+    let file = designer_steps(&scene);
     for (line, why) in [
         (
             vec!["team", "add", "d1", "--role", "designer", "--harness", "scripted", "--", &file],
@@ -965,21 +1033,14 @@ fn the_image_designer_runs_on_codex_alone_takes_its_task_with_no_tier_and_its_re
     assert!(scene
         .cf4_fails(&["task", "new", "Logo", "--brief", "Draw it.", "--role", "designer", "--tier", "light"])
         .contains("has no tier"));
-    scene.wait_task("T-1", TaskState::Done);
-    let shown = scene.cf4(&["task", "show", "T-1"]);
-    assert!(shown.contains("· images/logo.png: a PNG image, 512 × 256, 24 bytes"), "{shown}");
+    designer_reports_are_kept_as_written(&scene);
+    designer_is_told_to_generate_natively_or_ask(&scene);
 }
 
 #[test]
-fn the_image_designer_also_runs_on_antigravity_with_no_model_or_tier_and_takes_its_task() {
+fn the_image_designer_also_runs_on_antigravity_with_no_model_or_tier_and_its_reports_are_kept_as_written() {
     let scene = Scene::new(Door::TypedLine);
-    let file = scene.root.join("d1.steps");
-    std::fs::write(
-        &file,
-        "cf4 inbox > /dev/null && mkdir -p images && printf '\\211PNG\\r\\n\\032\\n\\0\\0\\0\\rIHDR\\0\\0\\2\\0\\0\\0\\1\\0' > images/logo.png && cf4 task finish 'images/logo.png' > /dev/null\n",
-    )
-    .unwrap();
-    let file = file.to_string_lossy().into_owned();
+    let file = designer_steps(&scene);
     // No model or tier on Antigravity, as on Codex.
     for (line, why) in [
         (
@@ -1007,7 +1068,7 @@ fn the_image_designer_also_runs_on_antigravity_with_no_model_or_tier_and_takes_i
     assert_eq!(member_shown(&scene, "d1").harness, "codex");
     scene.cf4(&["team", "change", "d1", "--harness", "agy", "--", &file]);
     assert_eq!(member_shown(&scene, "d1").harness, "agy");
-    // A tier-less `--role designer` task on Antigravity completes with image metadata appended.
+    // A tier-less `--role designer` task is taken on Antigravity too.
     scene.cf4(&[
         "task",
         "new",
@@ -1017,9 +1078,8 @@ fn the_image_designer_also_runs_on_antigravity_with_no_model_or_tier_and_takes_i
         "--role",
         "designer",
     ]);
-    scene.wait_task("T-1", TaskState::Done);
-    let shown = scene.cf4(&["task", "show", "T-1"]);
-    assert!(shown.contains("· images/logo.png: a PNG image, 512 × 256, 24 bytes"), "{shown}");
+    designer_reports_are_kept_as_written(&scene);
+    designer_is_told_to_generate_natively_or_ask(&scene);
 }
 
 #[test]

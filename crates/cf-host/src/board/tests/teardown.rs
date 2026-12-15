@@ -61,9 +61,15 @@ pub(super) struct Stand {
     records: Mutex<Option<PathBuf>>,
     /// A shared record file whose contents say which conversation it holds.
     single_record: Mutex<Option<PathBuf>>,
+    /// Its messages are handed in by a command of its own, as Codex's are, not by a typed line.
+    by_command: std::sync::atomic::AtomicBool,
 }
 
 impl Stand {
+    pub fn hands_in_by_command(&self) {
+        self.by_command.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub fn launch_count(&self) -> usize {
         self.launches.lock().unwrap().len()
     }
@@ -110,13 +116,22 @@ impl Harness for Stand {
         self.launches.lock().unwrap().push(Launched { task, takes_up });
         self.launched.notify_one();
         let missing = self.missing.load(std::sync::atomic::Ordering::SeqCst);
-        LaunchSpec {
+        let mut spec = LaunchSpec {
             program: if missing { "cf4-test-not-installed" } else { "/bin/cat" }.to_owned(),
             args: Vec::new(),
             status: StatusSource { settle_ms: 0, first_turn_within_ms: 0 },
             conversation: Named::AsAsked,
             ..MockHarness(self.id()).launch(member)
+        };
+        if self.by_command.load(std::sync::atomic::Ordering::SeqCst) {
+            spec.door = DeliveryDoor::Command {
+                program: "cf4-test-not-installed".into(),
+                args: vec!["{session}".into(), "{line}".into()],
+                enter_after_ms: 300,
+                taken_within_ms: 30_000,
+            };
         }
+        spec
     }
 
     fn record_at(
@@ -145,6 +160,21 @@ impl Harness for Stand {
         }
         Ok(Some(name))
     }
+}
+
+/// Has `key`'s terminal, idle at its prompt, only record what the board would do there
+/// ([`steps_in`]).
+pub(super) fn record_steps(rt: &BoardRuntime, key: PaneKey) {
+    let mut slots = rt.slots();
+    let live = slots.get_mut(&key).unwrap().live.as_mut().unwrap();
+    live.link.as_mut().unwrap().writes = Some(Default::default());
+    live.telling.status(rt.uptime_ms().as_u64(), Some(ProgramState::Idle));
+}
+
+pub(super) fn steps_in(rt: &BoardRuntime, key: PaneKey) -> Vec<Step> {
+    let slots = rt.slots();
+    let link = slots[&key].live.as_ref().unwrap().link.as_ref().unwrap();
+    link.writes.as_ref().unwrap().actions.iter().map(|(step, _)| step.clone()).collect()
 }
 
 /// A project whose one seat's terminals are [`ControlledPane`]s, and whoever answers for it.

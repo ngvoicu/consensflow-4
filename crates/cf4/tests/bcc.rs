@@ -898,3 +898,192 @@ async fn bcc05_two_lead_direct_input_hook_end_to_end() {
         team.host.stop().await;
     }
 }
+
+/// `TO-04`: end-to-end CLI + MCP + HostServer dispatch test for worker execution outcomes
+/// (`success`, `partial`, `blocked`), conservative `--needs` holding across dispatches while
+/// unrelated tasks run, `task delete` & `task delete-finished` guards (`m-3576`), `cf4 board` /
+/// `cf4 task show` / `--json` visibility, and releasing a dependent exactly once via `task edit`.
+#[tokio::test]
+async fn to04_cli_and_mcp_worker_outcomes_hold_dependents_guard_delete_and_release_once() {
+    let team = Team::new(&[
+        ("chief", MemberRole::Chief, None, "mcp-idle"),
+        ("w1", MemberRole::Worker, Some(Tier::Standard), "cli-idle"),
+        ("w2", MemberRole::Worker, Some(Tier::Complex), "cli-idle"),
+        ("w3", MemberRole::Worker, Some(Tier::Light), "cli-idle"),
+    ])
+    .await;
+    let chief = Some((team.grant("chief"), "chief"));
+
+    // T-1 on w1, T-2 depending on T-1 on w2, unrelated T-3 lined behind T-1 on w1.
+    team.ok(chief, &["task", "new", "Upstream", "--brief", "Do T-1.", "--to", "w1"], "").await;
+    team.ok(chief, &["task", "new", "Dependent", "--brief", "After T-1.", "--to", "w2", "--needs", "T-1"], "").await;
+    team.ok(chief, &["task", "new", "Unrelated", "--brief", "Other work.", "--to", "w1"], "").await;
+
+    // Worker finishes T-1 with explicit `--outcome blocked`.
+    let w1_t1 = team.task_grant("w1", 1).await;
+    team.ok(Some((&w1_t1, "worker")), &["inbox"], "").await;
+    let fin_out = team
+        .ok(Some((&w1_t1, "worker")), &["task", "finish", "--outcome", "blocked", "Blocked on push permission"], "")
+        .await;
+    assert!(fin_out.contains("T-1  done (blocked)  w1"), "{fin_out}");
+
+    // `board` shows `done (blocked)`, `task show` shows `Outcome: blocked`, `--json` carries `"outcome": "blocked"`.
+    let board_done = team.ok(None, &["board"], "").await;
+    assert!(board_done.contains("T-1  done (blocked)  w1  Upstream"), "{board_done}");
+    let show_done = team.ok(None, &["task", "show", "T-1"], "").await;
+    assert!(show_done.contains("Outcome: blocked\nResult: Blocked on push permission"), "{show_done}");
+    let show_json: Value = serde_json::from_str(&team.ok(None, &["--json", "task", "show", "T-1"], "").await).unwrap();
+    assert_eq!(show_json["task"]["outcome"], "blocked");
+
+    // Chief accepts T-1 without `--outcome` -> preserves `blocked`; T-2 stays `Lined` (0 deliveries),
+    // while unrelated T-3 dispatches to w1!
+    let acc_out = team.ok(chief, &["task", "accept", "T-1"], "").await;
+    assert!(acc_out.contains("T-1 is accepted: it is finished (blocked)."), "{acc_out}");
+    assert_eq!((team.task(2).0, team.deliveries("w2", 2)), (TaskState::Lined, 0));
+    assert_eq!((team.task(3).0, team.deliveries("w1", 3)), (TaskState::Queued, 1));
+
+    // Finish & accept unrelated T-3 with default outcome (`success`) so we can test `delete-finished`.
+    let w1_t3 = team.task_grant("w1", 3).await;
+    team.ok(Some((&w1_t3, "worker")), &["inbox"], "").await;
+    team.ok(Some((&w1_t3, "worker")), &["task", "finish", "Unrelated complete"], "").await;
+    team.ok(chief, &["task", "accept", "T-3"], "").await;
+    // T-2 is STILL held across that subsequent slot dispatch!
+    assert_eq!((team.task(2).0, team.deliveries("w2", 2)), (TaskState::Lined, 0));
+
+    // Board shows `finished (blocked)` on T-1, quiet `finished` on T-3, and `(needs T-1)` on T-2.
+    let board = team.ok(None, &["board"], "").await;
+    assert!(board.contains("T-1  finished (blocked)  w1  Upstream"), "{board}");
+    assert!(board.contains("T-3  finished  w1  Unrelated") && !board.contains("(success)"), "{board}");
+    assert!(board.contains("T-2  in line  w2  Dependent  (needs T-1)"), "{board}");
+
+    // `task show T-2` (CLI, MCP, and `--json`) surfaces `outcomeNeeds` and next-step guidance.
+    let show_t2 = team.ok(chief, &["task", "show", "T-2"], "").await;
+    assert!(
+        show_t2.contains(
+            "T-1 finished with outcome blocked, and T-2 cannot start while it still needs it.\n\
+             To go on without it: cf4 task edit T-2 --needs none"
+        ),
+        "{show_t2}"
+    );
+    let mcp_t2 = team.mcp(team.grant("chief"), "chief", &[("task_show", json!({ "task_id": "T-2" }))]).await;
+    let (mcp_text, is_err) = text_of(&mcp_t2[0]);
+    assert!(
+        !is_err && mcp_text.contains("T-1 finished with outcome blocked") && mcp_text.contains("`task_edit`"),
+        "{mcp_text}"
+    );
+    let t2_json: Value = serde_json::from_str(&team.ok(None, &["--json", "task", "show", "T-2"], "").await).unwrap();
+    assert_eq!(t2_json["task"]["outcomeNeeds"], json!([{ "id": "T-1", "outcome": "blocked" }]));
+
+    // Delete guard (`m-3576`): single `task delete T-1` MUST fail, and `task delete-finished`
+    // MUST delete T-3 (`success`) while keeping T-1 (`blocked` still needed by unfinished T-2)!
+    let (code, _, err) = team.cli(None, &["task", "delete", "T-1"], "").await;
+    assert!(code != 0 && err.contains("cannot delete T-1: needed by unfinished T-2"), "{err}");
+    let del_fin = team.ok(None, &["task", "delete-finished"], "").await;
+    assert!(del_fin.contains("Deleted T-3.") && del_fin.contains("Kept T-1: needed by unfinished T-2."), "{del_fin}");
+
+    // Explicitly resolve T-2 via `task edit --needs none` -> dispatches to w2 ONCE, and now
+    // deleting T-1 succeeds!
+    team.ok(chief, &["task", "edit", "T-2", "--needs", "none"], "").await;
+    assert_eq!((team.task(2).0, team.deliveries("w2", 2)), (TaskState::Queued, 1));
+    let w2_t2 = team.task_grant("w2", 2).await;
+    assert!(team.ok(Some((&w2_t2, "worker")), &["inbox"], "").await.contains("After T-1."));
+    let del_t1 = team.ok(None, &["task", "delete", "T-1"], "").await;
+    assert!(del_t1.contains("Deleted T-1."), "{del_t1}");
+
+    // MCP parity: worker finishes T-4 with `outcome: "partial"`, Chief overrides `outcome: "success"`
+    // via MCP `task_accept` -> dependent T-5 dispatches once.
+    team.ok(chief, &["task", "new", "McpFinish", "--brief", "Do T-4.", "--to", "w1"], "").await;
+    team.ok(chief, &["task", "new", "McpDep", "--brief", "After T-4.", "--to", "w3", "--needs", "T-4"], "").await;
+    let w1_t4 = team.task_grant("w1", 4).await;
+    let mcp_w1 = team
+        .mcp(
+            &w1_t4,
+            "worker",
+            &[("inbox_read", json!({})), ("task_finish", json!({ "result": "Mostly done", "outcome": "partial" }))],
+        )
+        .await;
+    assert!(!text_of(&mcp_w1[1]).1 && text_of(&mcp_w1[1]).0.contains("T-4  done (partial)"), "{}", mcp_w1[1]);
+    let mcp_acc = team
+        .mcp(team.grant("chief"), "chief", &[("task_accept", json!({ "task_id": "T-4", "outcome": "success" }))])
+        .await;
+    assert!(!text_of(&mcp_acc[0]).1, "{}", mcp_acc[0]);
+    assert_eq!((team.task(5).0, team.deliveries("w3", 5)), (TaskState::Queued, 1));
+
+    team.host.stop().await;
+}
+
+/// `TO-04`: Lead feature finished with `partial` via MCP holds dependents BEFORE `task check`
+/// runs, guards `task delete`, updates to `checked (blocked)` via MCP `task_check`, and releases
+/// dependents exactly once when Chief overrides `--outcome success` on CLI `task check`.
+#[tokio::test]
+async fn to04_lead_feature_outcome_holds_before_check_and_releases_on_check_override() {
+    let team = Team::new(&[
+        ("chief", MemberRole::Chief, None, "mcp-idle"),
+        ("lead1", MemberRole::Lead, None, "mcp-idle"),
+        ("w1", MemberRole::Worker, Some(Tier::Standard), "cli-idle"),
+        ("w2", MemberRole::Worker, Some(Tier::Complex), "cli-idle"),
+    ])
+    .await;
+    let chief = Some((team.grant("chief"), "chief"));
+    let lead1 = team.grant("lead1").to_owned();
+
+    team.ok(chief, &["task", "new", "Feature A", "--brief", "Build A.", "--to", "lead1"], "").await;
+    team.ok(chief, &["task", "new", "After A", "--brief", "Follow A.", "--to", "w1", "--needs", "T-1"], "").await;
+    team.ok(chief, &["task", "new", "Other", "--brief", "Independent.", "--to", "w2"], "").await;
+
+    // Lead finishes feature T-1 with `outcome: "partial"` via MCP (before `task check` runs!).
+    let res = team
+        .mcp(
+            &lead1,
+            "lead",
+            &[
+                ("inbox_read", json!({})),
+                ("task_finish", json!({ "task_id": "T-1", "result": "Partial ship", "outcome": "partial" })),
+            ],
+        )
+        .await;
+    assert!(!text_of(&res[1]).1 && text_of(&res[1]).0.contains("finished by lead1 (partial)"), "{}", res[1]);
+
+    // T-2 stays held in Lined (0 deliveries), while independent T-3 is already Queued on w2.
+    assert_eq!((team.task(1).0, team.task(2).0, team.deliveries("w1", 2)), (TaskState::Finished, TaskState::Lined, 0));
+    assert_eq!(team.task(3).0, TaskState::Queued);
+
+    let board = team.ok(None, &["board"], "").await;
+    assert!(board.contains("T-1  finished by lead1 (partial)  lead1  Feature A"), "{board}");
+    assert!(board.contains("T-2  in line  w1  After A  (needs T-1)"), "{board}");
+
+    // Single delete and delete-finished both guard T-1 while unfinished T-2 needs it.
+    let (code, _, err) = team.cli(None, &["task", "delete", "T-1"], "").await;
+    assert!(code != 0 && err.contains("cannot delete T-1: needed by unfinished T-2"), "{err}");
+    let del_fin = team.ok(None, &["task", "delete-finished"], "").await;
+    assert!(del_fin.contains("Kept T-1: needed by unfinished T-2."), "{del_fin}");
+
+    // Chief checks T-1 via MCP overriding outcome to `blocked`: still held & guarded.
+    let chk_block = team
+        .mcp(
+            team.grant("chief"),
+            "chief",
+            &[("task_check", json!({ "task_id": "T-1", "what": "Verified blocker", "outcome": "blocked" }))],
+        )
+        .await;
+    assert!(
+        !text_of(&chk_block[0]).1 && text_of(&chk_block[0]).0.contains("checked by chief (blocked)"),
+        "{}",
+        chk_block[0]
+    );
+    assert_eq!((team.task(2).0, team.deliveries("w1", 2)), (TaskState::Lined, 0));
+    let (code, _, err) = team.cli(None, &["task", "delete", "T-1"], "").await;
+    assert!(code != 0 && err.contains("cannot delete T-1: needed by unfinished T-2"), "{err}");
+
+    // Chief overrides `--outcome success` via CLI `task check`: T-2 releases ONCE and T-1 becomes deletable!
+    let chk_ok = team.ok(chief, &["task", "check", "T-1", "--outcome", "success", "Re-verified green"], "").await;
+    assert!(chk_ok.contains("T-1  checked by chief  lead1  Feature A\n") && !chk_ok.contains("(success)"), "{chk_ok}");
+    assert_eq!((team.task(2).0, team.deliveries("w1", 2)), (TaskState::Queued, 1));
+    let w1_t2 = team.task_grant("w1", 2).await;
+    assert!(team.ok(Some((&w1_t2, "worker")), &["inbox"], "").await.contains("Follow A."));
+
+    let del_ok = team.ok(None, &["task", "delete", "T-1"], "").await;
+    assert!(del_ok.contains("Deleted T-1."), "{del_ok}");
+
+    team.host.stop().await;
+}

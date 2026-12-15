@@ -54,38 +54,39 @@ pub(super) struct SeenTo {
     /// The other sentences of the member's line: what was left alone, what still ran at the
     /// last look, or that what became of it could not be read.
     pub(super) others: Vec<String>,
-    /// What of what is left alone the line says for the first time while it runs, by unique
-    /// id and version: taken as said once the terminal it is said for is started
-    /// ([`BoardRuntime::left_alone_said`]).
-    pub(super) left_alone_newly: Vec<(u64, u32)>,
+    /// What of what is left alone the line says for the first time while it runs: taken as
+    /// said once the terminal it is said for is started ([`BoardRuntime::left_alone_said`]).
+    pub(super) left_alone_newly: Vec<LeftAlone>,
 }
 
-/// Whose a leftover is, as far as it is known: an earlier terminal of the member's left it,
-/// or something that terminal had started did.
-const LEFT_BY: &str = "by an earlier terminal of its, or by something that terminal had started";
+/// A process that is left alone, as a member's line says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LeftAlone {
+    its: cf_process::identity::Identity,
+    /// The task of the terminal it is left of, where known.
+    task_id: Option<i64>,
+}
 
 /// The member's line, of what was asked to end and is gone and of the rest.
 pub(super) fn said_line(ended: &[String], others: &[String]) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     if !ended.is_empty() {
-        parts.push(format!("left running {LEFT_BY}, and asked to end, and it is gone: {}", ended.join(", ")));
+        parts.push(format!("leftover asked to end, and it is gone: {}", ended.join(", ")));
     }
     parts.extend(others.iter().cloned());
     (!parts.is_empty()).then(|| parts.join("; "))
 }
 
-/// A process as it is said to the person: its program's name and its number. The name is
+/// A process as it is said to the person: its program's name, what that runs where it only
+/// runs another, and its number ([`cf_process::tree::program_label_of`]). The name is
 /// read between two reads of who has the number, and taken only if both are this very
 /// process in this very version: a process that has started another program since (an
 /// exec) is not named by the program it was. Where that cannot be told, its number alone.
 fn verified_name(its: &cf_process::identity::Identity) -> String {
-    let program = cf_process::tree::program_of(its.pid);
+    let label = cf_process::tree::program_label_of(its.pid);
     let same =
         cf_process::identity::of(its.pid).is_some_and(|now| now.unique == its.unique && now.version == its.version);
-    match (program, same) {
-        (Some(program), true) => format!("{program} (pid {})", its.pid),
-        _ => format!("pid {}", its.pid),
-    }
+    label.filter(|_| same).unwrap_or_else(|| format!("pid {}", its.pid))
 }
 
 /// What is known of one process a member's earlier terminals left, once everything that is
@@ -188,19 +189,13 @@ fn sentences(
             let names = names_of(ids).join(", ");
             match left {
                 Left::AskedAndGone => unreachable!("said apart"),
-                Left::CouldNotBeEnded => {
-                    format!("left running {LEFT_BY}, asked to end, and still running at the last look: {names}")
-                }
-                Left::NotReached => format!(
-                    "left running {LEFT_BY}, and still running: the board's asking it to end did not reach it: {names}"
-                ),
-                Left::OnlyListed => format!("left running {LEFT_BY}, and nothing is ended here, only listed: {names}"),
-                Left::ByAHostsEnding => format!(
-                    "left running by a terminal of its that the board itself ended, or by something that terminal had started, and left alone: {names}"
-                ),
-                Left::NotSeen => format!(
-                    "started by a process seen under an earlier terminal of its, but not seen itself while that terminal lived, so whose it is is not known, and it is left alone: {names}"
-                ),
+                Left::CouldNotBeEnded => format!("leftover asked to end, still running: {names}"),
+                Left::NotReached => format!("leftover still running, could not be asked to end: {names}"),
+                Left::OnlyListed => format!("leftover still running, only listed: {names}"),
+                Left::ByAHostsEnding => format!("leftover left alone, still running: {names}"),
+                // Started by something of an earlier terminal, and not seen while that terminal
+                // lived: whose it is is not known.
+                Left::NotSeen => format!("possible leftover left alone, still running: {names}"),
             }
         })
         .collect();
@@ -208,13 +203,41 @@ fn sentences(
 }
 
 /// One process as it was written down for a member's terminal: what names it, what a host
-/// has done about it ([`cf_ledger::Closed`]), and which terminal it was written down for
-/// (the unique id of that terminal's own program; 0 where that was not written).
+/// has done about it ([`cf_ledger::Closed`]), which terminal it was written down for
+/// (the unique id of that terminal's own program; 0 where that was not written), that
+/// terminal's task, where known, and whether the member's line said it was left alone.
 #[derive(Debug, Clone, Copy)]
 struct SeenRow {
     seen: cf_process::identity::Seen,
     closed: cf_ledger::Closed,
     terminal: u64,
+    task_id: Option<i64>,
+    left_alone_said: bool,
+}
+
+impl SeenRow {
+    /// Written down for no terminal, and only as said to be left alone
+    /// ([`BoardRuntime::left_alone_said`]): it says nothing of whose the process is.
+    fn only_as_said(&self) -> bool {
+        self.terminal == 0 && self.closed == cf_ledger::Closed::ByAHost
+    }
+}
+
+/// The one task all of these are of; `None` where it is not known of one, or they differ.
+fn one_task<'a>(rows: impl Iterator<Item = &'a SeenRow>) -> Option<i64> {
+    let mut tasks = rows.map(|row| row.task_id);
+    let task = tasks.next()??;
+    tasks.all(|other| other == Some(task)).then_some(task)
+}
+
+/// The task of the terminal a process is left of: the one it was written down with, or, where
+/// it was not seen itself, the one whoever started or forked it was.
+fn task_of(unique: u64, rows: &[SeenRow], live: &[cf_process::identity::Identity]) -> Option<i64> {
+    if rows.iter().any(|row| row.seen.unique == unique) {
+        return one_task(rows.iter().filter(|row| row.seen.unique == unique));
+    }
+    let its = live.iter().find(|its| its.unique == unique)?;
+    one_task(rows.iter().filter(|row| row.seen.unique == its.starter || row.seen.version == its.forker_version))
 }
 
 /// The rows no host has dealt with, terminal by terminal: what is ended at the member's next
@@ -273,6 +296,8 @@ impl BoardRuntime {
                 seen: cf_process::identity::Seen { unique: row.unique, version: row.version },
                 closed: row.closed,
                 terminal: row.terminal,
+                task_id: row.task_id,
+                left_alone_said: row.left_alone_said,
             })
             .collect()
     }
@@ -305,7 +330,9 @@ impl BoardRuntime {
     ///   lived ([`BoardRuntime::write_down_processes`]): each process by the system's own
     ///   id of it, never given to another while the machine stays up. Nothing is found
     ///   out here, and nothing is written down here: not by a name, a command line, a
-    ///   number or a folder, and not by who started what since the terminal was gone.
+    ///   number or a folder, and not by who started what since the terminal was gone. (That
+    ///   one was said is written down as its terminal starts, and is evidence of nothing:
+    ///   [`BoardRuntime::left_alone_said`].)
     /// - **Ended, where this host ends** ([`Leftovers::End`]): what was written down for a
     ///   terminal that **no host itself ended** (the host was killed, or the harness ended
     ///   by itself) and still runs. Those, and no others.
@@ -319,7 +346,9 @@ impl BoardRuntime {
     ///   none of it is asked.
     /// - **What is said of each** is the program's name and its number, or its number
     ///   alone where the name read is not of the version that was asked (it became another
-    ///   program since); never anything of its command line.
+    ///   program since), and the task it is left of, where known. Of its command line, only
+    ///   the name of the script or the class a program runs
+    ///   ([`cf_process::tree::program_label_of`]).
     /// - **How:** each is asked by its number and version together, as the read before
     ///   gave them; the system reaches that very process or nobody. It is looked for again
     ///   each time; what is still there after its own [`LEFT_GRACE`] is ended without asking
@@ -364,6 +393,7 @@ impl BoardRuntime {
         );
         let rows: Vec<SeenRow> = rows
             .into_iter()
+            .filter(|row| !row.only_as_said())
             .filter(|row| {
                 if running_terminals.is_empty() {
                     true
@@ -501,6 +531,11 @@ impl BoardRuntime {
         for (unique, (_, name)) in &signalled_as {
             said.entry(*unique).or_insert_with(|| name.clone());
         }
+        for (unique, name) in &mut said {
+            if let Some(task) = task_of(*unique, &rows, &live) {
+                *name = format!("{name} from {}", cf_proto::board::task_label(task));
+            }
+        }
         let mut ids: Vec<u64> = said.keys().copied().collect();
         ids.sort_unstable();
         let mut by: std::collections::BTreeMap<Left, Vec<u64>> = std::collections::BTreeMap::new();
@@ -517,13 +552,19 @@ impl BoardRuntime {
         }
         // What is left alone is said once while it runs: a build daemon that outlives its
         // terminal by hours is not said again at each start of the member's (T-57).
-        let left_alone_newly = self.left_alone_unsaid_of(member_id, &mut by, &live);
+        let newly = self.left_alone_unsaid_of(member_id, &mut by, &live);
+        let left_alone_newly = live
+            .iter()
+            .filter(|its| newly.contains(&(its.unique, its.version)))
+            .map(|its| LeftAlone { its: *its, task_id: task_of(its.unique, &rows, &live) })
+            .collect();
         let (ended, others) = sentences(&by, &said);
         Some(SeenTo { ended, others, left_alone_newly })
     }
 
     /// Takes out of `by` what was left alone and the member's line said already while it ran
-    /// in the version it runs in now ([`unsaid_left_alone`]). What was said and runs no more,
+    /// in the version it runs in now ([`unsaid_left_alone`]), as this host or one before it
+    /// wrote down ([`BoardRuntime::left_alone_said`]). What was said and runs no more,
     /// or is another program now, is forgotten: it is never said again. Returns what is said
     /// now for the first time; nothing of it is taken as said until its terminal is started.
     fn left_alone_unsaid_of(
@@ -532,7 +573,7 @@ impl BoardRuntime {
         by: &mut std::collections::BTreeMap<Left, Vec<u64>>,
         live: &[cf_process::identity::Identity],
     ) -> Vec<(u64, u32)> {
-        let said_before = {
+        let mut said_before = {
             let mut said = self.left_alone_said_map();
             let kept = match said.get_mut(&member_id) {
                 Some(said_of) => {
@@ -548,33 +589,53 @@ impl BoardRuntime {
             }
             kept
         };
+        // Of every terminal of the member's, the ones that run now too.
+        let written =
+            self.identities.as_ref().map(|identities| self.seen_of(member_id, identities)).unwrap_or_default();
+        said_before
+            .extend(written.iter().filter(|row| row.left_alone_said).map(|row| (row.seen.unique, row.seen.version)));
         unsaid_left_alone(by, &said_before, |id| live.iter().find(|its| its.unique == id).map(|its| its.version))
     }
 
     /// What a terminal's line said first of what was left alone ([`SeenTo::left_alone_newly`])
     /// is taken as said, once that terminal is started: the member's next starts say it no
-    /// more while it runs.
-    pub(super) fn left_alone_said(&self, member_id: i64, newly: &[(u64, u32)]) {
-        if !newly.is_empty() {
-            self.left_alone_said_map().entry(member_id).or_default().extend(newly.iter().copied());
+    /// more while it runs, a later host's too. One that was never written down for a terminal
+    /// is written down for none ([`SeenRow::only_as_said`]).
+    pub(super) fn left_alone_said(&self, member_id: i64, newly: &[LeftAlone]) {
+        if newly.is_empty() {
+            return;
+        }
+        self.left_alone_said_map()
+            .entry(member_id)
+            .or_default()
+            .extend(newly.iter().map(|one| (one.its.unique, one.its.version)));
+        if let Some(identities) = &self.identities {
+            let entries: Vec<_> =
+                newly.iter().map(|one| (one.its.pid, one.its.unique, one.its.version, 0, one.task_id)).collect();
+            warn_err(
+                "member_processes_set_left_alone_said",
+                self.board.ledger().member_processes_set_left_alone_said(member_id, &identities.boot, &entries),
+            );
         }
     }
 
     /// A terminal that ended before it got as far as idle (one that could not take its
     /// conversation up, or ended at once) is not taken to have said what its line said first
-    /// of what was left alone: the start that follows says it, once.
-    pub(super) fn left_alone_unsaid(&self, member_id: i64, newly: &[(u64, u32)]) {
+    /// of what was left alone: the start that follows says it, once. Never with `slots()` held:
+    /// the ledger is never taken under it.
+    pub(super) fn left_alone_unsaid(&self, member_id: i64, newly: &[LeftAlone]) {
         if newly.is_empty() {
             return;
         }
-        let mut said = self.left_alone_said_map();
-        if let Some(said_of) = said.get_mut(&member_id) {
-            for pair in newly {
-                said_of.remove(pair);
-            }
-            if said_of.is_empty() {
-                said.remove(&member_id);
-            }
+        let entries: Vec<(u64, u32)> = newly.iter().map(|one| (one.its.unique, one.its.version)).collect();
+        if let Some(said_of) = self.left_alone_said_map().get_mut(&member_id) {
+            said_of.retain(|one| !entries.contains(one));
+        }
+        if let Some(identities) = &self.identities {
+            warn_err(
+                "member_processes_clear_left_alone_said",
+                self.board.ledger().member_processes_clear_left_alone_said(member_id, &identities.boot, &entries),
+            );
         }
     }
 
@@ -656,6 +717,8 @@ impl BoardRuntime {
             }
             let mut seen_set: HashSet<cf_process::identity::Seen> = seen.into_iter().collect();
             let mut queue = |theirs: Vec<cf_process::identity::Identity>, terminal: u64| {
+                // Written down with the terminal's own program as it was started.
+                let task_id = task_of(terminal, &rows, &[]);
                 for one in theirs {
                     if one.unique == identities.me {
                         continue;
@@ -671,6 +734,8 @@ impl BoardRuntime {
                                 version: one.version,
                                 closed: cf_ledger::Closed::No,
                                 terminal,
+                                task_id,
+                                left_alone_said: false,
                             },
                         ));
                     }
@@ -815,6 +880,46 @@ mod tests {
         cf_process::identity::Identity { pid, unique, starter: 1, version, forker_version: 0 }
     }
 
+    #[test]
+    fn each_sentence_is_short_and_says_whether_it_was_asked_to_end_or_left_alone() {
+        for (left, said) in [
+            (Left::AskedAndGone, "leftover asked to end, and it is gone: java (pid 1), java (pid 2)"),
+            (Left::CouldNotBeEnded, "leftover asked to end, still running: java (pid 1), java (pid 2)"),
+            (Left::NotReached, "leftover still running, could not be asked to end: java (pid 1), java (pid 2)"),
+            (Left::OnlyListed, "leftover still running, only listed: java (pid 1), java (pid 2)"),
+            (Left::ByAHostsEnding, "leftover left alone, still running: java (pid 1), java (pid 2)"),
+            (Left::NotSeen, "possible leftover left alone, still running: java (pid 1), java (pid 2)"),
+        ] {
+            assert_eq!(line(&by(&[(left, &[1, 2])])), said);
+        }
+    }
+
+    #[test]
+    fn a_leftover_is_of_the_task_it_or_its_starter_was_written_down_with_and_of_none_where_they_differ() {
+        let row = |unique, version, task_id| SeenRow {
+            seen: cf_process::identity::Seen { unique, version },
+            closed: cf_ledger::Closed::ByAHost,
+            terminal: 1,
+            task_id,
+            left_alone_said: false,
+        };
+        let rows = [row(3, 30, Some(83)), row(4, 40, Some(84)), row(5, 50, None)];
+        let started_by = |starter, forker_version| {
+            [cf_process::identity::Identity { pid: 9, unique: 9, starter, version: 90, forker_version }]
+        };
+        // Written down itself, whether or not it runs, and whoever started it.
+        assert_eq!(task_of(3, &rows, &[]), Some(83));
+        assert_eq!(task_of(5, &rows, &[]), None);
+        // Not seen itself: by who started it, or by who forked it.
+        assert_eq!(task_of(9, &rows, &started_by(3, 0)), Some(83));
+        assert_eq!(task_of(9, &rows, &started_by(1, 40)), Some(84));
+        assert_eq!(task_of(9, &rows, &started_by(3, 30)), Some(83));
+        // The two say different tasks, one says none, or nothing is written down of either.
+        assert_eq!(task_of(9, &rows, &started_by(3, 40)), None);
+        assert_eq!(task_of(9, &rows, &started_by(3, 50)), None);
+        assert_eq!(task_of(9, &rows, &started_by(1, 0)), None);
+    }
+
     #[tokio::test]
     async fn leftover_selection_respects_the_host_and_legacy_rows() {
         use super::super::tests::{make_runtime_with, member_on, project_of};
@@ -840,6 +945,8 @@ mod tests {
                 version: its.version,
                 closed,
                 terminal,
+                task_id: None,
+                left_alone_said: false,
             };
             rt.board.ledger().member_process_seen(member, &row).unwrap();
         }
@@ -875,7 +982,10 @@ mod tests {
         let newly = unsaid_left_alone(&mut first, &said, version_of);
         assert_eq!(newly, vec![(7, 1)]);
         let first = line(&first);
-        assert!(first.contains("java (pid 7)") && first.contains("java (pid 9)"), "{first}");
+        assert_eq!(
+            first,
+            "leftover asked to end, still running: java (pid 9); leftover left alone, still running: java (pid 7)"
+        );
         said.extend(newly);
 
         // The next start, both still running: the daemon is not said again; what could not be
@@ -884,15 +994,14 @@ mod tests {
         assert!(unsaid_left_alone(&mut again, &said, version_of).is_empty());
         assert_eq!(again.keys().copied().collect::<Vec<_>>(), vec![Left::CouldNotBeEnded]);
         let again = line(&again);
-        assert!(again.contains("java (pid 9)") && !again.contains("pid 7") && !again.contains("left alone"), "{again}");
+        assert_eq!(again, "leftover asked to end, still running: java (pid 9)");
 
         // A new one beside it (8, never seen while a terminal lived): it alone is said.
         let mut more = by(&[(Left::ByAHostsEnding, &[7]), (Left::NotSeen, &[8])]);
         let newly = unsaid_left_alone(&mut more, &said, version_of);
         assert_eq!(newly, vec![(8, 1)]);
         let more = line(&more);
-        assert!(more.contains("java (pid 8)") && !more.contains("pid 7"), "{more}");
-        assert!(!more.contains("the board itself ended"), "{more}");
+        assert_eq!(more, "possible leftover left alone, still running: java (pid 8)");
         said.extend(newly);
 
         // One that became another program since it was said is another process: said again.
@@ -912,6 +1021,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let clock = Arc::new(cf_base::time::ManualClock::at(1));
         let rt = super::super::tests::make_runtime_with(tmp.path(), clock, Vec::new());
+        let left_alone = |unique, version| LeftAlone { its: identity(unique, version), task_id: None };
         let live = [identity(7, 1), identity(9, 1)];
         let gradle = || by(&[(Left::CouldNotBeEnded, &[9]), (Left::ByAHostsEnding, &[7])]);
 
@@ -923,7 +1033,7 @@ mod tests {
         assert_eq!(rt.left_alone_unsaid_of(1, &mut second, &live), vec![(7, 1)]);
 
         // Its terminal started: said, and not again while it runs.
-        rt.left_alone_said(1, &[(7, 1)]);
+        rt.left_alone_said(1, &[left_alone(7, 1)]);
         let mut third = gradle();
         assert!(rt.left_alone_unsaid_of(1, &mut third, &live).is_empty());
         assert_eq!(third, by(&[(Left::CouldNotBeEnded, &[9])]));
@@ -932,17 +1042,17 @@ mod tests {
         assert_eq!(rt.left_alone_unsaid_of(2, &mut theirs, &live), vec![(7, 1)]);
 
         // A terminal that ended before it got as far as idle: said again by the start after it.
-        rt.left_alone_unsaid(1, &[(7, 1)]);
+        rt.left_alone_unsaid(1, &[left_alone(7, 1)]);
         let mut fourth = gradle();
         assert_eq!(rt.left_alone_unsaid_of(1, &mut fourth, &live), vec![(7, 1)]);
-        rt.left_alone_said(1, &[(7, 1)]);
+        rt.left_alone_said(1, &[left_alone(7, 1)]);
 
         // A new one beside it is said, the old one not again.
         let live = [identity(7, 1), identity(8, 1), identity(9, 1)];
         let mut fifth = by(&[(Left::ByAHostsEnding, &[7]), (Left::NotSeen, &[8])]);
         assert_eq!(rt.left_alone_unsaid_of(1, &mut fifth, &live), vec![(8, 1)]);
         assert_eq!(fifth, by(&[(Left::NotSeen, &[8])]));
-        rt.left_alone_said(1, &[(8, 1)]);
+        rt.left_alone_said(1, &[left_alone(8, 1)]);
 
         // Gone: forgotten, the rest kept; and nothing at all once nothing of it runs.
         let mut sixth = by(&[(Left::NotSeen, &[8])]);

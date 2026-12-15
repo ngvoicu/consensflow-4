@@ -505,6 +505,18 @@ mod tests {
         add("brief_told", brief_told(&brief_told("Do it", "the user", "and this"), "@chief", "then that"));
         add("open_question_before", open_question_before("m-2", "lead1", "which port?"));
         add("result_body", result_body("T-1", "done"));
+        for outcome in cf_proto::TaskOutcome::ALL {
+            add("result_body_with_outcome", result_body_with_outcome("T-1", "done", outcome));
+            add("feature_result_body_with_outcome", feature_result_body_with_outcome("T-1", "lead1", "done", outcome));
+        }
+        add(
+            "outcome_still_needed_body partial",
+            outcome_still_needed_body("T-1", cf_proto::TaskOutcome::Partial, &["T-2".to_owned()]),
+        );
+        add(
+            "outcome_still_needed_body blocked",
+            outcome_still_needed_body("T-1", cf_proto::TaskOutcome::Blocked, &["T-2".to_owned(), "T-3".to_owned()]),
+        );
         add("feature_result_body", feature_result_body("T-1", "lead1", "done"));
         add("feature_rework_body", feature_rework_body("T-1", "chief", "bug", None));
         add("feature_rework_body beside", feature_rework_body("T-1", "chief", "bug", Some("T-2")));
@@ -594,6 +606,7 @@ mod tests {
             Trouble::Silent { said_then: None, said_after: None, first_line: true },
             Trouble::NotReached { why: "not read", gave_up: GaveUp::NotRead },
             Trouble::NotReached { why: "stuck", gave_up: GaveUp::Stuck },
+            Trouble::NotReached { why: "unconfirmed", gave_up: GaveUp::Unconfirmed },
             Trouble::NotReached { why: "no start", gave_up: GaveUp::NotStarted },
             Trouble::NotReached { why: "stopped", gave_up: GaveUp::Stopped },
             Trouble::TerminalEnded,
@@ -609,7 +622,9 @@ mod tests {
                         add("trouble_body", trouble_body(&with, trouble));
                     }
                 }
-                for gave_up in [GaveUp::NotRead, GaveUp::Stuck, GaveUp::NotStarted, GaveUp::Stopped] {
+                for gave_up in
+                    [GaveUp::NotRead, GaveUp::Stuck, GaveUp::Unconfirmed, GaveUp::NotStarted, GaveUp::Stopped]
+                {
                     add("unread_body", unread_body("w1", role, "why", gave_up, reader));
                 }
             }
@@ -686,11 +701,9 @@ mod tests {
             (MemberRole::Worker, "worker"),
             (MemberRole::Frontend, "frontend"),
             (MemberRole::Architect, "architect"),
-            (MemberRole::Researcher, "researcher"),
             (MemberRole::Advisor, "advisor"),
             (MemberRole::Reviewer, "reviewer"),
             (MemberRole::Tester, "tester"),
-            (MemberRole::Integrator, "integrator"),
             (MemberRole::Designer, "designer"),
         ];
         assert_eq!(words.map(|(role, _)| role), MemberRole::ALL);
@@ -779,6 +792,16 @@ mod tests {
         let role_read = commands(MemberRole::Worker, false).into_iter().find(|cmd| cmd.op == "role_read").unwrap();
         assert!(reread_role_brief(Channel::Cli).contains(role_read.cli));
         assert!(reread_role_brief(Channel::Mcp).contains(&format!("`{}`", role_read.op)));
+        // So is where to read it before a turn. Neither says anything of rules that are gone: only
+        // the brief's own first line does, in no channel's words.
+        assert!(read_role_brief_first(Channel::Cli).ends_with(&format!("with: {}.", role_read.cli)));
+        assert!(read_role_brief_first(Channel::Mcp).ends_with(&format!("by calling `{}`.", role_read.op)));
+        assert!(!read_role_brief_first(Channel::Mcp).contains("cf4"));
+        for channel in [Channel::Cli, Channel::Mcp] {
+            assert!(!read_role_brief_first(channel).contains("no longer"));
+        }
+        assert!(BRIEF_REPLACES_EARLIER.contains("replaces") && BRIEF_REPLACES_EARLIER.contains("no longer applies"));
+        assert!(!BRIEF_REPLACES_EARLIER.contains("cf4") && !BRIEF_REPLACES_EARLIER.contains("role_read"));
     }
 
     #[test]
@@ -1077,13 +1100,10 @@ mod tests {
             "- Worker — General implementation, bug fixes, integration, scripts and documentation.",
             "- Frontend — UI/UX implementation, visual design, styling and interactions.",
             "- Architect — Software architecture, system design, technical specifications, interfaces and design reviews.",
-            "- Researcher — Read-only investigation across code, documentation and the web, returning sourced findings.",
             "- Advisor — Research and investigation across codebases, documentation and external sources. Independent \
              opinions, critical analysis, evaluation of alternatives and recommendations.",
             "- Reviewer — Independent review of code, design, correctness, quality and compliance with requirements.",
             "- Tester — Test design, implementation, execution, regression testing and bug reproduction.",
-            "- Integrator — Combining accepted work, resolving conflicts and running the project's checks without \
-             changing product behavior.",
             "- Image Designer — Image generation from detailed instructions, reference images or creative briefs.",
         ];
         let listed = |brief: &str| -> Vec<String> {
@@ -1095,9 +1115,9 @@ mod tests {
                 for own_hands in [false, true] {
                     let everyone = role_brief("c1", role, own_hands, &MemberRole::ALL, channel);
                     assert_eq!(listed(&everyone), approved, "{everyone}");
-                    let some = [MemberRole::Chief, MemberRole::Worker, MemberRole::Researcher, MemberRole::Integrator];
+                    let some = [MemberRole::Chief, MemberRole::Worker, MemberRole::Advisor, MemberRole::Tester];
                     let brief = role_brief("c1", role, own_hands, &some, channel);
-                    assert_eq!(listed(&brief), [approved[0], approved[3], approved[7]], "{brief}");
+                    assert_eq!(listed(&brief), [approved[0], approved[3], approved[5]], "{brief}");
                 }
             }
         }
@@ -1163,34 +1183,36 @@ mod tests {
             ),
             "{worker}"
         );
-        // The shorter Image Designer prompt, its line breaks as approved.
-        let designer = role_brief("img", MemberRole::Designer, false, &[], Channel::Mcp);
-        assert!(
-            designer.starts_with(
-                "You are **@img**, the Image Designer on this project.\n\n\
-                 Generate images according to the brief and provided references.\n\
-                 Use your creative judgment for unspecified details.\n\n\
-                 Save images to the requested paths or under `images/`\n\
-                 by default. Report the saved file paths.\n\n## Workflow\n"
-            ),
-            "{designer}"
-        );
-        for gone in ["drawing order", "image-generator", "appends file type"] {
-            assert!(!designer.contains(gone), "{gone:?}:\n{designer}");
+    }
+
+    /// The Image Designer's approved prompt, its line breaks as approved. It names each harness's own
+    /// image generation and what to do without it: a shorter prompt that named neither had
+    /// Antigravity draw with code instead (m-3709).
+    const DESIGNER_PROMPT: &str = "the Image Designer on this project.\n\n\
+        Generate images according to the brief and provided references.\n\
+        Use your creative judgment for unspecified details.\n\n\
+        Use Codex's built-in image generation tool on Codex and the built-in\n\
+        `image-generator` subagent on Antigravity.\n\n\
+        If native generation is unavailable or fails, stop, report the reason and\n\
+        ask your delegator how to proceed. Do not silently substitute code, SVG,\n\
+        canvas or browser rendering, and never report success on failure.\n\n\
+        Save images to the requested paths or under `images/`\n\
+        by default. If the generator saves elsewhere, copy the result to the\n\
+        requested path. Converting the native result to a requested format\n\
+        (including WebP) is permitted. Report the saved file paths.\n\n## Workflow\n";
+
+    /// In either channel and in the Settings preview.
+    #[test]
+    fn approved_image_designer_prompt_requires_the_harness_own_image_generation() {
+        let preview = built_in_role_prompts().roles.into_iter().find(|rules| rules.role == MemberRole::Designer);
+        let mut prompts = vec![(BUILT_IN_NAME, preview.unwrap().text)];
+        for channel in [Channel::Cli, Channel::Mcp] {
+            prompts.push(("img", role_brief("img", MemberRole::Designer, false, &[], channel)));
         }
-        // Researcher and Integrator stay operational, with their own role files, until they are removed.
-        let file =
-            |name: &str| std::fs::read_to_string(format!("{}/roles/{name}.md", env!("CARGO_MANIFEST_DIR"))).unwrap();
-        for (role, opening) in [
-            (MemberRole::Researcher, "You are **@m1**, a Researcher on this project.\n\n"),
-            (MemberRole::Integrator, "You are **@m1**, an Integrator on this project.\n\n"),
-        ] {
-            for channel in [Channel::Cli, Channel::Mcp] {
-                let brief = role_brief("m1", role, false, &held, channel);
-                assert!(
-                    brief.starts_with(&format!("{opening}{}\n\n## Workflow\n", file(role.word()).trim_end())),
-                    "{brief}"
-                );
+        for (name, prompt) in prompts {
+            assert!(prompt.starts_with(&format!("You are **@{name}**, {DESIGNER_PROMPT}")), "{prompt}");
+            for gone in ["drawing order", "appends file type"] {
+                assert!(!prompt.contains(gone), "{gone:?}:\n{prompt}");
             }
         }
     }

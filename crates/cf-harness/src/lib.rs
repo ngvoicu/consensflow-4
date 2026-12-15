@@ -277,7 +277,8 @@ pub struct MemberLaunch<'a> {
     pub specmint: Option<&'a specmint::PlacedSpecmint>,
     /// A Chief's, a lead's or a Counsel's own terminal: where its harness has a hook that runs as
     /// each turn starts, the launch adds one that hands the turn what changed of the team since
-    /// it was last told (`cf4 session-role --turn`, `BCC-05`). Asks nothing of the board between
+    /// it was last told (`cf4 session-role --turn`, `BCC-05`), and a word to read its role brief
+    /// first where its session was not given it as it is now. Asks nothing of the board between
     /// turns, so an idle seat stays idle.
     pub pre_turn: bool,
 }
@@ -348,9 +349,10 @@ pub enum DeliveryDoor {
     /// Written to this file, which the harness's own extension hands in. Nothing is typed, so
     /// a half-written message in the prompt is left as it is.
     File { path: PathBuf },
-    /// Handed in by a command of the harness's own, which the host runs once it knows what
-    /// the harness calls the agent's session: `{session}` and `{line}` in `args` are filled
-    /// in. Nothing is typed then. Until the session is known, the line is typed.
+    /// Handed in by a command of the harness's own, which the host runs once this run has proven
+    /// its live root conversation: `{session}` and `{line}` in `args` are filled in. Nothing is
+    /// typed then. The line is typed only as the run's first line before any key of the person's
+    /// has reached the terminal and while no unresolved reminder stands (`CID-04`, `CID-07`).
     Command {
         program: String,
         args: Vec<String>,
@@ -391,8 +393,10 @@ pub struct LaunchSpec {
     pub files: Vec<LaunchFile>,
     pub door: DeliveryDoor,
     pub status: StatusSource,
-    /// Whether this launch put the member's role text into the harness's own instructions. An
-    /// agent that was not told so reads it with its first inbox.
+    /// Whether this launch put the member's role text into the harness's own instructions, for
+    /// each session it begins. An agent that was not told so reads it with its first inbox, as
+    /// does one in a conversation that keeps its older text
+    /// ([`Harness::keeps_first_role_when_taken_up`]).
     pub briefed: bool,
     /// How the host knows what this launch's conversation is called.
     pub conversation: Named,
@@ -546,6 +550,12 @@ pub trait Harness: Send + Sync {
     fn names_a_conversation(&self, _own_args: &[String]) -> bool {
         false
     }
+    /// Whether a conversation it takes up keeps the role text it began with, whatever the launch
+    /// carries now: its agent is then given the role brief with its first inbox read. A session
+    /// begun anew in that terminal has the launch's.
+    fn keeps_first_role_when_taken_up(&self) -> bool {
+        false
+    }
     /// Whether the line its status gives while it works (OSC 7501 `msg`) is the conversation's
     /// title, and not what it is doing: the board then shows none.
     fn working_line_is_title(&self) -> bool {
@@ -678,6 +688,14 @@ mod tests {
             specmint: None,
             pre_turn: false,
         }
+    }
+
+    /// Codex alone takes up a thread with the role text it began with, though its launch carries the
+    /// brief as it is now (`resume`, 0.177.4).
+    #[test]
+    fn codex_alone_keeps_its_first_role_text_in_a_conversation_taken_up() {
+        let keep: Vec<_> = all().iter().filter(|h| h.keeps_first_role_when_taken_up()).map(|h| h.id()).collect();
+        assert_eq!(keep, ["codex"]);
     }
 
     /// What a launch adds, each in full: an option with its value, a `-c` setting whole, a

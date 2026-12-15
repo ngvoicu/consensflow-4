@@ -1101,13 +1101,30 @@ mod links {
             }
         }
 
-        fn command(&self) {
+        /// A terminal idle since 0 behind the queue door, its conversation not proven yet.
+        fn unproven_command(&self, taken_within_ms: u64) {
             self.live(|live| {
-                live.door = Self::queue_door(2_000);
+                live.door = Self::queue_door(taken_within_ms);
                 live.telling = Telling::new(way_of(&live.door), 0, 0);
                 live.telling.status(0, Some(Idle));
-                live.session_heard("current");
             });
+        }
+
+        fn prove(&self) {
+            self.live(|live| assert!(live.telling.thread_proved("current", cf_engine::Proof::TurnEnd)));
+        }
+
+        fn command(&self) {
+            self.unproven_command(2_000);
+            self.prove();
+        }
+
+        fn command_ended(&self, outcome: cf_engine::Outcome) {
+            let (run_gen, token) = self.live(|live| {
+                let dispatch = live.dispatch.as_ref().expect("expected in-flight dispatch");
+                (dispatch.run_gen, dispatch.token)
+            });
+            self.rt.command_ended(self.key, &self.pane, run_gen, token, outcome, None);
         }
     }
 
@@ -1183,13 +1200,19 @@ mod links {
 
     #[tokio::test]
     async fn known_session_uses_one_run_no_enter() {
-        for result in [Some(true), Some(false), None] {
+        use cf_engine::Outcome;
+        for outcome in [Outcome::Exit(true), Outcome::Exit(false), Outcome::TimedOut, Outcome::NotStarted] {
             let r = Run::worker();
             r.command();
+            let selection = r.live(|live| live.telling.selection());
             r.step(1_000);
             assert_eq!(r.first(), Submitted { at: UptimeMs(1_000) });
-            assert_eq!(r.actions(), [Step::Run { session: "current".into(), upto: r.unread()[0] }]);
-            r.rt.command_ended(r.key, &r.pane, result, None);
+            assert_eq!(r.actions(), [Step::Run { session: "current".into(), upto: r.unread()[0], selection }]);
+            r.command_ended(outcome);
+            assert_eq!(
+                r.rt.board.ledger().reminder_of(r.key.member, r.key.task).unwrap().is_some(),
+                outcome != Outcome::NotStarted
+            );
             assert_eq!(r.deadline(1_000), Some(181_000));
             r.attempts_frozen(1_000);
             r.ready();
@@ -1321,7 +1344,7 @@ mod links {
         r.command();
         r.step(1_000);
         r.rt.on_session_switched(r.key, "changed");
-        r.rt.command_ended(r.key, &r.pane, None, None);
+        r.command_ended(cf_engine::Outcome::TimedOut);
         r.attempts_frozen(1_000);
     }
 
@@ -1971,6 +1994,297 @@ mod links {
         r.rt.tell_of_what_did_not_arrive(r.key);
     }
 
+    /// `ITR-03`: what follows a turn of the board's that ended in an error, by the host's uptime.
+    mod error_retry {
+        use super::*;
+        use cf_engine::telling::ERROR_RETRY_DELAY_MS;
+        use cf_harness::record::{Refusal, Refused};
+
+        /// When the turn the board begins at `AT` has failed, and the retry of it is due.
+        const AT: u64 = 400_000;
+        const STOOD: u64 = AT + 3_000;
+        const DUE: u64 = STOOD + ERROR_RETRY_DELAY_MS;
+
+        fn ready(role: MemberRole) -> (Run, Connection) {
+            let r = Run::new(role);
+            r.queue("m1");
+            let conn = r.ready();
+            (r, conn)
+        }
+
+        /// The harness of the turn under way reports an error, which has stood by `at`.
+        fn errs(r: &Run, at: u64, refusal: Option<Refusal>) {
+            r.status(Error);
+            let seq = r.live(|live| live.error_seq);
+            let said = Some("API Error: 500".to_owned());
+            r.rt.error_stood_at(r.key, &r.pane, seq, said, (refusal, None), || UptimeMs(at));
+        }
+
+        /// The board's line typed and entered at `at`, and the turn it begins.
+        fn told(r: &Run, at: u64) {
+            r.pass(at);
+            r.pass(at + 300);
+            r.status(Working);
+        }
+
+        fn lines(r: &Run) -> Vec<i64> {
+            let typed = |step| if let Step::TypeLine { upto } = step { Some(upto) } else { None };
+            r.actions().into_iter().filter_map(typed).collect()
+        }
+
+        fn retry_at(r: &Run, now: u64) -> Option<u64> {
+            r.telling().next_deadline_ms(now)
+        }
+
+        #[tokio::test]
+        async fn an_unread_failed_turn_is_told_once_more_at_its_minute_and_no_more() {
+            for role in [MemberRole::Worker, MemberRole::Lead] {
+                for goes_idle in [false, true] {
+                    let (r, conn) = ready(role);
+                    let head = r.unread()[0];
+                    told(&r, AT);
+                    errs(&r, STOOD, None);
+                    if goes_idle {
+                        r.status(Idle);
+                    }
+                    // The loop sleeps until then, and a pass before then does nothing.
+                    assert_eq!(r.deadline(STOOD), Some(DUE), "{role:?} {goes_idle}");
+                    for at in [STOOD, DUE - 1] {
+                        r.pass(at);
+                        assert_eq!(lines(&r), [head], "{role:?} {goes_idle} at {at}");
+                    }
+                    r.pass(DUE);
+                    assert_eq!(lines(&r), [head, head], "{role:?} {goes_idle}");
+                    assert_eq!(r.telling().told(), (Some(head), 1));
+                    r.pass(DUE + 300);
+                    r.status(Working);
+                    if goes_idle {
+                        // It reads this time: nothing more is owed.
+                        r.read(&conn.0, "read", false);
+                        r.callback(r.done(), None);
+                    } else {
+                        errs(&r, DUE + 3_000, None);
+                        assert_eq!(r.unread(), [head]);
+                    }
+                    assert_eq!(retry_at(&r, DUE + 3_000), None);
+                    for at in [DUE + 3_000, DUE + 63_000, DUE + 600_000] {
+                        r.pass(at);
+                    }
+                    // What else comes of that turn (a nudge of its open task) is no retry.
+                    let of_head = lines(&r).into_iter().filter(|upto| *upto == head).count();
+                    assert_eq!(of_head, 2, "{role:?} {goes_idle}");
+                }
+            }
+        }
+
+        /// The turn the board's line begins at `at` on agy, as agy 1.5.31 ran it against a local
+        /// gateway (`ITR-04`): each model call finds its answer or ends in a 404, and where its
+        /// `Stop` hook has the turn go on, agy calls again and reports nothing of it. How many
+        /// calls it made, and whether the last found its answer: agy then reports `done`, and
+        /// `error` where it did not.
+        fn agy_turn(r: &Run, at: u64, found: &[bool]) -> (usize, bool) {
+            const NOT_FOUND: &str = "generating and executing: NOT_FOUND (code 404): Requested entity was not found.";
+            told(r, at);
+            for (call, found) in found.iter().enumerate() {
+                let (ended, error) = if *found { ("NO_TOOL_CALL", "") } else { ("ERROR", NOT_FOUND) };
+                let event = serde_json::json!({
+                    "hookEventName": "Stop", "conversationId": "c", "rootConversationId": "c",
+                    "terminationReason": ended, "continuationActive": call > 0, "fullyIdle": true, "error": error,
+                });
+                if cf_harness::agy::stop_answer(event.to_string().as_bytes()).is_none() {
+                    return (call + 1, *found);
+                }
+                assert!(r.telling().in_turn());
+                assert_eq!(retry_at(r, at + 300), None);
+            }
+            panic!("agy went on past its last answer");
+        }
+
+        /// `ITR-04` beside `ITR-03`: a turn that went on after a 404 and ended well is no failed
+        /// turn, so its minute is never counted. One whose 404 stays is told once more at its
+        /// minute, as any other, and no more: a turn makes two model calls at the most.
+        #[tokio::test]
+        async fn a_turn_agy_goes_on_with_after_a_404_owes_no_retry_and_one_it_cannot_is_retried_once() {
+            for role in [MemberRole::Worker, MemberRole::Lead] {
+                let of_head = |r: &Run, head| lines(r).into_iter().filter(|upto| *upto == head).count();
+
+                // It went on, and read its message.
+                let (r, conn) = ready(role);
+                let head = r.unread()[0];
+                assert_eq!(agy_turn(&r, AT, &[false, true]), (2, true));
+                r.read(&conn.0, "read", false);
+                r.callback(r.done(), None);
+                assert_eq!(retry_at(&r, STOOD), None, "{role:?}");
+                for at in [STOOD, AT + ERROR_RETRY_DELAY_MS, DUE, DUE + 600_000] {
+                    r.pass(at);
+                }
+                assert_eq!(of_head(&r, head), 1, "{role:?}");
+
+                // It went on, and ended without reading: told again at once, as after any turn
+                // that did not read, and that was its one more time.
+                let (r, _conn) = ready(role);
+                let head = r.unread()[0];
+                assert_eq!(agy_turn(&r, AT, &[false, true]), (2, true));
+                r.callback(r.done(), None);
+                assert_eq!(agy_turn(&r, STOOD, &[true]), (1, true));
+                assert_eq!(r.telling().told(), (Some(head), 1), "{role:?}");
+                r.callback(r.done(), None);
+                for at in [STOOD + 3_000, DUE, DUE + 600_000] {
+                    r.pass(at);
+                }
+                assert_eq!(of_head(&r, head), 2, "{role:?}");
+
+                // Its 404 stayed: the error stands, and the minute is counted from there.
+                let (r, _conn) = ready(role);
+                let head = r.unread()[0];
+                assert_eq!(agy_turn(&r, AT, &[false, false]), (2, false));
+                errs(&r, STOOD, None);
+                assert_eq!(retry_at(&r, STOOD), Some(DUE), "{role:?}");
+                r.pass(DUE - 1);
+                assert_eq!(of_head(&r, head), 1, "{role:?}");
+                assert_eq!(agy_turn(&r, DUE, &[false, false]), (2, false));
+                assert_eq!(r.telling().told(), (Some(head), 1), "{role:?}");
+                errs(&r, DUE + 3_000, None);
+                assert_eq!(retry_at(&r, DUE + 3_000), None, "{role:?}");
+                for at in [DUE + 3_000, DUE + 63_000, DUE + 600_000] {
+                    r.pass(at);
+                }
+                assert_eq!(of_head(&r, head), 2, "{role:?}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_retry_is_called_off_by_keys_a_read_a_turn_or_another_owner() {
+            for case in ["keys", "read", "turn", "reassigned", "cancelled"] {
+                let (r, conn) = ready(MemberRole::Worker);
+                let head = r.unread()[0];
+                told(&r, AT);
+                errs(&r, STOOD, None);
+                assert_eq!(retry_at(&r, STOOD), Some(DUE), "{case}");
+                let ledger = r.rt.board.ledger();
+                let task = r.key.task.unwrap();
+                match case {
+                    "keys" => r.keys(STOOD + 1_000, b"\x1b"),
+                    "read" => assert_eq!(r.read(&conn.0, "read", false).id, format!("m-{head}")),
+                    "turn" => r.status(Working),
+                    "reassigned" => {
+                        let to = member_on(&r.rt, &r.project, "w2", MemberRole::Worker, "mock", None, None);
+                        ledger.message_set_withheld(head, Some(cf_proto::Withheld::Replaced)).unwrap();
+                        ledger.task_set_assignee(task, Some(to.id), 5).unwrap();
+                    }
+                    _ => ledger.task_set_state(task, TaskState::Cancelled, 5).unwrap(),
+                }
+                for at in [STOOD + 20_000, DUE, DUE + 600_000] {
+                    r.pass(at);
+                }
+                assert_eq!(lines(&r), [head], "{case}");
+                assert_eq!(retry_at(&r, DUE), None, "{case}");
+            }
+        }
+
+        #[tokio::test]
+        async fn what_the_person_writes_goes_ahead_and_the_retry_is_not_made_beside_it() {
+            let (r, conn) = ready(MemberRole::Worker);
+            let head = r.unread()[0];
+            told(&r, AT);
+            errs(&r, STOOD, None);
+            let first = r.note(r.key, Party::Person, "first this");
+            told(&r, STOOD + 1_000);
+            assert_eq!(lines(&r), [head, first]);
+            assert_eq!(retry_at(&r, STOOD + 2_000), None);
+            r.read(&conn.0, "first", false);
+            r.callback(r.done(), None);
+            // The one it went ahead of is told anew after it, at once.
+            r.pass(STOOD + 9_000);
+            assert_eq!(lines(&r), [head, first, head]);
+        }
+
+        #[tokio::test]
+        async fn no_retry_of_a_refusal_a_rest_a_read_turn_the_persons_own_or_no_turn() {
+            let refused = [Refused::Usage, Refused::Credits, Refused::Rate, Refused::ModelUnavailable];
+            let cases = refused.map(Some).into_iter().chain([None]).flat_map(|refused| match refused {
+                Some(_) => vec![("refused", refused)],
+                None => ["rested", "read", "early read", "person", "no turn"].map(|case| (case, None)).to_vec(),
+            });
+            for (case, refused) in cases {
+                let (r, conn) = ready(MemberRole::Worker);
+                let head = r.unread()[0];
+                match case {
+                    "early read" => {
+                        r.read(&conn.0, "read", false);
+                        r.status(Working);
+                    }
+                    // Told before it and not read, its own turn begins with what the person sent.
+                    "person" => {
+                        told(&r, AT);
+                        r.keys(AT + 1_000, b"go on\r");
+                        r.callback(r.done(), None);
+                        r.status(Working);
+                    }
+                    // The turn the board's line began ended by itself before the error.
+                    "no turn" => {
+                        told(&r, AT);
+                        r.callback(r.done(), None);
+                    }
+                    _ => told(&r, AT),
+                }
+                if case == "read" {
+                    r.read(&conn.0, "read", false);
+                }
+                if case == "rested" {
+                    // The second error in a row rests the member.
+                    assert!(!r.rt.error_streaks.record(r.key.member, 2));
+                }
+                let before = lines(&r);
+                errs(&r, STOOD, refused.map(refusal));
+                if refused.is_none() {
+                    let rests = r.rt.board.active_cooldown(r.key.member).unwrap().is_some();
+                    assert_eq!(rests, case == "rested", "{case}");
+                }
+                // A refusal may end the terminal: nothing is told there either.
+                let live = r.rt.slots()[&r.key].live.is_some();
+                assert!(live || refused.is_some(), "{case}");
+                if live {
+                    assert_eq!(retry_at(&r, STOOD + 20_000), None, "{case} {refused:?}");
+                    for at in [STOOD + 20_000, DUE, DUE + 600_000] {
+                        r.pass(at);
+                    }
+                    assert_eq!(lines(&r), before, "{case} {refused:?}");
+                }
+                assert!(before.iter().all(|upto| *upto == head));
+            }
+        }
+
+        /// `ITR-03`: a `Refused::Rate`, `Refused::ModelUnavailable`, or error-streak `rested`
+        /// failure followed by the harness returning `Error -> Idle` must NOT fall back to
+        /// ordinary `TOLD_AGAIN` retry.
+        #[tokio::test]
+        async fn no_retry_after_refusal_or_rest_followed_by_error_to_idle() {
+            for (case, refused) in [
+                ("rate", Some(Refused::Rate)),
+                ("model_unavailable", Some(Refused::ModelUnavailable)),
+                ("rested", None),
+            ] {
+                let (r, _conn) = ready(MemberRole::Worker);
+                let head = r.unread()[0];
+                told(&r, AT);
+                if case == "rested" {
+                    assert!(!r.rt.error_streaks.record(r.key.member, 2));
+                }
+                let before = lines(&r);
+                errs(&r, STOOD, refused.map(refusal));
+                assert!(r.rt.slots()[&r.key].live.is_some(), "{case}");
+                r.status(Idle);
+                assert_eq!(retry_at(&r, STOOD + 20_000), None, "{case}");
+                for at in [STOOD + 20_000, DUE, DUE + 600_000] {
+                    assert_eq!(r.telling().next(at, Some(head), false), Step::Nothing, "{case} at {at}");
+                    r.pass(at);
+                }
+                assert_eq!(lines(&r), before, "{case}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn loss_blocks_owed_enter() {
         let r = Run::worker();
@@ -2357,10 +2671,11 @@ mod links {
         let old = r.ready();
         r.status(Working);
         r.fresh_head(&old.0, "a");
-        r.call(&old.0, "finish", BoardCall::TaskFinish { task_id: None, result: "finished".into() }).unwrap();
+        r.call(&old.0, "finish", BoardCall::TaskFinish { task_id: None, result: "finished".into(), outcome: None })
+            .unwrap();
         r.healthy_done();
         let task_id = cf_proto::board::task_label(r.key.task.unwrap());
-        r.rt.handle(None, Some(&r.project.slug), None, None, BoardCall::TaskAccept { task_id }).unwrap();
+        r.rt.handle(None, Some(&r.project.slug), None, None, BoardCall::TaskAccept { task_id, outcome: None }).unwrap();
         assert_eq!(r.task().state, TaskState::Finished);
         let ledger = r.rt.board.ledger();
         assert!(ledger.run_grant_lookup("rg-test").unwrap().unwrap().revoked_at_ms.is_some());
@@ -2435,22 +2750,24 @@ mod links {
 
     #[tokio::test]
     async fn on_demand_known_session_one_run_ms() {
-        for result in [Some(true), Some(false), None] {
+        use cf_engine::Outcome;
+        for outcome in [Outcome::Exit(true), Outcome::Exit(false), Outcome::TimedOut, Outcome::NotStarted] {
             let r = Run::timed_worker();
             r.timed_door(Run::queue_door(30_000));
-            r.live(|live| live.session_heard("current"));
+            r.live(|live| assert!(live.telling.thread_proved("current", cf_engine::Proof::TurnEnd)));
+            let selection = r.live(|live| live.telling.selection());
             r.wait_for_settle(0);
             r.pass(1_500);
-            let only = [Step::Run { session: "current".into(), upto: r.unread()[0] }];
+            let only = [Step::Run { session: "current".into(), upto: r.unread()[0], selection }];
             assert_eq!(r.actions(), only);
             assert_eq!(r.first(), Submitted { at: UptimeMs(1_500) });
-            assert!(r.live(|live| live.command_running));
-            r.rt.command_ended(r.key, &r.pane, result, None);
-            assert!(!r.live(|live| live.command_running));
+            assert!(r.live(|live| live.command_running()));
+            r.command_ended(outcome);
+            assert!(!r.live(|live| live.command_running()));
             // command_ended uses host uptime. Capture the ordinary grace
             // deadline from Telling, separately from the reservation clock.
             let grace = r.telling().next_deadline_ms(1_500);
-            assert_eq!(grace.is_some(), result != Some(false));
+            assert_eq!(grace.is_some(), outcome != Outcome::NotStarted);
             for at in [1_500, 1_800, 31_499, 31_500] {
                 r.pass(at);
                 assert_eq!(r.deadline(at), Some(181_500));
@@ -2464,6 +2781,7 @@ mod links {
             r.status(Working);
             r.fresh_head(&conn.0, "queued");
             assert_eq!(r.first(), Done);
+            assert_eq!(r.rt.board.ledger().reminder_of(r.key.member, r.key.task).unwrap(), None);
         }
         let r = Run::timed_worker();
         r.timed_door(Run::queue_door(30_000));
@@ -2713,7 +3031,7 @@ mod links {
         let before = r.unread();
         for (op, call, code) in [
             ("missing", BoardCall::TaskShow { task_id: Some("T-999".into()) }, "not-found"),
-            ("finish", BoardCall::TaskFinish { task_id: None, result: "done".into() }, "refused"),
+            ("finish", BoardCall::TaskFinish { task_id: None, result: "done".into(), outcome: None }, "refused"),
         ] {
             assert_eq!(r.call(&conn.0, op, call).unwrap_err().code(), code);
             assert_eq!(r.state(), LinkState::Ready);
@@ -2735,11 +3053,12 @@ mod links {
         // a timeout, with the original reservation as the sole time origin.
         let r = Run::timed_worker();
         r.timed_door(Run::queue_door(30_000));
-        r.live(|live| live.session_heard("current"));
+        r.live(|live| assert!(live.telling.thread_proved("current", cf_engine::Proof::TurnEnd)));
+        let selection = r.live(|live| live.telling.selection());
         r.wait_for_settle(0);
         r.pass(1_500);
-        assert_eq!(r.actions(), [Step::Run { session: "current".into(), upto: r.unread()[0] }]);
-        r.rt.command_ended(r.key, &r.pane, None, None);
+        assert_eq!(r.actions(), [Step::Run { session: "current".into(), upto: r.unread()[0], selection }]);
+        r.command_ended(cf_engine::Outcome::TimedOut);
         r.queue("second");
         r.expires_once(1_500);
         assert_eq!(r.rt.panes.list().len(), 1);
@@ -2998,7 +3317,7 @@ mod links {
             assert_eq!(live.first, NotNeeded);
             assert_eq!(live.telling.told(), (told, 0));
             assert_eq!(live.refusal_check, checking);
-            assert!(!live.error_check && !live.command_running && !live.quota_recover_on_unread);
+            assert!(!live.error_check && !live.command_running() && !live.quota_recover_on_unread);
             assert!(!live.quota_recover_now);
             assert_eq!((slot.told_unread, slot.told_kind, slot.newest_seen), (false, None, self.ids.last().copied()));
             assert_eq!(slot.link_incident.map(|incident| incident.noticed), noticed);
@@ -3414,8 +3733,9 @@ mod links {
                         assert_eq!(r.actions(), [line, Step::PressEnter], "{self:?}");
                     }
                     Self::Run => {
+                        let selection = r.live(|live| live.telling.selection());
                         assert!(submitted(r), "{self:?}: {:?}", r.first());
-                        assert_eq!(r.actions(), [Step::Run { session: "current".into(), upto }]);
+                        assert_eq!(r.actions(), [Step::Run { session: "current".into(), upto, selection }]);
                     }
                 }
                 if let Submitted { at } = r.first() {
@@ -3535,7 +3855,7 @@ mod links {
                         };
                         live.telling = Telling::new(way_of(&live.door), 0, 0);
                         live.telling.status(0, Some(Idle));
-                        live.session_heard("current");
+                        assert!(live.telling.thread_proved("current", cf_engine::Proof::TurnEnd));
                     } else {
                         live.link.as_mut().unwrap().writes = Some(Default::default());
                     }
@@ -3556,7 +3876,8 @@ mod links {
                 let (stop, stopped) = tokio::sync::watch::channel(false);
                 let looping = tokio::spawn(Arc::clone(rt).run(stopped));
                 // Each step announces what it did, and so does the end of the command.
-                e.until(|e| e.live(key, |live| matches!(live.first, Submitted { .. }) && !live.command_running)).await;
+                e.until(|e| e.live(key, |live| matches!(live.first, Submitted { .. }) && !live.command_running()))
+                    .await;
                 stop.send(true).unwrap();
                 tokio::time::timeout(PATIENCE, looping).await.unwrap().unwrap();
 
@@ -3852,5 +4173,789 @@ mod links {
             assert!(r.rt.slots().values().all(|slot| slot.link_rest_until.is_none()));
             assert_eq!((r.actions().len(), writes().len()), (2, 1));
         }
+    }
+
+    /// CID-07: first-line rule on a Codex command-door pane (`!had_person_input`, no standing
+    /// reminder), `Outcome::NotStarted` vs `Exit(false)`/`TimedOut`, and stale/foreign callback
+    /// rejection (`CID-M13`).
+    #[tokio::test]
+    async fn cid07_first_line_guard_and_dispatch_outcome_rules() {
+        use cf_engine::telling::PERSON_QUIET_MS;
+        use cf_engine::Outcome;
+
+        // 1. Fresh untouched Codex pane with no proof types its first line once, then Enter.
+        let r = Run::worker();
+        r.unproven_command(30_000);
+        let head = r.unread()[0];
+        r.step(1_000);
+        r.step(1_300);
+        assert_eq!(r.actions(), [Step::TypeLine { upto: head }, Step::PressEnter]);
+
+        // 2. After a single person key (even arrow key with no draft), no line or Enter is typed.
+        let r = Run::worker();
+        r.unproven_command(30_000);
+        r.keys(1_000, b"\x1b[B");
+        r.step(1_000 + PERSON_QUIET_MS + 1);
+        assert!(r.actions().is_empty(), "CID-I1: no key typed after person's first key");
+        assert_eq!(r.telling().held(1_000 + PERSON_QUIET_MS + 1, Some(head)), Some(Hold::ThreadUnconfirmed));
+
+        // 3. Standing reminder row in ledger blocks first-line TypeLine even before any person key.
+        let r = Run::worker();
+        r.unproven_command(30_000);
+        assert_eq!(
+            r.rt.board
+                .ledger()
+                .reminder_set(&cf_ledger::Reminder {
+                    member_id: r.key.member,
+                    task_id: r.key.task,
+                    head: r.unread()[0],
+                    run_gen: 1,
+                    thread: "prior".into(),
+                    sent_at_ms: 100,
+                })
+                .unwrap(),
+            cf_ledger::ReminderSet::Written
+        );
+        r.step(1_000);
+        assert!(r.actions().is_empty(), "standing reminder must block first-line TypeLine");
+        assert_eq!(r.telling().held(1_000, Some(r.unread()[0])), Some(Hold::ReminderUnresolved));
+
+        // 4. Foreign token / wrong pane / wrong run_gen callbacks touch nothing; real NotStarted
+        // removes the ledger row and holds DoorFailed until the next event (never by timer).
+        let r = Run::worker();
+        let conn = r.ready();
+        r.unproven_command(30_000);
+        r.live(|live| {
+            live.proof_conn = Some(conn.1.id);
+            assert!(live.telling.thread_proved("current", cf_engine::Proof::Call));
+        });
+        let sel = r.live(|live| live.telling.selection());
+        let head = r.unread()[0];
+        r.step(1_000);
+        assert_eq!(r.actions(), [Step::Run { session: "current".into(), upto: head, selection: sel }]);
+        assert!(r.rt.board.ledger().reminder_of(r.key.member, r.key.task).unwrap().is_some());
+        let (run_gen, token) = r.live(|live| {
+            let d = live.dispatch.as_ref().unwrap();
+            (d.run_gen, d.token)
+        });
+        // Foreign token, wrong pane id, wrong run_gen each leave dispatch and ledger row untouched.
+        r.rt.command_ended(r.key, &r.pane, run_gen, token + 99, Outcome::NotStarted, None);
+        r.rt.command_ended(r.key, "other-pane", run_gen, token, Outcome::NotStarted, None);
+        r.rt.command_ended(r.key, &r.pane, Some(999), token, Outcome::NotStarted, None);
+        assert!(r.live(|live| live.command_running()));
+        assert!(r.rt.board.ledger().reminder_of(r.key.member, r.key.task).unwrap().is_some());
+
+        // Real Outcome::NotStarted clears dispatch + ledger row and holds DoorFailed with no timer.
+        r.rt.command_ended(r.key, &r.pane, run_gen, token, Outcome::NotStarted, None);
+        assert!(!r.live(|live| live.command_running()));
+        assert_eq!(r.rt.board.ledger().reminder_of(r.key.member, r.key.task).unwrap(), None);
+        assert_eq!(r.telling().held(2_000, Some(head)), Some(Hold::DoorFailed));
+        assert_eq!(r.telling().next_deadline_ms(2_000), None);
+        r.step(86_400_000);
+        assert_eq!(r.actions().len(), 1, "DoorFailed must never retry by timer");
+        // Next event (more_arrived) retries natively.
+        r.live(|live| live.telling.more_arrived());
+        r.step(86_400_100);
+        assert_eq!(r.actions().len(), 2);
+        // Exit(false) keeps the row and holds ReminderUnresolved after taken_within_ms.
+        r.command_ended(Outcome::Exit(false));
+        assert!(r.rt.board.ledger().reminder_of(r.key.member, r.key.task).unwrap().is_some());
+        let after_wait = r.telling().next_deadline_ms(0).unwrap();
+        r.step(after_wait);
+        assert_eq!(r.actions().len(), 2, "Exit(false) must never fall back to typing");
+        assert_eq!(r.telling().held(after_wait, Some(head)), Some(Hold::ReminderUnresolved));
+    }
+
+    /// `step_at` skips the delivery pass rather than latching `ReminderUnresolved` if reading the
+    /// `reminders` table fails.
+    #[tokio::test]
+    async fn cid07_step_at_skips_pass_without_latching_reminder_on_ledger_read_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rt, db) = file_runtime(tmp.path());
+        let project = project_of(&rt, tmp.path(), "p");
+        let chief = member_on(&rt, &project, "chief", MemberRole::Chief, "mock", None, None);
+        let key = PaneKey::own(chief.id);
+        let head = rt
+            .board
+            .ledger()
+            .message_add(
+                &cf_ledger::NewMessage {
+                    project_id: project.id,
+                    to: Party::Member(chief.id),
+                    from: Party::Person,
+                    task_id: None,
+                    kind: cf_proto::MessageKind::Note,
+                    body: "hello",
+                    reply_to: None,
+                },
+                1,
+            )
+            .unwrap()
+            .id;
+        let door = DeliveryDoor::Command {
+            program: "synthetic".into(),
+            args: vec!["{session}".into(), "{line}".into()],
+            enter_after_ms: 300,
+            taken_within_ms: 30_000,
+        };
+        let mut telling = Telling::new(way_of(&door), 0, 0);
+        telling.status(0, Some(ProgramState::Idle));
+        let mut live = dummy_live_pane("p-err", "rg-err", telling);
+        live.door = door;
+        rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+
+        rusqlite::Connection::open(&db).unwrap().execute_batch("DROP TABLE reminders;").unwrap();
+
+        rt.step_at(key, || UptimeMs(1_000));
+        let slots = rt.slots();
+        let live = slots[&key].live.as_ref().unwrap();
+        assert!(!live.telling.reminder(), "ledger read error must not latch reminder_unresolved");
+        assert_eq!(live.telling.told(), (None, 0), "ledger read error must skip delivery pass");
+        assert_eq!(live.telling.held(1_000, Some(head)), None);
+    }
+
+    /// `.specs/codex-inbox-delivery`, the matrix's rows for one Codex terminal. The ledger, the
+    /// board link, the pane and its input gate are real. The proof of its conversation is put in,
+    /// and so is each command's outcome (`cid_m16` excepted, whose program fails to start for
+    /// real): no `codex` runs. What the board did is [`Codex::did`]: the bytes it typed and the
+    /// commands it ran. `cid07_first_line_guard_and_dispatch_outcome_rules` has more of CID-M06,
+    /// CID-M13 and CID-M16.
+    mod cid_matrix {
+        use super::*;
+        use cf_engine::telling::{PERSON_QUIET_MS, TYPED_GRACE_MS};
+        use cf_engine::Outcome;
+
+        const PASTED_PATH: &[u8] = b"\x1b[200~/Users/a/shot.png\x1b[201~";
+        const DELETE: &[u8] = b"\x7f";
+        const TAKEN_WITHIN_MS: u64 = 30_000;
+        /// After whatever the harness reported in a test, which is timed by the host's own uptime.
+        const LATER: u64 = 1_000_000;
+        const DAY: u64 = 86_400_000;
+
+        /// A terminal the person has typed in, idle in a conversation proven since: the board may
+        /// only run the harness's command there.
+        struct Codex {
+            r: Run,
+            conn: Connection,
+        }
+
+        impl Codex {
+            fn proven(r: Run) -> Self {
+                let conn = r.ready();
+                r.unproven_command(TAKEN_WITHIN_MS);
+                r.keys(0, b"\x1b[B");
+                r.prove();
+                Self { r, conn }
+            }
+
+            /// The bytes the board typed, and the message each command it ran told of.
+            fn did(&self) -> (String, Vec<i64>) {
+                let (mut typed, mut ran) = (String::new(), Vec::new());
+                for step in self.r.actions() {
+                    match step {
+                        Step::TypeLine { .. } => typed.push_str(text::POINTER_MCP),
+                        Step::PressEnter => typed.push('\r'),
+                        Step::Run { session, upto, .. } => {
+                            assert_eq!(session, "current");
+                            ran.push(upto);
+                        }
+                        step @ (Step::HandIn { .. } | Step::Nothing) => panic!("{step:?}"),
+                    }
+                }
+                (typed, ran)
+            }
+
+            /// The board has typed nothing at all, and run its command for `told` alone.
+            #[track_caller]
+            fn only_ran(&self, told: &[i64]) {
+                assert_eq!(self.did(), (String::new(), told.to_vec()));
+            }
+
+            /// Why the next message waits, once a whole pass at `at` is over.
+            fn held(&self, at: u64) -> Option<Hold> {
+                self.r.pass(at);
+                self.r.telling().held(at, self.r.rt.next_unread(self.r.key))
+            }
+
+            /// The message the reminder that stands told of.
+            fn reminder(&self) -> Option<i64> {
+                let key = self.r.key;
+                self.r.rt.board.ledger().reminder_of(key.member, key.task).unwrap().map(|reminder| reminder.head)
+            }
+
+            fn turn_without_a_read(&self) {
+                self.r.status(Working);
+                let end = self.r.done();
+                self.r.callback(end, None);
+            }
+
+            /// Reminds at `at` of the head, has a turn read it and ends the turn. Gives what was read.
+            fn brought(&self, at: u64, op: &str) -> Vec<cf_proto::board::MessageView> {
+                let (_, before) = self.did();
+                let head = self.r.rt.next_unread(self.r.key).unwrap();
+                let told = [before, vec![head]].concat();
+                let nothing_more = |at| {
+                    self.r.pass(at);
+                    self.only_ran(&told);
+                };
+                self.r.pass(at);
+                self.only_ran(&told);
+                assert_eq!(self.reminder(), Some(head));
+                self.r.command_ended(Outcome::Exit(true));
+                // Within the wait for its turn, which began by the host's own uptime.
+                nothing_more(self.r.rt.uptime_ms().as_u64());
+                self.r.status(Working);
+                nothing_more(at + 1);
+                let reply = self.r.call(&self.conn.0, op, BoardCall::Inbox).unwrap();
+                let BoardReply::Inbox { messages, again: false, .. } = reply else { panic!("{reply:?}") };
+                assert_eq!(self.reminder(), None, "the read is the receipt");
+                nothing_more(at + 1);
+                let end = self.r.done();
+                self.r.callback(end, None);
+                messages
+            }
+        }
+
+        #[tokio::test]
+        async fn cid_m01_a_pasted_path_two_deletions_may_have_emptied_is_told_of_once_after_enter() {
+            let c = Codex::proven(Run::worker());
+            let head = c.r.unread()[0];
+            for (at, keys) in [(1_000, PASTED_PATH), (1_100, DELETE), (1_200, DELETE)] {
+                c.r.keys(at, keys);
+            }
+            for at in [1_200, 1_200 + PERSON_QUIET_MS, LATER, DAY] {
+                assert_eq!(c.held(at), Some(Hold::DraftUnsure));
+                c.only_ran(&[]);
+            }
+            c.r.keys(DAY, b"\r");
+            assert_eq!(c.held(DAY + PERSON_QUIET_MS - 1), Some(Hold::PersonAtIt), "no ScreenOpen");
+            c.only_ran(&[]);
+            assert_eq!(c.reminder(), None);
+            c.r.pass(DAY + PERSON_QUIET_MS);
+            c.only_ran(&[head]);
+            assert_eq!(c.reminder(), Some(head));
+            c.r.command_ended(Outcome::Exit(true));
+            c.r.pass(2 * DAY);
+            c.only_ran(&[head]);
+        }
+
+        #[tokio::test]
+        async fn cid_m02_an_image_one_deletion_left_is_told_of_only_after_the_turn_it_is_sent_in() {
+            let c = Codex::proven(Run::worker());
+            let head = c.r.unread()[0];
+            c.r.keys(1_000, PASTED_PATH);
+            c.r.keys(1_100, DELETE);
+            for at in [1_100 + PERSON_QUIET_MS, DAY] {
+                assert_eq!(c.held(at), Some(Hold::DraftUnsure));
+                c.only_ran(&[]);
+            }
+            c.r.keys(DAY, b"\r");
+            c.r.status(Working);
+            assert_eq!(c.held(DAY + PERSON_QUIET_MS), Some(Hold::Working));
+            c.only_ran(&[]);
+            assert_eq!(c.reminder(), None);
+            let end = c.r.done();
+            c.r.callback(end, None);
+            c.r.pass(DAY + PERSON_QUIET_MS);
+            c.only_ran(&[head]);
+        }
+
+        #[tokio::test]
+        async fn cid_m03_a_typed_draft_is_left_as_it_is_for_hours() {
+            let c = Codex::proven(Run::worker());
+            let head = c.r.unread()[0];
+            for (at, key) in (1_000..).step_by(200).zip(b"fix the build".chunks(1)) {
+                c.r.keys(at, key);
+            }
+            c.r.pass(LATER);
+            let draft = c.r.telling();
+            for hours in 1..=9 {
+                assert_eq!(c.held(LATER + hours * 3_600_000), Some(Hold::UnsentInput));
+                c.only_ran(&[]);
+                assert_eq!(c.r.telling(), draft, "the draft as tracked");
+            }
+            assert_eq!(c.reminder(), None);
+            c.r.keys(DAY, b"\r");
+            c.turn_without_a_read();
+            c.r.pass(DAY + PERSON_QUIET_MS);
+            c.only_ran(&[head]);
+        }
+
+        #[tokio::test]
+        async fn cid_m04_the_person_typing_is_never_crossed_and_a_key_under_the_gate_wins() {
+            let c = Codex::proven(Run::worker());
+            let (r, head) = (&c.r, c.r.unread()[0]);
+            let mut last = 0;
+            for key in 1..=6 {
+                last = LATER + key * (PERSON_QUIET_MS - 1);
+                r.keys(last, b"\x1b[C");
+                for at in [last, last + PERSON_QUIET_MS - 1] {
+                    assert_eq!(c.held(at), Some(Hold::PersonAtIt));
+                    c.only_ran(&[]);
+                }
+            }
+            // Due, with the person's write in the gate: the pass goes by, and finds the key after it.
+            let due = last + PERSON_QUIET_MS;
+            let gate = r.rt.input_owner.gate(&r.pane);
+            let write = gate.lock().unwrap();
+            r.step(due);
+            c.only_ran(&[]);
+            drop(write);
+            r.keys(due, b"\x1b[C");
+            assert_eq!(c.held(due), Some(Hold::PersonAtIt));
+            c.only_ran(&[]);
+            assert_eq!(c.reminder(), None);
+            // The board looks and reserves in one hold of it, so that no key comes between the two.
+            r.rt.step_at(r.key, || {
+                assert!(gate.try_lock().is_err());
+                UptimeMs(due + PERSON_QUIET_MS)
+            });
+            c.only_ran(&[head]);
+        }
+
+        #[tokio::test]
+        async fn cid_m06_a_first_line_is_typed_once_and_never_entered_after_a_key() {
+            for entered in [false, true] {
+                let r = Run::worker();
+                let conn = r.ready();
+                r.unproven_command(TAKEN_WITHIN_MS);
+                let c = Codex { r, conn };
+                c.r.pass(1_000);
+                let mut typed = text::POINTER_MCP.to_owned();
+                assert_eq!(c.did(), (typed.clone(), vec![]));
+                if entered {
+                    c.r.pass(1_300);
+                    typed.push('\r');
+                }
+                c.r.keys(1_300, b"\x1b[C");
+                for at in [1_301, 1_300 + TYPED_GRACE_MS, 1_300 + PERSON_QUIET_MS, LATER, DAY] {
+                    c.r.pass(at);
+                    assert_eq!(c.did(), (typed.clone(), vec![]), "entered {entered}, at {at}");
+                }
+                assert_eq!(c.reminder(), None);
+            }
+        }
+
+        /// Scenario A (host): a Codex pane's typed first line starts a turn that ends without
+        /// reading (no `reminders` row). The pane holds as `Hold::ReminderUnresolved`, sends
+        /// nothing more, and notifies the owner once with `GaveUp::Unconfirmed`.
+        #[tokio::test]
+        async fn cid_m06_typed_first_line_turn_unread_holds_unresolved_and_notifies_owner() {
+            let r = Run::worker();
+            let _conn = r.ready();
+            r.unproven_command(TAKEN_WITHIN_MS);
+            let c = Codex { r, conn: _conn };
+            let head = c.r.unread()[0];
+            let typed = format!("{}\r", text::POINTER_MCP);
+
+            c.r.pass(1_000);
+            c.r.pass(1_300);
+            assert_eq!(c.did(), (typed.clone(), vec![]));
+            c.r.status(Working);
+            assert_eq!(c.held(LATER), Some(Hold::Working));
+            assert!(c.r.owner_inbox().is_empty());
+            let end = c.r.done();
+            c.r.callback(end, None);
+
+            assert_eq!(c.reminder(), None, "typed first line writes no reminders row");
+            assert_eq!(c.r.telling().told(), (Some(head), 0));
+            for at in [LATER + 1, LATER + TAKEN_WITHIN_MS, LATER + DAY] {
+                assert_eq!(c.held(at), Some(Hold::ReminderUnresolved));
+                assert_eq!(c.did(), (typed.clone(), vec![]));
+                let notes = c.r.owner_inbox();
+                assert_eq!(notes.len(), 1, "{notes:?}");
+                assert!(notes[0].body.contains(Hold::ReminderUnresolved.reason()), "{}", notes[0].body);
+                assert_eq!(c.r.rt.slots()[&c.r.key].told_kind, Some(GaveUp::Unconfirmed));
+            }
+        }
+
+        /// Scenario B (host): after the typed first line is touched and retired untaken
+        /// (`LineInPrompt` or `Entered`), the person's own turn proving the conversation lets the
+        /// waiting message deliver natively via `Step::Run` with zero further typing.
+        #[tokio::test]
+        async fn cid_m06_retired_untaken_first_line_delivers_natively_after_persons_turn_proves_thread() {
+            for entered in [false, true] {
+                let r = Run::worker();
+                let conn = r.ready();
+                r.unproven_command(TAKEN_WITHIN_MS);
+                let c = Codex { r, conn };
+                let head = c.r.unread()[0];
+
+                c.r.pass(1_000);
+                let mut typed = text::POINTER_MCP.to_owned();
+                if entered {
+                    c.r.pass(1_300);
+                    typed.push('\r');
+                }
+                c.r.keys(1_300, if entered { b"\x1b[C" } else { b"\x15" });
+                let retire_at = if entered { 1_300 + TYPED_GRACE_MS } else { 1_301 };
+                c.r.pass(retire_at);
+                assert_eq!(c.held(1_300 + PERSON_QUIET_MS), Some(Hold::ThreadUnconfirmed), "entered {entered}");
+                assert_eq!(c.did(), (typed.clone(), vec![]), "entered {entered}");
+                assert_eq!(c.reminder(), None, "entered {entered}");
+
+                // Person clears/runs their own turn; its turn-end hook proves the conversation.
+                c.r.keys(LATER, b"my own turn");
+                c.r.keys(LATER + 10, b"\r");
+                c.turn_without_a_read();
+                c.r.live(|live| assert!(live.telling.thread_proved("current", cf_engine::Proof::TurnEnd)));
+
+                c.r.pass(LATER + 10 + PERSON_QUIET_MS);
+                assert_eq!(c.did(), (typed, vec![head]), "entered {entered}: native Step::Run must deliver");
+                assert_eq!(c.reminder(), Some(head), "entered {entered}");
+            }
+        }
+
+        #[tokio::test]
+        async fn cid_m07_five_senders_are_told_of_one_turn_each_in_queue_order() {
+            let c = Codex::proven(Run::worker());
+            let r = &c.r;
+            let sent = |from, body| (r.note(r.key, from, body), body);
+            let mut queue = vec![(r.unread()[0], "m1")];
+            for (name, body) in [("lead2", "m2"), ("lead3", "m3"), ("lead4", "m4")] {
+                let lead = member_on(&r.rt, &r.project, name, MemberRole::Lead, "mock", None, None);
+                queue.push(sent(Party::Member(lead.id), body));
+            }
+            // The person's goes ahead of what the team wrote before it.
+            queue.insert(0, sent(Party::Person, "m5"));
+            assert_eq!(r.unread().len(), 5);
+
+            let (mut froms, mut left) = (HashSet::new(), Vec::new());
+            for (turn, (id, body)) in (0..).zip(&queue) {
+                let read = c.brought(LATER + turn * DAY, &format!("read {turn}"));
+                let [message] = read.as_slice() else { panic!("{read:?}") };
+                assert_eq!((&message.id, message.body.as_str()), (&cf_proto::board::message_label(*id), *body));
+                assert!(froms.insert(message.from.clone()), "{}", message.from);
+                left.push(queue.iter().filter(|(id, _)| r.unread().contains(id)).count());
+            }
+            assert_eq!(left, [4, 3, 2, 1, 0]);
+            c.only_ran(&queue.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+            assert!(r.owner_inbox().is_empty(), "{:?}", r.owner_inbox());
+        }
+
+        /// What a coordinator is brought together (`T-415`) takes one reminder and one turn.
+        #[tokio::test]
+        async fn cid_m07_a_coordinator_is_told_three_times_of_five_brought_two_two_and_one() {
+            let c = Codex::proven(Run::new(MemberRole::Chief));
+            let r = &c.r;
+            let unread = || r.rt.board.waiting_for(r.key.member, None).unwrap();
+            let mut ids = Vec::new();
+            for name in ["w1", "w2"] {
+                let worker = member_on(&r.rt, &r.project, name, MemberRole::Worker, "mock", None, None);
+                let about = routed_task_on(&r.rt, &r.project, &worker).task;
+                for kind in [MessageKind::Note, MessageKind::Result] {
+                    ids.push(add(r, Party::Member(worker.id), about, kind, name));
+                }
+            }
+            ids.push(add(r, Party::Member(r.owner), None, MessageKind::Note, "last"));
+            assert_eq!(unread(), 5);
+
+            let mut left = vec![];
+            for (turn, together) in (0..).zip([&ids[..2], &ids[2..4], &ids[4..]]) {
+                let read = c.brought(LATER + turn * DAY, &format!("read {turn}"));
+                let labels: Vec<_> = together.iter().map(|id| cf_proto::board::message_label(*id)).collect();
+                assert_eq!(read.iter().map(|message| message.id.clone()).collect::<Vec<_>>(), labels);
+                left.push(unread());
+            }
+            assert_eq!(left, [3, 1, 0]);
+            r.pass(LATER + 9 * DAY);
+            c.only_ran(&[ids[0], ids[2], ids[4]]);
+        }
+
+        fn add(r: &Run, from: Party, task_id: Option<i64>, kind: MessageKind, body: &str) -> i64 {
+            let message = cf_ledger::NewMessage {
+                project_id: r.project.id,
+                to: Party::Member(r.key.member),
+                from,
+                task_id,
+                kind,
+                body,
+                reply_to: None,
+            };
+            r.rt.board.ledger().message_add(&message, 1).unwrap().id
+        }
+
+        /// CID-M09 to CID-M11: a command that ran, or may have, is waited for once. From then on
+        /// nothing but a read has the board do anything more.
+        fn waits_once_then_holds(outcome: Outcome) {
+            let c = Codex::proven(Run::worker());
+            let (r, head) = (&c.r, c.r.unread()[0]);
+            r.pass(LATER);
+            c.only_ran(&[head]);
+            r.command_ended(outcome);
+            let until = r.telling().next_deadline_ms(PERSON_QUIET_MS).unwrap();
+            assert!(until >= TAKEN_WITHIN_MS);
+            assert_eq!(c.held(until - 1), None);
+            let unresolved = |at| {
+                assert_eq!(c.held(at), Some(Hold::ReminderUnresolved));
+                c.only_ran(&[head]);
+                assert_eq!(c.reminder(), Some(head));
+            };
+            unresolved(until);
+            r.queue("another");
+            unresolved(LATER + 1);
+            r.keys(LATER + 2, b"\x1b[C");
+            unresolved(LATER + 2 + PERSON_QUIET_MS);
+            c.turn_without_a_read();
+            unresolved(LATER + 3 + PERSON_QUIET_MS);
+            unresolved(LATER + DAY);
+            // The way out, and the only one here.
+            r.status(Working);
+            r.read(&c.conn.0, "read", false);
+            let next = r.unread()[0];
+            let end = r.done();
+            r.callback(end, None);
+            r.pass(LATER + 2 * DAY);
+            c.only_ran(&[head, next]);
+        }
+
+        #[tokio::test]
+        async fn cid_m09_a_command_stopped_at_its_limit_is_never_run_again() {
+            waits_once_then_holds(Outcome::TimedOut);
+        }
+
+        #[tokio::test]
+        async fn cid_m10_a_command_that_failed_is_never_run_again_nor_typed() {
+            waits_once_then_holds(Outcome::Exit(false));
+        }
+
+        #[tokio::test]
+        async fn cid_m11_a_command_taken_that_began_no_turn_is_never_run_again() {
+            waits_once_then_holds(Outcome::Exit(true));
+        }
+
+        #[tokio::test]
+        async fn cid_m12_a_turn_that_read_nothing_leaves_one_reminder_and_one_note() {
+            let c = Codex::proven(Run::worker());
+            let (r, head) = (&c.r, c.r.unread()[0]);
+            // The host's own whole pass, by its own uptime.
+            r.rt.deliver();
+            c.only_ran(&[head]);
+            assert_eq!(r.telling().held(LATER, Some(head)), None, "its command still runs");
+            assert!(r.owner_inbox().is_empty());
+            r.command_ended(Outcome::Exit(true));
+            r.status(Working);
+            assert_eq!(c.held(LATER + 1), Some(Hold::Working));
+            assert!(r.owner_inbox().is_empty());
+            let end = r.done();
+            r.callback(end, None);
+            for at in [LATER + 2, LATER + TAKEN_WITHIN_MS, LATER + DAY] {
+                assert_eq!(c.held(at), Some(Hold::ReminderUnresolved));
+                c.only_ran(&[head]);
+                assert_eq!(c.reminder(), Some(head));
+                let notes = r.owner_inbox();
+                assert_eq!(notes.len(), 1, "{notes:?}");
+                assert!(notes[0].body.contains(Hold::ReminderUnresolved.reason()), "{}", notes[0].body);
+                assert_eq!(r.rt.slots()[&r.key].told_kind, Some(GaveUp::Unconfirmed));
+            }
+        }
+
+        #[tokio::test]
+        async fn cid_m13_a_callback_of_a_replaced_pane_or_a_foreign_token_changes_nothing() {
+            for outcome in [Outcome::NotStarted, Outcome::Exit(true), Outcome::Exit(false), Outcome::TimedOut] {
+                let c = Codex::proven(Run::worker());
+                let (r, head) = (&c.r, c.r.unread()[0]);
+                r.pass(LATER);
+                c.only_ran(&[head]);
+                let (run_gen, token) = r.live(|live| {
+                    let dispatch = live.dispatch.as_ref().unwrap();
+                    (dispatch.run_gen, dispatch.token)
+                });
+                let untouched = |pane: &str, token, told: &[i64]| {
+                    let before = (r.telling(), r.live(|live| live.command_running()));
+                    r.rt.command_ended(r.key, pane, run_gen, token, outcome, None);
+                    assert_eq!((r.telling(), r.live(|live| live.command_running())), before, "{outcome:?}");
+                    assert_eq!(c.reminder(), Some(head), "{outcome:?}");
+                    r.step(LATER + DAY);
+                    c.only_ran(told);
+                };
+                untouched(&r.pane, token + 1, &[head]);
+                // The same terminal's next run, with nothing recorded in it yet.
+                Run::install(&r.rt, &r.project, r.key, r.role, "rg-next", 8);
+                r.unproven_command(TAKEN_WITHIN_MS);
+                untouched(&r.pane, token, &[]);
+            }
+        }
+
+        /// The host's own start of the command, on its thread, with a program that is not there and
+        /// one the system will not run.
+        #[tokio::test]
+        async fn cid_m16_a_command_that_cannot_start_is_tried_again_on_the_next_message_alone() {
+            for installed in [false, true] {
+                let c = Codex::proven(Run::worker());
+                let (r, head) = (&c.r, c.r.unread()[0]);
+                let mut wanted = "cf4-test-not-installed".to_owned();
+                if installed {
+                    let file = r._tmp.path().join("not-a-program");
+                    std::fs::write(&file, "").unwrap();
+                    wanted = file.to_str().unwrap().to_owned();
+                }
+                assert_eq!(find_program(&r.rt.cfg.env, &wanted).is_some(), installed);
+                r.live(|live| {
+                    let DeliveryDoor::Command { program, .. } = &mut live.door else { panic!("no command") };
+                    *program = wanted;
+                    live.link.as_mut().unwrap().writes = None;
+                });
+                let mut changes = r.rt.subscribe();
+                r.pass(LATER);
+                while r.live(|live| live.command_running()) {
+                    tokio::time::timeout(teardown::PATIENCE, changes.recv()).await.expect("over by now").unwrap();
+                }
+                assert_eq!(c.reminder(), None);
+                // Recorded again, and not run: only whether it is tried.
+                r.live(|live| live.link.as_mut().unwrap().writes = Some(Default::default()));
+                for at in [LATER + 1, LATER + TAKEN_WITHIN_MS, LATER + DAY] {
+                    assert_eq!(c.held(at), Some(Hold::DoorFailed));
+                    c.only_ran(&[]);
+                }
+                assert_eq!(r.telling().next_deadline_ms(LATER), None);
+                r.queue("next");
+                r.pass(LATER + DAY);
+                c.only_ran(&[head]);
+                assert_eq!(c.reminder(), Some(head));
+            }
+        }
+
+        #[tokio::test]
+        async fn cid_m19_nothing_is_run_in_a_turn_a_question_or_before_it_settles_and_the_queue_keeps_its_order() {
+            let c = Codex::proven(Run::worker());
+            let r = &c.r;
+            let owner = Party::Member(r.owner);
+            let mut order = vec![r.unread()[0], r.queue("m2")];
+            for (state, hold) in [(Working, Hold::Working), (Blocked, Hold::Blocked)] {
+                r.status(state);
+                for at in [LATER, LATER + DAY] {
+                    assert_eq!(c.held(at), Some(hold));
+                    c.only_ran(&[]);
+                }
+            }
+            // An answer goes ahead of the team's notes and behind the person's.
+            order.insert(0, add(r, owner, r.key.task, MessageKind::Answer, "answer"));
+            order.insert(0, r.note(r.key, Party::Person, "person"));
+            assert_eq!(c.held(LATER + DAY), Some(Hold::Blocked));
+            c.only_ran(&[]);
+            let end = r.done();
+            r.callback(end, None);
+
+            // Settling, by a harness that goes on for a moment after it said it was done.
+            let settle = 1_500;
+            r.live(|live| {
+                live.telling = Telling::new(way_of(&live.door), settle, 0);
+                live.telling.status(0, Some(Working));
+                live.telling.keys(0, b"\x1b[B");
+                live.telling.status(LATER, Some(Idle));
+            });
+            r.prove();
+            assert_eq!(c.held(LATER + settle - 1), Some(Hold::Settling));
+            c.only_ran(&[]);
+            assert_eq!(c.reminder(), None);
+            for (turn, id) in (0..).zip(&order) {
+                let read = c.brought(LATER + settle + turn * DAY, &format!("read {turn}"));
+                assert_eq!(read[0].id, cf_proto::board::message_label(*id));
+            }
+            c.only_ran(&order);
+        }
+
+        #[tokio::test]
+        async fn cid_m20_a_link_that_is_not_ready_is_the_only_hold() {
+            let c = Codex::proven(Run::worker());
+            let (r, head) = (&c.r, c.r.unread()[0]);
+            r.close(&c.conn);
+            for at in [LATER, LATER + DAY] {
+                assert_eq!(c.held(at), None);
+                c.only_ran(&[]);
+                assert_eq!(c.reminder(), None);
+            }
+            let member = r.rt.board.ledger().member(r.key.member).unwrap().unwrap();
+            let shown = r.rt.member_view(&member, Viewer::Person).unwrap().held.unwrap();
+            assert!(shown.starts_with("board link lost"), "{shown}");
+            // Back on a new connection, which has proven nothing yet.
+            r.ready();
+            assert_eq!(c.held(LATER + DAY), Some(Hold::ThreadUnconfirmed));
+            c.only_ran(&[]);
+            r.live(|live| assert!(live.telling.thread_proved("current", cf_engine::Proof::Call)));
+            r.pass(LATER + DAY);
+            c.only_ran(&[head]);
+        }
+    }
+}
+
+/// CID-09: `BoardRuntime::view` formats all four new holds with `; see: cf4 screen ...` for the
+/// person and `; only the user can inspect the terminal` for another team member.
+#[tokio::test]
+async fn cid09_views_shows_see_terminal_guidance_for_all_four_new_holds() {
+    use cf_engine::telling::PERSON_QUIET_MS;
+    use cf_engine::{Outcome, Proof};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    Arc::get_mut(&mut rt).unwrap().began = Instant::now() - Duration::from_secs(60);
+    let project = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &project, "chief", MemberRole::Chief, "mock", None, None);
+    let lead = member_on(&rt, &project, "lead", MemberRole::Lead, "mock", None, None);
+    let key = PaneKey::own(chief.id);
+    rt.start_pane(&chief, key);
+    let real_pane_id = rt.slots()[&key].live.as_ref().expect("started mock pane").pane_id.clone();
+    rt.board
+        .ledger()
+        .message_add(
+            &cf_ledger::NewMessage {
+                project_id: project.id,
+                to: Party::Member(chief.id),
+                from: Party::Person,
+                task_id: None,
+                kind: cf_proto::MessageKind::Note,
+                body: "hello",
+                reply_to: None,
+            },
+            1,
+        )
+        .unwrap();
+
+    type Setup = fn(&mut Telling, u64);
+    let cases: [(&str, Hold, Setup); 4] = [
+        ("DraftUnsure", Hold::DraftUnsure, |t, now| {
+            t.keys(now.saturating_sub(PERSON_QUIET_MS + 1_000), b"\x1b[200~/Users/a/shot.png\x1b[201~");
+            t.keys(now.saturating_sub(PERSON_QUIET_MS + 500), b"\x7f");
+            t.keys(now.saturating_sub(PERSON_QUIET_MS + 100), b"\x7f");
+        }),
+        ("ThreadUnconfirmed", Hold::ThreadUnconfirmed, |t, now| {
+            t.keys(now.saturating_sub(PERSON_QUIET_MS + 1_000), b"\x1b[B");
+        }),
+        ("ReminderUnresolved", Hold::ReminderUnresolved, |t, _| {
+            t.reminder_unresolved(true);
+        }),
+        ("DoorFailed", Hold::DoorFailed, |t, now| {
+            assert!(t.thread_proved("thread-1", Proof::Call));
+            let tok = t.command_started(1);
+            assert!(!t.command_ended(now, tok, Outcome::NotStarted));
+        }),
+    ];
+
+    for (name, hold, setup) in cases {
+        let now = rt.uptime_ms().as_u64();
+        let mut telling = Telling::new(Way::Command { enter_after_ms: 300, taken_within_ms: 30_000 }, 0, 0);
+        telling.status(0, Some(ProgramState::Idle));
+        setup(&mut telling, now);
+        assert_eq!(telling.held(now, Some(1)), Some(hold), "{name}");
+        let live = dummy_live_pane(&real_pane_id, "rg-chief", telling);
+        rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+
+        let person_view = rt.view(&project, &Caller::Person).unwrap();
+        let person_held =
+            person_view.members.iter().find(|m| m.name == "chief").and_then(|m| m.held.as_deref()).unwrap_or_default();
+        assert!(
+            person_held.contains(hold.reason()) && person_held.contains("; see: cf4 screen chief"),
+            "{name} person held: {person_held:?}"
+        );
+
+        let member_view = rt.view(&project, &Caller::Member(lead.clone())).unwrap();
+        let member_held =
+            member_view.members.iter().find(|m| m.name == "chief").and_then(|m| m.held.as_deref()).unwrap_or_default();
+        assert!(
+            member_held.contains(hold.reason_for_a_member())
+                && member_held.contains("; only the user can inspect the terminal"),
+            "{name} member held: {member_held:?}"
+        );
     }
 }

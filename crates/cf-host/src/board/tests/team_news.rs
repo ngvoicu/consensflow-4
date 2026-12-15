@@ -29,6 +29,7 @@ fn standing_seat(
     let mut live = dummy_live_pane(grant, grant, Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
     live.has_read = true;
     live.brief_revision = fnv1a_64(brief.as_bytes());
+    live.launch_revision = live.brief_revision;
     live.team_told = told.then(|| rt.roster_of(p.id, member));
     let key = PaneKey::own(member.id);
     rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
@@ -52,7 +53,7 @@ fn handed_on(rt: &Arc<BoardRuntime>, grant: &str, revision: &str) {
 }
 
 /// The turn's hook, as it runs: asked, then handed on. The news it handed on.
-fn turn_starts(rt: &Arc<BoardRuntime>, grant: &str) -> Option<String> {
+pub(super) fn turn_starts(rt: &Arc<BoardRuntime>, grant: &str) -> Option<String> {
     let (news, revision) = asked(rt, grant);
     assert_eq!(news.is_some(), revision.is_some());
     if let Some(revision) = revision {
@@ -78,7 +79,7 @@ fn live_of<T>(rt: &BoardRuntime, key: PaneKey, f: impl FnOnce(&mut LivePane) -> 
 
 /// Started on its conversation by name (`Named::AsAsked`), each launch's `pre_turn` noted; its
 /// sessions found on disk as Codex's are, and its record a file named so in the project.
-struct KeptHarness(Arc<std::sync::Mutex<Vec<bool>>>);
+pub(super) struct KeptHarness(pub(super) Arc<std::sync::Mutex<Vec<bool>>>);
 
 impl Harness for KeptHarness {
     fn id(&self) -> &'static str {
@@ -117,7 +118,7 @@ fn ended(rt: &BoardRuntime, key: PaneKey) {
 
 /// `name`'s terminal, `key`, started again by this host, taking up the conversation written down
 /// for it (its record on disk): the grant of its new terminal.
-fn started_again(rt: &Arc<BoardRuntime>, key: PaneKey, name: &str) -> String {
+pub(super) fn started_again(rt: &Arc<BoardRuntime>, key: PaneKey, name: &str) -> String {
     rt.handle(None, Some("p"), None, None, BoardCall::MemberStart { name: name.into() }).unwrap();
     live_of(rt, key, |live| {
         assert!(live.took_up.is_some(), "{name} took its conversation up");
@@ -333,8 +334,8 @@ async fn the_team_a_conversation_was_told_is_kept_with_its_name() {
 
 /// The person types in a new terminal before its first read, the team having changed since its
 /// launch: the turn's hook hands it the team whole, and that its brief changed with it, to read
-/// again; its first read then gives neither again. A terminal launched with no brief is told
-/// nothing of its brief by the hook: its first read brings it.
+/// again; its first read then gives neither again. A terminal launched with no brief is told by
+/// the hook to read it first, before the team: its first read brings it all the same.
 #[tokio::test]
 async fn a_turn_before_the_first_read_is_told_the_team_whole_and_whether_its_brief_changed() {
     let tmp = tempfile::tempdir().unwrap();
@@ -348,6 +349,7 @@ async fn a_turn_before_the_first_read_is_told_the_team_whole_and_whether_its_bri
         live_of(&rt, key, |live| {
             live.has_read = false;
             live.briefed = briefed;
+            live.role_in_harness = briefed;
             live.brief_revision = brief_revision.unwrap_or(live.brief_revision);
         });
     };
@@ -375,7 +377,8 @@ async fn a_turn_before_the_first_read_is_told_the_team_whole_and_whether_its_bri
 
     // Launched with no brief, before the tester was hired.
     launched("rg-chief-2", false, Some(stale));
-    assert_eq!(turn_starts(&rt, "rg-chief-2").as_deref(), Some(whole));
+    let read_first = text::read_role_brief_first(text::Channel::Cli);
+    assert_eq!(turn_starts(&rt, "rg-chief-2"), Some(format!("{read_first}\n\n{whole}")));
     assert_eq!(first_read(key, "rg-chief-2"), (true, None));
 }
 

@@ -14,8 +14,16 @@
 //!
 //! A Chief's, a lead's or a Counsel's terminal has one more hook, `cf4 session-role --turn`, that
 //! runs as each turn starts and hands it what changed of its team since it was last told
-//! (`BCC-05`): Claude Code's and Muse Code's `UserPromptSubmit`, agy's `PreInvocation`, and Pi's
+//! (`BCC-05`), and a word to read its role brief first where its session was not given it as it
+//! is now: Claude Code's and Muse Code's `UserPromptSubmit`, agy's `PreInvocation`, and Pi's
 //! door's `before_agent_start`. It asks nothing between turns.
+//!
+//! An agy terminal has one that runs as each turn ends, `cf4 session-role --stop`
+//! ([`crate::agy::stop_answer`]), which asks no host.
+//!
+//! The board is the team member's alone, not its sub-agents'. Claude Code and Muse Code let the
+//! sub-agents of a terminal call the MCP servers of that terminal, and say whose call each is to a
+//! `PreToolUse` hook alone: `cf4 session-role --guard` denies a sub-agent's, and asks no host.
 
 use std::path::Path;
 
@@ -33,6 +41,10 @@ pub const ANSWER_MOST: usize = 16_000;
 
 /// The seconds a harness gives the hook.
 const HOOK_SECONDS: u64 = 5;
+
+/// What a sub-agent that calls the board is told.
+pub const SUB_AGENT_REFUSED: &str =
+    "the board is for the team member that started you, not for its sub-agents: answer that agent directly";
 
 /// What the hook prints to give `role` as the context a session starts with.
 pub fn answer(role: &str) -> String {
@@ -69,6 +81,12 @@ fn valid_session_id(id: &str) -> bool {
 
 fn object_is_helper(object: &Value) -> bool {
     if field_given(object, "agent_id") || field_given(object, "parent_session_id") {
+        return true;
+    }
+    // Codex runs `notify` as a sub-agent's turn ends too, with the sub-agent's thread. It names its
+    // `client` for the terminal's own thread alone: at its start, after `/new`, `/fork` and
+    // `codex resume` (0.177.4).
+    if object.get("type").and_then(Value::as_str) == Some("agent-turn-complete") && !field_given(object, "client") {
         return true;
     }
     let root = object
@@ -147,6 +165,22 @@ pub fn turn_answer(event: &[u8], news: &str) -> Option<String> {
     (said.len() <= ANSWER_MOST).then_some(said)
 }
 
+/// What `cf4 session-role --guard` prints before a call of one of the board's tools: that it is
+/// denied, where a sub-agent makes it ([`is_helper_event`]). Nothing for the terminal's own agent,
+/// nor for an event that cannot be read: the call then goes on, as with no hook.
+pub fn pre_tool_use_answer(event: &[u8]) -> Option<String> {
+    is_helper_event(event).then(|| {
+        serde_json::json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": SUB_AGENT_REFUSED,
+            }
+        })
+        .to_string()
+    })
+}
+
 /// Extracts the terminal's own root session/conversation/thread ID from a harness hook JSON
 /// payload (`SessionStart`, Codex `notify`, etc.), ignoring malformed payloads, oversized input,
 /// invalid IDs, and helper/sub-agent events.
@@ -213,6 +247,12 @@ pub fn turn_command(cf4: &Path, windows: bool) -> Option<String> {
     hook_command(cf4, windows, "--turn")
 }
 
+/// The command agy runs as a turn ends (`cf4 session-role --stop`, `ITR-04`), quoted as
+/// [`hook_command`] quotes it.
+pub fn stop_command(cf4: &Path, windows: bool) -> Option<String> {
+    hook_command(cf4, windows, "--stop")
+}
+
 /// `cf4 session-role <switch>` as a hook's shell reads it: single-quoted for POSIX shells or
 /// double-quoted for Windows `cmd /s /c` (refusing `"` or `%`, which `cmd.exe` interprets even
 /// inside double quotes).
@@ -230,26 +270,33 @@ fn hook_command(cf4: &Path, windows: bool, switch: &str) -> Option<String> {
 
 /// The hook's group, as both harnesses read a SessionStart hook.
 pub fn group(cf4: &Path, role_file: &Path) -> Value {
-    shell_group(command(cf4, role_file))
+    shell_group("", command(cf4, role_file))
 }
 
 /// Quiet SessionStart hook group (captures the session ID without printing a role brief), its
 /// command quoted as [`capture_command`] quotes it; none where `cf4`'s path cannot be quoted
 /// for Windows `cmd.exe`.
 pub fn quiet_group(cf4: &Path, windows: bool) -> Option<Value> {
-    capture_command(cf4, windows).map(shell_group)
+    capture_command(cf4, windows).map(|command| shell_group("", command))
 }
 
 /// The turn's hook group (`UserPromptSubmit`), its command quoted as [`turn_command`] quotes it;
 /// none where `cf4`'s path cannot be quoted for Windows `cmd.exe`.
 pub fn turn_group(cf4: &Path, windows: bool) -> Option<Value> {
-    turn_command(cf4, windows).map(shell_group)
+    turn_command(cf4, windows).map(|command| shell_group("", command))
 }
 
-/// A hook group that runs `command` through the harness's shell.
-fn shell_group(command: String) -> Value {
+/// The hook group (`PreToolUse`) that keeps the board's tools, those `board_tools` matches as the
+/// harness names them, from sub-agents ([`pre_tool_use_answer`]), its command quoted as
+/// [`hook_command`] quotes it; none where `cf4`'s path cannot be quoted for Windows `cmd.exe`.
+pub fn guard_group(cf4: &Path, windows: bool, board_tools: &str) -> Option<Value> {
+    hook_command(cf4, windows, "--guard").map(|command| shell_group(board_tools, command))
+}
+
+/// A hook group that runs `command` through the harness's shell, for what `matcher` matches.
+fn shell_group(matcher: &str, command: String) -> Value {
     serde_json::json!({
-        "matcher": "",
+        "matcher": matcher,
         "hooks": [{ "type": "command", "command": command, "timeout": HOOK_SECONDS }],
     })
 }
@@ -258,17 +305,22 @@ fn shell_group(command: String) -> Value {
 /// words as arguments, and no shell reads either (PowerShell or Git Bash on Windows alike), so
 /// that a path with a space, `"` or `%` in it needs no quoting.
 pub fn exec_quiet_group(cf4: &Path) -> Value {
-    exec_group(cf4, "--quiet")
+    exec_group("", cf4, "--quiet")
 }
 
 /// The turn's hook group in Claude Code's exec form, as [`exec_quiet_group`] is.
 pub fn exec_turn_group(cf4: &Path) -> Value {
-    exec_group(cf4, "--turn")
+    exec_group("", cf4, "--turn")
 }
 
-fn exec_group(cf4: &Path, switch: &str) -> Value {
+/// The board's guard ([`guard_group`]) in Claude Code's exec form, as [`exec_quiet_group`] is.
+pub fn exec_guard_group(cf4: &Path, board_tools: &str) -> Value {
+    exec_group(board_tools, cf4, "--guard")
+}
+
+fn exec_group(matcher: &str, cf4: &Path, switch: &str) -> Value {
     serde_json::json!({
-        "matcher": "",
+        "matcher": matcher,
         "hooks": [{
             "type": "command",
             "command": cf4.to_string_lossy(),
@@ -610,6 +662,60 @@ mod tests {
         );
     }
 
+    /// The events as Claude Code 2.1.347 and Muse Code 1.4.28 handed them (2026-12-15), before a
+    /// call by the terminal's own agent and by a sub-agent it started: both name the parent's
+    /// session, and only the sub-agent's has an `agent_id`.
+    #[test]
+    fn the_guard_denies_a_sub_agents_board_call_and_says_nothing_of_any_other() {
+        let claude = json!({
+            "hook_event_name": "PreToolUse", "session_id": "s-1", "tool_name": "mcp__cf-board__inbox_read",
+            "transcript_path": "/t/s-1.jsonl", "tool_input": {},
+        });
+        let muse = json!({
+            "hook_event_name": "PreToolUse", "session_id": "s-1", "tool_name": "mcp__cf_board__inbox_read",
+            "transcript_path": null, "tool_input": {},
+        });
+        for parent in [claude, muse] {
+            assert_eq!(pre_tool_use_answer(parent.to_string().as_bytes()), None, "{parent}");
+            let mut child = parent;
+            child["agent_id"] = json!("a-1");
+            child["agent_type"] = json!("general-purpose");
+            let said: Value =
+                serde_json::from_str(&pre_tool_use_answer(child.to_string().as_bytes()).unwrap()).unwrap();
+            assert_eq!(
+                said,
+                json!({ "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": SUB_AGENT_REFUSED,
+                } })
+            );
+        }
+        // What cannot be read goes on: a wrong refusal would keep the team member off its board.
+        let oversized = json!({ "agent_id": "a-1", "tool_input": "x".repeat(EVENT_MOST as usize) }).to_string();
+        for event in ["", "not json", "{}", oversized.as_str()] {
+            assert_eq!(pre_tool_use_answer(event.as_bytes()), None, "{:.40}", event);
+        }
+    }
+
+    #[test]
+    fn the_guards_hook_runs_for_the_boards_tools_alone_in_each_form() {
+        let hook = |command: &str| json!({ "type": "command", "command": command, "timeout": HOOK_SECONDS });
+        assert_eq!(
+            guard_group(Path::new("/a b/cf4"), false, "^mcp__cf-board__"),
+            Some(json!({ "matcher": "^mcp__cf-board__", "hooks": [hook("'/a b/cf4' session-role --guard")] }))
+        );
+        assert_eq!(
+            guard_group(Path::new(r"C:\a b\cf4.exe"), true, "^mcp__cf-board__"),
+            Some(json!({ "matcher": "^mcp__cf-board__", "hooks": [hook(r#""C:\a b\cf4.exe" session-role --guard"#)] }))
+        );
+        assert_eq!(guard_group(Path::new(r"C:\bad%PATH%\cf4.exe"), true, "^mcp__cf-board__"), None);
+        let exec = exec_guard_group(Path::new(r"C:\odd%PATH%\cf4.exe"), "^mcp__cf-board__");
+        assert_eq!(exec["matcher"], "^mcp__cf-board__");
+        assert_eq!(exec["hooks"][0]["command"], r"C:\odd%PATH%\cf4.exe");
+        assert_eq!(exec["hooks"][0]["args"], json!(["session-role", "--guard"]));
+    }
+
     #[test]
     fn session_id_of_extracts_root_ids_and_ignores_helper_and_invalid_events() {
         for (raw, expected) in [
@@ -620,10 +726,14 @@ mod tests {
                 Some("agy-3"),
             ),
             (json!({ "hook_event_name": "SessionStart", "session_id": "muse-1" }).to_string(), Some("muse-1")),
-            (json!({ "type": "agent-turn-complete", "thread-id": "codex-1" }).to_string(), Some("codex-1")),
+            (
+                json!({ "type": "agent-turn-complete", "thread-id": "codex-1", "client": "codex-tui" }).to_string(),
+                Some("codex-1"),
+            ),
             (json!({ "threadId": "codex-2" }).to_string(), Some("codex-2")),
             (json!({ "thread_id": "codex-3" }).to_string(), Some("codex-3")),
             // Child/helper agents must be ignored so they never clobber the pane's root conversation.
+            (json!({ "type": "agent-turn-complete", "thread-id": "codex-child" }).to_string(), None),
             (json!({ "conversation_id": "child-1", "root_conversation_id": "root-1" }).to_string(), None),
             (json!({ "payload": { "conversationId": "child-2", "rootConversationId": "root-1" } }).to_string(), None),
             (json!({ "hook_event_name": "SessionStart", "session_id": "s-2", "agent_id": "a-1" }).to_string(), None),

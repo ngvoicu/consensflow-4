@@ -2,6 +2,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "common/codex.rs"]
+mod codex;
 mod common;
 
 use common::*;
@@ -1622,22 +1624,45 @@ fn a_first_turn_refused_before_any_call_is_read_where_the_harness_started_the_bo
 #[test]
 fn a_door_that_is_the_harnesss_own_command_is_used_once_the_board_knows_the_session() {
     let scene = Scene::new(Door::Command);
+    let finishes = Gate::new(&scene, "w1-finishes");
+    let grant = scene.root.join("chief.grant");
     scene.member(
         "chief",
         "chief",
         &[
-            "cf4 inbox && cf4 task new 'Say hi' --brief 'Write hi into hello.txt.' --to w1",
+            &format!(
+                "printf %s \"$CF4_MEMBER\" > '{}' && cf4 inbox && \
+                 cf4 task new 'Say hi' --brief 'Write hi into hello.txt.' --to w1",
+                grant.display()
+            ),
             "cf4 inbox && cf4 task accept T-1",
         ],
     );
-    scene.member("w1", "worker", &["cf4 inbox && echo hi > hello.txt && cf4 task finish 'hello.txt says hi'"]);
+    let finish = format!("{} && cf4 task finish 'hello.txt says hi'", finishes.step());
+    scene.member("w1", "worker", &[&format!("cf4 inbox && echo hi > hello.txt && {finish}")]);
     scene.cf4(&["say", "chief", "Please add a hello file."]);
+    wait(30, "the worker to be about to finish", || finishes.reached());
+    wait(30, "the Chief's first turn to end", || {
+        member_shown(&scene, "chief").status.is_some_and(|status| status.state == cf_proto::ProgramState::Done)
+    });
+    // The harness's own hook, as that turn ends, in the Chief's terminal.
+    let payload = codex::turn_ended_in(&scene.root.join("home"), &scene.project, "sess-1");
+    let hook = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")))
+        .args(["session-role", "--notify", &payload])
+        .cwd(&scene.project)
+        .env("CF4_SOCKET", &scene.host.socket)
+        .env("CF4_MEMBER", std::fs::read_to_string(&grant).unwrap())
+        .output()
+        .unwrap();
+    assert!(hook.success(), "{hook:?}");
+    finishes.open();
     scene.wait_task("T-1", TaskState::Finished);
     assert_eq!(std::fs::read_to_string(scene.project.join("hello.txt")).unwrap(), "hi\n");
 
-    // The Chief's first message was typed: the board did not know its session yet. Its
-    // first call said it, and the second message came in by the harness's own command, with
-    // the session and the board's one line filled in.
+    // The Chief's first message was typed: the board did not know its session yet. Its calls
+    // named it, which proves nothing of it; its hook proved it, a root conversation's, and the
+    // second message came in by the harness's own command, with the session and the board's one
+    // line filled in.
     let read = |name: &str| std::fs::read_to_string(scene.root.join(name)).unwrap_or_default();
     assert_eq!(read("chief.steps.how"), "typed\ndoor\n");
     assert_eq!(read("chief.steps.line"), "Read your board inbox with cf4 inbox.");

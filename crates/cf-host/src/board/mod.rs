@@ -55,7 +55,7 @@ use input_owner::PaneInputOwner;
 pub(crate) use member_link::fixture;
 pub(crate) use member_link::{BoundMember, LinkConn};
 use member_link::{FirstAttempt, MemberLink};
-use recovery::{said_line, Identities, SeenTo};
+use recovery::{said_line, Identities, LeftAlone, SeenTo};
 
 /// How long a harness's own command for handing a message in is waited for. One that hangs
 /// must not hold up the telling of anyone else.
@@ -235,6 +235,15 @@ struct TeamOffer {
     brief_revision: u64,
 }
 
+/// One in-flight command-door invocation owned by a live pane (`CID-07`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Dispatch {
+    pub(super) token: u64,
+    pub(super) pane_id: String,
+    pub(super) run_gen: Option<i64>,
+    pub(super) selection: u64,
+}
+
 struct LivePane {
     pane_id: String,
     /// Opaque revocable per-run grant passed to this terminal as `CF4_MEMBER` (`ARCH-02`).
@@ -242,8 +251,13 @@ struct LivePane {
     door: DeliveryDoor,
     /// Everything that decides when and how this pane is told: `cf_engine::telling`.
     telling: Telling,
-    /// The harness's own command is being run for this pane; nothing else is done meanwhile.
-    command_running: bool,
+    /// The one harness command currently running for this pane (`CID-07`); nothing else is done
+    /// meanwhile, and a late or foreign callback whose `(pane_id, run_gen, token)` differs is ignored.
+    dispatch: Option<Dispatch>,
+    /// Link connection id that proved this pane's live root conversation via `Proof::Call` (`CID-06`).
+    /// `None` when unproven or proven via `Proof::TurnEnd`; cleared when a new link connection
+    /// becomes ready or the proof is no longer fresh.
+    proof_conn: Option<u64>,
     /// Its turn just ended with its task under way, and its harness's record is being read for
     /// a provider's refusal: nothing is typed to it until that is known, so that a message
     /// is not typed again into turns its provider refuses.
@@ -257,7 +271,7 @@ struct LivePane {
     /// Counts each error spell on this pane so a standing-error check that wakes after the
     /// pane moved on (or after a newer error spell began) does nothing.
     error_seq: u64,
-    /// Whether the agent has been given the member's role text.
+    /// Whether the session it is in has been given the member's role text.
     briefed: bool,
     /// Whether its harness carries the role text itself, from its launch, into every session it
     /// begins in this terminal (`LaunchSpec::briefed`): set as it starts, and kept while it runs.
@@ -359,10 +373,10 @@ struct LivePane {
     cut_turn_at_start: Option<String>,
     /// The rest of what was said of it.
     others_at_start: Vec<String>,
-    /// What this terminal's line said first of what is left alone, by unique id and version:
-    /// not said again while it runs ([`BoardRuntime::left_alone_said`]), unless this terminal
-    /// ends before it got as far as idle.
-    left_alone_newly: Vec<(u64, u32)>,
+    /// What this terminal's line said first of what is left alone: not said again while it
+    /// runs ([`BoardRuntime::left_alone_said`]), unless this terminal ends before it got as far
+    /// as idle.
+    left_alone_newly: Vec<LeftAlone>,
     /// Whether the person has already been notified once about a Claude Code folder-trust
     /// permission prompt on this terminal (`TEAM-35`).
     told_trust: bool,
@@ -399,6 +413,30 @@ struct LivePane {
 }
 
 impl LivePane {
+    /// Whether its session may hold an older role brief than the one of `revision`: the launch's,
+    /// which its harness brings into each session it begins here, or, in a conversation taken up
+    /// and not given the brief since, one from before this launch.
+    fn may_hold_an_older_brief(&self, revision: u64) -> bool {
+        let from_launch = self.role_in_harness && self.launch_revision != revision;
+        let from_before = self.took_up.is_some() && !self.briefed;
+        from_launch || from_before
+    }
+
+    /// Whether this pane has an in-flight command-door invocation (`CID-07`).
+    pub(super) fn command_running(&self) -> bool {
+        self.dispatch.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_command_running(&mut self, running: bool) {
+        self.dispatch = running.then(|| Dispatch {
+            token: 0,
+            pane_id: self.pane_id.clone(),
+            run_gen: self.run_gen(),
+            selection: self.telling.selection(),
+        });
+    }
+
     /// Only release the receipt present at the start of this write. A report
     /// during I/O can adopt or complete it, and an Inbox may have replaced it.
     fn submitted_after_read(&mut self, prior: EarlyRead) {
@@ -414,8 +452,31 @@ impl LivePane {
     /// the person away from it.
     pub(super) fn is_at_rest(&self, uptime: UptimeMs) -> bool {
         self.early_read.is_none_or(|early| uptime >= early.deliver_at)
-            && !self.command_running
+            && !self.command_running()
             && self.telling.at_rest(uptime.as_u64())
+    }
+
+    /// Records a root conversation proven by this run itself (`CID-06`): updates `proof_conn`
+    /// only when `Telling::thread_proved` accepts the proof, and clears `proof_conn` whenever
+    /// the proof is no longer fresh.
+    fn thread_proved(
+        &mut self,
+        session: &str,
+        how: cf_engine::Proof,
+        conn: Option<u64>,
+    ) -> (bool, Option<SessionToKeep>) {
+        let proved = self.telling.thread_proved(session, how);
+        if proved {
+            self.proof_conn = conn;
+        } else if !self.telling.thread_fresh() {
+            self.proof_conn = None;
+        }
+        let proved_at = proved.then(|| self.telling.selection());
+        let to_keep = self.finish_session_heard(session, proved_at);
+        if !self.telling.thread_fresh() {
+            self.proof_conn = None;
+        }
+        (proved && self.telling.thread_fresh(), to_keep)
     }
 
     /// Its harness named the session it is in (an agent's call, a hook): told to its telling.
@@ -427,6 +488,14 @@ impl LivePane {
     /// told afresh in it ([`Telling::session_switched`]).
     fn session_heard(&mut self, session: &str) -> Option<SessionToKeep> {
         self.telling.session(session);
+        let to_keep = self.finish_session_heard(session, None);
+        if !self.telling.thread_fresh() {
+            self.proof_conn = None;
+        }
+        to_keep
+    }
+
+    fn finish_session_heard(&mut self, session: &str, proved_at: Option<u64>) -> Option<SessionToKeep> {
         if matches!(self.first, FirstAttempt::LineAwaitingEnter { line } if !self.owns_first_line(line)) {
             self.cancel_first_line();
         }
@@ -438,7 +507,10 @@ impl LivePane {
             }
             self.to_keep = None;
             self.cancel_first_line();
-            self.telling.session_switched(session);
+            match proved_at {
+                Some(at) => self.telling.session_switched_keeping_proof(session, at),
+                None => self.telling.session_switched(session),
+            }
             replaced_new = true;
         }
         Some(SessionToKeep { named, runs: self.started_on.1.clone(), used: self.session_used, replaced_new })
@@ -1104,8 +1176,8 @@ pub struct BoardRuntime {
     /// By member: what its earlier terminals left that is left alone (left by a terminal a host
     /// ended itself, or not seen while its terminal lived) and was said on its line, by unique
     /// id and version, while it runs. A build daemon that outlives its terminal by hours is
-    /// said once, not at each start of the member's. Held alone: no other lock is taken while
-    /// it is held.
+    /// said once, not at each start of the member's. Written down in the store too, for a host
+    /// that comes after this one. Held alone: no other lock is taken while it is held.
     left_alone_said: Mutex<HashMap<i64, HashSet<(u64, u32)>>>,
     /// When (host uptime, [`BoardRuntime::uptime_ms`]) expired operation receipts were last
     /// deleted ([`BoardRuntime::prune_receipts_when_due`]); [`NEVER_PRUNED`] before the first.
@@ -1403,7 +1475,7 @@ impl BoardRuntime {
                 let live = slot.live.as_ref()?;
                 let reason = if live.telling.in_turn() {
                     Some("turn in progress")
-                } else if live.command_running {
+                } else if live.command_running() {
                     Some("command running")
                 } else if !live.telling.at_rest(now.as_u64()) {
                     Some("settling / not at rest")
@@ -1822,6 +1894,20 @@ impl BoardRuntime {
         channel: text::Channel,
         place: bool,
     ) -> (String, Option<cf_harness::specmint::PlacedSpecmint>) {
+        let (brief, placed, _) = self.role_brief_read(project, member, role, held, channel, place);
+        (brief, placed)
+    }
+
+    /// [`Self::role_brief_for`], and whether the global rules could be read for it.
+    fn role_brief_read(
+        &self,
+        project: &Project,
+        member: &Member,
+        role: MemberRole,
+        held: &[MemberRole],
+        channel: text::Channel,
+        place: bool,
+    ) -> (String, Option<cf_harness::specmint::PlacedSpecmint>, bool) {
         let base = text::role_brief(&member.name, role, member.own_hands, held, channel);
         let placed = self.resolve_member_specs(project, member, role, place);
         let brief = match &placed {
@@ -1832,12 +1918,41 @@ impl BoardRuntime {
             None => base,
         };
         // A row that cannot be read leaves the rules out: a member is never kept from starting.
-        let rules = self.board.ledger().global_rules().unwrap_or_else(|why| {
-            warn_err("global_rules", Err::<(), _>(why));
-            cf_proto::GlobalRules::default()
-        });
+        let (rules, rules_read) = match self.board.ledger().global_rules() {
+            Ok(rules) => (rules, true),
+            Err(why) => {
+                warn_err("global_rules", Err::<(), _>(why));
+                (cf_proto::GlobalRules::default(), false)
+            }
+        };
         let (all, own) = rules.for_role(role);
-        (text::with_global_rules(brief, role, all, own), placed)
+        (text::with_global_rules(brief, role, all, own), placed, rules_read)
+    }
+
+    /// The role brief given to `member`'s terminal `key`, with its read or as it asks for it, in that
+    /// terminal's channel (one not up reads as its harness would), and the brief's revision. Where
+    /// its session may hold an older one, the brief is said first to replace it, which the revision
+    /// leaves out; never where the global rules could not be read, or rules that still stand would
+    /// be taken for removed. Never with `slots()` held.
+    fn brief_given(&self, project: &Project, member: &Member, key: PaneKey) -> (String, u64) {
+        let supports_mcp = self
+            .slots()
+            .get(&key)
+            .and_then(|slot| slot.live.as_ref())
+            .map(|live| live.supports_mcp)
+            .unwrap_or_else(|| self.harness_supports_mcp(&member.harness));
+        let role = self.role_in(member, Some(key));
+        let held = self.roles_held(member.project_id);
+        let (brief, _, rules_read) = self.role_brief_read(project, member, role, &held, channel_of(supports_mcp), true);
+        let revision = fnv1a_64(brief.as_bytes());
+        let replaces = rules_read
+            && self
+                .slots()
+                .get(&key)
+                .and_then(|slot| slot.live.as_ref())
+                .is_some_and(|live| live.may_hold_an_older_brief(revision));
+        let given = if replaces { format!("{}\n\n{brief}", text::BRIEF_REPLACES_EARLIER) } else { brief };
+        (given, revision)
     }
 
     /// Materializes any newly enabled Specmint skill files and tells running coordinators whose
@@ -2406,6 +2521,10 @@ impl BoardRuntime {
     /// a turn begins, or a call in the middle of one) keeps its start, and is the new session's
     /// use. Never with the ledger in use.
     fn on_session_switched(&self, key: PaneKey, session: &str) {
+        self.on_session_switched_keeping(key, session, None);
+    }
+
+    fn on_session_switched_keeping(&self, key: PaneKey, session: &str, proved: Option<(&str, u64, Option<u64>)>) {
         let mut slots = self.slots();
         let Some(slot) = slots.get_mut(&key) else { return };
         let Some(live) = slot.live.as_mut() else { return };
@@ -2415,7 +2534,26 @@ impl BoardRuntime {
         live.team_offered = None;
         slot.last_team_told = None;
         live.cancel_first_line();
-        live.telling.session_switched(session);
+        match proved {
+            Some((pane_id, proved_at, conn_id)) if live.pane_id == pane_id => {
+                let conn_still_live = conn_id.is_none_or(|id| {
+                    live.link
+                        .as_ref()
+                        .is_some_and(|link| link.ready() && link.conn.as_ref().is_some_and(|c| c.id == id))
+                });
+                if conn_still_live {
+                    live.telling.session_switched_keeping_proof(session, proved_at);
+                    live.proof_conn = live.telling.thread_fresh().then_some(conn_id).flatten();
+                } else {
+                    live.telling.session_switched(session);
+                    live.proof_conn = None;
+                }
+            }
+            _ => {
+                live.telling.session_switched(session);
+                live.proof_conn = None;
+            }
+        }
         // The role its harness brings into the new session is the one it was launched with:
         // where that is not the brief as it is now (the global rules, the specs or the team
         // changed since), the new session is given the brief with its first read.

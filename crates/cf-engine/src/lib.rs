@@ -14,5 +14,5 @@ pub use board::{
     Switching, Trouble,
 };
 pub use delivery::{may_point, turn_ended, GaveUp, Hold, PaneFacts};
-pub use telling::{Step, Telling, Way};
+pub use telling::{Outcome, Proof, Step, Telling, Way};
 pub use unsent::{is_report, UnsentInput};

@@ -765,14 +765,28 @@ impl BoardRuntime {
     /// limit stays on the terminal. Otherwise its task may go to the member's backup.
     /// Where it stays, whoever owns it is told once for the round, and the turn the error
     /// ended is closed. The second such error in a row of a member's that takes tasks, no
-    /// refusal and no backup taking it, rests the member ([`ErrorStreaks`]).
+    /// refusal and no backup taking it, rests the member ([`ErrorStreaks`]). Where it does not,
+    /// a turn that the board's line began and that read nothing is tried once more after a
+    /// while, by the host's uptime ([`Telling::retry_after_error`], `ITR-03`).
     pub(super) fn error_stood(
         self: &Arc<Self>,
         key: PaneKey,
         pane_id: &str,
         error_seq: u64,
         said: Option<String>,
+        failure: Failure,
+    ) {
+        self.error_stood_at(key, pane_id, error_seq, said, failure, || self.uptime_ms());
+    }
+
+    pub(super) fn error_stood_at(
+        self: &Arc<Self>,
+        key: PaneKey,
+        pane_id: &str,
+        error_seq: u64,
+        said: Option<String>,
         (refusal, turn_error): Failure,
+        uptime: impl FnOnce() -> UptimeMs,
     ) {
         let exited = {
             let mut slots = self.slots();
@@ -833,14 +847,14 @@ impl BoardRuntime {
         }
         // An error in a task's terminal after its task was reported done is no error of work
         // under way: it does not count toward a rest.
-        if refused.is_none() && (key.task.is_none() || self.board.work_under_way(key.member, key.task).unwrap_or(false))
-        {
-            if let Some(rested) = self.rested_for_errors_in_a_row(key.member, now_ms) {
-                said = Some(match said {
-                    Some(said) => format!("{said}\n{rested}"),
-                    None => rested,
-                });
-            }
+        let counts = refused.is_none()
+            && (key.task.is_none() || self.board.work_under_way(key.member, key.task).unwrap_or(false));
+        let rested = if counts { self.rested_for_errors_in_a_row(key.member, now_ms) } else { None };
+        if let Some(rested) = &rested {
+            said = Some(match said {
+                Some(said) => format!("{said}\n{rested}"),
+                None => rested.clone(),
+            });
         }
         if key.task.is_none() {
             // A provider's refusal blocks the seat; any other error failed this turn alone.
@@ -884,13 +898,20 @@ impl BoardRuntime {
                     && live.telling.state() == Some(ProgramState::Error)
             }) {
                 live.error_check = false;
-                // Its work stays here (no backup took it), and no timer starts it again: the
+                // Its work stays here (no backup took it), and no timer starts its terminal again: the
                 // person's Try again, or a fresh message for a retry of its own, does (`QM-11`).
                 live.quota_recover_now = false;
                 live.quota_recover_on_unread = false;
-                ended_turn = live.telling.error_stood(cooldown.is_none())
-                    || live.early_read.is_some()
-                    || live.submitted_after.is_some();
+                let was_in_turn = live.telling.error_stood(cooldown.is_none());
+                let read = live.read_this_turn.is_some() || live.early_read.is_some();
+                if was_in_turn && !read {
+                    if refused.is_none() && rested.is_none() {
+                        live.telling.retry_after_error(uptime().as_u64());
+                    } else {
+                        live.telling.suppress_error_retry();
+                    }
+                }
+                ended_turn = was_in_turn || live.early_read.is_some() || live.submitted_after.is_some();
                 if ended_turn {
                     failed_turn = live.failed_link_turn();
                     live.read_this_turn = None;
@@ -1430,6 +1451,7 @@ impl BoardRuntime {
         let turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut restart_as_new = None;
         let suppressed;
+        let unsaid;
         {
             let mut slots = self.slots();
             let Some(slot) = slots.get_mut(&key) else {
@@ -1484,9 +1506,7 @@ impl BoardRuntime {
             };
             // Ended before it got as far as idle: what its line said first of what was left
             // alone is said again, once, by the start that follows.
-            if !live.telling.idle_seen() {
-                self.left_alone_unsaid(member_id, &live.left_alone_newly);
-            }
+            unsaid = if live.telling.idle_seen() { Vec::new() } else { live.left_alone_newly };
             revoked_grant = live.grant;
             slot.rate_limited = false;
             if suppressed || self.closing.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1559,6 +1579,7 @@ impl BoardRuntime {
         // its grant is revoked and its handle let go, and ended by `end_leftovers`.
         self.pin_bound_run(key, pane_id);
         // Ledger mutations run strictly after `slots` is dropped (canonical `ledger -> slots()` order).
+        self.left_alone_unsaid(member_id, &unsaid);
         if !self.closing.load(std::sync::atomic::Ordering::SeqCst) {
             warn_err("turn_ended_on_pane_end", self.update_turn(key, |ledger| ledger.turn_ended(member_id)));
         }

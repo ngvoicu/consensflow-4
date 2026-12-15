@@ -1,6 +1,6 @@
 //! Board-generated task, result, reminder, and trouble message bodies (`CCB-17`).
 
-use cf_proto::MemberRole;
+use cf_proto::{MemberRole, TaskOutcome};
 
 use super::{and_list, finish_or_ask, quoted, role_object, role_subject, Channel};
 
@@ -100,13 +100,31 @@ pub fn open_question_before(question: &str, asker: &str, asked: &str) -> String 
 }
 
 pub fn result_body(task: &str, result: &str) -> String {
-    format!("{task} is done: {result}")
+    result_body_with_outcome(task, result, TaskOutcome::Success)
+}
+
+pub fn result_body_with_outcome(task: &str, result: &str, outcome: TaskOutcome) -> String {
+    match outcome {
+        TaskOutcome::Success => format!("{task} is done: {result}"),
+        TaskOutcome::Partial | TaskOutcome::Blocked => format!("{task} is done ({}): {result}", outcome.word()),
+    }
 }
 
 /// A lead's finished feature result sent to the Chief (the single result; the lead is free for its next feature).
 pub fn feature_result_body(task: &str, lead: &str, result: &str) -> String {
+    feature_result_body_with_outcome(task, lead, result, TaskOutcome::Success)
+}
+
+/// [`feature_result_body`], noting a non-success execution outcome when reported (`TO-02`).
+pub fn feature_result_body_with_outcome(task: &str, lead: &str, result: &str, outcome: TaskOutcome) -> String {
+    let head = match outcome {
+        TaskOutcome::Success => format!("{task} is finished by its lead, {lead}: {result}"),
+        TaskOutcome::Partial | TaskOutcome::Blocked => {
+            format!("{task} is finished ({}) by its lead, {lead}: {result}", outcome.word())
+        }
+    };
     format!(
-        "{task} is finished by its lead, {lead}: {result}\n\nThis is the feature's one result; \
+        "{head}\n\nThis is the feature's one result; \
          {lead} is free for its next feature. If you find a defect and send it back, {lead} fixes it \
          alongside its current work."
     )
@@ -139,11 +157,23 @@ pub fn finished_yet_body(features: &[String], to: &str) -> String {
 }
 
 const CANCELLED_BUT: &str = " was cancelled, but ";
+const FINISHED_PARTIAL_BUT: &str = " finished with outcome partial, but ";
+const FINISHED_BLOCKED_BUT: &str = " finished with outcome blocked, but ";
 /// Reassigning a dependent never releases it (`BCC-02`): only editing its needs, or cancelling it.
 const STILL_NEEDED: &str = " still needs it and will wait until cancelled or its dependencies are edited.";
 /// The words boards wrote before `BCC-02`: an unread notice of theirs is still recognised,
 /// refreshed in the words above, and retired.
 const LEGACY_STILL_NEEDED: &str = " still needs it and will wait until cancelled or reassigned.";
+
+fn is_task_label_list(label: &str, list: &str) -> bool {
+    let task =
+        |s: &str| s.strip_prefix("T-").is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
+    task(label)
+        && match list.split_once(" and ") {
+            Some((rest, last)) => rest.split(", ").all(task) && task(last),
+            None => task(list),
+        }
+}
 
 pub fn cancelled_still_needed_body(cancelled_label: &str, waiting_deps: &[String]) -> String {
     format!("{cancelled_label}{CANCELLED_BUT}{}{STILL_NEEDED}", and_list(waiting_deps))
@@ -157,13 +187,29 @@ pub fn is_cancelled_still_needed_body(body: &str) -> bool {
     else {
         return false;
     };
-    let task =
-        |s: &str| s.strip_prefix("T-").is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
-    task(label)
-        && match list.split_once(" and ") {
-            Some((rest, last)) => rest.split(", ").all(task) && task(last),
-            None => task(list),
-        }
+    is_task_label_list(label, list)
+}
+
+/// Durable board notice telling the owner of unfinished `--needs` dependents that a prerequisite
+/// finished with a non-success outcome (`partial` or `blocked`) and holds them in line (`TO-02`).
+pub fn outcome_still_needed_body(prereq_label: &str, outcome: TaskOutcome, waiting_deps: &[String]) -> String {
+    let sep = match outcome {
+        TaskOutcome::Partial => FINISHED_PARTIAL_BUT,
+        TaskOutcome::Blocked => FINISHED_BLOCKED_BUT,
+        TaskOutcome::Success => " finished with outcome success, but ",
+    };
+    format!("{prereq_label}{sep}{}{STILL_NEEDED}", and_list(waiting_deps))
+}
+
+pub fn is_outcome_still_needed_body(body: &str) -> bool {
+    let Some(rest) = body.strip_suffix(STILL_NEEDED) else {
+        return false;
+    };
+    let Some((label, list)) = rest.split_once(FINISHED_PARTIAL_BUT).or_else(|| rest.split_once(FINISHED_BLOCKED_BUT))
+    else {
+        return false;
+    };
+    is_task_label_list(label, list)
 }
 
 /// The one note of a feature's cancel (`ARCH-21`): that `label` was cancelled, and with it the
@@ -647,7 +693,7 @@ fn what_would_help(
     hold: Option<StartHold>,
 ) -> String {
     use crate::delivery::GaveUp;
-    if let (GaveUp::NotStarted | GaveUp::Stopped, Some(hold)) = (gave_up, hold) {
+    if let (GaveUp::NotStarted | GaveUp::Stopped | GaveUp::Unconfirmed, Some(hold)) = (gave_up, hold) {
         return hold.advice(member, reader);
     }
     let say_cmd = write_to(member, role, task, reader, "text");
@@ -665,6 +711,10 @@ fn what_would_help(
         (GaveUp::Stuck, false) => {
             format!("Delivery is paused until the user interacts with its terminal: {escalate}.")
         }
+        (GaveUp::Unconfirmed, true) => {
+            format!("Stop and start it to notify it again: cf4 team stop {member}, then cf4 team start {member}.")
+        }
+        (GaveUp::Unconfirmed, false) => format!("Only the user can stop and start it: {escalate}."),
         (GaveUp::NotStarted | GaveUp::Stopped, true) => format!("Start it with: cf4 team start {member}."),
         (GaveUp::NotStarted | GaveUp::Stopped, false) => format!("Only the user can start it: {escalate}."),
     }

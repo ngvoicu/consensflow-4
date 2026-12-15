@@ -823,6 +823,79 @@ fn session_role_hook_fetches_live_role_brief_from_host_when_reachable() {
     assert!(after.contains(on) && !after.contains(off), "live role brief must reflect own_hands=on: {after}");
 }
 
+/// A sub-agent of a team member (`T-1102`), on a real host, as Codex 0.177.4 names its sessions: its
+/// `notify`, its `cf4` and its call on the MCP server it shares with its parent leave the team
+/// member's conversation and unread mail as they were. The parent goes on, on that same server too,
+/// and in a thread begun anew (`/new`), whose name is then kept.
+#[test]
+fn a_sub_agent_reaches_neither_its_team_members_inbox_nor_its_conversation() {
+    let scene = Scene::new(Door::Command);
+    let (child_said, child_done) = (scene.o("child.said"), scene.o("child.done"));
+    let (served, anew, parent_done) = (scene.o("served.out"), scene.o("anew.out"), scene.o("parent.done"));
+    let inbox_read = |id: u32, thread: &str, session: &str| {
+        serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+            "name": "inbox_read", "arguments": {}, "_meta": { "threadId": thread, "sessionId": session },
+        } })
+        .to_string()
+    };
+    let calls = scene.o("calls.jsonl");
+    std::fs::write(&calls, [inbox_read(1, "child-1", "root-1"), inbox_read(2, "root-1", "root-1")].join("\n") + "\n")
+        .unwrap();
+    let shell = |thread: &str, session: &str| {
+        format!(
+            "export CF4_SESSION_FROM=CODEX_THREAD_ID CF4_ROOT_SESSION_FROM=CODEX_SESSION_ID \
+             CODEX_THREAD_ID={thread} CODEX_SESSION_ID={session};"
+        )
+    };
+    let notify = |thread: &str, client: &str| {
+        format!("cf4 session-role --notify '{{\"type\":\"agent-turn-complete\",\"thread-id\":\"{thread}\"{client}}}';")
+    };
+    scene.member(
+        "lead1",
+        "lead",
+        &[
+            &format!(
+                "unset STANDIN_SESSION CF4_SESSION_FROM; {} {} {} cf4 inbox > '{child_said}' 2>&1; echo $? > '{child_done}'",
+                notify("root-1", ",\"client\":\"codex-tui\""),
+                notify("child-1", ""),
+                shell("child-1", "root-1"),
+            ),
+            &format!(
+                "unset STANDIN_SESSION CF4_SESSION_FROM; \
+                 CF4_SESSION_META=threadId CF4_ROOT_SESSION_META=sessionId cf4 mcp < '{calls}' > '{served}'; \
+                 {} cf4 inbox > '{anew}' 2>&1; echo $? > '{parent_done}'",
+                shell("new-2", "new-2"),
+            ),
+        ],
+    );
+    let kept = || {
+        let store = store_of(&scene);
+        let lead1 = store.members(1).unwrap().into_iter().find(|member| member.name == "lead1").unwrap();
+        store.conversation_of(lead1.id, None).unwrap().map(|(_, name)| name)
+    };
+    let written = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+
+    scene.cf4_as_chief(&["say", "lead1", "For the parent alone."]);
+    wait(20, "the sub-agent's calls", || !written(&child_done).is_empty());
+    assert_eq!(written(&child_done).trim(), "1");
+    let said = written(&child_said);
+    assert!(said.contains(cf_harness::session_role::SUB_AGENT_REFUSED) && !said.contains("For the parent"), "{said}");
+    assert!(member_shown(&scene, "lead1").unread >= 1, "the sub-agent read the mail");
+    assert_eq!(kept().as_deref(), Some("root-1"));
+
+    scene.cf4_as_chief(&["say", "lead1", "And this."]);
+    wait(20, "the parent's calls", || !written(&parent_done).is_empty());
+    let answers: Vec<serde_json::Value> =
+        written(&served).lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let text = |at: usize| answers[at]["result"]["content"][0]["text"].as_str().unwrap().to_owned();
+    assert_eq!(answers.len(), 2);
+    assert_eq!((&answers[0]["result"]["isError"], &answers[1]["result"]["isError"]), (&true.into(), &false.into()));
+    assert!(!text(0).contains("For the parent alone."), "{}", text(0));
+    assert!(text(1).contains("For the parent alone."), "{}", text(1));
+    assert_eq!(written(&parent_done).trim(), "0", "{}", written(&anew));
+    assert_eq!(kept().as_deref(), Some("new-2"));
+}
+
 #[test]
 fn session_role_hooks_capture_and_resume_conversations_before_any_inbox_call() {
     let scene = Scene::new(Door::Command);
@@ -859,7 +932,7 @@ fn session_role_hooks_capture_and_resume_conversations_before_any_inbox_call() {
         "lead1",
         "lead",
         &[&format!(
-            "unset STANDIN_SESSION; cf4 session-role --notify '{{\"type\":\"agent-turn-complete\",\"thread-id\":\"codex-thread-9\"}}' < /dev/null > '{codex_out}' 2> '{codex_err}'; \
+            "unset STANDIN_SESSION; cf4 session-role --notify '{{\"type\":\"agent-turn-complete\",\"thread-id\":\"codex-thread-9\",\"client\":\"codex-tui\"}}' < /dev/null > '{codex_out}' 2> '{codex_err}'; \
              echo ok > '{codex_done}'"
         )],
     );

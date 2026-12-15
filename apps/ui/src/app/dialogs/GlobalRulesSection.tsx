@@ -7,7 +7,6 @@ import {
   builtInByKey,
   bytesWords,
   noRules,
-  RECOMMENDED_RULES,
   recommendedDrafts,
   RULE_ENTRIES,
   RULE_GROUPS,
@@ -204,14 +203,11 @@ export function useGlobalRules(bridge: Bridge, supported: boolean): RulesModel {
 const labelOf = (key: RuleKey) => RULE_ENTRIES.find((entry) => entry.key === key)?.label ?? key;
 const count = new Intl.NumberFormat("en-US");
 
-/** How many blocks "Use recommended rules" has a text for. */
-const RECOMMENDED_COUNT = RULE_ENTRIES.filter(({ key }) => RECOMMENDED_RULES[key] !== undefined).length;
-
-/** What a press of "Use recommended rules" would do now, to `fillable` blocks of those it has a text for. */
+/** What a press of "Use recommended rules" would do now, to `fillable` of the blocks: it has a text for each. */
 function fillWords(fillable: number): string {
-  const rest = RECOMMENDED_COUNT - fillable;
+  const rest = RULE_ENTRIES.length - fillable;
   if (fillable === 0) {
-    return `Nothing to fill: the ${RECOMMENDED_COUNT} fields with a recommendation all have text or edits of yours.`;
+    return `Nothing to fill: the ${RULE_ENTRIES.length} fields with a recommendation all have text or edits of yours.`;
   }
   const kept = rest === 0 ? "" : ` ${rest} with text or edits of yours ${rest === 1 ? "stays as it is" : "stay as they are"}.`;
   return `Fills ${fillable} empty ${fillable === 1 ? "field" : "fields"}.${kept}`;
@@ -219,7 +215,7 @@ function fillWords(fillable: number): string {
 
 /** What the last press of it did, to the `filled` blocks it staged a draft in. */
 function filledWords(filled: number): string {
-  const rest = RECOMMENDED_COUNT - filled;
+  const rest = RULE_ENTRIES.length - filled;
   const kept = rest === 0 ? "" : ` ${rest} with text or edits of yours ${rest === 1 ? "was left as it is" : "were left as they are"}.`;
   return `Filled ${filled} empty ${filled === 1 ? "field as a draft" : "fields as drafts"}, not saved yet.${kept}`;
 }
@@ -242,7 +238,7 @@ function BuiltInLines({ text }: { text: string }) {
 }
 
 /**
- * Settings → Global rules: thirteen blocks in a grouped list (which hold text, how large each
+ * Settings → Global rules: eleven blocks in a grouped list (which hold text, how large each
  * is, which are edited or too large), one editor for the block picked, and one Save for all
  * that changed. Drafts live in the model, so picking another block loses none of them. Above
  * the editor, folded until asked for, ConsensFlow's own instructions for the block picked:

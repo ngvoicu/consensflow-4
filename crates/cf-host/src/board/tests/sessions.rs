@@ -833,7 +833,7 @@ async fn a_new_session_waits_while_a_command_of_its_harness_runs_between_turns()
     let mut telling = Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0);
     telling.status(0, Some(ProgramState::Idle));
     let mut live = dummy_live_pane("chief-pane", "rg-chief", telling);
-    live.command_running = true;
+    live.set_command_running(true);
     assert!(!live.telling.in_turn() && live.telling.at_rest(rt.uptime_ms().as_u64()));
     rt.slots().insert(PaneKey::own(chief.id), TerminalSlot { live: Some(live), ..Default::default() });
 
@@ -860,7 +860,7 @@ async fn a_new_session_now_begins_at_once_while_a_command_of_its_harness_runs() 
     let mut telling = Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0);
     telling.status(0, Some(ProgramState::Idle));
     let mut live = dummy_live_pane("chief-pane", "rg-chief", telling);
-    live.command_running = true;
+    live.set_command_running(true);
     rt.slots().insert(PaneKey::own(chief.id), TerminalSlot { live: Some(live), ..Default::default() });
 
     let reply = rt.handle(None, Some("p"), None, None, same_runs("chief", true, false)).unwrap();
@@ -2580,6 +2580,402 @@ mod standing_resume {
         assert_eq!(
             saved[0].lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
             [WORDS[0], WORDS[1], "Blue.", "Done."]
+        );
+    }
+}
+
+/// CID-06: conversation proof on the command door (`Proof::Call`, `Proof::TurnEnd`, root rollout
+/// validation, non-proving sources, newer link connection voiding, and A -> B -> A).
+#[cfg(unix)]
+mod codex_thread_proof {
+    use super::*;
+    use crate::board::member_link::fixture;
+    use cf_engine::telling::PERSON_QUIET_MS;
+    use cf_engine::{Hold, Outcome, Step};
+
+    fn write_rollout(home: &Path, id: &str, cwd: &str, extra_payload: &str) -> PathBuf {
+        let day = home.join(".codex/sessions/2026/12/15");
+        std::fs::create_dir_all(&day).unwrap();
+        let path = day.join(format!("rollout-2026-12-15T10-00-00-{id}.jsonl"));
+        let line = format!(
+            "{{\"timestamp\":\"2026-12-15T10:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"cwd\":{}{extra_payload}}}}}\n",
+            serde_json::to_string(cwd).unwrap()
+        );
+        std::fs::write(&path, line).unwrap();
+        path
+    }
+
+    fn command_pane(team: &fixture::Team, name: &str) -> fixture::Pane {
+        let pane = team.spawn(name, MemberRole::Chief);
+        let door = DeliveryDoor::Command {
+            program: "synthetic".into(),
+            args: vec!["{session}".into(), "{line}".into()],
+            enter_after_ms: 300,
+            taken_within_ms: 30_000,
+        };
+        let mut slots = team.rt.slots();
+        let live = slots.get_mut(&pane.key).unwrap().live.as_mut().unwrap();
+        live.door = door;
+        live.telling = Telling::new(way_of(&live.door), 0, 0);
+        live.telling.status(0, Some(ProgramState::Idle));
+        live.session_slot = Some((pane.key.task, "codex".into()));
+        live.link.as_mut().unwrap().writes = Some(Default::default());
+        pane
+    }
+
+    fn actions(rt: &BoardRuntime, key: PaneKey) -> Vec<Step> {
+        rt.slots()[&key]
+            .live
+            .as_ref()
+            .unwrap()
+            .link
+            .as_ref()
+            .unwrap()
+            .writes
+            .as_ref()
+            .unwrap()
+            .actions
+            .iter()
+            .map(|(step, _)| step.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn cid06_bound_call_proves_root_and_newer_connection_voids_and_switch_keeps_proof() {
+        let tmp = tempfile::tempdir().unwrap();
+        let team = fixture::Team::new(tmp.path());
+        let pane = command_pane(&team, "chief");
+        let (scope1, conn1) = team.ready(&pane);
+        write_rollout(tmp.path(), "root-1", "/work/demo", r#","source":"cli""#);
+        write_rollout(tmp.path(), "root-2", "/work/demo", r#","source":"cli""#);
+        // Mark pane touched so only a proven Step::Run can ever be emitted (never TypeLine).
+        team.rt.slots().get_mut(&pane.key).unwrap().live.as_mut().unwrap().telling.keys(0, b"\x1b[B");
+        let after_quiet = UptimeMs(PERSON_QUIET_MS + 1);
+
+        // Before proof: nothing dispatched, ThreadUnconfirmed.
+        team.rt.step_at(pane.key, || after_quiet);
+        assert!(actions(&team.rt, pane.key).is_empty());
+        assert_eq!(
+            team.rt.slots()[&pane.key].live.as_ref().unwrap().telling.held(after_quiet.as_u64(), Some(1)),
+            Some(Hold::ThreadUnconfirmed)
+        );
+
+        // Bound call on ready line proves root-1 and records conn1.id.
+        team.rt.handle_member(&scope1, Some(&pane.pass), None, Some("root-1"), None, BoardCall::Show).unwrap();
+        {
+            let slots = team.rt.slots();
+            let live = slots[&pane.key].live.as_ref().unwrap();
+            assert!(live.telling.thread_fresh());
+            assert_eq!(live.proof_conn, Some(conn1.id));
+        }
+
+        // A newer connection becoming Ready voids the earlier proof and clears proof_conn.
+        let (scope2, conn2) = team.ready(&pane);
+        {
+            let slots = team.rt.slots();
+            let live = slots[&pane.key].live.as_ref().unwrap();
+            assert!(!live.telling.thread_fresh());
+            assert_eq!(live.proof_conn, None);
+        }
+        team.rt.step_at(pane.key, || after_quiet);
+        assert!(actions(&team.rt, pane.key).is_empty(), "voided proof must not dispatch");
+
+        // Bound call on conn2 naming a NEW root thread (switching from ledger's saved "root-1"
+        // to "root-2") archives "root-1" AND preserves the fresh proof for "root-2".
+        team.rt.handle_member(&scope2, Some(&pane.pass), None, Some("root-2"), None, BoardCall::Show).unwrap();
+        let sel = {
+            let slots = team.rt.slots();
+            let live = slots[&pane.key].live.as_ref().unwrap();
+            assert!(live.telling.thread_fresh(), "switch cleanup must preserve the fresh proof");
+            assert_eq!(live.proof_conn, Some(conn2.id));
+            live.telling.selection()
+        };
+        let head = team.rt.next_unread(pane.key).unwrap();
+        team.rt.step_at(pane.key, || after_quiet);
+        assert_eq!(actions(&team.rt, pane.key), [Step::Run { session: "root-2".into(), upto: head, selection: sel }]);
+        assert!(team.rt.board.ledger().reminder_of(pane.key.member, pane.key.task).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn cid06_turn_end_hook_proves_and_only_hears_after_sent_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let team = fixture::Team::new(tmp.path());
+        let pane = command_pane(&team, "chief");
+        let _conn = team.ready(&pane);
+        write_rollout(tmp.path(), "hook-1", "/work/demo", r#","source":"cli""#);
+        write_rollout(tmp.path(), "hook-2", "/work/demo", r#","source":"cli""#);
+
+        // User sends a message and a turn starts.
+        {
+            let mut slots = team.rt.slots();
+            let live = slots.get_mut(&pane.key).unwrap().live.as_mut().unwrap();
+            live.telling.keys(100, b"hello");
+            live.telling.keys(100, b"\r");
+            live.telling.status(200, Some(ProgramState::Working));
+        }
+        // Turn-end hook arriving while Working is refused (heard only).
+        team.rt.handle(Some(&pane.pass), None, Some("hook-1"), None, BoardCall::Started).unwrap();
+        assert!(!team.rt.slots()[&pane.key].live.as_ref().unwrap().telling.thread_fresh());
+
+        // Turn finishes: turn-end hook now proves hook-1 with proof_conn == None.
+        team.rt
+            .slots()
+            .get_mut(&pane.key)
+            .unwrap()
+            .live
+            .as_mut()
+            .unwrap()
+            .telling
+            .status(500, Some(ProgramState::Done));
+        team.rt.handle(Some(&pane.pass), None, Some("hook-1"), None, BoardCall::Started).unwrap();
+        {
+            let slots = team.rt.slots();
+            let live = slots[&pane.key].live.as_ref().unwrap();
+            assert!(live.telling.thread_fresh());
+            assert_eq!(live.proof_conn, None);
+        }
+
+        // User sends `/new` + Enter, then Esc: proof is voided, and a trailing turn-end hook
+        // for hook-1 is refused because selection changed since the last turn began.
+        {
+            let mut slots = team.rt.slots();
+            let live = slots.get_mut(&pane.key).unwrap().live.as_mut().unwrap();
+            live.telling.keys(600, b"/new");
+            live.telling.keys(600, b"\r");
+            live.telling.keys(700, b"\x1b");
+        }
+        team.rt.handle(Some(&pane.pass), None, Some("hook-1"), None, BoardCall::Started).unwrap();
+        assert!(!team.rt.slots()[&pane.key].live.as_ref().unwrap().telling.thread_fresh());
+        let later = UptimeMs(700 + PERSON_QUIET_MS + 1);
+        team.rt.step_at(pane.key, || later);
+        assert!(actions(&team.rt, pane.key).is_empty());
+
+        // After a fresh turn completes with no command since it began, hook proves hook-2.
+        {
+            let mut slots = team.rt.slots();
+            let live = slots.get_mut(&pane.key).unwrap().live.as_mut().unwrap();
+            live.telling.status(later.as_u64(), Some(ProgramState::Working));
+            live.telling.status(later.as_u64() + 100, Some(ProgramState::Done));
+        }
+        team.rt.handle(Some(&pane.pass), None, Some("hook-2"), None, BoardCall::Started).unwrap();
+        assert!(team.rt.slots()[&pane.key].live.as_ref().unwrap().telling.thread_fresh());
+        let sel = team.rt.slots()[&pane.key].live.as_ref().unwrap().telling.selection();
+        let head = team.rt.next_unread(pane.key).unwrap();
+        team.rt.step_at(pane.key, || UptimeMs(later.as_u64() + 200));
+        assert_eq!(actions(&team.rt, pane.key), [Step::Run { session: "hook-2".into(), upto: head, selection: sel }]);
+    }
+
+    #[tokio::test]
+    async fn cid06_non_proving_sources_only_hear_and_never_authorize_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let team = fixture::Team::new(tmp.path());
+        let pane = command_pane(&team, "chief");
+        let (scope, _conn) = team.ready(&pane);
+        write_rollout(tmp.path(), "root-ok", "/work/demo", r#","source":"cli""#);
+        write_rollout(tmp.path(), "sub-source", "/work/demo", r#","source":{"subagent":{"parent":"root-ok"}}"#);
+        write_rollout(tmp.path(), "sub-parent", "/work/demo", r#","parent_thread_id":"root-ok""#);
+        // Compressed .zst-only rollout must not prove a live thread.
+        let zst_path = tmp.path().join(".codex/sessions/2026/12/15/rollout-2026-12-15T10-00-00-zst-only.jsonl.zst");
+        std::fs::write(&zst_path, b"not-uncompressed").unwrap();
+
+        // Touch the pane so only a proven thread can dispatch anything.
+        team.rt.slots().get_mut(&pane.key).unwrap().live.as_mut().unwrap().telling.keys(0, b"\x1b[B");
+        let later = UptimeMs(PERSON_QUIET_MS + 1);
+
+        // 1. Saved ledger conversation + taken-up marker never prove.
+        team.rt.board.ledger().conversation_set(pane.key.member, None, "codex", "root-ok", 1).unwrap();
+        team.rt.slots().get_mut(&pane.key).unwrap().live.as_mut().unwrap().session_used = true;
+        team.rt.step_at(pane.key, || later);
+        assert!(actions(&team.rt, pane.key).is_empty(), "saved/taken-up name must never prove");
+
+        // 2. Unbound non-Started call even with a valid root rollout only hears.
+        team.rt.handle(Some(&pane.pass), None, Some("root-ok"), None, BoardCall::Show).unwrap();
+        assert!(!team.rt.slots()[&pane.key].live.as_ref().unwrap().telling.thread_fresh());
+
+        // 3. Sub-agent rollouts, missing rollout, and .zst-only rollout never prove on bound call or hook.
+        for bad in ["sub-source", "sub-parent", "missing-rollout", "zst-only"] {
+            team.rt.handle_member(&scope, Some(&pane.pass), None, Some(bad), None, BoardCall::Show).unwrap();
+            assert!(!team.rt.slots()[&pane.key].live.as_ref().unwrap().telling.thread_fresh(), "bound {bad}");
+            team.rt.handle(Some(&pane.pass), None, Some(bad), None, BoardCall::Started).unwrap();
+            assert!(!team.rt.slots()[&pane.key].live.as_ref().unwrap().telling.thread_fresh(), "hook {bad}");
+        }
+
+        // 4. Launch-time call (slot.live == None, slot.launching_dir == Some) only stores session_before.
+        let taken_live = team.rt.slots().get_mut(&pane.key).unwrap().live.take();
+        team.rt.slots().get_mut(&pane.key).unwrap().launching_dir = Some(tmp.path().to_path_buf());
+        team.rt.handle(Some(&pane.pass), None, Some("root-ok"), None, BoardCall::Started).unwrap();
+        assert_eq!(team.rt.slots()[&pane.key].session_before.as_deref(), Some("root-ok"));
+        {
+            let mut slots = team.rt.slots();
+            let slot = slots.get_mut(&pane.key).unwrap();
+            slot.launching_dir = None;
+            let mut live = taken_live.unwrap();
+            if let Some(before) = slot.session_before.take() {
+                live.session_heard(&before);
+            }
+            assert!(!live.telling.thread_fresh(), "session_before must only hear, never prove");
+            slot.live = Some(live);
+        }
+        team.rt.step_at(pane.key, || later);
+        assert!(actions(&team.rt, pane.key).is_empty());
+    }
+
+    #[tokio::test]
+    async fn cid06_a_b_a_and_late_callback_keep_reminder_until_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let team = fixture::Team::new(tmp.path());
+        let pane = command_pane(&team, "chief");
+        let (scope, _conn) = team.ready(&pane);
+        write_rollout(tmp.path(), "root-a", "/work/demo", r#","source":"cli""#);
+        write_rollout(tmp.path(), "root-b", "/work/demo", r#","source":"cli""#);
+
+        // Touch the pane, then prove root-a and dispatch one Run.
+        team.rt.slots().get_mut(&pane.key).unwrap().live.as_mut().unwrap().telling.keys(0, b"\x1b[B");
+        team.rt.handle_member(&scope, Some(&pane.pass), None, Some("root-a"), None, BoardCall::Show).unwrap();
+        let after_quiet = UptimeMs(PERSON_QUIET_MS + 1);
+        team.rt.step_at(pane.key, || after_quiet);
+        assert_eq!(actions(&team.rt, pane.key).len(), 1);
+        let (pane_id, run_gen, token) = {
+            let slots = team.rt.slots();
+            let live = slots[&pane.key].live.as_ref().unwrap();
+            let d = live.dispatch.as_ref().unwrap();
+            (live.pane_id.clone(), d.run_gen, d.token)
+        };
+
+        // Hear root-b then root-a again while command is in flight: proof voided (A -> B -> A).
+        team.rt.handle(Some(&pane.pass), None, Some("root-b"), None, BoardCall::Show).unwrap();
+        team.rt.handle(Some(&pane.pass), None, Some("root-a"), None, BoardCall::Show).unwrap();
+        assert!(!team.rt.slots()[&pane.key].live.as_ref().unwrap().telling.thread_fresh());
+
+        // Late callback from first root-a command: clears in-flight dispatch, keeps reminder row,
+        // does not start a 30s HandedIn wait or retry.
+        team.rt.command_ended(pane.key, &pane_id, run_gen, token, Outcome::Exit(true), None);
+        assert!(team.rt.board.ledger().reminder_of(pane.key.member, pane.key.task).unwrap().is_some());
+
+        // Bound call re-proves root-a, yet the standing reminder row STILL blocks any new Run.
+        team.rt.handle_member(&scope, Some(&pane.pass), None, Some("root-a"), None, BoardCall::Show).unwrap();
+        assert!(team.rt.slots()[&pane.key].live.as_ref().unwrap().telling.thread_fresh());
+        team.rt.step_at(pane.key, || UptimeMs(after_quiet.as_u64() + 50_000));
+        assert_eq!(actions(&team.rt, pane.key).len(), 1, "standing reminder must still block Run");
+        assert_eq!(
+            team.rt.slots()[&pane.key].live.as_ref().unwrap().telling.held(after_quiet.as_u64() + 50_000, Some(1)),
+            Some(Hold::ReminderUnresolved)
+        );
+
+        // Fresh verified inbox_read clears the standing reminder; next message dispatches natively.
+        team.rt.handle_member(&scope, Some(&pane.pass), None, Some("root-a"), Some("r1"), BoardCall::Inbox).unwrap();
+        assert_eq!(team.rt.board.ledger().reminder_of(pane.key.member, pane.key.task).unwrap(), None);
+        let project = team.rt.board.ledger().project(1).unwrap().unwrap();
+        let next_msg = team
+            .rt
+            .board
+            .ledger()
+            .message_add(
+                &cf_ledger::NewMessage {
+                    project_id: project.id,
+                    to: Party::Member(pane.key.member),
+                    from: Party::Person,
+                    task_id: pane.key.task,
+                    kind: cf_proto::MessageKind::Note,
+                    body: "after read",
+                    reply_to: None,
+                },
+                2,
+            )
+            .unwrap()
+            .id;
+        team.rt
+            .slots()
+            .get_mut(&pane.key)
+            .unwrap()
+            .live
+            .as_mut()
+            .unwrap()
+            .telling
+            .status(after_quiet.as_u64() + 60_000, Some(ProgramState::Done));
+        let sel = team.rt.slots()[&pane.key].live.as_ref().unwrap().telling.selection();
+        team.rt.step_at(pane.key, || UptimeMs(after_quiet.as_u64() + 100_000));
+        assert_eq!(
+            actions(&team.rt, pane.key).last(),
+            Some(&Step::Run { session: "root-a".into(), upto: next_msg, selection: sel })
+        );
+    }
+
+    fn telling<T>(rt: &BoardRuntime, key: PaneKey, look: impl FnOnce(&mut Telling) -> T) -> T {
+        look(&mut rt.slots().get_mut(&key).unwrap().live.as_mut().unwrap().telling)
+    }
+
+    /// A key before any proof, and a command sent in a proven terminal: each leaves its
+    /// conversation unconfirmed, also once Esc is pressed, and nothing is typed or run there
+    /// until a bound call of the run's own proves it. The turn-end hook's half is
+    /// [`cid06_turn_end_hook_proves_and_only_hears_after_sent_command`].
+    #[tokio::test]
+    async fn cid_m17_after_a_key_or_a_sent_command_only_a_proving_call_has_it_told() {
+        for (proven_before, keys) in [(false, &["\x1b[B", "\x1b"][..]), (true, &["/new", "\r", "\x1b"])] {
+            let tmp = tempfile::tempdir().unwrap();
+            let team = fixture::Team::new(tmp.path());
+            let pane = command_pane(&team, "chief");
+            let (scope, _conn) = team.ready(&pane);
+            let calls_from = |root: &str| {
+                write_rollout(tmp.path(), root, "/work/demo", r#","source":"cli""#);
+                team.rt.handle_member(&scope, Some(&pane.pass), None, Some(root), None, BoardCall::Show).unwrap();
+            };
+            if proven_before {
+                calls_from("root-1");
+                assert!(telling(&team.rt, pane.key, |telling| telling.thread_fresh()));
+            }
+            for (at, keys) in (0..).zip(keys) {
+                team.rt.write_person_input_at(pane.handle.pane_id(), keys.as_bytes(), || UptimeMs(at)).unwrap();
+            }
+            let head = team.rt.next_unread(pane.key);
+            for at in [2 * PERSON_QUIET_MS, 86_400_000] {
+                team.rt.step_at(pane.key, || UptimeMs(at));
+                assert!(actions(&team.rt, pane.key).is_empty(), "nothing typed, nothing run");
+                let held = telling(&team.rt, pane.key, |telling| telling.held(at, head));
+                assert_eq!(held, Some(Hold::ThreadUnconfirmed));
+            }
+            let reminder = || team.rt.board.ledger().reminder_of(pane.key.member, pane.key.task).unwrap();
+            assert_eq!(reminder(), None);
+            calls_from("root-2");
+            team.rt.step_at(pane.key, || UptimeMs(86_400_000));
+            let selection = telling(&team.rt, pane.key, |telling| telling.selection());
+            let run = Step::Run { session: "root-2".into(), upto: head.unwrap(), selection };
+            assert_eq!(actions(&team.rt, pane.key), [run]);
+            assert_eq!(reminder().map(|reminder| reminder.head), head);
+        }
+    }
+
+    /// The conversation the host finds on disk by itself, unambiguous and a root's, is the
+    /// terminal's name for it and no proof. The other sources of CID-M18 are in
+    /// [`cid06_non_proving_sources_only_hear_and_never_authorize_run`].
+    #[tokio::test]
+    async fn cid_m18_a_scanned_rollout_names_the_conversation_and_proves_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        // 2026-12-15 00:00:00 UTC, before the rollout's time and its file's.
+        let launched = EpochMs::from_raw(1_797_292_800_000);
+        let codex: Vec<Arc<dyn Harness>> = vec![Arc::new(cf_harness::Codex)];
+        let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(launched.as_u64())), codex);
+        let team = fixture::Team::with_runtime(tmp.path(), rt);
+        let pane = command_pane(&team, "chief");
+        let ledger = team.rt.board.ledger();
+        ledger.member_change(pane.key.member, "codex", None, None, None, &[]).unwrap();
+        let _conn = team.ready(&pane);
+        team.rt.slots().get_mut(&pane.key).unwrap().live.as_mut().unwrap().launched_at_ms = launched;
+        telling(&team.rt, pane.key, |telling| telling.keys(0, b"\x1b[B"));
+        let dir = ledger.project(1).unwrap().unwrap().dir;
+        write_rollout(tmp.path(), "scanned", &dir, r#","source":"cli""#);
+
+        assert!(team.rt.discover_session(pane.key, None, "codex", launched, &(None, None)));
+        let saved = ledger.conversation_of(pane.key.member, None).unwrap();
+        assert_eq!(saved, Some(("codex".to_owned(), "scanned".to_owned())));
+        let at = PERSON_QUIET_MS + 1;
+        team.rt.step_at(pane.key, || UptimeMs(at));
+        assert!(actions(&team.rt, pane.key).is_empty(), "nothing typed, nothing run");
+        assert_eq!(ledger.reminder_of(pane.key.member, None).unwrap(), None);
+        let head = team.rt.next_unread(pane.key);
+        assert_eq!(
+            telling(&team.rt, pane.key, |t| (t.thread_fresh(), t.held(at, head))),
+            (false, Some(Hold::ThreadUnconfirmed))
         );
     }
 }

@@ -388,6 +388,8 @@ fn a_row_written_after_its_terminal_was_marked_ended_by_a_host_is_marked_too() {
         version: 1,
         closed: Closed::No,
         terminal,
+        task_id: None,
+        left_alone_said: false,
     };
     store.member_process_seen(w1, &row(1, 7)).unwrap();
     store.member_processes_closed(w1, 7).unwrap();
@@ -830,7 +832,24 @@ fn rows_of(conn: &Connection) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)>
         .collect()
 }
 
-/// A store of layout 39 (alpha.30) with rows in every table, brought up to 40: each row is there
+/// Rows of a store before layout 42, as that layout has them: no task's outcome said, no
+/// process's task known, and none said to be left alone.
+fn as_layout_42(
+    mut rows: Vec<(String, Vec<Vec<rusqlite::types::Value>>)>,
+) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)> {
+    use rusqlite::types::Value;
+    for (table, rows) in &mut rows {
+        let new: &[Value] = match table.as_str() {
+            "tasks" => &[Value::Null],
+            "member_processes" => &[Value::Null, Value::Integer(0)],
+            _ => &[],
+        };
+        rows.iter_mut().for_each(|row| row.extend_from_slice(new));
+    }
+    rows
+}
+
+/// A store of layout 39 (alpha.30) with rows in every table, brought up: each row is there
 /// as it was, ids, keys and counters with it; every child still points at `projects`; and the
 /// folder of a project may hold another, while a short name stays its project's own (`MPSF-01`).
 #[test]
@@ -923,7 +942,7 @@ fn a_populated_store_of_layout_39_brought_up_keeps_every_row_and_lets_projects_s
         let conn = store.conn();
         let pragma = |name: &str| conn.query_row(&format!("PRAGMA {name}"), [], |row| row.get::<_, i64>(0)).unwrap();
         assert_eq!((pragma("user_version"), pragma("foreign_keys")), (SCHEMA_VERSION, 1));
-        assert_eq!(SCHEMA_VERSION, 40);
+        assert_eq!(SCHEMA_VERSION, 42);
         assert_eq!(conn.prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
         let integrity: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0)).unwrap();
         assert_eq!(integrity, "ok");
@@ -936,6 +955,10 @@ fn a_populated_store_of_layout_39_brought_up_keeps_every_row_and_lets_projects_s
                 rows.iter_mut().for_each(|row| row.push(rusqlite::types::Value::Null));
             }
         }
+        kept = as_layout_42(kept);
+        // `reminders` came with layout 41: no reminder stood before it.
+        kept.push(("reminders".to_owned(), Vec::new()));
+        kept.sort_by(|(one, _), (other, _)| one.cmp(other));
         assert_eq!(rows_of(&conn), kept, "every row, its id and its every value kept");
         assert_eq!(layout_of(&conn), layout_of(&Ledger::in_memory().unwrap().conn()));
         // Every child points at `projects`, and nothing in the store names the table it was
@@ -965,7 +988,7 @@ fn a_populated_store_of_layout_39_brought_up_keeps_every_row_and_lets_projects_s
     }
     assert_eq!(store.host_open(), 1);
     let health = inspect_readonly(&path).unwrap();
-    assert_eq!((health.schema_version, health.integrity_ok, health.projects_count), (40, true, 2));
+    assert_eq!((health.schema_version, health.integrity_ok, health.projects_count), (SCHEMA_VERSION, true, 2));
 
     // A board of one project reads as it did: its team without the member that left.
     let alpha = store.project_by_slug("alpha").unwrap().unwrap();
@@ -1227,8 +1250,11 @@ fn a_store_from_a_newer_consensflow_is_not_opened() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
     drop(Ledger::open(&path).unwrap());
-    Connection::open(&path).unwrap().pragma_update(None, "user_version", 99).unwrap();
-    assert!(matches!(Ledger::open(&path), Err(LedgerError::Newer { found: 99, .. })));
+    for newer in [43, 99] {
+        Connection::open(&path).unwrap().pragma_update(None, "user_version", newer).unwrap();
+        let refused = Ledger::open(&path).err().expect("a store of a newer layout was opened");
+        assert!(matches!(refused, LedgerError::Newer { found, known: 42 } if found == newer));
+    }
 }
 
 fn said(who: Sayer, text: &str, at_ms: Option<u64>) -> SaidLine {
@@ -2127,11 +2153,11 @@ fn role_rules(role: MemberRole, text: &str) -> cf_proto::RoleRules {
 
 /// Global rules live in the `app_settings` row `'global_rules'`: no migration of their own (they
 /// came at schema 37; 38 adds only `messages.revision`, `T-606`; 40 only lets projects share a
-/// folder, `MPSF-01`), empty until written, kept across the store being opened again, empty
-/// blocks left out of the row, and read back in canonical form.
+/// folder, `MPSF-01`; 41 only keeps reminders, `CID-05`), empty until written, kept across the
+/// store being opened again, empty blocks left out of the row, and read back in canonical form.
 #[test]
 fn global_rules_read_empty_until_written_and_back_in_role_order() {
-    assert_eq!(crate::schema::SCHEMA_VERSION, 40);
+    assert_eq!(crate::schema::SCHEMA_VERSION, 42);
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
     {
@@ -2997,4 +3023,308 @@ fn quota_blocked_target_deleted_before_proof() {
 #[test]
 fn quota_blocked_target_deleted_lost_proof() {
     blocked_target_deleted(StopProof::Lost);
+}
+
+fn reminder(member_id: i64, task_id: Option<i64>, head: i64) -> Reminder {
+    Reminder { member_id, task_id, head, run_gen: 3, thread: format!("thread-{head}"), sent_at_ms: 1_000 }
+}
+
+/// One reminder stands for a member and task, in a new store and in one of layout 40 brought up:
+/// a second for the same key writes nothing and hears of the standing one, and it outlives the
+/// host. Cleared, another may be written.
+#[test]
+fn one_reminder_stands_for_a_member_and_task_until_it_is_cleared() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (fresh, upgraded) = (tmp.path().join("fresh.sqlite3"), tmp.path().join("upgraded.sqlite3"));
+    a_store_of_layout(&upgraded, 40);
+    {
+        let ledger = Ledger::open(&fresh).unwrap();
+        let project = ledger.project_add("kept", "Kept", "/work/kept", 1).unwrap();
+        assert_eq!(ledger.member_add(&member(project.id, "w1", MemberRole::Worker, "p-1"), 1).unwrap().id, 1);
+    }
+    for path in [fresh, upgraded] {
+        let ledger = Ledger::open(&path).unwrap();
+        assert_eq!(ledger.reminder_of(1, None).unwrap(), None);
+        assert!(!ledger.reminder_clear(1, None).unwrap());
+
+        // The member's own terminal and each of its tasks' have one of their own.
+        let standing = [reminder(1, None, 10), reminder(1, Some(1), 11), reminder(1, Some(2), 12)];
+        for one in &standing {
+            assert_eq!(ledger.reminder_set(one).unwrap(), ReminderSet::Written);
+        }
+        // Whatever another says of its head, its run or its conversation, the first one stands.
+        for one in &standing {
+            let later = Reminder { run_gen: 4, sent_at_ms: 2_000, ..reminder(1, one.task_id, 20) };
+            assert_eq!(ledger.reminder_set(&later).unwrap(), ReminderSet::Standing(one.clone()));
+            assert_eq!(ledger.reminder_of(1, one.task_id).unwrap().as_ref(), Some(one));
+        }
+        // Written within a larger change that fails, it goes with it.
+        let undone: Result<(), LedgerError> = ledger.atomic(|| {
+            assert_eq!(ledger.reminder_set(&reminder(1, Some(3), 13))?, ReminderSet::Written);
+            Err(LedgerError::Unknown("undone".to_owned()))
+        });
+        assert!(undone.is_err());
+        assert_eq!(ledger.reminder_of(1, Some(3)).unwrap(), None);
+        // One for no member there is refused, not taken for written.
+        assert!(ledger.reminder_set(&reminder(99, None, 14)).is_err());
+
+        // Opened again, and once more, the store and what stands in it are as they were.
+        let before = (layout_of(&ledger.conn()), rows_of(&ledger.conn()));
+        drop(ledger);
+        for _ in 0..2 {
+            let again = Ledger::open(&path).unwrap();
+            assert_eq!((layout_of(&again.conn()), rows_of(&again.conn())), before);
+        }
+
+        let ledger = Ledger::open(&path).unwrap();
+        assert!(ledger.reminder_clear(1, Some(1)).unwrap());
+        assert!(!ledger.reminder_clear(1, Some(1)).unwrap(), "cleared once");
+        assert_eq!(ledger.reminder_of(1, Some(1)).unwrap(), None);
+        assert_eq!(ledger.reminder_of(1, None).unwrap().as_ref(), Some(&standing[0]), "its own stands");
+        assert_eq!(ledger.reminder_of(1, Some(2)).unwrap().as_ref(), Some(&standing[2]), "its other task's stands");
+        assert_eq!(ledger.reminder_set(&reminder(1, Some(1), 21)).unwrap(), ReminderSet::Written);
+    }
+}
+
+#[test]
+fn a_deleted_members_reminders_go_with_it_and_no_others() {
+    let ledger = Ledger::in_memory().unwrap();
+    let mut members = Vec::new();
+    for slug in ["one", "two"] {
+        let project = ledger.project_add(slug, slug, &format!("/work/{slug}"), 1).unwrap();
+        for name in ["w1", "w2"] {
+            let pass = format!("{slug}-{name}");
+            let id = ledger.member_add(&member(project.id, name, MemberRole::Worker, &pass), 1).unwrap().id;
+            for task in [None, Some(7)] {
+                assert_eq!(ledger.reminder_set(&reminder(id, task, id)).unwrap(), ReminderSet::Written);
+            }
+            members.push(id);
+        }
+    }
+    let left = || -> Vec<i64> {
+        members.iter().copied().filter(|id| ledger.reminder_of(*id, Some(7)).unwrap().is_some()).collect()
+    };
+    ledger.exec("DELETE FROM members WHERE id = ?1", [members[0]]).unwrap();
+    assert_eq!(ledger.reminder_of(members[0], None).unwrap(), None);
+    assert_eq!(left(), members[1..]);
+    // A removed project's members are deleted, and their reminders with them.
+    ledger.project_remove(1).unwrap();
+    assert_eq!(left(), members[2..]);
+}
+
+#[test]
+fn member_leave_and_task_delete_clear_their_reminders_and_no_others() {
+    let ledger = Ledger::in_memory().unwrap();
+    let project = ledger.project_add("p", "P", "/work/p", 1).unwrap();
+    let w1 = ledger.member_add(&member(project.id, "w1", MemberRole::Worker, "p-1"), 1).unwrap();
+    let mut b_spec = member(project.id, "b1", MemberRole::Worker, "p-b1");
+    b_spec.backup_of = Some(w1.id);
+    let b1 = ledger.member_add(&b_spec, 1).unwrap();
+    let w2 = ledger.member_add(&member(project.id, "w2", MemberRole::Worker, "p-2"), 1).unwrap();
+    let t1 = ledger.task_add(project.id, "One", "Do one", 1).unwrap();
+    let t2 = ledger.task_add(project.id, "Two", "Do two", 1).unwrap();
+
+    for (m, t) in [
+        (w1.id, None),
+        (w1.id, Some(t1.id)),
+        (b1.id, Some(t1.id)),
+        (w2.id, None),
+        (w2.id, Some(t1.id)),
+        (w2.id, Some(t2.id)),
+    ] {
+        assert_eq!(ledger.reminder_set(&reminder(m, t, m)).unwrap(), ReminderSet::Written);
+    }
+
+    // Deleting a task removes its reminders across members, leaving own-terminal and other tasks intact.
+    ledger.task_delete(t1.id, 2).unwrap();
+    assert_eq!(ledger.reminder_of(w1.id, Some(t1.id)).unwrap(), None);
+    assert_eq!(ledger.reminder_of(b1.id, Some(t1.id)).unwrap(), None);
+    assert_eq!(ledger.reminder_of(w2.id, Some(t1.id)).unwrap(), None);
+    assert!(ledger.reminder_of(w1.id, None).unwrap().is_some());
+    assert!(ledger.reminder_of(w2.id, None).unwrap().is_some());
+    assert!(ledger.reminder_of(w2.id, Some(t2.id)).unwrap().is_some());
+
+    // Soft-leaving a member removes its and its backup's reminders, leaving other members intact.
+    assert_eq!(ledger.reminder_set(&reminder(b1.id, None, 99)).unwrap(), ReminderSet::Written);
+    ledger.member_leave(w1.id, 3).unwrap();
+    assert_eq!(ledger.reminder_of(w1.id, None).unwrap(), None);
+    assert_eq!(ledger.reminder_of(b1.id, None).unwrap(), None);
+    assert!(ledger.reminder_of(w2.id, None).unwrap().is_some());
+    assert!(ledger.reminder_of(w2.id, Some(t2.id)).unwrap().is_some());
+
+    // Direct single-member cleanup clears both own and task reminders for that member.
+    ledger.reminder_clear_for_member(w2.id).unwrap();
+    assert_eq!(ledger.reminder_of(w2.id, None).unwrap(), None);
+    assert_eq!(ledger.reminder_of(w2.id, Some(t2.id)).unwrap(), None);
+}
+
+/// A store of layout 41 with finished, checked and open tasks and a member's processes, brought
+/// up to 42 (`TO-01`, `PPN-01`): every row is as it was, and what its tasks' outcomes and its
+/// processes' tasks were is not guessed. Finished and checked tasks still release what needs them.
+#[test]
+fn a_populated_store_of_layout_41_brought_up_keeps_every_row_and_reads_finished_as_success() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    a_store_of_layout(&path, 41);
+    let before = {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "INSERT INTO tasks (id, project_id, title, brief, state, assignee, result, checked, created_at_ms, updated_at_ms) VALUES
+               (11, 1, 'Finished', 'b', 'finished', 1, 'BLOCKED at push', NULL, 5, 6),
+               (12, 1, 'Checked', 'b', 'checked', 1, 'done', 'ran it', 5, 7),
+               (13, 1, 'Reported', 'b', 'done', 1, 'done', NULL, 5, 8),
+               (14, 1, 'Held', 'b', 'lined', NULL, NULL, NULL, 5, 9);
+             INSERT INTO task_dependencies (task_id, needs_task_id) VALUES (14, 11), (14, 12), (14, 13);
+             INSERT INTO member_processes (member_id, boot, pid, unique_id, version, closed, terminal) VALUES
+               (1, 'boot', 101, 1, 1, 0, 1), (1, 'boot', 102, 2, 3, 1, 9);",
+        )
+        .unwrap();
+        rows_of(&conn)
+    };
+
+    let store = Ledger::open(&path).unwrap();
+    assert_eq!(rows_of(&store.conn()), as_layout_42(before));
+    assert_eq!(store.conn().query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 42);
+    for (id, satisfies) in [(11, true), (12, true), (13, false), (14, false)] {
+        let task = store.task(id).unwrap().unwrap();
+        // Never read out of the result's words (T-11's says `BLOCKED`).
+        assert_eq!((task.outcome, task.effective_outcome()), (None, TaskOutcome::Success), "T-{id}");
+        assert_eq!(task.satisfies_need(), satisfies, "T-{id}");
+    }
+    assert_eq!(store.task_dependencies_unfinished(14).unwrap(), [13]);
+    let seen: Vec<_> = store
+        .member_processes(1)
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.unique, row.pid, row.version, row.closed, row.terminal, row.task_id, row.left_alone_said))
+        .collect();
+    assert_eq!(seen, [(1, 101, 1, Closed::No, 1, None, false), (2, 102, 3, Closed::ByAHost, 9, None, false)]);
+
+    // What the columns may hold is the same in a store brought up and in a new one, which its
+    // columns as SQLite lists them (`layout_of`) do not say.
+    let fresh = Ledger::in_memory().unwrap();
+    let project = fresh.project_add("demo", "Demo", "/demo", 1).unwrap();
+    let w1 = fresh.member_add(&member(project.id, "w1", MemberRole::Worker, "pass-w1"), 1).unwrap();
+    fresh.task_add(project.id, "One", "b", 1).unwrap();
+    fresh.member_processes_set_left_alone_said(w1.id, "boot", &[(101, 1, 1, 0, None)]).unwrap();
+    for (which, store) in [("brought up", &store), ("new", &fresh)] {
+        let conn = store.conn();
+        for refused in [
+            "UPDATE tasks SET outcome = 'done'",
+            "UPDATE member_processes SET left_alone_said = 2",
+            "UPDATE member_processes SET left_alone_said = NULL",
+        ] {
+            assert!(conn.execute(refused, []).is_err(), "{which}: {refused}");
+        }
+        assert!(conn.execute("UPDATE tasks SET outcome = 'partial'", []).unwrap() > 0, "{which}");
+    }
+    // Its finished and checked tasks, now said to have come out in part, hold what needs them.
+    assert_eq!(store.task_dependencies_unfinished(14).unwrap(), [11, 12, 13]);
+}
+
+/// `TO-01`: only a finished or checked task that came out a success releases what needs it, by
+/// the store's rule and by the task's own, after the store is opened again too. A correction to
+/// a success releases it, and an outcome said of a task not finished yet does not.
+#[test]
+fn only_a_finished_success_releases_what_needs_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    let outcomes = [None, Some(TaskOutcome::Success), Some(TaskOutcome::Partial), Some(TaskOutcome::Blocked)];
+    let states = [TaskState::Working, TaskState::Done, TaskState::Finished, TaskState::Checked, TaskState::Cancelled];
+    let (dependent, mut unmet, mut held_by_outcome) = {
+        let store = Ledger::open(&path).unwrap();
+        let project = store.project_add("demo", "Demo", "/demo", 1).unwrap();
+        let dependent = store.task_add(project.id, "Dependent", "b", 1).unwrap().id;
+        let (mut unmet, mut held_by_outcome) = (Vec::new(), Vec::new());
+        for state in states {
+            for outcome in outcomes {
+                let id = store.task_add(project.id, "Need", "b", 2).unwrap().id;
+                store.task_set_state(id, state, 3).unwrap();
+                store.task_set_outcome(id, outcome, 4).unwrap();
+                store.task_dependencies_add(dependent, &[id]).unwrap();
+                let over = matches!(state, TaskState::Finished | TaskState::Checked);
+                let success = matches!(outcome, None | Some(TaskOutcome::Success));
+                if !(over && success) {
+                    unmet.push(id);
+                }
+                if over && !success {
+                    held_by_outcome.push(id);
+                }
+                let task = store.task(id).unwrap().unwrap();
+                assert_eq!((task.state, task.outcome, task.changed_at_ms), (state, outcome, 4));
+                assert_eq!(task.satisfies_need(), over && success, "{state:?} {outcome:?}");
+            }
+        }
+        (dependent, unmet, held_by_outcome)
+    };
+    let store = Ledger::open(&path).unwrap();
+    assert_eq!(held_by_outcome.len(), 4);
+    assert_eq!(store.task_dependencies_unfinished(dependent).unwrap(), unmet);
+    // Corrected, or no longer said: each is met.
+    for (id, outcome) in held_by_outcome.drain(..).zip([Some(TaskOutcome::Success), None].into_iter().cycle()) {
+        store.task_set_outcome(id, outcome, 5).unwrap();
+        unmet.retain(|need| *need != id);
+        assert_eq!(store.task_dependencies_unfinished(dependent).unwrap(), unmet);
+    }
+}
+
+/// `PPN-01`: what the member's line said was left alone is kept by its process's identity, over
+/// a store opened again. Of a process written down already nothing else of its row changes; one
+/// that was not is written down as dealt with by a host, so it is never one to end.
+#[test]
+fn a_process_said_to_be_left_alone_stays_said_until_it_is_taken_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    let written = SeenProcess {
+        boot: "boot".to_owned(),
+        pid: 101,
+        unique: u64::MAX,
+        version: 1,
+        closed: Closed::No,
+        terminal: u64::MAX - 1,
+        task_id: Some(1),
+        left_alone_said: false,
+    };
+    let (w1, w2, task) = {
+        let store = Ledger::open(&path).unwrap();
+        let project = store.project_add("demo", "Demo", "/demo", 1).unwrap();
+        let add = |name: &str| store.member_add(&member(project.id, name, MemberRole::Worker, name), 1).unwrap().id;
+        let (w1, w2) = (add("w1"), add("w2"));
+        let task = store.task_add(project.id, "One", "b", 1).unwrap().id;
+        assert_eq!(written.task_id, Some(task));
+        for member in [w1, w2] {
+            store.member_process_seen(member, &written).unwrap();
+        }
+        assert_eq!(store.member_processes(w1).unwrap(), std::slice::from_ref(&written));
+        // One of w1's was written down, said here with another number, terminal and task; the
+        // other was not seen while its terminal ran.
+        let said = [(999, written.unique, 1, 5, Some(99)), (202, 2, 4, 0, Some(task))];
+        store.member_processes_set_left_alone_said(w1, "boot", &said).unwrap();
+        (w1, w2, task)
+    };
+
+    let store = Ledger::open(&path).unwrap();
+    let said = SeenProcess { left_alone_said: true, ..written.clone() };
+    let not_seen =
+        SeenProcess { pid: 202, unique: 2, version: 4, closed: Closed::ByAHost, terminal: 0, ..said.clone() };
+    // In the order of the store's signed numbers: the largest unique id first.
+    assert_eq!(store.member_processes(w1).unwrap(), [said.clone(), not_seen.clone()]);
+    assert_eq!(store.member_processes(w2).unwrap(), std::slice::from_ref(&written), "another member's");
+    // Seen again, it is not written anew; said again, nothing changes.
+    store.member_process_seen(w1, &written).unwrap();
+    store.member_processes_set_left_alone_said(w1, "boot", &[(202, 2, 4, 0, None)]).unwrap();
+    assert_eq!(store.member_processes(w1).unwrap(), [said.clone(), not_seen.clone()]);
+
+    // The task it was of is deleted: the process still names it, and no key is broken.
+    store.task_delete(task, 2).unwrap();
+    assert_eq!(store.member_processes(w1).unwrap(), [said.clone(), not_seen.clone()]);
+
+    // Taken back of one, by its identity whole: another version, or run of the machine, is not it.
+    store.member_processes_clear_left_alone_said(w1, "boot", &[(2, 5)]).unwrap();
+    store.member_processes_clear_left_alone_said(w1, "other", &[(2, 4)]).unwrap();
+    assert_eq!(store.member_processes(w1).unwrap(), [said.clone(), not_seen.clone()]);
+    store.member_processes_clear_left_alone_said(w1, "boot", &[(2, 4)]).unwrap();
+    drop(store);
+    let store = Ledger::open(&path).unwrap();
+    assert_eq!(store.member_processes(w1).unwrap(), [said, SeenProcess { left_alone_said: false, ..not_seen }]);
 }

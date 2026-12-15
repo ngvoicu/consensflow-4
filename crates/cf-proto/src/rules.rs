@@ -4,7 +4,7 @@
 //! Each block is plain text the person writes, normalized and capped by [`check_rules_block`].
 //! Only the person reads or changes them; no agent has a call for either.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use ts_rs::TS;
 
 use crate::board::MemberRole;
@@ -24,14 +24,39 @@ pub struct RoleRules {
 /// The global rules: the block for all roles, and a block for each role that has one. Its
 /// canonical form ([`GlobalRules::canonical`]) holds only non-empty blocks, roles in
 /// [`MemberRole::ALL`] order, each role once.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct GlobalRules {
-    #[serde(default)]
     pub all: String,
-    #[serde(default)]
     pub roles: Vec<RoleRules>,
+}
+
+/// Either block may be left out. A role this build does not know is skipped, not refused: a host
+/// of another build on the same protocol may still name one. A malformed block is refused.
+impl<'de> Deserialize<'de> for GlobalRules {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SentRules {
+            #[serde(default)]
+            all: String,
+            #[serde(default)]
+            roles: Vec<SentRole>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SentRole {
+            role: String,
+            text: String,
+        }
+        let SentRules { all, roles } = SentRules::deserialize(deserializer)?;
+        let roles = roles
+            .into_iter()
+            .filter_map(|SentRole { role, text }| MemberRole::from_word(&role).map(|role| RoleRules { role, text }))
+            .collect();
+        Ok(Self { all, roles })
+    }
 }
 
 impl GlobalRules {
@@ -100,6 +125,7 @@ pub fn check_rules_block(raw: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::board::{BoardCall, BoardReply};
 
     #[test]
     fn a_block_is_normalized_line_ends_controls_and_edges() {
@@ -248,5 +274,50 @@ mod tests {
         assert_eq!(serde_json::from_str::<GlobalRulesView>(older).unwrap(), view);
         let null = r#"{"rules":{},"blockMaxBytes":2500,"builtIn":null}"#;
         assert_eq!(serde_json::from_str::<GlobalRulesView>(null).unwrap().built_in, None);
+    }
+
+    /// A host of another build on the same protocol may name roles this one does not have: its
+    /// reply is read without them, and with every role this build knows.
+    #[test]
+    fn a_view_is_read_without_the_roles_this_build_does_not_know() {
+        let known: Vec<RoleRules> =
+            MemberRole::ALL.into_iter().map(|role| RoleRules { role, text: format!("For {}.", role.word()) }).collect();
+        let mut sent = serde_json::to_value(&known).unwrap();
+        let blocks = sent.as_array_mut().unwrap();
+        blocks.insert(1, serde_json::json!({ "role": "retired", "text": "Old." }));
+        blocks.push(serde_json::json!({ "role": "legacy_role", "text": "" }));
+        let reply = serde_json::json!({
+            "reply": "globalRules",
+            "settings": {
+                "rules": { "all": "Be brief.", "roles": sent },
+                "blockMaxBytes": 2500,
+                "builtIn": { "all": "Shared folder.", "roles": sent }
+            }
+        });
+        let settings = GlobalRulesView {
+            rules: GlobalRules { all: "Be brief.".to_owned(), roles: known.clone() },
+            block_max_bytes: GLOBAL_RULES_BLOCK_MAX_BYTES as u32,
+            built_in: Some(GlobalRules { all: "Shared folder.".to_owned(), roles: known }),
+        };
+        assert_eq!(serde_json::from_value::<GlobalRulesView>(reply["settings"].clone()).unwrap(), settings);
+        assert_eq!(
+            serde_json::from_str::<BoardReply>(&reply.to_string()).unwrap(),
+            BoardReply::GlobalRules { settings, notified: Vec::new() }
+        );
+
+        // A malformed block is still refused, whatever role it names.
+        for block in [
+            serde_json::json!({ "role": 7, "text": "x" }),
+            serde_json::json!({ "text": "x" }),
+            serde_json::json!({ "role": "worker" }),
+            serde_json::json!({ "role": "retired" }),
+            serde_json::json!({ "role": "retired", "text": null }),
+        ] {
+            let rules = serde_json::json!({ "roles": [block] });
+            assert!(serde_json::from_value::<GlobalRules>(rules.clone()).is_err(), "{rules}");
+        }
+        // So is a set that names an unknown role: what the person writes is never dropped.
+        let set = serde_json::json!({ "call": "globalRulesSet", "roles": [{ "role": "retired", "text": "x" }] });
+        assert!(serde_json::from_value::<BoardCall>(set).is_err());
     }
 }

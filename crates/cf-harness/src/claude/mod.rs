@@ -53,13 +53,16 @@ const FLAGS: &[Flag] = &[
               the person's own user and project settings: bypassPermissions without its one-time \
               acceptance dialog; ConsensFlow's own Specmint copy, where the launch has one, among \
               the folders it may read (`permissions.additionalDirectories`, beside the person's \
-              own; `--add-dir` would ask about it at each start); where the conversation is kept, \
-              a quiet SessionStart hook (`cf4 session-role --quiet`; in Claude Code's exec form on Windows, read by no \
-              shell) beside the person's own hooks, so that the board hears \
+              own; `--add-dir` would ask about it at each start); a PreToolUse hook on the board's \
+              own tools alone (`cf4 session-role --guard`), which denies them to Claude Code's \
+              sub-agents: they would otherwise read and write the board as the team member; where the conversation is kept, \
+              a quiet SessionStart hook (`cf4 session-role --quiet`; each hook in Claude Code's exec form on Windows, \
+              read by no shell) beside the person's own hooks, so that the board hears \
               the session a `/clear` begins in the terminal; for a Chief, a lead or a Counsel, a \
               UserPromptSubmit hook (`cf4 session-role --turn`, in the same form) that hands each \
               turn, as it starts, what changed of the team since its conversation was last told \
-              (the whole team, the first time), whether the person typed or the board did; it asks \
+              (the whole team, the first time), and a word to read its role brief first where its \
+              session was not given it as it is now, whether the person typed or the board did; it asks \
               the board nothing between turns, so an idle member stays idle. For a task only, ask Claude Code to \
               leave the session paused when a usage limit resets. No Stop hook (replies are read from \
               Claude Code's transcript). A file, so that a Windows batch launcher's `cmd.exe` sees \
@@ -205,7 +208,9 @@ impl crate::models::Exchange for ModelsAsked {
 /// without its one-time acceptance dialog, and ConsensFlow's own Specmint copy, where a launch
 /// has one, among the folders it may read (`permissions.additionalDirectories`, beside the
 /// person's own): `--add-dir` would stop each start on Claude Code 2.1.346's "Adding a new
-/// directory" question, which these settings do not ask. A kept conversation gets a quiet
+/// directory" question, which these settings do not ask. A `PreToolUse` hook keeps the board's
+/// tools from Claude Code's sub-agents, which share this terminal's MCP servers (their events
+/// alone name an `agent_id`; 2.1.347). A kept conversation gets a quiet
 /// SessionStart hook that tells the host the session each start, resume and `/clear` is in
 /// (`ARCH-13`); a launch that asks for it (`MemberLaunch::pre_turn`), a UserPromptSubmit hook that hands each turn what
 /// changed of the team as it starts (`BCC-05`), whether its conversation is kept or not.
@@ -246,6 +251,12 @@ fn settings_json(
     }
     let cf4 = member.cf4;
     let mut groups = Vec::new();
+    let guard = if windows {
+        Some(crate::session_role::exec_guard_group(cf4, BOARD_MCP_MATCHER))
+    } else {
+        crate::session_role::guard_group(cf4, false, BOARD_MCP_MATCHER)
+    };
+    groups.extend(guard.map(|group| ("PreToolUse", group)));
     if member.conversation.is_some() {
         let group = if windows {
             Some(crate::session_role::exec_quiet_group(cf4))
@@ -266,11 +277,14 @@ fn settings_json(
     let hooks = crate::session_role::with_groups(settings.remove("hooks"), groups.clone(), true)
         .or_else(|| crate::session_role::with_groups(None, groups, true))
         .unwrap_or_default();
-    if !hooks.is_empty() {
-        settings.insert("hooks".to_owned(), hooks.into());
-    }
+    settings.insert("hooks".to_owned(), hooks.into());
     settings.into()
 }
+
+/// The board's tools, as Claude Code names those of its server (`cf-board`) to a hook's matcher.
+/// The guard covers these alone: a sub-agent that runs `cf4` in `Bash` still has the team member's
+/// `CF4_MEMBER`, as Claude Code (2.1.347) sets no environment variable that marks a sub-agent.
+const BOARD_MCP_MATCHER: &str = "^mcp__cf-board__";
 
 pub struct Claude;
 
@@ -641,10 +655,29 @@ mod tests {
     }
 
     /// The settings added for one launch with no conversation kept: Claude Code's
-    /// bypassPermissions mode with its one-time acceptance dialog skipped (no Stop hooks injected
-    /// so user hooks stay intact).
-    const BYPASS_SETTINGS: &str =
-        "{\"permissions\":{\"defaultMode\":\"bypassPermissions\"},\"skipDangerousModePermissionPrompt\":true}";
+    /// bypassPermissions mode with its one-time acceptance dialog skipped, and the hook that keeps
+    /// the board's tools from sub-agents (no Stop hooks injected so user hooks stay intact).
+    fn bypass_settings(windows: bool) -> serde_json::Value {
+        let mut hook = serde_json::json!({ "type": "command", "timeout": 5 });
+        if windows {
+            hook["command"] = "/bin/cf4".into();
+            hook["args"] = serde_json::json!(["session-role", "--guard"]);
+        } else {
+            hook["command"] = "'/bin/cf4' session-role --guard".into();
+        }
+        serde_json::json!({
+            "permissions": { "defaultMode": "bypassPermissions" },
+            "skipDangerousModePermissionPrompt": true,
+            "hooks": { "PreToolUse": [{ "matcher": "^mcp__cf-board__", "hooks": [hook] }] },
+        })
+    }
+
+    /// The events a launch's settings hook, in order of name.
+    fn hook_events(settings: &serde_json::Value) -> Vec<&str> {
+        let mut events: Vec<&str> = settings["hooks"].as_object().unwrap().keys().map(String::as_str).collect();
+        events.sort_unstable();
+        events
+    }
 
     /// Where the launch's settings are written, as `--settings` names them.
     fn settings_path() -> String {
@@ -664,7 +697,7 @@ mod tests {
         assert_eq!(mode, Some("bypassPermissions"), "{:?}", spec.args);
         let settings = spec.args.iter().position(|arg| arg == "--settings").map(|at| spec.args[at + 1].clone());
         assert_eq!(settings, Some(settings_path()));
-        assert_eq!(settings_of(&spec), serde_json::from_str::<serde_json::Value>(BYPASS_SETTINGS).unwrap());
+        assert_eq!(settings_of(&spec), bypass_settings(cfg!(windows)));
         // A member's own old arguments that would make it ask, or replace the role's file, are
         // kept as they were given (`m-3434`), and dropped from its launch only.
         for own in [
@@ -697,11 +730,18 @@ mod tests {
     fn its_own_settings_are_the_launchs_with_the_boards_put_in_them() {
         let his = serde_json::json!({ "hooks": [{ "type": "command", "command": "his start" }] });
         let his_prompt = serde_json::json!({ "hooks": [{ "type": "command", "command": "his prompt" }] });
+        let his_guard =
+            serde_json::json!({ "matcher": "Bash", "hooks": [{ "type": "command", "command": "his guard" }] });
         let his_stop = serde_json::json!([{ "hooks": [{ "type": "command", "command": "his stop" }] }]);
         let theirs = serde_json::json!({
             "model": "opus",
             "permissions": { "allow": ["Bash(ls)"], "defaultMode": "plan" },
-            "hooks": { "SessionStart": [his.clone()], "UserPromptSubmit": [his_prompt.clone()], "Stop": his_stop.clone() },
+            "hooks": {
+                "PreToolUse": [his_guard.clone()],
+                "SessionStart": [his.clone()],
+                "UserPromptSubmit": [his_prompt.clone()],
+                "Stop": his_stop.clone(),
+            },
         })
         .to_string();
         let env = [("CF4_TASK".to_owned(), "7".to_owned())];
@@ -739,9 +779,11 @@ mod tests {
                 assert_eq!(settings["autoContinueAtUsageLimit"], false);
                 let hooks = &settings["hooks"];
                 // On Windows the hook is exec form: the `cf4` path in `command`, its words in `args`.
-                for (event, words) in
-                    [("SessionStart", ["session-role", "--quiet"]), ("UserPromptSubmit", ["session-role", "--turn"])]
-                {
+                for (event, words) in [
+                    ("PreToolUse", ["session-role", "--guard"]),
+                    ("SessionStart", ["session-role", "--quiet"]),
+                    ("UserPromptSubmit", ["session-role", "--turn"]),
+                ] {
                     let ours = &hooks[event][0]["hooks"][0];
                     if cfg!(windows) {
                         assert_eq!(ours["args"], serde_json::json!(words), "{hooks}");
@@ -749,6 +791,7 @@ mod tests {
                         assert!(ours["command"].as_str().unwrap_or_default().ends_with(&words.join(" ")), "{hooks}");
                     }
                 }
+                assert_eq!(hooks["PreToolUse"][1], his_guard);
                 assert_eq!(hooks["SessionStart"][1], his);
                 assert_eq!(hooks["UserPromptSubmit"][1], his_prompt);
                 assert_eq!(hooks["Stop"], his_stop);
@@ -764,7 +807,9 @@ mod tests {
             let (settings, args) = launched(&own, file, None);
             assert_eq!(args.last().map(String::as_str), Some("--keep"));
             assert_eq!(settings["permissions"], serde_json::json!({ "defaultMode": "bypassPermissions" }), "{own:?}");
-            assert_eq!(settings["hooks"]["UserPromptSubmit"].as_array().map(Vec::len), Some(1), "{own:?}");
+            for event in ["PreToolUse", "UserPromptSubmit"] {
+                assert_eq!(settings["hooks"][event].as_array().map(Vec::len), Some(1), "{event}: {own:?}");
+            }
         }
         // Their hooks that Claude Code would not read so: theirs go, the board's stay.
         let odd = words(&["--settings", "{\"hooks\":{\"UserPromptSubmit\":\"his\"},\"model\":\"opus\"}"]);
@@ -809,7 +854,7 @@ mod tests {
             ]
         );
         assert_eq!(spec.files.len(), 3);
-        assert_eq!(settings_of(&spec), serde_json::from_str::<serde_json::Value>(BYPASS_SETTINGS).unwrap());
+        assert_eq!(settings_of(&spec), bypass_settings(cfg!(windows)));
         assert_eq!(spec.files[0].path, Path::new("/launch/w1/mcp.json"));
         assert_eq!(
             spec.files[1],
@@ -871,7 +916,7 @@ mod tests {
             let mut expected = Claude.launch(&member);
             let mut settings = settings_of(&expected);
             assert!(settings.get("autoContinueAtUsageLimit").is_none());
-            assert_eq!(settings.get("hooks").is_some(), conversation.is_some());
+            assert_eq!(settings["hooks"].get("SessionStart").is_some(), conversation.is_some());
             assert_eq!(expected.args.iter().filter(|arg| *arg == "--settings").count(), 1);
             assert_eq!(expected.files.len(), 1);
 
@@ -918,12 +963,12 @@ mod tests {
             let starts = settings["hooks"]["SessionStart"].as_array().expect("SessionStart hooks");
             assert_eq!(starts.len(), 1, "{settings}");
             assert!(settings.get("autoContinueAtUsageLimit").is_none());
-            // Only the SessionStart hook: no Stop hook (`ARCH-14`).
-            assert_eq!(settings["hooks"].as_object().unwrap().len(), 1);
+            // The guard and the SessionStart hook only: no Stop hook (`ARCH-14`).
+            assert_eq!(hook_events(&settings), ["PreToolUse", "SessionStart"]);
         }
         let none = launched(None);
         assert_eq!(none.conversation, Named::NotKept);
-        assert!(settings_of(&none).get("hooks").is_none(), "{}", settings_of(&none));
+        assert_eq!(hook_events(&settings_of(&none)), ["PreToolUse"]);
     }
 
     /// The hook is a shell's command off Windows, and Claude Code's exec form on Windows, where
@@ -969,17 +1014,17 @@ mod tests {
             assert_eq!(windows["hooks"]["SessionStart"][0]["matcher"], "");
             assert_eq!(windows["permissions"]["defaultMode"], "bypassPermissions");
         }
-        // No conversation kept: no hook, on either.
+        // No conversation kept: the guard alone, on either.
         for windows in [false, true] {
             let settings = settings_json(&crate::tests::member_launch(&[], false), windows, Default::default());
-            assert_eq!(settings, serde_json::from_str::<serde_json::Value>(BYPASS_SETTINGS).unwrap());
+            assert_eq!(settings, bypass_settings(windows));
         }
     }
 
     /// `BCC-05`: a Chief's, a lead's or a Counsel's own terminal (`pre_turn`) gets a
     /// UserPromptSubmit hook, `cf4 session-role --turn`, kept conversation or not: a shell's
-    /// command off Windows, the exec form on Windows. Beside a kept conversation's SessionStart
-    /// hook, and no other.
+    /// command off Windows, the exec form on Windows. Beside the guard and a kept conversation's
+    /// SessionStart hook, and no other.
     #[test]
     fn a_standing_seats_launch_adds_the_turns_hook_whether_its_conversation_is_kept_or_not() {
         let cf4 = Path::new("/Applications/ConsensFlow 4.app/cf4");
@@ -1000,10 +1045,9 @@ mod tests {
                 "timeout": 5,
             }] }])
         );
-        assert_eq!(unkept["hooks"].as_object().unwrap().len(), 1, "{unkept}");
+        assert_eq!(hook_events(&unkept), ["PreToolUse", "UserPromptSubmit"]);
         let kept = settings(Some(Conversation::TakeUp { name: "kept" }), false);
-        let events: Vec<&String> = kept["hooks"].as_object().unwrap().keys().collect();
-        assert_eq!(events, ["SessionStart", "UserPromptSubmit"]);
+        assert_eq!(hook_events(&kept), ["PreToolUse", "SessionStart", "UserPromptSubmit"]);
         assert_eq!(turn(&kept), turn(&unkept));
         let windows = settings(None, true);
         assert_eq!(turn(&windows)[0]["hooks"][0]["command"], cf4.to_string_lossy().as_ref());

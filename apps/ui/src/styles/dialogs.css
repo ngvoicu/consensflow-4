@@ -1273,7 +1273,7 @@ dialog.app-settings[open] { display: flex; flex-direction: column; }
 .settings-foot-actions { display: flex; gap: 8px; margin-left: auto; }
 .settings-foot-actions > button { min-width: 84px; padding: 6px 14px; }
 
-/* Global rules: the thirteen blocks on the left, the one picked on the right. */
+/* Global rules: the eleven blocks on the left, the one picked on the right. */
 .rules-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 284px minmax(0, 1fr); }
 /* Software Engineering Best Practices: one offer for the whole page, above the blocks. What it
    is and what a press does on the left, the press on the right; under the words, what a press

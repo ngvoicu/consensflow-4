@@ -431,7 +431,7 @@ impl BoardRuntime {
         if live.early_read.is_some() || live.read_this_turn.is_some() {
             return Err(refused(format!("{label} has an inbox read in progress on @{holder_name}")));
         }
-        if live.command_running || live.error_check || live.refusal_check {
+        if live.command_running() || live.error_check || live.refusal_check {
             return Err(refused(format!(
                 "@{holder_name}'s terminal has a delivery command or status check in progress"
             )));
